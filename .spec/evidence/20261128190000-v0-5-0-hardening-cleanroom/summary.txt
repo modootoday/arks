@@ -1,0 +1,3 @@
+[PASS] C1-C4,C6-C7: arks-server (89 tests incl. PBKDF2/CSPRNG/CSRF/HMAC/TOTP/archives) + 17/17 serve_web_ui_cli E2E PASS
+[PASS] C5: onboarding_cli (diff color + migrate --from-url + completion --install + doctor --fix) + device_flow PASS
+[PASS] Live Interop: /healthz + /metrics + Secure cookie + 401/403 CSRF/RBAC + stock git push/clone/fsck + .tar.gz/.patch/Atom PASS

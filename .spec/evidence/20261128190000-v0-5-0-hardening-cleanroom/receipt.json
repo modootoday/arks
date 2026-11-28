@@ -1,0 +1,25 @@
+{
+  "gate": "v0-5-0-production-hardening-and-unified-forge-C1-C8",
+  "spec": ".spec/sot/v0-5-0-production-hardening-and-unified-forge.sot.md",
+  "timestamp_utc": "2026-11-28T18:46:05Z",
+  "tip_sha": "63bc16e",
+  "in_docker": true,
+  "stock_git": "git version 2.39.5",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "invariants": {
+    "zero_gix": true,
+    "zero_celir": true,
+    "zero_external_cdn": true
+  },
+  "epics": {
+    "C1_multirepo_login_logout_newrepo_rbac_strict_admin": "PASS",
+    "C2_csprng_pbkdf2_mandatory_csrf_secure_cookie": "PASS",
+    "C3_real_webhooks_unified_repos_api_ssh_keys_async_actions": "PASS",
+    "C4_2fa_qr_recovery_edit_delete_secrets_limits_healthz_archives": "PASS",
+    "C5_cli_color_selfhost_discovery_migrate_url_doctor_fix_install": "PASS",
+    "C6_repo_profile_settings_draft_pr_lease_unlock_ssh_diag_split_logs": "PASS",
+    "C7_live_logs_rerun_reactions_preview_shortcuts_atom_audit_drain": "PASS",
+    "C8_cleanroom_receipt": "PASS"
+  },
+  "overall": "PASS"
+}

@@ -3,7 +3,7 @@ id: sot:root/v0-5-0-production-hardening-and-unified-forge
 title: v0.5.0 production hardening, security, unified forge API, and CLI ergonomics (C1–C8)
 status: active
 created: 2026-11-28T18:10:00Z
-updated: 2026-11-28T18:10:00Z
+updated: 2026-11-28T18:46:05Z
 tags: [sot, v0-5-0, security, pbkdf2, csprng, csrf, rbac, webhooks, actions, archives, metrics, ssh, cli-ergonomics]
 rel:
   depends_on:
@@ -16,7 +16,7 @@ rel:
 
 # v0.5.0 production hardening, security, unified forge API, and CLI ergonomics (C1–C8)
 
-Version **0.1.0** (**Design** — not Claimed until implementation + 3-OS CI + Docker clean-room receipts land).
+Version **0.2.0** (**Claimed (Docker)** — verified in `arks-verify-m1:0.1.0` clean-room image; receipt: `.spec/evidence/20261128190000-v0-5-0-hardening-cleanroom/receipt.json`).
 
 Normative specification closing all 32 P0–P3 security, self-host unification, operational hardening,
 and developer ergonomics gaps discovered during post-v0.4.0 persona journey auditing, implemented
@@ -30,14 +30,14 @@ Executable delivery plan: [[plan:root/20261128181000]].
 
 | Epic | Wave | Scope (P0–P3 Items #1–#32) | Target crate(s) | Status |
 |------|------|-----------------------------|-----------------|--------|
-| **C1** | Wave 1 | Multi-repo root `POST /login` & `POST /logout` (#1), RBAC on `POST /new-repo` (#2), strict `admin`-only RBAC on `GET /admin` & role updates (#3) | `arks-server` | **Design** |
-| **C2** | Wave 1 | OS CSPRNG tokens (`getrandom`) + salted PBKDF2-HMAC-SHA256 password hashing (#4), strict mandatory `_csrf` check for cookie sessions (#5), conditional `Secure` cookie flag on TLS/HTTPS (#18) | `arks-server` | **Design** |
-| **C3** | Wave 2 | Real HTTP/HTTPS Webhook delivery with honest status recording (#6), unified GitHub-compatible `/repos/{o}/{r}/issues\|pulls\|releases` API on `:8080` sharing `ForgeStore` (#7), automatic `arks-forge/authorized_keys` SSH server wiring (#8), async background Actions runner with per-step timeout (#9) | `arks-server`, `arks` | **Design** |
-| **C4** | Wave 3 | Auto-generated CSPRNG TOTP secret + `otpauth://` URI + inline SVG QR + recovery codes & disable (#11), Issue/PR & comment edit/delete (#13), Actions `/settings/secrets` + `env:` + `working-directory:` + `needs:` (#14), HTTP max body limit + bounded workers + `/login` rate limiting (#15), `/healthz` + `/readyz` + `/metrics` (#16), `.tar.gz`/`.zip` source archives & `.patch`/`.diff` routes (#17) | `arks-server` | **Design** |
-| **C5** | Wave 4 | Wire `should_use_color` (ANSI) & pager into `status`/`diff`/`log` (#10), self-hosted `arks auth login --hostname` RFC 8628 Device Flow auto-discovery (#12), `arks migrate --from-url` remote importer (#23), `arks doctor --fix` & `arks completion --install` (#26) | `arks`, `arks-hub` | **Design** |
-| **C6** | Wave 5 | Repo settings (`/settings/repo` edit/archive/delete) (#19), user profile & password/session management (`/settings/profile`) (#20), PR Draft/reviewers/close-reopen/custom Squash message (#21), `/agents` interactive lease force-unlock (#22), SSH RSA/ECDSA key parsing & compatibility diagnostics (#24), separate append-only log storage (`logs/`, `audit.jsonl`) (#25) | `arks-server` | **Design** |
-| **C7** | Wave 5 | Actions live log polling & Re-run (#27), emoji reactions & Markdown preview (#28), keyboard shortcuts & responsive mobile CSS (#29), Atom feeds & OpenGraph meta tags (#30), Audit Log filtering & CSV/JSONL export (#31), graceful shutdown draining in-flight requests (#32) | `arks-server` | **Design** |
-| **C8** | Wave 6 | Authoritative Docker clean-room verification gate (`verify/scripts/run-v050-hardening-cleanroom.sh`) & `.spec/evidence/` receipt | `verify/`, `.spec/evidence/` | **Design** |
+| **C1** | Wave 1 | Multi-repo root `POST /login` & `POST /logout` (#1), RBAC on `POST /new-repo` (#2), strict `admin`-only RBAC on `GET /admin` & role updates (#3) | `arks-server` | **Claimed (Docker)** |
+| **C2** | Wave 1 | OS CSPRNG tokens (`getrandom`) + salted PBKDF2-HMAC-SHA256 password hashing (#4), strict mandatory `_csrf` check for cookie sessions (#5), conditional `Secure` cookie flag on TLS/HTTPS (#18) | `arks-server` | **Claimed (Docker)** |
+| **C3** | Wave 2 | Real HTTP/HTTPS Webhook delivery with honest status recording (#6), unified GitHub-compatible `/repos/{o}/{r}/issues\|pulls\|releases` API on `:8080` sharing `ForgeStore` (#7), automatic `arks-forge/authorized_keys` SSH server wiring (#8), async background Actions runner with per-step timeout (#9) | `arks-server`, `arks` | **Claimed (Docker)** |
+| **C4** | Wave 3 | Auto-generated CSPRNG TOTP secret + `otpauth://` URI + inline SVG QR + recovery codes & disable (#11), Issue/PR & comment edit/delete (#13), Actions `/settings/secrets` + `env:` + `working-directory:` + `needs:` (#14), HTTP max body limit + bounded workers + `/login` rate limiting (#15), `/healthz` + `/readyz` + `/metrics` (#16), `.tar.gz`/`.zip` source archives & `.patch`/`.diff` routes (#17) | `arks-server` | **Claimed (Docker)** |
+| **C5** | Wave 4 | Wire `should_use_color` (ANSI) & pager into `status`/`diff`/`log` (#10), self-hosted `arks auth login --hostname` RFC 8628 Device Flow auto-discovery (#12), `arks migrate --from-url` remote importer (#23), `arks doctor --fix` & `arks completion --install` (#26) | `arks`, `arks-hub` | **Claimed (Docker)** |
+| **C6** | Wave 5 | Repo settings (`/settings/repo` edit/archive/delete) (#19), user profile & password/session management (`/settings/profile`) (#20), PR Draft/reviewers/close-reopen/custom Squash message (#21), `/agents` interactive lease force-unlock (#22), SSH RSA/ECDSA key parsing & compatibility diagnostics (#24), separate append-only log storage (`logs/`, `audit.jsonl`) (#25) | `arks-server` | **Claimed (Docker)** |
+| **C7** | Wave 5 | Actions live log polling & Re-run (#27), emoji reactions & Markdown preview (#28), keyboard shortcuts & responsive mobile CSS (#29), Atom feeds & OpenGraph meta tags (#30), Audit Log filtering & CSV/JSONL export (#31), graceful shutdown draining in-flight requests (#32) | `arks-server` | **Claimed (Docker)** |
+| **C8** | Wave 6 | Authoritative Docker clean-room verification gate (`verify/scripts/run-v050-hardening-cleanroom.sh`) & `.spec/evidence/` receipt | `verify/`, `.spec/evidence/` | **Claimed (Docker)** |
 
 ---
 
