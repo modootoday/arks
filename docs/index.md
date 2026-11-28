@@ -1,23 +1,17 @@
 ---
-layout: doc
+layout: landing
+hero_cinema: true
+full_width: true
 toc: false
 title: arks for Git
 short_title: arks
 description: Agent Revision Kinetic System — Git-compatible revision CLI for multi-session contention.
 
-hero:
-  c: split
-  visual: code
-  chrome: terminal
-  side: end
-  ratio: "5:7"
 sections:
   - {c: features, name: why, cols: 3}
   - {c: chart, name: timings, type: bar, data: m18-highlight-ms}
   - {c: cta, name: next, bleed: true}
 ---
-
-# arks for Git
 
 **arks** — **Agent Revision Kinetic System** — is a Git-compatible revision CLI you build and run natively. It exists because **multi-agent and multi-session orchestration** put tens to hundreds of concurrent writers on the same repositories — and Git revision contention becomes the limiter.
 
