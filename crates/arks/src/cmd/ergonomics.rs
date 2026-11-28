@@ -123,6 +123,30 @@ pub fn suggest_similar_commands(unknown: &str) -> Vec<&'static str> {
     scored.into_iter().take(3).map(|(_, c)| c).collect()
 }
 
+/// Determine whether ANSI color output should be enabled for `status`/`diff`/`log`.
+/// Honors explicit `--color=always|never|auto`, `NO_COLOR`, `ARKS_COLOR`, and TTY detection.
+pub fn should_use_color(explicit: Option<&str>) -> bool {
+    use std::io::IsTerminal as _;
+    if let Some(mode) = explicit {
+        match mode {
+            "always" | "true" | "yes" | "on" => return true,
+            "never" | "false" | "no" | "off" => return false,
+            _ => {}
+        }
+    }
+    if std::env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    if let Ok(v) = std::env::var("ARKS_COLOR") {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "always" | "1" | "true" => return true,
+            "never" | "0" | "false" => return false,
+            _ => {}
+        }
+    }
+    std::io::stdout().is_terminal()
+}
+
 /// Resolve preferred pager command from `ARKS_PAGER`, `GIT_PAGER`, or `PAGER` (None if `cat` or empty).
 #[allow(dead_code)]
 pub fn resolve_pager_cmd() -> Option<String> {
@@ -157,19 +181,22 @@ pub fn colorize_diff_line(line: &str, use_color: bool) -> String {
     }
 }
 
-/// `arks migrate --from <export.json> --to <repo_dir>`
-/// Imports GitHub/GitLab-compatible JSON export (`issues`, `releases`, `wiki_pages`, `pull_requests`)
+/// `arks migrate (--from <export.json> | --from-url <http(s)://...>) [--token <pat>] --to <repo_dir>`
+/// Imports GitHub/GitLab/Gitea/arks JSON exports or live REST API issue/release feeds
 /// into `<git_dir>/arks-forge/store.json` without spawning `git` or `gh`.
 pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         println!(
-            "arks migrate — import GitHub/GitLab JSON export into a self-hosted arks repository\n\n\
-             Usage:\n  arks migrate --from <export.json> --to <repo_dir>\n\n\
-             Supported JSON keys: issues[], pull_requests[], releases[], wiki_pages[]"
+            "arks migrate — import GitHub/GitLab/Gitea JSON export or REST URL into a self-hosted arks repository\n\n\
+             Usage:\n  arks migrate --from <export.json> --to <repo_dir>\n  \
+             arks migrate --from-url <https://.../issues> [--token <pat>] --to <repo_dir>\n\n\
+             Supported JSON keys: issues[], pull_requests[], releases[], wiki_pages[] (or top-level issue array)"
         );
         return Ok(());
     }
     let mut from: Option<PathBuf> = None;
+    let mut from_url: Option<String> = None;
+    let mut token: Option<String> = None;
     let mut to: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -179,6 +206,22 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
                 from = Some(PathBuf::from(args.get(i).ok_or_else(|| {
                     CliError::Usage("migrate --from needs PATH".into())
                 })?));
+            }
+            "--from-url" => {
+                i += 1;
+                from_url = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliError::Usage("migrate --from-url needs URL".into()))?
+                        .clone(),
+                );
+            }
+            "--token" => {
+                i += 1;
+                token = Some(
+                    args.get(i)
+                        .ok_or_else(|| CliError::Usage("migrate --token needs TOKEN".into()))?
+                        .clone(),
+                );
             }
             "--to" => {
                 i += 1;
@@ -194,8 +237,11 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
         }
         i += 1;
     }
-    let from =
-        from.ok_or_else(|| CliError::Usage("migrate requires --from <export.json>".into()))?;
+    if from.is_none() && from_url.is_none() {
+        return Err(CliError::Usage(
+            "migrate requires --from <export.json> or --from-url <url>".into(),
+        ));
+    }
     let to = to.ok_or_else(|| CliError::Usage("migrate requires --to <repo_dir>".into()))?;
     let git_dir = if to.join("HEAD").is_file() {
         to.clone()
@@ -207,10 +253,34 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
             to.display()
         )));
     };
-    let raw = fs::read_to_string(&from)
-        .map_err(|e| CliError::Msg(format!("read {}: {e}", from.display())))?;
-    let doc: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| CliError::Msg(format!("parse JSON {}: {e}", from.display())))?;
+    let raw = if let Some(ref url) = from_url {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(15))
+            .build();
+        let mut req = agent
+            .get(url)
+            .set("Accept", "application/json")
+            .set("User-Agent", "arks-migrate/0.5");
+        if let Some(ref tok) = token {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        req.call()
+            .map_err(|e| CliError::Msg(format!("fetch {url}: {e}")))?
+            .into_string()
+            .map_err(|e| CliError::Msg(format!("read response from {url}: {e}")))?
+    } else {
+        let p = from.as_ref().unwrap();
+        fs::read_to_string(p).map_err(|e| CliError::Msg(format!("read {}: {e}", p.display())))?
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| CliError::Msg(format!("parse migration JSON: {e}")))?;
+    // Allow top-level JSON array (e.g. GitHub/Gitea/arks `/repos/{o}/{r}/issues`) as `issues`.
+    let doc = if parsed.is_array() {
+        serde_json::json!({ "issues": parsed })
+    } else {
+        parsed
+    };
 
     let store_path = git_dir.join("arks-forge").join("store.json");
     if let Some(parent) = store_path.parent() {

@@ -148,3 +148,173 @@ fn fuzzy_typo_and_migrate_cli() {
             .unwrap();
     assert!(store_raw.contains("Migrated Bug"));
 }
+
+#[test]
+fn diff_respects_arks_color_and_no_color() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let init = Command::new(arks_bin())
+        .current_dir(repo)
+        .args(["init", "-b", "main"])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    assert!(
+        Command::new(arks_bin())
+            .current_dir(repo)
+            .args(["add", "a.txt"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(arks_bin())
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .args(["commit", "-m", "init"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(repo.join("a.txt"), "hello\nworld\n").unwrap();
+
+    let colored = Command::new(arks_bin())
+        .current_dir(repo)
+        .env("ARKS_COLOR", "always")
+        .env_remove("NO_COLOR")
+        .args(["diff"])
+        .output()
+        .unwrap();
+    assert!(colored.status.success());
+    let colored_out = String::from_utf8_lossy(&colored.stdout);
+    assert!(
+        colored_out.contains("\x1b["),
+        "ARKS_COLOR=always must emit ANSI escape codes: {colored_out:?}"
+    );
+
+    let no_color = Command::new(arks_bin())
+        .current_dir(repo)
+        .env("ARKS_COLOR", "always")
+        .env("NO_COLOR", "1")
+        .args(["diff"])
+        .output()
+        .unwrap();
+    assert!(no_color.status.success());
+    let plain_out = String::from_utf8_lossy(&no_color.stdout);
+    assert!(
+        !plain_out.contains("\x1b["),
+        "NO_COLOR=1 must suppress ANSI escape codes: {plain_out:?}"
+    );
+}
+
+#[test]
+fn completion_install_is_idempotent_and_doctor_fix_and_migrate_from_url_work() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. completion --install --dest
+    let rc_file = dir.path().join("test.bashrc");
+    let c1 = Command::new(arks_bin())
+        .env("ARKS_PERSONALITY", "arks")
+        .args([
+            "completion",
+            "bash",
+            "--install",
+            "--dest",
+            rc_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(c1.status.success());
+    let rc_content = std::fs::read_to_string(&rc_file).unwrap();
+    assert!(rc_content.contains("# >>> arks completion >>>"));
+    let c2 = Command::new(arks_bin())
+        .env("ARKS_PERSONALITY", "arks")
+        .args([
+            "completion",
+            "bash",
+            "--install",
+            "--dest",
+            rc_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(c2.status.success());
+    assert!(String::from_utf8_lossy(&c2.stdout).contains("already installed"));
+
+    // 2. doctor --fix --self-host + migrate --from-url against live loopback HTTP fixture
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = conn.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.starts_with("GET /healthz") {
+                r#"{"status":"ok"}"#
+            } else {
+                r#"[{"title":"Remote URL Issue","body":"migrated via http","state":"open"}]"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = conn.write_all(resp.as_bytes());
+        }
+    });
+
+    let shim_dir = dir.path().join("shims");
+    let doc = Command::new(arks_bin())
+        .env("ARKS_PERSONALITY", "arks")
+        .env("ARKS_SHIM_DIR", &shim_dir)
+        .args(["doctor", "--fix", "--self-host", &format!("http://{addr}")])
+        .output()
+        .unwrap();
+    assert!(doc.status.success());
+    let doc_out = String::from_utf8_lossy(&doc.stdout);
+    assert!(
+        doc_out.contains("self-host:       reachable"),
+        "out={doc_out}"
+    );
+    assert!(
+        doc_out.contains("auto-fix:        shims refreshed"),
+        "out={doc_out}"
+    );
+
+    let repo_dir = dir.path().join("url-mig");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    assert!(
+        Command::new(arks_bin())
+            .current_dir(&repo_dir)
+            .args(["init", "-b", "main"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mig = Command::new(arks_bin())
+        .env("ARKS_PERSONALITY", "arks")
+        .args([
+            "migrate",
+            "--from-url",
+            &format!("http://{addr}/repos/acme/app/issues"),
+            "--to",
+            repo_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        mig.status.success(),
+        "migrate --from-url failed: {}",
+        String::from_utf8_lossy(&mig.stderr)
+    );
+    let store_raw =
+        std::fs::read_to_string(repo_dir.join(".git").join("arks-forge").join("store.json"))
+            .unwrap();
+    assert!(store_raw.contains("Remote URL Issue"));
+    let _ = srv.join();
+}

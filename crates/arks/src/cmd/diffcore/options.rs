@@ -357,8 +357,7 @@ fn parse_color(v: Option<&str>) -> CliResult<bool> {
     match v {
         None | Some("always") | Some("true") | Some("yes") | Some("on") => Ok(true),
         Some("never") | Some("false") | Some("no") | Some("off") => Ok(false),
-        // Output is never a terminal in this mode of operation.
-        Some("auto") => Ok(false),
+        Some("auto") => Ok(crate::cmd::ergonomics::should_use_color(Some("auto"))),
         Some(x) => Err(CliError::fatal(format!(
             "option `color' expects \"always\", \"auto\", or \"never\" (got '{x}')"
         ))),

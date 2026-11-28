@@ -143,8 +143,16 @@ pub fn finish_output(
 pub fn cmd_diff(args: &[String]) -> CliResult<()> {
     // Cite: https://git-scm.com/docs/git-diff
     match diff_queue(args)? {
-        Queue::NoIndex(files, o) => diff_no_index(&files, &o),
-        Queue::Repo(repo, o, pairs, _) => {
+        Queue::NoIndex(files, mut o) => {
+            if o.color.is_none() {
+                o.color = Some(crate::cmd::ergonomics::should_use_color(None));
+            }
+            diff_no_index(&files, &o)
+        }
+        Queue::Repo(repo, mut o, pairs, _) => {
+            if o.color.is_none() {
+                o.color = Some(crate::cmd::ergonomics::should_use_color(None));
+            }
             let c = Content::new(&repo);
             finish_output(&c, &o, EmitCtx::default(), &pairs)
         }

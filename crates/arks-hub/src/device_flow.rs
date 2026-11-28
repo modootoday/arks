@@ -54,6 +54,22 @@ impl DeviceAuthConfig {
             scope,
         }
     }
+
+    /// Auto-discover whether `host` is a self-hosted `arks serve` instance by probing `/healthz`.
+    pub fn discover_self_hosted_forge(host: &str) -> bool {
+        let trimmed = host.trim().trim_end_matches('/');
+        let origin = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed.to_string()
+        } else {
+            format!("https://{trimmed}")
+        };
+        let url = format!("{origin}/healthz");
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(2))
+            .timeout(Duration::from_secs(2))
+            .build();
+        matches!(agent.get(&url).call(), Ok(r) if r.status() == 200)
+    }
 }
 
 /// Parsed response from RFC 8628 §3.2 Device Authorization Response.
