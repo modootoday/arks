@@ -1,7 +1,30 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="arks">
-  <rect x="2" y="2" width="60" height="60" rx="14" fill="#0d1117"/>
-  <path d="M23 14 L11 22 L23 30" fill="none" stroke="#f2d08b" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M41 14 L53 22 L41 30" fill="none" stroke="#fff4d4" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M35 11 L29 33" fill="none" stroke="#f2d08b" stroke-width="5.5" stroke-linecap="round"/>
-  <path d="M19 39 C11 39 11 53 20 53 C27 53 37 39 44 39 C53 39 53 53 44 53 C37 53 27 39 19 39 Z" fill="none" stroke="#48b8ff" stroke-width="5.5" stroke-linejoin="round"/>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#141c2b"/>
+      <stop offset="100%" stop-color="#090d14"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fff4d4"/>
+      <stop offset="55%" stop-color="#f2d08b"/>
+      <stop offset="100%" stop-color="#cfa056"/>
+    </linearGradient>
+    <linearGradient id="mobius" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#33b4f7"/>
+      <stop offset="50%" stop-color="#1d74db"/>
+      <stop offset="100%" stop-color="#2ea6f2"/>
+    </linearGradient>
+    <radialGradient id="over" cx="32" cy="46" r="16" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#96eeff" stop-opacity="1"/>
+      <stop offset="55%" stop-color="#5cd0fc" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#2a94ec" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg)"/>
+  <path d="M23 15 L11 23 L23 31" fill="none" stroke="url(#gold)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M41 15 L53 23 L41 31" fill="none" stroke="url(#gold)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M36 11 L28 34" fill="none" stroke="url(#gold)" stroke-width="5.2" stroke-linecap="round"/>
+  <path d="M20 39 C11 39 11 53 20 53 C27 53 37 39 44 39 C53 39 53 53 44 53 C37 53 27 39 20 39 Z" fill="none" stroke="url(#mobius)" stroke-width="5.4" stroke-linejoin="round"/>
+  <path d="M44 53 C37 53 27 39 20 39" fill="none" stroke="#071326" stroke-opacity="0.65" stroke-width="5.4" stroke-linecap="round"/>
+  <path d="M20 53 C27 53 37 39 44 39" fill="none" stroke="url(#over)" stroke-width="5.4" stroke-linecap="round"/>
 </svg>

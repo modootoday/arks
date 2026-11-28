@@ -15,8 +15,9 @@ modootoday:
   nav: main
   twins: source
   languages: [en]
-  logo: brand
-  favicon: brand
+  logo: /assets/icons/arks-icon.svg
+  favicon: /favicon.svg
+  og_image: /assets/icons/arks-icon-1024.png
   color_scheme: auto
   code_theme: github
   sidebar: true
