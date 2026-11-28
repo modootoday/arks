@@ -18,20 +18,33 @@ If you landed here from multi-agent orchestration pain: start with a single-sess
 
 ## Install or build the native CLI
 
-1. **Prebuilt binary (recommended):** download the archive for Linux (`x86_64`), macOS (`arm64`), or Windows (`x86_64`) plus `SHA256SUMS` from [GitHub Releases (`v0.1.0`)](https://github.com/modootoday/arks/releases/tag/v0.1.0) and place `arks` on your `PATH`.
-2. **From source (Rust 1.85+):** install directly from the release tag or build locally:
+1. **One-line installer (recommended):** run the platform script from `main`, then verify with `arks doctor`:
+
+```bash
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.sh | bash
+arks doctor
+
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.ps1 | iex
+```
+
+2. **Prebuilt binary:** download the archive for Linux (`x86_64`), macOS (`arm64`), or Windows (`x86_64`) plus `SHA256SUMS` from [GitHub Releases](https://github.com/modootoday/arks/releases) and place `arks` on your `PATH`.
+3. **From source (Rust 1.85+):** install directly or build locally:
 
 `file:build.sh`
 
 ```bash
-# Direct install from release tag:
-cargo install --git https://github.com/modootoday/arks --tag v0.1.0 arks
+# Direct install from repository:
+cargo install --git https://github.com/modootoday/arks arks
 
 # Or build from a local checkout:
 git clone https://github.com/modootoday/arks.git
 cd arks
 cargo build -p arks --release
 ```
+
+For IDE shim setup (`arks shim install`), shell completion (`arks completion bash|zsh|fish`), and 5-minute migration recipes, see [Quickstart & Migration](../quickstart-migration/).
 
 Without installing:
 
