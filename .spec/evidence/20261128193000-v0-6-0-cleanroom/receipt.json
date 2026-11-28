@@ -1,0 +1,23 @@
+{
+  "gate": "v0-6-0-ui-wiring-and-enforcement-D1-D6",
+  "spec": ".spec/sot/v0-6-0-ui-wiring-and-enforcement.sot.md",
+  "timestamp_utc": "2026-11-28T19:19:50Z",
+  "tip_sha": "e60b40e",
+  "in_docker": true,
+  "stock_git": "git version 2.39.5",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "invariants": {
+    "zero_gix": true,
+    "zero_celir": true,
+    "zero_external_cdn": true
+  },
+  "epics": {
+    "D1_archived_enforcement_root_login_ratelimit_recovery_repo_delete": "PASS",
+    "D2_issue_comment_pr_archive_ui_wiring": "PASS",
+    "D3_actions_rerun_live_logs_lease_unlock_settings_nav": "PASS",
+    "D4_unified_repos_rest_writes_status_color": "PASS",
+    "D5_security_headers_robots_audit_retention_cap": "PASS",
+    "D6_cleanroom_receipt": "PASS"
+  },
+  "overall": "PASS"
+}
