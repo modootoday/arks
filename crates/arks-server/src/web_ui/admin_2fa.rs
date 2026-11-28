@@ -39,6 +39,15 @@ pub fn record_audit(common_dir: &Path, actor: &str, action: &str, target: &str) 
         }
     }
     store.audit_log.push(entry);
+    let max_entries = std::env::var("ARKS_AUDIT_MAX_ENTRIES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(10_000);
+    if store.audit_log.len() > max_entries {
+        let excess = store.audit_log.len() - max_entries;
+        store.audit_log.drain(0..excess);
+    }
     let _ = store.save(common_dir);
 }
 

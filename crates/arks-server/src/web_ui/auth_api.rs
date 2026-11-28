@@ -309,6 +309,15 @@ pub fn check_git_http_auth(
     is_write: bool,
 ) -> Result<(), HttpResponse> {
     let store = ForgeStore::load(git_dir);
+    if is_write && store.archived {
+        return Err(HttpResponse {
+            status: 403,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: b"Forbidden: repository is archived (read-only).\n".to_vec(),
+            www_authenticate: None,
+            extra_headers: Vec::new(),
+        });
+    }
     let is_private = store.visibility == "private";
     if store.users.is_empty() || (!is_write && !is_private) {
         return Ok(());
@@ -1115,6 +1124,205 @@ pub fn handle_unified_api(
                     "state": "open",
                     "user": { "login": author },
                     "html_url": format!("/issues/{id}"),
+                }),
+            ));
+        }
+        if method == "PATCH" {
+            if let Some(id_str) = sub.strip_prefix("issues/") {
+                if let Ok(id) = id_str.parse::<u64>() {
+                    if let Err(resp) = enforce_write_rbac(&store, req) {
+                        return Some(resp);
+                    }
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&req.body).unwrap_or_default();
+                    if let Some(i) = store.issues.iter_mut().find(|i| i.id == id) {
+                        if let Some(t) = parsed.get("title").and_then(|v| v.as_str()) {
+                            i.title = t.to_string();
+                        }
+                        if let Some(b) = parsed.get("body").and_then(|v| v.as_str()) {
+                            i.body = b.to_string();
+                        }
+                        if let Some(st) = parsed.get("state").and_then(|v| v.as_str()) {
+                            i.state = st.to_string();
+                        }
+                        let out = serde_json::json!({
+                            "number": i.id,
+                            "title": i.title,
+                            "body": i.body,
+                            "state": i.state,
+                        });
+                        let _ = store.save(repo.common_dir());
+                        return Some(json_response(200, &out));
+                    }
+                    return Some(json_response(
+                        404,
+                        &serde_json::json!({"message": "Not Found"}),
+                    ));
+                }
+            }
+        }
+        if method == "POST" {
+            if let Some(rest_iss) = sub.strip_prefix("issues/") {
+                if let Some(id_str) = rest_iss.strip_suffix("/comments") {
+                    if let Ok(id) = id_str.parse::<u64>() {
+                        let actor = match enforce_write_rbac(&store, req) {
+                            Ok(a) => a,
+                            Err(resp) => return Some(resp),
+                        };
+                        let parsed: serde_json::Value =
+                            serde_json::from_slice(&req.body).unwrap_or_default();
+                        let body = parsed
+                            .get("body")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if body.is_empty() {
+                            return Some(json_response(
+                                422,
+                                &serde_json::json!({"message": "body is required"}),
+                            ));
+                        }
+                        let author = actor.unwrap_or_else(|| "api".into());
+                        if store.add_issue_comment(id, author.clone(), body.clone()) {
+                            let _ = store.save(repo.common_dir());
+                            return Some(json_response(
+                                201,
+                                &serde_json::json!({"body": body, "user": {"login": author}}),
+                            ));
+                        }
+                        return Some(json_response(
+                            404,
+                            &serde_json::json!({"message": "Not Found"}),
+                        ));
+                    }
+                }
+            }
+        }
+        if method == "POST" && sub == "pulls" {
+            let actor = match enforce_write_rbac(&store, req) {
+                Ok(a) => a,
+                Err(resp) => return Some(resp),
+            };
+            let parsed: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let title = parsed
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let head = parsed
+                .get("head")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let base = parsed
+                .get("base")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or(&ctx.default_branch);
+            if title.is_empty() || head.is_empty() {
+                return Some(json_response(
+                    422,
+                    &serde_json::json!({"message": "title and head are required"}),
+                ));
+            }
+            let body = parsed
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let draft = parsed
+                .get("draft")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let num = store.next_pr_number.max(1);
+            store.next_pr_number = num + 1;
+            let author = actor.unwrap_or_else(|| "api".into());
+            store.pull_requests.push(super::store::PullRequestRecord {
+                number: num,
+                title: title.to_string(),
+                body: body.clone(),
+                head_branch: head.to_string(),
+                base_branch: base.to_string(),
+                draft,
+                state: "open".into(),
+                author: author.clone(),
+                created_at: now_unix(),
+                inline_comments: Vec::new(),
+                reviewers: Vec::new(),
+            });
+            let _ = store.save(repo.common_dir());
+            return Some(json_response(
+                201,
+                &serde_json::json!({
+                    "number": num,
+                    "title": title,
+                    "body": body,
+                    "state": "open",
+                    "draft": draft,
+                    "head": {"ref": head},
+                    "base": {"ref": base},
+                    "user": {"login": author},
+                    "html_url": format!("/pulls/{head}"),
+                }),
+            ));
+        }
+        if method == "POST" && sub == "releases" {
+            let actor = match enforce_write_rbac(&store, req) {
+                Ok(a) => a,
+                Err(resp) => return Some(resp),
+            };
+            let parsed: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let tag = parsed
+                .get("tag_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if tag.is_empty() {
+                return Some(json_response(
+                    422,
+                    &serde_json::json!({"message": "tag_name is required"}),
+                ));
+            }
+            let name = parsed
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(tag)
+                .to_string();
+            let notes = parsed
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let id = store.next_release_id.max(1);
+            store.next_release_id = id + 1;
+            let author = actor.unwrap_or_else(|| "api".into());
+            store.releases.push(super::store::ReleaseRecord {
+                id,
+                tag: tag.to_string(),
+                title: name.clone(),
+                notes: notes.clone(),
+                draft: parsed
+                    .get("draft")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                prerelease: parsed
+                    .get("prerelease")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                author: author.clone(),
+                created_at: now_unix(),
+                assets: Vec::new(),
+            });
+            let _ = store.save(repo.common_dir());
+            return Some(json_response(
+                201,
+                &serde_json::json!({
+                    "id": id,
+                    "tag_name": tag,
+                    "name": name,
+                    "body": notes,
+                    "author": {"login": author},
+                    "html_url": "/releases",
                 }),
             ));
         }

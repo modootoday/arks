@@ -282,6 +282,8 @@ pub(crate) fn render_page(
         extra_headers: vec![
             ("Content-Security-Policy".into(), WEB_UI_CSP.into()),
             ("X-Content-Type-Options".into(), "nosniff".into()),
+            ("X-Frame-Options".into(), "DENY".into()),
+            ("Referrer-Policy".into(), "same-origin".into()),
         ],
     }
 }
@@ -508,6 +510,16 @@ fn handle_web_ui_inner(
         let store_check = store::ForgeStore::load(repo.common_dir());
         if let Err(denied) = auth_api::enforce_write_rbac(&store_check, req) {
             return Some(denied);
+        }
+        // Archived repositories reject all write mutations except `/settings/repo` (to unarchive).
+        if store_check.archived && path != "/settings/repo" {
+            return Some(HttpResponse {
+                status: 403,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: b"Forbidden: repository is archived (read-only).\n".to_vec(),
+                www_authenticate: None,
+                extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+            });
         }
 
         if path == "/settings/keys" {
@@ -762,6 +774,15 @@ fn handle_web_ui_inner(
         ));
     }
 
+    if path == "/robots.txt" {
+        return Some(HttpResponse {
+            status: 200,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: b"User-agent: *\nDisallow: /admin\nDisallow: /settings\n".to_vec(),
+            www_authenticate: None,
+            extra_headers: vec![("X-Content-Type-Options".into(), "nosniff".into())],
+        });
+    }
     if path == "/login" {
         return Some(auth_api::render_login(&repo, &ctx));
     }

@@ -2027,6 +2027,11 @@ fn serve_v050_wave5_p2_p3_enterprise_polish() {
     let (st_jsonl, _, b_jsonl) = http_get(addr, "/admin/audit.jsonl");
     assert_eq!(st_jsonl, 200);
     assert!(b_jsonl.contains("repo.settings_updated"));
+    // Unarchive before subsequent PR creation mutations (v0.6.0 enforces archived read-only)
+    assert_eq!(
+        http_post(addr, "/settings/repo", "description=Enterprise+Repo").0,
+        303
+    );
 
     // 3. Draft PR blocks merge (409), toggling draft off allows merge + reviewers + state
     assert_eq!(
@@ -2114,4 +2119,150 @@ fn serve_v050_wave5_p2_p3_enterprise_polish() {
 
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
+}
+
+#[test]
+fn serve_v060_round1_archived_enforcement_ui_wiring_rest_writes_and_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("v060");
+    fs::create_dir_all(&repo_dir).unwrap();
+    ok(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("README.md"), "# v0.6.0\n").unwrap();
+    ok(&repo_dir, &["add", "."]);
+    ok(&repo_dir, &["commit", "-m", "init v060"]);
+    ok(&repo_dir, &["checkout", "-b", "feat-ui"]);
+    fs::write(repo_dir.join("ui.txt"), "ui\n").unwrap();
+    ok(&repo_dir, &["add", "ui.txt"]);
+    ok(&repo_dir, &["commit", "-m", "add ui"]);
+    ok(&repo_dir, &["checkout", "main"]);
+
+    let git_dir = repo_dir.join(".git");
+    fs::create_dir_all(git_dir.join("arks-leases")).unwrap();
+    fs::write(
+        git_dir.join("arks-leases").join("bot.lease"),
+        "holder=bot\n",
+    )
+    .unwrap();
+
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(arks_server::web_ui_page_handler(&git_dir)),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Security headers + /robots.txt + visible archive download buttons on Code page
+    let (st_home, hdr_home, body_home) = http_get(addr, "/");
+    assert_eq!(st_home, 200);
+    assert!(hdr_home.contains("X-Frame-Options: DENY"), "hdr={hdr_home}");
+    assert!(hdr_home.contains("Referrer-Policy: same-origin"));
+    assert!(body_home.contains("/archive/main.tar.gz"));
+    assert!(body_home.contains("/archive/main.zip"));
+
+    let (st_rob, _, body_rob) = http_get(addr, "/robots.txt");
+    assert_eq!(st_rob, 200);
+    assert!(body_rob.contains("Disallow: /admin"));
+
+    // 2. Visible Issue controls (Edit, Delete, Reactions, Markdown Preview), PR controls, /agents Force Unlock, /settings nav
+    assert_eq!(
+        http_post(addr, "/issues", "title=UI+Test&body=hello").0,
+        303
+    );
+    let (_, _, b_iss) = http_get(addr, "/issues/1");
+    assert!(b_iss.contains("/issues/1/edit"));
+    assert!(b_iss.contains("/issues/1/delete"));
+    assert!(b_iss.contains("/issues/1/react"));
+    assert!(b_iss.contains("hx-post=\"/markdown/preview\""));
+
+    let (_, _, b_pr) = http_get(addr, "/pulls/feat-ui");
+    assert!(b_pr.contains("/pulls/feat-ui/draft"));
+    assert!(b_pr.contains("/pulls/feat-ui/reviewers"));
+    assert!(b_pr.contains("/pulls/feat-ui.patch"));
+
+    let (_, _, b_ag) = http_get(addr, "/agents");
+    assert!(b_ag.contains("/agents/leases/unlock"));
+    assert!(b_ag.contains("Force Unlock"));
+
+    let (_, _, b_set) = http_get(addr, "/settings");
+    assert!(b_set.contains("/settings/repo"));
+    assert!(b_set.contains("/settings/profile"));
+    assert!(b_set.contains("/admin"));
+    assert!(b_set.contains("/agents"));
+
+    // 3. Unified GitHub-compatible `/repos/{o}/{r}/*` write endpoints on :8080
+    let (st_c, _, _) = http_post_headers(
+        addr,
+        "/repos/acme/v060/issues/1/comments",
+        r#"{"body":"REST API comment"}"#,
+        &[("Content-Type", "application/json")],
+    );
+    assert_eq!(st_c, 201);
+    let (st_pr_api, _, b_pr_api) = http_post_headers(
+        addr,
+        "/repos/acme/v060/pulls",
+        r#"{"title":"API PR","head":"feat-ui","base":"main"}"#,
+        &[("Content-Type", "application/json")],
+    );
+    assert_eq!(st_pr_api, 201, "body={b_pr_api}");
+    let (st_rel_api, _, _) = http_post_headers(
+        addr,
+        "/repos/acme/v060/releases",
+        r#"{"tag_name":"v0.6.0-rc1","name":"RC1","body":"notes"}"#,
+        &[("Content-Type", "application/json")],
+    );
+    assert_eq!(st_rel_api, 201);
+
+    // 4. Archived repository enforcement: blocks Web UI POSTs (403) AND git-receive-pack (403)
+    assert_eq!(
+        http_post(addr, "/settings/repo", "description=ReadOnly&archived=1").0,
+        303
+    );
+    assert_eq!(http_post(addr, "/issues", "title=Blocked&body=no").0, 403);
+    let (st_push_arch, _, _) = http_get(addr, "/info/refs?service=git-receive-pack");
+    assert_eq!(
+        st_push_arch, 403,
+        "archived repo must block git-receive-pack"
+    );
+    // Unarchive via /settings/repo is still permitted
+    assert_eq!(
+        http_post(addr, "/settings/repo", "description=Active").0,
+        303
+    );
+    assert_eq!(
+        http_post(addr, "/issues", "title=UnarchivedOK&body=yes").0,
+        303
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+
+    // 5. Multi-repo POST /<repo>/settings/repo/delete with confirmation
+    let root = tempfile::tempdir().unwrap();
+    let (m_addr, m_stop, m_handle) = spawn_loopback_with_opts(
+        root.path().to_path_buf(),
+        ServeHttpOptions {
+            pages: Some(arks_server::multi_repo_page_handler(root.path(), false)),
+            multi_repo_root: true,
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        http_post(m_addr, "/new-repo", "name=todelete&description=tmp").0,
+        303
+    );
+    assert_eq!(
+        http_post(m_addr, "/todelete/settings/repo/delete", "confirm=wrong").0,
+        400
+    );
+    assert_eq!(
+        http_post(m_addr, "/todelete/settings/repo/delete", "confirm=todelete").0,
+        303
+    );
+    assert!(!root.path().join("todelete.git").exists());
+
+    m_stop.store(true, Ordering::SeqCst);
+    let _ = m_handle.join();
 }

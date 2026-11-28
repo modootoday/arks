@@ -65,7 +65,20 @@ pub fn render_agents_dashboard(repo: &Repository, ctx: &RepoContext) -> HttpResp
     } else {
         locks
             .iter()
-            .map(|l| format!("<span class=\"badge\">{}</span> ", html_escape(l)))
+            .map(|l| {
+                if let Some(lease_name) = l.strip_prefix("lease:") {
+                    format!(
+                        "<form method=\"post\" action=\"/agents/leases/unlock\" style=\"display:inline-flex;align-items:center;gap:6px;margin:2px 6px 2px 0\">\
+                         <input type=\"hidden\" name=\"lease\" value=\"{}\" />\
+                         <span class=\"badge\">{}</span>\
+                         <button class=\"btn\" type=\"submit\">Force Unlock</button></form>",
+                        html_escape(lease_name),
+                        html_escape(l),
+                    )
+                } else {
+                    format!("<span class=\"badge\">{}</span> ", html_escape(l))
+                }
+            })
             .collect::<String>()
     };
 

@@ -219,6 +219,17 @@ pub fn handle_multi_repo(
             let form = parse_form_urlencoded(&req.body);
             let username = form.get("username").map(|s| s.trim()).unwrap_or("");
             let password = form.get("password").map(String::as_str).unwrap_or("");
+            if super::auth_api::is_login_rate_limited(username) {
+                let mut resp = super::render_page(
+                    429,
+                    &ctx,
+                    super::ActiveTab::Settings,
+                    "Too Many Requests",
+                    "<div class=\"card\"><div class=\"card-body\">Too many failed login attempts. Try again in 60 seconds.</div></div>",
+                );
+                resp.extra_headers.push(("Retry-After".into(), "60".into()));
+                return Some(resp);
+            }
             let mut gstore = super::store::ForgeStore::load(&global_dir);
             let Some(acct) = gstore
                 .users
@@ -233,6 +244,7 @@ pub fn handle_multi_repo(
                 })
                 .cloned()
             else {
+                super::auth_api::record_login_failure(username);
                 return Some(super::render_page(
                     401,
                     &ctx,
@@ -243,13 +255,25 @@ pub fn handle_multi_repo(
             };
             if let Some(ref secret) = acct.totp_secret_b32 {
                 let totp = form.get("totp").map(|s| s.trim()).unwrap_or("");
-                if !super::admin_2fa::verify_totp_window(secret, totp, super::store::now_unix()) {
+                let totp_ok =
+                    super::admin_2fa::verify_totp_window(secret, totp, super::store::now_unix());
+                let mut used_recovery = false;
+                if !totp_ok {
+                    if let Some(u) = gstore.users.iter_mut().find(|u| u.username == username) {
+                        if let Some(pos) = u.recovery_codes.iter().position(|c| c == totp) {
+                            u.recovery_codes.remove(pos);
+                            used_recovery = true;
+                        }
+                    }
+                }
+                if !totp_ok && !used_recovery {
+                    super::auth_api::record_login_failure(username);
                     return Some(super::render_page(
                         401,
                         &ctx,
                         super::ActiveTab::Settings,
                         "2FA Required",
-                        "<div class=\"card\"><div class=\"card-body\">Valid 6-digit TOTP 2FA code required.</div></div>",
+                        "<div class=\"card\"><div class=\"card-body\">Valid 6-digit TOTP 2FA code or recovery code required.</div></div>",
                     ));
                 }
             }
@@ -362,6 +386,28 @@ pub fn handle_multi_repo(
     };
     let git_dir = resolve_repo_git_dir(root, repo_seg)?;
     sync_global_auth_into_repo(root, &git_dir);
+
+    if req.method == "POST" && rest == "/settings/repo/delete" {
+        let gstore = super::store::ForgeStore::load(&root.join(".arks-global-auth"));
+        if let Err(denied) = super::auth_api::enforce_write_rbac(&gstore, req) {
+            return Some(denied);
+        }
+        let form = parse_form_urlencoded(&req.body);
+        let clean = repo_seg.trim_end_matches(".git");
+        let confirm = form.get("confirm").map(|s| s.trim()).unwrap_or("");
+        if confirm != clean {
+            return Some(HttpResponse {
+                status: 400,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: format!("Confirmation mismatch: type '{clean}' to delete repository.\n")
+                    .into_bytes(),
+                www_authenticate: None,
+                extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+            });
+        }
+        let _ = fs::remove_dir_all(&git_dir);
+        return Some(redirect_see_other("/"));
+    }
 
     let mut sub_req = req.clone();
     sub_req.path = rest.clone();

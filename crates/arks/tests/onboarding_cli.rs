@@ -209,6 +209,19 @@ fn diff_respects_arks_color_and_no_color() {
         !plain_out.contains("\x1b["),
         "NO_COLOR=1 must suppress ANSI escape codes: {plain_out:?}"
     );
+
+    let st_colored = Command::new(arks_bin())
+        .current_dir(repo)
+        .env("ARKS_COLOR", "always")
+        .env_remove("NO_COLOR")
+        .args(["status"])
+        .output()
+        .unwrap();
+    assert!(st_colored.status.success());
+    assert!(
+        String::from_utf8_lossy(&st_colored.stdout).contains("\x1b[31m"),
+        "ARKS_COLOR=always must colorize arks status"
+    );
 }
 
 #[test]

@@ -292,6 +292,12 @@ pub fn write_long(out: &mut impl Write, d: &StatusData, mode: Untracked) -> CliR
     }
     // git shows the unstage hints only outside a merge / cherry-pick.
     let plain = matches!(d.whence, Whence::Commit | Whence::Revert(_));
+    let use_color = crate::cmd::ergonomics::should_use_color(None);
+    let (green, red, reset) = if use_color {
+        ("\x1b[32m", "\x1b[31m", "\x1b[m")
+    } else {
+        ("", "", "")
+    };
     if d.initial {
         writeln!(out, "\nNo commits yet\n")?;
     }
@@ -304,7 +310,7 @@ pub fn write_long(out: &mut impl Write, d: &StatusData, mode: Untracked) -> CliR
             writeln!(out, "  (use \"git restore --staged <file>...\" to unstage)")?;
         }
         for (p, c) in &d.staged {
-            writeln!(out, "\t{:<12}{}", label(*c), d.show(p))?;
+            writeln!(out, "\t{green}{:<12}{}{reset}", label(*c), d.show(p))?;
         }
         writeln!(out)?;
     }
@@ -322,7 +328,7 @@ pub fn write_long(out: &mut impl Write, d: &StatusData, mode: Untracked) -> CliR
             writeln!(out, "  (use \"git add <file>...\" to mark resolution)")?;
         }
         for (p, w) in &d.unmerged {
-            writeln!(out, "\t{:<17}{}", format!("{w}:"), d.show(p))?;
+            writeln!(out, "\t{red}{:<17}{}{reset}", format!("{w}:"), d.show(p))?;
         }
         writeln!(out)?;
     }
@@ -344,7 +350,7 @@ pub fn write_long(out: &mut impl Write, d: &StatusData, mode: Untracked) -> CliR
             "  (use \"git restore <file>...\" to discard changes in working directory)"
         )?;
         for (p, c) in &d.unstaged {
-            writeln!(out, "\t{:<12}{}", label(*c), d.show(p))?;
+            writeln!(out, "\t{red}{:<12}{}{reset}", label(*c), d.show(p))?;
         }
         writeln!(out)?;
     }
@@ -355,7 +361,7 @@ pub fn write_long(out: &mut impl Write, d: &StatusData, mode: Untracked) -> CliR
             "  (use \"git add <file>...\" to include in what will be committed)"
         )?;
         for p in &d.untracked {
-            writeln!(out, "\t{}", d.show(p))?;
+            writeln!(out, "\t{red}{}{reset}", d.show(p))?;
         }
         writeln!(out)?;
     }
