@@ -526,7 +526,9 @@ fn handle_connection_io<S: Read + Write>(
             || req.path.contains("/info/refs");
         let page = match &opts.pages {
             Some(pages)
-                if (req.method == "GET" || req.method == "POST") && !is_lfs && !is_git_rpc =>
+                if matches!(req.method.as_str(), "GET" | "POST" | "PATCH" | "DELETE")
+                    && !is_lfs
+                    && !is_git_rpc =>
             {
                 pages(&req)
             }
@@ -574,10 +576,18 @@ fn handle_connection_io<S: Read + Write>(
             }
         }
     };
-    write_http_response(stream, &resp)
+    write_http_response_with_scheme(stream, &resp, req.is_https())
 }
 
 fn write_http_response<S: Write>(stream: &mut S, resp: &HttpResponse) -> Result<(), ServerError> {
+    write_http_response_with_scheme(stream, resp, false)
+}
+
+fn write_http_response_with_scheme<S: Write>(
+    stream: &mut S,
+    resp: &HttpResponse,
+    is_https: bool,
+) -> Result<(), ServerError> {
     let status_text = match resp.status {
         200 => "OK",
         201 => "Created",
@@ -612,11 +622,14 @@ fn write_http_response<S: Write>(stream: &mut S, resp: &HttpResponse) -> Result<
     }
     let mut has_xfo = false;
     let mut has_rp = false;
+    let mut has_hsts = false;
     for (k, v) in &resp.extra_headers {
         if k.eq_ignore_ascii_case("x-frame-options") {
             has_xfo = true;
         } else if k.eq_ignore_ascii_case("referrer-policy") {
             has_rp = true;
+        } else if k.eq_ignore_ascii_case("strict-transport-security") {
+            has_hsts = true;
         }
         header.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -627,6 +640,9 @@ fn write_http_response<S: Write>(stream: &mut S, resp: &HttpResponse) -> Result<
         if !has_rp {
             header.push_str("Referrer-Policy: same-origin\r\n");
         }
+    }
+    if is_https && !has_hsts {
+        header.push_str("Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n");
     }
     header.push_str("\r\n");
     stream.write_all(header.as_bytes())?;

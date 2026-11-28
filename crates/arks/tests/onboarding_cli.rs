@@ -222,6 +222,31 @@ fn diff_respects_arks_color_and_no_color() {
         String::from_utf8_lossy(&st_colored.stdout).contains("\x1b[31m"),
         "ARKS_COLOR=always must colorize arks status"
     );
+
+    let log_colored = Command::new(arks_bin())
+        .current_dir(repo)
+        .env("ARKS_COLOR", "always")
+        .env_remove("NO_COLOR")
+        .args(["log", "-n", "1"])
+        .output()
+        .unwrap();
+    assert!(log_colored.status.success());
+    assert!(
+        String::from_utf8_lossy(&log_colored.stdout).contains("\x1b[33mcommit "),
+        "ARKS_COLOR=always must colorize arks log commit header"
+    );
+    let log_plain = Command::new(arks_bin())
+        .current_dir(repo)
+        .env("ARKS_COLOR", "always")
+        .env("NO_COLOR", "1")
+        .args(["log", "-n", "1"])
+        .output()
+        .unwrap();
+    assert!(log_plain.status.success());
+    assert!(
+        !String::from_utf8_lossy(&log_plain.stdout).contains("\x1b["),
+        "NO_COLOR=1 must suppress ANSI in arks log"
+    );
 }
 
 #[test]

@@ -555,8 +555,25 @@ fn render_dashboard(root: &Path, host: &str) -> HttpResponse {
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
          <title>arks Multi-Repo Forge</title>\
          <link rel=\"stylesheet\" href=\"/style.css\"></head><body>\
+         <header style=\"border-bottom:1px solid var(--border);padding:12px 16px\">\
+           <div style=\"max-width:960px;margin:0 auto;display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap\">\
+             <div style=\"display:flex;gap:12px;align-items:center\">\
+               <a href=\"/\"><strong>arks Multi-Repo Forge</strong></a>\
+               <span class=\"badge badge-green\">{} repos</span>\
+               <a class=\"muted\" href=\"/search\">Search</a>\
+               <a class=\"muted\" href=\"/healthz\">Health</a>\
+             </div>\
+             <form method=\"get\" action=\"/search\" style=\"display:flex;gap:6px;align-items:center\">\
+               <input class=\"input\" type=\"search\" name=\"q\" placeholder=\"Search across repos...\" />\
+               <button class=\"btn\" type=\"submit\">Search</button>\
+             </form>\
+             <div style=\"display:flex;gap:8px;align-items:center\">\
+               <a class=\"btn\" href=\"/login\">Sign in</a>\
+               <a class=\"btn\" href=\"/register\">Register</a>\
+             </div>\
+           </div>\
+         </header>\
          <main style=\"max-width:960px;margin:24px auto;padding:0 16px\">\
-           <h1>arks Multi-Repo Forge <span class=\"badge badge-green\">{} repos</span></h1>\
            <div class=\"card\"><div class=\"card-header\"><strong>Repositories</strong></div>\
            <table class=\"tree-table\">{rows}</table></div>\
            <div class=\"card\" style=\"margin-top:16px\"><div class=\"card-header\"><strong>New Repository</strong></div>\

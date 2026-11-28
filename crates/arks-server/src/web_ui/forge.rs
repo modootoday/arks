@@ -233,11 +233,18 @@ pub fn render_issue_detail(repo: &Repository, ctx: &RepoContext, id_str: &str) -
              <span><strong>{}</strong> <span class=\"muted\">commented · {}</span></span>\
              <form method=\"post\" action=\"/issues/{}/comments/{idx}/delete\" style=\"display:inline\">\
                <button class=\"btn\" type=\"submit\">Delete</button></form></div>\
-             <div class=\"card-body\"><pre style=\"margin:0;white-space:pre-wrap\">{}</pre></div></div>",
+             <div class=\"card-body\"><pre style=\"margin:0;white-space:pre-wrap\">{}</pre>\
+             <details style=\"margin-top:8px\"><summary class=\"muted\">Edit comment</summary>\
+               <form method=\"post\" action=\"/issues/{}/comments/{idx}/edit\" style=\"display:flex;gap:6px;margin-top:6px\">\
+                 <input class=\"input\" type=\"text\" name=\"body\" value=\"{}\" required style=\"flex:1\" />\
+                 <button class=\"btn\" type=\"submit\">Save</button>\
+               </form></details></div></div>",
             html_escape(&c.author),
             html_escape(&format_timestamp(c.created_at)),
             issue.id,
-            html_escape(&c.body)
+            html_escape(&c.body),
+            issue.id,
+            html_escape(&c.body),
         ));
     }
 
@@ -492,12 +499,13 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
         };
         format!(
             "<div style=\"display:flex;gap:8px;align-items:center;flex-wrap:wrap\">\
-             <form method=\"post\" action=\"/pulls/{escaped_branch}/merge\" style=\"display:flex;gap:6px;align-items:center\">\
+             <form method=\"post\" action=\"/pulls/{escaped_branch}/merge\" style=\"display:flex;gap:6px;align-items:center;flex-wrap:wrap\">\
                <select class=\"input\" name=\"strategy\">\
                  {ff_opt}\
                  <option value=\"squash\">Squash and merge</option>\
                  <option value=\"merge\">Create a merge commit (3-way)</option>\
                </select>\
+               <input class=\"input\" type=\"text\" name=\"message\" placeholder=\"Commit message (optional)\" />\
                <button class=\"btn btn-primary\" type=\"submit\">Merge pull request</button>\
              </form>\
              <form method=\"post\" action=\"/pulls/{escaped_branch}/delete-branch\">\
@@ -598,6 +606,12 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
              <input class=\"input\" type=\"text\" name=\"reviewers\" placeholder=\"Assign reviewers (csv)\" />\
              <button class=\"btn\" type=\"submit\">Assign Reviewers</button></form>\
          </div>\
+         <details class=\"card\" style=\"margin-top:8px\"><summary class=\"card-header\"><strong>Edit Pull Request</strong></summary>\
+           <form class=\"card-body\" method=\"post\" action=\"/pulls/{escaped_branch}/edit\" style=\"display:flex;flex-direction:column;gap:8px\">\
+             <input class=\"input\" type=\"text\" name=\"title\" placeholder=\"New PR title\" />\
+             <textarea class=\"input\" name=\"body\" rows=\"3\" placeholder=\"New PR description\"></textarea>\
+             <button class=\"btn\" type=\"submit\">Save PR</button>\
+           </form></details>\
          {diff_html}\
          {inline_html}\
          <div class=\"card\"><div class=\"card-header\"><strong>Submit Review Verdict</strong></div>\

@@ -2266,3 +2266,164 @@ fn serve_v060_round1_archived_enforcement_ui_wiring_rest_writes_and_headers() {
     m_stop.store(true, Ordering::SeqCst);
     let _ = m_handle.join();
 }
+
+fn http_method_headers(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra: &[(&str, &str)],
+    body: &str,
+) -> (u16, String, String) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (k, v) in extra {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    s.write_all(req.as_bytes()).unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    let (hdr, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let status = hdr
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|n| n.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, hdr.to_string(), resp_body.to_string())
+}
+
+#[test]
+fn serve_v070_round2_archived_rest_ssh_hsts_ui_wiring_and_apis() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    ok(&repo_dir, &["init", "-b", "main"]);
+    ok(&repo_dir, &["config", "user.name", "Round2"]);
+    ok(&repo_dir, &["config", "user.email", "round2@example.com"]);
+    fs::write(repo_dir.join("README.md"), "# Round2\n").unwrap();
+    ok(&repo_dir, &["add", "README.md"]);
+    ok(&repo_dir, &["commit", "-m", "init round2"]);
+    let head_oid = ok(&repo_dir, &["rev-parse", "HEAD"]).trim().to_string();
+    ok(&repo_dir, &["checkout", "-b", "feat-r2"]);
+    fs::write(repo_dir.join("r2.txt"), "hello r2\n").unwrap();
+    ok(&repo_dir, &["add", "r2.txt"]);
+    ok(&repo_dir, &["commit", "-m", "feat r2"]);
+    ok(&repo_dir, &["checkout", "main"]);
+
+    let git_dir = repo_dir.join(".git");
+    let leases_dir = git_dir.join("arks-leases");
+    fs::create_dir_all(&leases_dir).unwrap();
+    fs::write(leases_dir.join("agent-r2.lease"), "holder=bot\n").unwrap();
+
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(arks_server::web_ui_page_handler_with_actions(
+                git_dir.clone(),
+                true,
+            )),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // 1. HSTS header emitted when X-Forwarded-Proto: https is set
+    let (st_https, hdrs_https, _) =
+        http_method_headers(addr, "GET", "/", &[("X-Forwarded-Proto", "https")], "");
+    assert_eq!(st_https, 200);
+    assert!(
+        hdrs_https
+            .to_ascii_lowercase()
+            .contains("strict-transport-security: max-age=31536000"),
+        "HTTPS responses must include HSTS: {hdrs_https}"
+    );
+
+    // 2. Visible .patch link on /commit/<oid>, Edit Comment form on /issues/1,
+    //    custom merge message input & Edit PR form on /pulls/feat-r2
+    let (st_c, _, b_c) = http_get(addr, &format!("/commit/{head_oid}"));
+    assert_eq!(st_c, 200);
+    assert!(b_c.contains(&format!("/commit/{head_oid}.patch")));
+
+    assert_eq!(http_post(addr, "/issues", "title=R2Issue&body=desc").0, 303);
+    assert_eq!(http_post(addr, "/issues/1/comment", "body=first").0, 303);
+    let (_, _, b_iss) = http_get(addr, "/issues/1");
+    assert!(b_iss.contains("/issues/1/comments/0/edit"));
+
+    let (st_pr, _, b_pr) = http_get(addr, "/pulls/feat-r2");
+    assert_eq!(st_pr, 200);
+    assert!(b_pr.contains("name=\"message\""));
+    assert!(b_pr.contains("/pulls/feat-r2/edit"));
+
+    // 3. GET /repos/local/repo/actions/runs & GET/DELETE /api/v1/leases
+    let (st_runs, _, b_runs) = http_get(addr, "/repos/local/repo/actions/runs");
+    assert_eq!(st_runs, 200);
+    assert!(b_runs.contains("\"workflow_runs\""));
+
+    let (st_l1, _, b_l1) = http_get(addr, "/api/v1/leases");
+    assert_eq!(st_l1, 200);
+    assert!(b_l1.contains("agent-r2.lease"));
+    let (st_ldel, _, b_ldel) =
+        http_method_headers(addr, "DELETE", "/api/v1/leases/agent-r2.lease", &[], "");
+    assert_eq!(st_ldel, 200);
+    assert!(b_ldel.contains("\"deleted\": true") || b_ldel.contains("\"deleted\":true"));
+    assert!(!leases_dir.join("agent-r2.lease").exists());
+
+    // 4. Archived repo blocks REST API writes (/repos/* and /api/v1/*) with 403
+    assert_eq!(
+        http_post(addr, "/settings/repo", "description=Frozen&archived=1").0,
+        303
+    );
+    let (st_r1, _, _) = http_method_headers(
+        addr,
+        "POST",
+        "/repos/local/repo/issues",
+        &[("Content-Type", "application/json")],
+        r#"{"title":"Blocked","body":"no"}"#,
+    );
+    assert_eq!(st_r1, 403);
+    let (st_r2, _, _) = http_method_headers(
+        addr,
+        "PATCH",
+        "/repos/local/repo/issues/1",
+        &[("Content-Type", "application/json")],
+        r#"{"state":"closed"}"#,
+    );
+    assert_eq!(st_r2, 403);
+    let (st_r3, _, _) = http_method_headers(
+        addr,
+        "POST",
+        "/api/v1/issues",
+        &[("Content-Type", "application/json")],
+        r#"{"title":"BlockedV1"}"#,
+    );
+    assert_eq!(st_r3, 403);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+
+    // 5. Multi-repo root dashboard header includes search bar, Sign in, Register, Health
+    let root = tempfile::tempdir().unwrap();
+    let (m_addr, m_stop, m_handle) = spawn_loopback_with_opts(
+        root.path().to_path_buf(),
+        ServeHttpOptions {
+            pages: Some(arks_server::multi_repo_page_handler(root.path(), false)),
+            multi_repo_root: true,
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+    let (st_root, _, b_root) = http_get(m_addr, "/");
+    assert_eq!(st_root, 200);
+    assert!(b_root.contains("action=\"/search\""));
+    assert!(b_root.contains("href=\"/login\""));
+    assert!(b_root.contains("href=\"/register\""));
+    assert!(b_root.contains("href=\"/healthz\""));
+
+    m_stop.store(true, Ordering::SeqCst);
+    let _ = m_handle.join();
+}
