@@ -166,9 +166,9 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
         if "install.sh" not in read_text(landing_path):
             warnings.append("docs/_layouts/landing.html Quickstart modal does not reference scripts/install.sh")
 
-    # 10. Guard cleaned Tier-1 human entry docs against internal Specfold gate jargon
+    # 10. Guard cleaned human entry docs against internal Specfold gate jargon
     gate_jargon_re = re.compile(r"\b(?:B[1-9]\+?|G[0-3]?[0-9]|M[0-2]?[0-9]|IW-[A-Z0-9-]+|PF5|FS_final|FS[0-9])\b")
-    tier1_human_docs = (
+    guarded_human_docs = (
         "index.md",
         "overview.md",
         "getting-started.md",
@@ -176,8 +176,12 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
         "concurrent-sessions.md",
         "workflows.md",
         "self-host.md",
+        "ports.md",
+        "daemon.md",
+        "agent.md",
+        "arks-hub.md",
     )
-    for name in tier1_human_docs:
+    for name in guarded_human_docs:
         p = DOCS / name
         if not p.exists():
             continue
