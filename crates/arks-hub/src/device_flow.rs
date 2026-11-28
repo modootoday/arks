@@ -101,11 +101,17 @@ pub fn validate_oauth_endpoint(url: &str) -> Result<(), String> {
         } else {
             authority.split(':').next().unwrap_or("")
         };
-        if matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        if matches!(host, "127.0.0.1" | "localhost" | "::1")
+            || std::env::var("ARKS_OAUTH_ALLOW_INSECURE_HTTP")
+                .ok()
+                .as_deref()
+                == Some("1")
+        {
             return Ok(());
         }
         return Err(format!(
-            "refusing non-HTTPS OAuth endpoint {url:?} (RFC 8628 requires TLS for non-loopback hosts)"
+            "refusing non-HTTPS OAuth endpoint {url:?} (RFC 8628 requires TLS for non-loopback hosts; \
+             for private LAN self-hosted arks serve, configure TLS or set ARKS_OAUTH_ALLOW_INSECURE_HTTP=1)"
         ));
     }
     Err(format!(

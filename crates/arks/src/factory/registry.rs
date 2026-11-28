@@ -127,11 +127,14 @@ pub fn dispatch_argv() -> ExitCode {
         print_version(personality);
         return ExitCode::SUCCESS;
     }
-    if matches!(cmd.as_str(), "completion" | "shim" | "doctor") && personality != Personality::Git {
+    if matches!(cmd.as_str(), "completion" | "shim" | "doctor" | "migrate")
+        && personality != Personality::Git
+    {
         let res = match cmd.as_str() {
             "completion" => crate::cmd::cmd_completion(&args),
             "shim" => crate::cmd::cmd_shim(&args),
             "doctor" => crate::cmd::cmd_doctor(&args),
+            "migrate" => crate::cmd::cmd_migrate(&args),
             _ => unreachable!(),
         };
         return match res {
@@ -194,11 +197,35 @@ fn run_git_preserving(cmd: &str, args: &[String]) -> ExitCode {
             if !m.is_empty() {
                 eprintln!("{m}");
             }
+            if (m.contains("not a git command") || m.contains("unknown command"))
+                && !m.contains("most similar")
+            {
+                let suggestions = crate::cmd::ergonomics::suggest_similar_commands(cmd);
+                if !suggestions.is_empty() {
+                    eprintln!("\nThe most similar command is");
+                    for s in suggestions {
+                        eprintln!("\t{s}");
+                    }
+                }
+            }
             ExitCode::from(code)
         }
         Err(e) => {
-            // Historical tip: all git-path CliError → exit 1 (Claimed gates).
-            eprintln!("error: {e}");
+            let msg = e.to_string();
+            eprintln!("error: {msg}");
+            if (msg.contains("not a git command")
+                || msg.contains("unknown command")
+                || msg.contains("command not implemented"))
+                && !msg.contains("most similar")
+            {
+                let suggestions = crate::cmd::ergonomics::suggest_similar_commands(cmd);
+                if !suggestions.is_empty() {
+                    eprintln!("\nThe most similar command is");
+                    for s in suggestions {
+                        eprintln!("\t{s}");
+                    }
+                }
+            }
             let _ = LayerOutcome::Failed;
             ExitCode::from(ExitClass::GenericFailure as u8)
         }
