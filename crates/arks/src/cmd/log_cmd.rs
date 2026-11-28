@@ -525,7 +525,12 @@ impl HeaderFmt<'_> {
         from: Option<&Oid>,
         rest: String,
     ) -> String {
-        let mut s = format!("commit {}\n", self.id_line(oid, c, mark, from, false));
+        let id_line = self.id_line(oid, c, mark, from, false);
+        let mut s = if crate::cmd::ergonomics::should_use_color(None) {
+            format!("\x1b[33mcommit {id_line}\x1b[0m\n")
+        } else {
+            format!("commit {id_line}\n")
+        };
         if self.log_size {
             s.push_str(&format!("log size {}\n", rest.len()));
         }
@@ -583,7 +588,12 @@ impl HeaderFmt<'_> {
                 self.with_commit_line(oid, c, mark, from, s)
             }
             Pretty::Raw => {
-                let mut s = format!("commit {}\n", self.id_line(oid, c, mark, from, false));
+                let id_line = self.id_line(oid, c, mark, from, false);
+                let mut s = if crate::cmd::ergonomics::should_use_color(None) {
+                    format!("\x1b[33mcommit {id_line}\x1b[0m\n")
+                } else {
+                    format!("commit {id_line}\n")
+                };
                 s.push_str(&format!("tree {}\n", c.tree.to_hex()));
                 for p in &c.parents {
                     s.push_str(&format!("parent {}\n", p.to_hex()));

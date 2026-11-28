@@ -663,17 +663,22 @@ fn dispatch_git_exec_to_pack(repo_path: &Path, exec_cmd: &str) -> Result<String,
                  (Partial; empty peer expected; not Claimed)"
             )),
         },
-        "git-receive-pack" => match receive_pack_stream_as(&mut repo, &mut buf, &Pusher::ssh()) {
-            Ok(()) => Ok(
-                "channel_exec=git-receive-pack dispatched receive_pack_stream ok \
-                 (Partial empty-peer; Claimed SSH channel e2e Missing)"
-                    .to_string(),
-            ),
-            Err(e) => Ok(format!(
-                "channel_exec=git-receive-pack dispatch reached receive_pack_stream err={e} \
-                 (Partial; empty peer expected; not Claimed)"
-            )),
-        },
+        "git-receive-pack" => {
+            if crate::web_ui::store::ForgeStore::load(repo.common_dir()).archived {
+                return Err("repository is archived (read-only)".into());
+            }
+            match receive_pack_stream_as(&mut repo, &mut buf, &Pusher::ssh()) {
+                Ok(()) => Ok(
+                    "channel_exec=git-receive-pack dispatched receive_pack_stream ok \
+                     (Partial empty-peer; Claimed SSH channel e2e Missing)"
+                        .to_string(),
+                ),
+                Err(e) => Ok(format!(
+                    "channel_exec=git-receive-pack dispatch reached receive_pack_stream err={e} \
+                     (Partial; empty peer expected; not Claimed)"
+                )),
+            }
+        }
         _ => Err(format!("unknown service {svc}")),
     }
 }
@@ -1157,13 +1162,18 @@ fn dispatch_git_exec_live(
             ),
             Err(e) => Err(format!("channel_exec=git-upload-pack live err={e}")),
         },
-        "git-receive-pack" => match receive_pack_stream_as(&mut repo, pipe, &Pusher::ssh()) {
-            Ok(()) => Ok(
-                "channel_exec=git-receive-pack live receive_pack_stream ok (OpenSSH channel)"
-                    .into(),
-            ),
-            Err(e) => Err(format!("channel_exec=git-receive-pack live err={e}")),
-        },
+        "git-receive-pack" => {
+            if crate::web_ui::store::ForgeStore::load(repo.common_dir()).archived {
+                return Err("repository is archived (read-only)".into());
+            }
+            match receive_pack_stream_as(&mut repo, pipe, &Pusher::ssh()) {
+                Ok(()) => Ok(
+                    "channel_exec=git-receive-pack live receive_pack_stream ok (OpenSSH channel)"
+                        .into(),
+                ),
+                Err(e) => Err(format!("channel_exec=git-receive-pack live err={e}")),
+            }
+        }
         _ => Err(format!("unknown service {svc}")),
     }
 }
@@ -1872,5 +1882,27 @@ mod tests {
         sig_blob.extend(ssh_string(b"ssh-ed25519"));
         sig_blob.extend(ssh_string(&sig.to_bytes()));
         verify_publickey_against_authorized(&ak, &blob, challenge, &sig_blob).unwrap();
+    }
+
+    #[test]
+    fn ssh_receive_pack_rejects_archived_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().join("arch.git");
+        std::fs::create_dir_all(repo_path.join("objects")).unwrap();
+        std::fs::create_dir_all(repo_path.join("refs").join("heads")).unwrap();
+        std::fs::write(repo_path.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            repo_path.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+        )
+        .unwrap();
+        let mut store = crate::web_ui::store::ForgeStore::load(&repo_path);
+        store.archived = true;
+        store.save(&repo_path).unwrap();
+        let err = dispatch_git_exec_to_pack(&repo_path, "git-receive-pack '.'").unwrap_err();
+        assert!(
+            err.contains("archived"),
+            "SSH receive-pack must reject archived repo: {err}"
+        );
     }
 }

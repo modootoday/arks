@@ -22,7 +22,7 @@ mod merge;
 mod multi_repo;
 mod polish;
 mod projects_wiki;
-mod store;
+pub(crate) mod store;
 
 pub(crate) use actions::trigger_event_workflows;
 pub(crate) use auth_api::check_git_http_auth;
@@ -416,7 +416,7 @@ fn handle_web_ui_inner(
     req: &HttpRequest,
     allow_local_actions: bool,
 ) -> Option<HttpResponse> {
-    if req.method != "GET" && req.method != "POST" {
+    if !matches!(req.method.as_str(), "GET" | "POST" | "PATCH" | "DELETE") {
         return None;
     }
     let path = req.path.as_str();

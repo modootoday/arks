@@ -1028,6 +1028,12 @@ pub fn handle_unified_api(
         let _repo_name = parts.next().unwrap_or("");
         let sub = parts.next().unwrap_or("");
         let method = req.method.as_str();
+        if store.archived && method != "GET" {
+            return Some(json_response(
+                403,
+                &serde_json::json!({"message": "Repository is archived (read-only)"}),
+            ));
+        }
         if method == "GET" && sub.is_empty() {
             return Some(json_response(
                 200,
@@ -1036,6 +1042,7 @@ pub fn handle_unified_api(
                     "description": ctx.description,
                     "default_branch": ctx.default_branch,
                     "private": store.visibility == "private",
+                    "archived": store.archived,
                 }),
             ));
         }
@@ -1363,11 +1370,73 @@ pub fn handle_unified_api(
                 .collect();
             return Some(json_response(200, &serde_json::Value::Array(items)));
         }
+        if method == "GET" && sub == "actions/runs" {
+            let runs: Vec<serde_json::Value> = store
+                .workflow_runs
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "id": r.id,
+                        "name": r.workflow,
+                        "status": r.status,
+                        "conclusion": r.status,
+                        "created_at": r.started_at,
+                        "html_url": format!("/actions/runs/{}", r.id),
+                    })
+                })
+                .collect();
+            return Some(json_response(
+                200,
+                &serde_json::json!({
+                    "total_count": runs.len(),
+                    "workflow_runs": runs,
+                }),
+            ));
+        }
         return None;
     }
 
     if !path.starts_with("/api/v1/") {
         return None;
+    }
+    if store.archived && req.method != "GET" {
+        return Some(json_response(
+            403,
+            &serde_json::json!({"error": "repository is archived (read-only)"}),
+        ));
+    }
+    if req.method == "DELETE" {
+        if let Some(name) = path.strip_prefix("/api/v1/leases/") {
+            let actor = match enforce_write_rbac(&store, req) {
+                Ok(a) => a,
+                Err(resp) => return Some(resp),
+            };
+            if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+                return Some(json_response(
+                    400,
+                    &serde_json::json!({"error": "invalid lease name"}),
+                ));
+            }
+            let lease_path = repo.common_dir().join("arks-leases").join(name);
+            if lease_path.is_file() {
+                let _ = fs::remove_file(&lease_path);
+                let who = actor.unwrap_or_else(|| "api".into());
+                super::admin_2fa::record_audit(
+                    repo.common_dir(),
+                    &who,
+                    "lease.force_unlocked",
+                    name,
+                );
+                return Some(json_response(
+                    200,
+                    &serde_json::json!({"deleted": true, "lease": name}),
+                ));
+            }
+            return Some(json_response(
+                404,
+                &serde_json::json!({"error": "lease not found"}),
+            ));
+        }
     }
     match (req.method.as_str(), path) {
         ("GET", "/api/v1/repo") => Some(json_response(
@@ -1376,12 +1445,27 @@ pub fn handle_unified_api(
                 "name": ctx.name,
                 "description": ctx.description,
                 "default_branch": ctx.default_branch,
+                "archived": store.archived,
                 "branches": ctx.branches.len(),
                 "tags": ctx.tags.len(),
                 "issues_count": store.issues.len(),
                 "releases_count": store.releases.len(),
             }),
         )),
+        ("GET", "/api/v1/leases") => {
+            let lease_dir = repo.common_dir().join("arks-leases");
+            let mut leases = Vec::new();
+            if let Ok(entries) = fs::read_dir(&lease_dir) {
+                for entry in entries.flatten() {
+                    if entry.path().is_file() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        leases.push(serde_json::json!({ "name": name, "bytes": size }));
+                    }
+                }
+            }
+            Some(json_response(200, &serde_json::Value::Array(leases)))
+        }
         ("GET", "/api/v1/issues") => Some(json_response(
             200,
             &serde_json::to_value(&store.issues).unwrap_or_default(),

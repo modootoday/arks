@@ -331,18 +331,23 @@ pub fn render_commit(repo: &Repository, ctx: &RepoContext, oid_str: &str) -> Htt
         "<span class=\"badge\">Unsigned</span>"
     };
 
+    let oid_hex = oid.to_hex();
     let subject = commit.message.lines().next().unwrap_or("(no message)");
     let body = format!(
         "<div class=\"card\"><div class=\"card-header\">\
          <div><strong>{}</strong> {}</div>\
-         <span class=\"mono muted\">{}</span></div>\
+         <div style=\"display:flex;gap:8px;align-items:center\">\
+           <span class=\"mono muted\">{}</span>\
+           <a class=\"btn\" href=\"/commit/{}.patch\">.patch</a>\
+         </div></div>\
          <div class=\"card-body\">\
            <div class=\"muted\">Author: <strong>{}</strong> &lt;{}&gt; · {}</div>\
            <pre style=\"margin:12px 0 0;white-space:pre-wrap\">{}</pre>\
          </div></div>\n{}",
         html_escape(subject),
         sig_badge,
-        html_escape(&oid.to_hex()),
+        html_escape(&oid_hex),
+        html_escape(&oid_hex),
         html_escape(&commit.author.name),
         html_escape(&commit.author.email),
         html_escape(&format_timestamp(commit.author.timestamp)),
