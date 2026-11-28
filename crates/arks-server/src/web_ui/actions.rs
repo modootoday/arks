@@ -635,6 +635,71 @@ pub fn handle_run_workflow(
     redirect_see_other(&format!("/actions/runs/{run_id}"))
 }
 
+/// Render a concise Commit Status check badge from the latest recorded workflow run.
+pub fn latest_commit_check_badge(store: &ForgeStore) -> String {
+    match store.workflow_runs.last() {
+        Some(r) if r.status == "success" => {
+            format!(
+                "<a class=\"badge badge-green\" href=\"/actions/runs/{}\">Checks: passing</a>",
+                r.id
+            )
+        }
+        Some(r) if r.status == "running" => {
+            format!(
+                "<a class=\"badge\" href=\"/actions/runs/{}\">Checks: running</a>",
+                r.id
+            )
+        }
+        Some(r) => {
+            format!(
+                "<a class=\"badge\" style=\"color:var(--red)\" href=\"/actions/runs/{}\">Checks: {}</a>",
+                r.id,
+                html_escape(&r.status)
+            )
+        }
+        None => String::new(),
+    }
+}
+
+/// Auto-trigger opt-in local workflows matching `event` (e.g. `push` or `pull_request`)
+/// when `ARKS_SERVE_ALLOW_LOCAL_ACTIONS=1` is set.
+pub fn trigger_event_workflows(common_dir: &Path, event: &str) {
+    if std::env::var("ARKS_SERVE_ALLOW_LOCAL_ACTIONS")
+        .ok()
+        .as_deref()
+        != Some("1")
+    {
+        return;
+    }
+    let Ok(repo) = Repository::open(common_dir) else {
+        return;
+    };
+    let default_branch = super::head_branch_label(&repo);
+    let workflows = collect_workflow_files(&repo, &default_branch);
+    let Some(head_oid) = resolve_rev_oid(&repo, &default_branch) else {
+        return;
+    };
+    let Ok(tree_map) = commit_tree_map(&repo, &head_oid) else {
+        return;
+    };
+    for wf in workflows {
+        let Some(oid) = tree_map.get(&wf) else {
+            continue;
+        };
+        let Some(bytes) = load_blob(&repo, oid) else {
+            continue;
+        };
+        let yaml = String::from_utf8_lossy(&bytes);
+        if !yaml.contains(event) {
+            continue;
+        }
+        let ctx = RepoContext::from_repo(&repo, None);
+        let body = format!("workflow={}&mode=async", wf.replace('/', "%2F"));
+        let fake_req = HttpRequest::new("POST", "/actions/run", "", body.into_bytes());
+        let _ = handle_run_workflow(&repo, &ctx, &fake_req, true);
+    }
+}
+
 fn materialize_tree(
     repo: &Repository,
     tree_map: &std::collections::HashMap<String, Oid>,

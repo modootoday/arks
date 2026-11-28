@@ -35,6 +35,10 @@ fn generate_token(prefix: &str) -> String {
     format!("{prefix}{}", &hex[..32])
 }
 
+pub(crate) fn hash_user_password(username: &str, password: &str) -> String {
+    hash_password(username, password)
+}
+
 fn hash_password(username: &str, password: &str) -> String {
     sha256_hex(format!("arks-pw-v1:{username}:{password}").as_bytes())
 }

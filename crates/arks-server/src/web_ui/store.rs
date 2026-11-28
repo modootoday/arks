@@ -307,8 +307,22 @@ pub fn is_valid_project_column(col: &str) -> bool {
     PROJECT_COLUMNS.iter().any(|(key, _)| *key == col)
 }
 
+fn store_mutex(git_dir: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map_lock = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = store_path(git_dir);
+    let mut map = map_lock.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
 impl ForgeStore {
     pub fn load(git_dir: &Path) -> Self {
+        let lock = store_mutex(git_dir);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let path = store_path(git_dir);
         let Ok(raw) = fs::read_to_string(&path) else {
             return Self {
@@ -332,11 +346,16 @@ impl ForgeStore {
     }
 
     pub fn save(&self, git_dir: &Path) -> std::io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let lock = store_mutex(git_dir);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let path = store_path(git_dir);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("json.tmp");
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
         let data = serde_json::to_vec_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         fs::write(&tmp, data)?;

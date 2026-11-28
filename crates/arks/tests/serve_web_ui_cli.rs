@@ -1240,3 +1240,103 @@ fn serve_v040_wave1_p0_multirepo_auth_webhooks_verdicts_rules() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 }
+
+#[test]
+fn serve_v040_wave2_concurrency_file_ops_branches_tags_and_global_auth() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("w2repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    ok(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("keep.txt"), "keep\n").unwrap();
+    ok(&repo_dir, &["add", "keep.txt"]);
+    ok(&repo_dir, &["commit", "-m", "initial"]);
+
+    let git_dir = repo_dir.join(".git");
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(arks_server::web_ui_page_handler(&git_dir)),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // Upload a file via base64 (`aGVsbG8=` == "hello")
+    let (st_up, _, _) = http_post(
+        addr,
+        "/upload/main",
+        "path=uploaded.txt&content_base64=aGVsbG8%3D&message=upload+test",
+    );
+    assert_eq!(st_up, 303);
+    let (st_raw, _, raw_body) = http_get(addr, "/raw/main/uploaded.txt");
+    assert_eq!(st_raw, 200);
+    assert_eq!(raw_body, "hello");
+
+    // Delete the uploaded file from browser
+    let (st_del, _, _) = http_post(addr, "/delete/main/uploaded.txt", "message=remove+upload");
+    assert_eq!(st_del, 303);
+    let (st_gone, _, _) = http_get(addr, "/raw/main/uploaded.txt");
+    assert_eq!(st_gone, 404);
+
+    // Create branch & tag from browser
+    let (st_br, _, _) = http_post(addr, "/branches/create", "name=release-v1&from=main");
+    assert_eq!(st_br, 303);
+    let (_, _, br_page) = http_get(addr, "/branches");
+    assert!(br_page.contains("release-v1"));
+
+    let (st_tag, _, _) = http_post(addr, "/tags/create", "name=v1.0.0&target=main");
+    assert_eq!(st_tag, 303);
+    let (_, _, tag_page) = http_get(addr, "/tags");
+    assert!(tag_page.contains("v1.0.0"));
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+
+    // Multi-repo shared global auth synced automatically to child repos
+    let root = tempfile::tempdir().unwrap();
+    let opts = ServeHttpOptions {
+        pages: Some(arks_server::multi_repo_page_handler(root.path(), false)),
+        multi_repo_root: true,
+        ..ServeHttpOptions::default()
+    };
+    let (m_addr, m_stop, m_handle) =
+        spawn_loopback_with_opts(root.path().to_path_buf(), opts).unwrap();
+
+    let (st_r1, _, _) = http_post(m_addr, "/new-repo", "name=svc-a&description=A");
+    assert_eq!(st_r1, 303);
+    let (st_reg, hdrs_reg, _) = http_post(
+        m_addr,
+        "/register",
+        "username=globaladmin&password=secret123",
+    );
+    assert_eq!(st_reg, 303);
+    let g_cookie = hdrs_reg
+        .lines()
+        .find_map(|l| {
+            if l.to_ascii_lowercase().starts_with("set-cookie:") {
+                l.split_once(':')
+                    .map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+            } else {
+                None
+            }
+        })
+        .expect("global session cookie");
+
+    let mut s = std::net::TcpStream::connect(m_addr).unwrap();
+    s.write_all(
+        format!(
+            "GET /svc-a/ HTTP/1.1\r\nHost: {m_addr}\r\nCookie: {g_cookie}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut child_resp = String::new();
+    s.read_to_string(&mut child_resp).unwrap();
+    assert!(
+        child_resp.contains("@globaladmin"),
+        "global multi-repo session must authenticate child repos, got: {child_resp}"
+    );
+
+    m_stop.store(true, Ordering::SeqCst);
+    let _ = m_handle.join();
+}
