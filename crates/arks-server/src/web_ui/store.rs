@@ -1,5 +1,6 @@
 //! Atomic JSON-backed local forge store (`<git_dir>/arks-forge/store.json`) for
-//! self-hosted Issues, PR review comments, and form parsing.
+//! self-hosted Issues, PR review comments, Projects Kanban cards, Wiki pages,
+//! and local Actions workflow run logs.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -7,12 +8,29 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub const PROJECT_COLUMNS: &[(&str, &str)] = &[
+    ("backlog", "Backlog"),
+    ("in_progress", "In Progress"),
+    ("review", "Review"),
+    ("done", "Done"),
+];
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ForgeStore {
     pub next_id: u64,
     pub issues: Vec<ForgeIssue>,
     #[serde(default)]
     pub pr_comments: Vec<PrComment>,
+    #[serde(default)]
+    pub next_card_id: u64,
+    #[serde(default)]
+    pub project_cards: Vec<ProjectCard>,
+    #[serde(default)]
+    pub wiki_pages: Vec<WikiPage>,
+    #[serde(default)]
+    pub next_run_id: u64,
+    #[serde(default)]
+    pub workflow_runs: Vec<WorkflowRun>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -23,6 +41,10 @@ pub struct ForgeIssue {
     pub state: String,
     pub author: String,
     pub created_at: i64,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub assignee: Option<String>,
     #[serde(default)]
     pub comments: Vec<ForgeComment>,
 }
@@ -42,6 +64,38 @@ pub struct PrComment {
     pub created_at: i64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProjectCard {
+    pub id: u64,
+    pub title: String,
+    pub column: String,
+    #[serde(default)]
+    pub issue_id: Option<u64>,
+    #[serde(default)]
+    pub assignee: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WikiPage {
+    pub slug: String,
+    pub title: String,
+    pub body: String,
+    pub author: String,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkflowRun {
+    pub id: u64,
+    pub workflow: String,
+    pub status: String,
+    pub exit_code: i32,
+    pub log: String,
+    pub started_at: i64,
+    pub finished_at: i64,
+}
+
 fn store_path(git_dir: &Path) -> PathBuf {
     git_dir.join("arks-forge").join("store.json")
 }
@@ -53,19 +107,57 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+pub fn sanitize_slug(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_dash = false;
+    for ch in input.trim().chars() {
+        let c = ch.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            prev_dash = false;
+        } else if (c == '-' || c == '_' || c == ' ') && !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+pub fn parse_labels_csv(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+pub fn is_valid_project_column(col: &str) -> bool {
+    PROJECT_COLUMNS.iter().any(|(key, _)| *key == col)
+}
+
 impl ForgeStore {
     pub fn load(git_dir: &Path) -> Self {
         let path = store_path(git_dir);
         let Ok(raw) = fs::read_to_string(&path) else {
             return Self {
                 next_id: 1,
-                issues: Vec::new(),
-                pr_comments: Vec::new(),
+                next_card_id: 1,
+                next_run_id: 1,
+                ..Self::default()
             };
         };
         let mut s: Self = serde_json::from_str(&raw).unwrap_or_default();
         if s.next_id == 0 {
             s.next_id = s.issues.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        }
+        if s.next_card_id == 0 {
+            s.next_card_id = s.project_cards.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+        }
+        if s.next_run_id == 0 {
+            s.next_run_id = s.workflow_runs.iter().map(|r| r.id).max().unwrap_or(0) + 1;
         }
         s
     }
@@ -83,7 +175,14 @@ impl ForgeStore {
         Ok(())
     }
 
-    pub fn create_issue(&mut self, title: String, body: String, author: String) -> u64 {
+    pub fn create_issue(
+        &mut self,
+        title: String,
+        body: String,
+        author: String,
+        labels: Vec<String>,
+        assignee: Option<String>,
+    ) -> u64 {
         let id = self.next_id.max(1);
         self.next_id = id + 1;
         self.issues.push(ForgeIssue {
@@ -93,9 +192,25 @@ impl ForgeStore {
             state: "open".into(),
             author,
             created_at: now_unix(),
+            labels,
+            assignee,
             comments: Vec::new(),
         });
         id
+    }
+
+    pub fn update_issue_meta(
+        &mut self,
+        id: u64,
+        labels: Vec<String>,
+        assignee: Option<String>,
+    ) -> bool {
+        let Some(issue) = self.issues.iter_mut().find(|i| i.id == id) else {
+            return false;
+        };
+        issue.labels = labels;
+        issue.assignee = assignee;
+        true
     }
 
     pub fn add_issue_comment(&mut self, id: u64, author: String, body: String) -> bool {
@@ -128,9 +243,112 @@ impl ForgeStore {
             created_at: now_unix(),
         });
     }
+
+    pub fn create_card(
+        &mut self,
+        title: String,
+        column: String,
+        issue_id: Option<u64>,
+        assignee: Option<String>,
+    ) -> u64 {
+        let id = self.next_card_id.max(1);
+        self.next_card_id = id + 1;
+        let col = if is_valid_project_column(&column) {
+            column
+        } else {
+            "backlog".to_string()
+        };
+        self.project_cards.push(ProjectCard {
+            id,
+            title,
+            column: col,
+            issue_id,
+            assignee,
+            created_at: now_unix(),
+        });
+        id
+    }
+
+    pub fn move_card(&mut self, id: u64, column: &str) -> bool {
+        if !is_valid_project_column(column) {
+            return false;
+        }
+        let Some(card) = self.project_cards.iter_mut().find(|c| c.id == id) else {
+            return false;
+        };
+        card.column = column.to_string();
+        true
+    }
+
+    pub fn delete_card(&mut self, id: u64) -> bool {
+        let before = self.project_cards.len();
+        self.project_cards.retain(|c| c.id != id);
+        self.project_cards.len() < before
+    }
+
+    pub fn upsert_wiki_page(
+        &mut self,
+        slug: String,
+        title: String,
+        body: String,
+        author: String,
+    ) -> String {
+        let clean_slug = sanitize_slug(if slug.is_empty() { &title } else { &slug });
+        let final_slug = if clean_slug.is_empty() {
+            "home".to_string()
+        } else {
+            clean_slug
+        };
+        let now = now_unix();
+        if let Some(existing) = self.wiki_pages.iter_mut().find(|p| p.slug == final_slug) {
+            existing.title = title;
+            existing.body = body;
+            existing.author = author;
+            existing.updated_at = now;
+        } else {
+            self.wiki_pages.push(WikiPage {
+                slug: final_slug.clone(),
+                title,
+                body,
+                author,
+                updated_at: now,
+            });
+        }
+        final_slug
+    }
+
+    pub fn delete_wiki_page(&mut self, slug: &str) -> bool {
+        let before = self.wiki_pages.len();
+        self.wiki_pages.retain(|p| p.slug != slug);
+        self.wiki_pages.len() < before
+    }
+
+    #[allow(dead_code)]
+    pub fn record_workflow_run(
+        &mut self,
+        workflow: String,
+        status: String,
+        exit_code: i32,
+        log: String,
+        started_at: i64,
+        finished_at: i64,
+    ) -> u64 {
+        let id = self.next_run_id.max(1);
+        self.next_run_id = id + 1;
+        self.workflow_runs.push(WorkflowRun {
+            id,
+            workflow,
+            status,
+            exit_code,
+            log,
+            started_at,
+            finished_at,
+        });
+        id
+    }
 }
 
-/// Parse `application/x-www-form-urlencoded` body into key-value map.
+/// Parse `application/x-www-form-urlencoded` body or query string into key-value map.
 pub fn parse_form_urlencoded(body: &[u8]) -> BTreeMap<String, String> {
     let text = String::from_utf8_lossy(body);
     let mut map = BTreeMap::new();

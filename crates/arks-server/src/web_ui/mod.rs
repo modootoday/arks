@@ -11,6 +11,8 @@ mod code;
 mod diff;
 mod forge;
 mod highlight;
+mod merge;
+mod projects_wiki;
 mod store;
 
 use crate::http::{HttpRequest, HttpResponse};
@@ -373,13 +375,46 @@ pub fn handle_web_ui(git_dir: &std::path::Path, req: &HttpRequest) -> Option<Htt
             if let Some(id_str) = rest.strip_suffix("/state") {
                 return Some(forge::handle_issue_state(&repo, &ctx, id_str));
             }
+            if let Some(id_str) = rest.strip_suffix("/meta") {
+                return Some(forge::handle_issue_meta(&repo, &ctx, id_str, req));
+            }
         }
         if let Some(rest) = path.strip_prefix("/pulls/") {
             if let Some(branch) = rest.strip_suffix("/comment") {
                 return Some(forge::handle_pr_comment(&repo, branch, req));
             }
             if let Some(branch) = rest.strip_suffix("/merge") {
-                return Some(forge::handle_pr_merge(&mut repo, &ctx, branch));
+                return Some(forge::handle_pr_merge(&mut repo, &ctx, branch, req));
+            }
+            if let Some(branch) = rest.strip_suffix("/delete-branch") {
+                return Some(forge::handle_pr_delete_branch(&mut repo, &ctx, branch));
+            }
+        }
+        if path == "/projects/cards" {
+            return Some(projects_wiki::handle_create_card(&repo, &ctx, req));
+        }
+        if let Some(rest) = path.strip_prefix("/projects/cards/") {
+            if let Some(id_str) = rest.strip_suffix("/move") {
+                return Some(projects_wiki::handle_move_card(&repo, &ctx, id_str, req));
+            }
+            if let Some(id_str) = rest.strip_suffix("/delete") {
+                return Some(projects_wiki::handle_delete_card(&repo, &ctx, id_str));
+            }
+        }
+        if path == "/wiki" {
+            return Some(projects_wiki::handle_upsert_wiki(&repo, &ctx, None, req));
+        }
+        if let Some(rest) = path.strip_prefix("/wiki/") {
+            if let Some(slug) = rest.strip_suffix("/delete") {
+                return Some(projects_wiki::handle_delete_wiki(&repo, &ctx, slug));
+            }
+            if !rest.is_empty() && !rest.contains('/') {
+                return Some(projects_wiki::handle_upsert_wiki(
+                    &repo,
+                    &ctx,
+                    Some(rest),
+                    req,
+                ));
             }
         }
         return Some(render_page(
@@ -440,7 +475,7 @@ pub fn handle_web_ui(git_dir: &std::path::Path, req: &HttpRequest) -> Option<Htt
         return Some(code::render_raw(&repo, rev, subpath));
     }
     if path == "/issues" {
-        return Some(forge::render_issues(&repo, &ctx));
+        return Some(forge::render_issues(&repo, &ctx, query));
     }
     if let Some(id_str) = path.strip_prefix("/issues/") {
         if id_str.chars().all(|c| c.is_ascii_digit()) && !id_str.is_empty() {
@@ -459,10 +494,15 @@ pub fn handle_web_ui(git_dir: &std::path::Path, req: &HttpRequest) -> Option<Htt
         return Some(forge::render_actions(&repo, &ctx));
     }
     if path == "/projects" {
-        return Some(forge::render_projects(&repo, &ctx));
+        return Some(projects_wiki::render_projects(&repo, &ctx));
     }
     if path == "/wiki" {
-        return Some(forge::render_wiki(&repo, &ctx));
+        return Some(projects_wiki::render_wiki(&repo, &ctx));
+    }
+    if let Some(slug) = path.strip_prefix("/wiki/") {
+        if !slug.is_empty() && !slug.contains('/') {
+            return Some(projects_wiki::render_wiki_page(&repo, &ctx, slug));
+        }
     }
     if path == "/security" {
         return Some(forge::render_security(&repo, &ctx));

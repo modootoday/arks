@@ -2,32 +2,79 @@
 //! `Security`, `Insights`, `Settings`) surfacing live repository state cleanly.
 
 use super::diff::render_diff_between_commits;
-use super::store::{ForgeStore, parse_form_urlencoded};
+use super::merge::{MergeError, MergeStrategy, delete_branch, execute_pr_merge, is_ancestor};
+use super::store::{ForgeStore, parse_form_urlencoded, parse_labels_csv};
 use super::{
-    ActiveTab, RepoContext, collect_recent_commits, format_timestamp, html_escape, load_commit,
+    ActiveTab, RepoContext, collect_recent_commits, format_timestamp, html_escape,
     redirect_see_other, render_page, resolve_rev_oid,
 };
 use crate::http::{HttpRequest, HttpResponse};
 use arks_object::TreeMode;
-use arks_oid::Oid;
 use arks_repo::Repository;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::BTreeMap;
 
-/// Render `/issues` backed by persistent `<git_dir>/arks-forge/store.json` with inline New Issue form.
-pub fn render_issues(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
+/// Render `/issues` backed by persistent `<git_dir>/arks-forge/store.json` with filter bar and New Issue form.
+pub fn render_issues(repo: &Repository, ctx: &RepoContext, query: &str) -> HttpResponse {
     let store = ForgeStore::load(repo.common_dir());
+    let params = parse_form_urlencoded(query.as_bytes());
+    let state_filter = params
+        .get("state")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "open" || s == "closed");
+    let label_filter = params
+        .get("label")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let text_filter = params
+        .get("q")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
     let open_count = store.issues.iter().filter(|i| i.state == "open").count();
     let closed_count = store.issues.len().saturating_sub(open_count);
 
     let mut rows = String::new();
     for issue in store.issues.iter().rev() {
+        if let Some(ref st) = state_filter {
+            if &issue.state != st {
+                continue;
+            }
+        }
+        if let Some(ref lbl) = label_filter {
+            if !issue.labels.iter().any(|l| l.eq_ignore_ascii_case(lbl)) {
+                continue;
+            }
+        }
+        if let Some(ref q) = text_filter {
+            let hay =
+                format!("{} {} {}", issue.title, issue.body, issue.author).to_ascii_lowercase();
+            if !hay.contains(q) {
+                continue;
+            }
+        }
+
         let badge = if issue.state == "open" {
             "<span class=\"badge badge-green\">open</span>"
         } else {
             "<span class=\"badge badge-purple\">closed</span>"
         };
+        let mut meta_badges = String::new();
+        for lbl in &issue.labels {
+            meta_badges.push_str(&format!(
+                " <a class=\"badge\" href=\"/issues?label={}\">{}</a>",
+                html_escape(lbl),
+                html_escape(lbl)
+            ));
+        }
+        if let Some(ref assignee) = issue.assignee {
+            meta_badges.push_str(&format!(
+                " <span class=\"badge\">@{}</span>",
+                html_escape(assignee)
+            ));
+        }
+
         rows.push_str(&format!(
-            "<tr><td>{badge} <a href=\"/issues/{}\"><strong>#{} {}</strong></a>\
+            "<tr><td>{badge} <a href=\"/issues/{}\"><strong>#{} {}</strong></a>{meta_badges}\
              <div class=\"muted\">opened by {} · {} · {} comment(s)</div></td>\
              <td style=\"text-align:right\"><a class=\"btn\" href=\"/issues/{}\">Open</a></td></tr>",
             issue.id,
@@ -41,23 +88,32 @@ pub fn render_issues(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
     }
     if rows.is_empty() {
         rows.push_str(
-            "<tr><td colspan=\"2\" class=\"muted\">No issues yet. Use the form below to open the first issue.</td></tr>",
+            "<tr><td colspan=\"2\" class=\"muted\">No matching issues. Use the form below to open an issue.</td></tr>",
         );
     }
 
+    let q_val = params.get("q").map(|s| html_escape(s)).unwrap_or_default();
+    let l_val = label_filter.as_deref().map(html_escape).unwrap_or_default();
     let body = format!(
         "<div class=\"toolbar\"><div class=\"toolbar-group\">\
-         <span class=\"badge badge-green\">{open_count} Open</span>\
-         <span class=\"badge badge-purple\">{closed_count} Closed</span></div>\
-         <span class=\"muted mono\">Persistent local forge store</span></div>\
+         <a class=\"badge badge-green\" href=\"/issues?state=open\">{open_count} Open</a>\
+         <a class=\"badge badge-purple\" href=\"/issues?state=closed\">{closed_count} Closed</a>\
+         <a class=\"badge\" href=\"/issues\">All</a></div>\
+         <form method=\"get\" action=\"/issues\" style=\"display:flex;gap:6px\">\
+           <input class=\"input\" type=\"text\" name=\"q\" value=\"{q_val}\" placeholder=\"Filter text...\" />\
+           <input class=\"input\" type=\"text\" name=\"label\" value=\"{l_val}\" placeholder=\"Label...\" style=\"width:110px\" />\
+           <button class=\"btn\" type=\"submit\">Filter</button>\
+         </form></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Issues</strong></div>\
          <table class=\"tree-table\">{rows}</table></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>New Issue</strong></div>\
          <form class=\"card-body\" method=\"post\" action=\"/issues\" style=\"display:flex;flex-direction:column;gap:10px\">\
            <input class=\"input\" type=\"text\" name=\"title\" placeholder=\"Issue title\" required />\
            <textarea class=\"input\" name=\"body\" rows=\"4\" placeholder=\"Describe the issue...\"></textarea>\
-           <div style=\"display:flex;gap:8px;align-items:center\">\
+           <div style=\"display:flex;gap:8px;flex-wrap:wrap;align-items:center\">\
              <input class=\"input\" type=\"text\" name=\"author\" placeholder=\"Author (default: operator)\" />\
+             <input class=\"input\" type=\"text\" name=\"labels\" placeholder=\"Labels (e.g. bug, ui)\" />\
+             <input class=\"input\" type=\"text\" name=\"assignee\" placeholder=\"Assignee (optional)\" />\
              <button class=\"btn btn-primary\" type=\"submit\">Create Issue</button>\
            </div>\
          </form></div>"
@@ -95,9 +151,18 @@ pub fn handle_create_issue(
         .filter(|s| !s.is_empty())
         .unwrap_or("operator")
         .to_string();
+    let labels = form
+        .get("labels")
+        .map(|s| parse_labels_csv(s))
+        .unwrap_or_default();
+    let assignee = form
+        .get("assignee")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
 
     let mut store = ForgeStore::load(repo.common_dir());
-    let id = store.create_issue(title.to_string(), body, author);
+    let id = store.create_issue(title.to_string(), body, author, labels, assignee);
     if let Err(e) = store.save(repo.common_dir()) {
         return render_page(
             500,
@@ -113,7 +178,7 @@ pub fn handle_create_issue(
     redirect_see_other(&format!("/issues/{id}"))
 }
 
-/// Render `/issues/<id>` detail view with comments, close/reopen button, and add-comment form.
+/// Render `/issues/<id>` detail view with labels, assignee, comments, close/reopen button, and forms.
 pub fn render_issue_detail(repo: &Repository, ctx: &RepoContext, id_str: &str) -> HttpResponse {
     let Ok(id) = id_str.parse::<u64>() else {
         return render_page(
@@ -139,6 +204,21 @@ pub fn render_issue_detail(repo: &Repository, ctx: &RepoContext, id_str: &str) -
         "Reopen issue"
     };
 
+    let mut meta_badges = String::new();
+    for lbl in &issue.labels {
+        meta_badges.push_str(&format!(
+            " <a class=\"badge\" href=\"/issues?label={}\">{}</a>",
+            html_escape(lbl),
+            html_escape(lbl)
+        ));
+    }
+    if let Some(ref assignee) = issue.assignee {
+        meta_badges.push_str(&format!(
+            " <span class=\"badge\">@{}</span>",
+            html_escape(assignee)
+        ));
+    }
+
     let mut comments_html = String::new();
     for c in &issue.comments {
         comments_html.push_str(&format!(
@@ -151,16 +231,29 @@ pub fn render_issue_detail(repo: &Repository, ctx: &RepoContext, id_str: &str) -
         ));
     }
 
+    let labels_csv = html_escape(&issue.labels.join(", "));
+    let assignee_val = issue
+        .assignee
+        .as_deref()
+        .map(html_escape)
+        .unwrap_or_default();
+
     let body = format!(
         "<div class=\"toolbar\">\
            <div class=\"toolbar-group\"><a href=\"/issues\">← Issues</a> {badge} \
-           <strong>#{} {}</strong></div>\
+           <strong>#{} {}</strong>{meta_badges}</div>\
            <form method=\"post\" action=\"/issues/{}/state\">\
              <button class=\"btn\" type=\"submit\">{toggle_label}</button>\
            </form></div>\
          <div class=\"card\"><div class=\"card-header\">\
            <span><strong>{}</strong> <span class=\"muted\">opened · {}</span></span></div>\
            <div class=\"card-body\"><pre style=\"margin:0;white-space:pre-wrap\">{}</pre></div></div>\
+         <div class=\"card\"><div class=\"card-header\"><strong>Labels &amp; Assignee</strong></div>\
+         <form class=\"card-body\" method=\"post\" action=\"/issues/{}/meta\" style=\"display:flex;gap:8px;flex-wrap:wrap\">\
+           <input class=\"input\" type=\"text\" name=\"labels\" value=\"{labels_csv}\" placeholder=\"Labels (comma-separated)\" style=\"flex:2\" />\
+           <input class=\"input\" type=\"text\" name=\"assignee\" value=\"{assignee_val}\" placeholder=\"Assignee\" style=\"flex:1\" />\
+           <button class=\"btn\" type=\"submit\">Update Metadata</button>\
+         </form></div>\
          {comments_html}\
          <div class=\"card\"><div class=\"card-header\"><strong>Add Comment</strong></div>\
          <form class=\"card-body\" method=\"post\" action=\"/issues/{}/comment\" style=\"display:flex;flex-direction:column;gap:10px\">\
@@ -176,6 +269,7 @@ pub fn render_issue_detail(repo: &Repository, ctx: &RepoContext, id_str: &str) -
         html_escape(&issue.author),
         html_escape(&format_timestamp(issue.created_at)),
         html_escape(&issue.body),
+        issue.id,
         issue.id
     );
     render_page(
@@ -185,6 +279,40 @@ pub fn render_issue_detail(repo: &Repository, ctx: &RepoContext, id_str: &str) -
         &format!("#{} {} — {}", issue.id, issue.title, ctx.name),
         &body,
     )
+}
+
+/// Handle `POST /issues/<id>/meta` updating labels and assignee.
+pub fn handle_issue_meta(
+    repo: &Repository,
+    ctx: &RepoContext,
+    id_str: &str,
+    req: &HttpRequest,
+) -> HttpResponse {
+    let Ok(id) = id_str.parse::<u64>() else {
+        return render_page(
+            404,
+            ctx,
+            ActiveTab::Issues,
+            "Not found",
+            "Invalid issue ID.",
+        );
+    };
+    let form = parse_form_urlencoded(&req.body);
+    let labels = form
+        .get("labels")
+        .map(|s| parse_labels_csv(s))
+        .unwrap_or_default();
+    let assignee = form
+        .get("assignee")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let mut store = ForgeStore::load(repo.common_dir());
+    if !store.update_issue_meta(id, labels, assignee) {
+        return render_page(404, ctx, ActiveTab::Issues, "Not found", "Issue not found.");
+    }
+    let _ = store.save(repo.common_dir());
+    redirect_see_other(&format!("/issues/{id}"))
 }
 
 /// Handle `POST /issues/<id>/comment`.
@@ -285,7 +413,7 @@ pub fn render_pulls(_repo: &Repository, ctx: &RepoContext) -> HttpResponse {
     )
 }
 
-/// Render `/pulls/<branch>` PR Review Workbench (Mergeability, Fast-Forward Merge, Review Comments, Dual-Line Diff).
+/// Render `/pulls/<branch>` PR Review Workbench (Fast-Forward / Squash / 3-Way Merge, Branch Delete, Review Comments, Dual-Line Diff).
 pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> HttpResponse {
     let Some(base_oid) = resolve_rev_oid(repo, &ctx.default_branch) else {
         return render_page(
@@ -301,18 +429,37 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
     };
 
     let already_merged = base_oid == head_oid;
-    let ff_ok = !already_merged && is_ancestor(repo, base_oid, head_oid);
+    let ff_ok = !already_merged && is_ancestor(repo, &base_oid, &head_oid);
+    let escaped_branch = html_escape(branch);
 
     let merge_widget = if already_merged {
-        "<span class=\"badge badge-purple\">Merged · Up to date with default branch</span>".into()
-    } else if ff_ok {
         format!(
-            "<form method=\"post\" action=\"/pulls/{}/merge\">\
-             <button class=\"btn btn-primary\" type=\"submit\">Merge pull request (fast-forward)</button></form>",
-            html_escape(branch)
+            "<div style=\"display:flex;gap:8px;align-items:center\">\
+             <span class=\"badge badge-purple\">Merged · Up to date</span>\
+             <form method=\"post\" action=\"/pulls/{escaped_branch}/delete-branch\">\
+               <button class=\"btn\" type=\"submit\">Delete branch</button>\
+             </form></div>"
         )
     } else {
-        "<span class=\"badge\" style=\"color:var(--red)\">Diverged · Rebase or replay before fast-forward merge</span>".into()
+        let ff_opt = if ff_ok {
+            "<option value=\"ff\">Fast-forward merge</option>"
+        } else {
+            ""
+        };
+        format!(
+            "<div style=\"display:flex;gap:8px;align-items:center;flex-wrap:wrap\">\
+             <form method=\"post\" action=\"/pulls/{escaped_branch}/merge\" style=\"display:flex;gap:6px;align-items:center\">\
+               <select class=\"input\" name=\"strategy\">\
+                 {ff_opt}\
+                 <option value=\"squash\">Squash and merge</option>\
+                 <option value=\"merge\">Create a merge commit (3-way)</option>\
+               </select>\
+               <button class=\"btn btn-primary\" type=\"submit\">Merge pull request</button>\
+             </form>\
+             <form method=\"post\" action=\"/pulls/{escaped_branch}/delete-branch\">\
+               <button class=\"btn\" type=\"submit\">Delete branch</button>\
+             </form></div>"
+        )
     };
 
     let store = ForgeStore::load(repo.common_dir());
@@ -332,12 +479,12 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
     let body = format!(
         "<div class=\"toolbar\">\
            <div class=\"toolbar-group\"><a href=\"/pulls\">← Pull Requests</a> \
-           <strong>{} ← {}</strong></div>\
+           <strong>{} ← {escaped_branch}</strong></div>\
            {merge_widget}</div>\
          {diff_html}\
          {comments_html}\
          <div class=\"card\"><div class=\"card-header\"><strong>Add Review Comment</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/pulls/{}/comment\" style=\"display:flex;flex-direction:column;gap:10px\">\
+         <form class=\"card-body\" method=\"post\" action=\"/pulls/{escaped_branch}/comment\" style=\"display:flex;flex-direction:column;gap:10px\">\
            <textarea class=\"input\" name=\"body\" rows=\"3\" placeholder=\"Leave a review comment...\" required></textarea>\
            <div style=\"display:flex;gap:8px\">\
              <input class=\"input\" type=\"text\" name=\"author\" placeholder=\"Reviewer (default: operator)\" />\
@@ -345,8 +492,6 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
            </div>\
          </form></div>",
         html_escape(&ctx.default_branch),
-        html_escape(branch),
-        html_escape(branch)
     );
     render_page(
         200,
@@ -375,69 +520,104 @@ pub fn handle_pr_comment(repo: &Repository, branch: &str, req: &HttpRequest) -> 
     redirect_see_other(&format!("/pulls/{branch}"))
 }
 
-/// Handle `POST /pulls/<branch>/merge` performing a safe native fast-forward merge into default branch.
-pub fn handle_pr_merge(repo: &mut Repository, ctx: &RepoContext, branch: &str) -> HttpResponse {
-    let Some(base_oid) = resolve_rev_oid(repo, &ctx.default_branch) else {
-        return render_page(
+/// Handle `POST /pulls/<branch>/merge` supporting `ff`, `squash`, and `merge` (3-way) strategies.
+pub fn handle_pr_merge(
+    repo: &mut Repository,
+    ctx: &RepoContext,
+    branch: &str,
+    req: &HttpRequest,
+) -> HttpResponse {
+    let form = parse_form_urlencoded(&req.body);
+    let strategy = form
+        .get("strategy")
+        .map(|s| MergeStrategy::parse(s))
+        .unwrap_or(MergeStrategy::FastForward);
+    let custom_message = form.get("message").map(String::as_str);
+
+    match execute_pr_merge(repo, &ctx.default_branch, branch, strategy, custom_message) {
+        Ok(_) => redirect_see_other(&format!("/pulls/{branch}")),
+        Err(MergeError::NotFound(msg)) => render_page(
             404,
             ctx,
             ActiveTab::Pulls,
             "Not found",
-            "Default branch not found.",
-        );
-    };
-    let Some(head_oid) = resolve_rev_oid(repo, branch) else {
-        return render_page(404, ctx, ActiveTab::Pulls, "Not found", "Branch not found.");
-    };
-    if base_oid == head_oid {
-        return redirect_see_other(&format!("/pulls/{branch}"));
-    }
-    if !is_ancestor(repo, base_oid, head_oid) {
-        return render_page(
+            &format!(
+                "<div class=\"card\"><div class=\"card-body\">{}</div></div>",
+                html_escape(&msg)
+            ),
+        ),
+        Err(MergeError::NonFastForward) => render_page(
             409,
             ctx,
             ActiveTab::Pulls,
             "Merge conflict",
-            "<div class=\"card\"><div class=\"card-body\">Fast-forward merge refused: branches have diverged.</div></div>",
-        );
-    }
-    let target_ref = format!("refs/heads/{}", ctx.default_branch);
-    if let Err(e) = repo
-        .refs_mut()
-        .update(&target_ref, &head_oid, Some(&base_oid))
-    {
-        return render_page(
+            "<div class=\"card\"><div class=\"card-body\">Fast-forward merge refused: branches have diverged. Select Squash or 3-way Merge Commit instead.</div></div>",
+        ),
+        Err(MergeError::Conflict(paths)) => {
+            let list = paths
+                .iter()
+                .map(|p| format!("<li><code>{}</code></li>", html_escape(p)))
+                .collect::<String>();
+            render_page(
+                409,
+                ctx,
+                ActiveTab::Pulls,
+                "Merge conflict",
+                &format!(
+                    "<div class=\"card\"><div class=\"card-header\"><strong>3-Way Merge Conflict</strong></div>\
+                     <div class=\"card-body\"><p>Both branches modified the following paths:</p><ul>{list}</ul></div></div>"
+                ),
+            )
+        }
+        Err(MergeError::Failed(msg)) => render_page(
             409,
             ctx,
             ActiveTab::Pulls,
-            "Ref update conflict",
+            "Merge failed",
             &format!(
-                "<div class=\"card\"><div class=\"card-body\">Ref update failed: {}</div></div>",
-                html_escape(&e.to_string())
+                "<div class=\"card\"><div class=\"card-body\">{}</div></div>",
+                html_escape(&msg)
             ),
-        );
+        ),
     }
-    redirect_see_other(&format!("/pulls/{branch}"))
 }
 
-fn is_ancestor(repo: &Repository, ancestor: Oid, descendant: Oid) -> bool {
-    let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
-    queue.push_back(descendant);
-    while let Some(oid) = queue.pop_front() {
-        if oid == ancestor {
-            return true;
-        }
-        if visited.len() > 2048 || !visited.insert(oid) {
-            continue;
-        }
-        if let Some(c) = load_commit(repo, &oid) {
-            for p in c.parents {
-                queue.push_back(p);
-            }
-        }
+/// Handle `POST /pulls/<branch>/delete-branch` deleting a non-default feature branch.
+pub fn handle_pr_delete_branch(
+    repo: &mut Repository,
+    ctx: &RepoContext,
+    branch: &str,
+) -> HttpResponse {
+    match delete_branch(repo, &ctx.default_branch, branch) {
+        Ok(()) => redirect_see_other("/pulls"),
+        Err(MergeError::NotFound(msg)) => render_page(
+            404,
+            ctx,
+            ActiveTab::Pulls,
+            "Not found",
+            &format!(
+                "<div class=\"card\"><div class=\"card-body\">{}</div></div>",
+                html_escape(&msg)
+            ),
+        ),
+        Err(MergeError::Failed(msg)) => render_page(
+            409,
+            ctx,
+            ActiveTab::Pulls,
+            "Cannot delete branch",
+            &format!(
+                "<div class=\"card\"><div class=\"card-body\">{}</div></div>",
+                html_escape(&msg)
+            ),
+        ),
+        Err(MergeError::NonFastForward) | Err(MergeError::Conflict(_)) => render_page(
+            409,
+            ctx,
+            ActiveTab::Pulls,
+            "Cannot delete branch",
+            "<div class=\"card\"><div class=\"card-body\">Cannot delete branch.</div></div>",
+        ),
     }
-    false
 }
 
 /// Render `/actions` inspecting real `.github/workflows/` and `.arks/workflows/` files in HEAD.
@@ -492,102 +672,6 @@ pub fn render_actions(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
         ctx,
         ActiveTab::Actions,
         &format!("Actions — {}", ctx.name),
-        &body,
-    )
-}
-
-/// Render `/projects` Kanban view organized by repository branches & release tags.
-pub fn render_projects(_repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let mut active_cards = String::new();
-    for (b, oid) in &ctx.branches {
-        if b != &ctx.default_branch {
-            active_cards.push_str(&format!(
-                "<div class=\"kanban-item\"><a href=\"/compare/{}..{}\"><strong>{}</strong></a>\
-                 <div class=\"muted mono\">{}</div></div>",
-                html_escape(&ctx.default_branch),
-                html_escape(b),
-                html_escape(b),
-                html_escape(&oid.to_hex()[..7])
-            ));
-        }
-    }
-    if active_cards.is_empty() {
-        active_cards.push_str("<div class=\"kanban-item muted\">No active feature branches</div>");
-    }
-
-    let mut done_cards = String::new();
-    for (t, oid) in ctx.tags.iter().take(6) {
-        done_cards.push_str(&format!(
-            "<div class=\"kanban-item\"><a href=\"/tree/{}\"><strong>{}</strong></a>\
-             <div class=\"muted mono\">{}</div></div>",
-            html_escape(t),
-            html_escape(t),
-            html_escape(&oid.to_hex()[..7])
-        ));
-    }
-    if done_cards.is_empty() {
-        done_cards.push_str("<div class=\"kanban-item muted\">No release tags yet</div>");
-    }
-
-    let body = format!(
-        "<div class=\"toolbar\"><strong>Projects Board</strong>\
-         <span class=\"muted\">Live view mapped from branches &amp; release tags</span></div>\
-         <div class=\"kanban-grid\">\
-           <div class=\"kanban-col\"><strong>Default Branch</strong>\
-             <div class=\"kanban-item\"><a href=\"/tree/{}\"><strong>{}</strong></a>\
-             <div class=\"muted\">Primary integration branch</div></div></div>\
-           <div class=\"kanban-col\"><strong>In Progress / Review</strong>{active_cards}</div>\
-           <div class=\"kanban-col\"><strong>Shipped Tags</strong>{done_cards}</div>\
-         </div>",
-        html_escape(&ctx.default_branch),
-        html_escape(&ctx.default_branch)
-    );
-    render_page(
-        200,
-        ctx,
-        ActiveTab::Projects,
-        &format!("Projects — {}", ctx.name),
-        &body,
-    )
-}
-
-/// Render `/wiki` inspecting `docs/` Markdown files in the repository.
-pub fn render_wiki(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let mut docs = Vec::new();
-    if let Some(head_oid) = resolve_rev_oid(repo, &ctx.default_branch) {
-        if let Some(commit) = super::load_commit(repo, &head_oid) {
-            collect_dir_names(repo, commit.tree, "docs", &mut docs);
-        }
-    }
-    docs.retain(|p| p.ends_with(".md"));
-    let mut links = String::new();
-    for d in docs.iter().take(30) {
-        let href = format!(
-            "/blob/{}/{}",
-            html_escape(&ctx.default_branch),
-            html_escape(d)
-        );
-        links.push_str(&format!("<a href=\"{href}\">{}</a>", html_escape(d)));
-    }
-    if links.is_empty() {
-        links.push_str(
-            "<div class=\"muted\" style=\"padding:8px\">No Markdown pages in docs/</div>",
-        );
-    }
-    let body = format!(
-        "<div class=\"layout-side\">\
-         <aside class=\"card\"><div class=\"card-header\"><strong>Wiki &amp; Docs</strong></div>\
-         <div class=\"tree-sidebar-list\">{links}</div></aside>\
-         <div class=\"card\"><div class=\"card-header\"><strong>Repository Wiki</strong></div>\
-         <div class=\"card-body\"><p class=\"muted\">Browse repository Markdown documentation directly from \
-         <code>docs/</code> on <code>{}</code>, or host a companion <code>*.wiki.git</code> repository with <code>arks serve</code>.</p></div></div></div>",
-        html_escape(&ctx.default_branch)
-    );
-    render_page(
-        200,
-        ctx,
-        ActiveTab::Wiki,
-        &format!("Wiki — {}", ctx.name),
         &body,
     )
 }
