@@ -6,6 +6,48 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-28
+
+Major self-hosted forge, multi-repository, security hardening, and adoption ergonomics release
+(covering Docker clean-room verified tracks `A1`–`A8`, `B1`–`B8`, `C1`–`C8`, `D1`–`D6`, `H1`–`H5`,
+`J1`–`J3`, and `K1`–`K2`).
+
+### Added
+
+- **Complete self-hosted multi-repo Forge (`arks serve --root`):** multi-repository dashboard with
+  navigation/search header, RBAC repository creation & Danger Zone deletion, `base_path` link
+  rewriting, cross-repo `/search`, browser file/branch/tag editor, GFM rendering & HTMX preview,
+  Issues (Edit/Delete/Filter/Reactions/Comment Edit & Delete), Pull Requests (Draft guard,
+  Reviewers, Inline Diff Review, Verdicts, Branch Protection enforcement, 3-way/Squash merge with
+  custom commit message, Edit PR, Close/Reopen, `.patch`/`.diff`), Releases with SHA-256 assets,
+  Projects Kanban, Wiki, `.tar.gz`/`.zip` source archives, Commit `.patch`, and Atom feeds.
+- **Unified Security, Auth & Compliance:** 192-bit OS CSPRNG tokens, salted 100k PBKDF2-HMAC-SHA256
+  password hashing, mandatory `_csrf` + `Origin` check + `Secure` cookie + HTTPS HSTS +
+  `X-Frame-Options: DENY` + `Referrer-Policy: same-origin` + `/robots.txt`, RFC 4226/6238 TOTP 2FA
+  with inline SVG QR & one-time recovery codes, strict `admin`-only `/admin` with CSV/JSONL audit
+  exports & `ARKS_AUDIT_MAX_ENTRIES` cap, RFC 4231 HMAC-SHA256 live webhooks, auto-wired SSH
+  `authorized_keys`, and RFC 8628 self-hosted OAuth Device Flow.
+- **Unified REST APIs & Local CI/Agents:** GitHub-compatible `/repos/{owner}/{repo}/*` read & write
+  endpoints (`issues`, `comments`, `pulls`, `releases`, `actions/runs`) and `/api/v1/*` including
+  `/api/v1/leases`, async local Actions runner with timeout/cancel/rerun/live HTMX logs/artifacts &
+  `/settings/secrets` redaction, `/agents` dashboard with interactive lease `Force Unlock`,
+  `/healthz`, `/metrics` (Prometheus), `413`/`503`/`429` limits, graceful shutdown, and `deploy/`
+  templates.
+- **Adoption & CLI Ergonomics:** IDE-compatible `git --version`, `arks completion --install`,
+  `arks shim`, `arks doctor --fix`, `arks migrate --from-url`, fuzzy typo suggestions, ANSI color
+  support across `diff`/`status`/`log`/`branch` respecting `NO_COLOR` & `ARKS_COLOR`, `~/.ssh/config`
+  parsing, and pure-Rust `--jq`.
+
+### Security
+
+- **Archived repository read-only enforcement:** blocks `git-receive-pack` (HTTP & SSH), `PUT /info/lfs/*`,
+  Web UI POST mutations (except `/settings/repo` to unarchive), and REST API writes with `403`.
+- **Private repository visibility enforcement:** enforces `visibility == "private"` across Smart
+  HTTP, LFS, Web UI GET routes, `/repos/*` & `/api/v1/*` REST APIs, multi-repo root `/`, and
+  cross-repo `/search`.
+- **Multi-repo global session revocation:** immediately purges revoked `arks_gsess_*` cookies across
+  all child repositories on root `POST /logout` and during `sync_global_auth_into_repo`.
+
 ## [0.2.0] - 2026-11-28
 
 Completes the full **`v0.2.0` scope expansion (`E1`–`E8`)** and ships all 4 external package
