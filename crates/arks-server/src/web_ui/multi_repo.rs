@@ -123,7 +123,13 @@ pub fn handle_multi_repo(
     let host = req.host.as_deref().unwrap_or("127.0.0.1:8080");
 
     if req.method == "GET" && (path == "/" || path.is_empty()) {
-        return Some(render_dashboard(root, host));
+        let resp = render_dashboard(root, host);
+        let global_dir = root.join(".arks-global-auth");
+        let gstore = super::store::ForgeStore::load(&global_dir);
+        if let Some((user, csrf)) = super::auth_api::resolve_session_with_csrf(&gstore, req) {
+            return Some(super::decorate_html_for_session(resp, &user, &csrf));
+        }
+        return Some(resp);
     }
     if req.method == "GET" && path == "/search" {
         return Some(render_cross_repo_search(root, &req.query));
@@ -184,11 +190,12 @@ pub fn handle_multi_repo(
                 created_at: now,
                 totp_secret_b32: None,
             });
-            let tok = format!("arks_gsess_{}_{now}", username);
+            let tok = super::auth_api::generate_token("arks_gsess_");
+            let csrf = super::auth_api::generate_token("csrf_g_");
             gstore.sessions.push(super::store::SessionRecord {
                 token: tok.clone(),
                 username: username.to_string(),
-                csrf_token: format!("csrf_g_{now}"),
+                csrf_token: csrf,
                 expires_at: now + 86400 * 30,
             });
             let _ = gstore.save(&global_dir);
@@ -201,7 +208,95 @@ pub fn handle_multi_repo(
                     ("Location".into(), "/".into()),
                     (
                         "Set-Cookie".into(),
-                        format!("arks_session={tok}; HttpOnly; SameSite=Lax; Path=/"),
+                        super::auth_api::session_cookie_header(&tok, req, false),
+                    ),
+                    ("Content-Security-Policy".into(), WEB_UI_CSP.into()),
+                ],
+            });
+        }
+        if req.method == "POST" && path == "/login" {
+            let form = parse_form_urlencoded(&req.body);
+            let username = form.get("username").map(|s| s.trim()).unwrap_or("");
+            let password = form.get("password").map(String::as_str).unwrap_or("");
+            let mut gstore = super::store::ForgeStore::load(&global_dir);
+            let Some(acct) = gstore
+                .users
+                .iter()
+                .find(|u| {
+                    u.username == username
+                        && super::auth_api::verify_user_password(
+                            username,
+                            password,
+                            &u.password_hash,
+                        )
+                })
+                .cloned()
+            else {
+                return Some(super::render_page(
+                    401,
+                    &ctx,
+                    super::ActiveTab::Settings,
+                    "Invalid credentials",
+                    "<div class=\"card\"><div class=\"card-body\">Invalid username or password.</div></div>",
+                ));
+            };
+            if let Some(ref secret) = acct.totp_secret_b32 {
+                let totp = form.get("totp").map(|s| s.trim()).unwrap_or("");
+                if !super::admin_2fa::verify_totp_window(secret, totp, super::store::now_unix()) {
+                    return Some(super::render_page(
+                        401,
+                        &ctx,
+                        super::ActiveTab::Settings,
+                        "2FA Required",
+                        "<div class=\"card\"><div class=\"card-body\">Valid 6-digit TOTP 2FA code required.</div></div>",
+                    ));
+                }
+            }
+            let now = super::store::now_unix();
+            let tok = super::auth_api::generate_token("arks_gsess_");
+            let csrf = super::auth_api::generate_token("csrf_g_");
+            gstore.sessions.push(super::store::SessionRecord {
+                token: tok.clone(),
+                username: username.to_string(),
+                csrf_token: csrf,
+                expires_at: now + 86400 * 30,
+            });
+            let _ = gstore.save(&global_dir);
+            return Some(HttpResponse {
+                status: 303,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: Vec::new(),
+                www_authenticate: None,
+                extra_headers: vec![
+                    ("Location".into(), "/".into()),
+                    (
+                        "Set-Cookie".into(),
+                        super::auth_api::session_cookie_header(&tok, req, false),
+                    ),
+                    ("Content-Security-Policy".into(), WEB_UI_CSP.into()),
+                ],
+            });
+        }
+        if req.method == "POST" && path == "/logout" {
+            let mut gstore = super::store::ForgeStore::load(&global_dir);
+            if let Some(ref cookie_hdr) = req.cookie {
+                for part in cookie_hdr.split(';') {
+                    if let Some(val) = part.trim().strip_prefix("arks_session=") {
+                        gstore.sessions.retain(|s| s.token != val);
+                    }
+                }
+            }
+            let _ = gstore.save(&global_dir);
+            return Some(HttpResponse {
+                status: 303,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: Vec::new(),
+                www_authenticate: None,
+                extra_headers: vec![
+                    ("Location".into(), "/login".into()),
+                    (
+                        "Set-Cookie".into(),
+                        super::auth_api::session_cookie_header("", req, true),
                     ),
                     ("Content-Security-Policy".into(), WEB_UI_CSP.into()),
                 ],
@@ -209,6 +304,12 @@ pub fn handle_multi_repo(
         }
     }
     if req.method == "POST" && path == "/new-repo" {
+        // Enforce RBAC when global user accounts exist so anonymous users cannot create repos.
+        let global_dir = root.join(".arks-global-auth");
+        let gstore = super::store::ForgeStore::load(&global_dir);
+        if let Err(denied) = super::auth_api::enforce_write_rbac(&gstore, req) {
+            return Some(denied);
+        }
         let form = parse_form_urlencoded(&req.body);
         let name = form.get("name").map(|s| s.trim()).unwrap_or("");
         let desc = form.get("description").map(|s| s.trim()).unwrap_or("");

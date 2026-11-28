@@ -357,7 +357,7 @@ pub fn handle_web_ui_with_actions(
     Some(resp)
 }
 
-fn decorate_html_for_session(
+pub(crate) fn decorate_html_for_session(
     mut resp: HttpResponse,
     username: &str,
     csrf_token: &str,
@@ -622,6 +622,9 @@ fn handle_web_ui_inner(
         }
         if let Some(rest) = path.strip_prefix("/admin/users/") {
             if let Some(username) = rest.strip_suffix("/role") {
+                if let Err(denied) = auth_api::enforce_admin_rbac(&store_check, req) {
+                    return Some(denied);
+                }
                 return Some(admin_2fa::handle_admin_update_role(&repo, username, req));
             }
         }
@@ -715,6 +718,10 @@ fn handle_web_ui_inner(
         return Some(admin_2fa::render_2fa_settings(&repo, &ctx, req));
     }
     if path == "/admin" {
+        let store_check = store::ForgeStore::load(repo.common_dir());
+        if let Err(denied) = auth_api::enforce_admin_rbac(&store_check, req) {
+            return Some(denied);
+        }
         return Some(admin_2fa::render_admin_dashboard(&repo, &ctx));
     }
     if path == "/agents" {

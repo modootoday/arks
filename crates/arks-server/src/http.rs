@@ -43,6 +43,8 @@ pub struct HttpRequest {
     pub cookie: Option<String>,
     /// Raw `Origin` header (for cross-site POST CSRF protection).
     pub origin: Option<String>,
+    /// Effective scheme (`https` when served over TLS or `X-Forwarded-Proto: https`).
+    pub forwarded_proto: Option<String>,
 }
 
 impl HttpRequest {
@@ -64,7 +66,19 @@ impl HttpRequest {
             host: None,
             cookie: None,
             origin: None,
+            forwarded_proto: None,
         }
+    }
+
+    /// Returns true if the request arrived over HTTPS or behind an HTTPS reverse proxy.
+    pub fn is_https(&self) -> bool {
+        self.forwarded_proto.as_deref().is_some_and(|v| {
+            v.split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("https")
+        })
     }
 }
 

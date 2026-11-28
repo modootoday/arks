@@ -19,28 +19,152 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+use subtle::ConstantTimeEq;
+
+const PBKDF2_ITERS: u32 = 100_000;
+
 fn sha256_hex(input: &[u8]) -> String {
-    let digest = Sha256::digest(input);
-    let mut out = String::with_capacity(64);
-    for b in digest {
+    hex_encode(&Sha256::digest(input))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         out.push_str(&format!("{b:02x}"));
     }
     out
 }
 
-fn generate_token(prefix: &str) -> String {
-    let seq = NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let seed = format!("{prefix}:{}:{}:{}", now_unix(), std::process::id(), seq);
-    let hex = sha256_hex(seed.as_bytes());
-    format!("{prefix}{}", &hex[..32])
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for i in (0..s.len()).step_by(2) {
+        let byte = u8::from_str_radix(&s[i..i + 2], 16).ok()?;
+        out.push(byte);
+    }
+    Some(out)
 }
 
-pub(crate) fn hash_user_password(username: &str, password: &str) -> String {
-    hash_password(username, password)
+/// Fill a vector with cryptographically secure random bytes from the OS CSPRNG (`ring`).
+pub(crate) fn csprng_bytes(len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    if rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut buf)
+        .is_err()
+    {
+        // Defensive fallback only if ring RNG fails unexpectedly.
+        let seq = NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seed = format!("fallback:{}:{}:{}", now_unix(), std::process::id(), seq);
+        let digest = Sha256::digest(seed.as_bytes());
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = digest[i % digest.len()];
+        }
+    }
+    buf
 }
 
-fn hash_password(username: &str, password: &str) -> String {
-    sha256_hex(format!("arks-pw-v1:{username}:{password}").as_bytes())
+pub(crate) fn generate_token(prefix: &str) -> String {
+    let raw = csprng_bytes(24); // 192 bits of OS CSPRNG entropy
+    format!("{prefix}{}", hex_encode(&raw))
+}
+
+fn hmac_sha256_raw(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut i_key_pad = [0x36u8; 64];
+    let mut o_key_pad = [0x5cu8; 64];
+    for i in 0..64 {
+        i_key_pad[i] ^= k_block[i];
+        o_key_pad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(i_key_pad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(o_key_pad);
+    outer.update(inner_digest);
+    let out = outer.finalize();
+    let mut res = [0u8; 32];
+    res.copy_from_slice(&out);
+    res
+}
+
+/// Pure-Rust RFC 2898 PBKDF2-HMAC-SHA256 (32-byte derived key).
+pub(crate) fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut salt_block = Vec::with_capacity(salt.len() + 4);
+    salt_block.extend_from_slice(salt);
+    salt_block.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256_raw(password, &salt_block);
+    let mut dk = u;
+    for _ in 1..iterations {
+        u = hmac_sha256_raw(password, &u);
+        for (d, ui) in dk.iter_mut().zip(u.iter()) {
+            *d ^= *ui;
+        }
+    }
+    dk
+}
+
+pub(crate) fn hash_user_password(_username: &str, password: &str) -> String {
+    let salt = csprng_bytes(16);
+    let dk = pbkdf2_hmac_sha256_32(password.as_bytes(), &salt, PBKDF2_ITERS);
+    format!(
+        "pbkdf2_sha256${}${}${}",
+        PBKDF2_ITERS,
+        hex_encode(&salt),
+        hex_encode(&dk)
+    )
+}
+
+/// Verify a password against either PBKDF2-HMAC-SHA256 or legacy `arks-pw-v1` hashes in constant time.
+pub(crate) fn verify_user_password(username: &str, password: &str, stored: &str) -> bool {
+    if let Some(rest) = stored.strip_prefix("pbkdf2_sha256$") {
+        let mut parts = rest.split('$');
+        let Some(iters_str) = parts.next() else {
+            return false;
+        };
+        let Some(salt_hex) = parts.next() else {
+            return false;
+        };
+        let Some(dk_hex) = parts.next() else {
+            return false;
+        };
+        let Ok(iters) = iters_str.parse::<u32>() else {
+            return false;
+        };
+        if iters == 0 || iters > 2_000_000 {
+            return false;
+        }
+        let (Some(salt), Some(expected_dk)) = (hex_decode(salt_hex), hex_decode(dk_hex)) else {
+            return false;
+        };
+        if expected_dk.len() != 32 {
+            return false;
+        }
+        let actual = pbkdf2_hmac_sha256_32(password.as_bytes(), &salt, iters);
+        return bool::from(actual.ct_eq(expected_dk.as_slice()));
+    }
+    let legacy = sha256_hex(format!("arks-pw-v1:{username}:{password}").as_bytes());
+    legacy.len() == stored.len() && bool::from(legacy.as_bytes().ct_eq(stored.as_bytes()))
+}
+
+pub(crate) fn session_cookie_header(tok: &str, req: &HttpRequest, clear: bool) -> String {
+    let secure = if req.is_https() { "; Secure" } else { "" };
+    if clear {
+        format!("arks_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}")
+    } else {
+        format!("arks_session={tok}; HttpOnly; SameSite=Lax; Path=/{secure}")
+    }
 }
 
 pub fn json_response(status: u16, value: &serde_json::Value) -> HttpResponse {
@@ -122,9 +246,9 @@ pub fn resolve_actor(store: &ForgeStore, req: &HttpRequest) -> Option<(String, S
                             .unwrap_or_else(|| "maintainer".into());
                         return Some((pat.username.clone(), role));
                     }
-                    // 2. Check salted user password.
+                    // 2. Check salted user password (PBKDF2-HMAC-SHA256 or legacy).
                     if let Some(acct) = store.users.iter().find(|u| u.username == user) {
-                        if hash_password(&acct.username, secret) == acct.password_hash {
+                        if verify_user_password(&acct.username, secret, &acct.password_hash) {
                             return Some((acct.username.clone(), acct.role.clone()));
                         }
                     }
@@ -239,20 +363,24 @@ pub fn enforce_write_rbac(
         return Ok(None);
     }
 
-    // If a session cookie is active and the form includes `_csrf`, verify exact match.
-    let sid = req.cookie.as_deref().and_then(|raw| {
-        raw.split(';')
-            .find_map(|p| p.trim().strip_prefix("arks_session="))
-    });
-    if let Some(sid) = sid {
-        if let Some(sess) = store.sessions.iter().find(|s| s.token == sid) {
-            let form = parse_form_urlencoded(&req.body);
-            if let Some(provided) = form.get("_csrf") {
-                if provided != &sess.csrf_token {
+    // Cookie-authenticated browser POSTs MUST include a valid `_csrf` token (missing = 403).
+    // Requests authenticated via explicit `Authorization: Bearer|Basic` headers are exempt.
+    if req.authorization.is_none() {
+        let sid = req.cookie.as_deref().and_then(|raw| {
+            raw.split(';')
+                .find_map(|p| p.trim().strip_prefix("arks_session="))
+        });
+        if let Some(sid) = sid {
+            if let Some(sess) = store.sessions.iter().find(|s| s.token == sid) {
+                let form = parse_form_urlencoded(&req.body);
+                let provided = form.get("_csrf").map(String::as_str).unwrap_or("");
+                let ok = provided.len() == sess.csrf_token.len()
+                    && bool::from(provided.as_bytes().ct_eq(sess.csrf_token.as_bytes()));
+                if !ok {
                     return Err(HttpResponse {
                         status: 403,
                         content_type: "text/plain; charset=utf-8".into(),
-                        body: b"Forbidden: invalid CSRF token.\n".to_vec(),
+                        body: b"Forbidden: missing or invalid CSRF token.\n".to_vec(),
                         www_authenticate: None,
                         extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
                     });
@@ -280,6 +408,33 @@ pub fn enforce_write_rbac(
     }
 }
 
+/// Strict admin-only RBAC gate for `/admin` and `/admin/users/*/role`.
+/// Returns `Ok(())` in single-user bootstrap mode (no registered accounts yet) or when
+/// authenticated as `admin`; returns `401` for anonymous and `403` for non-admin roles.
+pub fn enforce_admin_rbac(store: &ForgeStore, req: &HttpRequest) -> Result<(), HttpResponse> {
+    if store.users.is_empty() {
+        return Ok(());
+    }
+    match resolve_actor(store, req) {
+        Some((_, role)) if role == "admin" => Ok(()),
+        Some((_, role)) => Err(HttpResponse {
+            status: 403,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: format!("Forbidden: admin role required (current role: '{role}').\n")
+                .into_bytes(),
+            www_authenticate: None,
+            extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+        }),
+        None => Err(HttpResponse {
+            status: 401,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: b"Authentication required: sign in as an admin at /login.\n".to_vec(),
+            www_authenticate: None,
+            extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+        }),
+    }
+}
+
 /// Render `GET /login`.
 pub fn render_login(_repo: &Repository, ctx: &RepoContext) -> HttpResponse {
     let body = "\
@@ -288,6 +443,7 @@ pub fn render_login(_repo: &Repository, ctx: &RepoContext) -> HttpResponse {
         <form class=\"card-body\" method=\"post\" action=\"/login\" style=\"display:flex;flex-direction:column;gap:10px\">\
           <input class=\"input\" type=\"text\" name=\"username\" placeholder=\"Username\" required />\
           <input class=\"input\" type=\"password\" name=\"password\" placeholder=\"Password\" required />\
+          <input class=\"input\" type=\"text\" name=\"totp\" placeholder=\"6-digit 2FA code (if enabled)\" />\
           <button class=\"btn btn-primary\" type=\"submit\">Sign in</button>\
           <div class=\"muted\">New here? <a href=\"/register\">Create an account</a></div>\
         </form></div>";
@@ -369,7 +525,7 @@ pub fn handle_register(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
     };
     store.users.push(UserAccount {
         username: username.to_string(),
-        password_hash: hash_password(username, password),
+        password_hash: hash_user_password(username, password),
         role,
         ssh_keys: Vec::new(),
         created_at: now_unix(),
@@ -385,10 +541,8 @@ pub fn handle_register(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
     });
     let _ = store.save(repo.common_dir());
     let mut resp = redirect_see_other("/");
-    resp.extra_headers.push((
-        "Set-Cookie".into(),
-        format!("arks_session={tok}; HttpOnly; SameSite=Lax; Path=/"),
-    ));
+    resp.extra_headers
+        .push(("Set-Cookie".into(), session_cookie_header(&tok, req, false)));
     resp
 }
 
@@ -398,11 +552,12 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
     let username = form.get("username").map(|s| s.trim()).unwrap_or("");
     let password = form.get("password").map(String::as_str).unwrap_or("");
     let mut store = ForgeStore::load(repo.common_dir());
-    let expected = hash_password(username, password);
     let Some(acct) = store
         .users
         .iter()
-        .find(|u| u.username == username && u.password_hash == expected)
+        .find(|u| {
+            u.username == username && verify_user_password(username, password, &u.password_hash)
+        })
         .cloned()
     else {
         return render_page(
@@ -435,10 +590,8 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
     });
     let _ = store.save(repo.common_dir());
     let mut resp = redirect_see_other("/");
-    resp.extra_headers.push((
-        "Set-Cookie".into(),
-        format!("arks_session={tok}; HttpOnly; SameSite=Lax; Path=/"),
-    ));
+    resp.extra_headers
+        .push(("Set-Cookie".into(), session_cookie_header(&tok, req, false)));
     resp
 }
 
@@ -454,10 +607,8 @@ pub fn handle_logout(repo: &Repository, req: &HttpRequest) -> HttpResponse {
     }
     let _ = store.save(repo.common_dir());
     let mut resp = redirect_see_other("/login");
-    resp.extra_headers.push((
-        "Set-Cookie".into(),
-        "arks_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0".into(),
-    ));
+    resp.extra_headers
+        .push(("Set-Cookie".into(), session_cookie_header("", req, true)));
     resp
 }
 
@@ -886,5 +1037,95 @@ pub fn handle_unified_api(
             404,
             &serde_json::json!({"error": "unknown /api/v1 endpoint"}),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pbkdf2_hmac_sha256_known_answer_vectors() {
+        // Standard PBKDF2-HMAC-SHA256 KAT (password="password", salt="salt", c=1, dkLen=32)
+        let dk1 = pbkdf2_hmac_sha256_32(b"password", b"salt", 1);
+        assert_eq!(
+            hex_encode(&dk1),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        // c=2
+        let dk2 = pbkdf2_hmac_sha256_32(b"password", b"salt", 2);
+        assert_eq!(
+            hex_encode(&dk2),
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+        );
+    }
+
+    #[test]
+    fn password_hash_uses_pbkdf2_and_supports_legacy() {
+        let h1 = hash_user_password("alice", "hunter2");
+        let h2 = hash_user_password("alice", "hunter2");
+        assert!(h1.starts_with("pbkdf2_sha256$100000$"));
+        assert_ne!(h1, h2, "per-password random salt must differ");
+        assert!(verify_user_password("alice", "hunter2", &h1));
+        assert!(!verify_user_password("alice", "wrong", &h1));
+
+        // Legacy arks-pw-v1 backwards compatibility
+        let legacy = sha256_hex(b"arks-pw-v1:alice:oldpass");
+        assert!(verify_user_password("alice", "oldpass", &legacy));
+        assert!(!verify_user_password("alice", "wrong", &legacy));
+    }
+
+    #[test]
+    fn csprng_tokens_have_192_bits_and_unique() {
+        let t1 = generate_token("arks_sess_");
+        let t2 = generate_token("arks_sess_");
+        assert_eq!(t1.len(), "arks_sess_".len() + 48);
+        assert_ne!(t1, t2);
+    }
+
+    #[test]
+    fn mandatory_csrf_rejects_omitted_token_for_cookie_sessions() {
+        let mut store = ForgeStore::default();
+        store.users.push(UserAccount {
+            username: "admin".into(),
+            password_hash: hash_user_password("admin", "pw"),
+            role: "admin".into(),
+            ssh_keys: Vec::new(),
+            created_at: 1,
+            totp_secret_b32: None,
+        });
+        store.sessions.push(SessionRecord {
+            token: "tok_abc".into(),
+            username: "admin".into(),
+            csrf_token: "csrf_xyz".into(),
+            expires_at: now_unix() + 3600,
+        });
+
+        let mut req_missing = HttpRequest::new("POST", "/issues", "", b"title=hello".to_vec());
+        req_missing.cookie = Some("arks_session=tok_abc".into());
+        let err = enforce_write_rbac(&store, &req_missing).unwrap_err();
+        assert_eq!(err.status, 403);
+
+        let mut req_valid = HttpRequest::new(
+            "POST",
+            "/issues",
+            "",
+            b"title=hello&_csrf=csrf_xyz".to_vec(),
+        );
+        req_valid.cookie = Some("arks_session=tok_abc".into());
+        assert_eq!(
+            enforce_write_rbac(&store, &req_valid).unwrap(),
+            Some("admin".into())
+        );
+    }
+
+    #[test]
+    fn secure_cookie_flag_follows_https_scheme() {
+        let http_req = HttpRequest::new("POST", "/login", "", Vec::new());
+        assert!(!session_cookie_header("t", &http_req, false).contains("Secure"));
+
+        let mut https_req = HttpRequest::new("POST", "/login", "", Vec::new());
+        https_req.forwarded_proto = Some("https".into());
+        assert!(session_cookie_header("t", &https_req, false).contains("; Secure"));
     }
 }

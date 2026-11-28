@@ -120,6 +120,7 @@ fn smart_http_info_refs_upload() {
         host: None,
         cookie: None,
         origin: None,
+        forwarded_proto: None,
     };
     let resp = handle_smart_http(&mut repo, &req).unwrap();
     assert_eq!(resp.status, 200);
@@ -144,6 +145,7 @@ fn smart_http_basic_auth_challenge_and_accept() {
         host: None,
         cookie: None,
         origin: None,
+        forwarded_proto: None,
     };
     let resp = handle_smart_http_auth(&mut repo, &denied, Some(&cfg)).unwrap();
     assert_eq!(resp.status, 401);
@@ -164,6 +166,7 @@ fn smart_http_basic_auth_challenge_and_accept() {
         host: None,
         cookie: None,
         origin: None,
+        forwarded_proto: None,
     };
     let resp = handle_smart_http_auth(&mut repo, &ok, Some(&cfg)).unwrap();
     assert_eq!(resp.status, 200);

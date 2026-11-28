@@ -1762,6 +1762,7 @@ pub fn cmd_http_backend(args: &[String]) -> CliResult<()> {
         host,
         cookie: std::env::var("HTTP_COOKIE").ok(),
         origin: std::env::var("HTTP_ORIGIN").ok(),
+        forwarded_proto: std::env::var("HTTP_X_FORWARDED_PROTO").ok(),
     };
     let basic_auth = resolve_basic_auth(None, None)?;
     let resp = handle_smart_http_auth(&mut repo, &req, basic_auth.as_ref())
