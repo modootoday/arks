@@ -131,6 +131,16 @@ pub fn handle_multi_repo(
         }
         return Some(resp);
     }
+    if req.method == "GET" && path == "/robots.txt" {
+        return Some(HttpResponse {
+            status: 200,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: b"User-agent: *\nDisallow: /admin\nDisallow: /settings\nDisallow: /api/\n"
+                .to_vec(),
+            www_authenticate: None,
+            extra_headers: vec![("X-Content-Type-Options".into(), "nosniff".into())],
+        });
+    }
     if req.method == "GET" && path == "/search" {
         return Some(render_cross_repo_search(root, &req.query));
     }

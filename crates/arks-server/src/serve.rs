@@ -610,8 +610,23 @@ fn write_http_response<S: Write>(stream: &mut S, resp: &HttpResponse) -> Result<
     if let Some(ref wa) = resp.www_authenticate {
         header.push_str(&format!("WWW-Authenticate: {wa}\r\n"));
     }
+    let mut has_xfo = false;
+    let mut has_rp = false;
     for (k, v) in &resp.extra_headers {
+        if k.eq_ignore_ascii_case("x-frame-options") {
+            has_xfo = true;
+        } else if k.eq_ignore_ascii_case("referrer-policy") {
+            has_rp = true;
+        }
         header.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if resp.content_type.starts_with("text/html") {
+        if !has_xfo {
+            header.push_str("X-Frame-Options: DENY\r\n");
+        }
+        if !has_rp {
+            header.push_str("Referrer-Policy: same-origin\r\n");
+        }
     }
     header.push_str("\r\n");
     stream.write_all(header.as_bytes())?;
