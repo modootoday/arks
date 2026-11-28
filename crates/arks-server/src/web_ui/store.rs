@@ -59,6 +59,16 @@ pub struct ForgeStore {
     pub branch_rules: Vec<BranchRule>,
     #[serde(default)]
     pub pr_reviews: Vec<PrReviewVerdict>,
+    #[serde(default)]
+    pub visibility: String,
+    #[serde(default)]
+    pub org_name: Option<String>,
+    #[serde(default)]
+    pub collaborators: Vec<String>,
+    #[serde(default)]
+    pub watchers: Vec<String>,
+    #[serde(default)]
+    pub read_notifications: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

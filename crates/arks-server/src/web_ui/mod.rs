@@ -12,6 +12,7 @@ mod auth_api;
 mod code;
 mod diff;
 mod editor;
+mod enterprise;
 mod forge;
 mod forge_extras;
 mod highlight;
@@ -527,6 +528,15 @@ fn handle_web_ui_inner(
         if path == "/settings/branches" {
             return Some(forge_extras::handle_create_branch_rule(&repo, &ctx, req));
         }
+        if path == "/settings/access" {
+            return Some(enterprise::handle_access_settings(&repo, req));
+        }
+        if path == "/notifications/mark-read" {
+            return Some(enterprise::handle_mark_notifications_read(&repo, req));
+        }
+        if path == "/watch" {
+            return Some(enterprise::handle_toggle_watch(&repo, req));
+        }
         if let Some(rest) = path.strip_prefix("/settings/branches/") {
             if let Some(pat) = rest.strip_suffix("/delete") {
                 return Some(forge_extras::handle_delete_branch_rule(&repo, pat));
@@ -685,6 +695,12 @@ fn handle_web_ui_inner(
     }
     if path == "/settings/branches" {
         return Some(forge_extras::render_branch_rules(&repo, &ctx));
+    }
+    if path == "/settings/access" {
+        return Some(enterprise::render_access_settings(&repo, &ctx));
+    }
+    if path == "/agents" {
+        return Some(enterprise::render_agents_dashboard(&repo, &ctx));
     }
     if path == "/releases" {
         return Some(forge_extras::render_releases(&repo, &ctx));
