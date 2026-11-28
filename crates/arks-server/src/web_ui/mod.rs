@@ -9,6 +9,7 @@
 
 mod actions;
 mod admin_2fa;
+mod archives;
 mod auth_api;
 mod code;
 mod diff;
@@ -558,8 +559,24 @@ fn handle_web_ui_inner(
             return Some(forge::handle_create_issue(&repo, &ctx, req));
         }
         if let Some(rest) = path.strip_prefix("/issues/") {
+            if let Some((id_str, c_rest)) = rest.split_once("/comments/") {
+                if let Some(idx_str) = c_rest.strip_suffix("/edit") {
+                    return Some(forge::handle_edit_issue_comment(
+                        &repo, id_str, idx_str, req,
+                    ));
+                }
+                if let Some(idx_str) = c_rest.strip_suffix("/delete") {
+                    return Some(forge::handle_delete_issue_comment(&repo, id_str, idx_str));
+                }
+            }
             if let Some(id_str) = rest.strip_suffix("/comment") {
                 return Some(forge::handle_issue_comment(&repo, &ctx, id_str, req));
+            }
+            if let Some(id_str) = rest.strip_suffix("/edit") {
+                return Some(forge::handle_edit_issue(&repo, id_str, req));
+            }
+            if let Some(id_str) = rest.strip_suffix("/delete") {
+                return Some(forge::handle_delete_issue(&repo, id_str));
             }
             if let Some(id_str) = rest.strip_suffix("/state") {
                 return Some(forge::handle_issue_state(&repo, &ctx, id_str));
@@ -569,6 +586,9 @@ fn handle_web_ui_inner(
             }
         }
         if let Some(rest) = path.strip_prefix("/pulls/") {
+            if let Some(branch) = rest.strip_suffix("/edit") {
+                return Some(forge::handle_edit_pr(&repo, branch, req));
+            }
             if let Some(branch) = rest.strip_suffix("/inline-comment") {
                 return Some(forge_extras::handle_inline_comment(
                     &repo, &ctx, branch, req,
@@ -619,6 +639,17 @@ fn handle_web_ui_inner(
         }
         if path == "/settings/2fa" {
             return Some(admin_2fa::handle_enable_2fa(&repo, &ctx, req));
+        }
+        if path == "/settings/2fa/disable" {
+            return Some(admin_2fa::handle_disable_2fa(&repo, &ctx, req));
+        }
+        if path == "/settings/secrets" {
+            return Some(actions::handle_upsert_secret(&repo, req));
+        }
+        if let Some(rest) = path.strip_prefix("/settings/secrets/") {
+            if let Some(name) = rest.strip_suffix("/delete") {
+                return Some(actions::handle_delete_secret(&repo, name));
+            }
         }
         if let Some(rest) = path.strip_prefix("/admin/users/") {
             if let Some(username) = rest.strip_suffix("/role") {
@@ -716,6 +747,40 @@ fn handle_web_ui_inner(
     }
     if path == "/settings/2fa" {
         return Some(admin_2fa::render_2fa_settings(&repo, &ctx, req));
+    }
+    if path == "/settings/secrets" {
+        return Some(actions::render_secrets_settings(&repo, &ctx));
+    }
+    if let Some(file) = path.strip_prefix("/archive/") {
+        if !file.is_empty() {
+            return Some(archives::handle_archive_download(&repo, &ctx.name, file));
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/commit/") {
+        if let Some(rev) = rest.strip_suffix(".patch") {
+            return Some(archives::handle_commit_patch(&repo, rev, true));
+        }
+        if let Some(rev) = rest.strip_suffix(".diff") {
+            return Some(archives::handle_commit_patch(&repo, rev, false));
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/pulls/") {
+        if let Some(branch) = rest.strip_suffix(".patch") {
+            return Some(archives::handle_pr_patch(
+                &repo,
+                &ctx.default_branch,
+                branch,
+                true,
+            ));
+        }
+        if let Some(branch) = rest.strip_suffix(".diff") {
+            return Some(archives::handle_pr_patch(
+                &repo,
+                &ctx.default_branch,
+                branch,
+                false,
+            ));
+        }
     }
     if path == "/admin" {
         let store_check = store::ForgeStore::load(repo.common_dir());

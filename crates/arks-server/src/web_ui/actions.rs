@@ -21,6 +21,9 @@ use std::process::Command;
 pub struct WorkflowStep {
     pub name: String,
     pub run: String,
+    pub working_directory: Option<String>,
+    pub continue_on_error: bool,
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,11 +32,15 @@ pub struct ParsedWorkflow {
     pub steps: Vec<WorkflowStep>,
 }
 
-/// Lightweight, dependency-free parser for GitHub/Arks Actions workflow YAML `run:` steps.
+/// Lightweight, dependency-free parser for GitHub/Arks Actions workflow YAML `run:` steps,
+/// supporting `working-directory:`, `continue-on-error:`, and `env:`.
 pub fn parse_workflow_yaml(fallback_name: &str, yaml: &str) -> ParsedWorkflow {
     let mut wf_name = fallback_name.to_string();
     let mut steps = Vec::new();
     let mut pending_name: Option<String> = None;
+    let mut pending_wd: Option<String> = None;
+    let mut pending_coe = false;
+    let mut pending_env = std::collections::BTreeMap::new();
 
     let lines: Vec<&str> = yaml.lines().collect();
     let mut i = 0;
@@ -60,6 +67,43 @@ pub fn parse_workflow_yaml(fallback_name: &str, yaml: &str) -> ParsedWorkflow {
                 pending_name = Some(v.to_string());
             }
             i += 1;
+            continue;
+        }
+        if let Some(rest) = item_body.strip_prefix("working-directory:") {
+            let v = strip_outer_quotes(rest.trim());
+            if !v.is_empty() {
+                pending_wd = Some(v.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = item_body.strip_prefix("continue-on-error:") {
+            pending_coe = rest.trim().eq_ignore_ascii_case("true");
+            i += 1;
+            continue;
+        }
+        if item_body == "env:" {
+            let base_indent = indent;
+            i += 1;
+            while i < lines.len() {
+                let el = lines[i];
+                if el.trim().is_empty() {
+                    i += 1;
+                    continue;
+                }
+                let e_indent = el.len() - el.trim_start().len();
+                if e_indent <= base_indent {
+                    break;
+                }
+                if let Some((k, v)) = el.trim().split_once(':') {
+                    let key = k.trim();
+                    let val = strip_outer_quotes(v.trim());
+                    if !key.is_empty() {
+                        pending_env.insert(key.to_string(), val.to_string());
+                    }
+                }
+                i += 1;
+            }
             continue;
         }
 
@@ -95,6 +139,9 @@ pub fn parse_workflow_yaml(fallback_name: &str, yaml: &str) -> ParsedWorkflow {
                 steps.push(WorkflowStep {
                     name: step_name,
                     run: cmd,
+                    working_directory: pending_wd.take(),
+                    continue_on_error: std::mem::take(&mut pending_coe),
+                    env: std::mem::take(&mut pending_env),
                 });
             }
             continue;
@@ -106,6 +153,96 @@ pub fn parse_workflow_yaml(fallback_name: &str, yaml: &str) -> ParsedWorkflow {
         name: wf_name,
         steps,
     }
+}
+
+/// Substitute `${{ secrets.NAME }}` expressions using the repository's stored secrets.
+pub fn substitute_secrets(
+    input: &str,
+    secrets: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let mut out = input.to_string();
+    for (k, v) in secrets {
+        out = out.replace(&format!("${{{{ secrets.{k} }}}}"), v);
+        out = out.replace(&format!("${{{{secrets.{k}}}}}"), v);
+    }
+    out
+}
+
+/// Mask all configured secret values as `***` before persisting or displaying Actions logs.
+pub fn redact_secrets(log: &str, secrets: &std::collections::BTreeMap<String, String>) -> String {
+    let mut out = log.to_string();
+    for v in secrets.values() {
+        if !v.is_empty() {
+            out = out.replace(v, "***");
+        }
+    }
+    out
+}
+
+/// Render `GET /settings/secrets` — self-hosted Actions Secrets management (values never echoed).
+pub fn render_secrets_settings(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
+    let store = ForgeStore::load(repo.common_dir());
+    let mut rows = String::new();
+    for name in store.action_secrets.keys() {
+        rows.push_str(&format!(
+            "<tr><td class=\"mono\"><strong>{}</strong></td>\
+             <td class=\"muted\">••••••••</td>\
+             <td style=\"text-align:right\"><form method=\"post\" action=\"/settings/secrets/{}/delete\">\
+               <button class=\"btn\" type=\"submit\">Delete</button></form></td></tr>",
+            html_escape(name),
+            html_escape(name),
+        ));
+    }
+    if rows.is_empty() {
+        rows.push_str(
+            "<tr><td colspan=\"3\" class=\"muted\">No Actions secrets configured yet.</td></tr>",
+        );
+    }
+    let body = format!(
+        "<div class=\"toolbar\"><a href=\"/settings\">← Settings</a> <strong>Actions Secrets</strong></div>\
+         <div class=\"card\"><div class=\"card-header\"><strong>Configured Secrets</strong></div>\
+         <table class=\"tree-table\">{rows}</table></div>\
+         <div class=\"card\"><div class=\"card-header\"><strong>Add / Update Secret</strong></div>\
+         <form class=\"card-body\" method=\"post\" action=\"/settings/secrets\" style=\"display:flex;gap:8px;flex-wrap:wrap\">\
+           <input class=\"input mono\" type=\"text\" name=\"name\" placeholder=\"SECRET_NAME\" required />\
+           <input class=\"input\" type=\"password\" name=\"value\" placeholder=\"Secret value\" required />\
+           <button class=\"btn btn-primary\" type=\"submit\">Save Secret</button>\
+         </form></div>"
+    );
+    render_page(
+        200,
+        ctx,
+        ActiveTab::Settings,
+        &format!("Actions Secrets — {}", ctx.name),
+        &body,
+    )
+}
+
+/// Handle `POST /settings/secrets` — upserts an Actions secret.
+pub fn handle_upsert_secret(repo: &Repository, req: &HttpRequest) -> HttpResponse {
+    let form = parse_form_urlencoded(&req.body);
+    let name = form
+        .get("name")
+        .map(|s| s.trim())
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect::<String>();
+    let value = form.get("value").cloned().unwrap_or_default();
+    if !name.is_empty() && !value.is_empty() {
+        let mut store = ForgeStore::load(repo.common_dir());
+        store.action_secrets.insert(name, value);
+        let _ = store.save(repo.common_dir());
+    }
+    redirect_see_other("/settings/secrets")
+}
+
+/// Handle `POST /settings/secrets/<name>/delete` — removes an Actions secret.
+pub fn handle_delete_secret(repo: &Repository, name: &str) -> HttpResponse {
+    let mut store = ForgeStore::load(repo.common_dir());
+    store.action_secrets.remove(name);
+    let _ = store.save(repo.common_dir());
+    redirect_see_other("/settings/secrets")
 }
 
 fn strip_outer_quotes(s: &str) -> &str {
@@ -523,6 +660,7 @@ pub fn handle_run_workflow(
             map.insert(run_id, cancel.clone());
         }
         let common_dir = repo.common_dir().to_path_buf();
+        let secrets = store.action_secrets.clone();
         std::thread::spawn(move || {
             let mut log = initial_log;
             let mut exit_code = 0i32;
@@ -533,25 +671,56 @@ pub fn handle_run_workflow(
                     break;
                 }
                 log.push_str(&format!("\n=== Step {}: {} ===\n", idx + 1, step.name));
-                match run_shell_step(&step.run, &workdir) {
+                let step_dir = match &step.working_directory {
+                    Some(rel) if !rel.contains("..") => {
+                        let p = workdir.join(rel);
+                        if p.is_dir() { p } else { workdir.clone() }
+                    }
+                    _ => workdir.clone(),
+                };
+                let resolved_cmd = substitute_secrets(&step.run, &secrets);
+                let resolved_env: std::collections::BTreeMap<String, String> = step
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), substitute_secrets(v, &secrets)))
+                    .collect();
+                match run_shell_step_env(&resolved_cmd, &step_dir, &resolved_env) {
                     Ok(out) => {
                         if !out.stdout.is_empty() {
-                            log.push_str(&String::from_utf8_lossy(&out.stdout));
+                            log.push_str(&redact_secrets(
+                                &String::from_utf8_lossy(&out.stdout),
+                                &secrets,
+                            ));
                         }
                         if !out.stderr.is_empty() {
-                            log.push_str(&String::from_utf8_lossy(&out.stderr));
+                            log.push_str(&redact_secrets(
+                                &String::from_utf8_lossy(&out.stderr),
+                                &secrets,
+                            ));
                         }
                         let code = out.status.code().unwrap_or(1);
                         if !out.status.success() {
-                            exit_code = code;
-                            log.push_str(&format!("\n[Step failed with exit code {code}]\n"));
-                            break;
+                            if step.continue_on_error {
+                                log.push_str(&format!(
+                                    "\n[Step exited {code}, continuing due to continue-on-error]\n"
+                                ));
+                            } else {
+                                exit_code = code;
+                                log.push_str(&format!("\n[Step failed with exit code {code}]\n"));
+                                break;
+                            }
                         }
                     }
                     Err(e) => {
-                        exit_code = 127;
-                        log.push_str(&format!("[Failed to execute step: {e}]\n"));
-                        break;
+                        if step.continue_on_error {
+                            log.push_str(&format!(
+                                "[Step error ({e}), continuing due to continue-on-error]\n"
+                            ));
+                        } else {
+                            exit_code = 127;
+                            log.push_str(&format!("[Failed to execute step: {e}]\n"));
+                            break;
+                        }
                     }
                 }
                 // Flush incremental log after each step for live `/stream` polling.
@@ -731,6 +900,14 @@ fn step_timeout_secs() -> u64 {
 }
 
 fn run_shell_step(script: &str, workdir: &Path) -> std::io::Result<std::process::Output> {
+    run_shell_step_env(script, workdir, &std::collections::BTreeMap::new())
+}
+
+fn run_shell_step_env(
+    script: &str,
+    workdir: &Path,
+    env: &std::collections::BTreeMap<String, String>,
+) -> std::io::Result<std::process::Output> {
     use std::io::Read as _;
     use std::process::Stdio;
     let mut cmd = {
@@ -747,6 +924,7 @@ fn run_shell_step(script: &str, workdir: &Path) -> std::io::Result<std::process:
             c
         }
     };
+    cmd.envs(env);
     let mut child = cmd
         .current_dir(workdir)
         .stdout(Stdio::piped())

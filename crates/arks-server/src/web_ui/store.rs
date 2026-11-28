@@ -73,6 +73,8 @@ pub struct ForgeStore {
     pub audit_log: Vec<AuditEntry>,
     #[serde(default)]
     pub action_artifacts: Vec<ActionArtifact>,
+    #[serde(default)]
+    pub action_secrets: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -177,6 +179,8 @@ pub struct UserAccount {
     pub created_at: i64,
     #[serde(default)]
     pub totp_secret_b32: Option<String>,
+    #[serde(default)]
+    pub recovery_codes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

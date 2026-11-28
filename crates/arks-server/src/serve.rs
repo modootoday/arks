@@ -12,10 +12,43 @@ use rustls::ServerConfig;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+static HTTP_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static HTTP_ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+static SERVER_START: OnceLock<Instant> = OnceLock::new();
+
+fn max_http_body_bytes() -> usize {
+    std::env::var("ARKS_HTTP_MAX_BODY_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(64 * 1024 * 1024)
+}
+
+fn max_http_concurrency() -> usize {
+    std::env::var("ARKS_HTTP_MAX_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(128)
+}
+
+struct ActiveConnGuard;
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        HTTP_ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Returns the number of currently active in-flight HTTP requests (for graceful drain).
+#[allow(dead_code)]
+pub fn active_http_connections() -> usize {
+    HTTP_ACTIVE_CONNECTIONS.load(Ordering::Relaxed)
+}
 
 type LoopbackHttp = (
     SocketAddr,
@@ -210,6 +243,21 @@ fn handle_connection(
     git_dir: &Path,
     opts: &ServeHttpOptions,
 ) -> Result<(), ServerError> {
+    let _ = SERVER_START.get_or_init(Instant::now);
+    HTTP_REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    let prev = HTTP_ACTIVE_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
+    let _guard = ActiveConnGuard;
+    if prev >= max_http_concurrency() {
+        let _ = stream.set_nonblocking(false);
+        let resp = HttpResponse {
+            status: 503,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: b"Service Unavailable: max concurrent connections reached\n".to_vec(),
+            www_authenticate: None,
+            extra_headers: vec![("Retry-After".into(), "1".into())],
+        };
+        return write_http_response(&mut stream, &resp);
+    }
     // Listener is nonblocking; accepted sockets may inherit that on Windows.
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
@@ -352,6 +400,52 @@ fn handle_connection_io<S: Read + Write>(
             }
         }
     }
+    if path == "/healthz" || path == "/readyz" {
+        let body = b"{\"status\":\"ok\"}\n";
+        let resp = HttpResponse {
+            status: 200,
+            content_type: "application/json; charset=utf-8".into(),
+            body: body.to_vec(),
+            www_authenticate: None,
+            extra_headers: vec![("Cache-Control".into(), "no-store".into())],
+        };
+        return write_http_response(stream, &resp);
+    }
+    if path == "/metrics" {
+        let total = HTTP_REQUESTS_TOTAL.load(Ordering::Relaxed);
+        let active = HTTP_ACTIVE_CONNECTIONS.load(Ordering::Relaxed);
+        let uptime = SERVER_START.get_or_init(Instant::now).elapsed().as_secs();
+        let metrics = format!(
+            "# HELP arks_http_requests_total Total HTTP requests handled by arks serve.\n\
+             # TYPE arks_http_requests_total counter\n\
+             arks_http_requests_total {total}\n\
+             # HELP arks_http_active_connections Currently active HTTP worker connections.\n\
+             # TYPE arks_http_active_connections gauge\n\
+             arks_http_active_connections {active}\n\
+             # HELP arks_uptime_seconds Server process uptime in seconds.\n\
+             # TYPE arks_uptime_seconds gauge\n\
+             arks_uptime_seconds {uptime}\n"
+        );
+        let resp = HttpResponse {
+            status: 200,
+            content_type: "text/plain; version=0.0.4; charset=utf-8".into(),
+            body: metrics.into_bytes(),
+            www_authenticate: None,
+            extra_headers: vec![("Cache-Control".into(), "no-store".into())],
+        };
+        return write_http_response(stream, &resp);
+    }
+    let max_body = max_http_body_bytes();
+    if content_length > max_body {
+        let resp = HttpResponse {
+            status: 413,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: format!("Payload Too Large (max {max_body} bytes)\n").into_bytes(),
+            www_authenticate: None,
+            extra_headers: Vec::new(),
+        };
+        return write_http_response(stream, &resp);
+    }
     if expect_continue && content_length > 0 {
         stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         stream.flush()?;
@@ -471,21 +565,30 @@ fn handle_connection_io<S: Read + Write>(
             }
         }
     };
+    write_http_response(stream, &resp)
+}
+
+fn write_http_response<S: Write>(stream: &mut S, resp: &HttpResponse) -> Result<(), ServerError> {
     let status_text = match resp.status {
         200 => "OK",
         201 => "Created",
         204 => "No Content",
         207 => "Multi-Status",
         302 => "Found",
+        303 => "See Other",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
         423 => "Locked",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         501 => "Not Implemented",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let mut header = format!(
