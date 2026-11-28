@@ -1,0 +1,22 @@
+{
+  "name": "arks for Git",
+  "short_name": "arks",
+  "start_url": "/arks/",
+  "scope": "/arks/",
+  "display": "standalone",
+  "background_color": "#090d14",
+  "theme_color": "#090d14",
+  "icons": [
+    {
+      "src": "/arks/assets/icons/arks-icon-180.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    },
+    {
+      "src": "/arks/assets/icons/arks-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
