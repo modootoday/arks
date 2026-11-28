@@ -1,0 +1,159 @@
+---
+mt_sheets: [doc]
+layout: default
+---
+{%- comment -%}arks landing layout: full-bleed 100svh WebGL2 cinema hero followed by standard doc sections. CSP-strict, EN-only.{%- endcomment -%}
+{%- include modootoday/config.html -%}
+{%- assign _badges = mt_badges -%}{%- if page.badges == false -%}{%- assign _badges = false -%}{%- endif -%}{%- unless mt_components contains "badge" -%}{%- assign _badges = false -%}{%- endunless -%}
+{%- assign _fig = false -%}{%- if mt_components contains "figure" -%}{%- assign _fig = true -%}{%- endif -%}
+{%- assign _kbd = false -%}{%- if mt_components contains "kbd" -%}{%- assign _kbd = true -%}{%- endif -%}
+{%- capture html %}{% include modootoday/markdown/components.html content=content lang=page.lang badges=_badges figure=_fig kbd=_kbd %}{% endcapture -%}
+
+<section id="arks-hero-stage" aria-label="arks interactive 3D hero" data-audio-base="{{ '/assets/audio/hero/en' | relative_url }}">
+  <canvas id="arks-stage-canvas" aria-label="Interactive 3D visualization of arks parallel Git engine"></canvas>
+  <div class="arks-vignette" aria-hidden="true"></div>
+
+  <button id="arks-telemetry-chip" type="button" title="Jump to next chapter" aria-label="Jump to next chapter">
+    <div class="arks-glass arks-telemetry-inner">
+      <div class="arks-telemetry-left">
+        <span id="arks-status-dot" class="arks-status-dot"></span>
+        <div class="arks-telemetry-text">
+          <div id="arks-telemetry-top" class="arks-mono">CH.01 · INTRO</div>
+          <div id="arks-telemetry-sub" class="arks-mono">Native Rust · Drop-in Git engine</div>
+        </div>
+      </div>
+      <span class="arks-mono arks-telemetry-arrow" aria-hidden="true">→</span>
+    </div>
+  </button>
+
+  <button id="arks-sound-cta" type="button" class="arks-glass" aria-label="Enable Sound and Studio Narration">
+    <span class="arks-pulse-dot" aria-hidden="true"></span>
+    <span>Enable Sound &amp; Narration</span>
+  </button>
+
+  <div id="arks-lock-toast" role="status" aria-live="polite">
+    <div class="arks-lock-card">
+      <div class="arks-mono arks-lock-title">⚠ Git Lock Contention</div>
+      <div class="arks-mono arks-lock-msg">fatal: Unable to create '.git/index.lock': File exists.</div>
+    </div>
+  </div>
+
+  <div id="arks-alias-flash" aria-hidden="true">
+    <div class="arks-alias-card">
+      <div id="arks-flash-logo" class="arks-alias-logo"></div>
+      <div class="arks-mono arks-alias-cmd">$ alias git=arks</div>
+      <div class="arks-mono arks-alias-sub">12 parallel lanes open · Same .git folder on disk</div>
+    </div>
+  </div>
+
+  <div id="arks-arch-stack" aria-hidden="true">
+    <div class="arks-glass arks-arch-card arks-arch-l3">
+      <div class="arks-mono arks-arch-title">LAYER 3 · CLI &amp; SERVER</div>
+      <div class="arks-arch-desc">git &amp; gh commands · background daemon · self-hosted server</div>
+    </div>
+    <div class="arks-glass arks-arch-card arks-arch-l2">
+      <div class="arks-mono arks-arch-title">LAYER 2 · PARALLEL ENGINE</div>
+      <div class="arks-arch-desc">Fine-grained leases · Batched writes · Sharded refs · Shared index</div>
+    </div>
+    <div class="arks-glass arks-arch-card arks-arch-l1">
+      <div class="arks-mono arks-arch-title">LAYER 1 · STANDARD .GIT</div>
+      <div class="arks-arch-desc">Native .git format · Objects · Packs · Refs · SSH/PGP signing</div>
+    </div>
+  </div>
+
+  <div id="arks-subtitle-box" aria-live="polite">
+    <div class="arks-sub-card">
+      <div class="arks-sub-meta">
+        <div class="arks-sub-left">
+          <span id="arks-sub-eq" class="arks-sub-eq" aria-hidden="true">
+            <span></span><span></span><span></span>
+          </span>
+          <span id="arks-sub-tag" class="arks-mono">01 · THE PROBLEM</span>
+        </div>
+        <div class="arks-sub-right">
+          <span class="arks-mono arks-studio-badge">STUDIO · EN-US</span>
+          <span id="arks-sub-cue-idx" class="arks-mono">01/16</span>
+        </div>
+      </div>
+      <div id="arks-sub-text"></div>
+      <div class="arks-sub-track">
+        <div id="arks-sub-bar"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="arks-hero-copy">
+    <div class="arks-mono arks-hero-kicker">arks for Git</div>
+    <h1 id="arks-hero-title">Git built for<br>200 agents at once.</h1>
+    <p id="arks-hero-desc">Keep your existing <code class="arks-mono arks-em-amber">.git</code> folder. Replace <code class="arks-mono">git</code> and <code class="arks-mono">gh</code> with one fast Rust binary.</p>
+    <div class="arks-hero-actions">
+      <button id="arks-copy-alias" type="button" class="arks-glass" aria-label="Copy alias git=arks command">
+        <span class="arks-mono arks-cmd-prompt">$</span>
+        <span class="arks-mono arks-cmd-text">alias git=arks</span>
+        <span id="arks-copy-label" class="arks-mono">Copy</span>
+      </button>
+      <a id="arks-btn-start" href="{{ '/getting-started/' | relative_url }}">Get Started</a>
+      <a class="arks-scroll-cue" href="#arks-doc-content">Docs &amp; Benchmarks ↓</a>
+    </div>
+  </div>
+
+  <div id="arks-director-dock" class="arks-glass" role="toolbar" aria-label="Animation playback controls">
+    <button id="arks-btn-play" type="button" class="arks-pill-btn active" title="Play / Pause (Space)" aria-label="Play or Pause">⏸</button>
+    <span id="arks-time-readout" class="arks-mono">00:00</span>
+    <div id="arks-timeline" role="slider" aria-label="Animation timeline" aria-valuemin="0" aria-valuemax="120" aria-valuenow="0" tabindex="0">
+      <div id="arks-timeline-rail">
+        <div id="arks-timeline-fill"></div>
+        <span class="arks-tick arks-tick-lock" title="CH.04 Lock Wall"></span>
+        <span class="arks-tick arks-tick-alias" title="CH.05 alias git=arks"></span>
+        <span class="arks-tick arks-tick-arch" title="CH.06 Under the Hood"></span>
+      </div>
+    </div>
+    <span class="arks-dock-sep arks-sm-only" aria-hidden="true"></span>
+    <button type="button" class="arks-sm-only arks-pill-btn arks-cam-btn active" data-cam="auto" title="120s Director Cut" aria-label="Auto director camera">Auto</button>
+    <button type="button" class="arks-sm-only arks-pill-btn arks-cam-btn" data-cam="top" title="Top-View" aria-label="Top down camera">&lt;/&gt;</button>
+    <button type="button" class="arks-sm-only arks-pill-btn arks-cam-btn" data-cam="interior" title="3-Deck Interior" aria-label="Interior deck camera">Deck</button>
+    <button type="button" class="arks-sm-only arks-pill-btn arks-cam-btn" data-cam="free" title="Drag to Orbit" aria-label="Free orbit camera">Free</button>
+    <span class="arks-dock-sep" aria-hidden="true"></span>
+    <button id="arks-btn-retro" type="button" class="arks-pill-btn active" title="Toggle 16-Bit Retro or Cinema (R)" aria-label="Toggle 16-Bit or Cinema mode">16-BIT</button>
+    <button id="arks-btn-cc" type="button" class="arks-pill-btn active" title="Toggle Cinema Subtitles (C)" aria-label="Toggle subtitles">CC</button>
+    <button id="arks-btn-audio" type="button" class="arks-pill-btn" title="Web Audio Score and SFX" aria-label="Toggle music and sound effects">🔇</button>
+    <button id="arks-btn-voice" type="button" class="arks-pill-btn" title="Studio Neural Voiceover" aria-label="Toggle studio narration">🗣</button>
+    <button id="arks-btn-record" type="button" class="arks-sm-only arks-pill-btn" title="Record WebM" aria-label="Record WebM video">⏺</button>
+  </div>
+</section>
+
+<div id="arks-qs-modal" class="arks-hidden" role="dialog" aria-modal="true" aria-labelledby="arks-qs-heading">
+  <div class="arks-qs-dialog">
+    <button id="arks-qs-close" type="button" aria-label="Close quickstart">✕</button>
+    <div class="arks-mono arks-qs-kicker">30-SECOND QUICKSTART</div>
+    <h2 id="arks-qs-heading" class="arks-qs-title">Start using arks without changing your repo.</h2>
+    <p class="arks-qs-sub">Your existing .git directory stays 100% standard Git. Roll back anytime with unalias git.</p>
+    <div class="arks-qs-cmds arks-mono">
+      <div class="arks-qs-cmd-row">
+        <code>cargo install --git https://github.com/modootoday/arks</code>
+        <button type="button" class="arks-qs-copy" data-cmd="cargo install --git https://github.com/modootoday/arks">Copy</button>
+      </div>
+      <div class="arks-qs-cmd-row">
+        <code class="is-sky">alias git=arks &amp;&amp; alias gh=arks</code>
+        <button type="button" class="arks-qs-copy" data-cmd="alias git=arks && alias gh=arks">Copy</button>
+      </div>
+    </div>
+    <div class="arks-qs-badges">
+      <span>✓ Same .git on disk</span>
+      <span>✓ Never spawns git/gh</span>
+      <span>✓ Clean-room verified</span>
+    </div>
+    <div class="arks-qs-footer">
+      <a class="arks-qs-link-sec" href="{{ '/getting-started/' | relative_url }}">Full Guide</a>
+      <a class="arks-qs-link-pri" href="https://github.com/modootoday/arks" target="_blank" rel="noreferrer">View on GitHub ↗</a>
+    </div>
+  </div>
+</div>
+
+<div id="arks-doc-content" class="mt-doc-layout mt-toc-off">
+  <div class="mt-doc-main" id="mt-content" tabindex="-1">
+    <article class="mt-doc">
+      {% include modootoday/markdown/sections.html content=html sections=page.sections lang=page.lang filter=page.filter %}
+    </article>
+  </div>
+</div>
