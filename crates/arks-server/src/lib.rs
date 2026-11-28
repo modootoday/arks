@@ -58,6 +58,8 @@ pub use tls::load_server_config;
 pub type ProductTlsServerConfig = std::sync::Arc<rustls::ServerConfig>;
 pub use upload::{upload_advertisement, upload_pack_advertisement, upload_pack_result};
 pub use v2::{handle_v2_request, v2_capability_advertisement, v2_capability_lines};
-pub use web_ui::{WEB_UI_CSP, handle_web_ui, html_escape, web_ui_page_handler};
+pub use web_ui::{
+    WEB_UI_CSP, handle_web_ui, html_escape, web_ui_page_handler, web_ui_page_handler_with_actions,
+};
 #[cfg(test)]
 mod tests;

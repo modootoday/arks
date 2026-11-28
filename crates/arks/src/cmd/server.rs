@@ -1127,6 +1127,10 @@ fn run_serve_http_listener(args: &[String], label: &str) -> CliResult<()> {
     let mut dumb_only = false;
     let mut disable_lfs = false;
     let mut disable_web_ui = false;
+    let mut allow_local_actions = std::env::var("ARKS_SERVE_ALLOW_LOCAL_ACTIONS")
+        .ok()
+        .as_deref()
+        == Some("1");
     let mut gitweb = false;
     let mut basic_auth_cli: Option<String> = None;
     let mut basic_auth_file: Option<PathBuf> = None;
@@ -1148,6 +1152,7 @@ fn run_serve_http_listener(args: &[String], label: &str) -> CliResult<()> {
             "--dumb-only" => dumb_only = true,
             "--no-lfs" => disable_lfs = true,
             "--no-web-ui" => disable_web_ui = true,
+            "--allow-local-actions" => allow_local_actions = true,
             "--gitweb" => gitweb = true,
             "--basic-auth" => {
                 i += 1;
@@ -1241,7 +1246,10 @@ fn run_serve_http_listener(args: &[String], label: &str) -> CliResult<()> {
     let pages = if gitweb {
         Some(crate::cmd::bridge::instaweb::gitweb::page_handler(&git_dir))
     } else if !disable_web_ui {
-        Some(arks_server::web_ui_page_handler(&git_dir))
+        Some(arks_server::web_ui_page_handler_with_actions(
+            &git_dir,
+            allow_local_actions,
+        ))
     } else {
         None
     };
