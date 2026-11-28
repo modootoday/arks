@@ -68,7 +68,7 @@ arks verify-tag v1.0
 ```
 
 > [!NOTE]
-> OpenPGP / X.509 commit signing and `tag -s` / `verify-tag` are claimed via spawned `gpg` / `gpgsm` (clean-room **G38**). Forge signature UX is Impossible — see [Limits](../limits/) and [Git vs arks](../git-vs-arks/).
+> OpenPGP / X.509 commit signing and `tag -s` / `verify-tag` are clean-room verified via spawned `gpg` / `gpgsm`. Hosted forge signature verification UX is out of scope — see [Limits](../limits/) and [Git vs arks](../git-vs-arks/).
 
 ## Self-host and forge client (Partial)
 

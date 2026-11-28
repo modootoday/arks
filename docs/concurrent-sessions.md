@@ -57,7 +57,7 @@ Live forge functional journeys are claimed only with receipts; harnesses that ne
 
 ### Timing bars
 
-Full journey allow-list ≤0.8× is measured (**19/19** on the latest sole G19 remasure). Aggressive ≤0.5× is **Claimed(partial)** (REVERT Claimed; alias process-tax stays honest `aggressive_na` — no thrash remasure). Charts: [Performance](../performance/).
+All **19/19** measured clean-room journeys meet the ≤0.8× wall-clock target on the latest Docker clean-room measurement. Stricter ≤0.5× targets remain partial where shell-alias process overhead applies. Charts and receipts: [Performance](../performance/).
 
 
 ### Index sidecar
