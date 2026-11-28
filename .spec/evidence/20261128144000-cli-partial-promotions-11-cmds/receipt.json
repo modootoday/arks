@@ -1,0 +1,30 @@
+{
+  "gate": "cli-partial-promotions-11-cmds",
+  "venue": "docker arks-verify-m1:0.1.0 (in_docker=true)",
+  "git": "git version 2.39.5",
+  "corpus": "verify/fixtures/cli-flag-corpus/family-v020-promotions.txt",
+  "lines": 31,
+  "same": 31,
+  "diff": 0,
+  "promoted_commands": [
+    "env--helper",
+    "fast-import",
+    "index-pack",
+    "maintenance",
+    "subtree",
+    "credential",
+    "pack-redundant",
+    "http-fetch",
+    "http-push",
+    "shell",
+    "bisect--helper"
+  ],
+  "survey_delta": {
+    "verified_before": 128,
+    "verified_after": 139,
+    "partial_before": 36,
+    "partial_after": 25
+  },
+  "result": "PASS",
+  "timestamp": "2026-11-28T14:40:00Z"
+}
