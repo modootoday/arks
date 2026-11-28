@@ -1,0 +1,305 @@
+//! Pure-Rust Git object-store PR merge strategies (Fast-Forward, Squash, 3-Way Merge Commit)
+//! and safe branch deletion for `arks serve` interactive Forge.
+
+use super::load_commit;
+use super::store::now_unix;
+use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
+use arks_oid::Oid;
+use arks_refs::RefTarget;
+use arks_repo::{Repository, commit_tree_map, merge_base_oid};
+use arks_store::ObjectStore;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeStrategy {
+    FastForward,
+    Squash,
+    MergeCommit,
+}
+
+impl MergeStrategy {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "squash" => Self::Squash,
+            "merge" | "merge-commit" => Self::MergeCommit,
+            _ => Self::FastForward,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum MergeError {
+    NotFound(String),
+    NonFastForward,
+    Conflict(Vec<String>),
+    Failed(String),
+}
+
+pub fn is_ancestor(repo: &Repository, ancestor: &Oid, tip: &Oid) -> bool {
+    if ancestor == tip {
+        return true;
+    }
+    let mut visited = HashSet::new();
+    let mut stack = vec![*tip];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        if cur == *ancestor {
+            return true;
+        }
+        if let Some(c) = load_commit(repo, &cur) {
+            for p in c.parents {
+                stack.push(p);
+            }
+        }
+    }
+    false
+}
+
+/// Perform a clean file-level 3-way tree merge between `base_oid` and `head_oid`,
+/// writing any newly created Git tree objects into `repo`'s object store.
+/// Fails closed with `MergeError::Conflict` if any path was modified differently on both sides.
+fn build_merged_tree(
+    repo: &mut Repository,
+    base_oid: &Oid,
+    head_oid: &Oid,
+) -> Result<Oid, MergeError> {
+    if is_ancestor(repo, base_oid, head_oid) {
+        let head_commit = load_commit(repo, head_oid)
+            .ok_or_else(|| MergeError::Failed("Unable to decode head commit".into()))?;
+        return Ok(head_commit.tree);
+    }
+
+    let ancestor_oid = merge_base_oid(repo, base_oid, head_oid)
+        .map_err(|e| MergeError::Failed(format!("merge-base error: {e}")))?;
+
+    let anc_map = match ancestor_oid {
+        Some(a) => commit_tree_map(repo, &a)
+            .map_err(|e| MergeError::Failed(format!("ancestor tree error: {e}")))?,
+        None => std::collections::HashMap::new(),
+    };
+    let base_map = commit_tree_map(repo, base_oid)
+        .map_err(|e| MergeError::Failed(format!("base tree error: {e}")))?;
+    let head_map = commit_tree_map(repo, head_oid)
+        .map_err(|e| MergeError::Failed(format!("head tree error: {e}")))?;
+
+    let mut all_paths: BTreeSet<&String> = BTreeSet::new();
+    all_paths.extend(anc_map.keys());
+    all_paths.extend(base_map.keys());
+    all_paths.extend(head_map.keys());
+
+    let mut merged: BTreeMap<String, (TreeMode, Oid)> = BTreeMap::new();
+    let mut conflicts: Vec<String> = Vec::new();
+
+    for path in all_paths {
+        let a = anc_map.get(path);
+        let b = base_map.get(path);
+        let h = head_map.get(path);
+        if b == h {
+            if let Some(oid) = b {
+                merged.insert(path.clone(), (TreeMode::File, *oid));
+            }
+        } else if b == a {
+            if let Some(oid) = h {
+                merged.insert(path.clone(), (TreeMode::File, *oid));
+            }
+        } else if h == a {
+            if let Some(oid) = b {
+                merged.insert(path.clone(), (TreeMode::File, *oid));
+            }
+        } else {
+            conflicts.push(path.clone());
+        }
+    }
+
+    if !conflicts.is_empty() {
+        return Err(MergeError::Conflict(conflicts));
+    }
+
+    write_nested_tree(repo, &merged)
+}
+
+#[derive(Default)]
+struct DirNode {
+    files: BTreeMap<String, (TreeMode, Oid)>,
+    dirs: BTreeMap<String, DirNode>,
+}
+
+impl DirNode {
+    fn insert(&mut self, parts: &[&str], mode: TreeMode, oid: Oid) {
+        if parts.len() == 1 {
+            self.files.insert(parts[0].to_string(), (mode, oid));
+        } else if let Some((first, rest)) = parts.split_first() {
+            self.dirs
+                .entry((*first).to_string())
+                .or_default()
+                .insert(rest, mode, oid);
+        }
+    }
+
+    fn write(self, repo: &mut Repository) -> Result<Oid, MergeError> {
+        let mut entries = Vec::with_capacity(self.files.len() + self.dirs.len());
+        for (name, (mode, oid)) in self.files {
+            entries.push(TreeEntry { mode, name, oid });
+        }
+        for (name, child) in self.dirs {
+            let sub_oid = child.write(repo)?;
+            entries.push(TreeEntry {
+                mode: TreeMode::Tree,
+                name,
+                oid: sub_oid,
+            });
+        }
+        let tree =
+            Tree::new(entries).map_err(|e| MergeError::Failed(format!("tree sort error: {e}")))?;
+        let bytes = tree
+            .encode()
+            .map_err(|e| MergeError::Failed(format!("tree encode error: {e}")))?;
+        let fmt = repo.object_format();
+        let raw = RawObject {
+            kind: ObjectKind::Tree,
+            payload: bytes,
+        };
+        repo.store_mut()
+            .put(fmt, &raw)
+            .map_err(|e| MergeError::Failed(format!("tree write error: {e}")))
+    }
+}
+
+fn write_nested_tree(
+    repo: &mut Repository,
+    files: &BTreeMap<String, (TreeMode, Oid)>,
+) -> Result<Oid, MergeError> {
+    let mut root = DirNode::default();
+    for (path, (mode, oid)) in files {
+        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if !parts.is_empty() {
+            root.insert(&parts, *mode, *oid);
+        }
+    }
+    root.write(repo)
+}
+
+/// Execute a PR merge into `refs/heads/<default_branch>` with atomic CAS ref update.
+pub fn execute_pr_merge(
+    repo: &mut Repository,
+    default_branch: &str,
+    head_branch: &str,
+    strategy: MergeStrategy,
+    custom_message: Option<&str>,
+) -> Result<Oid, MergeError> {
+    if head_branch == default_branch {
+        return Err(MergeError::Failed(
+            "Cannot merge default branch into itself.".into(),
+        ));
+    }
+    let target_ref = format!("refs/heads/{default_branch}");
+    let head_ref = format!("refs/heads/{head_branch}");
+    let base_oid = repo
+        .refs()
+        .resolve(&target_ref)
+        .map_err(|_| MergeError::NotFound(format!("Base branch '{default_branch}' not found")))?;
+    let head_oid = repo
+        .refs()
+        .resolve(&head_ref)
+        .map_err(|_| MergeError::NotFound(format!("Head branch '{head_branch}' not found")))?;
+
+    if base_oid == head_oid {
+        return Ok(base_oid);
+    }
+
+    let new_oid = match strategy {
+        MergeStrategy::FastForward => {
+            if !is_ancestor(repo, &base_oid, &head_oid) {
+                return Err(MergeError::NonFastForward);
+            }
+            head_oid
+        }
+        MergeStrategy::Squash | MergeStrategy::MergeCommit => {
+            let merged_tree = build_merged_tree(repo, &base_oid, &head_oid)?;
+            let head_commit = load_commit(repo, &head_oid)
+                .ok_or_else(|| MergeError::Failed("Unable to decode head commit".into()))?;
+            let now = now_unix();
+            let committer = Signature {
+                name: "arks-forge".into(),
+                email: "forge@example.com".into(),
+                timestamp: now,
+                timezone: "+0000".into(),
+            };
+            let author = head_commit.author.clone();
+            let default_msg = match strategy {
+                MergeStrategy::Squash => format!(
+                    "Squash merge branch '{head_branch}' into {default_branch}\n\n{}",
+                    head_commit.message.trim()
+                ),
+                MergeStrategy::MergeCommit => {
+                    format!("Merge branch '{head_branch}' into {default_branch}\n")
+                }
+                MergeStrategy::FastForward => unreachable!(),
+            };
+            let msg = custom_message
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("{s}\n"))
+                .unwrap_or(default_msg);
+            let parents = match strategy {
+                MergeStrategy::Squash => vec![base_oid],
+                MergeStrategy::MergeCommit => vec![base_oid, head_oid],
+                MergeStrategy::FastForward => unreachable!(),
+            };
+            let commit = Commit {
+                tree: merged_tree,
+                parents,
+                author,
+                committer,
+                gpgsig: None,
+                message: msg,
+            };
+            let bytes = commit
+                .encode()
+                .map_err(|e| MergeError::Failed(format!("commit encode error: {e}")))?;
+            let fmt = repo.object_format();
+            let raw = RawObject {
+                kind: ObjectKind::Commit,
+                payload: bytes,
+            };
+            repo.store_mut()
+                .put(fmt, &raw)
+                .map_err(|e| MergeError::Failed(format!("commit write error: {e}")))?
+        }
+    };
+
+    repo.refs_mut()
+        .update(&target_ref, &new_oid, Some(&base_oid))
+        .map_err(|e| MergeError::Failed(format!("CAS ref update failed: {e}")))?;
+    Ok(new_oid)
+}
+
+/// Safely delete a non-default, non-HEAD branch (`refs/heads/<branch>`).
+pub fn delete_branch(
+    repo: &mut Repository,
+    default_branch: &str,
+    branch: &str,
+) -> Result<(), MergeError> {
+    if branch == default_branch {
+        return Err(MergeError::Failed(
+            "Cannot delete the repository default branch.".into(),
+        ));
+    }
+    let full_ref = format!("refs/heads/{branch}");
+    if let Ok(RefTarget::Symbolic(sym)) = repo.head_target() {
+        if sym == full_ref {
+            return Err(MergeError::Failed(
+                "Cannot delete the branch currently referenced by HEAD.".into(),
+            ));
+        }
+    }
+    let oid = repo
+        .refs()
+        .resolve(&full_ref)
+        .map_err(|_| MergeError::NotFound(format!("Branch '{branch}' not found")))?;
+    repo.refs_mut()
+        .delete(&full_ref, Some(&oid))
+        .map_err(|e| MergeError::Failed(format!("Failed to delete branch: {e}")))
+}

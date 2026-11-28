@@ -355,3 +355,151 @@ fn serve_interactive_forge_issues_comments_and_pr_fast_forward_merge() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 }
+
+#[test]
+fn serve_phase3_projects_wiki_issue_filters_and_3way_squash_merge() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    ok(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("base.txt"), "base\n").unwrap();
+    ok(&repo, &["add", "base.txt"]);
+    ok(&repo, &["commit", "-m", "root commit"]);
+
+    // Diverged feature branch `feat/squash` modifies a disjoint file `squash.txt`.
+    ok(&repo, &["checkout", "-b", "feat/squash"]);
+    fs::write(repo.join("squash.txt"), "from squash branch\n").unwrap();
+    ok(&repo, &["add", "squash.txt"]);
+    ok(&repo, &["commit", "-m", "squash commit 1"]);
+    fs::write(repo.join("squash.txt"), "from squash branch v2\n").unwrap();
+    ok(&repo, &["add", "squash.txt"]);
+    ok(&repo, &["commit", "-m", "squash commit 2"]);
+
+    // Conflicting branch `feat/conflict` modifies `base.txt`.
+    ok(&repo, &["checkout", "main"]);
+    ok(&repo, &["checkout", "-b", "feat/conflict"]);
+    fs::write(repo.join("base.txt"), "conflict from branch\n").unwrap();
+    ok(&repo, &["add", "base.txt"]);
+    ok(&repo, &["commit", "-m", "conflicting edit"]);
+
+    // Advance `main` on `base.txt` and `main_only.txt` so both branches are diverged.
+    ok(&repo, &["checkout", "main"]);
+    fs::write(repo.join("base.txt"), "edited on main\n").unwrap();
+    fs::write(repo.join("main_only.txt"), "main only\n").unwrap();
+    ok(&repo, &["add", "base.txt", "main_only.txt"]);
+    ok(&repo, &["commit", "-m", "advance main"]);
+
+    let git_dir = repo.join(".git");
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(web_ui_page_handler(&git_dir)),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Issues with labels, assignee, filtering, and metadata update.
+    let (st, _, _) = http_post(
+        addr,
+        "/issues",
+        "title=Alpha+Bug&author=alice&labels=bug%2Curgent&assignee=bob&body=crash",
+    );
+    assert_eq!(st, 303);
+    let (st, _, _) = http_post(
+        addr,
+        "/issues",
+        "title=Docs+Polish&author=carol&labels=docs&body=typos",
+    );
+    assert_eq!(st, 303);
+    let (st_flt, _, body_flt) = http_get(addr, "/issues?label=bug&q=alpha");
+    assert_eq!(st_flt, 200);
+    assert!(body_flt.contains("Alpha Bug"));
+    assert!(body_flt.contains("@bob"));
+    assert!(!body_flt.contains("Docs Polish"));
+
+    let (st_meta, _, _) = http_post(
+        addr,
+        "/issues/2/meta",
+        "labels=docs%2Cgood-first&assignee=dave",
+    );
+    assert_eq!(st_meta, 303);
+    let (_, _, body_i2) = http_get(addr, "/issues/2");
+    assert!(body_i2.contains("good-first"));
+    assert!(body_i2.contains("@dave"));
+
+    // 2. Diverged PR: FF refused (409), 3-way conflict refused (409), Squash merge succeeds (303)!
+    let (st_ff, _, _) = http_post(addr, "/pulls/feat/squash/merge", "strategy=ff");
+    assert_eq!(st_ff, 409, "diverged branch must refuse fast-forward");
+
+    let (st_conf, _, body_conf) = http_post(addr, "/pulls/feat/conflict/merge", "strategy=squash");
+    assert_eq!(st_conf, 409, "conflicting branch must fail closed with 409");
+    assert!(body_conf.contains("base.txt"));
+
+    let (st_sq, _, _) = http_post(addr, "/pulls/feat/squash/merge", "strategy=squash");
+    assert_eq!(st_sq, 303);
+    let merged_tree_files = ok(&repo, &["ls-tree", "--name-only", "refs/heads/main"]);
+    assert!(merged_tree_files.contains("squash.txt"));
+    assert!(merged_tree_files.contains("main_only.txt"));
+
+    // 3. Delete merged feature branch (303), refuse deleting default branch `main` (409).
+    let (st_del, _, _) = http_post(addr, "/pulls/feat/squash/delete-branch", "");
+    assert_eq!(st_del, 303);
+    let branches = ok(&repo, &["branch"]);
+    assert!(!branches.contains("feat/squash"));
+
+    let (st_del_main, _, _) = http_post(addr, "/pulls/main/delete-branch", "");
+    assert_eq!(st_del_main, 409, "must refuse deleting default branch");
+
+    // 4. Projects Kanban Board CRUD (create -> move -> delete).
+    let (st_card, _, _) = http_post(
+        addr,
+        "/projects/cards",
+        "title=Ship+Kanban&column=backlog&issue_id=1&assignee=alice",
+    );
+    assert_eq!(st_card, 303);
+    let (st_proj, _, body_proj) = http_get(addr, "/projects");
+    assert_eq!(st_proj, 200);
+    assert!(body_proj.contains("Ship Kanban"));
+    assert!(body_proj.contains("#1"));
+    assert!(body_proj.contains("@alice"));
+
+    let (st_mv, _, _) = http_post(addr, "/projects/cards/1/move", "column=in_progress");
+    assert_eq!(st_mv, 303);
+    let (st_dc, _, _) = http_post(addr, "/projects/cards/1/delete", "");
+    assert_eq!(st_dc, 303);
+    let (_, _, body_proj2) = http_get(addr, "/projects");
+    assert!(!body_proj2.contains("Ship Kanban"));
+
+    // 5. Wiki CRUD with safe Markdown + XSS escaping.
+    let (st_wk, hdr_wk, _) = http_post(
+        addr,
+        "/wiki",
+        "title=Architecture+Guide&author=alice&body=%23+Overview%0A%0A%3Cscript%3Ealert(1)%3C%2Fscript%3E",
+    );
+    assert_eq!(st_wk, 303);
+    assert!(hdr_wk.contains("Location: /wiki/architecture-guide"));
+    let (st_wkp, _, body_wkp) = http_get(addr, "/wiki/architecture-guide");
+    assert_eq!(st_wkp, 200);
+    assert!(body_wkp.contains("<h1>Overview</h1>"));
+    assert!(!body_wkp.contains("<script>alert(1)</script>"));
+
+    let (st_wke, _, _) = http_post(
+        addr,
+        "/wiki/architecture-guide",
+        "title=Architecture+v2&author=bob&body=%23+Updated",
+    );
+    assert_eq!(st_wke, 303);
+    let (_, _, body_wkp2) = http_get(addr, "/wiki/architecture-guide");
+    assert!(body_wkp2.contains("Architecture v2"));
+    assert!(body_wkp2.contains("<h1>Updated</h1>"));
+
+    let (st_wkd, _, _) = http_post(addr, "/wiki/architecture-guide/delete", "");
+    assert_eq!(st_wkd, 303);
+    let (st_wk404, _, _) = http_get(addr, "/wiki/architecture-guide");
+    assert_eq!(st_wk404, 404);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}
