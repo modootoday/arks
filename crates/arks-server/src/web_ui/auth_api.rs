@@ -99,9 +99,52 @@ pub fn enforce_write_rbac(
     store: &ForgeStore,
     req: &HttpRequest,
 ) -> Result<Option<String>, HttpResponse> {
+    // Cross-site POST CSRF protection: if browser sends `Origin`, its authority MUST match `Host`.
+    if let (Some(origin), Some(host)) = (req.origin.as_deref(), req.host.as_deref()) {
+        let origin_host = origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+            .unwrap_or(origin)
+            .split('/')
+            .next()
+            .unwrap_or("");
+        if !origin_host.eq_ignore_ascii_case(host.trim()) {
+            return Err(HttpResponse {
+                status: 403,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: b"Forbidden: cross-origin POST rejected (CSRF Origin mismatch).\n".to_vec(),
+                www_authenticate: None,
+                extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+            });
+        }
+    }
+
     if store.users.is_empty() {
         return Ok(None);
     }
+
+    // If a session cookie is active and the form includes `_csrf`, verify exact match.
+    let sid = req.cookie.as_deref().and_then(|raw| {
+        raw.split(';')
+            .find_map(|p| p.trim().strip_prefix("arks_session="))
+    });
+    if let Some(sid) = sid {
+        if let Some(sess) = store.sessions.iter().find(|s| s.token == sid) {
+            let form = parse_form_urlencoded(&req.body);
+            if let Some(provided) = form.get("_csrf") {
+                if provided != &sess.csrf_token {
+                    return Err(HttpResponse {
+                        status: 403,
+                        content_type: "text/plain; charset=utf-8".into(),
+                        body: b"Forbidden: invalid CSRF token.\n".to_vec(),
+                        www_authenticate: None,
+                        extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+                    });
+                }
+            }
+        }
+    }
+
     match resolve_actor(store, req) {
         Some((user, role)) if role == "admin" || role == "maintainer" => Ok(Some(user)),
         Some((_, role)) => Err(HttpResponse {

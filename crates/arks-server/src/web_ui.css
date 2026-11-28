@@ -254,3 +254,14 @@ details.popover > summary::-webkit-details-marker { display: none; }
 [data-theme="dark"] .d2h-ins { background: var(--green-bg); border-color: rgba(63, 185, 80, 0.3); }
 [data-theme="dark"] .d2h-del { background: var(--red-bg); border-color: rgba(248, 81, 73, 0.3); }
 [data-theme="dark"] .d2h-file-list-wrapper { background: var(--surface); border-color: var(--border); color: var(--fg); }
+
+/* Responsive narrow viewport navigation & layout */
+@media (max-width: 768px) {
+  .head-bar { flex-direction: column; align-items: flex-start; gap: 8px; }
+  .head-actions { flex-wrap: wrap; width: 100%; }
+  .tabs { overflow-x: auto; -webkit-overflow-scrolling: touch; flex-wrap: nowrap; scrollbar-width: none; }
+  .tabs a { white-space: nowrap; flex-shrink: 0; }
+  .layout-side, .diff-split-grid { grid-template-columns: 1fr; }
+  .diff-split-grid > div:first-child { border-right: 0; border-bottom: 1px solid var(--border); }
+}
+
