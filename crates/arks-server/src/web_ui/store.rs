@@ -57,6 +57,19 @@ pub struct ForgeStore {
     pub webhook_deliveries: Vec<WebhookDelivery>,
     #[serde(default)]
     pub branch_rules: Vec<BranchRule>,
+    #[serde(default)]
+    pub pr_reviews: Vec<PrReviewVerdict>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PrReviewVerdict {
+    pub id: u64,
+    pub branch: String,
+    pub author: String,
+    /// `"approved"` | `"changes_requested"` | `"commented"`
+    pub state: String,
+    pub body: String,
+    pub created_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -248,6 +261,8 @@ pub struct BranchRule {
     pub block_force_push: bool,
     #[serde(default)]
     pub block_delete: bool,
+    #[serde(default)]
+    pub required_reviews: u32,
 }
 
 fn store_path(git_dir: &Path) -> PathBuf {

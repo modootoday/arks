@@ -188,6 +188,11 @@ pub fn handle_multi_repo(
         || rest.starts_with("/objects/")
         || rest == "/HEAD"
     {
+        let is_write = rest.contains("/git-receive-pack")
+            || (rest.contains("/info/refs") && sub_req.query.contains("git-receive-pack"));
+        if let Err(denied) = super::auth_api::check_git_http_auth(&git_dir, &sub_req, is_write) {
+            return Some(denied);
+        }
         let Ok(mut repo) = Repository::open(&git_dir) else {
             return Some(HttpResponse {
                 status: 500,
@@ -209,7 +214,76 @@ pub fn handle_multi_repo(
         };
     }
 
+    let prefix = format!("/{}", repo_seg.trim_end_matches(".git"));
     handle_web_ui_with_actions(&git_dir, &sub_req, allow_local_actions)
+        .map(|resp| rewrite_response_for_repo_prefix(resp, &prefix))
+}
+
+/// Rewrite root-relative links, forms, HTMX attributes, and `Location` redirects so every
+/// intra-repository navigation stays scoped under `/<repo>/...` while root static assets
+/// (`/style.css`, `/assets/*`, `/favicon.svg`) stay shared at `/`.
+pub(crate) fn rewrite_response_for_repo_prefix(
+    mut resp: HttpResponse,
+    prefix: &str,
+) -> HttpResponse {
+    for (k, v) in &mut resp.extra_headers {
+        if k.eq_ignore_ascii_case("location") {
+            *v = rewrite_repo_prefix_location(v, prefix);
+        }
+    }
+    if resp.content_type.starts_with("text/html") {
+        if let Ok(html) = String::from_utf8(resp.body.clone()) {
+            resp.body = rewrite_repo_prefix_html(&html, prefix).into_bytes();
+        }
+    }
+    resp
+}
+
+fn is_shared_root_asset(path: &str) -> bool {
+    path == "/style.css"
+        || path == "/favicon.svg"
+        || path.starts_with("/assets/")
+        || path.starts_with("//")
+}
+
+pub(crate) fn rewrite_repo_prefix_location(loc: &str, prefix: &str) -> String {
+    if !loc.starts_with('/')
+        || is_shared_root_asset(loc)
+        || loc.starts_with(&format!("{prefix}/"))
+        || loc == prefix
+    {
+        return loc.to_string();
+    }
+    format!("{prefix}{loc}")
+}
+
+pub(crate) fn rewrite_repo_prefix_html(html: &str, prefix: &str) -> String {
+    let mut out = html.to_string();
+    for attr in ["href=\"/", "action=\"/", "hx-get=\"/", "hx-post=\"/"] {
+        let mut rebuilt = String::with_capacity(out.len() + 256);
+        let mut rest = out.as_str();
+        while let Some(pos) = rest.find(attr) {
+            rebuilt.push_str(&rest[..pos]);
+            let after_quote = &rest[pos + attr.len() - 1..]; // starts with '/'
+            let end_quote = after_quote.find('"').unwrap_or(after_quote.len());
+            let target = &after_quote[..end_quote];
+            let attr_prefix = &attr[..attr.len() - 1]; // e.g. `href="`
+            rebuilt.push_str(attr_prefix);
+            if is_shared_root_asset(target)
+                || target == prefix
+                || target.starts_with(&format!("{prefix}/"))
+            {
+                rebuilt.push_str(target);
+            } else {
+                rebuilt.push_str(prefix);
+                rebuilt.push_str(target);
+            }
+            rest = &after_quote[end_quote..];
+        }
+        rebuilt.push_str(rest);
+        out = rebuilt;
+    }
+    out
 }
 
 fn render_dashboard(root: &Path, host: &str) -> HttpResponse {

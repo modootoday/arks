@@ -174,6 +174,14 @@ pub fn handle_create_issue(
             ),
         );
     }
+    super::forge_extras::dispatch_webhook_event(
+        repo.common_dir(),
+        "issues",
+        &format!(
+            "{{\"event\":\"issues\",\"action\":\"opened\",\"id\":{id},\"title\":\"{}\"}}",
+            title.replace('"', "")
+        ),
+    );
     redirect_see_other(&format!("/issues/{id}"))
 }
 
@@ -497,14 +505,61 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
         ));
     }
 
+    let (approved_cnt, changes_cnt) = super::forge_extras::pr_approval_summary(&store, branch);
+    let required_cnt =
+        super::forge_extras::required_reviews_for_branch(&store, &ctx.default_branch);
+    let review_badge = if changes_cnt > 0 {
+        format!(
+            "<span class=\"badge\" style=\"color:var(--red)\">{changes_cnt} Changes Requested</span>"
+        )
+    } else if approved_cnt > 0 {
+        format!("<span class=\"badge badge-green\">{approved_cnt} Approved</span>")
+    } else {
+        "<span class=\"badge\">Review Pending</span>".to_string()
+    };
+    let req_note = if required_cnt > 0 {
+        format!(" <span class=\"muted\">(requires {required_cnt} approval(s))</span>")
+    } else {
+        String::new()
+    };
+    let mut verdicts_html = String::new();
+    for rv in store.pr_reviews.iter().filter(|r| r.branch == branch) {
+        let v_badge = match rv.state.as_str() {
+            "approved" => "<span class=\"badge badge-green\">Approved</span>",
+            "changes_requested" => {
+                "<span class=\"badge\" style=\"color:var(--red)\">Changes Requested</span>"
+            }
+            _ => "<span class=\"badge\">Commented</span>",
+        };
+        verdicts_html.push_str(&format!(
+            "<div class=\"card\"><div class=\"card-header\">\
+             <span><strong>{}</strong> {v_badge} <span class=\"muted\">{}</span></span></div>\
+             <div class=\"card-body\">{}</div></div>",
+            html_escape(&rv.author),
+            html_escape(&format_timestamp(rv.created_at)),
+            html_escape(&rv.body)
+        ));
+    }
+
     let diff_html = render_diff_between_commits(repo, base_oid, head_oid);
     let body = format!(
         "<div class=\"toolbar\">\
            <div class=\"toolbar-group\"><a href=\"/pulls\">← Pull Requests</a> \
-           <strong>{} ← {escaped_branch}</strong></div>\
+           <strong>{} ← {escaped_branch}</strong> {review_badge}{req_note}</div>\
            {merge_widget}</div>\
          {diff_html}\
          {inline_html}\
+         <div class=\"card\"><div class=\"card-header\"><strong>Submit Review Verdict</strong></div>\
+         <form class=\"card-body\" method=\"post\" action=\"/pulls/{escaped_branch}/review\" style=\"display:flex;flex-direction:column;gap:8px\">\
+           <textarea class=\"input\" name=\"body\" rows=\"2\" placeholder=\"Review summary (optional)...\"></textarea>\
+           <div style=\"display:flex;gap:8px;flex-wrap:wrap\">\
+             <input class=\"input\" type=\"text\" name=\"author\" placeholder=\"Reviewer (default: signed-in user)\" />\
+             <button class=\"btn btn-primary\" type=\"submit\" name=\"state\" value=\"approved\">Approve</button>\
+             <button class=\"btn\" type=\"submit\" name=\"state\" value=\"changes_requested\">Request Changes</button>\
+             <button class=\"btn\" type=\"submit\" name=\"state\" value=\"commented\">Comment</button>\
+           </div>\
+         </form></div>\
+         {verdicts_html}\
          <div class=\"card\"><div class=\"card-header\"><strong>Add Inline Line Review Comment</strong></div>\
          <form class=\"card-body\" method=\"post\" action=\"/pulls/{escaped_branch}/inline-comment\" style=\"display:flex;gap:8px;flex-wrap:wrap\">\
            <input class=\"input\" type=\"text\" name=\"path\" placeholder=\"File path (e.g. src/lib.rs)\" required style=\"flex:2\" />\
@@ -557,6 +612,26 @@ pub fn handle_pr_merge(
     branch: &str,
     req: &HttpRequest,
 ) -> HttpResponse {
+    let store = ForgeStore::load(repo.common_dir());
+    let required = super::forge_extras::required_reviews_for_branch(&store, &ctx.default_branch);
+    let (approved, changes_requested) = super::forge_extras::pr_approval_summary(&store, branch);
+    if required > 0 && ((approved as u32) < required || changes_requested > 0) {
+        return render_page(
+            409,
+            ctx,
+            ActiveTab::Pulls,
+            "Branch protection rule",
+            &format!(
+                "<div class=\"card\"><div class=\"card-header\"><strong>Merge Blocked by Branch Protection</strong></div>\
+                 <div class=\"card-body\">Target branch <code>{}</code> requires at least <strong>{}</strong> approval(s) with 0 changes requested (current: {} approved, {} changes requested).</div></div>",
+                html_escape(&ctx.default_branch),
+                required,
+                approved,
+                changes_requested,
+            ),
+        );
+    }
+
     let form = parse_form_urlencoded(&req.body);
     let strategy = form
         .get("strategy")
@@ -565,7 +640,18 @@ pub fn handle_pr_merge(
     let custom_message = form.get("message").map(String::as_str);
 
     match execute_pr_merge(repo, &ctx.default_branch, branch, strategy, custom_message) {
-        Ok(_) => redirect_see_other(&format!("/pulls/{branch}")),
+        Ok(_) => {
+            super::forge_extras::dispatch_webhook_event(
+                repo.common_dir(),
+                "pull_request",
+                &format!(
+                    "{{\"event\":\"pull_request\",\"action\":\"merged\",\"branch\":\"{}\",\"base\":\"{}\"}}",
+                    branch.replace('"', ""),
+                    ctx.default_branch.replace('"', ""),
+                ),
+            );
+            redirect_see_other(&format!("/pulls/{branch}"))
+        }
         Err(MergeError::NotFound(msg)) => render_page(
             404,
             ctx,
