@@ -175,6 +175,9 @@ fn migrate_to_reftable(dry_run: bool) -> CliResult<()> {
     write_reftable_stubs(&common)?;
     set_repo_ref_storage_config(&common, "reftable")?;
     println!("migrated {count} refs from files to reftable");
+    eprintln!(
+        "note: reftable requires Git >= 2.45; run `arks refs migrate --ref-format=files` to revert for older clients"
+    );
     Ok(())
 }
 

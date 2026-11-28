@@ -15,6 +15,7 @@
 pub mod device_flow;
 mod forge;
 mod http_min;
+pub mod jq;
 mod key_formats;
 mod leaves;
 mod local_tls_smoke;
