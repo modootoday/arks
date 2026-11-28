@@ -195,6 +195,8 @@ pub use plumbing::{
     cmd_pack_objects, cmd_read_tree, cmd_show_ref, cmd_symbolic_ref, cmd_update_index,
     cmd_write_tree,
 };
+mod onboarding;
+pub use onboarding::{cmd_completion, cmd_doctor, cmd_shim};
 pub use pull::cmd_pull;
 pub use push::cmd_push;
 pub use range_diff::cmd_range_diff;

@@ -1876,38 +1876,35 @@ fn resolve_git_dir(dir: &std::path::Path) -> CliResult<PathBuf> {
 fn print_serve_help() {
     print!(
         "\
-arks serve — self-host umbrella (HTTP + SSH + forge API; Wave Sv / M11+M25)
+arks serve — self-hosted Git server, LFS endpoint, forge API, and embedded Web UI
 
 Usage:
-  arks serve [--no-http] [--no-ssh] [--no-forge] [--listen ADDR|--listen=ADDR]
-             [--forge-listen ADDR] [--forge-data DIR]
-             [--dumb-only] [--basic-auth user:pass] [--basic-auth-file PATH] <directory>
+  arks serve [options] <directory>
   arks serve config show|set|path|validate|sync …
   arks serve ssh-smoke [--listen HOST:PORT] [--git-pack]
 
-Default: HTTP + SSH + forge enabled. Opt out with --no-http / --no-ssh / --no-forge
-(preferred over redundant enable flags). Disabling all three is an error.
+Options:
+  --listen ADDR              HTTP/HTTPS bind address (default: 127.0.0.1:8080)
+  --no-http                  Disable HTTP/HTTPS listener
+  --no-ssh                   Disable in-process SSH listener (default: 127.0.0.1:2222)
+  --no-forge                 Disable JSON Forge API listener (default: 127.0.0.1:3920)
+  --no-web-ui                Disable embedded SSR Forge Web UI
+  --no-lfs                   Disable Git LFS Batch/object endpoint (info/lfs)
+  --allow-local-actions      Opt-in local execution for .arks/workflows/*.yml (off by default)
+  --dumb-only                Serve dumb HTTP only (disable smart HTTP)
+  --basic-auth USER:PASS     Protect HTTP endpoints with Basic authentication
+  --basic-auth-file PATH     Load Basic auth credentials from file
+  --tls-cert PATH            Enable in-process TLS with PEM certificate (requires --tls-key)
+  --tls-key PATH             PEM private key for in-process TLS
+  --ssh-host-key PATH        Operator Ed25519 SSH host key
+  --authorized-keys PATH     Operator SSH authorized_keys file
+  --forge-listen ADDR        JSON Forge API bind address (default: 127.0.0.1:3920)
+  --forge-data DIR           JSON Forge API data directory
 
-Status ([[sot:root/arks-self-host-server]] §17; receipts under .spec/evidence/):
-  - HTTP smart(+dumb) listener: wire Claimed (G15/G29/G36 when configured)
-  - In-process SSH listener: durable accept + live rebind; OpenSSH ChaCha wire and
-    stock `git clone ssh://` Claimed (B1/B2); bind failure fail-closed; ops SSHD +
-    upload-pack/receive-pack also valid
-  - Forge API in serve: PR/issue hosting e2e Claimed (IW-FORGE-SERVE; separate bind)
-  - In-process TLS (--tls-cert/--tls-key): Claimed (B9); an ops TLS front is also valid
-  - Hub OAuth is refused as primary git-remote auth
-  - `serve config` seeds + runtime_* / apply|reload|watch; live HTTP/forge/SSH rebind with
-    dual-bind drain Claimed (B7); reload trigger: SIGHUP on unix, serve-config file-mtime
-    on Windows (no SIGHUP there); clap wins; ≠ config/hub
-  - `serve ssh-smoke` / `--git-pack`: SSH banner / self-listener diagnostic (≠ B1/B2 proof)
-  - Optional: --ssh-host-key PATH --authorized-keys PATH
-
-Ports ([[sot:root/arks-self-host-server]] / [[research:root/20261111055609]]):
-  Normative targets (clone URLs / dedicated host): SSH 22, HTTP 80, HTTPS 443, git:// 9418
-  Unprivileged loopback demo binds (current process defaults): HTTP 127.0.0.1:8080;
-    SSH 127.0.0.1:2222 — privilege / host-sshd workarounds, NOT more-standard Git ports
-  Forge API (arks-local convention): 127.0.0.1:3920 (--forge-listen / --forge-data)
-LAN/WAN: ops owns firewall + TLS — not Claimed WAN-safe.
+Ports:
+  Standard production ports (dedicated host / reverse proxy): SSH 22, HTTP 80, HTTPS 443
+  Default unprivileged loopback binds: HTTP 127.0.0.1:8080, SSH 127.0.0.1:2222, Forge 127.0.0.1:3920
+  Note: for LAN/WAN exposure, configure --tls-cert/--tls-key (or TLS reverse proxy) and authentication.
 "
     );
 }
