@@ -1,0 +1,44 @@
+# Scheduled and push-triggered public-surface drift audit.
+# Continuously checks alignment between main (Cargo.toml, scripts/, deploy/, docs/)
+# and the public surface (README.md, docs/_data/nav/main.yml, CSP-strict layouts, English-only).
+name: public-surface-drift
+
+on:
+  schedule:
+    # Run every 6 hours to detect drift introduced by parallel sessions merging into main.
+    - cron: "0 */6 * * *"
+  push:
+    branches: [main]
+    paths:
+      - "README.md"
+      - "Cargo.toml"
+      - "docs/**"
+      - "scripts/**"
+      - "deploy/**"
+      - "verify/scripts/public-surface-drift-check.py"
+      - ".github/workflows/public-surface-drift.yml"
+  pull_request:
+    paths:
+      - "README.md"
+      - "docs/**"
+      - "verify/scripts/public-surface-drift-check.py"
+      - ".github/workflows/public-surface-drift.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-surface-drift-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  drift-audit:
+    name: Public surface drift audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Run public surface drift auditor
+        run: python3 verify/scripts/public-surface-drift-check.py --summary-file "$GITHUB_STEP_SUMMARY"

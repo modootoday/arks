@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Public Surface Drift & Consistency Auditor for modootoday/arks.
+
+Checks alignment between the live main tree (Cargo.toml, scripts/, deploy/,
+docs/*.md) and the public surface (README.md, docs/_data/nav/main.yml,
+docs/_layouts/, docs/_includes/).
+
+Exit code 0 when no hard errors are found; non-zero on hard surface drift.
+"""
+from __future__ import annotations
+
+import argparse
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+DOCS = ROOT / "docs"
+HANGUL_RE = re.compile(r"[\uAC00-\uD7A3\u1100-\u11FF\u3130-\u318F]")
+# Pages intentionally omitted from main navigation
+NAV_EXCLUDED = {
+    "404.md",
+    "index.md",
+    "search.md",
+    "journey-compare.md",
+}
+
+
+def read_text(path: pathlib.Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def parse_workspace_version() -> str:
+    cargo = read_text(ROOT / "Cargo.toml")
+    m = re.search(r'\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"', cargo, re.MULTILINE)
+    return m.group(1) if m else "unknown"
+
+
+def audit() -> tuple[list[str], list[str], dict[str, object]]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    stats: dict[str, object] = {}
+
+    ws_version = parse_workspace_version()
+    stats["workspace_version"] = ws_version
+
+    # 1. Check all docs/*.md are linked in docs/_data/nav/main.yml
+    nav_text = read_text(DOCS / "_data" / "nav" / "main.yml")
+    nav_urls = set(re.findall(r"url:\s*([^\s,}]+)", nav_text))
+    doc_pages = sorted(p.name for p in DOCS.glob("*.md"))
+    stats["docs_page_count"] = len(doc_pages)
+
+    orphans: list[str] = []
+    for name in doc_pages:
+        if name in NAV_EXCLUDED:
+            continue
+        slug = "/" + name[:-3] + "/"
+        if slug not in nav_urls:
+            orphans.append(name)
+            errors.append(f"Orphaned docs page not in docs/_data/nav/main.yml: docs/{name} (expected url: {slug})")
+    stats["orphaned_docs"] = orphans
+
+    # 2. Check English-only (zero Hangul) across README.md and docs/** text files
+    hangul_hits: list[str] = []
+    text_exts = {".md", ".html", ".yml", ".yaml", ".css", ".js", ".svg", ".json", ".webmanifest", ".txt"}
+    scan_files = [ROOT / "README.md"] + [
+        p for p in DOCS.rglob("*") if p.is_file() and p.suffix.lower() in text_exts and "_site" not in p.parts
+    ]
+    for fp in scan_files:
+        if HANGUL_RE.search(read_text(fp)):
+            rel = fp.relative_to(ROOT).as_posix()
+            hangul_hits.append(rel)
+            errors.append(f"Hangul detected in public surface file (rule 05-english-only): {rel}")
+    stats["hangul_files"] = hangul_hits
+
+    # 3. Check CSP-strict compliance in docs/_layouts/*.html and docs/_includes/*.html
+    csp_hits: list[str] = []
+    for sub in ("_layouts", "_includes"):
+        d = DOCS / sub
+        if not d.exists():
+            continue
+        for fp in sorted(d.glob("*.html")):
+            txt = read_text(fp)
+            rel = fp.relative_to(ROOT).as_posix()
+            if "style=" in txt:
+                csp_hits.append(f"{rel} (inline style=)")
+                errors.append(f"CSP-strict violation (inline style= attribute): {rel}")
+            if re.search(r"<script(?![^>]*\bsrc=)", txt, re.IGNORECASE):
+                csp_hits.append(f"{rel} (inline <script>)")
+                errors.append(f"CSP-strict violation (inline <script> block): {rel}")
+    stats["csp_violations"] = csp_hits
+
+    # 4. Check docs/_config.yml uses canonical arks logo & favicon (not generic 'brand')
+    cfg = read_text(DOCS / "_config.yml")
+    if re.search(r"^\s*logo:\s*brand\s*$", cfg, re.MULTILINE):
+        errors.append("docs/_config.yml still uses generic 'logo: brand' instead of canonical arks icon")
+    if re.search(r"^\s*favicon:\s*brand\s*$", cfg, re.MULTILINE):
+        errors.append("docs/_config.yml still uses generic 'favicon: brand' instead of canonical arks favicon")
+
+    # 5. Check README.md & docs/ alignment with shipped scripts/install.* and deploy/*
+    readme = read_text(ROOT / "README.md")
+    getting_started = read_text(DOCS / "getting-started.md")
+    self_host = read_text(DOCS / "self-host.md")
+
+    if "https://modootoday.github.io/arks/" not in readme:
+        warnings.append("README.md does not link to the live GitHub Pages site (https://modootoday.github.io/arks/)")
+
+    if (ROOT / "scripts" / "install.sh").exists():
+        if "install.sh" not in readme:
+            warnings.append("README.md does not mention scripts/install.sh one-line installer")
+        if "install.sh" not in getting_started:
+            warnings.append("docs/getting-started.md does not mention scripts/install.sh one-line installer")
+
+    if (ROOT / "deploy" / "docker-compose.yml").exists():
+        if "deploy/" not in self_host and "docker-compose.yml" not in self_host:
+            warnings.append("docs/self-host.md does not document shipped deploy/ ops templates")
+
+    if (DOCS / "quickstart-migration.md").exists():
+        if "quickstart-migration" not in readme:
+            warnings.append("README.md does not link to docs/quickstart-migration.md")
+
+    # 6. Check broken relative links in README.md pointing to docs/*
+    for m in re.finditer(r"\]\((docs/[^)#\s]+)\)", readme):
+        target = ROOT / m.group(1)
+        if not target.exists():
+            errors.append(f"Broken link in README.md: {m.group(1)}")
+
+    return errors, warnings, stats
+
+
+def render_markdown(errors: list[str], warnings: list[str], stats: dict[str, object]) -> str:
+    status = "PASS" if not errors and not warnings else ("FAIL" if errors else "WARN")
+    lines = [
+        f"## Public Surface Drift Audit — **{status}**",
+        "",
+        f"- **Workspace version (`Cargo.toml`):** `{stats['workspace_version']}`",
+        f"- **Docs markdown pages:** `{stats['docs_page_count']}`",
+        f"- **Hard errors:** `{len(errors)}`",
+        f"- **Alignment warnings:** `{len(warnings)}`",
+        "",
+    ]
+    if errors:
+        lines.append("### Hard Errors")
+        for e in errors:
+            lines.append(f"- ❌ {e}")
+        lines.append("")
+    if warnings:
+        lines.append("### Alignment Warnings (Drift vs `main`)")
+        for w in warnings:
+            lines.append(f"- ⚠️ {w}")
+        lines.append("")
+    if not errors and not warnings:
+        lines.append("All checked public-surface artifacts are aligned with `main`.")
+    return "\n".join(lines) + "\n"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Audit public surface alignment with main")
+    parser.add_argument("--strict", action="store_true", help="Treat warnings as non-zero exit")
+    parser.add_argument("--summary-file", type=str, default="", help="Write Markdown report to file")
+    args = parser.parse_args()
+
+    errors, warnings, stats = audit()
+    report = render_markdown(errors, warnings, stats)
+    print(report)
+    if args.summary_file:
+        with open(args.summary_file, "a", encoding="utf-8") as fh:
+            fh.write(report)
+
+    if errors or (args.strict and warnings):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

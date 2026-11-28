@@ -20,11 +20,22 @@ Compatibility with documented Git formats and commands comes first. Clean-room t
 
 arks is **not** an agent framework. It is the **revision layer** those environments share. Optional `arks agent …` is an explicit extension on the **same** binary — not the core product story.
 
-More narrative: [docs/](docs/) — especially [Concurrent sessions](docs/concurrent-sessions.md), [Completeness](docs/completion.md), and [Overview](docs/overview.md).
+More narrative and live interactive docs: [https://modootoday.github.io/arks/](https://modootoday.github.io/arks/) — especially [Quickstart & Migration](docs/quickstart-migration.md), [Concurrent sessions](docs/concurrent-sessions.md), [Completeness](docs/completion.md), and [Overview](docs/overview.md).
 
 ## Install / build
 
-Requirements: a recent Rust toolchain (edition 2024 / `rust-version` **1.85+**).
+Quick install (one-line script):
+
+```bash
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.sh | bash
+arks doctor
+
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.ps1 | iex
+```
+
+Or build from source (Rust edition 2024 / `rust-version` **1.85+**):
 
 ```bash
 git clone https://github.com/modootoday/arks.git
@@ -32,7 +43,7 @@ cd arks
 cargo build -p arks --release
 ```
 
-The published binary is **`arks` only** (debug: `target/debug/arks`, release: `target/release/arks`). Put it on your `PATH`, or invoke it with `cargo run -p arks -- …`.
+The published binary is **`arks` only** (debug: `target/debug/arks`, release: `target/release/arks`). Put it on your `PATH`, install drop-in shims with `arks shim install`, or invoke it with `cargo run -p arks -- …`.
 
 ```bash
 cargo run -p arks -- --help

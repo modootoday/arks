@@ -2,6 +2,7 @@
 - title: Product
   items:
     - {title: Overview, url: /overview/}
+    - {title: Quickstart & migration, url: /quickstart-migration/}
     - {title: Concurrent sessions, url: /concurrent-sessions/}
     - {title: Getting started, url: /getting-started/}
     - {title: CLI personality, url: /cli-personality/}
@@ -17,6 +18,8 @@
     - {title: Completeness, url: /completion/}
     - {title: Git vs arks, url: /git-vs-arks/}
     - {title: Performance, url: /performance/}
+    - {title: Forge scale, url: /forge-scale/}
+    - {title: Release channels, url: /release/}
     - {title: Limits, url: /limits/}
 - {title: Contribute, url: /contribute/}
 - {title: Search, url: /search/}
