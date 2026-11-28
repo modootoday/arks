@@ -522,10 +522,12 @@ pub fn cmd_checkout_index(args: &[String]) -> CliResult<()> {
 
 pub fn cmd_index_pack(args: &[String]) -> CliResult<()> {
     // M16 Sy-3: build idx for an existing pack (git-index-pack).
-    refuse_unknown_flags(args, &[])?;
+    if let Err(e) = refuse_unknown_flags(args, &[]) {
+        return Err(CliError::Exit(129, e.to_string()));
+    }
     let pack_path = args
         .first()
-        .ok_or_else(|| CliError::Usage("index-pack <packfile>".into()))?;
+        .ok_or_else(|| CliError::Exit(129, "usage: git index-pack <packfile>".into()))?;
     // PACK-008 (M20 Cx-4): colliding pack .tmp / index-pack lock refuse.
     // Cite: https://git-scm.com/docs/git-index-pack
     let pack = Path::new(pack_path);
@@ -562,7 +564,8 @@ pub fn cmd_index_pack(args: &[String]) -> CliResult<()> {
     } else {
         FORMAT
     };
-    let bytes = fs::read(pack_path)?;
+    let bytes = fs::read(pack_path)
+        .map_err(|e| CliError::fatal(format!("cannot open packfile '{pack_path}': {e}")))?;
     let decoded = DecodedPack::decode(&bytes, format)?;
     let entries: Vec<PackIndexEntry> = decoded
         .objects

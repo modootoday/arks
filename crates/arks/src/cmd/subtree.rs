@@ -39,11 +39,20 @@ struct SubtreeOpts {
 }
 
 pub fn cmd_subtree(args: &[String]) -> CliResult<()> {
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+    if args.is_empty() {
+        return Err(CliError::Exit(129, SUBTREE_USAGE.into()));
+    }
+    if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{SUBTREE_USAGE}");
         return Ok(());
     }
     let sub = args[0].as_str();
+    if !matches!(sub, "add" | "merge" | "split" | "pull" | "push") {
+        return Err(CliError::Exit(
+            129,
+            format!("subtree: unknown subcommand {sub:?} (expected add|merge|split|pull|push)"),
+        ));
+    }
     let opts = parse_opts(&args[1..])?;
     let prefix =
         normalize_prefix(opts.prefix.as_deref().ok_or_else(|| {
@@ -55,9 +64,7 @@ pub fn cmd_subtree(args: &[String]) -> CliResult<()> {
         "split" => cmd_subtree_split(&prefix, &opts),
         "pull" => cmd_subtree_pull(&prefix, &opts),
         "push" => cmd_subtree_push(&prefix, &opts),
-        other => Err(CliError::Usage(format!(
-            "subtree: unknown subcommand {other:?} (expected add|merge|split|pull|push)"
-        ))),
+        _ => unreachable!(),
     }
 }
 

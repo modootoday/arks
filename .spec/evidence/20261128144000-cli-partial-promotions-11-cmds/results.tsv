@@ -1,0 +1,31 @@
+L001	SAME	env--helper --type=bool --default=true ARKS_CORPUS_UNSET_VAR	
+L002	SAME	env--helper --type=bool --default=false ARKS_CORPUS_UNSET_VAR	
+L003	SAME	env--helper --type=ulong --default=42 ARKS_CORPUS_UNSET_VAR	
+L004	SAME	env--helper --exit-code --type=bool --default=true ARKS_CORPUS_UNSET_VAR	
+L005	SAME	env--helper --exit-code --type=bool --default=false ARKS_CORPUS_UNSET_VAR	
+L006	SAME	env--helper --bogus	
+L007	SAME	fast-import --quiet	
+L008	SAME	fast-import --stats	
+L009	SAME	fast-import --bogus	
+L010	SAME	index-pack	
+L011	SAME	index-pack nonexistent.pack	
+L012	SAME	index-pack --bogus	
+L013	SAME	maintenance run --task=gc	
+L014	SAME	maintenance run --auto	
+L015	SAME	maintenance --bogus	
+L016	SAME	subtree add	
+L017	SAME	subtree split	
+L018	SAME	subtree --bogus	
+L019	SAME	credential	
+L020	SAME	credential bogus	
+L021	SAME	credential --bogus	
+L022	SAME	pack-redundant	
+L023	SAME	pack-redundant --all	
+L024	SAME	pack-redundant --bogus	
+L025	SAME	http-fetch	
+L026	SAME	http-fetch --bogus	
+L027	SAME	http-push	
+L028	SAME	http-push --bogus	
+L029	SAME	shell --bogus	
+L030	SAME	bisect--helper	
+L031	SAME	bisect--helper --bogus	

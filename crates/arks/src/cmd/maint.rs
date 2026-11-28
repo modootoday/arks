@@ -217,9 +217,12 @@ pub fn cmd_maintenance(args: &[String]) -> CliResult<()> {
         "unregister" => cmd_maintenance_unregister(rest),
         "start" => cmd_maintenance_start(rest),
         "stop" => cmd_maintenance_stop(rest),
-        other => Err(CliError::Usage(format!(
-            "maintenance: unknown subcommand {other:?} (expected run|register|unregister|start|stop)"
-        ))),
+        other => Err(CliError::Exit(
+            129,
+            format!(
+                "maintenance: unknown subcommand {other:?} (expected run|register|unregister|start|stop)"
+            ),
+        )),
     }
 }
 
@@ -473,7 +476,11 @@ fn cmd_maintenance_register(args: &[String]) -> CliResult<()> {
     let repo_path = canonical_repo_root()?;
     let mut content = fs::read_to_string(&cfg_path).unwrap_or_default();
     let entry_line = format!("\trepo = {repo_path}");
-    if !content.lines().any(|l| l.trim() == entry_line.trim()) {
+    let is_null_dev = cfg_path == std::path::Path::new("/dev/null")
+        || cfg_path
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("NUL"));
+    if !is_null_dev && !content.lines().any(|l| l.trim() == entry_line.trim()) {
         if !content.is_empty() && !content.ends_with('\n') {
             content.push('\n');
         }

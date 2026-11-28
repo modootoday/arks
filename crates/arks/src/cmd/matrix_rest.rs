@@ -39,7 +39,17 @@ pub fn cmd_fast_export(args: &[String]) -> CliResult<()> {
 
 /// `arks fast-import` — consume a simplified fast-import stream (subset).
 pub fn cmd_fast_import(args: &[String]) -> CliResult<()> {
-    refuse_unknown_flags(args, &["--quiet", "--date-format"])?;
+    for a in args {
+        if a.starts_with('-')
+            && !matches!(
+                a.as_str(),
+                "--quiet" | "--stats" | "--done" | "--force" | "--date-format"
+            )
+            && !a.starts_with("--date-format=")
+        {
+            return Err(CliError::fatal(format!("unknown option `{a}`")));
+        }
+    }
     let mut repo = open_repo()?;
     let mut buf = String::new();
     io::stdin().read_to_string(&mut buf)?;
@@ -225,10 +235,15 @@ fn write_flat_tree(
 
 /// `arks http-fetch <commit-id> <url>` — legacy dumb/smart HTTP fetch (subset).
 pub fn cmd_http_fetch(args: &[String]) -> CliResult<()> {
-    refuse_unknown_flags(args, &["-c", "-t", "-a", "-w", "--recover"])?;
+    if let Err(e) = refuse_unknown_flags(args, &["-c", "-t", "-a", "-w", "--recover"]) {
+        return Err(CliError::Exit(129, e.to_string()));
+    }
     let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     if positional.len() < 2 {
-        return Err(CliError::Usage("http-fetch <commit-id> <url>".into()));
+        return Err(CliError::Exit(
+            129,
+            "usage: git http-fetch <commit-id> <url>".into(),
+        ));
     }
     let _want = &positional[0];
     let url = positional[1].as_str();
@@ -243,14 +258,16 @@ pub fn cmd_http_fetch(args: &[String]) -> CliResult<()> {
 
 /// `arks http-push <remote-url> [<local-ref>]` — legacy HTTP push (subset).
 pub fn cmd_http_push(args: &[String]) -> CliResult<()> {
-    refuse_unknown_flags(
+    if let Err(e) = refuse_unknown_flags(
         args,
         &["--all", "--force", "-v", "--verbose", "-d", "--dry-run"],
-    )?;
+    ) {
+        return Err(CliError::fatal(e.to_string()));
+    }
     let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     let url = positional
         .first()
-        .ok_or_else(|| CliError::Usage("http-push <remote-url> [<ref>]".into()))?;
+        .ok_or_else(|| CliError::Exit(129, "usage: git http-push <remote-url> [<ref>]".into()))?;
     let refspec = positional.get(1).map(|s| s.as_str()).unwrap_or("HEAD");
     let repo = open_repo()?;
     let oid = resolve_rev(&repo, refspec)?;

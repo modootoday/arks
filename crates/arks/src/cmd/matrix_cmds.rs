@@ -1976,12 +1976,19 @@ pub fn cmd_diagnose(args: &[String]) -> CliResult<()> {
 
 /// `arks pack-redundant` — list `.pack` files whose objects are covered by others (subset).
 pub fn cmd_pack_redundant(args: &[String]) -> CliResult<()> {
-    refuse_unknown_flags(args, &["--all"])?;
+    if let Err(e) = refuse_unknown_flags(args, &["--all", "--i-still-use-this"]) {
+        return Err(CliError::Exit(129, e.to_string()));
+    }
     let all = args.iter().any(|a| a == "--all");
+    if !all && !args.iter().any(|a| a == "--i-still-use-this") {
+        return Err(CliError::fatal(
+            "pack-redundant: pass --all or --i-still-use-this",
+        ));
+    }
     let repo = open_repo()?;
     let pack_dir = repo.git_dir().join("objects/pack");
     if !pack_dir.is_dir() {
-        return Ok(());
+        return Err(CliError::fatal("Zero packs found!"));
     }
     let mut packs: Vec<PathBuf> = Vec::new();
     for ent in fs::read_dir(&pack_dir)? {
@@ -1992,7 +1999,10 @@ pub fn cmd_pack_redundant(args: &[String]) -> CliResult<()> {
         }
     }
     packs.sort();
-    if packs.len() <= 1 {
+    if packs.is_empty() {
+        return Err(CliError::fatal("Zero packs found!"));
+    }
+    if packs.len() == 1 {
         return Ok(());
     }
     // Subset honesty: without full OID set algebra, only report candidates when --all
@@ -2012,7 +2022,9 @@ pub fn cmd_pack_redundant(args: &[String]) -> CliResult<()> {
 
 /// `arks shell` — restricted command shell (git-shell peer subset).
 pub fn cmd_shell(args: &[String]) -> CliResult<()> {
-    refuse_unknown_flags(args, &["-c"])?;
+    if let Err(e) = refuse_unknown_flags(args, &["-c"]) {
+        return Err(CliError::fatal(e.to_string()));
+    }
     let mut cmd_line: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
