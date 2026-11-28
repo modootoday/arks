@@ -8,6 +8,7 @@
 //! Spec: `sot:root/v0-2-0-scope-expansion` §2.8 (E8).
 
 mod actions;
+mod admin_2fa;
 mod auth_api;
 mod code;
 mod diff;
@@ -612,6 +613,17 @@ fn handle_web_ui_inner(
                     allow_local_actions,
                 ));
             }
+            if let Some(id_str) = rest.strip_suffix("/artifacts") {
+                return Some(admin_2fa::handle_upload_artifact(&repo, &ctx, id_str, req));
+            }
+        }
+        if path == "/settings/2fa" {
+            return Some(admin_2fa::handle_enable_2fa(&repo, &ctx, req));
+        }
+        if let Some(rest) = path.strip_prefix("/admin/users/") {
+            if let Some(username) = rest.strip_suffix("/role") {
+                return Some(admin_2fa::handle_admin_update_role(&repo, username, req));
+            }
         }
         if let Some(rest) = path.strip_prefix("/edit/") {
             let (rev, subpath) = split_rev_and_path(rest);
@@ -698,6 +710,12 @@ fn handle_web_ui_inner(
     }
     if path == "/settings/access" {
         return Some(enterprise::render_access_settings(&repo, &ctx));
+    }
+    if path == "/settings/2fa" {
+        return Some(admin_2fa::render_2fa_settings(&repo, &ctx, req));
+    }
+    if path == "/admin" {
+        return Some(admin_2fa::render_admin_dashboard(&repo, &ctx));
     }
     if path == "/agents" {
         return Some(enterprise::render_agents_dashboard(&repo, &ctx));
@@ -793,6 +811,9 @@ fn handle_web_ui_inner(
         return Some(actions::render_actions(&repo, &ctx, allow_local_actions));
     }
     if let Some(rest) = path.strip_prefix("/actions/runs/") {
+        if let Some((id_str, name)) = rest.split_once("/artifacts/") {
+            return Some(admin_2fa::handle_download_artifact(&repo, id_str, name));
+        }
         if let Some(id_str) = rest.strip_suffix("/stream") {
             return Some(actions::render_action_run_stream(&repo, id_str));
         }

@@ -125,6 +125,9 @@ pub fn handle_multi_repo(
     if req.method == "GET" && (path == "/" || path.is_empty()) {
         return Some(render_dashboard(root, host));
     }
+    if req.method == "GET" && path == "/search" {
+        return Some(render_cross_repo_search(root, &req.query));
+    }
     // Global multi-repo auth (`/register`, `/login`, `/logout`) shared across all child repos.
     if matches!(path, "/register" | "/login" | "/logout") {
         let global_dir = root.join(".arks-global-auth");
@@ -179,6 +182,7 @@ pub fn handle_multi_repo(
                 role: role.into(),
                 ssh_keys: Vec::new(),
                 created_at: now,
+                totp_secret_b32: None,
             });
             let tok = format!("arks_gsess_{}_{now}", username);
             gstore.sessions.push(super::store::SessionRecord {
@@ -465,6 +469,84 @@ fn render_root_auth_form(title: &str, action: &str) -> HttpResponse {
              <button class=\"btn btn-primary\" type=\"submit\">{title}</button>\
            </form></div>\
          </main></body></html>"
+    );
+    HttpResponse {
+        status: 200,
+        content_type: "text/html; charset=utf-8".into(),
+        body: html.into_bytes(),
+        www_authenticate: None,
+        extra_headers: vec![
+            ("Content-Security-Policy".into(), WEB_UI_CSP.into()),
+            ("X-Content-Type-Options".into(), "nosniff".into()),
+        ],
+    }
+}
+
+fn render_cross_repo_search(root: &Path, query: &str) -> HttpResponse {
+    let params = parse_form_urlencoded(query.as_bytes());
+    let q = params.get("q").map(|s| s.trim()).unwrap_or("");
+    let q_low = q.to_ascii_lowercase();
+    let repos = list_repos(root);
+    let mut rows = String::new();
+    let mut hits = 0usize;
+
+    if !q_low.is_empty() {
+        for (repo_name, git_dir, _) in &repos {
+            let store = super::store::ForgeStore::load(git_dir);
+            for iss in &store.issues {
+                if iss.title.to_ascii_lowercase().contains(&q_low)
+                    || iss.body.to_ascii_lowercase().contains(&q_low)
+                {
+                    hits += 1;
+                    rows.push_str(&format!(
+                        "<tr><td><span class=\"badge\">issue</span> \
+                         <a href=\"/{}/issues/{}\"><strong>{} #{} — {}</strong></a></td></tr>",
+                        html_escape(repo_name),
+                        iss.id,
+                        html_escape(repo_name),
+                        iss.id,
+                        html_escape(&iss.title),
+                    ));
+                }
+            }
+            if let Ok(repo) = Repository::open(git_dir) {
+                let default_br = super::head_branch_label(&repo);
+                if let Some(oid) = super::resolve_rev_oid(&repo, &default_br) {
+                    if let Ok(tree) = arks_repo::commit_tree_map(&repo, &oid) {
+                        for (path, _) in tree {
+                            if path.to_ascii_lowercase().contains(&q_low) {
+                                hits += 1;
+                                rows.push_str(&format!(
+                                    "<tr><td><span class=\"badge badge-green\">file</span> \
+                                     <a href=\"/{}/blob/{}/{}\"><strong>{}/{}</strong></a></td></tr>",
+                                    html_escape(repo_name),
+                                    html_escape(&default_br),
+                                    html_escape(&path),
+                                    html_escape(repo_name),
+                                    html_escape(&path),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if rows.is_empty() {
+        rows.push_str("<tr><td class=\"muted\">No cross-repository matches found.</td></tr>");
+    }
+    let html = format!(
+        "<!doctype html><html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\">\
+         <title>Global Search — arks</title><link rel=\"stylesheet\" href=\"/style.css\"></head><body>\
+         <main style=\"max-width:960px;margin:24px auto;padding:0 16px\">\
+           <h1>Global Cross-Repo Search <span class=\"badge badge-green\">{hits} hits</span></h1>\
+           <form method=\"get\" action=\"/search\" style=\"display:flex;gap:8px;margin-bottom:16px\">\
+             <input class=\"input\" type=\"text\" name=\"q\" value=\"{}\" placeholder=\"Search files &amp; issues across all repos...\" />\
+             <button class=\"btn btn-primary\" type=\"submit\">Search</button>\
+           </form>\
+           <div class=\"card\"><table class=\"tree-table\">{rows}</table></div>\
+         </main></body></html>",
+        html_escape(q),
     );
     HttpResponse {
         status: 200,

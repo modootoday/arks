@@ -69,6 +69,28 @@ pub struct ForgeStore {
     pub watchers: Vec<String>,
     #[serde(default)]
     pub read_notifications: Vec<String>,
+    #[serde(default)]
+    pub audit_log: Vec<AuditEntry>,
+    #[serde(default)]
+    pub action_artifacts: Vec<ActionArtifact>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: u64,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActionArtifact {
+    pub run_id: u64,
+    pub name: String,
+    pub sha256: String,
+    pub size_bytes: usize,
+    pub created_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -153,6 +175,8 @@ pub struct UserAccount {
     #[serde(default)]
     pub ssh_keys: Vec<SshKeyRecord>,
     pub created_at: i64,
+    #[serde(default)]
+    pub totp_secret_b32: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

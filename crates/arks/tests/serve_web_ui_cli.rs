@@ -1420,3 +1420,115 @@ fn serve_v040_wave4_agents_visibility_watch_and_mark_read() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 }
+
+#[test]
+fn serve_v040_wave5_admin_audit_artifacts_cross_search_and_totp_2fa() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("w5ent");
+    fs::create_dir_all(&repo_dir).unwrap();
+    ok(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("main.rs"), "fn main() {}\n").unwrap();
+    ok(&repo_dir, &["add", "main.rs"]);
+    ok(&repo_dir, &["commit", "-m", "init"]);
+
+    let git_dir = repo_dir.join(".git");
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(arks_server::web_ui_page_handler(&git_dir)),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Register admin & second user, update role via `/admin` -> audit log records event
+    let (st_reg, hdrs_reg, _) = http_post(addr, "/register", "username=boss&password=password123");
+    assert_eq!(st_reg, 303);
+    let cookie = hdrs_reg
+        .lines()
+        .find_map(|l| {
+            if l.to_ascii_lowercase().starts_with("set-cookie:") {
+                l.split_once(':')
+                    .map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let (st_reg2, _, _) = http_post(addr, "/register", "username=dev1&password=password123");
+    assert_eq!(st_reg2, 303);
+
+    let post_authed = |path: &str, body: &str| -> u16 {
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp.lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0)
+    };
+
+    assert_eq!(post_authed("/admin/users/dev1/role", "role=reader"), 303);
+    let (st_adm, _, body_adm) = http_get(addr, "/admin");
+    assert_eq!(st_adm, 200);
+    assert!(body_adm.contains("user.role_updated"));
+    assert!(body_adm.contains("dev1 -&gt; reader"));
+
+    // 2. Actions build artifact upload & download
+    assert_eq!(
+        post_authed(
+            "/actions/runs/1/artifacts",
+            "name=build.txt&content=artifact-payload-v1"
+        ),
+        303
+    );
+    let (st_art, _, body_art) = http_get(addr, "/actions/runs/1/artifacts/build.txt");
+    assert_eq!(st_art, 200);
+    assert_eq!(body_art, "artifact-payload-v1");
+
+    // 3. TOTP 2FA page renders and rejects invalid code
+    let (st_2fa, _, body_2fa) = http_get(addr, "/settings/2fa");
+    assert_eq!(st_2fa, 200);
+    assert!(body_2fa.contains("RFC 6238 TOTP"));
+    assert_eq!(
+        post_authed(
+            "/settings/2fa",
+            "secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&code=000000"
+        ),
+        400
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+
+    // 4. Multi-repo global cross-repo `/search?q=...`
+    let root = tempfile::tempdir().unwrap();
+    let opts = ServeHttpOptions {
+        pages: Some(arks_server::multi_repo_page_handler(root.path(), false)),
+        multi_repo_root: true,
+        ..ServeHttpOptions::default()
+    };
+    let (m_addr, m_stop, m_handle) =
+        spawn_loopback_with_opts(root.path().to_path_buf(), opts).unwrap();
+    assert_eq!(
+        http_post(m_addr, "/new-repo", "name=api&description=API").0,
+        303
+    );
+    assert_eq!(
+        http_post(m_addr, "/api/issues", "title=GlobalNeedleIssue&body=findme").0,
+        303
+    );
+    let (st_gs, _, body_gs) = http_get(m_addr, "/search?q=GlobalNeedle");
+    assert_eq!(st_gs, 200);
+    assert!(body_gs.contains("GlobalNeedleIssue"));
+    assert!(body_gs.contains("/api/issues/1"));
+
+    m_stop.store(true, Ordering::SeqCst);
+    let _ = m_handle.join();
+}
