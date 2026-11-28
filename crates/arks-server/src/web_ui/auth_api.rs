@@ -373,6 +373,7 @@ pub fn handle_register(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
         role,
         ssh_keys: Vec::new(),
         created_at: now_unix(),
+        totp_secret_b32: None,
     });
     let tok = generate_token("arks_sess_");
     let csrf = generate_token("csrf_");
@@ -398,11 +399,12 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
     let password = form.get("password").map(String::as_str).unwrap_or("");
     let mut store = ForgeStore::load(repo.common_dir());
     let expected = hash_password(username, password);
-    let valid = store
+    let Some(acct) = store
         .users
         .iter()
-        .any(|u| u.username == username && u.password_hash == expected);
-    if !valid {
+        .find(|u| u.username == username && u.password_hash == expected)
+        .cloned()
+    else {
         return render_page(
             401,
             ctx,
@@ -410,6 +412,18 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
             "Invalid credentials",
             "<div class=\"card\"><div class=\"card-body\">Invalid username or password.</div></div>",
         );
+    };
+    if let Some(ref secret) = acct.totp_secret_b32 {
+        let totp = form.get("totp").map(|s| s.trim()).unwrap_or("");
+        if !super::admin_2fa::verify_totp_window(secret, totp, now_unix()) {
+            return render_page(
+                401,
+                ctx,
+                ActiveTab::Settings,
+                "2FA Required",
+                "<div class=\"card\"><div class=\"card-body\">Valid 6-digit TOTP 2FA code required.</div></div>",
+            );
+        }
     }
     let tok = generate_token("arks_sess_");
     let csrf = generate_token("csrf_");
@@ -552,6 +566,7 @@ pub fn handle_add_ssh_key(repo: &Repository, ctx: &RepoContext, req: &HttpReques
                 added_at: now_unix(),
             }],
             created_at: now_unix(),
+            totp_secret_b32: None,
         });
     }
     sync_authorized_keys(repo.common_dir(), &store);
