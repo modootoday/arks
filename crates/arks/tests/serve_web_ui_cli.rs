@@ -2552,3 +2552,92 @@ fn serve_v080_round3_private_visibility_web_rest_search_and_login_2fa() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 }
+
+#[test]
+fn serve_v090_round4_global_logout_revocation_and_lfs_write_guard() {
+    let root = tempfile::tempdir().unwrap();
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        root.path().to_path_buf(),
+        ServeHttpOptions {
+            pages: Some(arks_server::multi_repo_page_handler(root.path(), false)),
+            multi_repo_root: true,
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Register global admin, create private repo `vault`, verify authenticated access works
+    let (st_reg, hdrs_reg, _) = http_post(addr, "/register", "username=admin&password=secret123");
+    assert_eq!(st_reg, 303);
+    let cookie = extract_session_cookie(&hdrs_reg);
+    let csrf = fetch_csrf_token(addr, &cookie);
+
+    let post_authed = |path: &str, body: &str| -> u16 {
+        let full = if body.is_empty() {
+            format!("_csrf={csrf}")
+        } else {
+            format!("{body}&_csrf={csrf}")
+        };
+        http_method_headers(
+            addr,
+            "POST",
+            path,
+            &[
+                ("Cookie", &cookie),
+                ("Content-Type", "application/x-www-form-urlencoded"),
+            ],
+            &full,
+        )
+        .0
+    };
+
+    assert_eq!(
+        post_authed("/new-repo", "name=vault&description=PrivateVault"),
+        303
+    );
+    assert_eq!(
+        post_authed("/vault/settings/access", "visibility=private"),
+        303
+    );
+    assert_eq!(
+        http_method_headers(addr, "GET", "/vault/", &[("Cookie", &cookie)], "").0,
+        200
+    );
+
+    // 2. Anonymous PUT to LFS object upload MUST be rejected (401)
+    let fake_oid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let (st_lfs_anon, _, _) = http_method_headers(
+        addr,
+        "PUT",
+        &format!("/vault.git/info/lfs/objects/{fake_oid}"),
+        &[],
+        "payload",
+    );
+    assert_eq!(st_lfs_anon, 401);
+
+    // 3. Archive `vault` -> authenticated PUT to LFS object upload MUST be rejected (403)
+    assert_eq!(
+        post_authed("/vault/settings/repo", "description=Frozen&archived=1"),
+        303
+    );
+    let (st_lfs_arch, _, _) = http_method_headers(
+        addr,
+        "PUT",
+        &format!("/vault.git/info/lfs/objects/{fake_oid}"),
+        &[("Authorization", "Basic YWRtaW46c2VjcmV0MTIz")],
+        "payload",
+    );
+    assert_eq!(st_lfs_arch, 403);
+
+    // 4. Root POST /logout MUST immediately revoke the session across child repos
+    assert_eq!(post_authed("/logout", ""), 303);
+    let (st_after_logout, _, _) =
+        http_method_headers(addr, "GET", "/vault/", &[("Cookie", &cookie)], "");
+    assert_eq!(
+        st_after_logout, 401,
+        "replaying a logged-out global cookie against a private child repo must return 401"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}
