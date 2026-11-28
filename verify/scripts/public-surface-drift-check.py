@@ -180,6 +180,8 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
         "daemon.md",
         "agent.md",
         "arks-hub.md",
+        "limits.md",
+        "contribute.md",
     )
     for name in guarded_human_docs:
         p = DOCS / name

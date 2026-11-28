@@ -35,11 +35,11 @@ Release-channel ops (OIDC Environments, tag dry-run, draft Releases): [Release c
 
 Secrets-gated live forge smoke / scale harness: [Forge scale harness](../forge-scale/). Dry-run readiness is not a live latency PASS.
 
-Partial-clone `--filter=blob:none` / `tree:0` / related FS4 filters + G6 `object:type` / `combine:` + `sparse:oid=<hex>` + promisor are claimed on pack transports; other unlisted exotic specs remain refuse-with-reason — see [Limits](../limits/) and [Git vs arks](../git-vs-arks/). Shallow `--depth` remains claimed. In-process Git LFS / `arks host-env` product paths are **trimmed** over-design (use `git-lfs` / host tooling); forge client is flat Partial on `arks` (not a `git`/`gh` subprocess); `scalar` stays refuse.
+Partial-clone `--filter=blob:none` / `tree:0` / `tree:<n>` / `blob:limit` / `object:type` / `combine:` / `sparse:oid=<hex>` and shallow `--depth` are supported on pack transports; unlisted filter specs fail closed — see [Limits](../limits/) and [Git vs arks](../git-vs-arks/). External `git-lfs` handles LFS workflows; forge client commands ship flat on the same `arks` binary (never shelling out to `git` or `gh`); `scalar` fails closed.
 
-SSH, OpenPGP, and X.509 commit signing plus `tag -s` / `verify-tag` are claimed (SSH **G37**; OpenPGP/X.509/`tag -s` **G38**). Forge signature UX remains Impossible — see [Limits](../limits/) and [Git vs arks](../git-vs-arks/).
+SSH, OpenPGP, and X.509 commit signing plus `tag -s` / `verify-tag` are clean-room verified. Hosted forge signature UX remains out of scope — see [Limits](../limits/) and [Git vs arks](../git-vs-arks/).
 
-Honest feature comparison: [Git vs arks](../git-vs-arks/). Completion milestone = design + CLI shell coherent with honest Partial — **not** all Claimed; see [Completeness](../completion/). Git feature-symmetry **FS_final** stays Yes where receipts carry; residual **B1/B2/B3/B4/B5/B5+/B7(HTTP+SSH+forge)/B9** are Claimed with receipts; hub mutate + named personality exit tables Claimed where evidenced; assets/checkout and CLI survey Partial×117 stay Partial; GitHub-platform-only groups (Actions and similar) are out of scope. Remaining non-goals are Impossible / trimmed / owner-policy (**L9**, live G8 latency without secrets, crypto immunity, host-env/LFS product CLI). Clean-room Docker e2e (L8 / S6 / symmetry pillars + `dod-claimed-residual`) is maintainer verification — not the end-user install path.
+For the full feature matrix and honest readiness boundaries, see [Git vs arks](../git-vs-arks/) and [Completeness](../completion/). Clean-room Docker end-to-end verification is maintainer tooling — not the end-user install path.
 
 ## Next
 
