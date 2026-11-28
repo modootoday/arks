@@ -188,6 +188,29 @@ pub fn receive_pack_with(
             results.push((cmd.name.clone(), Err("hook declined".into())));
             continue;
         }
+        if let Some(branch) = cmd.name.strip_prefix("refs/heads/") {
+            if is_delete(cmd) && crate::web_ui::is_branch_delete_protected(repo, branch) {
+                results.push((
+                    cmd.name.clone(),
+                    Err("branch deletion blocked by branch protection rule".into()),
+                ));
+                continue;
+            }
+            if !is_delete(cmd) {
+                if let Some(old_oid) = old {
+                    if old_oid != cmd.new
+                        && crate::web_ui::is_force_push_blocked(repo.common_dir(), branch)
+                        && !is_commit_ancestor(repo, old_oid, cmd.new)
+                    {
+                        results.push((
+                            cmd.name.clone(),
+                            Err("force push blocked by branch protection rule".into()),
+                        ));
+                        continue;
+                    }
+                }
+            }
+        }
         if is_delete(cmd) {
             match repo.refs_mut().delete(&cmd.name, old.as_ref()) {
                 Ok(()) => {
@@ -202,6 +225,14 @@ pub fn receive_pack_with(
             Ok(()) => {
                 results.push((cmd.name.clone(), Ok(())));
                 success_cmds.push(cmd.clone());
+                crate::web_ui::dispatch_webhook_event(
+                    repo.common_dir(),
+                    "push",
+                    &format!(
+                        "{{\"event\":\"push\",\"ref\":\"{}\",\"before\":\"{old_hex}\",\"after\":\"{new_hex}\"}}",
+                        cmd.name.replace('"', "")
+                    ),
+                );
             }
             Err(e) => results.push((cmd.name.clone(), Err(e.to_string()))),
         }
@@ -523,4 +554,39 @@ fn text_pkt(text: &str) -> Result<Vec<u8>, ServerError> {
         payload.push(b'\n');
     }
     encode_packet(&Packet::Data(payload)).map_err(|e| ServerError::Protocol(e.to_string()))
+}
+
+fn is_commit_ancestor(repo: &Repository, ancestor: Oid, descendant: Oid) -> bool {
+    if ancestor == descendant {
+        return true;
+    }
+    let mut queue = std::collections::VecDeque::new();
+    let mut visited = std::collections::HashSet::new();
+    queue.push_back(descendant);
+    visited.insert(descendant);
+    let mut steps = 0usize;
+    while let Some(cur) = queue.pop_front() {
+        steps += 1;
+        if steps > 4096 {
+            break;
+        }
+        let Ok(obj) = repo.get_object(&cur) else {
+            continue;
+        };
+        if obj.kind != arks_object::ObjectKind::Commit {
+            continue;
+        }
+        let Ok(commit) = arks_object::Commit::decode(&obj.payload) else {
+            continue;
+        };
+        for parent in commit.parents {
+            if parent == ancestor {
+                return true;
+            }
+            if visited.insert(parent) {
+                queue.push_back(parent);
+            }
+        }
+    }
+    false
 }

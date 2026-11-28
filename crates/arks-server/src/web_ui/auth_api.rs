@@ -49,8 +49,41 @@ pub fn json_response(status: u16, value: &serde_json::Value) -> HttpResponse {
     }
 }
 
-/// Resolve the authenticated `(username, role)` from either `Cookie: arks_session=...`
-/// or `Authorization: Bearer arks_pat_...`.
+/// Decode standard Base64 (RFC 4648) for `Authorization: Basic ...` parsing.
+fn decode_base64_basic(input: &str) -> Option<String> {
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Resolve the authenticated `(username, role)` from `Authorization: Bearer ...`,
+/// `Authorization: Basic ...` (user:password or user:pat), or `Cookie: arks_session=...`.
 pub fn resolve_actor(store: &ForgeStore, req: &HttpRequest) -> Option<(String, String)> {
     let now = now_unix();
     if let Some(ref auth) = req.authorization {
@@ -67,6 +100,31 @@ pub fn resolve_actor(store: &ForgeStore, req: &HttpRequest) -> Option<(String, S
                     .map(|u| u.role.clone())
                     .unwrap_or_else(|| "maintainer".into());
                 return Some((pat.username.clone(), role));
+            }
+        }
+        if let Some(b64) = auth.strip_prefix("Basic ") {
+            if let Some(decoded) = decode_base64_basic(b64.trim()) {
+                if let Some((user, secret)) = decoded.split_once(':') {
+                    // 1. Check PAT as Basic password (`git clone http://user:arks_pat_...@host/...`).
+                    let secret_hash = sha256_hex(secret.as_bytes());
+                    if let Some(pat) = store.pats.iter().find(|p| {
+                        p.token_hash == secret_hash && (user.is_empty() || p.username == user)
+                    }) {
+                        let role = store
+                            .users
+                            .iter()
+                            .find(|u| u.username == pat.username)
+                            .map(|u| u.role.clone())
+                            .unwrap_or_else(|| "maintainer".into());
+                        return Some((pat.username.clone(), role));
+                    }
+                    // 2. Check salted user password.
+                    if let Some(acct) = store.users.iter().find(|u| u.username == user) {
+                        if hash_password(&acct.username, secret) == acct.password_hash {
+                            return Some((acct.username.clone(), acct.role.clone()));
+                        }
+                    }
+                }
             }
         }
     }
@@ -91,6 +149,59 @@ pub fn resolve_actor(store: &ForgeStore, req: &HttpRequest) -> Option<(String, S
         }
     }
     None
+}
+
+/// Resolve active session `(username, csrf_token)` for Web UI header & form `_csrf` decoration.
+pub fn resolve_session_with_csrf(
+    store: &ForgeStore,
+    req: &HttpRequest,
+) -> Option<(String, String)> {
+    let now = now_unix();
+    let cookie_hdr = req.cookie.as_deref()?;
+    for part in cookie_hdr.split(';') {
+        if let Some(val) = part.trim().strip_prefix("arks_session=") {
+            if let Some(sess) = store
+                .sessions
+                .iter()
+                .find(|s| s.token == val && s.expires_at > now)
+            {
+                return Some((sess.username.clone(), sess.csrf_token.clone()));
+            }
+        }
+    }
+    None
+}
+
+/// Unified Git Smart HTTP authentication against `ForgeStore` users/PATs.
+/// When zero users exist, loopback access stays open; once users exist, `git-receive-pack`
+/// requires an `admin` or `maintainer` credential (Basic password, Basic PAT, or Bearer PAT).
+pub fn check_git_http_auth(
+    git_dir: &std::path::Path,
+    req: &HttpRequest,
+    is_write: bool,
+) -> Result<(), HttpResponse> {
+    let store = ForgeStore::load(git_dir);
+    if store.users.is_empty() || !is_write {
+        return Ok(());
+    }
+    match resolve_actor(&store, req) {
+        Some((_, role)) if role == "admin" || role == "maintainer" => Ok(()),
+        Some((_, role)) => Err(HttpResponse {
+            status: 403,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: format!("Forbidden: role '{role}' cannot push to this repository.\n")
+                .into_bytes(),
+            www_authenticate: None,
+            extra_headers: Vec::new(),
+        }),
+        None => Err(HttpResponse {
+            status: 401,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: b"Authentication required for git-receive-pack.\n".to_vec(),
+            www_authenticate: Some("Basic realm=\"arks\"".into()),
+            extra_headers: Vec::new(),
+        }),
+    }
 }
 
 /// Check if a write operation is permitted. When zero users are registered, single-user

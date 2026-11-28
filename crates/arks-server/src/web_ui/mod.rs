@@ -20,6 +20,10 @@ mod multi_repo;
 mod projects_wiki;
 mod store;
 
+pub(crate) use auth_api::check_git_http_auth;
+pub(crate) use forge_extras::{
+    dispatch_webhook_event, is_branch_delete_protected, is_force_push_blocked,
+};
 pub use multi_repo::{init_bare_repo, multi_repo_page_handler};
 
 use crate::http::{HttpRequest, HttpResponse};
@@ -340,6 +344,67 @@ pub fn handle_web_ui_with_actions(
     req: &HttpRequest,
     allow_local_actions: bool,
 ) -> Option<HttpResponse> {
+    let resp = handle_web_ui_inner(git_dir, req, allow_local_actions)?;
+    if resp.content_type.starts_with("text/html") {
+        let store = store::ForgeStore::load(git_dir);
+        if let Some((user, csrf)) = auth_api::resolve_session_with_csrf(&store, req) {
+            return Some(decorate_html_for_session(resp, &user, &csrf));
+        }
+    }
+    Some(resp)
+}
+
+fn decorate_html_for_session(
+    mut resp: HttpResponse,
+    username: &str,
+    csrf_token: &str,
+) -> HttpResponse {
+    let Ok(mut html) = String::from_utf8(resp.body.clone()) else {
+        return resp;
+    };
+    let sign_in_btn = "<a class=\"btn\" href=\"/login\">Sign in</a>";
+    if html.contains(sign_in_btn) {
+        let signed_in = format!(
+            "<span class=\"badge badge-green\">@{}</span>\
+             <form method=\"post\" action=\"/logout\" style=\"display:inline\">\
+             <button class=\"btn\" type=\"submit\">Sign out</button></form>",
+            html_escape(username)
+        );
+        html = html.replacen(sign_in_btn, &signed_in, 1);
+    }
+    // Inject hidden `_csrf` field into every POST `<form ...>` tag.
+    let csrf_input = format!(
+        "<input type=\"hidden\" name=\"_csrf\" value=\"{}\" />",
+        html_escape(csrf_token)
+    );
+    let mut out = String::with_capacity(html.len() + 256);
+    let mut rest = html.as_str();
+    while let Some(pos) = rest.find("<form") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        if let Some(gt) = after.find('>') {
+            let tag = &after[..=gt];
+            out.push_str(tag);
+            let lower_tag = tag.to_ascii_lowercase();
+            if lower_tag.contains("method=\"post\"") {
+                out.push_str(&csrf_input);
+            }
+            rest = &after[gt + 1..];
+        } else {
+            out.push_str(after);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    resp.body = out.into_bytes();
+    resp
+}
+
+fn handle_web_ui_inner(
+    git_dir: &std::path::Path,
+    req: &HttpRequest,
+    allow_local_actions: bool,
+) -> Option<HttpResponse> {
     if req.method != "GET" && req.method != "POST" {
         return None;
     }
@@ -505,6 +570,9 @@ pub fn handle_web_ui_with_actions(
                         id_str,
                     ));
                 }
+            }
+            if let Some(branch) = rest.strip_suffix("/review") {
+                return Some(forge_extras::handle_pr_review_verdict(&repo, branch, req));
             }
             if let Some(branch) = rest.strip_suffix("/comment") {
                 return Some(forge::handle_pr_comment(&repo, branch, req));

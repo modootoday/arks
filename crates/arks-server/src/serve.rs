@@ -417,7 +417,14 @@ fn handle_connection_io<S: Read + Write>(
             _ => None,
         };
         let scheme = serve_http_scheme(opts);
-        match page.map(Ok).unwrap_or_else(|| {
+        let is_git_write = req.path.contains("/git-receive-pack")
+            || (req.path.contains("/info/refs") && req.query.contains("git-receive-pack"));
+        let auth_denied = if page.is_none() && opts.basic_auth.is_none() {
+            crate::web_ui::check_git_http_auth(git_dir, &req, is_git_write).err()
+        } else {
+            None
+        };
+        match page.or(auth_denied).map(Ok).unwrap_or_else(|| {
             handle_smart_http_auth_opts(
                 &mut repo,
                 &req,

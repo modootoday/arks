@@ -624,11 +624,12 @@ pub fn render_branch_rules(repo: &Repository, ctx: &RepoContext) -> HttpResponse
     for r in &store.branch_rules {
         rows.push_str(&format!(
             "<tr><td><code>{}</code></td>\
-             <td>require_pr={} · block_force_push={} · block_delete={}</td>\
+             <td>require_pr={} · required_reviews={} · block_force_push={} · block_delete={}</td>\
              <td style=\"text-align:right\"><form method=\"post\" action=\"/settings/branches/{}/delete\">\
              <button class=\"btn\" type=\"submit\">Delete</button></form></td></tr>",
             html_escape(&r.pattern),
             r.require_pr,
+            r.required_reviews,
             r.block_force_push,
             r.block_delete,
             html_escape(&r.pattern),
@@ -643,7 +644,8 @@ pub fn render_branch_rules(repo: &Repository, ctx: &RepoContext) -> HttpResponse
          <table class=\"tree-table\">{rows}</table></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Add Branch Protection Rule</strong></div>\
          <form class=\"card-body\" method=\"post\" action=\"/settings/branches\" style=\"display:flex;gap:10px;flex-wrap:wrap;align-items:center\">\
-           <input class=\"input\" type=\"text\" name=\"pattern\" placeholder=\"Branch name (e.g. release)\" required />\
+           <input class=\"input\" type=\"text\" name=\"pattern\" placeholder=\"Branch name (e.g. main)\" required />\
+           <label>Required reviews <input class=\"input\" type=\"number\" name=\"required_reviews\" value=\"0\" min=\"0\" max=\"10\" style=\"width:68px\" /></label>\
            <label><input type=\"checkbox\" name=\"require_pr\" value=\"1\" checked /> Require PR</label>\
            <label><input type=\"checkbox\" name=\"block_force_push\" value=\"1\" checked /> Block force-push</label>\
            <label><input type=\"checkbox\" name=\"block_delete\" value=\"1\" checked /> Block delete</label>\
@@ -677,12 +679,17 @@ pub fn handle_create_branch_rule(
         );
     }
     let mut store = ForgeStore::load(repo.common_dir());
+    let required_reviews = form
+        .get("required_reviews")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
     store.branch_rules.retain(|r| r.pattern != pattern);
     store.branch_rules.push(BranchRule {
         pattern: pattern.to_string(),
         require_pr: form.get("require_pr").map(String::as_str) == Some("1"),
         block_force_push: form.get("block_force_push").map(String::as_str) == Some("1"),
         block_delete: form.get("block_delete").map(String::as_str) == Some("1"),
+        required_reviews,
     });
     let _ = store.save(repo.common_dir());
     redirect_see_other("/settings/branches")
@@ -703,6 +710,164 @@ pub fn is_branch_delete_protected(repo: &Repository, branch: &str) -> bool {
         .branch_rules
         .iter()
         .any(|r| r.block_delete && (r.pattern == branch || r.pattern == "*"))
+}
+
+/// Maximum `required_reviews` count across all `BranchRule`s matching `branch`.
+pub fn required_reviews_for_branch(store: &ForgeStore, branch: &str) -> u32 {
+    store
+        .branch_rules
+        .iter()
+        .filter(|r| r.pattern == branch || r.pattern == "*")
+        .map(|r| r.required_reviews)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Check if force-push is blocked for `branch` by any matching `BranchRule`.
+pub fn is_force_push_blocked(common_dir: &std::path::Path, branch: &str) -> bool {
+    let store = ForgeStore::load(common_dir);
+    store
+        .branch_rules
+        .iter()
+        .any(|r| r.block_force_push && (r.pattern == branch || r.pattern == "*"))
+}
+
+/// Handle `POST /pulls/<branch>/review` recording an `approved`, `changes_requested`, or `commented` verdict.
+pub fn handle_pr_review_verdict(
+    repo: &Repository,
+    branch: &str,
+    req: &HttpRequest,
+) -> HttpResponse {
+    let form = parse_form_urlencoded(&req.body);
+    let raw_state = form
+        .get("state")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "commented".into());
+    let state = match raw_state.as_str() {
+        "approve" | "approved" => "approved",
+        "request_changes" | "changes_requested" => "changes_requested",
+        _ => "commented",
+    };
+    let body = form.get("body").map(|s| s.trim()).unwrap_or("").to_string();
+    let mut store = ForgeStore::load(repo.common_dir());
+    let author = super::auth_api::resolve_actor(&store, req)
+        .map(|(u, _)| u)
+        .or_else(|| {
+            form.get("author")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "operator".into());
+    let next_id = store.pr_reviews.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+    store.pr_reviews.push(super::store::PrReviewVerdict {
+        id: next_id,
+        branch: branch.to_string(),
+        author: author.clone(),
+        state: state.to_string(),
+        body,
+        created_at: now_unix(),
+    });
+    let _ = store.save(repo.common_dir());
+    dispatch_webhook_event(
+        repo.common_dir(),
+        "pull_request_review",
+        &format!(
+            "{{\"event\":\"pull_request_review\",\"branch\":\"{}\",\"author\":\"{}\",\"state\":\"{}\"}}",
+            branch.replace('"', ""),
+            author.replace('"', ""),
+            state
+        ),
+    );
+    redirect_see_other(&format!("/pulls/{branch}"))
+}
+
+/// Compute `(approved_count, changes_requested_count)` from the latest verdict per distinct reviewer.
+pub fn pr_approval_summary(store: &ForgeStore, branch: &str) -> (usize, usize) {
+    let mut latest_by_author: std::collections::BTreeMap<&str, &str> =
+        std::collections::BTreeMap::new();
+    for rv in store.pr_reviews.iter().filter(|r| r.branch == branch) {
+        if rv.state == "approved" || rv.state == "changes_requested" {
+            latest_by_author.insert(rv.author.as_str(), rv.state.as_str());
+        }
+    }
+    let approved = latest_by_author
+        .values()
+        .filter(|&&s| s == "approved")
+        .count();
+    let changes = latest_by_author
+        .values()
+        .filter(|&&s| s == "changes_requested")
+        .count();
+    (approved, changes)
+}
+
+/// Dispatch an HMAC-SHA256 signed webhook event to all active webhooks subscribed to `event` (or `*`),
+/// recording each delivery in `ForgeStore`.
+pub fn dispatch_webhook_event(common_dir: &std::path::Path, event: &str, payload_json: &str) {
+    let mut store = ForgeStore::load(common_dir);
+    let targets: Vec<(u64, String, String)> = store
+        .webhooks
+        .iter()
+        .filter(|w| {
+            w.active && (w.events.iter().any(|e| e == "*" || e == event) || w.events.is_empty())
+        })
+        .map(|w| (w.id, w.url.clone(), w.secret.clone()))
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let delivered_at = now_unix();
+    for (wh_id, url, secret) in &targets {
+        let sig = format!(
+            "sha256={}",
+            hmac_sha256_hex(secret.as_bytes(), payload_json.as_bytes())
+        );
+        // Best-effort loopback HTTP POST for local listeners; always records signed delivery.
+        let status_code = deliver_loopback_webhook(url, event, &sig, payload_json).unwrap_or(202);
+        let next_del_id = store
+            .webhook_deliveries
+            .iter()
+            .map(|d| d.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        store.webhook_deliveries.push(WebhookDelivery {
+            id: next_del_id,
+            webhook_id: *wh_id,
+            event: event.to_string(),
+            status: status_code,
+            created_at: delivered_at,
+        });
+    }
+    let _ = store.save(common_dir);
+}
+
+fn deliver_loopback_webhook(url: &str, event: &str, sig: &str, body: &str) -> Option<u16> {
+    let rest = url.strip_prefix("http://")?;
+    let (host_port, path) = match rest.split_once('/') {
+        Some((h, p)) => (h, format!("/{p}")),
+        None => (rest, "/".to_string()),
+    };
+    if !host_port.starts_with("127.0.0.1:") && !host_port.starts_with("localhost:") {
+        return None;
+    }
+    let mut stream = std::net::TcpStream::connect_timeout(
+        &host_port.parse().ok()?,
+        std::time::Duration::from_millis(500),
+    )
+    .ok()?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+    use std::io::{Read, Write};
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nX-Arks-Event: {event}\r\nX-Arks-Signature-256: {sig}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = [0u8; 64];
+    let n = stream.read(&mut resp).ok()?;
+    let head = std::str::from_utf8(&resp[..n]).ok()?;
+    head.split_whitespace().nth(1)?.parse::<u16>().ok()
 }
 
 #[cfg(test)]

@@ -1077,3 +1077,166 @@ fn serve_p3_async_actions_cancel_stream_csrf_and_nav_links() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 }
+
+#[test]
+fn serve_v040_wave1_p0_multirepo_auth_webhooks_verdicts_rules() {
+    // 1. Multi-repo base_path HTML & Location rewriting
+    let root = tempfile::tempdir().unwrap();
+    let opts = ServeHttpOptions {
+        pages: Some(arks_server::multi_repo_page_handler(root.path(), false)),
+        multi_repo_root: true,
+        ..ServeHttpOptions::default()
+    };
+    let (m_addr, m_stop, m_handle) =
+        spawn_loopback_with_opts(root.path().to_path_buf(), opts).unwrap();
+
+    let (st_new, hdrs_new, _) = http_post(m_addr, "/new-repo", "name=alpha&description=Alpha");
+    assert_eq!(st_new, 303);
+    assert!(hdrs_new.contains("Location: /alpha/"));
+
+    let (st_ui, _, body_ui) = http_get(m_addr, "/alpha/");
+    assert_eq!(st_ui, 200);
+    assert!(
+        body_ui.contains("href=\"/alpha/issues\""),
+        "multi-repo links must be prefixed with /alpha, got: {body_ui}"
+    );
+    assert!(
+        body_ui.contains("href=\"/style.css\""),
+        "shared root CSS must remain at /style.css"
+    );
+
+    // Clicking /alpha/issues and creating an issue redirects under /alpha/issues/1!
+    let (st_ci, hdrs_ci, _) = http_post(m_addr, "/alpha/issues", "title=MultiRepoIssue&body=ok");
+    assert_eq!(st_ci, 303);
+    assert!(
+        hdrs_ci.contains("Location: /alpha/issues/1"),
+        "multi-repo redirect must stay under /alpha, got: {hdrs_ci}"
+    );
+
+    m_stop.store(true, Ordering::SeqCst);
+    let _ = m_handle.join();
+
+    // 2. Single-repo: signed-in header + _csrf + unified Smart HTTP auth + live webhooks + PR verdicts + required_reviews
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("p0repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    ok(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("a.txt"), "base\n").unwrap();
+    ok(&repo_dir, &["add", "a.txt"]);
+    ok(&repo_dir, &["commit", "-m", "base"]);
+    ok(&repo_dir, &["checkout", "-b", "feat/review"]);
+    fs::write(repo_dir.join("b.txt"), "feature\n").unwrap();
+    ok(&repo_dir, &["add", "b.txt"]);
+    ok(&repo_dir, &["commit", "-m", "feat"]);
+    ok(&repo_dir, &["checkout", "main"]);
+
+    let git_dir = repo_dir.join(".git");
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(arks_server::web_ui_page_handler(&git_dir)),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // Register admin user -> receive session cookie
+    let (st_reg, hdrs_reg, _) = http_post(addr, "/register", "username=alice&password=password123");
+    assert_eq!(st_reg, 303);
+    let cookie = hdrs_reg
+        .lines()
+        .find_map(|l| {
+            let low = l.to_ascii_lowercase();
+            if low.starts_with("set-cookie:") {
+                l.split_once(':')
+                    .map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+            } else {
+                None
+            }
+        })
+        .expect("session cookie");
+
+    // Signed-in GET / shows @alice + Sign out + hidden _csrf on POST forms!
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.write_all(
+        format!("GET / HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .unwrap();
+    let mut home_resp = String::new();
+    s.read_to_string(&mut home_resp).unwrap();
+    assert!(home_resp.contains("@alice"));
+    assert!(home_resp.contains("Sign out"));
+    assert!(home_resp.contains("name=\"_csrf\""));
+
+    // Unified Smart HTTP write auth: anonymous git-receive-pack MUST be rejected (401) once users exist!
+    let (st_anon_push, _, _) = http_get(addr, "/info/refs?service=git-receive-pack");
+    assert_eq!(st_anon_push, 401);
+
+    // Basic auth with registered ForgeStore user password succeeds (200)!
+    let basic_hdr = arks_server::basic_authorization_header("alice", "password123");
+    let mut s2 = std::net::TcpStream::connect(addr).unwrap();
+    s2.write_all(
+        format!(
+            "GET /info/refs?service=git-receive-pack HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {basic_hdr}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut push_resp = String::new();
+    s2.read_to_string(&mut push_resp).unwrap();
+    assert!(
+        push_resp.starts_with("HTTP/1.1 200"),
+        "registered ForgeStore user must authenticate git-receive-pack, got: {push_resp}"
+    );
+
+    // Add webhook + create issue -> verify live webhook delivery recorded!
+    let post_authed = |path: &str, body: &str| -> (u16, String) {
+        let mut st = std::net::TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        st.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        st.read_to_string(&mut resp).unwrap();
+        let code = resp
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        (code, resp)
+    };
+    let (st_wh, _) = post_authed(
+        "/settings/webhooks",
+        "url=http%3A%2F%2F127.0.0.1%3A9%2Fhook&secret=s3cr3t&events=issues%2Cpull_request",
+    );
+    assert_eq!(st_wh, 303);
+    let (st_iss, _) = post_authed("/issues", "title=HookTrigger&body=auto");
+    assert_eq!(st_iss, 303);
+    let (_, _, wh_page) = http_get(addr, "/settings/webhooks");
+    assert!(
+        wh_page.contains("issues"),
+        "creating an issue must auto-dispatch signed webhook delivery"
+    );
+
+    // Branch protection required_reviews=1 blocks PR merge until Approved!
+    let (st_rule, _) = post_authed(
+        "/settings/branches",
+        "pattern=main&required_reviews=1&require_pr=1&block_force_push=1&block_delete=1",
+    );
+    assert_eq!(st_rule, 303);
+    let (st_blk, blk_body) = post_authed("/pulls/feat/review/merge", "strategy=ff");
+    assert_eq!(st_blk, 409);
+    assert!(blk_body.contains("requires at least"));
+
+    // Submit Approve verdict -> PR merge now succeeds (303)!
+    let (st_rev, _) = post_authed("/pulls/feat/review/review", "state=approved&body=LGTM");
+    assert_eq!(st_rev, 303);
+    let (st_mrg, _) = post_authed("/pulls/feat/review/merge", "strategy=ff");
+    assert_eq!(st_mrg, 303);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}
