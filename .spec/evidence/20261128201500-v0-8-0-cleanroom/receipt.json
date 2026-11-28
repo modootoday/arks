@@ -1,0 +1,20 @@
+{
+  "gate": "v0-8-0-round3-private-visibility-and-auth-ux-J1-J3",
+  "spec": ".spec/sot/v0-8-0-round3-private-visibility-and-auth-ux.sot.md",
+  "timestamp_utc": "2026-11-28T20:02:56Z",
+  "tip_sha": "94d9fc2",
+  "in_docker": true,
+  "stock_git": "git version 2.39.5",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "invariants": {
+    "zero_gix": true,
+    "zero_celir": true,
+    "zero_external_cdn": true
+  },
+  "epics": {
+    "J1_private_visibility_web_rest_dashboard_search": "PASS",
+    "J2_root_login_2fa_input_and_repo_delete_local_rbac": "PASS",
+    "J3_cleanroom_receipt": "PASS"
+  },
+  "overall": "PASS"
+}

@@ -1,0 +1,2 @@
+[PASS] J1-J2: arks-server (90 tests) + 20/20 serve_web_ui_cli PASS
+[PASS] Live Interop: root 2FA login + private repo hidden on / & /search + 401 Web/REST + authenticated stock git clone/fsck PASS
