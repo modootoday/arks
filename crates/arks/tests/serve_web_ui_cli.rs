@@ -514,7 +514,7 @@ fn serve_local_actions_fail_closed_and_opt_in_execution() {
     fs::write(repo.join("hello.txt"), "hello-from-repo-tree\n").unwrap();
     fs::write(
         repo.join(".arks/workflows/ci.yml"),
-        "name: Local CI\non: [push]\njobs:\n  check:\n    steps:\n      - name: Print File\n        run: echo OK_LOCAL_ACTION && echo '<script>xss</script>'\n",
+        "name: Local CI\non: [push]\njobs:\n  check:\n    steps:\n      - name: Print File\n        run: echo OK_LOCAL_ACTION && echo \"<script>xss</script>\"\n",
     )
     .unwrap();
     ok(&repo, &["add", "hello.txt", ".arks/workflows/ci.yml"]);
