@@ -48,6 +48,9 @@ pub struct ServeHttpOptions {
     pub pages: Option<PageHandler>,
     /// When true, disable the built-in `/info/lfs` Batch + Basic Transfer server (`--no-lfs`).
     pub disable_lfs: bool,
+    /// When true, `git_dir` is a multi-repository root directory and `pages` handles all routes
+    /// (Web UI + `/<repo>.git/...` Smart HTTP/LFS) without opening a single repo at `git_dir`.
+    pub multi_repo_root: bool,
 }
 
 impl std::fmt::Debug for ServeHttpOptions {
@@ -59,6 +62,7 @@ impl std::fmt::Debug for ServeHttpOptions {
             .field("tls", &self.tls.is_some())
             .field("pages", &self.pages.is_some())
             .field("disable_lfs", &self.disable_lfs)
+            .field("multi_repo_root", &self.multi_repo_root)
             .finish()
     }
 }
@@ -365,7 +369,6 @@ fn handle_connection_io<S: Read + Write>(
         body = decoded;
     }
 
-    let mut repo = Repository::open(git_dir).map_err(|e| ServerError::Msg(e.to_string()))?;
     let mut req = HttpRequest {
         method,
         path: path.clone(),
@@ -378,50 +381,66 @@ fn handle_connection_io<S: Read + Write>(
         host,
         cookie,
     };
-    // dumb_only: strip service= so discovery uses dumb info/refs (smart clients fall back).
-    if opts.dumb_only && (req.path.ends_with("info/refs") || req.path.ends_with("/info/refs")) {
-        req.query = String::new();
-    }
-    let is_git_rpc = req.path.contains("/git-upload-pack")
-        || req.path.contains("/git-receive-pack")
-        || req.path.contains("/info/refs");
-    let page = match &opts.pages {
-        Some(pages) if (req.method == "GET" || req.method == "POST") && !is_lfs && !is_git_rpc => {
-            pages(&req)
-        }
-        _ => None,
-    };
-    let scheme = serve_http_scheme(opts);
-    let resp = match page.map(Ok).unwrap_or_else(|| {
-        handle_smart_http_auth_opts(
-            &mut repo,
-            &req,
-            opts.basic_auth.as_ref(),
-            !opts.disable_lfs,
-            scheme,
-        )
-    }) {
-        Ok(r) => r,
-        Err(e) => {
-            // Fail closed with an HTTP error body (never silent empty close).
-            let msg = e.to_string();
-            let hex: String = req
-                .body
-                .iter()
-                .take(32)
-                .map(|b| format!("{b:02x}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            eprintln!(
-                "arks serve-http error path={path} query={query} body_len={} hex32=[{hex}] : {msg}",
-                req.body.len()
-            );
-            HttpResponse {
-                status: 500,
-                content_type: "text/plain".into(),
-                body: msg.into_bytes(),
+    let resp = if opts.multi_repo_root {
+        match opts.pages.as_ref().and_then(|p| p(&req)) {
+            Some(r) => r,
+            None => HttpResponse {
+                status: 404,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: b"repository or path not found\n".to_vec(),
                 www_authenticate: None,
                 extra_headers: Vec::new(),
+            },
+        }
+    } else {
+        let mut repo = Repository::open(git_dir).map_err(|e| ServerError::Msg(e.to_string()))?;
+        // dumb_only: strip service= so discovery uses dumb info/refs (smart clients fall back).
+        if opts.dumb_only && (req.path.ends_with("info/refs") || req.path.ends_with("/info/refs")) {
+            req.query = String::new();
+        }
+        let is_git_rpc = req.path.contains("/git-upload-pack")
+            || req.path.contains("/git-receive-pack")
+            || req.path.contains("/info/refs");
+        let page = match &opts.pages {
+            Some(pages)
+                if (req.method == "GET" || req.method == "POST") && !is_lfs && !is_git_rpc =>
+            {
+                pages(&req)
+            }
+            _ => None,
+        };
+        let scheme = serve_http_scheme(opts);
+        match page.map(Ok).unwrap_or_else(|| {
+            handle_smart_http_auth_opts(
+                &mut repo,
+                &req,
+                opts.basic_auth.as_ref(),
+                !opts.disable_lfs,
+                scheme,
+            )
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                // Fail closed with an HTTP error body (never silent empty close).
+                let msg = e.to_string();
+                let hex: String = req
+                    .body
+                    .iter()
+                    .take(32)
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                eprintln!(
+                    "arks serve-http error path={path} query={query} body_len={} hex32=[{hex}] : {msg}",
+                    req.body.len()
+                );
+                HttpResponse {
+                    status: 500,
+                    content_type: "text/plain".into(),
+                    body: msg.into_bytes(),
+                    www_authenticate: None,
+                    extra_headers: Vec::new(),
+                }
             }
         }
     };

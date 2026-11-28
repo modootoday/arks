@@ -16,8 +16,11 @@ mod forge;
 mod forge_extras;
 mod highlight;
 mod merge;
+mod multi_repo;
 mod projects_wiki;
 mod store;
+
+pub use multi_repo::{init_bare_repo, multi_repo_page_handler};
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::serve::PageHandler;
@@ -31,12 +34,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const WEB_UI_CSP: &str = "default-src 'self'; script-src 'self'";
-const STYLESHEET: &str = include_str!("../web_ui.css");
+pub(crate) const STYLESHEET: &str = include_str!("../web_ui.css");
 const HTMX_JS: &str = include_str!("../assets/htmx.min.js");
 const DIFF2HTML_JS: &str = include_str!("../assets/diff2html.min.js");
 const DIFF2HTML_CSS: &str = include_str!("../assets/diff2html.min.css");
 const APP_JS: &str = include_str!("../assets/app.js");
-const FAVICON_SVG: &str = include_str!("../assets/favicon.svg");
+pub(crate) const FAVICON_SVG: &str = include_str!("../assets/favicon.svg");
 
 pub(crate) const ICON_DIR: &str = "<svg class=\"icon icon-dir\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M1.75 1A1.75 1.75 0 0 0 0 2.75v10.5C0 14.216.784 15 1.75 15h12.5A1.75 1.75 0 0 0 16 13.25v-8.5A1.75 1.75 0 0 0 14.25 3H7.5a.25.25 0 0 1-.2-.1l-.9-1.2C6.07 1.26 5.55 1 5 1H1.75Z\"/></svg>";
 pub(crate) const ICON_FILE: &str = "<svg class=\"icon icon-file\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M2 1.75C2 .784 2.784 0 3.75 0h6.586c.464 0 .909.184 1.237.513l2.914 2.914c.329.328.513.773.513 1.237v9.586A1.75 1.75 0 0 1 13.25 16h-9.5A1.75 1.75 0 0 1 2 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h9.5a.25.25 0 0 0 .25-.25V6h-2.75A1.75 1.75 0 0 1 9 4.25V1.5Zm6.75.062V4.25c0 .138.112.25.25.25h2.688l-.011-.013-2.914-2.914-.013-.011Z\"/></svg>";

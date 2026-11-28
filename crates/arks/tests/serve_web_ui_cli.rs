@@ -929,3 +929,57 @@ fn serve_wave4_prs_inline_review_releases_webhooks_and_branch_rules() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 }
+
+#[test]
+fn serve_wave5_multi_repo_dashboard_create_and_clone() {
+    let root = tempfile::tempdir().unwrap();
+    let opts = ServeHttpOptions {
+        pages: Some(arks_server::multi_repo_page_handler(root.path(), false)),
+        multi_repo_root: true,
+        ..ServeHttpOptions::default()
+    };
+    let (addr, stop, handle) = spawn_loopback_with_opts(root.path().to_path_buf(), opts).unwrap();
+
+    // 1. Empty dashboard + static CSS
+    let (st_dash, _, body_dash) = http_get(addr, "/");
+    assert_eq!(st_dash, 200);
+    assert!(body_dash.contains("arks Multi-Repo Forge"));
+    assert!(body_dash.contains("0 repos"));
+
+    let (st_css, _, body_css) = http_get(addr, "/style.css");
+    assert_eq!(st_css, 200);
+    assert!(!body_css.is_empty());
+
+    // 2. Create bare repo via POST /new-repo (pure Rust, zero git spawn)
+    let (st_new, _, _) = http_post(addr, "/new-repo", "name=demo&description=Multi-repo+demo");
+    assert_eq!(st_new, 303);
+    assert!(root.path().join("demo.git").join("HEAD").is_file());
+
+    // 3. Dashboard lists the new repo
+    let (st_dash2, _, body_dash2) = http_get(addr, "/");
+    assert_eq!(st_dash2, 200);
+    assert!(body_dash2.contains("1 repos"));
+    assert!(body_dash2.contains("demo"));
+
+    // 4. Per-repo Web UI at /demo/
+    let (st_ui, _, body_ui) = http_get(addr, "/demo/");
+    assert_eq!(st_ui, 200);
+    assert!(body_ui.contains("demo"));
+
+    // 5. Git Smart HTTP discovery at /demo.git/info/refs?service=git-upload-pack
+    let (st_refs, hdrs_refs, body_refs) =
+        http_get(addr, "/demo.git/info/refs?service=git-upload-pack");
+    assert_eq!(st_refs, 200);
+    assert!(
+        hdrs_refs.contains("application/x-git-upload-pack-advertisement"),
+        "expected smart HTTP advertisement content-type, got: {hdrs_refs}"
+    );
+    assert!(body_refs.contains("service=git-upload-pack"));
+
+    // 6. Unknown repo returns 404
+    let (st_404, _, _) = http_get(addr, "/nonexistent-repo/");
+    assert_eq!(st_404, 404);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}

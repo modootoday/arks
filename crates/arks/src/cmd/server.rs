@@ -1124,6 +1124,7 @@ fn print_serve_config_defaults() {
 fn run_serve_http_listener(args: &[String], label: &str) -> CliResult<()> {
     let mut listen = "127.0.0.1:8080".to_string();
     let mut dir: Option<PathBuf> = None;
+    let mut multi_root: Option<PathBuf> = None;
     let mut dumb_only = false;
     let mut disable_lfs = false;
     let mut disable_web_ui = false;
@@ -1148,6 +1149,16 @@ fn run_serve_http_listener(args: &[String], label: &str) -> CliResult<()> {
             }
             _ if args[i].starts_with("--listen=") => {
                 listen = args[i][9..].to_string();
+            }
+            "--root" => {
+                i += 1;
+                multi_root =
+                    Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                        CliError::Usage("serve --root needs DIR".into())
+                    })?));
+            }
+            _ if args[i].starts_with("--root=") => {
+                multi_root = Some(PathBuf::from(&args[i][7..]));
             }
             "--dumb-only" => dumb_only = true,
             "--no-lfs" => disable_lfs = true,
@@ -1208,12 +1219,21 @@ fn run_serve_http_listener(args: &[String], label: &str) -> CliResult<()> {
         }
         i += 1;
     }
-    let dir = dir.ok_or_else(|| CliError::Usage("serve <directory> required".into()))?;
-    let git_dir = resolve_git_dir(&dir)?;
-    // Refresh dumb advertisements so additive dumb GETs work beside smart HTTP.
-    if let Ok(repo) = Repository::open(&git_dir) {
-        let _ = update_server_info(&repo);
-    }
+    let is_multi_repo = multi_root.is_some();
+    let git_dir = if let Some(ref root) = multi_root {
+        std::fs::create_dir_all(root).map_err(|e| CliError::Msg(e.to_string()))?;
+        root.clone()
+    } else {
+        let dir = dir.ok_or_else(|| {
+            CliError::Usage("serve <directory> or --root <repos_dir> required".into())
+        })?;
+        let resolved = resolve_git_dir(&dir)?;
+        // Refresh dumb advertisements so additive dumb GETs work beside smart HTTP.
+        if let Ok(repo) = Repository::open(&resolved) {
+            let _ = update_server_info(&repo);
+        }
+        resolved
+    };
     let addr: SocketAddr = listen
         .parse()
         .map_err(|e| CliError::Usage(format!("bad --listen address: {e}")))?;
@@ -1243,7 +1263,12 @@ fn run_serve_http_listener(args: &[String], label: &str) -> CliResult<()> {
             ));
         }
     };
-    let pages = if gitweb {
+    let pages = if is_multi_repo {
+        Some(arks_server::multi_repo_page_handler(
+            &git_dir,
+            allow_local_actions,
+        ))
+    } else if gitweb {
         Some(crate::cmd::bridge::instaweb::gitweb::page_handler(&git_dir))
     } else if !disable_web_ui {
         Some(arks_server::web_ui_page_handler_with_actions(
@@ -1260,6 +1285,7 @@ fn run_serve_http_listener(args: &[String], label: &str) -> CliResult<()> {
         tls,
         pages,
         disable_lfs,
+        multi_repo_root: is_multi_repo,
     };
     let scheme = serve_http_scheme(&http_opts);
     eprintln!("{label} listening on {scheme}://{addr}/ (dumb_only={dumb_only}; {auth_label})");
@@ -1881,10 +1907,12 @@ arks serve — self-hosted Git server, LFS endpoint, forge API, and embedded Web
 
 Usage:
   arks serve [options] <directory>
+  arks serve --root <repos_dir> [options]
   arks serve config show|set|path|validate|sync …
   arks serve ssh-smoke [--listen HOST:PORT] [--git-pack]
 
 Options:
+  --root DIR                 Host multiple repositories under DIR (dashboard at /, repos at /<name>.git)
   --listen ADDR              HTTP/HTTPS bind address (default: 127.0.0.1:8080)
   --no-http                  Disable HTTP/HTTPS listener
   --no-ssh                   Disable in-process SSH listener (default: 127.0.0.1:2222)
