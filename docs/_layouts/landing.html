@@ -130,8 +130,8 @@ layout: default
     <p class="arks-qs-sub">Your existing .git directory stays 100% standard Git. Roll back anytime with unalias git.</p>
     <div class="arks-qs-cmds arks-mono">
       <div class="arks-qs-cmd-row">
-        <code>cargo install --git https://github.com/modootoday/arks</code>
-        <button type="button" class="arks-qs-copy" data-cmd="cargo install --git https://github.com/modootoday/arks">Copy</button>
+        <code>curl -fsSL https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.sh | bash</code>
+        <button type="button" class="arks-qs-copy" data-cmd="curl -fsSL https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.sh | bash">Copy</button>
       </div>
       <div class="arks-qs-cmd-row">
         <code class="is-sky">alias git=arks &amp;&amp; alias gh=arks</code>
@@ -144,7 +144,7 @@ layout: default
       <span>✓ Clean-room verified</span>
     </div>
     <div class="arks-qs-footer">
-      <a class="arks-qs-link-sec" href="{{ '/getting-started/' | relative_url }}">Full Guide</a>
+      <a class="arks-qs-link-sec" href="{{ '/quickstart-migration/' | relative_url }}">5-Min Migration</a>
       <a class="arks-qs-link-pri" href="https://github.com/modootoday/arks" target="_blank" rel="noreferrer">View on GitHub ↗</a>
     </div>
   </div>

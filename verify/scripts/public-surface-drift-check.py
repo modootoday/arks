@@ -125,6 +125,47 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
         if not target.exists():
             errors.append(f"Broken link in README.md: {m.group(1)}")
 
+    # 7. Check broken internal relative links across all docs/*.md files
+    page_stems = {p[:-3] for p in doc_pages}
+    for name in doc_pages:
+        txt = read_text(DOCS / name)
+        for m in re.finditer(r"\]\((\.\./([a-z0-9-]+)/?|([a-z0-9-]+)/)\)", txt):
+            slug = m.group(2) or m.group(3)
+            if slug not in page_stems:
+                errors.append(f"Broken relative link in docs/{name}: {m.group(1)}")
+
+    # 8. Validate SVG favicons and site.webmanifest JSON + referenced icon files
+    import json
+    import xml.etree.ElementTree as ET
+
+    for svg_rel in ("favicon.svg", "assets/icons/arks-favicon.svg", "assets/icons/arks-icon.svg"):
+        svg_path = DOCS / svg_rel
+        if not svg_path.exists():
+            errors.append(f"Missing canonical brand icon: docs/{svg_rel}")
+        else:
+            try:
+                ET.fromstring(read_text(svg_path))
+            except ET.ParseError as exc:
+                errors.append(f"Invalid XML in docs/{svg_rel}: {exc}")
+
+    manifest_path = DOCS / "site.webmanifest"
+    if manifest_path.exists():
+        try:
+            manifest = json.loads(read_text(manifest_path))
+            for icon in manifest.get("icons", []):
+                src = str(icon.get("src", ""))
+                rel_src = src.removeprefix("/arks/").lstrip("/")
+                if rel_src and not (DOCS / rel_src).exists():
+                    errors.append(f"Missing icon referenced in docs/site.webmanifest: {src}")
+        except json.JSONDecodeError as exc:
+            errors.append(f"Invalid JSON in docs/site.webmanifest: {exc}")
+
+    # 9. Check landing.html Quickstart modal stays synced with scripts/install.sh
+    landing_path = DOCS / "_layouts" / "landing.html"
+    if landing_path.exists() and (ROOT / "scripts" / "install.sh").exists():
+        if "install.sh" not in read_text(landing_path):
+            warnings.append("docs/_layouts/landing.html Quickstart modal does not reference scripts/install.sh")
+
     return errors, warnings, stats
 
 
