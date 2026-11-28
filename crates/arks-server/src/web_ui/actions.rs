@@ -432,7 +432,8 @@ pub fn handle_run_workflow(
 
     let form = parse_form_urlencoded(&req.body);
     let wf_path = form.get("workflow").map(|s| s.trim()).unwrap_or("");
-    let is_async = form.get("mode").map(|s| s.trim()) == Some("async");
+    // Default to non-blocking background execution so long builds never block HTTP workers.
+    let is_async = form.get("mode").map(|s| s.trim()) != Some("sync");
     if !is_valid_workflow_path(wf_path) {
         return render_page(
             400,
@@ -721,20 +722,63 @@ fn materialize_tree(
     Ok(())
 }
 
+fn step_timeout_secs() -> u64 {
+    std::env::var("ARKS_ACTION_STEP_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(300)
+}
+
 fn run_shell_step(script: &str, workdir: &Path) -> std::io::Result<std::process::Output> {
-    #[cfg(windows)]
-    {
-        Command::new("cmd")
-            .args(["/C", script])
-            .current_dir(workdir)
-            .output()
-    }
-    #[cfg(not(windows))]
-    {
-        Command::new("/bin/sh")
-            .args(["-c", script])
-            .current_dir(workdir)
-            .output()
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let mut cmd = {
+        #[cfg(windows)]
+        {
+            let mut c = Command::new("cmd");
+            c.args(["/C", script]);
+            c
+        }
+        #[cfg(not(windows))]
+        {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", script]);
+            c
+        }
+    };
+    let mut child = cmd
+        .current_dir(workdir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let timeout = std::time::Duration::from_secs(step_timeout_secs());
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            if let Some(mut out) = child.stdout.take() {
+                let _ = out.read_to_end(&mut stdout);
+            }
+            if let Some(mut err) = child.stderr.take() {
+                let _ = err.read_to_end(&mut stderr);
+            }
+            return Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("step timed out after {}s", timeout.as_secs()),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
 
