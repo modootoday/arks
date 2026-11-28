@@ -824,3 +824,108 @@ fn serve_wave3_auth_rbac_ssh_keys_oauth_device_and_unified_api() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 }
+
+#[test]
+fn serve_wave4_prs_inline_review_releases_webhooks_and_branch_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    ok(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("README.md"), "# Wave 4\n").unwrap();
+    ok(&repo, &["add", "README.md"]);
+    ok(&repo, &["commit", "-m", "base"]);
+    ok(&repo, &["checkout", "-b", "feat/w4"]);
+    fs::write(repo.join("app.rs"), "fn main() {}\n").unwrap();
+    ok(&repo, &["add", "app.rs"]);
+    ok(&repo, &["commit", "-m", "add app"]);
+    ok(&repo, &["checkout", "main"]);
+
+    let git_dir = repo.join(".git");
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(web_ui_page_handler(&git_dir)),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // 1. PR creation + inline line-by-line review comment + resolve toggle.
+    let (st_pr, _, _) = http_post(
+        addr,
+        "/pulls/new",
+        "title=Add+app.rs&head_branch=feat%2Fw4&base_branch=main&draft=1&body=WIP",
+    );
+    assert_eq!(st_pr, 303);
+    let (st_ic, _, _) = http_post(
+        addr,
+        "/pulls/feat/w4/inline-comment",
+        "path=app.rs&line=1&author=reviewer&body=Use+proper+return+type",
+    );
+    assert_eq!(st_ic, 303);
+    let (_, _, pr_body) = http_get(addr, "/pulls/feat/w4");
+    assert!(pr_body.contains("app.rs:L1"));
+    assert!(pr_body.contains("Use proper return type"));
+    let (st_res, _, _) = http_post(addr, "/pulls/feat/w4/inline-comment/1/resolve", "");
+    assert_eq!(st_res, 303);
+    let (_, _, pr_body2) = http_get(addr, "/pulls/feat/w4");
+    assert!(pr_body2.contains("resolved"));
+
+    // 2. Self-hosted Releases & binary asset upload/download.
+    let (st_rel, _, _) = http_post(
+        addr,
+        "/releases",
+        "tag=v0.3.0&title=Wave+4+Release&notes=%23+Changelog&prerelease=1",
+    );
+    assert_eq!(st_rel, 303);
+    let (st_up, _, _) = http_post(
+        addr,
+        "/releases/1/assets",
+        "name=arks-demo.bin&content=BINARY_PAYLOAD_OK",
+    );
+    assert_eq!(st_up, 303);
+    let (st_dl, _, body_dl) = http_get(addr, "/releases/1/assets/arks-demo.bin");
+    assert_eq!(st_dl, 200);
+    assert_eq!(body_dl, "BINARY_PAYLOAD_OK");
+
+    // 3. HMAC-SHA256 signed Webhook delivery to a real loopback receiver.
+    let hook_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hook_addr = hook_listener.local_addr().unwrap();
+    let hook_thread = std::thread::spawn(move || {
+        let (mut s, _) = hook_listener.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let n = s.read(&mut buf).unwrap_or(0);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    });
+    let (st_wh, _, _) = http_post(
+        addr,
+        "/settings/webhooks",
+        &format!("url=http%3A%2F%2F{hook_addr}%2Fhook&secret=topsecret&events=push%2Cping"),
+    );
+    assert_eq!(st_wh, 303);
+    let (st_ping, _, _) = http_post(addr, "/settings/webhooks/1/test", "");
+    assert_eq!(st_ping, 303);
+    let received_req = hook_thread.join().unwrap();
+    assert!(received_req.contains("X-Arks-Event: ping"));
+    assert!(received_req.contains("X-Arks-Signature-256: sha256="));
+
+    // 4. Branch Protection Rule blocks branch deletion (409), then allows once rule removed.
+    let (st_br, _, _) = http_post(
+        addr,
+        "/settings/branches",
+        "pattern=feat%2Fw4&require_pr=1&block_force_push=1&block_delete=1",
+    );
+    assert_eq!(st_br, 303);
+    let (st_blk, _, _) = http_post(addr, "/pulls/feat/w4/delete-branch", "");
+    assert_eq!(st_blk, 409, "protected branch must refuse delete");
+
+    let (st_rm_rule, _, _) = http_post(addr, "/settings/branches/feat/w4/delete", "");
+    assert_eq!(st_rm_rule, 303);
+    let (st_del_ok, _, _) = http_post(addr, "/pulls/feat/w4/delete-branch", "");
+    assert_eq!(st_del_ok, 303);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}
