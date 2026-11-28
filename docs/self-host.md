@@ -110,7 +110,7 @@ Wire transports (smart HTTP, dumb HTTP, SSH stdio, `git://`) may already be clai
 `arks serve` also includes an embedded forge Web UI and ready-to-adapt operator deployment templates under [`deploy/`](https://github.com/modootoday/arks/tree/main/deploy):
 
 - **Deployment templates:** `deploy/docker-compose.yml`, `deploy/Caddyfile`, `deploy/nginx.conf`, `deploy/systemd/arks-serve.service`, and `deploy/backup-restore.sh` (ops-owned reverse-proxy TLS and backup patterns).
-- **Embedded Web UI & API routes (CI integration-tested):** first-user `/register` RBAC bootstrap, multi-repo dashboard (`--root`), `/agents` session view, `/admin` audit log, TOTP 2FA, cross-repo code search, workflow artifacts, PR reviews/templates, and webhooks. See [Quickstart & Migration](../quickstart-migration/) for launch examples.
+- **Embedded Web UI & API routes (Docker clean-room verified):** first-user `/register` RBAC bootstrap, multi-repo dashboard (`--root`), `/agents` session view, `/admin` audit log, RFC 6238 TOTP 2FA, cross-repo code search, workflow artifacts, PR reviews/templates, and webhooks — verified with stock `git 2.39.5` live interop (`in_docker: true`, B1–B8 PASS, [20261128180000-v0-4-0-enterprise-cleanroom](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261128180000-v0-4-0-enterprise-cleanroom)). See [Quickstart & Migration](../quickstart-migration/) for launch examples.
 
 ## Next
 
