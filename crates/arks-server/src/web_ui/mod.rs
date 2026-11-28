@@ -792,6 +792,10 @@ fn handle_web_ui_inner(
     if path == "/login/device" {
         return Some(auth_api::render_device_approve(&repo, &ctx));
     }
+    let vis_store = store::ForgeStore::load(repo.common_dir());
+    if let Err(denied) = auth_api::enforce_read_visibility(&vis_store, req) {
+        return Some(denied);
+    }
     if path == "/settings/keys" {
         return Some(auth_api::render_ssh_keys(&repo, &ctx, req));
     }

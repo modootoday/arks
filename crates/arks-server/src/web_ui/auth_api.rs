@@ -444,6 +444,47 @@ pub fn enforce_admin_rbac(store: &ForgeStore, req: &HttpRequest) -> Result<(), H
     }
 }
 
+/// Returns `true` if `req` is authorized to read `store` (always `true` for public repos or
+/// single-user bootstrap mode with no registered accounts; for private repos, requires `admin`,
+/// `maintainer`, or an explicitly listed collaborator).
+pub fn can_read_repo(store: &ForgeStore, req: &HttpRequest) -> bool {
+    if store.visibility != "private" || store.users.is_empty() {
+        return true;
+    }
+    match resolve_actor(store, req) {
+        Some((user, role)) => {
+            role == "admin"
+                || role == "maintainer"
+                || store.collaborators.iter().any(|c| c == &user)
+        }
+        None => false,
+    }
+}
+
+/// Enforce `ForgeStore::visibility == "private"` on Web UI and REST API read endpoints.
+pub fn enforce_read_visibility(store: &ForgeStore, req: &HttpRequest) -> Result<(), HttpResponse> {
+    if can_read_repo(store, req) {
+        return Ok(());
+    }
+    match resolve_actor(store, req) {
+        Some(_) => Err(HttpResponse {
+            status: 403,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: b"Forbidden: private repository access denied.\n".to_vec(),
+            www_authenticate: None,
+            extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+        }),
+        None => Err(HttpResponse {
+            status: 401,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: b"Authentication required: sign in at /login to view this private repository.\n"
+                .to_vec(),
+            www_authenticate: Some("Basic realm=\"arks\"".into()),
+            extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+        }),
+    }
+}
+
 /// Render `GET /login`.
 pub fn render_login(_repo: &Repository, ctx: &RepoContext) -> HttpResponse {
     let body = "\
@@ -1023,6 +1064,9 @@ pub fn handle_unified_api(
 
     // GitHub-compatible `/repos/{owner}/{repo}/...` bridge for `arks pr` / `arks issue` / `arks release`.
     if let Some(rest) = path.strip_prefix("/repos/") {
+        if let Err(denied) = enforce_read_visibility(&store, req) {
+            return Some(denied);
+        }
         let mut parts = rest.splitn(3, '/');
         let _owner = parts.next().unwrap_or("");
         let _repo_name = parts.next().unwrap_or("");
@@ -1398,6 +1442,9 @@ pub fn handle_unified_api(
 
     if !path.starts_with("/api/v1/") {
         return None;
+    }
+    if let Err(denied) = enforce_read_visibility(&store, req) {
+        return Some(denied);
     }
     if store.archived && req.method != "GET" {
         return Some(json_response(
