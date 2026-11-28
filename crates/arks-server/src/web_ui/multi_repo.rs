@@ -314,14 +314,28 @@ pub fn handle_multi_repo(
         }
         if req.method == "POST" && path == "/logout" {
             let mut gstore = super::store::ForgeStore::load(&global_dir);
+            let mut revoked_tokens = Vec::new();
             if let Some(ref cookie_hdr) = req.cookie {
                 for part in cookie_hdr.split(';') {
                     if let Some(val) = part.trim().strip_prefix("arks_session=") {
                         gstore.sessions.retain(|s| s.token != val);
+                        revoked_tokens.push(val.to_string());
                     }
                 }
             }
             let _ = gstore.save(&global_dir);
+            if !revoked_tokens.is_empty() {
+                for (_, git_dir, _) in list_repos(root) {
+                    let mut rstore = super::store::ForgeStore::load(&git_dir);
+                    let before = rstore.sessions.len();
+                    rstore
+                        .sessions
+                        .retain(|s| !revoked_tokens.iter().any(|t| t == &s.token));
+                    if rstore.sessions.len() != before {
+                        let _ = rstore.save(&git_dir);
+                    }
+                }
+            }
             return Some(HttpResponse {
                 status: 303,
                 content_type: "text/plain; charset=utf-8".into(),
@@ -436,7 +450,8 @@ pub fn handle_multi_repo(
         || rest == "/HEAD"
     {
         let is_write = rest.contains("/git-receive-pack")
-            || (rest.contains("/info/refs") && sub_req.query.contains("git-receive-pack"));
+            || (rest.contains("/info/refs") && sub_req.query.contains("git-receive-pack"))
+            || (rest.contains("/info/lfs/") && sub_req.method == "PUT");
         if let Err(denied) = super::auth_api::check_git_http_auth(&git_dir, &sub_req, is_write) {
             return Some(denied);
         }
@@ -619,16 +634,31 @@ fn sync_global_auth_into_repo(root: &Path, git_dir: &Path) {
         return;
     }
     let gstore = super::store::ForgeStore::load(&global_dir);
-    if gstore.users.is_empty() && gstore.sessions.is_empty() && gstore.pats.is_empty() {
-        return;
-    }
     let mut rstore = super::store::ForgeStore::load(git_dir);
     let mut changed = false;
-    for u in gstore.users {
-        if !rstore.users.iter().any(|e| e.username == u.username) {
-            rstore.users.push(u);
+    for u in &gstore.users {
+        if let Some(existing) = rstore.users.iter_mut().find(|e| e.username == u.username) {
+            if existing.password_hash != u.password_hash
+                || existing.role != u.role
+                || existing.totp_secret_b32 != u.totp_secret_b32
+            {
+                existing.password_hash = u.password_hash.clone();
+                existing.role = u.role.clone();
+                existing.totp_secret_b32 = u.totp_secret_b32.clone();
+                existing.recovery_codes = u.recovery_codes.clone();
+                changed = true;
+            }
+        } else {
+            rstore.users.push(u.clone());
             changed = true;
         }
+    }
+    let before_sessions = rstore.sessions.len();
+    rstore.sessions.retain(|s| {
+        !s.token.starts_with("arks_gsess_") || gstore.sessions.iter().any(|gs| gs.token == s.token)
+    });
+    if rstore.sessions.len() != before_sessions {
+        changed = true;
     }
     for s in gstore.sessions {
         if !rstore.sessions.iter().any(|e| e.token == s.token) {
