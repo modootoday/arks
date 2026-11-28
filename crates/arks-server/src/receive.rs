@@ -233,6 +233,7 @@ pub fn receive_pack_with(
                         cmd.name.replace('"', "")
                     ),
                 );
+                crate::web_ui::trigger_event_workflows(repo.common_dir(), "push");
             }
             Err(e) => results.push((cmd.name.clone(), Err(e.to_string()))),
         }

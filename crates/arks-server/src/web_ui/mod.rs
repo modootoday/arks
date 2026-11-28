@@ -20,6 +20,7 @@ mod multi_repo;
 mod projects_wiki;
 mod store;
 
+pub(crate) use actions::trigger_event_workflows;
 pub(crate) use auth_api::check_git_http_auth;
 pub(crate) use forge_extras::{
     dispatch_webhook_event, is_branch_delete_protected, is_force_push_blocked,
@@ -606,10 +607,27 @@ fn handle_web_ui_inner(
             let (rev, subpath) = split_rev_and_path(rest);
             return Some(editor::handle_save_file(&mut repo, &ctx, rev, subpath, req));
         }
+        if let Some(rest) = path.strip_prefix("/delete/") {
+            let (rev, subpath) = split_rev_and_path(rest);
+            return Some(editor::handle_delete_file(
+                &mut repo, &ctx, rev, subpath, req,
+            ));
+        }
+        if let Some(rev) = path.strip_prefix("/upload/") {
+            if !rev.is_empty() {
+                return Some(editor::handle_upload_file(&mut repo, &ctx, rev, req));
+            }
+        }
         if let Some(rev) = path.strip_prefix("/new/") {
             if !rev.is_empty() {
                 return Some(editor::handle_create_file(&mut repo, &ctx, rev, req));
             }
+        }
+        if path == "/branches/create" {
+            return Some(editor::handle_create_branch(&mut repo, &ctx, req));
+        }
+        if path == "/tags/create" {
+            return Some(editor::handle_create_tag(&mut repo, &ctx, req));
         }
         if path == "/projects/cards" {
             return Some(projects_wiki::handle_create_card(&repo, &ctx, req));

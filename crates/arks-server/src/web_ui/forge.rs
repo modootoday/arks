@@ -541,11 +541,12 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
         ));
     }
 
+    let check_badge = super::actions::latest_commit_check_badge(&store);
     let diff_html = render_diff_between_commits(repo, base_oid, head_oid);
     let body = format!(
         "<div class=\"toolbar\">\
            <div class=\"toolbar-group\"><a href=\"/pulls\">← Pull Requests</a> \
-           <strong>{} ← {escaped_branch}</strong> {review_badge}{req_note}</div>\
+           <strong>{} ← {escaped_branch}</strong> {review_badge}{req_note} {check_badge}</div>\
            {merge_widget}</div>\
          {diff_html}\
          {inline_html}\

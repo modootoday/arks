@@ -125,6 +125,85 @@ pub fn handle_multi_repo(
     if req.method == "GET" && (path == "/" || path.is_empty()) {
         return Some(render_dashboard(root, host));
     }
+    // Global multi-repo auth (`/register`, `/login`, `/logout`) shared across all child repos.
+    if matches!(path, "/register" | "/login" | "/logout") {
+        let global_dir = root.join(".arks-global-auth");
+        let _ = fs::create_dir_all(&global_dir);
+        let ctx = super::RepoContext {
+            name: "arks Multi-Repo Forge".into(),
+            description: "Global multi-repository authentication".into(),
+            default_branch: "main".into(),
+            branches: Vec::new(),
+            tags: Vec::new(),
+            clone_url: format!("http://{host}/"),
+            has_lfs: false,
+        };
+        if req.method == "GET" && path == "/register" {
+            return Some(render_root_auth_form("Create Global Account", "/register"));
+        }
+        if req.method == "GET" && path == "/login" {
+            return Some(render_root_auth_form("Sign in (Global)", "/login"));
+        }
+        if req.method == "POST" && path == "/register" {
+            let form = parse_form_urlencoded(&req.body);
+            let username = form.get("username").map(|s| s.trim()).unwrap_or("");
+            let password = form.get("password").map(|s| s.as_str()).unwrap_or("");
+            if username.is_empty() || password.len() < 4 {
+                return Some(super::render_page(
+                    400,
+                    &ctx,
+                    super::ActiveTab::Settings,
+                    "Invalid registration",
+                    "Username required and password must be at least 4 characters.",
+                ));
+            }
+            let mut gstore = super::store::ForgeStore::load(&global_dir);
+            if gstore.users.iter().any(|u| u.username == username) {
+                return Some(super::render_page(
+                    409,
+                    &ctx,
+                    super::ActiveTab::Settings,
+                    "User exists",
+                    "Username already exists.",
+                ));
+            }
+            let role = if gstore.users.is_empty() {
+                "admin"
+            } else {
+                "maintainer"
+            };
+            let now = super::store::now_unix();
+            gstore.users.push(super::store::UserAccount {
+                username: username.to_string(),
+                password_hash: super::auth_api::hash_user_password(username, password),
+                role: role.into(),
+                ssh_keys: Vec::new(),
+                created_at: now,
+            });
+            let tok = format!("arks_gsess_{}_{now}", username);
+            gstore.sessions.push(super::store::SessionRecord {
+                token: tok.clone(),
+                username: username.to_string(),
+                csrf_token: format!("csrf_g_{now}"),
+                expires_at: now + 86400 * 30,
+            });
+            let _ = gstore.save(&global_dir);
+            return Some(HttpResponse {
+                status: 303,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: Vec::new(),
+                www_authenticate: None,
+                extra_headers: vec![
+                    ("Location".into(), "/".into()),
+                    (
+                        "Set-Cookie".into(),
+                        format!("arks_session={tok}; HttpOnly; SameSite=Lax; Path=/"),
+                    ),
+                    ("Content-Security-Policy".into(), WEB_UI_CSP.into()),
+                ],
+            });
+        }
+    }
     if req.method == "POST" && path == "/new-repo" {
         let form = parse_form_urlencoded(&req.body);
         let name = form.get("name").map(|s| s.trim()).unwrap_or("");
@@ -176,6 +255,7 @@ pub fn handle_multi_repo(
         None => (trimmed, "/".to_string()),
     };
     let git_dir = resolve_repo_git_dir(root, repo_seg)?;
+    sync_global_auth_into_repo(root, &git_dir);
 
     let mut sub_req = req.clone();
     sub_req.path = rest.clone();
@@ -325,6 +405,66 @@ fn render_dashboard(root: &Path, host: &str) -> HttpResponse {
            </form></div>\
          </main></body></html>",
         repos.len()
+    );
+    HttpResponse {
+        status: 200,
+        content_type: "text/html; charset=utf-8".into(),
+        body: html.into_bytes(),
+        www_authenticate: None,
+        extra_headers: vec![
+            ("Content-Security-Policy".into(), WEB_UI_CSP.into()),
+            ("X-Content-Type-Options".into(), "nosniff".into()),
+        ],
+    }
+}
+
+fn sync_global_auth_into_repo(root: &Path, git_dir: &Path) {
+    let global_dir = root.join(".arks-global-auth");
+    if !global_dir.exists() {
+        return;
+    }
+    let gstore = super::store::ForgeStore::load(&global_dir);
+    if gstore.users.is_empty() && gstore.sessions.is_empty() && gstore.pats.is_empty() {
+        return;
+    }
+    let mut rstore = super::store::ForgeStore::load(git_dir);
+    let mut changed = false;
+    for u in gstore.users {
+        if !rstore.users.iter().any(|e| e.username == u.username) {
+            rstore.users.push(u);
+            changed = true;
+        }
+    }
+    for s in gstore.sessions {
+        if !rstore.sessions.iter().any(|e| e.token == s.token) {
+            rstore.sessions.push(s);
+            changed = true;
+        }
+    }
+    for p in gstore.pats {
+        if !rstore.pats.iter().any(|e| e.token_hash == p.token_hash) {
+            rstore.pats.push(p);
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = rstore.save(git_dir);
+    }
+}
+
+fn render_root_auth_form(title: &str, action: &str) -> HttpResponse {
+    let html = format!(
+        "<!doctype html><html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>{title} — arks</title><link rel=\"stylesheet\" href=\"/style.css\"></head><body>\
+         <main style=\"max-width:460px;margin:40px auto;padding:0 16px\">\
+           <div class=\"card\"><div class=\"card-header\"><strong>{title}</strong></div>\
+           <form class=\"card-body\" method=\"post\" action=\"{action}\" style=\"display:flex;flex-direction:column;gap:10px\">\
+             <input class=\"input\" type=\"text\" name=\"username\" placeholder=\"Username\" required />\
+             <input class=\"input\" type=\"password\" name=\"password\" placeholder=\"Password\" required />\
+             <button class=\"btn btn-primary\" type=\"submit\">{title}</button>\
+           </form></div>\
+         </main></body></html>"
     );
     HttpResponse {
         status: 200,

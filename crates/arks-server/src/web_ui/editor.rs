@@ -401,3 +401,351 @@ pub fn render_notifications(repo: &Repository, ctx: &RepoContext, query: &str) -
         &body,
     )
 }
+
+/// Handle `POST /delete/<rev>/<path>` removing a file purely via `arks-repo` object store + CAS ref update.
+pub fn handle_delete_file(
+    repo: &mut Repository,
+    ctx: &RepoContext,
+    rev: &str,
+    rel_path: &str,
+    req: &HttpRequest,
+) -> HttpResponse {
+    if !is_safe_repo_path(rel_path) {
+        return render_page(
+            400,
+            ctx,
+            ActiveTab::Code,
+            "Invalid path",
+            "Unsafe file path.",
+        );
+    }
+    let form = parse_form_urlencoded(&req.body);
+    let msg = form
+        .get("message")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("Delete {rel_path}"));
+    let author = form
+        .get("author")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Web Editor");
+    let ref_name = format!("refs/heads/{rev}");
+    let Ok(parent_oid) = repo.refs().resolve(&ref_name) else {
+        return render_page(
+            404,
+            ctx,
+            ActiveTab::Code,
+            "Branch not found",
+            "Target branch not found.",
+        );
+    };
+    let Ok(mut tree_map) = commit_tree_map(repo, &parent_oid) else {
+        return render_page(500, ctx, ActiveTab::Code, "Error", "Failed to read tree.");
+    };
+    if tree_map.remove(rel_path).is_none() {
+        return render_page(
+            404,
+            ctx,
+            ActiveTab::Code,
+            "Not found",
+            "File not found in branch.",
+        );
+    }
+    let files: BTreeMap<String, (TreeMode, arks_oid::Oid)> = tree_map
+        .into_iter()
+        .map(|(p, oid)| (p, (TreeMode::File, oid)))
+        .collect();
+    let Ok(new_tree) = write_nested_tree(repo, &files) else {
+        return render_page(500, ctx, ActiveTab::Code, "Error", "Failed to write tree.");
+    };
+    let sig = Signature {
+        name: author.to_string(),
+        email: "webeditor@example.com".into(),
+        timestamp: now_unix(),
+        timezone: "+0000".into(),
+    };
+    let commit = Commit {
+        tree: new_tree,
+        parents: vec![parent_oid],
+        author: sig.clone(),
+        committer: sig,
+        gpgsig: None,
+        message: format!("{msg}\n"),
+    };
+    let fmt = repo.object_format();
+    let Ok(new_commit) = repo.store_mut().put(
+        fmt,
+        &RawObject {
+            kind: ObjectKind::Commit,
+            payload: commit.encode().unwrap_or_default(),
+        },
+    ) else {
+        return render_page(
+            500,
+            ctx,
+            ActiveTab::Code,
+            "Error",
+            "Failed to write commit.",
+        );
+    };
+    if let Err(e) = repo
+        .refs_mut()
+        .update(&ref_name, &new_commit, Some(&parent_oid))
+    {
+        return render_page(
+            409,
+            ctx,
+            ActiveTab::Code,
+            "Branch updated concurrently",
+            &html_escape(&e.to_string()),
+        );
+    }
+    redirect_see_other(&format!("/tree/{rev}"))
+}
+
+/// Handle `POST /upload/<rev>` uploading a file (plain text or base64 content) directly into `arks-repo`.
+pub fn handle_upload_file(
+    repo: &mut Repository,
+    ctx: &RepoContext,
+    rev: &str,
+    req: &HttpRequest,
+) -> HttpResponse {
+    let form = parse_form_urlencoded(&req.body);
+    let rel_path = form.get("path").map(|s| s.trim()).unwrap_or("");
+    if !is_safe_repo_path(rel_path) {
+        return render_page(
+            400,
+            ctx,
+            ActiveTab::Code,
+            "Invalid path",
+            "Unsafe upload path.",
+        );
+    }
+    let raw_bytes = if let Some(b64) = form.get("content_base64").filter(|s| !s.trim().is_empty()) {
+        decode_simple_base64(b64.trim()).unwrap_or_default()
+    } else {
+        form.get("content")
+            .cloned()
+            .unwrap_or_default()
+            .into_bytes()
+    };
+    let msg = form
+        .get("message")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("Upload {rel_path}"));
+    let author = form
+        .get("author")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Web Uploader");
+    let ref_name = format!("refs/heads/{rev}");
+    let parent_oid = repo.refs().resolve(&ref_name).ok();
+    let existing = parent_oid
+        .as_ref()
+        .and_then(|p| commit_tree_map(repo, p).ok())
+        .unwrap_or_default();
+    let fmt = repo.object_format();
+    let Ok(blob_oid) = repo.store_mut().put(
+        fmt,
+        &RawObject {
+            kind: ObjectKind::Blob,
+            payload: raw_bytes,
+        },
+    ) else {
+        return render_page(500, ctx, ActiveTab::Code, "Error", "Failed to write blob.");
+    };
+    let mut files: BTreeMap<String, (TreeMode, arks_oid::Oid)> = existing
+        .into_iter()
+        .map(|(p, oid)| (p, (TreeMode::File, oid)))
+        .collect();
+    files.insert(rel_path.to_string(), (TreeMode::File, blob_oid));
+    let Ok(new_tree) = write_nested_tree(repo, &files) else {
+        return render_page(500, ctx, ActiveTab::Code, "Error", "Failed to write tree.");
+    };
+    let sig = Signature {
+        name: author.to_string(),
+        email: "webeditor@example.com".into(),
+        timestamp: now_unix(),
+        timezone: "+0000".into(),
+    };
+    let commit = Commit {
+        tree: new_tree,
+        parents: parent_oid.into_iter().collect(),
+        author: sig.clone(),
+        committer: sig,
+        gpgsig: None,
+        message: format!("{msg}\n"),
+    };
+    let Ok(new_commit) = repo.store_mut().put(
+        fmt,
+        &RawObject {
+            kind: ObjectKind::Commit,
+            payload: commit.encode().unwrap_or_default(),
+        },
+    ) else {
+        return render_page(
+            500,
+            ctx,
+            ActiveTab::Code,
+            "Error",
+            "Failed to write commit.",
+        );
+    };
+    let _ = repo
+        .refs_mut()
+        .update(&ref_name, &new_commit, parent_oid.as_ref());
+    redirect_see_other(&format!("/blob/{rev}/{rel_path}"))
+}
+
+fn decode_simple_base64(input: &str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn is_valid_ref_segment(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 120
+        && !name.starts_with('/')
+        && !name.ends_with('/')
+        && !name.contains("..")
+        && !name.contains('\\')
+        && !name.contains(' ')
+        && !name.starts_with('-')
+}
+
+/// Handle `POST /branches/create` creating a new branch from an existing ref/branch.
+pub fn handle_create_branch(
+    repo: &mut Repository,
+    ctx: &RepoContext,
+    req: &HttpRequest,
+) -> HttpResponse {
+    let form = parse_form_urlencoded(&req.body);
+    let name = form.get("name").map(|s| s.trim()).unwrap_or("");
+    let from = form
+        .get("from")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&ctx.default_branch);
+    if !is_valid_ref_segment(name) {
+        return render_page(
+            400,
+            ctx,
+            ActiveTab::Code,
+            "Invalid branch",
+            "Invalid branch name.",
+        );
+    }
+    let Some(target_oid) = super::resolve_rev_oid(repo, from) else {
+        return render_page(
+            404,
+            ctx,
+            ActiveTab::Code,
+            "Base not found",
+            "Base revision not found.",
+        );
+    };
+    let ref_name = format!("refs/heads/{name}");
+    if repo.refs().resolve(&ref_name).is_ok() {
+        return render_page(
+            409,
+            ctx,
+            ActiveTab::Code,
+            "Branch exists",
+            "Branch already exists.",
+        );
+    }
+    if let Err(e) = repo.refs_mut().update(&ref_name, &target_oid, None) {
+        return render_page(
+            500,
+            ctx,
+            ActiveTab::Code,
+            "Error",
+            &html_escape(&e.to_string()),
+        );
+    }
+    redirect_see_other("/branches")
+}
+
+/// Handle `POST /tags/create` creating a new lightweight tag on an existing ref/branch.
+pub fn handle_create_tag(
+    repo: &mut Repository,
+    ctx: &RepoContext,
+    req: &HttpRequest,
+) -> HttpResponse {
+    let form = parse_form_urlencoded(&req.body);
+    let name = form.get("name").map(|s| s.trim()).unwrap_or("");
+    let target = form
+        .get("target")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&ctx.default_branch);
+    if !is_valid_ref_segment(name) {
+        return render_page(
+            400,
+            ctx,
+            ActiveTab::Code,
+            "Invalid tag",
+            "Invalid tag name.",
+        );
+    }
+    let Some(target_oid) = super::resolve_rev_oid(repo, target) else {
+        return render_page(
+            404,
+            ctx,
+            ActiveTab::Code,
+            "Target not found",
+            "Target revision not found.",
+        );
+    };
+    let ref_name = format!("refs/tags/{name}");
+    if repo.refs().resolve(&ref_name).is_ok() {
+        return render_page(
+            409,
+            ctx,
+            ActiveTab::Code,
+            "Tag exists",
+            "Tag already exists.",
+        );
+    }
+    if let Err(e) = repo.refs_mut().update(&ref_name, &target_oid, None) {
+        return render_page(
+            500,
+            ctx,
+            ActiveTab::Code,
+            "Error",
+            &html_escape(&e.to_string()),
+        );
+    }
+    redirect_see_other("/tags")
+}

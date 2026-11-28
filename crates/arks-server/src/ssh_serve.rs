@@ -589,14 +589,46 @@ fn parse_git_exec_service(cmd: &str) -> Option<&'static str> {
     }
 }
 
+/// Resolve a single repository or multi-repo child under `base_path` from an SSH `exec` command.
+fn open_ssh_repo(base_path: &Path, exec_cmd: &str) -> Result<Repository, String> {
+    if let Ok(repo) =
+        Repository::open(base_path).or_else(|_| Repository::open(base_path.join(".git")))
+    {
+        return Ok(repo);
+    }
+    // Multi-repo root mode: extract target repo argument from `git-upload-pack '/demo.git'`.
+    let arg = exec_cmd
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .trim_matches('\'')
+        .trim_matches('"')
+        .trim_start_matches('/');
+    let clean = arg.trim_end_matches(".git");
+    if clean.is_empty() || clean.contains("..") || clean.contains('\\') || clean.starts_with('.') {
+        return Err(format!("invalid multi-repo ssh path: {arg}"));
+    }
+    let bare = base_path.join(format!("{clean}.git"));
+    if bare.join("HEAD").is_file() {
+        return Repository::open(&bare).map_err(|e| format!("open repo {}: {e}", bare.display()));
+    }
+    let work = base_path.join(clean).join(".git");
+    if work.join("HEAD").is_file() {
+        return Repository::open(&work).map_err(|e| format!("open repo {}: {e}", work.display()));
+    }
+    Err(format!(
+        "open repo {}: not found under {}",
+        arg,
+        base_path.display()
+    ))
+}
+
 /// Dispatch session `exec` into existing pack stdio paths (Partial; not Claimed SSH channel e2e).
 fn dispatch_git_exec_to_pack(repo_path: &Path, exec_cmd: &str) -> Result<String, String> {
     let Some(svc) = parse_git_exec_service(exec_cmd) else {
         return Err(format!("exec not git-upload-pack|receive-pack: {exec_cmd}"));
     };
-    let mut repo = Repository::open(repo_path)
-        .or_else(|_| Repository::open(repo_path.join(".git")))
-        .map_err(|e| format!("open repo {}: {e}", repo_path.display()))?;
+    let mut repo = open_ssh_repo(repo_path, exec_cmd)?;
     // Empty duplex: proves dispatch wiring into pack entrypoints; real SSH channel IO Partial.
     let mut buf = Cursor::new(Vec::<u8>::new());
     match svc {
@@ -1097,9 +1129,7 @@ fn dispatch_git_exec_live(
     let Some(svc) = parse_git_exec_service(exec_cmd) else {
         return Err(format!("exec not git-upload-pack|receive-pack: {exec_cmd}"));
     };
-    let mut repo = Repository::open(repo_path)
-        .or_else(|_| Repository::open(repo_path.join(".git")))
-        .map_err(|e| format!("open repo {}: {e}", repo_path.display()))?;
+    let mut repo = open_ssh_repo(repo_path, exec_cmd)?;
     match svc {
         "git-upload-pack" => match upload_pack_stream(&repo, pipe) {
             Ok(()) => Ok(
