@@ -1,0 +1,21 @@
+services:
+  arks:
+    image: ghcr.io/modootoday/arks:latest
+    restart: unless-stopped
+    command:
+      - serve
+      - --root
+      - /data/repos
+      - --listen
+      - 0.0.0.0:8080
+      - --ssh-listen
+      - 0.0.0.0:2222
+      - --no-forge
+    ports:
+      - "8080:8080"
+      - "2222:2222"
+    volumes:
+      - arks_repos:/data/repos
+
+volumes:
+  arks_repos:

@@ -1,0 +1,20 @@
+[Unit]
+Description=arks Self-Hosted Git & Forge Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=arks
+Group=arks
+WorkingDirectory=/var/lib/arks
+ExecStart=/usr/local/bin/arks serve --root /var/lib/arks/repos --listen 127.0.0.1:8080 --ssh-listen 0.0.0.0:2222 --no-forge
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/arks
+
+[Install]
+WantedBy=multi-user.target

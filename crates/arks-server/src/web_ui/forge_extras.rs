@@ -62,7 +62,7 @@ pub fn hmac_sha256_hex(secret: &[u8], message: &[u8]) -> String {
 }
 
 /// Render `GET /pulls/new` form to open a Pull Request with title, body, head/base, and draft toggle.
-pub fn render_new_pr(_repo: &Repository, ctx: &RepoContext) -> HttpResponse {
+pub fn render_new_pr(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
     let mut branch_opts = String::new();
     for (b, _) in &ctx.branches {
         branch_opts.push_str(&format!(
@@ -71,6 +71,16 @@ pub fn render_new_pr(_repo: &Repository, ctx: &RepoContext) -> HttpResponse {
             html_escape(b)
         ));
     }
+    let pr_tpl = load_repo_template(
+        repo,
+        &ctx.default_branch,
+        &[
+            ".arks/PULL_REQUEST_TEMPLATE.md",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            "PULL_REQUEST_TEMPLATE.md",
+        ],
+    )
+    .unwrap_or_default();
     let body = format!(
         "<div class=\"toolbar\"><a href=\"/pulls\">← Pull Requests</a> <strong>New Pull Request</strong></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Open Pull Request</strong></div>\
@@ -81,12 +91,13 @@ pub fn render_new_pr(_repo: &Repository, ctx: &RepoContext) -> HttpResponse {
              <label style=\"display:flex;align-items:center;gap:4px\"><input type=\"checkbox\" name=\"draft\" value=\"1\" /> Draft PR</label>\
            </div>\
            <input class=\"input\" type=\"text\" name=\"title\" placeholder=\"Pull request title\" required />\
-           <textarea class=\"input\" name=\"body\" rows=\"5\" placeholder=\"Describe your changes...\"></textarea>\
+           <textarea class=\"input\" name=\"body\" rows=\"5\" placeholder=\"Describe your changes...\">{}</textarea>\
            <div style=\"display:flex;gap:8px\">\
              <input class=\"input\" type=\"text\" name=\"author\" placeholder=\"Author (default: operator)\" />\
              <button class=\"btn btn-primary\" type=\"submit\">Create Pull Request</button>\
            </div>\
-         </form></div>"
+         </form></div>",
+        html_escape(&pr_tpl),
     );
     render_page(
         200,
@@ -95,6 +106,23 @@ pub fn render_new_pr(_repo: &Repository, ctx: &RepoContext) -> HttpResponse {
         &format!("New Pull Request — {}", ctx.name),
         &body,
     )
+}
+
+pub(crate) fn load_repo_template(
+    repo: &Repository,
+    rev: &str,
+    candidates: &[&str],
+) -> Option<String> {
+    let oid = super::resolve_rev_oid(repo, rev)?;
+    let tree_map = arks_repo::commit_tree_map(repo, &oid).ok()?;
+    for path in candidates {
+        if let Some(blob_oid) = tree_map.get(*path) {
+            if let Some(bytes) = super::load_blob(repo, blob_oid) {
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+    }
+    None
 }
 
 /// Handle `POST /pulls/new`.

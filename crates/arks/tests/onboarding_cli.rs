@@ -92,3 +92,59 @@ fn completion_shim_and_doctor_work_end_to_end() {
     let j = String::from_utf8_lossy(&doc.stdout);
     assert!(j.contains("\"git_compat_version\": \"2.39.5.arks."));
 }
+
+#[test]
+fn fuzzy_typo_and_migrate_cli() {
+    // 1. Typo suggestion on unknown command
+    let typo = Command::new(arks_bin())
+        .env("ARKS_PERSONALITY", "arks")
+        .args(["comit"])
+        .output()
+        .expect("typo");
+    assert!(!typo.status.success());
+    let stderr = String::from_utf8_lossy(&typo.stderr);
+    assert!(
+        stderr.contains("commit"),
+        "expected fuzzy suggestion for `comit` -> `commit`, got: {stderr}"
+    );
+
+    // 2. `arks migrate --from <json> --to <repo>`
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("migrated");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let init = Command::new(arks_bin())
+        .current_dir(&repo_dir)
+        .args(["init", "-b", "main"])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    let export_path = tmp.path().join("export.json");
+    std::fs::write(
+        &export_path,
+        r#"{"issues":[{"title":"Migrated Bug","body":"From GitHub","labels":["bug"]}],"releases":[{"tag":"v1.0.0","title":"Initial","notes":"Migrated release"}],"wiki_pages":[{"slug":"home","title":"Home","body":"Welcome"}]}"#,
+    )
+    .unwrap();
+    let mig = Command::new(arks_bin())
+        .env("ARKS_PERSONALITY", "arks")
+        .args([
+            "migrate",
+            "--from",
+            export_path.to_str().unwrap(),
+            "--to",
+            repo_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        mig.status.success(),
+        "migrate failed: {}",
+        String::from_utf8_lossy(&mig.stderr)
+    );
+    let out = String::from_utf8_lossy(&mig.stdout);
+    assert!(out.contains("issues=1, releases=1, wiki_pages=1"));
+    let store_raw =
+        std::fs::read_to_string(repo_dir.join(".git").join("arks-forge").join("store.json"))
+            .unwrap();
+    assert!(store_raw.contains("Migrated Bug"));
+}
