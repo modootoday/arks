@@ -1,0 +1,4 @@
+[PASS] A1: onboarding_cli + live git --version (git version 2.39.5.arks.0.2.0), doctor --json, completion bash PASS
+[PASS] A2: arks-hub jq filter & RFC 8628 OAuth Device Flow PASS
+[PASS] A3-A6: arks-server (82 tests incl. RFC 4231 HMAC KAT) + 8/8 serve_web_ui_cli E2E PASS
+[PASS] A7: ssh_config + live arks serve --root POST /new-repo + stock git push/clone/fsck + Web UI PASS

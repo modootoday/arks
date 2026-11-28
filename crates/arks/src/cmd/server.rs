@@ -374,6 +374,17 @@ pub fn cmd_serve(args: &[String]) -> CliResult<()> {
             other if other.starts_with("--ssh-listen=") => {
                 ssh_listen_cfg = other[13..].to_string();
             }
+            "--root" => {
+                forwarded.push(args[i].clone());
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::Usage("serve --root needs DIR".into()))?;
+                forwarded.push(v.clone());
+            }
+            other if other.starts_with("--root=") => {
+                forwarded.push(args[i].clone());
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::NotImplemented(format!(
                     "serve option not claimed: {other}"

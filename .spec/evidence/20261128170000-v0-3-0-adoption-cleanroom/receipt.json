@@ -1,0 +1,25 @@
+{
+  "gate": "v0-3-0-adoption-and-self-hosted-forge-A1-A8",
+  "spec": ".spec/sot/v0-3-0-adoption-and-self-hosted-forge.sot.md",
+  "timestamp_utc": "2026-11-28T16:19:40Z",
+  "tip_sha": "ef11472",
+  "in_docker": true,
+  "stock_git": "git version 2.39.5",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "invariants": {
+    "zero_gix": true,
+    "zero_celir": true,
+    "zero_external_cdn": true
+  },
+  "epics": {
+    "A1_onboarding_ide_compat": "PASS",
+    "A2_hub_jq_and_oauth_device_flow": "PASS",
+    "A3_web_ui_dates_grep_gfm_editor_mentions": "PASS",
+    "A4_auth_rbac_keys_pat_unified_api": "PASS",
+    "A5_pr_lifecycle_and_inline_review": "PASS",
+    "A6_releases_hmac_webhooks_branch_rules_actions": "PASS",
+    "A7_multi_repo_root_ssh_config_live_stock_git_interop": "PASS",
+    "A8_cleanroom_receipt": "PASS"
+  },
+  "overall": "PASS"
+}
