@@ -1,0 +1,22 @@
+{
+  "gate": "v0-7-0-round2-hardening-and-parity-H1-H5",
+  "spec": ".spec/sot/v0-7-0-round2-hardening-and-parity.sot.md",
+  "timestamp_utc": "2026-11-28T19:46:38Z",
+  "tip_sha": "e914f71",
+  "in_docker": true,
+  "stock_git": "git version 2.39.5",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "invariants": {
+    "zero_gix": true,
+    "zero_celir": true,
+    "zero_external_cdn": true
+  },
+  "epics": {
+    "H1_archived_rest_ssh_hsts": "PASS",
+    "H2_commit_patch_merge_msg_pr_comment_edit_ui": "PASS",
+    "H3_multirepo_nav_header_and_log_color": "PASS",
+    "H4_actions_runs_and_leases_rest_apis": "PASS",
+    "H5_cleanroom_receipt": "PASS"
+  },
+  "overall": "PASS"
+}
