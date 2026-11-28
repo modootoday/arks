@@ -32,8 +32,13 @@ pub fn render_repo_settings(repo: &Repository, ctx: &RepoContext) -> HttpRespons
          <form class=\"card-body\" method=\"post\" action=\"/settings/repo\" style=\"display:flex;flex-direction:column;gap:10px\">\
            <label>Description</label>\
            <input class=\"input\" type=\"text\" name=\"description\" value=\"{}\" />\
-           <label><input type=\"checkbox\" name=\"archived\" value=\"1\"{checked} /> Archive repository (read-only notice)</label>\
+           <label><input type=\"checkbox\" name=\"archived\" value=\"1\"{checked} /> Archive repository (read-only: blocks git push and Web UI writes)</label>\
            <button class=\"btn btn-primary\" type=\"submit\">Save Repository Settings</button>\
+         </form></div>\
+         <div class=\"card\"><div class=\"card-header\"><strong>Danger Zone — Delete Repository</strong></div>\
+         <form class=\"card-body\" method=\"post\" action=\"/settings/repo/delete\" style=\"display:flex;gap:8px;flex-wrap:wrap\">\
+           <input class=\"input\" type=\"text\" name=\"confirm\" placeholder=\"Type repository name to confirm\" required />\
+           <button class=\"btn\" type=\"submit\">Delete Repository</button>\
          </form></div>",
         html_escape(&ctx.description)
     );

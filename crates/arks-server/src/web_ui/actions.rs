@@ -437,19 +437,30 @@ pub fn render_action_run(repo: &Repository, ctx: &RepoContext, id_str: &str) -> 
     } else {
         String::new()
     };
+    let poll_attr = if run.status == "running" {
+        format!(
+            " hx-get=\"/actions/runs/{}/log-partial\" hx-trigger=\"every 2s\" hx-swap=\"outerHTML\"",
+            run.id
+        )
+    } else {
+        String::new()
+    };
     let body = format!(
         "<div class=\"toolbar\"><div class=\"toolbar-group\">\
          <a href=\"/actions\">← Actions</a> {badge} <strong>#{} {}</strong>\
          <span class=\"muted\">exit {} · {}s</span></div>\
          <div class=\"toolbar-group\">{cancel_btn}\
+         <form method=\"post\" action=\"/actions/runs/{}/rerun\" style=\"display:inline\">\
+           <button class=\"btn\" type=\"submit\">Re-run</button></form>\
          <a class=\"btn\" href=\"/actions/runs/{}/stream\">Live Log Stream</a></div></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Run Log</strong>\
          <span class=\"muted\">{}</span></div>\
-         <div class=\"card-body\"><pre class=\"mono\" style=\"margin:0;white-space:pre-wrap;overflow-x:auto\">{}</pre></div></div>",
+         <div id=\"run-log-box\" class=\"card-body\"{poll_attr}><pre class=\"mono\" style=\"margin:0;white-space:pre-wrap;overflow-x:auto\">{}</pre></div></div>",
         run.id,
         html_escape(&run.workflow),
         run.exit_code,
         dur,
+        run.id,
         run.id,
         html_escape(&format_timestamp(run.started_at)),
         html_escape(&run.log),

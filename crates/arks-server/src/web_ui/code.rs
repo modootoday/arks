@@ -209,6 +209,7 @@ pub fn render_tree(repo: &Repository, ctx: &RepoContext, rev: &str, subpath: &st
         ""
     };
 
+    let rev_esc = html_escape(rev);
     let body = format!(
         "<div class=\"layout-3\">\
          <aside class=\"tree-sidebar card\"><div class=\"card-header\"><strong>Files</strong>\
@@ -227,6 +228,8 @@ pub fn render_tree(repo: &Repository, ctx: &RepoContext, rev: &str, subpath: &st
                  hx-target=\"#file-search-results\" />\
              </div>\
              <div class=\"toolbar-group\">\
+               <a class=\"btn\" href=\"/archive/{rev_esc}.tar.gz\">.tar.gz</a>\
+               <a class=\"btn\" href=\"/archive/{rev_esc}.zip\">.zip</a>\
                <a class=\"btn\" href=\"/commits/{}\">History</a>\
                <a class=\"btn\" href=\"/compare\">Compare</a>\
              </div>\

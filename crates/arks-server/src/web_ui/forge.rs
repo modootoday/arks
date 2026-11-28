@@ -227,14 +227,33 @@ pub fn render_issue_detail(repo: &Repository, ctx: &RepoContext, id_str: &str) -
     }
 
     let mut comments_html = String::new();
-    for c in &issue.comments {
+    for (idx, c) in issue.comments.iter().enumerate() {
         comments_html.push_str(&format!(
             "<div class=\"card\"><div class=\"card-header\">\
-             <span><strong>{}</strong> <span class=\"muted\">commented · {}</span></span></div>\
+             <span><strong>{}</strong> <span class=\"muted\">commented · {}</span></span>\
+             <form method=\"post\" action=\"/issues/{}/comments/{idx}/delete\" style=\"display:inline\">\
+               <button class=\"btn\" type=\"submit\">Delete</button></form></div>\
              <div class=\"card-body\"><pre style=\"margin:0;white-space:pre-wrap\">{}</pre></div></div>",
             html_escape(&c.author),
             html_escape(&format_timestamp(c.created_at)),
+            issue.id,
             html_escape(&c.body)
+        ));
+    }
+
+    let mut reactions_bar = String::new();
+    for (code, label) in [
+        ("+1", "👍"),
+        ("heart", "❤️"),
+        ("rocket", "🚀"),
+        ("eyes", "👀"),
+    ] {
+        let count = issue.reactions.get(code).map(|v| v.len()).unwrap_or(0);
+        reactions_bar.push_str(&format!(
+            "<form method=\"post\" action=\"/issues/{}/react\" style=\"display:inline\">\
+             <input type=\"hidden\" name=\"emoji\" value=\"{code}\" />\
+             <button class=\"btn\" type=\"submit\">{label} {count}</button></form> ",
+            issue.id
         ));
     }
 
@@ -249,12 +268,24 @@ pub fn render_issue_detail(repo: &Repository, ctx: &RepoContext, id_str: &str) -
         "<div class=\"toolbar\">\
            <div class=\"toolbar-group\"><a href=\"/issues\">← Issues</a> {badge} \
            <strong>#{} {}</strong>{meta_badges}</div>\
-           <form method=\"post\" action=\"/issues/{}/state\">\
-             <button class=\"btn\" type=\"submit\">{toggle_label}</button>\
-           </form></div>\
+           <div class=\"toolbar-group\">\
+             <form method=\"post\" action=\"/issues/{}/state\" style=\"display:inline\">\
+               <button class=\"btn\" type=\"submit\">{toggle_label}</button>\
+             </form>\
+             <form method=\"post\" action=\"/issues/{}/delete\" style=\"display:inline\">\
+               <button class=\"btn\" type=\"submit\">Delete Issue</button>\
+             </form>\
+           </div></div>\
          <div class=\"card\"><div class=\"card-header\">\
            <span><strong>{}</strong> <span class=\"muted\">opened · {}</span></span></div>\
-           <div class=\"card-body\"><pre style=\"margin:0;white-space:pre-wrap\">{}</pre></div></div>\
+           <div class=\"card-body\"><pre style=\"margin:0;white-space:pre-wrap\">{}</pre>\
+           <div style=\"margin-top:10px\">{reactions_bar}</div></div></div>\
+         <details class=\"card\"><summary class=\"card-header\" style=\"cursor:pointer\"><strong>Edit Issue</strong></summary>\
+         <form class=\"card-body\" method=\"post\" action=\"/issues/{}/edit\" style=\"display:flex;flex-direction:column;gap:8px\">\
+           <input class=\"input\" type=\"text\" name=\"title\" value=\"{}\" required />\
+           <textarea class=\"input\" name=\"body\" rows=\"3\">{}</textarea>\
+           <button class=\"btn\" type=\"submit\">Save Changes</button>\
+         </form></details>\
          <div class=\"card\"><div class=\"card-header\"><strong>Labels &amp; Assignee</strong></div>\
          <form class=\"card-body\" method=\"post\" action=\"/issues/{}/meta\" style=\"display:flex;gap:8px;flex-wrap:wrap\">\
            <input class=\"input\" type=\"text\" name=\"labels\" value=\"{labels_csv}\" placeholder=\"Labels (comma-separated)\" style=\"flex:2\" />\
@@ -264,17 +295,23 @@ pub fn render_issue_detail(repo: &Repository, ctx: &RepoContext, id_str: &str) -
          {comments_html}\
          <div class=\"card\"><div class=\"card-header\"><strong>Add Comment</strong></div>\
          <form class=\"card-body\" method=\"post\" action=\"/issues/{}/comment\" style=\"display:flex;flex-direction:column;gap:10px\">\
-           <textarea class=\"input\" name=\"body\" rows=\"3\" placeholder=\"Write a comment...\" required></textarea>\
+           <textarea id=\"comment-body\" class=\"input\" name=\"body\" rows=\"3\" placeholder=\"Write a comment...\" required></textarea>\
+           <div id=\"comment-preview\" class=\"muted\"></div>\
            <div style=\"display:flex;gap:8px\">\
              <input class=\"input\" type=\"text\" name=\"author\" placeholder=\"Author (default: operator)\" />\
+             <button class=\"btn\" type=\"button\" hx-post=\"/markdown/preview\" hx-include=\"#comment-body\" hx-target=\"#comment-preview\">Preview</button>\
              <button class=\"btn btn-primary\" type=\"submit\">Comment</button>\
            </div>\
          </form></div>",
         issue.id,
         html_escape(&issue.title),
         issue.id,
+        issue.id,
         html_escape(&issue.author),
         html_escape(&format_timestamp(issue.created_at)),
+        html_escape(&issue.body),
+        issue.id,
+        html_escape(&issue.title),
         html_escape(&issue.body),
         issue.id,
         issue.id
@@ -546,8 +583,21 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
     let body = format!(
         "<div class=\"toolbar\">\
            <div class=\"toolbar-group\"><a href=\"/pulls\">← Pull Requests</a> \
-           <strong>{} ← {escaped_branch}</strong> {review_badge}{req_note} {check_badge}</div>\
+           <strong>{} ← {escaped_branch}</strong> {review_badge}{req_note} {check_badge} \
+           <a class=\"btn\" href=\"/pulls/{escaped_branch}.patch\">.patch</a> \
+           <a class=\"btn\" href=\"/pulls/{escaped_branch}.diff\">.diff</a></div>\
            {merge_widget}</div>\
+         <div class=\"toolbar\" style=\"margin-top:6px\">\
+           <div class=\"toolbar-group\">\
+             <form method=\"post\" action=\"/pulls/{escaped_branch}/draft\" style=\"display:inline\">\
+               <button class=\"btn\" type=\"submit\">Toggle Draft</button></form>\
+             <form method=\"post\" action=\"/pulls/{escaped_branch}/state\" style=\"display:inline\">\
+               <button class=\"btn\" type=\"submit\">Close / Reopen PR</button></form>\
+           </div>\
+           <form method=\"post\" action=\"/pulls/{escaped_branch}/reviewers\" style=\"display:inline-flex;gap:6px\">\
+             <input class=\"input\" type=\"text\" name=\"reviewers\" placeholder=\"Assign reviewers (csv)\" />\
+             <button class=\"btn\" type=\"submit\">Assign Reviewers</button></form>\
+         </div>\
          {diff_html}\
          {inline_html}\
          <div class=\"card\"><div class=\"card-header\"><strong>Submit Review Verdict</strong></div>\
@@ -873,6 +923,8 @@ pub fn render_settings(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
          </table></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Self-Hosted Forge &amp; Access Controls</strong></div>\
          <table class=\"tree-table\">\
+           <tr><td><a href=\"/settings/repo\"><strong>Repository Settings &amp; Archive</strong></a></td><td class=\"muted\">Edit description, archive read-only mode, or delete repository</td></tr>\
+           <tr><td><a href=\"/settings/profile\"><strong>User Profile &amp; Sessions</strong></a></td><td class=\"muted\">Change password and revoke other active browser sessions</td></tr>\
            <tr><td><a href=\"/settings/keys\"><strong>SSH Keys</strong></a></td><td class=\"muted\">Manage operator/user Ed25519 keys synced to <code>authorized_keys</code></td></tr>\
            <tr><td><a href=\"/settings/tokens\"><strong>Personal Access Tokens</strong></a></td><td class=\"muted\">Create and revoke Bearer PATs for CLI &amp; <code>/api/v1/*</code></td></tr>\
            <tr><td><a href=\"/settings/webhooks\"><strong>Webhooks</strong></a></td><td class=\"muted\">RFC 4231 HMAC-SHA256 signed event deliveries and test pings</td></tr>\
@@ -880,6 +932,8 @@ pub fn render_settings(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
            <tr><td><a href=\"/settings/secrets\"><strong>Actions Secrets</strong></a></td><td class=\"muted\">Store masked secrets for <code>${{ secrets.NAME }}</code> in local Actions workflows</td></tr>\
            <tr><td><a href=\"/settings/2fa\"><strong>Two-Factor Authentication (2FA)</strong></a></td><td class=\"muted\">Auto-generated RFC 6238 TOTP secret, QR setup, and one-time recovery codes</td></tr>\
            <tr><td><a href=\"/settings/access\"><strong>Visibility &amp; Collaborators</strong></a></td><td class=\"muted\">Organization, Public/Private access control, and collaborators</td></tr>\
+           <tr><td><a href=\"/agents\"><strong>Multi-Agent &amp; Lease Monitor</strong></a></td><td class=\"muted\">Inspect linked worktrees and force-unlock stale agent leases</td></tr>\
+           <tr><td><a href=\"/admin\"><strong>Admin Dashboard &amp; Audit Log</strong></a></td><td class=\"muted\">Manage user roles and export audit logs (CSV / JSONL)</td></tr>\
            <tr><td><a href=\"/login\"><strong>Account &amp; RBAC</strong></a></td><td class=\"muted\">Sign in, register accounts, or approve OAuth Device Flow (<code>/login/device</code>)</td></tr>\
          </table></div>",
         html_escape(&ctx.name),
