@@ -765,6 +765,14 @@ pub fn render_settings(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
            <tr><td><strong>Ref Storage Backend</strong></td><td class=\"mono\">{}</td></tr>\
            <tr><td><strong>Native Git LFS</strong></td><td>{}</td></tr>\
            <tr><td><strong>Embedded Web UI</strong></td><td><span class=\"badge badge-green\">Enabled</span> (opt-out: <code>--no-web-ui</code>)</td></tr>\
+         </table></div>\
+         <div class=\"card\"><div class=\"card-header\"><strong>Self-Hosted Forge &amp; Access Controls</strong></div>\
+         <table class=\"tree-table\">\
+           <tr><td><a href=\"/settings/keys\"><strong>SSH Keys</strong></a></td><td class=\"muted\">Manage operator/user Ed25519 keys synced to <code>authorized_keys</code></td></tr>\
+           <tr><td><a href=\"/settings/tokens\"><strong>Personal Access Tokens</strong></a></td><td class=\"muted\">Create and revoke Bearer PATs for CLI &amp; <code>/api/v1/*</code></td></tr>\
+           <tr><td><a href=\"/settings/webhooks\"><strong>Webhooks</strong></a></td><td class=\"muted\">RFC 4231 HMAC-SHA256 signed event deliveries and test pings</td></tr>\
+           <tr><td><a href=\"/settings/branches\"><strong>Branch Protection Rules</strong></a></td><td class=\"muted\">Require reviews and block deletion of protected branches</td></tr>\
+           <tr><td><a href=\"/login\"><strong>Account &amp; RBAC</strong></a></td><td class=\"muted\">Sign in, register accounts, or approve OAuth Device Flow (<code>/login/device</code>)</td></tr>\
          </table></div>",
         html_escape(&ctx.name),
         html_escape(&ctx.default_branch),

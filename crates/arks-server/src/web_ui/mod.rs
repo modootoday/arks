@@ -182,6 +182,9 @@ pub(crate) fn render_page(
            <span class=\"badge badge-green\">HTMX v2</span></div>\n\
            <div class=\"head-actions\">\n\
              <button type=\"button\" class=\"btn\" data-action=\"open-cmd\">Search / ⌘K</button>\n\
+             <a class=\"btn\" href=\"/notifications\">Notifications</a>\n\
+             <a class=\"btn\" href=\"/releases\">Releases</a>\n\
+             <a class=\"btn\" href=\"/login\">Sign in</a>\n\
              <details class=\"popover\">\n\
                <summary class=\"btn btn-primary\">&lt;&gt; Code ▾</summary>\n\
                <div class=\"popover-panel right\">\n\
@@ -223,12 +226,19 @@ pub(crate) fn render_page(
              <a class=\"cmd-item\" href=\"/\"><span>Code &amp; File Tree</span><span class=\"muted\">/</span></a>\n\
              <a class=\"cmd-item\" href=\"/commits/{}\"><span>Commits History</span><span class=\"muted\">/commits</span></a>\n\
              <a class=\"cmd-item\" href=\"/branches\"><span>Branches</span><span class=\"muted\">{}</span></a>\n\
-             <a class=\"cmd-item\" href=\"/tags\"><span>Tags &amp; Releases</span><span class=\"muted\">{}</span></a>\n\
+             <a class=\"cmd-item\" href=\"/tags\"><span>Tags</span><span class=\"muted\">{}</span></a>\n\
+             <a class=\"cmd-item\" href=\"/releases\"><span>Releases &amp; Assets</span><span class=\"muted\">/releases</span></a>\n\
+             <a class=\"cmd-item\" href=\"/pulls/new\"><span>New Pull Request</span><span class=\"muted\">/pulls/new</span></a>\n\
+             <a class=\"cmd-item\" href=\"/notifications\"><span>Notifications (@mentions)</span><span class=\"muted\">/notifications</span></a>\n\
              <a class=\"cmd-item\" href=\"/compare\"><span>Compare Branches</span><span class=\"muted\">/compare</span></a>\n\
              <a class=\"cmd-item\" href=\"/actions\"><span>Actions &amp; Workflows</span><span class=\"muted\">/actions</span></a>\n\
              <a class=\"cmd-item\" href=\"/security\"><span>Security &amp; Signatures</span><span class=\"muted\">/security</span></a>\n\
              <a class=\"cmd-item\" href=\"/insights\"><span>Insights &amp; Contributors</span><span class=\"muted\">/insights</span></a>\n\
              <a class=\"cmd-item\" href=\"/settings\"><span>Repository Settings</span><span class=\"muted\">/settings</span></a>\n\
+             <a class=\"cmd-item\" href=\"/settings/webhooks\"><span>Webhooks (HMAC-SHA256)</span><span class=\"muted\">/settings/webhooks</span></a>\n\
+             <a class=\"cmd-item\" href=\"/settings/branches\"><span>Branch Protection Rules</span><span class=\"muted\">/settings/branches</span></a>\n\
+             <a class=\"cmd-item\" href=\"/settings/keys\"><span>SSH Keys</span><span class=\"muted\">/settings/keys</span></a>\n\
+             <a class=\"cmd-item\" href=\"/settings/tokens\"><span>Personal Access Tokens</span><span class=\"muted\">/settings/tokens</span></a>\n\
            </div>\n\
          </div>\n\
          </body>\n</html>\n",
@@ -514,6 +524,16 @@ pub fn handle_web_ui_with_actions(
                 allow_local_actions,
             ));
         }
+        if let Some(rest) = path.strip_prefix("/actions/runs/") {
+            if let Some(id_str) = rest.strip_suffix("/cancel") {
+                return Some(actions::handle_cancel_workflow_run(
+                    &repo,
+                    &ctx,
+                    id_str,
+                    allow_local_actions,
+                ));
+            }
+        }
         if let Some(rest) = path.strip_prefix("/edit/") {
             let (rev, subpath) = split_rev_and_path(rest);
             return Some(editor::handle_save_file(&mut repo, &ctx, rev, subpath, req));
@@ -670,9 +690,12 @@ pub fn handle_web_ui_with_actions(
     if path == "/actions" {
         return Some(actions::render_actions(&repo, &ctx, allow_local_actions));
     }
-    if let Some(id_str) = path.strip_prefix("/actions/runs/") {
-        if id_str.chars().all(|c| c.is_ascii_digit()) && !id_str.is_empty() {
-            return Some(actions::render_action_run(&repo, &ctx, id_str));
+    if let Some(rest) = path.strip_prefix("/actions/runs/") {
+        if let Some(id_str) = rest.strip_suffix("/stream") {
+            return Some(actions::render_action_run_stream(&repo, id_str));
+        }
+        if rest.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() {
+            return Some(actions::render_action_run(&repo, &ctx, rest));
         }
     }
     if path == "/projects" {

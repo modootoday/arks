@@ -41,6 +41,8 @@ pub struct HttpRequest {
     pub host: Option<String>,
     /// Raw `Cookie` header (for self-hosted Web UI session authentication).
     pub cookie: Option<String>,
+    /// Raw `Origin` header (for cross-site POST CSRF protection).
+    pub origin: Option<String>,
 }
 
 impl HttpRequest {
@@ -61,6 +63,7 @@ impl HttpRequest {
             lock_token: None,
             host: None,
             cookie: None,
+            origin: None,
         }
     }
 }

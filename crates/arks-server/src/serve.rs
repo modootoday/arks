@@ -281,6 +281,7 @@ fn handle_connection_io<S: Read + Write>(
     let mut lock_token = None;
     let mut host = None;
     let mut cookie = None;
+    let mut origin = None;
     for line in lines {
         let lower = line.to_ascii_lowercase();
         if let Some(v) = lower.strip_prefix("content-length:") {
@@ -294,6 +295,11 @@ fn handle_connection_io<S: Read + Write>(
         if lower.starts_with("cookie:") {
             if let Some((_, v)) = line.split_once(':') {
                 cookie = Some(v.trim().to_string());
+            }
+        }
+        if lower.starts_with("origin:") {
+            if let Some((_, v)) = line.split_once(':') {
+                origin = Some(v.trim().to_string());
             }
         }
         if lower.starts_with("expect:") && lower.contains("100-continue") {
@@ -380,6 +386,7 @@ fn handle_connection_io<S: Read + Write>(
         lock_token,
         host,
         cookie,
+        origin,
     };
     let resp = if opts.multi_repo_root {
         match opts.pages.as_ref().and_then(|p| p(&req)) {

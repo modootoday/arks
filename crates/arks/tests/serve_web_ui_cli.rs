@@ -983,3 +983,97 @@ fn serve_wave5_multi_repo_dashboard_create_and_clone() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 }
+
+#[test]
+fn serve_p3_async_actions_cancel_stream_csrf_and_nav_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("p3repo");
+    fs::create_dir_all(repo_dir.join(".arks").join("workflows")).unwrap();
+    ok(&repo_dir, &["init", "-b", "main"]);
+    fs::write(
+        repo_dir.join(".arks").join("workflows").join("async.yml"),
+        "name: AsyncCI\njobs:\n  build:\n    steps:\n      - name: Step1\n        run: echo ASYNC_STEP_ONE_OK\n      - name: Step2\n        run: echo ASYNC_STEP_TWO_OK\n",
+    )
+    .unwrap();
+    ok(&repo_dir, &["add", ".arks/workflows/async.yml"]);
+    ok(&repo_dir, &["commit", "-m", "add async workflow"]);
+
+    let git_dir = repo_dir.join(".git");
+    let opts = ServeHttpOptions {
+        pages: Some(arks_server::web_ui_page_handler_with_actions(
+            git_dir.clone(),
+            true,
+        )),
+        ..ServeHttpOptions::default()
+    };
+    let (addr, stop, handle) = spawn_loopback_with_opts(git_dir, opts).unwrap();
+
+    // 1. Header & Settings navigation links + responsive CSS
+    let (st_home, _, body_home) = http_get(addr, "/");
+    assert_eq!(st_home, 200);
+    assert!(body_home.contains("href=\"/notifications\""));
+    assert!(body_home.contains("href=\"/releases\""));
+    assert!(body_home.contains("href=\"/login\""));
+    assert!(body_home.contains("href=\"/settings/webhooks\""));
+    assert!(body_home.contains("href=\"/settings/branches\""));
+
+    let (st_set, _, body_set) = http_get(addr, "/settings");
+    assert_eq!(st_set, 200);
+    assert!(body_set.contains("href=\"/settings/keys\""));
+    assert!(body_set.contains("href=\"/settings/tokens\""));
+    assert!(body_set.contains("href=\"/settings/webhooks\""));
+    assert!(body_set.contains("href=\"/settings/branches\""));
+
+    let (st_css, _, body_css) = http_get(addr, "/style.css");
+    assert_eq!(st_css, 200);
+    assert!(body_css.contains("@media (max-width: 768px)"));
+
+    // 2. Cross-origin CSRF POST rejection (403 Forbidden)
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    let body = "title=Evil&body=csrf";
+    let raw_req = format!(
+        "POST /issues HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example.com\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(raw_req.as_bytes()).unwrap();
+    let mut raw_resp = String::new();
+    stream.read_to_string(&mut raw_resp).unwrap();
+    assert!(
+        raw_resp.starts_with("HTTP/1.1 403"),
+        "cross-origin POST must be rejected with 403, got: {raw_resp}"
+    );
+
+    // 3. Async Actions runner (`mode=async`) + live `/stream` + `/cancel`
+    let (st_run, hdrs_run, _) = http_post(
+        addr,
+        "/actions/run",
+        "workflow=.arks%2Fworkflows%2Fasync.yml&mode=async",
+    );
+    assert_eq!(st_run, 303);
+    assert!(hdrs_run.contains("Location: /actions/runs/1"));
+
+    // Poll `/actions/runs/1/stream` until completion.
+    let mut stream_body = String::new();
+    for _ in 0..40 {
+        let (st_s, _, b) = http_get(addr, "/actions/runs/1/stream");
+        assert_eq!(st_s, 200);
+        stream_body = b;
+        if stream_body.contains("status=success") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        stream_body.contains("status=success"),
+        "expected async run to succeed, got: {stream_body}"
+    );
+    assert!(stream_body.contains("ASYNC_STEP_ONE_OK"));
+    assert!(stream_body.contains("ASYNC_STEP_TWO_OK"));
+
+    // Cancel endpoint returns 303 cleanly.
+    let (st_cancel, _, _) = http_post(addr, "/actions/runs/1/cancel", "");
+    assert_eq!(st_cancel, 303);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}

@@ -1,5 +1,5 @@
 venue: in_docker=true
 stock_git: git version 2.39.5
 rustc: rustc 1.99.1 (58cf8f9c3 2026-10-13)
-tip_sha: ef11472
-timestamp_utc: 2026-11-28T16:19:40Z
+tip_sha: bb5fb23
+timestamp_utc: 2026-11-28T16:52:31Z

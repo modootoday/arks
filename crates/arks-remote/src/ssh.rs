@@ -42,13 +42,13 @@ pub struct SshSession {
 impl SshSession {
     /// Connect and start `git-upload-pack` / `git-receive-pack` on the peer.
     pub fn connect(url: &SshRemoteUrl, service: SshService) -> Result<Self, RemoteError> {
-        let host = url.destination();
+        let (host, port, identity) = resolve_effective_ssh_target_from_env(url);
         let remote_cmd = format!(
             "{} {}",
             service.remote_program(),
             shell_single_quote(&url.path)
         );
-        let mut child = spawn_ssh(url.port, &host, &remote_cmd)?;
+        let mut child = spawn_ssh(port, &host, identity.as_deref(), &remote_cmd)?;
         let stdin = child
             .stdin
             .take()
@@ -118,7 +118,48 @@ impl SshSession {
     }
 }
 
-fn spawn_ssh(port: Option<u16>, host: &str, remote_cmd: &str) -> Result<Child, RemoteError> {
+/// Resolve effective `(destination, port, identity_file)` by applying `~/.ssh/config`
+/// defaults whenever the URL does not specify an explicit user/port.
+pub(crate) fn resolve_effective_ssh_target(
+    url: &SshRemoteUrl,
+    config_text: &str,
+    home: &std::path::Path,
+) -> (String, Option<u16>, Option<std::path::PathBuf>) {
+    let cfg = crate::ssh_config::resolve_ssh_host_config(config_text, &url.host, home);
+    let effective_host = cfg.host_name.as_deref().unwrap_or(&url.host);
+    let effective_user = url.user.as_deref().or(cfg.user.as_deref());
+    let dest = match effective_user {
+        Some(u) => format!("{u}@{effective_host}"),
+        None => effective_host.to_string(),
+    };
+    let port = url.port.or(cfg.port);
+    (dest, port, cfg.identity_file)
+}
+
+fn resolve_effective_ssh_target_from_env(
+    url: &SshRemoteUrl,
+) -> (String, Option<u16>, Option<std::path::PathBuf>) {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
+    if let Some(home_dir) = home {
+        let cfg_path = home_dir.join(".ssh").join("config");
+        if let Ok(text) = std::fs::read_to_string(&cfg_path) {
+            let (dest, port, id) = resolve_effective_ssh_target(url, &text, &home_dir);
+            // Only pass `-i` if the resolved identity file exists on disk.
+            let existing_id = id.filter(|p| p.is_file());
+            return (dest, port, existing_id);
+        }
+    }
+    (url.destination(), url.port, None)
+}
+
+fn spawn_ssh(
+    port: Option<u16>,
+    host: &str,
+    identity_file: Option<&std::path::Path>,
+    remote_cmd: &str,
+) -> Result<Child, RemoteError> {
     // Prefer GIT_SSH_COMMAND (Git-compatible), then ARKS_SSH_COMMAND, else `ssh`.
     // Port from `ssh://host:port/...` is passed as `-p` in `"$@"` even under
     // GIT_SSH_COMMAND (same shape as Git's connect.c).
@@ -137,6 +178,9 @@ fn spawn_ssh(port: Option<u16>, host: &str, remote_cmd: &str) -> Result<Child, R
     } else {
         let mut c = Command::new("ssh");
         c.arg("-o").arg("BatchMode=yes");
+        if let Some(id) = identity_file {
+            c.arg("-i").arg(id).arg("-o").arg("IdentitiesOnly=yes");
+        }
         if let Some(p) = port {
             c.arg("-p").arg(p.to_string());
         }
@@ -214,5 +258,31 @@ mod tests {
     fn single_quote_escapes_apostrophe() {
         assert_eq!(shell_single_quote("/tmp/r.git"), "'/tmp/r.git'");
         assert_eq!(shell_single_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn ssh_config_resolves_alias_port_user_and_identity_for_url() {
+        let cfg = r#"
+Host corp-git
+    HostName example.com
+    User deploy
+    Port 2222
+    IdentityFile ~/.ssh/id_ed25519_corp
+"#;
+        let url = SshRemoteUrl::parse("ssh://corp-git/team/repo.git").unwrap();
+        let home = std::path::Path::new("mock-home");
+        let (dest, port, id) = resolve_effective_ssh_target(&url, cfg, home);
+        assert_eq!(dest, "deploy@example.com");
+        assert_eq!(port, Some(2222));
+        assert_eq!(
+            id.as_deref(),
+            Some(home.join(".ssh/id_ed25519_corp").as_path())
+        );
+
+        // Explicit URL user & port override ~/.ssh/config defaults.
+        let explicit = SshRemoteUrl::parse("ssh://custom@corp-git:2200/team/repo.git").unwrap();
+        let (dest2, port2, _) = resolve_effective_ssh_target(&explicit, cfg, home);
+        assert_eq!(dest2, "custom@example.com");
+        assert_eq!(port2, Some(2200));
     }
 }

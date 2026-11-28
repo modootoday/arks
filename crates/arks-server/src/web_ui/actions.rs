@@ -284,16 +284,28 @@ pub fn render_action_run(repo: &Repository, ctx: &RepoContext, id_str: &str) -> 
             "Workflow run not found.",
         );
     };
-    let badge = if run.status == "success" {
-        "<span class=\"badge badge-green\">success</span>"
-    } else {
-        "<span class=\"badge\" style=\"color:var(--red)\">failed</span>"
+    let badge = match run.status.as_str() {
+        "success" => "<span class=\"badge badge-green\">success</span>",
+        "running" => "<span class=\"badge\">running</span>",
+        "cancelled" => "<span class=\"badge\">cancelled</span>",
+        _ => "<span class=\"badge\" style=\"color:var(--red)\">failed</span>",
     };
     let dur = (run.finished_at - run.started_at).max(0);
+    let cancel_btn = if run.status == "running" {
+        format!(
+            "<form method=\"post\" action=\"/actions/runs/{}/cancel\" style=\"display:inline\">\
+             <button class=\"btn\" type=\"submit\">Cancel Run</button></form>",
+            run.id
+        )
+    } else {
+        String::new()
+    };
     let body = format!(
         "<div class=\"toolbar\"><div class=\"toolbar-group\">\
          <a href=\"/actions\">← Actions</a> {badge} <strong>#{} {}</strong>\
-         <span class=\"muted\">exit {} · {}s</span></div></div>\
+         <span class=\"muted\">exit {} · {}s</span></div>\
+         <div class=\"toolbar-group\">{cancel_btn}\
+         <a class=\"btn\" href=\"/actions/runs/{}/stream\">Live Log Stream</a></div></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Run Log</strong>\
          <span class=\"muted\">{}</span></div>\
          <div class=\"card-body\"><pre class=\"mono\" style=\"margin:0;white-space:pre-wrap;overflow-x:auto\">{}</pre></div></div>",
@@ -301,6 +313,7 @@ pub fn render_action_run(repo: &Repository, ctx: &RepoContext, id_str: &str) -> 
         html_escape(&run.workflow),
         run.exit_code,
         dur,
+        run.id,
         html_escape(&format_timestamp(run.started_at)),
         html_escape(&run.log),
     );
@@ -313,7 +326,94 @@ pub fn render_action_run(repo: &Repository, ctx: &RepoContext, id_str: &str) -> 
     )
 }
 
+fn active_runs() -> &'static std::sync::Mutex<
+    std::collections::HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+> {
+    static RUNS: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        >,
+    > = std::sync::OnceLock::new();
+    RUNS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Handle `GET /actions/runs/<id>/stream` returning current status + incremental run log.
+pub fn render_action_run_stream(repo: &Repository, id_str: &str) -> HttpResponse {
+    let Ok(id) = id_str.parse::<u64>() else {
+        return HttpResponse {
+            status: 404,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: b"Invalid run ID\n".to_vec(),
+            www_authenticate: None,
+            extra_headers: vec![("Content-Security-Policy".into(), super::WEB_UI_CSP.into())],
+        };
+    };
+    let store = ForgeStore::load(repo.common_dir());
+    let Some(run) = store.workflow_runs.iter().find(|r| r.id == id) else {
+        return HttpResponse {
+            status: 404,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: b"Workflow run not found\n".to_vec(),
+            www_authenticate: None,
+            extra_headers: vec![("Content-Security-Policy".into(), super::WEB_UI_CSP.into())],
+        };
+    };
+    let payload = format!(
+        "event: status\ndata: status={} exit={}\n\n{}\n",
+        run.status, run.exit_code, run.log
+    );
+    HttpResponse {
+        status: 200,
+        content_type: "text/plain; charset=utf-8".into(),
+        body: payload.into_bytes(),
+        www_authenticate: None,
+        extra_headers: vec![
+            ("Content-Security-Policy".into(), super::WEB_UI_CSP.into()),
+            ("Cache-Control".into(), "no-cache".into()),
+            ("X-Content-Type-Options".into(), "nosniff".into()),
+        ],
+    }
+}
+
+/// Handle `POST /actions/runs/<id>/cancel` — signals cooperative cancellation to an async run.
+pub fn handle_cancel_workflow_run(
+    repo: &Repository,
+    ctx: &RepoContext,
+    id_str: &str,
+    allow_local_actions: bool,
+) -> HttpResponse {
+    if !allow_local_actions {
+        return render_page(
+            403,
+            ctx,
+            ActiveTab::Actions,
+            "Local Actions Disabled",
+            "<div class=\"card\"><div class=\"card-body\">Local Actions runner is disabled by default.</div></div>",
+        );
+    }
+    let Ok(id) = id_str.parse::<u64>() else {
+        return redirect_see_other("/actions");
+    };
+    if let Ok(map) = active_runs().lock() {
+        if let Some(flag) = map.get(&id) {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let mut store = ForgeStore::load(repo.common_dir());
+    if let Some(run) = store.workflow_runs.iter_mut().find(|r| r.id == id) {
+        if run.status == "running" {
+            run.status = "cancelled".into();
+            run.exit_code = 130;
+            run.finished_at = now_unix();
+            run.log.push_str("\n[Run cancelled by operator]\n");
+            let _ = store.save(repo.common_dir());
+        }
+    }
+    redirect_see_other(&format!("/actions/runs/{id}"))
+}
+
 /// Handle `POST /actions/run` — fail-closed `403` unless `allow_local_actions` is enabled.
+/// Supports synchronous execution (default) or background thread execution (`mode=async`).
 pub fn handle_run_workflow(
     repo: &Repository,
     ctx: &RepoContext,
@@ -332,6 +432,7 @@ pub fn handle_run_workflow(
 
     let form = parse_form_urlencoded(&req.body);
     let wf_path = form.get("workflow").map(|s| s.trim()).unwrap_or("");
+    let is_async = form.get("mode").map(|s| s.trim()) == Some("async");
     if !is_valid_workflow_path(wf_path) {
         return render_page(
             400,
@@ -381,8 +482,13 @@ pub fn handle_run_workflow(
     let parsed = parse_workflow_yaml(wf_path, &String::from_utf8_lossy(&wf_bytes));
 
     // Materialize HEAD tree into an isolated temporary checkout directory (zero `git` spawn).
-    let workdir =
-        std::env::temp_dir().join(format!("arks-action-{}-{}", std::process::id(), now_unix()));
+    static WORKDIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = WORKDIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let workdir = std::env::temp_dir().join(format!(
+        "arks-action-{}-{}-{seq}",
+        std::process::id(),
+        now_unix()
+    ));
     let _ = fs::remove_dir_all(&workdir);
     if let Err(e) = materialize_tree(repo, &tree_map, &workdir) {
         return render_page(
@@ -398,7 +504,84 @@ pub fn handle_run_workflow(
     }
 
     let started_at = now_unix();
-    let mut log = format!("Workflow: {} ({wf_path})\n", parsed.name);
+    let initial_log = format!("Workflow: {} ({wf_path})\n", parsed.name);
+
+    if is_async {
+        let mut store = ForgeStore::load(repo.common_dir());
+        let run_id = store.record_workflow_run(
+            wf_path.to_string(),
+            "running".into(),
+            0,
+            initial_log.clone(),
+            started_at,
+            started_at,
+        );
+        let _ = store.save(repo.common_dir());
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Ok(mut map) = active_runs().lock() {
+            map.insert(run_id, cancel.clone());
+        }
+        let common_dir = repo.common_dir().to_path_buf();
+        std::thread::spawn(move || {
+            let mut log = initial_log;
+            let mut exit_code = 0i32;
+            let mut cancelled = false;
+            for (idx, step) in parsed.steps.iter().enumerate() {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    cancelled = true;
+                    break;
+                }
+                log.push_str(&format!("\n=== Step {}: {} ===\n", idx + 1, step.name));
+                match run_shell_step(&step.run, &workdir) {
+                    Ok(out) => {
+                        if !out.stdout.is_empty() {
+                            log.push_str(&String::from_utf8_lossy(&out.stdout));
+                        }
+                        if !out.stderr.is_empty() {
+                            log.push_str(&String::from_utf8_lossy(&out.stderr));
+                        }
+                        let code = out.status.code().unwrap_or(1);
+                        if !out.status.success() {
+                            exit_code = code;
+                            log.push_str(&format!("\n[Step failed with exit code {code}]\n"));
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        exit_code = 127;
+                        log.push_str(&format!("[Failed to execute step: {e}]\n"));
+                        break;
+                    }
+                }
+                // Flush incremental log after each step for live `/stream` polling.
+                let mut st = ForgeStore::load(&common_dir);
+                if let Some(r) = st.workflow_runs.iter_mut().find(|r| r.id == run_id) {
+                    r.log = log.clone();
+                    let _ = st.save(&common_dir);
+                }
+            }
+            let _ = fs::remove_dir_all(&workdir);
+            if let Ok(mut map) = active_runs().lock() {
+                map.remove(&run_id);
+            }
+            let mut st = ForgeStore::load(&common_dir);
+            if let Some(r) = st.workflow_runs.iter_mut().find(|r| r.id == run_id) {
+                if cancelled || r.status == "cancelled" {
+                    r.status = "cancelled".into();
+                    r.exit_code = 130;
+                } else {
+                    r.status = if exit_code == 0 { "success" } else { "failed" }.into();
+                    r.exit_code = exit_code;
+                }
+                r.log = log;
+                r.finished_at = now_unix();
+                let _ = st.save(&common_dir);
+            }
+        });
+        return redirect_see_other(&format!("/actions/runs/{run_id}"));
+    }
+
+    let mut log = initial_log;
     let mut exit_code = 0i32;
 
     if parsed.steps.is_empty() {
