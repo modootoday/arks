@@ -190,7 +190,13 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
         prose = re.sub(r"https?://[^\s)]+", "", read_text(p))
         hits = sorted(set(gate_jargon_re.findall(prose)))
         if hits:
-            warnings.append(f"Internal gate jargon in Tier-1 human doc docs/{name}: {', '.join(hits)}")
+            warnings.append(f"Internal gate jargon in human doc docs/{name}: {', '.join(hits)}")
+
+    readme_prose = re.sub(r"https?://[^\s)]+", "", readme)
+    readme_prose = re.sub(r"\(\.spec/[^)]+\)", "", readme_prose)
+    readme_hits = sorted(set(gate_jargon_re.findall(readme_prose)))
+    if readme_hits:
+        warnings.append(f"Internal gate jargon in README.md: {', '.join(readme_hits)}")
 
     return errors, warnings, stats
 
