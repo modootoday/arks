@@ -47,6 +47,7 @@ mod os_store;
 mod push;
 mod shallow;
 mod ssh;
+pub mod ssh_config;
 mod transport;
 mod url;
 mod walk;

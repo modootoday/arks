@@ -1,0 +1,58 @@
+---
+title: Quickstart & Migration
+description: 5-minute onboarding guides for Git/IDE developers, gh power users, self-hosted teams, and AI agent sandboxes
+nav_order: 15
+---
+
+# Quickstart & Migration
+
+Switch to `arks` in under 5 minutes without changing your existing `.git` repositories.
+
+## 1. Install & Verify
+
+```bash
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.sh | bash
+
+# Verify your environment
+arks doctor
+```
+
+Enable shell tab-completion:
+
+```bash
+# bash
+eval "$(arks completion bash)"
+# zsh
+eval "$(arks completion zsh)"
+# fish
+arks completion fish | source
+```
+
+## 2. Drop-In Replacement for `git` & IDEs (VS Code / JetBrains / Lazygit)
+
+Create safe drop-in symlinks (`git` and `gh` pointing to `arks`):
+
+```bash
+arks shim install
+```
+
+Under `git` personality (`git --version`), `arks` reports `git version 2.39.5.arks.<version>`, so IDEs and CI tools checking `git >= 2.20` work automatically.
+
+## 3. Self-Hosted Team Forge (`arks serve`)
+
+Host a single repository (HTTP Git + LFS + Embedded Forge Web UI + Unified `/api/v1/`):
+
+```bash
+arks serve --listen 127.0.0.1:8080 ./my-repo.git
+```
+
+Host multiple repositories with a Web Dashboard and browser repository creation:
+
+```bash
+arks serve --no-ssh --no-forge --root /srv/git-repos --listen 127.0.0.1:8080
+```
+
+- First user to visit `/register` receives the `admin` role and enables RBAC (`admin` / `maintainer` / `reader`) across Web UI and `/api/v1/*`.
+- Authorize CLI clients against your own self-hosted server via RFC 8628 OAuth Device Flow (`/login/device/code` and `/login/device`).
+- Enable opt-in local `.arks/workflows/*.yml` execution with `--allow-local-actions`.
