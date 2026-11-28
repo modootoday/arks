@@ -223,7 +223,7 @@ pub fn execute_pr_merge(
             let now = now_unix();
             let committer = Signature {
                 name: "arks-forge".into(),
-                email: "forge@arks.local".into(),
+                email: "forge@example.com".into(),
                 timestamp: now,
                 timezone: "+0000".into(),
             };
