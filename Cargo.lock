@@ -240,6 +240,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "thiserror",
+ "ureq",
  "x25519-dalek",
 ]
 

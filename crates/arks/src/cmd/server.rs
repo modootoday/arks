@@ -217,6 +217,7 @@ pub fn cmd_serve(args: &[String]) -> CliResult<()> {
         .get("ssh_host_key")
         .map(PathBuf::from)
         .unwrap_or_else(default_host_key_path);
+    let mut ssh_authorized_keys_explicit = file_cfg.contains_key("ssh_authorized_keys");
     let mut ssh_authorized_keys = file_cfg
         .get("ssh_authorized_keys")
         .map(PathBuf::from)
@@ -316,6 +317,7 @@ pub fn cmd_serve(args: &[String]) -> CliResult<()> {
             }
             "--authorized-keys" => {
                 i += 1;
+                ssh_authorized_keys_explicit = true;
                 ssh_authorized_keys =
                     PathBuf::from(args.get(i).ok_or_else(|| {
                         CliError::Usage("serve --authorized-keys needs PATH".into())
@@ -369,6 +371,7 @@ pub fn cmd_serve(args: &[String]) -> CliResult<()> {
                 ssh_host_key = PathBuf::from(&other[15..]);
             }
             other if other.starts_with("--authorized-keys=") => {
+                ssh_authorized_keys_explicit = true;
                 ssh_authorized_keys = PathBuf::from(&other[18..]);
             }
             other if other.starts_with("--ssh-listen=") => {
@@ -467,11 +470,35 @@ pub fn cmd_serve(args: &[String]) -> CliResult<()> {
             .map_err(|e| CliError::Usage(format!("serve ssh_listen bad ADDR: {e}")))?;
         install_serve_config_sighup_partial("arks serve");
         let ssh_rebind = register_live_ssh_rebind_slot();
+        let resolved_authorized_keys = if ssh_authorized_keys_explicit {
+            ssh_authorized_keys
+        } else {
+            let root_flag = forwarded
+                .iter()
+                .position(|a| a == "--root")
+                .and_then(|idx| forwarded.get(idx + 1))
+                .map(PathBuf::from)
+                .or_else(|| {
+                    forwarded
+                        .iter()
+                        .find_map(|a| a.strip_prefix("--root=").map(PathBuf::from))
+                });
+            if let Some(root_dir) = root_flag {
+                root_dir
+                    .join(".arks-global-auth")
+                    .join("arks-forge")
+                    .join("authorized_keys")
+            } else if dir.join(".git").is_dir() {
+                dir.join(".git").join("arks-forge").join("authorized_keys")
+            } else {
+                dir.join("arks-forge").join("authorized_keys")
+            }
+        };
         let spawned = spawn_ssh_listener(ServeSshOptions {
             listen: ssh_listen,
             path: dir.clone(),
             host_key: ssh_host_key,
-            authorized_keys: ssh_authorized_keys,
+            authorized_keys: resolved_authorized_keys,
             rebind_desired: Some(ssh_rebind),
         })
         .map_err(|e| CliError::Msg(format!("arks serve: SSH bind failed: {e}")))?;

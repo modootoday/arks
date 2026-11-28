@@ -850,8 +850,8 @@ pub fn dispatch_webhook_event(common_dir: &std::path::Path, event: &str, payload
             "sha256={}",
             hmac_sha256_hex(secret.as_bytes(), payload_json.as_bytes())
         );
-        // Best-effort loopback HTTP POST for local listeners; always records signed delivery.
-        let status_code = deliver_loopback_webhook(url, event, &sig, payload_json).unwrap_or(202);
+        // Real HTTP/HTTPS POST delivery with HMAC-SHA256 signature; records honest HTTP status (0 on network error).
+        let status_code = deliver_webhook_ureq(url, event, &sig, payload_json);
         let next_del_id = store
             .webhook_deliveries
             .iter()
@@ -870,32 +870,26 @@ pub fn dispatch_webhook_event(common_dir: &std::path::Path, event: &str, payload
     let _ = store.save(common_dir);
 }
 
-fn deliver_loopback_webhook(url: &str, event: &str, sig: &str, body: &str) -> Option<u16> {
-    let rest = url.strip_prefix("http://")?;
-    let (host_port, path) = match rest.split_once('/') {
-        Some((h, p)) => (h, format!("/{p}")),
-        None => (rest, "/".to_string()),
-    };
-    if !host_port.starts_with("127.0.0.1:") && !host_port.starts_with("localhost:") {
-        return None;
+fn deliver_webhook_ureq(url: &str, event: &str, sig: &str, body: &str) -> u16 {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return 0;
     }
-    let mut stream = std::net::TcpStream::connect_timeout(
-        &host_port.parse().ok()?,
-        std::time::Duration::from_millis(500),
-    )
-    .ok()?;
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
-    use std::io::{Read, Write};
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nX-Arks-Event: {event}\r\nX-Arks-Signature-256: {sig}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(req.as_bytes()).ok()?;
-    let mut resp = [0u8; 64];
-    let n = stream.read(&mut resp).ok()?;
-    let head = std::str::from_utf8(&resp[..n]).ok()?;
-    head.split_whitespace().nth(1)?.parse::<u16>().ok()
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(5))
+        .build();
+    match agent
+        .post(url)
+        .set("Content-Type", "application/json")
+        .set("User-Agent", "arks-webhook/0.5")
+        .set("X-Arks-Event", event)
+        .set("X-Arks-Signature-256", sig)
+        .send_string(body)
+    {
+        Ok(resp) => resp.status(),
+        Err(ureq::Error::Status(code, _)) => code,
+        Err(_) => 0,
+    }
 }
 
 #[cfg(test)]

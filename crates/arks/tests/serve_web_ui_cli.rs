@@ -566,8 +566,16 @@ fn serve_local_actions_fail_closed_and_opt_in_execution() {
     assert_eq!(st_run, 303, "hdr={hdr_run}");
     assert!(hdr_run.contains("Location: /actions/runs/1"));
 
-    let (st_log, _, body_log) = http_get(addr_on, "/actions/runs/1");
-    assert_eq!(st_log, 200);
+    let mut body_log = String::new();
+    for _ in 0..40 {
+        let (st_log, _, b) = http_get(addr_on, "/actions/runs/1");
+        assert_eq!(st_log, 200);
+        if b.contains("success") && b.contains("OK_LOCAL_ACTION") {
+            body_log = b;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     assert!(body_log.contains("success"));
     assert!(body_log.contains("OK_LOCAL_ACTION"));
     assert!(body_log.contains("&lt;script&gt;xss&lt;/script&gt;"));
@@ -1695,6 +1703,97 @@ fn serve_v050_wave1_p0_security_hardening() {
         &[("Cookie", &mnt_cookie)],
     );
     assert_eq!(st_esc, 403);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}
+
+#[test]
+fn serve_v050_wave2_p0_webhooks_unified_repos_api_and_async_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("w2");
+    fs::create_dir_all(&repo_dir).unwrap();
+    ok(&repo_dir, &["init", "-b", "main"]);
+    fs::create_dir_all(repo_dir.join(".arks/workflows")).unwrap();
+    fs::write(
+        repo_dir.join(".arks/workflows/ci.yml"),
+        "name: FastCI\non: [push]\njobs:\n  t:\n    steps:\n      - name: Hi\n        run: echo async-default-ok\n",
+    )
+    .unwrap();
+    ok(&repo_dir, &["add", ".arks/workflows/ci.yml"]);
+    ok(&repo_dir, &["commit", "-m", "add ci"]);
+
+    let git_dir = repo_dir.join(".git");
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(arks_server::web_ui_page_handler_with_actions(
+                &git_dir, true,
+            )),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Unified GitHub-compatible `/repos/{o}/{r}/issues` shares ForgeStore with Web UI!
+    let (st_ci, _, body_ci) = http_post_headers(
+        addr,
+        "/repos/acme/w2/issues",
+        r#"{"title":"Unified CLI Issue","body":"visible in web ui"}"#,
+        &[("Content-Type", "application/json")],
+    );
+    assert_eq!(st_ci, 201, "body={body_ci}");
+    let (st_li, _, body_li) = http_get(addr, "/repos/acme/w2/issues");
+    assert_eq!(st_li, 200);
+    assert!(body_li.contains("Unified CLI Issue"));
+    let (st_web, _, body_web) = http_get(addr, "/issues");
+    assert_eq!(st_web, 200);
+    assert!(body_web.contains("Unified CLI Issue"));
+
+    // 2. Real HTTP webhook delivery to a live TCP receiver (verifies X-Arks-Signature-256 + honest 200)
+    let wh_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let wh_addr = wh_listener.local_addr().unwrap();
+    let wh_rx = std::thread::spawn(move || {
+        let (mut conn, _) = wh_listener.accept().unwrap();
+        let _ = conn.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+        let mut buf = [0u8; 4096];
+        let n = conn.read(&mut buf).unwrap_or(0);
+        let _ =
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        String::from_utf8_lossy(&buf[..n]).to_string()
+    });
+    let encoded_url = format!("http%3A%2F%2F127.0.0.1%3A{}%2Fhook", wh_addr.port());
+    let (st_wh, _, _) = http_post(
+        addr,
+        "/settings/webhooks",
+        &format!("url={encoded_url}&secret=topsecret&events=issues"),
+    );
+    assert_eq!(st_wh, 303);
+    let (st_i2, _, _) = http_post(addr, "/issues", "title=TriggerLiveWebhook&body=hi");
+    assert_eq!(st_i2, 303);
+    let received = wh_rx.join().unwrap();
+    assert!(received.contains("X-Arks-Event: issues"), "got: {received}");
+    assert!(
+        received.contains("X-Arks-Signature-256: sha256="),
+        "got: {received}"
+    );
+
+    // 3. Default-async Actions run returns 303 immediately and completes in background
+    let (st_run, _, _) = http_post(addr, "/actions/run", "workflow=.arks%2Fworkflows%2Fci.yml");
+    assert_eq!(st_run, 303);
+    let mut saw_ok = false;
+    for _ in 0..40 {
+        let (st_r, _, body_r) = http_get(addr, "/actions/runs/1");
+        if st_r == 200 && body_r.contains("async-default-ok") && body_r.contains("success") {
+            saw_ok = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        saw_ok,
+        "default-async workflow run must complete in background"
+    );
 
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
