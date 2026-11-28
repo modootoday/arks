@@ -669,3 +669,158 @@ fn serve_wave2_human_dates_code_grep_gfm_web_editor_and_mentions() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 }
+
+fn http_post_headers(
+    addr: SocketAddr,
+    path: &str,
+    body: &str,
+    extra_headers: &[(&str, &str)],
+) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let mut extra = String::new();
+    for (k, v) in extra_headers {
+        extra.push_str(&format!("{k}: {v}\r\n"));
+    }
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/x-www-form-urlencoded\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (hdr, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status: u16 = hdr
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    (status, hdr.to_string(), resp_body.to_string())
+}
+
+fn extract_session_cookie(hdr: &str) -> String {
+    for line in hdr.lines() {
+        if let Some(rest) = line.strip_prefix("Set-Cookie: ") {
+            if let Some(kv) = rest.split(';').next() {
+                if kv.starts_with("arks_session=") {
+                    return kv.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+#[test]
+fn serve_wave3_auth_rbac_ssh_keys_oauth_device_and_unified_api() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    ok(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("README.md"), "# Auth Forge\n").unwrap();
+    ok(&repo, &["add", "README.md"]);
+    ok(&repo, &["commit", "-m", "init"]);
+
+    let git_dir = repo.join(".git");
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(web_ui_page_handler(&git_dir)),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Register first user (admin) -> gets HttpOnly session cookie.
+    let (st_reg, hdr_reg, _) = http_post(addr, "/register", "username=alice&password=secret123");
+    assert_eq!(st_reg, 303);
+    let alice_cookie = extract_session_cookie(&hdr_reg);
+    assert!(alice_cookie.starts_with("arks_session="), "hdr={hdr_reg}");
+
+    // 2. Unauthenticated write MUST fail with 401 now that accounts exist.
+    let (st_401, _, _) = http_post(addr, "/issues", "title=Anon+Attempt");
+    assert_eq!(st_401, 401);
+
+    // 3. Register a `reader` account -> write MUST fail with 403 Forbidden.
+    let (st_reg2, hdr_reg2, _) =
+        http_post(addr, "/register", "username=viewer&password=pw&role=reader");
+    assert_eq!(st_reg2, 303);
+    let viewer_cookie = extract_session_cookie(&hdr_reg2);
+    let (st_403, _, _) = http_post_headers(
+        addr,
+        "/issues",
+        "title=Viewer+Attempt",
+        &[("Cookie", &viewer_cookie)],
+    );
+    assert_eq!(st_403, 403);
+
+    // 4. Admin session write succeeds + SSH key syncs to authorized_keys.
+    let (st_ok, _, _) = http_post_headers(
+        addr,
+        "/issues",
+        "title=Admin+Issue",
+        &[("Cookie", &alice_cookie)],
+    );
+    assert_eq!(st_ok, 303);
+
+    let (st_key, _, _) = http_post_headers(
+        addr,
+        "/settings/keys",
+        "title=Work+Key&public_key=ssh-ed25519+AAAAC3NzaC1lZDI1NTE5AAAAITestKey",
+        &[("Cookie", &alice_cookie)],
+    );
+    assert_eq!(st_key, 303);
+    let auth_keys = fs::read_to_string(git_dir.join("arks-forge").join("authorized_keys")).unwrap();
+    assert!(auth_keys.contains("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey"));
+
+    // 5. Self-hosted RFC 8628 OAuth Device Flow -> poll pending -> approve -> receive PAT.
+    let (st_dc, _, body_dc) = http_post(addr, "/login/device/code", "");
+    assert_eq!(st_dc, 200);
+    let dc_json: serde_json::Value = serde_json::from_str(&body_dc).unwrap();
+    let device_code = dc_json["device_code"].as_str().unwrap();
+    let user_code = dc_json["user_code"].as_str().unwrap();
+
+    let (_, _, body_pend) = http_post(
+        addr,
+        "/login/oauth/access_token",
+        &format!("device_code={device_code}"),
+    );
+    assert!(body_pend.contains("authorization_pending"));
+
+    let (st_app, _, _) = http_post(
+        addr,
+        "/login/device",
+        &format!("user_code={user_code}&username=alice"),
+    );
+    assert_eq!(st_app, 200);
+
+    let (st_tok, _, body_tok) = http_post(
+        addr,
+        "/login/oauth/access_token",
+        &format!("device_code={device_code}"),
+    );
+    assert_eq!(st_tok, 200);
+    let tok_json: serde_json::Value = serde_json::from_str(&body_tok).unwrap();
+    let pat = tok_json["access_token"].as_str().unwrap();
+    assert!(pat.starts_with("arks_pat_"));
+
+    // 6. Unified /api/v1/issues using Bearer PAT creates an issue visible in BOTH API and Web UI!
+    let bearer = format!("Bearer {pat}");
+    let (st_api, _, body_api) = http_post_headers(
+        addr,
+        "/api/v1/issues",
+        "title=Unified+API+Issue&body=Created+via+Bearer+PAT",
+        &[("Authorization", &bearer)],
+    );
+    assert_eq!(st_api, 201, "body={body_api}");
+    let (_, _, web_issues) = http_get(addr, "/issues");
+    assert!(web_issues.contains("Unified API Issue"));
+    let (_, _, api_issues) = http_get(addr, "/api/v1/issues");
+    assert!(api_issues.contains("Admin Issue"));
+    assert!(api_issues.contains("Unified API Issue"));
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}

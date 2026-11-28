@@ -31,6 +31,32 @@ pub struct ForgeStore {
     pub next_run_id: u64,
     #[serde(default)]
     pub workflow_runs: Vec<WorkflowRun>,
+    #[serde(default)]
+    pub users: Vec<UserAccount>,
+    #[serde(default)]
+    pub sessions: Vec<SessionRecord>,
+    #[serde(default)]
+    pub next_pat_id: u64,
+    #[serde(default)]
+    pub pats: Vec<PatRecord>,
+    #[serde(default)]
+    pub device_codes: Vec<DeviceCodeRecord>,
+    #[serde(default)]
+    pub next_pr_number: u64,
+    #[serde(default)]
+    pub pull_requests: Vec<PullRequestRecord>,
+    #[serde(default)]
+    pub next_release_id: u64,
+    #[serde(default)]
+    pub releases: Vec<ReleaseRecord>,
+    #[serde(default)]
+    pub next_webhook_id: u64,
+    #[serde(default)]
+    pub webhooks: Vec<WebhookRecord>,
+    #[serde(default)]
+    pub webhook_deliveries: Vec<WebhookDelivery>,
+    #[serde(default)]
+    pub branch_rules: Vec<BranchRule>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -94,6 +120,134 @@ pub struct WorkflowRun {
     pub log: String,
     pub started_at: i64,
     pub finished_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserAccount {
+    pub username: String,
+    pub password_hash: String,
+    pub role: String,
+    #[serde(default)]
+    pub ssh_keys: Vec<SshKeyRecord>,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SshKeyRecord {
+    pub title: String,
+    pub public_key: String,
+    pub added_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionRecord {
+    pub token: String,
+    pub username: String,
+    pub csrf_token: String,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PatRecord {
+    pub id: u64,
+    pub username: String,
+    pub name: String,
+    pub token_hash: String,
+    pub prefix: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeviceCodeRecord {
+    pub device_code: String,
+    pub user_code: String,
+    #[serde(default)]
+    pub approved_user: Option<String>,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PullRequestRecord {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    #[serde(default)]
+    pub draft: bool,
+    pub state: String,
+    pub author: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub inline_comments: Vec<InlineComment>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InlineComment {
+    pub id: u64,
+    pub path: String,
+    pub line: usize,
+    pub author: String,
+    pub body: String,
+    #[serde(default)]
+    pub resolved: bool,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReleaseRecord {
+    pub id: u64,
+    pub tag: String,
+    pub title: String,
+    pub notes: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub prerelease: bool,
+    pub author: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+    pub uploaded_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WebhookRecord {
+    pub id: u64,
+    pub url: String,
+    pub secret: String,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub active: bool,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WebhookDelivery {
+    pub id: u64,
+    pub webhook_id: u64,
+    pub event: String,
+    pub status: u16,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BranchRule {
+    pub pattern: String,
+    #[serde(default)]
+    pub require_pr: bool,
+    #[serde(default)]
+    pub block_force_push: bool,
+    #[serde(default)]
+    pub block_delete: bool,
 }
 
 fn store_path(git_dir: &Path) -> PathBuf {
