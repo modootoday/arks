@@ -584,3 +584,88 @@ fn serve_local_actions_fail_closed_and_opt_in_execution() {
     stop_on.store(true, Ordering::SeqCst);
     let _ = handle_on.join();
 }
+
+#[test]
+fn serve_wave2_human_dates_code_grep_gfm_web_editor_and_mentions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    ok(&repo, &["init", "-b", "main"]);
+    fs::write(
+        repo.join("README.md"),
+        "# Wave 2\n\n| Feature | Status |\n| --- | --- |\n| GFM | Done |\n\n- [x] Shipped #42\n- [ ] Pending\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("lib.rs"),
+        "pub fn unique_wave2_grep_symbol() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    ok(&repo, &["add", "README.md", "lib.rs"]);
+    ok(&repo, &["commit", "-m", "wave2 fixture"]);
+
+    let git_dir = repo.join(".git");
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(web_ui_page_handler(&git_dir)),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Rich GFM: table, tasklist checkboxes, and #42 issue auto-link; no raw `unix:` timestamps.
+    let (st_root, _, body_root) = http_get(addr, "/");
+    assert_eq!(st_root, 200);
+    assert!(body_root.contains("<th>Feature</th>"));
+    assert!(body_root.contains("type=\"checkbox\" checked disabled"));
+    assert!(body_root.contains("href=\"/issues/42\""));
+
+    let (st_c, _, body_c) = http_get(addr, "/commits/main");
+    assert_eq!(st_c, 200);
+    assert!(
+        body_c.contains("UTC ("),
+        "expected human UTC date: {body_c}"
+    );
+    assert!(!body_c.contains("unix:"), "raw unix timestamp leaked!");
+
+    // 2. Full-text code content grep search.
+    let (st_grep, _, body_grep) = http_get(addr, "/search?rev=main&q=unique_wave2_grep_symbol");
+    assert_eq!(st_grep, 200);
+    assert!(body_grep.contains("lib.rs:1"));
+    assert!(body_grep.contains("unique_wave2_grep_symbol"));
+
+    // 3. Browser Web File Editor: create file -> edit file -> verified in Git object store.
+    let (st_new, hdr_new, _) = http_post(
+        addr,
+        "/new/main",
+        "path=docs%2Fguide.md&content=Hello+v1&message=Add+guide&author=alice",
+    );
+    assert_eq!(st_new, 303, "hdr={hdr_new}");
+    assert!(hdr_new.contains("Location: /blob/main/docs/guide.md"));
+
+    let (st_ed, _, _) = http_post(
+        addr,
+        "/edit/main/docs/guide.md",
+        "content=Hello+v2+edited&message=Update+guide&author=bob",
+    );
+    assert_eq!(st_ed, 303);
+    let committed = ok(&repo, &["show", "main:docs/guide.md"]);
+    assert_eq!(committed, "Hello v2 edited");
+
+    // 4. @mention Notifications inbox.
+    let (st_iss, _, _) = http_post(
+        addr,
+        "/issues",
+        "title=Check+this&author=carol&body=Hey+%40alice+please+review",
+    );
+    assert_eq!(st_iss, 303);
+    let (st_notif, _, body_notif) = http_get(addr, "/notifications?user=alice");
+    assert_eq!(st_notif, 200);
+    assert!(body_notif.contains("@alice"));
+    assert!(body_notif.contains("Check this"));
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}

@@ -167,7 +167,7 @@ impl DirNode {
     }
 }
 
-fn write_nested_tree(
+pub(crate) fn write_nested_tree(
     repo: &mut Repository,
     files: &BTreeMap<String, (TreeMode, Oid)>,
 ) -> Result<Oid, MergeError> {

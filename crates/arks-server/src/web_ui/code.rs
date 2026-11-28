@@ -285,7 +285,7 @@ pub fn render_tree(repo: &Repository, ctx: &RepoContext, rev: &str, subpath: &st
     )
 }
 
-/// Render HTMX partial `/search?rev=<rev>&q=<query>` matching repository file paths.
+/// Render HTMX partial `/search?rev=<rev>&q=<query>` matching repository file paths AND code content.
 pub fn render_search_partial(repo: &Repository, ctx: &RepoContext, query: &str) -> HttpResponse {
     let mut rev = ctx.default_branch.as_str();
     let mut q = String::new();
@@ -309,24 +309,64 @@ pub fn render_search_partial(repo: &Repository, ctx: &RepoContext, query: &str) 
         return render_partial(200, "");
     };
 
-    let mut matches = Vec::new();
-    search_tree_paths(repo, commit.tree, "", &needle, &mut matches, 30);
+    let mut path_matches = Vec::new();
+    search_tree_paths(repo, commit.tree, "", &needle, &mut path_matches, 20);
 
+    let mut content_matches: Vec<(String, usize, String)> = Vec::new();
+    if let Ok(tree_map) = arks_repo::commit_tree_map(repo, &commit_oid) {
+        let mut sorted: Vec<_> = tree_map.into_iter().collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        for (path, oid) in sorted {
+            if content_matches.len() >= 25 {
+                break;
+            }
+            let Some(bytes) = super::load_blob(repo, &oid) else {
+                continue;
+            };
+            if bytes.len() > 131_072 || bytes.contains(&0) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            for (idx, line) in text.lines().enumerate() {
+                if line.to_ascii_lowercase().contains(&needle) {
+                    let snippet: String = line.trim().chars().take(120).collect();
+                    content_matches.push((path.clone(), idx + 1, snippet));
+                    if content_matches.len() >= 25 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let total = path_matches.len() + content_matches.len();
     let mut html = format!(
         "<div class=\"card\"><div class=\"card-header\"><strong>Search results for &ldquo;{}&rdquo;</strong>\
-         <span class=\"muted\">{} match(es)</span></div><table class=\"tree-table\">",
+         <span class=\"muted\">{} file(s) · {} code match(es)</span></div><table class=\"tree-table\">",
         html_escape(&q),
-        matches.len()
+        path_matches.len(),
+        content_matches.len(),
     );
-    if matches.is_empty() {
-        html.push_str("<tr><td class=\"muted\">No matching files.</td></tr>");
+    if total == 0 {
+        html.push_str("<tr><td class=\"muted\">No matching files or code lines.</td></tr>");
     } else {
-        for m in matches {
+        for m in path_matches {
             html.push_str(&format!(
-                "<tr><td>{ICON_FILE} <a href=\"/blob/{}/{}\">{}</a></td></tr>",
+                "<tr><td>{ICON_FILE} <a href=\"/blob/{}/{}\"><strong>{}</strong></a> \
+                 <span class=\"badge\">file</span></td></tr>",
                 html_escape(rev),
                 html_escape(&m),
                 html_escape(&m)
+            ));
+        }
+        for (path, line_no, snippet) in content_matches {
+            html.push_str(&format!(
+                "<tr><td>{ICON_FILE} <a href=\"/blob/{}/{}#L{line_no}\"><strong>{}:{line_no}</strong></a>\
+                 <div class=\"muted mono\" style=\"font-size:12px\">{}</div></td></tr>",
+                html_escape(rev),
+                html_escape(&path),
+                html_escape(&path),
+                html_escape(&snippet),
             ));
         }
     }
@@ -791,17 +831,20 @@ fn url_decode_basic(input: &str) -> String {
     out
 }
 
-/// Safe, XSS-proof server-side Markdown renderer (headings, fenced code, lists, paragraphs).
+/// Safe, XSS-proof server-side GFM Markdown renderer
+/// (headings, fenced code, tables, task lists, lists, `#123` issue auto-links, paragraphs).
 pub fn render_safe_markdown(input: &str) -> String {
     let mut out = String::new();
     let mut in_code = false;
     let mut in_list = false;
-    for line in input.lines() {
+    let mut in_table = false;
+    let lines: Vec<&str> = input.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
         if line.trim_start().starts_with("```") {
-            if in_list {
-                out.push_str("</ul>\n");
-                in_list = false;
-            }
+            close_list_and_table(&mut out, &mut in_list, &mut in_table);
             if in_code {
                 out.push_str("</code></pre>\n");
                 in_code = false;
@@ -809,27 +852,62 @@ pub fn render_safe_markdown(input: &str) -> String {
                 out.push_str("<pre><code>");
                 in_code = true;
             }
+            i += 1;
             continue;
         }
         if in_code {
             out.push_str(&html_escape(line));
             out.push('\n');
+            i += 1;
             continue;
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            if in_list {
-                out.push_str("</ul>\n");
-                in_list = false;
-            }
+            close_list_and_table(&mut out, &mut in_list, &mut in_table);
+            i += 1;
             continue;
         }
+        // GFM Table detection: `| a | b |` followed by `| --- | --- |`
+        if trimmed.starts_with('|') && trimmed.ends_with('|') {
+            let cells = split_table_row(trimmed);
+            let is_header =
+                !in_table && i + 1 < lines.len() && is_table_separator(lines[i + 1].trim());
+            if is_header {
+                if in_list {
+                    out.push_str("</ul>\n");
+                    in_list = false;
+                }
+                out.push_str("<table class=\"tree-table\"><thead><tr>");
+                for c in cells {
+                    out.push_str(&format!("<th>{}</th>", linkify_refs(&html_escape(c))));
+                }
+                out.push_str("</tr></thead><tbody>\n");
+                in_table = true;
+                i += 2;
+                continue;
+            } else if in_table {
+                out.push_str("<tr>");
+                for c in cells {
+                    out.push_str(&format!("<td>{}</td>", linkify_refs(&html_escape(c))));
+                }
+                out.push_str("</tr>\n");
+                i += 1;
+                continue;
+            }
+        } else if in_table {
+            out.push_str("</tbody></table>\n");
+            in_table = false;
+        }
+
         if let Some(rest) = trimmed.strip_prefix("### ") {
-            out.push_str(&format!("<h3>{}</h3>\n", html_escape(rest)));
+            close_list_and_table(&mut out, &mut in_list, &mut in_table);
+            out.push_str(&format!("<h3>{}</h3>\n", linkify_refs(&html_escape(rest))));
         } else if let Some(rest) = trimmed.strip_prefix("## ") {
-            out.push_str(&format!("<h2>{}</h2>\n", html_escape(rest)));
+            close_list_and_table(&mut out, &mut in_list, &mut in_table);
+            out.push_str(&format!("<h2>{}</h2>\n", linkify_refs(&html_escape(rest))));
         } else if let Some(rest) = trimmed.strip_prefix("# ") {
-            out.push_str(&format!("<h1>{}</h1>\n", html_escape(rest)));
+            close_list_and_table(&mut out, &mut in_list, &mut in_table);
+            out.push_str(&format!("<h1>{}</h1>\n", linkify_refs(&html_escape(rest))));
         } else if let Some(rest) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
@@ -838,20 +916,81 @@ pub fn render_safe_markdown(input: &str) -> String {
                 out.push_str("<ul>\n");
                 in_list = true;
             }
-            out.push_str(&format!("<li>{}</li>\n", html_escape(rest)));
-        } else {
-            if in_list {
-                out.push_str("</ul>\n");
-                in_list = false;
+            if let Some(task) = rest
+                .strip_prefix("[x] ")
+                .or_else(|| rest.strip_prefix("[X] "))
+            {
+                out.push_str(&format!(
+                    "<li><input type=\"checkbox\" checked disabled /> {}</li>\n",
+                    linkify_refs(&html_escape(task))
+                ));
+            } else if let Some(task) = rest.strip_prefix("[ ] ") {
+                out.push_str(&format!(
+                    "<li><input type=\"checkbox\" disabled /> {}</li>\n",
+                    linkify_refs(&html_escape(task))
+                ));
+            } else {
+                out.push_str(&format!("<li>{}</li>\n", linkify_refs(&html_escape(rest))));
             }
-            out.push_str(&format!("<p>{}</p>\n", html_escape(trimmed)));
+        } else {
+            close_list_and_table(&mut out, &mut in_list, &mut in_table);
+            out.push_str(&format!("<p>{}</p>\n", linkify_refs(&html_escape(trimmed))));
         }
+        i += 1;
     }
-    if in_list {
-        out.push_str("</ul>\n");
-    }
+    close_list_and_table(&mut out, &mut in_list, &mut in_table);
     if in_code {
         out.push_str("</code></pre>\n");
+    }
+    out
+}
+
+fn close_list_and_table(out: &mut String, in_list: &mut bool, in_table: &mut bool) {
+    if *in_list {
+        out.push_str("</ul>\n");
+        *in_list = false;
+    }
+    if *in_table {
+        out.push_str("</tbody></table>\n");
+        *in_table = false;
+    }
+}
+
+fn split_table_row(line: &str) -> Vec<&str> {
+    line.trim_matches('|').split('|').map(str::trim).collect()
+}
+
+fn is_table_separator(line: &str) -> bool {
+    line.starts_with('|')
+        && line.ends_with('|')
+        && line.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
+        && line.contains('-')
+}
+
+/// Convert `#123` tokens inside already HTML-escaped text into `/issues/123` links.
+fn linkify_refs(escaped: &str) -> String {
+    let mut out = String::with_capacity(escaped.len());
+    let bytes = escaped.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#'
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'(')
+        {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start && end - start <= 7 {
+                let num = &escaped[start..end];
+                out.push_str(&format!("<a href=\"/issues/{num}\">#{num}</a>"));
+                i = end;
+                continue;
+            }
+        }
+        let ch = escaped[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
