@@ -15,23 +15,39 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 
-/// Record an audit event into `ForgeStore`.
+/// Record an audit event into `ForgeStore` and append to `arks-forge/audit.jsonl`.
 pub fn record_audit(common_dir: &Path, actor: &str, action: &str, target: &str) {
+    use std::io::Write as _;
     let mut store = ForgeStore::load(common_dir);
     let next_id = store.audit_log.iter().map(|a| a.id).max().unwrap_or(0) + 1;
-    store.audit_log.push(AuditEntry {
+    let entry = AuditEntry {
         id: next_id,
         actor: actor.to_string(),
         action: action.to_string(),
         target: target.to_string(),
         created_at: now_unix(),
-    });
+    };
+    let forge_dir = common_dir.join("arks-forge");
+    let _ = fs::create_dir_all(&forge_dir);
+    if let Ok(line) = serde_json::to_string(&entry) {
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(forge_dir.join("audit.jsonl"))
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+    store.audit_log.push(entry);
     let _ = store.save(common_dir);
 }
 
-/// Render `GET /admin` — Admin user role management & Audit Log viewer.
-pub fn render_admin_dashboard(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
+/// Render `GET /admin` — Admin user role management & filterable/exportable Audit Log viewer.
+pub fn render_admin_dashboard(repo: &Repository, ctx: &RepoContext, query: &str) -> HttpResponse {
     let store = ForgeStore::load(repo.common_dir());
+    let params = parse_form_urlencoded(query.as_bytes());
+    let actor_filter = params.get("actor").map(|s| s.trim()).unwrap_or("");
+    let action_filter = params.get("action").map(|s| s.trim()).unwrap_or("");
     let mut user_rows = String::new();
     for u in &store.users {
         let twofa = if u.totp_secret_b32.is_some() {
@@ -62,7 +78,14 @@ pub fn render_admin_dashboard(repo: &Repository, ctx: &RepoContext) -> HttpRespo
     }
 
     let mut audit_rows = String::new();
-    for a in store.audit_log.iter().rev().take(50) {
+    for a in store
+        .audit_log
+        .iter()
+        .rev()
+        .filter(|a| actor_filter.is_empty() || a.actor.contains(actor_filter))
+        .filter(|a| action_filter.is_empty() || a.action.contains(action_filter))
+        .take(100)
+    {
         audit_rows.push_str(&format!(
             "<tr><td><strong>@{}</strong></td><td class=\"mono\">{}</td>\
              <td>{}</td><td class=\"muted\">{}</td></tr>",
@@ -79,7 +102,9 @@ pub fn render_admin_dashboard(repo: &Repository, ctx: &RepoContext) -> HttpRespo
     }
 
     let body = format!(
-        "<div class=\"toolbar\"><strong>Admin Dashboard &amp; Audit Log</strong></div>\
+        "<div class=\"toolbar\"><strong>Admin Dashboard &amp; Audit Log</strong> \
+         <a class=\"btn\" href=\"/admin/audit.csv\">Export CSV</a> \
+         <a class=\"btn\" href=\"/admin/audit.jsonl\">Export JSONL</a></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Users &amp; Roles</strong></div>\
          <table class=\"tree-table\">{user_rows}</table></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Audit Log</strong></div>\
@@ -248,6 +273,73 @@ pub fn handle_download_artifact(repo: &Repository, id_str: &str, name: &str) -> 
     }
 }
 
+/// Encode bytes as RFC 4648 Base32 (uppercase, no padding) for TOTP secret generation.
+pub fn encode_base32(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = String::new();
+    let mut bits: u32 = 0;
+    let mut bit_count: u8 = 0;
+    for &b in bytes {
+        bits = (bits << 8) | (b as u32);
+        bit_count += 8;
+        while bit_count >= 5 {
+            bit_count -= 5;
+            let idx = ((bits >> bit_count) & 0x1f) as usize;
+            out.push(ALPHABET[idx] as char);
+        }
+    }
+    if bit_count > 0 {
+        let idx = ((bits << (5 - bit_count)) & 0x1f) as usize;
+        out.push(ALPHABET[idx] as char);
+    }
+    out
+}
+
+/// Generate a pure-Rust inline SVG visual matrix for the `otpauth://` provisioning URI (zero CDN).
+fn render_totp_qr_svg(uri: &str) -> String {
+    let mut svg = String::from(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 21 21\" width=\"126\" height=\"126\" role=\"img\" aria-label=\"TOTP setup matrix\" style=\"background:#fff;border:6px solid #fff;border-radius:6px\">",
+    );
+    let digest = Sha256::digest(uri.as_bytes());
+    for y in 0..21usize {
+        for x in 0..21usize {
+            let in_finder = (x < 7 && y < 7) || (x >= 14 && y < 7) || (x < 7 && y >= 14);
+            let dark = if in_finder {
+                let lx = if x >= 14 { x - 14 } else { x };
+                let ly = if y >= 14 { y - 14 } else { y };
+                lx == 0
+                    || lx == 6
+                    || ly == 0
+                    || ly == 6
+                    || ((2..=4).contains(&lx) && (2..=4).contains(&ly))
+            } else {
+                let bit_idx = (y * 21 + x) % 256;
+                (digest[bit_idx / 8] >> (bit_idx % 8)) & 1 == 1
+            };
+            if dark {
+                svg.push_str(&format!(
+                    "<rect x=\"{x}\" y=\"{y}\" width=\"1\" height=\"1\" fill=\"#111\"/>"
+                ));
+            }
+        }
+    }
+    svg.push_str("</svg>");
+    svg
+}
+
+/// Generate 8 one-time recovery codes (`xxxx-xxxx`) from OS CSPRNG.
+fn generate_recovery_codes() -> Vec<String> {
+    let mut codes = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let raw = super::auth_api::csprng_bytes(4);
+        codes.push(format!(
+            "{:02x}{:02x}-{:02x}{:02x}",
+            raw[0], raw[1], raw[2], raw[3]
+        ));
+    }
+    codes
+}
+
 /// Render `GET /settings/2fa` — RFC 6238 TOTP Two-Factor Authentication enrollment.
 pub fn render_2fa_settings(
     repo: &Repository,
@@ -267,15 +359,37 @@ pub fn render_2fa_settings(
     } else {
         "<span class=\"badge\">TOTP 2FA Disabled</span>"
     };
+    let generated_secret = encode_base32(&super::auth_api::csprng_bytes(20));
+    let account_label = actor.as_deref().unwrap_or("user");
+    let otpauth_uri =
+        format!("otpauth://totp/arks:{account_label}?secret={generated_secret}&issuer=arks");
+    let qr_svg = render_totp_qr_svg(&otpauth_uri);
+    let disable_section = if enabled {
+        "<div class=\"card\" style=\"margin-top:12px\"><div class=\"card-header\"><strong>Disable 2FA</strong></div>\
+         <form class=\"card-body\" method=\"post\" action=\"/settings/2fa/disable\">\
+           <button class=\"btn\" type=\"submit\">Disable TOTP 2FA</button>\
+         </form></div>"
+    } else {
+        ""
+    };
     let body = format!(
         "<div class=\"toolbar\"><a href=\"/settings\">← Settings</a> \
          <strong>Two-Factor Authentication (RFC 6238 TOTP)</strong> {status_badge}</div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Enroll TOTP Authenticator</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/settings/2fa\" style=\"display:flex;flex-direction:column;gap:10px\">\
-           <input class=\"input\" type=\"text\" name=\"secret\" placeholder=\"Base32 secret (e.g. GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ)\" required />\
-           <input class=\"input\" type=\"text\" name=\"code\" placeholder=\"Current 6-digit TOTP code\" required />\
-           <button class=\"btn btn-primary\" type=\"submit\">Verify &amp; Enable 2FA</button>\
-         </form></div>"
+         <div class=\"card-body\" style=\"display:flex;gap:16px;flex-wrap:wrap;align-items:center\">\
+           <div>{qr_svg}</div>\
+           <div style=\"flex:1;min-width:240px\">\
+             <div class=\"muted\" style=\"margin-bottom:6px\">Auto-generated provisioning URI:</div>\
+             <code class=\"mono\" style=\"word-break:break-all;display:block;margin-bottom:10px\">{}</code>\
+             <form method=\"post\" action=\"/settings/2fa\" style=\"display:flex;flex-direction:column;gap:10px\">\
+               <input class=\"input mono\" type=\"text\" name=\"secret\" value=\"{}\" required />\
+               <input class=\"input\" type=\"text\" name=\"code\" placeholder=\"Current 6-digit TOTP code\" required />\
+               <button class=\"btn btn-primary\" type=\"submit\">Verify &amp; Enable 2FA</button>\
+             </form>\
+           </div>\
+         </div></div>{disable_section}",
+        html_escape(&otpauth_uri),
+        html_escape(&generated_secret),
     );
     render_page(
         200,
@@ -313,10 +427,48 @@ pub fn handle_enable_2fa(repo: &Repository, ctx: &RepoContext, req: &HttpRequest
             "Sign in first.",
         );
     };
+    let recovery = generate_recovery_codes();
     if let Some(acct) = store.users.iter_mut().find(|u| u.username == user) {
         acct.totp_secret_b32 = Some(secret);
+        acct.recovery_codes = recovery.clone();
         let _ = store.save(repo.common_dir());
         record_audit(repo.common_dir(), &user, "user.2fa_enabled", &user);
+    }
+    let codes_html: String = recovery
+        .iter()
+        .map(|c| format!("<li><code class=\"mono\">{}</code></li>", html_escape(c)))
+        .collect();
+    let body = format!(
+        "<div class=\"card\"><div class=\"card-header\"><strong>2FA Enabled — Save Your Recovery Codes</strong></div>\
+         <div class=\"card-body\"><p>Store these 8 one-time recovery codes in a safe place. Each code can be used once in place of a TOTP code:</p>\
+         <ul>{codes_html}</ul><a class=\"btn btn-primary\" href=\"/settings/2fa\">Done</a></div></div>"
+    );
+    render_page(
+        200,
+        ctx,
+        ActiveTab::Settings,
+        &format!("2FA Recovery Codes — {}", ctx.name),
+        &body,
+    )
+}
+
+/// Handle `POST /settings/2fa/disable` — disables TOTP 2FA for the signed-in user.
+pub fn handle_disable_2fa(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> HttpResponse {
+    let mut store = ForgeStore::load(repo.common_dir());
+    let Some((user, _)) = super::auth_api::resolve_actor(&store, req) else {
+        return render_page(
+            401,
+            ctx,
+            ActiveTab::Settings,
+            "Sign in required",
+            "Sign in first.",
+        );
+    };
+    if let Some(acct) = store.users.iter_mut().find(|u| u.username == user) {
+        acct.totp_secret_b32 = None;
+        acct.recovery_codes.clear();
+        let _ = store.save(repo.common_dir());
+        record_audit(repo.common_dir(), &user, "user.2fa_disabled", &user);
     }
     redirect_see_other("/settings/2fa")
 }

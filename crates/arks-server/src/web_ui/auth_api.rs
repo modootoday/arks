@@ -530,6 +530,7 @@ pub fn handle_register(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
         ssh_keys: Vec::new(),
         created_at: now_unix(),
         totp_secret_b32: None,
+        recovery_codes: Vec::new(),
     });
     let tok = generate_token("arks_sess_");
     let csrf = generate_token("csrf_");
@@ -546,11 +547,49 @@ pub fn handle_register(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
     resp
 }
 
+static LOGIN_FAILURES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<i64>>>,
+> = std::sync::OnceLock::new();
+
+pub(crate) fn is_login_rate_limited(username: &str) -> bool {
+    let now = now_unix();
+    let map =
+        LOGIN_FAILURES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let Ok(mut guard) = map.lock() else {
+        return false;
+    };
+    let entry = guard.entry(username.to_ascii_lowercase()).or_default();
+    entry.retain(|&ts| now - ts < 60);
+    entry.len() >= 10
+}
+
+pub(crate) fn record_login_failure(username: &str) {
+    let now = now_unix();
+    let map =
+        LOGIN_FAILURES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        let entry = guard.entry(username.to_ascii_lowercase()).or_default();
+        entry.retain(|&ts| now - ts < 60);
+        entry.push(now);
+    }
+}
+
 /// Handle `POST /login`.
 pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> HttpResponse {
     let form = parse_form_urlencoded(&req.body);
     let username = form.get("username").map(|s| s.trim()).unwrap_or("");
     let password = form.get("password").map(String::as_str).unwrap_or("");
+    if is_login_rate_limited(username) {
+        let mut resp = render_page(
+            429,
+            ctx,
+            ActiveTab::Settings,
+            "Too Many Requests",
+            "<div class=\"card\"><div class=\"card-body\">Too many failed login attempts. Try again in 60 seconds.</div></div>",
+        );
+        resp.extra_headers.push(("Retry-After".into(), "60".into()));
+        return resp;
+    }
     let mut store = ForgeStore::load(repo.common_dir());
     let Some(acct) = store
         .users
@@ -560,6 +599,7 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
         })
         .cloned()
     else {
+        record_login_failure(username);
         return render_page(
             401,
             ctx,
@@ -570,13 +610,24 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
     };
     if let Some(ref secret) = acct.totp_secret_b32 {
         let totp = form.get("totp").map(|s| s.trim()).unwrap_or("");
-        if !super::admin_2fa::verify_totp_window(secret, totp, now_unix()) {
+        let totp_ok = super::admin_2fa::verify_totp_window(secret, totp, now_unix());
+        let mut used_recovery = false;
+        if !totp_ok {
+            if let Some(u) = store.users.iter_mut().find(|u| u.username == username) {
+                if let Some(pos) = u.recovery_codes.iter().position(|c| c == totp) {
+                    u.recovery_codes.remove(pos);
+                    used_recovery = true;
+                }
+            }
+        }
+        if !totp_ok && !used_recovery {
+            record_login_failure(username);
             return render_page(
                 401,
                 ctx,
                 ActiveTab::Settings,
                 "2FA Required",
-                "<div class=\"card\"><div class=\"card-body\">Valid 6-digit TOTP 2FA code required.</div></div>",
+                "<div class=\"card\"><div class=\"card-body\">Valid 6-digit TOTP 2FA code or recovery code required.</div></div>",
             );
         }
     }
@@ -718,6 +769,7 @@ pub fn handle_add_ssh_key(repo: &Repository, ctx: &RepoContext, req: &HttpReques
             }],
             created_at: now_unix(),
             totp_secret_b32: None,
+            recovery_codes: Vec::new(),
         });
     }
     sync_authorized_keys(repo.common_dir(), &store);
@@ -1241,6 +1293,7 @@ mod tests {
             ssh_keys: Vec::new(),
             created_at: 1,
             totp_secret_b32: None,
+            recovery_codes: Vec::new(),
         });
         store.sessions.push(SessionRecord {
             token: "tok_abc".into(),

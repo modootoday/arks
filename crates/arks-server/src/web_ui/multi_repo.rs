@@ -189,6 +189,7 @@ pub fn handle_multi_repo(
                 ssh_keys: Vec::new(),
                 created_at: now,
                 totp_secret_b32: None,
+                recovery_codes: Vec::new(),
             });
             let tok = super::auth_api::generate_token("arks_gsess_");
             let csrf = super::auth_api::generate_token("csrf_g_");

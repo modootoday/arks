@@ -167,6 +167,7 @@ pub fn handle_create_pr(repo: &Repository, ctx: &RepoContext, req: &HttpRequest)
         author,
         created_at: now_unix(),
         inline_comments: Vec::new(),
+        reviewers: Vec::new(),
     });
     let _ = store.save(repo.common_dir());
     redirect_see_other(&format!("/pulls/{head}"))
@@ -217,6 +218,7 @@ pub fn handle_inline_comment(
             author: author.clone(),
             created_at: now_unix(),
             inline_comments: Vec::new(),
+            reviewers: Vec::new(),
         });
     }
     if let Some(pr) = store

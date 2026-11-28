@@ -614,6 +614,19 @@ pub fn handle_pr_merge(
     req: &HttpRequest,
 ) -> HttpResponse {
     let store = ForgeStore::load(repo.common_dir());
+    if store
+        .pull_requests
+        .iter()
+        .any(|p| p.head_branch == branch && p.draft)
+    {
+        return render_page(
+            409,
+            ctx,
+            ActiveTab::Pulls,
+            "Draft Pull Request",
+            "<div class=\"card\"><div class=\"card-body\">Draft pull requests cannot be merged until marked ready for review.</div></div>",
+        );
+    }
     let required = super::forge_extras::required_reviews_for_branch(&store, &ctx.default_branch);
     let (approved, changes_requested) = super::forge_extras::pr_approval_summary(&store, branch);
     if required > 0 && ((approved as u32) < required || changes_requested > 0) {
@@ -864,6 +877,9 @@ pub fn render_settings(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
            <tr><td><a href=\"/settings/tokens\"><strong>Personal Access Tokens</strong></a></td><td class=\"muted\">Create and revoke Bearer PATs for CLI &amp; <code>/api/v1/*</code></td></tr>\
            <tr><td><a href=\"/settings/webhooks\"><strong>Webhooks</strong></a></td><td class=\"muted\">RFC 4231 HMAC-SHA256 signed event deliveries and test pings</td></tr>\
            <tr><td><a href=\"/settings/branches\"><strong>Branch Protection Rules</strong></a></td><td class=\"muted\">Require reviews and block deletion of protected branches</td></tr>\
+           <tr><td><a href=\"/settings/secrets\"><strong>Actions Secrets</strong></a></td><td class=\"muted\">Store masked secrets for <code>${{ secrets.NAME }}</code> in local Actions workflows</td></tr>\
+           <tr><td><a href=\"/settings/2fa\"><strong>Two-Factor Authentication (2FA)</strong></a></td><td class=\"muted\">Auto-generated RFC 6238 TOTP secret, QR setup, and one-time recovery codes</td></tr>\
+           <tr><td><a href=\"/settings/access\"><strong>Visibility &amp; Collaborators</strong></a></td><td class=\"muted\">Organization, Public/Private access control, and collaborators</td></tr>\
            <tr><td><a href=\"/login\"><strong>Account &amp; RBAC</strong></a></td><td class=\"muted\">Sign in, register accounts, or approve OAuth Device Flow (<code>/login/device</code>)</td></tr>\
          </table></div>",
         html_escape(&ctx.name),
@@ -883,4 +899,100 @@ pub fn render_settings(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
         &format!("Settings — {}", ctx.name),
         &body,
     )
+}
+
+/// Handle `POST /issues/<id>/edit` — updates an issue's title and/or body.
+pub fn handle_edit_issue(repo: &Repository, id_str: &str, req: &HttpRequest) -> HttpResponse {
+    let Ok(id) = id_str.parse::<u64>() else {
+        return redirect_see_other("/issues");
+    };
+    let form = parse_form_urlencoded(&req.body);
+    let mut store = ForgeStore::load(repo.common_dir());
+    if let Some(issue) = store.issues.iter_mut().find(|i| i.id == id) {
+        if let Some(t) = form
+            .get("title")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            issue.title = t.to_string();
+        }
+        if let Some(b) = form.get("body") {
+            issue.body = b.clone();
+        }
+        let _ = store.save(repo.common_dir());
+    }
+    redirect_see_other(&format!("/issues/{id}"))
+}
+
+/// Handle `POST /issues/<id>/delete` — permanently removes an issue.
+pub fn handle_delete_issue(repo: &Repository, id_str: &str) -> HttpResponse {
+    if let Ok(id) = id_str.parse::<u64>() {
+        let mut store = ForgeStore::load(repo.common_dir());
+        store.issues.retain(|i| i.id != id);
+        let _ = store.save(repo.common_dir());
+    }
+    redirect_see_other("/issues")
+}
+
+/// Handle `POST /issues/<id>/comments/<idx>/edit` — edits an existing issue comment.
+pub fn handle_edit_issue_comment(
+    repo: &Repository,
+    id_str: &str,
+    idx_str: &str,
+    req: &HttpRequest,
+) -> HttpResponse {
+    let (Ok(id), Ok(idx)) = (id_str.parse::<u64>(), idx_str.parse::<usize>()) else {
+        return redirect_see_other("/issues");
+    };
+    let form = parse_form_urlencoded(&req.body);
+    let body = form.get("body").map(|s| s.trim()).unwrap_or("");
+    if !body.is_empty() {
+        let mut store = ForgeStore::load(repo.common_dir());
+        if let Some(issue) = store.issues.iter_mut().find(|i| i.id == id) {
+            if let Some(c) = issue.comments.get_mut(idx) {
+                c.body = body.to_string();
+                let _ = store.save(repo.common_dir());
+            }
+        }
+    }
+    redirect_see_other(&format!("/issues/{id}"))
+}
+
+/// Handle `POST /issues/<id>/comments/<idx>/delete` — removes an issue comment.
+pub fn handle_delete_issue_comment(repo: &Repository, id_str: &str, idx_str: &str) -> HttpResponse {
+    let (Ok(id), Ok(idx)) = (id_str.parse::<u64>(), idx_str.parse::<usize>()) else {
+        return redirect_see_other("/issues");
+    };
+    let mut store = ForgeStore::load(repo.common_dir());
+    if let Some(issue) = store.issues.iter_mut().find(|i| i.id == id) {
+        if idx < issue.comments.len() {
+            issue.comments.remove(idx);
+            let _ = store.save(repo.common_dir());
+        }
+    }
+    redirect_see_other(&format!("/issues/{id}"))
+}
+
+/// Handle `POST /pulls/<branch>/edit` — updates a PR's title and/or body.
+pub fn handle_edit_pr(repo: &Repository, branch: &str, req: &HttpRequest) -> HttpResponse {
+    let form = parse_form_urlencoded(&req.body);
+    let mut store = ForgeStore::load(repo.common_dir());
+    if let Some(pr) = store
+        .pull_requests
+        .iter_mut()
+        .find(|p| p.head_branch == branch)
+    {
+        if let Some(t) = form
+            .get("title")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            pr.title = t.to_string();
+        }
+        if let Some(b) = form.get("body") {
+            pr.body = b.clone();
+        }
+        let _ = store.save(repo.common_dir());
+    }
+    redirect_see_other(&format!("/pulls/{branch}"))
 }

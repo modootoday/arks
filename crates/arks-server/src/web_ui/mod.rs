@@ -9,6 +9,7 @@
 
 mod actions;
 mod admin_2fa;
+mod archives;
 mod auth_api;
 mod code;
 mod diff;
@@ -19,6 +20,7 @@ mod forge_extras;
 mod highlight;
 mod merge;
 mod multi_repo;
+mod polish;
 mod projects_wiki;
 mod store;
 
@@ -170,11 +172,16 @@ pub(crate) fn render_page(
         .count();
     let arks_clone = format!("arks clone {}", ctx.clone_url);
     let git_clone = format!("git clone {}", ctx.clone_url);
+    let title_esc = html_escape(title);
+    let desc_esc = html_escape(&ctx.description);
 
     let doc = format!(
         "<!doctype html>\n<html lang=\"en\" data-theme=\"dark\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
-         <title>{}</title>\n\
+         <title>{title_esc}</title>\n\
+         <meta property=\"og:title\" content=\"{title_esc}\">\n\
+         <meta property=\"og:description\" content=\"{desc_esc}\">\n\
+         <link rel=\"alternate\" type=\"application/atom+xml\" title=\"Commits\" href=\"/commits.atom\">\n\
          <link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n\
          <link rel=\"stylesheet\" href=\"/assets/diff2html.min.css\">\n\
          <link rel=\"stylesheet\" href=\"/style.css\">\n\
@@ -249,7 +256,6 @@ pub(crate) fn render_page(
            </div>\n\
          </div>\n\
          </body>\n</html>\n",
-        html_escape(title),
         html_escape(&ctx.name),
         html_escape(&arks_clone),
         html_escape(&git_clone),
@@ -558,8 +564,27 @@ fn handle_web_ui_inner(
             return Some(forge::handle_create_issue(&repo, &ctx, req));
         }
         if let Some(rest) = path.strip_prefix("/issues/") {
+            if let Some((id_str, c_rest)) = rest.split_once("/comments/") {
+                if let Some(idx_str) = c_rest.strip_suffix("/edit") {
+                    return Some(forge::handle_edit_issue_comment(
+                        &repo, id_str, idx_str, req,
+                    ));
+                }
+                if let Some(idx_str) = c_rest.strip_suffix("/delete") {
+                    return Some(forge::handle_delete_issue_comment(&repo, id_str, idx_str));
+                }
+            }
             if let Some(id_str) = rest.strip_suffix("/comment") {
                 return Some(forge::handle_issue_comment(&repo, &ctx, id_str, req));
+            }
+            if let Some(id_str) = rest.strip_suffix("/edit") {
+                return Some(forge::handle_edit_issue(&repo, id_str, req));
+            }
+            if let Some(id_str) = rest.strip_suffix("/delete") {
+                return Some(forge::handle_delete_issue(&repo, id_str));
+            }
+            if let Some(id_str) = rest.strip_suffix("/react") {
+                return Some(polish::handle_issue_react(&repo, id_str, req));
             }
             if let Some(id_str) = rest.strip_suffix("/state") {
                 return Some(forge::handle_issue_state(&repo, &ctx, id_str));
@@ -569,6 +594,18 @@ fn handle_web_ui_inner(
             }
         }
         if let Some(rest) = path.strip_prefix("/pulls/") {
+            if let Some(branch) = rest.strip_suffix("/edit") {
+                return Some(forge::handle_edit_pr(&repo, branch, req));
+            }
+            if let Some(branch) = rest.strip_suffix("/draft") {
+                return Some(polish::handle_toggle_pr_draft(&repo, branch));
+            }
+            if let Some(branch) = rest.strip_suffix("/reviewers") {
+                return Some(polish::handle_assign_pr_reviewers(&repo, branch, req));
+            }
+            if let Some(branch) = rest.strip_suffix("/state") {
+                return Some(polish::handle_toggle_pr_state(&repo, branch));
+            }
             if let Some(branch) = rest.strip_suffix("/inline-comment") {
                 return Some(forge_extras::handle_inline_comment(
                     &repo, &ctx, branch, req,
@@ -613,12 +650,47 @@ fn handle_web_ui_inner(
                     allow_local_actions,
                 ));
             }
+            if let Some(id_str) = rest.strip_suffix("/rerun") {
+                return Some(polish::handle_rerun_workflow(
+                    &repo,
+                    &ctx,
+                    id_str,
+                    req,
+                    allow_local_actions,
+                ));
+            }
             if let Some(id_str) = rest.strip_suffix("/artifacts") {
                 return Some(admin_2fa::handle_upload_artifact(&repo, &ctx, id_str, req));
             }
         }
+        if path == "/settings/repo" {
+            return Some(polish::handle_repo_settings(&repo, req));
+        }
+        if path == "/settings/profile/password" {
+            return Some(polish::handle_change_password(&repo, &ctx, req));
+        }
+        if path == "/settings/profile/sessions/revoke" {
+            return Some(polish::handle_revoke_other_sessions(&repo, req));
+        }
+        if path == "/agents/leases/unlock" {
+            return Some(polish::handle_force_unlock_lease(&repo, req));
+        }
+        if path == "/markdown/preview" {
+            return Some(polish::handle_markdown_preview(req));
+        }
         if path == "/settings/2fa" {
             return Some(admin_2fa::handle_enable_2fa(&repo, &ctx, req));
+        }
+        if path == "/settings/2fa/disable" {
+            return Some(admin_2fa::handle_disable_2fa(&repo, &ctx, req));
+        }
+        if path == "/settings/secrets" {
+            return Some(actions::handle_upsert_secret(&repo, req));
+        }
+        if let Some(rest) = path.strip_prefix("/settings/secrets/") {
+            if let Some(name) = rest.strip_suffix("/delete") {
+                return Some(actions::handle_delete_secret(&repo, name));
+            }
         }
         if let Some(rest) = path.strip_prefix("/admin/users/") {
             if let Some(username) = rest.strip_suffix("/role") {
@@ -717,12 +789,70 @@ fn handle_web_ui_inner(
     if path == "/settings/2fa" {
         return Some(admin_2fa::render_2fa_settings(&repo, &ctx, req));
     }
+    if path == "/settings/secrets" {
+        return Some(actions::render_secrets_settings(&repo, &ctx));
+    }
+    if let Some(file) = path.strip_prefix("/archive/") {
+        if !file.is_empty() {
+            return Some(archives::handle_archive_download(&repo, &ctx.name, file));
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/commit/") {
+        if let Some(rev) = rest.strip_suffix(".patch") {
+            return Some(archives::handle_commit_patch(&repo, rev, true));
+        }
+        if let Some(rev) = rest.strip_suffix(".diff") {
+            return Some(archives::handle_commit_patch(&repo, rev, false));
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/pulls/") {
+        if let Some(branch) = rest.strip_suffix(".patch") {
+            return Some(archives::handle_pr_patch(
+                &repo,
+                &ctx.default_branch,
+                branch,
+                true,
+            ));
+        }
+        if let Some(branch) = rest.strip_suffix(".diff") {
+            return Some(archives::handle_pr_patch(
+                &repo,
+                &ctx.default_branch,
+                branch,
+                false,
+            ));
+        }
+    }
+    if path == "/settings/repo" {
+        return Some(polish::render_repo_settings(&repo, &ctx));
+    }
+    if path == "/settings/profile" {
+        return Some(polish::render_profile_settings(&repo, &ctx, req));
+    }
+    if path == "/commits.atom" {
+        return Some(polish::render_commits_atom(&repo, &ctx));
+    }
+    if path == "/releases.atom" {
+        return Some(polish::render_releases_atom(&repo, &ctx));
+    }
+    if let Some(rest) = path.strip_prefix("/actions/runs/") {
+        if let Some(id_str) = rest.strip_suffix("/log-partial") {
+            return Some(polish::render_action_log_partial(&repo, id_str));
+        }
+    }
+    if path == "/admin/audit.csv" || path == "/admin/audit.jsonl" {
+        let store_check = store::ForgeStore::load(repo.common_dir());
+        if let Err(denied) = auth_api::enforce_admin_rbac(&store_check, req) {
+            return Some(denied);
+        }
+        return Some(polish::export_audit_log(&repo, path.ends_with(".jsonl")));
+    }
     if path == "/admin" {
         let store_check = store::ForgeStore::load(repo.common_dir());
         if let Err(denied) = auth_api::enforce_admin_rbac(&store_check, req) {
             return Some(denied);
         }
-        return Some(admin_2fa::render_admin_dashboard(&repo, &ctx));
+        return Some(admin_2fa::render_admin_dashboard(&repo, &ctx, query));
     }
     if path == "/agents" {
         return Some(enterprise::render_agents_dashboard(&repo, &ctx));

@@ -1798,3 +1798,320 @@ fn serve_v050_wave2_p0_webhooks_unified_repos_api_and_async_actions() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 }
+
+#[test]
+fn serve_v050_wave3_p1_ops_2fa_qr_edit_delete_secrets_and_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("w3ops");
+    fs::create_dir_all(&repo_dir).unwrap();
+    ok(&repo_dir, &["init", "-b", "main"]);
+    fs::create_dir_all(repo_dir.join(".arks/workflows")).unwrap();
+    fs::write(repo_dir.join("README.md"), "# Wave 3 Ops\n").unwrap();
+    #[cfg(windows)]
+    let sec_run = "echo %GREETING% ${{ secrets.API_KEY }}";
+    #[cfg(not(windows))]
+    let sec_run = "echo \"$GREETING ${{ secrets.API_KEY }}\"";
+    fs::write(
+        repo_dir.join(".arks/workflows/sec.yml"),
+        format!(
+            "name: SecCI\non: [push]\njobs:\n  t:\n    steps:\n      - name: Masked\n        env:\n          GREETING: hello-env\n        run: {sec_run}\n"
+        ),
+    )
+    .unwrap();
+    ok(&repo_dir, &["add", "."]);
+    ok(&repo_dir, &["commit", "-m", "init wave3"]);
+
+    let git_dir = repo_dir.join(".git");
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(arks_server::web_ui_page_handler_with_actions(
+                &git_dir, true,
+            )),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // 1. /healthz, /readyz, and Prometheus /metrics
+    let (st_hz, _, body_hz) = http_get(addr, "/healthz");
+    assert_eq!(st_hz, 200);
+    assert!(body_hz.contains("\"status\":\"ok\""));
+    let (st_rz, _, _) = http_get(addr, "/readyz");
+    assert_eq!(st_rz, 200);
+    let (st_m, _, body_m) = http_get(addr, "/metrics");
+    assert_eq!(st_m, 200);
+    assert!(body_m.contains("arks_http_requests_total"));
+    assert!(body_m.contains("arks_http_active_connections"));
+
+    // 2. Source archives (.tar.gz & .zip) + raw commit .patch
+    let mut s_tgz = std::net::TcpStream::connect(addr).unwrap();
+    s_tgz
+        .write_all(
+            format!(
+                "GET /archive/main.tar.gz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut raw_tgz = Vec::new();
+    s_tgz.read_to_end(&mut raw_tgz).unwrap();
+    let sep = raw_tgz.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    assert_eq!(&raw_tgz[sep + 4..sep + 6], &[0x1f, 0x8b]);
+
+    let mut s_zip = std::net::TcpStream::connect(addr).unwrap();
+    s_zip
+        .write_all(
+            format!("GET /archive/main.zip HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+    let mut raw_zip = Vec::new();
+    s_zip.read_to_end(&mut raw_zip).unwrap();
+    let sep_z = raw_zip.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    assert_eq!(&raw_zip[sep_z + 4..sep_z + 8], b"PK\x03\x04");
+
+    let (st_p, _, body_p) = http_get(addr, "/commit/main.patch");
+    assert_eq!(st_p, 200);
+    assert!(body_p.contains("diff --git a/README.md b/README.md"));
+
+    // 3. Auto-generated 2FA provisioning URI + inline SVG QR
+    let (st_2fa, _, body_2fa) = http_get(addr, "/settings/2fa");
+    assert_eq!(st_2fa, 200);
+    assert!(body_2fa.contains("otpauth://totp/arks:"));
+    assert!(body_2fa.contains("<svg"));
+
+    // 4. Actions Secrets + env + secret masking in logs
+    let (st_sec, _, _) = http_post(
+        addr,
+        "/settings/secrets",
+        "name=API_KEY&value=SUPER_SECRET_XYZ",
+    );
+    assert_eq!(st_sec, 303);
+    let (st_sec_p, _, body_sec_p) = http_get(addr, "/settings/secrets");
+    assert_eq!(st_sec_p, 200);
+    assert!(body_sec_p.contains("API_KEY"));
+    assert!(!body_sec_p.contains("SUPER_SECRET_XYZ"));
+
+    let (st_run, _, _) = http_post(addr, "/actions/run", "workflow=.arks%2Fworkflows%2Fsec.yml");
+    assert_eq!(st_run, 303);
+    let mut saw_redacted = false;
+    for _ in 0..40 {
+        let (st_r, _, b) = http_get(addr, "/actions/runs/1");
+        if st_r == 200 && b.contains("hello-env ***") && !b.contains("SUPER_SECRET_XYZ") {
+            saw_redacted = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        saw_redacted,
+        "secret must be injected and masked as *** in logs"
+    );
+
+    // 5. Issue edit, comment edit/delete, and issue delete
+    assert_eq!(
+        http_post(addr, "/issues", "title=TypoTitle&body=old").0,
+        303
+    );
+    assert_eq!(
+        http_post(addr, "/issues/1/edit", "title=FixedTitle&body=updated").0,
+        303
+    );
+    assert_eq!(
+        http_post(addr, "/issues/1/comment", "body=first+comment").0,
+        303
+    );
+    assert_eq!(
+        http_post(addr, "/issues/1/comments/0/edit", "body=edited+comment").0,
+        303
+    );
+    let (_, _, b_iss) = http_get(addr, "/issues/1");
+    assert!(b_iss.contains("FixedTitle"));
+    assert!(b_iss.contains("edited comment"));
+    assert_eq!(http_post(addr, "/issues/1/comments/0/delete", "").0, 303);
+    assert_eq!(http_post(addr, "/issues/1/delete", "").0, 303);
+    let (_, _, b_list) = http_get(addr, "/issues");
+    assert!(!b_list.contains("FixedTitle"));
+
+    // 6. Login brute-force rate limit (429 after 10 failures)
+    for _ in 0..10 {
+        let (st_f, _, _) = http_post(addr, "/login", "username=ratelimituser&password=bad");
+        assert_eq!(st_f, 401);
+    }
+    let (st_429, hdr_429, _) = http_post(addr, "/login", "username=ratelimituser&password=bad");
+    assert_eq!(st_429, 429, "11th failed login must return 429");
+    assert!(hdr_429.contains("Retry-After: 60"));
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}
+
+#[test]
+fn serve_v050_wave5_p2_p3_enterprise_polish() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("w5pol");
+    fs::create_dir_all(&repo_dir).unwrap();
+    ok(&repo_dir, &["init", "-b", "main"]);
+    fs::create_dir_all(repo_dir.join(".arks/workflows")).unwrap();
+    fs::write(repo_dir.join("README.md"), "# Polish\n").unwrap();
+    fs::write(
+        repo_dir.join(".arks/workflows/ci.yml"),
+        "name: PolishCI\non: [push]\njobs:\n  t:\n    steps:\n      - name: Echo\n        run: echo polish-log-ok\n",
+    )
+    .unwrap();
+    ok(&repo_dir, &["add", "."]);
+    ok(&repo_dir, &["commit", "-m", "init polish"]);
+
+    // Create a feature branch for Draft PR test
+    ok(&repo_dir, &["checkout", "-b", "feat-draft"]);
+    fs::write(repo_dir.join("draft.txt"), "wip\n").unwrap();
+    ok(&repo_dir, &["add", "draft.txt"]);
+    ok(&repo_dir, &["commit", "-m", "wip draft"]);
+    ok(&repo_dir, &["checkout", "main"]);
+
+    let git_dir = repo_dir.join(".git");
+    // Seed a stale agent lease file
+    fs::create_dir_all(git_dir.join("arks-leases")).unwrap();
+    fs::write(
+        git_dir.join("arks-leases").join("stale-agent.lease"),
+        "holder=bot1\n",
+    )
+    .unwrap();
+
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(arks_server::web_ui_page_handler_with_actions(
+                &git_dir, true,
+            )),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // 1. OpenGraph meta tags, Atom feeds, mobile CSS, keyboard shortcuts JS
+    let (st_home, _, body_home) = http_get(addr, "/");
+    assert_eq!(st_home, 200);
+    assert!(body_home.contains("property=\"og:title\""));
+    assert!(body_home.contains("property=\"og:description\""));
+    let (st_atom, _, body_atom) = http_get(addr, "/commits.atom");
+    assert_eq!(st_atom, 200);
+    assert!(body_atom.contains("http://www.w3.org/2005/Atom"));
+    assert!(body_atom.contains("init polish"));
+    let (st_ratom, _, _) = http_get(addr, "/releases.atom");
+    assert_eq!(st_ratom, 200);
+    let (_, _, css) = http_get(addr, "/style.css");
+    assert!(css.contains("@media (max-width: 768px)"));
+    let (_, _, js) = http_get(addr, "/assets/app.js");
+    assert!(js.contains("gPressed"));
+
+    // 2. Repo Settings + Archive toggle + Audit JSONL file + CSV/JSONL export
+    assert_eq!(
+        http_post(
+            addr,
+            "/settings/repo",
+            "description=Enterprise+Repo&archived=1"
+        )
+        .0,
+        303
+    );
+    let (_, _, b_repo) = http_get(addr, "/settings/repo");
+    assert!(b_repo.contains("Archived (read-only)"));
+    let audit_jsonl_disk =
+        fs::read_to_string(git_dir.join("arks-forge").join("audit.jsonl")).unwrap();
+    assert!(audit_jsonl_disk.contains("repo.settings_updated"));
+    let (st_csv, _, b_csv) = http_get(addr, "/admin/audit.csv");
+    assert_eq!(st_csv, 200);
+    assert!(b_csv.contains("repo.settings_updated"));
+    let (st_jsonl, _, b_jsonl) = http_get(addr, "/admin/audit.jsonl");
+    assert_eq!(st_jsonl, 200);
+    assert!(b_jsonl.contains("repo.settings_updated"));
+
+    // 3. Draft PR blocks merge (409), toggling draft off allows merge + reviewers + state
+    assert_eq!(
+        http_post(
+            addr,
+            "/pulls/new",
+            "title=WIP+PR&body=draft&head_branch=feat-draft&base_branch=main&draft=1"
+        )
+        .0,
+        303
+    );
+    assert_eq!(
+        http_post(addr, "/pulls/feat-draft/reviewers", "reviewers=alice,bob").0,
+        303
+    );
+    assert_eq!(
+        http_post(addr, "/pulls/feat-draft/merge", "strategy=ff").0,
+        409
+    );
+    assert_eq!(http_post(addr, "/pulls/feat-draft/draft", "").0, 303);
+    assert_eq!(
+        http_post(addr, "/pulls/feat-draft/merge", "strategy=ff").0,
+        303
+    );
+
+    // 4. Interactive /agents lease force-unlock
+    assert_eq!(
+        http_post(addr, "/agents/leases/unlock", "lease=stale-agent.lease").0,
+        303
+    );
+    assert!(
+        !git_dir
+            .join("arks-leases")
+            .join("stale-agent.lease")
+            .exists()
+    );
+
+    // 5. Emoji reactions + Markdown preview
+    assert_eq!(http_post(addr, "/issues", "title=React+Me&body=hi").0, 303);
+    assert_eq!(http_post(addr, "/issues/1/react", "emoji=rocket").0, 303);
+    let (st_md, _, b_md) = http_post(addr, "/markdown/preview", "body=%23+Preview+Heading");
+    assert_eq!(st_md, 200);
+    assert!(b_md.contains("<h1>Preview Heading</h1>"), "got: {b_md}");
+
+    // 6. Actions live log-partial + separate logs/run-1.log + Re-run
+    assert_eq!(
+        http_post(addr, "/actions/run", "workflow=.arks%2Fworkflows%2Fci.yml").0,
+        303
+    );
+    let mut saw_disk_log = false;
+    for _ in 0..40 {
+        if git_dir
+            .join("arks-forge")
+            .join("logs")
+            .join("run-1.log")
+            .is_file()
+        {
+            saw_disk_log = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        saw_disk_log,
+        "separate logs/run-1.log must be written on disk"
+    );
+    let (st_lp, _, b_lp) = http_get(addr, "/actions/runs/1/log-partial");
+    assert_eq!(st_lp, 200);
+    assert!(b_lp.contains("polish-log-ok"));
+    assert_eq!(http_post(addr, "/actions/runs/1/rerun", "").0, 303);
+
+    // 7. User profile password change & session revoke
+    let (_, hdr_reg, _) = http_post(addr, "/register", "username=prof&password=oldpassword");
+    let prof_cookie = extract_session_cookie(&hdr_reg);
+    let prof_csrf = fetch_csrf_token(addr, &prof_cookie);
+    let (st_pw, _, _) = http_post_headers(
+        addr,
+        "/settings/profile/password",
+        &format!("current_password=oldpassword&new_password=newpassword&_csrf={prof_csrf}"),
+        &[("Cookie", &prof_cookie)],
+    );
+    assert_eq!(st_pw, 303);
+    let (st_new_login, _, _) = http_post(addr, "/login", "username=prof&password=newpassword");
+    assert_eq!(st_new_login, 303);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}
