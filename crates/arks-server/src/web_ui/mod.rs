@@ -13,6 +13,7 @@ mod code;
 mod diff;
 mod editor;
 mod forge;
+mod forge_extras;
 mod highlight;
 mod merge;
 mod projects_wiki;
@@ -433,6 +434,36 @@ pub fn handle_web_ui_with_actions(
                 return Some(auth_api::handle_revoke_token(&repo, id_str));
             }
         }
+        if path == "/settings/webhooks" {
+            return Some(forge_extras::handle_create_webhook(&repo, &ctx, req));
+        }
+        if let Some(rest) = path.strip_prefix("/settings/webhooks/") {
+            if let Some(id_str) = rest.strip_suffix("/delete") {
+                return Some(forge_extras::handle_delete_webhook(&repo, id_str));
+            }
+            if let Some(id_str) = rest.strip_suffix("/test") {
+                return Some(forge_extras::handle_test_webhook(&repo, &ctx, id_str));
+            }
+        }
+        if path == "/settings/branches" {
+            return Some(forge_extras::handle_create_branch_rule(&repo, &ctx, req));
+        }
+        if let Some(rest) = path.strip_prefix("/settings/branches/") {
+            if let Some(pat) = rest.strip_suffix("/delete") {
+                return Some(forge_extras::handle_delete_branch_rule(&repo, pat));
+            }
+        }
+        if path == "/releases" {
+            return Some(forge_extras::handle_create_release(&repo, &ctx, req));
+        }
+        if let Some(rest) = path.strip_prefix("/releases/") {
+            if let Some(id_str) = rest.strip_suffix("/assets") {
+                return Some(forge_extras::handle_upload_asset(&repo, &ctx, id_str, req));
+            }
+        }
+        if path == "/pulls/new" {
+            return Some(forge_extras::handle_create_pr(&repo, &ctx, req));
+        }
         if path == "/issues" {
             return Some(forge::handle_create_issue(&repo, &ctx, req));
         }
@@ -448,6 +479,20 @@ pub fn handle_web_ui_with_actions(
             }
         }
         if let Some(rest) = path.strip_prefix("/pulls/") {
+            if let Some(branch) = rest.strip_suffix("/inline-comment") {
+                return Some(forge_extras::handle_inline_comment(
+                    &repo, &ctx, branch, req,
+                ));
+            }
+            if let Some((branch_part, id_part)) = rest.rsplit_once("/inline-comment/") {
+                if let Some(id_str) = id_part.strip_suffix("/resolve") {
+                    return Some(forge_extras::handle_resolve_inline(
+                        &repo,
+                        branch_part,
+                        id_str,
+                    ));
+                }
+            }
             if let Some(branch) = rest.strip_suffix("/comment") {
                 return Some(forge::handle_pr_comment(&repo, branch, req));
             }
@@ -525,6 +570,23 @@ pub fn handle_web_ui_with_actions(
     }
     if path == "/settings/tokens" {
         return Some(auth_api::render_tokens(&repo, &ctx, req));
+    }
+    if path == "/settings/webhooks" {
+        return Some(forge_extras::render_webhooks(&repo, &ctx));
+    }
+    if path == "/settings/branches" {
+        return Some(forge_extras::render_branch_rules(&repo, &ctx));
+    }
+    if path == "/releases" {
+        return Some(forge_extras::render_releases(&repo, &ctx));
+    }
+    if let Some(rest) = path.strip_prefix("/releases/") {
+        if let Some((id_str, filename)) = rest.split_once("/assets/") {
+            return Some(forge_extras::handle_download_asset(&repo, id_str, filename));
+        }
+    }
+    if path == "/pulls/new" {
+        return Some(forge_extras::render_new_pr(&repo, &ctx));
     }
     if path == "/" || path.is_empty() {
         return Some(code::render_tree(&repo, &ctx, &ctx.default_branch, ""));

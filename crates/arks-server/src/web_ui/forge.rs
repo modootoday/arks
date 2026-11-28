@@ -462,6 +462,29 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
     };
 
     let store = ForgeStore::load(repo.common_dir());
+    let mut inline_html = String::new();
+    if let Some(pr) = store.pull_requests.iter().find(|p| p.head_branch == branch) {
+        for ic in &pr.inline_comments {
+            let status_badge = if ic.resolved {
+                "<span class=\"badge badge-purple\">resolved</span>"
+            } else {
+                "<span class=\"badge badge-green\">open</span>"
+            };
+            inline_html.push_str(&format!(
+                "<div class=\"card\"><div class=\"card-header\">\
+                 <span>{status_badge} <code>{}:L{}</code> · <strong>{}</strong></span>\
+                 <form method=\"post\" action=\"/pulls/{escaped_branch}/inline-comment/{}/resolve\">\
+                   <button class=\"btn\" type=\"submit\">Toggle Resolve</button>\
+                 </form></div>\
+                 <div class=\"card-body\"><pre style=\"margin:0;white-space:pre-wrap\">{}</pre></div></div>",
+                html_escape(&ic.path),
+                ic.line,
+                html_escape(&ic.author),
+                ic.id,
+                html_escape(&ic.body),
+            ));
+        }
+    }
     let mut comments_html = String::new();
     for c in store.pr_comments.iter().filter(|c| c.branch == branch) {
         comments_html.push_str(&format!(
@@ -481,6 +504,14 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
            <strong>{} ← {escaped_branch}</strong></div>\
            {merge_widget}</div>\
          {diff_html}\
+         {inline_html}\
+         <div class=\"card\"><div class=\"card-header\"><strong>Add Inline Line Review Comment</strong></div>\
+         <form class=\"card-body\" method=\"post\" action=\"/pulls/{escaped_branch}/inline-comment\" style=\"display:flex;gap:8px;flex-wrap:wrap\">\
+           <input class=\"input\" type=\"text\" name=\"path\" placeholder=\"File path (e.g. src/lib.rs)\" required style=\"flex:2\" />\
+           <input class=\"input\" type=\"number\" name=\"line\" value=\"1\" min=\"1\" style=\"width:80px\" />\
+           <input class=\"input\" type=\"text\" name=\"body\" placeholder=\"Line review comment...\" required style=\"flex:3\" />\
+           <button class=\"btn\" type=\"submit\">Add Inline Comment</button>\
+         </form></div>\
          {comments_html}\
          <div class=\"card\"><div class=\"card-header\"><strong>Add Review Comment</strong></div>\
          <form class=\"card-body\" method=\"post\" action=\"/pulls/{escaped_branch}/comment\" style=\"display:flex;flex-direction:column;gap:10px\">\
@@ -581,12 +612,21 @@ pub fn handle_pr_merge(
     }
 }
 
-/// Handle `POST /pulls/<branch>/delete-branch` deleting a non-default feature branch.
+/// Handle `POST /pulls/<branch>/delete-branch` deleting a non-default, unprotected feature branch.
 pub fn handle_pr_delete_branch(
     repo: &mut Repository,
     ctx: &RepoContext,
     branch: &str,
 ) -> HttpResponse {
+    if super::forge_extras::is_branch_delete_protected(repo, branch) {
+        return render_page(
+            409,
+            ctx,
+            ActiveTab::Pulls,
+            "Branch protected",
+            "<div class=\"card\"><div class=\"card-body\">Branch deletion refused by Branch Protection Rule.</div></div>",
+        );
+    }
     match delete_branch(repo, &ctx.default_branch, branch) {
         Ok(()) => redirect_see_other("/pulls"),
         Err(MergeError::NotFound(msg)) => render_page(
