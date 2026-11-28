@@ -675,6 +675,8 @@ pub fn handle_pr_merge(
                 .iter()
                 .map(|p| format!("<li><code>{}</code></li>", html_escape(p)))
                 .collect::<String>();
+            let base_esc = html_escape(&ctx.default_branch);
+            let br_esc = html_escape(branch);
             render_page(
                 409,
                 ctx,
@@ -682,7 +684,10 @@ pub fn handle_pr_merge(
                 "Merge conflict",
                 &format!(
                     "<div class=\"card\"><div class=\"card-header\"><strong>3-Way Merge Conflict</strong></div>\
-                     <div class=\"card-body\"><p>Both branches modified the following paths:</p><ul>{list}</ul></div></div>"
+                     <div class=\"card-body\"><p>Both branches modified the following paths:</p><ul>{list}</ul>\
+                     <p><strong>Resolve locally:</strong></p>\
+                     <pre class=\"mono\">arks fetch origin\narks checkout {base_esc}\narks merge {br_esc}\n# resolve conflict markers, then:\narks add . &amp;&amp; arks commit &amp;&amp; arks push origin {base_esc}</pre>\
+                     </div></div>"
                 ),
             )
         }

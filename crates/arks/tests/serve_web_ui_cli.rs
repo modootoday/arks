@@ -1340,3 +1340,83 @@ fn serve_v040_wave2_concurrency_file_ops_branches_tags_and_global_auth() {
     m_stop.store(true, Ordering::SeqCst);
     let _ = m_handle.join();
 }
+
+#[test]
+fn serve_v040_wave4_agents_visibility_watch_and_mark_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("w4ent");
+    fs::create_dir_all(&repo_dir).unwrap();
+    ok(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("f.txt"), "v1\n").unwrap();
+    ok(&repo_dir, &["add", "f.txt"]);
+    ok(&repo_dir, &["commit", "-m", "init"]);
+
+    let git_dir = repo_dir.join(".git");
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(arks_server::web_ui_page_handler(&git_dir)),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Multi-Agent & Lease Dashboard at `/agents`
+    let (st_ag, _, body_ag) = http_get(addr, "/agents");
+    assert_eq!(st_ag, 200);
+    assert!(body_ag.contains("Multi-Agent Sessions"));
+
+    // 2. Register user, toggle Private visibility + Organization + Collaborator
+    let (st_reg, hdrs_reg, _) = http_post(addr, "/register", "username=owner&password=password123");
+    assert_eq!(st_reg, 303);
+    let cookie = hdrs_reg
+        .lines()
+        .find_map(|l| {
+            if l.to_ascii_lowercase().starts_with("set-cookie:") {
+                l.split_once(':')
+                    .map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+
+    let post_authed = |path: &str, body: &str| -> u16 {
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp.lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0)
+    };
+
+    assert_eq!(
+        post_authed(
+            "/settings/access",
+            "org_name=acme-eng&visibility=private&add_collaborator=bob"
+        ),
+        303
+    );
+    let (st_acc, _, body_acc) = http_get(addr, "/settings/access");
+    assert_eq!(st_acc, 200);
+    assert!(body_acc.contains("acme-eng"));
+    assert!(body_acc.contains("@bob"));
+
+    // Private repo rejects anonymous git-upload-pack (401)!
+    let (st_priv_clone, _, _) = http_get(addr, "/info/refs?service=git-upload-pack");
+    assert_eq!(st_priv_clone, 401);
+
+    // 3. Watch toggle & Notifications mark-read
+    assert_eq!(post_authed("/watch", ""), 303);
+    assert_eq!(post_authed("/notifications/mark-read", "key=all"), 303);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}

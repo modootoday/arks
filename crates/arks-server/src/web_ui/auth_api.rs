@@ -185,11 +185,12 @@ pub fn check_git_http_auth(
     is_write: bool,
 ) -> Result<(), HttpResponse> {
     let store = ForgeStore::load(git_dir);
-    if store.users.is_empty() || !is_write {
+    let is_private = store.visibility == "private";
+    if store.users.is_empty() || (!is_write && !is_private) {
         return Ok(());
     }
     match resolve_actor(&store, req) {
-        Some((_, role)) if role == "admin" || role == "maintainer" => Ok(()),
+        Some((_, role)) if !is_write || role == "admin" || role == "maintainer" => Ok(()),
         Some((_, role)) => Err(HttpResponse {
             status: 403,
             content_type: "text/plain; charset=utf-8".into(),
