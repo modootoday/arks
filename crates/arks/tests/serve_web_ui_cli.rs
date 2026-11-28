@@ -712,6 +712,23 @@ fn extract_session_cookie(hdr: &str) -> String {
     String::new()
 }
 
+fn fetch_csrf_token(addr: std::net::SocketAddr, cookie: &str) -> String {
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    let req =
+        format!("GET / HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    let marker = "name=\"_csrf\" value=\"";
+    if let Some(pos) = resp.find(marker) {
+        let rest = &resp[pos + marker.len()..];
+        if let Some(end) = rest.find('"') {
+            return rest[..end].to_string();
+        }
+    }
+    String::new()
+}
+
 #[test]
 fn serve_wave3_auth_rbac_ssh_keys_oauth_device_and_unified_api() {
     let tmp = tempfile::tempdir().unwrap();
@@ -738,6 +755,8 @@ fn serve_wave3_auth_rbac_ssh_keys_oauth_device_and_unified_api() {
     assert_eq!(st_reg, 303);
     let alice_cookie = extract_session_cookie(&hdr_reg);
     assert!(alice_cookie.starts_with("arks_session="), "hdr={hdr_reg}");
+    let alice_csrf = fetch_csrf_token(addr, &alice_cookie);
+    assert!(!alice_csrf.is_empty());
 
     // 2. Unauthenticated write MUST fail with 401 now that accounts exist.
     let (st_401, _, _) = http_post(addr, "/issues", "title=Anon+Attempt");
@@ -748,10 +767,11 @@ fn serve_wave3_auth_rbac_ssh_keys_oauth_device_and_unified_api() {
         http_post(addr, "/register", "username=viewer&password=pw&role=reader");
     assert_eq!(st_reg2, 303);
     let viewer_cookie = extract_session_cookie(&hdr_reg2);
+    let viewer_csrf = fetch_csrf_token(addr, &viewer_cookie);
     let (st_403, _, _) = http_post_headers(
         addr,
         "/issues",
-        "title=Viewer+Attempt",
+        &format!("title=Viewer+Attempt&_csrf={viewer_csrf}"),
         &[("Cookie", &viewer_cookie)],
     );
     assert_eq!(st_403, 403);
@@ -760,7 +780,7 @@ fn serve_wave3_auth_rbac_ssh_keys_oauth_device_and_unified_api() {
     let (st_ok, _, _) = http_post_headers(
         addr,
         "/issues",
-        "title=Admin+Issue",
+        &format!("title=Admin+Issue&_csrf={alice_csrf}"),
         &[("Cookie", &alice_cookie)],
     );
     assert_eq!(st_ok, 303);
@@ -768,7 +788,9 @@ fn serve_wave3_auth_rbac_ssh_keys_oauth_device_and_unified_api() {
     let (st_key, _, _) = http_post_headers(
         addr,
         "/settings/keys",
-        "title=Work+Key&public_key=ssh-ed25519+AAAAC3NzaC1lZDI1NTE5AAAAITestKey",
+        &format!(
+            "title=Work+Key&public_key=ssh-ed25519+AAAAC3NzaC1lZDI1NTE5AAAAITestKey&_csrf={alice_csrf}"
+        ),
         &[("Cookie", &alice_cookie)],
     );
     assert_eq!(st_key, 303);
@@ -1191,11 +1213,17 @@ fn serve_v040_wave1_p0_multirepo_auth_webhooks_verdicts_rules() {
     );
 
     // Add webhook + create issue -> verify live webhook delivery recorded!
+    let csrf = fetch_csrf_token(addr, &cookie);
     let post_authed = |path: &str, body: &str| -> (u16, String) {
+        let full_body = if body.is_empty() {
+            format!("_csrf={csrf}")
+        } else {
+            format!("{body}&_csrf={csrf}")
+        };
         let mut st = std::net::TcpStream::connect(addr).unwrap();
         let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{full_body}",
+            full_body.len()
         );
         st.write_all(req.as_bytes()).unwrap();
         let mut resp = String::new();
@@ -1381,11 +1409,17 @@ fn serve_v040_wave4_agents_visibility_watch_and_mark_read() {
         })
         .unwrap();
 
+    let csrf = fetch_csrf_token(addr, &cookie);
     let post_authed = |path: &str, body: &str| -> u16 {
+        let full_body = if body.is_empty() {
+            format!("_csrf={csrf}")
+        } else {
+            format!("{body}&_csrf={csrf}")
+        };
         let mut s = std::net::TcpStream::connect(addr).unwrap();
         let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{full_body}",
+            full_body.len()
         );
         s.write_all(req.as_bytes()).unwrap();
         let mut resp = String::new();
@@ -1458,11 +1492,17 @@ fn serve_v040_wave5_admin_audit_artifacts_cross_search_and_totp_2fa() {
     let (st_reg2, _, _) = http_post(addr, "/register", "username=dev1&password=password123");
     assert_eq!(st_reg2, 303);
 
+    let csrf = fetch_csrf_token(addr, &cookie);
     let post_authed = |path: &str, body: &str| -> u16 {
+        let full_body = if body.is_empty() {
+            format!("_csrf={csrf}")
+        } else {
+            format!("{body}&_csrf={csrf}")
+        };
         let mut s = std::net::TcpStream::connect(addr).unwrap();
         let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{full_body}",
+            full_body.len()
         );
         s.write_all(req.as_bytes()).unwrap();
         let mut resp = String::new();
@@ -1475,8 +1515,19 @@ fn serve_v040_wave5_admin_audit_artifacts_cross_search_and_totp_2fa() {
     };
 
     assert_eq!(post_authed("/admin/users/dev1/role", "role=reader"), 303);
-    let (st_adm, _, body_adm) = http_get(addr, "/admin");
-    assert_eq!(st_adm, 200);
+    // GET /admin requires admin session (anonymous = 401)
+    let (st_adm_anon, _, _) = http_get(addr, "/admin");
+    assert_eq!(st_adm_anon, 401);
+    let mut s_adm = std::net::TcpStream::connect(addr).unwrap();
+    s_adm
+        .write_all(
+            format!("GET /admin HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+    let mut body_adm = String::new();
+    s_adm.read_to_string(&mut body_adm).unwrap();
+    assert!(body_adm.starts_with("HTTP/1.1 200"));
     assert!(body_adm.contains("user.role_updated"));
     assert!(body_adm.contains("dev1 -&gt; reader"));
 
@@ -1531,4 +1582,120 @@ fn serve_v040_wave5_admin_audit_artifacts_cross_search_and_totp_2fa() {
 
     m_stop.store(true, Ordering::SeqCst);
     let _ = m_handle.join();
+}
+
+#[test]
+fn serve_v050_wave1_p0_security_hardening() {
+    // 1. Multi-repo root: POST /register -> POST /logout -> POST /login + POST /new-repo RBAC + Secure cookie
+    let root = tempfile::tempdir().unwrap();
+    let opts = ServeHttpOptions {
+        pages: Some(arks_server::multi_repo_page_handler(root.path(), false)),
+        multi_repo_root: true,
+        ..ServeHttpOptions::default()
+    };
+    let (m_addr, m_stop, m_handle) =
+        spawn_loopback_with_opts(root.path().to_path_buf(), opts).unwrap();
+
+    let (st_reg, hdr_reg, _) = http_post_headers(
+        m_addr,
+        "/register",
+        "username=rootadmin&password=strongpassword",
+        &[("X-Forwarded-Proto", "https")],
+    );
+    assert_eq!(st_reg, 303);
+    assert!(
+        hdr_reg.contains("; Secure"),
+        "HTTPS X-Forwarded-Proto must set Secure cookie flag: {hdr_reg}"
+    );
+    let reg_cookie = extract_session_cookie(&hdr_reg);
+    assert!(reg_cookie.len() > "arks_session=arks_gsess_".len() + 40);
+
+    // Anonymous POST /new-repo is now rejected with 401!
+    let (st_anon_repo, _, _) = http_post(m_addr, "/new-repo", "name=evil&description=nope");
+    assert_eq!(st_anon_repo, 401);
+
+    // Cookie POST /new-repo WITHOUT _csrf is rejected with 403!
+    let (st_nocsrf_repo, _, _) = http_post_headers(
+        m_addr,
+        "/new-repo",
+        "name=nocsrf&description=nope",
+        &[("Cookie", &reg_cookie)],
+    );
+    assert_eq!(st_nocsrf_repo, 403);
+
+    // Cookie POST /new-repo WITH _csrf succeeds (303)!
+    let root_csrf = fetch_csrf_token(m_addr, &reg_cookie);
+    assert!(!root_csrf.is_empty());
+    let (st_ok_repo, _, _) = http_post_headers(
+        m_addr,
+        "/new-repo",
+        &format!("name=secured&description=ok&_csrf={root_csrf}"),
+        &[("Cookie", &reg_cookie)],
+    );
+    assert_eq!(st_ok_repo, 303);
+
+    // Multi-repo POST /logout clears session; POST /login re-authenticates!
+    let (st_out, hdr_out, _) = http_post_headers(m_addr, "/logout", "", &[("Cookie", &reg_cookie)]);
+    assert_eq!(st_out, 303);
+    assert!(hdr_out.contains("Max-Age=0"));
+
+    let (st_bad_in, _, _) = http_post(m_addr, "/login", "username=rootadmin&password=wrong");
+    assert_eq!(st_bad_in, 401);
+    let (st_in, hdr_in, _) = http_post(
+        m_addr,
+        "/login",
+        "username=rootadmin&password=strongpassword",
+    );
+    assert_eq!(st_in, 303);
+    assert!(extract_session_cookie(&hdr_in).starts_with("arks_session=arks_gsess_"));
+
+    m_stop.store(true, Ordering::SeqCst);
+    let _ = m_handle.join();
+
+    // 2. Single-repo: strict admin-only RBAC on GET /admin and POST /admin/users/*/role
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("rbac");
+    fs::create_dir_all(&repo_dir).unwrap();
+    ok(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("README.md"), "# RBAC\n").unwrap();
+    ok(&repo_dir, &["add", "README.md"]);
+    ok(&repo_dir, &["commit", "-m", "init"]);
+
+    let git_dir = repo_dir.join(".git");
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(arks_server::web_ui_page_handler(&git_dir)),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    let (_, hdr_adm, _) = http_post(addr, "/register", "username=boss&password=pw123456");
+    let _adm_cookie = extract_session_cookie(&hdr_adm);
+    let (_, hdr_mnt, _) = http_post(addr, "/register", "username=dev&password=pw123456");
+    let mnt_cookie = extract_session_cookie(&hdr_mnt);
+    let mnt_csrf = fetch_csrf_token(addr, &mnt_cookie);
+
+    // Maintainer cannot view GET /admin (403) or self-promote to admin (403)!
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.write_all(
+        format!("GET /admin HTTP/1.1\r\nHost: {addr}\r\nCookie: {mnt_cookie}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .unwrap();
+    let mut resp_get = String::new();
+    s.read_to_string(&mut resp_get).unwrap();
+    assert!(resp_get.starts_with("HTTP/1.1 403"), "got: {resp_get}");
+
+    let (st_esc, _, _) = http_post_headers(
+        addr,
+        "/admin/users/dev/role",
+        &format!("role=admin&_csrf={mnt_csrf}"),
+        &[("Cookie", &mnt_cookie)],
+    );
+    assert_eq!(st_esc, 403);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
 }
