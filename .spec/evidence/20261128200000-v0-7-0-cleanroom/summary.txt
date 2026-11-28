@@ -1,0 +1,2 @@
+[PASS] H1-H4: arks-server (90 tests incl. SSH archived guard) + 19/19 serve_web_ui_cli + 5/5 onboarding_cli PASS
+[PASS] Live Interop: HSTS + multi-repo header + stock git push/clone/fsck + commit .patch + actions/leases API + archived REST 403 PASS
