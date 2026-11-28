@@ -1446,7 +1446,11 @@ fn serve_v040_wave4_agents_visibility_watch_and_mark_read() {
         ),
         303
     );
-    let (st_acc, _, body_acc) = http_get(addr, "/settings/access");
+    // Anonymous GET on private repo must return 401 (v0.8.0 private visibility enforcement)
+    let (st_anon_acc, _, _) = http_get(addr, "/settings/access");
+    assert_eq!(st_anon_acc, 401);
+    let (st_acc, _, body_acc) =
+        http_method_headers(addr, "GET", "/settings/access", &[("Cookie", &cookie)], "");
     assert_eq!(st_acc, 200);
     assert!(body_acc.contains("acme-eng"));
     assert!(body_acc.contains("@bob"));
@@ -2426,4 +2430,125 @@ fn serve_v070_round2_archived_rest_ssh_hsts_ui_wiring_and_apis() {
 
     m_stop.store(true, Ordering::SeqCst);
     let _ = m_handle.join();
+}
+
+#[test]
+fn serve_v080_round3_private_visibility_web_rest_search_and_login_2fa() {
+    let root = tempfile::tempdir().unwrap();
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        root.path().to_path_buf(),
+        ServeHttpOptions {
+            pages: Some(arks_server::multi_repo_page_handler(root.path(), false)),
+            multi_repo_root: true,
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Multi-repo root /login renders 2FA totp/recovery input
+    let (st_login_form, _, body_login_form) = http_get(addr, "/login");
+    assert_eq!(st_login_form, 200);
+    assert!(body_login_form.contains("name=\"totp\""));
+
+    // 2. Register global admin and create two repos: `pubrepo` and `secretrepo`
+    let (st_reg, hdrs_reg, _) = http_post(addr, "/register", "username=admin&password=secret123");
+    assert_eq!(st_reg, 303);
+    let cookie = extract_session_cookie(&hdrs_reg);
+    let csrf = fetch_csrf_token(addr, &cookie);
+
+    let post_authed = |path: &str, body: &str| -> u16 {
+        let full = if body.is_empty() {
+            format!("_csrf={csrf}")
+        } else {
+            format!("{body}&_csrf={csrf}")
+        };
+        http_method_headers(
+            addr,
+            "POST",
+            path,
+            &[
+                ("Cookie", &cookie),
+                ("Content-Type", "application/x-www-form-urlencoded"),
+            ],
+            &full,
+        )
+        .0
+    };
+
+    assert_eq!(
+        post_authed("/new-repo", "name=pubrepo&description=Public"),
+        303
+    );
+    assert_eq!(
+        post_authed("/new-repo", "name=secretrepo&description=TopSecret"),
+        303
+    );
+
+    // Create a secret issue in `secretrepo` and mark `secretrepo` as private
+    assert_eq!(
+        post_authed(
+            "/secretrepo/issues",
+            "title=SecretIssueAlpha&body=classified"
+        ),
+        303
+    );
+    assert_eq!(
+        post_authed("/secretrepo/settings/access", "visibility=private"),
+        303
+    );
+
+    // 3. Anonymous caller MUST NOT see `secretrepo` on `/` or `/search`, and MUST get 401 on
+    //    Web UI and REST API read routes for `secretrepo`
+    let (st_root_anon, _, b_root_anon) = http_get(addr, "/");
+    assert_eq!(st_root_anon, 200);
+    assert!(b_root_anon.contains("pubrepo"));
+    assert!(
+        !b_root_anon.contains("secretrepo"),
+        "anonymous multi-repo dashboard must hide private repos: {b_root_anon}"
+    );
+
+    let (st_search_anon, _, b_search_anon) = http_get(addr, "/search?q=SecretIssueAlpha");
+    assert_eq!(st_search_anon, 200);
+    assert!(b_search_anon.contains("0 hits"));
+    assert!(
+        !b_search_anon.contains("/secretrepo/issues/"),
+        "anonymous cross-repo search must not leak private issues: {b_search_anon}"
+    );
+
+    assert_eq!(http_get(addr, "/secretrepo/").0, 401);
+    assert_eq!(http_get(addr, "/secretrepo/issues").0, 401);
+    assert_eq!(
+        http_get(addr, "/secretrepo/repos/local/secretrepo/issues").0,
+        401
+    );
+    assert_eq!(http_get(addr, "/secretrepo/api/v1/repo").0, 401);
+
+    // 4. Authenticated admin sees `secretrepo` on `/`, `/search`, Web UI, and REST API
+    let (st_root_auth, _, b_root_auth) =
+        http_method_headers(addr, "GET", "/", &[("Cookie", &cookie)], "");
+    assert_eq!(st_root_auth, 200);
+    assert!(b_root_auth.contains("secretrepo"));
+
+    let (st_search_auth, _, b_search_auth) = http_method_headers(
+        addr,
+        "GET",
+        "/search?q=SecretIssueAlpha",
+        &[("Cookie", &cookie)],
+        "",
+    );
+    assert_eq!(st_search_auth, 200);
+    assert!(b_search_auth.contains("SecretIssueAlpha"));
+
+    let (st_api_auth, _, b_api_auth) = http_method_headers(
+        addr,
+        "GET",
+        "/secretrepo/repos/local/secretrepo/issues",
+        &[("Cookie", &cookie)],
+        "",
+    );
+    assert_eq!(st_api_auth, 200);
+    assert!(b_api_auth.contains("SecretIssueAlpha"));
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
 }

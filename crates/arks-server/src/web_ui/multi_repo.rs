@@ -123,7 +123,7 @@ pub fn handle_multi_repo(
     let host = req.host.as_deref().unwrap_or("127.0.0.1:8080");
 
     if req.method == "GET" && (path == "/" || path.is_empty()) {
-        let resp = render_dashboard(root, host);
+        let resp = render_dashboard(root, host, req);
         let global_dir = root.join(".arks-global-auth");
         let gstore = super::store::ForgeStore::load(&global_dir);
         if let Some((user, csrf)) = super::auth_api::resolve_session_with_csrf(&gstore, req) {
@@ -142,7 +142,7 @@ pub fn handle_multi_repo(
         });
     }
     if req.method == "GET" && path == "/search" {
-        return Some(render_cross_repo_search(root, &req.query));
+        return Some(render_cross_repo_search(root, &req.query, req));
     }
     // Global multi-repo auth (`/register`, `/login`, `/logout`) shared across all child repos.
     if matches!(path, "/register" | "/login" | "/logout") {
@@ -399,7 +399,12 @@ pub fn handle_multi_repo(
 
     if req.method == "POST" && rest == "/settings/repo/delete" {
         let gstore = super::store::ForgeStore::load(&root.join(".arks-global-auth"));
-        if let Err(denied) = super::auth_api::enforce_write_rbac(&gstore, req) {
+        let rbac_store = if gstore.users.is_empty() {
+            super::store::ForgeStore::load(&git_dir)
+        } else {
+            gstore
+        };
+        if let Err(denied) = super::auth_api::enforce_write_rbac(&rbac_store, req) {
             return Some(denied);
         }
         let form = parse_form_urlencoded(&req.body);
@@ -528,13 +533,25 @@ pub(crate) fn rewrite_repo_prefix_html(html: &str, prefix: &str) -> String {
     out
 }
 
-fn render_dashboard(root: &Path, host: &str) -> HttpResponse {
+fn render_dashboard(root: &Path, host: &str, req: &HttpRequest) -> HttpResponse {
     let repos = list_repos(root);
     let mut rows = String::new();
-    for (name, _, desc) in &repos {
+    let mut visible_count = 0usize;
+    for (name, git_dir, desc) in &repos {
+        sync_global_auth_into_repo(root, git_dir);
+        let rstore = super::store::ForgeStore::load(git_dir);
+        if !super::auth_api::can_read_repo(&rstore, req) {
+            continue;
+        }
+        visible_count += 1;
         let clone_url = format!("http://{host}/{name}.git");
+        let vis_badge = if rstore.visibility == "private" {
+            " <span class=\"badge\">private</span>"
+        } else {
+            ""
+        };
         rows.push_str(&format!(
-            "<tr><td><a href=\"/{}/\"><strong>{}</strong></a>\
+            "<tr><td><a href=\"/{}/\"><strong>{}</strong></a>{vis_badge}\
              <div class=\"muted\">{}</div></td>\
              <td class=\"mono\" style=\"font-size:12px\"><code>arks clone {}</code></td>\
              <td style=\"text-align:right\"><a class=\"btn\" href=\"/{}/\">Open</a></td></tr>",
@@ -559,7 +576,7 @@ fn render_dashboard(root: &Path, host: &str) -> HttpResponse {
            <div style=\"max-width:960px;margin:0 auto;display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap\">\
              <div style=\"display:flex;gap:12px;align-items:center\">\
                <a href=\"/\"><strong>arks Multi-Repo Forge</strong></a>\
-               <span class=\"badge badge-green\">{} repos</span>\
+               <span class=\"badge badge-green\">{visible_count} repos</span>\
                <a class=\"muted\" href=\"/search\">Search</a>\
                <a class=\"muted\" href=\"/healthz\">Health</a>\
              </div>\
@@ -582,8 +599,7 @@ fn render_dashboard(root: &Path, host: &str) -> HttpResponse {
              <input class=\"input\" type=\"text\" name=\"description\" placeholder=\"Description (optional)\" style=\"flex:2\" />\
              <button class=\"btn btn-primary\" type=\"submit\">Create Repository</button>\
            </form></div>\
-         </main></body></html>",
-        repos.len()
+         </main></body></html>"
     );
     HttpResponse {
         status: 200,
@@ -632,6 +648,11 @@ fn sync_global_auth_into_repo(root: &Path, git_dir: &Path) {
 }
 
 fn render_root_auth_form(title: &str, action: &str) -> HttpResponse {
+    let totp_input = if action == "/login" {
+        "<input class=\"input\" type=\"text\" name=\"totp\" placeholder=\"2FA TOTP or recovery code (if enabled)\" />"
+    } else {
+        ""
+    };
     let html = format!(
         "<!doctype html><html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
@@ -641,6 +662,7 @@ fn render_root_auth_form(title: &str, action: &str) -> HttpResponse {
            <form class=\"card-body\" method=\"post\" action=\"{action}\" style=\"display:flex;flex-direction:column;gap:10px\">\
              <input class=\"input\" type=\"text\" name=\"username\" placeholder=\"Username\" required />\
              <input class=\"input\" type=\"password\" name=\"password\" placeholder=\"Password\" required />\
+             {totp_input}\
              <button class=\"btn btn-primary\" type=\"submit\">{title}</button>\
            </form></div>\
          </main></body></html>"
@@ -657,7 +679,7 @@ fn render_root_auth_form(title: &str, action: &str) -> HttpResponse {
     }
 }
 
-fn render_cross_repo_search(root: &Path, query: &str) -> HttpResponse {
+fn render_cross_repo_search(root: &Path, query: &str, req: &HttpRequest) -> HttpResponse {
     let params = parse_form_urlencoded(query.as_bytes());
     let q = params.get("q").map(|s| s.trim()).unwrap_or("");
     let q_low = q.to_ascii_lowercase();
@@ -667,7 +689,11 @@ fn render_cross_repo_search(root: &Path, query: &str) -> HttpResponse {
 
     if !q_low.is_empty() {
         for (repo_name, git_dir, _) in &repos {
+            sync_global_auth_into_repo(root, git_dir);
             let store = super::store::ForgeStore::load(git_dir);
+            if !super::auth_api::can_read_repo(&store, req) {
+                continue;
+            }
             for iss in &store.issues {
                 if iss.title.to_ascii_lowercase().contains(&q_low)
                     || iss.body.to_ascii_lowercase().contains(&q_low)
