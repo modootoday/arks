@@ -38,6 +38,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "ureq",
  "webpki-roots 0.26.11",
 ]
 

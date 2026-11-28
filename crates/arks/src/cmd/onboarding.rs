@@ -65,19 +65,29 @@ const COMPLETION_COMMANDS: &[&str] = &[
     "worktree",
 ];
 
-/// `arks completion <bash|zsh|fish|powershell>` — emit shell tab-completion script.
+/// `arks completion <bash|zsh|fish|powershell> [--install] [--dest <path>]` — emit or install shell tab-completion script.
 pub fn cmd_completion(args: &[String]) -> CliResult<()> {
     let shell = args.first().map(String::as_str).ok_or_else(|| {
-        CliError::Usage("usage: arks completion <bash|zsh|fish|powershell>".into())
+        CliError::Usage(
+            "usage: arks completion <bash|zsh|fish|powershell> [--install] [--dest <path>]".into(),
+        )
     })?;
+    if matches!(shell, "-h" | "--help") {
+        println!("usage: arks completion <bash|zsh|fish|powershell> [--install] [--dest <path>]");
+        return Ok(());
+    }
+    let install = args.iter().any(|a| a == "--install");
+    let explicit_dest = args
+        .iter()
+        .position(|a| a == "--dest")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("ARKS_COMPLETION_DEST").map(PathBuf::from));
+
     let words = COMPLETION_COMMANDS.join(" ");
-    match shell {
-        "-h" | "--help" => {
-            println!("usage: arks completion <bash|zsh|fish|powershell>");
-            Ok(())
-        }
-        "bash" => {
-            println!(
+    let (script, default_rel) = match shell {
+        "bash" => (
+            format!(
                 "_arks_completions() {{\n\
                  \x20\x20local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n\
                  \x20\x20if [[ $COMP_CWORD -eq 1 ]]; then\n\
@@ -85,11 +95,11 @@ pub fn cmd_completion(args: &[String]) -> CliResult<()> {
                  \x20\x20fi\n\
                  }}\n\
                  complete -F _arks_completions arks"
-            );
-            Ok(())
-        }
-        "zsh" => {
-            println!(
+            ),
+            ".bashrc",
+        ),
+        "zsh" => (
+            format!(
                 "#compdef arks\n\
                  _arks() {{\n\
                  \x20\x20local -a commands\n\
@@ -97,34 +107,72 @@ pub fn cmd_completion(args: &[String]) -> CliResult<()> {
                  \x20\x20_describe 'command' commands\n\
                  }}\n\
                  compdef _arks arks"
-            );
-            Ok(())
-        }
-        "fish" => {
-            for cmd in COMPLETION_COMMANDS {
-                println!("complete -c arks -n '__fish_use_subcommand' -a '{cmd}'");
-            }
-            Ok(())
-        }
+            ),
+            ".zshrc",
+        ),
+        "fish" => (
+            COMPLETION_COMMANDS
+                .iter()
+                .map(|cmd| format!("complete -c arks -n '__fish_use_subcommand' -a '{cmd}'"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ".config/fish/completions/arks.fish",
+        ),
         "powershell" | "pwsh" => {
             let quoted: Vec<String> = COMPLETION_COMMANDS
                 .iter()
                 .map(|c| format!("'{c}'"))
                 .collect();
-            println!(
-                "Register-ArgumentCompleter -Native -CommandName arks -ScriptBlock {{\n\
-                 \x20\x20param($wordToComplete, $commandAst, $cursorPosition)\n\
-                 \x20\x20@({}) | Where-Object {{ $_ -like \"$wordToComplete*\" }} |\n\
-                 \x20\x20\x20\x20ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n\
-                 }}",
-                quoted.join(", ")
-            );
-            Ok(())
+            (
+                format!(
+                    "Register-ArgumentCompleter -Native -CommandName arks -ScriptBlock {{\n\
+                     \x20\x20param($wordToComplete, $commandAst, $cursorPosition)\n\
+                     \x20\x20@({}) | Where-Object {{ $_ -like \"$wordToComplete*\" }} |\n\
+                     \x20\x20\x20\x20ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n\
+                     }}",
+                    quoted.join(", ")
+                ),
+                "Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
+            )
         }
-        other => Err(CliError::Usage(format!(
-            "unsupported shell '{other}' (expected bash|zsh|fish|powershell)"
-        ))),
+        other => {
+            return Err(CliError::Usage(format!(
+                "unsupported shell '{other}' (expected bash|zsh|fish|powershell)"
+            )));
+        }
+    };
+
+    if !install {
+        println!("{script}");
+        return Ok(());
     }
+
+    let target = if let Some(d) = explicit_dest {
+        d
+    } else {
+        let home = env::var_os("HOME")
+            .or_else(|| env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .ok_or_else(|| CliError::Msg("HOME / USERPROFILE not set".into()))?;
+        home.join(default_rel)
+    };
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let existing = fs::read_to_string(&target).unwrap_or_default();
+    let marker = "# >>> arks completion >>>";
+    if existing.contains(marker) {
+        println!("arks completion already installed in {}", target.display());
+        return Ok(());
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(&format!("{marker}\n{script}\n# <<< arks completion <<<\n"));
+    fs::write(&target, updated)?;
+    println!("installed arks {shell} completion to {}", target.display());
+    Ok(())
 }
 
 /// `arks shim <install|uninstall|status> [--dir <path>] [--force]` — manage `git`/`gh` drop-in shims.
@@ -259,12 +307,19 @@ fn create_shim(exe: &Path, link: &Path) -> CliResult<()> {
     }
 }
 
-/// `arks doctor [--json]` — diagnose installation, personality, config, SSH, TLS, and repo health.
+/// `arks doctor [--json] [--fix] [--self-host <url>]` — diagnose & auto-remediate environment health.
 pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
     let json_mode = args.iter().any(|a| a == "--json");
+    let fix_mode = args.iter().any(|a| a == "--fix");
+    let self_host = args
+        .iter()
+        .position(|a| a == "--self-host")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "usage: arks doctor [--json]\n\nDiagnose arks environment, PATH, SSH, TLS, and repository health."
+            "usage: arks doctor [--json] [--fix] [--self-host <url>]\n\n\
+             Diagnose arks environment, PATH, SSH, TLS, self-host connectivity, and repository health."
         );
         return Ok(());
     }
@@ -360,6 +415,39 @@ pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
         }
     } else {
         println!("  repository:      not inside a Git repository");
+    }
+    if let Some(ref url) = self_host {
+        let trimmed = url.trim_end_matches('/');
+        let probe = format!("{trimmed}/healthz");
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(2))
+            .timeout(std::time::Duration::from_secs(2))
+            .build();
+        match agent.get(&probe).call() {
+            Ok(resp) => println!(
+                "  self-host:       reachable ({probe} -> HTTP {})",
+                resp.status()
+            ),
+            Err(e) => println!("  self-host:       unreachable ({probe}: {e})"),
+        }
+    }
+    if fix_mode {
+        let shim_dir = env::var_os("ARKS_SHIM_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(default_shim_dir);
+        let install_args = vec![
+            "install".to_string(),
+            "--dir".to_string(),
+            shim_dir.display().to_string(),
+            "--force".to_string(),
+        ];
+        match cmd_shim(&install_args) {
+            Ok(()) => println!(
+                "  auto-fix:        shims refreshed in {}",
+                shim_dir.display()
+            ),
+            Err(e) => println!("  auto-fix:        shim refresh skipped ({e})"),
+        }
     }
     Ok(())
 }
