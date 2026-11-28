@@ -1,0 +1,3 @@
+[PASS] B1-B3,B5-B7: arks-server (83 tests incl. HMAC & TOTP KAT) + 13/13 serve_web_ui_cli E2E PASS
+[PASS] B4: onboarding_cli (fuzzy typo + arks migrate) + device_flow + 5 deploy/ templates PASS
+[PASS] Live Interop: multi-repo base_path + unified Smart HTTP 401/200 auth + stock git push/clone/fsck + cross-repo /search PASS

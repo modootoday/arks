@@ -1,0 +1,25 @@
+{
+  "gate": "v0-4-0-enterprise-forge-and-ergonomics-B1-B8",
+  "spec": ".spec/sot/v0-4-0-enterprise-forge-and-ergonomics.sot.md",
+  "timestamp_utc": "2026-11-28T17:48:42Z",
+  "tip_sha": "dc1610d",
+  "in_docker": true,
+  "stock_git": "git version 2.39.5",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "invariants": {
+    "zero_gix": true,
+    "zero_celir": true,
+    "zero_external_cdn": true
+  },
+  "epics": {
+    "B1_multirepo_basepath_unified_auth_session_csrf": "PASS",
+    "B2_live_webhooks_pr_verdicts_branch_protection": "PASS",
+    "B3_store_lock_global_auth_ssh_browser_ops_ci_triggers": "PASS",
+    "B4_cli_fuzzy_migrate_pr_templates_oauth_deploy_ops": "PASS",
+    "B5_agents_dashboard_visibility_watch_conflict_guide": "PASS",
+    "B6_admin_audit_log_and_actions_artifacts": "PASS",
+    "B7_cross_repo_search_and_rfc6238_totp_2fa": "PASS",
+    "B8_cleanroom_receipt": "PASS"
+  },
+  "overall": "PASS"
+}
