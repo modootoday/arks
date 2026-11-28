@@ -10,6 +10,7 @@
 mod actions;
 mod code;
 mod diff;
+mod editor;
 mod forge;
 mod highlight;
 mod merge;
@@ -422,6 +423,15 @@ pub fn handle_web_ui_with_actions(
                 allow_local_actions,
             ));
         }
+        if let Some(rest) = path.strip_prefix("/edit/") {
+            let (rev, subpath) = split_rev_and_path(rest);
+            return Some(editor::handle_save_file(&mut repo, &ctx, rev, subpath, req));
+        }
+        if let Some(rev) = path.strip_prefix("/new/") {
+            if !rev.is_empty() {
+                return Some(editor::handle_create_file(&mut repo, &ctx, rev, req));
+            }
+        }
         if path == "/projects/cards" {
             return Some(projects_wiki::handle_create_card(&repo, &ctx, req));
         }
@@ -463,6 +473,18 @@ pub fn handle_web_ui_with_actions(
     }
     if path == "/search" {
         return Some(code::render_search_partial(&repo, &ctx, query));
+    }
+    if path == "/notifications" {
+        return Some(editor::render_notifications(&repo, &ctx, query));
+    }
+    if let Some(rest) = path.strip_prefix("/edit/") {
+        let (rev, subpath) = split_rev_and_path(rest);
+        return Some(editor::render_edit_file(&repo, &ctx, rev, subpath));
+    }
+    if let Some(rev) = path.strip_prefix("/new/") {
+        if !rev.is_empty() {
+            return Some(editor::render_new_file(&repo, &ctx, rev));
+        }
     }
     if path == "/branches" || path == "/refs" {
         return Some(code::render_branches(&ctx));
@@ -646,6 +668,40 @@ pub(crate) fn collect_recent_commits(
     out
 }
 
+/// Format a Unix timestamp as human-readable UTC (`YYYY-MM-DD HH:MM UTC`) plus relative age.
 pub(crate) fn format_timestamp(ts: i64) -> String {
-    format!("unix:{ts}")
+    if ts <= 0 {
+        return "1970-01-01 00:00 UTC".into();
+    }
+    let secs_per_day = 86_400i64;
+    let z = ts.div_euclid(secs_per_day) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    let rem = ts.rem_euclid(secs_per_day);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+
+    let now = store::now_unix();
+    let rel = if now >= ts {
+        let diff = now - ts;
+        if diff < 60 {
+            "just now".into()
+        } else if diff < 3600 {
+            format!("{}m ago", diff / 60)
+        } else if diff < 86_400 {
+            format!("{}h ago", diff / 3600)
+        } else {
+            format!("{}d ago", diff / 86_400)
+        }
+    } else {
+        "upcoming".into()
+    };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02} UTC ({rel})")
 }
