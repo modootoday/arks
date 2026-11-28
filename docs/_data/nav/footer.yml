@@ -1,24 +1,25 @@
-copyright: "arks for Git — Apache-2.0 OR MIT"
+copyright: "arks for Git (Apache-2.0 OR MIT)"
 columns:
-  - title: Product
+  - title: Get Started & Guides
     items:
       - {title: Overview, url: /overview/}
-      - {title: Concurrent sessions, url: /concurrent-sessions/}
       - {title: Getting started, url: /getting-started/}
-      - {title: CLI personality, url: /cli-personality/}
-      - {title: Alias git → arks, url: /alias-git-arks/}
+      - {title: Quickstart & migration, url: /quickstart-migration/}
       - {title: Workflows, url: /workflows/}
+      - {title: Concurrent sessions, url: /concurrent-sessions/}
+      - {title: Alias git → arks, url: /alias-git-arks/}
       - {title: Self-host, url: /self-host/}
-      - {title: Ports, url: /ports/}
-      - {title: Daemon, url: /daemon/}
       - {title: Forge client, url: /arks-hub/}
       - {title: Agent, url: /agent/}
-  - title: Honesty
+  - title: Reference & Honesty
     items:
+      - {title: CLI personality, url: /cli-personality/}
+      - {title: Ports, url: /ports/}
+      - {title: Daemon, url: /daemon/}
       - {title: Completeness, url: /completion/}
+      - {title: Git vs arks, url: /git-vs-arks/}
       - {title: Performance, url: /performance/}
       - {title: Limits, url: /limits/}
-      - {title: Git vs arks, url: /git-vs-arks/}
       - {title: Search, url: /search/}
   - title: Project
     items:

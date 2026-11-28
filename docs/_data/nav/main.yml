@@ -1,25 +1,29 @@
 - {title: Home, url: /}
-- title: Product
+- title: Get Started
   items:
     - {title: Overview, url: /overview/}
-    - {title: Quickstart & migration, url: /quickstart-migration/}
-    - {title: Concurrent sessions, url: /concurrent-sessions/}
     - {title: Getting started, url: /getting-started/}
-    - {title: CLI personality, url: /cli-personality/}
-    - {title: Alias git → arks, url: /alias-git-arks/}
+    - {title: Quickstart & migration, url: /quickstart-migration/}
     - {title: Workflows, url: /workflows/}
+- title: Guides
+  items:
+    - {title: Concurrent sessions, url: /concurrent-sessions/}
+    - {title: Alias git → arks, url: /alias-git-arks/}
     - {title: Self-host, url: /self-host/}
-    - {title: Ports, url: /ports/}
-    - {title: Daemon, url: /daemon/}
     - {title: Forge client, url: /arks-hub/}
     - {title: Agent, url: /agent/}
+- title: Reference
+  items:
+    - {title: CLI personality, url: /cli-personality/}
+    - {title: Ports, url: /ports/}
+    - {title: Daemon, url: /daemon/}
+    - {title: Release channels, url: /release/}
+    - {title: Forge scale, url: /forge-scale/}
 - title: Honesty
   items:
     - {title: Completeness, url: /completion/}
     - {title: Git vs arks, url: /git-vs-arks/}
     - {title: Performance, url: /performance/}
-    - {title: Forge scale, url: /forge-scale/}
-    - {title: Release channels, url: /release/}
     - {title: Limits, url: /limits/}
 - {title: Contribute, url: /contribute/}
 - {title: Search, url: /search/}
