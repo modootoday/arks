@@ -734,6 +734,9 @@ pub fn handle_run_workflow(
             if let Ok(mut map) = active_runs().lock() {
                 map.remove(&run_id);
             }
+            let logs_dir = common_dir.join("arks-forge").join("logs");
+            let _ = fs::create_dir_all(&logs_dir);
+            let _ = fs::write(logs_dir.join(format!("run-{run_id}.log")), &log);
             let mut st = ForgeStore::load(&common_dir);
             if let Some(r) = st.workflow_runs.iter_mut().find(|r| r.id == run_id) {
                 if cancelled || r.status == "cancelled" {

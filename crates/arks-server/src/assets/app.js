@@ -137,3 +137,31 @@
     hydrateDiffs();
   });
 })();
+
+// Keyboard shortcuts (v0.5.0 #29): `/` focus search, `g i` issues, `g p` pulls, `?` command modal
+(function () {
+  var gPressed = false;
+  document.addEventListener("keydown", function (e) {
+    var tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+    if (tag === "input" || tag === "textarea" || tag === "select" || e.metaKey || e.ctrlKey || e.altKey) {
+      return;
+    }
+    if (e.key === "/") {
+      var search = document.querySelector('input[type="search"]');
+      if (search) { e.preventDefault(); search.focus(); }
+      return;
+    }
+    if (e.key === "?") {
+      var modal = document.getElementById("cmd-modal");
+      if (modal) { e.preventDefault(); modal.classList.toggle("open"); }
+      return;
+    }
+    if (e.key === "g") {
+      gPressed = true;
+      setTimeout(function () { gPressed = false; }, 1000);
+      return;
+    }
+    if (gPressed && e.key === "i") { gPressed = false; window.location.href = "/issues"; }
+    if (gPressed && e.key === "p") { gPressed = false; window.location.href = "/pulls"; }
+  });
+})();

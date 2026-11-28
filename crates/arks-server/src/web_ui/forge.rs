@@ -614,6 +614,19 @@ pub fn handle_pr_merge(
     req: &HttpRequest,
 ) -> HttpResponse {
     let store = ForgeStore::load(repo.common_dir());
+    if store
+        .pull_requests
+        .iter()
+        .any(|p| p.head_branch == branch && p.draft)
+    {
+        return render_page(
+            409,
+            ctx,
+            ActiveTab::Pulls,
+            "Draft Pull Request",
+            "<div class=\"card\"><div class=\"card-body\">Draft pull requests cannot be merged until marked ready for review.</div></div>",
+        );
+    }
     let required = super::forge_extras::required_reviews_for_branch(&store, &ctx.default_branch);
     let (approved, changes_requested) = super::forge_extras::pr_approval_summary(&store, branch);
     if required > 0 && ((approved as u32) < required || changes_requested > 0) {

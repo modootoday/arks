@@ -15,23 +15,39 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 
-/// Record an audit event into `ForgeStore`.
+/// Record an audit event into `ForgeStore` and append to `arks-forge/audit.jsonl`.
 pub fn record_audit(common_dir: &Path, actor: &str, action: &str, target: &str) {
+    use std::io::Write as _;
     let mut store = ForgeStore::load(common_dir);
     let next_id = store.audit_log.iter().map(|a| a.id).max().unwrap_or(0) + 1;
-    store.audit_log.push(AuditEntry {
+    let entry = AuditEntry {
         id: next_id,
         actor: actor.to_string(),
         action: action.to_string(),
         target: target.to_string(),
         created_at: now_unix(),
-    });
+    };
+    let forge_dir = common_dir.join("arks-forge");
+    let _ = fs::create_dir_all(&forge_dir);
+    if let Ok(line) = serde_json::to_string(&entry) {
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(forge_dir.join("audit.jsonl"))
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+    store.audit_log.push(entry);
     let _ = store.save(common_dir);
 }
 
-/// Render `GET /admin` — Admin user role management & Audit Log viewer.
-pub fn render_admin_dashboard(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
+/// Render `GET /admin` — Admin user role management & filterable/exportable Audit Log viewer.
+pub fn render_admin_dashboard(repo: &Repository, ctx: &RepoContext, query: &str) -> HttpResponse {
     let store = ForgeStore::load(repo.common_dir());
+    let params = parse_form_urlencoded(query.as_bytes());
+    let actor_filter = params.get("actor").map(|s| s.trim()).unwrap_or("");
+    let action_filter = params.get("action").map(|s| s.trim()).unwrap_or("");
     let mut user_rows = String::new();
     for u in &store.users {
         let twofa = if u.totp_secret_b32.is_some() {
@@ -62,7 +78,14 @@ pub fn render_admin_dashboard(repo: &Repository, ctx: &RepoContext) -> HttpRespo
     }
 
     let mut audit_rows = String::new();
-    for a in store.audit_log.iter().rev().take(50) {
+    for a in store
+        .audit_log
+        .iter()
+        .rev()
+        .filter(|a| actor_filter.is_empty() || a.actor.contains(actor_filter))
+        .filter(|a| action_filter.is_empty() || a.action.contains(action_filter))
+        .take(100)
+    {
         audit_rows.push_str(&format!(
             "<tr><td><strong>@{}</strong></td><td class=\"mono\">{}</td>\
              <td>{}</td><td class=\"muted\">{}</td></tr>",
@@ -79,7 +102,9 @@ pub fn render_admin_dashboard(repo: &Repository, ctx: &RepoContext) -> HttpRespo
     }
 
     let body = format!(
-        "<div class=\"toolbar\"><strong>Admin Dashboard &amp; Audit Log</strong></div>\
+        "<div class=\"toolbar\"><strong>Admin Dashboard &amp; Audit Log</strong> \
+         <a class=\"btn\" href=\"/admin/audit.csv\">Export CSV</a> \
+         <a class=\"btn\" href=\"/admin/audit.jsonl\">Export JSONL</a></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Users &amp; Roles</strong></div>\
          <table class=\"tree-table\">{user_rows}</table></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Audit Log</strong></div>\

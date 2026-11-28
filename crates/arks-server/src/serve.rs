@@ -195,6 +195,15 @@ pub fn serve_http_with_opts(
             }
         }
     }
+    // Graceful shutdown: wait for in-flight HTTP/Git requests to finish (up to 10s).
+    let drain_secs = std::env::var("ARKS_SHUTDOWN_DRAIN_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(10);
+    let drain_deadline = Instant::now() + Duration::from_secs(drain_secs);
+    while active_http_connections() > 0 && Instant::now() < drain_deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
     Ok(())
 }
 

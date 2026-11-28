@@ -75,6 +75,8 @@ pub struct ForgeStore {
     pub action_artifacts: Vec<ActionArtifact>,
     #[serde(default)]
     pub action_secrets: BTreeMap<String, String>,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -120,6 +122,8 @@ pub struct ForgeIssue {
     pub assignee: Option<String>,
     #[serde(default)]
     pub comments: Vec<ForgeComment>,
+    #[serde(default)]
+    pub reactions: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -231,6 +235,8 @@ pub struct PullRequestRecord {
     pub created_at: i64,
     #[serde(default)]
     pub inline_comments: Vec<InlineComment>,
+    #[serde(default)]
+    pub reviewers: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -421,6 +427,7 @@ impl ForgeStore {
             labels,
             assignee,
             comments: Vec::new(),
+            reactions: BTreeMap::new(),
         });
         id
     }

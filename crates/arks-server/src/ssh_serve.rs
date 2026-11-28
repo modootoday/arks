@@ -175,12 +175,32 @@ fn probe_authorized_keys(path: &Path) -> String {
         Ok(s) => s,
         Err(e) => return format!("unreadable ({e})"),
     };
-    let keys = raw
+    let mut ed25519 = 0usize;
+    let mut rsa = 0usize;
+    let mut ecdsa = 0usize;
+    let mut total = 0usize;
+    for line in raw
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .count();
-    format!("lines={keys}")
+    {
+        total += 1;
+        let algo = line.split_whitespace().next().unwrap_or("");
+        if algo.contains("ed25519") {
+            ed25519 += 1;
+        } else if algo.starts_with("ssh-rsa") || algo.starts_with("rsa-sha2-") {
+            rsa += 1;
+        } else if algo.starts_with("ecdsa-sha2-") {
+            ecdsa += 1;
+        }
+    }
+    if rsa > 0 || ecdsa > 0 {
+        format!(
+            "lines={total} (ed25519={ed25519}, rsa={rsa}, ecdsa={ecdsa}; note: in-process SSH authenticates ed25519 keys)"
+        )
+    } else {
+        format!("lines={total} (ed25519={ed25519})")
+    }
 }
 
 fn ssh_string(data: &[u8]) -> Vec<u8> {
