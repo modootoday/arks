@@ -9,7 +9,6 @@ use super::{
     redirect_see_other, render_page, resolve_rev_oid,
 };
 use crate::http::{HttpRequest, HttpResponse};
-use arks_object::TreeMode;
 use arks_repo::Repository;
 use std::collections::BTreeMap;
 
@@ -620,62 +619,6 @@ pub fn handle_pr_delete_branch(
     }
 }
 
-/// Render `/actions` inspecting real `.github/workflows/` and `.arks/workflows/` files in HEAD.
-pub fn render_actions(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let mut workflows = Vec::new();
-    if let Some(head_oid) = resolve_rev_oid(repo, &ctx.default_branch) {
-        if let Some(commit) = super::load_commit(repo, &head_oid) {
-            for dir_path in [".github/workflows", ".arks/workflows"] {
-                collect_dir_names(repo, commit.tree, dir_path, &mut workflows);
-            }
-        }
-    }
-
-    let mut side = String::new();
-    let mut main_rows = String::new();
-    for wf in &workflows {
-        let href = format!(
-            "/blob/{}/{}",
-            html_escape(&ctx.default_branch),
-            html_escape(wf)
-        );
-        side.push_str(&format!("<a href=\"{href}\">{}</a>", html_escape(wf)));
-        main_rows.push_str(&format!(
-            "<tr><td><a href=\"{href}\"><strong>{}</strong></a></td>\
-             <td class=\"muted mono\">{}</td>\
-             <td style=\"text-align:right\"><a class=\"btn\" href=\"{href}\">View YAML</a></td></tr>",
-            html_escape(wf),
-            html_escape(&ctx.default_branch)
-        ));
-    }
-    if workflows.is_empty() {
-        side.push_str(
-            "<div class=\"muted\" style=\"padding:8px\">No workflow files detected</div>",
-        );
-        main_rows.push_str(
-            "<tr><td colspan=\"3\" class=\"muted\">No <code>.github/workflows/</code> or <code>.arks/workflows/</code> files in default branch. \
-             Manage remote runs via <code>arks workflow list</code> / <code>arks run list</code>.</td></tr>",
-        );
-    }
-
-    let body = format!(
-        "<div class=\"layout-side\">\
-         <aside class=\"card\"><div class=\"card-header\"><strong>Workflows</strong></div>\
-         <div class=\"tree-sidebar-list\">{side}</div></aside>\
-         <div><div class=\"card\"><div class=\"card-header\">\
-         <strong>Actions &amp; Pipelines</strong>\
-         <span class=\"badge\">CLI: arks workflow / arks run</span></div>\
-         <table class=\"tree-table\">{main_rows}</table></div></div></div>"
-    );
-    render_page(
-        200,
-        ctx,
-        ActiveTab::Actions,
-        &format!("Actions — {}", ctx.name),
-        &body,
-    )
-}
-
 /// Render `/security` showing real commit signature coverage and repository transport posture.
 pub fn render_security(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
     let commits = resolve_rev_oid(repo, &ctx.default_branch)
@@ -800,34 +743,4 @@ pub fn render_settings(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
         &format!("Settings — {}", ctx.name),
         &body,
     )
-}
-
-fn collect_dir_names(
-    repo: &Repository,
-    root_tree: arks_oid::Oid,
-    dir_path: &str,
-    out: &mut Vec<String>,
-) {
-    let mut cur = root_tree;
-    for part in dir_path.split('/').filter(|s| !s.is_empty()) {
-        let Some(tree) = super::load_tree(repo, &cur) else {
-            return;
-        };
-        let Some(entry) = tree
-            .entries
-            .into_iter()
-            .find(|e| e.name == part && e.mode == TreeMode::Tree)
-        else {
-            return;
-        };
-        cur = entry.oid;
-    }
-    let Some(tree) = super::load_tree(repo, &cur) else {
-        return;
-    };
-    for e in tree.entries {
-        if e.mode != TreeMode::Tree {
-            out.push(format!("{dir_path}/{}", e.name));
-        }
-    }
 }

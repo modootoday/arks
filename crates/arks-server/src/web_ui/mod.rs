@@ -7,6 +7,7 @@
 //!
 //! Spec: `sot:root/v0-2-0-scope-expansion` §2.8 (E8).
 
+mod actions;
 mod code;
 mod diff;
 mod forge;
@@ -291,15 +292,38 @@ fn static_asset(content_type: &str, body: &[u8], immutable: bool) -> HttpRespons
     }
 }
 
-/// Build a [`PageHandler`] serving the embedded SSR Web UI for `git_dir`.
+/// Build a [`PageHandler`] serving the embedded SSR Web UI for `git_dir`
+/// (local Actions runner disabled unless `ARKS_SERVE_ALLOW_LOCAL_ACTIONS=1`).
 pub fn web_ui_page_handler(git_dir: impl Into<PathBuf>) -> PageHandler {
+    let allow = std::env::var("ARKS_SERVE_ALLOW_LOCAL_ACTIONS")
+        .ok()
+        .as_deref()
+        == Some("1");
+    web_ui_page_handler_with_actions(git_dir, allow)
+}
+
+/// Build a [`PageHandler`] serving the embedded SSR Web UI with explicit opt-in
+/// control over local Actions workflow execution.
+pub fn web_ui_page_handler_with_actions(
+    git_dir: impl Into<PathBuf>,
+    allow_local_actions: bool,
+) -> PageHandler {
     let dir = git_dir.into();
-    Arc::new(move |req: &HttpRequest| handle_web_ui(&dir, req))
+    Arc::new(move |req: &HttpRequest| handle_web_ui_with_actions(&dir, req, allow_local_actions))
+}
+
+/// Route browser `GET`/`POST` requests to the embedded SSR Web UI (local Actions disabled).
+pub fn handle_web_ui(git_dir: &std::path::Path, req: &HttpRequest) -> Option<HttpResponse> {
+    handle_web_ui_with_actions(git_dir, req, false)
 }
 
 /// Route browser `GET`/`POST` requests to the embedded SSR Web UI; returns `None` for
 /// Git smart/dumb HTTP and LFS paths so protocol traffic passes through untouched.
-pub fn handle_web_ui(git_dir: &std::path::Path, req: &HttpRequest) -> Option<HttpResponse> {
+pub fn handle_web_ui_with_actions(
+    git_dir: &std::path::Path,
+    req: &HttpRequest,
+    allow_local_actions: bool,
+) -> Option<HttpResponse> {
     if req.method != "GET" && req.method != "POST" {
         return None;
     }
@@ -389,6 +413,14 @@ pub fn handle_web_ui(git_dir: &std::path::Path, req: &HttpRequest) -> Option<Htt
             if let Some(branch) = rest.strip_suffix("/delete-branch") {
                 return Some(forge::handle_pr_delete_branch(&mut repo, &ctx, branch));
             }
+        }
+        if path == "/actions/run" {
+            return Some(actions::handle_run_workflow(
+                &repo,
+                &ctx,
+                req,
+                allow_local_actions,
+            ));
         }
         if path == "/projects/cards" {
             return Some(projects_wiki::handle_create_card(&repo, &ctx, req));
@@ -491,7 +523,12 @@ pub fn handle_web_ui(git_dir: &std::path::Path, req: &HttpRequest) -> Option<Htt
         }
     }
     if path == "/actions" {
-        return Some(forge::render_actions(&repo, &ctx));
+        return Some(actions::render_actions(&repo, &ctx, allow_local_actions));
+    }
+    if let Some(id_str) = path.strip_prefix("/actions/runs/") {
+        if id_str.chars().all(|c| c.is_ascii_digit()) && !id_str.is_empty() {
+            return Some(actions::render_action_run(&repo, &ctx, id_str));
+        }
     }
     if path == "/projects" {
         return Some(projects_wiki::render_projects(&repo, &ctx));

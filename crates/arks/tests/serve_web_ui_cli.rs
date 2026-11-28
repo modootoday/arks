@@ -503,3 +503,84 @@ fn serve_phase3_projects_wiki_issue_filters_and_3way_squash_merge() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 }
+
+#[test]
+fn serve_local_actions_fail_closed_and_opt_in_execution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".arks/workflows")).unwrap();
+
+    ok(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("hello.txt"), "hello-from-repo-tree\n").unwrap();
+    fs::write(
+        repo.join(".arks/workflows/ci.yml"),
+        "name: Local CI\non: [push]\njobs:\n  check:\n    steps:\n      - name: Print File\n        run: echo OK_LOCAL_ACTION && echo \"<script>xss</script>\"\n",
+    )
+    .unwrap();
+    ok(&repo, &["add", "hello.txt", ".arks/workflows/ci.yml"]);
+    ok(&repo, &["commit", "-m", "add local workflow"]);
+
+    let git_dir = repo.join(".git");
+
+    // 1. Default handler (allow_local_actions = false) MUST fail closed with 403.
+    let (addr_off, stop_off, handle_off) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(arks_server::web_ui_page_handler_with_actions(
+                &git_dir, false,
+            )),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+    let (st_403, _, body_403) = http_post(
+        addr_off,
+        "/actions/run",
+        "workflow=.arks%2Fworkflows%2Fci.yml",
+    );
+    assert_eq!(st_403, 403, "body={body_403}");
+    stop_off.store(true, Ordering::SeqCst);
+    let _ = handle_off.join();
+
+    // 2. Opt-in handler (allow_local_actions = true) executes workflow in isolated tree checkout and stores escaped logs.
+    let (addr_on, stop_on, handle_on) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(arks_server::web_ui_page_handler_with_actions(
+                &git_dir, true,
+            )),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+    let (st_act, _, body_act) = http_get(addr_on, "/actions");
+    assert_eq!(st_act, 200);
+    assert!(body_act.contains(".arks/workflows/ci.yml"));
+    assert!(body_act.contains("Run workflow"));
+
+    let (st_run, hdr_run, _) = http_post(
+        addr_on,
+        "/actions/run",
+        "workflow=.arks%2Fworkflows%2Fci.yml",
+    );
+    assert_eq!(st_run, 303, "hdr={hdr_run}");
+    assert!(hdr_run.contains("Location: /actions/runs/1"));
+
+    let (st_log, _, body_log) = http_get(addr_on, "/actions/runs/1");
+    assert_eq!(st_log, 200);
+    assert!(body_log.contains("success"));
+    assert!(body_log.contains("OK_LOCAL_ACTION"));
+    assert!(body_log.contains("&lt;script&gt;xss&lt;/script&gt;"));
+    assert!(!body_log.contains("<script>xss</script>"));
+
+    // 3. Path traversal in workflow parameter must be rejected with 400.
+    let (st_bad, _, _) = http_post(
+        addr_on,
+        "/actions/run",
+        "workflow=.arks%2Fworkflows%2F..%2Fevil.yml",
+    );
+    assert_eq!(st_bad, 400);
+
+    stop_on.store(true, Ordering::SeqCst);
+    let _ = handle_on.join();
+}
