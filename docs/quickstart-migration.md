@@ -14,8 +14,12 @@ Switch to `arks` in under 5 minutes without changing your existing `.git` reposi
 # Linux / macOS
 curl -fsSL https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.sh | bash
 
-# Verify your environment
+# Verify (or auto-fix) your environment
 arks doctor
+arks doctor --fix
+
+# Migrate an existing remote repository into a local arks workspace
+arks migrate --from-url https://github.com/org/repo.git
 ```
 
 Enable shell tab-completion:
