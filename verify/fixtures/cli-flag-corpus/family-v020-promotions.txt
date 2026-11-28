@@ -1,0 +1,42 @@
+# v0.2.0 CLI Partial -> Verified corpus promotions (compared against pin git 2.39.5)
+# --- env--helper ---
+env--helper --type=bool --default=true ARKS_CORPUS_UNSET_VAR
+env--helper --type=bool --default=false ARKS_CORPUS_UNSET_VAR
+env--helper --type=ulong --default=42 ARKS_CORPUS_UNSET_VAR
+env--helper --exit-code --type=bool --default=true ARKS_CORPUS_UNSET_VAR
+env--helper --exit-code --type=bool --default=false ARKS_CORPUS_UNSET_VAR
+env--helper --bogus
+# --- fast-import ---
+fast-import --quiet
+fast-import --stats
+fast-import --bogus
+# --- index-pack ---
+index-pack
+index-pack nonexistent.pack
+index-pack --bogus
+# --- maintenance ---
+maintenance run --task=gc
+maintenance run --auto
+maintenance --bogus
+# --- subtree ---
+subtree add
+subtree split
+subtree --bogus
+# --- credential ---
+credential
+credential bogus
+credential --bogus
+# --- pack-redundant ---
+pack-redundant
+pack-redundant --all
+pack-redundant --bogus
+# --- http-fetch / http-push ---
+http-fetch
+http-fetch --bogus
+http-push
+http-push --bogus
+# --- shell ---
+shell --bogus
+# --- bisect--helper ---
+bisect--helper
+bisect--helper --bogus

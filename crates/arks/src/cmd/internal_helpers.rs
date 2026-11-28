@@ -208,18 +208,17 @@ pub fn cmd_env_helper(args: &[String]) -> CliResult<()> {
         })?,
         Err(_) => default.unwrap_or(0),
     };
-    if exit_code {
-        return if value != 0 {
-            Ok(())
-        } else {
-            Err(CliError::silent(1))
-        };
+    if !exit_code {
+        match kind {
+            EnvType::Bool => println!("{}", if value != 0 { "true" } else { "false" }),
+            EnvType::Ulong => println!("{value}"),
+        }
     }
-    match kind {
-        EnvType::Bool => println!("{}", if value != 0 { "true" } else { "false" }),
-        EnvType::Ulong => println!("{value}"),
+    if value != 0 {
+        Ok(())
+    } else {
+        Err(CliError::silent(1))
     }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]

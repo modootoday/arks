@@ -17,7 +17,13 @@ pub fn cmd_credential(args: &[String]) -> CliResult<()> {
     let action = args
         .first()
         .map(String::as_str)
-        .ok_or_else(|| CliError::Usage("credential <fill|approve|reject>".into()))?;
+        .ok_or_else(|| CliError::Exit(129, "usage: git credential (fill|approve|reject)".into()))?;
+    if !matches!(action, "fill" | "approve" | "reject") {
+        return Err(CliError::Exit(
+            129,
+            format!("usage: git credential (fill|approve|reject) (unknown '{action}')"),
+        ));
+    }
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
     let desc = Credential::parse(&input).map_err(|e| CliError::Msg(e.to_string()))?;
@@ -41,9 +47,7 @@ pub fn cmd_credential(args: &[String]) -> CliResult<()> {
             credential_reject(&desc, &source).map_err(|e| CliError::Msg(e.to_string()))?;
             Ok(())
         }
-        other => Err(CliError::Usage(format!(
-            "credential: unknown action '{other}' (fill|approve|reject)"
-        ))),
+        _ => unreachable!(),
     }
 }
 
