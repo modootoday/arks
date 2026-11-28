@@ -39,6 +39,8 @@ pub struct HttpRequest {
     pub lock_token: Option<String>,
     /// Raw `Host` header (for LFS batch href construction).
     pub host: Option<String>,
+    /// Raw `Cookie` header (for self-hosted Web UI session authentication).
+    pub cookie: Option<String>,
 }
 
 impl HttpRequest {
@@ -58,6 +60,7 @@ impl HttpRequest {
             destination: None,
             lock_token: None,
             host: None,
+            cookie: None,
         }
     }
 }

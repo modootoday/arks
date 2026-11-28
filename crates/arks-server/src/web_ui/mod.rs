@@ -8,6 +8,7 @@
 //! Spec: `sot:root/v0-2-0-scope-expansion` §2.8 (E8).
 
 mod actions;
+mod auth_api;
 mod code;
 mod diff;
 mod editor;
@@ -389,7 +390,49 @@ pub fn handle_web_ui_with_actions(
     let ctx = RepoContext::from_repo(&repo, req.host.as_deref());
     let query = req.query.as_str();
 
+    // Unified JSON REST API (`/api/v1/*`) sharing the single atomic ForgeStore.
+    if let Some(api_resp) = auth_api::handle_unified_api(&repo, &ctx, req) {
+        return Some(api_resp);
+    }
+
     if req.method == "POST" {
+        // Public auth & RFC 8628 OAuth Device Flow endpoints (no prior session required).
+        if path == "/register" {
+            return Some(auth_api::handle_register(&repo, &ctx, req));
+        }
+        if path == "/login" {
+            return Some(auth_api::handle_login(&repo, &ctx, req));
+        }
+        if path == "/logout" {
+            return Some(auth_api::handle_logout(&repo, req));
+        }
+        if path == "/login/device/code" {
+            return Some(auth_api::handle_device_code(&repo, &ctx));
+        }
+        if path == "/login/device" {
+            return Some(auth_api::handle_device_approve(&repo, &ctx, req));
+        }
+        if path == "/login/oauth/access_token" {
+            return Some(auth_api::handle_device_token(&repo, req));
+        }
+
+        // Enforce RBAC on all state-mutating Web UI routes when user accounts exist.
+        let store_check = store::ForgeStore::load(repo.common_dir());
+        if let Err(denied) = auth_api::enforce_write_rbac(&store_check, req) {
+            return Some(denied);
+        }
+
+        if path == "/settings/keys" {
+            return Some(auth_api::handle_add_ssh_key(&repo, &ctx, req));
+        }
+        if path == "/settings/tokens" {
+            return Some(auth_api::handle_create_token(&repo, &ctx, req));
+        }
+        if let Some(rest) = path.strip_prefix("/settings/tokens/") {
+            if let Some(id_str) = rest.strip_suffix("/revoke") {
+                return Some(auth_api::handle_revoke_token(&repo, id_str));
+            }
+        }
         if path == "/issues" {
             return Some(forge::handle_create_issue(&repo, &ctx, req));
         }
@@ -468,6 +511,21 @@ pub fn handle_web_ui_with_actions(
         ));
     }
 
+    if path == "/login" {
+        return Some(auth_api::render_login(&repo, &ctx));
+    }
+    if path == "/register" {
+        return Some(auth_api::render_register(&repo, &ctx));
+    }
+    if path == "/login/device" {
+        return Some(auth_api::render_device_approve(&repo, &ctx));
+    }
+    if path == "/settings/keys" {
+        return Some(auth_api::render_ssh_keys(&repo, &ctx, req));
+    }
+    if path == "/settings/tokens" {
+        return Some(auth_api::render_tokens(&repo, &ctx, req));
+    }
     if path == "/" || path.is_empty() {
         return Some(code::render_tree(&repo, &ctx, &ctx.default_branch, ""));
     }
