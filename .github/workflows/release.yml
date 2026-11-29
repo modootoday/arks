@@ -112,7 +112,7 @@ jobs:
           mkdir -p ../artifacts
           mv "$archive" "$archive.sha256" ../artifacts/
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.target }}
           path: artifacts/*
@@ -130,7 +130,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Download dist artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: artifacts
@@ -224,7 +224,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Download dist artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: artifacts
@@ -320,7 +320,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Download dist artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: artifacts
@@ -373,7 +373,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Download dist artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: artifacts
@@ -423,7 +423,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Download dist artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: artifacts

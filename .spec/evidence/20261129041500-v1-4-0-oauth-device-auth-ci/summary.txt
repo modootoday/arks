@@ -1,0 +1,3 @@
+[PASS] T2: 0 production .unwrap() in crates/arks-server/src/web_ui/ + 0 gix/celir/rustls-pemfile
+[PASS] T1: OAuth Device Flow auth (401), CSRF (403), anti-impersonation (reader 403), and admin PAT (201) PASS
+[PASS] T3: Node 24 artifact actions (@v7/@v8) + stock git version 2.39.5 fsck --full --strict PASS

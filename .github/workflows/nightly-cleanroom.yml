@@ -61,6 +61,15 @@ jobs:
             arks-verify-m1:0.1.0 \
             bash verify/scripts/run-v130-cve-security-durability-cleanroom.sh
 
+      - name: Run T1-T3 OAuth Device Auth/CSRF & Zero-Unwrap clean-room gate
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            -e CARGO_TARGET_DIR=/tmp/cargo-target \
+            arks-verify-m1:0.1.0 \
+            bash verify/scripts/run-v140-oauth-device-auth-and-ci-cleanroom.sh
+
       - name: Verify live OSV.dev RustSec/CVE advisories = 0 across Cargo.lock
         run: |
           python3 -c '
@@ -147,7 +156,7 @@ jobs:
 
       - name: Upload clean-room receipts and SBOM
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: nightly-cleanroom-receipts-and-sbom
           path: |
@@ -155,5 +164,6 @@ jobs:
             verify/out/v110-edge-parity-soak/
             verify/out/v120-atomic-store-v2/
             verify/out/v130-cve-security-durability/
+            verify/out/v140-oauth-device-auth-ci/
             ${{ runner.temp }}/sbom/
           retention-days: 14
