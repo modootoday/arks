@@ -47,16 +47,17 @@ pub fn cmd_bisect(args: &[String]) -> CliResult<()> {
     match sub.as_str() {
         "bad" => bisect_mark("bad", &args[1..]),
         "good" => bisect_mark("good", &args[1..]),
+        "skip" => bisect_skip(&args[1..]),
         "reset" => bisect_reset(&args[1..]),
         "run" => bisect_run(&args[1..]),
         other => Err(CliError::NotImplemented(format!(
-            "bisect {other} is not claimed (Sy-5: start/bad/good/reset/run; visualize N/A)"
+            "bisect {other} is not claimed (Sy-5: start/bad/good/skip/reset/run; visualize N/A)"
         ))),
     }
 }
 
 /// `start [--term-{new,bad}=<t>] [--term-{old,good}=<t>] [--no-checkout]
-/// [--first-parent] [<bad> [<good>...]]` (this engine always walks first
+/// [--first-parent] [<bad> [<good>...]] [-- <pathspec>...]` (this engine always walks first
 /// parents and keeps the work tree when `--no-checkout` is given).
 fn bisect_start_opts(args: &[String]) -> CliResult<()> {
     use crate::cmd::opt_parse::{Mode, parse};
@@ -66,11 +67,7 @@ fn bisect_start_opts(args: &[String]) -> CliResult<()> {
         crate::cmd::porcelain_opts::BISECT__START,
         Mode::default(),
     )?;
-    if !p.after_dashdash().is_empty() {
-        return Err(CliError::NotImplemented(
-            "bisect start -- <pathspec> is not implemented".into(),
-        ));
-    }
+    let pathspecs: Vec<String> = p.after_dashdash().to_vec();
     let new = p.value("term-new").or_else(|| p.value("term-bad"));
     let old = p.value("term-old").or_else(|| p.value("term-good"));
     for t in [&new, &old].into_iter().flatten() {
@@ -95,13 +92,8 @@ fn bisect_start_opts(args: &[String]) -> CliResult<()> {
         }
     }
     let pos = p.args();
-    if pos.len() > 2 {
-        return Err(CliError::NotImplemented(
-            "bisect start with several good commits is not implemented".into(),
-        ));
-    }
     let terms = (new, old, p.on("no-checkout"));
-    bisect_start_with(&pos, terms)
+    bisect_start_with(&pos, terms, &pathspecs)
 }
 
 fn read_terms(dir: &Path) -> (String, String) {
@@ -145,10 +137,8 @@ fn bisect_dir(repo: &Repository) -> PathBuf {
 fn bisect_start_with(
     args: &[String],
     terms: (Option<String>, Option<String>, bool),
+    pathspecs: &[String],
 ) -> CliResult<()> {
-    if args.len() > 2 {
-        return Err(CliError::Usage("bisect start [<bad> [<good>]]".into()));
-    }
     let mut repo = open_repo()?;
     let dir = bisect_dir(&repo);
     // BISECT-001: exclusive bisect session — refuse concurrent start (stock Git
@@ -173,19 +163,42 @@ fn bisect_start_with(
     if terms.2 {
         fs::write(dir.join("no-checkout"), "")?;
     }
+    if !pathspecs.is_empty() {
+        fs::write(dir.join("paths"), format!("{}\n", pathspecs.join("\n")))?;
+    }
     match repo.head_target()? {
         RefTarget::Symbolic(name) => fs::write(dir.join("start"), format!("{name}\n"))?,
         RefTarget::Direct(oid) => fs::write(dir.join("start"), format!("{}\n", oid.to_hex()))?,
     }
+    let mut bad_oid: Option<Oid> = None;
     if let Some(bad) = args.first() {
         let oid = resolve_commit(&repo, bad)?;
         fs::write(dir.join("bad"), format!("{}\n", oid.to_hex()))?;
         record_ref(&mut repo, "bad", &oid)?;
+        bad_oid = Some(oid);
     }
-    if let Some(good) = args.get(1) {
-        let oid = resolve_commit(&repo, good)?;
-        fs::write(dir.join("good"), format!("{}\n", oid.to_hex()))?;
-        record_ref(&mut repo, "good", &oid)?;
+    if args.len() >= 2 {
+        let mut good_oids = Vec::new();
+        for g in &args[1..] {
+            let oid = resolve_commit(&repo, g)?;
+            record_ref(&mut repo, "good", &oid)?;
+            good_oids.push(oid);
+        }
+        // Choose the closest (shortest range to bad) good commit when multiple are given.
+        let best_good = if let Some(b) = bad_oid {
+            good_oids
+                .iter()
+                .copied()
+                .min_by_key(|&g| {
+                    first_parent_range(&repo, g, b)
+                        .map(|v| v.len())
+                        .unwrap_or(usize::MAX)
+                })
+                .unwrap_or(good_oids[0])
+        } else {
+            good_oids[0]
+        };
+        fs::write(dir.join("good"), format!("{}\n", best_good.to_hex()))?;
     }
     bisect_step(&mut repo)
 }
@@ -219,11 +232,91 @@ fn bisect_mark(kind: &str, args: &[String]) -> CliResult<()> {
     bisect_step(&mut repo)
 }
 
+fn bisect_skip(args: &[String]) -> CliResult<()> {
+    let mut repo = open_repo()?;
+    let dir = bisect_dir(&repo);
+    if !dir.is_dir() {
+        return Err(CliError::Msg("bisect is not started".into()));
+    }
+    let mut to_skip = Vec::new();
+    if args.is_empty() {
+        let oid = repo.head_oid()?;
+        let _ = read_commit(&repo, &oid)?;
+        to_skip.push(oid);
+    } else {
+        for rev in args {
+            to_skip.push(resolve_commit(&repo, rev)?);
+        }
+    }
+    let mut skipped = read_skipped(&dir);
+    for oid in to_skip {
+        if !skipped.contains(&oid) {
+            skipped.push(oid);
+        }
+        record_ref(&mut repo, "skip", &oid)?;
+    }
+    let text: String = skipped
+        .iter()
+        .map(|o| format!("{}\n", o.to_hex()))
+        .collect();
+    fs::write(dir.join("skipped"), text)?;
+    bisect_step(&mut repo)
+}
+
+fn read_skipped(dir: &Path) -> Vec<Oid> {
+    fs::read_to_string(dir.join("skipped"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| Oid::from_hex(l.trim()).ok())
+        .collect()
+}
+
+fn read_pathspecs(dir: &Path) -> Vec<String> {
+    fs::read_to_string(dir.join("paths"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn commit_touches_pathspecs(repo: &Repository, oid: &Oid, pathspecs: &[String]) -> bool {
+    if pathspecs.is_empty() {
+        return true;
+    }
+    let Ok(commit) = read_commit(repo, oid) else {
+        return true;
+    };
+    let Ok(cur) = crate::cmd::shared::tree_blob_map(repo, &commit.tree) else {
+        return true;
+    };
+    let parent_map = commit
+        .parents
+        .first()
+        .and_then(|p| read_commit(repo, p).ok())
+        .and_then(|pc| crate::cmd::shared::tree_blob_map(repo, &pc.tree).ok())
+        .unwrap_or_default();
+    for ps in pathspecs {
+        let prefix = ps.trim_end_matches('/');
+        for (k, v) in &cur {
+            if (k == prefix || k.starts_with(&format!("{prefix}/"))) && parent_map.get(k) != Some(v)
+            {
+                return true;
+            }
+        }
+        for k in parent_map.keys() {
+            if (k == prefix || k.starts_with(&format!("{prefix}/"))) && !cur.contains_key(k) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn bisect_reset(args: &[String]) -> CliResult<()> {
-    if !args.is_empty() {
-        return Err(CliError::NotImplemented(
-            "bisect reset <commit> is not claimed".into(),
-        ));
+    if args.len() > 1 {
+        return Err(CliError::Usage("bisect reset [<commit>]".into()));
     }
     let mut repo = open_repo()?;
     let dir = bisect_dir(&repo);
@@ -231,8 +324,17 @@ fn bisect_reset(args: &[String]) -> CliResult<()> {
         println!("We are not bisecting.");
         return Ok(());
     }
-    let start = fs::read_to_string(dir.join("start"))?;
-    let start = start.trim();
+    let target_spec = if let Some(explicit) = args.first() {
+        let branch_ref = format!("refs/heads/{explicit}");
+        if repo.refs().resolve(&branch_ref).is_ok() {
+            branch_ref
+        } else {
+            resolve_commit(&repo, explicit)?.to_hex()
+        }
+    } else {
+        fs::read_to_string(dir.join("start"))?.trim().to_string()
+    };
+    let start = target_spec.as_str();
     // git reports where HEAD was and switches back (stderr).
     let before = repo.head_target()?;
     match &before {
@@ -303,9 +405,34 @@ fn bisect_step(repo: &mut Repository) -> CliResult<()> {
             return Ok(());
         }
     };
-    let list = first_parent_range(repo, good, bad)?;
-    if list.is_empty() {
+    let full_list = first_parent_range(repo, good, bad)?;
+    if full_list.is_empty() {
         return Err(CliError::Msg("bisect range is empty".into()));
+    }
+    let pathspecs = read_pathspecs(&dir);
+    let filtered: Vec<Oid> = if pathspecs.is_empty() {
+        full_list.clone()
+    } else {
+        let f: Vec<Oid> = full_list
+            .iter()
+            .copied()
+            .filter(|o| commit_touches_pathspecs(repo, o, &pathspecs))
+            .collect();
+        if f.is_empty() { full_list.clone() } else { f }
+    };
+    let skipped = read_skipped(&dir);
+    let list: Vec<Oid> = filtered
+        .iter()
+        .copied()
+        .filter(|o| !skipped.contains(o))
+        .collect();
+    if list.is_empty() {
+        println!("There are only 'skip'ped commits left to test.");
+        println!("The first {term_bad} commit could be any of:");
+        for o in &filtered {
+            println!("{}", o.to_hex());
+        }
+        return Ok(());
     }
     let all = list.len();
     if all == 1 {
@@ -333,10 +460,12 @@ fn bisect_step(repo: &mut Repository) -> CliResult<()> {
     Ok(())
 }
 
-/// git's refs for marked commits: `refs/bisect/bad`, `refs/bisect/good-<oid>`.
+/// git's refs for marked commits: `refs/bisect/bad`, `refs/bisect/good-<oid>`, `refs/bisect/skip-<oid>`.
 fn record_ref(repo: &mut Repository, kind: &str, oid: &Oid) -> CliResult<()> {
     let name = if kind == "bad" {
         "refs/bisect/bad".to_string()
+    } else if kind == "skip" {
+        format!("refs/bisect/skip-{}", oid.to_hex())
     } else {
         format!("refs/bisect/good-{}", oid.to_hex())
     };
@@ -345,7 +474,7 @@ fn record_ref(repo: &mut Repository, kind: &str, oid: &Oid) -> CliResult<()> {
     Ok(())
 }
 
-/// M16 Sy-5: `bisect run <cmd> [args...]` — drive good/bad from command exit status.
+/// M16 Sy-5 + P1: `bisect run <cmd> [args...]` — drive good/bad/skip(125) from command exit status.
 fn bisect_run(args: &[String]) -> CliResult<()> {
     if args.is_empty() {
         return Err(CliError::Usage("bisect run <cmd> [<args>...]".into()));
@@ -370,7 +499,11 @@ fn bisect_run(args: &[String]) -> CliResult<()> {
                     ));
                 }
             };
-            let list = first_parent_range(&repo, good, bad)?;
+            let skipped = read_skipped(&dir);
+            let list: Vec<Oid> = first_parent_range(&repo, good, bad)?
+                .into_iter()
+                .filter(|o| !skipped.contains(o))
+                .collect();
             if list.len() <= 1 {
                 if let Some(first) = list.first() {
                     println!("{} is the first bad commit", first.to_hex());
@@ -386,9 +519,7 @@ fn bisect_run(args: &[String]) -> CliResult<()> {
         if code == 0 {
             bisect_mark("good", &[])?;
         } else if code == 125 {
-            return Err(CliError::NotImplemented(
-                "bisect run skip (exit 125) is not claimed".into(),
-            ));
+            bisect_skip(&[])?;
         } else if (1..128).contains(&code) {
             bisect_mark("bad", &[])?;
         } else {
@@ -396,12 +527,16 @@ fn bisect_run(args: &[String]) -> CliResult<()> {
                 "bisect run: command aborted with status {code}"
             )));
         }
-        // Re-check termination after mark.
+        // Re-check termination after mark/skip.
         let repo = open_repo()?;
         let dir = bisect_dir(&repo);
         let bad = read_oid_file(&dir.join("bad"))?.unwrap();
         let good = read_oid_file(&dir.join("good"))?.unwrap();
-        let list = first_parent_range(&repo, good, bad)?;
+        let skipped = read_skipped(&dir);
+        let list: Vec<Oid> = first_parent_range(&repo, good, bad)?
+            .into_iter()
+            .filter(|o| !skipped.contains(o))
+            .collect();
         if list.len() <= 1 {
             if let Some(first) = list.first() {
                 println!("{} is the first bad commit", first.to_hex());
