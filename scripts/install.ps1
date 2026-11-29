@@ -1,26 +1,65 @@
 # One-liner installer for arks (Windows PowerShell).
+# Downloads the release archive from GitHub Releases, verifies its SHA-256
+# checksum against SHA256SUMS, and installs to $HOME\.local\bin\arks.exe.
 $ErrorActionPreference = "Stop"
 $Repo = "modootoday/arks"
 $InstallDir = if ($env:ARKS_INSTALL_DIR) { $env:ARKS_INSTALL_DIR } else { Join-Path $HOME ".local\bin" }
 $Tag = if ($env:ARKS_VERSION) { $env:ARKS_VERSION } else { "latest" }
 $Triple = "x86_64-pc-windows-msvc"
+$Archive = "arks-$Triple.zip"
 
 if ($Tag -eq "latest") {
-    $Url = "https://github.com/$Repo/releases/latest/download/arks-$Triple.zip"
+    $BaseUrl = "https://github.com/$Repo/releases/latest/download"
 } else {
-    $Url = "https://github.com/$Repo/releases/download/$Tag/arks-$Triple.zip"
+    $BaseUrl = "https://github.com/$Repo/releases/download/$Tag"
 }
+$Url = "$BaseUrl/$Archive"
 
 $Tmp = Join-Path $env:TEMP ("arks-install-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $Tmp -Force | Out-Null
 try {
-    $Zip = Join-Path $Tmp "arks.zip"
+    $Zip = Join-Path $Tmp $Archive
     Write-Host "Downloading arks ($Triple) from $Url..."
     Invoke-WebRequest -Uri $Url -OutFile $Zip
+
+    if ($env:ARKS_SKIP_CHECKSUM -ne "1") {
+        Write-Host "Verifying SHA-256 checksum..."
+        $SumsPath = Join-Path $Tmp "SHA256SUMS"
+        Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS" -OutFile $SumsPath
+        $Expected = $null
+        foreach ($Line in Get-Content -Path $SumsPath) {
+            if ($Line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
+                if ($Matches[2] -eq $Archive) {
+                    $Expected = $Matches[1].ToLowerInvariant()
+                    break
+                }
+            }
+        }
+        if (-not $Expected) {
+            throw "Entry for $Archive not found in SHA256SUMS"
+        }
+        $Actual = (Get-FileHash -Algorithm SHA256 -Path $Zip).Hash.ToLowerInvariant()
+        if ($Actual -ne $Expected) {
+            throw "SHA-256 mismatch for $Archive (expected $Expected, actual $Actual)"
+        }
+    }
+
     Expand-Archive -Path $Zip -DestinationPath $Tmp -Force
+
+    $NestedBin = Join-Path $Tmp "arks-$Triple\arks.exe"
+    $FlatBin = Join-Path $Tmp "arks.exe"
+    if (Test-Path $NestedBin) {
+        $BinSrc = $NestedBin
+    } elseif (Test-Path $FlatBin) {
+        $BinSrc = $FlatBin
+    } else {
+        throw "arks.exe not found inside $Archive"
+    }
+
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    Copy-Item (Join-Path $Tmp "arks.exe") (Join-Path $InstallDir "arks.exe") -Force
-    Write-Host "Installed: $(Join-Path $InstallDir 'arks.exe')"
+    $Dest = Join-Path $InstallDir "arks.exe"
+    Copy-Item $BinSrc $Dest -Force
+    Write-Host "Installed: $Dest"
     Write-Host "Run 'arks doctor' to verify your environment, or 'arks shim install' to link git/gh."
 } finally {
     Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue

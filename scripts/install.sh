@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # One-liner installer for arks (Linux / macOS).
-# Downloads the latest release tarball from GitHub Releases and installs to ~/.local/bin/arks.
+# Downloads a prebuilt release tarball from GitHub Releases, verifies its
+# SHA-256 checksum against SHA256SUMS, and installs to ~/.local/bin/arks.
+#
+# Environment overrides:
+#   ARKS_VERSION        Release tag to install (default: latest)
+#   ARKS_INSTALL_DIR    Destination directory (default: $HOME/.local/bin)
+#   ARKS_LIBC           On Linux x86_64: gnu or musl (default: auto-detect)
+#   ARKS_SKIP_CHECKSUM  Set to 1 to skip SHA256SUMS verification (not recommended)
 set -euo pipefail
 
 REPO="modootoday/arks"
@@ -8,34 +15,100 @@ INSTALL_DIR="${ARKS_INSTALL_DIR:-$HOME/.local/bin}"
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 
-case "$OS" in
-  Linux)  TARGET_OS="unknown-linux-gnu" ;;
-  Darwin) TARGET_OS="apple-darwin" ;;
-  *) echo "Unsupported OS: $OS" >&2; exit 1 ;;
+is_musl_linux() {
+  if [[ "${ARKS_LIBC:-}" == "musl" ]]; then
+    return 0
+  fi
+  if [[ "${ARKS_LIBC:-}" == "gnu" ]]; then
+    return 1
+  fi
+  if command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
+    return 0
+  fi
+  if compgen -G "/lib/ld-musl-*.so*" >/dev/null 2>&1 && ! compgen -G "/lib*/ld-linux*.so*" >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+case "$OS:$ARCH" in
+  Linux:x86_64|Linux:amd64)
+    if is_musl_linux; then
+      TRIPLE="x86_64-unknown-linux-musl"
+    else
+      TRIPLE="x86_64-unknown-linux-gnu"
+    fi
+    ;;
+  Linux:aarch64|Linux:arm64)
+    TRIPLE="aarch64-unknown-linux-gnu"
+    ;;
+  Darwin:arm64|Darwin:aarch64)
+    TRIPLE="aarch64-apple-darwin"
+    ;;
+  *)
+    echo "Unsupported prebuilt platform: ${OS}/${ARCH}." >&2
+    echo "Prebuilt Unix archives support Linux (x86_64 gnu/musl, aarch64) and macOS (arm64)." >&2
+    echo "Install from source with: cargo install arks" >&2
+    exit 1
+    ;;
 esac
 
-case "$ARCH" in
-  x86_64|amd64)  TARGET_ARCH="x86_64" ;;
-  arm64|aarch64) TARGET_ARCH="aarch64" ;;
-  *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
-esac
-
-TRIPLE="${TARGET_ARCH}-${TARGET_OS}"
+ARCHIVE="arks-${TRIPLE}.tar.gz"
 TAG="${ARKS_VERSION:-latest}"
 if [[ "$TAG" == "latest" ]]; then
-  URL="https://github.com/${REPO}/releases/latest/download/arks-${TRIPLE}.tar.gz"
+  BASE_URL="https://github.com/${REPO}/releases/latest/download"
 else
-  URL="https://github.com/${REPO}/releases/download/${TAG}/arks-${TRIPLE}.tar.gz"
+  BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 fi
+URL="${BASE_URL}/${ARCHIVE}"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 echo "Downloading arks (${TRIPLE}) from ${URL}..."
-curl -fsSL "$URL" -o "$TMP/arks.tar.gz"
-tar -xzf "$TMP/arks.tar.gz" -C "$TMP"
-mkdir -p "$INSTALL_DIR"
-install -m 0755 "$TMP/arks" "$INSTALL_DIR/arks"
+curl -fsSL "$URL" -o "$TMP/${ARCHIVE}"
 
-echo "Installed: $INSTALL_DIR/arks"
+if [[ "${ARKS_SKIP_CHECKSUM:-0}" != "1" ]]; then
+  echo "Verifying SHA-256 checksum..."
+  curl -fsSL "${BASE_URL}/SHA256SUMS" -o "$TMP/SHA256SUMS"
+  EXPECTED="$(awk -v f="$ARCHIVE" '$2 == f || $2 == ("*" f) { print tolower($1); exit }' "$TMP/SHA256SUMS")"
+  if [[ -z "$EXPECTED" ]]; then
+    echo "ERROR: ${ARCHIVE} entry not found in SHA256SUMS" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL="$(sha256sum "$TMP/${ARCHIVE}" | awk '{ print tolower($1) }')"
+  elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL="$(shasum -a 256 "$TMP/${ARCHIVE}" | awk '{ print tolower($1) }')"
+  else
+    echo "ERROR: neither sha256sum nor shasum is installed (set ARKS_SKIP_CHECKSUM=1 to bypass)" >&2
+    exit 1
+  fi
+  if [[ "$ACTUAL" != "$EXPECTED" ]]; then
+    echo "ERROR: SHA-256 mismatch for ${ARCHIVE}" >&2
+    echo "  expected: ${EXPECTED}" >&2
+    echo "  actual:   ${ACTUAL}" >&2
+    exit 1
+  fi
+fi
+
+tar -xzf "$TMP/${ARCHIVE}" -C "$TMP"
+
+if [[ -f "$TMP/arks-${TRIPLE}/arks" ]]; then
+  BIN_SRC="$TMP/arks-${TRIPLE}/arks"
+elif [[ -f "$TMP/arks" ]]; then
+  BIN_SRC="$TMP/arks"
+else
+  echo "ERROR: arks binary not found inside ${ARCHIVE}" >&2
+  exit 1
+fi
+
+mkdir -p "$INSTALL_DIR"
+install -m 0755 "$BIN_SRC" "$INSTALL_DIR/arks"
+
+echo "Installed: $INSTALL_DIR/arks ($("$INSTALL_DIR/arks" --version))"
+case ":${PATH}:" in
+  *":${INSTALL_DIR}:"*) ;;
+  *) echo "Note: add ${INSTALL_DIR} to your PATH (e.g. export PATH=\"${INSTALL_DIR}:\$PATH\")." ;;
+esac
 echo "Run \`arks doctor\` to verify your environment, or \`arks shim install\` to link git/gh."
