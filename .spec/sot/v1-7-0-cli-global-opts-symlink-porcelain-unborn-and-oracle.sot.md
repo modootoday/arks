@@ -1,7 +1,7 @@
 ---
 type: sot
 title: "v1.7.0 CLI Exhaustive Compatibility: Global Options, Symlink Staging, Porcelain Purity, Unborn HEAD, Subcommand Help, and 1:1 Stock-Git Oracle Suite"
-status: Accepted
+status: Verified (Docker)
 version: 1.7.0
 created: 2026-11-29
 updated: 2026-11-29

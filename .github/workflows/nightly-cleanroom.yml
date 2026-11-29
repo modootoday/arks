@@ -88,6 +88,15 @@ jobs:
             arks-verify-m1:0.1.0 \
             bash verify/scripts/run-v160-perf-round2-cleanroom.sh
 
+      - name: Run X1-X6 CLI Exhaustive Compatibility & 1:1 Stock-Git Oracle gate
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            -e CARGO_TARGET_DIR=/tmp/cargo-target \
+            arks-verify-m1:0.1.0 \
+            bash verify/scripts/run-v170-cli-exhaustive-oracle-cleanroom.sh
+
       - name: Verify live OSV.dev RustSec/CVE advisories = 0 across Cargo.lock
         run: |
           python3 -c '
