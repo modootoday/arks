@@ -192,6 +192,20 @@ fn create_and_switch(
 ) -> CliResult<()> {
     let mut repo = open_repo()?;
     let head = repo.head_oid().ok();
+    let full = branch_ref(name);
+    if start.is_none() && head.is_none() {
+        let existed = repo.refs().resolve(&full).is_ok();
+        if existed && !force_create {
+            return Err(CliError::fatal(format!(
+                "a branch named '{name}' already exists"
+            )));
+        }
+        repo.refs_mut().set_symbolic("HEAD", &full)?;
+        if !crate::util::quiet() {
+            eprintln!("Switched to a new branch '{name}'");
+        }
+        return Ok(());
+    }
     let oid = match start {
         Some(s) => crate::cmd::shared::peel_to_kind(
             &repo,
@@ -201,7 +215,6 @@ fn create_and_switch(
         )?,
         None => head.ok_or_else(|| CliError::Msg("HEAD has no commit".into()))?,
     };
-    let full = branch_ref(name);
     let existed = repo.refs().resolve(&full).is_ok();
     if existed && !force_create {
         return Err(CliError::fatal(format!(

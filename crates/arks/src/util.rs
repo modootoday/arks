@@ -28,8 +28,55 @@ pub fn cwd() -> CliResult<PathBuf> {
     env::current_dir().map_err(|e| CliError::Msg(e.to_string()))
 }
 
+/// Safe process-wide overrides set by global CLI flags (`--git-dir`, `--work-tree`, `--bare`).
+static CLI_GIT_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static CLI_WORK_TREE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+pub fn set_cli_git_dir(path: PathBuf) {
+    if let Ok(mut g) = CLI_GIT_DIR.lock() {
+        *g = Some(path);
+    }
+}
+
+pub fn set_cli_work_tree(path: PathBuf) {
+    if let Ok(mut g) = CLI_WORK_TREE.lock() {
+        *g = Some(path);
+    }
+}
+
+fn effective_git_dir() -> Option<PathBuf> {
+    if let Ok(g) = CLI_GIT_DIR.lock() {
+        if let Some(p) = g.clone() {
+            return Some(p);
+        }
+    }
+    env::var_os("GIT_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn effective_work_tree() -> Option<PathBuf> {
+    if let Ok(g) = CLI_WORK_TREE.lock() {
+        if let Some(p) = g.clone() {
+            return Some(p);
+        }
+    }
+    env::var_os("GIT_WORK_TREE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 pub fn open_repo() -> CliResult<Repository> {
-    let repo = Repository::discover(cwd()?)?;
+    let repo = if let Some(gd) = effective_git_dir() {
+        let abs = if gd.is_absolute() {
+            gd
+        } else {
+            cwd()?.join(gd)
+        };
+        Repository::open(abs)?
+    } else {
+        Repository::discover(cwd()?)?
+    };
     // CFG-004 (M20 Cx-3): format v1 + unknown extensions.* MUST NOT proceed.
     // Cite: https://git-scm.com/docs/gitrepository-layout (Version 1)
     refuse_unknown_repo_extensions(&repo)?;
@@ -94,6 +141,14 @@ fn refuse_unknown_repo_extensions(repo: &Repository) -> CliResult<()> {
 }
 
 pub fn work_tree(repo: &Repository) -> CliResult<PathBuf> {
+    if let Some(wt) = effective_work_tree() {
+        let abs = if wt.is_absolute() {
+            wt
+        } else {
+            cwd()?.join(wt)
+        };
+        return Ok(abs);
+    }
     if let Some(wt) = repo.work_tree() {
         return Ok(wt.to_path_buf());
     }

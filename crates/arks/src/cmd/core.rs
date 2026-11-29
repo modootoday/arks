@@ -956,7 +956,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
             if !update {
                 paths.extend(nested);
             }
-        } else if !abs.exists() && tracked.is_empty() {
+        } else if fs::symlink_metadata(&abs).is_err() && tracked.is_empty() {
             if ignore_missing {
                 continue;
             }
@@ -1000,7 +1000,14 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
             .collect();
         for rel in paths {
             let abs = work.join(&rel);
-            if !abs.is_file() {
+            let Ok(meta) = fs::symlink_metadata(&abs) else {
+                if !no_removal && (all || update || removable.contains(&rel)) {
+                    removals.insert(rel);
+                }
+                continue;
+            };
+            let is_link = meta.file_type().is_symlink();
+            if !is_link && !meta.file_type().is_file() {
                 if !no_removal && (all || update || removable.contains(&rel)) {
                     removals.insert(rel);
                 }
@@ -1009,12 +1016,12 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
             if update && !stage0.contains_key(rel.as_str()) {
                 continue;
             }
-            let meta = fs::metadata(&abs)?;
             // Git-style ce_match_stat short-circuit: unchanged stage-0 entries skip
             // re-hash/re-write (git-add / index refresh). Cite: gitformat-index.
             if chmod_mode.is_none() && !renormalize {
                 if let Some(existing) = stage0.get(rel.as_str()) {
-                    if index_stat_matches(existing, &meta) {
+                    let expected_mode = if is_link { 0o120000 } else { file_mode(&meta) };
+                    if existing.mode == expected_mode && index_stat_matches(existing, &meta) {
                         continue;
                     }
                 }
@@ -1046,7 +1053,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     }
     for rel in intents {
         // `-N`: an empty-blob entry flagged intent-to-add (index v3 extended flag).
-        let meta = fs::metadata(work.join(&rel))?;
+        let meta = fs::symlink_metadata(work.join(&rel))?;
         let mut e = crate::cmd::working_tree::stat_entry(
             &rel,
             RawObject::new(ObjectKind::Blob, Vec::new()).oid(repo.object_format())?,
@@ -1183,17 +1190,23 @@ fn stage_blob_entry(
     format: arks_store::ObjectFormat,
 ) -> CliResult<IndexEntry> {
     let abs = work.join(rel);
-    let meta = fs::metadata(&abs)?;
-    let mut payload = fs::read(&abs)?;
-    // FS6 closest: honor configured `filter.<name>.clean` when `.gitattributes` sets filter=.
-    if let Some(filtered) = apply_clean_filter(work, rel, &payload)? {
-        payload = filtered;
-    }
+    let meta = fs::symlink_metadata(&abs)?;
+    let (payload, mode) = if meta.file_type().is_symlink() {
+        let target = fs::read_link(&abs)?;
+        let bytes = target.to_string_lossy().as_bytes().to_vec();
+        (bytes, 0o120000u32)
+    } else {
+        let mut payload = fs::read(&abs)?;
+        // FS6 closest: honor configured `filter.<name>.clean` when `.gitattributes` sets filter=.
+        if let Some(filtered) = apply_clean_filter(work, rel, &payload)? {
+            payload = filtered;
+        }
+        (payload, chmod_mode.unwrap_or_else(|| file_mode(&meta)))
+    };
     let size = payload.len().min(u32::MAX as usize) as u32;
     let obj = RawObject::new(ObjectKind::Blob, payload);
     let oid = write_loose(objects_dir, format, &obj)?;
     let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec) = file_times(&meta);
-    let mode = chmod_mode.unwrap_or_else(|| file_mode(&meta));
     Ok(IndexEntry {
         ctime_sec,
         ctime_nsec,
@@ -1604,31 +1617,57 @@ fn write_porcelain_v2(
         crate::cmd::plumbing::flatten_tree_to_index(repo, &tree, "", &mut v)?;
         head = v.into_iter().map(|e| (e.path, (e.mode, e.oid))).collect();
     }
-    let index: std::collections::HashMap<String, (u32, Oid)> = read_index(repo)?
-        .entries
-        .into_iter()
-        .filter(|e| e.stage() == 0)
-        .map(|e| (e.path, (e.mode, e.oid)))
-        .collect();
+    let raw_index = read_index(repo)?;
+    let mut index: std::collections::HashMap<String, (u32, Oid)> = Default::default();
+    let mut unmerged: std::collections::BTreeMap<String, [Option<(u32, Oid)>; 3]> =
+        Default::default();
+    for e in raw_index.entries {
+        match e.stage() {
+            0 => {
+                index.insert(e.path, (e.mode, e.oid));
+            }
+            s @ 1..=3 => {
+                unmerged.entry(e.path).or_default()[(s - 1) as usize] = Some((e.mode, e.oid));
+            }
+            _ => {}
+        }
+    }
     let work = work_tree(repo)?;
-    let mut tracked: std::collections::BTreeMap<&String, (char, char)> = Default::default();
+    let mut tracked: std::collections::BTreeMap<String, (char, char)> = Default::default();
     for (p, c) in &d.staged {
-        tracked.entry(p).or_insert(('.', '.')).0 = *c;
+        tracked.entry(p.clone()).or_insert(('.', '.')).0 = *c;
     }
     for (p, c) in &d.unstaged {
-        tracked.entry(p).or_insert(('.', '.')).1 = *c;
+        tracked.entry(p.clone()).or_insert(('.', '.')).1 = *c;
     }
-    for (p, (x, y)) in &tracked {
-        let (mh, hh) = head
-            .get(*p)
-            .map_or((0, zero.clone()), |(m, o)| (*m, o.to_hex()));
-        let (mi, hi) = index
-            .get(*p)
-            .map_or((0, zero.clone()), |(m, o)| (*m, o.to_hex()));
-        let mw = match y {
-            'D' => 0,
-            '.' => mi,
-            _ => fs::symlink_metadata(work.join(p))
+    let mut all_paths: std::collections::BTreeSet<String> = tracked
+        .keys()
+        .cloned()
+        .chain(unmerged.keys().cloned())
+        .collect();
+    for p in all_paths.iter().cloned().collect::<Vec<_>>() {
+        if let Some(stages) = unmerged.get(&p) {
+            let (s1, s2, s3) = (&stages[0], &stages[1], &stages[2]);
+            let xy = match (s1.is_some(), s2.is_some(), s3.is_some()) {
+                (true, true, true) => "UU",
+                (false, true, true) => "AA",
+                (true, false, false) => "DD",
+                (false, true, false) => "AU",
+                (false, false, true) => "UA",
+                (true, false, true) => "DU",
+                (true, true, false) => "UD",
+                (false, false, false) => "UU",
+            };
+            let (m1, h1) = s1
+                .as_ref()
+                .map_or((0, zero.clone()), |(m, o)| (*m, o.to_hex()));
+            let (m2, h2) = s2
+                .as_ref()
+                .map_or((0, zero.clone()), |(m, o)| (*m, o.to_hex()));
+            let (m3, h3) = s3
+                .as_ref()
+                .map_or((0, zero.clone()), |(m, o)| (*m, o.to_hex()));
+            let mw = fs::symlink_metadata(work.join(&p))
                 .map(|m| {
                     if m.file_type().is_symlink() {
                         0o120000
@@ -1636,12 +1675,39 @@ fn write_porcelain_v2(
                         file_mode(&m)
                     }
                 })
-                .unwrap_or(mi),
-        };
-        writeln!(
-            out,
-            "1 {x}{y} N... {mh:06o} {mi:06o} {mw:06o} {hh} {hi} {p}"
-        )?;
+                .unwrap_or(0);
+            writeln!(
+                out,
+                "u {xy} N... {m1:06o} {m2:06o} {m3:06o} {mw:06o} {h1} {h2} {h3} {p}"
+            )?;
+            all_paths.remove(&p);
+            continue;
+        }
+        if let Some((x, y)) = tracked.get(&p) {
+            let (mh, hh) = head
+                .get(&p)
+                .map_or((0, zero.clone()), |(m, o)| (*m, o.to_hex()));
+            let (mi, hi) = index
+                .get(&p)
+                .map_or((0, zero.clone()), |(m, o)| (*m, o.to_hex()));
+            let mw = match y {
+                'D' => 0,
+                '.' => mi,
+                _ => fs::symlink_metadata(work.join(&p))
+                    .map(|m| {
+                        if m.file_type().is_symlink() {
+                            0o120000
+                        } else {
+                            file_mode(&m)
+                        }
+                    })
+                    .unwrap_or(mi),
+            };
+            writeln!(
+                out,
+                "1 {x}{y} N... {mh:06o} {mi:06o} {mw:06o} {hh} {hi} {p}"
+            )?;
+        }
     }
     for p in &d.untracked {
         writeln!(out, "? {p}")?;
