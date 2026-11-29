@@ -1,9 +1,9 @@
 ---
 id: plan:root/20261129173500
 title: Scale performance parity and superiority plan vs stock Git (Waves P1–P5)
-status: active
+status: completed
 created: 2026-11-29T17:35:00Z
-updated: 2026-11-29T17:35:00Z
+updated: 2026-11-29T20:23:00Z
 tags:
   - plan
   - performance
@@ -114,3 +114,23 @@ Eliminates **RC-6** (`1.25x–1.57x` on `grep`, incremental `add`, `fsck`) and c
 3. **Zero `gix`, zero CELIR, zero `git`/`gh` subprocesses, MSRV `1.88`, `#![forbid(unsafe_code)]` preserved.**
 4. **English-only in repo** (zero Hangul in `.spec/`, `docs/`, `verify/`, `crates/`, commits, PRs); Korean briefings for owner chat only.
 5. **Docker clean-room authoritative:** Never promote host timings as verified public claims; all published numbers come from `in_docker: true` receipts.
+
+---
+
+## Execution convergence & final verification
+
+All waves **P0–P5** were executed bottom-up and verified in Docker cgroup (`--cpus=2 --memory=768m --memory-swap=768m`, stock Git `2.43.0` oracle, `arks 1.2.0`):
+
+| Wave | Scope | PR | `<= 1.00x` Git | `> 1.20x` Git | Geomean | 1k Pack Ratio | Peak RSS |
+|---|---|---|---:|---:|---:|---:|---:|
+| **P0** | Benchmark harness & baseline | `#250` | 4 / 24 | 18 | `3.011x` | `8.68x` | `66.1 MiB` |
+| **P1** | Zero-copy `.idx` v2 `PackReader` & cached OID prefix search | `#251` | 8 / 24 | 13 | `1.724x` | `8.60x` | `46.8 MiB` |
+| **P2** | Reusable `DeltaIndex`, parallel deflate, pack reuse | `#254` | 10 / 24 | 12 | `1.470x` | `0.98x` | `24.1 MiB` |
+| **P3** | `revwalk` early-stop, `CommitGraphIndex`, `CommitLite`, subtree pruning | `#256` | 12 / 24 | 7 | `1.126x` | `0.98x` | `22.9 MiB` |
+| **P4** | `TREE` cache-tree, parallel `preload-index`, O(changed) `switch_tree`, container SHA-1 | `#258` | 15 / 24 | 5 | `0.866x` | `0.98x` | `21.5 MiB` |
+| **P5** | Streaming parallel `grep`, parallel `add`, single-pass `fsck`, 64 KiB chunked `PackReader`, hardware `ring` container SHA-1 | Wave P5 | **22 / 24** | **0** | **`0.697x`** | **`0.98x`** | **`21.9 MiB`** |
+
+- **Authoritative final scale receipt:** `.spec/evidence/20261129201620-v1-2-0-scale-bench-final/{receipt.json,report.md}` (`--assert-targets` exit `0`; `16/16` Suite A and `6/8` Suite B `<= 1.00x`, max workload ratio `1.03x`, `git fsck --full --strict` + `git verify-pack` PASS).
+- **Overload stress regression (`S1`–`S6`, `--memory 512m`):** **6 / 6 PASS**, `open_findings_count == 0`, `fd_delta == 0`, `0` lost updates, `S4` 10/10 monorepo operations faster than stock Git (`0.24x–0.92x`).
+- **Public surface boundary:** Per explicit owner directive, public surface files (`docs/`, `docs/_data/charts/`, `README.md`) were left unmodified in Wave P5 (`promote-scale-receipt.py --skip-charts`) so the dedicated public-surface session can ingest `.spec/evidence/20261129201620-v1-2-0-scale-bench-final/` without merge conflicts.
+
