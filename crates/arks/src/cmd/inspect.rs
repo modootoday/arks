@@ -15,11 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Every `.idx` in `objects/pack` (sorted by name) with its object names,
-/// in name order and in pack offset order.
-type PackNames = (PathBuf, Vec<Oid>, Vec<Oid>);
-
-fn pack_indexes(repo: &Repository) -> Vec<PackNames> {
+fn sorted_pack_idx_paths(repo: &Repository) -> Vec<PathBuf> {
     let dir = repo.store().objects_dir().join("pack");
     let mut idx: Vec<PathBuf> = fs::read_dir(&dir)
         .map(|rd| {
@@ -30,7 +26,14 @@ fn pack_indexes(repo: &Repository) -> Vec<PackNames> {
         })
         .unwrap_or_default();
     idx.sort();
-    idx.into_iter()
+    idx
+}
+
+type PackNames = (PathBuf, Vec<Oid>, Vec<Oid>);
+
+fn pack_indexes(repo: &Repository) -> Vec<PackNames> {
+    sorted_pack_idx_paths(repo)
+        .into_iter()
         .filter_map(|p| {
             let bytes = fs::read(&p).ok()?;
             let index = arks_pack::PackIndex::decode(&bytes, repo.object_format()).ok()?;
@@ -40,6 +43,44 @@ fn pack_indexes(repo: &Repository) -> Vec<PackNames> {
             Some((p, by_name, by_offset.into_iter().map(|(_, o)| o).collect()))
         })
         .collect()
+}
+
+/// Extract referenced child OIDs and expected type names from an already-decoded object.
+/// Blobs have no outgoing references and perform zero work.
+fn extract_children(
+    obj: &arks_object::RawObject,
+    oid_kind: arks_oid::OidKind,
+) -> Vec<(Oid, &'static str)> {
+    match obj.kind {
+        ObjectKind::Blob => Vec::new(),
+        ObjectKind::Commit => Commit::decode(&obj.payload)
+            .map(|c| {
+                let mut v = Vec::with_capacity(1 + c.parents.len());
+                v.push((c.tree, "tree"));
+                v.extend(c.parents.iter().map(|p| (*p, "commit")));
+                v
+            })
+            .unwrap_or_default(),
+        ObjectKind::Tree => {
+            let mut v = Vec::new();
+            let ok = Tree::visit_raw(&obj.payload, oid_kind, |mode, _name, e_oid| {
+                if mode != arks_object::TreeMode::Gitlink {
+                    v.push((e_oid, if mode.is_tree() { "tree" } else { "blob" }));
+                }
+            });
+            if ok.is_ok() { v } else { Vec::new() }
+        }
+        ObjectKind::Tag => {
+            let (t, ty, _) = tag_header(&obj.payload);
+            let ty: &'static str = match ty.as_str() {
+                "commit" => "commit",
+                "tree" => "tree",
+                "tag" => "tag",
+                _ => "blob",
+            };
+            t.map(|t| vec![(t, ty)]).unwrap_or_default()
+        }
+    }
 }
 
 /// A path as git prints it: relative to the current directory when below it.
@@ -149,6 +190,68 @@ fn tag_header(payload: &[u8]) -> (Option<Oid>, String, String) {
     (target, ty, name)
 }
 
+/// Per-object verification result produced once during Phase 1 (Blobs drop payload immediately).
+enum CheckedLoose {
+    ReadErr,
+    HashMismatch {
+        got: Oid,
+        children: Vec<(Oid, &'static str)>,
+    },
+    HashErr {
+        msg: String,
+        children: Vec<(Oid, &'static str)>,
+    },
+    Ok {
+        kind: ObjectKind,
+        children: Vec<(Oid, &'static str)>,
+        is_root: bool,
+        tag_line: Option<String>,
+    },
+}
+
+fn check_one_loose(
+    objects_dir: &Path,
+    oid: Oid,
+    format: arks_hash::ObjectFormat,
+    oid_kind: arks_oid::OidKind,
+    connectivity_only: bool,
+    show_root: bool,
+    show_tags: bool,
+) -> CheckedLoose {
+    let Ok(obj) = arks_object::read_loose_hot(objects_dir, &oid) else {
+        return CheckedLoose::ReadErr;
+    };
+    let children = extract_children(&obj, oid_kind);
+    if !connectivity_only {
+        match obj.oid(format) {
+            Ok(got) if got == oid => {}
+            Ok(got) => return CheckedLoose::HashMismatch { got, children },
+            Err(e) => {
+                return CheckedLoose::HashErr {
+                    msg: e.to_string(),
+                    children,
+                };
+            }
+        }
+    }
+    let is_root = !connectivity_only
+        && show_root
+        && obj.kind == ObjectKind::Commit
+        && Commit::decode(&obj.payload).is_ok_and(|c| c.parents.is_empty());
+    let tag_line = if !connectivity_only && show_tags && obj.kind == ObjectKind::Tag {
+        let (t, ty, name) = tag_header(&obj.payload);
+        t.map(|t| format!("tagged {ty} {} ({name}) in {}\n", t.to_hex(), oid.to_hex()))
+    } else {
+        None
+    };
+    CheckedLoose::Ok {
+        kind: obj.kind,
+        children,
+        is_root,
+        tag_line,
+    }
+}
+
 /// `arks fsck [--tags] [--root] [--unreachable] [--cache] [--no-reflogs]
 /// [--[no-]full] [--strict] [--verbose] [--lost-found] [--[no-]dangling]
 /// [--[no-]progress] [--connectivity-only] [--[no-]name-objects] [<object>...]`
@@ -187,127 +290,350 @@ pub fn cmd_fsck(args: &[String]) -> CliResult<()> {
 
     let repo = open_repo()?;
     let format = repo.object_format();
+    let oid_kind = repo.oid_kind();
+    let objects_dir = repo.store().objects_dir();
     let mut errors = 0u8;
     let mut out = String::new();
 
-    // Phase 1: check every stored copy (loose first, then each pack).
+    // Phase 1: check every stored copy once (loose first, then each pack),
+    // retaining only lightweight metadata and non-Blob child references.
     let loose = loose_scan_order(&repo);
-    let packs = pack_indexes(&repo);
+    let idx_paths = sorted_pack_idx_paths(&repo);
     if verbose {
         eprintln!("Checking object directory");
     }
-    // Objects referenced by each object, with their expected type.
-    let children = |oid: &Oid| -> Vec<(Oid, &'static str)> {
-        let Ok(obj) = repo.get_object(oid) else {
-            return Vec::new();
-        };
-        match obj.kind {
-            ObjectKind::Commit => Commit::decode(&obj.payload)
-                .map(|c| {
-                    let mut v = vec![(c.tree, "tree")];
-                    v.extend(c.parents.iter().map(|p| (*p, "commit")));
-                    v
-                })
-                .unwrap_or_default(),
-            ObjectKind::Tree => Tree::decode(&obj.payload, repo.oid_kind())
-                .map(|t| {
-                    t.entries
-                        .iter()
-                        .filter(|e| e.mode.as_str() != "160000")
-                        .map(|e| (e.oid, if e.mode.is_tree() { "tree" } else { "blob" }))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            ObjectKind::Tag => {
-                let (t, ty, _) = tag_header(&obj.payload);
-                let ty: &'static str = match ty.as_str() {
-                    "commit" => "commit",
-                    "tree" => "tree",
-                    "tag" => "tag",
-                    _ => "blob",
-                };
-                t.map(|t| vec![(t, ty)]).unwrap_or_default()
-            }
-            ObjectKind::Blob => Vec::new(),
-        }
-    };
+
     let mut present: HashSet<Oid> = HashSet::new();
     let mut expected: HashMap<Oid, &'static str> = HashMap::new();
     let mut kinds: HashMap<Oid, ObjectKind> = HashMap::new();
+    let mut refs_map: HashMap<Oid, Vec<(Oid, &'static str)>> = HashMap::new();
+    let mut root_commits: HashSet<Oid> = HashSet::new();
+    let mut tag_lines: HashMap<Oid, String> = HashMap::new();
     let mut corrupt: HashSet<Oid> = HashSet::new();
+
+    // 1a. Verify loose objects (in parallel when large; emit in exact scan order).
+    let loose_checked: Vec<CheckedLoose> = if loose.len() >= 64 {
+        let workers = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+            .clamp(1, 4);
+        let chunk = loose.len().div_ceil(workers);
+        let mut results = Vec::with_capacity(loose.len());
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for slice in loose.chunks(chunk) {
+                handles.push(scope.spawn(move || {
+                    slice
+                        .iter()
+                        .map(|(oid, _)| {
+                            check_one_loose(
+                                objects_dir,
+                                *oid,
+                                format,
+                                oid_kind,
+                                connectivity_only,
+                                show_root,
+                                show_tags,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }));
+            }
+            for h in handles {
+                results.extend(h.join().expect("fsck loose worker"));
+            }
+        });
+        results
+    } else {
+        loose
+            .iter()
+            .map(|(oid, _)| {
+                check_one_loose(
+                    objects_dir,
+                    *oid,
+                    format,
+                    oid_kind,
+                    connectivity_only,
+                    show_root,
+                    show_tags,
+                )
+            })
+            .collect()
+    };
+
+    for ((oid, path), res) in loose.iter().zip(loose_checked) {
+        match res {
+            CheckedLoose::ReadErr => {
+                corrupt.insert(*oid);
+            }
+            CheckedLoose::HashMismatch { got, children } => {
+                for &(c, ty) in &children {
+                    expected.entry(c).or_insert(ty);
+                }
+                if !children.is_empty() {
+                    refs_map.entry(*oid).or_insert(children);
+                }
+                let at = shown(path);
+                eprintln!(
+                    "error: {}: hash-path mismatch, found at: {at}",
+                    got.to_hex()
+                );
+                errors |= 1;
+                corrupt.insert(*oid);
+            }
+            CheckedLoose::HashErr { msg, children } => {
+                for &(c, ty) in &children {
+                    expected.entry(c).or_insert(ty);
+                }
+                if !children.is_empty() {
+                    refs_map.entry(*oid).or_insert(children);
+                }
+                eprintln!("error: {}: object corrupt or missing: {msg}", oid.to_hex());
+                errors |= 1;
+                corrupt.insert(*oid);
+            }
+            CheckedLoose::Ok {
+                kind,
+                children,
+                is_root,
+                tag_line,
+            } => {
+                for &(c, ty) in &children {
+                    expected.entry(c).or_insert(ty);
+                }
+                if !children.is_empty() {
+                    refs_map.entry(*oid).or_insert(children);
+                }
+                if !connectivity_only {
+                    if verbose {
+                        eprintln!("Checking {} {}", kind.as_str(), oid.to_hex());
+                    }
+                    if is_root {
+                        out.push_str(&format!("root {}\n", oid.to_hex()));
+                        root_commits.insert(*oid);
+                    }
+                    if let Some(line) = tag_line {
+                        out.push_str(&line);
+                        tag_lines.insert(*oid, line);
+                    }
+                }
+                present.insert(*oid);
+                kinds.insert(*oid, kind);
+            }
+        }
+    }
+
+    // 1b. Single-pass pack verification via `DecodedPack::decode` (parallel
+    // trailer checksum + parallel OBJ-004 OID hashing) cross-checked against `.idx`.
+    let mut pack_orders: Vec<(Vec<Oid>, Vec<Oid>)> = Vec::with_capacity(idx_paths.len());
+    for idx_path in &idx_paths {
+        let Ok(idx_bytes) = fs::read(idx_path) else {
+            continue;
+        };
+        let Ok(index) = arks_pack::PackIndex::decode(&idx_bytes, format) else {
+            eprintln!("error: corrupt pack index {}", shown(idx_path));
+            errors |= 1;
+            continue;
+        };
+        let by_name: Vec<Oid> = index.entries.iter().map(|e| e.oid).collect();
+        let mut idx_by_off: Vec<(u64, Oid, u32)> = index
+            .entries
+            .iter()
+            .map(|e| (e.offset, e.oid, e.crc32))
+            .collect();
+        idx_by_off.sort_unstable_by_key(|(off, _, _)| *off);
+        let by_offset: Vec<Oid> = idx_by_off.iter().map(|(_, o, _)| *o).collect();
+
+        let pack_path = idx_path.with_extension("pack");
+        let fast_decoded = fs::read(&pack_path)
+            .ok()
+            .map(|pack_bytes| arks_pack::DecodedPack::decode(&pack_bytes, format));
+
+        match fast_decoded {
+            Some(Ok(decoded)) => {
+                if decoded.checksum != index.pack_checksum
+                    || decoded.objects.len() != idx_by_off.len()
+                {
+                    eprintln!(
+                        "error: packfile {} checksum or entry count disagrees with index",
+                        shown(&pack_path)
+                    );
+                    errors |= 1;
+                }
+                present.reserve(decoded.objects.len());
+                kinds.reserve(decoded.objects.len());
+                let mut pack_corrupt: HashSet<Oid> = HashSet::new();
+                for (resolved, &(idx_off, idx_oid, idx_crc)) in
+                    decoded.objects.iter().zip(idx_by_off.iter())
+                {
+                    if resolved.offset != idx_off
+                        || resolved.oid != idx_oid
+                        || resolved.crc32 != idx_crc
+                    {
+                        eprintln!(
+                            "error: {}: pack index mismatch in {}",
+                            idx_oid.to_hex(),
+                            shown(&pack_path)
+                        );
+                        errors |= 1;
+                        corrupt.insert(idx_oid);
+                        pack_corrupt.insert(idx_oid);
+                        continue;
+                    }
+                    let oid = resolved.oid;
+                    let kind = resolved.object.kind;
+                    if kind != ObjectKind::Blob {
+                        let ch = extract_children(&resolved.object, oid_kind);
+                        for &(c, ty) in &ch {
+                            expected.entry(c).or_insert(ty);
+                        }
+                        if !ch.is_empty() {
+                            refs_map.entry(oid).or_insert(ch);
+                        }
+                        if !connectivity_only {
+                            if show_root
+                                && kind == ObjectKind::Commit
+                                && Commit::decode(&resolved.object.payload)
+                                    .is_ok_and(|c| c.parents.is_empty())
+                            {
+                                root_commits.insert(oid);
+                            }
+                            if show_tags && kind == ObjectKind::Tag {
+                                if let (Some(t), ty, name) = tag_header(&resolved.object.payload) {
+                                    tag_lines.insert(
+                                        oid,
+                                        format!(
+                                            "tagged {ty} {} ({name}) in {}\n",
+                                            t.to_hex(),
+                                            oid.to_hex()
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    present.insert(oid);
+                    kinds.insert(oid, kind);
+                }
+                // Drop `decoded` before moving to the next pack to keep peak RSS bounded.
+                drop(decoded);
+
+                if !connectivity_only && (verbose || show_root || show_tags) {
+                    for &oid in &by_name {
+                        if pack_corrupt.contains(&oid) {
+                            continue;
+                        }
+                        if verbose {
+                            if let Some(k) = kinds.get(&oid) {
+                                eprintln!("Checking {} {}", k.as_str(), oid.to_hex());
+                            }
+                        }
+                        if show_root && root_commits.contains(&oid) {
+                            out.push_str(&format!("root {}\n", oid.to_hex()));
+                        }
+                        if show_tags {
+                            if let Some(line) = tag_lines.get(&oid) {
+                                out.push_str(line);
+                            }
+                        }
+                    }
+                }
+            }
+            Some(Err(err)) => {
+                // Corrupt pack or thin pack needing external REF_DELTA: report corruption
+                // unless resolved via the store fallback path.
+                let is_external = matches!(err, arks_pack::PackError::DeltaBaseMissing);
+                if !is_external {
+                    eprintln!("error: packfile {}: {err}", shown(&pack_path));
+                    errors |= 1;
+                }
+                for &oid in &by_name {
+                    let Ok(obj) = repo.store().get_shared(&oid) else {
+                        corrupt.insert(oid);
+                        continue;
+                    };
+                    let ch = extract_children(&obj, oid_kind);
+                    for &(c, ty) in &ch {
+                        expected.entry(c).or_insert(ty);
+                    }
+                    if !ch.is_empty() {
+                        refs_map.entry(oid).or_insert(ch);
+                    }
+                    if !connectivity_only {
+                        match obj.oid(format) {
+                            Ok(got) if got == oid => {}
+                            Ok(got) => {
+                                eprintln!(
+                                    "error: {}: hash-path mismatch, found at: {}",
+                                    got.to_hex(),
+                                    shown(&pack_path)
+                                );
+                                errors |= 1;
+                                corrupt.insert(oid);
+                                continue;
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "error: {}: object corrupt or missing: {e}",
+                                    oid.to_hex()
+                                );
+                                errors |= 1;
+                                corrupt.insert(oid);
+                                continue;
+                            }
+                        }
+                        if verbose {
+                            eprintln!("Checking {} {}", obj.kind.as_str(), oid.to_hex());
+                        }
+                        match obj.kind {
+                            ObjectKind::Commit if show_root => {
+                                if Commit::decode(&obj.payload).is_ok_and(|c| c.parents.is_empty())
+                                {
+                                    out.push_str(&format!("root {}\n", oid.to_hex()));
+                                }
+                            }
+                            ObjectKind::Tag if show_tags => {
+                                if let (Some(t), ty, name) = tag_header(&obj.payload) {
+                                    out.push_str(&format!(
+                                        "tagged {ty} {} ({name}) in {}\n",
+                                        t.to_hex(),
+                                        oid.to_hex()
+                                    ));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    present.insert(oid);
+                    kinds.insert(oid, obj.kind);
+                }
+            }
+            None => {
+                eprintln!("error: missing packfile for {}", shown(idx_path));
+                errors |= 1;
+                for &oid in &by_name {
+                    corrupt.insert(oid);
+                }
+            }
+        }
+        pack_orders.push((by_name, by_offset));
+    }
+
     // Observed lookup sequence of the scan: each loose object (scan order),
     // then each packed object (offset order), every one followed by the
     // objects it names.
     let mut table = ObjectTable::default();
-    for o in loose
-        .iter()
-        .map(|(o, _)| o)
-        .chain(packs.iter().flat_map(|(_, _, by_offset)| by_offset.iter()))
-    {
-        table.look(*o);
-        for (c, _) in children(o) {
-            table.look(c);
-        }
-    }
-    let copies = loose.iter().map(|(o, p)| (*o, Some(p.clone()))).chain(
-        packs
+    for o in loose.iter().map(|(o, _)| o).chain(
+        pack_orders
             .iter()
-            .flat_map(|(_, oids, _)| oids.iter().map(|o| (*o, None))),
-    );
-    for (oid, path) in copies {
-        for (c, ty) in children(&oid) {
-            expected.entry(c).or_insert(ty);
-        }
-        let obj = match repo.get_object(&oid) {
-            Ok(o) => o,
-            Err(_) => {
-                corrupt.insert(oid);
-                continue;
-            }
-        };
-        if !connectivity_only {
-            match obj.oid(format) {
-                Ok(got) if got == oid => {}
-                Ok(got) => {
-                    let at = path.as_deref().map(shown).unwrap_or_default();
-                    eprintln!(
-                        "error: {}: hash-path mismatch, found at: {at}",
-                        got.to_hex()
-                    );
-                    errors |= 1;
-                    corrupt.insert(oid);
-                    continue;
-                }
-                Err(e) => {
-                    eprintln!("error: {}: object corrupt or missing: {e}", oid.to_hex());
-                    errors |= 1;
-                    corrupt.insert(oid);
-                    continue;
-                }
-            }
-            if verbose {
-                eprintln!("Checking {} {}", obj.kind.as_str(), oid.to_hex());
-            }
-            match obj.kind {
-                ObjectKind::Commit if show_root => {
-                    if Commit::decode(&obj.payload).is_ok_and(|c| c.parents.is_empty()) {
-                        out.push_str(&format!("root {}\n", oid.to_hex()));
-                    }
-                }
-                ObjectKind::Tag if show_tags => {
-                    if let (Some(t), ty, name) = tag_header(&obj.payload) {
-                        out.push_str(&format!(
-                            "tagged {ty} {} ({name}) in {}\n",
-                            t.to_hex(),
-                            oid.to_hex()
-                        ));
-                    }
-                }
-                _ => {}
+            .flat_map(|(_, by_offset)| by_offset.iter()),
+    ) {
+        table.look(*o);
+        if let Some(ch) = refs_map.get(o) {
+            for &(c, _) in ch {
+                table.look(c);
             }
         }
-        present.insert(oid);
-        kinds.insert(oid, obj.kind);
     }
 
     // Phase 2: connectivity from the head nodes.
@@ -357,7 +683,7 @@ pub fn cmd_fsck(args: &[String]) -> CliResult<()> {
     for o in &roots {
         table.look(*o);
     }
-    let mut reachable: HashSet<Oid> = HashSet::new();
+    let mut reachable: HashSet<Oid> = HashSet::with_capacity(present.len());
     let mut missing: HashMap<Oid, &'static str> = HashMap::new();
     let mut stack: Vec<(Oid, Option<&'static str>)> = roots.iter().map(|o| (*o, None)).collect();
     while let Some((oid, want)) = stack.pop() {
@@ -371,11 +697,13 @@ pub fn cmd_fsck(args: &[String]) -> CliResult<()> {
         }
         // The walk looks up the entries of each tree it reaches.
         let is_tree = kinds.get(&oid) == Some(&ObjectKind::Tree);
-        for (c, ty) in children(&oid) {
-            if is_tree {
-                table.look(c);
+        if let Some(ch) = refs_map.get(&oid) {
+            for &(c, ty) in ch {
+                if is_tree {
+                    table.look(c);
+                }
+                stack.push((c, Some(ty)));
             }
-            stack.push((c, Some(ty)));
         }
     }
     let unreachable: Vec<Oid> = present
@@ -386,9 +714,11 @@ pub fn cmd_fsck(args: &[String]) -> CliResult<()> {
     let unreachable_set: HashSet<Oid> = unreachable.iter().copied().collect();
     let mut referenced: HashSet<Oid> = HashSet::new();
     for o in &unreachable {
-        for (c, _) in children(o) {
-            if unreachable_set.contains(&c) {
-                referenced.insert(c);
+        if let Some(ch) = refs_map.get(o) {
+            for &(c, _) in ch {
+                if unreachable_set.contains(&c) {
+                    referenced.insert(c);
+                }
             }
         }
     }

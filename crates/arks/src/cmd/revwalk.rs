@@ -884,18 +884,26 @@ pub fn count_commits_fast(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliRes
         }
     }
 
-    let mut seen: HashSet<Oid> = HashSet::new();
+    let mut seen: HashSet<Oid> = HashSet::with_capacity(1024);
     let mut count = 0usize;
     let mut inc_stack: Vec<Oid> = tips.include.clone();
+    let has_hidden = !hidden.is_empty();
     while let Some(oid) = inc_stack.pop() {
-        if hidden.contains(&oid) || !seen.insert(oid) {
+        if (has_hidden && hidden.contains(&oid)) || !seen.insert(oid) {
             continue;
         }
         count += 1;
         get_parents_into(&oid, o.first_parent, &mut parents_buf)?;
-        for &p in &parents_buf {
-            if !hidden.contains(&p) && !seen.contains(&p) {
+        if parents_buf.len() == 1 {
+            let p = parents_buf[0];
+            if !has_hidden || !hidden.contains(&p) {
                 inc_stack.push(p);
+            }
+        } else {
+            for &p in &parents_buf {
+                if (!has_hidden || !hidden.contains(&p)) && !seen.contains(&p) {
+                    inc_stack.push(p);
+                }
             }
         }
     }

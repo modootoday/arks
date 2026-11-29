@@ -700,7 +700,11 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
             .filter(|p| p.1)
             .flat_map(|p| p.2.iter().copied())
             .collect();
-        let in_any_pack: HashSet<Oid> = packs.iter().flat_map(|p| p.2.iter().copied()).collect();
+        let in_any_pack: HashSet<Oid> = if o.all {
+            HashSet::new()
+        } else {
+            packs.iter().flat_map(|p| p.2.iter().copied()).collect()
+        };
         // Objects for the new pack in chronological commit/tree walk order (delta locality).
         let mut want: Vec<(Oid, u32)> = Vec::new();
         let mut chosen: HashSet<Oid> = HashSet::new();

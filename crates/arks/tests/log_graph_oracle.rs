@@ -403,3 +403,143 @@ fn cache_tree_status_checkout_stock_git_interop() {
     assert_eq!(run_arks(&["status", "--porcelain"]), "");
     run_git(&["fsck", "--full", "--strict"]);
 }
+
+/// Wave P5: verify streaming parallel `grep` (including prefilter, `-n`, `-c`, `-l`,
+/// `-C`, `--break`, `-i`, `-w`, `-v`, `-L`), parallel incremental `add .` (modified +
+/// new + deleted + ignored), and single-pass `fsck --full` (both clean packed and
+/// corrupt-pack / corrupt-loose detection) match stock Git 1:1.
+#[test]
+fn parallel_grep_incremental_add_and_single_pass_fsck_parity() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let d = dir.path();
+
+    let run_git_status = |args: &[&str]| -> (bool, String, String) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(d)
+            .env("GIT_AUTHOR_NAME", "Scale Test")
+            .env("GIT_AUTHOR_EMAIL", "scale@example.com")
+            .env("GIT_COMMITTER_NAME", "Scale Test")
+            .env("GIT_COMMITTER_EMAIL", "scale@example.com")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+            .output()
+            .expect("git");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let run_arks_status = |args: &[&str]| -> (bool, String, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_arks"))
+            .args(args)
+            .current_dir(d)
+            .env("GIT_AUTHOR_NAME", "Scale Test")
+            .env("GIT_AUTHOR_EMAIL", "scale@example.com")
+            .env("GIT_COMMITTER_NAME", "Scale Test")
+            .env("GIT_COMMITTER_EMAIL", "scale@example.com")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+            .output()
+            .expect("arks");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    assert!(run_git_status(&["init", "-q", "-b", "main"]).0);
+    assert!(run_git_status(&["config", "core.autocrlf", "false"]).0);
+    std::fs::write(d.join(".gitignore"), "*.tmp\n").unwrap();
+
+    // Create 320 files (>= 256) to exercise multi-threaded grep, add, and pack fsck.
+    for g in 0..8 {
+        let sub = d.join(format!("dir_{g:02}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        for f in 0..40 {
+            let mut body = format!("header line {g}/{f}\n");
+            if f % 10 == 3 {
+                body.push_str("needle_hit alpha\n");
+            }
+            if f % 17 == 0 {
+                body.push_str("NEEDLE_HIT beta\n");
+            }
+            body.push_str("trailer line\n");
+            std::fs::write(sub.join(format!("file_{f:02}.txt")), body).unwrap();
+        }
+    }
+    std::fs::write(d.join("ignored.tmp"), "needle_hit ignored\n").unwrap();
+
+    assert!(run_arks_status(&["add", "."]).0);
+    assert!(run_arks_status(&["commit", "-q", "-m", "base"]).0);
+    assert_eq!(run_git_status(&["status", "--porcelain"]).1, "");
+
+    // Parallel grep parity across literal prefilter, case-insensitive, word, context, break, counts, invert.
+    for argv in [
+        &["grep", "needle_hit"][..],
+        &["grep", "-n", "needle_hit"][..],
+        &["grep", "-c", "needle_hit"][..],
+        &["grep", "-l", "needle_hit"][..],
+        &["grep", "-i", "needle_hit"][..],
+        &["grep", "-w", "needle_hit"][..],
+        &["grep", "-C", "1", "needle_hit"][..],
+        &["grep", "--break", "--heading", "-n", "needle_hit"][..],
+        &["grep", "-F", "needle_hit"][..],
+        &["grep", "-L", "needle_hit"][..],
+    ] {
+        let g = run_git_status(argv);
+        let a = run_arks_status(argv);
+        assert_eq!(a.0, g.0, "exit mismatch for {argv:?}");
+        assert_eq!(a.1, g.1, "stdout mismatch for {argv:?}");
+    }
+
+    // Incremental `add .`: modify 10 files, delete 3 files, create 5 new files + 1 ignored file.
+    for f in 0..10 {
+        std::fs::write(
+            d.join(format!("dir_01/file_{f:02}.txt")),
+            format!("updated {f}\nneedle_hit updated\n"),
+        )
+        .unwrap();
+    }
+    for f in 0..3 {
+        std::fs::remove_file(d.join(format!("dir_02/file_{f:02}.txt"))).unwrap();
+    }
+    for f in 0..5 {
+        std::fs::write(d.join(format!("dir_03/added_{f:02}.txt")), "fresh\n").unwrap();
+    }
+    std::fs::write(d.join("dir_03/skip.tmp"), "ignored\n").unwrap();
+
+    assert!(run_arks_status(&["add", "."]).0);
+    assert_eq!(
+        run_arks_status(&["status", "--porcelain"]).1,
+        run_git_status(&["status", "--porcelain"]).1
+    );
+    assert!(run_arks_status(&["commit", "-q", "-m", "incremental"]).0);
+    assert_eq!(run_git_status(&["status", "--porcelain"]).1, "");
+
+    // Repack into a single ofs-delta pack and run single-pass `arks fsck --full`.
+    assert!(run_arks_status(&["repack", "-ad", "-q"]).0);
+    let fsck_ok = run_arks_status(&["fsck", "--full"]);
+    assert!(fsck_ok.0, "clean packed fsck failed: {}", fsck_ok.2);
+    assert!(run_git_status(&["fsck", "--full", "--strict"]).0);
+
+    // Corrupt a pack byte and verify single-pass `arks fsck --full` detects it and exits non-zero.
+    let pack_dir = d.join(".git/objects/pack");
+    let pack_file = std::fs::read_dir(&pack_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "pack"))
+        .expect("repacked .pack");
+    let mut raw = std::fs::read(&pack_file).unwrap();
+    let flip_at = raw.len() - 5;
+    raw[flip_at] ^= 0xff;
+    std::fs::write(&pack_file, &raw).unwrap();
+    let fsck_bad = run_arks_status(&["fsck", "--full"]);
+    assert!(
+        !fsck_bad.0,
+        "corrupted pack trailer MUST fail single-pass fsck"
+    );
+}

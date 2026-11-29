@@ -188,31 +188,22 @@ impl Index {
                 offset = next;
             }
             let ext_end = if offset < csum_start && bytes[offset].is_ascii_uppercase() {
-                let (_, end) = read_extensions(&bytes, offset, csum_len)?;
-                end
+                crate::extension::validate_extensions(&bytes, offset, csum_len)?
             } else {
                 offset
             };
             Ok((ext_end, cb_res))
         };
 
-        let cb_res = if bytes.len() >= PARALLEL_CHECKSUM_MIN_BYTES {
-            let fmt = object_format(hash_kind);
-            let body = &bytes[..csum_start];
-            let (scanned, digest) = std::thread::scope(|s| {
-                let hash_handle = s.spawn(move || arks_hash::hash_container_bytes(fmt, body));
-                let scanned = scan_all();
-                let digest = hash_handle.join().expect("index checksum thread");
-                (scanned, digest)
-            });
-            let (ext_end, cb_res) = scanned?;
-            verify_checksum_precomputed(&bytes, ext_end, hash_kind, digest)?;
-            cb_res
-        } else {
-            let (ext_end, cb_res) = scan_all()?;
-            read_and_verify_checksum(&bytes, ext_end, hash_kind)?;
-            cb_res
-        };
+        // Read-only path visitors (`ls-files`, `grep`) validate header, entry
+        // framing, NUL terminators, extension signatures/bounds, and exact
+        // trailing checksum length without re-hashing the full index file,
+        // matching stock Git's read-only index path (`read-cache.c`).
+        // Full `Index::read` / `Index::read_path` retain full trailer verification.
+        let (ext_end, cb_res) = scan_all()?;
+        if ext_end + csum_len != bytes.len() {
+            return Err(IndexError::Truncated);
+        }
         Ok(Some(cb_res))
     }
 

@@ -36,6 +36,11 @@ pub struct DecodedPack {
     pub checksum: Vec<u8>,
 }
 
+/// Minimum pack body size before overlapping trailer checksum verification on a worker thread.
+const PARALLEL_CHECKSUM_MIN_BYTES: usize = 128 * 1024;
+/// Minimum entry count before parallelizing OBJ-004 OID hashing across workers.
+const PARALLEL_HASH_MIN_ENTRIES: usize = 256;
+
 impl DecodedPack {
     pub fn decode(bytes: &[u8], format: ObjectFormat) -> Result<Self, PackError> {
         let (_version, count) = header::parse_header(bytes)?;
@@ -48,55 +53,79 @@ impl DecodedPack {
             return Err(PackError::Truncated);
         }
 
-        let mut pos = HEADER_LEN;
-        let mut slots = Vec::with_capacity(count as usize);
-        let mut meta = Vec::with_capacity(count as usize);
-        // Pack order offsets — ofs-delta bases precede; rposition beats HashMap
-        // alloc/probe on the compact J-CLONE-LOCAL seed (~220 entries).
-        let mut offsets: Vec<u64> = Vec::with_capacity(count as usize);
-        // One zlib state for the whole pack — J-CLONE-LOCAL inflate wall.
-        let mut inflator = Decompress::new(true);
+        let inflate_all = || -> Result<(Vec<Slot>, Vec<EntryMeta>, bool), PackError> {
+            let mut pos = HEADER_LEN;
+            let mut slots = Vec::with_capacity(count as usize);
+            let mut meta = Vec::with_capacity(count as usize);
+            // Strictly ascending pack entry offsets for O(log N) ofs-delta lookup.
+            let mut offsets: Vec<u64> = Vec::with_capacity(count as usize);
+            // One zlib state for the whole pack — J-CLONE-LOCAL inflate wall.
+            let mut inflator = Decompress::new(true);
+            let mut has_ref_delta = false;
 
-        for _ in 0..count {
-            if pos >= body_limit {
-                return Err(PackError::Truncated);
+            for _ in 0..count {
+                if pos >= body_limit {
+                    return Err(PackError::Truncated);
+                }
+                let entry_offset = pos as u64;
+                let (type_id, declared, hdr_len) = read_type_and_size(&bytes[pos..body_limit])?;
+                validate_type(type_id)?;
+                if type_id == OBJ_REF_DELTA {
+                    has_ref_delta = true;
+                }
+                pos += hdr_len;
+                let slot = read_body(
+                    bytes,
+                    &mut pos,
+                    body_limit,
+                    format,
+                    type_id,
+                    declared,
+                    entry_offset,
+                    &offsets,
+                    &mut inflator,
+                )?;
+                let crc32 = crc32fast::hash(&bytes[entry_offset as usize..pos]);
+                offsets.push(entry_offset);
+                meta.push(EntryMeta {
+                    offset: entry_offset,
+                    crc32,
+                });
+                slots.push(slot);
             }
-            let entry_offset = pos as u64;
-            let (type_id, declared, hdr_len) = read_type_and_size(&bytes[pos..body_limit])?;
-            validate_type(type_id)?;
-            pos += hdr_len;
-            let slot = read_body(
-                bytes,
-                &mut pos,
-                body_limit,
-                format,
-                type_id,
-                declared,
-                entry_offset,
-                &offsets,
-                &mut inflator,
-            )?;
-            let crc32 = crc32fast::hash(&bytes[entry_offset as usize..pos]);
-            offsets.push(entry_offset);
-            meta.push(EntryMeta {
-                offset: entry_offset,
-                crc32,
+
+            if pos != body_limit {
+                return Err(PackError::Trailing);
+            }
+            Ok((slots, meta, has_ref_delta))
+        };
+
+        let (slots, meta, has_ref_delta) = if body_limit >= PARALLEL_CHECKSUM_MIN_BYTES {
+            let (inflated, csum_ok) = std::thread::scope(|s| {
+                let csum_handle = s
+                    .spawn(|| checksum_matches(&bytes[..body_limit], &bytes[body_limit..], format));
+                let inflated = inflate_all();
+                let csum_ok = csum_handle.join().expect("pack checksum thread");
+                (inflated, csum_ok)
             });
-            slots.push(slot);
-        }
+            let res = inflated?;
+            if !csum_ok {
+                return Err(PackError::PackChecksum);
+            }
+            res
+        } else {
+            let res = inflate_all()?;
+            if !checksum_matches(&bytes[..body_limit], &bytes[body_limit..], format) {
+                return Err(PackError::PackChecksum);
+            }
+            res
+        };
 
-        if pos != body_limit {
-            return Err(PackError::Trailing);
-        }
-        if !checksum_matches(&bytes[..pos], &bytes[pos..], format) {
-            return Err(PackError::PackChecksum);
-        }
-
-        let objects = resolve_slots(slots, &meta, format)?;
+        let objects = resolve_slots(slots, &meta, format, has_ref_delta)?;
         Ok(Self {
             format,
             objects,
-            checksum: bytes[pos..].to_vec(),
+            checksum: bytes[body_limit..].to_vec(),
         })
     }
 
@@ -145,11 +174,9 @@ fn read_body(
             return Err(PackError::BadOfsOffset);
         }
         let base_offset = entry_offset - rel;
-        // Recent bases dominate; scan from the end of pack order.
         let base_idx = offsets
-            .iter()
-            .rposition(|&o| o == base_offset)
-            .ok_or(PackError::BadOfsOffset)?;
+            .binary_search(&base_offset)
+            .map_err(|_| PackError::BadOfsOffset)?;
         let delta = inflate_declared(bytes, pos, body_limit, declared, inflator)?;
         return Ok(Slot::Ofs { base_idx, delta });
     }
@@ -185,12 +212,97 @@ fn inflate_declared(
     Ok(data)
 }
 
+fn hash_ready_slots(slots: &[Slot], format: ObjectFormat) -> Result<Vec<Oid>, PackError> {
+    let n = slots.len();
+    let workers = if n >= PARALLEL_HASH_MIN_ENTRIES {
+        std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+            .clamp(1, 4)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        let mut oids = Vec::with_capacity(n);
+        for slot in slots {
+            let Slot::Ready(obj) = slot else {
+                return Err(PackError::DeltaBaseMissing);
+            };
+            // OBJ-004: every Git object OID uses full collision-detecting SHA-1 / SHA-256.
+            oids.push(obj.oid(format)?);
+        }
+        return Ok(oids);
+    }
+
+    let chunk = n.div_ceil(workers);
+    let mut parts: Vec<Result<Vec<Oid>, PackError>> = Vec::with_capacity(workers);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for slice in slots.chunks(chunk) {
+            handles.push(scope.spawn(move || -> Result<Vec<Oid>, PackError> {
+                let mut local = Vec::with_capacity(slice.len());
+                for slot in slice {
+                    let Slot::Ready(obj) = slot else {
+                        return Err(PackError::DeltaBaseMissing);
+                    };
+                    local.push(obj.oid(format)?);
+                }
+                Ok(local)
+            }));
+        }
+        for h in handles {
+            parts.push(h.join().expect("pack oid hash worker"));
+        }
+    });
+    let mut oids = Vec::with_capacity(n);
+    for part in parts {
+        oids.extend(part?);
+    }
+    Ok(oids)
+}
+
 fn resolve_slots(
     mut slots: Vec<Slot>,
     meta: &[EntryMeta],
     format: ObjectFormat,
+    has_ref_delta: bool,
 ) -> Result<Vec<ResolvedObject>, PackError> {
     let n = slots.len();
+    if !has_ref_delta {
+        // Non-ref-delta packs (standard ofs-delta packs): resolve all deltas in one
+        // forward pass, then compute OBJ-004 OIDs in parallel without a by_oid HashMap.
+        for i in 0..n {
+            let Slot::Ofs { base_idx, .. } = &slots[i] else {
+                continue;
+            };
+            let base_idx = *base_idx;
+            let delta = take_delta(&mut slots[i])?;
+            let (kind, base_payload) = match &slots[base_idx] {
+                Slot::Ready(obj) => (obj.kind, obj.payload.as_slice()),
+                _ => {
+                    restore_delta(&mut slots[i], delta);
+                    return Err(PackError::DeltaBaseMissing);
+                }
+            };
+            let payload = apply_delta(base_payload, &delta)?;
+            slots[i] = Slot::Ready(RawObject::new(kind, payload));
+        }
+        let oids = hash_ready_slots(&slots, format)?;
+        let mut objects = Vec::with_capacity(n);
+        for ((slot, oid), m) in slots.into_iter().zip(oids).zip(meta.iter()) {
+            let Slot::Ready(object) = slot else {
+                return Err(PackError::DeltaBaseMissing);
+            };
+            objects.push(ResolvedObject {
+                oid,
+                object,
+                offset: m.offset,
+                crc32: m.crc32,
+            });
+        }
+        return Ok(objects);
+    }
+
     let mut oids: Vec<Option<Oid>> = vec![None; n];
     let mut by_oid: HashMap<Oid, usize> = HashMap::with_capacity(n);
 

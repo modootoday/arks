@@ -92,6 +92,10 @@ pub struct FilesystemGitStore {
     packs_loaded_fast: AtomicBool,
     /// Per-2-hex-char loose object directory cache for `O(1)` repeated `abbrev_hex`.
     loose_buckets: RwLock<HashMap<[u8; 2], Vec<Oid>>>,
+    /// Presence bitmap for the 256 two-hex-char loose object directories under
+    /// `objects/`, populated by one `read_dir` on first prefix lookup so packed
+    /// repositories skip repeated `ENOENT` `openat` syscalls.
+    loose_dir_mask: RwLock<Option<[bool; 256]>>,
     /// Optional pack+idx bytes waiting for disk (clone overlaps with checkout).
     pending_pack: Option<PendingPackPersist>,
     /// Stores named by `objects/info/alternates`, opened on the first miss.
@@ -115,6 +119,7 @@ impl Clone for FilesystemGitStore {
             packs_loaded: RwLock::new(loaded),
             packs_loaded_fast: AtomicBool::new(loaded),
             loose_buckets: RwLock::new(HashMap::new()),
+            loose_dir_mask: RwLock::new(None),
             // Pending disk bytes stay with the owning store (clone is for readers).
             pending_pack: None,
             alternates: OnceLock::new(),
@@ -141,6 +146,7 @@ impl FilesystemGitStore {
             packs_loaded: RwLock::new(false),
             packs_loaded_fast: AtomicBool::new(false),
             loose_buckets: RwLock::new(HashMap::new()),
+            loose_dir_mask: RwLock::new(None),
             pending_pack: None,
             alternates: OnceLock::new(),
         }
@@ -493,6 +499,56 @@ impl FilesystemGitStore {
         Err(StoreError::NotFound(oid.to_hex()))
     }
 
+    /// Visit an object's `(kind, payload)` without allocating a `Vec<u8>` or
+    /// `Arc<RawObject>` when it is stored as an undeltified pack entry.
+    pub fn visit_object<R>(
+        &self,
+        oid: &Oid,
+        f: impl FnOnce(arks_object::ObjectKind, &[u8]) -> R,
+    ) -> Result<R, StoreError> {
+        if self.has_pack_objects.load(Ordering::Acquire) {
+            let pack = self.pack_objects.read().expect("pack_objects");
+            if let Some(obj) = pack.get(oid) {
+                return Ok(f(obj.kind, &obj.payload));
+            }
+        }
+        if !self.packs_loaded_fast.load(Ordering::Acquire) {
+            self.load_packs_if_needed()?;
+        }
+        let hit = {
+            let readers = self.pack_readers.read().expect("pack_readers");
+            readers
+                .iter()
+                .find_map(|r| r.index().find_offset(oid).map(|off| (Arc::clone(r), off)))
+        };
+        if let Some((reader, offset)) = hit {
+            return reader
+                .visit_at_offset(offset, &|base| self.get_shared(base).ok(), f)
+                .map_err(|e| StoreError::Io(e.to_string()));
+        }
+        if self.has_pack_objects.load(Ordering::Acquire) {
+            let pack = self.pack_objects.read().expect("pack_objects");
+            if let Some(obj) = pack.get(oid) {
+                return Ok(f(obj.kind, &obj.payload));
+            }
+        }
+        match read_loose_hot(&self.objects_dir, oid) {
+            Ok(obj) => return Ok(f(obj.kind, &obj.payload)),
+            Err(e) => match map_read_error(oid, e) {
+                StoreError::NotFound(_) => {}
+                other => return Err(other),
+            },
+        }
+        let mut f_opt = Some(f);
+        for alt in self.alternate_stores() {
+            if let Ok(obj) = alt.get_shared(oid) {
+                let func = f_opt.take().expect("closure once");
+                return Ok(func(obj.kind, &obj.payload));
+            }
+        }
+        Err(StoreError::NotFound(oid.to_hex()))
+    }
+
     /// Collect up to `limit` distinct OIDs matching `prefix_hex` (len >= 2)
     /// across packs (`.idx` binary search), cached loose buckets, and alternates.
     pub fn find_oid_prefix(&self, prefix_hex: &str, limit: usize) -> Vec<Oid> {
@@ -533,27 +589,30 @@ impl FilesystemGitStore {
             }
         }
 
-        // Cached 2-char loose object bucket: each directory is scanned at most once.
-        let cached = {
-            let guard = self.loose_buckets.read().expect("loose_buckets");
-            guard.get(&prefix.bucket).cloned()
-        };
-        let bucket_oids = match cached {
-            Some(list) => list,
-            None => {
-                let list = self.scan_loose_bucket(prefix.bucket);
-                self.loose_buckets
-                    .write()
-                    .expect("loose_buckets")
-                    .insert(prefix.bucket, list.clone());
-                list
-            }
-        };
-        for oid in &bucket_oids {
-            if prefix.matches(oid) && !hits.contains(oid) {
-                hits.push(*oid);
-                if hits.len() >= limit {
-                    return;
+        // Cached 2-char loose object bucket: skip immediately when `objects/` has no
+        // matching fanout directory (avoids 50-256 ENOENT `openat` syscalls on packed repos).
+        if self.loose_dir_exists(prefix.lower[0]) {
+            let cached = {
+                let guard = self.loose_buckets.read().expect("loose_buckets");
+                guard.get(&prefix.bucket).cloned()
+            };
+            let bucket_oids = match cached {
+                Some(list) => list,
+                None => {
+                    let list = self.scan_loose_bucket(prefix.bucket);
+                    self.loose_buckets
+                        .write()
+                        .expect("loose_buckets")
+                        .insert(prefix.bucket, list.clone());
+                    list
+                }
+            };
+            for oid in &bucket_oids {
+                if prefix.matches(oid) && !hits.contains(oid) {
+                    hits.push(*oid);
+                    if hits.len() >= limit {
+                        return;
+                    }
                 }
             }
         }
@@ -564,6 +623,29 @@ impl FilesystemGitStore {
                 return;
             }
         }
+    }
+
+    fn loose_dir_exists(&self, first_byte: u8) -> bool {
+        if let Some(mask) = *self.loose_dir_mask.read().expect("loose_dir_mask") {
+            return mask[first_byte as usize];
+        }
+        let mut mask = [false; 256];
+        if let Ok(rd) = fs::read_dir(&self.objects_dir) {
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                if let Some(s) = name.to_str() {
+                    let b = s.as_bytes();
+                    if b.len() == 2 {
+                        if let (Some(hi), Some(lo)) = (hex_nibble(b[0]), hex_nibble(b[1])) {
+                            mask[((hi << 4) | lo) as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+        let present = mask[first_byte as usize];
+        *self.loose_dir_mask.write().expect("loose_dir_mask") = Some(mask);
+        present
     }
 
     fn scan_loose_bucket(&self, bucket: [u8; 2]) -> Vec<Oid> {
@@ -754,6 +836,14 @@ impl ObjectStore for FilesystemGitStore {
         // Disk is source of truth after write_loose. Skipping overlay insert
         // avoids cloning every blob into RAM on bulk `add` (M17 Pf3-2).
         let oid = write_loose(&self.objects_dir, format, obj)?;
+        if let Some(mask) = self
+            .loose_dir_mask
+            .write()
+            .expect("loose_dir_mask")
+            .as_mut()
+        {
+            mask[oid.as_bytes()[0] as usize] = true;
+        }
         if !self.loose_buckets.read().expect("loose_buckets").is_empty() {
             let key = oid_bucket_key(&oid);
             self.loose_buckets

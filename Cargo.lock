@@ -61,6 +61,7 @@ dependencies = [
 name = "arks-hash"
 version = "1.2.0"
 dependencies = [
+ "ring",
  "sha1collisiondetection",
  "sha2",
  "thiserror",

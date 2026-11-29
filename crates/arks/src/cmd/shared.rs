@@ -128,21 +128,22 @@ pub(crate) fn resolve_rev(repo: &Repository, rev: &str) -> CliResult<Oid> {
 
 /// Fast zero-String-allocation extraction of a commit's first parent OID.
 pub(crate) fn commit_first_parent_fast(repo: &Repository, oid: &Oid) -> CliResult<Option<Oid>> {
-    let obj = repo.store().get_shared(oid)?;
-    if obj.kind != arks_object::ObjectKind::Commit {
-        return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
-    }
-    for line in obj.payload.split(|&b| b == b'\n') {
-        if line.is_empty() || line.starts_with(b"author ") {
-            break;
+    repo.store().visit_object(oid, |kind, payload| {
+        if kind != arks_object::ObjectKind::Commit {
+            return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
         }
-        if let Some(rest) = line.strip_prefix(b"parent ") {
-            let s = std::str::from_utf8(rest)
-                .map_err(|_| CliError::Msg("invalid commit parent utf-8".into()))?;
-            return Ok(Some(Oid::from_hex(s)?));
+        for line in payload.split(|&b| b == b'\n') {
+            if line.is_empty() || line.starts_with(b"author ") {
+                break;
+            }
+            if let Some(rest) = line.strip_prefix(b"parent ") {
+                let s = std::str::from_utf8(rest)
+                    .map_err(|_| CliError::Msg("invalid commit parent utf-8".into()))?;
+                return Ok(Some(Oid::from_hex(s)?));
+            }
         }
-    }
-    Ok(None)
+        Ok(None)
+    })?
 }
 
 /// Fast zero-String-allocation extraction of a commit's parent OID list.
@@ -159,43 +160,45 @@ pub(crate) fn commit_parents_fast_into(
     out: &mut Vec<Oid>,
 ) -> CliResult<()> {
     out.clear();
-    let obj = repo.store().get_shared(oid)?;
-    if obj.kind != arks_object::ObjectKind::Commit {
-        return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
-    }
-    for line in obj.payload.split(|&b| b == b'\n') {
-        if line.is_empty() || line.starts_with(b"author ") {
-            break;
+    repo.store().visit_object(oid, |kind, payload| {
+        if kind != arks_object::ObjectKind::Commit {
+            return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
         }
-        if let Some(rest) = line.strip_prefix(b"parent ") {
-            let s = std::str::from_utf8(rest)
-                .map_err(|_| CliError::Msg("invalid commit parent utf-8".into()))?;
-            out.push(Oid::from_hex(s)?);
+        for line in payload.split(|&b| b == b'\n') {
+            if line.is_empty() || line.starts_with(b"author ") {
+                break;
+            }
+            if let Some(rest) = line.strip_prefix(b"parent ") {
+                let s = std::str::from_utf8(rest)
+                    .map_err(|_| CliError::Msg("invalid commit parent utf-8".into()))?;
+                out.push(Oid::from_hex(s)?);
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })?
 }
 
 /// Fast zero-String-allocation extraction of a commit's root tree OID.
 pub(crate) fn commit_tree_fast(repo: &Repository, oid: &Oid) -> CliResult<Oid> {
-    let obj = repo.store().get_shared(oid)?;
-    if obj.kind != arks_object::ObjectKind::Commit {
-        return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
-    }
-    for line in obj.payload.split(|&b| b == b'\n') {
-        if line.is_empty() {
-            break;
+    repo.store().visit_object(oid, |kind, payload| {
+        if kind != arks_object::ObjectKind::Commit {
+            return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
         }
-        if let Some(rest) = line.strip_prefix(b"tree ") {
-            let s = std::str::from_utf8(rest)
-                .map_err(|_| CliError::Msg("invalid commit tree utf-8".into()))?;
-            return Ok(Oid::from_hex(s)?);
+        for line in payload.split(|&b| b == b'\n') {
+            if line.is_empty() {
+                break;
+            }
+            if let Some(rest) = line.strip_prefix(b"tree ") {
+                let s = std::str::from_utf8(rest)
+                    .map_err(|_| CliError::Msg("invalid commit tree utf-8".into()))?;
+                return Ok(Oid::from_hex(s)?);
+            }
         }
-    }
-    Err(CliError::Msg(format!(
-        "{}: commit missing tree",
-        oid.to_hex()
-    )))
+        Err(CliError::Msg(format!(
+            "{}: commit missing tree",
+            oid.to_hex()
+        )))
+    })?
 }
 
 /// Lightweight commit header parsed without allocating author/committer/message strings.
@@ -206,21 +209,18 @@ pub(crate) struct CommitLite {
     pub committer_ts: i64,
 }
 
-/// Read a commit object once and parse only `tree`, `parent`, and committer timestamp.
-/// Returns the backing `Arc<RawObject>` so callers that keep the commit can decode the
-/// full `Commit` without a second object-store lookup.
-pub(crate) fn read_commit_lite(
-    repo: &Repository,
+fn parse_commit_lite(
     oid: &Oid,
-) -> CliResult<(CommitLite, std::sync::Arc<arks_object::RawObject>)> {
-    let obj = repo.store().get_shared(oid)?;
-    if obj.kind != arks_object::ObjectKind::Commit {
+    kind: arks_object::ObjectKind,
+    payload: &[u8],
+) -> CliResult<CommitLite> {
+    if kind != arks_object::ObjectKind::Commit {
         return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
     }
     let mut tree: Option<Oid> = None;
     let mut parents = Vec::new();
     let mut committer_ts: i64 = 0;
-    for line in obj.payload.split(|&b| b == b'\n') {
+    for line in payload.split(|&b| b == b'\n') {
         if line.is_empty() {
             break;
         }
@@ -249,14 +249,29 @@ pub(crate) fn read_commit_lite(
     }
     let tree =
         tree.ok_or_else(|| CliError::Msg(format!("{}: commit missing tree", oid.to_hex())))?;
-    Ok((
-        CommitLite {
-            tree,
-            parents,
-            committer_ts,
-        },
-        obj,
-    ))
+    Ok(CommitLite {
+        tree,
+        parents,
+        committer_ts,
+    })
+}
+
+/// Zero-payload-allocation commit header parse for pass-through walks (e.g. `blame`).
+pub(crate) fn read_commit_lite_only(repo: &Repository, oid: &Oid) -> CliResult<CommitLite> {
+    repo.store()
+        .visit_object(oid, |kind, payload| parse_commit_lite(oid, kind, payload))?
+}
+
+/// Read a commit object once and parse only `tree`, `parent`, and committer timestamp.
+/// Returns the backing `Arc<RawObject>` so callers that keep the commit can decode the
+/// full `Commit` without a second object-store lookup.
+pub(crate) fn read_commit_lite(
+    repo: &Repository,
+    oid: &Oid,
+) -> CliResult<(CommitLite, std::sync::Arc<arks_object::RawObject>)> {
+    let obj = repo.store().get_shared(oid)?;
+    let lite = parse_commit_lite(oid, obj.kind, &obj.payload)?;
+    Ok((lite, obj))
 }
 
 /// Peel target for `^{<type>}` and tree-ish contexts.

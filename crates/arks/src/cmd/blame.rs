@@ -117,6 +117,7 @@ struct Engine<'a> {
     origins: Vec<Origin>,
     by_key: HashMap<(Oid, String), usize>,
     commits: HashMap<Oid, Commit>,
+    lites: HashMap<Oid, crate::cmd::shared::CommitLite>,
     fake: Option<Oid>,
     line_opts: LineOpts,
     move_score: Option<usize>,
@@ -159,12 +160,28 @@ impl<'a> Engine<'a> {
         Ok(&self.commits[&oid])
     }
 
+    fn commit_lite(&mut self, oid: Oid) -> CliResult<&crate::cmd::shared::CommitLite> {
+        if !self.lites.contains_key(&oid) {
+            let lite = if let Some(c) = self.commits.get(&oid) {
+                crate::cmd::shared::CommitLite {
+                    tree: c.tree,
+                    parents: c.parents.clone(),
+                    committer_ts: c.committer.timestamp,
+                }
+            } else {
+                crate::cmd::shared::read_commit_lite_only(self.repo, &oid)?
+            };
+            self.lites.insert(oid, lite);
+        }
+        Ok(&self.lites[&oid])
+    }
+
     fn date(&mut self, oid: Oid) -> CliResult<i64> {
-        Ok(self.commit(oid)?.committer.timestamp)
+        Ok(self.commit_lite(oid)?.committer_ts)
     }
 
     fn blob_in(&mut self, commit: Oid, path: &str) -> CliResult<Option<Oid>> {
-        let tree = self.commit(commit)?.tree;
+        let tree = self.commit_lite(commit)?.tree;
         Ok(
             crate::cmd::shared::tree_entry_mode_at(self.repo, &tree, path)
                 .filter(|(m, _)| !m.is_tree() && *m != arks_object::TreeMode::Gitlink)
@@ -218,7 +235,7 @@ impl<'a> Engine<'a> {
         } else if let Some(g) = self.grafts.get(&c) {
             g.clone()
         } else {
-            self.commit(c)?.parents.clone()
+            self.commit_lite(c)?.parents.clone()
         };
         if self.first_parent {
             v.truncate(1);
@@ -235,8 +252,8 @@ impl<'a> Engine<'a> {
             return Ok(None);
         }
         // Whole-file rename: the most similar file deleted by `child`.
-        let ptree = self.commit(parent)?.tree;
-        let ctree = self.commit(child)?.tree;
+        let ptree = self.commit_lite(parent)?.tree;
+        let ctree = self.commit_lite(child)?.tree;
         let pf = crate::cmd::diffcore::flat_tree(self.repo, &ptree)?;
         let cf = crate::cmd::diffcore::flat_tree(self.repo, &ctree)?;
         let Some((_, dst_oid)) = cf.get(path) else {
@@ -278,7 +295,7 @@ impl<'a> Engine<'a> {
                 return Ok(true);
             }
         }
-        Ok(self.commit(c)?.parents.is_empty() && !self.show_root)
+        Ok(self.commit_lite(c)?.parents.is_empty() && !self.show_root)
     }
 
     /// Diff `parent` against `target` and hand unchanged parts of `entries`
@@ -553,7 +570,7 @@ impl<'a> Engine<'a> {
         let parents = self.scapegoats(c)?;
         let target_blob = self.origins[target].blob;
         let target_tree = if Some(c) != self.fake {
-            Some(self.commit(c)?.tree)
+            Some(self.commit_lite(c)?.tree)
         } else {
             None
         };
@@ -562,7 +579,7 @@ impl<'a> Engine<'a> {
             let mut prefound_parent_origin: Option<usize> = None;
             if let Some(tb) = target_blob {
                 if let Some(tt) = target_tree {
-                    let pt = self.commit(*p)?.tree;
+                    let pt = self.commit_lite(*p)?.tree;
                     match crate::cmd::shared::compare_path_in_trees(
                         self.repo, &tt, &pt, &path, false,
                     ) {
@@ -651,13 +668,13 @@ impl<'a> Engine<'a> {
             let ctree = if Some(c) == self.fake {
                 None
             } else {
-                Some(self.commit(c)?.tree)
+                Some(self.commit_lite(c)?.tree)
             };
             for (i, p) in parents.iter().enumerate() {
                 if entries.is_empty() {
                     break;
                 }
-                let ptree = self.commit(*p)?.tree;
+                let ptree = self.commit_lite(*p)?.tree;
                 let pf = crate::cmd::diffcore::flat_tree(self.repo, &ptree)?;
                 let cf = match ctree {
                     Some(t) => crate::cmd::diffcore::flat_tree(self.repo, &t)?,
@@ -1017,6 +1034,7 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
         origins: Vec::new(),
         by_key: HashMap::new(),
         commits: HashMap::new(),
+        lites: HashMap::new(),
         fake: None,
         line_opts: LineOpts {
             algo: if minimal { Algo::Minimal } else { Algo::Myers },
@@ -1195,8 +1213,7 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
             timezone: "+0000".into(),
         };
         let tree = parent
-            .and_then(|h| read_commit(&repo, &h).ok())
-            .map(|c| c.tree)
+            .and_then(|h| crate::cmd::shared::commit_tree_fast(&repo, &h).ok())
             .unwrap_or(fake);
         eng.commits.insert(
             fake,
@@ -1312,7 +1329,7 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
                     let hex = oc.to_hex();
                     writeln!(out, "{hex} {} {} {}", e.s_lno + 1, e.lno + 1, e.num)?;
                     if emitted_info.insert(oc) {
-                        write_info(&mut out, &eng, oc, &mailmap)?;
+                        write_info(&mut out, &mut eng, oc, &mailmap)?;
                     }
                     write_filename_info(&mut out, &eng, e.origin)?;
                 }
@@ -1368,7 +1385,7 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
                 }
                 let first = seen.insert(oc);
                 if st.line_porcelain || (k == 0 && first) {
-                    write_info(&mut out, &eng, oc, &mailmap)?;
+                    write_info(&mut out, &mut eng, oc, &mailmap)?;
                     write_filename_info(&mut out, &eng, e.origin)?;
                 } else if k == 0 && eng.multi_path.contains(&oc) {
                     write_filename_info(&mut out, &eng, e.origin)?;
@@ -1607,12 +1624,13 @@ fn write_stats(out: &mut impl Write, eng: &Engine<'_>) -> CliResult<()> {
 
 fn write_info(
     out: &mut impl Write,
-    eng: &Engine<'_>,
+    eng: &mut Engine<'_>,
     oc: Oid,
     mailmap: &crate::cmd::mailmap::Mailmap,
 ) -> CliResult<()> {
-    let c = &eng.commits[&oc];
     let fake = Some(oc) == eng.fake;
+    let is_boundary = eng.boundary.contains(&oc);
+    let c = eng.commit(oc)?;
     let map = |s: &Signature| -> (String, String) {
         if fake {
             (s.name.clone(), s.email.clone())
@@ -1631,7 +1649,7 @@ fn write_info(
     writeln!(out, "committer-time {}", c.committer.timestamp)?;
     writeln!(out, "committer-tz {}", c.committer.timezone)?;
     writeln!(out, "summary {}", subject_line(&c.message))?;
-    if eng.boundary.contains(&oc) {
+    if is_boundary {
         writeln!(out, "boundary")?;
     }
     Ok(())
