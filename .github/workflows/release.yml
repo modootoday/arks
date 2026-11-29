@@ -69,7 +69,7 @@ jobs:
           - { os: windows-2025, target: x86_64-pc-windows-msvc, musl: false }
           - { os: macos-15, target: aarch64-apple-darwin, musl: false }
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install musl-tools (static Linux musl build)
         if: matrix.musl
@@ -137,7 +137,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install stable Rust (for CycloneDX SBOM metadata)
         uses: dtolnay/rust-toolchain@stable
@@ -171,7 +171,7 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           bash scripts/release-channel-readiness.sh | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
           package-manager-cache: false
@@ -266,7 +266,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install stable Rust (for CycloneDX SBOM metadata)
         uses: dtolnay/rust-toolchain@stable
@@ -307,7 +307,7 @@ jobs:
           ruby -c artifacts/arks.rb
 
       - name: Generate build provenance attestations
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             artifacts/arks-*.tar.gz
@@ -343,7 +343,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download Linux x86_64 and arm64 dist artifacts
         uses: actions/download-artifact@v8
@@ -366,13 +366,13 @@ jobs:
           rm -rf "$CTX/extract"
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -380,7 +380,7 @@ jobs:
 
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/modootoday/arks
           flavor: |
@@ -392,7 +392,7 @@ jobs:
 
       - name: Build and push multi-arch container image
         id: push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ${{ runner.temp }}/ghcr-ctx
           file: deploy/Dockerfile.release
@@ -404,7 +404,7 @@ jobs:
             ARKS_VERSION=${{ github.ref_name }}
 
       - name: Attest container image provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-name: ghcr.io/modootoday/arks
           subject-digest: ${{ steps.push.outputs.digest }}
@@ -421,7 +421,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
@@ -461,7 +461,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download dist artifacts
         uses: actions/download-artifact@v8
@@ -470,7 +470,7 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
           package-manager-cache: false
@@ -505,7 +505,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download dist artifacts
         uses: actions/download-artifact@v8
@@ -551,7 +551,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download dist artifacts
         uses: actions/download-artifact@v8

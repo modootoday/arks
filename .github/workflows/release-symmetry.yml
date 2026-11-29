@@ -39,7 +39,7 @@ jobs:
     name: pin DoD symmetry (clean-room 2.39.5)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Build clean-room image
         run: docker compose -f verify/docker-compose.yml build toolchain
@@ -81,7 +81,7 @@ jobs:
     name: latest git/gh inventory continuity
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Show oracle versions
         shell: bash
