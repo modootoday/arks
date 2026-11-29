@@ -261,20 +261,19 @@ pub fn cmd_reflog(args: &[String]) -> CliResult<()> {
         n => n.strip_prefix("refs/heads/").unwrap_or(n).to_string(),
     };
     let entries = crate::reflog::read_entries(&repo, &name);
-    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
+    let mut abbrev_cache: std::collections::HashMap<arks_oid::Oid, String> =
+        std::collections::HashMap::new();
+    use std::io::Write as _;
     for (idx, (_, new, msg)) in entries.iter().rev().enumerate() {
         if max.is_some_and(|m| idx >= m) {
             break;
         }
-        std::io::Write::write_all(
-            &mut out,
-            format!(
-                "{} {shown}@{{{idx}}}: {msg}\n",
-                crate::cmd::shared::abbrev_hex(&repo, new, 7)
-            )
-            .as_bytes(),
-        )?;
+        let abbrev = abbrev_cache
+            .entry(*new)
+            .or_insert_with(|| crate::cmd::shared::abbrev_hex(&repo, new, 7));
+        writeln!(out, "{abbrev} {shown}@{{{idx}}}: {msg}")?;
     }
-    std::io::Write::flush(&mut out)?;
+    out.flush()?;
     Ok(())
 }

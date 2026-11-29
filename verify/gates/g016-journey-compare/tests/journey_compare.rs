@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Gate G16 — git vs arks user-journey compare (func + timing).
 //! Matrix: `verify/matrices/matrix-g016-journey-compare.md`. SoT: clean-room-journey-compare v0.3.0.
 
@@ -314,12 +315,8 @@ fn lane_from_steps(peer: &str, functional: &str, steps: Vec<StepMetric>) -> Lane
     }
 }
 
-fn init_args(peer: &str) -> &'static [&'static str] {
-    if peer == "git" {
-        &["init", "-b", "main"]
-    } else {
-        &["init"]
-    }
+fn init_args(_peer: &str) -> &'static [&'static str] {
+    &["init", "-b", "main"]
 }
 
 fn seed_one_commit(peer: &str, bin: &Path, repo: &Path, file: &str, body: &[u8], msg: &str) {

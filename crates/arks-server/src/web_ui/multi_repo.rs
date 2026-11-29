@@ -642,10 +642,29 @@ fn render_dashboard(root: &Path, host: &str, req: &HttpRequest) -> HttpResponse 
 }
 
 fn sync_global_auth_into_repo(root: &Path, git_dir: &Path) {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+    type Stamp = (u64, Option<std::time::SystemTime>);
+    static SYNCED: OnceLock<RwLock<HashMap<(PathBuf, PathBuf), Stamp>>> = OnceLock::new();
+
     let global_dir = root.join(".arks-global-auth");
-    if !global_dir.exists() {
+    let global_store_file = global_dir.join("arks-forge").join("store.json");
+    let Ok(meta) = fs::metadata(&global_store_file) else {
+        return;
+    };
+    let stamp: Stamp = (meta.len(), meta.modified().ok());
+    let key = (global_dir.clone(), git_dir.to_path_buf());
+    let map = SYNCED.get_or_init(|| RwLock::new(HashMap::new()));
+    if map
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied()
+        == Some(stamp)
+    {
         return;
     }
+
     let gstore = super::store::ForgeStore::load(&global_dir);
     let mut rstore = super::store::ForgeStore::lock_mut(git_dir);
     let mut changed = false;
@@ -688,6 +707,9 @@ fn sync_global_auth_into_repo(root: &Path, git_dir: &Path) {
     if changed {
         let _ = rstore.commit();
     }
+    map.write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, stamp);
 }
 
 fn render_root_auth_form(title: &str, action: &str) -> HttpResponse {

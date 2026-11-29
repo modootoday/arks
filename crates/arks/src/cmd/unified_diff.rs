@@ -158,6 +158,15 @@ pub fn stat_change(old: Option<&[u8]>, new: Option<&[u8]>) -> StatChange {
     if is_binary(a) || is_binary(b) {
         return StatChange::Binary(a.len(), b.len());
     }
+    if a == b {
+        return StatChange::Lines(0, 0);
+    }
+    if a.is_empty() {
+        return StatChange::Lines(split_lines(b).len(), 0);
+    }
+    if b.is_empty() {
+        return StatChange::Lines(0, split_lines(a).len());
+    }
     let al = split_lines(a);
     let bl = split_lines(b);
     if al.len() + bl.len() > MAX_LINES {
@@ -349,8 +358,29 @@ fn split_lines(b: &[u8]) -> Vec<&[u8]> {
 
 /// Edit script (one op per consumed line) via Myers' greedy algorithm with trace.
 fn myers(a: &[&[u8]], b: &[&[u8]]) -> Vec<Op> {
-    let n = a.len() as isize;
-    let m = b.len() as isize;
+    let min_len = a.len().min(b.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < min_len - prefix && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    let a_mid = &a[prefix..a.len() - suffix];
+    let b_mid = &b[prefix..b.len() - suffix];
+
+    if a_mid.is_empty() || b_mid.is_empty() {
+        let mut ops = Vec::with_capacity(prefix + a_mid.len() + b_mid.len() + suffix);
+        ops.resize(prefix, Op::Eq);
+        ops.resize(ops.len() + a_mid.len(), Op::Del);
+        ops.resize(ops.len() + b_mid.len(), Op::Ins);
+        ops.resize(ops.len() + suffix, Op::Eq);
+        return ops;
+    }
+
+    let n = a_mid.len() as isize;
+    let m = b_mid.len() as isize;
     let max = (n + m) as usize;
     let off = max as isize + 1;
     let mut v = vec![0isize; 2 * max + 3];
@@ -366,7 +396,7 @@ fn myers(a: &[&[u8]], b: &[&[u8]]) -> Vec<Op> {
                 v[idx - 1] + 1
             };
             let mut y = x - k;
-            while x < n && y < m && a[x as usize] == b[y as usize] {
+            while x < n && y < m && a_mid[x as usize] == b_mid[y as usize] {
                 x += 1;
                 y += 1;
             }
@@ -379,7 +409,7 @@ fn myers(a: &[&[u8]], b: &[&[u8]]) -> Vec<Op> {
         }
     }
     // Backtrack.
-    let mut ops = Vec::with_capacity(max);
+    let mut mid_ops = Vec::with_capacity(max);
     let (mut x, mut y) = (n, m);
     for d in (1..trace.len() as isize - 1).rev() {
         let v = &trace[d as usize];
@@ -393,26 +423,31 @@ fn myers(a: &[&[u8]], b: &[&[u8]]) -> Vec<Op> {
         let prev_x = v[(prev_k + off) as usize];
         let prev_y = prev_x - prev_k;
         while x > prev_x && y > prev_y {
-            ops.push(Op::Eq);
+            mid_ops.push(Op::Eq);
             x -= 1;
             y -= 1;
         }
         if x == prev_x {
-            ops.push(Op::Ins);
+            mid_ops.push(Op::Ins);
         } else {
-            ops.push(Op::Del);
+            mid_ops.push(Op::Del);
         }
         x = prev_x;
         y = prev_y;
     }
     while x > 0 && y > 0 {
-        ops.push(Op::Eq);
+        mid_ops.push(Op::Eq);
         x -= 1;
         y -= 1;
     }
-    ops.reverse();
+    mid_ops.reverse();
     // Git prints deletions before insertions within a change run.
-    normalize_runs(&mut ops);
+    normalize_runs(&mut mid_ops);
+
+    let mut ops = Vec::with_capacity(prefix + mid_ops.len() + suffix);
+    ops.resize(prefix, Op::Eq);
+    ops.extend_from_slice(&mid_ops);
+    ops.resize(ops.len() + suffix, Op::Eq);
     ops
 }
 
