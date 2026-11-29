@@ -279,7 +279,11 @@ pub fn handle_multi_repo(
                 let mut used_recovery = false;
                 if !totp_ok {
                     if let Some(u) = gstore.users.iter_mut().find(|u| u.username == username) {
-                        if let Some(pos) = u.recovery_codes.iter().position(|c| c == totp) {
+                        if let Some(pos) = u
+                            .recovery_codes
+                            .iter()
+                            .position(|c| super::auth_api::ct_str_eq(c, totp))
+                        {
                             u.recovery_codes.remove(pos);
                             used_recovery = true;
                         }

@@ -93,7 +93,7 @@ All **19/19** measured clean-room journeys meet the ≤0.8× median wall-clock t
 
 ## How maintainers verify
 
-Authoritative verification runs in Docker clean-room containers against stock Git 2.39.5 via `verify/docker-compose.yml` and the nightly clean-room workflow (`.github/workflows/nightly-cleanroom.yml`), covering CLI parity (`164/164 Verified`), 19-journey comparisons, flag-corpus symmetry, three-pillar symmetry, self-hosted forge E2E, SSH/TLS/rebind, daemon archive/syslog, and zero-partial Verified clean-room suites. Host CI is advisory. Receipts are committed under `.spec/evidence/`.
+Authoritative verification runs in Docker clean-room containers against stock Git 2.39.5 via `verify/docker-compose.yml` and the nightly clean-room workflow (`.github/workflows/nightly-cleanroom.yml`), covering CLI parity (`185/185 Verified`), 19-journey comparisons, flag-corpus symmetry, three-pillar symmetry, self-hosted forge E2E, SSH/TLS/rebind, daemon archive/syslog, OSV.dev CVE-0 checks, and zero-partial Verified clean-room suites. Host CI is advisory. Receipts are committed under `.spec/evidence/`.
 
 ## Next
 

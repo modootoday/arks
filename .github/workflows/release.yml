@@ -18,7 +18,7 @@
 # during ubuntu-latest → 26.04 migration window).
 #
 # Action pins: actions/checkout@v5+ (Node 24) clears Node 20 deprecation
-# Annotations. Artifact actions use Node-24 majors (upload-artifact@v4→@v5+).
+# Annotations. Artifact actions use Node-24 majors (upload-artifact@v7, download-artifact@v8).
 #
 # Fail-closed: no long-lived registry tokens in repo secrets. OIDC only
 # (permissions.id-token: write). Skip publish when crate/wrapper packaging
