@@ -180,6 +180,45 @@ def render_s1_chart_yaml(
     return "\n".join(lines) + "\n"
 
 
+def render_s4_chart_yaml(receipt: dict, evidence_rel: str) -> str:
+    s4 = receipt["scenarios"]["S4"]
+    g_ops = s4["stock_git"]["ops"]
+    a_ops = s4["arks"]["ops"]
+    env = receipt.get("environment", {})
+    rows = [
+        ("add_initial", "Initial add"),
+        ("commit_initial", "Initial commit"),
+        ("status_clean", "Status (clean)"),
+        ("status_dirty", "Status (dirty)"),
+        ("diff_stat", "Diff --stat"),
+        ("repack", "Repack -ad"),
+        ("clone_bare", "Clone --bare"),
+    ]
+    labels = [label for _, label in rows]
+    git_vals = [round(float(g_ops[k]["wall_ms"]), 1) for k, _ in rows]
+    arks_vals = [round(float(a_ops[k]["wall_ms"]), 1) for k, _ in rows]
+    lines = [
+        f"# Docker cgroup {s4['total_files']}-file monorepo stress — wall-clock (ms)",
+        f"# Source: {evidence_rel}/receipt.json",
+        f"# Venue: Docker cgroup ({env.get('arks_version')} vs {env.get('stock_git')}, "
+        f"cgroup_mem={env.get('cgroup_memory')})",
+        "label: Operation",
+        "labels:",
+    ]
+    for lb in labels:
+        lines.append(f"  - {lb}")
+    lines.extend(
+        [
+            "series:",
+            "  - name: Stock Git (ms)",
+            f"    values: [{', '.join(str(v) for v in git_vals)}]",
+            "  - name: arks (ms)",
+            f"    values: [{', '.join(str(v) for v in arks_vals)}]",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Promote Docker stress receipt to .spec/evidence and docs charts")
     parser.add_argument("--src-dir", type=pathlib.Path, default=ROOT / "verify" / "out" / "stress-overload")
@@ -234,24 +273,29 @@ def main() -> int:
     }
     (dest_dir / "findings.json").write_text(json.dumps(findings_doc, indent=2) + "\n", encoding="utf-8")
 
-    if not args.skip_charts and "S1" in receipt.get("scenarios", {}):
+    if not args.skip_charts:
         charts_dir = ROOT / "docs" / "_data" / "charts"
         charts_dir.mkdir(parents=True, exist_ok=True)
-        rate_yml = render_s1_chart_yaml(
-            receipt,
-            evidence_rel,
-            "success_rate_pct",
-            "Docker cgroup overload stress — multi-agent commit success rate (%)",
-        )
-        cps_yml = render_s1_chart_yaml(
-            receipt,
-            evidence_rel,
-            "commits_per_sec",
-            "Docker cgroup overload stress — multi-agent effective throughput (commits/s)",
-        )
-        (charts_dir / "stress-contention-rate.yml").write_text(rate_yml, encoding="utf-8")
-        (charts_dir / "stress-contention-cps.yml").write_text(cps_yml, encoding="utf-8")
-        print(f"Updated charts: docs/_data/charts/stress-contention-{{rate,cps}}.yml")
+        if "S1" in receipt.get("scenarios", {}):
+            rate_yml = render_s1_chart_yaml(
+                receipt,
+                evidence_rel,
+                "success_rate_pct",
+                "Docker cgroup overload stress — multi-agent commit success rate (%)",
+            )
+            cps_yml = render_s1_chart_yaml(
+                receipt,
+                evidence_rel,
+                "commits_per_sec",
+                "Docker cgroup overload stress — multi-agent effective throughput (commits/s)",
+            )
+            (charts_dir / "stress-contention-rate.yml").write_text(rate_yml, encoding="utf-8")
+            (charts_dir / "stress-contention-cps.yml").write_text(cps_yml, encoding="utf-8")
+            print("Updated charts: docs/_data/charts/stress-contention-{rate,cps}.yml")
+        if "S4" in receipt.get("scenarios", {}):
+            s4_yml = render_s4_chart_yaml(receipt, evidence_rel)
+            (charts_dir / "stress-monorepo-s4.yml").write_text(s4_yml, encoding="utf-8")
+            print("Updated chart: docs/_data/charts/stress-monorepo-s4.yml")
 
     print(
         f"Promoted stress receipt to {evidence_rel} "

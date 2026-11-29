@@ -2,8 +2,9 @@
 # Launch cgroup-isolated Docker overload stress & chaos benchmark for arks.
 #
 # Usage:
-#   bash verify/stress/run-stress-docker.sh [--profile quick|overload] [--scenarios s1,s2,s3,s5] \
-#     [--cpus 1.5] [--memory 768m] [--arks-bin /path/to/arks] [--arks-image ghcr.io/modootoday/arks:1.2.0]
+#   bash verify/stress/run-stress-docker.sh [--profile quick|overload|endurance] \
+#     [--scenarios s1,s2,s3,s4,s5,s6] [--soak-minutes 5] [--cpus 1.5] [--memory 768m] \
+#     [--arks-bin /path/to/arks] [--arks-image ghcr.io/modootoday/arks:1.2.0]
 #
 # Outputs (gitignored):
 #   verify/out/stress-<profile>/{receipt.json, telemetry.csv, report.md}
@@ -15,7 +16,8 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
 PROFILE="overload"
-SCENARIOS="s1,s2,s3,s5"
+SCENARIOS="s1,s2,s3,s4,s5,s6"
+SOAK_MINUTES=""
 CPUS="1.5"
 MEMORY="768m"
 NOFILE="1024:1024"
@@ -27,6 +29,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile) PROFILE="$2"; shift 2 ;;
     --scenarios) SCENARIOS="$2"; shift 2 ;;
+    --soak-minutes) SOAK_MINUTES="$2"; shift 2 ;;
     --cpus) CPUS="$2"; shift 2 ;;
     --memory) MEMORY="$2"; shift 2 ;;
     --nofile) NOFILE="$2"; shift 2 ;;
@@ -59,6 +62,11 @@ if [[ -n "$ARKS_BIN_OVERRIDE" ]]; then
   EXTRA_MOUNTS+=(-v "$ABS_BIN:/usr/local/bin/arks:ro")
 fi
 
+EXTRA_ARGS=()
+if [[ -n "$SOAK_MINUTES" ]]; then
+  EXTRA_ARGS+=(--soak-minutes "$SOAK_MINUTES")
+fi
+
 echo "Running Docker stress suite (profile=$PROFILE, scenarios=$SCENARIOS, cpus=$CPUS, mem=$MEMORY, nofile=$NOFILE)..."
 set +e
 docker run --rm \
@@ -72,6 +80,7 @@ docker run --rm \
   "$IMAGE_TAG" \
   --profile "$PROFILE" \
   --scenarios "$SCENARIOS" \
+  "${EXTRA_ARGS[@]}" \
   --out-dir /out \
   --enospc-dir /tmp/enospc
 RC=$?
