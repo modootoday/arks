@@ -1,0 +1,3 @@
+[PASS] U0: 0 gix/celir/rustls-pemfile, 0 web_ui production .unwrap()
+[PASS] U2: 256 concurrent cached ForgeStore reads + 16 interleaved writes (0 stale reads, 0 lost updates) PASS
+[PASS] U1: release micro-bench (commit 4x640 & reflog 2000) faster than stock git version 2.39.5 + fsck --full --strict PASS
