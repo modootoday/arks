@@ -69,6 +69,8 @@ Separate clean-room verified bar for shared-index contention, tracked independen
 
 *Clean-room Docker soak runs with 6 and 12 concurrent agent accounts exercising issues, PRs, reviews, conflict resolution, releases, token isolation, and all 171 forge v1 commands ([multi-agent receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261125044100-hub-local-multi-agent/receipt.json)).*
 
+- **Concurrent storage & lease durability:** 32-thread concurrent `DurableLeaseStore::save`, 32-thread identical-OID loose-object writes, 16-thread identical-OID LFS `PUT`s, and 256-concurrent cached `ForgeStore` reads with 16 interleaved writes all pass in Docker clean-room with zero errors, zero corruption, and zero leftover `.tmp` files ([Round 1 receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129060000-v1-5-0-perf-round1/receipt.json) · [Round 2 receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129064500-v1-6-0-perf-round2/receipt.json)).
+
 ## Honesty (no invented Verified)
 
 ### Verified vs host-only

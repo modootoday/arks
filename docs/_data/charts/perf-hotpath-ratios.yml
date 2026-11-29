@@ -1,0 +1,13 @@
+# CLI hot-path optimization clean-room receipts (Docker, stock Git 2.39.5) — arks_median / git_median.
+# Sources:
+#   - .spec/evidence/20261129060000-v1-5-0-perf-round1/u1-bench.log (commit 4x640: 4.99ms vs 9.34ms; reflog 2000: 4.49ms vs 7.51ms)
+#   - .spec/evidence/20261129064500-v1-6-0-perf-round2/receipt.json (diff journey: 273ms vs 530ms)
+# Lower means arks used less wall-clock time on the clean-room fixture.
+label: Hot-path workload
+labels:
+  - Commit (4x640 lines)
+  - Reflog (2,000 entries)
+  - Diff (4,000-line xdiff)
+series:
+  - name: arks / Git 2.39.5 (Docker clean-room)
+    values: [0.53, 0.60, 0.515]
