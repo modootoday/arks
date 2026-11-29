@@ -2,15 +2,15 @@
 
 Thank you for considering a contribution to **arks** (**arks for Git**).
 
-Human-facing guidance lives on the product site:
+Human-facing guidance lives on the documentation site:
 
-- [Contribute](docs/contribute.md) — bugs, docs, and maintainer paths
-- [Release channels](docs/release.md) — OIDC Environments, tag dry-run, draft Releases
-- [Forge scale harness](docs/forge-scale.md) — secrets-gated G8 dry-run vs receipt-only live
-- [Getting started](docs/getting-started.md) — build and first commands
-- [Limits](docs/limits.md) — what is not claimed
-- [Git vs arks](docs/git-vs-arks.md) — Claimed / advisory / Impossible honesty bar
+- [Contribute](docs/contribute.md): bug reports, documentation updates, and maintainer paths
+- [Getting started](docs/getting-started.md): installation, native build, and first commands
+- [Release channels](docs/release.md): OIDC environments, tag dry-run, and draft releases
+- [Forge scale harness](docs/forge-scale.md): secrets-gated live smoke dry-run vs receipt-only runs
+- [Git vs arks](docs/git-vs-arks.md): feature comparison and verification status
+- [Limits](docs/limits.md): explicit scope boundaries and non-goals
 
-For agent / maintainer governance, start at [`AGENTS.md`](AGENTS.md). Prefer English in issues, PRs, and docs. Keep secrets out of the tree. Clean-room Docker proves Verified claims; never invent PASS for secrets-absent live forge gates.
+For maintainer and agent governance, start at [`AGENTS.md`](AGENTS.md). Keep issues, pull requests, and committed documentation in English. Keep secrets out of the repository tree. Clean-room Docker runs prove verified claims; never fabricate passing results for secrets-gated live checks.
 
-Security reports: see [`SECURITY.md`](SECURITY.md).
+For security reports, see [`SECURITY.md`](SECURITY.md).

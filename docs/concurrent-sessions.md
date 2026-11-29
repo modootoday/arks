@@ -1,6 +1,6 @@
 ---
 title: Concurrent sessions
-description: Multi-agent revision contention — why arks exists and what is claimed
+description: Multi-agent revision contention — why arks exists and what is verified
 nav_order: 20
 sections:
   - pain
@@ -11,62 +11,77 @@ sections:
 
 # Concurrent sessions
 
-This page is the human narrative for the **motive**: many concurrent sessions on one Git revision system.
+Why **arks** exists: many concurrent sessions hitting one Git revision system at the same time.
 
 ## What hurts
 
-Agent-governance and multi-agent orchestration routinely open **tens to hundreds of sessions** against shared repositories. Those sessions commit, merge, check out, rebase, and add or move worktrees. Stock Git serializes heavily under that load — revision contention becomes the limiter on parallel work, independent of how clever the orchestrator is.
+Multi-agent orchestration routinely opens **tens to hundreds of sessions** against shared repositories. Those sessions commit, merge, check out, rebase, and add or move worktrees simultaneously. Stock Git serializes heavily under that load, making revision contention the throughput bottleneck regardless of how fast the orchestrator is.
 
-arks is built for that layer. It is **not** an agent framework, scheduler, or forge UX product.
+```text
+Session 1 ─┐                                ┌─ Product leases & batch-apply
+Session 2 ─┼─▶ Stock Git: lock contention   │
+  ...      │   vs.                          ├─▶ Worktree / ref-shard mode
+Session N ─┘   arks: coordinated writes ────┴─▶ Shared-index N-way support
+                                                      │
+                                                      ▼
+                                            Standard .git on disk
+```
+
+arks is built for that revision layer. It is **not** an agent framework, scheduler, or IDE.
+
+```bash
+# Typical multi-session drop-in setup:
+arks shim install
+arks doctor
+```
 
 ## What arks does about it
 
 ### Native Rust engine
 
-Own hot paths in-process so allocator and concurrency policy can evolve without shelling out to `git` for core ops.
+Owns hot paths in-process so allocator and concurrency policy evolve without spawning `git` subprocesses.
 
-### Same `.git`
+### Standard `.git`
 
-Stay interchangeable with stock Git for claimed workflows — ordinary filesystem object store in Git-compatible mode.
+Stays interchangeable with stock Git for verified workflows, keeping the ordinary filesystem `.git` object store.
 
 ### Symmetric CLI + alias
 
-Adopt without retraining every session on a new command name — see [Alias `git` → `arks`](../alias-git-arks/).
+Adopt without retraining every session on a new command name. See [Alias `git` → `arks`](../alias-git-arks/).
 
 ### Product leases
 
-Default coordination surface for agent-oriented writers.
+Default coordination surface for multi-session and agent-oriented writers.
 
 ### High-concurrency shape
 
-Optional selectable mode; claimed shape includes lease + batch-apply + worktree/ref-shard.
+Optional selectable mode combining leases, batch-apply, and worktree/ref-sharding.
 
 ### Shared-index N-way
 
-Separate claimed bar for shared-index contention under clean-room receipts — not conflated with the high-concurrency lease shape.
+Separate clean-room verified bar for shared-index contention, tracked independently from the lease shape.
 
 ## Honesty (no invented Verified)
 
-### Claimed vs host-only
+### Verified vs host-only
 
-**Claimed** high-concurrency / lease / shared-index shapes cite clean-room receipts in the source tree — host-only runs are advisory.
+Verified high-concurrency, lease, and shared-index shapes cite clean-room Docker receipts in `.spec/evidence/`. Host-only runs are advisory.
 
 ### Live forge journeys
 
-Live forge functional journeys are claimed only with receipts; harnesses that need secrets may **SKIP** honestly when secrets are absent — never invent PASS.
+Live forge functional journeys are claimed only with receipts. Harnesses that require secrets report an honest **SKIP** when secrets are absent.
 
 ### Timing bars
 
-All **19/19** measured clean-room journeys meet the ≤0.8× wall-clock target on the latest Docker clean-room measurement. Stricter ≤0.5× targets remain partial where shell-alias process overhead applies. Charts and receipts: [Performance](../performance/).
-
+All **19/19** measured clean-room journeys meet the ≤0.8× median wall-clock target, and the sole Docker hardlink run reaches **19/19** at ≤0.5×. Charts and receipts: [Performance](../performance/).
 
 ### Index sidecar
 
-Optional index sidecar may sit **beside** `.git`; the Git object store stays filesystem `.git` in Git-compatible mode.
+Optional index sidecars may sit **beside** `.git`; the Git object store remains standard filesystem `.git`.
 
-### Where deep IDs live
+### Maintainer ledgers
 
-Deep IDs, matrices, and residual registers live under `.spec/` and `verify/` for maintainers — this site stays thin. Scope exclusions: [Limits](../limits/).
+Detailed verification matrices and residual registers live under `.spec/` and `verify/` for maintainers. Scope exclusions: [Limits](../limits/).
 
 ## Next
 

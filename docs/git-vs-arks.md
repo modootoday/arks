@@ -1,6 +1,6 @@
 ---
 title: Git vs arks
-description: Honest feature comparison — Claimed, N/A, and reopen-only residuals
+description: Honest feature comparison between stock Git and arks, backed by clean-room receipts
 nav_order: 65
 schema: {faq: auto}
 sections:
@@ -15,136 +15,77 @@ sections:
 
 # Git vs arks
 
-Side-by-side product honesty for stock **Git** vs **arks**. Status labels are Specfold-backed — **Claimed** only with receipts, **N/A** when out of claim, **reopen-only** when a residual may return via SoT amend. This page does **not** invent PASS or Claimed.
+Side-by-side comparison of stock **Git** and **arks**. Every **Verified** row is backed by Docker clean-room receipts in the repository; surfaces outside scope fail closed and are listed explicitly.
 
 > [!NOTE]
-> Authoritative ledgers live in the source tree under `.spec/` (especially the [production residual register](https://github.com/modootoday/arks/blob/main/.spec/sot/production-residual-register.sot.md) and [CLI surface](https://github.com/modootoday/arks/blob/main/.spec/sot/cli-surface.sot.md)). Clean-room Docker gates prove Verified claims — host CI alone does not.
+> Authoritative maintainer ledgers live under `.spec/` (see the [production residual register](https://github.com/modootoday/arks/blob/main/.spec/sot/production-residual-register.sot.md) and [CLI surface](https://github.com/modootoday/arks/blob/main/.spec/sot/cli-surface.sot.md)). Clean-room Docker receipts prove verified claims; host CI alone is advisory.
 
 ## How to read status
 
 | Label | Meaning |
 |-------|---------|
-| **Claimed** | Product surface with carrying evidence / clean-room receipt |
-| **Done (ops)** | Maintainer readiness landed; not a live publish / latency PASS |
-| **N/A** | Explicitly out of claim; refuse-closed or excluded |
-| **Reopen-only** | Residual may return only via SoT amend + re-verify |
-| **Closed (policy)** | Owner / process closed; not a development Open |
+| **Verified** | Proven in the Docker clean-room suite against stock Git 2.39.5 with committed receipts |
+| **Partial / Advisory** | Implemented for a documented subset or host-tested only; unfinished flags fail closed |
+| **Out of scope** | Intentionally excluded or handed off externally; fails closed without mutating the repo |
+| **Owner policy** | Controlled by maintainer release or secrets policy rather than missing code |
 
-## Core CLI and same-`.git`
+## Core CLI and standard `.git`
 
-| Area | Git | arks | Status |
-|------|-----|------|--------|
-| Native CLI on same `.git` | Yes | Yes (in-engine; no product-path `git` wrapper) | **Claimed** (M9 / G14) |
-| Everyday porcelain (`add`/`commit`/`status`/`log`/branch/checkout/…) | Yes | Yes for claimed inventory | **Claimed** (M9–M16) |
-| Full CLI inventory + flag symmetry (pin) | Yes | Implement or N/A exclusion (M16 bar) | **Claimed** (G20 / G21) |
-| `git` → `arks` alias drop-in | N/A | Documented alias; muscle-memory argv | **Claimed** (M16 / G21) |
-| Clean-room journey catalog (19 scenarios) | Oracle peer | Func PASS in Docker G16 | **Claimed** (G16 / G19 venue) |
-| Interactive (`rebase -i`, `add -p`/`-i`/`-e`, `stash -p`, editor commit) | Yes | TTY + hunk `-p`, `-i` menu, `-e`, `stash -p` (**FS1/FS3**); scripted env retained | **Claimed** (FS1 / FS3) |
-| `proc-receive` (server) | Yes | Advertise when hook present; divert; ok/ng + rewrite; concurrent lock (**FS2/FS8**) | **Claimed** (FS2 / FS8 closest) |
-| GUI (`gitk`, `git-gui`) | Separate tools | External handoff refuse (**FS7**) | **Claimed** (handoff) |
-| Git LFS / `scalar` | Companion tools | **Trimmed** from product CLI/server (`arks lfs`, `serve-http` `info/lfs`); use external `git-lfs` + stock `filter.*.smudge`; `scalar` refuse | **Trimmed** (not git builtin) |
-| `replace` / `--bundle-uri` | Yes | `arks replace`; local + **HTTP(S)** bundle seed (**FS5**); server v2 **`bundle-uri` advertise** (**G3**) | **Claimed** (FS5 / NET-006 / G3) |
-| Object integrity / sha256 repos | Yes (sha1 + sha256) | `fsck` OidMismatch refuse + **sha1cd detect+refuse** (**OBJ-004**); `init --object-format=sha256` porcelain e2e | **Claimed** (detect+refuse) / **Impossible** (crypto immunity) |
-| Cloud sync on `.git` / OneDrive placeholders | Host hazard | **Trimmed** `arks host-env` / `arks-hostfs` product surface; host tooling only | **Trimmed** (not git); full sync **Impossible** |
-| Forge Checks / PR / Issues UX | Not-git | Flat forge **client** (`arks pr` / …; transitional `arks hub …`); host = **`arks serve`** | **Partial** client / forge-in-serve; not git-alias DoD; no separate hub release |
+| Area | Stock Git | arks | Status |
+|------|-----------|------|--------|
+| Native CLI on standard `.git` | Yes | Yes (in-engine Rust; never spawns `git` on product paths) | **Verified** |
+| Everyday porcelain (`add`, `commit`, `status`, `log`, `branch`, `switch`, `merge`, `rebase`) | Yes | Yes across verified inventory | **Verified** |
+| CLI option & flag symmetry (Git 2.39.5 pin) | Oracle | 1,852/1,852 options accepted; 4,446/4,549 flag-corpus lines identical (0 unreasoned diffs) | **Verified** |
+| Drop-in alias & PATH shims (`git` / `gh` personalities) | N/A | `alias git=arks`, `arks shim install`, `ARKS_PERSONALITY=git\|gh` | **Verified** |
+| Interactive workflows (`rebase -i`, `add -p`/`-i`/`-e`, `stash -p`, editor commit) | Yes | TTY + hunk `-p`, `-i` menu, `-e`, `stash -p`, plus scripted env fallback | **Verified** |
+| History & repo ops (`replay`, `maintenance`, `subtree`, `replace`, `--bundle-uri`) | Yes | Supported including local + HTTP(S) bundle-uri and server v2 advertise | **Verified** |
+| Reference backends (`files` and `reftable`) | Yes | `files ↔ reftable` round-trip verified by stock `git fsck` | **Verified** |
+| Native Git LFS client and server | External `git-lfs` | Native LFS Batch/object client & `arks serve` LFS server with write/archive guards | **Verified** |
+| Object integrity & SHA-256 repos | SHA-1 + SHA-256 | `fsck` mismatch refuse, SHA-1 collision detect-and-refuse, `init --object-format=sha256` | **Verified** (collision immunity impossible) |
+| Server `proc-receive` hook | Yes | Advertise, divert, ok/ng + rewrite, concurrent lock | **Verified** |
+| Desktop GUIs (`gitk`, `git-gui`) | Separate tools | External handoff refuse | **Out of scope** |
+| `scalar` / cloud-sync `.git` | Companion / hazard | `scalar` refuses; cloud-sync over `.git` unsupported | **Out of scope** |
 
-## Remotes and server
+## Remotes, server, and forge
 
-| Area | Git | arks | Status |
-|------|-----|------|--------|
-| Smart HTTP clone/fetch/push | Yes | Yes | **Claimed** |
-| SSH clone/fetch/push (OpenSSH helper) | Yes | Yes | **Claimed** |
-| Client `git://` | Yes | Yes | **Claimed** (host wire; ladder L2) |
-| Dumb HTTP push (WebDAV write subset) | Yes (peer-dependent) | Yes (LOCK/MKCOL/PUT/MOVE/DELETE; `:<ref>` delete); Apache `mod_dav` twin **G41** | **Claimed** (host wire; L3 + S3 + O4 G41) |
-| `push --force-with-lease` / `--push-option` | Yes | Smart pack lease + options→hooks; dumb lease = CAS-under-LOCK; options smart-only | **Claimed** (O4 + dumb CAS) |
-| Server smart HTTP / dumb / SSH stdio / `git://` daemon | Yes | Claimed server subset | **Claimed** (M11 / M25 G29–G32) |
-| `--depth` shallow clone/fetch | Yes | Yes on pack transports | **Claimed** (G35) |
-| Partial-clone filters / promisor | Yes | `blob:none`, `tree:0`, `tree:<n>`, `blob:limit=<n>[kmg]`, `object:type=…`, `combine:` of Claimed children, `sparse:oid=<hex>` (**FS4 + G6 + sparse:oid**) | **Claimed** (R3 / S1 / O2 / FS4 / G6) |
-| Forge Checks / merge-queue / Issues UX | Host APIs | Not a git CLI feature — flat `arks pr`/… **Partial**; stock `gh` remains an external peer/oracle | **Partial** (client) / **Impossible** (full forge web UX as git Claimed) |
-| Forge OAuth browser UX | Via helpers | External `credential.helper` MAY speak OAuth; no in-arks browser UX | **Claimed** (helper honor) / **Impossible** (embedded OAuth) |
+| Area | Stock Git | arks | Status |
+|------|-----------|------|--------|
+| Smart HTTP clone, fetch, push | Yes | Yes (with HTTP Basic auth and credential helpers) | **Verified** |
+| SSH clone, fetch, push | Yes (OpenSSH) | Yes (OpenSSH client helper + in-process SSH server under `arks serve`) | **Verified** |
+| `git://` client and daemon | `git-daemon` | Client + `arks daemon` (37/37 options parity, byte-identical archive, syslog) | **Verified** |
+| Dumb HTTP push (WebDAV write subset) | Peer-dependent | LOCK/MKCOL/PUT/MOVE/DELETE, `:<ref>` delete, Apache `mod_dav` clean-room twin | **Verified** |
+| `push --force-with-lease` & `--push-option` | Yes | Smart pack lease + hook options; dumb lease via CAS-under-LOCK | **Verified** |
+| Shallow (`--depth`) & partial clone (`--filter`) | Yes | `--depth`, `blob:none`, `tree:0`, `tree:<n>`, `blob:limit=<n>`, `object:type=…`, `combine:`, `sparse:oid=` | **Verified** |
+| Self-hosted forge (`arks serve`) | Not built in | Single-process HTTP + SSH + TLS + REST API + embedded SSR Web UI (multi-repo, RBAC, 2FA, webhooks, private repos, archived guards, session revocation) | **Verified** |
+| Forge CLI client (`arks pr`, `issue`, `auth`, `release`, `actions`) | External `gh` | All 171 v1 commands verified in Docker; GitHub-platform-only groups (`codespace`, `copilot`, `extension`) fail closed with exit 2 | **Verified** (v1 scope) |
+| OAuth / credential helpers | Via helpers | OAuth Device Flow + external `credential.helper` / askpass / TTY / OS wallets | **Verified** |
 
 ## Signing and credentials
 
-| Area | Git | arks | Status |
-|------|-----|------|--------|
-| SSH commit sign / verify (`gpg.format=ssh`) | Yes | Yes (`commit -S` / `verify-commit`) | **Claimed** (G37) |
-| OpenPGP / X.509 commit signing | Yes | Yes (`gpg.format=openpgp` / `x509`) | **Claimed** (R4 / S2 / G38) |
-| Signed tags (`tag -s`) / `verify-tag` | Yes | Yes | **Claimed** (R4 / S2 / G38) |
-| Credential helper / askpass / TTY / OS wallets | Yes | Claimed first-party subset | **Claimed** (G33) |
+| Area | Stock Git | arks | Status |
+|------|-----------|------|--------|
+| SSH commit signing & verification (`gpg.format=ssh`) | Yes | Yes (`arks commit -S`, `arks verify-commit`) | **Verified** |
+| OpenPGP & X.509 commit signing | Yes | Yes (`gpg.format=openpgp` / `x509`) | **Verified** |
+| Signed tags (`tag -s`, `verify-tag`) | Yes | Yes | **Verified** |
+| Credential helper, askpass, TTY, OS wallets | Yes | Supported first-party subset | **Verified** |
 
 ## Performance and concurrency
 
-| Area | Git | arks | Status |
-|------|-----|------|--------|
-| Clean-room journey ≤0.8× allow-list | Oracle | Measured 19/19 | **Claimed** (M17 / G19) |
-| Aggressive ≤0.5× journeys | Oracle | Historical **8/8** at `79fc9bf`; tip **Claimed(partial)** (18 + ALIAS `aggressive_na` **0.5489** after G7 PATH/`exec`; REVERT Claimed) | **Claimed(partial)** on tip (PF5 / G7) |
-| Product leases / high-concurrency shape | N/A (stock) | Claimed with receipts | **Claimed** (M10 / M23 / M26) |
-| Live forge latency SLO | N/A | Harness ready; no invented live PASS | **Done (ops)** (L5) ≠ live PASS |
+| Area | Stock Git | arks | Status |
+|------|-----------|------|--------|
+| Clean-room 19-journey suite (≤0.8× median wall-clock) | Oracle (2.39.5) | **19/19** journeys meet ≤0.8× target | **Verified** |
+| Aggressive ≤0.5× median wall-clock | Oracle (2.39.5) | **19/19** in sole Docker hardlink run ([receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261111032000-eng-hard-alias-hardlink-g19)); archival partial/8-of-8 receipts retained | **Verified** (sole run) |
+| Multi-session leases, batch-apply, worktree/ref-shard, shared-index N-way | N/A | Clean-room verified concurrency modes on standard `.git` | **Verified** |
+| Live third-party forge latency SLO | N/A | Secrets-gated operator harness ready; unmeasured without secrets (honest SKIP) | **Owner policy** |
 
-## Out of claim / reopen-only
+## Explicit non-goals and boundaries
 
-| Residual | Disposition | Reopen requires |
-|----------|-------------|-----------------|
-| R3 filter / promisor | **Claimed `blob:none` + `tree:0` + FS4 `blob:limit`/`tree:<n>`**; exotic refuse | SoT amend for further specs |
-| R4 OpenPGP / X.509 / `tag -s` | **Claimed (S2 / G38; S6 re-PASS)** | Re-verify G38 after crypto wire change |
-| R5 live forge scale PASS | Harness Claimed; **O1 secrets hard-block** (Environment `g008-live-forge-smoke-live` secret count=0) | Secrets + receipt; never invent latency |
-| Apache DAV dumb twin | **Claimed (G41 PASS)** | Re-verify after DAV/wire change |
-| R6 clean-room Git pin (**2.39.5**) | Process-closed | Deliberate pin bump + G14-class re-prove |
-| crates.io / docs.rs timing | Closed owner policy (L9) | Owner decision |
-
-## Product-completion DoD (ladder)
-
-### Historical (L0–L_final) — Done
-
-1. **L8** — **Done**: clean-room Docker suite `g014-cli-parity-production`→`g016-journey-compare`→`g020-cli-symmetric-parity`→`g021-cli-flag-symmetry` PASS (see [matrix-l8-e2e](https://github.com/modootoday/arks/blob/main/verify/matrices/matrix-l8-e2e.md)).
-2. **L_final** — **Done**: this comparison matrix ships on Pages; keep honest against Specfold residuals (never invent Claimed).
-3. **L9** — Remains closed owner policy unless the owner opens it.
-
-### Expanded symmetry DoD (S0–S_final) — Done
-
-| Goal | Focus | Status |
-|------|-------|--------|
-| **S0–S_final** | See prior tip | **Done** (**L9** closed) |
-
-### Optional residuals (O1–O_final) — historical Done
-
-| Goal | Focus | Status |
-|------|-------|--------|
-| **O1** | Live G8 remasure | **Done (secrets hard-block)** — Environment secrets=0 |
-| **O2** | Extra filter-specs (`tree:0`) | **Done** (host wire) |
-| **O3** | Interactive scripted subset | **Done** (superseded for TTY by **FS1**) |
-| **O4** | force-with-lease / push-options / Apache DAV | **Done** (lease+options + G41 PASS) |
-| **O_final** | Docs / residual currency; **L9** closed | **Done** |
-
-### Full Symmetry ladder (FS0–FS_final) — Done
-
-DoD = **complete git feature symmetry** (not “O-ladder Done with casual N/A forever”). **L9** and live G8 latency remain non-FS.
-
-| Goal | Focus | Status |
-|------|-------|--------|
-| **FS0** | Inventory all asymmetric rows | **Done** |
-| **FS1** | TTY `add -p` + `rebase -i` editor fallback | **Done** |
-| **FS2** | `proc-receive` advertise + divert | **Done** |
-| **FS3** | Hunk `-p` / `add -i`/`-e` / `stash -p` | **Done** |
-| **FS4** | Extra filter-specs | **Done** |
-| **FS5** | replace / HTTP+local bundle-uri / info lock | **Done** (NET-006 Claimed) |
-| **FS6** | filter clean/smudge + in-process LFS / scalar | **Done** |
-| **FS7** | GUI handoff / OAuth helper | **Done** |
-| **FS8** | Hostile/impossible + OBJ-004 fsck | **Done** |
-| **FS_final** | No casual N/A for real git features | **Done** — remaining = documented Impossible / advisory / owner-policy only |
-
-### Completeness honesty (tip ≥ `54c9dc2` / roadmap tip ≥ `60f33c2`)
-
-| Question | Verdict |
-|----------|---------|
-| Git feature symmetry DoD (**FS_final**) | **YES** — Claimed rows have receipts; residuals are Impossible/advisory/owner-policy, not casual N/A |
-| Product “everything including live forge SLOs / crates.io publish / crypto immunity” | **NO** — those stay documented non-goals (see below) |
-| Operator one-word | **PARTIAL** — see [Completeness](../completion/) |
-| Clean-room re-stamp of all Docker gates on this tip | See evidence pack under `.spec/evidence/*-full-cleanroom-matrix/` (maintainer); host CI ≠ Verified |
-
-**Documented non-goals / trimmed over-design:** absolute SHA-1 collision immunity; forge Checks/merge-queue/Issues **web** UX (flat forge **client** on `arks` is **Partial**, not Claimed; host via `arks serve`; no separate hub release); embedded forge OAuth browser UX; cloud-sync / hostfs product CLI (`arks host-env` **trimmed**); in-process LFS client/server productization (**trimmed** — use `git-lfs`); CELIR index feature is ops/CI opt-in only (default OFF, not product Claimed path); live G8 latency PASS without secrets (ops harness ≠ product DoD); **L9** crates.io/docs.rs timing (owner policy; single publish = `arks`).
-
-See: [program roadmap tip currency](https://github.com/modootoday/arks/blob/main/.spec/sot/program-roadmap.sot.md) · [partial unblock research](https://github.com/modootoday/arks/blob/main/.spec/research/20261111001816-partial-completion-unblock-roadmap.research.md) · [Full Symmetry FS ladder](https://github.com/modootoday/arks/blob/main/.spec/research/20261110212414-full-symmetry-ladder-fs0-fs-final.research.md) · [O-ladder](https://github.com/modootoday/arks/blob/main/.spec/research/20261110205403-optional-residuals-o-ladder-o1-o-final.research.md) · [S-ladder](https://github.com/modootoday/arks/blob/main/.spec/research/20261110105436-git-symmetry-expanded-dod-goal-ladder-s0-s-final.research.md). Limits: [Limits](../limits/).
+- **Object store stays `.git`:** CELIR was not adopted and is withdrawn from the Cargo workspace.
+- **No cryptographic immunity claims:** SHA-1 collision detect-and-refuse is verified, but absolute cryptographic immunity for SHA-1 is mathematically impossible.
+- **No desktop GUI embeds:** `gitk`, `git-gui`, and `citool` remain external tools.
+- **No GitHub-proprietary platform extensions:** `codespace`, `copilot`, `extension`, and similar GitHub-only groups exit 2 rather than stubbing behavior.
+- **No invented live-forge latency numbers:** Live third-party forge scale benchmarks require operator secrets and real receipts (see [Forge scale harness](../forge-scale/)).
+- **Release timing is owner-controlled:** Public binary tags (`v*`) and OIDC registry pushes require explicit maintainer approval (see [Release channels](../release/)).
 
 ## Next
 

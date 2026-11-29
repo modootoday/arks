@@ -60,10 +60,11 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
             errors.append(f"Orphaned docs page not in docs/_data/nav/main.yml: docs/{name} (expected url: {slug})")
     stats["orphaned_docs"] = orphans
 
-    # 2. Check English-only (zero Hangul) across README.md and docs/** text files
+    # 2. Check English-only (zero Hangul) across root public docs and docs/** text files
     hangul_hits: list[str] = []
     text_exts = {".md", ".html", ".yml", ".yaml", ".css", ".js", ".svg", ".json", ".webmanifest", ".txt"}
-    scan_files = [ROOT / "README.md"] + [
+    root_public_docs = [ROOT / name for name in ("README.md", "CONTRIBUTING.md", "SECURITY.md") if (ROOT / name).exists()]
+    scan_files = root_public_docs + [
         p for p in DOCS.rglob("*") if p.is_file() and p.suffix.lower() in text_exts and "_site" not in p.parts
     ]
     for fp in scan_files:
@@ -166,8 +167,8 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
         if "install.sh" not in read_text(landing_path):
             warnings.append("docs/_layouts/landing.html Quickstart modal does not reference scripts/install.sh")
 
-    # 10. Guard cleaned human entry docs against internal Specfold gate jargon
-    gate_jargon_re = re.compile(r"\b(?:B[1-9]\+?|G[0-3]?[0-9]|M[0-2]?[0-9]|IW-[A-Z0-9-]+|PF5|FS_final|FS[0-9])\b")
+    # 10. Guard all human-facing docs against internal Specfold gate jargon
+    gate_jargon_re = re.compile(r"\b(?:B[1-9]\+?|G[0-4]?[0-9]|M[0-2]?[0-9]|IW-[A-Z0-9-]+|PF5|FS_final|FS[0-9])\b")
     guarded_human_docs = (
         "index.md",
         "overview.md",
@@ -183,6 +184,11 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
         "limits.md",
         "contribute.md",
         "performance.md",
+        "cli-personality.md",
+        "alias-git-arks.md",
+        "completion.md",
+        "git-vs-arks.md",
+        "release.md",
     )
     for name in guarded_human_docs:
         p = DOCS / name
@@ -193,11 +199,24 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
         if hits:
             warnings.append(f"Internal gate jargon in human doc docs/{name}: {', '.join(hits)}")
 
-    readme_prose = re.sub(r"https?://[^\s)]+", "", readme)
-    readme_prose = re.sub(r"\(\.spec/[^)]+\)", "", readme_prose)
-    readme_hits = sorted(set(gate_jargon_re.findall(readme_prose)))
-    if readme_hits:
-        warnings.append(f"Internal gate jargon in README.md: {', '.join(readme_hits)}")
+    for root_doc in ("README.md", "CONTRIBUTING.md", "SECURITY.md"):
+        rp = ROOT / root_doc
+        if not rp.exists():
+            continue
+        prose = re.sub(r"https?://[^\s)]+", "", read_text(rp))
+        prose = re.sub(r"\(\.spec/[^)]+\)", "", prose)
+        hits = sorted(set(gate_jargon_re.findall(prose)))
+        if hits:
+            warnings.append(f"Internal gate jargon in {root_doc}: {', '.join(hits)}")
+
+    # 11. Check workspace version alignment in SECURITY.md and docs/release.md
+    if ws_version != "unknown":
+        sec_path = ROOT / "SECURITY.md"
+        if sec_path.exists() and ws_version not in read_text(sec_path):
+            warnings.append(f"SECURITY.md does not reference current workspace version {ws_version}")
+        rel_path = DOCS / "release.md"
+        if rel_path.exists() and ws_version not in read_text(rel_path):
+            warnings.append(f"docs/release.md does not reference current workspace version {ws_version}")
 
     return errors, warnings, stats
 
