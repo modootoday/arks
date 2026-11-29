@@ -176,3 +176,75 @@ fn p1_lease_inspect_list_expire_json() {
     let exp_val: serde_json::Value = serde_json::from_str(&exp_json).unwrap();
     assert_eq!(exp_val["expired_count"], 0);
 }
+
+#[test]
+fn add_populates_unix_index_stat_cache_and_diff_status_fast_path_parity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    ok_stdout(dir, &["init", "-b", "main"]);
+    ok_stdout(dir, &["config", "user.name", "Bench User"]);
+    ok_stdout(dir, &["config", "user.email", "bench@example.com"]);
+
+    fs::create_dir_all(dir.join("pkg/sub")).unwrap();
+    fs::write(dir.join("pkg/sub/clean.txt"), "hello world\n").unwrap();
+    fs::write(dir.join("pkg/dirty.txt"), "line1\nline2\n").unwrap();
+    fs::write(dir.join("pkg/deleted.txt"), "remove me\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("sub/clean.txt", dir.join("pkg/link.txt")).unwrap();
+
+    ok_stdout(dir, &["add", "."]);
+    ok_stdout(dir, &["commit", "-m", "initial"]);
+
+    // Verify Unix index stat cache fields (ino/dev/uid/gid) are populated so
+    // diff stat_clean() hits without re-reading clean files from disk.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let idx =
+            arks_index::Index::read_path(&dir.join(".git/index"), arks_oid::OidKind::Sha1).unwrap();
+        let clean_ent = idx
+            .entries
+            .iter()
+            .find(|e| e.path == "pkg/sub/clean.txt")
+            .expect("clean.txt must be in index");
+        let meta = fs::symlink_metadata(dir.join("pkg/sub/clean.txt")).unwrap();
+        assert_eq!(clean_ent.ino, meta.ino() as u32);
+        assert_eq!(clean_ent.dev, meta.dev() as u32);
+        assert_eq!(clean_ent.uid, meta.uid());
+        assert_eq!(clean_ent.gid, meta.gid());
+        assert_ne!(clean_ent.ino, 0, "Unix inode must be persisted in index");
+    }
+
+    // Clean worktree must report empty status and empty diff.
+    assert_eq!(ok_stdout(dir, &["status", "--porcelain"]), "");
+    assert_eq!(ok_stdout(dir, &["diff"]), "");
+    assert_eq!(ok_stdout(dir, &["diff", "--stat"]), "");
+
+    // Mutate one file, delete one file, add one untracked file, and verify parity.
+    fs::write(dir.join("pkg/dirty.txt"), "line1\nline2-edited\n").unwrap();
+    fs::remove_file(dir.join("pkg/deleted.txt")).unwrap();
+    fs::write(dir.join("pkg/new_untracked.txt"), "brand new\n").unwrap();
+
+    let st = ok_stdout(dir, &["status", "--porcelain"]);
+    assert!(st.contains(" D pkg/deleted.txt"), "status={st:?}");
+    assert!(st.contains(" M pkg/dirty.txt"), "status={st:?}");
+    assert!(st.contains("?? pkg/new_untracked.txt"), "status={st:?}");
+    assert!(
+        !st.contains("clean.txt"),
+        "clean file must stay clean: {st:?}"
+    );
+
+    let diff_stat = ok_stdout(dir, &["diff", "--stat"]);
+    assert!(
+        diff_stat.contains("pkg/dirty.txt"),
+        "diff_stat={diff_stat:?}"
+    );
+    assert!(
+        diff_stat.contains("pkg/deleted.txt"),
+        "diff_stat={diff_stat:?}"
+    );
+    assert!(
+        !diff_stat.contains("clean.txt"),
+        "clean file must not appear in diff: {diff_stat:?}"
+    );
+}

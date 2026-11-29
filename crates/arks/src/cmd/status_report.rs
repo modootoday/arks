@@ -140,21 +140,44 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
             Some(_) => {}
         }
         let abs = work.join(&e.path);
-        if !abs.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&abs) else {
+            unstaged.insert(e.path.clone(), 'D');
+            continue;
+        };
+        let ft = meta.file_type();
+        if e.mode == 0o160000 && ft.is_dir() {
+            continue;
+        }
+        if !ft.is_file() && !ft.is_symlink() {
             unstaged.insert(e.path.clone(), 'D');
             continue;
         }
+        let is_link = ft.is_symlink();
+        if is_link != (e.mode == 0o120000) {
+            unstaged.insert(e.path.clone(), 'M');
+            continue;
+        }
         // Skip re-hash when index stat cache matches (git ce_match_stat class).
-        let meta = fs::metadata(&abs)?;
         if index_stat_matches(e, &meta) {
             continue;
         }
-        let oid = RawObject::new(ObjectKind::Blob, fs::read(&abs)?).oid(repo.object_format())?;
+        let bytes = if is_link {
+            fs::read_link(&abs)?
+                .to_string_lossy()
+                .into_owned()
+                .into_bytes()
+        } else {
+            fs::read(&abs)?
+        };
+        let oid = RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())?;
         if oid != e.oid {
             unstaged.insert(e.path.clone(), 'M');
         }
     }
-    let indexed: HashSet<String> = index.entries.iter().map(|e| e.path.clone()).collect();
+    let mut indexed: HashSet<String> = HashSet::with_capacity(index.entries.len());
+    for e in &index.entries {
+        indexed.insert(e.path.clone());
+    }
     for p in head_paths.keys() {
         if !indexed.contains(p) {
             staged.insert(p.clone(), 'D');
