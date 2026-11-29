@@ -70,6 +70,15 @@ jobs:
             arks-verify-m1:0.1.0 \
             bash verify/scripts/run-v140-oauth-device-auth-and-ci-cleanroom.sh
 
+      - name: Run U1-U4 Performance Round 1 (CLI Hotpath & ForgeStore Cache) gate
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            -e CARGO_TARGET_DIR=/tmp/cargo-target \
+            arks-verify-m1:0.1.0 \
+            bash verify/scripts/run-v150-perf-hotpath-and-server-cache-cleanroom.sh
+
       - name: Verify live OSV.dev RustSec/CVE advisories = 0 across Cargo.lock
         run: |
           python3 -c '
@@ -165,5 +174,6 @@ jobs:
             verify/out/v120-atomic-store-v2/
             verify/out/v130-cve-security-durability/
             verify/out/v140-oauth-device-auth-ci/
+            verify/out/v150-perf-round1/
             ${{ runner.temp }}/sbom/
           retention-days: 14
