@@ -1,6 +1,10 @@
+# Production self-hosted arks forge stack (`arks serve --root`).
+# Uncomment `build: ..` to build from local source instead of pulling GHCR.
+# Append `--no-forge` to `command` if you want Git HTTP/SSH transport only.
 services:
   arks:
     image: ghcr.io/modootoday/arks:latest
+    # build: ..
     restart: unless-stopped
     command:
       - serve
@@ -10,7 +14,6 @@ services:
       - 0.0.0.0:8080
       - --ssh-listen
       - 0.0.0.0:2222
-      - --no-forge
     ports:
       - "8080:8080"
       - "2222:2222"
