@@ -25,6 +25,8 @@ arks-store = { workspace = true }
 arks-refs = { workspace = true }
 arks-index = { workspace = true }
 arks-repo = { workspace = true }
+arks-kinetic = { workspace = true }
+arks-revset = { workspace = true }
 arks-remote = { workspace = true }
 arks-server = { workspace = true }
 arks-hub = { workspace = true }
@@ -32,6 +34,7 @@ arks-agent = { workspace = true }
 arks-pack = { workspace = true }
 arks-lease = { workspace = true }
 thiserror = { workspace = true }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rustls = { workspace = true }
 webpki-roots = { workspace = true }

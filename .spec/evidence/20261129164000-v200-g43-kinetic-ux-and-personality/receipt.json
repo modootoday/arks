@@ -1,0 +1,19 @@
+{
+  "gate": "v2.0-g43-kinetic-ux-and-personality",
+  "sot": "arks-v2-nextgen-kinetic-architecture",
+  "plan": "plan:root/20261129160000",
+  "status": "PASS",
+  "in_docker": true,
+  "stock_git_version": "git version 2.39.5",
+  "v1_regressions": 0,
+  "secret_quarantine_bypasses": 0,
+  "git_fsck_errors": 0,
+  "checks": {
+    "arks_revset_operators_predicates_filesets_optimizer": "PASS",
+    "arks_lease_v2_scoped_intent_leases": "PASS",
+    "guarded_auto_snapshot_size_fence_secret_quarantine_head_stability": "PASS",
+    "kflow_cli_journey_absorb_split_fold_compose_undo_at_op": "PASS",
+    "strict_personality_isolation_git_gh": "PASS",
+    "v1_7_0_cli_exhaustive_oracle_non_regression": "PASS"
+  }
+}

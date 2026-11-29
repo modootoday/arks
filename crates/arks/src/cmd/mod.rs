@@ -43,6 +43,7 @@ pub mod index_plumbing;
 pub mod inspect;
 pub mod interactive_patch;
 pub mod internal_helpers;
+pub mod kinetic;
 pub mod lease;
 pub mod lfs;
 pub mod line_log;
