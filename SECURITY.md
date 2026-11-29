@@ -12,4 +12,4 @@ When reporting, include enough detail to reproduce the issue. Do **not** include
 
 ## Supported Versions
 
-Security fixes apply to the default branch (`main`) and the active `1.x` GA release line (starting at `v1.0.0`). Pre-1.0 releases (`0.x`) are superseded by `v1.0.0`.
+Security fixes apply to the default branch (`main`) and the active `1.x` GA release line (current `v1.1.0`, starting at `v1.0.0`). Pre-1.0 releases (`0.x`) are superseded by `1.x`.

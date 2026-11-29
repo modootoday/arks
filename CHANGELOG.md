@@ -6,6 +6,46 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-11-29
+
+Expanded multi-architecture distribution, supply-chain attestations, container publishing,
+installer checksum verification, and Windows durable-lease concurrency hardening.
+
+### Added
+
+- **Linux ARM64 & Static Linux musl Targets:** expanded release binaries, PyPI wheels
+  (`manylinux_2_39_aarch64`, `musllinux_1_2_x86_64`), and RubyGems (`aarch64-linux`,
+  `x86_64-linux-musl`) across 5 targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+  `x86_64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`).
+- **Multi-Arch GHCR Container & Dockerfiles:** added root multi-stage `Dockerfile`,
+  `deploy/Dockerfile.release` (`ubuntu:24.04`, non-root `arks` user), and automated multi-arch
+  (`linux/amd64`, `linux/arm64`) `ghcr.io/modootoday/arks` publishing with provenance attestation.
+- **Release CycloneDX SBOM, Homebrew Formula & Artifact Attestations:** attached CycloneDX 1.5
+  SBOM (`scripts/generate-sbom.py`, zero `gix`/`celir`), deterministic Homebrew formula
+  (`packaging/homebrew/render_formula.py` for `modootoday/homebrew-tap`), and
+  `actions/attest-build-provenance@v2` attestations to GitHub Release assets.
+- **Repository Maintenance Automation:** added grouped weekly `.github/dependabot.yml` and
+  structured `.github/ISSUE_TEMPLATE/` forms (`bug_report`, `git_compat`, `feature_request`).
+
+### Changed
+
+- **PyPI Classifier & Full-Forge Deploy Defaults:** promoted `arks-cli` PyPI classifier to
+  `Development Status :: 5 - Production/Stable`, enabled the full self-hosted forge by default in
+  `deploy/docker-compose.yml` and `deploy/systemd/arks-serve.service`, archived completed pre-GA
+  delivery plans, synced `AGENTS.md` to GA maintenance mode, and bumped `crc32fast` to `1.5.6`.
+
+### Fixed
+
+- **One-Line Installer Path & Checksums (`scripts/install.sh`, `scripts/install.ps1`):** fixed
+  nested archive extraction (`arks-<triple>/arks` / `arks.exe`), added mandatory `SHA256SUMS`
+  verification (`ARKS_SKIP_CHECKSUM=1` opt-out), and added Linux musl/arm64 auto-detection.
+- **Windows High-Concurrency Lease Reload (`crates/arks-lease`):** added bounded retry on
+  transient `PermissionDenied` (`ERROR_ACCESS_DENIED`) in `DurableLeaseStore::reload()` and
+  increased `atomic_rename_with_retry()` attempts to 16.
+- **Nightly Clean-Room Artifacts (`.github/workflows/nightly-cleanroom.yml`):** wired
+  `ARKS_RECEIPT_OUT` and artifact upload paths for `v160-perf-round2` and
+  `v170-cli-exhaustive-oracle`.
+
 ## [1.0.0] - 2026-11-29
 
 First stable General Availability (**1.0.0 GA**) release of `arks` — single-binary, Git-compatible

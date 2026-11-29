@@ -18,7 +18,7 @@ Maintainer notes for shipping **arks** binaries and language-registry packages. 
 
 | Layer | Rule |
 |-------|------|
-| Workspace / crate `version` | **`1.0.0`** on `main` (first public binary release [`v0.1.0`](https://github.com/modootoday/arks/releases/tag/v0.1.0); all 18 workspace crates packaged and verified for crates.io, with only `crates/arks` declaring `[[bin]]`) |
+| Workspace / crate `version` | **`1.1.0`** on `main` (first public binary release [`v0.1.0`](https://github.com/modootoday/arks/releases/tag/v0.1.0), first GA [`v1.0.0`](https://github.com/modootoday/arks/releases/tag/v1.0.0); all 18 workspace crates packaged and verified for crates.io, with only `crates/arks` declaring `[[bin]]`) |
 | Specification document versions | Internal spec revisions only; never a crates.io or git-tag product release |
 | Git tag | Push an annotated tag matching `v*` (for example `v1.0.0`) when cutting a public release |
 | Published artifact | **Single binary `arks` only** (no separate `arks-daemon`, `arks-hub`, or `arks-agent` release binaries) |
