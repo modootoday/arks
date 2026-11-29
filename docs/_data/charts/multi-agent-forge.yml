@@ -1,0 +1,12 @@
+# Multi-agent concurrent local forge verification (6-agent & 12-agent soak runs).
+# Source: .spec/evidence/20261125044100-hub-local-multi-agent/receipt.json
+# Separate from L3 worktree/ref-shard and shared-index N-way receipts.
+label: Run
+labels:
+  - 6 Concurrent Agents (2 soak rounds)
+  - 12 Concurrent Agents (3 soak rounds)
+series:
+  - name: Passed Scenarios
+    values: [10, 10]
+  - name: Failed Scenarios
+    values: [0, 0]

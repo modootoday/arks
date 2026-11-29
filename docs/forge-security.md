@@ -20,6 +20,8 @@ sections:
 
 ## Authentication and cryptography
 
+![arks serve Defense-in-Depth Security Pipeline](../assets/diagrams/security-defense-layers.svg)
+
 | Mechanism | Details |
 |-----------|---------|
 | **Password hashing** | Salted **100,000-iteration PBKDF2-HMAC-SHA256** |

@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 300" role="img" aria-labelledby="sec-title sec-desc">
+  <title id="sec-title">arks serve Defense-in-Depth Security Pipeline</title>
+  <desc id="sec-desc">Five sequential security layers in arks serve: transport and headers, rate and payload limits, authentication and 2FA, CSRF and RBAC visibility/archival guards, and admin audit logging.</desc>
+  <style>
+    :root {
+      --bg: #ffffff; --panel: #f6f8fa; --stroke: #d0d7de; --text: #1f2328; --muted: #59636e;
+      --accent: #0969da; --accent-bg: #ddf4ff; --ok: #1a7f37; --ok-bg: #dafbe1;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117; --panel: #161b22; --stroke: #30363d; --text: #e6edf3; --muted: #8b949e;
+        --accent: #58a6ff; --accent-bg: #12263a; --ok: #3fb950; --ok-bg: #112a1c;
+      }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--text); }
+    .title { font-size: 16px; font-weight: 700; }
+    .muted { fill: var(--muted); font-size: 11px; }
+    .step { font-size: 11px; font-weight: 700; fill: var(--accent); }
+    .item { font-size: 12px; font-weight: 600; }
+    .box { fill: var(--panel); stroke: var(--stroke); stroke-width: 1.2; rx: 8; }
+    .final { fill: var(--ok-bg); stroke: var(--ok); stroke-width: 1.4; rx: 8; }
+    .arrow { stroke: var(--muted); stroke-width: 1.6; fill: none; }
+  </style>
+  <defs>
+    <marker id="ah2" markerWidth="7" markerHeight="5" refX="6" refY="2.5" orient="auto">
+      <polygon points="0 0, 7 2.5, 0 5" fill="var(--muted)"/>
+    </marker>
+  </defs>
+  <rect width="860" height="300" fill="var(--bg)" rx="10"/>
+  <text x="24" y="34" class="title">Defense-in-Depth Request Pipeline (arks serve)</text>
+  <text x="24" y="54" class="muted">Every HTTP, REST, Web UI, LFS, and SSH request passes layered verification before mutating repository state</text>
+
+  <rect x="24" y="80" width="146" height="170" class="box"/>
+  <text x="36" y="102" class="step">1. TRANSPORT</text>
+  <text x="36" y="128" class="item">TLS &amp; HSTS</text>
+  <text x="36" y="150" class="muted">Strict CSP</text>
+  <text x="36" y="168" class="muted">X-Frame: DENY</text>
+  <text x="36" y="186" class="muted">Referrer-Policy</text>
+  <text x="36" y="204" class="muted">Secure Cookies</text>
+  <text x="36" y="222" class="muted">/robots.txt</text>
+
+  <line x1="170" y1="165" x2="188" y2="165" class="arrow" marker-end="url(#ah2)"/>
+
+  <rect x="192" y="80" width="146" height="170" class="box"/>
+  <text x="204" y="102" class="step">2. LIMITS</text>
+  <text x="204" y="128" class="item">413 / 429 / 503</text>
+  <text x="204" y="150" class="muted">Body size caps</text>
+  <text x="204" y="168" class="muted">Login rate limit</text>
+  <text x="204" y="186" class="muted">Overload shed</text>
+  <text x="204" y="204" class="muted">Graceful drain</text>
+
+  <line x1="338" y1="165" x2="356" y2="165" class="arrow" marker-end="url(#ah2)"/>
+
+  <rect x="360" y="80" width="146" height="170" class="box"/>
+  <text x="372" y="102" class="step">3. IDENTITY</text>
+  <text x="372" y="128" class="item">PBKDF2 + 2FA</text>
+  <text x="372" y="150" class="muted">100k salted hash</text>
+  <text x="372" y="168" class="muted">192-bit CSPRNG</text>
+  <text x="372" y="186" class="muted">TOTP + recovery</text>
+  <text x="372" y="204" class="muted">OAuth Device</text>
+  <text x="372" y="222" class="muted">Global logout</text>
+
+  <line x1="506" y1="165" x2="524" y2="165" class="arrow" marker-end="url(#ah2)"/>
+
+  <rect x="528" y="80" width="146" height="170" class="box"/>
+  <text x="540" y="102" class="step">4. GUARDS</text>
+  <text x="540" y="128" class="item">CSRF &amp; RBAC</text>
+  <text x="540" y="150" class="muted">_csrf + Origin</text>
+  <text x="540" y="168" class="muted">Private → 401</text>
+  <text x="540" y="186" class="muted">Archived → 403</text>
+  <text x="540" y="204" class="muted">Branch rulesets</text>
+  <text x="540" y="222" class="muted">SSH &amp; LFS parity</text>
+
+  <line x1="674" y1="165" x2="692" y2="165" class="arrow" marker-end="url(#ah2)"/>
+
+  <rect x="696" y="80" width="140" height="170" class="final"/>
+  <text x="708" y="102" class="step">5. AUDIT</text>
+  <text x="708" y="128" class="item">/admin &amp; Hooks</text>
+  <text x="708" y="150" class="muted">Admin-only UI</text>
+  <text x="708" y="168" class="muted">CSV / JSONL</text>
+  <text x="708" y="186" class="muted">Retention cap</text>
+  <text x="708" y="204" class="muted">HMAC-SHA256</text>
+  <text x="708" y="222" class="muted">webhooks</text>
+
+  <text x="24" y="278" class="muted">Verified in Docker clean-room suites across Smart HTTP, SSH, Git LFS, REST APIs, and multi-repo SSR Web UI.</text>
+</svg>

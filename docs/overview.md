@@ -18,6 +18,8 @@ You install and run the single native `arks` binary on your machine. Docker is u
 
 ## Architecture at a glance
 
+![arks Single-Binary Layered Workspace Architecture](../assets/diagrams/crate-rings.svg)
+
 ```text
 Developer / Agent Sessions
           │

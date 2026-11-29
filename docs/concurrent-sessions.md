@@ -5,6 +5,7 @@ nav_order: 20
 sections:
   - pain
   - {c: timeline, name: response}
+  - {c: chart, name: multi-agent, type: bar, data: multi-agent-forge}
   - {c: accordion, name: honesty}
   - {c: cta, name: next}
 ---
@@ -60,6 +61,10 @@ Optional selectable mode combining leases, batch-apply, and worktree/ref-shardin
 ### Shared-index N-way
 
 Separate clean-room verified bar for shared-index contention, tracked independently from the lease shape.
+
+## Multi-agent local forge verification
+
+*Clean-room Docker soak runs with 6 and 12 concurrent agent accounts exercising issues, PRs, reviews, conflict resolution, releases, token isolation, and all 171 forge v1 commands ([multi-agent receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261125044100-hub-local-multi-agent/receipt.json)).*
 
 ## Honesty (no invented Verified)
 
