@@ -1,0 +1,22 @@
+{
+  "gate": "v1-2-0-atomic-forgestore-v2-fetch-and-ci-hygiene-Q1-Q3",
+  "spec": ".spec/sot/v1-2-0-atomic-forgestore-v2-fetch-and-ci-hygiene.sot.md",
+  "timestamp_utc": "2026-11-29T03:00:42Z",
+  "tip_sha": "84b54a2",
+  "in_docker": true,
+  "stock_git": "git version 2.39.5",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "invariants": {
+    "zero_non_atomic_forgestore_saves": true,
+    "zero_gix": true,
+    "zero_celir": true,
+    "zero_external_cdn": true,
+    "zero_product_git_gh_spawns": true
+  },
+  "epics": {
+    "Q1_atomic_forgestore_68_paths_and_60thread_heterogeneous_stress": "PASS",
+    "Q2_protocol_v2_fetch_packfile_response_parsing": "PASS",
+    "Q3_nightly_ci_node24_hygiene_and_verified_promotion": "PASS"
+  },
+  "overall": "PASS"
+}
