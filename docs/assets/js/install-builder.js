@@ -16,7 +16,7 @@
 
   var header = el("div", "arks-widget-header");
   header.appendChild(el("h3", "arks-widget-title", "Interactive Install & Adoption Recipe"));
-  header.appendChild(el("span", "arks-widget-badge", "Single binary · Homebrew + 4 registries"));
+  header.appendChild(el("span", "arks-widget-badge", "Single binary · Homebrew, Scoop, Nix + 4 registries"));
   mount.appendChild(header);
 
   var controls = el("div", "arks-widget-controls");
@@ -48,6 +48,8 @@
   [
     ["shell", "Installer"],
     ["brew", "Homebrew"],
+    ["scoop", "Scoop"],
+    ["nix", "Nix"],
     ["cargo", "Cargo"],
     ["pip", "PyPI"],
     ["npm", "npm"],
@@ -121,6 +123,10 @@
 
   function installCmd() {
     if (state.pkg === "brew") return "brew install modootoday/tap/arks";
+    if (state.pkg === "scoop") {
+      return "scoop bucket add modootoday https://github.com/modootoday/scoop-bucket\nscoop install modootoday/arks";
+    }
+    if (state.pkg === "nix") return "nix profile install github:modootoday/arks";
     if (state.pkg === "cargo") return "cargo install arks";
     if (state.pkg === "pip") return "pip install arks-cli";
     if (state.pkg === "npm") return "npm install -g @modootoday/arks";
