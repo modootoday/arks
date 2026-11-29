@@ -8,15 +8,22 @@ columns:
       - {title: Quickstart & migration, url: /quickstart-migration/}
       - {title: Workflows, url: /workflows/}
       - {title: Concurrent sessions, url: /concurrent-sessions/}
-      - {title: Alias git → arks, url: /alias-git-arks/}
+      - {title: Reftable & native LFS, url: /storage-and-lfs/}
+      - {title: History & maintenance, url: /history-and-maintenance/}
       - {title: Self-host, url: /self-host/}
-      - {title: Forge client, url: /arks-hub/}
-      - {title: Agent, url: /agent/}
+      - {title: Forge Web UI, url: /forge-web-ui/}
+      - {title: Forge security & auth, url: /forge-security/}
+      - {title: Actions & local CI, url: /actions-ci/}
   - title: Reference & Honesty
     items:
       - {title: CLI personality, url: /cli-personality/}
+      - {title: Alias git → arks, url: /alias-git-arks/}
+      - {title: Forge client, url: /arks-hub/}
+      - {title: REST API reference, url: /rest-api/}
+      - {title: Operations & deploy, url: /operations/}
       - {title: Ports, url: /ports/}
       - {title: Daemon, url: /daemon/}
+      - {title: Agent, url: /agent/}
       - {title: Completeness, url: /completion/}
       - {title: Git vs arks, url: /git-vs-arks/}
       - {title: Performance, url: /performance/}
