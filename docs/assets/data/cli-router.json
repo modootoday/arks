@@ -1,0 +1,82 @@
+[
+  {
+    "cmd": "commit -S",
+    "personalities": ["git", "arks"],
+    "route": "Git porcelain (arks-repo + SSH/OpenPGP/X.509 signing)",
+    "status": "Verified (Docker)",
+    "doc": "../workflows/",
+    "note": "Native SSH signing (gpg.format=ssh) and clean-room verified OpenPGP/X.509 signing."
+  },
+  {
+    "cmd": "status",
+    "personalities": ["git", "arks"],
+    "route": "git: peer-pure git status | arks: Git-first unified Git+Forge status",
+    "status": "Verified (Docker)",
+    "doc": "../cli-personality/",
+    "note": "164/164 CLI survey commands verified in Docker with ANSI color respecting NO_COLOR."
+  },
+  {
+    "cmd": "replay",
+    "personalities": ["git", "arks"],
+    "route": "Worktree-free in-memory commit replay (arks-repo)",
+    "status": "Verified (Docker)",
+    "doc": "../history-and-maintenance/",
+    "note": "Replays commit ranges without mutating the working tree or .git/index; fails closed with exit 1 on conflicts."
+  },
+  {
+    "cmd": "refs migrate",
+    "personalities": ["git", "arks"],
+    "route": "Pure-Rust Reftable v1/v2 backend (arks-refs)",
+    "status": "Verified (Docker)",
+    "doc": "../storage-and-lfs/",
+    "note": "Bidirectional files <-> reftable migration verified against stock git fsck."
+  },
+  {
+    "cmd": "lfs track",
+    "personalities": ["git", "arks"],
+    "route": "Native Git LFS v1 client (arks-remote::lfs)",
+    "status": "Verified (Docker)",
+    "doc": "../storage-and-lfs/",
+    "note": "In-process filter=lfs clean/smudge and Batch API with zero external git-lfs subprocesses."
+  },
+  {
+    "cmd": "pr merge",
+    "personalities": ["gh", "arks"],
+    "route": "Flat forge client (arks-hub -> REST API)",
+    "status": "Verified (Docker)",
+    "doc": "../arks-hub/",
+    "note": "Part of the 171/171 verified v1 forge client matrix; never spawns stock gh."
+  },
+  {
+    "cmd": "workflow run",
+    "personalities": ["gh", "arks"],
+    "route": "Actions CLI (arks-hub -> REST API v3 / local runner)",
+    "status": "Verified (Docker)",
+    "doc": "../actions-ci/",
+    "note": "Works with self-hosted arks serve --allow-local-actions and compatible REST v3 hosts."
+  },
+  {
+    "cmd": "serve",
+    "personalities": ["arks"],
+    "route": "Single-process self-hosted forge (arks-server)",
+    "status": "Verified (Docker)",
+    "doc": "../self-host/",
+    "note": "Smart HTTP, in-process SSH & TLS, Git LFS, REST API, and embedded SSR Web UI."
+  },
+  {
+    "cmd": "daemon",
+    "personalities": ["git", "arks"],
+    "route": "git:// protocol server (git-daemon parity)",
+    "status": "Verified (Docker)",
+    "doc": "../daemon/",
+    "note": "37/37 options parity against stock git daemon 2.39.5, byte-identical archive, and syslog."
+  },
+  {
+    "cmd": "codespace",
+    "personalities": ["gh", "arks"],
+    "route": "Out-of-scope GitHub-proprietary group",
+    "status": "Fail-closed (exit 2)",
+    "doc": "../limits/",
+    "note": "Explicitly refused with exit code 2 without mutating repository state."
+  }
+]

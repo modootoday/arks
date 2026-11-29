@@ -170,6 +170,15 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
         except json.JSONDecodeError as exc:
             errors.append(f"Invalid JSON in docs/site.webmanifest: {exc}")
 
+    data_json_dir = DOCS / "assets" / "data"
+    if data_json_dir.exists():
+        for jpath in sorted(data_json_dir.glob("*.json")):
+            try:
+                json.loads(read_text(jpath))
+            except json.JSONDecodeError as exc:
+                rel = jpath.relative_to(ROOT).as_posix()
+                errors.append(f"Invalid JSON in {rel}: {exc}")
+
     # 9. Check landing.html Quickstart modal stays synced with scripts/install.sh
     landing_path = DOCS / "_layouts" / "landing.html"
     if landing_path.exists() and (ROOT / "scripts" / "install.sh").exists():

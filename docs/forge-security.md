@@ -45,14 +45,14 @@ sections:
 
 ## Webhooks
 
-- Outbound HTTP/HTTPS webhooks signed with **RFC 4231 HMAC-SHA256** (`X-Hub-Signature-256`).
+- Outbound HTTP/HTTPS webhooks signed with **RFC 4231 HMAC-SHA256** (`X-Hub-Signature-256`) with SSRF protection and exponential backoff retry (clean-room verified in Docker).
 - Configured per repository via Web UI settings or REST API; never commit webhook secrets to the repository tree.
 
 ## Admin audit log (`/admin`)
 
 - Strictly restricted to `admin` role users.
 - Supports **CSV** and **JSONL** audit exports with bounded retention via `ARKS_AUDIT_MAX_ENTRIES`.
-- Includes hash-chained audit logging and verification (`GET /admin/audit/verify`) on `main` (CI-tested).
+- Tamper-evident SHA-256 hash-chained audit log with live chain verification (`GET /admin/audit/verify`) and crash-consistent atomic forge state persistence (clean-room verified in Docker, [receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129010000-v1-0-0-zero-partial-verified/receipt.json)).
 
 ## Next
 

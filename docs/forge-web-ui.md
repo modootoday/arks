@@ -28,12 +28,16 @@ By default, `arks serve` coexists cleanly with Smart HTTP Git (`clone`/`fetch`/`
 
 ## Multi-repository dashboard and browsing
 
+![arks serve Multi-Repo Forge Dashboard](../assets/images/forge-ui/multi-repo-dashboard.png)
+
 - **Root dashboard (`/`):** Lists visible repositories with search and navigation headers, plus RBAC-gated `/new-repo` creation and Danger Zone repository deletion.
 - **Reverse-proxy subpath support (`base_path`):** All links, forms, and assets automatically rewrite when served behind a path prefix (for example `/git`).
 - **Cross-repository search (`/search`):** Search across accessible repositories while automatically excluding private repositories from unauthenticated or unauthorized users.
 - **Code browser & web editor:** Browse trees, blobs, commit history, branches, tags, and diffs; edit files, create branches/tags, and commit directly from the browser.
 - **GFM & live preview:** Renders GitHub Flavored Markdown with HTMX preview support.
 - **Archives & feeds:** Download `.tar.gz` or `.zip` source archives, view raw commit `.patch` links, and subscribe via Atom feeds.
+
+![arks serve Repository Code Browser](../assets/images/forge-ui/repo-code-browser.png)
 
 ## Collaboration workflows
 
@@ -46,6 +50,8 @@ By default, `arks serve` coexists cleanly with Smart HTTP Git (`clone`/`fetch`/`
 | **Notifications** | `@mention` inbox tracking across issues and pull requests |
 
 ## Agent leases dashboard (`/agents`)
+
+![arks serve Agents & Leases Dashboard](../assets/images/forge-ui/agents-leases.png)
 
 When running multi-session agent workflows against a shared repository, `/agents` provides a live operational view of active revision leases with an RBAC-protected **Force Unlock** action for recovering wedged sessions.
 
