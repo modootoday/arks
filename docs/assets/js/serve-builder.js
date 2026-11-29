@@ -12,6 +12,7 @@
     lfs: true,
     webui: true,
     actions: false,
+    disableReg: false,
     output: "cli"
   };
 
@@ -24,7 +25,7 @@
 
   var header = el("div", "arks-widget-header");
   header.appendChild(el("h3", "arks-widget-title", "Interactive arks serve Config Builder"));
-  header.appendChild(el("span", "arks-widget-badge", "Single binary · Zero external CDN"));
+  header.appendChild(el("span", "arks-widget-badge", "Single binary · 0/135 OSV CVEs"));
   mount.appendChild(header);
 
   var controls = el("div", "arks-widget-controls");
@@ -87,7 +88,8 @@
     ["ssh", "In-process SSH"],
     ["lfs", "Native Git LFS"],
     ["webui", "Embedded SSR Web UI"],
-    ["actions", "Local Async Actions (--allow-local-actions)"]
+    ["actions", "Local Async Actions (--allow-local-actions)"],
+    ["disableReg", "Disable public registration (ARKS_DISABLE_REGISTRATION=1)"]
   ].forEach(function (item) {
     var label = el("label", "arks-builder-check");
     var cb = document.createElement("input");
@@ -137,13 +139,14 @@
   }
 
   function buildCli() {
-    var parts = ["arks serve"];
+    var prefix = state.disableReg ? "ARKS_DISABLE_REGISTRATION=1 " : "";
+    var parts = [prefix + "arks serve"];
     if (state.mode === "multi") {
       parts.push("--root /srv/arks/repos");
     } else {
       parts.push("/srv/arks/my-repo.git");
     }
-    parts.push(state.ports === "normative" ? "--listen 127.0.0.1:8080" : "--listen 127.0.0.1:8080");
+    parts.push("--listen 127.0.0.1:8080");
     if (!state.ssh) parts.push("--no-ssh");
     if (!state.lfs) parts.push("--no-lfs");
     if (!state.webui) parts.push("--no-web-ui");
@@ -166,6 +169,7 @@
         cli.replace(/\s*\\\n\s*/g, " ");
     } else {
       var cmdArgs = cli
+        .replace(/^ARKS_DISABLE_REGISTRATION=1\s+/, "")
         .replace(/^arks\s+/, "")
         .replace(/\s*\\\n\s*/g, " ")
         .split(" ")
@@ -174,6 +178,9 @@
         })
         .join(", ");
       var sshPort = state.ports === "normative" ? '      - "22:2222"\n' : '      - "2222:2222"\n';
+      var envBlock = state.disableReg
+        ? '    environment:\n      - ARKS_DISABLE_REGISTRATION=1\n'
+        : "";
       pre.textContent =
         "services:\n" +
         "  arks:\n" +
@@ -181,6 +188,7 @@
         "    command: [" +
         cmdArgs +
         "]\n" +
+        envBlock +
         "    ports:\n" +
         '      - "127.0.0.1:8080:8080"\n' +
         (state.ssh ? sshPort : "") +

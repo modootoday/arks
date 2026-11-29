@@ -70,8 +70,9 @@ On Windows (where `SIGHUP` is unavailable), `arks serve` monitors the config fil
 
 - Sends clean shutdown draining active connections on `SIGTERM` / `SIGINT`.
 - Protects memory and concurrency with built-in request body limits (`413`), rate limits (`429`), and overload shedding (`503`).
-- Bound audit log growth with `ARKS_AUDIT_MAX_ENTRIES`.
-- **All-in-one soak verified:** Clean-room Docker verification exercises `arks serve` with TLS, SSH, Web UI, and Git LFS simultaneously under a 128-request soak (`fd_delta: 0`, steady RSS; [soak receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129020000-v1-1-0-edge-parity-soak/receipt.json)), backed by nightly clean-room regression and SBOM generation CI (`.github/workflows/nightly-cleanroom.yml`).
+- Control self-hosted registration and audit retention via `ARKS_DISABLE_REGISTRATION=1`, `ARKS_DEFAULT_REGISTER_ROLE`, and `ARKS_AUDIT_MAX_ENTRIES`.
+- **Crash-safe atomic persistence:** All 68 Web UI write paths and `authorized_keys` updates use atomic write-and-rename transactions (`ForgeStoreTx`, verified under 60-thread heterogeneous stress with 0 lost updates; [atomic store receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129030000-v1-2-0-atomic-store-v2/receipt.json)).
+- **All-in-one soak, CVE-zero & SBOM:** Clean-room Docker verification exercises `arks serve` with TLS, SSH, Web UI, and Git LFS simultaneously under a 128-request soak (`fd_delta: 0`, steady RSS; [soak receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129020000-v1-1-0-edge-parity-soak/receipt.json)), backed by nightly clean-room regression, `0/135` OSV.dev CVE scanning, and CycloneDX SBOM generation (`.github/workflows/nightly-cleanroom.yml`).
 
 ## Next
 
