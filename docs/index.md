@@ -26,9 +26,9 @@ arks keeps the **same `.git` on disk**, a **symmetric CLI**, and an adopt path o
 
 ## Why try arks
 
-- **185/185 CLI Verified (0 Partial)** — Everyday Git porcelain, Reftable v1/v2, native Git LFS, `replay`, `maintenance`, and `subtree` verified in Docker against stock Git 2.39.5 with zero `git`/`gh` subprocesses. `status:available`
-- **Built for multi-session contention** — Product leases, batch-apply, worktree/ref-shard, and shared-index N-way coordination on the same filesystem `.git` directory. `status:available`
-- **Single-binary self-hosted forge** — `arks serve --root` ships Smart HTTP, in-process SSH & TLS, 171/171 verified forge client commands, and an embedded SSR Web UI with RBAC, 2FA, and audit logs. `status:available`
+- **185/185 CLI Verified (0 Partial)** — Everyday Git porcelain, Reftable v1/v2, native Git LFS, `replay`, `maintenance`, `subtree`, and a 1:1 stock-Git exhaustive oracle verified in Docker against Git 2.39.5 with zero `git`/`gh` subprocesses. `status:available`
+- **Built for multi-session contention** — Product leases, batch-apply, worktree/ref-shard, shared-index N-way coordination, and 32-thread atomic `.tmp` durability on the same filesystem `.git` directory. `status:available`
+- **Single-binary self-hosted forge** — `arks serve --root` ships Smart HTTP (HTTP/1.1 Keep-Alive), in-process SSH & TLS, 171/171 verified forge client commands, and a `0/135` CVE-zero embedded SSR Web UI with RBAC, 2FA, and audit logs. `status:available`
 
 ## Clean-room timings (sample)
 

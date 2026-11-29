@@ -36,6 +36,7 @@ Side-by-side comparison of stock **Git** and **arks**. Every **Verified** row is
 | Native CLI on standard `.git` | Yes | Yes (in-engine Rust; never spawns `git` on product paths) | **Verified** |
 | Everyday porcelain (`add`, `commit`, `status`, `log`, `branch`, `switch`, `merge`, `rebase`) | Yes | Yes across verified inventory | **Verified** |
 | CLI option & flag symmetry (Git 2.39.5 pin) | Oracle | 1,852/1,852 options accepted; 4,446/4,549 flag-corpus lines identical (0 unreasoned diffs) | **Verified** |
+| Edge-case 1:1 oracle (symlinks `120000`, `porcelain=v2` unmerged `u`, `--git-dir`/`--work-tree`, unborn `HEAD`, plumbing stdin) | Oracle | Byte-exact / exit-code parity across all 6 Docker clean-room oracle suites ([CLI oracle receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129075000-v1-7-0-cli-exhaustive-oracle/receipt.json)) | **Verified** |
 | Drop-in alias & PATH shims (`git` / `gh` personalities) | N/A | `alias git=arks`, `arks shim install`, `ARKS_PERSONALITY=git\|gh` | **Verified** |
 | Interactive workflows (`rebase -i`, `add -p`/`-i`/`-e`, `stash -p`, editor commit) | Yes | TTY + hunk `-p`, `-i` menu, `-e`, `stash -p`, plus scripted env fallback | **Verified** |
 | History & repo ops (`replay`, `maintenance`, `subtree`, `replace`, `--bundle-uri`) | Yes | Supported including local + HTTP(S) bundle-uri and server v2 advertise | **Verified** |
