@@ -81,7 +81,7 @@ pub fn maint_scope(scope: impl AsRef<str>) -> String {
     }
 }
 
-/// True when `id` uses a Cd-1..Cd-3 typed prefix.
+/// True when `id` uses a Cd-1..Cd-3 or v2 Kinetic intent typed prefix.
 pub fn is_typed(id: &str) -> bool {
     id.starts_with(PREFIX_REFNS)
         || id.starts_with(PREFIX_INDEX)
@@ -89,4 +89,6 @@ pub fn is_typed(id: &str) -> bool {
         || id.starts_with(PREFIX_DOMAIN_SUBMODULE)
         || id.starts_with(PREFIX_HOOK)
         || id.starts_with(PREFIX_MAINT)
+        || id.starts_with(crate::intent::PREFIX_INTENT_PATH)
+        || id.starts_with(crate::intent::PREFIX_INTENT_CHANGE)
 }
