@@ -34,17 +34,18 @@ jobs:
             arks-verify-m1:0.1.0 \
             bash verify/scripts/run-v100-zero-partial-verified-cleanroom.sh
 
-      - name: Verify zero Partial rows in cli-git-help-matrix.csv
+      - name: Verify zero Partial and zero Parity-candidate rows in cli-git-help-matrix.csv
         run: |
           python3 -c '
-          import csv
           with open("verify/matrices/cli-git-help-matrix.csv", encoding="utf-8") as f:
               rows = [line.split(",", 4) for line in f.read().splitlines()[1:] if line.strip()]
           partials = [r[0] for r in rows if r[2] == "Partial"]
+          candidates = [r[0] for r in rows if r[2] == "Parity-candidate"]
           verified = [r[0] for r in rows if r[2] == "Verified"]
-          print(f"Verified={len(verified)}, Partial={len(partials)}")
+          print(f"Verified={len(verified)}, Partial={len(partials)}, Parity-candidate={len(candidates)}")
           assert len(partials) == 0, f"Found Partial rows: {partials}"
-          assert len(verified) == 164, f"Expected 164 Verified, got {len(verified)}"
+          assert len(candidates) == 0, f"Found Parity-candidate rows: {candidates}"
+          assert len(verified) == 185, f"Expected 185 Verified, got {len(verified)}"
           '
 
       - name: Upload clean-room receipt
