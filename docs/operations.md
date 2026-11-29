@@ -42,6 +42,12 @@ The repository includes ready-to-adapt operational templates under [`deploy/`](h
 | `deploy/systemd/arks-serve.service` | Hardened Linux systemd unit with graceful shutdown |
 | `deploy/backup-restore.sh` | Consistent repository and forge metadata backup/restore script |
 
+Prebuilt multi-arch server images (`linux/amd64`, `linux/arm64`, non-root `arks` user, build-provenance attested) publish directly to GHCR on `v*` releases:
+
+```bash
+docker pull ghcr.io/modootoday/arks:latest
+```
+
 ## Health checks and Prometheus metrics
 
 ```bash

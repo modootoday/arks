@@ -46,12 +46,13 @@ Or install from Homebrew or any of the four live package registries:
 ```bash
 brew install modootoday/tap/arks        # Homebrew (macOS arm64 / Linux)
 cargo install arks                      # crates.io (Rust 1.85+)
-pip install arks-cli                    # PyPI (or: uv tool install arks-cli)
+pip install arks-cli                    # PyPI (5 targets, Production/Stable)
 npm install -g @modootoday/arks         # npm (or: npx @modootoday/arks)
-gem install arks                        # RubyGems
+gem install arks                        # RubyGems (5 platform gems)
+docker pull ghcr.io/modootoday/arks:latest  # Multi-arch server image (amd64 / arm64)
 ```
 
-Or build from source (Rust edition 2024, MSRV **1.85+**):
+Prebuilt 5-target archives (`linux-x86_64` glibc/musl, `linux-arm64`, `macos-arm64`, `windows-x86_64`), `SHA256SUMS`, CycloneDX 1.5 SBOMs, and GitHub build provenance attestations ship on [GitHub Releases](https://github.com/modootoday/arks/releases). Or build from source (Rust edition 2024, MSRV **1.85+**):
 
 ```bash
 git clone https://github.com/modootoday/arks.git
