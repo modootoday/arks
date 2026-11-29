@@ -203,6 +203,7 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
         "limits.md",
         "contribute.md",
         "performance.md",
+        "resilience.md",
         "cli-personality.md",
         "alias-git-arks.md",
         "completion.md",
