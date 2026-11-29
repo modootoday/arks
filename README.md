@@ -150,16 +150,17 @@ Prefer normative ports **22 / 80 / 443 / 9418** in production; **2222 / 8080** a
 
 Full reference: [Workflows](docs/workflows.md) or run `arks --help`.
 
-## Performance (Evidence, Not Slogans)
+## Performance & Resilience (Evidence, Not Slogans)
 
-Clean-room Docker verification compared stock Git **2.39.5** to release `arks` on a 19-journey contention suite. Read timings as parallelism and wall-clock evidence for contended workflows, not as blanket speed marketing:
+Clean-room Docker verification compared stock Git **2.39.5** to release `arks` on a 19-journey contention suite, complemented by cgroup-capped Docker overload and chaos stress runs (`--cpus=1.5`, `--memory=768m`, `--ulimit nofile=1024:1024`). Read timings and stress measurements as scoped receipts, not as blanket speed marketing:
 
-| Target | Result | Clean-Room Receipts |
-|--------|--------|---------------------|
+| Target | Result | Clean-Room / Stress Receipts |
+|--------|--------|------------------------------|
 | ≤0.8× median wall-clock across all 19 journeys | **19/19** | [Measurement `c1b0b24`](.spec/evidence/20261110003836-g19-remeasure-c1b0b24/) · [Baseline receipt](.spec/evidence/20261109090000-m17-exit-g19-measured-19/) |
 | Aggressive ≤0.5× median wall-clock | **19/19** (sole Docker hardlink run) | [19/19 receipt](.spec/evidence/20261111032000-eng-hard-alias-hardlink-g19/) · [Prior partial](.spec/evidence/20261111003444-u-ladder-partial-gap-close/) · [Archival 8/8](.spec/evidence/20261110142500-g19-remeasure-pf5-8of8/) |
+| Overload stress & chaos baseline (`v1.2.0`, Docker cgroup) | **3/4 suites PASS · 4 open findings** (100-agent worktree+lease **100%** / `69.8 c/s` vs shared Git **7%**; 5× cap `1,052/1,052` `503 Retry-After: 1`; 340-client Forge `0` lost updates; `SIGKILL`/`ENOSPC`/`SIGHUP` PASS; low-FD `RLIMIT_NOFILE=128` `EMFILE` exit tracked to zero) | [Stress baseline](.spec/evidence/20261129150802-v1-2-0-stress-overload-baseline/) · [Stress & resilience](docs/resilience.md) |
 
-Charts and methodology: [Performance](docs/performance.md). Prefer ratios over raw milliseconds across receipts. Host-only timings are advisory.
+Charts and methodology: [Performance](docs/performance.md) and [Stress & resilience](docs/resilience.md). Prefer ratios over raw milliseconds across receipts. Host-only timings are advisory.
 
 ## Limits (What Is Not Claimed)
 
@@ -179,7 +180,7 @@ Interactive documentation site: **[https://modootoday.github.io/arks/](https://m
 | **Get Started** | [Overview](docs/overview.md) · [Install & setup](docs/install.md) · [Getting started](docs/getting-started.md) · [Quickstart & Migration](docs/quickstart-migration.md) · [Workflows](docs/workflows.md) |
 | **Guides** | [Concurrent sessions](docs/concurrent-sessions.md) · [Alias `git` → `arks`](docs/alias-git-arks.md) · [Reftable & native LFS](docs/storage-and-lfs.md) · [History & maintenance](docs/history-and-maintenance.md) · [Self-host](docs/self-host.md) · [Forge Web UI](docs/forge-web-ui.md) · [Forge security & auth](docs/forge-security.md) · [Forge client](docs/arks-hub.md) · [Actions & local CI](docs/actions-ci.md) · [Agent](docs/agent.md) |
 | **Reference** | [CLI personality](docs/cli-personality.md) · [REST API reference](docs/rest-api.md) · [Operations & deploy](docs/operations.md) · [Ports](docs/ports.md) · [Daemon](docs/daemon.md) · [Release channels](docs/release.md) · [Forge scale](docs/forge-scale.md) |
-| **Honesty & Benchmarks** | [Completeness](docs/completion.md) · [Git vs arks](docs/git-vs-arks.md) · [Performance](docs/performance.md) · [Limits](docs/limits.md) |
+| **Honesty & Benchmarks** | [Completeness](docs/completion.md) · [Git vs arks](docs/git-vs-arks.md) · [Performance](docs/performance.md) · [Stress & resilience](docs/resilience.md) · [Limits](docs/limits.md) |
 
 Maintainer specifications, clean-room matrices, and agent routing live under [`.spec/`](.spec/), [`verify/`](verify/), and [`AGENTS.md`](AGENTS.md).
 
