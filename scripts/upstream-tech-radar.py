@@ -347,15 +347,21 @@ def check_locked_msrv_drift(declared_msrv: str) -> dict:
             "drift_crates": [],
             "status": "cargo-absent",
         }
-    rc, out = run_cmd(["cargo", "metadata", "--format-version", "1", "--locked"])
-    if rc != 0:
+    proc = subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--locked"],
+        cwd=REPO_ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if proc.returncode != 0:
         return {
             "declared_msrv": declared_msrv,
             "locked_effective_msrv": declared_msrv,
             "drift_crates": [],
             "status": "metadata-error",
         }
-    meta = json.loads(out)
+    meta = json.loads(proc.stdout)
     max_t = declared_t
     drift: list[dict[str, str]] = []
     seen: set[tuple[str, str, str]] = set()
