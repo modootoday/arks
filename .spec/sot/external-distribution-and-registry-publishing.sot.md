@@ -173,10 +173,12 @@ Live registry checks confirmed package naming across every KEEP channel:
 
 ## 4. Verification
 
-1. **D1–D5:** Live OIDC publishing verified at `v1.1.0` across GitHub Releases, GitHub Pages,
-   GHCR, `modootoday/homebrew-tap`, `modootoday/scoop-bucket`, `crates.io`, `PyPI`, `npm`, and
-   `RubyGems`.
-2. **8-target universal expansion:** Live GHA `release.yml` (`workflow_dispatch`, `dry_run=true`)
-   builds all 8 targets (`x86_64/aarch64` × `linux-gnu/linux-musl`, `macos arm64/x64`, `windows
-   x64/arm64`) and passes PyPI 8-wheel, npm 4-package, RubyGems 7-gem, Homebrew 4-arch `arks.rb`,
-   Scoop 2-arch `arks.json`, AUR `PKGBUILD`/`.SRCINFO`, CycloneDX SBOM, and GHCR container smokes.
+1. **D1–D5 (`v1.1.0` live):** Live OIDC publishing verified at `v1.1.0` across GitHub Releases,
+   GitHub Pages, GHCR, `modootoday/homebrew-tap` (CI `#46263120194`), `modootoday/scoop-bucket`
+   (CI `#46263204629`), `crates.io`, `PyPI`, `npm`, and `RubyGems`.
+2. **8-target universal expansion (dry-run `#46264237542` PASS):** Live GHA `release.yml`
+   (`workflow_dispatch`, `dry_run=true`) built all 8 targets (`x86_64/aarch64` ×
+   `linux-gnu/linux-musl`, `macos arm64/x64`, `windows x64/arm64` on `windows-11-arm`) and passed
+   PyPI 8-wheel, npm 4-package, RubyGems 7-gem, Homebrew 4-arch `arks.rb`, Scoop 2-arch
+   `arks.json`, AUR `PKGBUILD`/`.SRCINFO`, CycloneDX SBOM, dual static musl, and GHCR container
+   smokes, authorizing `v1.2.0` live tag release.
