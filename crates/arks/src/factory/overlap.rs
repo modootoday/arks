@@ -26,8 +26,15 @@ impl PeerMode {
             match a.as_str() {
                 "--git-only" => mode = Self::GitOnly,
                 "--forge-only" => mode = Self::ForgeOnly,
-                // `--porcelain` on overlap → git script form only (design).
-                "--porcelain" if mode == Self::Unified => {
+                // Machine-readable Git output flags on overlap leaves MUST NOT emit
+                // human `=== Git (...) ===` / `=== Forge (...) ===` banners.
+                s if mode == Self::Unified
+                    && (s == "--porcelain"
+                        || s.starts_with("--porcelain=")
+                        || s == "--short"
+                        || s == "-s"
+                        || s == "-z") =>
+                {
                     mode = Self::GitOnly;
                     rest.push(a.clone());
                 }

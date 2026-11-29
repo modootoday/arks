@@ -998,6 +998,23 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
     } else {
         let tips = revwalk::resolve_tips(&repo, &opts.rev, Some("HEAD"))?;
         if tips.include.is_empty() && tips.given.is_empty() {
+            let has_ref_selector = args.iter().any(|a| {
+                a == "--all"
+                    || a == "--branches"
+                    || a.starts_with("--branches=")
+                    || a == "--tags"
+                    || a.starts_with("--tags=")
+                    || a == "--remotes"
+                    || a.starts_with("--remotes=")
+                    || a == "--glob"
+                    || a.starts_with("--glob=")
+            });
+            if opts.rev.revs.is_empty() && !has_ref_selector && repo.head_oid().is_err() {
+                let branch = crate::reflog::head_label(&repo);
+                return Err(CliError::fatal(format!(
+                    "your current branch '{branch}' does not have any commits yet"
+                )));
+            }
             return Ok(());
         }
         // Diff-based limiting and the graph see past `-n` / `--skip`:

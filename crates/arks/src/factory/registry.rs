@@ -66,33 +66,175 @@ pub fn dispatch_argv() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // Cloud drop-in §O global options (git(1) §OPTIONS): `-C <path>` (cumulative),
-    // `-c <name>=<value>`, `--no-pager` / `-P` / `-p` / `--paginate` (arks never pages).
+    // Full `git(1) §OPTIONS` global options: `-C <path>` / `-C<path>`, `-c <k>=<v>` / `-c<k>=<v>`,
+    // `--git-dir[=]<path>`, `--work-tree[=]<path>`, `--bare`, `--namespace[=]<ns>`,
+    // `--config-env[=]<k>=<env>`, `--exec-path[=<p>]`, `--html-path`, `--man-path`, `--info-path`,
+    // `--literal-pathspecs`, `--glob-pathspecs`, `--noglob-pathspecs`, `--icase-pathspecs`,
+    // `--no-replace-objects`, `--no-pager`/`-P`/`-p`/`--paginate`, `--no-optional-locks`,
+    // and `-v`/`--version`/`--help`/`-h` even after other global options.
+    let mut bare_flag = false;
+    let mut explicit_git_dir = false;
     while let Some(first) = args.first().cloned() {
-        match first.as_str() {
-            "-C" | "-c" => {
-                if args.len() < 2 {
-                    eprintln!("error: option requires a value: {first}");
+        let take_opt_val = |args: &mut Vec<String>, flag: &str| -> Result<String, ExitCode> {
+            if args.len() < 2 {
+                eprintln!("error: option requires a value: {flag}");
+                return Err(ExitCodePolicy::map(
+                    personality,
+                    &[LayerOutcome::StubOrUsage],
+                ));
+            }
+            let val = args.remove(1);
+            args.remove(0);
+            Ok(val)
+        };
+        if first == "-v" || first == "--version" {
+            print_version(personality);
+            return ExitCode::SUCCESS;
+        }
+        if first == "--help" || first == "-h" {
+            print_help(personality);
+            return ExitCode::SUCCESS;
+        }
+        if first == "--exec-path" {
+            let dir = env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.display().to_string()))
+                .unwrap_or_else(|| "/usr/local/bin".to_string());
+            println!("{dir}");
+            return ExitCode::SUCCESS;
+        }
+        if let Some(p) = first.strip_prefix("--exec-path=") {
+            let _ = p;
+            args.remove(0);
+            continue;
+        }
+        if matches!(first.as_str(), "--html-path" | "--man-path" | "--info-path") {
+            let sub = first.trim_start_matches("--").trim_end_matches("-path");
+            println!("/usr/share/doc/arks/{sub}");
+            return ExitCode::SUCCESS;
+        }
+        if first == "-C" {
+            let val = match take_opt_val(&mut args, "-C") {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            if !val.is_empty() {
+                if let Err(e) = env::set_current_dir(&val) {
+                    eprintln!("fatal: cannot change to '{val}': {e}");
                     return ExitCodePolicy::map(personality, &[LayerOutcome::StubOrUsage]);
                 }
-                let val = args.remove(1);
+            }
+            continue;
+        }
+        if let Some(val) = first.strip_prefix("-C") {
+            if !val.is_empty() {
                 args.remove(0);
-                if first == "-C" {
-                    if !val.is_empty() {
-                        if let Err(e) = env::set_current_dir(&val) {
-                            eprintln!("fatal: cannot change to '{val}': {e}");
-                            return ExitCodePolicy::map(personality, &[LayerOutcome::StubOrUsage]);
-                        }
-                    }
-                } else {
-                    arks_config::push_cli_override(&val);
+                if let Err(e) = env::set_current_dir(val) {
+                    eprintln!("fatal: cannot change to '{val}': {e}");
+                    return ExitCodePolicy::map(personality, &[LayerOutcome::StubOrUsage]);
+                }
+                continue;
+            }
+        }
+        if first == "-c" {
+            let val = match take_opt_val(&mut args, "-c") {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            arks_config::push_cli_override(&val);
+            continue;
+        }
+        if let Some(val) = first.strip_prefix("-c") {
+            if !val.is_empty() {
+                args.remove(0);
+                arks_config::push_cli_override(val);
+                continue;
+            }
+        }
+        if first == "--config-env" {
+            let val = match take_opt_val(&mut args, "--config-env") {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            if let Some((k, env_name)) = val.split_once('=') {
+                if let Ok(env_val) = env::var(env_name) {
+                    arks_config::push_cli_override(&format!("{k}={env_val}"));
                 }
             }
-            "--no-pager" | "-P" | "-p" | "--paginate" | "--no-optional-locks" => {
-                args.remove(0);
-            }
-            _ => break,
+            continue;
         }
+        if let Some(val) = first.strip_prefix("--config-env=") {
+            args.remove(0);
+            if let Some((k, env_name)) = val.split_once('=') {
+                if let Ok(env_val) = env::var(env_name) {
+                    arks_config::push_cli_override(&format!("{k}={env_val}"));
+                }
+            }
+            continue;
+        }
+        if first == "--git-dir" {
+            let val = match take_opt_val(&mut args, "--git-dir") {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            crate::util::set_cli_git_dir(std::path::PathBuf::from(val));
+            explicit_git_dir = true;
+            continue;
+        }
+        if let Some(val) = first.strip_prefix("--git-dir=") {
+            args.remove(0);
+            crate::util::set_cli_git_dir(std::path::PathBuf::from(val));
+            explicit_git_dir = true;
+            continue;
+        }
+        if first == "--work-tree" {
+            let val = match take_opt_val(&mut args, "--work-tree") {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            crate::util::set_cli_work_tree(std::path::PathBuf::from(val));
+            continue;
+        }
+        if let Some(val) = first.strip_prefix("--work-tree=") {
+            args.remove(0);
+            crate::util::set_cli_work_tree(std::path::PathBuf::from(val));
+            continue;
+        }
+        if first == "--bare" {
+            args.remove(0);
+            bare_flag = true;
+            continue;
+        }
+        if first == "--namespace" {
+            if take_opt_val(&mut args, "--namespace").is_err() {
+                return ExitCodePolicy::map(personality, &[LayerOutcome::StubOrUsage]);
+            }
+            continue;
+        }
+        if first.starts_with("--namespace=") {
+            args.remove(0);
+            continue;
+        }
+        if matches!(
+            first.as_str(),
+            "--no-pager"
+                | "-P"
+                | "-p"
+                | "--paginate"
+                | "--no-optional-locks"
+                | "--literal-pathspecs"
+                | "--glob-pathspecs"
+                | "--noglob-pathspecs"
+                | "--icase-pathspecs"
+                | "--no-replace-objects"
+        ) {
+            args.remove(0);
+            continue;
+        }
+        break;
+    }
+    if bare_flag && !explicit_git_dir {
+        crate::util::set_cli_git_dir(std::path::PathBuf::from("."));
     }
     if args.is_empty() {
         print_help(personality);
@@ -120,7 +262,11 @@ pub fn dispatch_argv() -> ExitCode {
     }
 
     if cmd == "help" {
-        print_help(personality);
+        if let Some(target) = args.iter().find(|a| !a.starts_with('-')) {
+            print_subcommand_help(personality, target);
+        } else {
+            print_help(personality);
+        }
         return ExitCode::SUCCESS;
     }
     if cmd == "version" {
@@ -130,6 +276,10 @@ pub fn dispatch_argv() -> ExitCode {
     if matches!(cmd.as_str(), "completion" | "shim" | "doctor" | "migrate")
         && personality != Personality::Git
     {
+        if wants_subcommand_help(&cmd, &args) {
+            print_subcommand_help(personality, &cmd);
+            return ExitCode::SUCCESS;
+        }
         let res = match cmd.as_str() {
             "completion" => crate::cmd::cmd_completion(&args),
             "shim" => crate::cmd::cmd_shim(&args),
@@ -150,10 +300,14 @@ pub fn dispatch_argv() -> ExitCode {
 
     // OverlapFacade.
     if is_overlap_leaf(&cmd) {
+        if wants_subcommand_help(&cmd, &args) {
+            print_subcommand_help(personality, &cmd);
+            return ExitCode::SUCCESS;
+        }
         return dispatch_overlap(personality, &cmd, &args).exit;
     }
 
-    // Exclusive forge leaves (flat) → arks-hub Partial stubs.
+    // Exclusive forge leaves (flat) → arks-hub.
     if is_exclusive_forge_leaf(&cmd) {
         return dispatch_forge(personality, &cmd, &args);
     }
@@ -172,8 +326,137 @@ pub fn dispatch_argv() -> ExitCode {
         return ExitCodePolicy::from_class(ExitClass::StubOrUsage);
     }
 
+    // Universal Git subcommand `--help` / `-h` (preserving `grep -h` = `--no-filename`).
+    if wants_subcommand_help(&cmd, &args) {
+        print_subcommand_help(personality, &cmd);
+        return ExitCode::SUCCESS;
+    }
+
     // GitPorcelainLayer (+ daemon and remaining inventory).
     run_git_preserving(&cmd, &args)
+}
+
+fn wants_subcommand_help(cmd: &str, args: &[String]) -> bool {
+    if cmd == "daemon" {
+        return false;
+    }
+    for a in args {
+        if a == "--" {
+            break;
+        }
+        if a == "--help" {
+            return true;
+        }
+        // `git grep -h` means `--no-filename`; `git show-ref -h` means `--head`.
+        if a == "-h" && !matches!(cmd, "grep" | "show-ref") {
+            return true;
+        }
+    }
+    false
+}
+
+fn print_subcommand_help(personality: Personality, cmd: &str) {
+    let bin = match personality {
+        Personality::Git => "git",
+        Personality::Gh => "gh",
+        Personality::Arks => "arks",
+    };
+    let summary = match cmd {
+        "init" => "Create an empty Git repository or reinitialize an existing one",
+        "clone" => "Clone a repository into a new directory",
+        "status" => {
+            "Show the working tree status (`--short`, `--porcelain[=v1|v2]`, `--branch`, `-z`)"
+        }
+        "add" => "Add file contents to the index (`-A`, `-u`, `-p`, `-f`, `--chmod=+x|-x`, `-N`)",
+        "commit" => {
+            "Record changes to the repository (`-m`, `-a`, `--amend`, `--no-edit`, `--allow-empty`, `-S`)"
+        }
+        "diff" => {
+            "Show changes between commits, commit and working tree, etc. (`--cached`, `--stat`, `--name-only`)"
+        }
+        "log" => {
+            "Show commit logs (`--oneline`, `--graph`, `--decorate`, `-n`, `--stat`, `--format`)"
+        }
+        "show" => "Show various types of objects (`--stat`, `--name-only`, `--format`)",
+        "branch" => "List, create, or delete branches (`-a`, `-r`, `-d`, `-D`, `-m`, `-M`, `-vv`)",
+        "checkout" => {
+            "Switch branches or restore working tree files (`-b`, `-B`, `--orphan`, `--detach`, `-- <paths>`)"
+        }
+        "switch" => "Switch branches (`-c`, `-C`, `--orphan`, `--detach`)",
+        "restore" => "Restore working tree files (`--staged`, `--worktree`, `--source=<tree>`)",
+        "merge" => {
+            "Join two or more development histories together (`--ff-only`, `--no-ff`, `--squash`, `--abort`, `--continue`)"
+        }
+        "rebase" => {
+            "Reapply commits on top of another base tip (`-i`, `--onto`, `--abort`, `--continue`, `--skip`)"
+        }
+        "cherry-pick" => {
+            "Apply the changes introduced by some existing commits (`--no-commit`, `--abort`, `--continue`)"
+        }
+        "revert" => "Revert some existing commits (`--no-commit`, `--abort`, `--continue`)",
+        "reset" => "Reset current HEAD to the specified state (`--soft`, `--mixed`, `--hard`)",
+        "stash" => {
+            "Stash the changes in a dirty working directory away (`push`, `pop`, `apply`, `list`, `drop`, `clear`)"
+        }
+        "tag" => "Create, list, delete or verify a tag object (`-a`, `-s`, `-d`, `-l`, `-v`)",
+        "fetch" => {
+            "Download objects and refs from another repository (`--all`, `--prune`, `--tags`, `--depth`)"
+        }
+        "pull" => {
+            "Fetch from and integrate with another repository or a local branch (`--rebase`, `--ff-only`)"
+        }
+        "push" => {
+            "Update remote refs along with associated objects (`-u`, `--force`, `--force-with-lease`, `--tags`, `--delete`)"
+        }
+        "remote" => {
+            "Manage set of tracked repositories (`add`, `remove`, `rename`, `get-url`, `set-url`, `-v`)"
+        }
+        "worktree" => "Manage multiple working trees (`add`, `list`, `remove`, `prune`, `move`)",
+        "submodule" => {
+            "Initialize, update or inspect submodules (`add`, `status`, `init`, `update`, `deinit`)"
+        }
+        "archive" => {
+            "Create an archive of files from a named tree (`--format=tar|zip`, `--prefix`, `-o`)"
+        }
+        "grep" => "Print lines matching a pattern (`-n`, `-i`, `-l`, `-c`, `-h`, `-E`, `-F`)",
+        "rev-parse" => {
+            "Pick out and massage parameters (`--show-toplevel`, `--git-dir`, `--abbrev-ref`, `--verify`)"
+        }
+        "ls-files" => {
+            "Show information about files in the index and the working tree (`-s`, `-o`, `-m`, `-d`, `-z`)"
+        }
+        "ls-tree" => {
+            "List the contents of a tree object (`-r`, `-t`, `--name-only`, `--full-tree`)"
+        }
+        "cat-file" => {
+            "Provide content or type and size information for repository objects (`-t`, `-s`, `-p`, `-e`, `--batch`)"
+        }
+        "hash-object" => {
+            "Compute object ID and optionally create an object (`-w`, `-t`, `--stdin`)"
+        }
+        "fsck" => {
+            "Verify the connectivity and validity of the objects in the database (`--full`, `--strict`)"
+        }
+        "gc" => {
+            "Cleanup unnecessary files and optimize the local repository (`--aggressive`, `--prune`)"
+        }
+        "repack" => "Pack unpacked objects in a repository (`-a`, `-d`, `-f`)",
+        "config" => {
+            "Get and set repository or global options (`--list`, `--get`, `--unset`, `--global`, `--local`)"
+        }
+        "daemon" => {
+            "A really simple server for Git repositories (`--listen`, `--port`, `--base-path`, `--export-all`)"
+        }
+        "serve" => "Self-hosted HTTP/TLS, SSH, LFS, REST API, and embedded Forge Web UI",
+        "completion" => "Generate shell completions (`bash | zsh | fish | powershell`)",
+        "shim" => "Install or remove `git` / `gh` drop-in symlinks (`install`, `remove`, `status`)",
+        "doctor" => "Diagnose binary, PATH, personality, SSH, TLS, and repo health (`--json`)",
+        "migrate" => "Import issues, releases, and wiki pages into local arks forge store",
+        _ => "Git-compatible subcommand (see `git-<cmd>(1)` / https://git-scm.com/docs)",
+    };
+    println!("usage: {bin} {cmd} [<options>] [<args>]");
+    println!();
+    println!("    {summary}");
 }
 
 fn dispatch_forge(personality: Personality, leaf: &str, args: &[String]) -> ExitCode {
