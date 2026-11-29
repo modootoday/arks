@@ -10,12 +10,19 @@
   items:
     - {title: Concurrent sessions, url: /concurrent-sessions/}
     - {title: Alias git → arks, url: /alias-git-arks/}
+    - {title: Reftable & native LFS, url: /storage-and-lfs/}
+    - {title: History & maintenance, url: /history-and-maintenance/}
     - {title: Self-host, url: /self-host/}
+    - {title: Forge Web UI, url: /forge-web-ui/}
+    - {title: Forge security & auth, url: /forge-security/}
     - {title: Forge client, url: /arks-hub/}
+    - {title: Actions & local CI, url: /actions-ci/}
     - {title: Agent, url: /agent/}
 - title: Reference
   items:
     - {title: CLI personality, url: /cli-personality/}
+    - {title: REST API reference, url: /rest-api/}
+    - {title: Operations & deploy, url: /operations/}
     - {title: Ports, url: /ports/}
     - {title: Daemon, url: /daemon/}
     - {title: Release channels, url: /release/}

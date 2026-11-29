@@ -190,6 +190,13 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
         "completion.md",
         "git-vs-arks.md",
         "release.md",
+        "forge-web-ui.md",
+        "forge-security.md",
+        "rest-api.md",
+        "operations.md",
+        "storage-and-lfs.md",
+        "history-and-maintenance.md",
+        "actions-ci.md",
     )
     for name in guarded_human_docs:
         p = DOCS / name

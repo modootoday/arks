@@ -1,0 +1,57 @@
+---
+title: Forge security & auth
+description: Authentication, PBKDF2, TOTP 2FA, OAuth Device Flow, RBAC, CSRF, HSTS, private/archived guards, webhooks, and audit logs in arks serve
+nav_order: 43
+sections:
+  - auth
+  - headers
+  - access
+  - webhooks
+  - audit
+  - {c: cta, name: next}
+---
+
+# Forge security & auth
+
+`arks serve` ships built-in authentication, transport headers, role-based access control (RBAC), and audit logging for self-hosted deployments.
+
+> [!IMPORTANT]
+> `arks serve` does **not** claim "WAN secure by default" without proper operations. Place a TLS-terminating reverse proxy (Caddy or nginx), firewall, and DNS layer in front of Internet-facing hosts. See [Operations & deploy](../operations/).
+
+## Authentication and cryptography
+
+| Mechanism | Details |
+|-----------|---------|
+| **Password hashing** | Salted **100,000-iteration PBKDF2-HMAC-SHA256** |
+| **Session tokens** | **192-bit OS CSPRNG** session IDs with `Secure` cookie attributes under HTTPS |
+| **Two-factor auth (2FA)** | RFC 4226 / RFC 6238 **TOTP** with inline SVG QR enrollment and one-time recovery codes (supported on both single-repo and multi-repo root `/login`) |
+| **OAuth Device Flow** | Self-hosted **RFC 8628** Device Authorization Grant (`/login/device`) usable directly from `arks auth login --web` |
+| **Personal Access Tokens & Basic Auth** | Unified across Smart HTTP Git, LFS, and REST API endpoints |
+| **SSH keys** | Automatically wired `authorized_keys` management for multi-repo SSH access |
+
+## Defense-in-depth HTTP headers & CSRF
+
+- **Mandatory CSRF & Origin checks:** State-changing Web UI requests require valid `_csrf` tokens and matching `Origin` headers.
+- **Security headers:** Central `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`, strict Content Security Policy (`script-src 'none'` on SSR HTML), HTTPS `Strict-Transport-Security` (HSTS), and `/robots.txt`.
+- **Rate and body limits:** Root `POST /login` rate limiting plus `413` (payload too large), `429` (too many requests), and `503` (overload) responses.
+
+## Access control, visibility, and revocation
+
+- **Private repository visibility (`401`):** Repositories marked `private` are hidden from unauthenticated root `/` listings and cross-repo `/search`, and return `401` across Smart HTTP, LFS, Web UI GET routes, `/repos/*`, and `/api/v1/*`.
+- **Archived repository read-only enforcement (`403`):** Archived repositories block `git-receive-pack` (both HTTP and SSH), `PUT /info/lfs/*`, REST API writes, and Web UI POST mutations (except `/settings/repo` to unarchive).
+- **Global session revocation:** Logging out via multi-repo root `POST /logout` immediately purges revoked `arks_gsess_*` sessions across all child repositories.
+
+## Webhooks
+
+- Outbound HTTP/HTTPS webhooks signed with **RFC 4231 HMAC-SHA256** (`X-Hub-Signature-256`).
+- Configured per repository via Web UI settings or REST API; never commit webhook secrets to the repository tree.
+
+## Admin audit log (`/admin`)
+
+- Strictly restricted to `admin` role users.
+- Supports **CSV** and **JSONL** audit exports with bounded retention via `ARKS_AUDIT_MAX_ENTRIES`.
+- Includes hash-chained audit logging and verification (`GET /admin/audit/verify`) on `main` (CI-tested).
+
+## Next
+
+[Forge Web UI](../forge-web-ui/) [REST API reference](../rest-api/) [Operations & deploy](../operations/) [Ports](../ports/) [Self-host](../self-host/)
