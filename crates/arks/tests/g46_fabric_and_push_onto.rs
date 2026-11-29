@@ -34,9 +34,9 @@ fn run_arks(cwd: &Path, args: &[&str]) -> std::process::Output {
         .current_dir(cwd)
         .env("ARKS_PERSONALITY", "arks")
         .env("GIT_AUTHOR_NAME", "G46 Agent")
-        .env("GIT_AUTHOR_EMAIL", "g46@arks.local")
+        .env("GIT_AUTHOR_EMAIL", "g46@example.invalid")
         .env("GIT_COMMITTER_NAME", "G46 Agent")
-        .env("GIT_COMMITTER_EMAIL", "g46@arks.local")
+        .env("GIT_COMMITTER_EMAIL", "g46@example.invalid")
         .args(args)
         .output()
         .expect("spawn arks")
@@ -57,7 +57,7 @@ fn run_arks_ok(cwd: &Path, args: &[&str]) -> String {
 fn test_sig(name: &str, ts: i64) -> Signature {
     Signature {
         name: name.to_string(),
-        email: format!("{name}@arks.local"),
+        email: format!("{name}@example.invalid"),
         timestamp: ts,
         timezone: "+0000".to_string(),
     }
