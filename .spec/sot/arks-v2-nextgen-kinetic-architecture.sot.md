@@ -1,0 +1,345 @@
+---
+id: sot:root/arks-v2-nextgen-kinetic-architecture
+title: arks v2.0 Next-Generation Kinetic Architecture (Design SoT)
+status: active
+created: 2026-11-29T15:30:00Z
+updated: 2026-11-29T15:30:00Z
+tags: [sot, v2, kinetic, design, partial, clean-room, dual-plane, algebraic-conflicts, mvcc, journal, revset, vfs, stacked-pr, commit-fabric, multi-agent]
+verify: manual
+rel:
+  depends_on:
+    - research:root/20261129153000
+    - adr:root/20261129153000
+    - sot:root/product-intent
+    - sot:root/product-naming
+    - sot:root/crate-architecture
+    - sot:root/git-compat-surface
+    - sot:root/cli-surface
+    - sot:root/arks-cli-personality-factory
+    - sot:root/lease-concurrency-intent
+    - sot:root/arks-lease
+    - sot:root/arks-self-host-server
+    - sot:root/arks-hub-product-intent
+    - sot:root/arks-agent-product-intent
+    - sot:root/storage-celir-boundary
+    - sot:root/product-verification-clean-room
+    - adr:root/20261108083507
+    - adr:root/20261119200000
+  governs:
+    - .spec/research/20261129153000-arks-jj-sapling-comparative-clean-room.research.md
+    - .spec/adr/20261129153000-arks-v2-clean-room-kinetic-architecture.adr.md
+    - .spec/plan/20261129153000-arks-v2-nextgen-roadmap.plan.md
+    - .spec/plan/20261129160000-arks-v2-zero-convergence-implementation.plan.md
+---
+
+# `arks v2.0` Next-Generation Kinetic Architecture
+
+Version **0.1.0** (SoT document revision — **not** a Cargo or product release tag).
+
+**Honesty class: DESIGN / NOT YET CLAIMED.** Every subsystem specified below is normative architectural design intent for the clean-room `arks v2.0` track. Zero `v2.0` capabilities may be advertised as Claimed, Verified, or PASS until implemented in clean-room Room B and evidenced by Docker clean-room receipts under [[sot:root/product-verification-clean-room]] (gates `G40–G49` in [[plan:root/20261129153000]] and [[plan:root/20261129160000]]).
+
+Grounded in [[research:root/20261129153000]] and [[adr:root/20261129153000]]. Preserves all `v1.x` invariants: single binary `arks`, `Apache-2.0 OR MIT`, zero `git`/`gh` product spawns, zero `gix`, zero CELIR, and 100% pure `.git` interoperability.
+
+---
+
+## 1. Architectural overview: the 7 Kinetic pillars
+
+```text
++---------------------------------------------------------------------------------+
+|                         Single Published Binary: arks                           |
+|  [git personality: 100% v1 drop-in] | [gh personality] | [arks Kinetic & UI]    |
++---------------------------------------------------------------------------------+
+|  Pillar 5: K-Flow (Guarded Auto-Snapshot, absorb/split/fold/compose, Revsets)   |
+|  Pillar 6: K-Forge (Smartlog, Zero-Node arks ui, Stacked PRs, Commit Fabric,    |
+|                     Server-Side Atomic Push-Rebase via arks serve)              |
+|  Pillar 7: K-Agent (Speculative Sandboxes, Attestations, Headless Commit API)   |
++---------------------------------------------------------------------------------+
+|  Pillar 2: K-Merge          | Pillar 3: K-Journal + Lease | Pillar 4: K-Scale   |
+|  Algebraic Conflict Lattice | Lock-Free MVCC Op-DAG +     | In-Mem / CoW / VFS  |
+|  + Pluggable Resolvers      | Scoped Intent Leases v2     | + K-DAG Segmented   |
++---------------------------------------------------------------------------------+
+|  Pillar 1: K-Store — Dual-Plane Repository Substrate                            |
+|  [Canonical Git Plane: .git/objects, refs, index (100% git fsck pure)]          |
+|  [Kinetic Sidecar Plane: .git/arks/v2/ (immutable content-addressed metadata)]  |
++---------------------------------------------------------------------------------+
+```
+
+---
+
+## 2. Clean-room IP, branch isolation & dependency invariants (normative)
+
+1. **License lock:** Every crate, module, embedded web asset, and test fixture added for `v2.0` MUST be licensed `Apache-2.0 OR MIT`. No GPL, LGPL, or AGPL dependencies (direct or transitive) are permitted.
+2. **Zero external VCS code contamination:** Implementers MUST NOT read, copy, port, or translate source code from `jj-vcs/jj` or `meta/sapling`.
+3. **Engine purity:** All `v2.0` engines MUST run in-process in pure Rust atop `arks-hash` / `arks-oid` / `arks-object` / `arks-store` / `arks-refs` / `arks-index`. Zero `gix`, zero CELIR, zero `git`/`gh`/Python/Node runtime spawns.
+4. **Zero `v1.x` regression:** Existing `git`, `gh`, `daemon`, and `serve` clean-room gates (`185/185` CLI, `1,852` options, `171/171` hub, `37/37` daemon, `19/19` journeys, `27` serve E2E suites) MUST remain green without behavioral regression.
+5. **Dedicated `v2.0` branch isolation (owner directive):** Because `v2.0` introduces large-scale architectural expansion, `main` MUST remain strictly isolated on `v1.x` GA. All `v2.0` work MUST land on the dedicated long-lived integration branch **`v2.0`** via wave-scoped topic branches (`agy/<lane>/v200-<slug>` → PR `--base v2.0`). Promoting `v2.0` into `main` or tagging `v2.0.0` is strictly **Level A2 (Owner-Only)** after `G49` passes with zero remaining defects.
+
+---
+
+## 3. Pillar 1 — `K-Store`: Dual-Plane Storage & Zero-Split-Brain `.git` Harmony
+
+### 3.1 On-disk layout
+
+`K-Store` MUST NOT alter standard `.git` layout semantics. All Kinetic data resides strictly under `.git/arks/v2/` (content-addressed, atomic rename on write, ignored by stock Git):
+
+```text
+.git/
+  objects/                     # Canonical Git Plane (100% pure SHA-1 or SHA-256 Git ODB)
+  refs/                        # Canonical Git Plane (files or reftable; stock-Git pure)
+  index                        # Canonical Git Plane (always valid Git index)
+  arks/
+    leases/                    # Existing v1 durable leases (preserved)
+    v2/
+      format                   # Version marker: "arks-kinetic-v2\n" + feature flags
+      kmeta/                   # Content-addressed Commit Envelope records (by Commit OID / Envelope OID)
+      conflicts/               # Content-addressed Algebraic Conflict Tree manifests
+      journal/
+        ops/                   # Immutable Operation objects (content-addressed by hash)
+        views/                 # Immutable RepoView snapshots (content-addressed by hash)
+        heads/                 # Lock-free multi-head pointer files (one file per active op-head)
+      dag/                     # K-DAG segmented topological interval index + Bloom filters
+      workspaces/              # Per-workspace state, dirstate-v2 Merkle cache, sparse profile binding
+      attestations/            # Content-addressed verification receipts bound to ChangeUid
+```
+
+### 3.2 Kinetic Commit Envelope (`kmeta`)
+
+Every commit created or rewritten in Kinetic mode produces a standard Git commit in `.git/objects/` plus an immutable `KineticEnvelope` record in `.git/arks/v2/kmeta/`:
+
+| Field | Type | Semantics |
+|-------|------|-----------|
+| `commit_oid` | `Oid` (SHA-1 or SHA-256) | Exact Git Commit OID in the Canonical Git Plane |
+| `change_uid` | `[u8; 16]` (128-bit) | Stable logical work identity preserved across `amend`, `rebase`, `split`, `absorb`, and `restack`; displayed in Crockford Base32 (`k-` prefix or shortest unique prefix) |
+| `predecessors` | `Vec<MutationEdge>` | `(old_commit_oid, cause, timestamp, actor)` forming an immutable evolution DAG |
+| `conflict_ref` | `Option<Oid>` | Pointer to an Algebraic Conflict Manifest in `conflicts/` if this revision carries unresolved conflicts |
+| `provenance` | `Option<ProvenanceHeader>` | Optional structured metadata: `actor_kind` (`human|agent|ci`), `session_id`, `task_ref`, `intent_summary`, `attestation_oids` |
+| `visibility` | `Draft | Public | Archived` | Governs immutability guardrails and Smartlog default display |
+
+Commits created externally by stock `git` (with no `kmeta` record) MUST be synthesized deterministically on read: `change_uid` derived from `Arks-Change-Id` commit trailer if present, else deterministic keyed digest `H("arks-synth-change-v2" || commit_oid)`.
+
+### 3.3 Clean Git projection invariant (solving `.jjconflict-*` pollution)
+
+1. When a Kinetic revision contains unresolved conflicts (`conflict_ref = Some(cid)`), the Canonical Git Plane commit MUST remain a **valid, standard Git tree** passing `git fsck --full --strict`.
+2. `K-Store` MUST NEVER inject synthetic `.jjconflict-*` subdirectories into Git trees.
+3. Instead, the Canonical Git Plane tree stores standard materialized diff3/conflict-marked blobs (for conflicted files) while the exact lossless algebraic conflict expression lives in `.git/arks/v2/conflicts/<cid>`, and GC reachability of conflict-input Git trees is preserved via hidden internal keep-refs (`refs/arks/v2/keep/<oid>` or packed keep-manifest integrated into `arks gc` / `git` ref reachability).
+4. Stock `git` commands (`git status`, `git diff`, `git log`, IDE plugins) see ordinary readable conflict files, while `arks` operations read the exact algebraic tree from `conflicts/<cid>`.
+
+### 3.4 External `git` reconciliation
+
+On every `arks` invocation in a Kinetic-enabled repo, `K-Store` compares the current Canonical Git Plane (`HEAD`, `refs/heads/*`, `refs/tags/*`, `refs/remotes/*`) against the latest `RepoView` in `K-Journal`. If external `git` mutations occurred, `K-Journal` appends a deterministic `ExternalGitImport` operation recording exact ref deltas — never silently dropping index or ref state.
+
+---
+
+## 4. Pillar 2 — `K-Merge`: Algebraic Conflict Lattice & Non-Modal Execution
+
+### 4.1 Mathematical model
+
+For any repository path (tree or blob), define a **Conflict State** as an ordered odd-length sequence of optional Git OIDs (where `None` denotes absence/deletion):
+
+$$S = (p_0, b_1, p_1, b_2, p_2, \dots, b_k, p_k) \quad \equiv \quad p_0 + \sum_{i=1}^{k} (p_i - b_i)$$
+
+- A clean (non-conflicted) state has $k = 0$: $S = (p_0)$.
+- A standard 3-way merge of `ours` ($A$) and `theirs` ($C$) from common base ($B$) is represented algebraically as $(A, B, C) \equiv A + (C - B)$.
+- Applying a change $(X - Y)$ to an already-conflicted state $S$ simply concatenates the terms: $S + (X - Y)$.
+
+### 4.2 Canonical simplification & lazy recursion (normative)
+
+`K-Merge` MUST implement deterministic normalization:
+
+1. **Exact cancellation:** If any positive term $p_i$ equals any negative term $b_j$ (identical OID and file mode), remove the canceling pair $(p_i, b_j)$.
+   - *Guarantee:* Rebasing conflicted revision $C + (B - A)$ onto $D$ computes $D + ((C + (B - A)) - C) = D + (B - A)$, eliminating recursive nested conflicts.
+   - *Guarantee:* Reverting a conflicted revision $E$ atop $C$ computes $E + (C - E) = C$, cleanly restoring $C$.
+2. **Idempotent same-change rule (configurable):** When `kinetic.merge.same-change = accept` (default), if all remaining positive terms equal a single value $V$ after cancellation, collapse to clean state $(V)$. Under `strict`, preserve exact multiset algebra.
+3. **Subtree laziness:** Tree-level resolution MUST check tree OIDs before descending. Subtrees where all terms simplify to a single OID MUST NOT be traversed (`O(modified paths)` complexity).
+4. **Blob-level hunk lattice:** For conflicted text blobs, run `arks`'s zero-alloc `xdiff` across each $(p_i - b_i)$ diff relative to $p_0$, resolving disjoint hunks automatically and emitting minimal algebraic hunk conflicts only where line spans genuinely overlap.
+
+### 4.3 Non-modal execution, semantic resolvers, and push safety fence
+
+1. **Zero modal halts:** `arks rebase`, `arks merge`, `arks restack`, `arks pull`, `arks switch`, and `arks absorb` in Kinetic mode MUST ALWAYS complete and write valid `K-Store` revisions even when conflicts exist.
+2. **Resolution propagation:** Resolving a conflict in revision $R$ computes the resolution delta and automatically rebases all mutable descendants of $R$ via algebraic simplification, propagating the resolution downstream.
+3. **Pluggable deterministic resolvers (`MAY`):** Repositories may declare deterministic resolvers in `.arks/resolvers.toml` (e.g., sorted JSON/TOML/lockfile/import mergers) executed cleanly inside `K-Merge` before marking a hunk conflicted.
+4. **Structured conflict handoff:** `arks conflict list --json` and `arks conflict inspect <rev> --json` emit machine-readable conflict descriptors (file path, sides, base, hunks, owning `ChangeUid`) so specialized agents or humans can resolve delegated conflicts asynchronously.
+5. **Fail-closed push fence:** `arks push` MUST refuse by default to push any revision with `conflict_ref.is_some()` to remote refs unless `--allow-conflicts` is passed for an explicit `refs/arks/fabric/*` staging namespace.
+
+---
+
+## 5. Pillar 3 — `K-Journal` + `arks-lease v2`: Hybrid Concurrency Engine
+
+### 5.1 Lock-free MVCC Operation Journal
+
+1. **Immutable Operation DAG:** Every state-mutating `arks` command creates:
+   - An immutable `RepoView` snapshot (`views/<view_oid>`) capturing: all local/remote refs & bookmarks, active workspace working-copy OIDs, `ChangeUid -> Vec<CommitOid>` active map, active lease epoch token, and visible heads.
+   - An immutable `Operation` node (`ops/<op_oid>`) referencing `parent_ops: Vec<OpOid>`, `view_oid`, `command_argv`, `actor_id`, `workspace_id`, `timestamp_utc`, and `description`.
+2. **Lock-free multi-head commit:** Writing an operation writes `views/<view_oid>` and `ops/<op_oid>` via unique atomic `.tmp` rename (existing `arks` durability primitive), creates `heads/<op_oid>`, and unlinks replaced `heads/<parent_oid>`.
+3. **CRDT Join Semilattice Convergence:** If two concurrent processes commit operations $O_1$ and $O_2$ from common ancestor $O_0$, both `heads/<O_1>` and `heads/<O_2>` exist safely without corruption. The next reader deterministically merges views via 3-way set/map join:
+   - Disjoint ref/workspace updates merge cleanly with zero conflict.
+   - Conflicting ref moves record a first-class **Ref Conflict** (preserves both targets until resolved).
+   - Concurrent rewrites of the same `ChangeUid` record **Divergent Revisions** resolvable via `arks converge`.
+4. **Universal Time-Travel & Visual Undo:**
+   - `arks op log` inspects full repository history across all workspaces/agents.
+   - `arks undo [N]` / `arks redo` / `arks op restore <op>` / `arks op revert <op>` atomically reverse any operation including working-copy snapshots.
+   - `arks undo --preview` / `arks undo -i` renders a visual Smartlog diff (added/removed/restored nodes) prior to confirmation.
+   - Global flag `--at-op <op>` executes any read-only query (`log`, `diff`, `status`, `show`, `revset`) against a historical repository snapshot without mutating working trees.
+5. **Bounded Journal GC (`arks maintenance gc-journal`):** Compacts superseded operation history older than configurable retention window (`kinetic.journal.retain = "30d"`) into a checkpoint root operation and prunes unreachable `ops/`, `views/`, and `kmeta/` entries safely while respecting active leases.
+
+### 5.2 Hybrid unification with `arks-lease v2`
+
+| Concurrency Scenario | Mechanism Used | Outcome |
+|----------------------|----------------|---------|
+| Coordinated multi-agent swarm (10–500 agents on one repo) | **Scoped Intent Leases (`arks-lease v2`)** on path prefixes, ref shards, or `ChangeUid`s | Prevents conflicting edits *before* they happen; eliminates 50-way divergence storms |
+| Uncoordinated / offline / cross-machine / container-crash concurrent commands | **Lock-free MVCC `K-Journal`** | Zero data loss, zero `.lock` deadlock corruption, deterministic CRDT convergence |
+| Stock `git` interop on Canonical Git Plane | **Standard Git `*.lock` / `reftable` locks** | 100% stock-Git safety (`lease != skip Git locks` invariant preserved) |
+
+---
+
+## 6. Pillar 4 — `K-Scale`: `O(working-set)` Virtual Workspaces & `K-DAG`
+
+### 6.1 Three-tier virtual workspace architecture (`arks ws`)
+
+| Tier | Mode | Disk Overhead | Spawn Latency Target (design) | Mechanism (100% Clean-Room) |
+|------|------|---------------|-------------------------------|-----------------------------|
+| **Tier 1A** | **Headless In-Memory Workspace** (`arks ws exec --in-memory`) | **0 bytes** on disk | **<5 ms** (1,000 agents feasible on 1 host) | Virtual mutable tree overlay in RAM over `arks-store`; agents read/patch/diff/commit directly via CLI/API without touching the working filesystem |
+| **Tier 1B** | **Instant CoW + Sparse Cone Workspace** (`arks ws spawn --cow`) | Only modified blocks | **<50 ms** | OS-native block-cloning (`FICLONE` Linux Btrfs/XFS, `clonefile(2)` macOS APFS, ReFS Windows) + `.arks/profiles/*.toml` sparse cone |
+| **Tier 2** | **Userspace Virtual Filesystem** (`arks ws spawn --vfs`, optional `arks-vfs` feature) | Only accessed/edited files | **<20 ms** checkout on 1M-file repo | Clean-room pure-Rust VFS built strictly on public OS APIs: **Linux FUSE3**, **macOS FileProvider / FUSE-T**, **Windows ProjFS**; lazy blob fetch from local store or `arks serve` |
+| **Tier 3** | **Physical Checkout + Native FS-Watcher** (universal fallback) | Checked-out cone | `O(changed files)` status/snapshot | Embedded OS watcher (`inotify`/`FSEvents`/`ReadDirectoryChangesW`) + hierarchical Merkle `dirstate-v2`; syncs `.git/index` lazily or on `git`-personality call |
+
+### 6.2 Segmented Interval Commit-Graph (`K-DAG`)
+
+1. Clean-room DAG acceleration index under `.git/arks/v2/dag/` (interoperable with and extending Git's standard `commit-graph` v2):
+   - Assigns topological generation numbers + **Hierarchical Post-Order Interval Labels (`[entry, exit]`)** over flat linear segments so ancestry queries (`is_ancestor(a, b)`) execute in **`O(1)`** amortized time.
+   - Maintains per-commit **Changed-Path Bloom Filters** (compatible with Git `commit-graph` v2) for sub-millisecond file-history and `absorb` ancestry scans.
+   - Supports **Lazy Segment Streaming** from `arks serve` (`arks-kinetic-v1` capability): cloning a multi-million-commit monorepo downloads only compact DAG segment headers + active working cone (`O(merges + working set)`), fetching older commit/tree/blob objects strictly on demand.
+
+### 6.3 In-repo versioned sparse profiles
+
+Repositories MAY commit declarative sparse checkout profiles at `.arks/profiles/<name>.toml` (specifying include/exclude path cones and optional `extends = [...]` inheritance). `arks clone --profile <name>` and `arks ws spawn --profile <name>` bind the workspace to the tracked profile and auto-refresh materialized cones when the profile evolves.
+
+---
+
+## 7. Pillar 5 — `K-Flow`: Adaptive Working Copy, Kinetic UX & Revsets
+
+### 7.1 Personality isolation & Guarded Auto-Snapshotting
+
+1. **`git` & `gh` personalities:** 100% classic Git staging area (`index`) and `v1.x` behavior. Zero changes to `alias git=arks` or `alias gh=arks`.
+2. **Kinetic workspace mode** (opt-in via `arks init --kinetic`, `arks kinetic enable`, or default on `arks ws spawn`):
+   - **Working-copy-as-draft (`@`):** Commands automatically snapshot modified working files into the current ephemeral draft revision `@` (eliminating `stash` and dirty-tree switch errors).
+   - **Three Safety Gates (preventing auto-snapshot footguns):**
+     1. *Size Fence:* Untracked files exceeding `kinetic.snapshot.max-file-bytes` (default `10 MiB`) are NOT auto-tracked; `arks` emits an actionable warning requiring explicit `arks track <path>` or `.gitignore`.
+     2. *Secret Quarantine:* Built-in high-precision pattern guard (private key headers, `.env*`, common token formats — configurable via `kinetic.snapshot.secret-guard = warn|block`) refuses/quarantines suspicious untracked secret files before they ever enter `.git/objects/`.
+     3. *Build-System HEAD Stabilization:* `.git/HEAD` and `.git/index` only update on explicit commit/switch/Git-personality boundaries (not on every speculative working-copy snapshot), preventing spurious rebuild cascades in Cargo/Bazel/Mozilla-style build systems!
+   - **Optional Draft Lens (Selective Staging Compatibility):** Users who prefer partial staging can use `arks split -i`, `arks squash -i`, OR classic `arks add -p` without mode friction.
+
+### 7.2 Orthogonal Kinetic commands (native `arks` personality)
+
+| Command | Clean-Room Behavioral Contract |
+|---------|--------------------------------|
+| `arks sl` / `arks log --smart` | Renders concise Smartlog: trunk anchors + user/agent mutable stacks + `ChangeUid` prefixes + conflict badges + bookmarks; elides irrelevant trunk commits |
+| `arks sl --live` | Super-Smartlog: overlays live PR numbers, review verdicts, and CI check status from `arks serve` / GitHub / GitLab (async cached) |
+| `arks draft [base]` | Creates a new anonymous draft revision atop `base` (default `@`), switching `@` cleanly without requiring a branch name |
+| `arks next` / `arks prev` | Navigates up/down a commit stack effortlessly |
+| `arks amend [--to <rev>]` | Amends `@` (or targets any ancestor `<rev>`) and automatically restacks all mutable descendants (non-blocking via `K-Merge`) |
+| `arks absorb [-n\|--dry-run]` | Clean-room line-origin ancestry algorithm: traces each working-copy hunk back through mutable stack ancestors via `xdiff` + blame mapping; automatically folds unambiguous hunks into their owning ancestor commits and auto-restacks |
+| `arks split` / `arks fold` | Splits one revision into two (by path or interactive hunks) or folds adjacent revisions while preserving lineage in `kmeta` |
+| `arks compose <rev1> <rev2> ...` | Creates a multi-parent integration workspace ("megamerge") over N independent streams or N agent outputs; edits can be routed back to the owning parent via `arks absorb` / `arks amend --to` |
+| `arks converge [<change_uid>]` | Resolves divergent revisions of a `ChangeUid` using algebraic merge + optional agent synthesis |
+
+### 7.3 Kinetic Revsets & Filesets (`arks-revset`)
+
+Clean-room recursive-descent parser + cost-based optimizer evaluating over `K-DAG` and `K-Store`:
+
+- **Core Revset Operators:** `@` (working draft), `x-` (parents), `x+` (children), `::x` (ancestors), `x::` (descendants), `x..y` (`::y & ~::x`), `x::y` (DAG range), `|` (union), `&` (intersection), `~` (negation).
+- **Core Revset Predicates:** `trunk()`, `mutable()`, `immutable()`, `heads(x)`, `roots(x)`, `conflicts()`, `divergent()`, `mine()`, `author(pat)`, `description(pat)`, `file(fileset)`, `bookmark(pat)`, `change(uid)`, `agent(id)`, `verified()`, `unverified()`, `leased()`.
+- **Core Filesets:** Path globs, `root:<path>`, union/intersection/difference (`src/** & ~**/*.generated.rs`).
+
+---
+
+## 8. Pillar 6 — `K-Forge`: Visual Graph UI, Stacked PRs, Commit Fabric & Push-Rebase
+
+All `K-Forge` capabilities run inside the **single `arks` binary** (`arks ui` for local browser launch; `arks serve` for team/self-hosted deployments) with **zero Node.js / Python / external CDN dependencies**.
+
+### 8.1 Embedded Zero-Node Interactive Kinetic Graph UI (`arks ui` & `arks serve`)
+
+- Served via `arks-server` with strict CSP (`default-src 'self'`), progressive SSR + lightweight embedded SVG/Canvas interactive graph client compiled into `arks`.
+- Capabilities:
+  1. Live interactive Smartlog DAG with drag-and-drop non-blocking rebasing (works even with dirty working copy or active conflicts thanks to `K-Merge` + `K-Flow`!).
+  2. Visual stacked-diff viewer showing per-commit diffs, inter-diff across `ChangeUid` versions (evolution diff), and inline review threads.
+  3. Visual `undo` timeline scrubber bound to `K-Journal` (`op log`).
+  4. Real-time **Multi-Agent Swarm Topology View** showing active workspaces (in-memory/CoW/VFS), scoped leases, speculative sandboxes, attestation badges, and conflict hotspots.
+
+### 8.2 Forge-Agnostic Native Stacked PRs (`arks stack`)
+
+- `arks stack submit` pushes a stack of mutable commits as linked Pull Requests:
+  - **Against `arks serve`:** First-class native `Stack` and `StackItem` objects in `ForgeStore` (single-click stack merge queue, inter-commit diff navigation, automatic base retargeting on land).
+  - **Against GitHub / GitLab (via native `arks-hub`):** Automatically creates/updates per-change tracking branches (`arks/stack/<change-uid>`), configures cascading base branches, injects synchronized stack navigation tables in PR descriptions, and auto-retargets remaining PRs when bottom commits merge!
+- `arks stack sync` fetches upstream trunk, detects landed changes by `ChangeUid` / `Arks-Change-Id` trailer or patch-ID equivalence, archives landed drafts, and auto-restacks remaining open stack commits.
+
+### 8.3 Open-Source Commit Fabric & Server-Side Atomic Push-Rebase
+
+1. **Commit Fabric (`kinetic.fabric.enabled = true`, opt-in):**
+   - Asynchronously mirrors local draft revisions and `KineticEnvelope`s to `arks serve` under a private actor namespace (`refs/arks/fabric/<actor>/<change-uid>`) via negotiated Protocol v2 capability `arks-kinetic-v1` (or HTTPS batch endpoint).
+   - Enables zero-loss recovery on laptop/pod crashes, seamless cross-machine resume (`arks switch <change-uid>`), and instant teammate/agent handoff without polluting public branches.
+2. **Server-Side Atomic Push-Rebase (`arks push --onto <target-branch>`):**
+   - When pushing to `arks serve` with `--onto main`, the server validates auth/policy, executes an in-memory `K-Merge` rebase of the pushed commits atop the live `main` tip, verifies zero conflicts (or rejects cleanly with a structured conflict report), runs configured fast pre-land checks/merge queue hooks, and atomically advances `main`.
+   - Eliminates N-agent push-race rejection storms without requiring client-side pull-rebase-retry loops!
+
+---
+
+## 9. Pillar 7 — `K-Agent`: Agent-Native Revision Substrate
+
+Elevates `arks` from "Git compatible with agents" to **the native revision fabric for autonomous coding agent swarms**:
+
+1. **Speculative Ephemeral Sandboxes (`arks sandbox`):**
+   - `arks sandbox fork --count N [--from <rev>] [--in-memory|--cow]` spawns N isolated candidate sandboxes in milliseconds.
+   - `arks sandbox eval <id> -- <cmd>` runs tests/linters inside the sandbox and writes an immutable, SHA-256-chained **Verification Attestation** (`exit_code`, `stdout_digest`, `tree_oid`, `change_uid`, `policy_id`) into `.git/arks/v2/attestations/`.
+   - `arks sandbox promote <id>` atomically promotes the winning sandbox revision into the active stack/branch via `K-Journal` and archives discarded candidates (still auditable via `op log`).
+2. **Structured Intent & Provenance Envelopes:**
+   - Agents pass `--intent <json|text>` and `--task <id>` (or `ARKS_AGENT_*` env vars) so every revision records *why* it changed and *what proofs passed*, queryable via `arks log -r 'agent("*") & verified()'`.
+3. **Headless Server Commit API (`arks serve` `/api/v1/repos/{owner}/{repo}/kinetic/*`):**
+   - Allows stateless cloud coding agents with **zero local checkout** to read trees/blobs, submit structured patches or file sets, perform server-side algebraic merges/conflict checks, attach verification attestations, and create signed commits or stacked PRs over HTTPS with scoped RBAC tokens.
+4. **Multi-Agent Swarm Fan-In (`arks swarm integrate <revset> --onto <target>`):**
+   - Composes N completed agent revisions using `K-Merge` algebraic lattice: non-overlapping changes collapse cleanly in one atomic batch; genuine overlapping edits produce a minimal structured conflict set with automatic delegation descriptors for a conflict-resolver agent or human reviewer.
+
+---
+
+## 10. Workspace crate ring extension (normative placement)
+
+Preserves the strict inner→outer acyclic dependency law of [[sot:root/crate-architecture]]:
+
+| Crate | Ring | Status | Responsibility & Dependency Law |
+|-------|------|--------|---------------------------------|
+| `arks-kinetic` *(new)* | **4–5** | Design | `K-Store` (`kmeta`, `conflicts`), `K-Merge` (algebraic conflict lattice), `K-Journal` (MVCC op-log & CRDT view join), `K-DAG` (segmented interval graph), `dirstate-v2`, `absorb` core. Depends ONLY on Rings 0–4 (`arks-hash`, `arks-oid`, `arks-object`, `arks-store`, `arks-refs`, `arks-index`, `arks-repo`). MUST NOT depend on CLI, remote, server, `gix`, or CELIR. |
+| `arks-revset` *(new)* | **5** | Design | Clean-room Revset & Fileset parser, AST, cost-based optimizer, and evaluator over `arks-kinetic` + `arks-repo`. Zero I/O side effects. |
+| `arks-vfs` *(new, optional feature)* | **6** | Design | Clean-room pure-Rust OS-API VFS mounts (Linux FUSE3, macOS FileProvider/FUSE-T, Windows ProjFS) + OS CoW/reflink helper + FS watcher. Feature-gated (`--features vfs`) so minimal static musl builds stay zero-extra-deps. |
+| `arks-lease` *(extended)* | **6** | Active → v2 | Adds Scoped Intent Leases (path-prefix & `ChangeUid` domains) and `K-Journal` epoch binding. |
+| `arks-protocol` / `arks-remote` *(extended)* | **5–6** | Active → v2 | Negotiated Protocol v2 capability `arks-kinetic-v1` (lazy `K-DAG` segments, `KineticEnvelope` exchange, Commit Fabric sync, `push --onto`). |
+| `arks-server` *(extended)* | **6** | Active → v2 | Embedded Interactive Kinetic Graph UI (`arks ui` & `arks serve`), native Stacked PR store, Commit Fabric receiver, Server-Side Atomic Push-Rebase, Headless Agent Commit API. |
+| `arks-hub` *(extended)* | **7 (internal lib)** | Active → v2 | Forge-agnostic Stacked PR orchestration for GitHub & GitLab + live CI/review badges for `arks sl --live`. |
+| `arks` *(extended)* | **7 (sole bin)** | Active → v2 | Kinetic commands (`sl`, `draft`, `amend`, `absorb`, `split`, `fold`, `compose`, `undo`, `op`, `ws`, `stack`, `sandbox`, `swarm`, `ui`) exposed strictly under native `arks` personality; `git`/`gh` personalities unchanged. |
+
+---
+
+## 11. Explicit non-goals
+
+1. Breaking `alias git=arks`, `alias gh=arks`, or `git fsck --full --strict` interoperability on any repository.
+2. Introducing a second published binary (single release = `arks` only).
+3. Adopting GPL-2.0 code, `gix`, CELIR, Node.js, or Python runtimes.
+4. Shipping a proprietary distributed consensus database (Raft/ZooKeeper/Mononoke-clone) as a prerequisite for local or single-node `arks serve` operation.
+5. Embedding heavy LLM orchestration frameworks inside core Rings 0–5 (core provides deterministic revision/attestation primitives; LLM review stays isolated in Ring 7 `arks-agent`).
+
+---
+
+## 12. Open decisions requiring owner sign-off
+
+| # | Decision | Recommended Default | Alternatives |
+|---|----------|---------------------|--------------|
+| **OD-1** | Default workspace mode for `arks init` (bare `arks` personality) | Keep classic Git-compat default on `arks init`; opt-in via `arks init --kinetic` / `arks kinetic enable` (and default-on for `arks ws spawn`), transitioning later only after clean-room maturity | Make Kinetic default immediately on `arks init` |
+| **OD-2** | Portable `ChangeUid` representation on third-party Git remotes (GitHub/GitLab) | Standard Git commit trailer (`Arks-Change-Id: <crockford-base32>`, configurable on/off) | Non-standard Git commit header (risks strict parser rejection) or refs-only map |
+| **OD-3** | `arks-vfs` Tier 2 OS-API VFS shipping posture | Optional Cargo feature (`vfs`) enabled in desktop/enterprise release targets; Tier 1A (In-Memory) + Tier 1B (CoW) + Tier 3 (FS-Watcher) ship in ALL targets including static musl | Always-on VFS everywhere |
+| **OD-4** | `arks ui` frontend technology under zero-Node strict-CSP rule | Pure Rust SSR + self-contained vanilla TypeScript/JS pre-compiled or zero-build ES module + SVG/Canvas graph embedded via `include_bytes!` (zero runtime Node dependency) | Separate desktop Tauri/Electron app (violates single-binary principle) |
+| **OD-5** | Clean-room Git pin posture during `v2.0` rollout | Maintain `2.39.5` non-regression suite while executing `v2.0` gates `G40–G49`; advance Git pin independently per [[sot:root/clean-room-git-pin-advance]] | Couple `v2.0` to Git `2.56+` pin advance |
+
+---
+
+## 13. Verification intent (not yet Claimed)
+
+No `v2.0` pillar may be marked Verified without Docker clean-room receipts covering gates **`G40–G49`** defined in [[plan:root/20261129153000]], plus a clean CI license/provenance audit (`Apache-2.0 OR MIT` only, 0 GPL crates, 0 `gix`, 0 CELIR, 0 `git`/`gh` product spawns) and 100% green `v1.x` non-regression suites.
