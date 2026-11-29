@@ -38,7 +38,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Run public surface drift auditor
         run: python3 verify/scripts/public-surface-drift-check.py --summary-file "$GITHUB_STEP_SUMMARY"
