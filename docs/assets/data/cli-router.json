@@ -13,7 +13,7 @@
     "route": "git: peer-pure git status | arks: Git-first unified Git+Forge status",
     "status": "Verified (Docker)",
     "doc": "../cli-personality/",
-    "note": "164/164 CLI survey commands verified in Docker with ANSI color respecting NO_COLOR."
+    "note": "185/185 CLI survey commands verified in Docker with ANSI color respecting NO_COLOR."
   },
   {
     "cmd": "replay",
@@ -21,7 +21,7 @@
     "route": "Worktree-free in-memory commit replay (arks-repo)",
     "status": "Verified (Docker)",
     "doc": "../history-and-maintenance/",
-    "note": "Replays commit ranges without mutating the working tree or .git/index; fails closed with exit 1 on conflicts."
+    "note": "Replays commit ranges (including detached HEAD) without mutating the working tree or .git/index; fails closed with exit 1 on conflicts."
   },
   {
     "cmd": "refs migrate",

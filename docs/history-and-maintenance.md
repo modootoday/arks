@@ -26,9 +26,10 @@ arks replay --onto main --advance feature main..feature
 arks replay --onto main --contained --ref-action=print main..feature
 ```
 
-- Supports `--onto`, `--advance`, `--contained`, and `--ref-action=update|print`.
+- Supports `--onto`, `--advance`, `--contained`, detached `HEAD` replay, and `--ref-action=update|print`.
 - Fails closed with exit code `1` on merge conflicts without mutating the working tree or refs.
 - Clean-room verified end-to-end against stock `git update-ref --stdin`.
+- Everyday debugging and automation companions also include `arks bisect skip|reset` (with pathspec filtering) and machine-readable `arks lease --json`.
 
 ## Repository maintenance (`arks maintenance`)
 

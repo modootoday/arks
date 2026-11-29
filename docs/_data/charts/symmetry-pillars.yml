@@ -1,4 +1,4 @@
-# Clean-room three-pillar compatibility coverage (zero-partial 164/164 CLI Verified).
+# Clean-room three-pillar compatibility coverage (zero-partial 185/185 CLI Verified).
 # Sources:
 # - .spec/evidence/20261129010000-v1-0-0-zero-partial-verified/receipt.json
 # - .spec/evidence/20261128052500-final-pre-release-receipt/receipt.json
@@ -7,7 +7,7 @@ label: Surface
 labels:
   - Git CLI options (pin 2.39.5)
   - Git flag corpus (% identical)
-  - Git CLI survey (164/164 cmds)
+  - Git CLI survey (185/185 cmds)
   - arks daemon options (37/37)
   - Forge client v1 (171/171)
 series:
