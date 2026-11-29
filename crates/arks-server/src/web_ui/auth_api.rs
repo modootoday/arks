@@ -407,8 +407,16 @@ pub fn verify_csrf_if_mutating(store: &ForgeStore, req: &HttpRequest) -> Result<
     if let Some(sid) = sid {
         if let Some(sess) = store.sessions.iter().find(|s| ct_str_eq(&s.token, sid)) {
             let form = parse_form_urlencoded(&req.body);
-            let provided = form.get("_csrf").map(String::as_str).unwrap_or("");
-            if !ct_str_eq(provided, &sess.csrf_token) {
+            let provided_owned: String = form
+                .get("_csrf")
+                .cloned()
+                .or_else(|| {
+                    serde_json::from_slice::<serde_json::Value>(&req.body)
+                        .ok()
+                        .and_then(|v| v.get("_csrf").and_then(|c| c.as_str()).map(String::from))
+                })
+                .unwrap_or_default();
+            if !ct_str_eq(&provided_owned, &sess.csrf_token) {
                 return Err(HttpResponse {
                     status: 403,
                     content_type: "text/plain; charset=utf-8".into(),
