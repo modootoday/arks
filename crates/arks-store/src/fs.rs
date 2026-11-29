@@ -8,7 +8,7 @@ use crate::{ObjectStore, StoreError};
 use arks_hash::ObjectFormat;
 use arks_object::{ObjectError, RawObject, loose_rel_path, read_loose_hot, write_loose};
 use arks_oid::Oid;
-use arks_pack::{DecodedPack, PackIndex, PackIndexEntry, ResolvedObject};
+use arks_pack::{DecodedPack, PackIndex, PackIndexEntry, PackReader, ResolvedObject};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,6 +71,9 @@ pub fn write_promisor_marker(pack_path: &Path) -> Result<(), StoreError> {
 ///
 /// Pf4-2 / Pf5: `RwLock` + `Arc` pack cache so parallel checkout readers share
 /// decoded blobs without exclusive-lock serialization or deep payload clones.
+/// Wave P1: on-disk `.pack`+`.idx` pairs use random-access [`PackReader`]
+/// (`O(log(N/256))` fanout lookup + positional `pread`), avoiding eager full-pack
+/// decode and unbounded RAM consumption.
 #[derive(Debug)]
 pub struct FilesystemGitStore {
     /// When true, the next non-deferred pack ingest also writes `.promisor`.
@@ -78,9 +81,14 @@ pub struct FilesystemGitStore {
     objects_dir: PathBuf,
     /// Same-process inserts (e.g. after pack ingest) before disk re-read.
     overlay: RwLock<HashMap<Oid, Arc<RawObject>>>,
-    /// Lazily decoded pack objects under `objects/pack/`.
+    /// Freshly ingested in-memory pack objects (clone hot path) or orphan `.pack`
+    /// fallback when no sibling `.idx` exists on disk.
     pack_objects: RwLock<HashMap<Oid, Arc<RawObject>>>,
+    /// Random-access `.pack` + `.idx` v2 readers opened lazily on first packed lookup.
+    pack_readers: RwLock<Vec<Arc<PackReader>>>,
     packs_loaded: RwLock<bool>,
+    /// Per-2-hex-char loose object directory cache for `O(1)` repeated `abbrev_hex`.
+    loose_buckets: RwLock<HashMap<[u8; 2], Vec<Oid>>>,
     /// Optional pack+idx bytes waiting for disk (clone overlaps with checkout).
     pending_pack: Option<PendingPackPersist>,
     /// Stores named by `objects/info/alternates`, opened on the first miss.
@@ -97,7 +105,9 @@ impl Clone for FilesystemGitStore {
             objects_dir: self.objects_dir.clone(),
             overlay: RwLock::new(self.overlay.read().expect("overlay").clone()),
             pack_objects: RwLock::new(self.pack_objects.read().expect("pack_objects").clone()),
+            pack_readers: RwLock::new(self.pack_readers.read().expect("pack_readers").clone()),
             packs_loaded: RwLock::new(*self.packs_loaded.read().expect("packs_loaded")),
+            loose_buckets: RwLock::new(HashMap::new()),
             // Pending disk bytes stay with the owning store (clone is for readers).
             pending_pack: None,
             alternates: OnceLock::new(),
@@ -120,7 +130,9 @@ impl FilesystemGitStore {
             objects_dir: objects_dir.into(),
             overlay: RwLock::new(HashMap::new()),
             pack_objects: RwLock::new(HashMap::new()),
+            pack_readers: RwLock::new(Vec::new()),
             packs_loaded: RwLock::new(false),
+            loose_buckets: RwLock::new(HashMap::new()),
             pending_pack: None,
             alternates: OnceLock::new(),
         }
@@ -203,6 +215,13 @@ impl FilesystemGitStore {
         for &oid in self.pack_objects.read().expect("pack_objects").keys() {
             if seen.insert(oid) {
                 oids.push(oid);
+            }
+        }
+        for reader in self.pack_readers.read().expect("pack_readers").iter() {
+            for oid in reader.index().iter_oids() {
+                if seen.insert(oid) {
+                    oids.push(oid);
+                }
             }
         }
         oids.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
@@ -370,8 +389,9 @@ impl FilesystemGitStore {
 
     /// Install decoded pack objects into the RAM cache.
     ///
-    /// Clone hot path starts empty → replace with a pre-sized map. Incremental
-    /// fetch / multi-pack must merge (never wipe prior OIDs).
+    /// Clone hot path starts empty -> replace with a pre-sized map. Incremental
+    /// fetch / multi-pack must merge (never wipe prior OIDs). Does not mark
+    /// on-disk `objects/pack/` scanned so pre-existing packs remain discoverable.
     fn install_pack_objects(&self, objects: Vec<ResolvedObject>) {
         let mut pack_objects = self.pack_objects.write().expect("pack_objects");
         if pack_objects.is_empty() {
@@ -386,18 +406,24 @@ impl FilesystemGitStore {
                 pack_objects.insert(resolved.oid, Arc::new(resolved.object));
             }
         }
-        *self.packs_loaded.write().expect("packs_loaded") = true;
+    }
+
+    /// Drop open random-access `.pack` file handles and mark on-disk packs for
+    /// lazy rediscovery (required on Windows before `repack -ad` unlinks old
+    /// packfiles).
+    pub fn release_pack_readers(&self) {
+        let mut flag = self.packs_loaded.write().expect("packs_loaded");
+        self.pack_readers.write().expect("pack_readers").clear();
+        *flag = false;
     }
 
     /// Bulk pack-cache lookup under a single read lock (clone checkout hot path).
     ///
-    /// Loads on-disk packs if needed so J-CLONE-PATH (hardlinked pack after
-    /// local copy) still hits the batch Arc path when HEAD/trees were resolved
-    /// from loose without priming `packs_loaded`. Returns `None` when any OID
-    /// misses the in-memory pack map (caller falls back to per-OID
-    /// [`Self::get_shared`]). Overlay / loose are not searched.
+    /// Only consults already-ingested in-memory pack objects (does not trigger
+    /// eager full-pack decoding). Returns `None` when empty or any OID misses,
+    /// letting parallel callers read lock-free via [`Self::get_shared`] and
+    /// [`PackReader`].
     pub fn lookup_pack_cached(&self, oids: &[Oid]) -> Option<Vec<Arc<RawObject>>> {
-        let _ = self.load_packs_if_needed();
         let pack = self.pack_objects.read().expect("pack_objects");
         if pack.is_empty() {
             return None;
@@ -414,19 +440,38 @@ impl FilesystemGitStore {
         if let Some(obj) = self.overlay.read().expect("overlay").get(oid) {
             return Ok(Arc::clone(obj));
         }
-        if *self.packs_loaded.read().expect("packs_loaded") {
-            if let Some(obj) = self.pack_objects.read().expect("pack_objects").get(oid) {
+        {
+            let pack = self.pack_objects.read().expect("pack_objects");
+            if let Some(obj) = pack.get(oid) {
                 return Ok(Arc::clone(obj));
             }
         }
-        let path = self.loose_path(oid);
-        if path.is_file() {
-            let obj = read_loose_hot(&self.objects_dir, oid).map_err(|e| map_read_error(oid, e))?;
-            return Ok(Arc::new(obj));
-        }
         self.load_packs_if_needed()?;
-        if let Some(obj) = self.pack_objects.read().expect("pack_objects").get(oid) {
-            return Ok(Arc::clone(obj));
+        // Find matching (reader, offset) under read lock, then drop lock before
+        // positional disk I/O and recursive REF_DELTA resolution.
+        let hit = {
+            let readers = self.pack_readers.read().expect("pack_readers");
+            readers
+                .iter()
+                .find_map(|r| r.index().find_offset(oid).map(|off| (Arc::clone(r), off)))
+        };
+        if let Some((reader, offset)) = hit {
+            return reader
+                .read_at_offset(offset, &|base| self.get_shared(base).ok())
+                .map_err(|e| StoreError::Io(e.to_string()));
+        }
+        {
+            let pack = self.pack_objects.read().expect("pack_objects");
+            if let Some(obj) = pack.get(oid) {
+                return Ok(Arc::clone(obj));
+            }
+        }
+        match read_loose_hot(&self.objects_dir, oid) {
+            Ok(obj) => return Ok(Arc::new(obj)),
+            Err(e) => match map_read_error(oid, e) {
+                StoreError::NotFound(_) => {}
+                other => return Err(other),
+            },
         }
         for alt in self.alternate_stores() {
             if let Ok(obj) = alt.get_shared(oid) {
@@ -436,16 +481,131 @@ impl FilesystemGitStore {
         Err(StoreError::NotFound(oid.to_hex()))
     }
 
+    /// Collect up to `limit` distinct OIDs matching `prefix_hex` (len >= 2)
+    /// across overlay, packs (`.idx` binary search), cached loose buckets, and
+    /// alternates.
+    pub fn find_oid_prefix(&self, prefix_hex: &str, limit: usize) -> Vec<Oid> {
+        let mut hits = Vec::new();
+        self.find_oid_prefix_into(prefix_hex, limit, &mut hits);
+        hits
+    }
+
+    fn find_oid_prefix_into(&self, prefix_hex: &str, limit: usize, hits: &mut Vec<Oid>) {
+        if hits.len() >= limit || prefix_hex.len() < 2 {
+            return;
+        }
+        let Some(prefix) = HexPrefix::parse(prefix_hex) else {
+            return;
+        };
+
+        for &oid in self.overlay.read().expect("overlay").keys() {
+            if prefix.matches(&oid) && !hits.contains(&oid) {
+                hits.push(oid);
+                if hits.len() >= limit {
+                    return;
+                }
+            }
+        }
+
+        let _ = self.load_packs_if_needed();
+        {
+            let readers = self.pack_readers.read().expect("pack_readers");
+            for reader in readers.iter() {
+                reader.index().find_prefix(prefix_hex, hits, limit);
+                if hits.len() >= limit {
+                    return;
+                }
+            }
+        }
+        {
+            let pack = self.pack_objects.read().expect("pack_objects");
+            if !pack.is_empty() {
+                for &oid in pack.keys() {
+                    if prefix.matches(&oid) && !hits.contains(&oid) {
+                        hits.push(oid);
+                        if hits.len() >= limit {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cached 2-char loose object bucket: each directory is scanned at most once.
+        let cached = {
+            let guard = self.loose_buckets.read().expect("loose_buckets");
+            guard.get(&prefix.bucket).cloned()
+        };
+        let bucket_oids = match cached {
+            Some(list) => list,
+            None => {
+                let list = self.scan_loose_bucket(prefix.bucket);
+                self.loose_buckets
+                    .write()
+                    .expect("loose_buckets")
+                    .insert(prefix.bucket, list.clone());
+                list
+            }
+        };
+        for oid in &bucket_oids {
+            if prefix.matches(oid) && !hits.contains(oid) {
+                hits.push(*oid);
+                if hits.len() >= limit {
+                    return;
+                }
+            }
+        }
+
+        for alt in self.alternate_stores() {
+            alt.find_oid_prefix_into(prefix_hex, limit, hits);
+            if hits.len() >= limit {
+                return;
+            }
+        }
+    }
+
+    fn scan_loose_bucket(&self, bucket: [u8; 2]) -> Vec<Oid> {
+        let Ok(prefix_str) = std::str::from_utf8(&bucket) else {
+            return Vec::new();
+        };
+        let dir = self.objects_dir.join(prefix_str);
+        let Ok(rd) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in rd.flatten() {
+            let rest = entry.file_name();
+            let Some(rest_str) = rest.to_str() else {
+                continue;
+            };
+            if rest_str.len() != 38 && rest_str.len() != 62 {
+                continue;
+            }
+            let mut full = String::with_capacity(2 + rest_str.len());
+            full.push_str(prefix_str);
+            full.push_str(rest_str);
+            if let Ok(oid) = Oid::from_hex(&full) {
+                out.push(oid);
+            }
+        }
+        out
+    }
+
     fn load_packs_if_needed(&self) -> Result<(), StoreError> {
         if *self.packs_loaded.read().expect("packs_loaded") {
             return Ok(());
         }
-        let pack_dir = self.objects_dir.join("pack");
-        if !pack_dir.is_dir() {
-            *self.packs_loaded.write().expect("packs_loaded") = true;
+        let mut loaded_flag = self.packs_loaded.write().expect("packs_loaded");
+        if *loaded_flag {
             return Ok(());
         }
-        let mut loaded = HashMap::new();
+        let pack_dir = self.objects_dir.join("pack");
+        if !pack_dir.is_dir() {
+            *loaded_flag = true;
+            return Ok(());
+        }
+        let mut readers: Vec<Arc<PackReader>> = Vec::new();
+        let mut orphan_objects: HashMap<Oid, Arc<RawObject>> = HashMap::new();
         for entry in fs::read_dir(&pack_dir).map_err(|e| StoreError::Io(e.to_string()))? {
             let entry = entry.map_err(|e| StoreError::Io(e.to_string()))?;
             let name = entry.file_name();
@@ -453,24 +613,108 @@ impl FilesystemGitStore {
             if !name.ends_with(".pack") {
                 continue;
             }
-            let bytes = fs::read(entry.path()).map_err(|e| StoreError::Io(e.to_string()))?;
-            // Prefer SHA-1 (claimed product format); SHA-256 packs are rare here.
+            let pack_path = entry.path();
+            let idx_path = pack_path.with_extension("idx");
+            if idx_path.is_file() {
+                if let Ok(reader) = PackReader::open(&pack_path, &idx_path, ObjectFormat::Sha1)
+                    .or_else(|_| PackReader::open(&pack_path, &idx_path, ObjectFormat::Sha256))
+                {
+                    readers.push(Arc::new(reader));
+                    continue;
+                }
+            }
+            // Fallback for orphan `.pack` files lacking a valid `.idx` v2 sibling.
+            let bytes = fs::read(&pack_path).map_err(|e| StoreError::Io(e.to_string()))?;
             let decoded = match DecodedPack::decode(&bytes, ObjectFormat::Sha1) {
                 Ok(d) => d,
                 Err(_) => DecodedPack::decode(&bytes, ObjectFormat::Sha256)
                     .map_err(|e| StoreError::Io(e.to_string()))?,
             };
             for resolved in decoded.objects {
-                loaded.insert(resolved.oid, Arc::new(resolved.object));
+                orphan_objects.insert(resolved.oid, Arc::new(resolved.object));
             }
         }
-        self.pack_objects
-            .write()
-            .expect("pack_objects")
-            .extend(loaded);
-        *self.packs_loaded.write().expect("packs_loaded") = true;
+        // Largest pack first so the main pack hits on iteration 0.
+        readers.sort_by_key(|r| std::cmp::Reverse(r.index().len()));
+        *self.pack_readers.write().expect("pack_readers") = readers;
+        if !orphan_objects.is_empty() {
+            self.pack_objects
+                .write()
+                .expect("pack_objects")
+                .extend(orphan_objects);
+        }
+        *loaded_flag = true;
         Ok(())
     }
+}
+
+struct HexPrefix {
+    lower: [u8; 32],
+    full_bytes: usize,
+    odd_nibble: Option<u8>,
+    hex_len: usize,
+    bucket: [u8; 2],
+}
+
+impl HexPrefix {
+    fn parse(prefix_hex: &str) -> Option<Self> {
+        if prefix_hex.len() < 2 || prefix_hex.len() > 64 {
+            return None;
+        }
+        let raw = prefix_hex.as_bytes();
+        let bucket = [raw[0].to_ascii_lowercase(), raw[1].to_ascii_lowercase()];
+        let mut lower = [0u8; 32];
+        let full_bytes = raw.len() / 2;
+        for i in 0..full_bytes {
+            let hi = hex_nibble(raw[i * 2])?;
+            let lo = hex_nibble(raw[i * 2 + 1])?;
+            lower[i] = (hi << 4) | lo;
+        }
+        let odd_nibble = if raw.len() % 2 == 1 {
+            let hi = hex_nibble(raw[full_bytes * 2])?;
+            lower[full_bytes] = hi << 4;
+            Some(hi)
+        } else {
+            None
+        };
+        Some(Self {
+            lower,
+            full_bytes,
+            odd_nibble,
+            hex_len: raw.len(),
+            bucket,
+        })
+    }
+
+    #[inline]
+    fn matches(&self, oid: &Oid) -> bool {
+        let raw = oid.as_bytes();
+        if self.hex_len > raw.len() * 2 {
+            return false;
+        }
+        if raw[..self.full_bytes] != self.lower[..self.full_bytes] {
+            return false;
+        }
+        self.odd_nibble
+            .is_none_or(|n| (raw[self.full_bytes] >> 4) == n)
+    }
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[inline]
+fn oid_bucket_key(oid: &Oid) -> [u8; 2] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let b = oid.as_bytes()[0];
+    [HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]]
 }
 
 fn checksum_hex(bytes: &[u8]) -> String {
@@ -503,7 +747,15 @@ impl ObjectStore for FilesystemGitStore {
     fn put(&mut self, format: ObjectFormat, obj: &RawObject) -> Result<Oid, Self::Error> {
         // Disk is source of truth after write_loose. Skipping overlay insert
         // avoids cloning every blob into RAM on bulk `add` (M17 Pf3-2).
-        Ok(write_loose(&self.objects_dir, format, obj)?)
+        let oid = write_loose(&self.objects_dir, format, obj)?;
+        if !self.loose_buckets.read().expect("loose_buckets").is_empty() {
+            let key = oid_bucket_key(&oid);
+            self.loose_buckets
+                .write()
+                .expect("loose_buckets")
+                .remove(&key);
+        }
+        Ok(oid)
     }
 
     fn get(&self, oid: &Oid) -> Result<RawObject, Self::Error> {
@@ -514,25 +766,33 @@ impl ObjectStore for FilesystemGitStore {
         if self.overlay.read().expect("overlay").contains_key(oid) {
             return Ok(true);
         }
-        if *self.packs_loaded.read().expect("packs_loaded")
-            && self
-                .pack_objects
-                .read()
-                .expect("pack_objects")
-                .contains_key(oid)
-        {
-            return Ok(true);
-        }
-        if self.loose_path(oid).is_file() {
-            return Ok(true);
-        }
-        self.load_packs_if_needed()?;
         if self
             .pack_objects
             .read()
             .expect("pack_objects")
             .contains_key(oid)
         {
+            return Ok(true);
+        }
+        self.load_packs_if_needed()?;
+        if self
+            .pack_readers
+            .read()
+            .expect("pack_readers")
+            .iter()
+            .any(|r| r.index().find_offset(oid).is_some())
+        {
+            return Ok(true);
+        }
+        if self
+            .pack_objects
+            .read()
+            .expect("pack_objects")
+            .contains_key(oid)
+        {
+            return Ok(true);
+        }
+        if self.loose_path(oid).is_file() {
             return Ok(true);
         }
         Ok(self
@@ -638,9 +898,51 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".pack"))
             .collect();
         assert_eq!(packs.len(), 1);
-        // Re-open store: pack-aware get without loose objects.
+        // Re-open store: pack-aware get without loose objects (random-access PackReader).
         let reopened = FilesystemGitStore::open(store.objects_dir());
         assert!(reopened.exists(&oid).unwrap());
         assert_eq!(reopened.get(&oid).unwrap(), blob);
+        // Verify pack_objects stays empty when reading from valid .pack+.idx on disk.
+        assert!(reopened.pack_objects.read().unwrap().is_empty());
+        assert_eq!(reopened.pack_readers.read().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn find_oid_prefix_packed_loose_and_bucket_invalidation() {
+        let (_dir, mut store) = store_in_temp();
+        let packed_blob = RawObject::new(ObjectKind::Blob, b"packed-prefix-item");
+        let packed_oid = packed_blob.oid(ObjectFormat::Sha1).unwrap();
+        let encoded =
+            EncodedPack::from_undeltified(ObjectFormat::Sha1, std::slice::from_ref(&packed_blob))
+                .unwrap();
+        store
+            .ingest_pack_bytes(&encoded.pack, ObjectFormat::Sha1)
+            .unwrap();
+
+        let mut reopened = FilesystemGitStore::open(store.objects_dir());
+        let packed_hex = packed_oid.to_hex();
+        assert_eq!(
+            reopened.find_oid_prefix(&packed_hex[..7], 2),
+            vec![packed_oid]
+        );
+
+        // Prime loose bucket for an absent object, then write it and verify cache invalidates.
+        let loose_blob = RawObject::new(ObjectKind::Blob, b"late-loose-item");
+        let loose_oid = loose_blob.oid(ObjectFormat::Sha1).unwrap();
+        let loose_hex = loose_oid.to_hex();
+        assert!(reopened.find_oid_prefix(&loose_hex[..7], 2).is_empty());
+
+        let written = reopened.put(ObjectFormat::Sha1, &loose_blob).unwrap();
+        assert_eq!(written, loose_oid);
+        assert_eq!(
+            reopened.find_oid_prefix(&loose_hex[..7], 2),
+            vec![loose_oid]
+        );
+
+        // release_pack_readers drops open handles cleanly and reloads on next read.
+        reopened.release_pack_readers();
+        assert!(reopened.pack_readers.read().unwrap().is_empty());
+        assert_eq!(reopened.get(&packed_oid).unwrap(), packed_blob);
+        assert_eq!(reopened.pack_readers.read().unwrap().len(), 1);
     }
 }

@@ -6,6 +6,9 @@
 
 mod decode;
 mod encode;
+mod view;
+
+pub use view::PackIndexView;
 
 use crate::error::PackError;
 use arks_hash::ObjectFormat;

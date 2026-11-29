@@ -425,3 +425,197 @@ fn idx_fanout_mismatch_and_unsorted_names() {
         PackError::UnsortedNames
     );
 }
+
+#[test]
+fn pack_index_view_lookup_and_prefix_search() {
+    let entries = vec![
+        PackIndexEntry {
+            oid: synthetic_oid(0x0a, 0x10),
+            crc32: 1,
+            offset: 12,
+        },
+        PackIndexEntry {
+            oid: synthetic_oid(0x0a, 0x11),
+            crc32: 2,
+            offset: 64,
+        },
+        PackIndexEntry {
+            oid: synthetic_oid(0x0a, 0x20),
+            crc32: 3,
+            offset: 128,
+        },
+        PackIndexEntry {
+            oid: synthetic_oid(0xff, 0x01),
+            crc32: 4,
+            offset: 0x1_0000_0042,
+        },
+    ];
+    let index =
+        PackIndex::from_entries(ObjectFormat::Sha1, entries.clone(), vec![0xab; 20]).unwrap();
+    let idx_bytes = index.encode().unwrap();
+    let view = PackIndexView::from_bytes(idx_bytes, ObjectFormat::Sha1).unwrap();
+    assert_eq!(view.len(), 4);
+    assert!(!view.is_empty());
+
+    for entry in &entries {
+        assert_eq!(view.find_offset(&entry.oid), Some(entry.offset));
+    }
+    assert_eq!(view.find_offset(&synthetic_oid(0x0a, 0x99)), None);
+
+    let all: Vec<Oid> = view.iter_oids().collect();
+    assert_eq!(all.len(), 4);
+
+    // Even-length prefix matching 3 entries, capped by limit=2.
+    let mut hits = Vec::new();
+    view.find_prefix("0a00", &mut hits, 2);
+    assert_eq!(hits.len(), 2);
+
+    // Odd hex length (39 chars): 0x10 and 0x11 share prefix ...1, while 0x20 is unique.
+    let ambig_hex = entries[1].oid.to_hex();
+    let mut ambig_hits = Vec::new();
+    view.find_prefix(&ambig_hex[..39], &mut ambig_hits, 4);
+    assert_eq!(ambig_hits, vec![entries[0].oid, entries[1].oid]);
+
+    let unique_hex = entries[2].oid.to_hex();
+    let mut odd_hits = Vec::new();
+    view.find_prefix(&unique_hex[..39], &mut odd_hits, 2);
+    assert_eq!(odd_hits, vec![entries[2].oid]);
+
+    // Uppercase hex prefix is accepted.
+    let mut upper_hits = Vec::new();
+    view.find_prefix("FF00", &mut upper_hits, 2);
+    assert_eq!(upper_hits, vec![entries[3].oid]);
+
+    // Non-matching prefix returns empty.
+    let mut miss = Vec::new();
+    view.find_prefix("dead", &mut miss, 2);
+    assert!(miss.is_empty());
+}
+
+#[test]
+fn pack_reader_resolves_ofs_ref_external_deltas_and_large_streaming_blobs() {
+    use std::sync::Arc;
+
+    let base_bytes = b"hello world\n";
+    let base = blob(base_bytes);
+    let base_oid = oid_of(&base);
+
+    let hop1_bytes = b"hello there\n";
+    let hop2_bytes = b"hello there!\n";
+    let hop3_bytes = b"hello there!!\n";
+    let ref_bytes = b"hello yellow\n";
+
+    let hop1_delta = delta_copy_insert(base_bytes, 0, 6, b"there\n");
+    let hop2_delta = delta_copy_insert(hop1_bytes, 0, 11, b"!\n");
+    let hop3_delta = delta_copy_insert(hop2_bytes, 0, 12, b"!\n");
+    let ref_delta = delta_copy_insert(base_bytes, 0, 6, b"yellow\n");
+
+    // Large incompressible-ish blob (> 64 KiB) to exercise multi-chunk streaming inflate.
+    let mut large_payload = Vec::with_capacity(96 * 1024);
+    let mut state: u32 = 0x1234_5678;
+    for _ in 0..(96 * 1024) {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        large_payload.push((state >> 24) as u8);
+    }
+    let large_obj = blob(&large_payload);
+
+    let mut pack = PackBuf::new(6);
+    pack.reference(&base_oid, &ref_delta);
+    let base_off = pack.undeltified(&base);
+    let hop1_off = pack.ofs(base_off, &hop1_delta);
+    let hop2_off = pack.ofs(hop1_off, &hop2_delta);
+    pack.ofs(hop2_off, &hop3_delta);
+    pack.undeltified(&large_obj);
+    let pack_bytes = pack.finish();
+
+    let decoded = DecodedPack::decode(&pack_bytes, ObjectFormat::Sha1).unwrap();
+    let idx_entries: Vec<PackIndexEntry> = decoded
+        .objects
+        .iter()
+        .map(|o| PackIndexEntry {
+            oid: o.oid,
+            crc32: o.crc32,
+            offset: o.offset,
+        })
+        .collect();
+    let idx_bytes = PackIndex::from_entries(ObjectFormat::Sha1, idx_entries, decoded.checksum)
+        .unwrap()
+        .encode()
+        .unwrap();
+
+    let tmp = std::env::temp_dir().join(format!(
+        "arks-pack-reader-test-{}-{}",
+        std::process::id(),
+        pack_bytes.len()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let pack_path = tmp.join("test.pack");
+    let idx_path = tmp.join("test.idx");
+    std::fs::write(&pack_path, &pack_bytes).unwrap();
+    std::fs::write(&idx_path, &idx_bytes).unwrap();
+
+    let reader = PackReader::open(&pack_path, &idx_path, ObjectFormat::Sha1).unwrap();
+    for resolved in &decoded.objects {
+        let got = reader
+            .read_object(&resolved.oid, &|_| None)
+            .unwrap()
+            .expect("oid present in idx");
+        assert_eq!(*got, resolved.object);
+    }
+    let hop3_oid = oid_of(&blob(hop3_bytes));
+    assert_eq!(
+        reader
+            .read_object(&hop3_oid, &|_| None)
+            .unwrap()
+            .unwrap()
+            .payload,
+        hop3_bytes
+    );
+    assert!(
+        reader
+            .read_object(&synthetic_oid(0xde, 0xad), &|_| None)
+            .unwrap()
+            .is_none()
+    );
+
+    // Thin pack with external REF_DELTA resolved via callback.
+    let mut thin = PackBuf::new(1);
+    thin.reference(&base_oid, &ref_delta);
+    let thin_bytes = thin.finish();
+    let thin_pack_sum = thin_bytes[thin_bytes.len() - 20..].to_vec();
+    let ref_obj = blob(ref_bytes);
+    let ref_oid = oid_of(&ref_obj);
+    let thin_idx_bytes = PackIndex::from_entries(
+        ObjectFormat::Sha1,
+        vec![PackIndexEntry {
+            oid: ref_oid,
+            crc32: 0,
+            offset: HEADER_LEN as u64,
+        }],
+        thin_pack_sum,
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let thin_pack_path = tmp.join("thin.pack");
+    let thin_idx_path = tmp.join("thin.idx");
+    std::fs::write(&thin_pack_path, &thin_bytes).unwrap();
+    std::fs::write(&thin_idx_path, &thin_idx_bytes).unwrap();
+
+    let thin_reader =
+        PackReader::open(&thin_pack_path, &thin_idx_path, ObjectFormat::Sha1).unwrap();
+    let ext_base = Arc::new(base.clone());
+    let resolved = thin_reader
+        .read_object(&ref_oid, &|need| {
+            (*need == base_oid).then(|| Arc::clone(&ext_base))
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(*resolved, ref_obj);
+    assert_eq!(
+        thin_reader.read_object(&ref_oid, &|_| None).unwrap_err(),
+        PackError::DeltaBaseMissing
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
