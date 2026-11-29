@@ -1,0 +1,48 @@
+//! `arks-kinetic` — Ring 4-5 Clean-Room Kinetic Engine for `arks v2.0`.
+//!
+//! Pillars implemented in Wave 1:
+//! - **Pillar 1 (`K-Store`):** Dual-Plane `.git` + `.git/arks/v2/` sidecar storage,
+//!   stable 128-bit `ChangeUid` (Crockford Base32), `KineticEnvelope`, portable
+//!   `Arks-Change-Id` trailers, GC keep-refs, and external stock-`git` reconciliation.
+//! - **Pillar 2 (`K-Merge`):** Algebraic Signed-Multiset Conflict Lattice with exact
+//!   cancellation, revert identity, lazy subtree traversal, Myers hunk lattice,
+//!   deterministic `.arks/resolvers.toml` resolvers, and Clean Git Materialization
+//!   Projection (zero `.jjconflict-*` dummy trees; `git fsck --full --strict` clean).
+//! - **Pillar 3 (`K-Journal`):** Lock-free MVCC Operation DAG, commutative/associative
+//!   CRDT 3-way view convergence, universal `undo`/`restore`/`revert`/`--at-op`,
+//!   and bounded `gc_journal` compaction.
+//!
+//! Clean-room IP lock: `Apache-2.0 OR MIT`, zero `gix`, zero CELIR, zero `git`/`gh` spawns.
+//! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md`, `.spec/adr/20261129153000-*.adr.md`.
+
+#![forbid(unsafe_code)]
+
+pub mod atomic;
+pub mod conflict;
+pub mod envelope;
+pub mod error;
+pub mod format;
+pub mod journal;
+pub mod resolvers;
+pub mod store;
+
+pub use conflict::{
+    AlgebraicMergeOutcome, ConflictExpr, ConflictManifest, EntryTerm, PathConflict,
+    SameChangePolicy, TextMergeResult, merge_text_algebraic, merge_text_three_way,
+    merge_trees_algebraic,
+};
+pub use envelope::{
+    ActorKind, CHANGE_ID_TRAILER_KEY, ChangeUid, KineticEnvelope, MutationCause, MutationEdge,
+    ProvenanceHeader, Visibility, extract_change_id_trailer, upsert_change_id_trailer,
+};
+pub use error::KineticError;
+pub use format::{
+    KINETIC_FORMAT_MARKER, attestations_dir, conflicts_dir, dag_dir, ensure_kinetic_layout,
+    format_path, is_kinetic_enabled, journal_dir, journal_heads_dir, journal_ops_dir,
+    journal_views_dir, kinetic_root, kmeta_dir, workspaces_dir,
+};
+pub use journal::{
+    GcJournalReport, Operation, OperationJournal, RefState, RepoView, UndoPreview, WorkspaceView,
+};
+pub use resolvers::{ResolverKind, ResolverRegistry, ResolverRule, glob_match};
+pub use store::{ExternalReconcileReport, KEEP_REF_PREFIX, KineticCommitSpec, KineticStore};

@@ -1,0 +1,15 @@
+{
+  "gate": "v2.0-g41-dual-plane-fsck",
+  "sot": "arks-v2-nextgen-kinetic-architecture",
+  "plan": "plan:root/20261129160000",
+  "status": "PASS",
+  "in_docker": true,
+  "stock_git_version": "git version 2.39.5",
+  "git_fsck_errors": 0,
+  "tree_pollution_artifacts": 0,
+  "checks": {
+    "change_uid_and_trailer_idempotency": "PASS",
+    "clean_git_projection_and_push_fence": "PASS",
+    "randomized_1000_dual_plane_git_fsck_strict": "PASS"
+  }
+}
