@@ -67,8 +67,24 @@ pub fn worktree_side_if_changed(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Option<Side>>> {
-    let abs = work.join(&e.path);
-    let Ok(meta) = fs::symlink_metadata(&abs) else {
+    worktree_side_if_changed_at(repo, work, false, e, refresh)
+}
+
+/// Same as [`worktree_side_if_changed`], using relative `Path::new(&e.path)` when
+/// `cwd_is_work` is true to avoid per-entry `PathBuf` allocations and extra VFS lookups.
+pub fn worktree_side_if_changed_at(
+    repo: &Repository,
+    work: &Path,
+    cwd_is_work: bool,
+    e: &IndexEntry,
+    refresh: bool,
+) -> CliResult<Option<Option<Side>>> {
+    let meta = if cwd_is_work {
+        fs::symlink_metadata(Path::new(&e.path))
+    } else {
+        fs::symlink_metadata(work.join(&e.path))
+    };
+    let Ok(meta) = meta else {
         return Ok(Some(None));
     };
     if e.mode == MODE_GITLINK {
@@ -85,6 +101,7 @@ pub fn worktree_side_if_changed(
     if stat_clean(e, &meta) && mode == e.mode {
         return Ok(None);
     }
+    let abs = work.join(&e.path);
     let mut side = Side {
         path: e.path.clone(),
         mode,

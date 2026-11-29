@@ -285,3 +285,121 @@ fn revwalk_early_stop_pathspec_diff_blame_commit_graph_parity() {
         assert_eq!(run_arks(args), run_git(args, b""), "post-graph {args:?}");
     }
 }
+
+/// Wave P4 interop oracle: verifies `arks commit` and `arks checkout` emit valid
+/// Git `TREE` cache-tree extensions accepted by stock `git fsck`/`git status`,
+/// `arks add` invalidates stale `TREE`, and parallel status/diff/ls-files match
+/// stock Git (including ASCII `foo-bar/` vs `foo/` untracked-dir boundary).
+#[test]
+fn cache_tree_status_checkout_stock_git_interop() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let d = dir.path();
+    let run_git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(d)
+            .env("GIT_AUTHOR_NAME", "Oracle")
+            .env("GIT_AUTHOR_EMAIL", "oracle@example.com")
+            .env("GIT_COMMITTER_NAME", "Oracle")
+            .env("GIT_COMMITTER_EMAIL", "oracle@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let run_arks = |args: &[&str]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_arks"))
+            .args(args)
+            .current_dir(d)
+            .env("GIT_AUTHOR_NAME", "Oracle")
+            .env("GIT_AUTHOR_EMAIL", "oracle@example.com")
+            .env("GIT_COMMITTER_NAME", "Oracle")
+            .env("GIT_COMMITTER_EMAIL", "oracle@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "arks {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["config", "core.autocrlf", "false"]);
+
+    // Create 300 files across directories to exercise parallel (>= 256) status/diff/checkout paths,
+    // plus `foo-bar/` and `foo/` to test ASCII prefix ordering in collapse_untracked_dirs_sorted.
+    for g in 0..10 {
+        let sub = d.join(format!("pkg_{g:02}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        for f in 0..30 {
+            std::fs::write(sub.join(format!("f_{f:02}.txt")), format!("v1 {g}/{f}\n")).unwrap();
+        }
+    }
+    std::fs::create_dir_all(d.join("foo-bar")).unwrap();
+    std::fs::write(d.join("foo-bar/tracked.txt"), "hello\n").unwrap();
+
+    run_arks(&["add", "."]);
+    run_arks(&["commit", "-q", "-m", "initial"]);
+
+    // Verify TREE cache-tree extension was stamped into .git/index and stock git accepts it.
+    let idx = arks_index::Index::read_path(&d.join(".git/index"), arks_oid::OidKind::Sha1).unwrap();
+    let ct = idx
+        .cache_tree(arks_oid::OidKind::Sha1)
+        .expect("commit must stamp valid TREE cache-tree");
+    assert!(ct.is_valid());
+    assert_eq!(ct.entry_count, 301);
+    let head_tree = run_git(&["rev-parse", "HEAD^{tree}"]).trim().to_owned();
+    assert_eq!(ct.oid.unwrap().to_hex(), head_tree);
+
+    run_git(&["fsck", "--full", "--strict"]);
+    assert_eq!(run_arks(&["status", "--porcelain"]), "");
+    assert_eq!(run_git(&["status", "--porcelain"]), "");
+    assert_eq!(run_arks(&["ls-files"]), run_git(&["ls-files"]));
+
+    // Dirty worktree + untracked file in `foo/` (while `foo-bar/tracked.txt` is tracked).
+    std::fs::write(d.join("pkg_03/f_05.txt"), "v2 edited\n").unwrap();
+    std::fs::create_dir_all(d.join("foo")).unwrap();
+    std::fs::write(d.join("foo/new.txt"), "untracked\n").unwrap();
+    assert_eq!(
+        run_arks(&["status", "--porcelain"]),
+        run_git(&["status", "--porcelain"])
+    );
+    assert_eq!(run_arks(&["diff", "--stat"]), run_git(&["diff", "--stat"]));
+
+    // Staging drops stale TREE so status sees the staged change accurately.
+    run_arks(&["add", "pkg_03/f_05.txt"]);
+    let idx_staged =
+        arks_index::Index::read_path(&d.join(".git/index"), arks_oid::OidKind::Sha1).unwrap();
+    assert!(idx_staged.cache_tree(arks_oid::OidKind::Sha1).is_none());
+    assert_eq!(
+        run_arks(&["status", "--porcelain"]),
+        run_git(&["status", "--porcelain"])
+    );
+
+    std::fs::remove_dir_all(d.join("foo")).unwrap();
+    run_arks(&["commit", "-q", "-m", "second"]);
+
+    // Two-way checkout back to HEAD~1 and forward to main: verify TREE + stock git clean status.
+    run_arks(&["branch", "prev", "HEAD~1"]);
+    run_arks(&["checkout", "-q", "prev"]);
+    assert_eq!(run_git(&["status", "--porcelain"]), "");
+    assert_eq!(run_arks(&["status", "--porcelain"]), "");
+    let idx_prev =
+        arks_index::Index::read_path(&d.join(".git/index"), arks_oid::OidKind::Sha1).unwrap();
+    assert!(
+        idx_prev
+            .cache_tree(arks_oid::OidKind::Sha1)
+            .is_some_and(|c| c.is_valid())
+    );
+
+    run_arks(&["checkout", "-q", "main"]);
+    assert_eq!(run_git(&["status", "--porcelain"]), "");
+    assert_eq!(run_arks(&["status", "--porcelain"]), "");
+    run_git(&["fsck", "--full", "--strict"]);
+}

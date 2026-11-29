@@ -10,7 +10,10 @@
 //! Partial: upstream ahead/behind lines and in-progress operation notes
 //! (merge, rebase, cherry-pick) are not printed.
 
-use crate::cmd::shared::{collect_untracked, head_blob_map, index_stat_matches};
+use crate::cmd::shared::{
+    collapse_untracked_dirs_sorted, collect_untracked_sorted, commit_tree_fast, head_blob_map,
+    index_contains_path, index_stat_matches,
+};
 use crate::error::CliResult;
 use crate::util::{read_index, work_tree};
 use arks_object::{ObjectKind, RawObject};
@@ -19,6 +22,7 @@ use arks_repo::Repository;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
+use std::path::Path;
 
 /// Snapshot of the three-way status.
 pub struct StatusData {
@@ -81,10 +85,60 @@ pub enum Untracked {
     All,
 }
 
+fn check_worktree_entry(
+    work: &Path,
+    cwd_is_work: bool,
+    e: &arks_index::IndexEntry,
+    format: arks_store::ObjectFormat,
+) -> CliResult<Option<(String, char)>> {
+    let meta = if cwd_is_work {
+        fs::symlink_metadata(Path::new(&e.path))
+    } else {
+        fs::symlink_metadata(work.join(&e.path))
+    };
+    let Ok(meta) = meta else {
+        return Ok(Some((e.path.clone(), 'D')));
+    };
+    let ft = meta.file_type();
+    if e.mode == 0o160000 && ft.is_dir() {
+        return Ok(None);
+    }
+    if !ft.is_file() && !ft.is_symlink() {
+        return Ok(Some((e.path.clone(), 'D')));
+    }
+    let is_link = ft.is_symlink();
+    if is_link != (e.mode == 0o120000) {
+        return Ok(Some((e.path.clone(), 'M')));
+    }
+    // Skip re-hash when index stat cache matches (git ce_match_stat class).
+    if index_stat_matches(e, &meta) {
+        return Ok(None);
+    }
+    let abs = if cwd_is_work {
+        std::path::PathBuf::from(&e.path)
+    } else {
+        work.join(&e.path)
+    };
+    let bytes = if is_link {
+        fs::read_link(&abs)?
+            .to_string_lossy()
+            .into_owned()
+            .into_bytes()
+    } else {
+        fs::read(&abs)?
+    };
+    let oid = RawObject::new(ObjectKind::Blob, bytes).oid(format)?;
+    if oid != e.oid {
+        return Ok(Some((e.path.clone(), 'M')));
+    }
+    Ok(None)
+}
+
 pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
     let work = work_tree(repo)?;
+    let cwd_opt = crate::util::cwd().ok();
+    let cwd_is_work = cwd_opt.as_deref() == Some(work.as_path());
     let index = read_index(repo)?;
-    let head_paths = head_blob_map(repo)?;
     let (branch, head_abbrev) = match repo.head_target()? {
         RefTarget::Symbolic(s) => (
             Some(s.strip_prefix("refs/heads/").unwrap_or(&s).to_string()),
@@ -92,12 +146,21 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
         ),
         RefTarget::Direct(o) => (None, Some(crate::cmd::shared::abbrev_hex(repo, &o, 7))),
     };
-    let initial = repo.head_oid().is_err();
+    let head_oid = repo.head_oid().ok();
+    let initial = head_oid.is_none();
     let mut staged = BTreeMap::new();
     let mut unstaged = BTreeMap::new();
     let mut stages: BTreeMap<String, [bool; 3]> = BTreeMap::new();
-    for e in index.entries.iter().filter(|e| e.stage() != 0) {
-        stages.entry(e.path.clone()).or_default()[usize::from(e.stage() - 1)] = true;
+    let mut has_intent = false;
+    for e in &index.entries {
+        if e.stage() != 0 {
+            stages.entry(e.path.clone()).or_default()[usize::from(e.stage() - 1)] = true;
+        }
+        if e.flags_extended
+            .is_some_and(|f| f & crate::cmd::core::INTENT_TO_ADD != 0)
+        {
+            has_intent = true;
+        }
     }
     let unmerged: BTreeMap<String, &'static str> = stages
         .into_iter()
@@ -129,79 +192,184 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
     } else {
         Whence::Commit
     };
-    for e in index.entries.iter().filter(|e| e.stage() == 0) {
-        match head_paths.get(&e.path) {
-            None => {
-                staged.insert(e.path.clone(), 'A');
+
+    // O(1) HEAD-vs-index short-circuit when the index carries a validated TREE
+    // cache-tree matching HEAD's root tree OID and has no unmerged/intent entries.
+    let head_matches_cache_tree = if unmerged.is_empty() && !has_intent {
+        if let Some(h) = head_oid {
+            if let Ok(head_tree) = commit_tree_fast(repo, &h) {
+                index.cache_tree(repo.oid_kind()).is_some_and(|ct| {
+                    ct.is_valid()
+                        && ct.oid == Some(head_tree)
+                        && ct.entry_count as usize == index.entries.len()
+                })
+            } else {
+                false
             }
-            Some(oid) if *oid != e.oid => {
-                staged.insert(e.path.clone(), 'M');
-            }
-            Some(_) => {}
-        }
-        let abs = work.join(&e.path);
-        let Ok(meta) = fs::symlink_metadata(&abs) else {
-            unstaged.insert(e.path.clone(), 'D');
-            continue;
-        };
-        let ft = meta.file_type();
-        if e.mode == 0o160000 && ft.is_dir() {
-            continue;
-        }
-        if !ft.is_file() && !ft.is_symlink() {
-            unstaged.insert(e.path.clone(), 'D');
-            continue;
-        }
-        let is_link = ft.is_symlink();
-        if is_link != (e.mode == 0o120000) {
-            unstaged.insert(e.path.clone(), 'M');
-            continue;
-        }
-        // Skip re-hash when index stat cache matches (git ce_match_stat class).
-        if index_stat_matches(e, &meta) {
-            continue;
-        }
-        let bytes = if is_link {
-            fs::read_link(&abs)?
-                .to_string_lossy()
-                .into_owned()
-                .into_bytes()
         } else {
-            fs::read(&abs)?
-        };
-        let oid = RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())?;
-        if oid != e.oid {
-            unstaged.insert(e.path.clone(), 'M');
+            false
+        }
+    } else {
+        false
+    };
+
+    if !head_matches_cache_tree {
+        let head_paths = head_blob_map(repo)?;
+        for e in index.entries.iter().filter(|e| e.stage() == 0) {
+            match head_paths.get(&e.path) {
+                None => {
+                    staged.insert(e.path.clone(), 'A');
+                }
+                Some(oid) if *oid != e.oid => {
+                    staged.insert(e.path.clone(), 'M');
+                }
+                Some(_) => {}
+            }
+        }
+        for p in head_paths.keys() {
+            if !index_contains_path(&index.entries, p) {
+                staged.insert(p.clone(), 'D');
+            }
         }
     }
-    let mut indexed: HashSet<String> = HashSet::with_capacity(index.entries.len());
-    for e in &index.entries {
-        indexed.insert(e.path.clone());
-    }
-    for p in head_paths.keys() {
-        if !indexed.contains(p) {
-            staged.insert(p.clone(), 'D');
-        }
-    }
+
+    let format = repo.object_format();
     let mut untracked = Vec::new();
-    if mode != Untracked::No {
-        collect_untracked(&work, &work, &indexed, &mut untracked)?;
+    let stage0: Vec<&arks_index::IndexEntry> =
+        index.entries.iter().filter(|e| e.stage() == 0).collect();
+
+    if stage0.len() >= 256 {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4);
+        let work_ref = &work;
+        let entries_ref = &index.entries;
+        let (stat_res, untracked_res) = std::thread::scope(|s| {
+            let need_un = mode != Untracked::No;
+            if cpus <= 2 && need_un {
+                type UnstagedList = Vec<(String, char)>;
+                // Balanced 2-thread split: thread 1 stats 60% of entries,
+                // thread 2 stats 40% + directory-sliced untracked walk (zero oversubscription).
+                let split = (stage0.len() * 3) / 5;
+                let (left, right) = stage0.split_at(split);
+                let h_right = s.spawn(move || -> CliResult<(UnstagedList, Vec<String>)> {
+                    let mut local = Vec::new();
+                    for &e in right {
+                        if let Some(hit) = check_worktree_entry(work_ref, cwd_is_work, e, format)? {
+                            local.push(hit);
+                        }
+                    }
+                    let mut local_un = Vec::new();
+                    collect_untracked_sorted(work_ref, work_ref, entries_ref, &mut local_un, true)?;
+                    Ok((local, local_un))
+                });
+                let mut local_left = Vec::new();
+                let mut left_err = None;
+                for &e in left {
+                    match check_worktree_entry(work_ref, cwd_is_work, e, format) {
+                        Ok(Some(hit)) => local_left.push(hit),
+                        Ok(None) => {}
+                        Err(err) => {
+                            left_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                let right_res = h_right.join().expect("status right worker");
+                match (left_err, right_res) {
+                    (Some(e), _) => (Err(e), Ok(Vec::new())),
+                    (None, Err(e)) => (Err(e), Ok(Vec::new())),
+                    (None, Ok((r_unstaged, r_un))) => {
+                        local_left.extend(r_unstaged);
+                        (Ok(local_left), Ok(r_un))
+                    }
+                }
+            } else {
+                let stat_workers = if need_un { (cpus - 1).max(1) } else { cpus };
+                let chunk_len = stage0.len().div_ceil(stat_workers);
+                let untracked_handle = need_un.then(|| {
+                    s.spawn(move || -> CliResult<Vec<String>> {
+                        let mut local_un = Vec::new();
+                        collect_untracked_sorted(
+                            work_ref,
+                            work_ref,
+                            entries_ref,
+                            &mut local_un,
+                            true,
+                        )?;
+                        Ok(local_un)
+                    })
+                });
+                let mut handles = Vec::with_capacity(stat_workers);
+                for chunk in stage0.chunks(chunk_len) {
+                    handles.push(s.spawn(move || -> CliResult<Vec<(String, char)>> {
+                        let mut local = Vec::new();
+                        for &e in chunk {
+                            if let Some(hit) =
+                                check_worktree_entry(work_ref, cwd_is_work, e, format)?
+                            {
+                                local.push(hit);
+                            }
+                        }
+                        Ok(local)
+                    }));
+                }
+                let mut all_unstaged = Vec::new();
+                let mut first_err = None;
+                for h in handles {
+                    match h.join().expect("status stat worker") {
+                        Ok(v) => all_unstaged.extend(v),
+                        Err(e) if first_err.is_none() => first_err = Some(e),
+                        Err(_) => {}
+                    }
+                }
+                let un_res = match untracked_handle {
+                    Some(h) => h.join().expect("status untracked worker"),
+                    None => Ok(Vec::new()),
+                };
+                (
+                    match first_err {
+                        Some(e) => Err(e),
+                        None => Ok(all_unstaged),
+                    },
+                    un_res,
+                )
+            }
+        });
+        for (p, code) in stat_res? {
+            unstaged.insert(p, code);
+        }
+        untracked = untracked_res?;
+    } else {
+        for &e in &stage0 {
+            if let Some((p, code)) = check_worktree_entry(&work, cwd_is_work, e, format)? {
+                unstaged.insert(p, code);
+            }
+        }
+        if mode != Untracked::No {
+            collect_untracked_sorted(&work, &work, &index.entries, &mut untracked, true)?;
+        }
     }
+
     if mode == Untracked::Normal {
-        untracked = crate::cmd::core::collapse_untracked_dirs(&untracked, &indexed);
+        untracked = collapse_untracked_dirs_sorted(&untracked, &index.entries);
     }
-    let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let prefix = crate::util::cwd()
-        .ok()
-        .and_then(|c| {
-            canon(&c)
-                .strip_prefix(canon(&work))
-                .ok()
-                .map(|r| r.to_string_lossy().replace('\\', "/"))
-        })
-        .filter(|r| !r.is_empty())
-        .map(|r| format!("{r}/"))
-        .unwrap_or_default();
+    let prefix = if cwd_is_work {
+        String::new()
+    } else {
+        let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        cwd_opt
+            .and_then(|c| {
+                canon(&c)
+                    .strip_prefix(canon(&work))
+                    .ok()
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+            })
+            .filter(|r| !r.is_empty())
+            .map(|r| format!("{r}/"))
+            .unwrap_or_default()
+    };
     Ok(StatusData {
         prefix,
         branch,

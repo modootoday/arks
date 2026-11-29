@@ -734,6 +734,157 @@ fn collect_untracked_rec(
     Ok(())
 }
 
+/// Binary-search whether sorted `entries` contains `path` (any stage).
+#[inline]
+pub(crate) fn index_contains_path(entries: &[arks_index::IndexEntry], path: &str) -> bool {
+    entries
+        .binary_search_by(|e| e.path.as_bytes().cmp(path.as_bytes()))
+        .is_ok()
+}
+
+/// Binary-search whether sorted `entries` contains any entry strictly under directory `dir/`.
+#[inline]
+pub(crate) fn index_has_tracked_under_dir(entries: &[arks_index::IndexEntry], dir: &str) -> bool {
+    let d = dir.as_bytes();
+    let idx = entries.partition_point(|e| {
+        let p = e.path.as_bytes();
+        match p.get(..d.len()) {
+            Some(head) if head == d => p.get(d.len()).is_none_or(|&b| b < b'/'),
+            _ => p < d,
+        }
+    });
+    entries.get(idx).is_some_and(|e| {
+        e.path.as_bytes().starts_with(d) && e.path.as_bytes().get(d.len()) == Some(&b'/')
+    })
+}
+
+/// Return the contiguous sub-slice of sorted `entries` strictly under `dir/`.
+#[inline]
+fn index_slice_under_dir<'a>(
+    entries: &'a [arks_index::IndexEntry],
+    dir: &str,
+) -> &'a [arks_index::IndexEntry] {
+    let d = dir.as_bytes();
+    let start = entries.partition_point(|e| {
+        let p = e.path.as_bytes();
+        match p.get(..d.len()) {
+            Some(head) if head == d => p.get(d.len()).is_none_or(|&b| b < b'/'),
+            _ => p < d,
+        }
+    });
+    let rest = &entries[start..];
+    let len = rest.partition_point(|e| {
+        let p = e.path.as_bytes();
+        p.starts_with(d) && p.get(d.len()) == Some(&b'/')
+    });
+    &rest[..len]
+}
+
+/// Walk untracked files under `dir` directly against sorted `entries` without
+/// cloning all indexed paths into a `HashSet<String>`.
+pub(crate) fn collect_untracked_sorted(
+    work: &Path,
+    dir: &Path,
+    entries: &[arks_index::IndexEntry],
+    out: &mut Vec<String>,
+    ignore_rules: bool,
+) -> CliResult<()> {
+    let mut ig = ignore_rules.then(|| crate::cmd::ignore::Ignore::new(work));
+    let before = out.len();
+    let mut rel_buf = dir
+        .strip_prefix(work)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let slice = if rel_buf.is_empty() {
+        entries
+    } else {
+        index_slice_under_dir(entries, &rel_buf)
+    };
+    collect_untracked_sorted_rec(dir, &mut rel_buf, slice, out, ig.as_mut())?;
+    out[before..].sort();
+    Ok(())
+}
+
+fn collect_untracked_sorted_rec(
+    dir: &Path,
+    rel_buf: &mut String,
+    entries: &[arks_index::IndexEntry],
+    out: &mut Vec<String>,
+    ignore: Option<&mut crate::cmd::ignore::Ignore>,
+) -> CliResult<()> {
+    let mut ignore = ignore;
+    let base_len = rel_buf.len();
+    let rd = fs::read_dir(dir)?;
+    for ent in rd {
+        let ent = ent?;
+        let name = ent.file_name();
+        if name == ".git" {
+            continue;
+        }
+        let name_str = name.to_string_lossy();
+        if base_len > 0 {
+            rel_buf.push('/');
+        }
+        rel_buf.push_str(&name_str);
+        let is_dir = ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        let is_indexed = index_contains_path(entries, rel_buf.as_str());
+        let mut ignored = false;
+        if !is_indexed {
+            if let Some(ig) = ignore.as_deref_mut() {
+                if ig.is_ignored(rel_buf.as_str(), is_dir) {
+                    ignored = true;
+                }
+            }
+        }
+        if !ignored {
+            if is_dir {
+                let child_entries = index_slice_under_dir(entries, rel_buf.as_str());
+                let child_dir = dir.join(&name);
+                collect_untracked_sorted_rec(
+                    &child_dir,
+                    rel_buf,
+                    child_entries,
+                    out,
+                    ignore.as_deref_mut(),
+                )?;
+            } else if !is_indexed {
+                out.push(rel_buf.clone());
+            }
+        }
+        rel_buf.truncate(base_len);
+    }
+    Ok(())
+}
+
+/// Collapse untracked file paths into top-most untracked `dir/` entries directly
+/// against sorted `entries` (zero `HashSet` allocations).
+pub(crate) fn collapse_untracked_dirs_sorted(
+    untracked: &[String],
+    entries: &[arks_index::IndexEntry],
+) -> Vec<String> {
+    if untracked.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for p in untracked {
+        let mut shown = p.clone();
+        let mut search = 0;
+        while let Some(off) = p[search..].find('/') {
+            let dir = &p[..search + off];
+            if !index_has_tracked_under_dir(entries, dir) {
+                shown = format!("{dir}/");
+                break;
+            }
+            search += off + 1;
+        }
+        if out.last() != Some(&shown) {
+            out.push(shown);
+        }
+    }
+    out
+}
+
 /// `(ctime_sec, ctime_nsec, mtime_sec, mtime_nsec)` for an index entry.
 /// ctime is the inode change time (`st_ctime`) git records, not the birth
 /// time. Cite: https://git-scm.com/docs/gitformat-index

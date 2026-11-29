@@ -13,7 +13,7 @@
 use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
-use arks_hash::{Hasher, ObjectFormat};
+use arks_hash::{ObjectFormat, hash_container_bytes};
 use arks_object::{Commit, ObjectKind, Tree, TreeMode};
 use arks_oid::Oid;
 use arks_repo::Repository;
@@ -352,10 +352,7 @@ impl Graph {
         }
         let body = &self.data[..self.data.len() - hl];
         let sum = &self.data[self.data.len() - hl..];
-        if arks_hash::hash_bytes(repo.object_format(), body)
-            .map(|d| d.as_bytes() != sum)
-            .unwrap_or(true)
-        {
+        if hash_container_bytes(repo.object_format(), body).as_bytes() != sum {
             errs.push("the commit-graph file has incorrect checksum and is likely corrupt".into());
         }
         for w in self.oids.windows(2) {
@@ -1140,9 +1137,7 @@ fn encode_graph(
     for (_, body) in &chunks {
         out.extend_from_slice(body);
     }
-    let mut h = Hasher::new(format);
-    h.update(&out);
-    let d = h.finalize().map_err(|e| CliError::Msg(e.to_string()))?;
+    let d = hash_container_bytes(format, &out);
     out.extend_from_slice(d.as_bytes());
     Ok(out)
 }

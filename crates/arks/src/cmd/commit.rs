@@ -17,7 +17,6 @@ use crate::cmd::sign::{sign_commit, want_sign_commit};
 use crate::cmd::trailers::{self, Cleanup, IfExists, IfMissing, NewTrailer, Where};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
-use crate::write_tree::write_tree_from_index;
 use arks_index::sort_entries;
 use arks_object::{Commit, ObjectKind, RawObject, Signature};
 use arks_oid::Oid;
@@ -453,8 +452,9 @@ fn check_pathspecs_known(specs: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-/// Stage what the commit takes and return the index entries to commit.
-fn prepare_index(o: &Opts) -> CliResult<Vec<arks_index::IndexEntry>> {
+/// Stage what the commit takes and return the index entries to commit (plus the
+/// original `Index` when committing the full stage-0 index cleanly for `TREE` stamping).
+fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<arks_index::Index>)> {
     if o.all {
         cmd_add(&["-u".into()])?;
     }
@@ -501,11 +501,16 @@ fn prepare_index(o: &Opts) -> CliResult<Vec<arks_index::IndexEntry>> {
         index.entries = entries;
     }
     // Intent-to-add entries are not committed.
+    let before_len = index.entries.len();
     index.entries.retain(|e| {
         e.flags_extended
             .is_none_or(|f| f & crate::cmd::core::INTENT_TO_ADD == 0)
     });
-    Ok(index.entries)
+    let full_real_index = o.pathspecs.is_empty()
+        && index.entries.len() == before_len
+        && index.entries.iter().all(|e| e.stage() == 0);
+    let stamp = full_real_index.then(|| index.clone());
+    Ok((index.entries, stamp))
 }
 
 /// `--dry-run` and the status formats: show what would be committed (using
@@ -515,7 +520,7 @@ fn dry_run(p: &Parsed, o: &Opts) -> CliResult<()> {
     let index_path = repo.index_path();
     let saved = fs::read(&index_path).ok();
     let result = (|| -> CliResult<bool> {
-        let entries = prepare_index(o)?;
+        let (entries, _) = prepare_index(o)?;
         let repo = open_repo()?;
         let mut index = read_index(&repo)?;
         index.entries = entries;
@@ -586,7 +591,7 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
         return dry_run(&p, &o);
     }
     let reword = o.fixup.as_deref().is_some_and(|f| f.starts_with("reword:"));
-    let entries = if reword {
+    let (entries, stamp_index) = if reword {
         // `--fixup=reword:` records only a message: the tree stays HEAD's.
         let repo = open_repo()?;
         let mut v = Vec::new();
@@ -594,7 +599,7 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
             let tree = crate::cmd::log_format::read_commit(&repo, &h)?.tree;
             crate::cmd::plumbing::flatten_tree_to_index(&repo, &tree, "", &mut v)?;
         }
-        v
+        (v, None)
     } else {
         prepare_index(&o)?
     };
@@ -620,13 +625,23 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
             .chain(merge_heads.iter().copied())
             .collect(),
     };
-    let tree = {
+    let (tree, cache_tree) = {
         let format = repo.object_format();
         if entries.is_empty() {
-            repo.store_mut()
-                .put(format, &RawObject::new(ObjectKind::Tree, Vec::new()))?
+            let empty_oid = repo
+                .store_mut()
+                .put(format, &RawObject::new(ObjectKind::Tree, Vec::new()))?;
+            (
+                empty_oid,
+                arks_index::CacheTree {
+                    name: String::new(),
+                    entry_count: 0,
+                    oid: Some(empty_oid),
+                    subtrees: Vec::new(),
+                },
+            )
         } else {
-            write_tree_from_index(repo.store_mut(), &entries, format)?
+            crate::write_tree::write_tree_and_cache_tree(repo.store_mut(), &entries, format)?
         }
     };
     let allow_empty = o.allow_empty || reword;
@@ -761,6 +776,14 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
         RefTarget::Direct(_) => {
             repo.refs_mut().update("HEAD", &coid, head.as_ref())?;
             let _ = crate::reflog::append_reflog(&repo, "HEAD", head.as_ref(), &coid, &reflog_msg);
+        }
+    }
+    if let Some(idx) = stamp_index {
+        let already_matches = idx.cache_tree(repo.oid_kind()).is_some_and(|ct| {
+            ct.is_valid() && ct.oid == Some(tree) && ct.entry_count as usize == idx.entries.len()
+        });
+        if !already_matches && repo.index_path().is_file() {
+            let _ = crate::util::write_index_with_cache_tree(&repo, &idx, &cache_tree);
         }
     }
     crate::cmd::rerere::auto_rerere(&repo, None)?;
