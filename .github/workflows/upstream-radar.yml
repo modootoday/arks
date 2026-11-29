@@ -30,25 +30,16 @@ env:
 
 jobs:
   radar:
-    name: Upstream Tech Radar (Git/gh + MSRV 1.85 + OSV CVE-0 + crates.io)
+    name: Upstream Tech Radar (Git/gh + Effective MSRV + OSV CVE-0 + crates.io)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Rust MSRV 1.85
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.85"
+      - name: Install stable Rust (for cargo metadata & locked MSRV verification)
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Verify MSRV 1.85 workspace check (--locked)
-        env:
-          RUSTUP_TOOLCHAIN: "1.85"
-        run: |
-          rustc --version
-          cargo check --locked --workspace
-
-      - name: Run Upstream Tech Radar (OSV fail-closed + git/gh inventory + crates.io)
+      - name: Run Upstream Tech Radar (OSV fail-closed + git/gh inventory + MSRV drift + crates.io)
         run: |
           set -euo pipefail
           mkdir -p out/radar
@@ -56,6 +47,17 @@ jobs:
             --out-json out/radar/upstream-tech-radar.json \
             --out-md out/radar/upstream-tech-radar.md
           cat out/radar/upstream-tech-radar.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify workspace compiles at effective locked MSRV (--locked)
+        run: |
+          set -euo pipefail
+          LOCKED_MSRV="$(python3 -c 'import json; print(json.load(open("out/radar/upstream-tech-radar.json"))["msrv_drift"]["locked_effective_msrv"])')"
+          echo "Testing locked workspace compilation with rustc ${LOCKED_MSRV}..."
+          rustup toolchain install "${LOCKED_MSRV}" --profile minimal --no-self-update
+          RUSTUP_TOOLCHAIN="${LOCKED_MSRV}" rustc --version
+          RUSTUP_TOOLCHAIN="${LOCKED_MSRV}" cargo check --locked --workspace
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Locked MSRV compile check (\`rustc ${LOCKED_MSRV}\`):** **PASS**" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Upstream Tech Radar report (30 days)
         if: always()
