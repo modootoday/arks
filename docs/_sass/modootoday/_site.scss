@@ -20,3 +20,21 @@ $mt-overrides-dark: (
   brand: #8eb4d9,
   accent: #1a2330
 );
+
+// Framed borders for real Forge Web UI captures and architecture SVGs
+img[src*="/assets/images/forge-ui/"],
+img[src*="/assets/diagrams/"] {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 10px;
+  border: 1px solid rgba(128, 128, 128, 0.28);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.16);
+  margin: 1rem 0;
+}
+
+html[data-theme="dark"] img[src*="/assets/images/forge-ui/"],
+html[data-theme="dark"] img[src*="/assets/diagrams/"] {
+  border-color: rgba(240, 246, 252, 0.16);
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.45);
+}

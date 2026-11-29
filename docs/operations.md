@@ -2,6 +2,7 @@
 title: Operations & deploy
 description: Production deployment templates, Prometheus /metrics, /healthz, zero-downtime config reload, and backup/restore for arks serve
 nav_order: 63
+interactive_widget: serve-builder
 sections:
   - boundary
   - templates
@@ -26,6 +27,8 @@ Production operational guide for running `arks serve` behind a TLS reverse proxy
 Prefer normative ports (**22 / 80 / 443 / 9418**) in production; **2222 / 8080** are demo defaults. See [Ports](../ports/).
 
 ## Shipped `deploy/` templates
+
+<div id="arks-serve-builder" class="arks-widget"></div>
 
 The repository includes ready-to-adapt operational templates under [`deploy/`](https://github.com/modootoday/arks/tree/main/deploy):
 
