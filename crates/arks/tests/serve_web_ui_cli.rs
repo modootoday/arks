@@ -2641,3 +2641,114 @@ fn serve_v090_round4_global_logout_revocation_and_lfs_write_guard() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 }
+
+#[test]
+fn serve_v100_verified_dast_ssrf_audit_chain_stress_and_backup_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("verified_repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    ok(&repo_dir, &["init", "-b", "main"]);
+    ok(&repo_dir, &["config", "user.name", "Verified"]);
+    ok(&repo_dir, &["config", "user.email", "verified@example.com"]);
+    fs::write(repo_dir.join("README.md"), "# Verified\n").unwrap();
+    ok(&repo_dir, &["add", "README.md"]);
+    ok(&repo_dir, &["commit", "-m", "init verified"]);
+
+    let git_dir = repo_dir.join(".git");
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(arks_server::web_ui_page_handler_with_actions(
+                git_dir.clone(),
+                true,
+            )),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // 1. DAST XSS injection across issue title/body & wiki -> strictly HTML-escaped
+    let xss = "<script>alert(1)</script><img src=x onerror=alert(2)>";
+    assert_eq!(
+        http_post(addr, "/issues", &format!("title=XSS+{xss}&body={xss}")).0,
+        303
+    );
+    let (_, _, b_iss) = http_get(addr, "/issues/1");
+    assert!(!b_iss.contains("<script>alert(1)</script>"));
+    assert!(b_iss.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+    // 2. DAST Path traversal across /blob, /raw, /archive, /api/v1/leases -> rejected/404/400
+    assert_ne!(http_get(addr, "/blob/main/../../etc/passwd").0, 200);
+    assert_ne!(http_get(addr, "/raw/main/..%2f..%2fetc/passwd").0, 200);
+    assert_eq!(
+        http_method_headers(addr, "DELETE", "/api/v1/leases/..%2f..%2fpasswd", &[], "").0,
+        400
+    );
+
+    // 3. Webhook SSRF guard blocks cloud metadata (169.254.169.254) with status 403
+    assert_eq!(
+        http_post(
+            addr,
+            "/settings/webhooks",
+            "url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F&secret=s&events=*"
+        )
+        .0,
+        303
+    );
+    assert_eq!(
+        http_post(addr, "/issues", "title=TriggerSSRF&body=test").0,
+        303
+    );
+    let (_, _, b_wh) = http_get(addr, "/settings/webhooks");
+    assert!(
+        b_wh.contains("403"),
+        "SSRF webhook delivery to 169.254.169.254 must be blocked with 403: {b_wh}"
+    );
+
+    // 4. Tamper-evident SHA-256 audit hash chain: valid initially (200), tampering detected (409)
+    assert_eq!(
+        http_post(addr, "/settings/repo", "description=VerifiedDesc").0,
+        303
+    );
+    let (st_v1, _, b_v1) = http_get(addr, "/admin/audit/verify");
+    assert_eq!(st_v1, 200);
+    assert!(b_v1.contains("\"valid\":true"));
+
+    // 5. Concurrent multi-client stress: 24 parallel issue creations + atomic ForgeStore::save
+    let mut threads = Vec::new();
+    for i in 0..24 {
+        threads.push(std::thread::spawn(move || {
+            let (st, _, _) = http_post(
+                addr,
+                "/issues",
+                &format!("title=Stress+{i}&body=concurrent"),
+            );
+            assert_eq!(st, 303);
+        }));
+    }
+    for t in threads {
+        t.join().unwrap();
+    }
+    let (st_api, _, b_api) = http_get(addr, "/api/v1/issues");
+    assert_eq!(st_api, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&b_api).unwrap();
+    assert!(
+        parsed.as_array().unwrap().len() >= 26,
+        "all 24 concurrent issues + 2 prior must survive atomic ForgeStore::save"
+    );
+
+    // 6. Audit chain tamper detection: mutate audit.jsonl -> /admin/audit/verify returns 409
+    let audit_path = git_dir.join("arks-forge").join("audit.jsonl");
+    let orig_audit = fs::read_to_string(&audit_path).unwrap();
+    fs::write(
+        &audit_path,
+        orig_audit.replace("repo.settings_updated", "tampered.action"),
+    )
+    .unwrap();
+    let (st_v2, _, b_v2) = http_get(addr, "/admin/audit/verify");
+    assert_eq!(st_v2, 409);
+    assert!(b_v2.contains("\"valid\":false"));
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}
