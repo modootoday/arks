@@ -18,6 +18,16 @@ TARGETS = {
     bin_name: "arks",
     platform: "x86_64-linux"
   },
+  "aarch64-unknown-linux-gnu" => {
+    archive: "arks-aarch64-unknown-linux-gnu.tar.gz",
+    bin_name: "arks",
+    platform: "aarch64-linux"
+  },
+  "x86_64-unknown-linux-musl" => {
+    archive: "arks-x86_64-unknown-linux-musl.tar.gz",
+    bin_name: "arks",
+    platform: "x86_64-linux-musl"
+  },
   "aarch64-apple-darwin" => {
     archive: "arks-aarch64-apple-darwin.tar.gz",
     bin_name: "arks",
