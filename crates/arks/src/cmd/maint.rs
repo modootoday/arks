@@ -9,7 +9,7 @@ use crate::util::{open_repo, refuse_unknown_flags};
 use arks_lease::{DurableLeaseStore, LeaseError, maint_scope};
 use arks_object::RawObject;
 use arks_oid::Oid;
-use arks_pack::EncodedPack;
+use arks_pack::{PackIndex, PackIndexView};
 use arks_store::ObjectStore;
 use std::collections::HashSet;
 use std::fs;
@@ -141,8 +141,8 @@ pub fn cmd_gc(args: &[String]) -> CliResult<()> {
 /// `-a`/`-A` everything reachable (refs, reflogs, index) goes into one pack;
 /// `-d` then removes the old packs (`.keep` and `--keep-pack` ones excepted)
 /// and loose copies, `-A` (or `--cruft`) turns unreachable packed objects
-/// loose and `-k` keeps them in the new pack. Delta and window tuning
-/// options are accepted; packs are written undeltified.
+/// loose and `-k` keeps them in the new pack. Packs use `OBJ_OFS_DELTA`
+/// compression honoring `--window`, `--depth`, and `--threads`.
 pub fn cmd_repack(args: &[String]) -> CliResult<()> {
     use crate::cmd::opt_parse::{self, OptDef, Takes::*, o};
     const SPEC: &[OptDef] = &[
@@ -179,6 +179,7 @@ pub fn cmd_repack(args: &[String]) -> CliResult<()> {
     let on = |n: &str| items.on(n);
     let keep_packs = items.values("keep-pack");
     let cruft = on("cruft");
+    let parse_usize = |k: &str| items.value(k).and_then(|v| v.parse::<usize>().ok());
     run_repack(&RepackOpts {
         all: on("-a") || on("-A") || cruft,
         loosen_unreachable: (on("-A") || cruft) && !on("keep-unreachable"),
@@ -188,6 +189,11 @@ pub fn cmd_repack(args: &[String]) -> CliResult<()> {
         pack_kept: on("pack-kept-objects"),
         keep_packs,
         keep_largest: false,
+        no_reuse_delta: on("-f"),
+        no_reuse_object: on("-F"),
+        window: parse_usize("window"),
+        depth: parse_usize("depth"),
+        threads: parse_usize("threads"),
     })
 }
 
@@ -602,6 +608,11 @@ struct RepackOpts {
     pack_kept: bool,
     keep_packs: Vec<String>,
     keep_largest: bool,
+    no_reuse_delta: bool,
+    no_reuse_object: bool,
+    window: Option<usize>,
+    depth: Option<usize>,
+    threads: Option<usize>,
 }
 
 fn run_repack(o: &RepackOpts) -> CliResult<()> {
@@ -634,8 +645,19 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
     lease.save().map_err(lease_err)?;
 
     let result = (|| -> CliResult<()> {
-        let reachable = crate::cmd::plumbing_ext::reachable_all(&repo, &[])?;
-        let loose: Vec<(Oid, std::path::PathBuf)> = crate::cmd::plumbing_ext::loose_objects(&repo);
+        let (reachable, reachable_order) =
+            crate::cmd::plumbing_ext::reachable_with_name_hashes(&repo, &[])?;
+        let need_loose_scan = !o.all || o.keep_unreachable;
+        let loose: Vec<(Oid, std::path::PathBuf)> = if need_loose_scan {
+            crate::cmd::plumbing_ext::loose_objects(&repo)
+        } else {
+            Vec::new()
+        };
+        let loose_dirs: Vec<std::path::PathBuf> = if !need_loose_scan && o.delete {
+            crate::cmd::plumbing_ext::loose_fanout_dirs(&repo)
+        } else {
+            Vec::new()
+        };
         // Existing packs: (base path, kept?, object names).
         let mut packs: Vec<(std::path::PathBuf, bool, Vec<Oid>)> = Vec::new();
         if let Ok(rd) = fs::read_dir(&pack_dir) {
@@ -647,7 +669,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
             idx.sort();
             for p in idx {
                 let Ok(bytes) = fs::read(&p) else { continue };
-                let Ok(index) = arks_pack::PackIndex::decode(&bytes, repo.object_format()) else {
+                let Ok(view) = PackIndexView::from_bytes(bytes, repo.object_format()) else {
                     continue;
                 };
                 let base = p.with_extension("");
@@ -660,7 +682,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                         || o.keep_packs.iter().any(|k| {
                             k.trim_end_matches(".pack") == name || k == &format!("{name}.pack")
                         }));
-                packs.push((base, kept, index.entries.iter().map(|e| e.oid).collect()));
+                packs.push((base, kept, view.iter_oids().collect()));
             }
         }
         if o.keep_largest {
@@ -679,50 +701,59 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
             .flat_map(|p| p.2.iter().copied())
             .collect();
         let in_any_pack: HashSet<Oid> = packs.iter().flat_map(|p| p.2.iter().copied()).collect();
-        // Objects for the new pack.
-        let mut want: Vec<Oid> = Vec::new();
+        // Objects for the new pack in chronological commit/tree walk order (delta locality).
+        let mut want: Vec<(Oid, u32)> = Vec::new();
         let mut chosen: HashSet<Oid> = HashSet::new();
         if o.all {
-            let mut sorted: Vec<Oid> = reachable
-                .iter()
-                .filter(|x| !in_kept.contains(*x))
-                .copied()
-                .collect();
-            if o.keep_unreachable {
-                sorted.extend(
-                    packs
-                        .iter()
-                        .filter(|p| !p.1)
-                        .flat_map(|p| p.2.iter().copied())
-                        .chain(loose.iter().map(|(x, _)| *x))
-                        .filter(|x| !reachable.contains(x)),
-                );
+            for &(x, nh) in &reachable_order {
+                if !in_kept.contains(&x) && chosen.insert(x) {
+                    want.push((x, nh));
+                }
             }
-            sorted.sort_by_key(|x| x.to_hex());
-            for x in sorted {
-                if chosen.insert(x) {
-                    want.push(x);
+            if o.keep_unreachable {
+                for x in packs
+                    .iter()
+                    .filter(|p| !p.1)
+                    .flat_map(|p| p.2.iter().copied())
+                    .chain(loose.iter().map(|(x, _)| *x))
+                    .filter(|x| !reachable.contains(x))
+                {
+                    if chosen.insert(x) {
+                        want.push((x, 0));
+                    }
                 }
             }
         } else {
+            let hash_by_oid: std::collections::HashMap<Oid, u32> =
+                reachable_order.iter().copied().collect();
             for (x, _) in &loose {
                 if reachable.contains(x) && !in_any_pack.contains(x) && chosen.insert(*x) {
-                    want.push(*x);
+                    want.push((*x, hash_by_oid.get(x).copied().unwrap_or(0)));
                 }
             }
         }
-        let mut objects: Vec<RawObject> = Vec::new();
-        for x in &want {
-            if let Ok(obj) = repo.get_object(x) {
-                objects.push(obj);
-            }
-        }
-        if objects.is_empty() {
+        let window = o.window.unwrap_or(10);
+        let depth = o.depth.unwrap_or(50).min(4095);
+        let threads = crate::cmd::pack_objects::resolve_threads(o.threads);
+        let source_packs: Vec<std::path::PathBuf> =
+            packs.iter().filter(|p| !p.1).map(|p| p.0.clone()).collect();
+        let Some(written) = crate::cmd::pack_objects::build_repack_pack(
+            &repo,
+            &want,
+            &source_packs,
+            !o.no_reuse_object,
+            !o.no_reuse_delta && !o.no_reuse_object,
+            window,
+            depth,
+            threads,
+            None,
+        )?
+        else {
             if !o.quiet {
                 println!("Nothing new to pack.");
             }
             return Ok(());
-        }
+        };
         // Unreachable objects of packs about to be deleted, turned loose (-A).
         let mut loosen: Vec<RawObject> = Vec::new();
         if o.all && o.delete && o.loosen_unreachable {
@@ -737,18 +768,28 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
             }
         }
         let format = repo.object_format();
-        let encoded = EncodedPack::from_undeltified(format, &objects)?;
-        repo.store_mut()
-            .ingest_pack_bytes(&encoded.pack, format)
-            .map_err(|e| CliError::Msg(e.to_string()))?;
+        let mut hex = String::with_capacity(written.checksum.len() * 2);
+        for b in &written.checksum {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        let new_base = pack_dir.join(format!("pack-{hex}"));
+        let pack_path = new_base.with_extension("pack");
+        let idx_path = new_base.with_extension("idx");
+        let index = PackIndex::from_entries(format, written.entries, written.checksum)?;
+        let idx_bytes = index.encode()?;
+        fs::create_dir_all(&pack_dir)?;
+        if !pack_path.is_file() {
+            fs::write(&pack_path, &written.pack)?;
+        }
+        if !idx_path.is_file() {
+            fs::write(&idx_path, &idx_bytes)?;
+        }
         if o.delete {
             if o.all {
                 repo.store().release_pack_readers();
                 for (base, kept, _) in &packs {
-                    if *kept {
-                        continue;
-                    }
-                    if fs::read(base.with_extension("pack")).is_ok_and(|b| b == encoded.pack) {
+                    if *kept || *base == new_base {
                         continue;
                     }
                     for ext in ["pack", "idx", "rev", "bitmap", "mtimes", "promisor"] {
@@ -759,19 +800,56 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                     let _ = repo.store_mut().put(format, &obj);
                 }
             }
-            // prune-packed: loose copies of packed objects.
-            let packed_now: HashSet<Oid> = chosen.union(&in_kept).copied().collect();
-            let still_packed: HashSet<Oid> = if o.all {
-                packed_now
-            } else {
-                packed_now.union(&in_any_pack).copied().collect()
-            };
-            for (x, path) in &loose {
-                if still_packed.contains(x) {
-                    let _ = fs::remove_file(path);
+            // prune-packed: remove loose copies of packed objects.
+            if need_loose_scan {
+                let packed_now: HashSet<Oid> = chosen.union(&in_kept).copied().collect();
+                let still_packed: HashSet<Oid> = if o.all {
+                    packed_now
+                } else {
+                    packed_now.union(&in_any_pack).copied().collect()
+                };
+                let to_remove: Vec<&std::path::Path> = loose
+                    .iter()
+                    .filter(|(x, _)| still_packed.contains(x))
+                    .map(|(_, path)| path.as_path())
+                    .collect();
+                let mut dirs: HashSet<&std::path::Path> = HashSet::new();
+                for path in &to_remove {
                     if let Some(dir) = path.parent() {
-                        let _ = fs::remove_dir(dir);
+                        dirs.insert(dir);
                     }
+                }
+                for path in &to_remove {
+                    let _ = fs::remove_file(path);
+                }
+                for dir in dirs {
+                    let _ = fs::remove_dir(dir);
+                }
+            } else if !loose_dirs.is_empty() {
+                // Fast path for `repack -ad`: unlink loose copies of packed OIDs
+                // directly in parallel without scanning 256 directories first.
+                let objects_dir = repo.store().objects_dir();
+                let oids: Vec<Oid> = chosen.union(&in_kept).copied().collect();
+                if oids.len() >= 256 && threads > 1 {
+                    let chunk_size = oids.len().div_ceil(threads);
+                    std::thread::scope(|s| {
+                        for chunk in oids.chunks(chunk_size) {
+                            s.spawn(move || {
+                                for oid in chunk {
+                                    let _ = fs::remove_file(
+                                        objects_dir.join(arks_object::loose_rel_path(oid)),
+                                    );
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    for oid in &oids {
+                        let _ = fs::remove_file(objects_dir.join(arks_object::loose_rel_path(oid)));
+                    }
+                }
+                for dir in &loose_dirs {
+                    let _ = fs::remove_dir(dir);
                 }
             }
         }

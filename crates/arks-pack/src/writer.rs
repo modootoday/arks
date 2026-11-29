@@ -12,20 +12,61 @@ use crate::pack::entry::{type_of_kind, write_ofs_offset, write_type_and_size};
 use arks_hash::ObjectFormat;
 use arks_object::ObjectKind;
 use arks_oid::Oid;
-use flate2::Compression;
-use flate2::write::ZlibEncoder;
+use flate2::{Compress, Compression, FlushCompress, Status};
 use std::collections::HashMap;
-use std::io::Write;
 
 const OBJ_OFS_DELTA: u8 = 6;
 const OBJ_REF_DELTA: u8 = 7;
+
+/// Reusable zlib compressor for pack entry payloads.
+///
+/// Reuses one `flate2::Compress` state via `reset()` across many objects so
+/// multi-thousand-object repacks avoid repeatedly allocating and zeroing ~256 KiB
+/// deflate windows.
+pub struct PackCompressor {
+    comp: Compress,
+}
+
+impl PackCompressor {
+    pub fn new(level: Option<u32>) -> Self {
+        let lvl = level.map_or(Compression::default(), Compression::new);
+        Self {
+            comp: Compress::new(lvl, true),
+        }
+    }
+
+    pub fn compress(&mut self, data: &[u8]) -> Result<Vec<u8>, PackError> {
+        self.comp.reset();
+        let mut out = Vec::with_capacity((data.len() / 2).max(64));
+        let mut pos = 0usize;
+        loop {
+            if out.len() == out.capacity() {
+                out.reserve(out.capacity().max(64));
+            }
+            let in_before = self.comp.total_in();
+            let status = self
+                .comp
+                .compress_vec(&data[pos..], &mut out, FlushCompress::Finish)
+                .map_err(|e| PackError::Zlib(e.to_string()))?;
+            pos += (self.comp.total_in() - in_before) as usize;
+            match status {
+                Status::StreamEnd => return Ok(out),
+                Status::Ok | Status::BufError => {
+                    if out.len() == out.capacity() {
+                        out.reserve(out.capacity().max(256));
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Streaming pack builder: entries are appended in order, then [`finish`].
 ///
 /// [`finish`]: PackWriter::finish
 pub struct PackWriter {
     format: ObjectFormat,
-    level: Compression,
+    comp: PackCompressor,
     buf: Vec<u8>,
     entries: Vec<PackIndexEntry>,
     offsets: HashMap<Oid, u64>,
@@ -42,14 +83,26 @@ impl PackWriter {
     /// `count` objects will follow; `level` is the zlib level (0..=9, or
     /// `None` for the zlib default).
     pub fn new(format: ObjectFormat, count: u32, level: Option<u32>) -> Self {
-        let mut buf = Vec::new();
+        Self::with_capacity(format, count, level, 0)
+    }
+
+    /// Like [`Self::new`], pre-sizing the output buffer for `byte_hint` bytes.
+    pub fn with_capacity(
+        format: ObjectFormat,
+        count: u32,
+        level: Option<u32>,
+        byte_hint: usize,
+    ) -> Self {
+        let cap = byte_hint.max(12);
+        let mut buf = Vec::with_capacity(cap);
         crate::pack::header::write_header(&mut buf, count);
+        let n = count as usize;
         Self {
             format,
-            level: level.map_or(Compression::default(), Compression::new),
+            comp: PackCompressor::new(level),
             buf,
-            entries: Vec::new(),
-            offsets: HashMap::new(),
+            entries: Vec::with_capacity(n),
+            offsets: HashMap::with_capacity(n),
         }
     }
 
@@ -66,13 +119,6 @@ impl PackWriter {
     /// Offset of an entry already written.
     pub fn offset_of(&self, oid: &Oid) -> Option<u64> {
         self.offsets.get(oid).copied()
-    }
-
-    fn deflate(&self, data: &[u8]) -> Result<Vec<u8>, PackError> {
-        let mut enc = ZlibEncoder::new(Vec::new(), self.level);
-        enc.write_all(data)
-            .map_err(|e| PackError::Zlib(e.to_string()))?;
-        enc.finish().map_err(|e| PackError::Zlib(e.to_string()))
     }
 
     fn record(&mut self, oid: Oid, start: usize) {
@@ -92,22 +138,44 @@ impl PackWriter {
         kind: ObjectKind,
         payload: &[u8],
     ) -> Result<(), PackError> {
+        let z = self.comp.compress(payload)?;
+        self.add_full_precompressed(oid, kind, payload.len() as u64, &z)
+    }
+
+    /// Append a whole object whose payload was already zlib-compressed.
+    pub fn add_full_precompressed(
+        &mut self,
+        oid: Oid,
+        kind: ObjectKind,
+        raw_len: u64,
+        compressed: &[u8],
+    ) -> Result<(), PackError> {
         let start = self.buf.len();
-        write_type_and_size(&mut self.buf, type_of_kind(kind), payload.len() as u64);
-        let z = self.deflate(payload)?;
-        self.buf.extend_from_slice(&z);
+        write_type_and_size(&mut self.buf, type_of_kind(kind), raw_len);
+        self.buf.extend_from_slice(compressed);
         self.record(oid, start);
         Ok(())
     }
 
     /// Append a delta against a base written earlier in this pack.
     pub fn add_ofs_delta(&mut self, oid: Oid, base: &Oid, delta: &[u8]) -> Result<(), PackError> {
+        let z = self.comp.compress(delta)?;
+        self.add_ofs_delta_precompressed(oid, base, delta.len() as u64, &z)
+    }
+
+    /// Append a pre-compressed `OBJ_OFS_DELTA` against a base written earlier in this pack.
+    pub fn add_ofs_delta_precompressed(
+        &mut self,
+        oid: Oid,
+        base: &Oid,
+        delta_len: u64,
+        compressed: &[u8],
+    ) -> Result<(), PackError> {
         let base_off = self.offset_of(base).ok_or(PackError::BadOfsOffset)?;
         let start = self.buf.len();
-        write_type_and_size(&mut self.buf, OBJ_OFS_DELTA, delta.len() as u64);
+        write_type_and_size(&mut self.buf, OBJ_OFS_DELTA, delta_len);
         write_ofs_offset(&mut self.buf, start as u64 - base_off)?;
-        let z = self.deflate(delta)?;
-        self.buf.extend_from_slice(&z);
+        self.buf.extend_from_slice(compressed);
         self.record(oid, start);
         Ok(())
     }
@@ -115,11 +183,22 @@ impl PackWriter {
     /// Append a delta against a base named by object id (in this pack or,
     /// for a thin pack, outside it).
     pub fn add_ref_delta(&mut self, oid: Oid, base: &Oid, delta: &[u8]) -> Result<(), PackError> {
+        let z = self.comp.compress(delta)?;
+        self.add_ref_delta_precompressed(oid, base, delta.len() as u64, &z)
+    }
+
+    /// Append a pre-compressed `OBJ_REF_DELTA`.
+    pub fn add_ref_delta_precompressed(
+        &mut self,
+        oid: Oid,
+        base: &Oid,
+        delta_len: u64,
+        compressed: &[u8],
+    ) -> Result<(), PackError> {
         let start = self.buf.len();
-        write_type_and_size(&mut self.buf, OBJ_REF_DELTA, delta.len() as u64);
+        write_type_and_size(&mut self.buf, OBJ_REF_DELTA, delta_len);
         self.buf.extend_from_slice(base.as_bytes());
-        let z = self.deflate(delta)?;
-        self.buf.extend_from_slice(&z);
+        self.buf.extend_from_slice(compressed);
         self.record(oid, start);
         Ok(())
     }

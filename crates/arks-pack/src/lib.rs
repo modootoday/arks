@@ -23,11 +23,16 @@ mod pack;
 mod writer;
 
 pub use bundle::{BundleFile, encode_bundle, parse_bundle};
+pub use delta::DeltaIndex;
 pub use error::PackError;
 pub use idx::{PackIndex, PackIndexEntry, PackIndexView};
-pub use pack::{DecodedPack, EncodedPack, PackReader, ResolvedObject};
+pub use pack::{
+    DecodedPack, EncodedPack, PackReader, ResolvedObject, ReusablePackEntry, ReusableRepr,
+    scan_reusable_entries,
+};
 pub use writer::{
-    PackWriter, WrittenPack, create_delta, encode_idx_v1, encode_mtimes, encode_rev, trailer,
+    PackCompressor, PackWriter, WrittenPack, create_delta, encode_idx_v1, encode_mtimes,
+    encode_rev, trailer,
 };
 
 #[cfg(test)]
