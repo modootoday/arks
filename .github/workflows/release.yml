@@ -1,9 +1,9 @@
 # Tag-triggered release for arks (Rust CLI + self-hosted server) + workflow_dispatch dry-run.
 #
-# Live: v* tag -> symmetry-precheck -> 5-target dist -> CycloneDX SBOM + Homebrew formula
-#       + Artifact Attestations + draft GitHub Release -> GHCR multi-arch container
+# Live: v* tag -> symmetry-precheck -> 8-target dist -> CycloneDX SBOM + Homebrew/Scoop/AUR
+#       recipes + Artifact Attestations + draft GitHub Release -> GHCR multi-arch container
 #       + per-channel OIDC publish jobs (each gated by its GitHub Environment).
-# Dry-run: workflow_dispatch -> 5-target dist + packaging/SBOM/Homebrew/container smoke
+# Dry-run: workflow_dispatch -> 8-target dist + packaging/SBOM/Homebrew/Scoop/AUR/container smoke
 #          + readiness report only (no Release, no GHCR push, no OIDC publish).
 #
 # Environments (live on modootoday/arks; required reviewer myso-kr; tag policy v*):
@@ -15,8 +15,8 @@
 # Authenticode, Apple Developer ID + notarization.
 #
 # Runner pins:
-#   ubuntu-24.04, ubuntu-24.04-arm, windows-2025, macos-15
-# Action pins: Node 24 majors (checkout@v5, upload-artifact@v7, download-artifact@v8).
+#   ubuntu-24.04, ubuntu-24.04-arm, windows-2025, windows-11-arm, macos-15
+# Action pins: Node 24 majors (checkout@v7, upload-artifact@v7, download-artifact@v8).
 #
 # Fail-closed: no long-lived registry tokens in repo secrets. OIDC and ephemeral
 # GITHUB_TOKEN only.
@@ -54,7 +54,7 @@ jobs:
     with:
       block_hub_missing: true
 
-  # --- Ungated only after symmetry-precheck: build 5-target release binaries + checksums ---
+  # --- Ungated only after symmetry-precheck: build 8-target release binaries + checksums ---
   dist:
     name: dist (${{ matrix.target }})
     needs: [symmetry-precheck]
@@ -66,8 +66,11 @@ jobs:
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, musl: false }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, musl: false }
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl, musl: true }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, musl: true }
           - { os: windows-2025, target: x86_64-pc-windows-msvc, musl: false }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, musl: false }
           - { os: macos-15, target: aarch64-apple-darwin, musl: false }
+          - { os: macos-15, target: x86_64-apple-darwin, musl: false }
     steps:
       - uses: actions/checkout@v7
 
@@ -86,12 +89,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rustup target add ${{ matrix.target }}
+          TARGET="${{ matrix.target }}"
+          rustup target add "$TARGET"
           if [[ "${{ matrix.musl }}" == "true" ]]; then
-            export CC_x86_64_unknown_linux_musl=musl-gcc
-            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+            t_under="${TARGET//-/_}"
+            t_upper="${t_under^^}"
+            export "CC_${t_under}=musl-gcc"
+            export "CARGO_TARGET_${t_upper}_LINKER=musl-gcc"
           fi
-          cargo build --locked --release -p arks --target ${{ matrix.target }}
+          cargo build --locked --release -p arks --target "$TARGET"
 
       - name: Package + SHA256
         shell: bash
@@ -106,7 +112,11 @@ jobs:
           cd dist
           case "${{ matrix.target }}" in
             *windows*)
-              7z a -tzip "$name.zip" "$name" >/dev/null
+              if command -v 7z >/dev/null 2>&1; then
+                7z a -tzip "$name.zip" "$name" >/dev/null
+              else
+                pwsh -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath '$name.zip' -Force"
+              fi
               archive="$name.zip"
               ;;
             *)
@@ -114,10 +124,13 @@ jobs:
               archive="$name.tar.gz"
               ;;
           esac
-          if command -v sha256sum >/dev/null; then
+          if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$archive" > "$archive.sha256"
-          else
+          elif command -v shasum >/dev/null 2>&1; then
             shasum -a 256 "$archive" > "$archive.sha256"
+          else
+            hash="$(pwsh -NoProfile -Command "(Get-FileHash -Algorithm SHA256 -Path '$archive').Hash.ToLowerInvariant()" | tr -d '\r\n')"
+            printf '%s  %s\n' "$hash" "$archive" > "$archive.sha256"
           fi
           mkdir -p ../artifacts
           mv "$archive" "$archive.sha256" ../artifacts/
@@ -181,21 +194,21 @@ jobs:
           ruby-version: "3.3"
           bundler-cache: false
 
-      - name: Smoke-test PyPI, npm, RubyGems, Homebrew, SBOM, and GHCR container (dry-run only)
+      - name: Smoke-test PyPI, npm, RubyGems, Homebrew, Scoop, AUR, SBOM, and GHCR container (dry-run only)
         shell: bash
         run: |
           set -euo pipefail
           SMOKE="$(mktemp -d)"
           trap 'rm -rf "$SMOKE"' EXIT
 
-          echo "### Multi-registry, Homebrew, SBOM & container dry-run smoke" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Multi-registry, Homebrew, Scoop, AUR, SBOM & container dry-run smoke" >> "$GITHUB_STEP_SUMMARY"
 
-          # 1. PyPI binary wheels (5 targets)
+          # 1. PyPI binary wheels (8 targets)
           python3 packaging/pypi/build_wheels.py \
             --artifacts-dir artifacts \
             --out-dir "$SMOKE/wheels"
           WHL_COUNT="$(ls -1 "$SMOKE/wheels"/*.whl | wc -l)"
-          test "$WHL_COUNT" -eq 5
+          test "$WHL_COUNT" -eq 8
           python3 -m venv "$SMOKE/venv"
           "$SMOKE/venv/bin/pip" install --quiet --no-index --find-links "$SMOKE/wheels" arks-cli
           PY_VER="$("$SMOKE/venv/bin/arks" --version)"
@@ -216,38 +229,58 @@ jobs:
           NPM_VER="$("$SMOKE/npm-app/node_modules/.bin/arks" --version)"
           echo "- npm packages (@modootoday/*, 3 OIDC platforms + root): OK (\`${NPM_VER}\`)" | tee -a "$GITHUB_STEP_SUMMARY"
 
-          # 3. RubyGems platform gems (5 targets)
+          # 3. RubyGems platform gems (7 targets)
           ruby packaging/rubygems/build_gems.rb \
             --artifacts-dir artifacts \
             --out-dir "$SMOKE/gems"
           GEM_COUNT="$(ls -1 "$SMOKE/gems"/*.gem | wc -l)"
-          test "$GEM_COUNT" -eq 5
+          test "$GEM_COUNT" -eq 7
           GEM_HOME="$SMOKE/gem-home" GEM_PATH="$SMOKE/gem-home" \
             gem install --local --no-document "$SMOKE/gems"/arks-*-x86_64-linux.gem
           GEM_VER="$(GEM_HOME="$SMOKE/gem-home" GEM_PATH="$SMOKE/gem-home" \
             "$SMOKE/gem-home/bin/arks" --version)"
           echo "- RubyGems gems (${GEM_COUNT} targets): OK (\`${GEM_VER}\`)" | tee -a "$GITHUB_STEP_SUMMARY"
 
-          # 4. Homebrew formula render + Ruby syntax check
+          # 4. Homebrew formula render + Ruby syntax check (4 Unix targets)
           python3 packaging/homebrew/render_formula.py \
             --checksums artifacts/SHA256SUMS \
             --out "$SMOKE/arks.rb"
           ruby -c "$SMOKE/arks.rb"
+          grep -q "arks-x86_64-apple-darwin.tar.gz" "$SMOKE/arks.rb"
           grep -q "arks-aarch64-unknown-linux-gnu.tar.gz" "$SMOKE/arks.rb"
-          echo "- Homebrew formula (\`arks.rb\`, macOS arm64 + Linux x64/arm64): OK" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "- Homebrew formula (\`arks.rb\`, macOS arm64/x64 + Linux x64/arm64): OK" | tee -a "$GITHUB_STEP_SUMMARY"
 
-          # 5. CycloneDX 1.5 SBOM (zero gix, zero celir)
+          # 5. Scoop manifest render + schema check (Windows 64bit + arm64)
+          python3 packaging/scoop/render_manifest.py \
+            --checksums artifacts/SHA256SUMS \
+            --out "$SMOKE/arks.json"
+          python3 -c "import json; d = json.load(open('$SMOKE/arks.json')); assert set(d['architecture']) == {'64bit', 'arm64'}"
+          echo "- Scoop manifest (\`arks.json\`, Windows 64bit + arm64): OK" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # 6. Arch Linux AUR recipe render + syntax check (x86_64 + aarch64)
+          python3 packaging/aur/render_pkgbuild.py \
+            --checksums artifacts/SHA256SUMS \
+            --out-pkgbuild "$SMOKE/PKGBUILD" \
+            --out-srcinfo "$SMOKE/arks-bin.SRCINFO"
+          bash -n "$SMOKE/PKGBUILD"
+          grep -q "pkgbase = arks-bin" "$SMOKE/arks-bin.SRCINFO"
+          grep -q "source_aarch64" "$SMOKE/arks-bin.SRCINFO"
+          echo "- Arch AUR recipes (\`PKGBUILD\` + \`arks-bin.SRCINFO\`, x86_64 + aarch64): OK" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # 7. CycloneDX 1.5 SBOM (zero gix, zero celir)
           python3 scripts/generate-sbom.py --out "$SMOKE/arks-cyclonedx.sbom.json"
           echo "- CycloneDX 1.5 SBOM (0 gix, 0 celir): OK" | tee -a "$GITHUB_STEP_SUMMARY"
 
-          # 6. Static musl binary verification
-          mkdir -p "$SMOKE/musl"
-          tar -xzf artifacts/arks-x86_64-unknown-linux-musl.tar.gz -C "$SMOKE/musl"
-          file "$SMOKE/musl/arks-x86_64-unknown-linux-musl/arks" | grep -qi "static"
-          MUSL_VER="$("$SMOKE/musl/arks-x86_64-unknown-linux-musl/arks" --version)"
-          echo "- Static Linux musl binary: OK (\`${MUSL_VER}\`)" | tee -a "$GITHUB_STEP_SUMMARY"
+          # 8. Static Linux musl binaries verification (x86_64 + aarch64)
+          mkdir -p "$SMOKE/musl-x64" "$SMOKE/musl-arm64"
+          tar -xzf artifacts/arks-x86_64-unknown-linux-musl.tar.gz -C "$SMOKE/musl-x64"
+          file "$SMOKE/musl-x64/arks-x86_64-unknown-linux-musl/arks" | grep -qi "static"
+          MUSL_VER="$("$SMOKE/musl-x64/arks-x86_64-unknown-linux-musl/arks" --version)"
+          tar -xzf artifacts/arks-aarch64-unknown-linux-musl.tar.gz -C "$SMOKE/musl-arm64"
+          file "$SMOKE/musl-arm64/arks-aarch64-unknown-linux-musl/arks" | grep -qi "static"
+          echo "- Static Linux musl binaries (x86_64 + aarch64): OK (\`${MUSL_VER}\`)" | tee -a "$GITHUB_STEP_SUMMARY"
 
-          # 7. GHCR release container local build smoke (no push)
+          # 9. GHCR release container local build smoke (no push)
           mkdir -p "$SMOKE/docker-ctx/bin/amd64"
           tar -xzf artifacts/arks-x86_64-unknown-linux-gnu.tar.gz -C "$SMOKE/docker-ctx"
           cp "$SMOKE/docker-ctx/arks-x86_64-unknown-linux-gnu/arks" "$SMOKE/docker-ctx/bin/amd64/arks"
@@ -255,7 +288,7 @@ jobs:
           DOCKER_VER="$(docker run --rm arks-dryrun:smoke --version)"
           echo "- GHCR release container (\`deploy/Dockerfile.release\`): OK (\`${DOCKER_VER}\`)" | tee -a "$GITHUB_STEP_SUMMARY"
 
-  # --- Ungated: draft GitHub Release + SBOM + Homebrew formula + Artifact Attestations ---
+  # --- Ungated: draft GitHub Release + SBOM + Homebrew/Scoop/AUR recipes + Attestations ---
   github-release:
     name: GitHub Release (draft)
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -283,7 +316,7 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Assemble SHA256SUMS, CycloneDX SBOM, and Homebrew formula
+      - name: Assemble SHA256SUMS, CycloneDX SBOM, and Homebrew/Scoop/AUR recipes
         env:
           TAG: ${{ github.ref_name }}
         shell: bash
@@ -305,6 +338,17 @@ jobs:
             --checksums artifacts/SHA256SUMS \
             --out artifacts/arks.rb
           ruby -c artifacts/arks.rb
+          python3 packaging/scoop/render_manifest.py \
+            --tag "$TAG" \
+            --checksums artifacts/SHA256SUMS \
+            --out artifacts/arks.json
+          python3 -c "import json; json.load(open('artifacts/arks.json'))"
+          python3 packaging/aur/render_pkgbuild.py \
+            --tag "$TAG" \
+            --checksums artifacts/SHA256SUMS \
+            --out-pkgbuild artifacts/PKGBUILD \
+            --out-srcinfo artifacts/arks-bin.SRCINFO
+          bash -n artifacts/PKGBUILD
 
       - name: Generate build provenance attestations
         uses: actions/attest-build-provenance@v4
@@ -327,7 +371,7 @@ jobs:
             echo "Release $TAG exists; uploading missing assets only"
           else
             gh release create "$TAG" --draft --title "arks $TAG" \
-              --notes "arks $TAG — checksum-verified & attested GitHub Release assets (5 targets + CycloneDX 1.5 SBOM + Homebrew formula). External registry publishes are approve-gated OIDC jobs (environments: crates, npm, pypi, rubygems)."
+              --notes "arks $TAG — checksum-verified & attested GitHub Release assets (8 targets + CycloneDX 1.5 SBOM + Homebrew/Scoop/AUR recipes). External registry publishes are approve-gated OIDC jobs (environments: crates, npm, pypi, rubygems)."
           fi
           gh release upload "$TAG" artifacts/* --clobber
 
@@ -526,7 +570,7 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build PEP 427/600/656 binary wheels (5 targets)
+      - name: Build PEP 427/600/656 binary wheels (8 targets)
         if: steps.gate.outputs.skip != 'true'
         run: |
           set -euo pipefail
@@ -578,7 +622,7 @@ jobs:
           ruby-version: "3.3"
           bundler-cache: false
 
-      - name: Build multi-platform gems (5 targets)
+      - name: Build multi-platform gems (7 targets)
         if: steps.gate.outputs.skip != 'true'
         run: |
           set -euo pipefail
