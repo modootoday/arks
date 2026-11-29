@@ -341,6 +341,21 @@ pub fn dispatch_argv() -> ExitCode {
                 }
             };
         }
+        if cmd == "push"
+            && args
+                .iter()
+                .any(|a| a == "--onto" || a.starts_with("--onto="))
+        {
+            return match crate::cmd::kinetic::push_onto::cmd_push_onto(&args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    if !e.to_string().is_empty() {
+                        eprintln!("error: {e}");
+                    }
+                    ExitCode::from(1)
+                }
+            };
+        }
         if cmd == "log" && args.iter().any(|a| a == "--smart") {
             let filtered: Vec<String> = args
                 .iter()

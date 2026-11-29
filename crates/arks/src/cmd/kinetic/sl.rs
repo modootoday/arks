@@ -1,9 +1,11 @@
-//! `arks sl`: Concise Kinetic Smartlog renderer (supports `-r <revset>`, `--all`, `--json`, `--at-op`).
+//! `arks sl`: Concise Kinetic Smartlog renderer (supports `-r <revset>`, `--all`, `--live`, `--json`, `--at-op`).
 
+use crate::cmd::kinetic::push_onto::resolve_remote_url;
 use crate::cmd::kinetic::{
     build_revset_ctx, commit_subject, current_wc_oid, load_view_and_dag, open_kinetic_and_sync,
 };
 use crate::error::{CliError, CliResult};
+use arks_hub::stack::{LivePrBadge, StackForgeProvider, fetch_live_pr_badges};
 use arks_kinetic::{Visibility, verified_commit_and_change_sets};
 use arks_object::Commit;
 use arks_revset::evaluate;
@@ -24,11 +26,19 @@ struct SmartlogRow {
     bookmarks: Vec<String>,
     parents: Vec<String>,
     subject: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_pr: Option<LivePrBadge>,
 }
 
 pub fn cmd_sl(args: &[String]) -> CliResult<()> {
     let mut revset_arg: Option<String> = None;
     let mut show_all = false;
+    let mut live_mode = false;
+    let mut api_base_arg: Option<String> = None;
+    let mut remote_arg: Option<String> = None;
+    let mut provider_arg: Option<String> = None;
+    let mut repo_slug_arg: Option<String> = None;
+    let mut token_arg: Option<String> = None;
     let mut json_out = false;
 
     let mut i = 0;
@@ -41,6 +51,30 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
             "--all" => {
                 show_all = true;
                 i += 1;
+            }
+            "--live" => {
+                live_mode = true;
+                i += 1;
+            }
+            "--api-base" if i + 1 < args.len() => {
+                api_base_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--remote" | "-R" if i + 1 < args.len() => {
+                remote_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--provider" if i + 1 < args.len() => {
+                provider_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--repo" if i + 1 < args.len() => {
+                repo_slug_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--token" if i + 1 < args.len() => {
+                token_arg = Some(args[i + 1].clone());
+                i += 2;
             }
             "--json" => {
                 json_out = true;
@@ -71,6 +105,31 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
     let (v_commits, v_changes) =
         verified_commit_and_change_sets(kstore.common_dir()).unwrap_or_default();
 
+    // Optional live PR / review / CI badges (`arks sl --live`).
+    let live_badges: Vec<LivePrBadge> = if live_mode {
+        let base_opt = api_base_arg.clone().or_else(|| {
+            resolve_remote_url(&repo, remote_arg.as_deref())
+                .ok()
+                .map(|(_, u)| u)
+        });
+        if let Some(base) = base_opt {
+            let provider = match provider_arg.as_deref() {
+                Some(p) => StackForgeProvider::parse(p).map_err(CliError::Usage)?,
+                None => StackForgeProvider::detect_from_url(&base),
+            };
+            let slug = repo_slug_arg.as_deref().unwrap_or("local/repo");
+            let tok = token_arg
+                .clone()
+                .or_else(|| std::env::var("ARKS_HUB_TOKEN").ok())
+                .or_else(|| std::env::var("GITHUB_TOKEN").ok());
+            fetch_live_pr_badges(provider, &base, slug, tok.as_deref()).unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     // Map commit OID -> bookmark/branch names.
     let mut bookmarks_by_oid: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (rname, state) in &view.refs {
@@ -98,10 +157,22 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
         let is_verified = v_commits.contains(&hex) || v_changes.contains(&uid);
         let is_leased = ctx.active_leased_changes.contains(&uid);
         let bookmarks = bookmarks_by_oid.remove(&hex).unwrap_or_default();
+        let short_uid = &uid[..8.min(uid.len())];
+        let stack_branch = format!("arks/stack/{short_uid}");
+        let live_pr = live_badges
+            .iter()
+            .find(|b| {
+                (!b.change_uid.is_empty()
+                    && (b.change_uid == uid || uid.starts_with(&b.change_uid)))
+                    || b.branch == stack_branch
+                    || bookmarks.iter().any(|bm| bm == &b.branch)
+            })
+            .cloned();
+
         rows.push(SmartlogRow {
             short_oid: hex[..8.min(hex.len())].to_string(),
             commit_oid: hex,
-            short_change_uid: format!("k-{}", &uid[..8.min(uid.len())]),
+            short_change_uid: format!("k-{short_uid}"),
             change_uid: uid,
             is_working_copy: is_wc,
             is_trunk,
@@ -111,6 +182,7 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
             bookmarks,
             parents: commit.parents.iter().map(|p| p.to_hex()).collect(),
             subject: commit_subject(&commit.message),
+            live_pr,
         });
     }
 
@@ -138,6 +210,15 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
         let mut badges = Vec::new();
         for b in &row.bookmarks {
             badges.push(format!("[{b}]"));
+        }
+        if let Some(ref pr) = row.live_pr {
+            badges.push(format!("[PR #{} {}]", pr.pr_number, pr.pr_state));
+            if pr.review_state != "pending" && !pr.review_state.is_empty() {
+                badges.push(format!("[REVIEW {}]", pr.review_state));
+            }
+            if pr.ci_status != "none" && !pr.ci_status.is_empty() {
+                badges.push(format!("[CI {}]", pr.ci_status));
+            }
         }
         if row.has_conflicts {
             badges.push("[CONFLICT]".to_string());

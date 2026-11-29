@@ -11,10 +11,13 @@ pub mod compose;
 pub mod conflict;
 pub mod converge;
 pub mod draft;
+pub mod fabric;
 pub mod mode;
+pub mod push_onto;
 pub mod revset_cmd;
 pub mod sl;
 pub mod split_fold;
+pub mod stack;
 pub mod undo_op;
 pub mod ws;
 
@@ -70,6 +73,8 @@ pub fn is_kinetic_leaf(cmd: &str) -> bool {
             | "conflict"
             | "revset"
             | "ws"
+            | "fabric"
+            | "stack"
     )
 }
 
@@ -93,6 +98,8 @@ pub fn dispatch_kinetic(cmd: &str, args: &[String]) -> CliResult<()> {
         "conflict" => conflict::cmd_conflict(args),
         "revset" => revset_cmd::cmd_revset(args),
         "ws" => ws::cmd_ws(args),
+        "fabric" => fabric::cmd_fabric(args),
+        "stack" => stack::cmd_stack(args),
         other => Err(CliError::Usage(format!(
             "unknown kinetic command `{other}`"
         ))),
