@@ -588,7 +588,23 @@ pub(crate) fn reachable_all(
     repo: &Repository,
     extra: &[Oid],
 ) -> CliResult<std::collections::HashSet<Oid>> {
+    let (seen, _) = reachable_with_name_hashes(repo, extra)?;
+    Ok(seen)
+}
+
+pub(crate) type ReachableWalk = (std::collections::HashSet<Oid>, Vec<(Oid, u32)>);
+
+/// Like [`reachable_all`], also returning reachable `(oid, name_hash)` pairs in
+/// commit-recency / tree-walk order so adjacent revisions of the same tree or
+/// file land side-by-side inside `repack`'s delta sliding window.
+pub(crate) fn reachable_with_name_hashes(
+    repo: &Repository,
+    extra: &[Oid],
+) -> CliResult<ReachableWalk> {
     let mut tips: Vec<Oid> = extra.to_vec();
+    if let Ok(h) = repo.head_oid() {
+        tips.push(h);
+    }
     for (_name, oid) in repo.refs().list_refs("")? {
         tips.push(oid);
     }
@@ -599,79 +615,145 @@ pub(crate) fn reachable_all(
             tips.extend(old);
         }
     }
-    if let Ok(h) = repo.head_oid() {
-        tips.push(h);
-    }
     for (old, new, _) in crate::reflog::read_entries(repo, "HEAD") {
         tips.push(new);
         tips.extend(old);
     }
     let mut seen = std::collections::HashSet::new();
-    if let Ok(index) = crate::util::read_index(repo) {
-        for e in &index.entries {
-            if e.mode != 0o160000 {
-                seen.insert(e.oid);
-            }
-        }
-    }
-    let mut stack = tips;
-    while let Some(oid) = stack.pop() {
+    let mut ordered: Vec<(Oid, u32)> = Vec::new();
+    let oid_kind = repo.oid_kind();
+
+    // Walk commits/trees first so HEAD's commit->tree->subtree->blob recency order
+    // is preserved for delta window locality.
+    let mut stack: Vec<(Oid, u32, bool)> =
+        tips.into_iter().rev().map(|o| (o, 0u32, false)).collect();
+    while let Some((oid, dir_hash, has_prefix)) = stack.pop() {
         if !seen.insert(oid) {
             continue;
         }
-        let Ok(obj) = repo.get_object(&oid) else {
+        ordered.push((oid, dir_hash));
+        let Ok(obj) = repo.store().get_shared(&oid) else {
             continue;
         };
         match obj.kind {
             ObjectKind::Commit => {
-                if let Ok(c) = arks_object::Commit::decode(&obj.payload) {
-                    stack.push(c.tree);
-                    stack.extend(c.parents);
-                }
-            }
-            ObjectKind::Tree => {
-                if let Ok(t) = arks_object::Tree::decode(&obj.payload, repo.oid_kind()) {
-                    for e in t.entries {
-                        if e.mode != arks_object::TreeMode::Gitlink {
-                            stack.push(e.oid);
+                // Fast header scan: only `tree ` and `parent ` lines before blank line.
+                let mut tree_oid: Option<Oid> = None;
+                let mut parents: Vec<Oid> = Vec::new();
+                for line in obj.payload.split(|&b| b == b'\n') {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = line.strip_prefix(b"tree ") {
+                        if let Ok(s) = std::str::from_utf8(rest) {
+                            tree_oid = Oid::from_hex(s).ok();
+                        }
+                    } else if let Some(rest) = line.strip_prefix(b"parent ") {
+                        if let Ok(s) = std::str::from_utf8(rest) {
+                            if let Ok(p) = Oid::from_hex(s) {
+                                parents.push(p);
+                            }
                         }
                     }
                 }
+                // Push parents first, tree last -> pop tree immediately after its commit,
+                // then pop first parent next (chronological newest-to-oldest order!).
+                for p in parents.into_iter().rev() {
+                    if !seen.contains(&p) {
+                        stack.push((p, 0, false));
+                    }
+                }
+                if let Some(t) = tree_oid {
+                    if !seen.contains(&t) {
+                        stack.push((t, 0, false));
+                    }
+                }
+            }
+            ObjectKind::Tree => {
+                let slash_hash = if has_prefix {
+                    crate::cmd::pack_objects::pack_name_hash_extend(dir_hash, b"/")
+                } else {
+                    dir_hash
+                };
+                let mut subtrees = Vec::new();
+                let _ =
+                    arks_object::Tree::visit_raw(&obj.payload, oid_kind, |mode, name, e_oid| {
+                        if mode == arks_object::TreeMode::Gitlink {
+                            return;
+                        }
+                        let child_hash =
+                            crate::cmd::pack_objects::pack_name_hash_extend(slash_hash, name);
+                        if mode.is_tree() {
+                            if !seen.contains(&e_oid) {
+                                subtrees.push((e_oid, child_hash, true));
+                            }
+                        } else if seen.insert(e_oid) {
+                            // Leaf blob has no outgoing references: never inflate during reachability walk.
+                            ordered.push((e_oid, child_hash));
+                        }
+                    });
+                subtrees.reverse();
+                stack.extend(subtrees);
             }
             ObjectKind::Tag => {
                 if let Some(t) = crate::cmd::shared::tag_target(&obj.payload) {
-                    stack.push(t);
+                    if !seen.contains(&t) {
+                        stack.push((t, 0, false));
+                    }
                 }
             }
             ObjectKind::Blob => {}
         }
     }
-    Ok(seen)
+    if let Ok(index) = crate::util::read_index(repo) {
+        for e in &index.entries {
+            if e.mode != 0o160000 && seen.insert(e.oid) {
+                ordered.push((e.oid, crate::cmd::pack_objects::pack_name_hash(&e.path)));
+            }
+        }
+    }
+    Ok((seen, ordered))
+}
+
+/// Non-empty two-hex-char fanout directories currently present under `objects/`.
+pub(crate) fn loose_fanout_dirs(repo: &Repository) -> Vec<std::path::PathBuf> {
+    let dir = repo.store().objects_dir();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            out.push(ent.path());
+        }
+    }
+    out
 }
 
 /// Loose objects as (oid, path), sorted by object name.
 pub(crate) fn loose_objects(repo: &Repository) -> Vec<(Oid, std::path::PathBuf)> {
-    let dir = repo.store().objects_dir().to_path_buf();
     let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return out;
-    };
-    for ent in rd.flatten() {
-        let prefix = ent.file_name().to_string_lossy().into_owned();
-        if prefix.len() != 2 || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+    for fanout in loose_fanout_dirs(repo) {
+        let Some(prefix) = fanout.file_name().and_then(|n| n.to_str()) else {
             continue;
-        }
-        let Ok(inner) = std::fs::read_dir(ent.path()) else {
+        };
+        let Ok(inner) = std::fs::read_dir(&fanout) else {
             continue;
         };
         for obj in inner.flatten() {
-            let hex = format!("{prefix}{}", obj.file_name().to_string_lossy());
+            let fname = obj.file_name();
+            let Some(rest) = fname.to_str() else { continue };
+            let mut hex = String::with_capacity(2 + rest.len());
+            hex.push_str(prefix);
+            hex.push_str(rest);
             if let Ok(oid) = Oid::from_hex(&hex) {
                 out.push((oid, obj.path()));
             }
         }
     }
-    out.sort_by_key(|(o, _)| o.to_hex());
+    out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     out
 }
 

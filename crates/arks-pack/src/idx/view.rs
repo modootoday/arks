@@ -237,6 +237,16 @@ impl PackIndexView {
         let oid_kind = checksum::oid_kind(self.format);
         (0..self.count).filter_map(move |i| Oid::from_bytes(oid_kind, self.oid_slice(i)).ok())
     }
+
+    /// Iterate all `(oid, pack_offset)` pairs from the `.idx` without decoding the packfile.
+    pub fn iter_oid_offsets(&self) -> impl Iterator<Item = (Oid, u64)> + '_ {
+        let oid_kind = checksum::oid_kind(self.format);
+        (0..self.count).filter_map(move |i| {
+            let oid = Oid::from_bytes(oid_kind, self.oid_slice(i)).ok()?;
+            let off = self.offset_at(i)?;
+            Some((oid, off))
+        })
+    }
 }
 
 #[inline]

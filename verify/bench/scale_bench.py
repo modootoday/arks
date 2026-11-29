@@ -338,7 +338,9 @@ def main() -> int:
         nfiles = build_monorepo_files(ra_g)
         build_monorepo_files(ra_a)
         subprocess.run([git_bin, "init", "-q", "-b", "main"], cwd=str(ra_g), env=env, check=True)
+        subprocess.run([git_bin, "config", "gc.auto", "0"], cwd=str(ra_g), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
         subprocess.run([arks_bin, "init", "-q", "-b", "main"], cwd=str(ra_a), env=env, check=True)
+        subprocess.run([git_bin, "config", "gc.auto", "0"], cwd=str(ra_a), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
 
         g_ms, g_rss, _ = bench_op([git_bin, "add", "."], ra_g, env)
         a_ms, a_rss, _ = bench_op([arks_bin, "add", "."], ra_a, env)

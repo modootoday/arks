@@ -617,5 +617,20 @@ fn pack_reader_resolves_ofs_ref_external_deltas_and_large_streaming_blobs() {
         PackError::DeltaBaseMissing
     );
 
+    // Zero-copy reuse scanner finds Full, OFS_DELTA, and REF_DELTA without inflating.
+    let view = PackIndexView::from_bytes(idx_bytes, ObjectFormat::Sha1).unwrap();
+    let scanned = scan_reusable_entries(&pack_bytes, &view).unwrap();
+    assert_eq!(scanned.len(), decoded.objects.len());
+    let full_count = scanned
+        .iter()
+        .filter(|e| matches!(e.repr, ReusableRepr::Full(ObjectKind::Blob)))
+        .count();
+    let delta_count = scanned
+        .iter()
+        .filter(|e| matches!(e.repr, ReusableRepr::Delta { .. }))
+        .count();
+    assert_eq!(full_count, 2);
+    assert_eq!(delta_count, 4);
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
