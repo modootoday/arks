@@ -676,9 +676,12 @@ pub(crate) fn require_branch(repo: &Repository) -> CliResult<String> {
 
 pub(crate) fn reset_hard(oid: &Oid) -> CliResult<()> {
     let mut repo = open_repo()?;
-    let branch = require_branch(&repo)?;
+    let target_ref = match repo.head_target()? {
+        RefTarget::Symbolic(name) => name,
+        RefTarget::Direct(_) => "HEAD".to_string(),
+    };
     let old = repo.head_oid().ok();
-    repo.refs_mut().update(&branch, oid, old.as_ref())?;
+    repo.refs_mut().update(&target_ref, oid, old.as_ref())?;
     let work = work_tree(&repo)?;
     arks_remote::checkout_commit(&repo, &work, oid)?;
     Ok(())

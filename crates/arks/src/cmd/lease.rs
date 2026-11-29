@@ -156,15 +156,55 @@ fn lease_release(args: &[String]) -> CliResult<()> {
 }
 
 fn lease_inspect(args: &[String]) -> CliResult<()> {
-    if args.iter().any(|a| a.starts_with('-')) {
-        return Err(CliError::NotImplemented(
-            "lease inspect: no options claimed".into(),
+    let json = take_flag(args, "--json");
+    if args.iter().any(|a| a.starts_with('-') && a != "--json") {
+        return Err(CliError::Usage(
+            "lease inspect [<resource_id>] [--json]".into(),
         ));
     }
+    let pos: Vec<&str> = args
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .map(String::as_str)
+        .collect();
     let mut store = open_store()?;
     store.manager_mut().expire_due();
     store.save().map_err(lease_err)?;
-    if let Some(id) = args.first() {
+    if json {
+        if let Some(id) = pos.first() {
+            let val = match store.manager().inspect(id) {
+                Some(rec) => serde_json::json!({
+                    "resource_id": rec.resource_id,
+                    "holder": rec.holder,
+                    "expires_at_ms": rec.expires_at_ms
+                }),
+                None => serde_json::Value::Null,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&val).map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else {
+            let items: Vec<serde_json::Value> = store
+                .manager()
+                .list()
+                .into_iter()
+                .map(|rec| {
+                    serde_json::json!({
+                        "resource_id": rec.resource_id,
+                        "holder": rec.holder,
+                        "expires_at_ms": rec.expires_at_ms
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&items).map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        }
+        return Ok(());
+    }
+    if let Some(id) = pos.first() {
         match store.manager().inspect(id) {
             Some(rec) => print_record(rec),
             None => println!("no lease for {id}"),
@@ -370,25 +410,48 @@ fn lease_inspect(args: &[String]) -> CliResult<()> {
 }
 
 fn lease_list(args: &[String]) -> CliResult<()> {
-    if (take_flag(args, "--help") || args.iter().any(|a| a.starts_with('-')))
-        && args.iter().any(|a| a.starts_with('-') && a != "--help")
+    let json = take_flag(args, "--json");
+    if args
+        .iter()
+        .any(|a| a.starts_with('-') && a != "--help" && a != "--json")
     {
-        return Err(CliError::NotImplemented(
-            "lease list: no options claimed".into(),
-        ));
+        return Err(CliError::Usage("lease list [--json]".into()));
+    }
+    if json {
+        return lease_inspect(&["--json".to_string()]);
     }
     lease_inspect(&[])
 }
 
 fn lease_expire(args: &[String]) -> CliResult<()> {
-    if args.iter().any(|a| a.starts_with('-')) {
-        return Err(CliError::NotImplemented(
-            "lease expire: no options claimed".into(),
-        ));
+    let json = take_flag(args, "--json");
+    if args.iter().any(|a| a.starts_with('-') && a != "--json") {
+        return Err(CliError::Usage("lease expire [--json]".into()));
     }
     let mut store = open_store()?;
     let expired = store.manager_mut().expire_due();
     store.save().map_err(lease_err)?;
+    if json {
+        let items: Vec<serde_json::Value> = expired
+            .iter()
+            .map(|rec| {
+                serde_json::json!({
+                    "resource_id": rec.resource_id,
+                    "holder": rec.holder,
+                    "expires_at_ms": rec.expires_at_ms
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "expired_count": items.len(),
+                "expired": items
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+        return Ok(());
+    }
     if expired.is_empty() {
         println!("no expired leases");
     } else {
