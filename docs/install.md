@@ -13,7 +13,7 @@ sections:
 
 # Install & setup
 
-**arks** ships as a **single native binary** (`arks`). Five targets are live in `v1.1.0` (`linux-x86_64` glibc & musl, `linux-arm64` glibc, `macos-arm64`, `windows-x86_64`), and the release workflow builds 8 universal targets (adding `linux-arm64` static musl, `macos-x86_64`, and `windows-arm64`) starting with the next `v*` tag. There are no separate `arks-daemon`, `arks-hub`, or `arks-agent` binaries to install, and end users never need Docker.
+**arks** ships as a **single native binary** (`arks`) across 8 universal targets from `v1.2.0` (`linux-x86_64` glibc & musl, `linux-arm64` glibc & musl, `macos-arm64`, `macos-x86_64`, `windows-x86_64`, `windows-arm64`). There are no separate `arks-daemon`, `arks-hub`, or `arks-agent` binaries to install, and end users never need Docker.
 
 ## Choose an installation method
 
@@ -26,12 +26,12 @@ sections:
 | **Homebrew** (`modootoday/homebrew-tap`) | `brew install modootoday/tap/arks` | macOS & Linux developers (brand-wide tap; checksummed unsigned release tarballs) |
 | **Scoop** (`modootoday/scoop-bucket`) | `scoop bucket add modootoday https://github.com/modootoday/scoop-bucket && scoop install modootoday/arks` | Windows developers (brand-wide bucket; checksummed unsigned release zips) |
 | **Nix Flake** (`flake.nix`) | `nix run github:modootoday/arks -- --version` (or `nix profile install github:modootoday/arks`) | NixOS, Linux, and macOS declarative environments (tracks `Cargo.lock`) |
-| **Cargo** (`crates.io`) | `cargo install arks` | Rust developers (`rustc 1.85+`) |
+| **Cargo** (`crates.io`) | `cargo install arks` | Rust developers (`rustc 1.88+`) |
 | **PyPI** (`arks-cli`) | `pip install arks-cli` (or `uv tool install arks-cli`) | Python environments & CI (`Production/Stable` binary wheels) |
 | **npm** (`@modootoday/arks`) | `npm install -g @modootoday/arks` (or `npx @modootoday/arks`) | Node.js / frontend toolchains |
 | **RubyGems** (`arks`) | `gem install arks` | Ruby / Jekyll / Rails environments (platform gems) |
 | **GHCR Container** (`arks serve`) | `docker pull ghcr.io/modootoday/arks:latest` | Multi-arch (`linux/amd64`, `linux/arm64`) self-hosted forge deployments |
-| **GitHub Releases** | Download archive + `SHA256SUMS` + CycloneDX 1.5 SBOM from [Releases](https://github.com/modootoday/arks/releases) | Air-gapped or checksum-pinned deploys (includes Arch AUR `PKGBUILD` / `.SRCINFO` assets from next `v*` tag) |
+| **GitHub Releases** | Download archive + `SHA256SUMS` + CycloneDX 1.5 SBOM from [Releases](https://github.com/modootoday/arks/releases) | Air-gapped or checksum-pinned deploys (includes Arch AUR `PKGBUILD` / `.SRCINFO` assets from `v1.2.0`) |
 
 All four language package registries (`crates.io`, `PyPI`, `npm`, `RubyGems`) publish via zero-token GitHub Actions OIDC Trusted Publishing on `v*` releases. See [Release channels](../release/).
 
@@ -46,11 +46,11 @@ sha256sum -c --ignore-missing SHA256SUMS
 gh attestation verify arks-x86_64-unknown-linux-gnu.tar.gz --repo modootoday/arks
 ```
 
-Each release attaches a CycloneDX 1.5 SBOM (`arks-<tag>-cyclonedx.sbom.json`), a deterministic Homebrew formula (`arks.rb`), and (from the next `v*` tag) a Scoop manifest (`arks.json`) and Arch Linux AUR recipe (`PKGBUILD`, `arks-bin.SRCINFO`).
+Each release attaches a CycloneDX 1.5 SBOM (`arks-<tag>-cyclonedx.sbom.json`), a deterministic Homebrew formula (`arks.rb`), a Scoop manifest (`arks.json`), and Arch Linux AUR recipe assets (`PKGBUILD`, `arks-bin.SRCINFO`).
 
 ## Build from source
 
-Requires Rust edition 2024 (**MSRV 1.85+**):
+Requires Rust edition 2024 (**MSRV 1.88+**):
 
 ```bash
 git clone https://github.com/modootoday/arks.git

@@ -23,7 +23,7 @@ rel:
 
 # Post-GA maintainability, test determinism, and upstream tech radar
 
-Version **0.1.0**. Normative specification for post-GA maintenance operations after `v1.0.0` GA
+Version **0.1.1**. Normative specification for post-GA maintenance operations after `v1.0.0` GA
 (maintenance mode per [[sot:root/autonomous-operation]] §11). Maximizes long-term maintainability,
 eliminates flaky loopback test races, and provides automated weekly visibility into upstream Git,
 GitHub CLI (`gh`), Rust/MSRV, OSV vulnerability, and crates.io dependency drift without violating
@@ -41,8 +41,9 @@ structured Markdown Job Summary and 30-day JSON/Markdown artifact covering five 
    new built-in `git` subcommands, `git-daemon` long options, or top-level `gh` commands missing
    from the living CSVs.
 2. **Rust toolchain & MSRV health:** records pinned `rust-toolchain.toml` channel, workspace MSRV
-   (`Cargo.toml` `rust-version = "1.85"`), and latest stable `rustc` release from upstream
-   release metadata, and verifies `cargo check --locked --workspace` compiles cleanly under MSRV.
+   (`Cargo.toml` `rust-version = "1.88"`), effective locked MSRV across `Cargo.lock` (detecting
+   any transitive drift), and latest stable `rustc` release from upstream release metadata, and
+   verifies `cargo check --locked --workspace` compiles cleanly under the effective locked MSRV.
 3. **Zero-CVE OSV security posture (fail-closed):** queries live OSV.dev (`/v1/querybatch`) across
    every crate and version resolved in `Cargo.lock`. Any unaddressed vulnerability (`cve_count > 0`)
    MUST fail the workflow run so security remediation is never silently ignored.
@@ -82,6 +83,7 @@ intermittent `ConnectionRefused` flakes under macOS and loaded CI runners.
    `cargo test -p arks-server --test fuzz_resilience` pass without flakiness.
 2. `python3 scripts/upstream-tech-radar.py --help` and a live `workflow_dispatch` run of
    `.github/workflows/upstream-radar.yml` on `main` succeed, asserting OSV CVE count `0`,
-   MSRV `1.85` compile pass, and `untracked=0` inventory continuity.
+   MSRV `1.88` `--locked` compile pass (`0` drifting crates), and `untracked=0` inventory
+   continuity.
 3. `verify/images.lock.json` remains unchanged at Git `2.39.5` until a full clean-room pin-advance
    re-prove is explicitly executed.

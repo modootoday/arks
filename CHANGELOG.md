@@ -6,6 +6,47 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-11-29
+
+Universal 8-target zero-cost distribution expansion (Linux ARM64 static musl, Intel macOS, Windows
+ARM64, brand-wide Scoop bucket, Nix Flake, Arch Linux AUR recipes), deterministic SSH listener
+binding, weekly Upstream Tech Radar, and real Rust 1.88 MSRV enforcement.
+
+### Added
+
+- **8 Universal Release Targets:** expanded `release.yml`, PyPI (`8` PEP 427/600/656 binary wheels),
+  RubyGems (`7` platform gems), and Homebrew (`4` Unix targets) with `aarch64-unknown-linux-musl`,
+  `x86_64-apple-darwin`, and `aarch64-pc-windows-msvc` (built natively on `windows-11-arm`).
+- **Scoop, Nix Flake & Arch Linux AUR Packaging:** added deterministic Scoop manifest renderer
+  (`packaging/scoop/render_manifest.py` for brand-wide `modootoday/scoop-bucket`), root `flake.nix`
+  (`packages.default`, `apps.default`, `devShells.default` tracking `Cargo.lock`), and Arch Linux
+  AUR `arks-bin` recipe renderer (`packaging/aur/render_pkgbuild.py` emitting `PKGBUILD` and
+  `arks-bin.SRCINFO` release assets).
+- **Weekly Upstream Tech Radar (`.github/workflows/upstream-radar.yml`, `scripts/upstream-tech-radar.py`):**
+  automated weekly observability for upstream `git`/`gh` inventory continuity (`untracked=0`),
+  live OSV.dev zero-CVE enforcement across `Cargo.lock`, effective locked MSRV drift detection,
+  and direct workspace dependency freshness on `crates.io`.
+- **Git Pin-Advance Step-1 Gap Baseline:** recorded measured command inventory comparison between
+  clean-room pin Git `2.39.5` and runner Git `2.56.1` (`172/172` commands tracked, `0` untracked).
+
+### Changed
+
+- **MSRV Alignment (`Rust 1.88+`):** aligned `Cargo.toml` `rust-version = "1.88"` and PR CI job
+  `msrv (1.88)` (with explicit `RUSTUP_TOOLCHAIN=1.88` and `cargo test --locked --workspace`) to
+  match the effective locked MSRV of `Cargo.lock`, preventing silent `rust-toolchain.toml` shadowing.
+- **Installers (`scripts/install.sh`, `scripts/install.ps1`):** added `aarch64-unknown-linux-musl`,
+  `x86_64-apple-darwin`, and Windows `ARM64` (`aarch64-pc-windows-msvc`) auto-detection.
+
+### Fixed
+
+- **Loopback & Durable SSH Bind Determinism (`crates/arks-server/src/ssh_serve.rs`):** bound the
+  nonblocking `TcpListener` synchronously before spawning the listener thread in
+  `spawn_loopback_ssh()` and `spawn_ssh_listener()`, eliminating the port-drop TOCTOU race and
+  intermittent macOS `ConnectionRefused` flakes in `fuzz_live_ssh_wire_frames_and_stay_alive`.
+- **MSRV Compilation Fix (`crates/arks/src/cmd/server.rs`):** replaced two post-1.88 `if let`
+  match guards in `serve_config_watch()` with standard `if let` branches so all 18 crates compile
+  cleanly under `rustc 1.88`.
+
 ## [1.1.0] - 2026-11-29
 
 Expanded multi-architecture distribution, supply-chain attestations, container publishing,

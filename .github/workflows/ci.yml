@@ -76,26 +76,32 @@ jobs:
         run: cargo test --workspace
 
   msrv:
-    name: msrv (1.85)
+    name: msrv (1.88)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
 
-      # Workspace rust-version = "1.85" (Cargo.toml). Keep in sync.
+      # Workspace rust-version = "1.88" (Cargo.toml). Keep in sync.
       - name: Install MSRV toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.85"
+          toolchain: "1.88"
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+        env:
+          RUSTUP_TOOLCHAIN: "1.88"
         with:
           prefix-key: v0-arks-msrv
-          key: "1.85"
+          key: "1.88"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: cargo test (MSRV)
-        run: cargo test --workspace
+        env:
+          RUSTUP_TOOLCHAIN: "1.88"
+        run: |
+          rustc --version
+          cargo test --locked --workspace
 
   clean-room-smoke:
     name: clean-room image smoke (advisory vs full matrix)
