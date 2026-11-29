@@ -1,0 +1,56 @@
+name: Nightly Docker Clean-Room Verification
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-cleanroom-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cleanroom-v100:
+    name: Docker Clean-Room (V1-V5 Zero-Partial & Verified)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build clean-room image (arks-verify-m1:0.1.0)
+        run: |
+          docker build -f verify/Dockerfile -t arks-verify-m1:0.1.0 verify
+
+      - name: Run V1-V5 Zero-Partial & Verified clean-room gate
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            -e CARGO_TARGET_DIR=/tmp/cargo-target \
+            arks-verify-m1:0.1.0 \
+            bash verify/scripts/run-v100-zero-partial-verified-cleanroom.sh
+
+      - name: Verify zero Partial rows in cli-git-help-matrix.csv
+        run: |
+          python3 -c '
+          import csv
+          with open("verify/matrices/cli-git-help-matrix.csv", encoding="utf-8") as f:
+              rows = [line.split(",", 4) for line in f.read().splitlines()[1:] if line.strip()]
+          partials = [r[0] for r in rows if r[2] == "Partial"]
+          verified = [r[0] for r in rows if r[2] == "Verified"]
+          print(f"Verified={len(verified)}, Partial={len(partials)}")
+          assert len(partials) == 0, f"Found Partial rows: {partials}"
+          assert len(verified) == 164, f"Expected 164 Verified, got {len(verified)}"
+          '
+
+      - name: Upload clean-room receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-cleanroom-v100-receipt
+          path: verify/out/v100-zero-partial-verified/
+          retention-days: 14
