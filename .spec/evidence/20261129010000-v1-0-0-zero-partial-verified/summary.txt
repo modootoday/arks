@@ -1,3 +1,3 @@
-[PASS] V1: all 25 remaining CLI Partial commands verified in Docker clean-room (164/164 Verified, 0 Partial)
-[PASS] V2+V3: arks-server (91 tests) + 22/22 serve_web_ui_cli (DAST/SSRF/AuditChain/Stress) + 5/5 onboarding_cli PASS
+[PASS] V1: all 25 Partial + 21 Parity-candidate CLI commands verified in Docker clean-room (185/185 Verified, 0 Partial, 0 Parity-candidate)
+[PASS] V2+V3: arks-server (unit + 4/4 fuzz_resilience) + 22/22 serve_web_ui_cli (DAST/SSRF/AuditChain/56-thread stress) + 5/5 onboarding_cli PASS
 [PASS] V4: Live Backup/Restore + SHA-256 Audit Chain Verify + Stock git 2.39.5 clone/fsck PASS

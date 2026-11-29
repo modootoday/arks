@@ -345,17 +345,24 @@ pub fn cmd_url_parse(args: &[String]) -> CliResult<()> {
         (&url[..i], &url[i + 3..])
     } else if let Some((userhost, path)) = url.split_once(':') {
         // SCP-like
-        let host = userhost
-            .rsplit_once('@')
-            .map(|(_, h)| h)
-            .unwrap_or(userhost);
+        let (user, host) = userhost.rsplit_once('@').unwrap_or(("", userhost));
         match component.as_deref() {
-            None | Some("host") => println!("{host}"),
+            None => {
+                println!("scheme=ssh");
+                if !user.is_empty() {
+                    println!("user={user}");
+                }
+                println!("host={host}");
+                println!("path={path}");
+            }
+            Some("host") => println!("{host}"),
             Some("path") => println!("{path}"),
             Some("scheme") => println!("ssh"),
+            Some("user") => println!("{user}"),
+            Some("password") | Some("port") => println!(),
             Some(other) => {
-                return Err(CliError::NotImplemented(format!(
-                    "url-parse component '{other}' not claimed"
+                return Err(CliError::Usage(format!(
+                    "url-parse: unknown component '{other}'"
                 )));
             }
         }
@@ -363,22 +370,37 @@ pub fn cmd_url_parse(args: &[String]) -> CliResult<()> {
     } else {
         return Err(CliError::Msg("url-parse: unrecognized URL".into()));
     };
-    let (host, path) = rest
+    let (authority, path) = rest
         .split_once('/')
-        .map(|(h, p)| (h, format!("/{p}")))
+        .map(|(a, p)| (a, format!("/{p}")))
         .unwrap_or((rest, String::new()));
+    let (userinfo, hostport) = authority.rsplit_once('@').unwrap_or(("", authority));
+    let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+    let (host, port) = hostport
+        .rsplit_once(':')
+        .filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty())
+        .unwrap_or((hostport, ""));
     match component.as_deref() {
         None => {
             println!("scheme={scheme}");
+            if !user.is_empty() {
+                println!("user={user}");
+            }
             println!("host={host}");
+            if !port.is_empty() {
+                println!("port={port}");
+            }
             println!("path={path}");
         }
         Some("scheme") => println!("{scheme}"),
+        Some("user") => println!("{user}"),
+        Some("password") => println!("{password}"),
         Some("host") => println!("{host}"),
+        Some("port") => println!("{port}"),
         Some("path") => println!("{path}"),
         Some(other) => {
-            return Err(CliError::NotImplemented(format!(
-                "url-parse component '{other}' not claimed"
+            return Err(CliError::Usage(format!(
+                "url-parse: unknown component '{other}'"
             )));
         }
     }

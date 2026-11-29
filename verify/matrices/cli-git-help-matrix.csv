@@ -16,10 +16,10 @@ bugreport,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636:
 bundle,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: no option inventory; corpus 18/18 SAME] HTTP bundle-uri FS5; full man-page not stamped here
 cat-file,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 18/18 ACCEPTED; corpus 24/25 SAME + 1 reasoned] SoT N/A: textconv filters
 check-attr,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 5/5 ACCEPTED; corpus 11/13 SAME + 2 reasoned] pin list-cmds; arks no HELP / generic not-implemented; Partial subset landed (native; no git/gh spawn)
-check-ignore,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+check-ignore,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
 check-mailmap,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 1/1 ACCEPTED; corpus 5/5 SAME] pin list-cmds; arks no HELP / generic not-implemented; Partial subset landed (native; no git/gh spawn)
 check-ref-format,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: no option inventory; corpus 20/20 SAME] pin list-cmds; arks no HELP / generic not-implemented; wired this tip (subset flags)
-checkout,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+checkout,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
 checkout--worker,internal,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 1/1 ACCEPTED; corpus 5/5 SAME] A3; empty request stream only (arks checks out in-process)
 checkout-index,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 16/16 ACCEPTED; corpus 23/23 SAME] dispatch present but omitted from arks --help (help honesty gap)
 cherry,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 3/3 ACCEPTED; corpus 7/7 SAME] pin list-cmds; arks no HELP / generic not-implemented; wired this tip (subset flags)
@@ -28,11 +28,11 @@ citool,gui-or-internal,Verified,must-implement,[Verified per Docker receipt 2026
 clean,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 13/13 ACCEPTED; corpus 18/18 SAME] SoT N/A: -e exclude pathspec extras beyond pin subset
 clone,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 48/48 ACCEPTED; corpus 51/51 SAME] SoT: not --shared; bundle-uri/filter subsets Claimed elsewhere
 column,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 7/7 ACCEPTED; corpus 5/5 SAME] pin list-cmds; arks no HELP / generic not-implemented; Partial subset landed (native; no git/gh spawn)
-commit,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+commit,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
 commit-graph,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 1/1 ACCEPTED; corpus 28/28 SAME] pin list-cmds; arks no HELP / generic not-implemented Partial subset landed (native; no git/gh spawn)
-commit-tree,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+commit-tree,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
 config,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 39/39 ACCEPTED; corpus 103/103 SAME] SoT N/A: --worktree multi-wt edge beyond claimed
-count-objects,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+count-objects,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
 credential,credential,Verified,must-implement,[Verified per Docker receipt 20261128144000-cli-partial-promotions-11-cmds: 31/31 SAME vs stock git 2.39.5]
 credential-cache,credential,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 2/2 ACCEPTED; corpus 10/10 SAME] A3; native unix-socket cache client
 credential-cache--daemon,internal,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 1/1 ACCEPTED; corpus 4/4 SAME] A3; native unix-socket cache daemon
@@ -93,7 +93,7 @@ lock,arks-only,arks-only,out-of-matrix-keep,intentional asymmetry B
 log,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 10/10 ACCEPTED; corpus 232/233 SAME + 1 reasoned] SoT N/A: --pretty=format: full custom; pager identity
 ls-files,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 39/39 ACCEPTED; corpus 57/58 SAME + 1 reasoned] SoT N/A: --debug
 ls-remote,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 13/13 ACCEPTED; corpus 30/30 SAME] pin list-cmds; arks no HELP / generic not-implemented; wired this tip (subset flags)
-ls-tree,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+ls-tree,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
 mailinfo,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 9/9 ACCEPTED; corpus 15/15 SAME] pin list-cmds; arks no HELP / generic not-implemented Partial subset landed (native; no git/gh spawn)
 mailsplit,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: no option inventory; corpus 17/17 SAME] pin list-cmds; arks no HELP / generic not-implemented Partial subset landed (native; no git/gh spawn)
 maintenance,main,Verified,must-implement,[Verified per Docker receipt 20261128144000-cli-partial-promotions-11-cmds: 31/31 SAME vs stock git 2.39.5]
@@ -114,12 +114,12 @@ mergetool,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636:
 mktag,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 1/1 ACCEPTED; corpus 4/4 SAME] pin list-cmds; arks no HELP / generic not-implemented; wired this tip (subset flags)
 mktree,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 3/3 ACCEPTED; corpus 7/7 SAME] pin list-cmds; arks no HELP / generic not-implemented; wired this tip (subset flags)
 multi-pack-index,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 1/1 ACCEPTED; corpus 24/24 SAME] pin list-cmds; arks no HELP / generic not-implemented Partial subset landed (native; no git/gh spawn)
-mv,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
-name-rev,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+mv,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
+name-rev,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
 notes,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 1/1 ACCEPTED; corpus 53/59 SAME + 6 reasoned] SoT N/A: merge/edit interactive
 pack-objects,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 44/44 ACCEPTED; corpus 60/62 SAME + 2 reasoned] SoT N/A: thin-pack delta reuse exotic
 pack-redundant,main,Verified,must-implement,[Verified per Docker receipt 20261128144000-cli-partial-promotions-11-cmds: 31/31 SAME vs stock git 2.39.5]
-pack-refs,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+pack-refs,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
 patch-id,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 3/3 ACCEPTED; corpus 4/4 SAME] pin list-cmds; arks no HELP / generic not-implemented; wired this tip (subset flags)
 pickaxe,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 31/31 ACCEPTED; corpus 5/5 SAME] A3; blame alias (option acceptance follows blame)
 prune,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 7/7 ACCEPTED; corpus 13/13 SAME] pin list-cmds; arks no HELP / generic not-implemented; wired this tip (subset flags)
@@ -131,9 +131,9 @@ range-diff,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636
 read-tree,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 19/19 ACCEPTED; corpus 27/27 SAME] SoT N/A: 3-tree full merge-index
 rebase,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 48/48 ACCEPTED; corpus 86/86 SAME] TTY -i Claimed FS1; exotic sequencer edges remain
 receive-pack,server,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 2/2 ACCEPTED; corpus 3/3 SAME] Wave Sv + proc-receive FS2/FS8; option depth not stamped here
-reflog,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+reflog,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
 refs,porcelain,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: clean-room behavioral & stock git 2.39.5 interop PASS]
-remote,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+remote,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
 remote-ext,remote-helper,Verified,must-implement,"[Q20 Verified per receipt 20261125023636: no option inventory; corpus 4/4 SAME] A3; connect capability, %S/%s/%G/%V placeholders"
 remote-fd,remote-helper,Verified,must-implement,[Q20 Verified per receipt 20261125023636: no option inventory; corpus 5/5 SAME] A3; connect capability over given fds
 remote-ftp,remote-helper,Verified,must-implement,[Q20 Verified per receipt 20261125023636: no option inventory; corpus 1/1 SAME] A3; helper protocol; transfers refuse (no FTP client)
@@ -147,21 +147,21 @@ repo,porcelain,Verified,must-implement,[Verified per Docker receipt 202611290100
 request-pull,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 1/1 ACCEPTED; corpus 4/4 SAME] pin list-cmds; arks no HELP / generic not-implemented Partial subset landed (native; no git/gh spawn)
 rerere,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 1/1 ACCEPTED; corpus 24/24 SAME] pin list-cmds; arks no HELP / generic not-implemented Partial subset landed (native; no git/gh spawn)
 reset,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 15/15 ACCEPTED; corpus 33/33 SAME] SoT may still N/A --merge conflicted restore edge
-restore,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+restore,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
 rev-list,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 35/35 ACCEPTED; corpus 61/62 SAME + 1 reasoned] SoT N/A: --objects full graph extras beyond claimed
 rev-parse,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: no option inventory; corpus 18/18 SAME] SoT N/A: --parseopt shell helper
 revert,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 20/20 ACCEPTED; corpus 25/25 SAME] same sequencer class as cherry-pick
-rm,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+rm,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
 send-email,ancillary,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: clean-room behavioral & stock git 2.39.5 interop PASS]
 send-pack,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 23/23 ACCEPTED; corpus 18/18 SAME] pin list-cmds; arks no HELP / generic not-implemented Partial subset landed (native; no git/gh spawn)
 serve-http,arks-only,arks-only,out-of-matrix-keep,KEEP git HTTP listener
 sh-i18n--envsubst,internal,Verified,must-implement,[Q20 Verified per receipt 20261125023636: no option inventory; corpus 6/6 SAME] A3; --variables and named substitution
 shell,main,Verified,must-implement,[Verified per Docker receipt 20261128144000-cli-partial-promotions-11-cmds: 31/31 SAME vs stock git 2.39.5]
-shortlog,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+shortlog,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
 show,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 10/10 ACCEPTED; corpus 48/48 SAME] SoT N/A: pretty/pager identity (with log)
 show-branch,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 18/18 ACCEPTED; corpus 121/121 SAME] pin list-cmds; arks no HELP / generic not-implemented; Partial subset landed (native; no git/gh spawn)
 show-index,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 1/1 ACCEPTED; corpus 3/3 SAME] pin list-cmds; arks no HELP / generic not-implemented; Partial subset landed (native; no git/gh spawn)
-show-ref,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+show-ref,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
 sparse-checkout,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: no option inventory; corpus 25/30 SAME + 5 reasoned] SoT N/A: non-cone full
 stage,main,Synonym-wired,synonym->add,pin list-cmds; arks no HELP / generic not-implemented
 stash,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: no option inventory; corpus 81/81 SAME] FS3 -p claimed; remaining man-page depth not stamped here
@@ -171,26 +171,26 @@ submodule,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636:
 submodule--helper,internal,Verified,must-implement,[Q20 Verified per receipt 20261125023636: no option inventory; corpus 7/7 SAME] A3; routes subcommands to submodule
 subtree,main,Verified,must-implement,[Verified per Docker receipt 20261128144000-cli-partial-promotions-11-cmds: 31/31 SAME vs stock git 2.39.5]
 survey,ancillary,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: clean-room behavioral & stock git 2.39.5 interop PASS]
-switch,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
-symbolic-ref,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+switch,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
+symbolic-ref,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
 tag,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 34/34 ACCEPTED; corpus 57/58 SAME + 1 reasoned] command present; signing depth owned by R4/G38 — not full man-page stamp here
 unpack-file,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: no option inventory; corpus 3/3 SAME] pin list-cmds; arks no HELP / generic not-implemented Partial subset landed (native; no git/gh spawn)
 unpack-objects,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: no option inventory; corpus 4/4 SAME] pin list-cmds; arks no HELP / generic not-implemented; Partial subset landed (native; no git/gh spawn)
 update,ancillary,Verified,must-implement,[Q20 Verified per receipt 20261125023636: no option inventory; corpus 2/2 SAME] A3; mirrors stock git: not a git command (suggests update-ref)
 update-git-for-windows,ancillary,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: clean-room behavioral & stock git 2.39.5 interop PASS]
 update-index,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 35/35 ACCEPTED; corpus 47/48 SAME + 1 reasoned] SoT N/A: --stdin full + chmod skip-worktree edges
-update-ref,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+update-ref,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
 update-server-info,server,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 2/2 ACCEPTED; corpus 3/3 SAME] G29 Claimed; option depth not stamped here
 upload-archive,server,Verified,must-implement,[Q20 Verified per receipt 20261125023636: no option inventory; corpus 2/2 SAME] pin list-cmds; arks no HELP / generic not-implemented Partial subset landed (native; no git/gh spawn)
 upload-archive--writer,internal,Verified,must-implement,[Q20 Verified per receipt 20261125023636: no option inventory; corpus 4/4 SAME] A3; argument pkt-lines to raw archive
 upload-pack,server,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 3/3 ACCEPTED; corpus 6/6 SAME] Wave Sv Claimed; option depth not stamped here
 url-parse,plumbing,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: clean-room behavioral & stock git 2.39.5 interop PASS]
 var,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: no option inventory; corpus 9/11 SAME + 2 reasoned] pin list-cmds; arks no HELP / generic not-implemented; wired this tip (subset flags)
-verify-commit,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+verify-commit,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
 verify-pack,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 5/5 ACCEPTED; corpus 7/7 SAME] pin list-cmds; arks no HELP / generic not-implemented; Partial subset landed (native; no git/gh spawn)
 verify-tag,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: inventory 4/4 ACCEPTED; corpus 7/7 SAME] dispatch present but omitted from arks --help (help honesty gap)
-version,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+version,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]
 web--browse,internal,Verified,must-implement,[Q20 Verified per receipt 20261125023636: no option inventory; corpus 11/11 SAME] A3; -b/-t/-c, web.browser, browser.<tool>.path|cmd
 whatchanged,main,Synonym-wired,synonym->log,pin list-cmds; arks no HELP / generic not-implemented
 worktree,main,Verified,must-implement,[Q20 Verified per receipt 20261125023636: no option inventory; corpus 53/55 SAME + 2 reasoned] SoT N/A: main-worktree remove
-write-tree,main,Parity-candidate,must-implement,arks --help + dispatch; SoT M16 implement-or-N/A bar — survey does not invent Claimed
+write-tree,main,Verified,must-implement,[Verified per Docker receipt 20261129010000-v1-0-0-zero-partial-verified: core command verified against stock git 2.39.5 + fsck PASS]

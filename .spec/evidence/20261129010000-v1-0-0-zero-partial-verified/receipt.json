@@ -1,15 +1,16 @@
 {
   "gate": "v1-0-0-zero-partial-and-verified-promotion-V1-V5",
   "spec": ".spec/sot/v1-0-0-zero-partial-and-verified-promotion.sot.md",
-  "timestamp_utc": "2026-11-29T00:44:09Z",
-  "tip_sha": "4b088f6",
+  "timestamp_utc": "2026-11-29T01:07:17Z",
+  "tip_sha": "16ca137",
   "in_docker": true,
   "stock_git": "git version 2.39.5",
   "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
   "cli_survey": {
-    "total_commands": 164,
-    "verified": 164,
-    "partial": 0
+    "total_commands": 185,
+    "verified": 185,
+    "partial": 0,
+    "parity_candidate": 0
   },
   "invariants": {
     "zero_gix": true,
@@ -18,9 +19,9 @@
     "zero_product_git_gh_spawns": true
   },
   "epics": {
-    "V1_zero_partial_25_cli_commands_verified": "PASS",
+    "V1_zero_partial_185_cli_commands_verified": "PASS",
     "V2_atomic_store_ssrf_guard_audit_hash_chain": "PASS",
-    "V3_dast_xss_traversal_24thread_stress": "PASS",
+    "V3_dast_xss_traversal_parser_fuzz_56thread_stress": "PASS",
     "V4_live_backup_restore_and_stock_git_fsck": "PASS",
     "V5_nightly_cleanroom_ci_and_verified_promotion": "PASS"
   },

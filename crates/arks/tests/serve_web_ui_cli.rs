@@ -2714,9 +2714,9 @@ fn serve_v100_verified_dast_ssrf_audit_chain_stress_and_backup_restore() {
     assert_eq!(st_v1, 200);
     assert!(b_v1.contains("\"valid\":true"));
 
-    // 5. Concurrent multi-client stress: 24 parallel issue creations + atomic ForgeStore::save
+    // 5. Concurrent multi-client stress: 56 parallel issue creations (50+ SoT bar) + atomic ForgeStore::update
     let mut threads = Vec::new();
-    for i in 0..24 {
+    for i in 0..56 {
         threads.push(std::thread::spawn(move || {
             let (st, _, _) = http_post(
                 addr,
@@ -2733,8 +2733,8 @@ fn serve_v100_verified_dast_ssrf_audit_chain_stress_and_backup_restore() {
     assert_eq!(st_api, 200);
     let parsed: serde_json::Value = serde_json::from_str(&b_api).unwrap();
     assert!(
-        parsed.as_array().unwrap().len() >= 26,
-        "all 24 concurrent issues + 2 prior must survive atomic ForgeStore::save"
+        parsed.as_array().unwrap().len() >= 58,
+        "all 56 concurrent issues + 2 prior must survive atomic ForgeStore::update"
     );
 
     // 6. Audit chain tamper detection: mutate audit.jsonl -> /admin/audit/verify returns 409
