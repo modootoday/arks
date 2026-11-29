@@ -52,10 +52,9 @@ impl ChangeUid {
         let hash = hasher.finalize();
 
         let mut bytes = [0u8; 16];
-        // Big-endian 48-bit millisecond prefix for chronological sortability.
-        let ts_be = ts.to_be_bytes();
-        bytes[0..6].copy_from_slice(&ts_be[2..8]);
-        bytes[6..16].copy_from_slice(&hash[0..10]);
+        // Uniformly distributed 128-bit ID so short Crockford Base32 prefixes (`k-xxxxxxxx`)
+        // are immediately unique even across bursts of commits within the same millisecond.
+        bytes.copy_from_slice(&hash[0..16]);
         Self(bytes)
     }
 

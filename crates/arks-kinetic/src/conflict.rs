@@ -768,14 +768,14 @@ pub fn merge_text_three_way(base: &[u8], ours: &[u8], theirs: &[u8]) -> TextMerg
 }
 
 #[derive(Debug, Clone)]
-struct LineEdit {
-    base_start: usize,
-    base_end: usize,
-    side_start: usize,
-    side_end: usize,
+pub(crate) struct LineEdit {
+    pub(crate) base_start: usize,
+    pub(crate) base_end: usize,
+    pub(crate) side_start: usize,
+    pub(crate) side_end: usize,
 }
 
-fn split_lines_keep_eol(bytes: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn split_lines_keep_eol(bytes: &[u8]) -> Vec<&[u8]> {
     if bytes.is_empty() {
         return Vec::new();
     }
@@ -819,7 +819,7 @@ fn materialize_side_chunk(
 
 /// Compute minimal contiguous line edits between `base` and `side` using
 /// prefix/suffix trimming + Myers O((N+M)D) shortest edit script.
-fn compute_line_edits(base: &[&[u8]], side: &[&[u8]]) -> Vec<LineEdit> {
+pub(crate) fn compute_line_edits(base: &[&[u8]], side: &[&[u8]]) -> Vec<LineEdit> {
     let mut prefix = 0usize;
     while prefix < base.len() && prefix < side.len() && base[prefix] == side[prefix] {
         prefix += 1;
