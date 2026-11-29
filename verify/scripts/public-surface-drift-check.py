@@ -98,13 +98,21 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
     if re.search(r"^\s*favicon:\s*brand\s*$", cfg, re.MULTILINE):
         errors.append("docs/_config.yml still uses generic 'favicon: brand' instead of canonical arks favicon")
 
+    cname_path = DOCS / "CNAME"
+    if cname_path.exists():
+        cname_host = read_text(cname_path).strip()
+        if f"url: https://{cname_host}" not in cfg:
+            errors.append(f"docs/_config.yml url does not match docs/CNAME ({cname_host})")
+        if re.search(r'^\s*baseurl:\s*"?/arks"?\s*$', cfg, re.MULTILINE):
+            errors.append("docs/_config.yml still sets baseurl: /arks while docs/CNAME is present")
+
     # 5. Check README.md & docs/ alignment with shipped scripts/install.* and deploy/*
     readme = read_text(ROOT / "README.md")
     getting_started = read_text(DOCS / "getting-started.md")
     self_host = read_text(DOCS / "self-host.md")
 
-    if "https://modootoday.github.io/arks/" not in readme:
-        warnings.append("README.md does not link to the live GitHub Pages site (https://modootoday.github.io/arks/)")
+    if "https://arks.build/" not in readme:
+        warnings.append("README.md does not link to the live documentation site (https://arks.build/)")
 
     if (ROOT / "scripts" / "install.sh").exists():
         if "install.sh" not in readme:

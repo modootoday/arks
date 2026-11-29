@@ -145,7 +145,7 @@ function main() {
       version,
       description: `Prebuilt arks binary for ${spec.os[0]}/${spec.cpu[0]}`,
       license: "Apache-2.0 OR MIT",
-      homepage: "https://modootoday.github.io/arks/",
+      homepage: "https://arks.build/",
       repository: {
         type: "git",
         url: "git+https://github.com/modootoday/arks.git",
@@ -190,7 +190,7 @@ function main() {
     description:
       "arks for Git — native Rust Git-compatible CLI, daemon, forge client, and self-hosted server",
     license: "Apache-2.0 OR MIT",
-    homepage: "https://modootoday.github.io/arks/",
+    homepage: "https://arks.build/",
     repository: {
       type: "git",
       url: "git+https://github.com/modootoday/arks.git",

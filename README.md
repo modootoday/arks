@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://github.com/modootoday/arks/actions/workflows/ci.yml"><img src="https://github.com/modootoday/arks/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/modootoday/arks/releases"><img src="https://img.shields.io/github/v/release/modootoday/arks?label=release" alt="Release" /></a>
-  <a href="https://modootoday.github.io/arks/"><img src="https://img.shields.io/badge/docs-GitHub%20Pages-0a66c2" alt="Docs" /></a>
+  <a href="https://arks.build/"><img src="https://img.shields.io/badge/docs-arks.build-0a66c2" alt="Docs" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue" alt="License" /></a>
   <img src="https://img.shields.io/badge/rust-1.88%2B-orange" alt="Rust 1.88+" />
 </p>
@@ -173,7 +173,7 @@ Full details: [Limits](docs/limits.md) and [Git vs arks](docs/git-vs-arks.md).
 
 ## Documentation
 
-Interactive documentation site: **[https://modootoday.github.io/arks/](https://modootoday.github.io/arks/)**
+Interactive documentation site: **[https://arks.build/](https://arks.build/)**
 
 | Section | Pages |
 |---------|-------|

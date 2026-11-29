@@ -51,7 +51,7 @@ def render_formula(tag: str, version: str, sums: dict[str, str]) -> str:
     lines = [
         "class Arks < Formula",
         '  desc "Native Rust Git-compatible revision CLI, daemon, forge client, and self-hosted server"',
-        '  homepage "https://modootoday.github.io/arks/"',
+        '  homepage "https://arks.build/"',
         f'  version "{version}"',
         '  license any_of: ["Apache-2.0", "MIT"]',
         "",
