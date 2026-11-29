@@ -695,8 +695,8 @@ fn switch_branch(name: &str, force: bool) -> CliResult<()> {
     // `refs/heads/<name>` while HEAD already points there, leaving an empty worktree
     // that still needs materialization (G13 bundle→checkout).
     let same_oid = repo.head_oid().ok() == Some(oid);
-    let index_populated = read_index(&repo)
-        .map(|idx| !idx.entries.is_empty())
+    let index_populated = arks_index::Index::entry_count_path(&repo.index_path())
+        .map(|n| n > 0)
         .unwrap_or(false);
     // TOCTOU-003 (M19 Cx-2): refuse checkouts that would overwrite local edits — now
     // per path via the two-way switch (git semantics: non-conflicting changes carry over).

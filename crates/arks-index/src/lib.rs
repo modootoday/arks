@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod cache_tree;
 mod checksum;
 mod entry;
 mod error;
@@ -14,6 +15,7 @@ mod header;
 mod index;
 mod lock;
 
+pub use cache_tree::{CacheTree, TREE_SIGNATURE};
 pub use entry::{CE_EXTENDED, CE_STAGEMASK, CE_VALID, IndexEntry, cmp_entries, entries_sorted};
 pub use error::IndexError;
 pub use extension::IndexExtension;

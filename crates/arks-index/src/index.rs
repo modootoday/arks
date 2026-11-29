@@ -1,6 +1,10 @@
 //! `Index` read/write orchestration.
 
-use crate::checksum::{append_checksum, checksum_len, read_and_verify_checksum};
+use crate::cache_tree::{CacheTree, TREE_SIGNATURE};
+use crate::checksum::{
+    append_checksum, checksum_len, object_format, read_and_verify_checksum,
+    verify_checksum_precomputed,
+};
 use crate::entry::{
     IndexEntry, cmp_entries, entries_sorted, read_entry_v2_v3, read_entry_v4, write_entry_v2,
 };
@@ -11,6 +15,10 @@ use crate::lock::write_index_locked;
 use arks_oid::OidKind;
 use std::fs;
 use std::path::Path;
+
+/// Minimum index byte size before spawning a scoped thread to overlap trailer
+/// checksum verification with entry parsing.
+const PARALLEL_CHECKSUM_MIN_BYTES: usize = 128 * 1024;
 
 /// Parsed `.git/index` (subset of `gitformat-index`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,27 +36,51 @@ impl Index {
         if bytes.len() < offset + csum_len {
             return Err(IndexError::Truncated);
         }
-        let mut entries = Vec::with_capacity(count as usize);
-        let mut prev_path = String::new();
-        for _ in 0..count {
-            let (entry, next) = if version == 4 {
-                read_entry_v4(bytes, offset, &prev_path, hash_kind)?
-            } else {
-                read_entry_v2_v3(bytes, offset, version, hash_kind)?
-            };
-            if version == 4 {
-                prev_path = entry.path.clone();
-            }
-            offset = next;
-            entries.push(entry);
-        }
         let csum_start = bytes.len() - csum_len;
-        let (extensions, ext_end) = if offset < csum_start && bytes[offset].is_ascii_uppercase() {
-            read_extensions(bytes, offset, csum_len)?
+
+        let mut parse_body =
+            || -> Result<(Vec<IndexEntry>, Vec<IndexExtension>, usize), IndexError> {
+                let mut entries = Vec::with_capacity(count as usize);
+                let mut prev_path = String::new();
+                for _ in 0..count {
+                    let (entry, next) = if version == 4 {
+                        read_entry_v4(bytes, offset, &prev_path, hash_kind)?
+                    } else {
+                        read_entry_v2_v3(bytes, offset, version, hash_kind)?
+                    };
+                    if version == 4 {
+                        prev_path = entry.path.clone();
+                    }
+                    offset = next;
+                    entries.push(entry);
+                }
+                let (extensions, ext_end) =
+                    if offset < csum_start && bytes[offset].is_ascii_uppercase() {
+                        read_extensions(bytes, offset, csum_len)?
+                    } else {
+                        (Vec::new(), offset)
+                    };
+                Ok((entries, extensions, ext_end))
+            };
+
+        let (entries, extensions) = if bytes.len() >= PARALLEL_CHECKSUM_MIN_BYTES {
+            let fmt = object_format(hash_kind);
+            let (parsed, digest) = std::thread::scope(|s| {
+                let hash_handle =
+                    s.spawn(move || arks_hash::hash_container_bytes(fmt, &bytes[..csum_start]));
+                let parsed = parse_body();
+                let digest = hash_handle.join().expect("index checksum thread");
+                (parsed, digest)
+            });
+            let (entries, extensions, ext_end) = parsed?;
+            verify_checksum_precomputed(bytes, ext_end, hash_kind, digest)?;
+            (entries, extensions)
         } else {
-            (Vec::new(), offset)
+            let (entries, extensions, ext_end) = parse_body()?;
+            read_and_verify_checksum(bytes, ext_end, hash_kind)?;
+            (entries, extensions)
         };
-        read_and_verify_checksum(bytes, ext_end, hash_kind)?;
+
         Ok(Self {
             version,
             entries,
@@ -67,7 +99,144 @@ impl Index {
         })
     }
 
+    /// Read only the 12-byte `.git/index` header to query entry count without
+    /// parsing all entries or hashing the full file.
+    pub fn entry_count_path(path: &Path) -> Result<u32, IndexError> {
+        use std::io::Read as _;
+        let mut f = fs::File::open(path).map_err(|e| IndexError::Io(e.to_string()))?;
+        let mut hdr = [0u8; 12];
+        f.read_exact(&mut hdr).map_err(|_| IndexError::Truncated)?;
+        let (version, count, _) = parse_header(&hdr)?;
+        validate_version(version)?;
+        Ok(count)
+    }
+
+    /// Zero-allocation streaming scan of all entry paths for v2/v3 index files.
+    ///
+    /// Verifies the trailing container checksum in parallel on large indices and
+    /// returns `Ok(None)` for v4 indices so callers fall back to [`Self::read_path`].
+    /// Callers MUST buffer output and only flush after this function returns `Ok(Some(()))`
+    /// so corrupt checksums never leak unverified paths.
+    pub fn visit_paths_v2_v3<E>(
+        path: &Path,
+        hash_kind: OidKind,
+        mut on_path: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<Option<Result<(), E>>, IndexError> {
+        let bytes = fs::read(path).map_err(|e| IndexError::Io(e.to_string()))?;
+        let (version, count, mut offset) = parse_header(&bytes)?;
+        validate_version(version)?;
+        if version == 4 {
+            return Ok(None);
+        }
+        let csum_len = checksum_len(hash_kind);
+        if bytes.len() < offset + csum_len {
+            return Err(IndexError::Truncated);
+        }
+        let csum_start = bytes.len() - csum_len;
+        let oid_len = hash_kind.digest_len();
+        let fixed_after_header = 40 + oid_len + 2;
+
+        let mut scan_all = || -> Result<(usize, Result<(), E>), IndexError> {
+            let mut cb_res: Result<(), E> = Ok(());
+            for _ in 0..count {
+                let entry_start = offset;
+                let flags_at = entry_start + 40 + oid_len;
+                if bytes.len() < flags_at + 2 {
+                    return Err(IndexError::Truncated);
+                }
+                let flags = u16::from_be_bytes([bytes[flags_at], bytes[flags_at + 1]]);
+                let mut r = entry_start + fixed_after_header;
+                if flags & crate::entry::CE_EXTENDED != 0 {
+                    if version < 3 {
+                        return Err(IndexError::Corrupt(
+                            "extended flags in index version < 3".into(),
+                        ));
+                    }
+                    if bytes.len() < r + 2 {
+                        return Err(IndexError::Truncated);
+                    }
+                    r += 2;
+                }
+                let name_len = (flags & crate::entry::CE_NAMEMASK) as usize;
+                let path_slice = if flags & crate::entry::CE_EXTENDED != 0 {
+                    let rest = &bytes[r..];
+                    let nul = rest
+                        .iter()
+                        .position(|&b| b == 0)
+                        .ok_or(IndexError::Truncated)?;
+                    &rest[..nul]
+                } else if name_len < crate::entry::CE_NAMEMASK as usize {
+                    if bytes.len() < r + name_len + 1 {
+                        return Err(IndexError::Truncated);
+                    }
+                    if bytes[r + name_len] != 0 {
+                        return Err(IndexError::Corrupt("missing path NUL".into()));
+                    }
+                    &bytes[r..r + name_len]
+                } else {
+                    return Err(IndexError::Corrupt("invalid name length in flags".into()));
+                };
+                if cb_res.is_ok() {
+                    cb_res = on_path(path_slice);
+                }
+                let consumed = (r + path_slice.len() + 1) - entry_start;
+                let pad = (8 - (consumed % 8)) % 8;
+                let next = entry_start + consumed + pad;
+                if bytes.len() < next {
+                    return Err(IndexError::Truncated);
+                }
+                offset = next;
+            }
+            let ext_end = if offset < csum_start && bytes[offset].is_ascii_uppercase() {
+                let (_, end) = read_extensions(&bytes, offset, csum_len)?;
+                end
+            } else {
+                offset
+            };
+            Ok((ext_end, cb_res))
+        };
+
+        let cb_res = if bytes.len() >= PARALLEL_CHECKSUM_MIN_BYTES {
+            let fmt = object_format(hash_kind);
+            let body = &bytes[..csum_start];
+            let (scanned, digest) = std::thread::scope(|s| {
+                let hash_handle = s.spawn(move || arks_hash::hash_container_bytes(fmt, body));
+                let scanned = scan_all();
+                let digest = hash_handle.join().expect("index checksum thread");
+                (scanned, digest)
+            });
+            let (ext_end, cb_res) = scanned?;
+            verify_checksum_precomputed(&bytes, ext_end, hash_kind, digest)?;
+            cb_res
+        } else {
+            let (ext_end, cb_res) = scan_all()?;
+            read_and_verify_checksum(&bytes, ext_end, hash_kind)?;
+            cb_res
+        };
+        Ok(Some(cb_res))
+    }
+
+    /// Decode the optional `TREE` cache-tree extension if present and well-formed.
+    pub fn cache_tree(&self, hash_kind: OidKind) -> Option<CacheTree> {
+        let ext = self
+            .extensions
+            .iter()
+            .find(|e| e.signature == TREE_SIGNATURE)?;
+        CacheTree::decode(&ext.data, hash_kind).ok()
+    }
+
     pub fn write(&self, hash_kind: OidKind) -> Result<Vec<u8>, IndexError> {
+        self.write_with_cache_tree(hash_kind, None)
+    }
+
+    /// Serialize the index, optionally attaching a freshly validated `TREE`
+    /// cache-tree extension (callers MUST only supply a `CacheTree` built for
+    /// this exact `entries` slice).
+    pub fn write_with_cache_tree(
+        &self,
+        hash_kind: OidKind,
+        cache_tree: Option<&CacheTree>,
+    ) -> Result<Vec<u8>, IndexError> {
         if !entries_sorted(&self.entries) {
             return Err(IndexError::UnsortedEntries);
         }
@@ -83,19 +252,22 @@ impl Index {
         } else {
             2
         };
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(12 + self.entries.len() * 96 + 128);
         write_header(&mut buf, write_version, self.entries.len() as u32);
         let mut prev = "";
         for entry in &self.entries {
             write_entry_v2(&mut buf, entry, hash_kind, write_version, prev)?;
             prev = &entry.path;
         }
-        let safe: Vec<_> = self
+        let mut safe: Vec<IndexExtension> = self
             .extensions
             .iter()
             .filter(|e| crate::extension::is_passthrough_safe(&e.signature))
             .cloned()
             .collect();
+        if let Some(ct) = cache_tree {
+            safe.push(ct.to_extension(hash_kind)?);
+        }
         write_extensions(&mut buf, &safe);
         append_checksum(&mut buf, hash_kind);
         Ok(buf)
@@ -103,6 +275,16 @@ impl Index {
 
     pub fn write_path(&self, path: &Path, hash_kind: OidKind) -> Result<(), IndexError> {
         let bytes = self.write(hash_kind)?;
+        write_index_locked(path, &bytes)
+    }
+
+    pub fn write_path_with_cache_tree(
+        &self,
+        path: &Path,
+        hash_kind: OidKind,
+        cache_tree: Option<&CacheTree>,
+    ) -> Result<(), IndexError> {
+        let bytes = self.write_with_cache_tree(hash_kind, cache_tree)?;
         write_index_locked(path, &bytes)
     }
 }

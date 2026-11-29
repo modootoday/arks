@@ -3,7 +3,7 @@
 //! Primary: <https://git-scm.com/docs/gitformat-pack> (checksums and object IDs).
 
 use crate::error::PackError;
-use arks_hash::{ObjectFormat, hash_bytes};
+use arks_hash::{ObjectFormat, hash_container_bytes};
 use arks_oid::OidKind;
 
 pub(crate) fn oid_kind(format: ObjectFormat) -> OidKind {
@@ -14,14 +14,12 @@ pub(crate) fn oid_kind(format: ObjectFormat) -> OidKind {
 }
 
 pub(crate) fn append_checksum(buf: &mut Vec<u8>, format: ObjectFormat) {
-    let digest = hash_bytes(format, buf).expect("pack checksum hash");
+    let digest = hash_container_bytes(format, buf);
     buf.extend_from_slice(digest.as_bytes());
 }
 
 pub(crate) fn checksum_matches(body: &[u8], sum: &[u8], format: ObjectFormat) -> bool {
-    hash_bytes(format, body)
-        .map(|d| d.as_bytes() == sum)
-        .unwrap_or(false)
+    hash_container_bytes(format, body).as_bytes() == sum
 }
 
 pub(crate) fn require_digest_len(bytes: &[u8], format: ObjectFormat) -> Result<(), PackError> {

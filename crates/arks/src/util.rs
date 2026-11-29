@@ -186,6 +186,14 @@ pub fn write_index(repo: &Repository, index: &Index) -> CliResult<()> {
     Ok(index.write_path(&repo.index_path(), repo.oid_kind())?)
 }
 
+pub fn write_index_with_cache_tree(
+    repo: &Repository,
+    index: &Index,
+    cache_tree: &arks_index::CacheTree,
+) -> CliResult<()> {
+    Ok(index.write_path_with_cache_tree(&repo.index_path(), repo.oid_kind(), Some(cache_tree))?)
+}
+
 pub fn rel_path_from_worktree(work: &Path, path: &Path) -> CliResult<String> {
     // Fast path when cwd is the work tree and argv is a relative path without
     // `..` — skip canonicalize (M17 / G19 short-porcelain hot path).

@@ -12,7 +12,7 @@
 use crate::cmd::diffcore::emit::{EmitCtx, emit};
 use crate::cmd::diffcore::options::{Detect, DiffOptions};
 use crate::cmd::diffcore::sources::{
-    index_entries, index_side, tree_sides, worktree_side, worktree_side_if_changed,
+    index_entries, index_side, tree_sides, worktree_side, worktree_side_if_changed_at,
 };
 use crate::cmd::diffcore::{self, Content, Pair, Side, flat_pairs};
 use crate::cmd::shared::resolve_rev;
@@ -264,20 +264,67 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
         let pairs = diffcore::tree_pairs(&repo, Some(&ta), Some(&tb), true, false, &specs)?;
         (pairs, Vec::new(), BTreeSet::new())
     } else if revs.is_empty() && !cached && !o.find_copies_harder {
-        let mut pairs = Vec::new();
+        let cwd_is_work = crate::util::cwd().ok().as_deref() == Some(work.as_path());
+        let entries = read_index(&repo)?.entries;
         let mut unmerged = BTreeSet::new();
-        for e in read_index(&repo)?.entries {
+        let mut stage0 = Vec::with_capacity(entries.len());
+        for e in &entries {
             if e.stage() != 0 {
-                unmerged.insert(e.path);
+                unmerged.insert(e.path.clone());
                 continue;
             }
-            if !diffcore::spec_match(&e.path, &specs) {
-                continue;
-            }
-            if let Some(changed) = worktree_side_if_changed(&repo, &work, &e, true)? {
-                pairs.push(Pair::new(Some(index_side(&e)), changed));
+            if diffcore::spec_match(&e.path, &specs) {
+                stage0.push(e);
             }
         }
+        let pairs = if stage0.len() >= 256 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(1, 4);
+            let chunk_len = stage0.len().div_ceil(workers);
+            let repo_ref = &repo;
+            let work_ref = &work;
+            let mut results: Vec<CliResult<Vec<Pair>>> = Vec::with_capacity(workers);
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk in stage0.chunks(chunk_len) {
+                    handles.push(s.spawn(move || -> CliResult<Vec<Pair>> {
+                        let mut local = Vec::new();
+                        for &e in chunk {
+                            if let Some(changed) = worktree_side_if_changed_at(
+                                repo_ref,
+                                work_ref,
+                                cwd_is_work,
+                                e,
+                                true,
+                            )? {
+                                local.push(Pair::new(Some(index_side(e)), changed));
+                            }
+                        }
+                        Ok(local)
+                    }));
+                }
+                for h in handles {
+                    results.push(h.join().expect("diff stat worker"));
+                }
+            });
+            let mut pairs = Vec::new();
+            for res in results {
+                pairs.extend(res?);
+            }
+            pairs
+        } else {
+            let mut pairs = Vec::new();
+            for &e in &stage0 {
+                if let Some(changed) =
+                    worktree_side_if_changed_at(&repo, &work, cwd_is_work, e, true)?
+                {
+                    pairs.push(Pair::new(Some(index_side(e)), changed));
+                }
+            }
+            pairs
+        };
         (pairs, Vec::new(), unmerged)
     } else {
         let (index, unmerged) = index_entries(&repo)?;
