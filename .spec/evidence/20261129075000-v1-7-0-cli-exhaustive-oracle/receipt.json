@@ -1,0 +1,18 @@
+{
+  "gate": "v1.7.0-cli-exhaustive-oracle",
+  "sot": "v1-7-0-cli-global-opts-symlink-porcelain-unborn-and-oracle",
+  "status": "PASS",
+  "in_docker": true,
+  "stock_git_version": "git version 2.39.5",
+  "zero_gix": true,
+  "zero_celir": true,
+  "zero_external_cdn": true,
+  "checks": {
+    "x1_symlink_staging_120000_vs_stock_git": "PASS",
+    "x2_porcelain_short_purity_and_v2_unmerged_u": "PASS",
+    "x3_global_git_options_and_git_dir_work_tree": "PASS",
+    "x4_unborn_head_checkout_b_switch_c_and_log_128": "PASS",
+    "x5_subcommand_help_and_help_cmd_consistency": "PASS",
+    "x6_merge_conflict_subdir_and_plumbing_stdin_oracle": "PASS"
+  }
+}

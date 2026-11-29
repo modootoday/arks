@@ -95,7 +95,7 @@ All **19/19** measured clean-room journeys run faster than stock Git 2.39.5 (`0.
 
 ## How maintainers verify
 
-Authoritative verification runs in Docker clean-room containers against stock Git 2.39.5 via `verify/docker-compose.yml` and the nightly clean-room workflow (`.github/workflows/nightly-cleanroom.yml`), covering CLI parity (`185/185 Verified`), 19-journey comparisons, flag-corpus symmetry, three-pillar symmetry, self-hosted forge E2E (27 suites including HTTP/1.1 Keep-Alive and 256-request `fd_delta == 0` soak), multi-agent 32-thread atomic contention tests, SSH/TLS/rebind, daemon archive/syslog, OSV.dev CVE-0 checks, and zero-partial Verified clean-room suites. Host CI is advisory. Receipts are committed under `.spec/evidence/`.
+Authoritative verification runs in Docker clean-room containers against stock Git 2.39.5 via `verify/docker-compose.yml` and the nightly clean-room workflow (`.github/workflows/nightly-cleanroom.yml`), covering CLI parity (`185/185 Verified` + 1:1 stock-Git oracle suite for global options, symlinks, porcelain v2 unmerged records, unborn HEAD, subcommand help, and pipe/stdin plumbing), 19-journey comparisons, flag-corpus symmetry, three-pillar symmetry, self-hosted forge E2E (27 suites including HTTP/1.1 Keep-Alive and 256-request `fd_delta == 0` soak), multi-agent 32-thread atomic contention tests, SSH/TLS/rebind, daemon archive/syslog, OSV.dev CVE-0 checks, and zero-partial Verified clean-room suites. Host CI is advisory. Receipts are committed under `.spec/evidence/`.
 
 ## Next
 
