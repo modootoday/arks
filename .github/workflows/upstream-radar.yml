@@ -1,0 +1,67 @@
+# Weekly Upstream Tech Radar & Post-GA Health Audit for arks.
+#
+# Tracks upstream Git / gh surface continuity (vs verify/images.lock.json pin),
+# workspace MSRV (1.85) compilation, live OSV.dev zero-CVE security posture
+# across Cargo.lock (fail-closed), and direct workspace dependency freshness.
+#
+# Telemetry only: NEVER claims Docker clean-room verification and NEVER edits
+# verify/images.lock.json silently.
+#
+# Cite: .spec/sot/post-ga-maintenance-and-tech-radar.sot.md
+#       .spec/sot/clean-room-git-pin-advance.sot.md
+
+name: Upstream Tech Radar
+
+on:
+  schedule:
+    # Weekly Monday 05:00 UTC
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-tech-radar-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  radar:
+    name: Upstream Tech Radar (Git/gh + MSRV 1.85 + OSV CVE-0 + crates.io)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust MSRV 1.85
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85"
+
+      - name: Verify MSRV 1.85 workspace check (--locked)
+        env:
+          RUSTUP_TOOLCHAIN: "1.85"
+        run: |
+          rustc --version
+          cargo check --locked --workspace
+
+      - name: Run Upstream Tech Radar (OSV fail-closed + git/gh inventory + crates.io)
+        run: |
+          set -euo pipefail
+          mkdir -p out/radar
+          python3 scripts/upstream-tech-radar.py \
+            --out-json out/radar/upstream-tech-radar.json \
+            --out-md out/radar/upstream-tech-radar.md
+          cat out/radar/upstream-tech-radar.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Upstream Tech Radar report (30 days)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: upstream-tech-radar
+          path: out/radar/
+          retention-days: 30
+          if-no-files-found: warn
