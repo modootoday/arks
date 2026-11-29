@@ -1,17 +1,17 @@
-# Docker cgroup 10002-file monorepo stress — wall-clock (ms)
+# Docker cgroup 10,002-file monorepo stress — wall-clock ratio (arks / Stock Git 2.43.0)
 # Source: .spec/evidence/20261129164822-v1-2-0-final-s1-s6-zero-findings/receipt.json
-# Venue: Docker cgroup (arks version 1.2.0 vs git version 2.43.0, cgroup_mem=536870912)
-label: Operation
+# Venue: Docker cgroup (--cpus=1.5, --memory=512m, no swap). Lower ratio = faster for arks; 1.0 = parity.
+label: Operation (10,002-file monorepo)
 labels:
-  - Initial add
   - Initial commit
-  - Status (clean)
-  - Status (dirty)
+  - Clone --bare
+  - Incremental add + commit
+  - Diff (full patch)
   - Diff --stat
   - Repack -ad
-  - Clone --bare
+  - Initial add .
+  - Status (dirty)
+  - Status (clean)
 series:
-  - name: Stock Git (ms)
-    values: [2161.3, 188.3, 25.2, 39.2, 58.8, 1072.4, 15.4]
-  - name: arks (ms)
-    values: [2749.9, 33.3, 56.6, 58.4, 53.7, 1183.3, 4.5]
+  - name: arks / Stock Git 2.43.0 (lower is faster)
+    values: [0.18, 0.29, 0.32, 0.77, 0.91, 1.10, 1.27, 1.49, 2.24]
