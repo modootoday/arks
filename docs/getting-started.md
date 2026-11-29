@@ -18,7 +18,7 @@ Install **arks** as a normal local CLI and walk through your first repository be
 
 ## Install or build the native CLI
 
-1. **One-line installer (recommended):** run the platform script from `main`, then verify with `arks doctor`:
+1. **One-line installer (recommended):** run the platform script from `main` (verifies `SHA256SUMS` automatically and detects Linux arm64/musl), then verify with `arks doctor`:
 
 ```bash
 # Linux / macOS
@@ -29,7 +29,7 @@ arks doctor
 irm https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.ps1 | iex
 ```
 
-2. **Package managers & prebuilt archives:** install via `brew install modootoday/tap/arks`, `cargo install arks`, `pip install arks-cli`, `npm install -g @modootoday/arks`, `gem install arks`, or download checksummed binaries from [GitHub Releases](https://github.com/modootoday/arks/releases) — see [Install & setup](../install/) for the interactive recipe builder.
+2. **Package managers & prebuilt archives:** install via `brew install modootoday/tap/arks`, `cargo install arks`, `pip install arks-cli`, `npm install -g @modootoday/arks`, `gem install arks`, or download 5-target checksummed binaries + CycloneDX 1.5 SBOM from [GitHub Releases](https://github.com/modootoday/arks/releases) — see [Install & setup](../install/) for the interactive recipe builder.
 3. **From source (Rust 1.85+):** build locally without installing:
 
 `file:build.sh`

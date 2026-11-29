@@ -18,9 +18,9 @@ Maintainer notes for shipping **arks** binaries and language-registry packages. 
 
 | Layer | Rule |
 |-------|------|
-| Workspace / crate `version` | **`1.1.0`** on `main` (first public binary release [`v0.1.0`](https://github.com/modootoday/arks/releases/tag/v0.1.0), first GA [`v1.0.0`](https://github.com/modootoday/arks/releases/tag/v1.0.0); all 18 workspace crates packaged and verified for crates.io, with only `crates/arks` declaring `[[bin]]`) |
+| Workspace / crate `version` | **`1.1.0`** on `main` (first public binary release [`v0.1.0`](https://github.com/modootoday/arks/releases/tag/v0.1.0), first GA [`v1.0.0`](https://github.com/modootoday/arks/releases/tag/v1.0.0), latest [`v1.1.0`](https://github.com/modootoday/arks/releases/tag/v1.1.0); all 18 workspace crates packaged and verified for crates.io, with only `crates/arks` declaring `[[bin]]`) |
 | Specification document versions | Internal spec revisions only; never a crates.io or git-tag product release |
-| Git tag | Push an annotated tag matching `v*` (for example `v1.0.0`) when cutting a public release |
+| Git tag | Push an annotated tag matching `v*` (for example `v1.1.0`) when cutting a public release |
 | Published artifact | **Single binary `arks` only** (no separate `arks-daemon`, `arks-hub`, or `arks-agent` release binaries) |
 
 Do **not** bump crate version or cut a `v*` tag from specification revisions alone. See [arks-dod-behavioral](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-dod-behavioral.sot.md), [release-symmetry-precheck](https://github.com/modootoday/arks/blob/main/.spec/sot/release-symmetry-precheck.sot.md), and [external-distribution-and-registry-publishing](https://github.com/modootoday/arks/blob/main/.spec/sot/external-distribution-and-registry-publishing.sot.md).
@@ -44,14 +44,14 @@ All external registry channels use **GitHub Actions OIDC** (no long-lived regist
 
 | Channel / Environment | Job / Workflow | Packaging status | Live registry status |
 |-----------------------|----------------|------------------|----------------------|
-| **GitHub Releases** | `github-release` in `release.yml` | Ready (5-target archives + `SHA256SUMS` + CycloneDX SBOM + `arks.rb` + build attestations) | **Live (`v1.0.0`)**; 5-target + SBOM/attestation assets ship starting next `1.x` tag |
-| **GitHub Pages** | `.github/workflows/pages.yml` (`github-pages`) | Ready (`docs/` Jekyll build) | **Live** ([modootoday.github.io/arks](https://modootoday.github.io/arks/)) |
-| **Homebrew Tap** | `packaging/homebrew/render_formula.py` → [`modootoday/homebrew-tap`](https://github.com/modootoday/homebrew-tap) | Ready (checksummed GitHub Release tarballs; no Apple notarization claimed) | **Live (`v1.0.0`)** (`brew install modootoday/tap/arks`) |
-| **GHCR Container** | `publish-ghcr` in `release.yml` (`deploy/Dockerfile.release`) | Ready (`linux/amd64` + `linux/arm64`, non-root `arks` user + provenance attestation) | Automated on next `v*` tag (`ghcr.io/modootoday/arks`) |
-| `crates` (**crates.io**) | `publish-crates` (`scripts/bootstrap-crates-publish.sh`) | Verified (`18/18` crates via `cargo package --locked`) | Trusted Publishers bound; OIDC live (`v1.0.0`) |
-| `pypi` (**PyPI**, `arks-cli`) | `publish-pypi` (`packaging/pypi/build_wheels.py`) | Ready (5 PEP 427/600/656 wheels incl. Linux arm64 & musl + `Production/Stable`) | Trusted Publisher bound; OIDC live (`v1.0.0`); 5-target wheels ship next `1.x` tag |
-| `npm` (**npm**, `@modootoday/arks`) | `publish-npm` (`packaging/npm/build_packages.mjs`) | Verified (`@modootoday/arks` + 3 OIDC-bound scoped platform pkgs + offline smoke) | Trusted Publishers bound on all 4 `@modootoday/*` pkgs; OIDC live (`v1.0.0`) |
-| `rubygems` (**RubyGems**, `arks`) | `publish-rubygems` (`packaging/rubygems/build_gems.rb`) | Ready (5 platform gems incl. Linux arm64 & musl + isolated gem smoke) | Trusted Publisher bound (`owner: "255203"`); OIDC live (`v1.0.0`); 5-target gems ship next `1.x` tag |
+| **GitHub Releases** | `github-release` in `release.yml` | Verified (5-target archives + `SHA256SUMS` + CycloneDX SBOM + `arks.rb` + build attestations) | **Live (`v1.1.0`)** — all 5 targets, SBOM, formula, and attestations published |
+| **GitHub Pages** | `.github/workflows/pages.yml` (`github-pages`) | Verified (`docs/` Jekyll build) | **Live** ([modootoday.github.io/arks](https://modootoday.github.io/arks/)) |
+| **Homebrew Tap** | `packaging/homebrew/render_formula.py` → [`modootoday/homebrew-tap`](https://github.com/modootoday/homebrew-tap) | Verified (checksummed GitHub Release tarballs; no Apple notarization claimed) | **Live (`v1.1.0`)** (`brew install modootoday/tap/arks`) |
+| **GHCR Container** | `publish-ghcr` in `release.yml` (`deploy/Dockerfile.release`) | Verified (`linux/amd64` + `linux/arm64`, non-root `arks` user + provenance attestation) | **Live (`v1.1.0`)** (`ghcr.io/modootoday/arks:latest`) |
+| `crates` (**crates.io**) | `publish-crates` (`scripts/bootstrap-crates-publish.sh`) | Verified (`18/18` crates via `cargo package --locked`) | Trusted Publishers bound; OIDC live (`v1.0.0` / `v1.1.0`) |
+| `pypi` (**PyPI**, `arks-cli`) | `publish-pypi` (`packaging/pypi/build_wheels.py`) | Verified (5 PEP 427/600/656 wheels incl. Linux arm64 & musl + `Production/Stable`) | Trusted Publisher bound; **OIDC live (`v1.1.0`, 5 targets)** |
+| `npm` (**npm**, `@modootoday/arks`) | `publish-npm` (`packaging/npm/build_packages.mjs`) | Verified (`@modootoday/arks` + 3 OIDC-bound scoped platform pkgs + offline smoke) | Trusted Publishers bound on all 4 `@modootoday/*` pkgs; **OIDC live (`v1.1.0`)** |
+| `rubygems` (**RubyGems**, `arks`) | `publish-rubygems` (`packaging/rubygems/build_gems.rb`) | Verified (5 platform gems incl. Linux arm64 & musl + isolated gem smoke) | Trusted Publisher bound (`owner: "255203"`); **OIDC live (`v1.1.0`, 5 targets)** |
 
 Ungated on every `v*` tag: 5-target **dist** binaries, CycloneDX SBOM, Homebrew `arks.rb`, build provenance attestations, a **draft** GitHub Release with `SHA256SUMS`, and the multi-arch GHCR server container. Signing-constrained catalogs (winget, signed apt repositories, Authenticode, Apple notarization, Chocolatey) remain out of scope.
 
