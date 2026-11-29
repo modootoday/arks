@@ -1,0 +1,3 @@
+[PASS] Q1a: 0 non-atomic ForgeStore::save() calls outside store.rs (compile-time #[cfg(test)] enforced)
+[PASS] Q2: Protocol v2 fetch packfile response parsing (Delim/ResponseEnd/section headers) PASS
+[PASS] Q1b: arks-server (91 tests) + 60-thread heterogeneous concurrent writes (20 issues + 20 comments + 20 releases, 0 lost updates) PASS
