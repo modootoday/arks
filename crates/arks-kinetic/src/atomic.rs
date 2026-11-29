@@ -40,6 +40,16 @@ pub fn now_ms() -> u64 {
 /// Creates parent directories if missing. Handles Windows rename-over-existing
 /// semantics safely without leaving `.tmp` residue.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), KineticError> {
+    write_atomic_inner(path, bytes, true)
+}
+
+/// Atomic sibling-temp write without `fsync`, suitable for reconstructible caches and
+/// ephemeral workspace records where `K-Journal` remains the fsync'd durability boundary.
+pub fn write_atomic_nosync(path: &Path, bytes: &[u8]) -> Result<(), KineticError> {
+    write_atomic_inner(path, bytes, false)
+}
+
+fn write_atomic_inner(path: &Path, bytes: &[u8], do_sync: bool) -> Result<(), KineticError> {
     if let Some(parent) = path.parent() {
         if !parent.is_dir() {
             fs::create_dir_all(parent)?;
@@ -55,7 +65,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), KineticError> {
     let write_res = (|| -> std::io::Result<()> {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        if do_sync {
+            f.sync_all()?;
+        }
         Ok(())
     })();
     if let Err(err) = write_res {
@@ -71,10 +83,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), KineticError> {
         Err(first_err) => {
             #[cfg(windows)]
             {
-                // On Windows, `rename` can fail when replacing an existing file.
-                let _ = fs::remove_file(path);
-                if fs::rename(&tmp, path).is_ok() {
-                    return Ok(());
+                // On Windows NTFS, replacing an existing file under multi-thread
+                // contention can hit ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32).
+                for attempt in 0..16u64 {
+                    let _ = fs::remove_file(path);
+                    if fs::rename(&tmp, path).is_ok() {
+                        return Ok(());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1 + (attempt % 5)));
                 }
             }
             let _ = fs::remove_file(&tmp);
@@ -141,10 +157,39 @@ pub fn write_content_addressed(
 }
 
 /// Remove a file ignoring `NotFound` (idempotent under concurrent cleanup).
+///
+/// On Windows NTFS, concurrent unlinks of the same file can transiently return
+/// `ERROR_ACCESS_DENIED` (5, `STATUS_DELETE_PENDING`) or `ERROR_SHARING_VIOLATION` (32);
+/// retry briefly so lock-free multi-writer head pruning converges cleanly.
 pub fn remove_file_if_exists(path: &Path) -> Result<(), KineticError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        #[cfg(windows)]
+        Err(err)
+            if err.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(err.raw_os_error(), Some(5) | Some(32)) =>
+        {
+            for attempt in 0..20u64 {
+                std::thread::sleep(std::time::Duration::from_millis(1 + (attempt % 5)));
+                match fs::remove_file(path) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::PermissionDenied
+                            || matches!(e.raw_os_error(), Some(5) | Some(32)) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(KineticError::Io(format!("remove {}: {e}", path.display())));
+                    }
+                }
+            }
+            // If another concurrent writer already placed the file in STATUS_DELETE_PENDING
+            // or removed it, treat concurrent unlink convergence as non-fatal.
+            Ok(())
+        }
         Err(err) => Err(KineticError::Io(format!(
             "remove {}: {err}",
             path.display()

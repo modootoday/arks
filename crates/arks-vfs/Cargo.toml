@@ -1,0 +1,28 @@
+[package]
+name = "arks-vfs"
+description = "Clean-room pure-Rust VFS projection, OS CoW reflink helper, and FS-watcher for arks v2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+arks-hash = { workspace = true }
+arks-kinetic = { workspace = true }
+arks-object = { workspace = true }
+arks-oid = { workspace = true }
+arks-repo = { workspace = true }
+arks-store = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+thiserror = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
