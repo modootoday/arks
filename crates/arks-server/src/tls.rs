@@ -29,9 +29,10 @@ pub fn load_server_config(
 }
 
 fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    use rustls::pki_types::pem::PemObject;
     let f = File::open(path).map_err(|e| format!("tls cert open {}: {e}", path.display()))?;
     let mut reader = BufReader::new(f);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(&mut reader)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("tls cert parse {}: {e}", path.display()))?;
     if certs.is_empty() {
@@ -41,11 +42,11 @@ fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
 }
 
 fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
+    use rustls::pki_types::pem::PemObject;
     let f = File::open(path).map_err(|e| format!("tls key open {}: {e}", path.display()))?;
     let mut reader = BufReader::new(f);
-    rustls_pemfile::private_key(&mut reader)
-        .map_err(|e| format!("tls key parse {}: {e}", path.display()))?
-        .ok_or_else(|| format!("tls key PEM missing: {}", path.display()))
+    PrivateKeyDer::from_pem_reader(&mut reader)
+        .map_err(|e| format!("tls key parse {}: {e}", path.display()))
 }
 
 #[cfg(test)]

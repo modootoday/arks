@@ -2834,3 +2834,179 @@ fn serve_v120_heterogeneous_60_thread_atomic_store_zero_lost_updates() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 }
+
+#[test]
+fn serve_v130_multi_repo_csrf_admin_delete_and_registration_controls() {
+    // 1. Multi-repo cookie-session CSRF on POST /new-repo and admin-only RBAC + CSRF on repo delete
+    let root = tempfile::tempdir().unwrap();
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        root.path().to_path_buf(),
+        ServeHttpOptions {
+            pages: Some(arks_server::multi_repo_page_handler(root.path(), false)),
+            multi_repo_root: true,
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // Register admin (first user) and maintainer (second user)
+    let (st_r1, h_r1, _) = http_post(addr, "/register", "username=alice&password=password123");
+    assert_eq!(st_r1, 303);
+    let alice_cookie = extract_session_cookie(&h_r1);
+    let alice_csrf = fetch_csrf_token(addr, &alice_cookie);
+    assert!(!alice_csrf.is_empty());
+
+    let (st_r2, h_r2, _) = http_post(addr, "/register", "username=bob&password=password123");
+    assert_eq!(st_r2, 303);
+    let bob_cookie = extract_session_cookie(&h_r2);
+    let bob_csrf = fetch_csrf_token(addr, &bob_cookie);
+    assert!(!bob_csrf.is_empty());
+
+    // POST /new-repo with cookie session WITHOUT _csrf MUST fail 403
+    let (st_nocsrf, _, _) = http_post_headers(
+        addr,
+        "/new-repo",
+        "name=demo&description=test",
+        &[("Cookie", &alice_cookie)],
+    );
+    assert_eq!(
+        st_nocsrf, 403,
+        "cookie-authenticated POST /new-repo without _csrf must be rejected"
+    );
+    assert!(!root.path().join("demo.git").exists());
+
+    // POST /new-repo WITH valid _csrf succeeds
+    let (st_ok, _, _) = http_post_headers(
+        addr,
+        "/new-repo",
+        &format!("name=demo&description=test&_csrf={alice_csrf}"),
+        &[("Cookie", &alice_cookie)],
+    );
+    assert_eq!(st_ok, 303);
+    assert!(root.path().join("demo.git").exists());
+
+    // Maintainer (bob) with valid _csrf MUST be denied 403 on POST /demo/settings/repo/delete
+    let (st_bob_del, _, _) = http_post_headers(
+        addr,
+        "/demo/settings/repo/delete",
+        &format!("confirm=demo&_csrf={bob_csrf}"),
+        &[("Cookie", &bob_cookie)],
+    );
+    assert_eq!(
+        st_bob_del, 403,
+        "non-admin maintainer must not delete repositories"
+    );
+    assert!(root.path().join("demo.git").exists());
+
+    // Admin (alice) WITHOUT _csrf MUST be denied 403 on repo delete
+    let (st_admin_nocsrf, _, _) = http_post_headers(
+        addr,
+        "/demo/settings/repo/delete",
+        "confirm=demo",
+        &[("Cookie", &alice_cookie)],
+    );
+    assert_eq!(
+        st_admin_nocsrf, 403,
+        "admin cookie-session delete without _csrf must be rejected"
+    );
+    assert!(root.path().join("demo.git").exists());
+
+    // Admin (alice) WITH valid _csrf deletes repo successfully
+    let (st_admin_del, _, _) = http_post_headers(
+        addr,
+        "/demo/settings/repo/delete",
+        &format!("confirm=demo&_csrf={alice_csrf}"),
+        &[("Cookie", &alice_cookie)],
+    );
+    assert_eq!(st_admin_del, 303);
+    assert!(!root.path().join("demo.git").exists());
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+
+    // Helper to pick an available loopback port for isolated subprocess tests
+    let pick_addr = || -> SocketAddr {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let wait_ready = |addr: SocketAddr| {
+        for _ in 0..50 {
+            if TcpStream::connect(addr).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("arks serve did not become ready on {addr}");
+    };
+
+    // 2. Isolated subprocess with ARKS_DISABLE_REGISTRATION=1 -> POST /register returns 403
+    let root_disabled = tempfile::tempdir().unwrap();
+    let addr_dis = pick_addr();
+    let mut child_dis = Command::new(arks_bin())
+        .args([
+            "serve",
+            "--http",
+            "--root",
+            root_disabled.path().to_str().unwrap(),
+            "--listen",
+            &addr_dis.to_string(),
+        ])
+        .env("ARKS_DISABLE_REGISTRATION", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn arks serve with ARKS_DISABLE_REGISTRATION=1");
+    wait_ready(addr_dis);
+    let (st_dis, _, _) = http_post(addr_dis, "/register", "username=eve&password=password123");
+    let _ = child_dis.kill();
+    let _ = child_dis.wait();
+    assert_eq!(
+        st_dis, 403,
+        "ARKS_DISABLE_REGISTRATION=1 must block POST /register with 403"
+    );
+
+    // 3. Isolated subprocess with ARKS_DEFAULT_REGISTER_ROLE=reader -> 2nd user is reader (403 on write)
+    let root_reader = tempfile::tempdir().unwrap();
+    let addr_rdr = pick_addr();
+    let mut child_rdr = Command::new(arks_bin())
+        .args([
+            "serve",
+            "--http",
+            "--root",
+            root_reader.path().to_str().unwrap(),
+            "--listen",
+            &addr_rdr.to_string(),
+        ])
+        .env("ARKS_DEFAULT_REGISTER_ROLE", "reader")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn arks serve with ARKS_DEFAULT_REGISTER_ROLE=reader");
+    wait_ready(addr_rdr);
+    let (st_u1, _, _) = http_post(
+        addr_rdr,
+        "/register",
+        "username=rootadmin&password=password123",
+    );
+    assert_eq!(st_u1, 303);
+    let (st_u2, h_u2, _) = http_post(
+        addr_rdr,
+        "/register",
+        "username=readonly&password=password123",
+    );
+    assert_eq!(st_u2, 303);
+    let rdr_cookie = extract_session_cookie(&h_u2);
+    let rdr_csrf = fetch_csrf_token(addr_rdr, &rdr_cookie);
+    let (st_rdr_create, _, _) = http_post_headers(
+        addr_rdr,
+        "/new-repo",
+        &format!("name=forbidden&description=no&_csrf={rdr_csrf}"),
+        &[("Cookie", &rdr_cookie)],
+    );
+    let _ = child_rdr.kill();
+    let _ = child_rdr.wait();
+    assert_eq!(
+        st_rdr_create, 403,
+        "ARKS_DEFAULT_REGISTER_ROLE=reader must assign reader role blocking POST /new-repo"
+    );
+}

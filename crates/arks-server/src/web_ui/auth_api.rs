@@ -342,13 +342,37 @@ pub fn check_git_http_auth(
     }
 }
 
-/// Check if a write operation is permitted. When zero users are registered, single-user
-/// loopback mode allows writes; once users exist, a valid `admin` or `maintainer` session/PAT is required.
-pub fn enforce_write_rbac(
-    store: &ForgeStore,
-    req: &HttpRequest,
-) -> Result<Option<String>, HttpResponse> {
-    // Cross-site POST CSRF protection: if browser sends `Origin`, its authority MUST match `Host`.
+/// Return `true` when operator explicitly disables public self-registration via `ARKS_DISABLE_REGISTRATION`.
+pub(super) fn registration_disabled() -> bool {
+    std::env::var("ARKS_DISABLE_REGISTRATION")
+        .ok()
+        .map(|v| {
+            let trimmed = v.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or(false)
+}
+
+/// Default role for newly registered non-bootstrap accounts (`ARKS_DEFAULT_REGISTER_ROLE`: `"reader"` or `"maintainer"`).
+pub(super) fn default_registration_role() -> &'static str {
+    match std::env::var("ARKS_DEFAULT_REGISTER_ROLE")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some(v) if v.eq_ignore_ascii_case("reader") => "reader",
+        _ => "maintainer",
+    }
+}
+
+/// Verify cross-origin `Origin` header and cookie-session `_csrf` token on mutating HTTP requests.
+/// Requests authenticated via explicit `Authorization: Bearer|Basic` headers are exempt from `_csrf`.
+pub fn verify_csrf_if_mutating(store: &ForgeStore, req: &HttpRequest) -> Result<(), HttpResponse> {
+    if matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+        return Ok(());
+    }
     if let (Some(origin), Some(host)) = (req.origin.as_deref(), req.host.as_deref()) {
         let origin_host = origin
             .strip_prefix("http://")
@@ -367,35 +391,42 @@ pub fn enforce_write_rbac(
             });
         }
     }
-
-    if store.users.is_empty() {
-        return Ok(None);
+    if store.users.is_empty() || req.authorization.is_some() {
+        return Ok(());
     }
-
-    // Cookie-authenticated browser POSTs MUST include a valid `_csrf` token (missing = 403).
-    // Requests authenticated via explicit `Authorization: Bearer|Basic` headers are exempt.
-    if req.authorization.is_none() {
-        let sid = req.cookie.as_deref().and_then(|raw| {
-            raw.split(';')
-                .find_map(|p| p.trim().strip_prefix("arks_session="))
-        });
-        if let Some(sid) = sid {
-            if let Some(sess) = store.sessions.iter().find(|s| s.token == sid) {
-                let form = parse_form_urlencoded(&req.body);
-                let provided = form.get("_csrf").map(String::as_str).unwrap_or("");
-                let ok = provided.len() == sess.csrf_token.len()
-                    && bool::from(provided.as_bytes().ct_eq(sess.csrf_token.as_bytes()));
-                if !ok {
-                    return Err(HttpResponse {
-                        status: 403,
-                        content_type: "text/plain; charset=utf-8".into(),
-                        body: b"Forbidden: missing or invalid CSRF token.\n".to_vec(),
-                        www_authenticate: None,
-                        extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
-                    });
-                }
+    let sid = req.cookie.as_deref().and_then(|raw| {
+        raw.split(';')
+            .find_map(|p| p.trim().strip_prefix("arks_session="))
+    });
+    if let Some(sid) = sid {
+        if let Some(sess) = store.sessions.iter().find(|s| s.token == sid) {
+            let form = parse_form_urlencoded(&req.body);
+            let provided = form.get("_csrf").map(String::as_str).unwrap_or("");
+            let ok = provided.len() == sess.csrf_token.len()
+                && bool::from(provided.as_bytes().ct_eq(sess.csrf_token.as_bytes()));
+            if !ok {
+                return Err(HttpResponse {
+                    status: 403,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    body: b"Forbidden: missing or invalid CSRF token.\n".to_vec(),
+                    www_authenticate: None,
+                    extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+                });
             }
         }
+    }
+    Ok(())
+}
+
+/// Check if a write operation is permitted. When zero users are registered, single-user
+/// loopback mode allows writes; once users exist, a valid `admin` or `maintainer` session/PAT is required.
+pub fn enforce_write_rbac(
+    store: &ForgeStore,
+    req: &HttpRequest,
+) -> Result<Option<String>, HttpResponse> {
+    verify_csrf_if_mutating(store, req)?;
+    if store.users.is_empty() {
+        return Ok(None);
     }
 
     match resolve_actor(store, req) {
@@ -417,10 +448,11 @@ pub fn enforce_write_rbac(
     }
 }
 
-/// Strict admin-only RBAC gate for `/admin` and `/admin/users/*/role`.
+/// Strict admin-only RBAC gate for `/admin`, `/admin/users/*/role`, and repository deletion.
 /// Returns `Ok(())` in single-user bootstrap mode (no registered accounts yet) or when
-/// authenticated as `admin`; returns `401` for anonymous and `403` for non-admin roles.
+/// authenticated as `admin`; returns `401` for anonymous and `403` for non-admin roles or CSRF failure.
 pub fn enforce_admin_rbac(store: &ForgeStore, req: &HttpRequest) -> Result<(), HttpResponse> {
+    verify_csrf_if_mutating(store, req)?;
     if store.users.is_empty() {
         return Ok(());
     }
@@ -539,6 +571,15 @@ pub fn render_register(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
 
 /// Handle `POST /register`.
 pub fn handle_register(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> HttpResponse {
+    if registration_disabled() {
+        return render_page(
+            403,
+            ctx,
+            ActiveTab::Settings,
+            "Registration Disabled",
+            "Public self-registration is disabled by operator policy (ARKS_DISABLE_REGISTRATION).",
+        );
+    }
     let form = parse_form_urlencoded(&req.body);
     let username = form.get("username").map(|s| s.trim()).unwrap_or("");
     let password = form.get("password").map(String::as_str).unwrap_or("");
@@ -567,6 +608,8 @@ pub fn handle_register(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
     }
     let role = if store.users.is_empty() {
         "admin".to_string()
+    } else if default_registration_role() == "reader" {
+        "reader".to_string()
     } else {
         match form.get("role").map(String::as_str) {
             Some("reader") => "reader".to_string(),
@@ -713,12 +756,9 @@ pub fn handle_logout(repo: &Repository, req: &HttpRequest) -> HttpResponse {
     resp
 }
 
-/// Sync all registered user SSH public keys to `<git_dir>/arks-forge/authorized_keys`.
+/// Sync all registered user SSH public keys atomically to `<git_dir>/arks-forge/authorized_keys`.
 fn sync_authorized_keys(git_dir: &Path, store: &ForgeStore) {
     let path = git_dir.join("arks-forge").join("authorized_keys");
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let mut lines = Vec::new();
     for u in &store.users {
         for k in &u.ssh_keys {
@@ -730,7 +770,8 @@ fn sync_authorized_keys(git_dir: &Path, store: &ForgeStore) {
             ));
         }
     }
-    let _ = fs::write(path, lines.join("\n") + "\n");
+    let payload = lines.join("\n") + "\n";
+    let _ = super::store::atomic_write_file(&path, payload.as_bytes());
 }
 
 /// Render `GET /settings/keys` — self-service SSH key management.

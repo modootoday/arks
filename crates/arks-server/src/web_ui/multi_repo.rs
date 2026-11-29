@@ -164,6 +164,15 @@ pub fn handle_multi_repo(
             return Some(render_root_auth_form("Sign in (Global)", "/login"));
         }
         if req.method == "POST" && path == "/register" {
+            if super::auth_api::registration_disabled() {
+                return Some(super::render_page(
+                    403,
+                    &ctx,
+                    super::ActiveTab::Settings,
+                    "Registration Disabled",
+                    "Public self-registration is disabled by operator policy (ARKS_DISABLE_REGISTRATION).",
+                ));
+            }
             let form = parse_form_urlencoded(&req.body);
             let username = form.get("username").map(|s| s.trim()).unwrap_or("");
             let password = form.get("password").map(|s| s.as_str()).unwrap_or("");
@@ -189,7 +198,7 @@ pub fn handle_multi_repo(
             let role = if gstore.users.is_empty() {
                 "admin"
             } else {
-                "maintainer"
+                super::auth_api::default_registration_role()
             };
             let now = super::store::now_unix();
             gstore.users.push(super::store::UserAccount {
@@ -418,7 +427,7 @@ pub fn handle_multi_repo(
         } else {
             gstore
         };
-        if let Err(denied) = super::auth_api::enforce_write_rbac(&rbac_store, req) {
+        if let Err(denied) = super::auth_api::enforce_admin_rbac(&rbac_store, req) {
             return Some(denied);
         }
         let form = parse_form_urlencoded(&req.body);
