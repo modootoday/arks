@@ -1,7 +1,7 @@
 ---
 id: plan:root/20261128181000
 title: v0.5.0 production hardening, security, unified forge API, and CLI ergonomics delivery plan (C1–C8)
-status: active
+status: archived
 created: 2026-11-28T18:10:00Z
 updated: 2026-11-28T18:10:00Z
 tags: [plan, v0-5-0, hardening, security, unified-forge, cli-ergonomics]

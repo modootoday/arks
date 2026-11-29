@@ -34,6 +34,8 @@ The repository includes ready-to-adapt operational templates under [`deploy/`](h
 
 | File | Purpose |
 |------|---------|
+| `Dockerfile` | Multi-stage source container build for `arks serve` |
+| `deploy/Dockerfile.release` | Prebuilt multi-arch runtime container image (`ubuntu:24.04`, non-root `arks` user) |
 | `deploy/docker-compose.yml` | Containerized `arks serve --root` stack with persistent volume |
 | `deploy/Caddyfile` | Automatic HTTPS reverse proxy with HSTS and `base_path` support |
 | `deploy/nginx.conf` | nginx reverse proxy with streaming Git/LFS body handling |

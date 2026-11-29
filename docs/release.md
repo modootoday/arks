@@ -73,7 +73,7 @@ bash scripts/release-channel-readiness.sh
 
 ## Live tag publish
 
-1. Push an annotated or lightweight tag matching `v*` (for example `v0.2.0`).
+1. Push an annotated or lightweight tag matching `v*` (for example `v1.1.0`).
 2. Wait for cross-OS dist builds and draft Release assets.
 3. Approve each Environment job you intend to publish (`crates`, `npm`, `pypi`, `rubygems`).
 4. Confirm the matching trusted publisher on the registry is bound to workflow `release.yml` and that Environment name before approving.

@@ -8,7 +8,8 @@ Type=simple
 User=arks
 Group=arks
 WorkingDirectory=/var/lib/arks
-ExecStart=/usr/local/bin/arks serve --root /var/lib/arks/repos --listen 127.0.0.1:8080 --ssh-listen 0.0.0.0:2222 --no-forge
+# Append --no-forge for Git-only HTTP/SSH transport without the Web UI / Forge API.
+ExecStart=/usr/local/bin/arks serve --root /var/lib/arks/repos --listen 127.0.0.1:8080 --ssh-listen 0.0.0.0:2222
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true

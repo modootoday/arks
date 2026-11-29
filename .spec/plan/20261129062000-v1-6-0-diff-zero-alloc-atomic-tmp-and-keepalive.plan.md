@@ -1,7 +1,7 @@
 ---
 type: plan
 title: "v1.6.0 Performance Round 2 Execution Plan (W1-W4)"
-status: Active
+status: archived
 sot: v1-6-0-diff-zero-alloc-atomic-tmp-and-keepalive
 created: 2026-11-29
 updated: 2026-11-29

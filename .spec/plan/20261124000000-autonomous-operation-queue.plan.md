@@ -3,7 +3,7 @@ id: plan:root/20261124000000
 title: Autonomous operation queue — units after the argv-symmetry ladder
 status: active
 created: 2026-11-24T00:00:00Z
-updated: 2026-11-25T05:15:00Z
+updated: 2026-11-29T10:45:00Z
 tags: [autonomy, queue, residual, plan]
 verify: manual
 rel:
@@ -40,15 +40,15 @@ After Q1–Q8 merged, the Docker receipt was re-run on `main` `61358f4`
 4,398 / 4,502 corpus lines SAME; the other 104 all reasoned (77 post-pin, 26 design, 1 timing);
 zero open or unreasoned lines.
 
-§11 check of the autonomous-operation SoT at that tip, updated by the Q14 audit (2026-11-25):
+§11 check of the autonomous-operation SoT, refreshed at `v1.0.0` GA (2026-11-29):
 
 | Criterion | State |
 |-----------|-------|
-| 1. No active plan except maintenance | **Met (2026-11-25):** the only plan with `status: active` is this queue, which §11 exempts as the maintenance queue; Q14 archived 39 plans with cited evidence and Q15/Q16 archived the hub multi-agent plan |
-| 2. Residual rows Claimed, refused or Impossible | **Met (2026-11-25):** every agent-workable row is Claimed or carries a cited refusal; the owner refused Q9 and Q10 with reasons; Q23 ran live against the vendor with the owner's key ([[evidence:root/20261125063733-agent-live-https-smoke]]) |
-| 3. Zero unreasoned DIFFs in the latest receipts | **Met** ([[evidence:root/20261125062639-argv-corpus-receipt-after-queue]] on `main` `4814ae2` after Q1–Q22: 1,852 / 1,852 options; 4,396 / 4,502 lines SAME; 77 post-pin, 26 design, 3 timing; zero open or unreasoned) |
-| 4. Required checks green on the `main` tip | **Met** (PR #56 merged with all seven required checks green) |
-| 5. `docs/completion.md` matches the receipts | **Met:** the flat-forge row cites the Q17/Q18 hub receipts and the multi-agent receipt; the daemon, serve and agent rows cite the Q19 and Q21 receipts |
+| 1. No active plan except maintenance | **Met (2026-11-29):** the only plan with `status: active` is this maintenance queue; Q14 archived 39 pre-release plans, Q15/Q16 archived the hub multi-agent plan, and the `v1.0.0` GA post-release sweep archived all 17 delivery plans (`20261128070000`–`20261129072500`) |
+| 2. Residual rows Claimed, refused or Impossible | **Met (2026-11-29):** 185/185 CLI survey Verified (`0 Partial`), 37/37 daemon Parity, 171/171 forge client v1 Verified; owner-refused Q9/Q10 carry cited reasons; Q23 ran live against the vendor ([[evidence:root/20261125063733-agent-live-https-smoke]]) |
+| 3. Zero unreasoned DIFFs in the latest receipts | **Met (2026-11-29):** 1,852/1,852 pin-2.39.5 options, 4,446/4,549 corpus lines SAME (0 unreasoned), `v1.7.0` 1:1 stock-Git oracle PASS, and `v1.0.0` release-symmetry gate PASS (`#46246049703`) |
+| 4. Required checks green on the `main` tip | **Met (2026-11-29):** `v1.0.0` GA live across all 6 channels with all required checks green on `main` |
+| 5. `docs/completion.md` matches the receipts | **Met (2026-11-29):** synced with zero-partial, Perf Rounds 1–2, and `v1.7.0` 1:1 CLI oracle receipts (PR #209) |
 
 Classes for Q14 onwards use the levels of [[sot:root/autonomous-operation]] §6 (A0 auto-merge, A1
 `needs-human`, A2 owner queue); earlier rows use A (agent) and O (owner). Plan statuses follow what

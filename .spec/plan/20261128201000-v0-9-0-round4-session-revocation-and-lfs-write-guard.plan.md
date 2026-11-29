@@ -1,7 +1,7 @@
 ---
 id: plan:root/20261128201000
 title: v0.9.0 Round 4 session revocation & LFS write guard delivery plan (K1–K2)
-status: active
+status: archived
 created: 2026-11-28T20:10:00Z
 updated: 2026-11-28T20:10:00Z
 tags: [plan, v0-9-0, round4]

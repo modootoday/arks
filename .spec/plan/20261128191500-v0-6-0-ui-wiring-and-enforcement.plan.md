@@ -1,7 +1,7 @@
 ---
 id: plan:root/20261128191500
 title: v0.6.0 UI wiring, archived enforcement, unified REST writes, and CLI color parity plan (D1–D6)
-status: active
+status: archived
 created: 2026-11-28T19:15:00Z
 updated: 2026-11-28T19:15:00Z
 tags: [plan, v0-6-0, ui-wiring, enforcement, cli-color]

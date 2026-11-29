@@ -1,0 +1,13 @@
+.git
+.github
+.spec
+.spec.local
+.agents
+.claude
+.cursor
+docs
+packaging
+target
+verify
+*.md
+!README.md

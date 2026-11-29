@@ -85,7 +85,7 @@ def build_metadata(version: str, readme_text: str) -> bytes:
         "Project-URL: Issues, https://github.com/modootoday/arks/issues",
         "License: Apache-2.0 OR MIT",
         "Keywords: git,vcs,cli,concurrency,arks",
-        "Classifier: Development Status :: 4 - Beta",
+        "Classifier: Development Status :: 5 - Production/Stable",
         "Classifier: Environment :: Console",
         "Classifier: Intended Audience :: Developers",
         "Classifier: License :: OSI Approved :: Apache Software License",

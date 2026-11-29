@@ -1,7 +1,7 @@
 ---
 id: plan:root/20261128070000
 title: External distribution and multi-registry OIDC publishing ladder (D1–D6)
-status: active
+status: archived
 created: 2026-11-28T07:00:00Z
 updated: 2026-11-28T07:00:00Z
 tags: [plan, release, distribution, oidc, github-pages, crates-io, pypi, npm, rubygems, d-ladder]
