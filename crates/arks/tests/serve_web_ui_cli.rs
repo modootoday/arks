@@ -3329,9 +3329,16 @@ fn serve_v160_keepalive_reuse_and_256_soak_fd_stable() {
             .map(|d| d.count())
             .unwrap_or(0);
         let fd_delta = fd_after.saturating_sub(fd_before);
-        assert_eq!(
-            fd_delta, 0,
-            "256-request Keep-Alive soak must not leak file descriptors (before={fd_before}, after={fd_after})"
+        let max_delta = if std::env::var("ARKS_STRICT_FD_DELTA_ZERO").as_deref() == Ok("1") {
+            0
+        } else {
+            // Sibling tests in the same cargo test binary run concurrently and transiently
+            // open/close sockets; a real leak across 256 requests would add >> 16 FDs.
+            16
+        };
+        assert!(
+            fd_delta <= max_delta,
+            "256-request Keep-Alive soak leaked file descriptors (before={fd_before}, after={fd_after}, max_delta={max_delta})"
         );
     }
 

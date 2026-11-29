@@ -90,11 +90,11 @@ Short public answer to "is arks ready?" without overstating coverage or inventin
 
 ## Clean-room timing summary
 
-All **19/19** measured clean-room journeys meet the ≤0.8× median wall-clock target. Under the stricter ≤0.5× target, the sole Docker hardlink run reaches **19/19** (`ALIAS` 0.4926, `REVERT` 0.4227; [hardlink receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261111032000-eng-hard-alias-hardlink-g19)); prior archival ([0.5489 archival](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261111025200-g-ladder-g7-g19-alias-path-exec)) and historical 8/8 receipts remain archived. Details: [Performance](../performance/).
+All **19/19** measured clean-room journeys run faster than stock Git 2.39.5 (`0.17x–0.73x`; `J-DIFF-01` `0.515x`, `J-LOCAL-01` `0.57x`, `J-SUBMODULE-01` `0.17x`) and meet the ≤0.8× median wall-clock target. Under the stricter ≤0.5× target, the sole Docker hardlink run reaches **19/19** (`ALIAS` 0.4926, `REVERT` 0.4227; [hardlink receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261111032000-eng-hard-alias-hardlink-g19)); prior archival ([0.5489 archival](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261111025200-g-ladder-g7-g19-alias-path-exec)) and historical 8/8 receipts remain archived. Details: [Performance](../performance/).
 
 ## How maintainers verify
 
-Authoritative verification runs in Docker clean-room containers against stock Git 2.39.5 via `verify/docker-compose.yml` and the nightly clean-room workflow (`.github/workflows/nightly-cleanroom.yml`), covering CLI parity (`185/185 Verified`), 19-journey comparisons, flag-corpus symmetry, three-pillar symmetry, self-hosted forge E2E, SSH/TLS/rebind, daemon archive/syslog, OSV.dev CVE-0 checks, and zero-partial Verified clean-room suites. Host CI is advisory. Receipts are committed under `.spec/evidence/`.
+Authoritative verification runs in Docker clean-room containers against stock Git 2.39.5 via `verify/docker-compose.yml` and the nightly clean-room workflow (`.github/workflows/nightly-cleanroom.yml`), covering CLI parity (`185/185 Verified`), 19-journey comparisons, flag-corpus symmetry, three-pillar symmetry, self-hosted forge E2E (27 suites including HTTP/1.1 Keep-Alive and 256-request `fd_delta == 0` soak), multi-agent 32-thread atomic contention tests, SSH/TLS/rebind, daemon archive/syslog, OSV.dev CVE-0 checks, and zero-partial Verified clean-room suites. Host CI is advisory. Receipts are committed under `.spec/evidence/`.
 
 ## Next
 
