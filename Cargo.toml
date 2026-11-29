@@ -87,7 +87,7 @@ ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 # OpenSSH's chacha20-poly1305@openssh.com transport uses two legacy-nonce
 # ChaCha20 keys plus a per-packet Poly1305 key (PROTOCOL.chacha20).
 chacha20 = { version = "0.9", default-features = false }
-poly1305 = { version = "0.8", default-features = false }
+poly1305 = { version = "0.9", default-features = false }
 subtle = { version = "2.6", default-features = false }
 base64 = "0.22"
 # Pure-Rust NaCl/libsodium crypto_box_seal (X25519 + BLAKE2b-192 + XSalsa20Poly1305) for Actions secrets (E2).
