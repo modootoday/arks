@@ -152,13 +152,13 @@ Full reference: [Workflows](docs/workflows.md) or run `arks --help`.
 
 ## Performance & Resilience (Evidence, Not Slogans)
 
-Clean-room Docker verification compared stock Git **2.39.5** to release `arks` on a 19-journey contention suite, complemented by cgroup-capped Docker overload and chaos stress runs (`--cpus=1.5`, `--memory=768m`, `--ulimit nofile=1024:1024`). Read timings and stress measurements as scoped receipts, not as blanket speed marketing:
+Clean-room Docker verification compared stock Git **2.39.5** to release `arks` on a 19-journey contention suite, complemented by cgroup-capped Docker overload, 10k-monorepo, endurance soak, and chaos stress runs (`--cpus=1.5`, `--memory=512m`, `--ulimit nofile=1024:1024`). Read timings and stress measurements as scoped receipts, not as blanket speed marketing:
 
 | Target | Result | Clean-Room / Stress Receipts |
 |--------|--------|------------------------------|
 | ≤0.8× median wall-clock across all 19 journeys | **19/19** | [Measurement `c1b0b24`](.spec/evidence/20261110003836-g19-remeasure-c1b0b24/) · [Baseline receipt](.spec/evidence/20261109090000-m17-exit-g19-measured-19/) |
 | Aggressive ≤0.5× median wall-clock | **19/19** (sole Docker hardlink run) | [19/19 receipt](.spec/evidence/20261111032000-eng-hard-alias-hardlink-g19/) · [Prior partial](.spec/evidence/20261111003444-u-ladder-partial-gap-close/) · [Archival 8/8](.spec/evidence/20261110142500-g19-remeasure-pf5-8of8/) |
-| Overload stress & chaos (Docker cgroup, Wave 1 hardened) | **4/4 suites PASS · 0 open findings** (100-agent worktree+lease **100%** / `72.2 c/s` vs shared Git **4%**; 5× cap `1,086/1,086` `503 Retry-After: 1` + **48/48** Slowloris `408`; 340-client Forge `0` lost updates; `SIGKILL`×3 `orphan_tmps=0` / `ENOSPC` / `RLIMIT_NOFILE=128` `EMFILE` recovery / `SIGHUP`×10 `5,916/5,916` 200) | [Wave 1 receipt](.spec/evidence/20261129154152-v1-2-0-wave1-f1-f4-hardened/) · [v1.2.0 baseline](.spec/evidence/20261129150802-v1-2-0-stress-overload-baseline/) · [Stress & resilience](docs/resilience.md) |
+| Overload, 10k monorepo, soak & chaos (Docker cgroup) | **6/6 suites PASS · 0 open findings** (100-agent worktree+lease **100%** / `71.0 c/s` vs shared Git **4%**; 5× cap `1,090/1,090` `503 Retry-After: 1` + **48/48** Slowloris `408`; 340-client Forge `0` lost updates; 10,002-file monorepo `< 64 MiB` RSS / `diff --stat` `0.91×` Git; `SIGKILL`×3 `orphan_tmps=0` / `ENOSPC` / `RLIMIT_NOFILE=128` `EMFILE` survival / `SIGHUP`×10 `5,623/5,623` 200; 5m mixed soak **46,898/46,898** 200, **`0.0 kB` RSS growth**, `p95: 1.52→1.18ms`, `fd_delta=0`) | [Final 6/6 receipt](.spec/evidence/20261129164822-v1-2-0-final-s1-s6-zero-findings/) · [v1.2.0 baseline](.spec/evidence/20261129150802-v1-2-0-stress-overload-baseline/) · [Stress & resilience](docs/resilience.md) |
 
 Charts and methodology: [Performance](docs/performance.md) and [Stress & resilience](docs/resilience.md). Prefer ratios over raw milliseconds across receipts. Host-only timings are advisory.
 
