@@ -456,3 +456,162 @@ fn upload_pack_include_tag_adds_tags_pointing_into_the_pack() {
     let with = upload_pack_result(&repo, &want_request(&commit, "ofs-delta include-tag")).unwrap();
     assert_eq!(pack_object_count(&with), 4, "plus the v1 tag object only");
 }
+
+#[test]
+fn transient_accept_error_classifies_emfile_and_aborted_without_exiting() {
+    use std::io::{Error, ErrorKind};
+
+    assert!(crate::serve::is_transient_accept_error(&Error::new(
+        ErrorKind::WouldBlock,
+        "would block"
+    )));
+    assert!(crate::serve::is_transient_accept_error(&Error::new(
+        ErrorKind::Interrupted,
+        "eintr"
+    )));
+    assert!(crate::serve::is_transient_accept_error(&Error::new(
+        ErrorKind::ConnectionAborted,
+        "aborted"
+    )));
+    assert!(crate::serve::is_transient_accept_error(&Error::new(
+        ErrorKind::ConnectionReset,
+        "reset"
+    )));
+    #[cfg(unix)]
+    {
+        // EMFILE (24) & ENFILE (23) must back off transiently instead of killing the server.
+        assert!(crate::serve::is_transient_accept_error(
+            &Error::from_raw_os_error(24)
+        ));
+        assert!(crate::serve::is_transient_accept_error(
+            &Error::from_raw_os_error(23)
+        ));
+        // EBADF (9) is fatal (closed listener) and must not be treated as transient.
+        assert!(!crate::serve::is_transient_accept_error(
+            &Error::from_raw_os_error(9)
+        ));
+    }
+    #[cfg(windows)]
+    {
+        assert!(crate::serve::is_transient_accept_error(
+            &Error::from_raw_os_error(10024)
+        ));
+        assert!(!crate::serve::is_transient_accept_error(
+            &Error::from_raw_os_error(10009)
+        ));
+    }
+}
+
+#[test]
+fn slowloris_header_dribble_evicted_with_408_request_timeout() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let dir = TempDir::new().unwrap();
+    let (git, _) = seed_bare(dir.path());
+    let opts = ServeHttpOptions {
+        header_timeout: Some(Duration::from_millis(600)),
+        ..ServeHttpOptions::default()
+    };
+    let (addr, stop, handle) = spawn_loopback_with_opts(git, opts).unwrap();
+
+    let mut sock = TcpStream::connect(addr).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    sock.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ")
+        .unwrap();
+    // Dribble bytes at 120ms intervals (each resetting a per-read timer) then await the 600ms
+    // cumulative header deadline without writing past peer close (avoids Windows TCP RST).
+    for _ in 0..3 {
+        thread::sleep(Duration::from_millis(120));
+        if sock.write_all(b"a").is_err() {
+            break;
+        }
+    }
+    let mut reply = Vec::new();
+    let _ = sock.read_to_end(&mut reply);
+    let reply_text = String::from_utf8_lossy(&reply);
+    assert!(
+        reply_text.starts_with("HTTP/1.1 408 Request Timeout"),
+        "expected HTTP 408 Request Timeout on Slowloris dribble, got: {reply_text:?}"
+    );
+    assert!(
+        reply_text.contains("Connection: close"),
+        "408 response must close connection: {reply_text:?}"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap().unwrap();
+}
+
+#[test]
+fn atomic_concurrency_slot_reservation_never_exceeds_limit() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Barrier};
+
+    let limit = 6usize;
+    let base = crate::serve::active_http_connections();
+    let cap = base + limit;
+    let barrier = Arc::new(Barrier::new(24));
+    let granted = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+
+    let mut handles = Vec::new();
+    for _ in 0..24 {
+        let b = barrier.clone();
+        let g = granted.clone();
+        let p = peak.clone();
+        handles.push(thread::spawn(move || {
+            b.wait();
+            if let Some(_guard) = crate::serve::try_reserve_http_slot_with_limit(cap) {
+                let cur = crate::serve::active_http_connections();
+                p.fetch_max(cur, Ordering::SeqCst);
+                g.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(80));
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert!(
+        granted.load(Ordering::SeqCst) <= limit,
+        "granted {} > limit {limit}",
+        granted.load(Ordering::SeqCst)
+    );
+    assert!(
+        peak.load(Ordering::SeqCst) <= cap,
+        "peak {} > cap {cap}",
+        peak.load(Ordering::SeqCst)
+    );
+}
+
+#[test]
+fn forgestore_startup_gc_sweeps_dead_pid_temps_only() {
+    let dir = TempDir::new().unwrap();
+    let forge_dir = dir.path().join("arks-forge");
+    std::fs::create_dir_all(&forge_dir).unwrap();
+
+    let canonical = forge_dir.join("store.json");
+    let dead1 = forge_dir.join(".store.json.999991.12.tmp");
+    let dead2 = forge_dir.join(".store.json.999992.34.tmp");
+    let live = forge_dir.join(".store.json.424242.7.tmp");
+    let unrelated = forge_dir.join("other.tmp");
+
+    std::fs::write(&canonical, b"{\"issues\":[]}").unwrap();
+    std::fs::write(&dead1, b"partial-1").unwrap();
+    std::fs::write(&dead2, b"partial-2").unwrap();
+    std::fs::write(&live, b"in-flight").unwrap();
+    std::fs::write(&unrelated, b"keep-me").unwrap();
+
+    let removed =
+        crate::web_ui::store::sweep_stale_temps_in_dir_with(&forge_dir, |pid, _| pid == 424_242);
+    assert_eq!(
+        removed, 2,
+        "must remove exactly the two dead-PID temp files"
+    );
+    assert!(canonical.exists(), "canonical store.json must stay intact");
+    assert!(!dead1.exists(), "dead1 temp file must be swept");
+    assert!(!dead2.exists(), "dead2 temp file must be swept");
+    assert!(live.exists(), "live PID temp file must NOT be removed");
+    assert!(unrelated.exists(), "unrelated file must NOT be removed");
+}

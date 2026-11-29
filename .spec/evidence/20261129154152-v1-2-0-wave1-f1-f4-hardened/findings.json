@@ -1,0 +1,15 @@
+{
+  "schema": "arks-stress-findings/v1",
+  "source_receipt": ".spec/evidence/20261129154152-v1-2-0-wave1-f1-f4-hardened/receipt.json",
+  "timestamp_utc": "2026-11-29T15:41:52Z",
+  "arks_version": "arks version 1.2.0",
+  "overall_pass": true,
+  "open_findings_count": 0,
+  "by_severity": {
+    "P0": 0,
+    "P1": 0,
+    "P2": 0,
+    "P3": 0
+  },
+  "findings": []
+}

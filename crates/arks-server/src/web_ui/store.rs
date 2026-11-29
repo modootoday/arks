@@ -451,6 +451,102 @@ pub(super) fn atomic_write_file(path: &Path, data: &[u8]) -> std::io::Result<()>
     }
 }
 
+/// Parse `<pid>` from a ForgeStore sibling temp filename `.store.json.<pid>.<seq>.tmp`.
+fn parse_store_temp_pid(file_name: &str) -> Option<u32> {
+    let rest = file_name.strip_prefix(".store.json.")?;
+    let stem = rest.strip_suffix(".tmp")?;
+    let (pid_str, seq_str) = stem.split_once('.')?;
+    let pid = pid_str.parse::<u32>().ok()?;
+    let _seq = seq_str.parse::<u64>().ok()?;
+    if pid == 0 { None } else { Some(pid) }
+}
+
+/// Best-effort liveness probe for another process ID without `unsafe` or subprocesses.
+/// Returns `true` when the PID appears alive or liveness cannot be safely disproved.
+fn is_other_pid_alive(pid: u32, path: &Path) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = path;
+        if Path::new("/proc/self").exists() {
+            return Path::new(&format!("/proc/{pid}")).exists();
+        }
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // On non-Linux hosts without `/proc`, treat only sufficiently old temp files (>60s)
+        // from another PID as definitely stale so concurrent processes cannot be disturbed.
+        match fs::metadata(path).and_then(|m| m.modified()) {
+            Ok(mtime) => mtime
+                .elapsed()
+                .map(|age| age < std::time::Duration::from_secs(60))
+                .unwrap_or(true),
+            Err(_) => true,
+        }
+    }
+}
+
+/// Sweep dead-PID `.store.json.<pid>.<seq>.tmp` files in `forge_dir` using a caller-supplied
+/// liveness predicate (returns number of removed stale files).
+pub(crate) fn sweep_stale_temps_in_dir_with<F>(forge_dir: &Path, mut is_alive: F) -> usize
+where
+    F: FnMut(u32, &Path) -> bool,
+{
+    let Ok(entries) = fs::read_dir(forge_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(pid) = parse_store_temp_pid(&name) else {
+            continue;
+        };
+        if !is_alive(pid, &path) && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Sweep stale dead-PID `.store.json.*.tmp` files for a single repository (or multi-repo root).
+pub(crate) fn sweep_stale_temps(git_dir: &Path, multi_repo_root: bool) -> usize {
+    let mut removed =
+        sweep_stale_temps_in_dir_with(&git_dir.join("arks-forge"), is_other_pid_alive);
+    if multi_repo_root {
+        if let Ok(entries) = fs::read_dir(git_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    removed +=
+                        sweep_stale_temps_in_dir_with(&p.join("arks-forge"), is_other_pid_alive);
+                }
+            }
+        }
+    }
+    removed
+}
+
+fn sweep_stale_temps_once(git_dir: &Path) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SWEPT: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let set = SWEPT.get_or_init(|| Mutex::new(HashSet::new()));
+    let forge_dir = git_dir.join("arks-forge");
+    let first_time = {
+        let mut g = set.lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(forge_dir.clone())
+    };
+    if first_time {
+        let _ = sweep_stale_temps_in_dir_with(&forge_dir, is_other_pid_alive);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     len: u64,
@@ -475,6 +571,7 @@ fn store_cache()
 
 impl ForgeStore {
     pub fn load(git_dir: &Path) -> Self {
+        sweep_stale_temps_once(git_dir);
         let path = store_path(git_dir);
         if let Some(stamp) = file_stamp(&path) {
             let cache = store_cache().read().unwrap_or_else(|e| e.into_inner());
@@ -491,6 +588,7 @@ impl ForgeStore {
 
     /// Acquire the per-repository mutex and load the store for an atomic transaction.
     pub fn lock_mut(git_dir: &Path) -> ForgeStoreTx {
+        sweep_stale_temps_once(git_dir);
         let guard = store_mutex(git_dir)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
