@@ -7,7 +7,7 @@ license = { text = "Apache-2.0 OR MIT" }
 requires-python = ">=3.8"
 keywords = ["git", "vcs", "cli", "concurrency", "arks"]
 classifiers = [
-  "Development Status :: 4 - Beta",
+  "Development Status :: 5 - Production/Stable",
   "Environment :: Console",
   "Intended Audience :: Developers",
   "License :: OSI Approved :: Apache Software License",

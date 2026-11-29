@@ -31,14 +31,23 @@ Compatibility with documented Git formats and commands comes first. Clean-room t
 Install the single `arks` binary (Linux, macOS, or Windows):
 
 ```bash
-# Linux / macOS
+# Linux / macOS (verifies SHA256SUMS automatically)
 curl -fsSL https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.sh | bash
 arks doctor
 ```
 
 ```powershell
-# Windows (PowerShell)
+# Windows (PowerShell; verifies SHA256SUMS automatically)
 irm https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.ps1 | iex
+```
+
+Or install from any of the four live package registries:
+
+```bash
+cargo install arks                      # crates.io (Rust 1.85+)
+pip install arks-cli                    # PyPI (or: uv tool install arks-cli)
+npm install -g @modootoday/arks         # npm (or: npx @modootoday/arks)
+gem install arks                        # RubyGems
 ```
 
 Or build from source (Rust edition 2024, MSRV **1.85+**):
