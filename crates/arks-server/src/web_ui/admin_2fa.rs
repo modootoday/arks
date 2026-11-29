@@ -15,7 +15,112 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 
-/// Record an audit event into `ForgeStore` and append to `arks-forge/audit.jsonl`.
+const AUDIT_GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn compute_audit_entry_hash(prev_hash: &str, entry: &AuditEntry) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(prev_hash.as_bytes());
+    hasher.update(b"|");
+    hasher.update(entry.id.to_string().as_bytes());
+    hasher.update(b"|");
+    hasher.update(entry.actor.as_bytes());
+    hasher.update(b"|");
+    hasher.update(entry.action.as_bytes());
+    hasher.update(b"|");
+    hasher.update(entry.target.as_bytes());
+    hasher.update(b"|");
+    hasher.update(entry.created_at.to_string().as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn last_audit_chain_hash(jsonl_path: &Path) -> String {
+    let Ok(raw) = fs::read_to_string(jsonl_path) else {
+        return AUDIT_GENESIS_HASH.to_string();
+    };
+    raw.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .and_then(|v| {
+            v.get("entry_hash")
+                .and_then(|h| h.as_str())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| AUDIT_GENESIS_HASH.to_string())
+}
+
+/// Verify the tamper-evident SHA-256 hash chain of `arks-forge/audit.jsonl`.
+pub fn verify_audit_chain(common_dir: &Path) -> Result<usize, String> {
+    let jsonl_path = common_dir.join("arks-forge").join("audit.jsonl");
+    let Ok(raw) = fs::read_to_string(&jsonl_path) else {
+        return Ok(0);
+    };
+    let mut expected_prev = AUDIT_GENESIS_HASH.to_string();
+    let mut count = 0usize;
+    for (idx, line) in raw.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_str(line)
+            .map_err(|e| format!("line {}: malformed JSON: {e}", idx + 1))?;
+        let entry: AuditEntry = serde_json::from_value(val.clone())
+            .map_err(|e| format!("line {}: invalid audit entry: {e}", idx + 1))?;
+        let prev = val
+            .get("prev_hash")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("line {}: missing prev_hash", idx + 1))?;
+        let hash = val
+            .get("entry_hash")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("line {}: missing entry_hash", idx + 1))?;
+        if prev != expected_prev {
+            return Err(format!(
+                "line {}: prev_hash mismatch (expected {expected_prev}, got {prev})",
+                idx + 1
+            ));
+        }
+        let recomputed = compute_audit_entry_hash(prev, &entry);
+        if hash != recomputed {
+            return Err(format!(
+                "line {}: entry_hash mismatch (tampered entry)",
+                idx + 1
+            ));
+        }
+        expected_prev = recomputed;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Handle `GET /admin/audit/verify` — verifies the SHA-256 hash chain of `audit.jsonl`.
+pub fn handle_verify_audit_chain(repo: &Repository) -> HttpResponse {
+    match verify_audit_chain(repo.common_dir()) {
+        Ok(entries) => HttpResponse {
+            status: 200,
+            content_type: "application/json; charset=utf-8".into(),
+            body: serde_json::json!({"valid": true, "entries": entries})
+                .to_string()
+                .into_bytes(),
+            www_authenticate: None,
+            extra_headers: vec![("X-Content-Type-Options".into(), "nosniff".into())],
+        },
+        Err(err) => HttpResponse {
+            status: 409,
+            content_type: "application/json; charset=utf-8".into(),
+            body: serde_json::json!({"valid": false, "error": err})
+                .to_string()
+                .into_bytes(),
+            www_authenticate: None,
+            extra_headers: vec![("X-Content-Type-Options".into(), "nosniff".into())],
+        },
+    }
+}
+
+/// Record an audit event into `ForgeStore` and append a hash-chained record to `arks-forge/audit.jsonl`.
 pub fn record_audit(common_dir: &Path, actor: &str, action: &str, target: &str) {
     use std::io::Write as _;
     let mut store = ForgeStore::load(common_dir);
@@ -29,13 +134,26 @@ pub fn record_audit(common_dir: &Path, actor: &str, action: &str, target: &str) 
     };
     let forge_dir = common_dir.join("arks-forge");
     let _ = fs::create_dir_all(&forge_dir);
-    if let Ok(line) = serde_json::to_string(&entry) {
+    let jsonl_path = forge_dir.join("audit.jsonl");
+    let prev_hash = last_audit_chain_hash(&jsonl_path);
+    let entry_hash = compute_audit_entry_hash(&prev_hash, &entry);
+    let chained = serde_json::json!({
+        "id": entry.id,
+        "actor": entry.actor,
+        "action": entry.action,
+        "target": entry.target,
+        "created_at": entry.created_at,
+        "prev_hash": prev_hash,
+        "entry_hash": entry_hash,
+    });
+    if let Ok(line) = serde_json::to_string(&chained) {
         if let Ok(mut f) = fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(forge_dir.join("audit.jsonl"))
+            .open(&jsonl_path)
         {
             let _ = writeln!(f, "{line}");
+            let _ = f.sync_all();
         }
     }
     store.audit_log.push(entry);

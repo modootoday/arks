@@ -865,6 +865,13 @@ fn handle_web_ui_inner(
             return Some(polish::render_action_log_partial(&repo, id_str));
         }
     }
+    if path == "/admin/audit/verify" {
+        let store_check = store::ForgeStore::load(repo.common_dir());
+        if let Err(denied) = auth_api::enforce_admin_rbac(&store_check, req) {
+            return Some(denied);
+        }
+        return Some(admin_2fa::handle_verify_audit_chain(&repo));
+    }
     if path == "/admin/audit.csv" || path == "/admin/audit.jsonl" {
         let store_check = store::ForgeStore::load(repo.common_dir());
         if let Err(denied) = auth_api::enforce_admin_rbac(&store_check, req) {

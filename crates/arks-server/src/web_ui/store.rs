@@ -367,6 +367,10 @@ impl ForgeStore {
     pub fn load(git_dir: &Path) -> Self {
         let lock = store_mutex(git_dir);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        Self::load_unlocked(git_dir)
+    }
+
+    fn load_unlocked(git_dir: &Path) -> Self {
         let path = store_path(git_dir);
         let Ok(raw) = fs::read_to_string(&path) else {
             return Self {
@@ -389,11 +393,10 @@ impl ForgeStore {
         s
     }
 
-    pub fn save(&self, git_dir: &Path) -> std::io::Result<()> {
+    fn save_unlocked(&self, git_dir: &Path) -> std::io::Result<()> {
+        use std::io::Write as _;
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
-        let lock = store_mutex(git_dir);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let path = store_path(git_dir);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -402,9 +405,28 @@ impl ForgeStore {
         let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
         let data = serde_json::to_vec_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(&tmp, data)?;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&data)?;
+        f.sync_all()?;
+        drop(f);
         fs::rename(&tmp, &path)?;
         Ok(())
+    }
+
+    /// Execute an atomic load-modify-save transaction under the per-repository mutex.
+    pub fn update<R>(git_dir: &Path, f: impl FnOnce(&mut Self) -> R) -> std::io::Result<R> {
+        let lock = store_mutex(git_dir);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = Self::load_unlocked(git_dir);
+        let out = f(&mut store);
+        store.save_unlocked(git_dir)?;
+        Ok(out)
+    }
+
+    pub fn save(&self, git_dir: &Path) -> std::io::Result<()> {
+        let lock = store_mutex(git_dir);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_unlocked(git_dir)
     }
 
     pub fn create_issue(

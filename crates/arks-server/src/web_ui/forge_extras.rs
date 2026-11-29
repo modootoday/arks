@@ -834,7 +834,7 @@ pub fn pr_approval_summary(store: &ForgeStore, branch: &str) -> (usize, usize) {
 /// Dispatch an HMAC-SHA256 signed webhook event to all active webhooks subscribed to `event` (or `*`),
 /// recording each delivery in `ForgeStore`.
 pub fn dispatch_webhook_event(common_dir: &std::path::Path, event: &str, payload_json: &str) {
-    let mut store = ForgeStore::load(common_dir);
+    let store = ForgeStore::load(common_dir);
     let targets: Vec<(u64, String, String)> = store
         .webhooks
         .iter()
@@ -847,6 +847,7 @@ pub fn dispatch_webhook_event(common_dir: &std::path::Path, event: &str, payload
         return;
     }
     let delivered_at = now_unix();
+    let mut recorded = Vec::new();
     for (wh_id, url, secret) in &targets {
         let sig = format!(
             "sha256={}",
@@ -854,44 +855,126 @@ pub fn dispatch_webhook_event(common_dir: &std::path::Path, event: &str, payload
         );
         // Real HTTP/HTTPS POST delivery with HMAC-SHA256 signature; records honest HTTP status (0 on network error).
         let status_code = deliver_webhook_ureq(url, event, &sig, payload_json);
-        let next_del_id = store
-            .webhook_deliveries
-            .iter()
-            .map(|d| d.id)
-            .max()
-            .unwrap_or(0)
-            + 1;
-        store.webhook_deliveries.push(WebhookDelivery {
-            id: next_del_id,
-            webhook_id: *wh_id,
-            event: event.to_string(),
-            status: status_code,
-            created_at: delivered_at,
-        });
+        recorded.push((*wh_id, status_code));
     }
-    let _ = store.save(common_dir);
+    let _ = ForgeStore::update(common_dir, |s| {
+        for (wh_id, status_code) in recorded {
+            let next_del_id = s.webhook_deliveries.iter().map(|d| d.id).max().unwrap_or(0) + 1;
+            s.webhook_deliveries.push(WebhookDelivery {
+                id: next_del_id,
+                webhook_id: wh_id,
+                event: event.to_string(),
+                status: status_code,
+                created_at: delivered_at,
+            });
+        }
+    });
+}
+
+/// Returns `true` when `url` targets a forbidden scheme or private/metadata IP range (SSRF guard).
+pub fn is_ssrf_blocked_url_strict(url: &str, allow_loopback: bool) -> bool {
+    let rest = if let Some(r) = url.strip_prefix("http://") {
+        r
+    } else if let Some(r) = url.strip_prefix("https://") {
+        r
+    } else {
+        return true;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    }
+    .trim()
+    .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "metadata.google.internal"
+        || host == "metadata"
+        || host.ends_with(".internal")
+    {
+        return true;
+    }
+    if host == "localhost" || host.ends_with(".localhost") {
+        return !allow_loopback;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return is_forbidden_ip(ip, allow_loopback);
+    }
+    false
+}
+
+fn is_forbidden_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                return !allow_loopback;
+            }
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return !allow_loopback;
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Default SSRF check honoring `ARKS_WEBHOOK_ALLOW_PRIVATE=1` and `ARKS_WEBHOOK_BLOCK_LOOPBACK=1`.
+pub fn is_ssrf_blocked_url(url: &str) -> bool {
+    if std::env::var("ARKS_WEBHOOK_ALLOW_PRIVATE").as_deref() == Ok("1") {
+        return false;
+    }
+    let allow_loopback = std::env::var("ARKS_WEBHOOK_BLOCK_LOOPBACK").as_deref() != Ok("1");
+    is_ssrf_blocked_url_strict(url, allow_loopback)
 }
 
 fn deliver_webhook_ureq(url: &str, event: &str, sig: &str, body: &str) -> u16 {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return 0;
+    if is_ssrf_blocked_url(url) {
+        return 403;
     }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(3))
         .timeout(std::time::Duration::from_secs(5))
         .build();
-    match agent
-        .post(url)
-        .set("Content-Type", "application/json")
-        .set("User-Agent", "arks-webhook/0.5")
-        .set("X-Arks-Event", event)
-        .set("X-Arks-Signature-256", sig)
-        .send_string(body)
-    {
-        Ok(resp) => resp.status(),
-        Err(ureq::Error::Status(code, _)) => code,
-        Err(_) => 0,
+    let backoffs_ms = [0u64, 50, 150];
+    let mut last_status = 0u16;
+    for (attempt, delay_ms) in backoffs_ms.iter().enumerate() {
+        if attempt > 0 && *delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(*delay_ms));
+        }
+        match agent
+            .post(url)
+            .set("Content-Type", "application/json")
+            .set("User-Agent", "arks-webhook/0.6")
+            .set("X-Arks-Event", event)
+            .set("X-Arks-Signature-256", sig)
+            .send_string(body)
+        {
+            Ok(resp) => return resp.status(),
+            Err(ureq::Error::Status(code, _)) => {
+                last_status = code;
+                if code < 500 {
+                    return code;
+                }
+            }
+            Err(_) => {
+                last_status = 0;
+            }
+        }
     }
+    last_status
 }
 
 #[cfg(test)]
@@ -906,5 +989,32 @@ mod tests {
             mac,
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+    }
+
+    #[test]
+    fn webhook_ssrf_guard_blocks_metadata_private_and_non_http_schemes() {
+        assert!(is_ssrf_blocked_url_strict(
+            "http://169.254.169.254/latest/meta-data/",
+            true
+        ));
+        assert!(is_ssrf_blocked_url_strict(
+            "http://metadata.google.internal/computeMetadata/v1/",
+            true
+        ));
+        assert!(is_ssrf_blocked_url_strict("http://10.0.0.5/hook", true));
+        assert!(is_ssrf_blocked_url_strict("http://172.16.0.1/hook", true));
+        assert!(is_ssrf_blocked_url_strict("http://192.168.1.10/hook", true));
+        assert!(is_ssrf_blocked_url_strict("http://[fc00::1]/hook", true));
+        assert!(is_ssrf_blocked_url_strict("http://[fe80::1]/hook", true));
+        assert!(is_ssrf_blocked_url_strict("file:///etc/passwd", true));
+        assert!(is_ssrf_blocked_url_strict(
+            "http://127.0.0.1:8080/hook",
+            false
+        ));
+        assert!(is_ssrf_blocked_url_strict("http://localhost/hook", false));
+        assert!(!is_ssrf_blocked_url_strict(
+            "https://hooks.example.com/arks",
+            false
+        ));
     }
 }

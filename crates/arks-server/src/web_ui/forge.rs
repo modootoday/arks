@@ -160,20 +160,23 @@ pub fn handle_create_issue(
         .filter(|s| !s.is_empty())
         .map(String::from);
 
-    let mut store = ForgeStore::load(repo.common_dir());
-    let id = store.create_issue(title.to_string(), body, author, labels, assignee);
-    if let Err(e) = store.save(repo.common_dir()) {
-        return render_page(
-            500,
-            ctx,
-            ActiveTab::Issues,
-            "Store error",
-            &format!(
-                "<div class=\"card\"><div class=\"card-body\">Failed to save issue: {}</div></div>",
-                html_escape(&e.to_string())
-            ),
-        );
-    }
+    let id = match ForgeStore::update(repo.common_dir(), |store| {
+        store.create_issue(title.to_string(), body, author, labels, assignee)
+    }) {
+        Ok(id) => id,
+        Err(e) => {
+            return render_page(
+                500,
+                ctx,
+                ActiveTab::Issues,
+                "Store error",
+                &format!(
+                    "<div class=\"card\"><div class=\"card-body\">Failed to save issue: {}</div></div>",
+                    html_escape(&e.to_string())
+                ),
+            );
+        }
+    };
     super::forge_extras::dispatch_webhook_event(
         repo.common_dir(),
         "issues",
