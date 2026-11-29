@@ -16,6 +16,7 @@ pub mod revset_cmd;
 pub mod sl;
 pub mod split_fold;
 pub mod undo_op;
+pub mod ws;
 
 use crate::cmd::shared::committer_signature;
 use crate::error::{CliError, CliResult};
@@ -48,7 +49,7 @@ pub fn current_at_op() -> Option<String> {
     lock.lock().ok().and_then(|g| g.clone())
 }
 
-/// Returns true for all Wave 2 Kinetic top-level verbs (native `arks` personality only).
+/// Returns true for all Kinetic top-level verbs (native `arks` personality only).
 pub fn is_kinetic_leaf(cmd: &str) -> bool {
     matches!(
         cmd,
@@ -68,6 +69,7 @@ pub fn is_kinetic_leaf(cmd: &str) -> bool {
             | "op"
             | "conflict"
             | "revset"
+            | "ws"
     )
 }
 
@@ -90,6 +92,7 @@ pub fn dispatch_kinetic(cmd: &str, args: &[String]) -> CliResult<()> {
         "op" => undo_op::cmd_op(args),
         "conflict" => conflict::cmd_conflict(args),
         "revset" => revset_cmd::cmd_revset(args),
+        "ws" => ws::cmd_ws(args),
         other => Err(CliError::Usage(format!(
             "unknown kinetic command `{other}`"
         ))),

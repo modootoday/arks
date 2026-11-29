@@ -1,0 +1,648 @@
+//! `arks ws spawn|exec|list|remove` and `arks clone --profile <name>`:
+//! 3-Tier Virtual Workspaces (Tier 1A In-Memory, Tier 1B CoW + Sparse Profiles,
+//! Tier 2 optional `arks-vfs`, Tier 3 Merkle `dirstate-v2`).
+//!
+//! OD-1: `arks ws spawn` enables Kinetic mode by default.
+
+use crate::cmd::kinetic::{
+    current_wc_oid, default_actor, default_signature, default_workspace_id, load_view_and_dag,
+    resolve_single_rev,
+};
+use crate::error::{CliError, CliResult};
+use crate::util::{open_repo, work_tree};
+use arks_kinetic::{
+    DirstateV2, InMemoryWorkspace, KineticStore, SparseProfile, WorkspaceRecord, WorkspaceTier,
+    WorkspaceView, list_workspace_records, load_workspace_record, materialize_sparse_cone,
+    remove_workspace_record, save_workspace_record, spawn_in_memory_workspace,
+};
+use arks_object::TreeMode;
+use arks_oid::Oid;
+use arks_repo::Repository;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+pub fn cmd_ws(args: &[String]) -> CliResult<()> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        println!(
+            "usage: arks ws <spawn|exec|list|remove|scan> [<args>]\n\n\
+             Subcommands:\n\
+               spawn <id> [--in-memory|--cow|--vfs] [--from <rev>] [--profile <name>] [--dir <path>] [--json]\n\
+               exec  <id> [--read <p> | --write <p> --content <s> | --delete <p> | --diff | --commit -m <msg>] [--json]\n\
+               list  [--json]\n\
+               remove <id> [--keep-files]\n\
+               scan  <id> [--dirty <dir1,dir2>] [--json]"
+        );
+        return Ok(());
+    };
+    let rest = &args[1..];
+    match sub {
+        "spawn" => cmd_ws_spawn(rest),
+        "exec" => cmd_ws_exec(rest),
+        "list" => cmd_ws_list(rest),
+        "remove" | "rm" => cmd_ws_remove(rest),
+        "scan" => cmd_ws_scan(rest),
+        other => Err(CliError::Usage(format!(
+            "unknown `arks ws` subcommand `{other}`"
+        ))),
+    }
+}
+
+fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
+    let mut ws_id: Option<String> = None;
+    let mut tier = WorkspaceTier::InMemory;
+    let mut from_expr: Option<String> = None;
+    let mut profile_name: Option<String> = None;
+    let mut dir_override: Option<PathBuf> = None;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--in-memory" | "--mem" => {
+                tier = WorkspaceTier::InMemory;
+                i += 1;
+            }
+            "--cow" => {
+                tier = WorkspaceTier::Cow;
+                i += 1;
+            }
+            "--vfs" => {
+                tier = WorkspaceTier::Vfs;
+                i += 1;
+            }
+            "--physical" => {
+                tier = WorkspaceTier::Physical;
+                i += 1;
+            }
+            "--from" if i + 1 < args.len() => {
+                from_expr = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--profile" if i + 1 < args.len() => {
+                profile_name = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--dir" if i + 1 < args.len() => {
+                dir_override = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            s if !s.starts_with('-') && ws_id.is_none() => {
+                ws_id = Some(s.to_string());
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let ws_id =
+        ws_id.ok_or_else(|| CliError::Usage("usage: arks ws spawn <workspace-id> ...".into()))?;
+    let started = Instant::now();
+
+    // OD-1: `arks ws spawn` defaults Kinetic mode ON!
+    let repo = open_repo()?;
+    let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
+    let _ = kstore.reconcile_external_git(&repo, default_workspace_id());
+    let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
+
+    let base_oid = if let Some(expr) = from_expr {
+        resolve_single_rev(&expr, &repo, &kstore, &dag, &view)?
+    } else if let Some(wc) = current_wc_oid(&view) {
+        wc
+    } else if let Ok(h) = repo.head_oid() {
+        h
+    } else {
+        return Err(CliError::Msg(
+            "cannot spawn workspace on an unborn repository without commits".into(),
+        ));
+    };
+
+    let (rec, files_materialized) = match tier {
+        WorkspaceTier::InMemory => {
+            let rec = spawn_in_memory_workspace(&repo, &ws_id, base_oid)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            (rec, 0usize)
+        }
+        WorkspaceTier::Cow | WorkspaceTier::Physical => {
+            let profile = match profile_name.as_deref() {
+                Some(pname) => Some(
+                    SparseProfile::load_resolved_from_tree(&repo, &base_oid, pname)
+                        .or_else(|_| {
+                            work_tree(&repo)
+                                .map_err(|e| {
+                                    arks_kinetic::KineticError::InvalidFormat(e.to_string())
+                                })
+                                .and_then(|wt| SparseProfile::load_resolved_from_dir(&wt, pname))
+                        })
+                        .map_err(|e| CliError::Msg(e.to_string()))?,
+                ),
+                None => None,
+            };
+
+            let target_dir = dir_override.unwrap_or_else(|| {
+                repo.common_dir()
+                    .join("arks/v2/workspaces")
+                    .join(format!("wt-{ws_id}"))
+            });
+            let cow_src = if tier == WorkspaceTier::Cow {
+                work_tree(&repo).ok().filter(|p| p.is_dir())
+            } else {
+                None
+            };
+            let written = materialize_sparse_cone(
+                &repo,
+                &base_oid,
+                &target_dir,
+                profile.as_ref(),
+                cow_src.as_deref(),
+                clone_cow_helper,
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+
+            // Initialize Merkle dirstate-v2 for fast O(changed) future scans!
+            if let Ok((ds, _)) = DirstateV2::build_full(&target_dir) {
+                let _ = ds.save(repo.common_dir(), &ws_id);
+            }
+
+            let rec = WorkspaceRecord {
+                workspace_id: ws_id.clone(),
+                tier,
+                base_commit_oid: base_oid.to_hex(),
+                current_commit_oid: base_oid.to_hex(),
+                profile: profile_name.clone(),
+                root_path: Some(target_dir.to_string_lossy().into_owned()),
+                created_at_ms: arks_kinetic::atomic::now_ms(),
+                in_memory: None,
+            };
+            save_workspace_record(repo.common_dir(), &rec)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            (rec, written)
+        }
+        WorkspaceTier::Vfs => {
+            #[cfg(feature = "vfs")]
+            let vfs_note = {
+                let caps = arks_vfs::probe_platform_vfs_capabilities();
+                let _ = caps;
+                true
+            };
+            #[cfg(not(feature = "vfs"))]
+            let vfs_note = false;
+            let _ = vfs_note;
+
+            // Virtual lazy projection backed by InMemoryWorkspace overlay (zero upfront checkout!).
+            let mem = InMemoryWorkspace::spawn(&repo, &ws_id, base_oid)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            let rec = WorkspaceRecord {
+                workspace_id: ws_id.clone(),
+                tier: WorkspaceTier::Vfs,
+                base_commit_oid: base_oid.to_hex(),
+                current_commit_oid: base_oid.to_hex(),
+                profile: profile_name.clone(),
+                root_path: dir_override.map(|p| p.to_string_lossy().into_owned()),
+                created_at_ms: arks_kinetic::atomic::now_ms(),
+                in_memory: Some(mem),
+            };
+            save_workspace_record(repo.common_dir(), &rec)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            (rec, 0usize)
+        }
+    };
+
+    let base_env = kstore
+        .get_or_synth_envelope(&repo, &base_oid)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    view.workspaces.insert(
+        ws_id.clone(),
+        WorkspaceView {
+            workspace_id: ws_id.clone(),
+            commit_oid: base_oid.to_hex(),
+            change_uid: Some(base_env.change_uid.to_base32()),
+        },
+    );
+    kstore
+        .journal()
+        .commit_op(
+            heads,
+            &view,
+            default_actor(),
+            &ws_id,
+            vec!["arks".into(), "ws".into(), "spawn".into(), ws_id.clone()],
+            format!("spawn {:?} workspace `{ws_id}`", rec.tier),
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    let elapsed_us = started.elapsed().as_micros();
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "workspace_id": rec.workspace_id,
+                "tier": rec.tier,
+                "base_commit_oid": rec.base_commit_oid,
+                "profile": rec.profile,
+                "root_path": rec.root_path,
+                "files_materialized": files_materialized,
+                "spawn_us": elapsed_us,
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Spawned {:?} workspace `{}` at {} (files={}, {} us)",
+            rec.tier,
+            rec.workspace_id,
+            &rec.base_commit_oid[..8],
+            files_materialized,
+            elapsed_us
+        );
+    }
+    Ok(())
+}
+
+fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
+    let Some(ws_id) = args.first().cloned() else {
+        return Err(CliError::Usage(
+            "usage: arks ws exec <id> [--read <p> | --write <p> --content <s> | --delete <p> | --diff | --commit -m <msg>]"
+                .into(),
+        ));
+    };
+    let rest = &args[1..];
+    let mut read_path: Option<String> = None;
+    let mut write_path: Option<String> = None;
+    let mut content: Option<String> = None;
+    let mut delete_path: Option<String> = None;
+    let mut show_diff = false;
+    let mut do_commit = false;
+    let mut commit_msg = String::from("ws: workspace commit\n");
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--read" if i + 1 < rest.len() => {
+                read_path = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            "--write" if i + 1 < rest.len() => {
+                write_path = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            "--content" if i + 1 < rest.len() => {
+                content = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            "--delete" if i + 1 < rest.len() => {
+                delete_path = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            "--diff" => {
+                show_diff = true;
+                i += 1;
+            }
+            "--commit" => {
+                do_commit = true;
+                i += 1;
+            }
+            "-m" | "--message" if i + 1 < rest.len() => {
+                commit_msg = format!("{}\n", rest[i + 1].trim_end_matches('\n'));
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let mut repo = open_repo()?;
+    let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
+    let mut rec = load_workspace_record(repo.common_dir(), &ws_id)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    let mut mem = match rec.in_memory.take() {
+        Some(m) => m,
+        None => {
+            let base = Oid::from_hex(&rec.current_commit_oid)?;
+            InMemoryWorkspace::spawn(&repo, &ws_id, base)
+                .map_err(|e| CliError::Msg(e.to_string()))?
+        }
+    };
+
+    if let Some(p) = read_path {
+        let data = mem
+            .read_file(&repo, &p)
+            .map_err(|e| CliError::Msg(e.to_string()))?
+            .ok_or_else(|| CliError::Msg(format!("path `{p}` not found in workspace `{ws_id}`")))?;
+        if json_out {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "workspace_id": ws_id,
+                    "path": p,
+                    "content": String::from_utf8_lossy(&data),
+                })
+            );
+        } else {
+            print!("{}", String::from_utf8_lossy(&data));
+        }
+        rec.in_memory = Some(mem);
+        save_workspace_record(repo.common_dir(), &rec).map_err(|e| CliError::Msg(e.to_string()))?;
+        return Ok(());
+    }
+
+    if let Some(p) = write_path {
+        let body = content.unwrap_or_default();
+        mem.write_file(&p, body.as_bytes().to_vec(), TreeMode::File)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        if let Some(ref root) = rec.root_path {
+            let full = Path::new(root).join(&p);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&full, body.as_bytes())?;
+        }
+    }
+    if let Some(p) = delete_path {
+        mem.delete_file(&p)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        if let Some(ref root) = rec.root_path {
+            let _ = fs::remove_file(Path::new(root).join(&p));
+        }
+    }
+
+    if show_diff {
+        let entries = mem.diff_entries();
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&entries).map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else {
+            for e in &entries {
+                println!("{} {} ({} bytes)", e.status, e.path, e.bytes);
+            }
+        }
+    }
+
+    if do_commit {
+        let sig = default_signature(&repo);
+        let actor = default_actor();
+        let (new_oid, env) = mem
+            .commit_to_store(&mut repo, &kstore, sig, &actor, commit_msg, None)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        rec.current_commit_oid = new_oid.to_hex();
+        rec.in_memory = Some(mem);
+        save_workspace_record(repo.common_dir(), &rec).map_err(|e| CliError::Msg(e.to_string()))?;
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "workspace_id": ws_id,
+                    "commit_oid": new_oid.to_hex(),
+                    "change_uid": env.change_uid.to_base32(),
+                }))
+                .map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else {
+            println!(
+                "Committed workspace `{ws_id}` -> k-{} ({})",
+                &env.change_uid.to_base32()[..8],
+                &new_oid.to_hex()[..8]
+            );
+        }
+        return Ok(());
+    }
+
+    rec.in_memory = Some(mem);
+    save_workspace_record(repo.common_dir(), &rec).map_err(|e| CliError::Msg(e.to_string()))?;
+    if !show_diff {
+        println!("Updated workspace `{ws_id}`");
+    }
+    Ok(())
+}
+
+fn cmd_ws_list(args: &[String]) -> CliResult<()> {
+    let json_out = args.iter().any(|a| a == "--json");
+    let repo = open_repo()?;
+    let list =
+        list_workspace_records(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
+    if json_out {
+        let compact: Vec<_> = list
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "workspace_id": r.workspace_id,
+                    "tier": r.tier,
+                    "current_commit_oid": r.current_commit_oid,
+                    "profile": r.profile,
+                    "root_path": r.root_path,
+                    "dirty_overlay_paths": r.in_memory.as_ref().map(|m| m.overlay.len()).unwrap_or(0),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&compact).map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else if list.is_empty() {
+        println!("No additional Kinetic workspaces registered.");
+    } else {
+        for r in list {
+            println!(
+                "{}\ttier={:?}\thead={}\tprofile={}",
+                r.workspace_id,
+                r.tier,
+                &r.current_commit_oid[..8.min(r.current_commit_oid.len())],
+                r.profile.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
+    let keep_files = args.iter().any(|a| a == "--keep-files");
+    let Some(ws_id) = args.iter().find(|a| !a.starts_with('-')).cloned() else {
+        return Err(CliError::Usage("usage: arks ws remove <id>".into()));
+    };
+    let repo = open_repo()?;
+    remove_workspace_record(repo.common_dir(), &ws_id, !keep_files)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    if let Ok(kstore) = KineticStore::open(repo.common_dir()) {
+        if let Ok((heads, mut view)) = kstore.journal().current_view() {
+            if view.workspaces.remove(&ws_id).is_some() {
+                let _ = kstore.journal().commit_op(
+                    heads,
+                    &view,
+                    default_actor(),
+                    default_workspace_id(),
+                    vec!["arks".into(), "ws".into(), "remove".into(), ws_id.clone()],
+                    format!("remove workspace `{ws_id}`"),
+                );
+            }
+        }
+    }
+    println!("Removed workspace `{ws_id}`");
+    Ok(())
+}
+
+fn cmd_ws_scan(args: &[String]) -> CliResult<()> {
+    let json_out = args.iter().any(|a| a == "--json");
+    let mut ws_id = String::from("default");
+    let mut dirty_hints: Option<Vec<String>> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dirty" if i + 1 < args.len() => {
+                dirty_hints = Some(
+                    args[i + 1]
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .collect(),
+                );
+                i += 2;
+            }
+            "--json" => i += 1,
+            s if !s.starts_with('-') => {
+                ws_id = s.to_string();
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let repo = open_repo()?;
+    let target_dir =
+        if ws_id == "default" {
+            work_tree(&repo)?
+        } else {
+            let rec = load_workspace_record(repo.common_dir(), &ws_id)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            PathBuf::from(rec.root_path.ok_or_else(|| {
+                CliError::Msg(format!("workspace `{ws_id}` is headless in-memory"))
+            })?)
+        };
+
+    let (mut ds, mut report) = match DirstateV2::load(repo.common_dir(), &ws_id)
+        .map_err(|e| CliError::Msg(e.to_string()))?
+    {
+        Some(existing) => (existing, arks_kinetic::DirstateScanReport::default()),
+        None => DirstateV2::build_full(&target_dir).map_err(|e| CliError::Msg(e.to_string()))?,
+    };
+    if report.dirs_inspected == 0 {
+        report = ds
+            .scan_incremental(&target_dir, dirty_hints.as_deref())
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+    }
+    ds.save(repo.common_dir(), &ws_id)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "dirstate-v2 scan `{ws_id}`: +{} ~{} -{} (dirs_inspected={}, files_hashed={})",
+            report.added.len(),
+            report.modified.len(),
+            report.deleted.len(),
+            report.dirs_inspected,
+            report.files_hashed
+        );
+    }
+    Ok(())
+}
+
+/// `arks clone --profile <name> <url> [<dir>]`: clones repository, enables Kinetic mode,
+/// and materializes only the versioned `.arks/profiles/<name>.toml` sparse cone!
+pub fn cmd_clone_with_profile(args: &[String]) -> CliResult<()> {
+    let mut profile_name: Option<String> = None;
+    let mut pass_args: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--profile" && i + 1 < args.len() {
+            profile_name = Some(args[i + 1].clone());
+            i += 2;
+        } else if let Some(val) = args[i].strip_prefix("--profile=") {
+            profile_name = Some(val.to_string());
+            i += 1;
+        } else {
+            pass_args.push(args[i].clone());
+            i += 1;
+        }
+    }
+    let profile_name =
+        profile_name.ok_or_else(|| CliError::Usage("missing --profile <name>".into()))?;
+
+    // Clone with `--no-checkout` first so we materialize ONLY the sparse profile cone!
+    let mut clone_args = vec!["--no-checkout".to_string()];
+    clone_args.extend(pass_args.iter().cloned());
+    crate::cmd::clone::cmd_clone(&clone_args)?;
+
+    // Resolve cloned destination directory from positional args (url, [dir]).
+    let pos: Vec<&String> = pass_args.iter().filter(|a| !a.starts_with('-')).collect();
+    let dest = if pos.len() >= 2 {
+        PathBuf::from(pos[1])
+    } else if let Some(url) = pos.first() {
+        let base = url
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("repo")
+            .trim_end_matches(".git");
+        PathBuf::from(base)
+    } else {
+        return Err(CliError::Usage("missing repository URL".into()));
+    };
+
+    let git_dir = dest.join(".git");
+    let repo = Repository::open(&git_dir)?;
+    let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
+    let head_oid = repo.head_oid()?;
+    let profile = SparseProfile::load_resolved_from_tree(&repo, &head_oid, &profile_name)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let written = materialize_sparse_cone(
+        &repo,
+        &head_oid,
+        &dest,
+        Some(&profile),
+        None,
+        clone_cow_helper,
+    )
+    .map_err(|e| CliError::Msg(e.to_string()))?;
+    let _ = kstore.reconcile_external_git(&repo, default_workspace_id());
+    let rec = WorkspaceRecord {
+        workspace_id: default_workspace_id().to_string(),
+        tier: WorkspaceTier::Physical,
+        base_commit_oid: head_oid.to_hex(),
+        current_commit_oid: head_oid.to_hex(),
+        profile: Some(profile_name.clone()),
+        root_path: Some(dest.to_string_lossy().into_owned()),
+        created_at_ms: arks_kinetic::atomic::now_ms(),
+        in_memory: None,
+    };
+    save_workspace_record(repo.common_dir(), &rec).map_err(|e| CliError::Msg(e.to_string()))?;
+    println!(
+        "Cloned with sparse profile `{profile_name}` ({written} file(s) materialized in {})",
+        dest.display()
+    );
+    Ok(())
+}
+
+fn clone_cow_helper(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(feature = "vfs")]
+    {
+        arks_vfs::clone_file_cow(src, dst).map(|_| ())
+    }
+    #[cfg(not(feature = "vfs"))]
+    {
+        fs::copy(src, dst).map(|_| ())
+    }
+}
