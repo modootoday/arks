@@ -16,6 +16,7 @@ members = [
     "crates/arks-pack",
     "crates/arks-remote",
     "crates/arks-lease",
+    "crates/arks-vfs",
     "crates/arks-server",
     "crates/arks-hub",
     "crates/arks-agent",
@@ -39,6 +40,7 @@ default-members = [
     "crates/arks-pack",
     "crates/arks-remote",
     "crates/arks-lease",
+    "crates/arks-vfs",
     "crates/arks-server",
     "crates/arks-hub",
     "crates/arks-agent",
@@ -72,6 +74,7 @@ arks-protocol = { version = "1.2.0", path = "crates/arks-protocol" }
 arks-pack = { version = "1.2.0", path = "crates/arks-pack" }
 arks-remote = { version = "1.2.0", path = "crates/arks-remote" }
 arks-lease = { version = "1.2.0", path = "crates/arks-lease" }
+arks-vfs = { version = "1.2.0", path = "crates/arks-vfs" }
 arks-server = { version = "1.2.0", path = "crates/arks-server" }
 arks-hub = { version = "1.2.0", path = "crates/arks-hub" }
 arks-agent = { version = "1.2.0", path = "crates/arks-agent" }

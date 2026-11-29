@@ -33,6 +33,7 @@ dependencies = [
  "arks-revset",
  "arks-server",
  "arks-store",
+ "arks-vfs",
  "base64",
  "libc",
  "rcgen",
@@ -285,6 +286,22 @@ dependencies = [
  "arks-object",
  "arks-oid",
  "arks-pack",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "arks-vfs"
+version = "1.2.0"
+dependencies = [
+ "arks-hash",
+ "arks-kinetic",
+ "arks-object",
+ "arks-oid",
+ "arks-repo",
+ "arks-store",
+ "libc",
+ "serde",
  "tempfile",
  "thiserror",
 ]
