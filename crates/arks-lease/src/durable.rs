@@ -22,17 +22,37 @@ fn unique_tmp_path(target: &Path) -> PathBuf {
 
 fn atomic_rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
     let mut last_err = None;
-    for attempt in 0..8u32 {
+    for attempt in 0..16u32 {
         match fs::rename(src, dst) {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 7 => {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 15 => {
                 last_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(5 * u64::from(attempt + 1)));
+                std::thread::sleep(std::time::Duration::from_millis(
+                    5 * u64::from((attempt + 1).min(10)),
+                ));
             }
             Err(e) => return Err(e),
         }
     }
     Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+fn read_file_with_retry(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let mut last_err = None;
+    for attempt in 0..16u32 {
+        match fs::read(path) {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 15 => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(
+                    5 * u64::from((attempt + 1).min(10)),
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("read failed")))
 }
 
 /// Relative durable path (stock Git ignores unknown `.git` subtrees).
@@ -71,11 +91,12 @@ impl DurableLeaseStore {
 
     /// Load from disk (missing file = empty table).
     pub fn reload(&mut self) -> Result<(), LeaseError> {
-        if !self.path.exists() {
+        let Some(bytes) =
+            read_file_with_retry(&self.path).map_err(|e| LeaseError::Io(e.to_string()))?
+        else {
             self.manager = LeaseManager::new();
             return Ok(());
-        }
-        let bytes = fs::read(&self.path).map_err(|e| LeaseError::Io(e.to_string()))?;
+        };
         if bytes.is_empty() {
             self.manager = LeaseManager::new();
             return Ok(());
