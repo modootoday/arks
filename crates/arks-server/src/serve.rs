@@ -343,9 +343,10 @@ fn send_fast_503(stream: &mut TcpStream) {
         extra_headers: vec![("Retry-After".into(), "1".into())],
     };
     let _ = write_http_response(stream, &resp);
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
-fn send_fast_408<S: Write>(stream: &mut S) {
+fn send_fast_408<S: HttpStream>(stream: &mut S) {
     let resp = HttpResponse {
         status: 408,
         content_type: "text/plain; charset=utf-8".into(),
@@ -354,6 +355,7 @@ fn send_fast_408<S: Write>(stream: &mut S) {
         extra_headers: Vec::new(),
     };
     let _ = write_http_response(stream, &resp);
+    stream.shutdown_write();
 }
 
 /// Atomically reserve a concurrency slot and dispatch a worker thread (fail-closed on saturation
@@ -387,17 +389,24 @@ const KEEP_ALIVE_IDLE_SECS: u64 = 5;
 
 trait HttpStream: Read + Write {
     fn set_stream_read_timeout(&mut self, timeout: Duration);
+    fn shutdown_write(&mut self);
 }
 
 impl HttpStream for TcpStream {
     fn set_stream_read_timeout(&mut self, timeout: Duration) {
         let _ = self.set_read_timeout(Some(timeout));
     }
+    fn shutdown_write(&mut self) {
+        let _ = self.shutdown(std::net::Shutdown::Write);
+    }
 }
 
 impl HttpStream for rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
     fn set_stream_read_timeout(&mut self, timeout: Duration) {
         let _ = self.sock.set_read_timeout(Some(timeout));
+    }
+    fn shutdown_write(&mut self) {
+        let _ = self.sock.shutdown(std::net::Shutdown::Write);
     }
 }
 

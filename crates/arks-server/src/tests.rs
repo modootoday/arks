@@ -519,9 +519,10 @@ fn slowloris_header_dribble_evicted_with_408_request_timeout() {
     sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     sock.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ")
         .unwrap();
-    // Dribble 1 byte every 150ms (well below the 30s socket timeout) past the 600ms cumulative cap.
-    for _ in 0..8 {
-        thread::sleep(Duration::from_millis(150));
+    // Dribble bytes at 120ms intervals (each resetting a per-read timer) then await the 600ms
+    // cumulative header deadline without writing past peer close (avoids Windows TCP RST).
+    for _ in 0..3 {
+        thread::sleep(Duration::from_millis(120));
         if sock.write_all(b"a").is_err() {
             break;
         }
