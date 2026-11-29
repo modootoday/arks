@@ -54,7 +54,16 @@ Without installing:
 cargo run -p arks -- --help
 ```
 
-Registry packages (`crates.io`, `PyPI`, `npm`, `RubyGems`) are packaged and dry-run verified; see [Release channels](../release/) for live registry activation status.
+Or install from any live package registry (`crates.io`, `PyPI`, `npm`, or `RubyGems`):
+
+```bash
+cargo install arks
+# or: pip install arks-cli
+# or: npm install -g @modootoday/arks
+# or: gem install arks
+```
+
+For full multi-registry instructions, shell completions (`arks completion --install`), PATH shims (`arks shim install`), and `arks doctor --fix`, see [Install & setup](../install/). For release channel details, see [Release channels](../release/).
 
 ## First repository
 

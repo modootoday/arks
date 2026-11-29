@@ -23,7 +23,7 @@ You do **not** need forge client features for everyday Git work (`git`→`arks`)
 - Internal library crate may still be named `arks-hub`; users type **`arks pr …`**, **`arks issue …`**, **`arks auth …`**, …
 - Command names track common **`gh`** muscle memory (`arks pr merge` ↔ `gh pr merge` for mapped commands)
 - Talks to the host with a **native HTTPS API client** — it does **not** run `gh` or `git` underneath
-- **Client only** for the product story (no web UI in v1). Local forge **server** belongs under `arks serve`
+- **CLI client surface** (talks to `arks serve` or compatible forge APIs); the local forge server and embedded SSR Web UI live under `arks serve` ([Self-host](../self-host/))
 
 ## Alias sketch
 
@@ -88,7 +88,7 @@ Surveyed against `gh` help; phases live in Specfold. **v1-shaped** flat groups i
 
 Notes: a forge gist is a file map without git history, so `arks gist clone` writes the files into a directory and prints an `arks init` recipe (it never runs `git`). `gist edit` and `discussion comment` take a file or flag value instead of opening an editor. SSH and OpenPGP keys are checked for a well-formed public key (fingerprints follow OpenSSH and RFC 9580); private key material is refused, and OpenPGP key expiry is not evaluated. Projects have no teams or iteration fields. `arks repo autolink` / `arks repo deploy-key` reach the forge directly; on the Git side `arks repo` only owns `info` / `structure`. These leaves are tested on the host against a local forge (**Partial**, host-advisory) — no Docker receipt yet.
 
-arks is an independent forge, not a port of GitHub. `gh` supplies command names only. GitHub-platform-only services are **out of scope** and refuse with exit 2: Actions (`run`, `workflow`, `cache`, `secret`, `variable`), `attestation`, `codespace`, and `release verify` / `release verify-asset`. Rulesets (`ruleset` / `rs`), `repo gitignore` / `repo license` and `pr checks` are implemented as arks-owned forge features (see above). Decision record: [ADR 20261119230000](https://github.com/modootoday/arks/blob/main/.spec/adr/20261119230000-arks-forge-independent-compatible-subset.adr.md).
+arks is an independent forge, not a port of GitHub. `gh` supplies command names only. Actions CLI leaves (`workflow`, `run`, `cache`, `variable`, `secret`, with pure-Rust NaCl `crypto_box_seal` secret encryption) and Rulesets (`ruleset` / `rs`), `repo gitignore` / `repo license`, and `pr checks` are implemented. GitHub-platform-only services remain **out of scope** and refuse with exit 2: `attestation`, `codespace`, `copilot`, `extension`, and `release verify` / `release verify-asset`. Decision record: [ADR 20261119230000](https://github.com/modootoday/arks/blob/main/.spec/adr/20261119230000-arks-forge-independent-compatible-subset.adr.md).
 
 Normative matrix: [arks hub gh command matrix](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-hub-gh-command-matrix.sot.md) · [CSV](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-hub-gh-command-matrix.csv) (logical pillar; argv is flat).
 
