@@ -568,8 +568,8 @@ fn render_dashboard(root: &Path, host: &str, req: &HttpRequest) -> HttpResponse 
         rows.push_str(&format!(
             "<tr><td><a href=\"/{}/\"><strong>{}</strong></a>{vis_badge}\
              <div class=\"muted\">{}</div></td>\
-             <td class=\"mono\" style=\"font-size:12px\"><code>arks clone {}</code></td>\
-             <td style=\"text-align:right\"><a class=\"btn\" href=\"/{}/\">Open</a></td></tr>",
+             <td class=\"mono mr-clone-cell\"><code>arks clone {}</code></td>\
+             <td class=\"mr-action-cell\"><a class=\"btn\" href=\"/{}/\">Open</a></td></tr>",
             html_escape(name),
             html_escape(name),
             html_escape(desc),
@@ -587,31 +587,31 @@ fn render_dashboard(root: &Path, host: &str, req: &HttpRequest) -> HttpResponse 
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
          <title>arks Multi-Repo Forge</title>\
          <link rel=\"stylesheet\" href=\"/style.css\"></head><body>\
-         <header style=\"border-bottom:1px solid var(--border);padding:12px 16px\">\
-           <div style=\"max-width:960px;margin:0 auto;display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap\">\
-             <div style=\"display:flex;gap:12px;align-items:center\">\
+         <header class=\"mr-header\">\
+           <div class=\"mr-header-inner\">\
+             <div class=\"mr-brand\">\
                <a href=\"/\"><strong>arks Multi-Repo Forge</strong></a>\
                <span class=\"badge badge-green\">{visible_count} repos</span>\
                <a class=\"muted\" href=\"/search\">Search</a>\
                <a class=\"muted\" href=\"/healthz\">Health</a>\
              </div>\
-             <form method=\"get\" action=\"/search\" style=\"display:flex;gap:6px;align-items:center\">\
+             <form class=\"mr-search-form\" method=\"get\" action=\"/search\">\
                <input class=\"input\" type=\"search\" name=\"q\" placeholder=\"Search across repos...\" />\
                <button class=\"btn\" type=\"submit\">Search</button>\
              </form>\
-             <div style=\"display:flex;gap:8px;align-items:center\">\
+             <div class=\"mr-auth-actions\">\
                <a class=\"btn\" href=\"/login\">Sign in</a>\
                <a class=\"btn\" href=\"/register\">Register</a>\
              </div>\
            </div>\
          </header>\
-         <main style=\"max-width:960px;margin:24px auto;padding:0 16px\">\
+         <main class=\"mr-main\">\
            <div class=\"card\"><div class=\"card-header\"><strong>Repositories</strong></div>\
            <table class=\"tree-table\">{rows}</table></div>\
-           <div class=\"card\" style=\"margin-top:16px\"><div class=\"card-header\"><strong>New Repository</strong></div>\
-           <form class=\"card-body\" method=\"post\" action=\"/new-repo\" style=\"display:flex;gap:8px;flex-wrap:wrap\">\
+           <div class=\"card\"><div class=\"card-header\"><strong>New Repository</strong></div>\
+           <form class=\"card-body mr-new-repo-form\" method=\"post\" action=\"/new-repo\">\
              <input class=\"input\" type=\"text\" name=\"name\" placeholder=\"Repository name (e.g. backend)\" required />\
-             <input class=\"input\" type=\"text\" name=\"description\" placeholder=\"Description (optional)\" style=\"flex:2\" />\
+             <input class=\"input mr-new-repo-desc\" type=\"text\" name=\"description\" placeholder=\"Description (optional)\" />\
              <button class=\"btn btn-primary\" type=\"submit\">Create Repository</button>\
            </form></div>\
          </main></body></html>"
@@ -687,9 +687,9 @@ fn render_root_auth_form(title: &str, action: &str) -> HttpResponse {
         "<!doctype html><html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
          <title>{title} — arks</title><link rel=\"stylesheet\" href=\"/style.css\"></head><body>\
-         <main style=\"max-width:460px;margin:40px auto;padding:0 16px\">\
+         <main class=\"mr-auth-main\">\
            <div class=\"card\"><div class=\"card-header\"><strong>{title}</strong></div>\
-           <form class=\"card-body\" method=\"post\" action=\"{action}\" style=\"display:flex;flex-direction:column;gap:10px\">\
+           <form class=\"card-body mr-auth-form\" method=\"post\" action=\"{action}\">\
              <input class=\"input\" type=\"text\" name=\"username\" placeholder=\"Username\" required />\
              <input class=\"input\" type=\"password\" name=\"password\" placeholder=\"Password\" required />\
              {totp_input}\
@@ -769,9 +769,9 @@ fn render_cross_repo_search(root: &Path, query: &str, req: &HttpRequest) -> Http
     let html = format!(
         "<!doctype html><html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\">\
          <title>Global Search — arks</title><link rel=\"stylesheet\" href=\"/style.css\"></head><body>\
-         <main style=\"max-width:960px;margin:24px auto;padding:0 16px\">\
+         <main class=\"mr-main\">\
            <h1>Global Cross-Repo Search <span class=\"badge badge-green\">{hits} hits</span></h1>\
-           <form method=\"get\" action=\"/search\" style=\"display:flex;gap:8px;margin-bottom:16px\">\
+           <form class=\"mr-search-bar\" method=\"get\" action=\"/search\">\
              <input class=\"input\" type=\"text\" name=\"q\" value=\"{}\" placeholder=\"Search files &amp; issues across all repos...\" />\
              <button class=\"btn btn-primary\" type=\"submit\">Search</button>\
            </form>\
