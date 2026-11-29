@@ -220,7 +220,7 @@ pub fn resolve_actor(store: &ForgeStore, req: &HttpRequest) -> Option<(String, S
             .or_else(|| auth.strip_prefix("token "))
         {
             let h = sha256_hex(tok.trim().as_bytes());
-            if let Some(pat) = store.pats.iter().find(|p| p.token_hash == h) {
+            if let Some(pat) = store.pats.iter().find(|p| ct_str_eq(&p.token_hash, &h)) {
                 let role = store
                     .users
                     .iter()
@@ -236,7 +236,8 @@ pub fn resolve_actor(store: &ForgeStore, req: &HttpRequest) -> Option<(String, S
                     // 1. Check PAT as Basic password (`git clone http://user:arks_pat_...@host/...`).
                     let secret_hash = sha256_hex(secret.as_bytes());
                     if let Some(pat) = store.pats.iter().find(|p| {
-                        p.token_hash == secret_hash && (user.is_empty() || p.username == user)
+                        ct_str_eq(&p.token_hash, &secret_hash)
+                            && (user.is_empty() || p.username == user)
                     }) {
                         let role = store
                             .users
@@ -263,7 +264,7 @@ pub fn resolve_actor(store: &ForgeStore, req: &HttpRequest) -> Option<(String, S
                 if let Some(sess) = store
                     .sessions
                     .iter()
-                    .find(|s| s.token == val && s.expires_at > now)
+                    .find(|s| ct_str_eq(&s.token, val) && s.expires_at > now)
                 {
                     let role = store
                         .users
@@ -279,6 +280,11 @@ pub fn resolve_actor(store: &ForgeStore, req: &HttpRequest) -> Option<(String, S
     None
 }
 
+/// Constant-time string equality for secrets (PAT hashes, session tokens, CSRF tokens, 2FA recovery codes).
+pub(crate) fn ct_str_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
 /// Resolve active session `(username, csrf_token)` for Web UI header & form `_csrf` decoration.
 pub fn resolve_session_with_csrf(
     store: &ForgeStore,
@@ -291,7 +297,7 @@ pub fn resolve_session_with_csrf(
             if let Some(sess) = store
                 .sessions
                 .iter()
-                .find(|s| s.token == val && s.expires_at > now)
+                .find(|s| ct_str_eq(&s.token, val) && s.expires_at > now)
             {
                 return Some((sess.username.clone(), sess.csrf_token.clone()));
             }
@@ -399,12 +405,10 @@ pub fn verify_csrf_if_mutating(store: &ForgeStore, req: &HttpRequest) -> Result<
             .find_map(|p| p.trim().strip_prefix("arks_session="))
     });
     if let Some(sid) = sid {
-        if let Some(sess) = store.sessions.iter().find(|s| s.token == sid) {
+        if let Some(sess) = store.sessions.iter().find(|s| ct_str_eq(&s.token, sid)) {
             let form = parse_form_urlencoded(&req.body);
             let provided = form.get("_csrf").map(String::as_str).unwrap_or("");
-            let ok = provided.len() == sess.csrf_token.len()
-                && bool::from(provided.as_bytes().ct_eq(sess.csrf_token.as_bytes()));
-            if !ok {
+            if !ct_str_eq(provided, &sess.csrf_token) {
                 return Err(HttpResponse {
                     status: 403,
                     content_type: "text/plain; charset=utf-8".into(),
@@ -707,7 +711,7 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
         let mut used_recovery = false;
         if !totp_ok {
             if let Some(u) = store.users.iter_mut().find(|u| u.username == username) {
-                if let Some(pos) = u.recovery_codes.iter().position(|c| c == totp) {
+                if let Some(pos) = u.recovery_codes.iter().position(|c| ct_str_eq(c, totp)) {
                     u.recovery_codes.remove(pos);
                     used_recovery = true;
                 }

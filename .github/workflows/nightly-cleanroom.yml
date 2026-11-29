@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   cleanroom-v100:
-    name: Docker Clean-Room (V1-V5 & P1-P4 Verified + SBOM)
+    name: Docker Clean-Room (V1-V5, P1-P4, Q1-Q3, S1-S4, T1-T3 + OSV + SBOM)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
