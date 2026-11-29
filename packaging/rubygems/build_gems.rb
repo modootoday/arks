@@ -144,14 +144,14 @@ TARGETS.each do |target, cfg|
     s.summary = "arks for Git — native Rust Git-compatible CLI, daemon, forge client, and server"
     s.description = "Single native Rust Git-compatible CLI, daemon, independent forge client, and self-hosted server built for multi-session revision contention."
     s.authors = ["Choi Won"]
-    s.homepage = "https://modootoday.github.io/arks/"
+    s.homepage = "https://arks.build/"
     s.licenses = ["Apache-2.0", "MIT"]
     s.required_ruby_version = ">= 3.0"
     s.bindir = "exe"
     s.executables = ["arks"]
     s.files = ["exe/arks", "libexec/#{cfg[:bin_name]}"] + common_files
     s.metadata = {
-      "homepage_uri" => "https://modootoday.github.io/arks/",
+      "homepage_uri" => "https://arks.build/",
       "source_code_uri" => "https://github.com/modootoday/arks",
       "changelog_uri" => "https://github.com/modootoday/arks/blob/main/CHANGELOG.md",
       "bug_tracker_uri" => "https://github.com/modootoday/arks/issues"

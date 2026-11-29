@@ -20,7 +20,7 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://modootoday.github.io/arks/"
+Homepage = "https://arks.build/"
 Repository = "https://github.com/modootoday/arks"
 Changelog = "https://github.com/modootoday/arks/blob/main/CHANGELOG.md"
 Issues = "https://github.com/modootoday/arks/issues"

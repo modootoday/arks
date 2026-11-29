@@ -1,8 +1,8 @@
 title: arks
 description: arks for Git — Agent Revision Kinetic System; Git-compatible revision CLI for multi-session contention.
 lang: en
-url: https://modootoday.github.io
-baseurl: /arks
+url: https://arks.build
+baseurl: ""
 repository: modootoday/arks
 remote_theme: modootoday/jekyll-theme-modootoday@v1.6.0
 plugins: [jekyll-remote-theme, jekyll-optional-front-matter, jekyll-titles-from-headings, jekyll-sitemap]
