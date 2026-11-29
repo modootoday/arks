@@ -35,7 +35,7 @@ sections:
 
 - **Mandatory CSRF & Origin checks:** State-changing Web UI requests (including multi-repo root actions, `/admin`, and OAuth device approvals) require valid `_csrf` tokens and matching `Origin` headers.
 - **Security headers:** Central `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`, strict Content Security Policy (`script-src 'none'` on SSR HTML), HTTPS `Strict-Transport-Security` (HSTS), and `/robots.txt`.
-- **Rate and body limits:** Root `POST /login` rate limiting plus `413` (payload too large), `429` (too many requests), and `503` (overload) responses.
+- **Rate, body, and decompression limits:** Root `POST /login` rate limiting (`429`), request body and **gzip decompression bomb caps** (`413 Payload Too Large`), plus pre-spawn concurrency capping (`503 Service Unavailable` + `Retry-After: 1`).
 
 ## Access control, visibility, and revocation
 
@@ -53,7 +53,7 @@ sections:
 
 - Strictly restricted to `admin` role users, with **CSV** and **JSONL** exports bounded by `ARKS_AUDIT_MAX_ENTRIES`.
 - Tamper-evident SHA-256 hash-chained audit log with live chain verification (`GET /admin/audit/verify`).
-- **Atomic durability & zero production unwraps:** All 68 Web UI write paths run through per-repo mutex `ForgeStoreTx` atomic transactions (`atomic_write_file`, Windows-safe retry) with zero production `.unwrap()` calls in `arks-server/src/web_ui/`.
+- **Atomic durability & zero production unwraps:** All 68 Web UI write paths run through per-repo mutex `ForgeStoreTx` atomic transactions (`atomic_write_file`, Windows-safe retry) with zero production `.unwrap()` calls in `arks-server/src/web_ui/`; lease, loose-object, LFS upload, credential wallet, and migration paths use unique sibling `.tmp` atomic writes verified under 32-thread contention ([Round 2 receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129064500-v1-6-0-perf-round2/receipt.json)).
 - **CVE-zero supply chain:** Verified at `0/135` OSV.dev RustSec/CVE advisories (`rustls-pki-types`, `url >= 2.5.9`), guarded by nightly OSV-Scanner and CycloneDX SBOM CI ([atomic store receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129030000-v1-2-0-atomic-store-v2/receipt.json) · [CVE-zero receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129034500-v1-3-0-cve-security-durability/receipt.json) · [OAuth device auth receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129041500-v1-4-0-oauth-device-auth-ci/receipt.json)).
 
 ## Next

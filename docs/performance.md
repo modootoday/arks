@@ -4,6 +4,8 @@ description: Clean-room git vs arks timings — parallelism evidence, not slogan
 nav_order: 60
 sections:
   - read
+  - hotpath-rounds
+  - {c: chart, name: hotpath-ratios, type: bar, horizontal: true, data: perf-hotpath-ratios}
   - bars
   - {c: chart, name: medians, type: bar, data: m18-journey-ms}
   - {c: chart, name: ratios, type: bar, horizontal: true, data: m18-ratios}
@@ -41,6 +43,19 @@ Carrying receipts:
 - [Full shared-journey baseline (19/19 ≤0.8×)](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261109090000-m17-exit-g19-measured-19)
 - [Alias amortization notes (historical 7/8)](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261111001400-fw-pf5-na-amortization-g19-7of8)
 - Journey catalog notes: [verify/matrices/matrix-g016-journey-compare.md](https://github.com/modootoday/arks/blob/main/verify/matrices/matrix-g016-journey-compare.md)
+
+## Recent hot-path & server optimization rounds
+
+Targeted clean-room optimization rounds (Docker against stock Git **2.39.5**) accelerated CLI hot paths, hardened multi-agent atomic file durability, and improved `arks serve` throughput:
+
+| Round | Optimization focus | Docker clean-room result | Receipt |
+|---|---|---|---|
+| **Round 1 — CLI hot paths & server cache** | O(N) `stat_change` fast-path + prefix/suffix-trimmed Myers diff, O(1) parent tree OID empty-commit check, per-OID `reflog` abbreviation cache; `(mtime, len)`-validated `ForgeStore` `RwLock` cache, `sync_global_auth` fast-path, `TCP_NODELAY`, and single-buffer HTTP writes | **19/19** journeys `0.17×–0.73×` vs stock Git; `commit 4×640`: **4.99ms** vs `9.34ms` (**0.53×**); `reflog 2000`: **4.49ms** vs `7.51ms` (**0.60×**); 256 concurrent cached `ForgeStore` reads + 16 interleaved writes (0 stale reads, 0 lost updates) | [Perf Round 1 receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129060000-v1-5-0-perf-round1/receipt.json) |
+| **Round 2 — Zero-alloc `xdiff`, atomic `.tmp` & Keep-Alive** | `Cow`-borrowed zero-alloc `LineOpts::key`, prefix/suffix trimming & compact Myers trace in `xdiff`; unique sibling `.tmp` atomic writes across 5 durable/content-addressed paths; pre-spawn HTTP concurrency cap (`503 Retry-After: 1`), bounded HTTP/1.1 Keep-Alive (64 req/conn, 5s idle timeout), and gzip decompression cap (`413`) | 4,000-line `xdiff` byte-exact parity (`J-DIFF-01`: **273ms** vs `530ms`, **0.515×**); 32-thread `arks-lease` + 32-thread `arks-object` + 16-thread LFS `PUT` contention PASS; 256-request Keep-Alive soak **`fd_delta == 0`** | [Perf Round 2 receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129064500-v1-6-0-perf-round2/receipt.json) |
+
+## Hot-path ratios (arks / Git 2.39.5)
+
+*Lower ratio = less wall-clock time for `arks` in Docker clean-room (`arks_median / git_median`). Sources: [Round 1 `u1-bench.log`](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129060000-v1-5-0-perf-round1/u1-bench.log) and [Round 2 `receipt.json`](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129064500-v1-6-0-perf-round2/receipt.json).*
 
 ## Claim bars (honesty)
 
