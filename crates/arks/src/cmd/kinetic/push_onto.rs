@@ -209,12 +209,14 @@ pub fn cmd_push_onto(args: &[String]) -> CliResult<()> {
     if status == 200 && resp.ok {
         if let (Some(rn), Some(new_tip_hex)) = (remote_name.as_deref(), resp.new_tip.as_deref()) {
             if let Ok(new_oid) = Oid::from_hex(new_tip_hex) {
-                let short_target = target.strip_prefix("refs/heads/").unwrap_or(&target);
-                let _ = repo.refs_mut().update(
-                    &format!("refs/remotes/{rn}/{short_target}"),
-                    &new_oid,
-                    None,
-                );
+                if repo.get_object(&new_oid).is_ok() {
+                    let short_target = target.strip_prefix("refs/heads/").unwrap_or(&target);
+                    let _ = repo.refs_mut().update(
+                        &format!("refs/remotes/{rn}/{short_target}"),
+                        &new_oid,
+                        None,
+                    );
+                }
             }
         }
         if json_out {

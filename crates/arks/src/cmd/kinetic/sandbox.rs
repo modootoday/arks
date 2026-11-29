@@ -1,0 +1,948 @@
+//! `arks sandbox`: Speculative Ephemeral Sandboxes & SHA-256-Chained Attestations (`K-Agent`).
+//!
+//! Subcommands (native `arks` personality only; OD-1 auto-enables Kinetic mode):
+//! - `arks sandbox fork --count <N> [--from <rev>] [--prefix <p>] [--in-memory|--cow] [--json]`
+//! - `arks sandbox write <id> <path> --content <text> [--json]`
+//! - `arks sandbox commit <id> -m <msg> [--intent <txt>] [--task <id>] [--actor <id>] [--json]`
+//! - `arks sandbox eval <id> [--policy <id>] [--actor <id>] [--json] -- <cmd...>`
+//! - `arks sandbox promote <id> [--onto <branch>] [--actor <id>] [--json]`
+//! - `arks sandbox discard <id> [--all] [--json]`
+//! - `arks sandbox list [--json]`
+//!
+//! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §9.1, §9.2.
+
+use crate::cmd::kinetic::{
+    current_wc_oid, default_actor, default_signature, default_workspace_id, load_view_and_dag,
+    materialize_commit_to_worktree, open_kinetic_and_sync, resolve_single_rev,
+};
+use crate::error::{CliError, CliResult};
+use arks_kinetic::{
+    ActorKind, AttestationSpec, ChangeUid, InMemoryWorkspace, KineticCommitSpec, ProvenanceHeader,
+    RefState, Visibility, WorkspaceRecord, WorkspaceTier, WorkspaceView, apply_overlay_to_tree,
+    atomic::now_ms, atomic::sha256_hex, list_attestations, list_workspace_records,
+    load_workspace_record, record_attestation, remove_workspace_record, save_workspace_record,
+    spawn_in_memory_workspace, verify_attestation_chain,
+};
+use arks_object::{Commit, ObjectKind, Tree, TreeMode};
+use arks_oid::{Oid, OidKind};
+use arks_repo::Repository;
+use serde::Serialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static EVAL_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct EphemeralDir(PathBuf);
+
+impl EphemeralDir {
+    fn create(sandbox_id: &str) -> CliResult<Self> {
+        let seq = EVAL_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let safe_id: String = sandbox_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let path = std::env::temp_dir().join(format!(
+            "arks-sbx-eval-{safe_id}-{}-{}-{seq}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for EphemeralDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn cmd_sandbox(args: &[String]) -> CliResult<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("help");
+    match sub {
+        "fork" => cmd_sandbox_fork(&args[1..]),
+        "write" => cmd_sandbox_write(&args[1..]),
+        "commit" => cmd_sandbox_commit(&args[1..]),
+        "eval" => cmd_sandbox_eval(&args[1..]),
+        "promote" => cmd_sandbox_promote(&args[1..]),
+        "discard" | "rm" => cmd_sandbox_discard(&args[1..]),
+        "list" | "ls" => cmd_sandbox_list(&args[1..]),
+        "help" | "-h" | "--help" => {
+            println!("Usage: arks sandbox <fork|write|commit|eval|promote|discard|list> [options]");
+            Ok(())
+        }
+        other => Err(CliError::Usage(format!(
+            "unknown `arks sandbox` subcommand `{other}`"
+        ))),
+    }
+}
+
+fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
+    let mut count: usize = 1;
+    let mut from_rev: Option<String> = None;
+    let mut prefix = "sbx".to_string();
+    let mut use_cow = false;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--count" | "-n" if i + 1 < args.len() => {
+                count = args[i + 1]
+                    .parse::<usize>()
+                    .map_err(|_| CliError::Usage(format!("invalid --count `{}`", args[i + 1])))?;
+                i += 2;
+            }
+            "--from" if i + 1 < args.len() => {
+                from_rev = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--prefix" if i + 1 < args.len() => {
+                prefix = args[i + 1].clone();
+                i += 2;
+            }
+            "--cow" => {
+                use_cow = true;
+                i += 1;
+            }
+            "--in-memory" => {
+                use_cow = false;
+                i += 1;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if count == 0 || count > 256 {
+        return Err(CliError::Usage("--count must be between 1 and 256".into()));
+    }
+
+    // OD-1: `arks sandbox` enables Kinetic mode automatically.
+    let (repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
+    let base_oid = match from_rev.as_deref() {
+        Some(expr) => resolve_single_rev(expr, &repo, &kstore, &dag, &view)?,
+        None => current_wc_oid(&view)
+            .or_else(|| repo.refs().resolve("HEAD").ok())
+            .ok_or_else(|| CliError::Msg("cannot fork sandbox: unborn repository".into()))?,
+    };
+
+    let mut spawned = Vec::with_capacity(count);
+    for idx in 0..count {
+        let id = format!("{prefix}-{idx:02}");
+        if use_cow {
+            let wt_dir = kstore
+                .common_dir()
+                .join("arks")
+                .join("v2")
+                .join("workspaces")
+                .join(format!("{id}-wt"));
+            fs::create_dir_all(&wt_dir)?;
+            materialize_commit_to_dir(&repo, &base_oid, &wt_dir)?;
+            let uid = ChangeUid::generate().to_base32();
+            let rec = WorkspaceRecord {
+                workspace_id: id.clone(),
+                tier: WorkspaceTier::Cow,
+                base_commit_oid: base_oid.to_hex(),
+                current_commit_oid: base_oid.to_hex(),
+                profile: None,
+                root_path: Some(wt_dir.display().to_string()),
+                created_at_ms: now_ms(),
+                in_memory: None,
+            };
+            save_workspace_record(kstore.common_dir(), &rec)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            view.workspaces.insert(
+                id.clone(),
+                WorkspaceView {
+                    workspace_id: id.clone(),
+                    commit_oid: base_oid.to_hex(),
+                    change_uid: Some(uid),
+                },
+            );
+            spawned.push(rec);
+        } else {
+            let rec = spawn_in_memory_workspace(&repo, &id, base_oid)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            let uid = rec.in_memory.as_ref().map(|m| m.change_uid.clone());
+            view.workspaces.insert(
+                id.clone(),
+                WorkspaceView {
+                    workspace_id: id.clone(),
+                    commit_oid: base_oid.to_hex(),
+                    change_uid: uid,
+                },
+            );
+            spawned.push(rec);
+        }
+    }
+
+    kstore
+        .journal()
+        .commit_op(
+            heads,
+            &view,
+            default_actor(),
+            default_workspace_id(),
+            vec![
+                "arks".into(),
+                "sandbox".into(),
+                "fork".into(),
+                count.to_string(),
+            ],
+            format!(
+                "fork {count} speculative sandbox(es) from {}",
+                &base_oid.to_hex()[..8]
+            ),
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "count": spawned.len(),
+                "base_commit_oid": base_oid.to_hex(),
+                "sandboxes": spawned.iter().map(|s| serde_json::json!({
+                    "id": s.workspace_id,
+                    "tier": format!("{:?}", s.tier).to_ascii_lowercase(),
+                    "commit_oid": s.current_commit_oid,
+                    "root_path": s.root_path,
+                })).collect::<Vec<_>>()
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Forked {} speculative sandbox(es) from {}:",
+            spawned.len(),
+            &base_oid.to_hex()[..10]
+        );
+        for s in &spawned {
+            println!("  {}  [{:?}]", s.workspace_id, s.tier);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_sandbox_write(args: &[String]) -> CliResult<()> {
+    let id = args.first().ok_or_else(|| {
+        CliError::Usage("`arks sandbox write <id> <path> --content <text>`".into())
+    })?;
+    let rel_path = args.get(1).ok_or_else(|| {
+        CliError::Usage("`arks sandbox write <id> <path> --content <text>`".into())
+    })?;
+
+    let mut content: Option<String> = None;
+    let mut json_out = false;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--content" | "-c" if i + 1 < args.len() => {
+                content = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let body = content.ok_or_else(|| CliError::Usage("--content <text> is required".into()))?;
+
+    let (repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let mut rec = load_workspace_record(kstore.common_dir(), id)
+        .map_err(|_| CliError::Msg(format!("sandbox `{id}` not found")))?;
+
+    let norm =
+        InMemoryWorkspace::normalize_path(rel_path).map_err(|e| CliError::Msg(e.to_string()))?;
+    if let Some(ref mut mem) = rec.in_memory {
+        mem.write_file(&norm, body.as_bytes().to_vec(), TreeMode::File)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        save_workspace_record(kstore.common_dir(), &rec)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+    } else if let Some(ref root) = rec.root_path {
+        let full = Path::new(root).join(&norm);
+        if let Some(p) = full.parent() {
+            fs::create_dir_all(p)?;
+        }
+        fs::write(&full, body.as_bytes())?;
+    } else {
+        let _ = repo;
+        return Err(CliError::Msg(format!(
+            "sandbox `{id}` has no storage backing"
+        )));
+    }
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "sandbox_id": id,
+                "path": norm,
+                "bytes": body.len(),
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!("Wrote `{norm}` ({} bytes) in sandbox `{id}`", body.len());
+    }
+    Ok(())
+}
+
+fn cmd_sandbox_commit(args: &[String]) -> CliResult<()> {
+    let id = args
+        .first()
+        .ok_or_else(|| CliError::Usage("`arks sandbox commit <id> -m <msg>`".into()))?;
+    let mut message: Option<String> = None;
+    let mut intent: Option<String> = std::env::var("ARKS_AGENT_INTENT").ok();
+    let mut task_ref: Option<String> = std::env::var("ARKS_AGENT_TASK").ok();
+    let mut actor_arg: Option<String> = None;
+    let mut json_out = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-m" | "--message" if i + 1 < args.len() => {
+                message = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--intent" if i + 1 < args.len() => {
+                intent = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--task" if i + 1 < args.len() => {
+                task_ref = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--actor" if i + 1 < args.len() => {
+                actor_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let msg = message.ok_or_else(|| CliError::Usage("-m <message> is required".into()))?;
+
+    let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let mut rec = load_workspace_record(kstore.common_dir(), id)
+        .map_err(|_| CliError::Msg(format!("sandbox `{id}` not found")))?;
+
+    let actor = actor_arg.unwrap_or_else(default_actor);
+    let sig = default_signature(&repo);
+    let parent_oid = Oid::from_hex(&rec.current_commit_oid)
+        .map_err(|e| CliError::Msg(format!("corrupt sandbox commit oid: {e}")))?;
+
+    let (new_oid, change_uid_b32) = if let Some(ref mut mem) = rec.in_memory {
+        let base_tree =
+            Oid::from_hex(&mem.base_tree_oid).map_err(|e| CliError::Msg(e.to_string()))?;
+        let fmt = repo.object_format();
+        let oid_kind = repo.oid_kind();
+        let new_tree = apply_overlay_to_tree(&mut repo, fmt, oid_kind, base_tree, &mem.overlay)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        let uid =
+            ChangeUid::parse_base32(&mem.change_uid).unwrap_or_else(|_| ChangeUid::generate());
+        let formatted_msg = if msg.ends_with('\n') {
+            msg
+        } else {
+            format!("{msg}\n")
+        };
+        let (oid, env) = kstore
+            .create_kinetic_commit(
+                &mut repo,
+                KineticCommitSpec {
+                    tree_oid: new_tree,
+                    parents: vec![parent_oid],
+                    author: sig.clone(),
+                    committer: sig,
+                    message: formatted_msg,
+                    change_uid: uid,
+                    predecessors: Vec::new(),
+                    conflict_manifest: None,
+                    provenance: Some(ProvenanceHeader {
+                        actor_kind: ActorKind::Agent,
+                        actor_id: actor.clone(),
+                        session_id: Some(id.to_string()),
+                        task_ref,
+                        intent_summary: intent,
+                        attestation_oids: Vec::new(),
+                    }),
+                    visibility: Visibility::Draft,
+                    emit_change_id_trailer: true,
+                },
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        mem.base_commit_oid = oid.to_hex();
+        mem.base_tree_oid = new_tree.to_hex();
+        mem.overlay.clear();
+        (oid, env.change_uid.to_base32())
+    } else if let Some(ref root) = rec.root_path {
+        let new_tree = write_dir_to_tree(&mut repo, Path::new(root))?;
+        let uid = ChangeUid::generate();
+        let formatted_msg = if msg.ends_with('\n') {
+            msg
+        } else {
+            format!("{msg}\n")
+        };
+        let (oid, env) = kstore
+            .create_kinetic_commit(
+                &mut repo,
+                KineticCommitSpec {
+                    tree_oid: new_tree,
+                    parents: vec![parent_oid],
+                    author: sig.clone(),
+                    committer: sig,
+                    message: formatted_msg,
+                    change_uid: uid,
+                    predecessors: Vec::new(),
+                    conflict_manifest: None,
+                    provenance: Some(ProvenanceHeader {
+                        actor_kind: ActorKind::Agent,
+                        actor_id: actor.clone(),
+                        session_id: Some(id.to_string()),
+                        task_ref,
+                        intent_summary: intent,
+                        attestation_oids: Vec::new(),
+                    }),
+                    visibility: Visibility::Draft,
+                    emit_change_id_trailer: true,
+                },
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        (oid, env.change_uid.to_base32())
+    } else {
+        return Err(CliError::Msg(format!(
+            "sandbox `{id}` has no storage backing"
+        )));
+    };
+
+    rec.current_commit_oid = new_oid.to_hex();
+    save_workspace_record(kstore.common_dir(), &rec).map_err(|e| CliError::Msg(e.to_string()))?;
+    let _ = kstore.pin_gc_keep_ref(&mut repo, &new_oid);
+
+    let (heads, mut view) = kstore
+        .journal()
+        .current_view()
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    view.visible_heads.insert(new_oid.to_hex());
+    view.change_index
+        .insert(change_uid_b32.clone(), vec![new_oid.to_hex()]);
+    view.workspaces.insert(
+        id.to_string(),
+        WorkspaceView {
+            workspace_id: id.to_string(),
+            commit_oid: new_oid.to_hex(),
+            change_uid: Some(change_uid_b32.clone()),
+        },
+    );
+    kstore
+        .journal()
+        .commit_op(
+            heads,
+            &view,
+            actor,
+            id,
+            vec!["arks".into(), "sandbox".into(), "commit".into(), id.into()],
+            format!("sandbox `{id}` commit {}", &new_oid.to_hex()[..8]),
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "sandbox_id": id,
+                "commit_oid": new_oid.to_hex(),
+                "change_uid": change_uid_b32,
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Committed sandbox `{id}` -> {} (k-{})",
+            &new_oid.to_hex()[..10],
+            &change_uid_b32[..8.min(change_uid_b32.len())]
+        );
+    }
+    Ok(())
+}
+
+fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
+    let id = args.first().ok_or_else(|| {
+        CliError::Usage("`arks sandbox eval <id> [--policy <p>] -- <cmd...>`".into())
+    })?;
+    let mut policy_id = "sandbox-eval".to_string();
+    let mut actor_arg: Option<String> = None;
+    let mut json_out = false;
+    let mut cmd_vec: Vec<String> = Vec::new();
+
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--" {
+            cmd_vec = args[i + 1..].to_vec();
+            break;
+        }
+        match args[i].as_str() {
+            "--policy" if i + 1 < args.len() => {
+                policy_id = args[i + 1].clone();
+                i += 2;
+            }
+            "--actor" if i + 1 < args.len() => {
+                actor_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if cmd_vec.is_empty() {
+        return Err(CliError::Usage(
+            "`arks sandbox eval <id> -- <command...>` requires a verification command after `--`"
+                .into(),
+        ));
+    }
+
+    let (repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let rec = load_workspace_record(kstore.common_dir(), id)
+        .map_err(|_| CliError::Msg(format!("sandbox `{id}` not found")))?;
+    let commit_oid = Oid::from_hex(&rec.current_commit_oid)
+        .map_err(|e| CliError::Msg(format!("corrupt sandbox commit oid: {e}")))?;
+    let commit_raw = repo.get_object(&commit_oid)?;
+    let commit = Commit::decode(&commit_raw.payload)?;
+    let env = kstore
+        .get_or_synth_envelope(&repo, &commit_oid)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let change_uid = env.change_uid.to_base32();
+
+    // Prepare isolated execution directory (ephemeral dir for Tier 1A in-memory; auto-cleaned).
+    let mut temp_guard: Option<EphemeralDir> = None;
+    let run_dir = if let Some(ref root) = rec.root_path {
+        PathBuf::from(root)
+    } else {
+        let td = EphemeralDir::create(id)?;
+        materialize_commit_to_dir(&repo, &commit_oid, td.path())?;
+        if let Some(ref mem) = rec.in_memory {
+            for (rel, edit) in &mem.overlay {
+                let full = td.path().join(rel);
+                match edit {
+                    arks_kinetic::OverlayEdit::Put { bytes, .. } => {
+                        if let Some(p) = full.parent() {
+                            fs::create_dir_all(p)?;
+                        }
+                        fs::write(&full, bytes)?;
+                    }
+                    arks_kinetic::OverlayEdit::Delete => {
+                        let _ = fs::remove_file(&full);
+                    }
+                }
+            }
+        }
+        let p = td.path().to_path_buf();
+        temp_guard = Some(td);
+        p
+    };
+
+    // Execute caller-supplied verification command inside the isolated sandbox directory.
+    let output = Command::new(&cmd_vec[0])
+        .args(&cmd_vec[1..])
+        .current_dir(&run_dir)
+        .output()
+        .map_err(|e| CliError::Msg(format!("failed to execute `{}`: {e}", cmd_vec[0])))?;
+    drop(temp_guard);
+
+    let exit_code = output.status.code().unwrap_or(1);
+    let mut combined = output.stdout.clone();
+    combined.extend_from_slice(&output.stderr);
+    let stdout_digest = sha256_hex(&combined);
+
+    let prev = list_attestations(kstore.common_dir())
+        .ok()
+        .and_then(|list| {
+            list.into_iter()
+                .rev()
+                .find(|a| a.change_uid == change_uid)
+                .map(|a| a.attest_oid)
+        });
+
+    let att = record_attestation(
+        kstore.common_dir(),
+        AttestationSpec {
+            change_uid: change_uid.clone(),
+            commit_oid: commit_oid.to_hex(),
+            tree_oid: commit.tree.to_hex(),
+            command: cmd_vec,
+            exit_code,
+            stdout_digest,
+            policy_id,
+            actor: actor_arg.unwrap_or_else(default_actor),
+            prev_attest_oid: prev,
+        },
+    )
+    .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    let chain_len = verify_attestation_chain(kstore.common_dir(), &att.attest_oid)
+        .map(|c| c.len())
+        .unwrap_or(0);
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": exit_code == 0,
+                "sandbox_id": id,
+                "attestation": att,
+                "chain_length": chain_len,
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Sandbox `{id}` eval {}: attest={} chain={} policy={}",
+            if exit_code == 0 { "PASS" } else { "FAIL" },
+            &att.attest_oid[..12],
+            chain_len,
+            att.policy_id
+        );
+    }
+
+    if exit_code != 0 {
+        return Err(CliError::Msg(format!(
+            "sandbox `{id}` verification exited with code {exit_code}"
+        )));
+    }
+    Ok(())
+}
+
+fn cmd_sandbox_promote(args: &[String]) -> CliResult<()> {
+    let id = args
+        .first()
+        .ok_or_else(|| CliError::Usage("`arks sandbox promote <id> [--onto <branch>]`".into()))?;
+    let mut onto_branch: Option<String> = None;
+    let mut actor_arg: Option<String> = None;
+    let mut json_out = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--onto" if i + 1 < args.len() => {
+                onto_branch = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--actor" if i + 1 < args.len() => {
+                actor_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let rec = load_workspace_record(kstore.common_dir(), id)
+        .map_err(|_| CliError::Msg(format!("sandbox `{id}` not found")))?;
+    let commit_oid = Oid::from_hex(&rec.current_commit_oid)
+        .map_err(|e| CliError::Msg(format!("corrupt sandbox commit oid: {e}")))?;
+    let env = kstore
+        .get_or_synth_envelope(&repo, &commit_oid)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let change_uid = env.change_uid.to_base32();
+
+    let (heads, mut view) = kstore
+        .journal()
+        .current_view()
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let prev_wc = current_wc_oid(&view);
+    let _ = materialize_commit_to_worktree(&repo, &commit_oid, prev_wc.as_ref());
+
+    if let Some(ref br) = onto_branch {
+        let full_ref = if br.starts_with("refs/") {
+            br.clone()
+        } else {
+            format!("refs/heads/{br}")
+        };
+        repo.refs_mut().update(&full_ref, &commit_oid, None)?;
+        view.refs
+            .insert(full_ref, RefState::Resolved(commit_oid.to_hex()));
+        view.head_oid = repo.refs().resolve("HEAD").ok().map(|o| o.to_hex());
+    }
+
+    view.visible_heads.insert(commit_oid.to_hex());
+    view.workspaces.remove(id);
+    view.workspaces.insert(
+        default_workspace_id().to_string(),
+        WorkspaceView {
+            workspace_id: default_workspace_id().to_string(),
+            commit_oid: commit_oid.to_hex(),
+            change_uid: Some(change_uid.clone()),
+        },
+    );
+
+    if let Some(ref root) = rec.root_path {
+        let _ = fs::remove_dir_all(root);
+    }
+    let _ = remove_workspace_record(kstore.common_dir(), id, true);
+
+    let op = kstore
+        .journal()
+        .commit_op(
+            heads,
+            &view,
+            actor_arg.unwrap_or_else(default_actor),
+            default_workspace_id(),
+            vec!["arks".into(), "sandbox".into(), "promote".into(), id.into()],
+            format!("promote sandbox `{id}` ({})", &commit_oid.to_hex()[..8]),
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "promoted_sandbox": id,
+                "commit_oid": commit_oid.to_hex(),
+                "change_uid": change_uid,
+                "onto": onto_branch,
+                "op_id": op.op_id,
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Promoted sandbox `{id}` -> {} (k-{})",
+            &commit_oid.to_hex()[..10],
+            &change_uid[..8.min(change_uid.len())]
+        );
+    }
+    Ok(())
+}
+
+fn cmd_sandbox_discard(args: &[String]) -> CliResult<()> {
+    let mut target_id: Option<String> = None;
+    let mut discard_all = false;
+    let mut json_out = false;
+
+    for a in args {
+        match a.as_str() {
+            "--all" => discard_all = true,
+            "--json" => json_out = true,
+            other if !other.starts_with('-') && target_id.is_none() => {
+                target_id = Some(other.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    let (_repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let (heads, mut view) = kstore
+        .journal()
+        .current_view()
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    let mut removed = Vec::new();
+    let targets: Vec<WorkspaceRecord> = if discard_all {
+        list_workspace_records(kstore.common_dir()).unwrap_or_default()
+    } else if let Some(ref id) = target_id {
+        vec![
+            load_workspace_record(kstore.common_dir(), id)
+                .map_err(|_| CliError::Msg(format!("sandbox `{id}` not found")))?,
+        ]
+    } else {
+        return Err(CliError::Usage(
+            "`arks sandbox discard <id>` or `--all` required".into(),
+        ));
+    };
+
+    for rec in targets {
+        if let Some(ref root) = rec.root_path {
+            let _ = fs::remove_dir_all(root);
+        }
+        let _ = remove_workspace_record(kstore.common_dir(), &rec.workspace_id, true);
+        view.workspaces.remove(&rec.workspace_id);
+        removed.push(rec.workspace_id);
+    }
+
+    kstore
+        .journal()
+        .commit_op(
+            heads,
+            &view,
+            default_actor(),
+            default_workspace_id(),
+            vec!["arks".into(), "sandbox".into(), "discard".into()],
+            format!("discard {} sandbox(es)", removed.len()),
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "discarded": removed,
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!("Discarded {} sandbox(es)", removed.len());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct SandboxListRow {
+    id: String,
+    tier: String,
+    commit_oid: String,
+    verified: bool,
+    attestation_count: usize,
+}
+
+fn cmd_sandbox_list(args: &[String]) -> CliResult<()> {
+    let json_out = args.iter().any(|a| a == "--json");
+    let (_repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let records = list_workspace_records(kstore.common_dir()).unwrap_or_default();
+    let attestations = list_attestations(kstore.common_dir()).unwrap_or_default();
+
+    let rows: Vec<SandboxListRow> = records
+        .into_iter()
+        .map(|r| {
+            let matching: Vec<_> = attestations
+                .iter()
+                .filter(|a| a.commit_oid == r.current_commit_oid)
+                .collect();
+            let verified = matching.iter().any(|a| a.passed());
+            SandboxListRow {
+                id: r.workspace_id,
+                tier: format!("{:?}", r.tier).to_ascii_lowercase(),
+                commit_oid: r.current_commit_oid,
+                verified,
+                attestation_count: matching.len(),
+            }
+        })
+        .collect();
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rows).map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else if rows.is_empty() {
+        println!("(no active sandboxes)");
+    } else {
+        for r in &rows {
+            println!(
+                "{}  [{}]  {}  {}",
+                r.id,
+                r.tier,
+                &r.commit_oid[..10.min(r.commit_oid.len())],
+                if r.verified {
+                    "[VERIFIED]"
+                } else {
+                    "[unverified]"
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+fn materialize_commit_to_dir(repo: &Repository, commit_oid: &Oid, dir: &Path) -> CliResult<()> {
+    let raw = repo.get_object(commit_oid)?;
+    let commit = Commit::decode(&raw.payload)?;
+    let kind = repo.oid_kind();
+    materialize_tree_rec(repo, kind, commit.tree, dir)
+}
+
+fn materialize_tree_rec(
+    repo: &Repository,
+    kind: OidKind,
+    tree_oid: Oid,
+    dir: &Path,
+) -> CliResult<()> {
+    let raw = repo.get_object(&tree_oid)?;
+    if raw.kind != ObjectKind::Tree {
+        return Ok(());
+    }
+    let tree = Tree::decode(&raw.payload, kind)?;
+    for ent in tree.entries {
+        let path = dir.join(&ent.name);
+        if ent.mode.is_tree() {
+            fs::create_dir_all(&path)?;
+            materialize_tree_rec(repo, kind, ent.oid, &path)?;
+        } else {
+            let blob = repo.get_object(&ent.oid)?;
+            fs::write(&path, &blob.payload)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_dir_to_tree(repo: &mut Repository, root: &Path) -> CliResult<Oid> {
+    let mut flat = std::collections::BTreeMap::new();
+    collect_dir_blobs(repo, root, "", &mut flat)?;
+    let fmt = repo.object_format();
+    arks_kinetic::write_flat_tree(repo, fmt, &flat).map_err(|e| CliError::Msg(e.to_string()))
+}
+
+fn collect_dir_blobs(
+    repo: &mut Repository,
+    dir: &Path,
+    prefix: &str,
+    out: &mut std::collections::BTreeMap<String, (TreeMode, Oid)>,
+) -> CliResult<()> {
+    use arks_store::ObjectStore as _;
+    let fmt = repo.object_format();
+    for ent in fs::read_dir(dir)? {
+        let ent = ent?;
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if name == ".git" {
+            continue;
+        }
+        let path = ent.path();
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if path.is_dir() {
+            collect_dir_blobs(repo, &path, &rel, out)?;
+        } else if path.is_file() {
+            let bytes = fs::read(&path)?;
+            let oid = repo
+                .store_mut()
+                .put(fmt, &arks_object::RawObject::new(ObjectKind::Blob, bytes))?;
+            out.insert(rel, (TreeMode::File, oid));
+        }
+    }
+    Ok(())
+}
