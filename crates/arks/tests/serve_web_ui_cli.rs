@@ -2752,3 +2752,85 @@ fn serve_v100_verified_dast_ssrf_audit_chain_stress_and_backup_restore() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 }
+
+#[test]
+fn serve_v120_heterogeneous_60_thread_atomic_store_zero_lost_updates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("het_repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    ok(&repo_dir, &["init", "-b", "main"]);
+    ok(&repo_dir, &["config", "user.name", "Heterogeneous"]);
+    ok(&repo_dir, &["config", "user.email", "het@example.com"]);
+    fs::write(repo_dir.join("README.md"), "# Het\n").unwrap();
+    ok(&repo_dir, &["add", "README.md"]);
+    ok(&repo_dir, &["commit", "-m", "init het"]);
+    let git_dir = repo_dir.join(".git");
+
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(arks_server::web_ui_page_handler_with_actions(
+                git_dir.clone(),
+                true,
+            )),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // Seed issue #1 for concurrent comments
+    assert_eq!(
+        http_post(addr, "/issues", "title=SeedIssue&body=base").0,
+        303
+    );
+
+    // 60 concurrent threads across 3 distinct write paths:
+    // 20 issue creates + 20 comments on issue #1 + 20 releases
+    let mut threads = Vec::new();
+    for i in 0..20 {
+        threads.push(std::thread::spawn(move || {
+            let (st, _, _) = http_post(addr, "/issues", &format!("title=HetIssue+{i}&body=ok"));
+            assert_eq!(st, 303);
+        }));
+        threads.push(std::thread::spawn(move || {
+            let (st, _, _) = http_post(addr, "/issues/1/comment", &format!("body=HetComment+{i}"));
+            assert_eq!(st, 303);
+        }));
+        threads.push(std::thread::spawn(move || {
+            let (st, _, _) = http_post(
+                addr,
+                "/releases",
+                &format!("tag=v0.0.{i}&title=Rel+{i}&notes=n"),
+            );
+            assert_eq!(st, 303);
+        }));
+    }
+    for t in threads {
+        t.join().unwrap();
+    }
+
+    // Verify 100% of all 60 heterogeneous writes survived with zero lost updates
+    let (st_i, _, b_i) = http_get(addr, "/api/v1/issues");
+    assert_eq!(st_i, 200);
+    let issues: serde_json::Value = serde_json::from_str(&b_i).unwrap();
+    let arr = issues.as_array().unwrap();
+    assert_eq!(arr.len(), 21, "1 seed + 20 concurrent issues must survive");
+    let seed = arr.iter().find(|v| v["id"] == 1).unwrap();
+    assert_eq!(
+        seed["comments"].as_array().unwrap().len(),
+        20,
+        "all 20 concurrent comments on issue #1 must survive"
+    );
+
+    let (st_r, _, b_r) = http_get(addr, "/releases");
+    assert_eq!(st_r, 200);
+    for i in 0..20 {
+        assert!(
+            b_r.contains(&format!("v0.0.{i}")),
+            "release v0.0.{i} must survive concurrent heterogeneous writes"
+        );
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}

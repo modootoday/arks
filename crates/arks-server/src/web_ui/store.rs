@@ -351,16 +351,46 @@ pub fn is_valid_project_column(col: &str) -> bool {
     PROJECT_COLUMNS.iter().any(|(key, _)| *key == col)
 }
 
-fn store_mutex(git_dir: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+fn store_mutex(git_dir: &Path) -> &'static std::sync::Mutex<()> {
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    use std::sync::{Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
     let map_lock = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let key = store_path(git_dir);
     let mut map = map_lock.lock().unwrap_or_else(|e| e.into_inner());
     map.entry(key)
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
+        .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+}
+
+/// RAII atomic read-modify-write transaction guard for [`ForgeStore`].
+///
+/// Holds the per-repository mutex across `load_unlocked → mutate → save_unlocked`,
+/// preventing lost-update races under concurrent requests. Consuming [`commit`](Self::commit)
+/// persists atomically and immediately releases the lock.
+pub struct ForgeStoreTx {
+    git_dir: PathBuf,
+    store: ForgeStore,
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl std::ops::Deref for ForgeStoreTx {
+    type Target = ForgeStore;
+    fn deref(&self) -> &Self::Target {
+        &self.store
+    }
+}
+
+impl std::ops::DerefMut for ForgeStoreTx {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.store
+    }
+}
+
+impl ForgeStoreTx {
+    /// Atomically persist all mutations and release the per-repository mutex.
+    pub fn commit(self) -> std::io::Result<()> {
+        self.store.save_unlocked(&self.git_dir)
+    }
 }
 
 impl ForgeStore {
@@ -368,6 +398,19 @@ impl ForgeStore {
         let lock = store_mutex(git_dir);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         Self::load_unlocked(git_dir)
+    }
+
+    /// Acquire the per-repository mutex and load the store for an atomic transaction.
+    pub fn lock_mut(git_dir: &Path) -> ForgeStoreTx {
+        let guard = store_mutex(git_dir)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let store = Self::load_unlocked(git_dir);
+        ForgeStoreTx {
+            git_dir: git_dir.to_path_buf(),
+            store,
+            _guard: guard,
+        }
     }
 
     fn load_unlocked(git_dir: &Path) -> Self {
@@ -423,6 +466,7 @@ impl ForgeStore {
         Ok(out)
     }
 
+    #[cfg(test)]
     pub fn save(&self, git_dir: &Path) -> std::io::Result<()> {
         let lock = store_mutex(git_dir);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());

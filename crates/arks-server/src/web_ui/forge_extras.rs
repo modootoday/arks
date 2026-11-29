@@ -153,7 +153,7 @@ pub fn handle_create_pr(repo: &Repository, ctx: &RepoContext, req: &HttpRequest)
         .unwrap_or("operator")
         .to_string();
 
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let num = store.next_pr_number.max(1);
     store.next_pr_number = num + 1;
     store.pull_requests.push(PullRequestRecord {
@@ -169,7 +169,7 @@ pub fn handle_create_pr(repo: &Repository, ctx: &RepoContext, req: &HttpRequest)
         inline_comments: Vec::new(),
         reviewers: Vec::new(),
     });
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other(&format!("/pulls/{head}"))
 }
 
@@ -203,7 +203,7 @@ pub fn handle_inline_comment(
         .unwrap_or("operator")
         .to_string();
 
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     if !store.pull_requests.iter().any(|p| p.head_branch == branch) {
         let num = store.next_pr_number.max(1);
         store.next_pr_number = num + 1;
@@ -237,14 +237,14 @@ pub fn handle_inline_comment(
             created_at: now_unix(),
         });
     }
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other(&format!("/pulls/{branch}"))
 }
 
 /// Handle `POST /pulls/<branch>/inline-comment/<id>/resolve`.
 pub fn handle_resolve_inline(repo: &Repository, branch: &str, id_str: &str) -> HttpResponse {
     if let Ok(id) = id_str.parse::<u64>() {
-        let mut store = ForgeStore::load(repo.common_dir());
+        let mut store = ForgeStore::lock_mut(repo.common_dir());
         if let Some(pr) = store
             .pull_requests
             .iter_mut()
@@ -254,7 +254,7 @@ pub fn handle_resolve_inline(repo: &Repository, branch: &str, id_str: &str) -> H
                 c.resolved = !c.resolved;
             }
         }
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
     }
     redirect_see_other(&format!("/pulls/{branch}"))
 }
@@ -371,7 +371,7 @@ pub fn handle_create_release(
         .unwrap_or("operator")
         .to_string();
 
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let id = store.next_release_id.max(1);
     store.next_release_id = id + 1;
     store.releases.push(ReleaseRecord {
@@ -385,7 +385,7 @@ pub fn handle_create_release(
         created_at: now_unix(),
         assets: Vec::new(),
     });
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other("/releases")
 }
 
@@ -426,7 +426,7 @@ pub fn handle_upload_asset(
     let _ = fs::write(dir.join(name), content);
     let sha = sha256_hex(content);
 
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     if let Some(rel) = store.releases.iter_mut().find(|r| r.id == id) {
         rel.assets.retain(|a| a.name != name);
         rel.assets.push(ReleaseAsset {
@@ -435,7 +435,7 @@ pub fn handle_upload_asset(
             sha256: sha,
             uploaded_at: now_unix(),
         });
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
     }
     redirect_see_other("/releases")
 }
@@ -561,7 +561,7 @@ pub fn handle_create_webhook(
                 .collect()
         })
         .unwrap_or_else(|| vec!["push".into()]);
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let id = store.next_webhook_id.max(1);
     store.next_webhook_id = id + 1;
     store.webhooks.push(WebhookRecord {
@@ -572,16 +572,16 @@ pub fn handle_create_webhook(
         active: true,
         created_at: now_unix(),
     });
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other("/settings/webhooks")
 }
 
 /// Handle `POST /settings/webhooks/<id>/delete`.
 pub fn handle_delete_webhook(repo: &Repository, id_str: &str) -> HttpResponse {
     if let Ok(id) = id_str.parse::<u64>() {
-        let mut store = ForgeStore::load(repo.common_dir());
+        let mut store = ForgeStore::lock_mut(repo.common_dir());
         store.webhooks.retain(|w| w.id != id);
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
     }
     redirect_see_other("/settings/webhooks")
 }
@@ -591,7 +591,7 @@ pub fn handle_test_webhook(repo: &Repository, ctx: &RepoContext, id_str: &str) -
     let Ok(id) = id_str.parse::<u64>() else {
         return redirect_see_other("/settings/webhooks");
     };
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let Some(wh) = store.webhooks.iter().find(|w| w.id == id).cloned() else {
         return redirect_see_other("/settings/webhooks");
     };
@@ -611,7 +611,7 @@ pub fn handle_test_webhook(repo: &Repository, ctx: &RepoContext, id_str: &str) -
         status,
         created_at: now_unix(),
     });
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other("/settings/webhooks")
 }
 
@@ -708,7 +708,7 @@ pub fn handle_create_branch_rule(
             "Branch pattern is required.",
         );
     }
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let required_reviews = form
         .get("required_reviews")
         .and_then(|s| s.trim().parse::<u32>().ok())
@@ -721,15 +721,15 @@ pub fn handle_create_branch_rule(
         block_delete: form.get("block_delete").map(String::as_str) == Some("1"),
         required_reviews,
     });
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other("/settings/branches")
 }
 
 /// Handle `POST /settings/branches/<pattern>/delete`.
 pub fn handle_delete_branch_rule(repo: &Repository, pattern: &str) -> HttpResponse {
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     store.branch_rules.retain(|r| r.pattern != pattern);
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other("/settings/branches")
 }
 
@@ -779,7 +779,7 @@ pub fn handle_pr_review_verdict(
         _ => "commented",
     };
     let body = form.get("body").map(|s| s.trim()).unwrap_or("").to_string();
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let author = super::auth_api::resolve_actor(&store, req)
         .map(|(u, _)| u)
         .or_else(|| {
@@ -797,7 +797,7 @@ pub fn handle_pr_review_verdict(
         body,
         created_at: now_unix(),
     });
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     dispatch_webhook_event(
         repo.common_dir(),
         "pull_request_review",

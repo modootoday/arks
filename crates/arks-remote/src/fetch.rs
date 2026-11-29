@@ -762,15 +762,29 @@ fn extract_pack_and_shallow(
                         update.unshallow.push(oid);
                         continue;
                     }
-                    if text.starts_with("NAK") || text.starts_with("ACK") {
+                    if text.starts_with("NAK")
+                        || text.starts_with("ACK")
+                        || matches!(
+                            text.trim(),
+                            "acknowledgments"
+                                | "shallow-info"
+                                | "wanted-refs"
+                                | "packfile"
+                                | "ready"
+                        )
+                    {
                         saw_status = true;
                     }
                 }
             }
-            Packet::Delim | Packet::ResponseEnd => {
-                return Err(RemoteError::NotImplemented(
-                    "protocol v2 pack response is not claimed".into(),
-                ));
+            Packet::Delim => {
+                // Protocol v2 section delimiter (acknowledgments / shallow-info / wanted-refs / packfile).
+                saw_status = true;
+            }
+            Packet::ResponseEnd => {
+                // Protocol v2 end-of-response packet.
+                saw_status = true;
+                break;
             }
         }
     }
@@ -843,6 +857,22 @@ mod shallow_wire_tests {
         body.extend_from_slice(&pack);
         let (got, update) = extract_pack_and_shallow(body, false).unwrap();
         assert_eq!(update.shallow, vec![tip]);
+        let (buf, at) = got.unwrap();
+        assert!(buf[at..].starts_with(b"PACK"));
+    }
+
+    #[test]
+    fn extract_parses_protocol_v2_fetch_packfile_response() {
+        let mut body = encode_text_line("acknowledgments").unwrap();
+        body.extend(encode_text_line("ready").unwrap());
+        body.extend(encode_packet(&Packet::Delim).unwrap());
+        body.extend(encode_text_line("packfile").unwrap());
+        let mut sb = vec![1u8];
+        sb.extend_from_slice(b"PACK\x00\x00\x00\x02\x00\x00\x00\x00");
+        body.extend(encode_packet(&Packet::Data(sb)).unwrap());
+        body.extend(encode_packet(&Packet::ResponseEnd).unwrap());
+        let (got, update) = extract_pack_and_shallow(body, true).unwrap();
+        assert!(update.shallow.is_empty());
         let (buf, at) = got.unwrap();
         assert!(buf[at..].starts_with(b"PACK"));
     }

@@ -361,11 +361,11 @@ pub fn handle_issue_meta(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .map(String::from);
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     if !store.update_issue_meta(id, labels, assignee) {
         return render_page(404, ctx, ActiveTab::Issues, "Not found", "Issue not found.");
     }
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other(&format!("/issues/{id}"))
 }
 
@@ -396,11 +396,11 @@ pub fn handle_issue_comment(
         .filter(|s| !s.is_empty())
         .unwrap_or("operator")
         .to_string();
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     if !store.add_issue_comment(id, author, body.to_string()) {
         return render_page(404, ctx, ActiveTab::Issues, "Not found", "Issue not found.");
     }
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other(&format!("/issues/{id}"))
 }
 
@@ -415,11 +415,11 @@ pub fn handle_issue_state(repo: &Repository, ctx: &RepoContext, id_str: &str) ->
             "Invalid issue ID.",
         );
     };
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     if store.toggle_issue_state(id).is_none() {
         return render_page(404, ctx, ActiveTab::Issues, "Not found", "Issue not found.");
     }
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other(&format!("/issues/{id}"))
 }
 
@@ -666,9 +666,9 @@ pub fn handle_pr_comment(repo: &Repository, branch: &str, req: &HttpRequest) -> 
             .filter(|s| !s.is_empty())
             .unwrap_or("operator")
             .to_string();
-        let mut store = ForgeStore::load(repo.common_dir());
+        let mut store = ForgeStore::lock_mut(repo.common_dir());
         store.add_pr_comment(branch.to_string(), author, body.to_string());
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
     }
     redirect_see_other(&format!("/pulls/{branch}"))
 }
@@ -978,7 +978,7 @@ pub fn handle_edit_issue(repo: &Repository, id_str: &str, req: &HttpRequest) -> 
         return redirect_see_other("/issues");
     };
     let form = parse_form_urlencoded(&req.body);
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     if let Some(issue) = store.issues.iter_mut().find(|i| i.id == id) {
         if let Some(t) = form
             .get("title")
@@ -990,7 +990,7 @@ pub fn handle_edit_issue(repo: &Repository, id_str: &str, req: &HttpRequest) -> 
         if let Some(b) = form.get("body") {
             issue.body = b.clone();
         }
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
     }
     redirect_see_other(&format!("/issues/{id}"))
 }
@@ -998,9 +998,9 @@ pub fn handle_edit_issue(repo: &Repository, id_str: &str, req: &HttpRequest) -> 
 /// Handle `POST /issues/<id>/delete` — permanently removes an issue.
 pub fn handle_delete_issue(repo: &Repository, id_str: &str) -> HttpResponse {
     if let Ok(id) = id_str.parse::<u64>() {
-        let mut store = ForgeStore::load(repo.common_dir());
+        let mut store = ForgeStore::lock_mut(repo.common_dir());
         store.issues.retain(|i| i.id != id);
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
     }
     redirect_see_other("/issues")
 }
@@ -1018,11 +1018,11 @@ pub fn handle_edit_issue_comment(
     let form = parse_form_urlencoded(&req.body);
     let body = form.get("body").map(|s| s.trim()).unwrap_or("");
     if !body.is_empty() {
-        let mut store = ForgeStore::load(repo.common_dir());
+        let mut store = ForgeStore::lock_mut(repo.common_dir());
         if let Some(issue) = store.issues.iter_mut().find(|i| i.id == id) {
             if let Some(c) = issue.comments.get_mut(idx) {
                 c.body = body.to_string();
-                let _ = store.save(repo.common_dir());
+                let _ = store.commit();
             }
         }
     }
@@ -1034,11 +1034,11 @@ pub fn handle_delete_issue_comment(repo: &Repository, id_str: &str, idx_str: &st
     let (Ok(id), Ok(idx)) = (id_str.parse::<u64>(), idx_str.parse::<usize>()) else {
         return redirect_see_other("/issues");
     };
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     if let Some(issue) = store.issues.iter_mut().find(|i| i.id == id) {
         if idx < issue.comments.len() {
             issue.comments.remove(idx);
-            let _ = store.save(repo.common_dir());
+            let _ = store.commit();
         }
     }
     redirect_see_other(&format!("/issues/{id}"))
@@ -1047,7 +1047,7 @@ pub fn handle_delete_issue_comment(repo: &Repository, id_str: &str, idx_str: &st
 /// Handle `POST /pulls/<branch>/edit` — updates a PR's title and/or body.
 pub fn handle_edit_pr(repo: &Repository, branch: &str, req: &HttpRequest) -> HttpResponse {
     let form = parse_form_urlencoded(&req.body);
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     if let Some(pr) = store
         .pull_requests
         .iter_mut()
@@ -1063,7 +1063,7 @@ pub fn handle_edit_pr(repo: &Repository, branch: &str, req: &HttpRequest) -> Htt
         if let Some(b) = form.get("body") {
             pr.body = b.clone();
         }
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
     }
     redirect_see_other(&format!("/pulls/{branch}"))
 }

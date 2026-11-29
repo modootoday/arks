@@ -164,7 +164,7 @@ pub fn render_access_settings(repo: &Repository, ctx: &RepoContext) -> HttpRespo
 /// Handle `POST /settings/access`.
 pub fn handle_access_settings(repo: &Repository, req: &HttpRequest) -> HttpResponse {
     let form = parse_form_urlencoded(&req.body);
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     if let Some(vis) = form.get("visibility") {
         store.visibility = if vis.trim() == "private" {
             "private".into()
@@ -190,7 +190,7 @@ pub fn handle_access_settings(repo: &Repository, req: &HttpRequest) -> HttpRespo
         let u = rem.trim();
         store.collaborators.retain(|c| c != u);
     }
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other("/settings/access")
 }
 
@@ -202,10 +202,10 @@ pub fn handle_mark_notifications_read(repo: &Repository, req: &HttpRequest) -> H
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or("all");
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     if !store.read_notifications.iter().any(|k| k == key) {
         store.read_notifications.push(key.to_string());
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
     }
     redirect_see_other("/notifications")
 }
@@ -213,7 +213,7 @@ pub fn handle_mark_notifications_read(repo: &Repository, req: &HttpRequest) -> H
 /// Handle `POST /watch` toggling Watch/Unwatch for the current user.
 pub fn handle_toggle_watch(repo: &Repository, req: &HttpRequest) -> HttpResponse {
     let form = parse_form_urlencoded(&req.body);
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let actor = super::auth_api::resolve_actor(&store, req)
         .map(|(u, _)| u)
         .or_else(|| {
@@ -227,6 +227,6 @@ pub fn handle_toggle_watch(repo: &Repository, req: &HttpRequest) -> HttpResponse
     } else {
         store.watchers.push(actor);
     }
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other("/notifications")
 }

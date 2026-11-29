@@ -176,7 +176,7 @@ pub fn handle_multi_repo(
                     "Username required and password must be at least 4 characters.",
                 ));
             }
-            let mut gstore = super::store::ForgeStore::load(&global_dir);
+            let mut gstore = super::store::ForgeStore::lock_mut(&global_dir);
             if gstore.users.iter().any(|u| u.username == username) {
                 return Some(super::render_page(
                     409,
@@ -209,7 +209,7 @@ pub fn handle_multi_repo(
                 csrf_token: csrf,
                 expires_at: now + 86400 * 30,
             });
-            let _ = gstore.save(&global_dir);
+            let _ = gstore.commit();
             return Some(HttpResponse {
                 status: 303,
                 content_type: "text/plain; charset=utf-8".into(),
@@ -240,7 +240,7 @@ pub fn handle_multi_repo(
                 resp.extra_headers.push(("Retry-After".into(), "60".into()));
                 return Some(resp);
             }
-            let mut gstore = super::store::ForgeStore::load(&global_dir);
+            let mut gstore = super::store::ForgeStore::lock_mut(&global_dir);
             let Some(acct) = gstore
                 .users
                 .iter()
@@ -296,7 +296,7 @@ pub fn handle_multi_repo(
                 csrf_token: csrf,
                 expires_at: now + 86400 * 30,
             });
-            let _ = gstore.save(&global_dir);
+            let _ = gstore.commit();
             return Some(HttpResponse {
                 status: 303,
                 content_type: "text/plain; charset=utf-8".into(),
@@ -313,7 +313,7 @@ pub fn handle_multi_repo(
             });
         }
         if req.method == "POST" && path == "/logout" {
-            let mut gstore = super::store::ForgeStore::load(&global_dir);
+            let mut gstore = super::store::ForgeStore::lock_mut(&global_dir);
             let mut revoked_tokens = Vec::new();
             if let Some(ref cookie_hdr) = req.cookie {
                 for part in cookie_hdr.split(';') {
@@ -323,16 +323,16 @@ pub fn handle_multi_repo(
                     }
                 }
             }
-            let _ = gstore.save(&global_dir);
+            let _ = gstore.commit();
             if !revoked_tokens.is_empty() {
                 for (_, git_dir, _) in list_repos(root) {
-                    let mut rstore = super::store::ForgeStore::load(&git_dir);
+                    let mut rstore = super::store::ForgeStore::lock_mut(&git_dir);
                     let before = rstore.sessions.len();
                     rstore
                         .sessions
                         .retain(|s| !revoked_tokens.iter().any(|t| t == &s.token));
                     if rstore.sessions.len() != before {
-                        let _ = rstore.save(&git_dir);
+                        let _ = rstore.commit();
                     }
                 }
             }
@@ -634,7 +634,7 @@ fn sync_global_auth_into_repo(root: &Path, git_dir: &Path) {
         return;
     }
     let gstore = super::store::ForgeStore::load(&global_dir);
-    let mut rstore = super::store::ForgeStore::load(git_dir);
+    let mut rstore = super::store::ForgeStore::lock_mut(git_dir);
     let mut changed = false;
     for u in &gstore.users {
         if let Some(existing) = rstore.users.iter_mut().find(|e| e.username == u.username) {
@@ -673,7 +673,7 @@ fn sync_global_auth_into_repo(root: &Path, git_dir: &Path) {
         }
     }
     if changed {
-        let _ = rstore.save(git_dir);
+        let _ = rstore.commit();
     }
 }
 
