@@ -1,0 +1,18 @@
+{
+  "gate": "v1.6.0-perf-round2",
+  "sot": "v1-6-0-diff-zero-alloc-atomic-tmp-and-keepalive",
+  "status": "PASS",
+  "in_docker": true,
+  "stock_git_version": "git version 2.39.5",
+  "zero_gix": true,
+  "zero_celir": true,
+  "zero_external_cdn": true,
+  "checks": {
+    "w1_xdiff_4000_lines_byte_exact_parity": "PASS",
+    "w1_g16_j_diff_01_ratio_vs_git": "0.515x (273ms vs 530ms)",
+    "w2_arks_lease_32_thread_atomic_save": "PASS",
+    "w2_arks_object_32_thread_loose_write": "PASS",
+    "w2_arks_server_16_thread_lfs_put": "PASS",
+    "w3_http11_keepalive_and_256_soak_fd_delta_0": "PASS"
+  }
+}

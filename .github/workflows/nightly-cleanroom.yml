@@ -79,6 +79,15 @@ jobs:
             arks-verify-m1:0.1.0 \
             bash verify/scripts/run-v150-perf-hotpath-and-server-cache-cleanroom.sh
 
+      - name: Run W1-W4 Performance Round 2 (Zero-Alloc xdiff, Atomic Tmp & Keep-Alive) gate
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            -e CARGO_TARGET_DIR=/tmp/cargo-target \
+            arks-verify-m1:0.1.0 \
+            bash verify/scripts/run-v160-perf-round2-cleanroom.sh
+
       - name: Verify live OSV.dev RustSec/CVE advisories = 0 across Cargo.lock
         run: |
           python3 -c '

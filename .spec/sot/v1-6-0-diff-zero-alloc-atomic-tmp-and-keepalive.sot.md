@@ -1,7 +1,7 @@
 ---
 type: sot
 title: "v1.6.0 Performance Round 2: Zero-Alloc xdiff, Unique Atomic Temp Writes, and HTTP/1.1 Keep-Alive"
-status: Accepted
+status: Verified (Docker)
 version: 1.6.0
 created: 2026-11-29
 updated: 2026-11-29
