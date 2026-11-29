@@ -132,9 +132,9 @@ pub fn handle_create_card(repo: &Repository, ctx: &RepoContext, req: &HttpReques
         .filter(|s| !s.is_empty())
         .map(String::from);
 
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     store.create_card(title.to_string(), column, issue_id, assignee);
-    if let Err(e) = store.save(repo.common_dir()) {
+    if let Err(e) = store.commit() {
         return render_page(
             500,
             ctx,
@@ -167,7 +167,7 @@ pub fn handle_move_card(
     };
     let form = parse_form_urlencoded(&req.body);
     let column = form.get("column").map(|s| s.trim()).unwrap_or("");
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     if !store.move_card(id, column) {
         return render_page(
             400,
@@ -177,7 +177,7 @@ pub fn handle_move_card(
             "<div class=\"card\"><div class=\"card-body\">Invalid card ID or column.</div></div>",
         );
     }
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other("/projects")
 }
 
@@ -192,9 +192,9 @@ pub fn handle_delete_card(repo: &Repository, ctx: &RepoContext, id_str: &str) ->
             "Invalid card ID.",
         );
     };
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     store.delete_card(id);
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other("/projects")
 }
 
@@ -327,9 +327,9 @@ pub fn handle_upsert_wiki(
         .map(String::from)
         .unwrap_or_else(|| form.get("slug").cloned().unwrap_or_default());
 
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let final_slug = store.upsert_wiki_page(slug, title.to_string(), body, author);
-    if let Err(e) = store.save(repo.common_dir()) {
+    if let Err(e) = store.commit() {
         return render_page(
             500,
             ctx,
@@ -346,8 +346,8 @@ pub fn handle_upsert_wiki(
 
 /// Handle `POST /wiki/<slug>/delete`.
 pub fn handle_delete_wiki(repo: &Repository, _ctx: &RepoContext, slug: &str) -> HttpResponse {
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     store.delete_wiki_page(slug);
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other("/wiki")
 }

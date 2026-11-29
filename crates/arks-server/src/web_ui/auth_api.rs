@@ -551,7 +551,7 @@ pub fn handle_register(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
             "Username and password are required.",
         );
     }
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     if store
         .users
         .iter()
@@ -590,7 +590,7 @@ pub fn handle_register(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
         csrf_token: csrf,
         expires_at: now_unix() + 86_400 * 7,
     });
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     let mut resp = redirect_see_other("/");
     resp.extra_headers
         .push(("Set-Cookie".into(), session_cookie_header(&tok, req, false)));
@@ -640,7 +640,7 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
         resp.extra_headers.push(("Retry-After".into(), "60".into()));
         return resp;
     }
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let Some(acct) = store
         .users
         .iter()
@@ -689,7 +689,7 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
         csrf_token: csrf,
         expires_at: now_unix() + 86_400 * 7,
     });
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     let mut resp = redirect_see_other("/");
     resp.extra_headers
         .push(("Set-Cookie".into(), session_cookie_header(&tok, req, false)));
@@ -698,7 +698,7 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
 
 /// Handle `POST /logout`.
 pub fn handle_logout(repo: &Repository, req: &HttpRequest) -> HttpResponse {
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     if let Some(ref cookie_hdr) = req.cookie {
         for part in cookie_hdr.split(';') {
             if let Some(val) = part.trim().strip_prefix("arks_session=") {
@@ -706,7 +706,7 @@ pub fn handle_logout(repo: &Repository, req: &HttpRequest) -> HttpResponse {
             }
         }
     }
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     let mut resp = redirect_see_other("/login");
     resp.extra_headers
         .push(("Set-Cookie".into(), session_cookie_header("", req, true)));
@@ -787,7 +787,7 @@ pub fn handle_add_ssh_key(repo: &Repository, ctx: &RepoContext, req: &HttpReques
     let form = parse_form_urlencoded(&req.body);
     let title = form.get("title").map(|s| s.trim()).unwrap_or("");
     let pubkey = form.get("public_key").map(|s| s.trim()).unwrap_or("");
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let username = resolve_actor(&store, req)
         .map(|(u, _)| u)
         .or_else(|| form.get("username").map(|s| s.trim().to_string()))
@@ -823,7 +823,7 @@ pub fn handle_add_ssh_key(repo: &Repository, ctx: &RepoContext, req: &HttpReques
         });
     }
     sync_authorized_keys(repo.common_dir(), &store);
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other("/settings/keys")
 }
 
@@ -884,7 +884,7 @@ pub fn handle_create_token(
         .get("name")
         .map(|s| s.trim())
         .unwrap_or("default-token");
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let username = resolve_actor(&store, req)
         .map(|(u, _)| u)
         .or_else(|| form.get("username").map(|s| s.trim().to_string()))
@@ -900,7 +900,7 @@ pub fn handle_create_token(
         prefix: raw_tok.chars().take(14).collect(),
         created_at: now_unix(),
     });
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     let body = format!(
         "<div class=\"card\"><div class=\"card-header\"><strong>Token Created (copy now)</strong></div>\
          <div class=\"card-body\"><p>Your new Personal Access Token:</p>\
@@ -914,16 +914,16 @@ pub fn handle_create_token(
 /// Handle `POST /settings/tokens/<id>/revoke`.
 pub fn handle_revoke_token(repo: &Repository, id_str: &str) -> HttpResponse {
     if let Ok(id) = id_str.parse::<u64>() {
-        let mut store = ForgeStore::load(repo.common_dir());
+        let mut store = ForgeStore::lock_mut(repo.common_dir());
         store.pats.retain(|p| p.id != id);
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
     }
     redirect_see_other("/settings/tokens")
 }
 
 /// Self-hosted RFC 8628 `POST /login/device/code`.
 pub fn handle_device_code(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let device_code = generate_token("arks_dev_");
     let raw_hex = sha256_hex(device_code.as_bytes()).to_ascii_uppercase();
     let user_code = format!("{}-{}", &raw_hex[..4], &raw_hex[4..8]);
@@ -933,7 +933,7 @@ pub fn handle_device_code(repo: &Repository, ctx: &RepoContext) -> HttpResponse 
         approved_user: None,
         expires_at: now_unix() + 600,
     });
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     let verification_uri = format!("{}login/device", ctx.clone_url);
     json_response(
         200,
@@ -974,7 +974,7 @@ pub fn handle_device_approve(
 ) -> HttpResponse {
     let form = parse_form_urlencoded(&req.body);
     let code = form.get("user_code").map(|s| s.trim()).unwrap_or("");
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let user = resolve_actor(&store, req)
         .map(|(u, _)| u)
         .or_else(|| {
@@ -990,7 +990,7 @@ pub fn handle_device_approve(
         .find(|d| d.user_code.eq_ignore_ascii_case(code))
     {
         rec.approved_user = Some(user);
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
         return render_page(
             200,
             ctx,
@@ -1012,7 +1012,7 @@ pub fn handle_device_approve(
 pub fn handle_device_token(repo: &Repository, req: &HttpRequest) -> HttpResponse {
     let form = parse_form_urlencoded(&req.body);
     let device_code = form.get("device_code").map(|s| s.trim()).unwrap_or("");
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let now = now_unix();
     let Some(idx) = store
         .device_codes
@@ -1023,7 +1023,7 @@ pub fn handle_device_token(repo: &Repository, req: &HttpRequest) -> HttpResponse
     };
     if store.device_codes[idx].expires_at < now {
         store.device_codes.remove(idx);
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
         return json_response(400, &serde_json::json!({"error": "expired_token"}));
     }
     let Some(approved_user) = store.device_codes[idx].approved_user.clone() else {
@@ -1041,7 +1041,7 @@ pub fn handle_device_token(repo: &Repository, req: &HttpRequest) -> HttpResponse
         prefix: raw_tok.chars().take(14).collect(),
         created_at: now,
     });
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     json_response(
         200,
         &serde_json::json!({
@@ -1060,7 +1060,7 @@ pub fn handle_unified_api(
     req: &HttpRequest,
 ) -> Option<HttpResponse> {
     let path = req.path.as_str();
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
 
     // GitHub-compatible `/repos/{owner}/{repo}/...` bridge for `arks pr` / `arks issue` / `arks release`.
     if let Some(rest) = path.strip_prefix("/repos/") {
@@ -1164,7 +1164,7 @@ pub fn handle_unified_api(
                 Vec::new(),
                 None,
             );
-            let _ = store.save(repo.common_dir());
+            let _ = store.commit();
             return Some(json_response(
                 201,
                 &serde_json::json!({
@@ -1202,7 +1202,7 @@ pub fn handle_unified_api(
                             "body": i.body,
                             "state": i.state,
                         });
-                        let _ = store.save(repo.common_dir());
+                        let _ = store.commit();
                         return Some(json_response(200, &out));
                     }
                     return Some(json_response(
@@ -1235,7 +1235,7 @@ pub fn handle_unified_api(
                         }
                         let author = actor.unwrap_or_else(|| "api".into());
                         if store.add_issue_comment(id, author.clone(), body.clone()) {
-                            let _ = store.save(repo.common_dir());
+                            let _ = store.commit();
                             return Some(json_response(
                                 201,
                                 &serde_json::json!({"body": body, "user": {"login": author}}),
@@ -1301,7 +1301,7 @@ pub fn handle_unified_api(
                 inline_comments: Vec::new(),
                 reviewers: Vec::new(),
             });
-            let _ = store.save(repo.common_dir());
+            let _ = store.commit();
             return Some(json_response(
                 201,
                 &serde_json::json!({
@@ -1364,7 +1364,7 @@ pub fn handle_unified_api(
                 created_at: now_unix(),
                 assets: Vec::new(),
             });
-            let _ = store.save(repo.common_dir());
+            let _ = store.commit();
             return Some(json_response(
                 201,
                 &serde_json::json!({
@@ -1468,6 +1468,7 @@ pub fn handle_unified_api(
             if lease_path.is_file() {
                 let _ = fs::remove_file(&lease_path);
                 let who = actor.unwrap_or_else(|| "api".into());
+                drop(store);
                 super::admin_2fa::record_audit(
                     repo.common_dir(),
                     &who,
@@ -1557,8 +1558,8 @@ pub fn handle_unified_api(
                 .map(parse_labels_csv)
                 .unwrap_or_default();
             let id = store.create_issue(title.to_string(), body, author, labels, None);
-            let _ = store.save(repo.common_dir());
             let created = store.issues.iter().find(|i| i.id == id).cloned();
+            let _ = store.commit();
             Some(json_response(
                 201,
                 &serde_json::to_value(created).unwrap_or_default(),

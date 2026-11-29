@@ -230,18 +230,18 @@ pub fn handle_upsert_secret(repo: &Repository, req: &HttpRequest) -> HttpRespons
         .collect::<String>();
     let value = form.get("value").cloned().unwrap_or_default();
     if !name.is_empty() && !value.is_empty() {
-        let mut store = ForgeStore::load(repo.common_dir());
+        let mut store = ForgeStore::lock_mut(repo.common_dir());
         store.action_secrets.insert(name, value);
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
     }
     redirect_see_other("/settings/secrets")
 }
 
 /// Handle `POST /settings/secrets/<name>/delete` — removes an Actions secret.
 pub fn handle_delete_secret(repo: &Repository, name: &str) -> HttpResponse {
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     store.action_secrets.remove(name);
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other("/settings/secrets")
 }
 
@@ -547,14 +547,14 @@ pub fn handle_cancel_workflow_run(
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     if let Some(run) = store.workflow_runs.iter_mut().find(|r| r.id == id) {
         if run.status == "running" {
             run.status = "cancelled".into();
             run.exit_code = 130;
             run.finished_at = now_unix();
             run.log.push_str("\n[Run cancelled by operator]\n");
-            let _ = store.save(repo.common_dir());
+            let _ = store.commit();
         }
     }
     redirect_see_other(&format!("/actions/runs/{id}"))
@@ -656,7 +656,7 @@ pub fn handle_run_workflow(
     let initial_log = format!("Workflow: {} ({wf_path})\n", parsed.name);
 
     if is_async {
-        let mut store = ForgeStore::load(repo.common_dir());
+        let mut store = ForgeStore::lock_mut(repo.common_dir());
         let run_id = store.record_workflow_run(
             wf_path.to_string(),
             "running".into(),
@@ -665,13 +665,13 @@ pub fn handle_run_workflow(
             started_at,
             started_at,
         );
-        let _ = store.save(repo.common_dir());
+        let secrets = store.action_secrets.clone();
+        let _ = store.commit();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Ok(mut map) = active_runs().lock() {
             map.insert(run_id, cancel.clone());
         }
         let common_dir = repo.common_dir().to_path_buf();
-        let secrets = store.action_secrets.clone();
         std::thread::spawn(move || {
             let mut log = initial_log;
             let mut exit_code = 0i32;
@@ -735,10 +735,10 @@ pub fn handle_run_workflow(
                     }
                 }
                 // Flush incremental log after each step for live `/stream` polling.
-                let mut st = ForgeStore::load(&common_dir);
+                let mut st = ForgeStore::lock_mut(&common_dir);
                 if let Some(r) = st.workflow_runs.iter_mut().find(|r| r.id == run_id) {
                     r.log = log.clone();
-                    let _ = st.save(&common_dir);
+                    let _ = st.commit();
                 }
             }
             let _ = fs::remove_dir_all(&workdir);
@@ -748,7 +748,7 @@ pub fn handle_run_workflow(
             let logs_dir = common_dir.join("arks-forge").join("logs");
             let _ = fs::create_dir_all(&logs_dir);
             let _ = fs::write(logs_dir.join(format!("run-{run_id}.log")), &log);
-            let mut st = ForgeStore::load(&common_dir);
+            let mut st = ForgeStore::lock_mut(&common_dir);
             if let Some(r) = st.workflow_runs.iter_mut().find(|r| r.id == run_id) {
                 if cancelled || r.status == "cancelled" {
                     r.status = "cancelled".into();
@@ -759,7 +759,7 @@ pub fn handle_run_workflow(
                 }
                 r.log = log;
                 r.finished_at = now_unix();
-                let _ = st.save(&common_dir);
+                let _ = st.commit();
             }
         });
         return redirect_see_other(&format!("/actions/runs/{run_id}"));
@@ -806,7 +806,7 @@ pub fn handle_run_workflow(
         "failed".to_string()
     };
 
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let run_id = store.record_workflow_run(
         wf_path.to_string(),
         status,
@@ -815,7 +815,7 @@ pub fn handle_run_workflow(
         started_at,
         finished_at,
     );
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other(&format!("/actions/runs/{run_id}"))
 }
 

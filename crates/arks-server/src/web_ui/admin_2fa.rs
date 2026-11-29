@@ -123,7 +123,7 @@ pub fn handle_verify_audit_chain(repo: &Repository) -> HttpResponse {
 /// Record an audit event into `ForgeStore` and append a hash-chained record to `arks-forge/audit.jsonl`.
 pub fn record_audit(common_dir: &Path, actor: &str, action: &str, target: &str) {
     use std::io::Write as _;
-    let mut store = ForgeStore::load(common_dir);
+    let mut store = ForgeStore::lock_mut(common_dir);
     let next_id = store.audit_log.iter().map(|a| a.id).max().unwrap_or(0) + 1;
     let entry = AuditEntry {
         id: next_id,
@@ -166,7 +166,7 @@ pub fn record_audit(common_dir: &Path, actor: &str, action: &str, target: &str) 
         let excess = store.audit_log.len() - max_entries;
         store.audit_log.drain(0..excess);
     }
-    let _ = store.save(common_dir);
+    let _ = store.commit();
 }
 
 /// Render `GET /admin` — Admin user role management & filterable/exportable Audit Log viewer.
@@ -258,13 +258,13 @@ pub fn handle_admin_update_role(
         Some("reader") => "reader",
         _ => "maintainer",
     };
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let actor = super::auth_api::resolve_actor(&store, req)
         .map(|(u, _)| u)
         .unwrap_or_else(|| "admin".into());
     if let Some(u) = store.users.iter_mut().find(|u| u.username == username) {
         u.role = new_role.to_string();
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
         record_audit(
             repo.common_dir(),
             &actor,
@@ -338,7 +338,7 @@ pub fn handle_upload_artifact(
         use std::fmt::Write as _;
         let _ = write!(&mut sha, "{b:02x}");
     }
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     store
         .action_artifacts
         .retain(|a| !(a.run_id == run_id && a.name == name));
@@ -349,7 +349,7 @@ pub fn handle_upload_artifact(
         size_bytes: content.len(),
         created_at: now_unix(),
     });
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     redirect_see_other(&format!("/actions/runs/{run_id}"))
 }
 
@@ -544,7 +544,7 @@ pub fn handle_enable_2fa(repo: &Repository, ctx: &RepoContext, req: &HttpRequest
             "<div class=\"card\"><div class=\"card-body\">TOTP verification failed. Check secret and current 6-digit code.</div></div>",
         );
     }
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let Some((user, _)) = super::auth_api::resolve_actor(&store, req) else {
         return render_page(
             401,
@@ -558,7 +558,7 @@ pub fn handle_enable_2fa(repo: &Repository, ctx: &RepoContext, req: &HttpRequest
     if let Some(acct) = store.users.iter_mut().find(|u| u.username == user) {
         acct.totp_secret_b32 = Some(secret);
         acct.recovery_codes = recovery.clone();
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
         record_audit(repo.common_dir(), &user, "user.2fa_enabled", &user);
     }
     let codes_html: String = recovery
@@ -581,7 +581,7 @@ pub fn handle_enable_2fa(repo: &Repository, ctx: &RepoContext, req: &HttpRequest
 
 /// Handle `POST /settings/2fa/disable` — disables TOTP 2FA for the signed-in user.
 pub fn handle_disable_2fa(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> HttpResponse {
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let Some((user, _)) = super::auth_api::resolve_actor(&store, req) else {
         return render_page(
             401,
@@ -594,7 +594,7 @@ pub fn handle_disable_2fa(repo: &Repository, ctx: &RepoContext, req: &HttpReques
     if let Some(acct) = store.users.iter_mut().find(|u| u.username == user) {
         acct.totp_secret_b32 = None;
         acct.recovery_codes.clear();
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
         record_audit(repo.common_dir(), &user, "user.2fa_disabled", &user);
     }
     redirect_see_other("/settings/2fa")

@@ -60,17 +60,18 @@ pub fn handle_repo_settings(repo: &Repository, req: &HttpRequest) -> HttpRespons
             format!("{}\n", desc.trim()),
         );
     }
-    let mut store = ForgeStore::load(repo.common_dir());
-    store.archived = form.get("archived").map(String::as_str) == Some("1");
-    let _ = store.save(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
+    let is_archived = form.get("archived").map(String::as_str) == Some("1");
+    store.archived = is_archived;
     let actor = super::auth_api::resolve_actor(&store, req)
         .map(|(u, _)| u)
         .unwrap_or_else(|| "operator".into());
+    let _ = store.commit();
     super::admin_2fa::record_audit(
         repo.common_dir(),
         &actor,
         "repo.settings_updated",
-        if store.archived {
+        if is_archived {
             "archived=true"
         } else {
             "archived=false"
@@ -139,7 +140,7 @@ pub fn handle_change_password(
             "New password must be at least 4 characters.",
         );
     }
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let Some((user, _)) = super::auth_api::resolve_actor(&store, req) else {
         return render_page(
             401,
@@ -168,14 +169,14 @@ pub fn handle_change_password(
         );
     }
     acct.password_hash = super::auth_api::hash_user_password(&user, next);
-    let _ = store.save(repo.common_dir());
+    let _ = store.commit();
     super::admin_2fa::record_audit(repo.common_dir(), &user, "user.password_changed", &user);
     redirect_see_other("/settings/profile")
 }
 
 /// Handle `POST /settings/profile/sessions/revoke` — revokes all other sessions for the signed-in user.
 pub fn handle_revoke_other_sessions(repo: &Repository, req: &HttpRequest) -> HttpResponse {
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let current_sid = req.cookie.as_deref().and_then(|raw| {
         raw.split(';')
             .find_map(|p| p.trim().strip_prefix("arks_session="))
@@ -185,7 +186,7 @@ pub fn handle_revoke_other_sessions(repo: &Repository, req: &HttpRequest) -> Htt
         store
             .sessions
             .retain(|s| s.username != user || current_sid.as_deref() == Some(s.token.as_str()));
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
         super::admin_2fa::record_audit(repo.common_dir(), &user, "user.sessions_revoked", &user);
     }
     redirect_see_other("/settings/profile")
@@ -193,14 +194,14 @@ pub fn handle_revoke_other_sessions(repo: &Repository, req: &HttpRequest) -> Htt
 
 /// Handle `POST /pulls/<branch>/draft` — toggles Draft PR status.
 pub fn handle_toggle_pr_draft(repo: &Repository, branch: &str) -> HttpResponse {
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     if let Some(pr) = store
         .pull_requests
         .iter_mut()
         .find(|p| p.head_branch == branch)
     {
         pr.draft = !pr.draft;
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
     }
     redirect_see_other(&format!("/pulls/{branch}"))
 }
@@ -213,21 +214,21 @@ pub fn handle_assign_pr_reviewers(
 ) -> HttpResponse {
     let form = parse_form_urlencoded(&req.body);
     let reviewers = parse_labels_csv(form.get("reviewers").map(String::as_str).unwrap_or(""));
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     if let Some(pr) = store
         .pull_requests
         .iter_mut()
         .find(|p| p.head_branch == branch)
     {
         pr.reviewers = reviewers;
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
     }
     redirect_see_other(&format!("/pulls/{branch}"))
 }
 
 /// Handle `POST /pulls/<branch>/state` — closes or reopens a PR.
 pub fn handle_toggle_pr_state(repo: &Repository, branch: &str) -> HttpResponse {
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     if let Some(pr) = store
         .pull_requests
         .iter_mut()
@@ -238,7 +239,7 @@ pub fn handle_toggle_pr_state(repo: &Repository, branch: &str) -> HttpResponse {
         } else {
             "closed".into()
         };
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
     }
     redirect_see_other(&format!("/pulls/{branch}"))
 }
@@ -353,7 +354,7 @@ pub fn handle_issue_react(repo: &Repository, id_str: &str, req: &HttpRequest) ->
         Some("eyes") => "eyes",
         _ => return redirect_see_other(&format!("/issues/{id}")),
     };
-    let mut store = ForgeStore::load(repo.common_dir());
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
     let actor = super::auth_api::resolve_actor(&store, req)
         .map(|(u, _)| u)
         .unwrap_or_else(|| "anonymous".into());
@@ -364,7 +365,7 @@ pub fn handle_issue_react(repo: &Repository, id_str: &str, req: &HttpRequest) ->
         } else {
             entry.push(actor);
         }
-        let _ = store.save(repo.common_dir());
+        let _ = store.commit();
     }
     redirect_see_other(&format!("/issues/{id}"))
 }
