@@ -146,10 +146,12 @@ fn env_nonempty(k: &str) -> Option<String> {
 }
 
 fn add_pem_file(roots: &mut rustls::RootCertStore, path: &Path) -> Result<usize, String> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
     let f = File::open(path).map_err(|e| format!("CA file {}: {e}", path.display()))?;
     let mut rd = BufReader::new(f);
     let mut n = 0;
-    for cert in rustls_pemfile::certs(&mut rd) {
+    for cert in CertificateDer::pem_reader_iter(&mut rd) {
         let cert = cert.map_err(|e| format!("CA file {}: {e}", path.display()))?;
         // Bundles may carry certs rustls rejects (e.g. legacy encodings); skip those.
         if roots.add(cert).is_ok() {

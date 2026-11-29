@@ -5,7 +5,7 @@
 //! Never spawns `gh` / `openssl` / reverse-proxy CLIs.
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -106,17 +106,16 @@ impl rustls::client::danger::ServerCertVerifier for InsecureServerVerifier {
 }
 
 fn load_smoke_certs() -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
-    let mut cert_cursor = Cursor::new(SMOKE_CERT_PEM.as_bytes());
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_cursor)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("smoke cert parse: {e}"))?;
+    use rustls::pki_types::pem::PemObject;
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(SMOKE_CERT_PEM.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("smoke cert parse: {e}"))?;
     if certs.is_empty() {
         return Err("smoke cert PEM empty".into());
     }
-    let mut key_cursor = Cursor::new(SMOKE_KEY_PEM.as_bytes());
-    let key = rustls_pemfile::private_key(&mut key_cursor)
-        .map_err(|e| format!("smoke key parse: {e}"))?
-        .ok_or_else(|| "smoke key PEM missing".to_string())?;
+    let key = PrivateKeyDer::from_pem_slice(SMOKE_KEY_PEM.as_bytes())
+        .map_err(|e| format!("smoke key parse: {e}"))?;
     Ok((certs, key))
 }
 

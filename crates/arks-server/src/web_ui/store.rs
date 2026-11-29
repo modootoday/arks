@@ -393,6 +393,64 @@ impl ForgeStoreTx {
     }
 }
 
+/// Atomically write `data` to `path` via a sibling temp file, `sync_all`, and `rename`.
+/// On Windows, retries transient `PermissionDenied` rename collisions (e.g. concurrent readers
+/// or antivirus/indexer handle holds) up to 5 times with 10ms backoff.
+pub(super) fn atomic_write_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("arks-file");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for attempt in 0..5u32 {
+            match fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp);
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "atomic rename failed")
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
 impl ForgeStore {
     pub fn load(git_dir: &Path) -> Self {
         let lock = store_mutex(git_dir);
@@ -437,23 +495,10 @@ impl ForgeStore {
     }
 
     fn save_unlocked(&self, git_dir: &Path) -> std::io::Result<()> {
-        use std::io::Write as _;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
         let path = store_path(git_dir);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
         let data = serde_json::to_vec_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(&data)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        atomic_write_file(&path, &data)
     }
 
     /// Execute an atomic load-modify-save transaction under the per-repository mutex.
