@@ -820,21 +820,11 @@ fn serve_config_watch(args: &[String]) -> CliResult<()> {
                         CliError::Usage("watch --duration needs integer seconds".into())
                     })?;
             }
-            other if let Some(v) = other.strip_prefix("--duration=") => {
-                duration_secs = v.parse().map_err(|_| {
-                    CliError::Usage("watch --duration needs integer seconds".into())
-                })?;
-            }
             "--interval-ms" => {
                 i += 1;
                 interval_ms = args
                     .get(i)
                     .ok_or_else(|| CliError::Usage("watch --interval-ms needs MS".into()))?
-                    .parse()
-                    .map_err(|_| CliError::Usage("watch --interval-ms needs integer".into()))?;
-            }
-            other if let Some(v) = other.strip_prefix("--interval-ms=") => {
-                interval_ms = v
                     .parse()
                     .map_err(|_| CliError::Usage("watch --interval-ms needs integer".into()))?;
             }
@@ -847,9 +837,19 @@ fn serve_config_watch(args: &[String]) -> CliResult<()> {
                 return Ok(());
             }
             other => {
-                return Err(CliError::Usage(format!(
-                    "arks serve config watch: unknown `{other}`"
-                )));
+                if let Some(v) = other.strip_prefix("--duration=") {
+                    duration_secs = v.parse().map_err(|_| {
+                        CliError::Usage("watch --duration needs integer seconds".into())
+                    })?;
+                } else if let Some(v) = other.strip_prefix("--interval-ms=") {
+                    interval_ms = v
+                        .parse()
+                        .map_err(|_| CliError::Usage("watch --interval-ms needs integer".into()))?;
+                } else {
+                    return Err(CliError::Usage(format!(
+                        "arks serve config watch: unknown `{other}`"
+                    )));
+                }
             }
         }
         i += 1;
