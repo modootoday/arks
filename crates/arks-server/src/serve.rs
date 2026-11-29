@@ -37,17 +37,79 @@ fn max_http_concurrency() -> usize {
         .unwrap_or(128)
 }
 
-struct ActiveConnGuard;
+fn max_http_header_timeout() -> Duration {
+    let secs = std::env::var("ARKS_HTTP_HEADER_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(10);
+    Duration::from_secs(secs)
+}
+
+/// Returns true for transient `accept()` errors (FD exhaustion `EMFILE`/`ENFILE`,
+/// aborted handshake, or interrupt) where the listener must back off rather than exit.
+pub(crate) fn is_transient_accept_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        // ENOMEM (12), ENFILE (23), EMFILE (24), macOS ENOBUFS (55), Linux ENOBUFS (105).
+        if matches!(err.raw_os_error(), Some(12 | 23 | 24 | 55 | 105)) {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        // WSAEMFILE (10024), WSAECONNRESET (10054), WSAENOBUFS (10055).
+        if matches!(err.raw_os_error(), Some(10024 | 10054 | 10055)) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) struct ActiveConnGuard;
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
-        HTTP_ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
+        HTTP_ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::Release);
     }
+}
+
+/// Atomically reserve an HTTP concurrency slot up to `limit` before spawning a worker thread.
+pub(crate) fn try_reserve_http_slot_with_limit(limit: usize) -> Option<ActiveConnGuard> {
+    let mut cur = HTTP_ACTIVE_CONNECTIONS.load(Ordering::Acquire);
+    loop {
+        if cur >= limit {
+            return None;
+        }
+        match HTTP_ACTIVE_CONNECTIONS.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(ActiveConnGuard),
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// Atomically reserve an HTTP concurrency slot before spawning a worker thread.
+fn try_reserve_http_slot() -> Option<ActiveConnGuard> {
+    try_reserve_http_slot_with_limit(max_http_concurrency())
 }
 
 /// Returns the number of currently active in-flight HTTP requests (for graceful drain).
 #[allow(dead_code)]
 pub fn active_http_connections() -> usize {
-    HTTP_ACTIVE_CONNECTIONS.load(Ordering::Relaxed)
+    HTTP_ACTIVE_CONNECTIONS.load(Ordering::Acquire)
 }
 
 type LoopbackHttp = (
@@ -84,6 +146,9 @@ pub struct ServeHttpOptions {
     /// When true, `git_dir` is a multi-repository root directory and `pages` handles all routes
     /// (Web UI + `/<repo>.git/...` Smart HTTP/LFS) without opening a single repo at `git_dir`.
     pub multi_repo_root: bool,
+    /// Optional cumulative HTTP header-read deadline override (falls back to
+    /// `ARKS_HTTP_HEADER_TIMEOUT_SECS`, default 10s).
+    pub header_timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for ServeHttpOptions {
@@ -96,6 +161,7 @@ impl std::fmt::Debug for ServeHttpOptions {
             .field("pages", &self.pages.is_some())
             .field("disable_lfs", &self.disable_lfs)
             .field("multi_repo_root", &self.multi_repo_root)
+            .field("header_timeout", &self.header_timeout)
             .finish()
     }
 }
@@ -116,12 +182,14 @@ pub fn serve_http_with_opts(
     opts: ServeHttpOptions,
 ) -> Result<(), ServerError> {
     let git_dir = git_dir.as_ref().to_path_buf();
+    let _ = crate::web_ui::store::sweep_stale_temps(&git_dir, opts.multi_repo_root);
     let mut listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let mut current = addr;
     // A successful rebind keeps prior listeners accepting for this bounded
     // overlap. Accepted handlers are independently owned and always drain.
     let mut draining: Vec<(TcpListener, SocketAddr, Instant)> = Vec::new();
+    let mut last_accept_err_log: Option<Instant> = None;
     while !stop.load(Ordering::SeqCst) {
         if let Some(slot) = &opts.rebind_desired {
             if let Ok(mut g) = slot.lock() {
@@ -170,32 +238,40 @@ pub fn serve_http_with_opts(
         });
         match listener.accept() {
             Ok((stream, _)) => {
-                if let Some(stream) = accept_or_fast_reject_503(stream) {
-                    let dir = git_dir.clone();
-                    let opts = opts.clone();
-                    thread::spawn(move || {
-                        let _ = handle_connection(stream, &dir, &opts);
-                    });
-                }
+                dispatch_accepted_stream(stream, &git_dir, &opts);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(e) if is_transient_accept_error(&e) => {
+                if last_accept_err_log
+                    .map(|t| t.elapsed() >= Duration::from_secs(1))
+                    .unwrap_or(true)
+                {
+                    eprintln!(
+                        "arks serve-http: transient accept error on {current} ({e}); backing off"
+                    );
+                    last_accept_err_log = Some(Instant::now());
+                }
+                thread::sleep(std::time::Duration::from_millis(25));
             }
             Err(e) => return Err(e.into()),
         }
         for (old_listener, _, _) in &draining {
             match old_listener.accept() {
                 Ok((stream, _)) => {
-                    if let Some(stream) = accept_or_fast_reject_503(stream) {
-                        let dir = git_dir.clone();
-                        let opts = opts.clone();
-                        thread::spawn(move || {
-                            let _ = handle_connection(stream, &dir, &opts);
-                        });
-                    }
+                    dispatch_accepted_stream(stream, &git_dir, &opts);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => eprintln!("arks serve-http: draining listener accept error: {e}"),
+                Err(e) => {
+                    if last_accept_err_log
+                        .map(|t| t.elapsed() >= Duration::from_secs(1))
+                        .unwrap_or(true)
+                    {
+                        eprintln!("arks serve-http: draining listener accept error: {e}");
+                        last_accept_err_log = Some(Instant::now());
+                    }
+                }
             }
         }
     }
@@ -220,25 +296,33 @@ pub fn spawn_loopback_with_opts(
     git_dir: PathBuf,
     opts: ServeHttpOptions,
 ) -> Result<LoopbackHttp, ServerError> {
+    let _ = crate::web_ui::store::sweep_stale_temps(&git_dir, opts.multi_repo_root);
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
     let handle = thread::spawn(move || {
+        let mut last_accept_err_log: Option<Instant> = None;
         while !stop2.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    if let Some(stream) = accept_or_fast_reject_503(stream) {
-                        let dir = git_dir.clone();
-                        let opts = opts.clone();
-                        thread::spawn(move || {
-                            let _ = handle_connection(stream, &dir, &opts);
-                        });
-                    }
+                    dispatch_accepted_stream(stream, &git_dir, &opts);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) if is_transient_accept_error(&e) => {
+                    if last_accept_err_log
+                        .map(|t| t.elapsed() >= Duration::from_secs(1))
+                        .unwrap_or(true)
+                    {
+                        eprintln!(
+                            "arks serve-http: transient loopback accept error ({e}); backing off"
+                        );
+                        last_accept_err_log = Some(Instant::now());
+                    }
+                    thread::sleep(std::time::Duration::from_millis(25));
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -248,22 +332,49 @@ pub fn spawn_loopback_with_opts(
     Ok((addr, stop, handle))
 }
 
-/// Fast-reject excess connections before spawning a worker thread when the concurrency cap is hit.
-fn accept_or_fast_reject_503(mut stream: TcpStream) -> Option<TcpStream> {
-    if active_http_connections() >= max_http_concurrency() {
-        let _ = stream.set_nonblocking(false);
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        let resp = HttpResponse {
-            status: 503,
-            content_type: "text/plain; charset=utf-8".into(),
-            body: b"Service Unavailable: max concurrent connections reached\n".to_vec(),
-            www_authenticate: None,
-            extra_headers: vec![("Retry-After".into(), "1".into())],
-        };
-        let _ = write_http_response(&mut stream, &resp);
-        return None;
+fn send_fast_503(stream: &mut TcpStream) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let resp = HttpResponse {
+        status: 503,
+        content_type: "text/plain; charset=utf-8".into(),
+        body: b"Service Unavailable: max concurrent connections reached\n".to_vec(),
+        www_authenticate: None,
+        extra_headers: vec![("Retry-After".into(), "1".into())],
+    };
+    let _ = write_http_response(stream, &resp);
+}
+
+fn send_fast_408<S: Write>(stream: &mut S) {
+    let resp = HttpResponse {
+        status: 408,
+        content_type: "text/plain; charset=utf-8".into(),
+        body: b"Request Timeout: HTTP header deadline exceeded\n".to_vec(),
+        www_authenticate: None,
+        extra_headers: Vec::new(),
+    };
+    let _ = write_http_response(stream, &resp);
+}
+
+/// Atomically reserve a concurrency slot and dispatch a worker thread (fail-closed on saturation
+/// or OS thread exhaustion — never panics and never spawns above `ARKS_HTTP_MAX_CONCURRENCY`).
+fn dispatch_accepted_stream(mut stream: TcpStream, git_dir: &Path, opts: &ServeHttpOptions) {
+    let Some(guard) = try_reserve_http_slot() else {
+        send_fast_503(&mut stream);
+        return;
+    };
+    let dir = git_dir.to_path_buf();
+    let opts = opts.clone();
+    if let Err(e) = thread::Builder::new()
+        .name("arks-http-worker".into())
+        .spawn(move || {
+            let _ = handle_connection(stream, &dir, &opts, guard);
+        })
+    {
+        // Dropping the closure automatically drops `guard` (freeing the slot) and `stream`.
+        eprintln!("arks serve-http: worker thread spawn failed ({e}); rejecting connection");
+        thread::sleep(Duration::from_millis(10));
     }
-    Some(stream)
 }
 
 /// Scheme label for listen banners (`http` or `https`).
@@ -294,21 +405,9 @@ fn handle_connection(
     mut stream: TcpStream,
     git_dir: &Path,
     opts: &ServeHttpOptions,
+    _guard: ActiveConnGuard,
 ) -> Result<(), ServerError> {
     let _ = SERVER_START.get_or_init(Instant::now);
-    let prev = HTTP_ACTIVE_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
-    let _guard = ActiveConnGuard;
-    if prev >= max_http_concurrency() {
-        let _ = stream.set_nonblocking(false);
-        let resp = HttpResponse {
-            status: 503,
-            content_type: "text/plain; charset=utf-8".into(),
-            body: b"Service Unavailable: max concurrent connections reached\n".to_vec(),
-            www_authenticate: None,
-            extra_headers: vec![("Retry-After".into(), "1".into())],
-        };
-        return write_http_response(&mut stream, &resp);
-    }
     // Listener is nonblocking; accepted sockets may inherit that on Windows.
     stream.set_nonblocking(false)?;
     let _ = stream.set_nodelay(true);
@@ -335,13 +434,29 @@ fn handle_connection_io<S: HttpStream>(
 ) -> Result<(), ServerError> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 8192];
+    let header_timeout = opts.header_timeout.unwrap_or_else(max_http_header_timeout);
     for req_idx in 0..MAX_KEEP_ALIVE_REQUESTS {
-        if req_idx > 0 {
+        let mut header_deadline = if req_idx == 0 {
+            Some(Instant::now() + header_timeout)
+        } else {
             stream.set_stream_read_timeout(Duration::from_secs(KEEP_ALIVE_IDLE_SECS));
-        }
+            None
+        };
         let mut header_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
-        // Read headers in O(N) by scanning only newly arrived bytes (plus 3-byte overlap).
+        // Read headers in O(N) by scanning only newly arrived bytes (plus 3-byte overlap),
+        // bounded by a cumulative header deadline to defeat Slowloris dribbles.
         while header_end.is_none() {
+            if let Some(dl) = header_deadline {
+                let now = Instant::now();
+                if now >= dl {
+                    send_fast_408(stream);
+                    return Ok(());
+                }
+                let rem = dl
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(1));
+                stream.set_stream_read_timeout(rem);
+            }
             let prev_len = buf.len();
             match stream.read(&mut tmp) {
                 Ok(0) => {
@@ -351,8 +466,8 @@ fn handle_connection_io<S: HttpStream>(
                     break;
                 }
                 Ok(n) => {
-                    if req_idx > 0 && prev_len == 0 {
-                        stream.set_stream_read_timeout(Duration::from_secs(30));
+                    if header_deadline.is_none() {
+                        header_deadline = Some(Instant::now() + header_timeout);
                     }
                     buf.extend_from_slice(&tmp[..n]);
                     let search_from = prev_len.saturating_sub(3);
@@ -363,6 +478,10 @@ fn handle_connection_io<S: HttpStream>(
                     }
                     if buf.len() > 1024 * 1024 {
                         return Err(ServerError::Protocol("headers too large".into()));
+                    }
+                    if header_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        send_fast_408(stream);
+                        return Ok(());
                     }
                 }
                 Err(e)
@@ -378,6 +497,16 @@ fn handle_connection_io<S: HttpStream>(
                 {
                     return Ok(());
                 }
+                Err(e)
+                    if header_deadline.is_some()
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    send_fast_408(stream);
+                    return Ok(());
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -387,6 +516,8 @@ fn handle_connection_io<S: HttpStream>(
             }
             return Err(ServerError::Protocol("incomplete headers".into()));
         };
+        // Restore full body-streaming read timeout once HTTP headers are complete.
+        stream.set_stream_read_timeout(Duration::from_secs(30));
         HTTP_REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed);
         let header_bytes = &buf[..header_end];
         let header_text = std::str::from_utf8(header_bytes)
@@ -706,7 +837,7 @@ fn handle_connection_io<S: HttpStream>(
                 }
             }
         };
-        let keep_alive = if matches!(resp.status, 413 | 503) {
+        let keep_alive = if matches!(resp.status, 408 | 413 | 503) {
             None
         } else {
             keep_alive_rem
@@ -741,6 +872,7 @@ fn write_http_response_with_options<S: Write>(
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
         422 => "Unprocessable Entity",
