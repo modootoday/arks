@@ -149,6 +149,15 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
             except ET.ParseError as exc:
                 errors.append(f"Invalid XML in docs/{svg_rel}: {exc}")
 
+    diagrams_dir = DOCS / "assets" / "diagrams"
+    if diagrams_dir.exists():
+        for diag_svg in sorted(diagrams_dir.glob("*.svg")):
+            try:
+                ET.fromstring(read_text(diag_svg))
+            except ET.ParseError as exc:
+                rel = diag_svg.relative_to(ROOT).as_posix()
+                errors.append(f"Invalid XML in diagram SVG {rel}: {exc}")
+
     manifest_path = DOCS / "site.webmanifest"
     if manifest_path.exists():
         try:

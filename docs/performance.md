@@ -7,6 +7,7 @@ sections:
   - bars
   - {c: chart, name: medians, type: bar, data: m18-journey-ms}
   - {c: chart, name: ratios, type: bar, horizontal: true, data: m18-ratios}
+  - {c: chart, name: hardlink-ratios, type: bar, horizontal: true, data: m19-hardlink-ratios}
   - summary
   - docker
   - {c: cta, name: next}
@@ -54,6 +55,10 @@ Carrying receipts:
 ## Ratio (arks / Git)
 
 *Lower ratio = less wall-clock for arks on that clean-room fixture. Charts track tip `79fc9bf`; carrying Clone HTTP ratio is **0.1579** ([historical 8/8 receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261110142500-g19-remeasure-pf5-8of8)).*
+
+## Sole-Docker hardlink ratio (19/19 ≤0.5×)
+
+*Latest sole-Docker hardlink clean-room run (`9d764d78`, [hardlink receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261111032000-eng-hard-alias-hardlink-g19)): all **19/19** journeys stay at or below 0.5× median wall-clock (`ALIAS` 0.4926, `REVERT` 0.4227).*
 
 ## Summary
 

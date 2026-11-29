@@ -16,6 +16,8 @@ Production operational guide for running `arks serve` behind a TLS reverse proxy
 
 ## Responsibility boundary
 
+![arks serve Self-Hosted Forge Production Topology](../assets/diagrams/self-host-topology.svg)
+
 | Layer | Owner |
 |-------|-------|
 | Git Smart HTTP, SSH, LFS, SSR Web UI, REST API, PBKDF2/2FA/RBAC, audit logs, `/healthz`, `/metrics` | **`arks serve`** (single binary) |

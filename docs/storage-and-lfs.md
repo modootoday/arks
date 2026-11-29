@@ -16,6 +16,8 @@ sections:
 
 ## Git Reftable backend (`arks refs`)
 
+![Classic Files Ref-Store vs Pure-Rust Reftable v1/v2](../assets/diagrams/reftable-vs-files.svg)
+
 Traditional loose/packed `.git/refs` directories suffer from filesystem contention and slow case-insensitive lookups in repositories with thousands of branches or tags. `arks` implements the Git Reftable specification natively:
 
 - **Formats:** `REFT` v1 (SHA-1) and v2 (SHA-256) reader and writer

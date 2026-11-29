@@ -6,6 +6,7 @@ schema: {faq: auto}
 sections:
   - milestone
   - pillars
+  - {c: chart, name: coverage, type: bar, horizontal: true, data: symmetry-pillars}
   - partial
   - non-goals
   - verify
@@ -39,6 +40,10 @@ Short public answer to "is arks ready?" without overstating coverage or inventin
 | **3. Forge client** | `gh` | Flat `arks pr` / `issue` / `auth` / … | **171/171 v1 commands verified** (Missing=0, Deferred=0); HTTPS remote client verified; nested `arks hub …` kept as transitional alias |
 
 **Adjacent self-hosting:** `arks serve` provides an independent single-process Git HTTP + SSH + TLS + Forge API + Web UI host. See [Self-host](../self-host/) and [Ports](../ports/).
+
+## Three-pillar verification coverage
+
+*Clean-room Docker percentages across Git CLI options (1,852/1,852), flag corpus (4,446/4,549 identical, 0 unreasoned), CLI survey (139 Verified / 25 reasoned Partial), `arks daemon` (37/37 Parity), and Forge client v1 (171/171 Verified).*
 
 ## Verified surface inventory
 
