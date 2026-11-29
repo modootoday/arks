@@ -22,6 +22,7 @@ mod merge;
 mod multi_repo;
 mod polish;
 mod projects_wiki;
+pub(crate) mod stacks;
 pub(crate) mod store;
 
 pub(crate) use actions::trigger_event_workflows;
@@ -480,6 +481,11 @@ fn handle_web_ui_inner(
     let ctx = RepoContext::from_repo(&repo, req.host.as_deref());
     let query = req.query.as_str();
 
+    // Kinetic v2.0 K-Forge JSON API (`/api/v1/kinetic/*`, `/api/v1/repos/{o}/{r}/kinetic/*`).
+    if let Some(k_resp) = stacks::handle_kinetic_api(&repo, &ctx, req) {
+        return Some(k_resp);
+    }
+
     // Unified JSON REST API (`/api/v1/*`) sharing the single atomic ForgeStore.
     if let Some(api_resp) = auth_api::handle_unified_api(&repo, &ctx, req) {
         return Some(api_resp);
@@ -643,6 +649,11 @@ fn handle_web_ui_inner(
             }
             if let Some(branch) = rest.strip_suffix("/delete-branch") {
                 return Some(forge::handle_pr_delete_branch(&mut repo, &ctx, branch));
+            }
+        }
+        if let Some(rest) = path.strip_prefix("/stacks/") {
+            if let Some(id_str) = rest.strip_suffix("/land-bottom") {
+                return Some(stacks::handle_web_land_stack_bottom(&repo, id_str));
             }
         }
         if path == "/actions/run" {
@@ -970,6 +981,9 @@ fn handle_web_ui_inner(
     }
     if path == "/pulls" {
         return Some(forge::render_pulls(&repo, &ctx));
+    }
+    if path == "/stacks" {
+        return Some(stacks::render_stacks(&repo, &ctx));
     }
     if let Some(branch) = path.strip_prefix("/pulls/") {
         if !branch.is_empty() {

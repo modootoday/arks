@@ -4,27 +4,33 @@
 //! Claimed commands only — never invent capabilities ([[sot:root/arks-server]]).
 
 use crate::error::ServerError;
+use crate::fabric::list_fabric_drafts;
+use crate::push_onto::normalize_target_ref;
 use crate::walk::collect_closure;
+use arks_kinetic::{KineticDag, KineticStore};
 use arks_oid::Oid;
 use arks_pack::EncodedPack;
 use arks_protocol::{
-    Packet, decode_packet, decode_text_line, encode_packet, encode_text_line,
+    KINETIC_V1_CAPABILITY, KINETIC_V1_COMMAND, KineticV1Request, Packet, decode_kinetic_v1_args,
+    decode_packet, decode_text_line, encode_kinetic_v1_response, encode_packet, encode_text_line,
     encode_v2_capability_advertisement,
 };
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
 
-/// Capability lines advertised for v2 (commands + agent).
+/// Capability lines advertised for v2 (commands + agent + optional Kinetic extension).
 pub fn v2_capability_lines() -> Vec<String> {
     // gitprotocol-v2: command features as `fetch=<feature>…` (SP-separated values).
     // G3 / NET-006 server: advertise `bundle-uri` (command handled below).
+    // Wave 4 (arks v2.0): advertise `arks-kinetic-v1` (ignored by stock Git clients).
     // Cite: https://git-scm.com/docs/gitprotocol-v2#_bundle_uri
     vec![
         "ls-refs".into(),
         "fetch=ofs-delta".into(),
         "bundle-uri".into(),
-        "agent=arks/0.0.0".into(),
+        KINETIC_V1_CAPABILITY.into(),
+        "agent=arks/2.0.0".into(),
         "object-format=sha1".into(),
     ]
 }
@@ -50,6 +56,7 @@ pub fn handle_v2_request(
         "ls-refs" => ls_refs(repo, &args)?,
         "fetch" => fetch_v2(repo, &args)?,
         "bundle-uri" => bundle_uri_command(repo)?,
+        KINETIC_V1_COMMAND => kinetic_v1_command(repo, &args)?,
         other => {
             return Err(ServerError::Protocol(format!(
                 "unknown or unclaimed v2 command: {other}"
@@ -239,4 +246,81 @@ fn fetch_v2(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> 
     }
     out.extend(encode_packet(&Packet::Flush).map_err(|e| ServerError::Protocol(e.to_string()))?);
     Ok(out)
+}
+
+/// Protocol v2 `command=arks-kinetic-v1` handler:
+/// - `op=dag-segments` -> compact linear `K-DAG` segment headers for lazy monorepo sync
+/// - `op=envelopes` -> serialized `KineticEnvelope` JSON records for requested commit OIDs
+/// - `op=fabric-lookup` -> Commit Fabric mirrored draft locations
+/// - `op=push-onto-info` -> live target ref tip & HTTP endpoint metadata
+fn kinetic_v1_command(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> {
+    let req = decode_kinetic_v1_args(args).map_err(|e| ServerError::Protocol(e.to_string()))?;
+    let mut lines = Vec::new();
+    match req {
+        KineticV1Request::DagSegments { max_segments } => {
+            let mut heads: Vec<Oid> = repo
+                .refs()
+                .list_refs("refs/")
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, oid)| oid)
+                .collect();
+            if let Ok(h) = repo.refs().resolve("HEAD") {
+                heads.push(h);
+            }
+            let dag = KineticDag::build_from_repo(repo, &heads)
+                .map_err(|e| ServerError::Msg(e.to_string()))?;
+            let segments = dag.linear_segments();
+            let limit = max_segments.unwrap_or(segments.len());
+            lines.push(format!("commits={}", dag.len()));
+            lines.push(format!("segments_total={}", segments.len()));
+            for seg in segments.into_iter().take(limit) {
+                let json =
+                    serde_json::to_string(&seg).map_err(|e| ServerError::Msg(e.to_string()))?;
+                lines.push(format!("segment={json}"));
+            }
+        }
+        KineticV1Request::Envelopes { commit_oids } => {
+            let kstore = KineticStore::open(repo.common_dir())
+                .map_err(|e| ServerError::Msg(e.to_string()))?;
+            for hex in commit_oids {
+                let oid = Oid::from_hex(&hex)
+                    .map_err(|e| ServerError::Protocol(format!("commit oid `{hex}`: {e}")))?;
+                if let Ok(env) = kstore.get_or_synth_envelope(repo, &oid) {
+                    let json =
+                        serde_json::to_string(&env).map_err(|e| ServerError::Msg(e.to_string()))?;
+                    lines.push(format!("envelope={json}"));
+                }
+            }
+        }
+        KineticV1Request::FabricLookup { change_uid, actor } => {
+            let norm = change_uid
+                .trim()
+                .strip_prefix("k-")
+                .unwrap_or(change_uid.trim())
+                .to_ascii_lowercase();
+            let drafts = list_fabric_drafts(repo, actor.as_deref());
+            for d in drafts
+                .into_iter()
+                .filter(|d| norm == "*" || d.change_uid.starts_with(&norm))
+            {
+                let json =
+                    serde_json::to_string(&d).map_err(|e| ServerError::Msg(e.to_string()))?;
+                lines.push(format!("draft={json}"));
+            }
+        }
+        KineticV1Request::PushOntoInfo { target_ref } => {
+            let norm_ref = normalize_target_ref(&target_ref).map_err(ServerError::Protocol)?;
+            let tip = repo
+                .refs()
+                .resolve(&norm_ref)
+                .ok()
+                .map(|o| o.to_hex())
+                .unwrap_or_else(|| "unborn".to_string());
+            lines.push(format!("target_ref={norm_ref}"));
+            lines.push(format!("tip={tip}"));
+            lines.push("endpoint=/api/v1/kinetic/push-onto".to_string());
+        }
+    }
+    encode_kinetic_v1_response(&lines).map_err(|e| ServerError::Protocol(e.to_string()))
 }

@@ -40,6 +40,7 @@ mod error;
 mod fetch;
 mod git;
 mod http;
+pub mod kinetic;
 pub mod lfs;
 mod local;
 mod ls_remote;
@@ -77,6 +78,13 @@ pub use fetch::{
     fetch_remote, fetch_remote_with, fetch_ssh, fetch_ssh_with, validate_claimed_filter,
 };
 pub use http::{UreqTransport, http_get};
+pub use kinetic::{
+    FabricDraftClientSummary, FabricHeadClientEntry, FabricRecoverClientResponse,
+    FabricSyncClientRequest, FabricSyncClientResponse, PushOntoClientRequest,
+    PushOntoClientResponse, PushOntoRewrittenCommit, build_pack_for_commits, encode_pack_b64,
+    fabric_list_http, fabric_recover_http, fabric_sync_http, ingest_pack_b64_into_repo,
+    kinetic_api_base, push_onto_http,
+};
 pub use local::{copy_objects, is_local_remote, local_refs, open_local_remote};
 pub use ls_remote::{RemoteRef, ls_remote, ls_remote_for_push, ls_remote_with_head};
 pub use os_store::{OsStore, run_os_store_helper, select_os_store};

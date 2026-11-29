@@ -51,6 +51,7 @@ ureq = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+arks-protocol = { workspace = true }
 tempfile = { workspace = true }
 # Test CA + leaf for the `arks agent` HTTPS smoke tests (same pin as arks-server;
 # no PEM fixtures in tracked paths).

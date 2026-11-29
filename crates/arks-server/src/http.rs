@@ -135,6 +135,11 @@ pub fn handle_smart_http_auth_opts(
         }
         return Ok(text(404, b"LFS disabled\n"));
     }
+    if req.path.starts_with("/api/v1/kinetic/") || req.path.contains("/kinetic/") {
+        if let Some(resp) = crate::web_ui::handle_web_ui(repo.common_dir(), req) {
+            return Ok(resp);
+        }
+    }
     if is_dav_method(&req.method) {
         return handle_dav(repo, req);
     }

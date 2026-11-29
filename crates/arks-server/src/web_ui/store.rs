@@ -77,6 +77,35 @@ pub struct ForgeStore {
     pub action_secrets: BTreeMap<String, String>,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default)]
+    pub next_stack_id: u64,
+    #[serde(default)]
+    pub stacks: Vec<StackRecord>,
+}
+
+/// First-class Stacked PR group stored atomically inside `ForgeStoreTx`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StackRecord {
+    pub id: u64,
+    pub title: String,
+    pub trunk_branch: String,
+    pub author: String,
+    pub items: Vec<StackItemRecord>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One commit/PR layer inside a `StackRecord` ordered bottom-to-top.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StackItemRecord {
+    pub change_uid: String,
+    pub commit_oid: String,
+    pub branch: String,
+    pub base_branch: String,
+    pub pr_number: u64,
+    pub title: String,
+    /// `"open"` | `"merged"` | `"closed"`
+    pub state: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

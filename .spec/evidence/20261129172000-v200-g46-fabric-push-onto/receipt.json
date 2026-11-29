@@ -1,0 +1,20 @@
+{
+  "gate": "v2.0-g46-fabric-and-push-onto",
+  "sot": "arks-v2-nextgen-kinetic-architecture",
+  "plan": "plan:root/20261129160000",
+  "status": "PASS",
+  "in_docker": true,
+  "stock_git_version": "git version 2.39.5",
+  "concurrent_push_onto_agents": 32,
+  "push_onto_first_attempt_successes": 32,
+  "push_onto_race_rejects": 0,
+  "fabric_crash_recovery_loss": 0,
+  "git_fsck_errors": 0,
+  "checks": {
+    "protocol_v2_arks_kinetic_v1_and_stock_git_interop": "PASS",
+    "push_onto_32_agent_concurrent_zero_rejects": "PASS",
+    "push_onto_genuine_conflict_409_fail_closed": "PASS",
+    "commit_fabric_sync_and_post_crash_recovery": "PASS",
+    "stacked_pr_arks_serve_github_gitlab_and_sl_live": "PASS"
+  }
+}
