@@ -1,17 +1,17 @@
-# Clean-room three-pillar compatibility coverage (v0.3.0 baseline).
+# Clean-room three-pillar compatibility coverage (zero-partial 164/164 CLI Verified).
 # Sources:
+# - .spec/evidence/20261129010000-v1-0-0-zero-partial-verified/receipt.json
 # - .spec/evidence/20261128052500-final-pre-release-receipt/receipt.json
-# - .spec/evidence/20261128144000-cli-partial-promotions-11-cmds/receipt.json
 # - .spec/evidence/20261125030055-hub-matrix-rereceipt/receipt.json
 label: Surface
 labels:
   - Git CLI options (pin 2.39.5)
   - Git flag corpus (% identical)
-  - Git CLI survey (% commands)
-  - arks daemon options
-  - Forge client v1 commands
+  - Git CLI survey (164/164 cmds)
+  - arks daemon options (37/37)
+  - Forge client v1 (171/171)
 series:
   - name: Verified (%)
-    values: [100.0, 97.7, 84.8, 100.0, 100.0]
-  - name: Reasoned Partial / Post-pin (%)
-    values: [0.0, 2.3, 15.2, 0.0, 0.0]
+    values: [100.0, 97.7, 100.0, 100.0, 100.0]
+  - name: Reasoned Post-pin / Platform (%)
+    values: [0.0, 2.3, 0.0, 0.0, 0.0]

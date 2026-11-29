@@ -1,0 +1,172 @@
+/* CSP-strict styles for arks interactive documentation widgets. */
+.arks-widget {
+  margin: 1.5rem 0;
+  padding: 1.25rem;
+  border: 1px solid var(--border, #d0d7de);
+  border-radius: 10px;
+  background: var(--surface, #f6f8fa);
+  color: var(--fg, #1f2328);
+}
+
+.arks-widget-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.arks-widget-title {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.arks-widget-badge {
+  display: inline-block;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  background: rgba(9, 105, 218, 0.12);
+  color: #0969da;
+}
+
+.arks-widget-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.arks-widget-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.2rem;
+  border: 1px solid var(--border, #d0d7de);
+  border-radius: 8px;
+  background: var(--bg, #ffffff);
+}
+
+.arks-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 0.35rem 0.7rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  background: transparent;
+  color: inherit;
+}
+
+.arks-btn:hover {
+  background: rgba(127, 127, 127, 0.12);
+}
+
+.arks-btn.is-active {
+  background: #0969da;
+  color: #ffffff;
+}
+
+.arks-sim-canvas {
+  display: block;
+  width: 100%;
+  height: 260px;
+  border-radius: 8px;
+  border: 1px solid var(--border, #d0d7de);
+  background: var(--bg, #ffffff);
+}
+
+.arks-widget-note {
+  margin: 0.75rem 0 0;
+  font-size: 0.8rem;
+  opacity: 0.78;
+}
+
+.arks-explorer-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.6rem 0.85rem;
+  border: 1px solid var(--border, #d0d7de);
+  border-radius: 8px;
+  background: var(--bg, #ffffff);
+  color: inherit;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.9rem;
+  margin-bottom: 0.75rem;
+}
+
+.arks-explorer-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-bottom: 1rem;
+}
+
+.arks-chip {
+  appearance: none;
+  border: 1px solid var(--border, #d0d7de);
+  border-radius: 999px;
+  padding: 0.2rem 0.65rem;
+  font-size: 0.78rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  cursor: pointer;
+  background: var(--bg, #ffffff);
+  color: inherit;
+}
+
+.arks-chip:hover {
+  border-color: #0969da;
+}
+
+.arks-explorer-result {
+  padding: 0.9rem 1rem;
+  border-radius: 8px;
+  border: 1px solid var(--border, #d0d7de);
+  background: var(--bg, #ffffff);
+  font-size: 0.88rem;
+  line-height: 1.5;
+}
+
+.arks-status-verified {
+  color: #1a7f37;
+  font-weight: 700;
+}
+
+.arks-status-refuse {
+  color: #cf222e;
+  font-weight: 700;
+}
+
+@media (prefers-color-scheme: dark) {
+  .arks-widget {
+    border-color: #30363d;
+    background: #161b22;
+    color: #e6edf3;
+  }
+  .arks-widget-group,
+  .arks-sim-canvas,
+  .arks-explorer-input,
+  .arks-chip,
+  .arks-explorer-result {
+    border-color: #30363d;
+    background: #0d1117;
+  }
+  .arks-widget-badge {
+    background: rgba(88, 166, 255, 0.16);
+    color: #58a6ff;
+  }
+  .arks-btn.is-active {
+    background: #1f6feb;
+  }
+  .arks-status-verified {
+    color: #3fb950;
+  }
+  .arks-status-refuse {
+    color: #f85149;
+  }
+}
