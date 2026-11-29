@@ -7,5 +7,5 @@ contact_links:
     url: https://github.com/modootoday/arks/discussions
     about: Ask usage questions, share deployment setups, or discuss ideas.
   - name: Documentation
-    url: https://modootoday.github.io/arks/
+    url: https://arks.build/
     about: Read installation guides, workflows, completeness status, and self-host docs.
