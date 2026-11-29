@@ -269,6 +269,7 @@ fn handle_connection(
     }
     // Listener is nonblocking; accepted sockets may inherit that on Windows.
     stream.set_nonblocking(false)?;
+    let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
     if let Some(tls_cfg) = &opts.tls {
@@ -290,26 +291,28 @@ fn handle_connection_io<S: Read + Write>(
     git_dir: &Path,
     opts: &ServeHttpOptions,
 ) -> Result<(), ServerError> {
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 8192];
-    // Read headers
+    let mut header_end = None;
+    // Read headers in O(N) by scanning only newly arrived bytes (plus 3-byte overlap).
     loop {
+        let prev_len = buf.len();
         let n = stream.read(&mut tmp)?;
         if n == 0 {
             break;
         }
         buf.extend_from_slice(&tmp[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let search_from = prev_len.saturating_sub(3);
+        if let Some(rel) = buf[search_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = Some(search_from + rel);
             break;
         }
         if buf.len() > 1024 * 1024 {
             return Err(ServerError::Protocol("headers too large".into()));
         }
     }
-    let header_end = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| ServerError::Protocol("incomplete headers".into()))?;
+    let header_end =
+        header_end.ok_or_else(|| ServerError::Protocol("incomplete headers".into()))?;
     let header_bytes = &buf[..header_end];
     let header_text = std::str::from_utf8(header_bytes)
         .map_err(|_| ServerError::Protocol("headers not utf-8".into()))?;
@@ -646,8 +649,15 @@ fn write_http_response_with_scheme<S: Write>(
         header.push_str("Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n");
     }
     header.push_str("\r\n");
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(&resp.body)?;
+    if resp.body.len() <= 64 * 1024 {
+        let mut combined = Vec::with_capacity(header.len() + resp.body.len());
+        combined.extend_from_slice(header.as_bytes());
+        combined.extend_from_slice(&resp.body);
+        stream.write_all(&combined)?;
+    } else {
+        stream.write_all(header.as_bytes())?;
+        stream.write_all(&resp.body)?;
+    }
     stream.flush()?;
     Ok(())
 }

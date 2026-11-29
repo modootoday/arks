@@ -451,8 +451,39 @@ pub(super) fn atomic_write_file(path: &Path, data: &[u8]) -> std::io::Result<()>
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some(FileStamp {
+        len: meta.len(),
+        mtime: meta.modified().ok(),
+    })
+}
+
+fn store_cache()
+-> &'static std::sync::RwLock<std::collections::HashMap<PathBuf, (FileStamp, ForgeStore)>> {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, (FileStamp, ForgeStore)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
 impl ForgeStore {
     pub fn load(git_dir: &Path) -> Self {
+        let path = store_path(git_dir);
+        if let Some(stamp) = file_stamp(&path) {
+            let cache = store_cache().read().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_stamp, cached_store)) = cache.get(&path) {
+                if *cached_stamp == stamp {
+                    return cached_store.clone();
+                }
+            }
+        }
         let lock = store_mutex(git_dir);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         Self::load_unlocked(git_dir)
@@ -473,6 +504,15 @@ impl ForgeStore {
 
     fn load_unlocked(git_dir: &Path) -> Self {
         let path = store_path(git_dir);
+        let stamp = file_stamp(&path);
+        if let Some(st) = stamp {
+            let cache = store_cache().read().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_stamp, cached_store)) = cache.get(&path) {
+                if *cached_stamp == st {
+                    return cached_store.clone();
+                }
+            }
+        }
         let Ok(raw) = fs::read_to_string(&path) else {
             return Self {
                 next_id: 1,
@@ -491,6 +531,10 @@ impl ForgeStore {
         if s.next_run_id == 0 {
             s.next_run_id = s.workflow_runs.iter().map(|r| r.id).max().unwrap_or(0) + 1;
         }
+        if let Some(st) = stamp {
+            let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
+            cache.insert(path, (st, s.clone()));
+        }
         s
     }
 
@@ -498,7 +542,14 @@ impl ForgeStore {
         let path = store_path(git_dir);
         let data = serde_json::to_vec_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        atomic_write_file(&path, &data)
+        atomic_write_file(&path, &data)?;
+        let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = file_stamp(&path) {
+            cache.insert(path, (st, self.clone()));
+        } else {
+            cache.remove(&path);
+        }
+        Ok(())
     }
 
     /// Execute an atomic load-modify-save transaction under the per-repository mutex.

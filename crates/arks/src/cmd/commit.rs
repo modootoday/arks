@@ -631,8 +631,12 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     };
     let allow_empty = o.allow_empty || reword;
     if prev.is_none() && merge_heads.is_empty() && !allow_empty {
-        let parent_tree = tree_map(&repo, head.as_ref())?;
-        if parent_tree == index_map(&entries) {
+        let parent_tree_oid = match head {
+            Some(ref h) => Some(crate::cmd::log_format::read_commit(&repo, h)?.tree),
+            None => None,
+        };
+        let empty_initial = entries.is_empty() && parent_tree_oid.is_none();
+        if parent_tree_oid == Some(tree) || empty_initial {
             // git prints the status (what is not staged) and exits 1.
             let mut st = Vec::new();
             if !o.pathspecs.is_empty() {

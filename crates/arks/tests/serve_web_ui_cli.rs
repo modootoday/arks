@@ -3149,3 +3149,60 @@ fn serve_v140_device_approval_auth_csrf_and_no_impersonation() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 }
+
+#[test]
+fn serve_v150_cached_reads_256_concurrent_and_interleaved_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    ok(dir.path(), &["init"]);
+    fs::write(dir.path().join("README.md"), "# Perf Cache\n").unwrap();
+    ok(dir.path(), &["add", "README.md"]);
+    ok(dir.path(), &["commit", "-m", "initial"]);
+
+    let git_dir = dir.path().join(".git");
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(web_ui_page_handler(git_dir.clone())),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // Seed initial issue
+    assert_eq!(
+        http_post(addr, "/issues", "title=SeedCached&body=v1").0,
+        303
+    );
+
+    // 16 worker threads x 16 reads = 256 concurrent cached GET /api/v1/issues
+    // interleaved with 16 concurrent writes
+    let mut threads = Vec::new();
+    for w in 0..16 {
+        threads.push(std::thread::spawn(move || {
+            for _ in 0..16 {
+                let (st, _, body) = http_get(addr, "/api/v1/issues");
+                assert_eq!(st, 200);
+                assert!(body.contains("SeedCached"));
+            }
+            let (st_w, _, _) =
+                http_post(addr, "/issues", &format!("title=Interleaved+{w}&body=ok"));
+            assert_eq!(st_w, 303);
+        }));
+    }
+    for t in threads {
+        t.join().unwrap();
+    }
+
+    // Immediate post-write GET MUST observe all 17 issues (0 stale cache, 0 lost updates)
+    let (st_final, _, body_final) = http_get(addr, "/api/v1/issues");
+    assert_eq!(st_final, 200);
+    let arr: Vec<serde_json::Value> = serde_json::from_str(&body_final).unwrap();
+    assert_eq!(
+        arr.len(),
+        17,
+        "1 seed + 16 interleaved writes must be visible immediately with zero stale cache"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}
