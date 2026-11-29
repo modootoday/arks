@@ -15,12 +15,21 @@ pub enum WatchBackend {
     DirectoryMtimePoll,
 }
 
+/// Deterministic directory state fingerprint resilient to coarse filesystem mtime
+/// ticks (e.g., Windows NTFS 15.6 ms timer granularity) and in-place file edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirFingerprint {
+    dir_mtime_ns: u128,
+    child_count: usize,
+    child_digest: u64,
+}
+
 /// Lightweight directory change watcher feeding `DirstateV2::scan_incremental`.
 #[derive(Debug)]
 pub struct DirtyDirWatcher {
     root: PathBuf,
     backend: WatchBackend,
-    dir_mtimes: BTreeMap<String, u128>,
+    dir_states: BTreeMap<String, DirFingerprint>,
     #[cfg(target_os = "linux")]
     inotify_fd: Option<i32>,
     #[cfg(target_os = "linux")]
@@ -29,19 +38,19 @@ pub struct DirtyDirWatcher {
 
 impl DirtyDirWatcher {
     /// Start watching `root` (using Linux `inotify` non-blocking FD when available,
-    /// with portable directory-mtime tracking as fallback/complement).
+    /// with portable directory-state tracking as fallback/complement).
     pub fn watch(root: impl AsRef<Path>) -> std::io::Result<Self> {
         let root_buf = root.as_ref().to_path_buf();
-        let mut dir_mtimes = BTreeMap::new();
-        collect_dir_mtimes(&root_buf, "", &mut dir_mtimes)?;
+        let mut dir_states = BTreeMap::new();
+        collect_dir_states(&root_buf, "", &mut dir_states)?;
 
         #[cfg(target_os = "linux")]
         {
-            if let Some((fd, wd_to_rel)) = init_linux_inotify(&root_buf, &dir_mtimes) {
+            if let Some((fd, wd_to_rel)) = init_linux_inotify(&root_buf, &dir_states) {
                 return Ok(Self {
                     root: root_buf,
                     backend: WatchBackend::LinuxInotify,
-                    dir_mtimes,
+                    dir_states,
                     inotify_fd: Some(fd),
                     wd_to_rel,
                 });
@@ -51,7 +60,7 @@ impl DirtyDirWatcher {
         Ok(Self {
             root: root_buf,
             backend: WatchBackend::DirectoryMtimePoll,
-            dir_mtimes,
+            dir_states,
             #[cfg(target_os = "linux")]
             inotify_fd: None,
             #[cfg(target_os = "linux")]
@@ -75,20 +84,20 @@ impl DirtyDirWatcher {
             }
         }
 
-        // Cross-platform directory-mtime delta check.
+        // Cross-platform directory-state delta check (resilient to coarse NTFS/HFS mtime ticks).
         let mut current = BTreeMap::new();
-        collect_dir_mtimes(&self.root, "", &mut current)?;
-        for (rel, mt) in &current {
-            if self.dir_mtimes.get(rel) != Some(mt) {
+        collect_dir_states(&self.root, "", &mut current)?;
+        for (rel, fp) in &current {
+            if self.dir_states.get(rel) != Some(fp) {
                 dirty.insert(rel.clone());
             }
         }
-        for old_rel in self.dir_mtimes.keys() {
+        for old_rel in self.dir_states.keys() {
             if !current.contains_key(old_rel) {
                 dirty.insert(old_rel.clone());
             }
         }
-        self.dir_mtimes = current;
+        self.dir_states = current;
         Ok(dirty.into_iter().collect())
     }
 }
@@ -110,7 +119,7 @@ impl Drop for DirtyDirWatcher {
 #[allow(unsafe_code)]
 fn init_linux_inotify(
     root: &Path,
-    dirs: &BTreeMap<String, u128>,
+    dirs: &BTreeMap<String, DirFingerprint>,
 ) -> Option<(i32, BTreeMap<i32, String>)> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -173,18 +182,28 @@ fn drain_linux_inotify(fd: i32, wd_to_rel: &BTreeMap<i32, String>, dirty: &mut B
     }
 }
 
-fn collect_dir_mtimes(
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn collect_dir_states(
     cur: &Path,
     prefix: &str,
-    out: &mut BTreeMap<String, u128>,
+    out: &mut BTreeMap<String, DirFingerprint>,
 ) -> std::io::Result<()> {
-    let mt = fs::metadata(cur)?
+    let dir_mtime_ns = fs::metadata(cur)?
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    out.insert(prefix.to_string(), mt);
+
+    let mut children: Vec<(String, bool, u64, u128)> = Vec::new();
+    let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
 
     for entry in fs::read_dir(cur)? {
         let entry = entry?;
@@ -193,14 +212,46 @@ fn collect_dir_mtimes(
             continue;
         }
         let path = entry.path();
-        if fs::symlink_metadata(&path)?.file_type().is_dir() {
+        let meta = fs::symlink_metadata(&path)?;
+        let is_dir = meta.file_type().is_dir();
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let len = if is_dir { 0 } else { meta.len() };
+        children.push((fname.clone(), is_dir, len, mtime_ns));
+        if is_dir {
             let rel = if prefix.is_empty() {
                 fname
             } else {
                 format!("{prefix}/{fname}")
             };
-            collect_dir_mtimes(&path, &rel, out)?;
+            subdirs.push((path, rel));
         }
+    }
+
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut digest = 0xcbf2_9ce4_8422_2325u64;
+    for (name, is_dir, len, mtime_ns) in &children {
+        digest = fnv1a_update(digest, name.as_bytes());
+        digest = fnv1a_update(digest, &[u8::from(*is_dir)]);
+        digest = fnv1a_update(digest, &len.to_le_bytes());
+        digest = fnv1a_update(digest, &mtime_ns.to_le_bytes());
+    }
+
+    out.insert(
+        prefix.to_string(),
+        DirFingerprint {
+            dir_mtime_ns,
+            child_count: children.len(),
+            child_digest: digest,
+        },
+    );
+
+    for (path, rel) in subdirs {
+        collect_dir_states(&path, &rel, out)?;
     }
     Ok(())
 }
