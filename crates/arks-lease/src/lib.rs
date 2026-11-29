@@ -19,6 +19,7 @@
 
 mod durable;
 mod error;
+pub mod intent;
 mod manager;
 mod mode;
 pub mod pipeline;
@@ -28,6 +29,10 @@ mod types;
 
 pub use durable::{DurableLeaseStore, LEASES_REL};
 pub use error::LeaseError;
+pub use intent::{
+    INTENT_LEASES_REL, IntentLeaseRecord, IntentLeaseStore, PREFIX_INTENT_CHANGE,
+    PREFIX_INTENT_PATH, intent_change, intent_path, normalize_rel_prefix, path_prefixes_overlap,
+};
 pub use manager::LeaseManager;
 pub use mode::WriterSession;
 pub use pipeline::{

@@ -17,20 +17,33 @@
 
 #![forbid(unsafe_code)]
 
+pub mod absorb;
 pub mod atomic;
+pub mod attest;
 pub mod conflict;
+pub mod dag;
 pub mod envelope;
 pub mod error;
 pub mod format;
 pub mod journal;
 pub mod resolvers;
+pub mod snapshot;
 pub mod store;
 
+pub use absorb::{
+    AbsorbOutcome, AbsorbPlan, AbsorbedHunk, UnattributedHunk, apply_absorb, plan_absorb,
+    write_flat_tree,
+};
+pub use attest::{
+    AttestationSpec, VerificationAttestation, list_attestations, load_attestation,
+    record_attestation, verified_commit_and_change_sets, verify_attestation_chain,
+};
 pub use conflict::{
     AlgebraicMergeOutcome, ConflictExpr, ConflictManifest, EntryTerm, PathConflict,
     SameChangePolicy, TextMergeResult, merge_text_algebraic, merge_text_three_way,
     merge_trees_algebraic,
 };
+pub use dag::{DagNode, DagSegmentHeader, KineticDag, PathBloom};
 pub use envelope::{
     ActorKind, CHANGE_ID_TRAILER_KEY, ChangeUid, KineticEnvelope, MutationCause, MutationEdge,
     ProvenanceHeader, Visibility, extract_change_id_trailer, upsert_change_id_trailer,
@@ -45,4 +58,8 @@ pub use journal::{
     GcJournalReport, Operation, OperationJournal, RefState, RepoView, UndoPreview, WorkspaceView,
 };
 pub use resolvers::{ResolverKind, ResolverRegistry, ResolverRule, glob_match};
+pub use snapshot::{
+    DEFAULT_MAX_AUTO_TRACK_BYTES, OversizedFile, SecretFinding, SecretGuardMode, SnapshotPolicy,
+    SnapshotReport, detect_secret, snapshot_working_copy,
+};
 pub use store::{ExternalReconcileReport, KEEP_REF_PREFIX, KineticCommitSpec, KineticStore};

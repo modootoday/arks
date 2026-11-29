@@ -1,0 +1,251 @@
+//! `arks undo [N] [--preview|-i]`, `arks redo`, and `arks op log|restore|revert`.
+
+use crate::cmd::kinetic::{
+    current_wc_oid, default_actor, default_workspace_id, materialize_commit_to_worktree,
+    open_kinetic_and_sync,
+};
+use crate::error::{CliError, CliResult};
+use arks_oid::Oid;
+use std::io::{self, Write};
+
+pub fn cmd_undo(args: &[String]) -> CliResult<()> {
+    let mut steps: usize = 1;
+    let mut preview = false;
+    let mut interactive = false;
+    let mut json_out = false;
+
+    for a in args {
+        match a.as_str() {
+            "--preview" => preview = true,
+            "-i" | "--interactive" => interactive = true,
+            "--json" => json_out = true,
+            s if !s.starts_with('-') => {
+                steps = s
+                    .parse()
+                    .map_err(|_| CliError::Usage(format!("invalid undo step count `{s}`")))?;
+            }
+            _ => {}
+        }
+    }
+
+    let (repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let (_, cur_view) = kstore
+        .journal()
+        .current_view()
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let prev_wc = current_wc_oid(&cur_view);
+
+    let p = kstore
+        .journal()
+        .preview_undo(steps)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    if preview || interactive {
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&p).map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else {
+            println!(
+                "Undo preview ({steps} step(s)): target op {} ({})",
+                &p.target_op_id[..12.min(p.target_op_id.len())],
+                p.target_description
+            );
+            println!("  refs changed:   {}", p.refs_changed.len());
+            println!("  heads added:    {}", p.heads_added.len());
+            println!("  heads removed:  {}", p.heads_removed.len());
+            for (rname, _, _) in &p.refs_changed {
+                println!("    ~ ref {rname}");
+            }
+            for h in &p.heads_added {
+                println!("    + head {}", &h[..8.min(h.len())]);
+            }
+            for h in &p.heads_removed {
+                println!("    - head {}", &h[..8.min(h.len())]);
+            }
+        }
+        if preview {
+            return Ok(());
+        }
+        print!("Apply undo? [y/N]: ");
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        let _ = io::stdin().read_line(&mut line);
+        if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            println!("Aborted.");
+            return Ok(());
+        }
+    }
+
+    let (op, restored_view) = kstore
+        .journal()
+        .undo(steps, default_actor(), default_workspace_id())
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    sync_git_refs_and_worktree(&repo, &restored_view, prev_wc.as_ref())?;
+    println!(
+        "Undid {steps} operation(s) -> op {}",
+        &op.op_id[..12.min(op.op_id.len())]
+    );
+    Ok(())
+}
+
+pub fn cmd_redo(_args: &[String]) -> CliResult<()> {
+    // Redo is simply undoing the most recent undo operation in the immutable K-Journal!
+    let (repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let (_, cur_view) = kstore
+        .journal()
+        .current_view()
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let prev_wc = current_wc_oid(&cur_view);
+    let log = kstore
+        .journal()
+        .op_log(2)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let Some(latest) = log.first() else {
+        return Err(CliError::Msg("nothing to redo".into()));
+    };
+    if !latest.description.starts_with("undo") && !latest.command.iter().any(|a| a == "undo") {
+        return Err(CliError::Msg(
+            "latest operation is not an `undo`; use `arks op restore <op>` instead".into(),
+        ));
+    }
+    let (op, restored_view) = kstore
+        .journal()
+        .undo(1, default_actor(), default_workspace_id())
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    sync_git_refs_and_worktree(&repo, &restored_view, prev_wc.as_ref())?;
+    println!(
+        "Redid operation -> op {}",
+        &op.op_id[..12.min(op.op_id.len())]
+    );
+    Ok(())
+}
+
+pub fn cmd_op(args: &[String]) -> CliResult<()> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        println!("usage: arks op <log|restore|revert> [<args>]");
+        return Ok(());
+    };
+    let rest = &args[1..];
+    match sub {
+        "log" => cmd_op_log(rest),
+        "restore" => cmd_op_restore(rest),
+        "revert" => cmd_op_revert(rest),
+        other => Err(CliError::Usage(format!(
+            "unknown `arks op` subcommand `{other}`"
+        ))),
+    }
+}
+
+fn cmd_op_log(args: &[String]) -> CliResult<()> {
+    let mut limit: usize = 30;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-n" | "--limit" if i + 1 < args.len() => {
+                limit = args[i + 1]
+                    .parse()
+                    .map_err(|_| CliError::Usage("invalid -n limit".into()))?;
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let (_repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let ops = kstore
+        .journal()
+        .op_log(limit)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ops).map_err(|e| CliError::Msg(e.to_string()))?
+        );
+        return Ok(());
+    }
+    if ops.is_empty() {
+        println!("(no operations recorded yet)");
+        return Ok(());
+    }
+    for (idx, op) in ops.iter().enumerate() {
+        let marker = if idx == 0 { "@" } else { "○" };
+        println!(
+            "{marker} {} [{}@{}] {}",
+            &op.op_id[..12.min(op.op_id.len())],
+            op.actor,
+            op.workspace_id,
+            op.description
+        );
+    }
+    Ok(())
+}
+
+fn cmd_op_restore(args: &[String]) -> CliResult<()> {
+    let Some(target) = args.iter().find(|a| !a.starts_with('-')) else {
+        return Err(CliError::Usage(
+            "usage: arks op restore <op-id-prefix>".into(),
+        ));
+    };
+    let (repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let (_, cur_view) = kstore
+        .journal()
+        .current_view()
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let prev_wc = current_wc_oid(&cur_view);
+
+    let (op, restored_view) = kstore
+        .journal()
+        .restore_op(target, default_actor(), default_workspace_id())
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    sync_git_refs_and_worktree(&repo, &restored_view, prev_wc.as_ref())?;
+    println!(
+        "Restored repository to op {} -> new op {}",
+        target,
+        &op.op_id[..12.min(op.op_id.len())]
+    );
+    Ok(())
+}
+
+fn cmd_op_revert(args: &[String]) -> CliResult<()> {
+    let Some(target) = args.iter().find(|a| !a.starts_with('-')) else {
+        return Err(CliError::Usage(
+            "usage: arks op revert <op-id-prefix>".into(),
+        ));
+    };
+    let (repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let (_, cur_view) = kstore
+        .journal()
+        .current_view()
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let prev_wc = current_wc_oid(&cur_view);
+
+    let (op, reverted_view) = kstore
+        .journal()
+        .revert_op(target, default_actor(), default_workspace_id())
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    sync_git_refs_and_worktree(&repo, &reverted_view, prev_wc.as_ref())?;
+    println!(
+        "Reverted op {} -> new op {}",
+        target,
+        &op.op_id[..12.min(op.op_id.len())]
+    );
+    Ok(())
+}
+
+fn sync_git_refs_and_worktree(
+    repo: &arks_repo::Repository,
+    target_view: &arks_kinetic::RepoView,
+    prev_wc: Option<&Oid>,
+) -> CliResult<()> {
+    if let Some(new_wc) = current_wc_oid(target_view) {
+        materialize_commit_to_worktree(repo, &new_wc, prev_wc)?;
+    }
+    Ok(())
+}

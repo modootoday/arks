@@ -215,6 +215,21 @@ pub fn dispatch_argv() -> ExitCode {
             args.remove(0);
             continue;
         }
+        if personality == Personality::Arks && first == "--at-op" {
+            let val = match take_opt_val(&mut args, "--at-op") {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            crate::cmd::kinetic::set_at_op_override(Some(val));
+            continue;
+        }
+        if personality == Personality::Arks {
+            if let Some(val) = first.strip_prefix("--at-op=") {
+                crate::cmd::kinetic::set_at_op_override(Some(val.to_string()));
+                args.remove(0);
+                continue;
+            }
+        }
         if matches!(
             first.as_str(),
             "--no-pager"
@@ -296,6 +311,71 @@ pub fn dispatch_argv() -> ExitCode {
                 ExitCode::from(1)
             }
         };
+    }
+
+    // Kinetic v2.0 K-Flow Layer (STRICTLY native `arks` personality; `git`/`gh` 100% untouched).
+    if personality == Personality::Arks {
+        if cmd == "init" && args.iter().any(|a| a == "--kinetic") {
+            return match crate::cmd::kinetic::cmd_init_kinetic(&args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    if !e.to_string().is_empty() {
+                        eprintln!("error: {e}");
+                    }
+                    ExitCode::from(1)
+                }
+            };
+        }
+        if cmd == "log" && args.iter().any(|a| a == "--smart") {
+            let filtered: Vec<String> = args
+                .iter()
+                .filter(|a| a.as_str() != "--smart")
+                .cloned()
+                .collect();
+            return match crate::cmd::kinetic::sl::cmd_sl(&filtered) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        if cmd == "log" && args.iter().any(|a| a == "-r" || a == "--revset") {
+            if let Some(pos) = args.iter().position(|a| a == "-r" || a == "--revset") {
+                if let Some(expr) = args.get(pos + 1) {
+                    let mut rev_args = vec![expr.clone()];
+                    if args.iter().any(|a| a == "--json") {
+                        rev_args.push("--json".into());
+                    }
+                    return match crate::cmd::kinetic::revset_cmd::cmd_revset(&rev_args) {
+                        Ok(()) => ExitCode::SUCCESS,
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            ExitCode::from(1)
+                        }
+                    };
+                }
+            }
+        }
+        if crate::cmd::kinetic::is_kinetic_leaf(&cmd) {
+            if wants_subcommand_help(&cmd, &args) {
+                print_subcommand_help(personality, &cmd);
+                return ExitCode::SUCCESS;
+            }
+            return match crate::cmd::kinetic::dispatch_kinetic(&cmd, &args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(crate::error::CliError::Usage(m)) => {
+                    eprintln!("error: {m}");
+                    ExitCodePolicy::from_class(ExitClass::StubOrUsage)
+                }
+                Err(e) => {
+                    if !e.to_string().is_empty() {
+                        eprintln!("error: {e}");
+                    }
+                    ExitCode::from(1)
+                }
+            };
+        }
     }
 
     // OverlapFacade.
@@ -452,6 +532,30 @@ fn print_subcommand_help(personality: Personality, cmd: &str) {
         "shim" => "Install or remove `git` / `gh` drop-in symlinks (`install`, `remove`, `status`)",
         "doctor" => "Diagnose binary, PATH, personality, SSH, TLS, and repo health (`--json`)",
         "migrate" => "Import issues, releases, and wiki pages into local arks forge store",
+        "kinetic" => "Manage Kinetic v2.0 mode (`enable`, `status`, `gc-journal`, `lease`)",
+        "sl" => "Render Kinetic Smartlog DAG (`-r <revset>`, `--all`, `--json`)",
+        "draft" => {
+            "Create an anonymous Kinetic draft revision (`[base]`, `-m`, `--intent`, `--task`)"
+        }
+        "next" => "Move working copy `@` to the next child revision in the stack",
+        "prev" => "Move working copy `@` to the parent revision in the stack",
+        "amend" => "Amend `@` or fold into ancestor (`--to <rev>`) and auto-restack descendants",
+        "absorb" => {
+            "Route working-copy hunks into owning mutable ancestors (`-n|--dry-run`, `--json`)"
+        }
+        "split" => "Split a revision by path (`--paths <p1,p2>`, `-m`, `--second`)",
+        "fold" => "Fold adjacent revisions while preserving ChangeUid lineage (`--from`, `--into`)",
+        "compose" => "Create a multi-parent integration workspace (`<rev1> <rev2>...`)",
+        "converge" => "Resolve divergent revisions of a ChangeUid via algebraic merge",
+        "undo" => "Undo K-Journal operations (`[N]`, `--preview`, `-i`)",
+        "redo" => "Redo the most recent undo operation",
+        "op" => {
+            "Inspect or travel through K-Journal history (`log`, `restore <op>`, `revert <op>`)"
+        }
+        "conflict" => {
+            "Inspect structured algebraic conflicts (`list`, `inspect [<rev>]`, `--json`)"
+        }
+        "revset" => "Evaluate declarative Kinetic Revset expressions (`<expr>`, `--json`)",
         _ => "Git-compatible subcommand (see `git-<cmd>(1)` / https://git-scm.com/docs)",
     };
     println!("usage: {bin} {cmd} [<options>] [<args>]");

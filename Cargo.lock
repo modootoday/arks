@@ -21,6 +21,7 @@ dependencies = [
  "arks-hash",
  "arks-hub",
  "arks-index",
+ "arks-kinetic",
  "arks-lease",
  "arks-net",
  "arks-object",
@@ -29,12 +30,14 @@ dependencies = [
  "arks-refs",
  "arks-remote",
  "arks-repo",
+ "arks-revset",
  "arks-server",
  "arks-store",
  "base64",
  "libc",
  "rcgen",
  "rustls",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -226,6 +229,20 @@ dependencies = [
  "arks-object",
  "arks-oid",
  "arks-refs",
+ "arks-store",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "arks-revset"
+version = "1.2.0"
+dependencies = [
+ "arks-hash",
+ "arks-kinetic",
+ "arks-object",
+ "arks-oid",
+ "arks-repo",
  "arks-store",
  "tempfile",
  "thiserror",
