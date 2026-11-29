@@ -1,0 +1,36 @@
+{
+  "schema": "arks-stress-findings/v1",
+  "source_receipt": ".spec/evidence/20261129162421-v1-2-0-wave2-s1-s6-baseline/receipt.json",
+  "timestamp_utc": "2026-11-29T16:24:21Z",
+  "arks_version": "arks version 1.2.0",
+  "overall_pass": true,
+  "open_findings_count": 2,
+  "by_severity": {
+    "P0": 0,
+    "P1": 0,
+    "P2": 2,
+    "P3": 0
+  },
+  "findings": [
+    {
+      "id": "F5",
+      "severity": "P2",
+      "status": "open",
+      "scenario": "S4",
+      "title": "10k-file monorepo status/diff is 2.6x-3.5x slower than stock Git due to zeroed Unix stat cache and redundant stat() syscalls",
+      "location": "crates/arks/src/cmd/core.rs:1215-1219, crates/arks/src/cmd/status_report.rs:143-148, crates/arks/src/cmd/shared.rs:480, crates/arks/src/cmd/diff_cmd.rs:260-289",
+      "observed": "On 10,002 files under --memory=512m: arks status_clean=114.52ms vs git 32.40ms (3.53x), diff_stat=216.44ms vs git 65.89ms (3.28x). stage_blob_entry writes ino=0/uid=0/gid=0 causing 100% stat_clean misses in diff; status issues 3x stat() per tracked file.",
+      "remediation": "Populate Unix dev/ino/uid/gid in stage_blob_entry, collapse double-stat in status_report to single symlink_metadata, use dirent file_type() + prefix buffer in collect_untracked_rec, short-circuit empty untracked dir collapse, and add fast clean-entry skip path in diff_cmd."
+    },
+    {
+      "id": "F6",
+      "severity": "P2",
+      "status": "open",
+      "scenario": "S6",
+      "title": "handle_unified_api acquires exclusive ForgeStore write mutex and deep-clones ForgeStore on every HTTP request (including GET and non-API routes)",
+      "location": "crates/arks-server/src/web_ui/auth_api.rs:1124,1578, crates/arks-server/src/web_ui/store.rs:564-587",
+      "observed": "Over 300s S6 soak (46,467 HTTP 200 + 1,306 Forge writes), p95 drifted 1.60ms -> 4.89ms (3.06x) and RSS grew +7,576 kB (16.6 -> 24.2 MiB) despite flat FDs (13) and threads (11) due to per-request lock_mut + full ForgeStore::clone() and serde_json::Value AST serialization.",
+      "remediation": "Early-return None in handle_unified_api for non-/repos/ and non-/api/v1/ paths, store Arc<ForgeStore> in store_cache() with lock-free ForgeStore::load_shared for all GET/read handlers, and serialize /api/v1/* JSON directly via serde_json::to_vec."
+    }
+  ]
+}

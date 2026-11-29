@@ -98,6 +98,53 @@ def run_cmd(
         return 124, "", "timeout"
 
 
+def run_cmd_measured(
+    cmd: list[str],
+    *,
+    cwd: pathlib.Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float = 300.0,
+) -> tuple[int, str, str, float, int]:
+    """Run cmd returning (rc, stdout, stderr, wall_ms, child_max_rss_kb) via os.wait4."""
+    merged_env = dict(os.environ)
+    merged_env.update(GIT_ENV_BASE)
+    if env:
+        merged_env.update(env)
+    t0 = time.monotonic()
+    with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            env=merged_env,
+            stdout=out_f,
+            stderr=err_f,
+        )
+        timed_out = threading.Event()
+
+        def killer() -> None:
+            timed_out.set()
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        timer = threading.Timer(timeout, killer)
+        timer.start()
+        try:
+            _, status, rusage = os.wait4(proc.pid, 0)
+        finally:
+            timer.cancel()
+        wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        rc = 124 if timed_out.is_set() else os.waitstatus_to_exitcode(status)
+        proc.returncode = rc
+        max_rss_kb = int(getattr(rusage, "ru_maxrss", 0))
+        out_f.seek(0)
+        err_f.seek(0)
+        out_txt = out_f.read().decode("utf-8", errors="replace")
+        err_txt = err_f.read().decode("utf-8", errors="replace")
+        return rc, out_txt, err_txt, wall_ms, max_rss_kb
+
+
 def read_proc_metrics(pid: int) -> tuple[int, int, int]:
     """Return (rss_kb, open_fds, threads) for pid on Linux."""
     rss_kb = 0
@@ -1349,6 +1396,569 @@ def run_s5_chaos(
     }
 
 
+# ---------------------------------------------------------------------------
+# S4: Large Monorepo & Pack/xdiff Memory/CPU Cap Stress (2.5k quick / 10k overload)
+# ---------------------------------------------------------------------------
+def _populate_monorepo_tree(repo_dir: pathlib.Path, n_dirs: int, n_per_dir: int) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    for d in range(n_dirs):
+        sub = repo_dir / f"pkg_{d:02d}"
+        sub.mkdir(parents=True, exist_ok=True)
+        for f in range(n_per_dir):
+            body = (
+                f"// Package {d:02d} module {f:02d}\n"
+                f"pub fn compute_{d}_{f}(x: u64) -> u64 {{ x.wrapping_mul({d * 131 + f + 1}) ^ 0x9e3779b9 }}\n"
+                f"pub const TAG_{d}_{f}: &str = \"monorepo-pkg-{d:02d}-mod-{f:02d}-v1\";\n"
+            )
+            (sub / f"mod_{f:02d}.rs").write_text(body, encoding="utf-8")
+    # Heavy 4,000-line file for xdiff stress
+    big_lines = [
+        f"pub fn line_item_{i:04d}(v: i64) -> i64 {{ v.wrapping_add({i * 7 + 3}) }}\n"
+        for i in range(4000)
+    ]
+    (repo_dir / "big_module.rs").write_text("".join(big_lines), encoding="utf-8")
+    # Deterministic 2 MiB incompressible binary blob for pack stress
+    rng = random.Random(20261129)
+    (repo_dir / "binary_asset.bin").write_bytes(rng.randbytes(2 * 1024 * 1024))
+
+
+def _mutate_monorepo_tree(repo_dir: pathlib.Path, n_dirs: int) -> int:
+    modified = 0
+    for d in range(n_dirs):
+        sub = repo_dir / f"pkg_{d:02d}"
+        for f in (0, 1):
+            p = sub / f"mod_{f:02d}.rs"
+            p.write_text(
+                p.read_text(encoding="utf-8") + f"// mutated wave 1 dir={d} mod={f}\n",
+                encoding="utf-8",
+            )
+            modified += 1
+    # Mutate 40 scattered hunks across the 4,000-line xdiff target
+    big_path = repo_dir / "big_module.rs"
+    lines = big_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    for idx in range(50, 4000, 100):
+        lines[idx] = f"pub fn line_item_{idx:04d}(v: i64) -> i64 {{ v.wrapping_mul({idx + 11}) }} // edited\n"
+    big_path.write_text("".join(lines), encoding="utf-8")
+    modified += 1
+    return modified
+
+
+def _run_monorepo_tool(
+    tool_name: str,
+    bin_path: str,
+    repo_dir: pathlib.Path,
+    clone_dir: pathlib.Path,
+    n_dirs: int,
+    n_per_dir: int,
+) -> dict:
+    _populate_monorepo_tree(repo_dir, n_dirs, n_per_dir)
+    ops: dict[str, dict] = {}
+    all_rc_zero = True
+
+    def rec(op_name: str, cmd: list[str], cwd: pathlib.Path | None) -> tuple[int, str, str]:
+        nonlocal all_rc_zero
+        rc, out, err, wall_ms, rss_kb = run_cmd_measured(cmd, cwd=cwd, timeout=300.0)
+        if rc != 0:
+            all_rc_zero = False
+        ops[op_name] = {
+            "rc": rc,
+            "wall_ms": wall_ms,
+            "max_rss_kb": rss_kb,
+            "stdout_bytes": len(out.encode("utf-8")),
+            "stderr_tail": err.strip()[-200:] if rc != 0 else "",
+        }
+        return rc, out, err
+
+    rec("init", [bin_path, "init", "-q", "-b", "main"], repo_dir)
+    rec("add_initial", [bin_path, "add", "."], repo_dir)
+    rec("commit_initial", [bin_path, "commit", "-q", "-m", "monorepo seed"], repo_dir)
+    _, st_clean_out, _ = rec("status_clean", [bin_path, "status", "--porcelain"], repo_dir)
+    clean_lines = [ln for ln in st_clean_out.splitlines() if ln.strip()]
+
+    expected_dirty = _mutate_monorepo_tree(repo_dir, n_dirs)
+    _, st_dirty_out, _ = rec("status_dirty", [bin_path, "status", "--porcelain"], repo_dir)
+    dirty_lines = [ln for ln in st_dirty_out.splitlines() if ln.strip()]
+
+    rec("diff_stat", [bin_path, "diff", "--stat"], repo_dir)
+    _, diff_full_out, _ = rec("diff_full", [bin_path, "diff"], repo_dir)
+    rec("add_incremental", [bin_path, "add", "-A"], repo_dir)
+    rec("commit_incremental", [bin_path, "commit", "-q", "-m", "monorepo wave 1 update"], repo_dir)
+
+    # Create 3 additional history commits for multi-commit repack exercise
+    for step in range(3):
+        for d in range(min(25, n_dirs)):
+            p = repo_dir / f"pkg_{d:02d}" / f"mod_{(step + 2) % n_per_dir:02d}.rs"
+            p.write_text(p.read_text(encoding="utf-8") + f"// history step {step}\n", encoding="utf-8")
+        rc_a, _, _ = run_cmd([bin_path, "add", "-A"], cwd=repo_dir, timeout=180.0)
+        rc_c, _, _ = run_cmd([bin_path, "commit", "-q", "-m", f"history step {step}"], cwd=repo_dir, timeout=180.0)
+        if rc_a != 0 or rc_c != 0:
+            all_rc_zero = False
+
+    rec("repack", [bin_path, "repack", "-adq"], repo_dir)
+    rec("clone_bare", [bin_path, "clone", "-q", "--bare", str(repo_dir), str(clone_dir)], None)
+
+    peak_rss_kb = max((v["max_rss_kb"] for v in ops.values()), default=0)
+    print(
+        f"  [S4] tool={tool_name} files={n_dirs * n_per_dir + 2} all_ok={all_rc_zero} "
+        f"add={ops['add_initial']['wall_ms']}ms status_clean={ops['status_clean']['wall_ms']}ms "
+        f"diff={ops['diff_full']['wall_ms']}ms repack={ops['repack']['wall_ms']}ms "
+        f"clone={ops['clone_bare']['wall_ms']}ms peak_rss={peak_rss_kb}kB",
+        flush=True,
+    )
+    return {
+        "tool": tool_name,
+        "all_rc_zero": all_rc_zero,
+        "clean_status_lines": len(clean_lines),
+        "dirty_status_lines": len(dirty_lines),
+        "expected_dirty_lines": expected_dirty,
+        "diff_bytes": len(diff_full_out.encode("utf-8")),
+        "peak_rss_kb": peak_rss_kb,
+        "ops": ops,
+    }
+
+
+def run_s4_monorepo_stress(
+    profile: str,
+    arks_bin: str,
+    git_bin: str,
+    tmp_root: pathlib.Path,
+) -> dict:
+    n_dirs, n_per_dir = (50, 50) if profile == "quick" else (100, 100)
+    total_files = n_dirs * n_per_dir + 2
+    s4_dir = tmp_root / "s4-monorepo"
+    s4_dir.mkdir(parents=True, exist_ok=True)
+    print(f"  [S4] running {total_files}-file monorepo stress (stock git vs arks) ...", flush=True)
+
+    git_repo = s4_dir / "repo-git"
+    git_clone = s4_dir / "clone-git.git"
+    arks_repo = s4_dir / "repo-arks"
+    arks_clone = s4_dir / "clone-arks.git"
+
+    git_res = _run_monorepo_tool("stock_git", git_bin, git_repo, git_clone, n_dirs, n_per_dir)
+    # Free stock git worktree immediately to keep disk/tmp footprint tight under cgroups
+    shutil.rmtree(git_repo, ignore_errors=True)
+    shutil.rmtree(git_clone, ignore_errors=True)
+
+    arks_res = _run_monorepo_tool("arks", arks_bin, arks_repo, arks_clone, n_dirs, n_per_dir)
+    repo_integrity = check_repo_integrity(git_bin, arks_repo / ".git")
+    clone_integrity = check_repo_integrity(git_bin, arks_clone)
+
+    rss_limit_kb = 512 * 1024  # 512 MiB peak child RSS ceiling
+    invariants = {
+        "all_arks_ops_exit_zero": arks_res["all_rc_zero"],
+        "status_clean_parity": arks_res["clean_status_lines"] == 0
+        and arks_res["clean_status_lines"] == git_res["clean_status_lines"],
+        "status_dirty_parity": arks_res["dirty_status_lines"] == arks_res["expected_dirty_lines"]
+        and arks_res["dirty_status_lines"] == git_res["dirty_status_lines"],
+        "diff_non_empty": arks_res["diff_bytes"] > 0,
+        "peak_rss_under_512m": arks_res["peak_rss_kb"] < rss_limit_kb,
+        "repo_git_fsck_ok": repo_integrity["fsck_ok"],
+        "clone_git_fsck_ok": clone_integrity["fsck_ok"],
+        "zero_orphan_files": (
+            repo_integrity["orphan_locks"]
+            + repo_integrity["orphan_tmps"]
+            + clone_integrity["orphan_locks"]
+            + clone_integrity["orphan_tmps"]
+        )
+        == 0,
+    }
+    return {
+        "scenario": "S4_large_monorepo_pack_xdiff",
+        "total_files": total_files,
+        "rss_limit_kb": rss_limit_kb,
+        "stock_git": git_res,
+        "arks": arks_res,
+        "repo_integrity": repo_integrity,
+        "clone_integrity": clone_integrity,
+        "invariants": invariants,
+        "pass": all(invariants.values()),
+    }
+
+
+# ---------------------------------------------------------------------------
+# S6: Long-Running Endurance Soak (RSS / FD / p95 Drift & Leak Audit)
+# ---------------------------------------------------------------------------
+def run_s6_endurance_soak(
+    profile: str,
+    soak_minutes: float,
+    arks_bin: str,
+    git_bin: str,
+    tmp_root: pathlib.Path,
+    telemetry_sink: list[dict],
+) -> dict:
+    soak_secs = max(int(round(soak_minutes * 60.0)), 20)
+    s6_dir = tmp_root / "s6-soak"
+    seed = s6_dir / "seed"
+    bare = s6_dir / "repo.git"
+    seed_repo(arks_bin, seed, bare_path=bare)
+
+    ssh_host = s6_dir / "host_ed25519"
+    ssh_client = s6_dir / "client_ed25519"
+    auth_keys = s6_dir / "authorized_keys"
+    run_cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(ssh_host)])
+    run_cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(ssh_client)])
+    shutil.copyfile(f"{ssh_client}.pub", auth_keys)
+
+    http_port = find_free_port()
+    ssh_port = find_free_port()
+
+    # Prepare a single local push clone reused sequentially by the push soak worker
+    push_clone = s6_dir / "push-clone"
+    rc_cl, _, err_cl = run_cmd([arks_bin, "clone", "-q", str(bare), str(push_clone)])
+    if rc_cl != 0:
+        raise RuntimeError(f"S6 prepare push clone failed: {err_cl}")
+    run_cmd(
+        [arks_bin, "remote", "set-url", "origin", f"http://127.0.0.1:{http_port}/repo.git"],
+        cwd=push_clone,
+    )
+
+    srv_env = dict(os.environ)
+    srv_env["ARKS_HTTP_MAX_CONCURRENCY"] = "128"
+    srv_env["ARKS_HTTP_HEADER_TIMEOUT_SECS"] = "10"
+    srv_log = (s6_dir / "serve.log").open("w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [
+            arks_bin,
+            "serve",
+            "--no-forge",
+            "--listen",
+            f"127.0.0.1:{http_port}",
+            "--ssh-listen",
+            f"127.0.0.1:{ssh_port}",
+            "--ssh-host-key",
+            str(ssh_host),
+            "--authorized-keys",
+            str(auth_keys),
+            str(bare),
+        ],
+        env=srv_env,
+        stdout=srv_log,
+        stderr=subprocess.STDOUT,
+    )
+
+    try:
+        if not wait_healthz(http_port):
+            raise RuntimeError("S6: arks serve failed to become healthy")
+        st_seed = http_form_post(http_port, "/issues", "title=SoakSeed&body=base")
+        if st_seed != 303:
+            raise RuntimeError(f"S6: seed issue failed ({st_seed})")
+
+        s6_samples: list[dict] = []
+        sampler = TelemetrySampler(proc.pid, "S6", s6_samples, interval=10.0)
+        sampler.start()
+
+        stop_ev = threading.Event()
+        lock = threading.Lock()
+        http_status = collections.Counter()
+        json_corrupt = 0
+        forge_issues_303 = 0
+        forge_comments_303 = 0
+        forge_err = 0
+        push_ok = 0
+        push_err = 0
+        lfs_ok = 0
+        lfs_err = 0
+        ssh_ok = 0
+        ssh_err = 0
+        sighups_sent = 0
+        lat_q1_ms: list[float] = []
+        lat_q4_ms: list[float] = []
+
+        t_start = time.monotonic()
+        q1_end = t_start + soak_secs * 0.25
+        q4_start = t_start + soak_secs * 0.75
+
+        read_paths = (
+            "/info/refs?service=git-upload-pack",
+            "/api/v1/issues",
+            "/healthz",
+            "/metrics",
+            "/",
+        )
+
+        def reader_pool_worker(idx: int) -> None:
+            nonlocal json_corrupt
+            conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=10.0)
+            step = idx
+            try:
+                while not stop_ev.is_set():
+                    path = read_paths[step % len(read_paths)]
+                    step += 1
+                    t0 = time.monotonic()
+                    try:
+                        conn.request("GET", path, headers={"Connection": "keep-alive"})
+                        r = conn.getresponse()
+                        body = r.read()
+                        dt_ms = (time.monotonic() - t0) * 1000.0
+                        now_m = time.monotonic()
+                        bad_json = False
+                        if r.status == 200 and path == "/api/v1/issues":
+                            try:
+                                json.loads(body.decode("utf-8"))
+                            except Exception:
+                                bad_json = True
+                        with lock:
+                            http_status[str(r.status)] += 1
+                            if bad_json:
+                                json_corrupt += 1
+                            if now_m <= q1_end and len(lat_q1_ms) < 20000:
+                                lat_q1_ms.append(dt_ms)
+                            elif now_m >= q4_start and len(lat_q4_ms) < 20000:
+                                lat_q4_ms.append(dt_ms)
+                        if r.status in (408, 413, 503):
+                            conn.close()
+                            conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=10.0)
+                    except Exception:
+                        with lock:
+                            http_status["conn_err"] += 1
+                        conn.close()
+                        conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=10.0)
+                    stop_ev.wait(0.05)
+            finally:
+                conn.close()
+
+        def forge_writer_worker(idx: int) -> None:
+            nonlocal forge_issues_303, forge_comments_303, forge_err
+            n = 0
+            while not stop_ev.is_set():
+                if (n + idx) % 2 == 0:
+                    st = http_form_post(http_port, "/issues", f"title=SoakW{idx}N{n}&body=soak", timeout=15.0)
+                    with lock:
+                        if st == 303:
+                            forge_issues_303 += 1
+                        else:
+                            forge_err += 1
+                else:
+                    st = http_form_post(http_port, "/issues/1/comment", f"body=SoakCommentW{idx}N{n}", timeout=15.0)
+                    with lock:
+                        if st == 303:
+                            forge_comments_303 += 1
+                        else:
+                            forge_err += 1
+                n += 1
+                stop_ev.wait(0.45)
+
+        def push_and_lfs_worker() -> None:
+            nonlocal push_ok, push_err, lfs_ok, lfs_err
+            n = 0
+            while not stop_ev.is_set():
+                # Smart-HTTP push on rotating branch
+                br = f"soak-branch-{n % 8}"
+                run_cmd([arks_bin, "checkout", "-q", "-B", br, "main"], cwd=push_clone)
+                (push_clone / "soak.txt").write_text(f"soak push {n}\n", encoding="utf-8")
+                run_cmd([arks_bin, "add", "soak.txt"], cwd=push_clone)
+                run_cmd([arks_bin, "commit", "-q", "-m", f"soak commit {n}"], cwd=push_clone)
+                rc_p, _, _ = run_cmd(
+                    [arks_bin, "push", "-q", "--force", "origin", br], cwd=push_clone, timeout=30.0
+                )
+                with lock:
+                    if rc_p == 0:
+                        push_ok += 1
+                    else:
+                        push_err += 1
+
+                # LFS 256 KiB batch + PUT + GET SHA-256 verification
+                blob = f"SOAK-LFS-{n % 16}-".encode() * 16384
+                oid = hashlib.sha256(blob).hexdigest()
+                conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=15.0)
+                try:
+                    batch = json.dumps(
+                        {"operation": "upload", "transfers": ["basic"], "objects": [{"oid": oid, "size": len(blob)}]}
+                    ).encode("utf-8")
+                    conn.request(
+                        "POST",
+                        "/info/lfs/objects/batch",
+                        body=batch,
+                        headers={
+                            "Content-Type": "application/vnd.git-lfs+json",
+                            "Accept": "application/vnd.git-lfs+json",
+                        },
+                    )
+                    r1 = conn.getresponse()
+                    r1.read()
+                    conn.request("PUT", f"/info/lfs/objects/{oid}", body=blob)
+                    r2 = conn.getresponse()
+                    r2.read()
+                    conn.request("GET", f"/info/lfs/objects/{oid}")
+                    r3 = conn.getresponse()
+                    got = r3.read()
+                    ok_lfs = (
+                        r1.status == 200
+                        and r2.status in (200, 201)
+                        and r3.status == 200
+                        and hashlib.sha256(got).hexdigest() == oid
+                    )
+                    with lock:
+                        if ok_lfs:
+                            lfs_ok += 1
+                        else:
+                            lfs_err += 1
+                except Exception:
+                    with lock:
+                        lfs_err += 1
+                finally:
+                    conn.close()
+                n += 1
+                stop_ev.wait(1.5)
+
+        def ssh_worker() -> None:
+            nonlocal ssh_ok, ssh_err
+            ssh_cmd = (
+                f"ssh -i {ssh_client} -o StrictHostKeyChecking=no "
+                f"-o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes "
+                f"-o ConnectTimeout=5 -p {ssh_port}"
+            )
+            while not stop_ev.is_set():
+                rc_s, out_s, _ = run_cmd(
+                    [git_bin, "ls-remote", f"ssh://git@127.0.0.1:{ssh_port}/repo.git"],
+                    env={"GIT_SSH_COMMAND": ssh_cmd},
+                    timeout=15.0,
+                )
+                with lock:
+                    if rc_s == 0 and "HEAD" in out_s:
+                        ssh_ok += 1
+                    else:
+                        ssh_err += 1
+                stop_ev.wait(2.0)
+
+        print(
+            f"  [S6] starting endurance soak for {soak_secs}s ({soak_minutes:.1f} min) "
+            f"with 8 readers + 2 Forge writers + Push/LFS + SSH + SIGHUP/30s ...",
+            flush=True,
+        )
+        threads = [threading.Thread(target=reader_pool_worker, args=(i,), daemon=True) for i in range(8)]
+        threads.extend(threading.Thread(target=forge_writer_worker, args=(i,), daemon=True) for i in range(2))
+        threads.append(threading.Thread(target=push_and_lfs_worker, daemon=True))
+        threads.append(threading.Thread(target=ssh_worker, daemon=True))
+        for t in threads:
+            t.start()
+
+        deadline = t_start + soak_secs
+        next_sighup = t_start + 30.0
+        next_log = t_start + 60.0
+        while time.monotonic() < deadline and proc.poll() is None:
+            now_m = time.monotonic()
+            if now_m >= next_sighup:
+                proc.send_signal(signal.SIGHUP)
+                sighups_sent += 1
+                next_sighup += 30.0
+            if now_m >= next_log:
+                rss_now, fds_now, thr_now = read_proc_metrics(proc.pid)
+                elapsed = int(now_m - t_start)
+                print(
+                    f"       [S6 @{elapsed}s/{soak_secs}s] rss={rss_now}kB fds={fds_now} thr={thr_now} "
+                    f"http200={http_status['200']} forge_w={forge_issues_303 + forge_comments_303} "
+                    f"push={push_ok} lfs={lfs_ok} ssh={ssh_ok} sighup={sighups_sent}",
+                    flush=True,
+                )
+                next_log += 60.0
+            time.sleep(0.5)
+
+        stop_ev.set()
+        for t in threads:
+            t.join(timeout=15.0)
+        actual_secs = round(time.monotonic() - t_start, 2)
+
+        # Verify zero lost updates against persisted ForgeStore
+        conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=15.0)
+        conn.request("GET", "/api/v1/issues")
+        ri = conn.getresponse()
+        issues_data = json.loads(ri.read().decode("utf-8"))
+        conn.close()
+        persisted_issues = len(issues_data)
+        seed_issue = next((x for x in issues_data if x.get("id") == 1), {})
+        persisted_comments = len(seed_issue.get("comments", []))
+        lost_updates = max((1 + forge_issues_303) - persisted_issues, 0) + max(
+            forge_comments_303 - persisted_comments, 0
+        )
+
+        # Wait > KEEP_ALIVE_IDLE_SECS for full idle drain
+        time.sleep(6.5)
+        alive = proc.poll() is None
+        post_health = wait_healthz(http_port, timeout=5.0) if alive else False
+        telemetry = sampler.stop()
+        telemetry_sink.extend(s6_samples)
+        integrity = check_repo_integrity(git_bin, bare)
+
+        # Analyze post-warmup RSS plateau (Q2 vs Q4)
+        rss_vals = [int(r["rss_kb"]) for r in s6_samples if int(r["rss_kb"]) > 0]
+        if len(rss_vals) >= 4:
+            q_len = max(len(rss_vals) // 4, 1)
+            rss_q2_med_kb = round(statistics.median(rss_vals[q_len : 2 * q_len]), 1)
+            rss_q4_med_kb = round(statistics.median(rss_vals[-q_len:]), 1)
+        elif rss_vals:
+            rss_q2_med_kb = float(rss_vals[0])
+            rss_q4_med_kb = float(rss_vals[-1])
+        else:
+            rss_q2_med_kb = float(telemetry["rss_before_kb"])
+            rss_q4_med_kb = float(telemetry["rss_after_kb"])
+        rss_growth_kb = round(max(rss_q4_med_kb - rss_q2_med_kb, 0.0), 1)
+
+        n_5xx_unexpected = sum(v for k, v in http_status.items() if k.startswith("5") and k != "503")
+        invariants = {
+            "server_survived": alive,
+            "post_soak_healthz_200": post_health,
+            "zero_unexpected_5xx": n_5xx_unexpected == 0,
+            "zero_corrupt_reads": json_corrupt == 0 and lfs_err == 0,
+            "zero_lost_updates": lost_updates == 0,
+            "fd_delta_bounded": telemetry["fd_delta"] <= 4,
+            "rss_plateau_bounded": rss_growth_kb <= 64 * 1024,
+            "git_fsck_ok": integrity["fsck_ok"],
+            "zero_orphan_files": integrity["orphan_locks"] == 0 and integrity["orphan_tmps"] == 0,
+        }
+        p95_q1 = percentile(lat_q1_ms, 95)
+        p95_q4 = percentile(lat_q4_ms, 95)
+        print(
+            f"  [S6] done ({actual_secs}s): http={dict(http_status)} forge={forge_issues_303}+{forge_comments_303} "
+            f"(lost={lost_updates}) push={push_ok}/{push_ok + push_err} lfs={lfs_ok}/{lfs_ok + lfs_err} "
+            f"ssh={ssh_ok}/{ssh_ok + ssh_err} sighup={sighups_sent} rss_growth={rss_growth_kb}kB "
+            f"fd_delta={telemetry['fd_delta']} p95_q1={p95_q1}ms p95_q4={p95_q4}ms pass={all(invariants.values())}",
+            flush=True,
+        )
+        return {
+            "scenario": "S6_endurance_soak",
+            "duration_secs": actual_secs,
+            "soak_minutes_target": soak_minutes,
+            "http_status": dict(http_status),
+            "json_corrupt": json_corrupt,
+            "forge": {
+                "issues_accepted": forge_issues_303,
+                "comments_accepted": forge_comments_303,
+                "persisted_issues": persisted_issues,
+                "persisted_comments": persisted_comments,
+                "write_errors": forge_err,
+                "lost_updates": lost_updates,
+            },
+            "push": {"ok": push_ok, "err": push_err},
+            "lfs": {"ok_verified": lfs_ok, "err": lfs_err},
+            "ssh": {"ok": ssh_ok, "err": ssh_err},
+            "sighups_sent": sighups_sent,
+            "latency_drift": {
+                "p95_q1_ms": p95_q1,
+                "p95_q4_ms": p95_q4,
+            },
+            "rss_drift": {
+                "samples": len(rss_vals),
+                "rss_q2_median_kb": rss_q2_med_kb,
+                "rss_q4_median_kb": rss_q4_med_kb,
+                "rss_growth_kb": rss_growth_kb,
+            },
+            "telemetry": telemetry,
+            "integrity": integrity,
+            "invariants": invariants,
+            "pass": all(invariants.values()),
+        }
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        srv_log.close()
+
+
 def render_markdown(receipt: dict) -> str:
     env = receipt["environment"]
     lines = [
@@ -1416,6 +2026,45 @@ def render_markdown(receipt: dict) -> str:
             ]
         )
 
+    if "S4" in receipt["scenarios"]:
+        s4 = receipt["scenarios"]["S4"]
+        g_ops = s4["stock_git"]["ops"]
+        a_ops = s4["arks"]["ops"]
+        lines.extend(
+            [
+                f"## S4 — Large Monorepo ({s4['total_files']} files) & Pack/`xdiff` Cap Stress (**{'PASS' if s4['pass'] else 'FAIL'}**)",
+                "",
+                "| Operation | Stock Git (ms) | Stock Git RSS (kB) | `arks` (ms) | `arks` RSS (kB) | Ratio (`arks`/`git`) |",
+                "|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for op_key in (
+            "add_initial",
+            "commit_initial",
+            "status_clean",
+            "status_dirty",
+            "diff_stat",
+            "diff_full",
+            "add_incremental",
+            "commit_incremental",
+            "repack",
+            "clone_bare",
+        ):
+            gm = g_ops[op_key]["wall_ms"]
+            am = a_ops[op_key]["wall_ms"]
+            ratio = round(am / gm, 2) if gm > 0 else 0.0
+            lines.append(
+                f"| `{op_key}` | {gm} | {g_ops[op_key]['max_rss_kb']} | {am} | {a_ops[op_key]['max_rss_kb']} | {ratio}× |"
+            )
+        lines.extend(
+            [
+                "",
+                f"- **Peak child RSS:** `arks={s4['arks']['peak_rss_kb']} kB` (limit `< {s4['rss_limit_kb']} kB`) | `stock_git={s4['stock_git']['peak_rss_kb']} kB`",
+                f"- **Invariants:** `{s4['invariants']}`",
+                "",
+            ]
+        )
+
     if "S5" in receipt["scenarios"]:
         s5 = receipt["scenarios"]["S5"]
         lines.extend(
@@ -1426,6 +2075,25 @@ def render_markdown(receipt: dict) -> str:
                 f"- **S5b (`ENOSPC` disk-full):** `{s5['S5b_enospc_full_disk']}`",
                 f"- **S5c (`RLIMIT_NOFILE=128`):** `{s5['S5c_low_nofile_128']}`",
                 f"- **S5d (Live `SIGHUP` storm):** `{s5['S5d_live_sighup_storm']}`",
+                "",
+            ]
+        )
+
+    if "S6" in receipt["scenarios"]:
+        s6 = receipt["scenarios"]["S6"]
+        t = s6["telemetry"]
+        rd = s6["rss_drift"]
+        ld = s6["latency_drift"]
+        lines.extend(
+            [
+                f"## S6 — Long-Running Endurance Soak ({s6['duration_secs']}s) (**{'PASS' if s6['pass'] else 'FAIL'}**)",
+                "",
+                f"- **HTTP status:** `{s6['http_status']}` | **JSON corrupt:** `{s6['json_corrupt']}` | **SIGHUP reloads:** `{s6['sighups_sent']}`",
+                f"- **Forge writes:** `{s6['forge']}` | **Push:** `{s6['push']}` | **LFS:** `{s6['lfs']}` | **SSH:** `{s6['ssh']}`",
+                f"- **Latency drift:** `p95_q1={ld['p95_q1_ms']}ms` → `p95_q4={ld['p95_q4_ms']}ms`",
+                f"- **RSS plateau:** `q2_med={rd['rss_q2_median_kb']} kB` → `q4_med={rd['rss_q4_median_kb']} kB` (`growth={rd['rss_growth_kb']} kB`, `rss_peak={t['rss_peak_kb']} kB`)",
+                f"- **Telemetry:** `fd_before={t['fd_before']}`, `fd_peak={t['fd_peak']}`, `fd_after={t['fd_after']}` (`fd_delta={t['fd_delta']}`), `threads_peak={t['threads_peak']}`",
+                f"- **Invariants:** `{s6['invariants']}`",
                 "",
             ]
         )
@@ -1443,13 +2111,23 @@ def read_cgroup_mem_limit() -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run arks overload stress & chaos suite")
-    parser.add_argument("--profile", choices=["quick", "overload"], default="overload")
-    parser.add_argument("--scenarios", default="s1,s2,s3,s5", help="Comma-separated: s1,s2,s3,s5")
+    parser.add_argument("--profile", choices=["quick", "overload", "endurance"], default="overload")
+    parser.add_argument("--scenarios", default="s1,s2,s3,s4,s5,s6", help="Comma-separated: s1,s2,s3,s4,s5,s6")
+    parser.add_argument(
+        "--soak-minutes",
+        type=float,
+        default=None,
+        help="S6 endurance soak duration in minutes (default: 1 quick, 5 overload, 30 endurance)",
+    )
     parser.add_argument("--out-dir", type=pathlib.Path, required=True)
     parser.add_argument("--arks-bin", default=shutil.which("arks") or "/usr/local/bin/arks")
     parser.add_argument("--git-bin", default=shutil.which("git") or "/usr/bin/git")
     parser.add_argument("--enospc-dir", type=pathlib.Path, default=None)
     args = parser.parse_args()
+
+    soak_minutes = args.soak_minutes
+    if soak_minutes is None:
+        soak_minutes = {"quick": 1.0, "overload": 5.0, "endurance": 30.0}[args.profile]
 
     selected = {s.strip().lower() for s in args.scenarios.split(",") if s.strip()}
     _, arks_ver, _ = run_cmd([args.arks_bin, "--version"])
@@ -1473,8 +2151,14 @@ def main() -> int:
             scenarios_out["S3"] = run_s3_allinone_forge_storm(
                 args.profile, args.arks_bin, args.git_bin, tmp_root, telemetry_rows
             )
+        if "s4" in selected:
+            scenarios_out["S4"] = run_s4_monorepo_stress(args.profile, args.arks_bin, args.git_bin, tmp_root)
         if "s5" in selected:
             scenarios_out["S5"] = run_s5_chaos(args.arks_bin, args.git_bin, tmp_root, args.enospc_dir)
+        if "s6" in selected:
+            scenarios_out["S6"] = run_s6_endurance_soak(
+                args.profile, soak_minutes, args.arks_bin, args.git_bin, tmp_root, telemetry_rows
+            )
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
 
