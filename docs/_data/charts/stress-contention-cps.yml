@@ -1,0 +1,15 @@
+# Docker cgroup overload stress — multi-agent effective throughput (commits/s)
+# Source: .spec/evidence/20261129150802-v1-2-0-stress-overload-baseline/receipt.json
+# Venue: Docker cgroup (arks version 1.2.0 vs git version 2.43.0, cgroup_mem=805306368, nofile=1024:1024)
+label: Concurrent agents
+labels:
+  - 25 workers
+  - 50 workers
+  - 100 workers
+series:
+  - name: Stock Git (shared)
+    values: [21.91, 20.73, 18.09]
+  - name: arks (shared)
+    values: [38.37, 50.12, 33.51]
+  - name: arks (worktree + lease)
+    values: [72.6, 74.27, 69.77]

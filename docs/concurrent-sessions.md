@@ -70,6 +70,7 @@ Separate clean-room verified bar for shared-index contention, tracked independen
 *Clean-room Docker soak runs with 6 and 12 concurrent agent accounts exercising issues, PRs, reviews, conflict resolution, releases, token isolation, and all 171 forge v1 commands ([multi-agent receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261125044100-hub-local-multi-agent/receipt.json)).*
 
 - **Concurrent storage & lease durability:** 32-thread concurrent `DurableLeaseStore::save`, 32-thread identical-OID loose-object writes, 16-thread identical-OID LFS `PUT`s, and 256-concurrent cached `ForgeStore` reads with 16 interleaved writes all pass in Docker clean-room with zero errors, zero corruption, and zero leftover `.tmp` files ([Round 1 receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129060000-v1-5-0-perf-round1/receipt.json) · [Round 2 receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129064500-v1-6-0-perf-round2/receipt.json)).
+- **100-agent overload contention baseline (`v1.2.0`):** In a cgroup-capped Docker storm (`--cpus=1.5`, `--memory=768m`), `arks` coordinated worktrees + leases achieved **100.0%** commit success (**100/100**, `69.77 commits/s`, `0` lock errors) versus **7.0%** (`7/100`, `18.09 commits/s`, `91` lock errors) on a shared stock Git worktree, with `git fsck --full --strict` OK across all 9 waves. Full charts, saturation curves, and open chaos findings: [Stress & resilience](../resilience/) ([baseline receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129150802-v1-2-0-stress-overload-baseline/receipt.json)).
 
 ## Honesty (no invented Verified)
 
@@ -95,4 +96,4 @@ Detailed verification matrices and residual registers live under `.spec/` and `v
 
 ## Next
 
-[Alias `git` → `arks`](../alias-git-arks/) [Completeness](../completion/) [Getting started](../getting-started/) [Performance](../performance/)
+[Stress & resilience](../resilience/) [Alias `git` → `arks`](../alias-git-arks/) [Completeness](../completion/) [Getting started](../getting-started/) [Performance](../performance/)
