@@ -331,11 +331,70 @@ def check_crates_freshness(
     }
 
 
+def parse_minor_tuple(ver: str) -> tuple[int, int] | None:
+    m = re.match(r"^(\d+)\.(\d+)", ver.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)))
+
+
+def check_locked_msrv_drift(declared_msrv: str) -> dict:
+    declared_t = parse_minor_tuple(declared_msrv) or (1, 85)
+    if not shutil.which("cargo"):
+        return {
+            "declared_msrv": declared_msrv,
+            "locked_effective_msrv": declared_msrv,
+            "drift_crates": [],
+            "status": "cargo-absent",
+        }
+    rc, out = run_cmd(["cargo", "metadata", "--format-version", "1", "--locked"])
+    if rc != 0:
+        return {
+            "declared_msrv": declared_msrv,
+            "locked_effective_msrv": declared_msrv,
+            "drift_crates": [],
+            "status": "metadata-error",
+        }
+    meta = json.loads(out)
+    max_t = declared_t
+    drift: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for pkg in meta.get("packages", []):
+        rv = pkg.get("rust_version")
+        if not rv:
+            continue
+        t = parse_minor_tuple(rv)
+        if not t:
+            continue
+        if t > max_t:
+            max_t = t
+        if t > declared_t:
+            key = (rv, pkg["name"], pkg["version"])
+            if key not in seen:
+                seen.add(key)
+                drift.append(
+                    {
+                        "crate": pkg["name"],
+                        "version": pkg["version"],
+                        "rust_version": rv,
+                    }
+                )
+    drift.sort(key=lambda d: (parse_minor_tuple(d["rust_version"]) or (0, 0), d["crate"]))
+    eff = f"{max_t[0]}.{max_t[1]}"
+    return {
+        "declared_msrv": declared_msrv,
+        "locked_effective_msrv": eff,
+        "drift_crates": drift,
+        "status": "aligned" if not drift else f"advisory-drift ({declared_msrv} -> {eff})",
+    }
+
+
 def render_markdown(report: dict) -> str:
     pin = report["cleanroom_pin"]
     ws = report["workspace"]
     inv = report["git_gh_inventory"]
     rust_up = report["rust_upstream"]
+    msrv_drift = report["msrv_drift"]
     osv = report["osv"]
     deps = report["direct_deps_freshness"]
 
@@ -359,17 +418,36 @@ def render_markdown(report: dict) -> str:
         "",
         "| Signal | Value |",
         "|--------|-------|",
-        f"| Workspace MSRV (`Cargo.toml`) | `{ws['msrv']}` |",
+        f"| Workspace declared MSRV (`Cargo.toml`) | `{ws['msrv']}` |",
+        f"| Effective locked MSRV (`Cargo.lock`) | `{msrv_drift['locked_effective_msrv']}` (`{msrv_drift['status']}`) |",
         f"| Repo toolchain pin (`rust-toolchain.toml`) | `{ws['toolchain_channel']}` |",
         f"| Clean-room pinned `rustc` | `{pin['rustc_pin']}` |",
         f"| Upstream latest Rust stable | `{rust_up['latest_stable']}` |",
         "",
-        "## 3. OSV.dev Security Audit (`Cargo.lock`)",
-        "",
-        f"- **Crates scanned:** `{osv['packages_scanned']}`",
-        f"- **Status:** **{osv['status']}**",
-        "",
     ]
+
+    if msrv_drift["drift_crates"]:
+        lines.extend(
+            [
+                f"Transitive `Cargo.lock` crates requiring `rustc > {ws['msrv']}` (`{len(msrv_drift['drift_crates'])}` crates):",
+                "",
+                "| Crate | Locked Version | Required `rust-version` |",
+                "|-------|----------------|-------------------------|",
+            ]
+        )
+        for d in msrv_drift["drift_crates"]:
+            lines.append(f"| `{d['crate']}` | `{d['version']}` | `{d['rust_version']}` |")
+        lines.append("")
+
+    lines.extend(
+        [
+            "## 3. OSV.dev Security Audit (`Cargo.lock`)",
+            "",
+            f"- **Crates scanned:** `{osv['packages_scanned']}`",
+            f"- **Status:** **{osv['status']}**",
+            "",
+        ]
+    )
 
     if osv["vulns"]:
         lines.append("| Crate | Locked Version | Advisory ID | Modified |")
@@ -411,6 +489,7 @@ def main() -> int:
     locked_packages = parse_cargo_lock_packages()
     inv = check_git_gh_inventory()
     rust_up = check_rust_latest(args.skip_network)
+    msrv_drift = check_locked_msrv_drift(ws["msrv"])
     osv = check_osv(locked_packages, args.skip_network)
     deps = check_crates_freshness(ws["direct_external_deps"], locked_packages, args.skip_network)
 
@@ -422,6 +501,7 @@ def main() -> int:
         "workspace": ws,
         "git_gh_inventory": inv,
         "rust_upstream": rust_up,
+        "msrv_drift": msrv_drift,
         "osv": osv,
         "direct_deps_freshness": deps,
     }
