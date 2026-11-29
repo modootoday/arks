@@ -13,7 +13,7 @@ sections:
 
 # Install & setup
 
-**arks** ships as a **single native binary** (`arks`) across 8 universal targets from `v1.2.0` (`linux-x86_64` glibc & musl, `linux-arm64` glibc & musl, `macos-arm64`, `macos-x86_64`, `windows-x86_64`, `windows-arm64`). There are no separate `arks-daemon`, `arks-hub`, or `arks-agent` binaries to install, and end users never need Docker.
+**arks** ships as a **single native binary** (`arks`) across 8 universal targets (`linux-x86_64` glibc & musl, `linux-arm64` glibc & musl, `macos-arm64`, `macos-x86_64`, `windows-x86_64`, `windows-arm64`). There are no separate `arks-daemon`, `arks-hub`, or `arks-agent` binaries to install, and end users never need Docker.
 
 ## Choose an installation method
 
@@ -27,11 +27,11 @@ sections:
 | **Scoop** (`modootoday/scoop-bucket`) | `scoop bucket add modootoday https://github.com/modootoday/scoop-bucket && scoop install modootoday/arks` | Windows developers (brand-wide bucket; checksummed unsigned release zips) |
 | **Nix Flake** (`flake.nix`) | `nix run github:modootoday/arks -- --version` (or `nix profile install github:modootoday/arks`) | NixOS, Linux, and macOS declarative environments (tracks `Cargo.lock`) |
 | **Cargo** (`crates.io`) | `cargo install arks` | Rust developers (`rustc 1.88+`) |
-| **PyPI** (`arks-cli`) | `pip install arks-cli` (or `uv tool install arks-cli`) | Python environments & CI (`Production/Stable` binary wheels) |
+| **PyPI** (`arks-cli`) | `pip install arks-cli` (or `uv tool install arks-cli`) | Python environments & CI (8 binary wheels, `Production/Stable`) |
 | **npm** (`@modootoday/arks`) | `npm install -g @modootoday/arks` (or `npx @modootoday/arks`) | Node.js / frontend toolchains |
-| **RubyGems** (`arks`) | `gem install arks` | Ruby / Jekyll / Rails environments (platform gems) |
+| **RubyGems** (`arks`) | `gem install arks` | Ruby / Jekyll / Rails environments (7 platform gems) |
 | **GHCR Container** (`arks serve`) | `docker pull ghcr.io/modootoday/arks:latest` | Multi-arch (`linux/amd64`, `linux/arm64`) self-hosted forge deployments |
-| **GitHub Releases** | Download archive + `SHA256SUMS` + CycloneDX 1.5 SBOM from [Releases](https://github.com/modootoday/arks/releases) | Air-gapped or checksum-pinned deploys (includes Arch AUR `PKGBUILD` / `.SRCINFO` assets from `v1.2.0`) |
+| **GitHub Releases** | Download archive + `SHA256SUMS` + CycloneDX 1.5 SBOM from [Releases](https://github.com/modootoday/arks/releases) | Air-gapped or checksum-pinned deploys (22 assets incl. Arch AUR `PKGBUILD` / `.SRCINFO`) |
 
 All four language package registries (`crates.io`, `PyPI`, `npm`, `RubyGems`) publish via zero-token GitHub Actions OIDC Trusted Publishing on `v*` releases. See [Release channels](../release/).
 

@@ -48,13 +48,13 @@ brew install modootoday/tap/arks                                      # Homebrew
 scoop bucket add modootoday https://github.com/modootoday/scoop-bucket && scoop install modootoday/arks  # Scoop (Windows)
 nix run github:modootoday/arks -- --version                           # Nix Flake (Linux / macOS)
 cargo install arks                                                    # crates.io (Rust 1.88+)
-pip install arks-cli                                                  # PyPI (Production/Stable)
+pip install arks-cli                                                  # PyPI (8 binary wheels, Production/Stable)
 npm install -g @modootoday/arks                                       # npm (or: npx @modootoday/arks)
-gem install arks                                                      # RubyGems (platform gems)
+gem install arks                                                      # RubyGems (7 platform gems)
 docker pull ghcr.io/modootoday/arks:latest                            # Multi-arch server image (amd64 / arm64)
 ```
 
-Prebuilt release archives (`SHA256SUMS`, CycloneDX 1.5 SBOMs, Homebrew/Scoop/AUR packaging recipes, and GitHub build provenance attestations) ship on [GitHub Releases](https://github.com/modootoday/arks/releases) (8 universal targets from `v1.2.0`: Linux `x86_64`/`arm64` glibc & static musl, macOS `arm64`/`x86_64`, Windows `x86_64`/`arm64`). Or build from source (Rust edition 2024, MSRV **1.88+**):
+Prebuilt release archives (`SHA256SUMS`, CycloneDX 1.5 SBOMs, Homebrew/Scoop/AUR packaging recipes, and GitHub build provenance attestations) ship on [GitHub Releases](https://github.com/modootoday/arks/releases) (8 universal targets: Linux `x86_64`/`arm64` glibc & static musl, macOS `arm64`/`x86_64`, Windows `x86_64`/`arm64`). Or build from source (Rust edition 2024, MSRV **1.88+**):
 
 ```bash
 git clone https://github.com/modootoday/arks.git
