@@ -52,6 +52,42 @@ jobs:
             arks-verify-m1:0.1.0 \
             bash verify/scripts/run-v120-atomic-store-v2-cleanroom.sh
 
+      - name: Run S1-S4 CVE-Zero, Security & Durability clean-room gate
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            -e CARGO_TARGET_DIR=/tmp/cargo-target \
+            arks-verify-m1:0.1.0 \
+            bash verify/scripts/run-v130-cve-security-durability-cleanroom.sh
+
+      - name: Verify live OSV.dev RustSec/CVE advisories = 0 across Cargo.lock
+        run: |
+          python3 -c '
+          import json, re, urllib.request
+          lock = open("Cargo.lock", encoding="utf-8").read()
+          pkgs = []
+          for blk in lock.split("[[package]]")[1:]:
+              m_n = re.search(r"^name = \"([^\"]+)\"", blk, re.M)
+              m_v = re.search(r"^version = \"([^\"]+)\"", blk, re.M)
+              if m_n and m_v and "source = " in blk:
+                  pkgs.append((m_n.group(1), m_v.group(1)))
+          queries = [{"package": {"name": n, "ecosystem": "crates.io"}, "version": v} for n, v in pkgs]
+          req = urllib.request.Request(
+              "https://api.osv.dev/v1/querybatch",
+              data=json.dumps({"queries": queries}).encode(),
+              headers={"Content-Type": "application/json"},
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              data = json.loads(resp.read().decode())
+          hits = []
+          for (n, v), r in zip(pkgs, data.get("results", [])):
+              for vuln in r.get("vulns", []):
+                  hits.append((n, v, vuln.get("id")))
+          print(f"OSV.dev scanned {len(pkgs)} crates.io packages: {len(hits)} advisories")
+          assert len(hits) == 0, f"Unresolved RustSec/CVE advisories: {hits}"
+          '
+
       - name: Verify CLI (185/185) and Forge Client (171/171) matrices are 100% Verified
         run: |
           python3 -c '
@@ -111,12 +147,13 @@ jobs:
 
       - name: Upload clean-room receipts and SBOM
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: nightly-cleanroom-receipts-and-sbom
           path: |
             verify/out/v100-zero-partial-verified/
             verify/out/v110-edge-parity-soak/
             verify/out/v120-atomic-store-v2/
+            verify/out/v130-cve-security-durability/
             ${{ runner.temp }}/sbom/
           retention-days: 14
