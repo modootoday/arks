@@ -63,11 +63,12 @@ kill -HUP "$(pidof arks)"
 
 On Windows (where `SIGHUP` is unavailable), `arks serve` monitors the config file modification time and rebinds automatically (verified in Windows CI).
 
-## Graceful shutdown & limits
+## Graceful shutdown, soak verification, and SBOM
 
 - Sends clean shutdown draining active connections on `SIGTERM` / `SIGINT`.
 - Protects memory and concurrency with built-in request body limits (`413`), rate limits (`429`), and overload shedding (`503`).
 - Bound audit log growth with `ARKS_AUDIT_MAX_ENTRIES`.
+- **All-in-one soak verified:** Clean-room Docker verification exercises `arks serve` with TLS, SSH, Web UI, and Git LFS simultaneously under a 128-request soak (`fd_delta: 0`, steady RSS; [soak receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129020000-v1-1-0-edge-parity-soak/receipt.json)), backed by nightly clean-room regression and SBOM generation CI (`.github/workflows/nightly-cleanroom.yml`).
 
 ## Next
 
