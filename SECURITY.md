@@ -12,4 +12,4 @@ When reporting, include enough detail to reproduce the issue. Do **not** include
 
 ## Supported Versions
 
-This project is pre-1.0 (workspace version `0.4.0`; public binary releases start at `v0.1.0`). Until a stable 1.0 release policy is published, security fixes apply to the default branch (`main`) and the latest `v*` release line.
+Security fixes apply to the default branch (`main`) and the active `1.x` GA release line (starting at `v1.0.0`). Pre-1.0 releases (`0.x`) are superseded by `v1.0.0`.
