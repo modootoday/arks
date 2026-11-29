@@ -1,7 +1,7 @@
 ---
 id: plan:root/20261128193500
 title: v0.7.0 Round 2 hardening, Forge UI wiring, and CI/agent REST APIs delivery plan (H1–H5)
-status: active
+status: archived
 created: 2026-11-28T19:35:00Z
 updated: 2026-11-28T19:35:00Z
 tags: [plan, v0-7-0, round2]

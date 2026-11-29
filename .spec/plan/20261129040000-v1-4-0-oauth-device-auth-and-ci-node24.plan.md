@@ -1,7 +1,7 @@
 ---
 id: plan:root/20261129040000
 title: OAuth Device Flow auth/CSRF, zero-unwrap hygiene & Node 24 CI plan (T1–T3)
-status: active
+status: archived
 created: 2026-11-29T04:00:00Z
 updated: 2026-11-29T04:00:00Z
 tags: [plan, verified, oauth, csrf, security, ci-node24]

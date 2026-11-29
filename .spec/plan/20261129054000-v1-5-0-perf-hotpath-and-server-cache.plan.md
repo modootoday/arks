@@ -1,7 +1,7 @@
 ---
 id: plan:root/20261129054000
 title: Performance Round 1 — CLI hot-path & Forge server cache/TCP optimization plan (U1–U4)
-status: active
+status: archived
 created: 2026-11-29T05:40:00Z
 updated: 2026-11-29T05:40:00Z
 tags: [plan, performance, hotpath, server-cache]

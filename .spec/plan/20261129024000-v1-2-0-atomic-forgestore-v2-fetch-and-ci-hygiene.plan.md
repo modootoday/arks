@@ -1,7 +1,7 @@
 ---
 id: plan:root/20261129024000
 title: Full atomic ForgeStore, Protocol v2 fetch pack parsing & CI hygiene plan (Q1–Q3)
-status: active
+status: archived
 created: 2026-11-29T02:40:00Z
 updated: 2026-11-29T03:02:00Z
 tags: [plan, verified, atomic-store, protocol-v2, ci-hygiene]

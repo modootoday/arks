@@ -1,7 +1,7 @@
 ---
 type: plan
 title: "v1.7.0 CLI Exhaustive Compatibility & 1:1 Stock-Git Oracle Execution Plan (X1-X6)"
-status: Active
+status: archived
 sot: v1-7-0-cli-global-opts-symlink-porcelain-unborn-and-oracle
 created: 2026-11-29
 updated: 2026-11-29

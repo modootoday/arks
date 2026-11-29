@@ -1,7 +1,7 @@
 ---
 id: plan:root/20261128153500
 title: v0.3.0 adoption ergonomics and complete self-hosted forge delivery plan (Waves 1–6)
-status: active
+status: archived
 created: 2026-11-28T15:35:00Z
 updated: 2026-11-28T15:35:00Z
 tags: [plan, v0-3-0, adoption, self-host-forge]

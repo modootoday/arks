@@ -1,7 +1,7 @@
 ---
 id: plan:root/20261128195200
 title: v0.8.0 Round 3 private repository visibility & auth UX delivery plan (J1–J3)
-status: active
+status: archived
 created: 2026-11-28T19:52:00Z
 updated: 2026-11-28T19:52:00Z
 tags: [plan, v0-8-0, round3]

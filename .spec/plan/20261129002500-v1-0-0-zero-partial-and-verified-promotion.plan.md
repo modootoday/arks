@@ -1,7 +1,7 @@
 ---
 id: plan:root/20261129002500
 title: Zero-Partial CLI promotion & production Verified hardening delivery plan (V1–V5)
-status: active
+status: archived
 created: 2026-11-29T00:25:00Z
 updated: 2026-11-29T01:08:00Z
 tags: [plan, verified, zero-partial]

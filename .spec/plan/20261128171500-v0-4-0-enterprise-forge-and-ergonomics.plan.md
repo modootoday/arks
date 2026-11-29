@@ -1,7 +1,7 @@
 ---
 id: plan:root/20261128171500
 title: v0.4.0 enterprise forge and ergonomics 6-wave delivery plan (B1–B8)
-status: active
+status: archived
 created: 2026-11-28T17:15:00Z
 updated: 2026-11-28T17:15:00Z
 tags: [plan, v0-4-0, enterprise-forge, multi-repo, totp, audit, artifacts, migrate]

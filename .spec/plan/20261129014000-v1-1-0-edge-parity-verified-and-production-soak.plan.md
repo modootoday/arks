@@ -1,7 +1,7 @@
 ---
 id: plan:root/20261129014000
 title: CLI edge-case parity, all-in-one TLS+SSH+LFS soak & Verified harmonization plan (P1–P4)
-status: active
+status: archived
 created: 2026-11-29T01:40:00Z
 updated: 2026-11-29T02:08:00Z
 tags: [plan, verified, bisect, cherry-pick, lease, soak, sbom]
