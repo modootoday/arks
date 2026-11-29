@@ -19,22 +19,35 @@ use arks_hash::ObjectFormat;
 use arks_object::{ObjectKind, RawObject};
 use arks_oid::Oid;
 use flate2::{Decompress, FlushDecompress, Status};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
-/// Initial positional read size: covers header + compressed bytes for ~99% of
-/// commits, trees, and small blobs in a single `pread` syscall.
-const INITIAL_READ_BUF: usize = 16 * 1024;
+/// Initial positional read size for small queries and large (>16 MiB) streaming pack reads.
+const INITIAL_READ_BUF: usize = 2 * 1024;
 /// Streaming read chunk size when an entry exceeds [`INITIAL_READ_BUF`].
 const STREAM_CHUNK: usize = 64 * 1024;
+/// Packs up to this size are lazily promoted into memory after [`MEM_PROMOTE_READS`]
+/// reads, avoiding full-pack copies on tiny queries (`log -n 1`, `show`) while giving
+/// zero-syscall random access on deeper walks (`rev-list`, `log`, `blame`).
+const IN_MEMORY_PACK_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Number of reads before promoting a small (`<= 16 MiB`) pack into memory.
+const MEM_PROMOTE_READS: usize = 32;
 /// Maximum number of resolved objects kept in the per-pack base/metadata cache.
 const MAX_CACHE_ENTRIES: usize = 4096;
-/// Maximum payload size (bytes) eligible for the hot base/tree/commit cache.
+/// Maximum payload size (bytes) eligible for the hot base/tree cache.
 const MAX_CACHED_PAYLOAD_BYTES: usize = 256 * 1024;
 /// Guard against corrupted cyclic delta chains.
 const MAX_DELTA_DEPTH: usize = 512;
+
+thread_local! {
+    /// Reusable zlib-rs inflate state (~38 KiB) so deep commit/tree walks do not
+    /// allocate and zero a fresh decoder per object.
+    static PACK_INFLATE: RefCell<Decompress> = RefCell::new(Decompress::new(true));
+}
 
 /// Random-access reader for one `.pack` + `.idx` pair.
 #[derive(Debug)]
@@ -46,8 +59,12 @@ pub struct PackReader {
     file: File,
     #[cfg(not(unix))]
     file: std::sync::Mutex<File>,
-    /// Bounded cache of resolved objects keyed by pack byte offset (delta bases,
-    /// commits, and trees) so deep walks and delta chains avoid repeated inflates.
+    /// Read counter used to lazily promote small packs into memory on deep walks.
+    reads: AtomicUsize,
+    /// Lazy in-memory copy of the pack body when `body_limit <= IN_MEMORY_PACK_MAX_BYTES`.
+    mem: OnceLock<Option<Vec<u8>>>,
+    /// Bounded cache of resolved objects keyed by pack byte offset (delta bases
+    /// and trees) so deep walks and delta chains avoid repeated inflates.
     cache: RwLock<HashMap<u64, Arc<RawObject>>>,
 }
 
@@ -83,6 +100,8 @@ impl PackReader {
             file,
             #[cfg(not(unix))]
             file: std::sync::Mutex::new(file),
+            reads: AtomicUsize::new(0),
+            mem: OnceLock::new(),
             cache: RwLock::new(HashMap::new()),
         })
     }
@@ -93,6 +112,29 @@ impl PackReader {
 
     pub fn format(&self) -> ObjectFormat {
         self.format
+    }
+
+    fn mem_body(&self) -> Option<&[u8]> {
+        if let Some(loaded) = self.mem.get() {
+            return loaded.as_deref();
+        }
+        if self.body_limit > IN_MEMORY_PACK_MAX_BYTES {
+            return None;
+        }
+        if self.reads.fetch_add(1, Ordering::Relaxed) + 1 < MEM_PROMOTE_READS {
+            return None;
+        }
+        self.mem
+            .get_or_init(|| {
+                let len = usize::try_from(self.body_limit).ok()?;
+                let mut buf = vec![0u8; len];
+                let got = self.read_some_at(0, &mut buf).ok()?;
+                if got != len {
+                    return None;
+                }
+                Some(buf)
+            })
+            .as_deref()
     }
 
     /// Look up `oid` in this pack's `.idx` and decode only that object (plus its
@@ -116,6 +158,10 @@ impl PackReader {
     ) -> Result<Arc<RawObject>, PackError> {
         if let Some(hit) = self.cache_get(offset) {
             return Ok(hit);
+        }
+
+        if let Some(mem) = self.mem_body() {
+            return self.read_at_offset_mem(mem, offset, resolve_ref);
         }
 
         let mut chain: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -185,19 +231,97 @@ impl PackReader {
             let initial = &slice[hdr_len..];
             let payload = self.inflate_entry(data_off, initial, declared)?;
             let obj = Arc::new(RawObject::new(kind, payload));
-            // Cache delta bases and small metadata objects (commits/trees).
-            if !chain.is_empty() || matches!(kind, ObjectKind::Commit | ObjectKind::Tree) {
+            // Cache delta bases and trees; skip standalone commits to avoid write-lock
+            // churn during linear history walks where each commit is visited once.
+            if !chain.is_empty() || kind == ObjectKind::Tree {
                 self.cache_put(cur_off, Arc::clone(&obj));
             }
             break obj;
         };
 
+        self.apply_delta_chain(base_obj, chain)
+    }
+
+    fn read_at_offset_mem(
+        &self,
+        mem: &[u8],
+        offset: u64,
+        resolve_ref: &dyn Fn(&Oid) -> Option<Arc<RawObject>>,
+    ) -> Result<Arc<RawObject>, PackError> {
+        let mut chain: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut cur_off = offset;
+        let base_obj: Arc<RawObject> = loop {
+            if chain.len() > MAX_DELTA_DEPTH {
+                return Err(PackError::BadDelta("delta depth limit exceeded"));
+            }
+            if let Some(hit) = self.cache_get(cur_off) {
+                break hit;
+            }
+            let pos = usize::try_from(cur_off).map_err(|_| PackError::Truncated)?;
+            if pos < HEADER_LEN || pos >= mem.len() {
+                return Err(PackError::Truncated);
+            }
+            let slice = &mem[pos..];
+            let (type_id, declared, hdr_len) = read_type_and_size(slice)?;
+            validate_type(type_id)?;
+
+            if type_id == OBJ_OFS_DELTA {
+                if hdr_len >= slice.len() {
+                    return Err(PackError::Truncated);
+                }
+                let (rel, ofs_len) = read_ofs_offset(&slice[hdr_len..])?;
+                if rel == 0 || rel > cur_off {
+                    return Err(PackError::BadOfsOffset);
+                }
+                let delta = inflate_slice(&slice[(hdr_len + ofs_len)..], declared)?;
+                chain.push((cur_off, delta));
+                cur_off -= rel;
+                continue;
+            }
+
+            if type_id == OBJ_REF_DELTA {
+                let hash_len = self.format.digest_len();
+                let oid_end = hdr_len.checked_add(hash_len).ok_or(PackError::Truncated)?;
+                if oid_end > slice.len() {
+                    return Err(PackError::Truncated);
+                }
+                let base_oid =
+                    Oid::from_bytes(checksum::oid_kind(self.format), &slice[hdr_len..oid_end])?;
+                let delta = inflate_slice(&slice[oid_end..], declared)?;
+                chain.push((cur_off, delta));
+                if let Some(base_off) = self.index.find_offset(&base_oid) {
+                    cur_off = base_off;
+                    continue;
+                }
+                if let Some(ext_base) = resolve_ref(&base_oid) {
+                    break ext_base;
+                }
+                return Err(PackError::DeltaBaseMissing);
+            }
+
+            let kind = kind_of_type(type_id)?;
+            let payload = inflate_slice(&slice[hdr_len..], declared)?;
+            let obj = Arc::new(RawObject::new(kind, payload));
+            if !chain.is_empty() || kind == ObjectKind::Tree {
+                self.cache_put(cur_off, Arc::clone(&obj));
+            }
+            break obj;
+        };
+
+        self.apply_delta_chain(base_obj, chain)
+    }
+
+    fn apply_delta_chain(
+        &self,
+        base_obj: Arc<RawObject>,
+        mut chain: Vec<(u64, Vec<u8>)>,
+    ) -> Result<Arc<RawObject>, PackError> {
         let mut resolved = base_obj;
         while let Some((entry_off, delta)) = chain.pop() {
             let payload = apply_delta(&resolved.payload, &delta)?;
             resolved = Arc::new(RawObject::new(resolved.kind, payload));
-            // Cache intermediate delta bases and commits/trees.
-            if !chain.is_empty() || matches!(resolved.kind, ObjectKind::Commit | ObjectKind::Tree) {
+            // Cache intermediate delta bases and trees.
+            if !chain.is_empty() || resolved.kind == ObjectKind::Tree {
                 self.cache_put(entry_off, Arc::clone(&resolved));
             }
         }
@@ -211,82 +335,82 @@ impl PackReader {
         declared: u64,
     ) -> Result<Vec<u8>, PackError> {
         let expected = usize::try_from(declared).map_err(|_| PackError::SizeOverflow)?;
-        let mut out = Vec::with_capacity(expected);
-        let mut dec = Decompress::new(true);
+        PACK_INFLATE.with(|cell| {
+            let mut dec = cell.borrow_mut();
+            dec.reset(true);
+            let mut out = Vec::with_capacity(expected);
+            let mut file_pos = data_off + initial.len() as u64;
+            let mut chunk_buf: Vec<u8> = Vec::new();
+            let mut cur_slice: &[u8] = initial;
+            let mut cur_pos: usize = 0;
 
-        let mut file_pos = data_off + initial.len() as u64;
-        let mut chunk_buf: Vec<u8> = Vec::new();
-        let mut cur_slice: &[u8] = initial;
-        let mut cur_pos: usize = 0;
-
-        loop {
-            if cur_pos >= cur_slice.len() {
-                if file_pos >= self.body_limit {
-                    return Err(PackError::Zlib("truncated zlib stream".into()));
+            loop {
+                if cur_pos >= cur_slice.len() {
+                    if file_pos >= self.body_limit {
+                        return Err(PackError::Zlib("truncated zlib stream".into()));
+                    }
+                    let rem = (self.body_limit - file_pos) as usize;
+                    let want = rem.min(STREAM_CHUNK);
+                    chunk_buf.resize(want, 0);
+                    let got = self.read_some_at(file_pos, &mut chunk_buf)?;
+                    if got == 0 {
+                        return Err(PackError::Zlib("truncated zlib stream".into()));
+                    }
+                    chunk_buf.truncate(got);
+                    file_pos += got as u64;
+                    cur_slice = &chunk_buf;
+                    cur_pos = 0;
                 }
-                let rem = (self.body_limit - file_pos) as usize;
-                let want = rem.min(STREAM_CHUNK);
-                chunk_buf.resize(want, 0);
-                let got = self.read_some_at(file_pos, &mut chunk_buf)?;
-                if got == 0 {
-                    return Err(PackError::Zlib("truncated zlib stream".into()));
-                }
-                chunk_buf.truncate(got);
-                file_pos += got as u64;
-                cur_slice = &chunk_buf;
-                cur_pos = 0;
-            }
 
-            let in_before = dec.total_in();
-            let out_before = dec.total_out();
-            // Reserve space safely; cap at expected + 1 so corrupt over-inflating
-            // payloads fail cleanly instead of allocating unbounded memory.
-            if out.len() == out.capacity() {
+                let in_before = dec.total_in();
+                let out_before = dec.total_out();
+                if out.len() == out.capacity() {
+                    if out.len() > expected {
+                        return Err(PackError::SizeMismatch {
+                            declared,
+                            actual: out.len(),
+                        });
+                    }
+                    out.reserve((expected + 1).saturating_sub(out.len()).max(64));
+                }
+                let status = dec
+                    .decompress_vec(&cur_slice[cur_pos..], &mut out, FlushDecompress::None)
+                    .map_err(|e| PackError::Zlib(e.to_string()))?;
+                let consumed = (dec.total_in() - in_before) as usize;
+                let produced = (dec.total_out() - out_before) as usize;
+                cur_pos += consumed;
+
                 if out.len() > expected {
                     return Err(PackError::SizeMismatch {
                         declared,
                         actual: out.len(),
                     });
                 }
-                out.reserve((expected + 1).saturating_sub(out.len()).max(64));
-            }
-            let status = dec
-                .decompress_vec(&cur_slice[cur_pos..], &mut out, FlushDecompress::None)
-                .map_err(|e| PackError::Zlib(e.to_string()))?;
-            let consumed = (dec.total_in() - in_before) as usize;
-            let produced = (dec.total_out() - out_before) as usize;
-            cur_pos += consumed;
-
-            if out.len() > expected {
-                return Err(PackError::SizeMismatch {
-                    declared,
-                    actual: out.len(),
-                });
-            }
-            match status {
-                Status::StreamEnd => {
-                    if out.len() != expected {
-                        return Err(PackError::SizeMismatch {
-                            declared,
-                            actual: out.len(),
-                        });
+                match status {
+                    Status::StreamEnd => {
+                        if out.len() != expected {
+                            return Err(PackError::SizeMismatch {
+                                declared,
+                                actual: out.len(),
+                            });
+                        }
+                        return Ok(out);
                     }
-                    return Ok(out);
-                }
-                Status::Ok => {
-                    if consumed == 0 && produced == 0 && cur_pos < cur_slice.len() {
-                        return Err(PackError::Zlib("stalled zlib inflate".into()));
+                    Status::Ok => {
+                        if consumed == 0 && produced == 0 && cur_pos < cur_slice.len() {
+                            return Err(PackError::Zlib("stalled zlib inflate".into()));
+                        }
                     }
-                }
-                Status::BufError => {
-                    if out.len() == out.capacity() {
-                        out.reserve(64);
-                    } else if cur_pos < cur_slice.len() && consumed == 0 && produced == 0 {
-                        return Err(PackError::Zlib("zlib buffer error".into()));
+                    Status::BufError => {
+                        if out.len() == out.capacity() {
+                            out.reserve(64);
+                        } else if cur_pos < cur_slice.len() && consumed == 0 && produced == 0 {
+                            return Err(PackError::Zlib("zlib buffer error".into()));
+                        }
                     }
                 }
             }
-        }
+        })
     }
 
     fn cache_get(&self, offset: u64) -> Option<Arc<RawObject>> {
@@ -338,6 +462,64 @@ impl PackReader {
             Ok(total)
         }
     }
+}
+
+fn inflate_slice(input: &[u8], declared: u64) -> Result<Vec<u8>, PackError> {
+    let expected = usize::try_from(declared).map_err(|_| PackError::SizeOverflow)?;
+    PACK_INFLATE.with(|cell| {
+        let mut dec = cell.borrow_mut();
+        dec.reset(true);
+        let mut out = Vec::with_capacity(expected);
+        let mut pos = 0usize;
+        loop {
+            let in_before = dec.total_in();
+            let out_before = dec.total_out();
+            if out.len() == out.capacity() {
+                if out.len() > expected {
+                    return Err(PackError::SizeMismatch {
+                        declared,
+                        actual: out.len(),
+                    });
+                }
+                out.reserve((expected + 1).saturating_sub(out.len()).max(64));
+            }
+            let status = dec
+                .decompress_vec(&input[pos..], &mut out, FlushDecompress::None)
+                .map_err(|e| PackError::Zlib(e.to_string()))?;
+            let consumed = (dec.total_in() - in_before) as usize;
+            let produced = (dec.total_out() - out_before) as usize;
+            pos += consumed;
+            if out.len() > expected {
+                return Err(PackError::SizeMismatch {
+                    declared,
+                    actual: out.len(),
+                });
+            }
+            match status {
+                Status::StreamEnd => {
+                    if out.len() != expected {
+                        return Err(PackError::SizeMismatch {
+                            declared,
+                            actual: out.len(),
+                        });
+                    }
+                    return Ok(out);
+                }
+                Status::Ok => {
+                    if consumed == 0 && produced == 0 {
+                        return Err(PackError::Zlib("truncated or stalled zlib stream".into()));
+                    }
+                }
+                Status::BufError => {
+                    if out.len() == out.capacity() {
+                        out.reserve(64);
+                    } else if consumed == 0 && produced == 0 {
+                        return Err(PackError::Zlib("truncated zlib stream".into()));
+                    }
+                }
+            }
+        }
+    })
 }
 
 fn read_exact_at_file(file: &File, offset: u64, buf: &mut [u8]) -> Result<(), PackError> {

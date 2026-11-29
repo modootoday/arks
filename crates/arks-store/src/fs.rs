@@ -12,6 +12,7 @@ use arks_pack::{DecodedPack, PackIndex, PackIndexEntry, PackReader, ResolvedObje
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// Deferred pack+idx disk write (RAM cache already live). Clone overlaps this
@@ -79,14 +80,16 @@ pub struct FilesystemGitStore {
     /// When true, the next non-deferred pack ingest also writes `.promisor`.
     mark_next_promisor: bool,
     objects_dir: PathBuf,
-    /// Same-process inserts (e.g. after pack ingest) before disk re-read.
-    overlay: RwLock<HashMap<Oid, Arc<RawObject>>>,
     /// Freshly ingested in-memory pack objects (clone hot path) or orphan `.pack`
     /// fallback when no sibling `.idx` exists on disk.
     pack_objects: RwLock<HashMap<Oid, Arc<RawObject>>>,
+    /// Lock-free fast check: true iff `pack_objects` may be non-empty.
+    has_pack_objects: AtomicBool,
     /// Random-access `.pack` + `.idx` v2 readers opened lazily on first packed lookup.
     pack_readers: RwLock<Vec<Arc<PackReader>>>,
     packs_loaded: RwLock<bool>,
+    /// Lock-free fast check mirroring `packs_loaded` so hot lookups skip `RwLock`.
+    packs_loaded_fast: AtomicBool,
     /// Per-2-hex-char loose object directory cache for `O(1)` repeated `abbrev_hex`.
     loose_buckets: RwLock<HashMap<[u8; 2], Vec<Oid>>>,
     /// Optional pack+idx bytes waiting for disk (clone overlaps with checkout).
@@ -100,13 +103,17 @@ const ALTERNATES_MAX_DEPTH: usize = 5;
 
 impl Clone for FilesystemGitStore {
     fn clone(&self) -> Self {
+        let pack_obj = self.pack_objects.read().expect("pack_objects").clone();
+        let has_po = !pack_obj.is_empty();
+        let loaded = *self.packs_loaded.read().expect("packs_loaded");
         Self {
             mark_next_promisor: false,
             objects_dir: self.objects_dir.clone(),
-            overlay: RwLock::new(self.overlay.read().expect("overlay").clone()),
-            pack_objects: RwLock::new(self.pack_objects.read().expect("pack_objects").clone()),
+            pack_objects: RwLock::new(pack_obj),
+            has_pack_objects: AtomicBool::new(has_po),
             pack_readers: RwLock::new(self.pack_readers.read().expect("pack_readers").clone()),
-            packs_loaded: RwLock::new(*self.packs_loaded.read().expect("packs_loaded")),
+            packs_loaded: RwLock::new(loaded),
+            packs_loaded_fast: AtomicBool::new(loaded),
             loose_buckets: RwLock::new(HashMap::new()),
             // Pending disk bytes stay with the owning store (clone is for readers).
             pending_pack: None,
@@ -128,10 +135,11 @@ impl FilesystemGitStore {
         Self {
             mark_next_promisor: false,
             objects_dir: objects_dir.into(),
-            overlay: RwLock::new(HashMap::new()),
             pack_objects: RwLock::new(HashMap::new()),
+            has_pack_objects: AtomicBool::new(false),
             pack_readers: RwLock::new(Vec::new()),
             packs_loaded: RwLock::new(false),
+            packs_loaded_fast: AtomicBool::new(false),
             loose_buckets: RwLock::new(HashMap::new()),
             pending_pack: None,
             alternates: OnceLock::new(),
@@ -206,15 +214,12 @@ impl FilesystemGitStore {
                 }
             }
         }
-        for &oid in self.overlay.read().expect("overlay").keys() {
-            if seen.insert(oid) {
-                oids.push(oid);
-            }
-        }
         self.load_packs_if_needed()?;
-        for &oid in self.pack_objects.read().expect("pack_objects").keys() {
-            if seen.insert(oid) {
-                oids.push(oid);
+        if self.has_pack_objects.load(Ordering::Acquire) {
+            for &oid in self.pack_objects.read().expect("pack_objects").keys() {
+                if seen.insert(oid) {
+                    oids.push(oid);
+                }
             }
         }
         for reader in self.pack_readers.read().expect("pack_readers").iter() {
@@ -393,6 +398,9 @@ impl FilesystemGitStore {
     /// fetch / multi-pack must merge (never wipe prior OIDs). Does not mark
     /// on-disk `objects/pack/` scanned so pre-existing packs remain discoverable.
     fn install_pack_objects(&self, objects: Vec<ResolvedObject>) {
+        if objects.is_empty() {
+            return;
+        }
         let mut pack_objects = self.pack_objects.write().expect("pack_objects");
         if pack_objects.is_empty() {
             let mut loaded = HashMap::with_capacity(objects.len());
@@ -406,6 +414,7 @@ impl FilesystemGitStore {
                 pack_objects.insert(resolved.oid, Arc::new(resolved.object));
             }
         }
+        self.has_pack_objects.store(true, Ordering::Release);
     }
 
     /// Drop open random-access `.pack` file handles and mark on-disk packs for
@@ -415,6 +424,7 @@ impl FilesystemGitStore {
         let mut flag = self.packs_loaded.write().expect("packs_loaded");
         self.pack_readers.write().expect("pack_readers").clear();
         *flag = false;
+        self.packs_loaded_fast.store(false, Ordering::Release);
     }
 
     /// Bulk pack-cache lookup under a single read lock (clone checkout hot path).
@@ -424,6 +434,9 @@ impl FilesystemGitStore {
     /// letting parallel callers read lock-free via [`Self::get_shared`] and
     /// [`PackReader`].
     pub fn lookup_pack_cached(&self, oids: &[Oid]) -> Option<Vec<Arc<RawObject>>> {
+        if !self.has_pack_objects.load(Ordering::Acquire) {
+            return None;
+        }
         let pack = self.pack_objects.read().expect("pack_objects");
         if pack.is_empty() {
             return None;
@@ -437,16 +450,15 @@ impl FilesystemGitStore {
 
     /// Shared object handle (cheap `Arc` clone). Prefer for parallel checkout.
     pub fn get_shared(&self, oid: &Oid) -> Result<Arc<RawObject>, StoreError> {
-        if let Some(obj) = self.overlay.read().expect("overlay").get(oid) {
-            return Ok(Arc::clone(obj));
-        }
-        {
+        if self.has_pack_objects.load(Ordering::Acquire) {
             let pack = self.pack_objects.read().expect("pack_objects");
             if let Some(obj) = pack.get(oid) {
                 return Ok(Arc::clone(obj));
             }
         }
-        self.load_packs_if_needed()?;
+        if !self.packs_loaded_fast.load(Ordering::Acquire) {
+            self.load_packs_if_needed()?;
+        }
         // Find matching (reader, offset) under read lock, then drop lock before
         // positional disk I/O and recursive REF_DELTA resolution.
         let hit = {
@@ -460,7 +472,7 @@ impl FilesystemGitStore {
                 .read_at_offset(offset, &|base| self.get_shared(base).ok())
                 .map_err(|e| StoreError::Io(e.to_string()));
         }
-        {
+        if self.has_pack_objects.load(Ordering::Acquire) {
             let pack = self.pack_objects.read().expect("pack_objects");
             if let Some(obj) = pack.get(oid) {
                 return Ok(Arc::clone(obj));
@@ -482,8 +494,7 @@ impl FilesystemGitStore {
     }
 
     /// Collect up to `limit` distinct OIDs matching `prefix_hex` (len >= 2)
-    /// across overlay, packs (`.idx` binary search), cached loose buckets, and
-    /// alternates.
+    /// across packs (`.idx` binary search), cached loose buckets, and alternates.
     pub fn find_oid_prefix(&self, prefix_hex: &str, limit: usize) -> Vec<Oid> {
         let mut hits = Vec::new();
         self.find_oid_prefix_into(prefix_hex, limit, &mut hits);
@@ -498,15 +509,6 @@ impl FilesystemGitStore {
             return;
         };
 
-        for &oid in self.overlay.read().expect("overlay").keys() {
-            if prefix.matches(&oid) && !hits.contains(&oid) {
-                hits.push(oid);
-                if hits.len() >= limit {
-                    return;
-                }
-            }
-        }
-
         let _ = self.load_packs_if_needed();
         {
             let readers = self.pack_readers.read().expect("pack_readers");
@@ -517,7 +519,7 @@ impl FilesystemGitStore {
                 }
             }
         }
-        {
+        if self.has_pack_objects.load(Ordering::Acquire) {
             let pack = self.pack_objects.read().expect("pack_objects");
             if !pack.is_empty() {
                 for &oid in pack.keys() {
@@ -592,16 +594,18 @@ impl FilesystemGitStore {
     }
 
     fn load_packs_if_needed(&self) -> Result<(), StoreError> {
-        if *self.packs_loaded.read().expect("packs_loaded") {
+        if self.packs_loaded_fast.load(Ordering::Acquire) {
             return Ok(());
         }
         let mut loaded_flag = self.packs_loaded.write().expect("packs_loaded");
         if *loaded_flag {
+            self.packs_loaded_fast.store(true, Ordering::Release);
             return Ok(());
         }
         let pack_dir = self.objects_dir.join("pack");
         if !pack_dir.is_dir() {
             *loaded_flag = true;
+            self.packs_loaded_fast.store(true, Ordering::Release);
             return Ok(());
         }
         let mut readers: Vec<Arc<PackReader>> = Vec::new();
@@ -642,8 +646,10 @@ impl FilesystemGitStore {
                 .write()
                 .expect("pack_objects")
                 .extend(orphan_objects);
+            self.has_pack_objects.store(true, Ordering::Release);
         }
         *loaded_flag = true;
+        self.packs_loaded_fast.store(true, Ordering::Release);
         Ok(())
     }
 }
@@ -763,18 +769,18 @@ impl ObjectStore for FilesystemGitStore {
     }
 
     fn exists(&self, oid: &Oid) -> Result<bool, Self::Error> {
-        if self.overlay.read().expect("overlay").contains_key(oid) {
-            return Ok(true);
-        }
-        if self
-            .pack_objects
-            .read()
-            .expect("pack_objects")
-            .contains_key(oid)
+        if self.has_pack_objects.load(Ordering::Acquire)
+            && self
+                .pack_objects
+                .read()
+                .expect("pack_objects")
+                .contains_key(oid)
         {
             return Ok(true);
         }
-        self.load_packs_if_needed()?;
+        if !self.packs_loaded_fast.load(Ordering::Acquire) {
+            self.load_packs_if_needed()?;
+        }
         if self
             .pack_readers
             .read()
@@ -784,11 +790,12 @@ impl ObjectStore for FilesystemGitStore {
         {
             return Ok(true);
         }
-        if self
-            .pack_objects
-            .read()
-            .expect("pack_objects")
-            .contains_key(oid)
+        if self.has_pack_objects.load(Ordering::Acquire)
+            && self
+                .pack_objects
+                .read()
+                .expect("pack_objects")
+                .contains_key(oid)
         {
             return Ok(true);
         }

@@ -146,10 +146,10 @@ impl Tree {
     }
 
     /// Zero-allocation iterator over raw Git tree entries `(mode, name_bytes, oid)`.
-    pub fn visit_raw(
-        bytes: &[u8],
+    pub fn visit_raw<'a>(
+        bytes: &'a [u8],
         hash_kind: OidKind,
-        mut f: impl FnMut(TreeMode, &[u8], Oid),
+        mut f: impl FnMut(TreeMode, &'a [u8], Oid),
     ) -> Result<(), ObjectError> {
         let oid_len = hash_kind.digest_len();
         let mut i = 0;

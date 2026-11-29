@@ -258,7 +258,12 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
     let tree_of = |oid: &Oid, name: &str| -> CliResult<Oid> {
         crate::cmd::shared::peel_to_kind(&repo, oid, crate::cmd::shared::ObjKind::Tree, name)
     };
-    let (mut pairs, unchanged, unmerged) = if revs.is_empty() && !cached && !o.find_copies_harder {
+    let (mut pairs, unchanged, unmerged) = if revs.len() == 2 && !o.find_copies_harder {
+        let ta = tree_of(&revs[0], "rev")?;
+        let tb = tree_of(&revs[1], "rev")?;
+        let pairs = diffcore::tree_pairs(&repo, Some(&ta), Some(&tb), true, false, &specs)?;
+        (pairs, Vec::new(), BTreeSet::new())
+    } else if revs.is_empty() && !cached && !o.find_copies_harder {
         let mut pairs = Vec::new();
         let mut unmerged = BTreeSet::new();
         for e in read_index(&repo)?.entries {

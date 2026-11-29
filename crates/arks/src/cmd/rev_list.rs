@@ -398,6 +398,20 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
     }
     let tips = revwalk::resolve_tips(&repo, &rev, None)?;
     let (bisect, vars, all_b) = (out.bisect, out.bisect_vars, out.bisect_all);
+    if out.count
+        && !out.unpacked
+        && !out.quiet
+        && !bisect
+        && !vars
+        && !all_b
+        && out.disk_usage.is_none()
+        && !rev.walk_reflogs
+    {
+        if let Some(n) = revwalk::count_commits_fast(&repo, &rev, &tips)? {
+            println!("{n}");
+            return Ok(());
+        }
+    }
     let mut list = if rev.walk_reflogs {
         revwalk::walk_reflogs(&repo, &rev)?
     } else {

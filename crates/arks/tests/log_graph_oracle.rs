@@ -180,3 +180,107 @@ fn merge_whose_first_parent_lies_left() {
         "main",
     );
 }
+
+#[test]
+fn revwalk_early_stop_pathspec_diff_blame_commit_graph_parity() {
+    if !Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let run_git = |args: &[&str], input: &[u8]| -> String {
+        let mut child = Command::new("git")
+            .args(args)
+            .current_dir(d)
+            .env("GIT_AUTHOR_NAME", "Oracle")
+            .env("GIT_AUTHOR_EMAIL", "oracle@example.com")
+            .env("GIT_COMMITTER_NAME", "Oracle")
+            .env("GIT_COMMITTER_EMAIL", "oracle@example.com")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        if !input.is_empty() {
+            use std::io::Write;
+            child.stdin.as_mut().unwrap().write_all(input).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let run_arks = |args: &[&str]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_arks"))
+            .args(args)
+            .current_dir(d)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "arks {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    run_git(&["init", "-q", "-b", "main"], b"");
+    let mut stream = String::from(
+        "commit refs/heads/main\nmark :1\n\
+         author Oracle <oracle@example.com> 1700000000 +0000\n\
+         committer Oracle <oracle@example.com> 1700000000 +0000\n\
+         data 4\ninit\n\
+         M 100644 inline src/a.txt\ndata 12\nline1\nline2\n\
+         M 100644 inline src/b.txt\ndata 8\nother 0\n",
+    );
+    for c in 2..=40 {
+        let ts = 1700000000 + c * 60;
+        let msg = format!("commit {c}");
+        let (path, body) = if c % 4 == 0 {
+            ("src/a.txt", format!("line1 rev {c}\nline2\n"))
+        } else {
+            ("src/b.txt", format!("other {c}\n"))
+        };
+        stream.push_str(&format!(
+            "commit refs/heads/main\nmark :{c}\n\
+             author Oracle <oracle@example.com> {ts} +0000\n\
+             committer Oracle <oracle@example.com> {ts} +0000\n\
+             data {}\n{msg}\nfrom :{}\n\
+             M 100644 inline {path}\ndata {}\n{body}",
+            msg.len(),
+            c - 1,
+            body.len()
+        ));
+    }
+    run_git(&["fast-import", "--quiet"], stream.as_bytes());
+    run_git(&["checkout", "-q", "main"], b"");
+    run_git(&["repack", "-ad", "-q"], b"");
+
+    let cases: &[&[&str]] = &[
+        &["log", "-n", "10", "--oneline"],
+        &["log", "--skip=5", "-n", "7", "--oneline"],
+        &["log", "--oneline", "--", "src/a.txt"],
+        &["log", "--oneline", "--", "src/"],
+        &["rev-list", "--count", "HEAD"],
+        &["rev-list", "--count", "HEAD~20..HEAD"],
+        &["diff", "--stat", "HEAD~25", "HEAD"],
+        &["show", "--stat", "HEAD~12"],
+        &["blame", "src/a.txt"],
+    ];
+    for args in cases {
+        assert_eq!(run_arks(args), run_git(args, b""), "pre-graph {args:?}");
+    }
+
+    // Write commit-graph and verify identical results through CommitGraphIndex fast paths.
+    run_arks(&["commit-graph", "write", "--reachable"]);
+    for args in cases {
+        assert_eq!(run_arks(args), run_git(args, b""), "post-graph {args:?}");
+    }
+}

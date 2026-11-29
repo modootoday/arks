@@ -103,23 +103,160 @@ pub(crate) fn resolve_rev(repo: &Repository, rev: &str) -> CliResult<Oid> {
                 .map_err(|_| CliError::Msg(format!("unknown revision: {rev}")))?
         };
         oid = peel_to_kind(repo, &oid, ObjKind::Commit, rev)?;
-        let parents = |o: &Oid| -> CliResult<Vec<Oid>> {
-            let obj = repo.get_object(o)?;
-            Ok(arks_object::Commit::decode(&obj.payload)?.parents)
-        };
         if op == b'~' {
+            let graph = if n >= 4 {
+                crate::cmd::commit_graph::CommitGraphIndex::open(repo)
+            } else {
+                None
+            };
             for _ in 0..n {
-                oid = *parents(&oid)?
-                    .first()
+                if let Some(Some(p1)) = graph.as_ref().and_then(|g| g.first_parent(&oid)) {
+                    oid = p1;
+                    continue;
+                }
+                oid = commit_first_parent_fast(repo, &oid)?
                     .ok_or_else(|| CliError::Msg(format!("{rev}: no first parent")))?;
             }
         } else if n > 0 {
-            oid = *parents(&oid)?
+            oid = *commit_parents_fast(repo, &oid)?
                 .get(n - 1)
                 .ok_or_else(|| CliError::Msg(format!("{rev}: no parent {n}")))?;
         }
     }
     Ok(oid)
+}
+
+/// Fast zero-String-allocation extraction of a commit's first parent OID.
+pub(crate) fn commit_first_parent_fast(repo: &Repository, oid: &Oid) -> CliResult<Option<Oid>> {
+    let obj = repo.store().get_shared(oid)?;
+    if obj.kind != arks_object::ObjectKind::Commit {
+        return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
+    }
+    for line in obj.payload.split(|&b| b == b'\n') {
+        if line.is_empty() || line.starts_with(b"author ") {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(b"parent ") {
+            let s = std::str::from_utf8(rest)
+                .map_err(|_| CliError::Msg("invalid commit parent utf-8".into()))?;
+            return Ok(Some(Oid::from_hex(s)?));
+        }
+    }
+    Ok(None)
+}
+
+/// Fast zero-String-allocation extraction of a commit's parent OID list.
+pub(crate) fn commit_parents_fast(repo: &Repository, oid: &Oid) -> CliResult<Vec<Oid>> {
+    let mut parents = Vec::new();
+    commit_parents_fast_into(repo, oid, &mut parents)?;
+    Ok(parents)
+}
+
+/// Fast zero-String-allocation extraction of a commit's parent OID list into `out`.
+pub(crate) fn commit_parents_fast_into(
+    repo: &Repository,
+    oid: &Oid,
+    out: &mut Vec<Oid>,
+) -> CliResult<()> {
+    out.clear();
+    let obj = repo.store().get_shared(oid)?;
+    if obj.kind != arks_object::ObjectKind::Commit {
+        return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
+    }
+    for line in obj.payload.split(|&b| b == b'\n') {
+        if line.is_empty() || line.starts_with(b"author ") {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(b"parent ") {
+            let s = std::str::from_utf8(rest)
+                .map_err(|_| CliError::Msg("invalid commit parent utf-8".into()))?;
+            out.push(Oid::from_hex(s)?);
+        }
+    }
+    Ok(())
+}
+
+/// Fast zero-String-allocation extraction of a commit's root tree OID.
+pub(crate) fn commit_tree_fast(repo: &Repository, oid: &Oid) -> CliResult<Oid> {
+    let obj = repo.store().get_shared(oid)?;
+    if obj.kind != arks_object::ObjectKind::Commit {
+        return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
+    }
+    for line in obj.payload.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(b"tree ") {
+            let s = std::str::from_utf8(rest)
+                .map_err(|_| CliError::Msg("invalid commit tree utf-8".into()))?;
+            return Ok(Oid::from_hex(s)?);
+        }
+    }
+    Err(CliError::Msg(format!(
+        "{}: commit missing tree",
+        oid.to_hex()
+    )))
+}
+
+/// Lightweight commit header parsed without allocating author/committer/message strings.
+#[derive(Clone, Debug)]
+pub(crate) struct CommitLite {
+    pub tree: Oid,
+    pub parents: Vec<Oid>,
+    pub committer_ts: i64,
+}
+
+/// Read a commit object once and parse only `tree`, `parent`, and committer timestamp.
+/// Returns the backing `Arc<RawObject>` so callers that keep the commit can decode the
+/// full `Commit` without a second object-store lookup.
+pub(crate) fn read_commit_lite(
+    repo: &Repository,
+    oid: &Oid,
+) -> CliResult<(CommitLite, std::sync::Arc<arks_object::RawObject>)> {
+    let obj = repo.store().get_shared(oid)?;
+    if obj.kind != arks_object::ObjectKind::Commit {
+        return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
+    }
+    let mut tree: Option<Oid> = None;
+    let mut parents = Vec::new();
+    let mut committer_ts: i64 = 0;
+    for line in obj.payload.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(b"tree ") {
+            let s = std::str::from_utf8(rest)
+                .map_err(|_| CliError::Msg("invalid commit tree utf-8".into()))?;
+            tree = Some(Oid::from_hex(s)?);
+        } else if let Some(rest) = line.strip_prefix(b"parent ") {
+            let s = std::str::from_utf8(rest)
+                .map_err(|_| CliError::Msg("invalid commit parent utf-8".into()))?;
+            parents.push(Oid::from_hex(s)?);
+        } else if let Some(rest) = line.strip_prefix(b"committer ") {
+            // Format: `Name <email> <unix_ts> <tz>`
+            if let Some(gt) = rest.iter().rposition(|&b| b == b'>') {
+                let tail = &rest[gt + 1..];
+                if let Ok(s) = std::str::from_utf8(tail) {
+                    if let Some(ts_str) = s.split_whitespace().next() {
+                        if let Ok(ts) = ts_str.parse::<i64>() {
+                            committer_ts = ts;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+    let tree =
+        tree.ok_or_else(|| CliError::Msg(format!("{}: commit missing tree", oid.to_hex())))?;
+    Ok((
+        CommitLite {
+            tree,
+            parents,
+            committer_ts,
+        },
+        obj,
+    ))
 }
 
 /// Peel target for `^{<type>}` and tree-ish contexts.
@@ -156,7 +293,7 @@ pub(crate) fn tag_target(payload: &[u8]) -> Option<Oid> {
 pub(crate) fn peel_tags(repo: &Repository, oid: &Oid) -> CliResult<Oid> {
     let mut cur = *oid;
     loop {
-        let obj = repo.get_object(&cur)?;
+        let obj = repo.store().get_shared(&cur)?;
         if obj.kind != arks_object::ObjectKind::Tag {
             return Ok(cur);
         }
@@ -173,13 +310,11 @@ pub(crate) fn peel_to_kind(
     rev: &str,
 ) -> CliResult<Oid> {
     let cur = peel_tags(repo, oid)?;
-    let obj = repo.get_object(&cur)?;
+    let obj = repo.store().get_shared(&cur)?;
     match (obj.kind, want) {
         (arks_object::ObjectKind::Commit, ObjKind::Commit)
         | (arks_object::ObjectKind::Tree, ObjKind::Tree) => Ok(cur),
-        (arks_object::ObjectKind::Commit, ObjKind::Tree) => {
-            Ok(arks_object::Commit::decode(&obj.payload)?.tree)
-        }
+        (arks_object::ObjectKind::Commit, ObjKind::Tree) => commit_tree_fast(repo, &cur),
         _ => Err(CliError::Msg(format!(
             "{rev}: expected {}",
             if want == ObjKind::Commit {
@@ -191,18 +326,137 @@ pub(crate) fn peel_to_kind(
     }
 }
 
-/// Object at `path` below `tree` (empty path = the tree itself).
-pub(crate) fn tree_entry_at(repo: &Repository, tree: &Oid, path: &str) -> Option<Oid> {
+/// Zero-allocation walk of `path` inside `tree`, returning `(TreeMode, Oid)`.
+/// Empty path or `.` returns `(TreeMode::Tree, *tree)`.
+pub(crate) fn tree_entry_mode_at(
+    repo: &Repository,
+    tree: &Oid,
+    path: &str,
+) -> Option<(arks_object::TreeMode, Oid)> {
     let mut cur = *tree;
+    let mut cur_mode = arks_object::TreeMode::Tree;
+    let oid_kind = repo.oid_kind();
     for comp in path.split('/').filter(|c| !c.is_empty() && *c != ".") {
-        let obj = repo.get_object(&cur).ok()?;
-        if obj.kind != arks_object::ObjectKind::Tree {
+        if !cur_mode.is_tree() {
             return None;
         }
-        let t = arks_object::Tree::decode(&obj.payload, repo.oid_kind()).ok()?;
-        cur = t.entries.iter().find(|e| e.name == comp)?.oid;
+        let (mode, oid) = tree_single_entry(repo, &cur, oid_kind, comp)?;
+        cur_mode = mode;
+        cur = oid;
     }
-    Some(cur)
+    Some((cur_mode, cur))
+}
+
+#[inline]
+fn tree_single_entry(
+    repo: &Repository,
+    tree: &Oid,
+    oid_kind: arks_oid::OidKind,
+    name: &str,
+) -> Option<(arks_object::TreeMode, Oid)> {
+    let obj = repo.store().get_shared(tree).ok()?;
+    if obj.kind != arks_object::ObjectKind::Tree {
+        return None;
+    }
+    arks_object::Tree::find_raw_entry(&obj.payload, oid_kind, name.as_bytes()).ok()?
+}
+
+/// Result of comparing a literal path across two trees with subtree OID short-circuiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TreePathCmp {
+    /// Both trees map `path` identically (including both absent or identical ancestor subtree).
+    Same,
+    /// Trees differ at `path`; carries the resolved `(mode, oid)` in `tree_b`, if any.
+    Differs(Option<(arks_object::TreeMode, Oid)>),
+}
+
+/// Compare `path` simultaneously in `tree_a` and `tree_b`, short-circuiting immediately
+/// at the first ancestor directory whose subtree OID is equal in both trees.
+pub(crate) fn compare_path_in_trees(
+    repo: &Repository,
+    tree_a: &Oid,
+    tree_b: &Oid,
+    path: &str,
+    want_dir: bool,
+) -> TreePathCmp {
+    if tree_a == tree_b {
+        return TreePathCmp::Same;
+    }
+    let oid_kind = repo.oid_kind();
+    let mut parts = path
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .peekable();
+    if parts.peek().is_none() {
+        return TreePathCmp::Differs(Some((arks_object::TreeMode::Tree, *tree_b)));
+    }
+    let mut cur_a = *tree_a;
+    let mut cur_b = *tree_b;
+    while let Some(comp) = parts.next() {
+        let is_last = parts.peek().is_none();
+        let ea = tree_single_entry(repo, &cur_a, oid_kind, comp);
+        let eb = tree_single_entry(repo, &cur_b, oid_kind, comp);
+        if ea == eb {
+            return TreePathCmp::Same;
+        }
+        if is_last {
+            let fa = if want_dir {
+                ea.filter(|(m, _)| m.is_tree())
+            } else {
+                ea
+            };
+            let fb = if want_dir {
+                eb.filter(|(m, _)| m.is_tree())
+            } else {
+                eb
+            };
+            return if fa == fb {
+                TreePathCmp::Same
+            } else {
+                TreePathCmp::Differs(fb)
+            };
+        }
+        match (ea, eb) {
+            (Some((ma, oa)), Some((mb, ob))) if ma.is_tree() && mb.is_tree() => {
+                cur_a = oa;
+                cur_b = ob;
+            }
+            (a_opt, b_opt) => {
+                let mut cur_opt_a = a_opt.filter(|(m, _)| m.is_tree());
+                let mut cur_opt_b = b_opt.filter(|(m, _)| m.is_tree());
+                for rest in parts {
+                    cur_opt_a = cur_opt_a.and_then(|(m, o)| {
+                        if !m.is_tree() {
+                            return None;
+                        }
+                        tree_single_entry(repo, &o, oid_kind, rest)
+                    });
+                    cur_opt_b = cur_opt_b.and_then(|(m, o)| {
+                        if !m.is_tree() {
+                            return None;
+                        }
+                        tree_single_entry(repo, &o, oid_kind, rest)
+                    });
+                    if cur_opt_a.is_none() && cur_opt_b.is_none() {
+                        return TreePathCmp::Same;
+                    }
+                }
+                let fa = cur_opt_a.filter(|(m, _)| !want_dir || m.is_tree());
+                let fb = cur_opt_b.filter(|(m, _)| !want_dir || m.is_tree());
+                return if fa == fb {
+                    TreePathCmp::Same
+                } else {
+                    TreePathCmp::Differs(fb)
+                };
+            }
+        }
+    }
+    TreePathCmp::Same
+}
+
+/// Object at `path` below `tree` (empty path = the tree itself).
+pub(crate) fn tree_entry_at(repo: &Repository, tree: &Oid, path: &str) -> Option<Oid> {
+    tree_entry_mode_at(repo, tree, path).map(|(_, oid)| oid)
 }
 
 /// `:<path>` / `:<n>:<path>` -- blob recorded in the index at stage `n` (default 0).
