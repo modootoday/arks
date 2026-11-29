@@ -17,7 +17,7 @@ rel:
 
 # v0.3.0 adoption ergonomics and complete self-hosted forge (A1–A8)
 
-Version **0.2.0** (**Claimed (Docker)** — verified in `arks-verify-m1:0.1.0` clean-room image; receipt: `.spec/evidence/20261128170000-v0-3-0-adoption-cleanroom/receipt.json`).
+Version **0.2.0** (**Verified (Docker)** — verified in `arks-verify-m1:0.1.0` clean-room image; receipt: `.spec/evidence/20261128170000-v0-3-0-adoption-cleanroom/receipt.json`).
 
 Normative specification for eliminating real-world adoption friction across all 5 user personas
 (Everyday Git/IDE developers, `gh` power users, Self-Hosted Team operators, AI Agent sandboxes,
@@ -32,14 +32,14 @@ Executable delivery plan: [[plan:root/20261128153500]].
 
 | Epic | Wave | Surface | Target crate(s) | Status |
 |------|------|---------|-----------------|--------|
-| **A1** | Wave 1 | IDE-compatible `git --version` (`git version 2.39.5.arks.<ver>`), product-grade `--help`, `arks completion`, `arks shim`, `arks doctor`, Reftable compat warning | `arks` | **Claimed (Docker)** |
-| **A2** | Wave 1 | `arks-hub` clean stderr, pure-Rust `--jq` query filter, guided OAuth Device Flow + self-hosted Device Authorization endpoints | `arks-hub`, `arks-server` | **Claimed (Docker)** |
-| **A3** | Wave 2 | Human-readable UTC + relative timestamps, full-text code content `grep` search, rich GFM (tables, tasklists, `#id`/SHA autolinks), browser Web File Editor, responsive nav + `@mention` notifications | `arks-server` | **Claimed (Docker)** |
-| **A4** | Wave 3 | Self-hosted multi-user accounts, session cookies (`HttpOnly; SameSite=Lax`), RBAC (`admin`/`maintainer`/`reader`), CSRF checks, self-service SSH keys & PAT tokens, unified Web UI + REST `/api/v1/` ForgeStore | `arks-server` | **Claimed (Docker)** |
-| **A5** | Wave 4 | Full PR lifecycle (`POST /pulls/new`, draft/title/body/base picker) + inline line-by-line diff review comments + resolve | `arks-server` | **Claimed (Docker)** |
-| **A6** | Wave 4 | Self-hosted Releases + binary asset upload/download (SHA-256), Webhooks (HMAC-SHA256 + delivery logs), Branch Protection Rules UI, Async Actions Runner (background thread + live log stream + cancel) | `arks-server` | **Claimed (Docker)** |
-| **A7** | Wave 5 | Multi-repository hosting (`arks serve --root <repos_dir>`) with Dashboard, Web "New Repository" creation, and `/<repo>/...` Web UI + Git Smart HTTP + LFS routing; `~/.ssh/config` Host alias/IdentityFile resolver; `arks lfs install`; onboarding installers & persona guides | `arks-server`, `arks-remote`, `arks`, `docs/`, `scripts/` | **Claimed (Docker)** |
-| **A8** | Wave 6 | Authoritative Docker clean-room verification gate (`verify/scripts/run-v030-adoption-cleanroom.sh`) and `.spec/evidence/20261128170000-v0-3-0-adoption-cleanroom/` receipt | `verify/`, `.spec/evidence/` | **Claimed (Docker)** |
+| **A1** | Wave 1 | IDE-compatible `git --version` (`git version 2.39.5.arks.<ver>`), product-grade `--help`, `arks completion`, `arks shim`, `arks doctor`, Reftable compat warning | `arks` | **Verified (Docker)** |
+| **A2** | Wave 1 | `arks-hub` clean stderr, pure-Rust `--jq` query filter, guided OAuth Device Flow + self-hosted Device Authorization endpoints | `arks-hub`, `arks-server` | **Verified (Docker)** |
+| **A3** | Wave 2 | Human-readable UTC + relative timestamps, full-text code content `grep` search, rich GFM (tables, tasklists, `#id`/SHA autolinks), browser Web File Editor, responsive nav + `@mention` notifications | `arks-server` | **Verified (Docker)** |
+| **A4** | Wave 3 | Self-hosted multi-user accounts, session cookies (`HttpOnly; SameSite=Lax`), RBAC (`admin`/`maintainer`/`reader`), CSRF checks, self-service SSH keys & PAT tokens, unified Web UI + REST `/api/v1/` ForgeStore | `arks-server` | **Verified (Docker)** |
+| **A5** | Wave 4 | Full PR lifecycle (`POST /pulls/new`, draft/title/body/base picker) + inline line-by-line diff review comments + resolve | `arks-server` | **Verified (Docker)** |
+| **A6** | Wave 4 | Self-hosted Releases + binary asset upload/download (SHA-256), Webhooks (HMAC-SHA256 + delivery logs), Branch Protection Rules UI, Async Actions Runner (background thread + live log stream + cancel) | `arks-server` | **Verified (Docker)** |
+| **A7** | Wave 5 | Multi-repository hosting (`arks serve --root <repos_dir>`) with Dashboard, Web "New Repository" creation, and `/<repo>/...` Web UI + Git Smart HTTP + LFS routing; `~/.ssh/config` Host alias/IdentityFile resolver; `arks lfs install`; onboarding installers & persona guides | `arks-server`, `arks-remote`, `arks`, `docs/`, `scripts/` | **Verified (Docker)** |
+| **A8** | Wave 6 | Authoritative Docker clean-room verification gate (`verify/scripts/run-v030-adoption-cleanroom.sh`) and `.spec/evidence/20261128170000-v0-3-0-adoption-cleanroom/` receipt | `verify/`, `.spec/evidence/` | **Verified (Docker)** |
 
 ---
 
