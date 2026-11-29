@@ -304,7 +304,7 @@ pub fn extract_mentions(text: &str) -> Vec<String> {
 
 /// Render `GET /notifications` listing `@mentions` across Issues, comments, and PR reviews.
 pub fn render_notifications(repo: &Repository, ctx: &RepoContext, query: &str) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let params = parse_form_urlencoded(query.as_bytes());
     let user_filter = params
         .get("user")

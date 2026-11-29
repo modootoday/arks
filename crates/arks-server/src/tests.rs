@@ -615,3 +615,80 @@ fn forgestore_startup_gc_sweeps_dead_pid_temps_only() {
     assert!(live.exists(), "live PID temp file must NOT be removed");
     assert!(unrelated.exists(), "unrelated file must NOT be removed");
 }
+
+#[test]
+fn forgestore_load_shared_reuses_arc_and_invalidates_on_commit() {
+    use std::sync::Arc;
+
+    let dir = TempDir::new().unwrap();
+    let mut tx = crate::web_ui::store::ForgeStore::lock_mut(dir.path());
+    tx.create_issue("First".into(), "body".into(), "alice".into(), vec![], None);
+    tx.commit().unwrap();
+
+    let s1 = crate::web_ui::store::ForgeStore::load_shared(dir.path());
+    let s2 = crate::web_ui::store::ForgeStore::load_shared(dir.path());
+    assert!(
+        Arc::ptr_eq(&s1, &s2),
+        "cached load_shared must share the same Arc without deep-cloning ForgeStore"
+    );
+    assert_eq!(s1.issues.len(), 1);
+
+    let mut tx2 = crate::web_ui::store::ForgeStore::lock_mut(dir.path());
+    tx2.create_issue("Second".into(), "body".into(), "bob".into(), vec![], None);
+    tx2.commit().unwrap();
+
+    let s3 = crate::web_ui::store::ForgeStore::load_shared(dir.path());
+    assert!(
+        !Arc::ptr_eq(&s1, &s3),
+        "committing a new transaction must refresh the cached Arc snapshot"
+    );
+    assert_eq!(s3.issues.len(), 2);
+}
+
+#[test]
+fn unified_api_get_and_non_api_routes_never_block_on_forgestore_write_lock() {
+    use std::sync::mpsc;
+
+    let dir = TempDir::new().unwrap();
+    let (repo_dir, _head) = seed_bare(dir.path());
+
+    // Seed store.json so the read cache is warm.
+    {
+        let mut tx = crate::web_ui::store::ForgeStore::lock_mut(&repo_dir);
+        tx.create_issue("Warm".into(), "body".into(), "alice".into(), vec![], None);
+        tx.commit().unwrap();
+    }
+    let _warm = crate::web_ui::store::ForgeStore::load_shared(&repo_dir);
+
+    // Hold the exclusive per-repo write mutex on the main thread.
+    let _held_write_lock = crate::web_ui::store::ForgeStore::lock_mut(&repo_dir);
+
+    let repo_dir_bg = repo_dir.clone();
+    let (tx_done, rx_done) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        // Non-API Web UI GET (`/issues`) and REST API GET (`/api/v1/issues`)
+        // must both complete without blocking on the write mutex.
+        let r_web = crate::web_ui::handle_web_ui(
+            &repo_dir_bg,
+            &crate::http::HttpRequest::new("GET", "/issues", "", Vec::new()),
+        )
+        .expect("GET /issues must return a response");
+        assert_eq!(r_web.status, 200);
+
+        let r_api = crate::web_ui::handle_web_ui(
+            &repo_dir_bg,
+            &crate::http::HttpRequest::new("GET", "/api/v1/issues", "", Vec::new()),
+        )
+        .expect("GET /api/v1/issues must return a response");
+        assert_eq!(r_api.status, 200);
+        let parsed: serde_json::Value = serde_json::from_slice(&r_api.body).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 1);
+        let _ = tx_done.send(());
+    });
+
+    rx_done
+        .recv_timeout(Duration::from_secs(2))
+        .expect("GET /issues and GET /api/v1/issues deadlocked on ForgeStore write lock!");
+    drop(_held_write_lock);
+    handle.join().unwrap();
+}

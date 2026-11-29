@@ -19,7 +19,7 @@ use std::fs;
 
 /// Render `GET /settings/repo` — repository description, archive status, and danger zone.
 pub fn render_repo_settings(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let checked = if store.archived { " checked" } else { "" };
     let badge = if store.archived {
         "<span class=\"badge\">Archived (read-only)</span>"
@@ -86,7 +86,7 @@ pub fn render_profile_settings(
     ctx: &RepoContext,
     req: &HttpRequest,
 ) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let actor = super::auth_api::resolve_actor(&store, req).map(|(u, _)| u);
     let user_label = actor.as_deref().unwrap_or("anonymous");
     let sessions: Vec<_> = store
@@ -252,7 +252,7 @@ pub fn handle_force_unlock_lease(repo: &Repository, req: &HttpRequest) -> HttpRe
         let lease_path = repo.common_dir().join("arks-leases").join(name);
         if lease_path.is_file() {
             let _ = fs::remove_file(&lease_path);
-            let store = ForgeStore::load(repo.common_dir());
+            let store = ForgeStore::load_shared(repo.common_dir());
             let actor = super::auth_api::resolve_actor(&store, req)
                 .map(|(u, _)| u)
                 .unwrap_or_else(|| "operator".into());
@@ -273,7 +273,7 @@ pub fn render_action_log_partial(repo: &Repository, id_str: &str) -> HttpRespons
             extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
         };
     };
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let Some(run) = store.workflow_runs.iter().find(|r| r.id == id) else {
         return HttpResponse {
             status: 404,
@@ -327,7 +327,7 @@ pub fn handle_rerun_workflow(
     let Ok(id) = id_str.parse::<u64>() else {
         return redirect_see_other("/actions");
     };
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let Some(wf) = store
         .workflow_runs
         .iter()
@@ -421,7 +421,7 @@ pub fn render_commits_atom(repo: &Repository, ctx: &RepoContext) -> HttpResponse
 
 /// Handle `GET /releases.atom` — RFC 4287 Atom feed of releases.
 pub fn render_releases_atom(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let mut entries = String::new();
     for r in store.releases.iter().rev().take(20) {
         entries.push_str(&format!(
@@ -457,7 +457,7 @@ pub fn render_releases_atom(repo: &Repository, ctx: &RepoContext) -> HttpRespons
 
 /// Handle `GET /admin/audit.csv` or `GET /admin/audit.jsonl` (admin-RBAC gated by caller).
 pub fn export_audit_log(repo: &Repository, as_jsonl: bool) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     if as_jsonl {
         let mut out = String::new();
         for a in &store.audit_log {
