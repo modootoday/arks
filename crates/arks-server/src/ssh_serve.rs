@@ -1586,6 +1586,16 @@ fn run_kex_stages(
 ///
 /// Callers MUST NOT silent-degrade to HTTP-only when SSH was left enabled.
 pub fn serve_ssh_listener(opts: ServeSshOptions, stop: Arc<AtomicBool>) -> Result<(), ServerError> {
+    let listener = TcpListener::bind(opts.listen)?;
+    listener.set_nonblocking(true)?;
+    serve_ssh_on_listener(listener, opts, stop)
+}
+
+fn serve_ssh_on_listener(
+    mut listener: TcpListener,
+    opts: ServeSshOptions,
+    stop: Arc<AtomicBool>,
+) -> Result<(), ServerError> {
     let host_st = path_status(&opts.host_key);
     let auth_st = path_status(&opts.authorized_keys);
     let host_fmt = probe_host_key_format(&opts.host_key);
@@ -1609,9 +1619,7 @@ pub fn serve_ssh_listener(opts: ServeSshOptions, stop: Arc<AtomicBool>) -> Resul
         "unloadable_or_absent"
     };
 
-    let mut listener = TcpListener::bind(opts.listen)?;
     let mut current = listener.local_addr().unwrap_or(opts.listen);
-    listener.set_nonblocking(true)?;
     let our_id = "SSH-2.0-arks";
     eprintln!(
         "arks serve SSH durable listen on {current}; \
@@ -1799,28 +1807,33 @@ type LoopbackSsh = (
 );
 
 /// Spawn durable SSH listener on a background thread (cohost with HTTP/forge).
+///
+/// Binds the socket synchronously before spawning so bind failures surface
+/// immediately and the kernel listen queue is ready before returning.
 pub fn spawn_ssh_listener(
     opts: ServeSshOptions,
 ) -> Result<(Arc<AtomicBool>, ListenerThread), ServerError> {
+    let listener = TcpListener::bind(opts.listen)?;
+    listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
-    let handle = thread::spawn(move || serve_ssh_listener(opts, stop2));
-    thread::sleep(Duration::from_millis(50));
+    let handle = thread::spawn(move || serve_ssh_on_listener(listener, opts, stop2));
     Ok((stop, handle))
 }
 
-/// Ephemeral loopback SSH listener for `arks serve ssh-smoke --git-pack`.
+/// Ephemeral loopback SSH listener for `arks serve ssh-smoke --git-pack` and tests.
+///
+/// Keeps the bound `TcpListener` alive and passes it directly into the serving
+/// thread (no port-drop TOCTOU window or blind sleep).
 pub fn spawn_loopback_ssh(opts: ServeSshOptions) -> Result<LoopbackSsh, ServerError> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
-    drop(listener);
+    listener.set_nonblocking(true)?;
     let mut opts = opts;
     opts.listen = addr;
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
-    let handle = thread::spawn(move || serve_ssh_listener(opts, stop2));
-    // Brief settle so bind wins the ephemeral port before clients connect.
-    thread::sleep(Duration::from_millis(30));
+    let handle = thread::spawn(move || serve_ssh_on_listener(listener, opts, stop2));
     Ok((addr, stop, handle))
 }
 
