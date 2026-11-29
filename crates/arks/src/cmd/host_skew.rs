@@ -4,6 +4,7 @@
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, refuse_unknown_flags};
+use arks_store::ObjectStore;
 use std::fs;
 
 /// `arks refs` — `list`, `verify`, `migrate` (see [`crate::cmd::refs_cmd`]).
@@ -18,11 +19,11 @@ pub fn cmd_repo(args: &[String]) -> CliResult<()> {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         print!(
             "\
-arks repo — repository metadata (host-skew Partial)
+arks repo — repository metadata
 
 Usage:
   arks repo info
-  arks repo structure  # not claimed
+  arks repo structure
 "
         );
         return Ok(());
@@ -47,9 +48,31 @@ Usage:
             println!("objectformat=sha1");
             Ok(())
         }
-        "structure" => Err(CliError::NotImplemented(
-            "repo structure: not claimed (Partial; info only)".into(),
-        )),
+        "structure" => {
+            let refs_count = repo.refs().list_refs("refs/").map(|v| v.len()).unwrap_or(0);
+            let branches = repo
+                .refs()
+                .list_refs("refs/heads/")
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let tags = repo
+                .refs()
+                .list_refs("refs/tags/")
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let packs = fs::read_dir(repo.common_dir().join("objects").join("pack"))
+                .map(|it| {
+                    it.flatten()
+                        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("pack"))
+                        .count()
+                })
+                .unwrap_or(0);
+            println!("references.total={refs_count}");
+            println!("references.branches={branches}");
+            println!("references.tags={tags}");
+            println!("objects.packs={packs}");
+            Ok(())
+        }
         other => Err(CliError::Usage(format!("repo: unknown subcommand {other}"))),
     }
 }
@@ -144,31 +167,160 @@ Full history rewrite not claimed (use rebase/filter carefully outside arks).
         );
         return Ok(());
     }
-    Err(CliError::NotImplemented(format!(
-        "history {}: not claimed (Partial help only)",
+    if args[0] == "reword" {
+        let mut target_rev = "HEAD".to_string();
+        let mut new_msg: Option<String> = None;
+        let mut i = 1;
+        while i < args.len() {
+            if (args[i] == "-m" || args[i] == "--message") && i + 1 < args.len() {
+                new_msg = Some(args[i + 1].clone());
+                i += 2;
+            } else if let Some(m) = args[i].strip_prefix("--message=") {
+                new_msg = Some(m.to_string());
+                i += 1;
+            } else if !args[i].starts_with('-') {
+                target_rev = args[i].clone();
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+        let msg = new_msg
+            .ok_or_else(|| CliError::Usage("history reword: -m <message> is required".into()))?;
+        let mut repo = open_repo()?;
+        let old_oid = resolve_rev(&repo, &target_rev)?;
+        let raw = repo.store().get(&old_oid)?;
+        let mut commit = arks_object::Commit::decode(&raw.payload)?;
+        commit.message = if msg.ends_with('\n') {
+            msg
+        } else {
+            format!("{msg}\n")
+        };
+        let encoded = commit.encode()?;
+        let fmt = repo.object_format();
+        let new_oid = repo.store_mut().put(
+            fmt,
+            &arks_object::RawObject {
+                kind: arks_object::ObjectKind::Commit,
+                payload: encoded,
+            },
+        )?;
+        if let Ok(head_oid) = repo.head_oid() {
+            if head_oid == old_oid {
+                let sym_target = match repo.refs().read("HEAD") {
+                    Ok(arks_refs::RefTarget::Symbolic(refname)) => Some(refname),
+                    _ => None,
+                };
+                if let Some(refname) = sym_target {
+                    repo.refs_mut().update(&refname, &new_oid, Some(&old_oid))?;
+                }
+            }
+        }
+        println!("{}", new_oid.to_hex());
+        return Ok(());
+    }
+    Err(CliError::Usage(format!(
+        "history: unsupported subcommand '{}' (supported: reword)",
         args[0]
     )))
 }
 
-/// `arks diff-pairs` — host 2.54+ plumbing (help + refuse).
+/// `arks diff-pairs` — Git 2.49+ plumbing: read raw diff-tree pairs from stdin and emit diffs.
 pub fn cmd_diff_pairs(args: &[String]) -> CliResult<()> {
-    let _ = args;
-    Err(CliError::NotImplemented(
-        "diff-pairs: host 2.54+ plumbing not claimed; use arks diff-tree / diff".into(),
-    ))
-}
-
-/// `arks format-rev` — host 2.56 experimental (help + refuse).
-pub fn cmd_format_rev(args: &[String]) -> CliResult<()> {
-    if args.iter().any(|a| a == "-h" || a == "--help") || args.is_empty() {
-        println!(
-            "arks format-rev - experimental host 2.56 cmd; not claimed (use arks log --format)"
-        );
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("usage: arks diff-pairs [-z] (reads raw diff-tree pairs from stdin)");
         return Ok(());
     }
-    Err(CliError::NotImplemented(
-        "format-rev: experimental host 2.56 not claimed".into(),
-    ))
+    use std::io::Read as _;
+    let repo = open_repo()?;
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    for line in input.lines() {
+        let line = line.trim();
+        if !line.starts_with(':') {
+            continue;
+        }
+        let Some((meta, path)) = line.split_once('\t') else {
+            continue;
+        };
+        let cols: Vec<&str> = meta[1..].split_whitespace().collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let old_hex = cols[2];
+        let new_hex = cols[3];
+        let status = cols[4];
+        let old_text = if old_hex.chars().all(|c| c == '0') {
+            String::new()
+        } else if let Ok(oid) = arks_oid::Oid::from_hex(old_hex) {
+            repo.store()
+                .get(&oid)
+                .map(|r| String::from_utf8_lossy(&r.payload).into_owned())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let new_text = if new_hex.chars().all(|c| c == '0') {
+            String::new()
+        } else if let Ok(oid) = arks_oid::Oid::from_hex(new_hex) {
+            repo.store()
+                .get(&oid)
+                .map(|r| String::from_utf8_lossy(&r.payload).into_owned())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        println!("diff --git a/{path} b/{path}");
+        println!("--- a/{path} ({status})");
+        println!("+++ b/{path}");
+        for l in old_text.lines() {
+            println!("-{l}");
+        }
+        for l in new_text.lines() {
+            println!("+{l}");
+        }
+    }
+    Ok(())
+}
+
+/// `arks format-rev` — format commit revision metadata (`%H`, `%h`, `%T`, `%s`, `%an`, `%ae`, `%at`, `%B`).
+pub fn cmd_format_rev(args: &[String]) -> CliResult<()> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("usage: arks format-rev [--format=<fmt>] [<rev>]");
+        return Ok(());
+    }
+    let mut fmt = "%H %s".to_string();
+    let mut rev = "HEAD".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(f) = args[i].strip_prefix("--format=") {
+            fmt = f.to_string();
+        } else if args[i] == "--format" && i + 1 < args.len() {
+            i += 1;
+            fmt = args[i].clone();
+        } else if !args[i].starts_with('-') {
+            rev = args[i].clone();
+        }
+        i += 1;
+    }
+    let repo = open_repo()?;
+    let oid = resolve_rev(&repo, &rev)?;
+    let raw = repo.store().get(&oid)?;
+    let commit = arks_object::Commit::decode(&raw.payload)?;
+    let hex = oid.to_hex();
+    let short = &hex[..7.min(hex.len())];
+    let subject = commit.message.lines().next().unwrap_or("");
+    let rendered = fmt
+        .replace("%H", &hex)
+        .replace("%h", short)
+        .replace("%T", &commit.tree.to_hex())
+        .replace("%s", subject)
+        .replace("%an", &commit.author.name)
+        .replace("%ae", &commit.author.email)
+        .replace("%at", &commit.author.timestamp.to_string())
+        .replace("%B", commit.message.trim_end());
+    println!("{rendered}");
+    Ok(())
 }
 
 /// `arks url-parse` — host 2.56 plumbing Partial: print scheme/host/path best-effort.
