@@ -6,6 +6,8 @@ mod decode;
 mod encode;
 pub(crate) mod entry;
 pub(crate) mod header;
+mod reader;
 
 pub use decode::{DecodedPack, ResolvedObject};
 pub use encode::EncodedPack;
+pub use reader::PackReader;

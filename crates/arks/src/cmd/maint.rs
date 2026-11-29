@@ -743,6 +743,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
             .map_err(|e| CliError::Msg(e.to_string()))?;
         if o.delete {
             if o.all {
+                repo.store().release_pack_readers();
                 for (base, kept, _) in &packs {
                     if *kept {
                         continue;

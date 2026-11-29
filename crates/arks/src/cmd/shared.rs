@@ -367,7 +367,8 @@ pub(crate) fn abbrev_hex(repo: &Repository, oid: &Oid, min: usize) -> String {
     let hex = oid.to_hex();
     let mut n = min.clamp(4, hex.len());
     while n < hex.len() {
-        if matches!(resolve_abbrev(repo, &hex[..n]), Ok(Some(_))) {
+        let hits = repo.store().find_oid_prefix(&hex[..n], 2);
+        if hits.len() <= 1 {
             break;
         }
         n += 1;
@@ -381,35 +382,7 @@ fn resolve_abbrev(repo: &Repository, prefix: &str) -> CliResult<Option<Oid>> {
     if p.len() < 4 || p.len() > 64 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(None);
     }
-    let objects = repo.common_dir().join("objects");
-    let mut hits: Vec<Oid> = Vec::new();
-    if let Ok(rd) = fs::read_dir(objects.join(&p[..2])) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with(&p[2..]) {
-                if let Ok(o) = Oid::from_hex(&format!("{}{name}", &p[..2])) {
-                    hits.push(o);
-                }
-            }
-        }
-    }
-    if let Ok(rd) = fs::read_dir(objects.join("pack")) {
-        for e in rd.flatten() {
-            let path = e.path();
-            if path.extension().and_then(|x| x.to_str()) != Some("idx") {
-                continue;
-            }
-            let Ok(bytes) = fs::read(&path) else { continue };
-            let Ok(idx) = arks_pack::PackIndex::decode(&bytes, repo.object_format()) else {
-                continue;
-            };
-            for ent in &idx.entries {
-                if ent.oid.to_hex().starts_with(&p) && !hits.contains(&ent.oid) {
-                    hits.push(ent.oid);
-                }
-            }
-        }
-    }
+    let hits = repo.store().find_oid_prefix(&p, 2);
     match hits.len() {
         0 => Ok(None),
         1 => Ok(Some(hits[0])),
