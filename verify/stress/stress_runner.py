@@ -436,6 +436,7 @@ def run_s2_http_saturation(
     srv_env = dict(os.environ)
     srv_env["ARKS_HTTP_MAX_CONCURRENCY"] = str(cap)
     srv_env["ARKS_HTTP_MAX_BODY_BYTES"] = str(max_body)
+    srv_env["ARKS_HTTP_HEADER_TIMEOUT_SECS"] = "2"
     srv_log = (s2_dir / "serve.log").open("w", encoding="utf-8")
     proc = subprocess.Popen(
         [arks_bin, "serve", "--no-forge", "--no-ssh", "--listen", f"127.0.0.1:{port}", str(bare)],
@@ -493,7 +494,7 @@ def run_s2_http_saturation(
                             latencies_ms.append(dt_ms)
                             if resp.status == 503 and ra:
                                 retry_after_503 += 1
-                        if resp.status in (413, 503):
+                        if resp.status in (408, 413, 503):
                             conn.close()
                             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8.0)
                     except Exception:
@@ -517,24 +518,44 @@ def run_s2_http_saturation(
                     entered_barrier = True
                 except threading.BrokenBarrierError:
                     entered_barrier = True
-                for _ in range(8):
+                # Dribble 1 byte every 0.25s for 3.0s (> ARKS_HTTP_HEADER_TIMEOUT_SECS=2)
+                for _ in range(12):
                     time.sleep(0.25)
                     try:
                         s.sendall(b"a")
                     except OSError:
+                        head = b""
+                        try:
+                            head = s.recv(256)
+                        except OSError:
+                            pass
                         with lock:
-                            slowloris_stats["server_closed"] += 1
+                            if b"408" in head:
+                                slowloris_stats["evicted_408"] += 1
+                            elif b"503" in head:
+                                slowloris_stats["rejected_503"] += 1
+                            else:
+                                slowloris_stats["server_closed"] += 1
                         return
-                # Finish headers or check if server already rejected with 503
-                s.sendall(b"\r\n\r\n")
-                head = s.recv(256)
+                # Attempt to finish headers after exceeding cumulative deadline
+                try:
+                    s.sendall(b"\r\n\r\n")
+                except OSError:
+                    pass
+                head = b""
+                try:
+                    head = s.recv(256)
+                except OSError:
+                    pass
                 with lock:
-                    if b"503" in head:
+                    if b"408" in head:
+                        slowloris_stats["evicted_408"] += 1
+                    elif b"503" in head:
                         slowloris_stats["rejected_503"] += 1
                     elif b"200" in head:
                         slowloris_stats["completed_200"] += 1
                     else:
-                        slowloris_stats["other_closed"] += 1
+                        slowloris_stats["server_closed"] += 1
             except Exception:
                 if not entered_barrier:
                     try:
@@ -589,7 +610,7 @@ def run_s2_http_saturation(
         t_start = time.monotonic()
         total_threads = flood_clients + slowloris_clients + bomb_clients
         print(
-            f"  [S2] firing cap={cap} | slowloris={slowloris_clients} (pinning slots) "
+            f"  [S2] firing cap={cap} | header_timeout=2s | slowloris={slowloris_clients} "
             f"+ barrier burst flood={flood_clients}x{reqs_per_client} + bombs={bomb_clients} ...",
             flush=True,
         )
@@ -624,6 +645,11 @@ def run_s2_http_saturation(
             v for k, v in bomb_counts.items() if k.endswith("_413") or k.endswith("_503")
         )
         bombs_200 = sum(v for k, v in bomb_counts.items() if k.endswith("_200"))
+        slowloris_evicted = (
+            slowloris_stats["evicted_408"]
+            + slowloris_stats["rejected_503"]
+            + slowloris_stats["server_closed"]
+        )
 
         invariants = {
             "server_survived": alive,
@@ -632,6 +658,8 @@ def run_s2_http_saturation(
             "backpressure_503_has_retry_after": (n_503 > 0) and (retry_after_503 == n_503),
             "zero_unexpected_5xx": n_5xx_unexpected == 0,
             "bombs_blocked_zero_200": bombs_200 == 0 and bombs_413_or_503 > 0,
+            "slowloris_evicted_zero_200": slowloris_stats["completed_200"] == 0
+            and slowloris_evicted == slowloris_clients,
             "fd_delta_bounded": telemetry["fd_delta"] <= 4,
             "git_fsck_ok": integrity["fsck_ok"],
         }
@@ -1109,10 +1137,17 @@ def run_s5_chaos(
         pv.wait(timeout=5)
         log_verify.close()
     s5a_integrity = check_repo_integrity(git_bin, s5a_bare)
-    s5a_pass = s5a_restarted and s5a_json_ok and s5a_integrity["fsck_ok"]
+    s5a_pass = (
+        s5a_restarted
+        and s5a_json_ok
+        and s5a_integrity["fsck_ok"]
+        and s5a_integrity["orphan_tmps"] == 0
+        and s5a_integrity["orphan_locks"] == 0
+    )
     print(
         f"        restarted={s5a_restarted} json_ok={s5a_json_ok} "
-        f"persisted={s5a_persisted} accepted_before_kill={s5a_accepted} fsck={s5a_integrity['fsck_ok']}",
+        f"persisted={s5a_persisted} accepted_before_kill={s5a_accepted} "
+        f"fsck={s5a_integrity['fsck_ok']} orphan_tmps={s5a_integrity['orphan_tmps']}",
         flush=True,
     )
 
@@ -1387,7 +1422,7 @@ def render_markdown(receipt: dict) -> str:
             [
                 f"## S5 — Chaos & Failure Injection (**{'PASS' if s5['pass'] else 'FAIL'}**)",
                 "",
-                f"- **S5a (`SIGKILL` ×3 mid-storm):** pass=`{s5['S5a_sigkill_crash']['pass']}`, persisted=`{s5['S5a_sigkill_crash']['persisted_after_restart']}`, json_valid=`{s5['S5a_sigkill_crash']['forgestore_json_valid']}`, fsck=`{s5['S5a_sigkill_crash']['integrity']['fsck_ok']}`",
+                f"- **S5a (`SIGKILL` ×3 mid-storm):** pass=`{s5['S5a_sigkill_crash']['pass']}`, persisted=`{s5['S5a_sigkill_crash']['persisted_after_restart']}`, json_valid=`{s5['S5a_sigkill_crash']['forgestore_json_valid']}`, fsck=`{s5['S5a_sigkill_crash']['integrity']['fsck_ok']}`, orphan_tmps=`{s5['S5a_sigkill_crash']['integrity']['orphan_tmps']}`",
                 f"- **S5b (`ENOSPC` disk-full):** `{s5['S5b_enospc_full_disk']}`",
                 f"- **S5c (`RLIMIT_NOFILE=128`):** `{s5['S5c_low_nofile_128']}`",
                 f"- **S5d (Live `SIGHUP` storm):** `{s5['S5d_live_sighup_storm']}`",
