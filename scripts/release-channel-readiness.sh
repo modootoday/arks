@@ -61,12 +61,26 @@ else
   echo "- RubyGems: packaging tree present (\`packaging/rubygems/\`) — needs RubyGems Pending/Trusted Publisher + environment \`rubygems\`"
 fi
 
+if [[ ! -f deploy/Dockerfile.release ]]; then
+  echo "- GHCR container: **skip expected** — no \`deploy/Dockerfile.release\` yet"
+  skip_notes+=("ghcr")
+else
+  echo "- GHCR container: \`deploy/Dockerfile.release\` present (\`ghcr.io/modootoday/arks\`, multi-arch \`linux/amd64,linux/arm64\` via \`GITHUB_TOKEN\`)"
+fi
+
+if [[ ! -f packaging/homebrew/render_formula.py ]]; then
+  echo "- Homebrew tap: **skip expected** — no \`packaging/homebrew/render_formula.py\` yet"
+  skip_notes+=("homebrew")
+else
+  echo "- Homebrew tap: formula renderer present (\`packaging/homebrew/render_formula.py\` -> \`modootoday/homebrew-tap\`, non-cert checksummed tarballs)"
+fi
+
 echo
 echo "### Workflow triggers"
-echo "- Tag \`v*\` push: ungated dist + draft GitHub Release (checksum/unsigned);"
+echo "- Tag \`v*\` push: ungated 5-target dist + CycloneDX SBOM + Homebrew \`arks.rb\` + Artifact Attestations + draft GitHub Release + GHCR multi-arch container;"
 echo "  then Environment-gated OIDC publish jobs (approve to proceed)."
-echo "- \`workflow_dispatch\` dry-run: dist + this readiness report only —"
-echo "  **no** draft Release, **no** OIDC publish, **no** invented PASS."
+echo "- \`workflow_dispatch\` dry-run: 5-target dist + packaging/container/SBOM smokes + this readiness report only —"
+echo "  **no** draft Release, **no** GHCR push, **no** OIDC publish, **no** invented PASS."
 echo
 echo "### OUT / Deferred (do not treat as missing L4)"
 echo "- winget / apt signed repo / Chocolatey / Authenticode / Apple notarization"

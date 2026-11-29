@@ -1,8 +1,10 @@
-# Tag-triggered release for arks (Rust CLI) + workflow_dispatch dry-run.
+# Tag-triggered release for arks (Rust CLI + self-hosted server) + workflow_dispatch dry-run.
 #
-# Live: v* tag → ungated dist → draft GitHub Release (checksum/unsigned)
-#       → per-channel OIDC publish jobs, each gated by its GitHub Environment.
-# Dry-run: workflow_dispatch → dist + readiness report only (no Release/publish).
+# Live: v* tag -> symmetry-precheck -> 5-target dist -> CycloneDX SBOM + Homebrew formula
+#       + Artifact Attestations + draft GitHub Release -> GHCR multi-arch container
+#       + per-channel OIDC publish jobs (each gated by its GitHub Environment).
+# Dry-run: workflow_dispatch -> 5-target dist + packaging/SBOM/Homebrew/container smoke
+#          + readiness report only (no Release, no GHCR push, no OIDC publish).
 #
 # Environments (live on modootoday/arks; required reviewer myso-kr; tag policy v*):
 #   crates | npm | pypi | rubygems
@@ -12,30 +14,24 @@
 # OUT / Deferred (do not add jobs): winget, apt signed repo, Chocolatey,
 # Authenticode, Apple Developer ID + notarization.
 #
-# Runner pins (2026-11-10) — see research § Runner-image Annotations:
-#   ubuntu-24.04, windows-2025, macos-15
-# (avoid ubuntu-22.04 brownouts; avoid macos-14 retired; pin away from *-latest
-# during ubuntu-latest → 26.04 migration window).
+# Runner pins:
+#   ubuntu-24.04, ubuntu-24.04-arm, windows-2025, macos-15
+# Action pins: Node 24 majors (checkout@v5, upload-artifact@v7, download-artifact@v8).
 #
-# Action pins: actions/checkout@v5+ (Node 24) clears Node 20 deprecation
-# Annotations. Artifact actions use Node-24 majors (upload-artifact@v7, download-artifact@v8).
-#
-# Fail-closed: no long-lived registry tokens in repo secrets. OIDC only
-# (permissions.id-token: write). Skip publish when crate/wrapper packaging
-# is not ready or trusted publisher is not configured — never fall back to
-# plaintext tokens.
+# Fail-closed: no long-lived registry tokens in repo secrets. OIDC and ephemeral
+# GITHUB_TOKEN only.
 
 name: release
 
 on:
   push:
     tags: ["v*"]
-  # Dry-run readiness: dist + structural report only. Never publishes from
-  # workflow_dispatch alone (Environments require tag policy v*).
+  # Dry-run readiness: dist + packaging/container smokes + structural report only.
+  # Never publishes from workflow_dispatch alone (Environments require tag policy v*).
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Dist + readiness only (no draft Release, no OIDC publish)"
+        description: "Dist + readiness only (no draft Release, no GHCR push, no OIDC publish)"
         type: boolean
         default: true
 
@@ -52,15 +48,13 @@ env:
 jobs:
   # --- Hard gate: pin DoD + latest git/gh inventory continuity ---
   # Cite: .spec/sot/release-symmetry-precheck.sot.md
-  # Fails closed on Missing (CLI/daemon/hub v1) and untracked leaves; Partial
-  # rows remain advisory (no invent Claimed).
   symmetry-precheck:
     name: release symmetry precheck
     uses: ./.github/workflows/release-symmetry.yml
     with:
       block_hub_missing: true
 
-  # --- Ungated only after symmetry-precheck: build release binaries + checksums ---
+  # --- Ungated only after symmetry-precheck: build 5-target release binaries + checksums ---
   dist:
     name: dist (${{ matrix.target }})
     needs: [symmetry-precheck]
@@ -69,11 +63,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
-          - { os: windows-2025, target: x86_64-pc-windows-msvc }
-          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, musl: false }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, musl: false }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl, musl: true }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc, musl: false }
+          - { os: macos-15, target: aarch64-apple-darwin, musl: false }
     steps:
       - uses: actions/checkout@v5
+
+      - name: Install musl-tools (static Linux musl build)
+        if: matrix.musl
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
@@ -81,7 +83,14 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: cargo build --release
-        run: cargo build --locked --release -p arks --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.musl }}" == "true" ]]; then
+            export CC_x86_64_unknown_linux_musl=musl-gcc
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+          fi
+          cargo build --locked --release -p arks --target ${{ matrix.target }}
 
       - name: Package + SHA256
         shell: bash
@@ -118,7 +127,7 @@ jobs:
           path: artifacts/*
           if-no-files-found: error
 
-  # --- Dry-run only: readiness report (no Release, no OIDC, no Environment) ---
+  # --- Dry-run only: readiness + packaging/SBOM/Homebrew/container smoke (no publish) ---
   dry-run-report:
     name: release-channel dry-run report
     if: github.event_name == 'workflow_dispatch'
@@ -128,6 +137,9 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v5
+
+      - name: Install stable Rust (for CycloneDX SBOM metadata)
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Download dist artifacts
         uses: actions/download-artifact@v8
@@ -143,18 +155,17 @@ jobs:
           {
             echo "## Dry-run artifacts"
             echo
-            echo "workflow_dispatch dry-run does **not** create a GitHub Release"
-            echo "and does **not** claim crates.io / npm / PyPI / RubyGems publish PASS."
+            echo "workflow_dispatch dry-run does **not** create a GitHub Release,"
+            echo "does **not** push to GHCR, and does **not** claim crates.io / npm / PyPI / RubyGems publish PASS."
             echo
             cd artifacts
             ls -la
+            for f in *.sha256; do
+              cat "$f"
+            done > SHA256SUMS
             echo
-            echo "### SHA256"
-            if command -v sha256sum >/dev/null; then
-              sha256sum *
-            else
-              shasum -a 256 *
-            fi
+            echo "### SHA256SUMS"
+            cat SHA256SUMS
           } | tee -a "$GITHUB_STEP_SUMMARY"
           cd "$GITHUB_WORKSPACE"
           bash scripts/release-channel-readiness.sh | tee -a "$GITHUB_STEP_SUMMARY"
@@ -169,23 +180,25 @@ jobs:
           ruby-version: "3.3"
           bundler-cache: false
 
-      - name: Smoke-test PyPI, npm, and RubyGems packaging (dry-run only)
+      - name: Smoke-test PyPI, npm, RubyGems, Homebrew, SBOM, and GHCR container (dry-run only)
         shell: bash
         run: |
           set -euo pipefail
           SMOKE="$(mktemp -d)"
           trap 'rm -rf "$SMOKE"' EXIT
 
-          echo "### Multi-registry packaging dry-run smoke" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Multi-registry, Homebrew, SBOM & container dry-run smoke" >> "$GITHUB_STEP_SUMMARY"
 
-          # 1. PyPI binary wheels
+          # 1. PyPI binary wheels (5 targets)
           python3 packaging/pypi/build_wheels.py \
             --artifacts-dir artifacts \
             --out-dir "$SMOKE/wheels"
+          WHL_COUNT="$(ls -1 "$SMOKE/wheels"/*.whl | wc -l)"
+          test "$WHL_COUNT" -eq 5
           python3 -m venv "$SMOKE/venv"
           "$SMOKE/venv/bin/pip" install --quiet --no-index --find-links "$SMOKE/wheels" arks-cli
           PY_VER="$("$SMOKE/venv/bin/arks" --version)"
-          echo "- PyPI wheels (3 platforms): OK (\`${PY_VER}\`)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "- PyPI wheels (${WHL_COUNT} targets): OK (\`${PY_VER}\`)" | tee -a "$GITHUB_STEP_SUMMARY"
 
           # 2. npm platform packages + root shim (@modootoday/*)
           node packaging/npm/build_packages.mjs \
@@ -200,19 +213,48 @@ jobs:
               "$SMOKE/npm-tgz"/modootoday-arks-linux-x64-*.tgz \
               "$SMOKE/npm-tgz"/modootoday-arks-[0-9]*.tgz >/dev/null)
           NPM_VER="$("$SMOKE/npm-app/node_modules/.bin/arks" --version)"
-          echo "- npm packages (@modootoday/*, 3 platforms + root): OK (\`${NPM_VER}\`)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "- npm packages (@modootoday/*, 3 OIDC platforms + root): OK (\`${NPM_VER}\`)" | tee -a "$GITHUB_STEP_SUMMARY"
 
-          # 3. RubyGems platform gems
+          # 3. RubyGems platform gems (5 targets)
           ruby packaging/rubygems/build_gems.rb \
             --artifacts-dir artifacts \
             --out-dir "$SMOKE/gems"
+          GEM_COUNT="$(ls -1 "$SMOKE/gems"/*.gem | wc -l)"
+          test "$GEM_COUNT" -eq 5
           GEM_HOME="$SMOKE/gem-home" GEM_PATH="$SMOKE/gem-home" \
             gem install --local --no-document "$SMOKE/gems"/arks-*-x86_64-linux.gem
           GEM_VER="$(GEM_HOME="$SMOKE/gem-home" GEM_PATH="$SMOKE/gem-home" \
             "$SMOKE/gem-home/bin/arks" --version)"
-          echo "- RubyGems gems (3 platforms): OK (\`${GEM_VER}\`)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "- RubyGems gems (${GEM_COUNT} targets): OK (\`${GEM_VER}\`)" | tee -a "$GITHUB_STEP_SUMMARY"
 
-  # --- Ungated: draft GitHub Release + attach assets (checksum / unsigned) ---
+          # 4. Homebrew formula render + Ruby syntax check
+          python3 packaging/homebrew/render_formula.py \
+            --checksums artifacts/SHA256SUMS \
+            --out "$SMOKE/arks.rb"
+          ruby -c "$SMOKE/arks.rb"
+          grep -q "arks-aarch64-unknown-linux-gnu.tar.gz" "$SMOKE/arks.rb"
+          echo "- Homebrew formula (\`arks.rb\`, macOS arm64 + Linux x64/arm64): OK" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # 5. CycloneDX 1.5 SBOM (zero gix, zero celir)
+          python3 scripts/generate-sbom.py --out "$SMOKE/arks-cyclonedx.sbom.json"
+          echo "- CycloneDX 1.5 SBOM (0 gix, 0 celir): OK" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # 6. Static musl binary verification
+          mkdir -p "$SMOKE/musl"
+          tar -xzf artifacts/arks-x86_64-unknown-linux-musl.tar.gz -C "$SMOKE/musl"
+          file "$SMOKE/musl/arks-x86_64-unknown-linux-musl/arks" | grep -qi "static"
+          MUSL_VER="$("$SMOKE/musl/arks-x86_64-unknown-linux-musl/arks" --version)"
+          echo "- Static Linux musl binary: OK (\`${MUSL_VER}\`)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # 7. GHCR release container local build smoke (no push)
+          mkdir -p "$SMOKE/docker-ctx/bin/amd64"
+          tar -xzf artifacts/arks-x86_64-unknown-linux-gnu.tar.gz -C "$SMOKE/docker-ctx"
+          cp "$SMOKE/docker-ctx/arks-x86_64-unknown-linux-gnu/arks" "$SMOKE/docker-ctx/bin/amd64/arks"
+          docker build -f deploy/Dockerfile.release --build-arg ARKS_VERSION=dry-run -t arks-dryrun:smoke "$SMOKE/docker-ctx"
+          DOCKER_VER="$(docker run --rm arks-dryrun:smoke --version)"
+          echo "- GHCR release container (\`deploy/Dockerfile.release\`): OK (\`${DOCKER_VER}\`)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # --- Ungated: draft GitHub Release + SBOM + Homebrew formula + Artifact Attestations ---
   github-release:
     name: GitHub Release (draft)
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -220,8 +262,18 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v5
+
+      - name: Install stable Rust (for CycloneDX SBOM metadata)
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          bundler-cache: false
 
       - name: Download dist artifacts
         uses: actions/download-artifact@v8
@@ -230,18 +282,37 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Assemble SHA256SUMS
+      - name: Assemble SHA256SUMS, CycloneDX SBOM, and Homebrew formula
+        env:
+          TAG: ${{ github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
-          cd artifacts
-          ls -la
-          {
+          (
+            cd artifacts
+            ls -la
             for f in *.sha256; do
               cat "$f"
-            done
-          } > SHA256SUMS
-          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+            done > SHA256SUMS
+            cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+          )
+          python3 scripts/generate-sbom.py \
+            --version "${TAG#v}" \
+            --out "artifacts/arks-${TAG}-cyclonedx.sbom.json"
+          python3 packaging/homebrew/render_formula.py \
+            --tag "$TAG" \
+            --checksums artifacts/SHA256SUMS \
+            --out artifacts/arks.rb
+          ruby -c artifacts/arks.rb
+
+      - name: Generate build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            artifacts/arks-*.tar.gz
+            artifacts/arks-*.zip
+            artifacts/SHA256SUMS
+            artifacts/arks-*-cyclonedx.sbom.json
 
       - name: Create or reuse draft release + upload
         env:
@@ -254,10 +325,89 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG exists; uploading missing assets only"
           else
-            gh release create "$TAG" --draft --title "$TAG" \
-              --notes "arks $TAG — unsigned / checksum-listed GitHub Release assets. Registry publishes are separate approve-gated jobs (environments: crates, npm, pypi, rubygems)."
+            gh release create "$TAG" --draft --title "arks $TAG" \
+              --notes "arks $TAG — checksum-verified & attested GitHub Release assets (5 targets + CycloneDX 1.5 SBOM + Homebrew formula). External registry publishes are approve-gated OIDC jobs (environments: crates, npm, pypi, rubygems)."
           fi
           gh release upload "$TAG" artifacts/* --clobber
+
+  # --- Multi-arch GHCR container publish (linux/amd64 + linux/arm64) ---
+  publish-ghcr:
+    name: publish GHCR container (linux/amd64, linux/arm64)
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: github-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download Linux x86_64 and arm64 dist artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*-unknown-linux-gnu
+          path: artifacts
+          merge-multiple: true
+
+      - name: Prepare multi-arch build context
+        shell: bash
+        run: |
+          set -euo pipefail
+          CTX="${{ runner.temp }}/ghcr-ctx"
+          mkdir -p "$CTX/bin/amd64" "$CTX/bin/arm64" "$CTX/extract"
+          tar -xzf artifacts/arks-x86_64-unknown-linux-gnu.tar.gz -C "$CTX/extract"
+          tar -xzf artifacts/arks-aarch64-unknown-linux-gnu.tar.gz -C "$CTX/extract"
+          cp "$CTX/extract/arks-x86_64-unknown-linux-gnu/arks" "$CTX/bin/amd64/arks"
+          cp "$CTX/extract/arks-aarch64-unknown-linux-gnu/arks" "$CTX/bin/arm64/arks"
+          chmod 0755 "$CTX/bin/amd64/arks" "$CTX/bin/arm64/arks"
+          rm -rf "$CTX/extract"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/modootoday/arks
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+
+      - name: Build and push multi-arch container image
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ runner.temp }}/ghcr-ctx
+          file: deploy/Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            ARKS_VERSION=${{ github.ref_name }}
+
+      - name: Attest container image provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/modootoday/arks
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
 
   # --- Approve-gated OIDC: crates.io ---
   publish-crates:
@@ -265,7 +415,6 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: github-release
     runs-on: ubuntu-24.04
-    # Human approval via Environment protection (required reviewers).
     environment: crates
     permissions:
       contents: read
@@ -288,12 +437,6 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # Trusted Publishing: exchange OIDC for short-lived token.
-      # No CARGO_REGISTRY_TOKEN secret fallback (fail-closed).
-      # Human must complete one-time initial manual publish (scripts/bootstrap-crates-publish.sh)
-      # and configure trusted publisher on crates.io for each of the 18 workspace crates:
-      # repo "modootoday/arks", workflow "release.yml", environment "crates".
-      # https://crates.io/docs/trusted-publishing/
       - name: crates.io OIDC auth
         if: steps.gate.outputs.skip != 'true'
         id: auth
@@ -343,15 +486,6 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # Trusted Publishing + provenance on public repos.
-      # Requires npm ≥ 11.5.1, Node ≥ 22.14, GitHub-hosted runner.
-      # Human must complete one-time manual first publish (scripts/bootstrap-npm-publish.sh)
-      # and bind trusted publisher on npmjs.com for all 4 packages (`@modootoday/arks`,
-      # `@modootoday/arks-linux-x64`, `@modootoday/arks-darwin-arm64`, `@modootoday/arks-win32-x64`):
-      # repo "modootoday/arks", workflow "release.yml", environment "npm".
-      # https://docs.npmjs.com/trusted-publishers/
-      # No NODE_AUTH_TOKEN / NPM_TOKEN secret fallback, and no setup-node registry-url
-      # (which writes an empty _authToken .npmrc line that can interfere with OIDC).
       - name: npm publish (4 packages, OIDC + provenance)
         if: steps.gate.outputs.skip != 'true'
         run: |
@@ -391,7 +525,7 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build 3-OS PEP 427/600 binary wheels
+      - name: Build PEP 427/600/656 binary wheels (5 targets)
         if: steps.gate.outputs.skip != 'true'
         run: |
           set -euo pipefail
@@ -399,10 +533,6 @@ jobs:
             --artifacts-dir artifacts \
             --out-dir dist-wheels
 
-      # Trusted Publishers: no PYPI_API_TOKEN secret fallback.
-      # Human configures Pending/Trusted Publisher on pypi.org for project "arks-cli",
-      # repo "modootoday/arks", workflow "release.yml", environment "pypi".
-      # https://docs.pypi.org/trusted-publishers/
       - name: Publish to PyPI (OIDC)
         if: steps.gate.outputs.skip != 'true'
         uses: pypa/gh-action-pypi-publish@release/v1
@@ -441,17 +571,13 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # Trusted Publishing — no RUBYGEMS_API_KEY secret fallback.
-      # Human configures Pending/Trusted Publisher on rubygems.org for gem "arks",
-      # repo "modootoday/arks", workflow "release.yml", environment "rubygems".
-      # https://guides.rubygems.org/trusted-publishing/
       - uses: ruby/setup-ruby@v1
         if: steps.gate.outputs.skip != 'true'
         with:
           ruby-version: "3.3"
           bundler-cache: false
 
-      - name: Build 3-OS platform gems
+      - name: Build multi-platform gems (5 targets)
         if: steps.gate.outputs.skip != 'true'
         run: |
           set -euo pipefail

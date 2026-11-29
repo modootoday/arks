@@ -28,6 +28,16 @@ TARGET_SPECS = {
         "bin_name": "arks",
         "wheel_tag": "manylinux_2_39_x86_64",
     },
+    "aarch64-unknown-linux-gnu": {
+        "archive": "arks-aarch64-unknown-linux-gnu.tar.gz",
+        "bin_name": "arks",
+        "wheel_tag": "manylinux_2_39_aarch64",
+    },
+    "x86_64-unknown-linux-musl": {
+        "archive": "arks-x86_64-unknown-linux-musl.tar.gz",
+        "bin_name": "arks",
+        "wheel_tag": "musllinux_1_2_x86_64",
+    },
     "aarch64-apple-darwin": {
         "archive": "arks-aarch64-apple-darwin.tar.gz",
         "bin_name": "arks",

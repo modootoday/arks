@@ -16,7 +16,7 @@
 
   var header = el("div", "arks-widget-header");
   header.appendChild(el("h3", "arks-widget-title", "Interactive Install & Adoption Recipe"));
-  header.appendChild(el("span", "arks-widget-badge", "Single binary · 4 live registries"));
+  header.appendChild(el("span", "arks-widget-badge", "Single binary · Homebrew + 4 registries"));
   mount.appendChild(header);
 
   var controls = el("div", "arks-widget-controls");
@@ -47,6 +47,7 @@
   pkgGroup.setAttribute("aria-label", "Package manager");
   [
     ["shell", "Installer"],
+    ["brew", "Homebrew"],
     ["cargo", "Cargo"],
     ["pip", "PyPI"],
     ["npm", "npm"],
@@ -119,6 +120,7 @@
   }
 
   function installCmd() {
+    if (state.pkg === "brew") return "brew install modootoday/tap/arks";
     if (state.pkg === "cargo") return "cargo install arks";
     if (state.pkg === "pip") return "pip install arks-cli";
     if (state.pkg === "npm") return "npm install -g @modootoday/arks";

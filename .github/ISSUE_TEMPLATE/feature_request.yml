@@ -1,0 +1,22 @@
+name: Feature Request
+description: Propose a new capability, platform target, or improvement for arks
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or contention scenario does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the expected CLI flags, API route, or operational behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or references (optional)
+      description: Links to primary Git specifications, RFCs, or workarounds.
