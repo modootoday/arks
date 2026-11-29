@@ -3,8 +3,8 @@ id: sot:root/arks-v2-nextgen-kinetic-architecture
 title: arks v2.0 Next-Generation Kinetic Architecture (Design SoT)
 status: active
 created: 2026-11-29T15:30:00Z
-updated: 2026-11-29T15:30:00Z
-tags: [sot, v2, kinetic, design, partial, clean-room, dual-plane, algebraic-conflicts, mvcc, journal, revset, vfs, stacked-pr, commit-fabric, multi-agent]
+updated: 2026-11-29T19:02:00Z
+tags: [sot, v2, kinetic, verified, clean-room, dual-plane, algebraic-conflicts, mvcc, journal, revset, vfs, stacked-pr, commit-fabric, multi-agent]
 verify: manual
 rel:
   depends_on:
@@ -34,9 +34,9 @@ rel:
 
 # `arks v2.0` Next-Generation Kinetic Architecture
 
-Version **0.1.0** (SoT document revision — **not** a Cargo or product release tag).
+Version **0.2.0** (SoT document revision — **not** a Cargo or product release tag).
 
-**Honesty class: DESIGN / NOT YET CLAIMED.** Every subsystem specified below is normative architectural design intent for the clean-room `arks v2.0` track. Zero `v2.0` capabilities may be advertised as Claimed, Verified, or PASS until implemented in clean-room Room B and evidenced by Docker clean-room receipts under [[sot:root/product-verification-clean-room]] (gates `G40–G49` in [[plan:root/20261129153000]] and [[plan:root/20261129160000]]).
+**Honesty class: VERIFIED ON `v2.0` BRANCH (DOCKER CLEAN-ROOM `G40–G49` PASS); `main` FROZEN ON `v1.x` GA PENDING LEVEL A2 PROMOTION.** All 7 Kinetic pillars (`K-Store`, `K-Merge`, `K-Journal + Lease v2`, `K-Scale`, `K-Flow`, `K-Forge`, `K-Agent`) are implemented in clean-room Room B on dedicated branch `v2.0` and evidenced by Docker clean-room receipts (`arks-verify-m1:0.1.0`, `git version 2.39.5`) for every gate `G40–G49` in §13. Promoting `v2.0` into `main`, tagging `v2.0.0`, and publishing external registry artifacts remain strictly Level A2 (Owner-Only). Container runners lack `/dev/fuse` kernel mount capability (`dev_fuse_kernel_mount_available: false`); FUSE v7 frame dispatch and `VirtualTreeFs` projection are verified in clean-room, and OS-API kernel mount ships opt-in via `--features vfs` (`OD-3`).
 
 Grounded in [[research:root/20261129153000]] and [[adr:root/20261129153000]]. Preserves all `v1.x` invariants: single binary `arks`, `Apache-2.0 OR MIT`, zero `git`/`gh` product spawns, zero `gix`, zero CELIR, and 100% pure `.git` interoperability.
 
@@ -307,14 +307,14 @@ Preserves the strict inner→outer acyclic dependency law of [[sot:root/crate-ar
 
 | Crate | Ring | Status | Responsibility & Dependency Law |
 |-------|------|--------|---------------------------------|
-| `arks-kinetic` *(new)* | **4–5** | Design | `K-Store` (`kmeta`, `conflicts`), `K-Merge` (algebraic conflict lattice), `K-Journal` (MVCC op-log & CRDT view join), `K-DAG` (segmented interval graph), `dirstate-v2`, `absorb` core. Depends ONLY on Rings 0–4 (`arks-hash`, `arks-oid`, `arks-object`, `arks-store`, `arks-refs`, `arks-index`, `arks-repo`). MUST NOT depend on CLI, remote, server, `gix`, or CELIR. |
-| `arks-revset` *(new)* | **5** | Design | Clean-room Revset & Fileset parser, AST, cost-based optimizer, and evaluator over `arks-kinetic` + `arks-repo`. Zero I/O side effects. |
-| `arks-vfs` *(new, optional feature)* | **6** | Design | Clean-room pure-Rust OS-API VFS mounts (Linux FUSE3, macOS FileProvider/FUSE-T, Windows ProjFS) + OS CoW/reflink helper + FS watcher. Feature-gated (`--features vfs`) so minimal static musl builds stay zero-extra-deps. |
-| `arks-lease` *(extended)* | **6** | Active → v2 | Adds Scoped Intent Leases (path-prefix & `ChangeUid` domains) and `K-Journal` epoch binding. |
-| `arks-protocol` / `arks-remote` *(extended)* | **5–6** | Active → v2 | Negotiated Protocol v2 capability `arks-kinetic-v1` (lazy `K-DAG` segments, `KineticEnvelope` exchange, Commit Fabric sync, `push --onto`). |
-| `arks-server` *(extended)* | **6** | Active → v2 | Embedded Interactive Kinetic Graph UI (`arks ui` & `arks serve`), native Stacked PR store, Commit Fabric receiver, Server-Side Atomic Push-Rebase, Headless Agent Commit API. |
-| `arks-hub` *(extended)* | **7 (internal lib)** | Active → v2 | Forge-agnostic Stacked PR orchestration for GitHub & GitLab + live CI/review badges for `arks sl --live`. |
-| `arks` *(extended)* | **7 (sole bin)** | Active → v2 | Kinetic commands (`sl`, `draft`, `amend`, `absorb`, `split`, `fold`, `compose`, `undo`, `op`, `ws`, `stack`, `sandbox`, `swarm`, `ui`) exposed strictly under native `arks` personality; `git`/`gh` personalities unchanged. |
+| `arks-kinetic` | **4–5** | Verified (`v2.0`) | `K-Store` (`kmeta`, `conflicts`), `K-Merge` (algebraic conflict lattice), `K-Journal` (MVCC op-log & CRDT view join), `K-DAG` (segmented interval graph), `dirstate-v2`, `absorb`, `mem_ws`, `cow_ws`, `attest`. Depends ONLY on Rings 0–4. Zero CLI, remote, server, `gix`, or CELIR. |
+| `arks-revset` | **5** | Verified (`v2.0`) | Clean-room Revset & Fileset parser, AST, cost-based optimizer, and evaluator over `arks-kinetic` + `arks-repo`. Zero I/O side effects. |
+| `arks-vfs` *(optional feature)* | **6** | Verified (`v2.0`, opt-in `--features vfs`) | Clean-room pure-Rust virtual tree projection, FUSE v7 frame dispatch, OS CoW/reflink helper, and FS watcher. Feature-gated (`--features vfs`) preserving minimal static musl builds. Kernel `/dev/fuse` mount remains host-gated (`dev_fuse_kernel_mount_available: false` in container). |
+| `arks-lease` | **6** | Verified (`v2.0`) | Adds Scoped Intent Leases (path-prefix & `ChangeUid` domains) and `K-Journal` epoch binding. |
+| `arks-protocol` / `arks-remote` | **5–6** | Verified (`v2.0`) | Negotiated Protocol v2 capability `arks-kinetic-v1` (lazy `K-DAG` segments, `KineticEnvelope` exchange, Commit Fabric sync, `push --onto`). |
+| `arks-server` | **6** | Verified (`v2.0`) | Embedded Zero-Node Interactive Kinetic Graph UI (`arks ui` & `arks serve`), native Stacked PR store, Commit Fabric receiver, Server-Side Atomic Push-Rebase, Headless Agent Commit API. |
+| `arks-hub` | **7 (internal lib)** | Verified (`v2.0`) | Forge-agnostic Stacked PR orchestration for `arks serve`, GitHub, and GitLab + live CI/review badges for `arks sl --live`. |
+| `arks` | **7 (sole bin)** | Verified (`v2.0`) | Kinetic commands (`sl`, `draft`, `next`, `prev`, `amend`, `absorb`, `split`, `fold`, `compose`, `converge`, `undo`, `redo`, `op`, `conflict`, `revset`, `ws`, `push --onto`, `fabric`, `stack`, `ui`, `sandbox`, `swarm`) exposed strictly under native `arks` personality; `git`/`gh` personalities unchanged. |
 
 ---
 
@@ -328,18 +328,32 @@ Preserves the strict inner→outer acyclic dependency law of [[sot:root/crate-ar
 
 ---
 
-## 12. Open decisions requiring owner sign-off
+## 12. Locked Open Decisions (`OD-1`–`OD-5`)
 
-| # | Decision | Recommended Default | Alternatives |
-|---|----------|---------------------|--------------|
-| **OD-1** | Default workspace mode for `arks init` (bare `arks` personality) | Keep classic Git-compat default on `arks init`; opt-in via `arks init --kinetic` / `arks kinetic enable` (and default-on for `arks ws spawn`), transitioning later only after clean-room maturity | Make Kinetic default immediately on `arks init` |
-| **OD-2** | Portable `ChangeUid` representation on third-party Git remotes (GitHub/GitLab) | Standard Git commit trailer (`Arks-Change-Id: <crockford-base32>`, configurable on/off) | Non-standard Git commit header (risks strict parser rejection) or refs-only map |
-| **OD-3** | `arks-vfs` Tier 2 OS-API VFS shipping posture | Optional Cargo feature (`vfs`) enabled in desktop/enterprise release targets; Tier 1A (In-Memory) + Tier 1B (CoW) + Tier 3 (FS-Watcher) ship in ALL targets including static musl | Always-on VFS everywhere |
-| **OD-4** | `arks ui` frontend technology under zero-Node strict-CSP rule | Pure Rust SSR + self-contained vanilla TypeScript/JS pre-compiled or zero-build ES module + SVG/Canvas graph embedded via `include_bytes!` (zero runtime Node dependency) | Separate desktop Tauri/Electron app (violates single-binary principle) |
-| **OD-5** | Clean-room Git pin posture during `v2.0` rollout | Maintain `2.39.5` non-regression suite while executing `v2.0` gates `G40–G49`; advance Git pin independently per [[sot:root/clean-room-git-pin-advance]] | Couple `v2.0` to Git `2.56+` pin advance |
+| # | Decision | Locked Default (`v2.0`) | Status |
+|---|----------|-------------------------|--------|
+| **OD-1** | Default workspace mode for `arks init` | Classic Git-compat default on `arks init`; opt-in via `arks init --kinetic` / `arks kinetic enable`; automatic ON for `arks ws spawn` and `arks sandbox` | Locked & Verified |
+| **OD-2** | Portable `ChangeUid` representation on third-party Git remotes | Optional standard Git commit trailer `Arks-Change-Id: <crockford-base32>` | Locked & Verified |
+| **OD-3** | `arks-vfs` Tier 2 OS-API VFS shipping posture | Optional Cargo feature (`--features vfs`) preserving minimal static musl builds; Tier 1A/1B/3 included by default | Locked & Verified |
+| **OD-4** | `arks ui` frontend technology under zero-Node strict-CSP rule | Single-binary embedded Zero-Node strict-CSP Rust SSR + `include_bytes!` lightweight SVG/Canvas client | Locked & Verified |
+| **OD-5** | Clean-room Git pin posture during `v2.0` rollout | Maintain `2.39.5` non-regression oracle pin during `G40–G49` verification | Locked & Verified |
 
 ---
 
-## 13. Verification intent (not yet Claimed)
+## 13. Clean-Room Verification Receipts (`v2.0` Branch — `G40–G49` PASS)
 
-No `v2.0` pillar may be marked Verified without Docker clean-room receipts covering gates **`G40–G49`** defined in [[plan:root/20261129153000]], plus a clean CI license/provenance audit (`Apache-2.0 OR MIT` only, 0 GPL crates, 0 `gix`, 0 CELIR, 0 `git`/`gh` product spawns) and 100% green `v1.x` non-regression suites.
+All ten `v2.0` verification gates passed inside Docker clean-room (`arks-verify-m1:0.1.0`, stock `git version 2.39.5`) on dedicated branch `v2.0` with `0` OSV.dev CVEs (`140/140` packages), `0` license/IP violations, `0` production `.unwrap()`/`todo!()` in `v2.0` crates, and `0` `v1.x` non-regression failures:
+
+| Gate | Scope | Authoritative Docker Receipt (`in_docker: true`) | Verdict |
+|------|-------|--------------------------------------------------|---------|
+| **G40** | Clean-room IP, `Apache-2.0 OR MIT`, 0 GPL/`gix`/CELIR/spawns | `.spec/evidence/20261129161000-v200-g40-cleanroom-ip/receipt.json` | PASS |
+| **G41** | Dual-plane `K-Store` + 1,000-op interop `git fsck --full --strict` | `.spec/evidence/20261129162000-v200-g41-dual-plane-fsck/receipt.json` | PASS |
+| **G42** | Algebraic `K-Merge` properties + 64-process `K-Journal` MVCC storm | `.spec/evidence/20261129162500-v200-g42-algebraic-mvcc-stress/receipt.json` | PASS |
+| **G43** | `K-Flow` UX, Guarded Auto-Snapshot, Revsets, Leases v2, personality isolation | `.spec/evidence/20261129164000-v200-g43-kinetic-ux-and-personality/receipt.json` | PASS |
+| **G44** | 100-agent concurrent Tier 1A/1B workspace scale + `arks ws` | `.spec/evidence/20261129170000-v200-g44-100agent-workspace-scale/receipt.json` | PASS |
+| **G45** | Monorepo `K-DAG` (100k commits), Merkle `dirstate-v2`, `arks-vfs` projection | `.spec/evidence/20261129170500-v200-g45-monorepo-kdag-scale/receipt.json` | PASS |
+| **G46** | Protocol v2 `arks-kinetic-v1`, Commit Fabric, 32-agent `push --onto`, Stacked PRs | `.spec/evidence/20261129172000-v200-g46-fabric-push-onto/receipt.json` | PASS |
+| **G47** | Zero-Node `arks ui` & `/graph`, drag-drop rebase, DAST (0 findings), Keep-Alive `fd_delta=0` | `.spec/evidence/20261129175500-v200-g47-stacked-pr-and-ui-security/receipt.json` | PASS |
+| **G48** | 24-agent autonomous swarm (12 sandboxes + 12 headless cloud), chained attestations, RBAC | `.spec/evidence/20261129182000-v200-g48-autonomous-swarm-e2e/receipt.json` | PASS |
+| **G49** | Integrated prerelease: `G40–G48` + `0/140` OSV CVEs + `--features vfs` + `v1.x` non-regression | `.spec/evidence/20261129190000-v200-g49-integrated-prerelease/receipt.json` | PASS |
+
