@@ -10,6 +10,7 @@ members = [
     "crates/arks-refs",
     "crates/arks-index",
     "crates/arks-repo",
+    "crates/arks-kinetic",
     "crates/arks-protocol",
     "crates/arks-pack",
     "crates/arks-remote",
@@ -31,6 +32,7 @@ default-members = [
     "crates/arks-refs",
     "crates/arks-index",
     "crates/arks-repo",
+    "crates/arks-kinetic",
     "crates/arks-protocol",
     "crates/arks-pack",
     "crates/arks-remote",
@@ -62,6 +64,7 @@ arks-store = { version = "1.2.0", path = "crates/arks-store" }
 arks-refs = { version = "1.2.0", path = "crates/arks-refs" }
 arks-index = { version = "1.2.0", path = "crates/arks-index" }
 arks-repo = { version = "1.2.0", path = "crates/arks-repo" }
+arks-kinetic = { version = "1.2.0", path = "crates/arks-kinetic" }
 arks-protocol = { version = "1.2.0", path = "crates/arks-protocol" }
 arks-pack = { version = "1.2.0", path = "crates/arks-pack" }
 arks-remote = { version = "1.2.0", path = "crates/arks-remote" }

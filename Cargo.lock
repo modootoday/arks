@@ -107,6 +107,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "arks-kinetic"
+version = "1.2.0"
+dependencies = [
+ "arks-hash",
+ "arks-index",
+ "arks-object",
+ "arks-oid",
+ "arks-refs",
+ "arks-repo",
+ "arks-store",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "arks-lease"
 version = "1.2.0"
 dependencies = [
