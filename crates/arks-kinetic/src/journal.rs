@@ -393,12 +393,14 @@ impl OperationJournal {
         }
         let mut heads = Vec::new();
         for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
+            let Ok(entry) = entry else {
+                continue;
+            };
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') || name.ends_with(".tmp") {
                 continue;
             }
-            if entry.file_type()?.is_file() {
+            if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
                 heads.push(name);
             }
         }
