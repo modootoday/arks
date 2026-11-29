@@ -67,21 +67,22 @@ jobs:
 
       - name: Generate CycloneDX dependency & license SBOM (zero gix, zero celir)
         run: |
-          mkdir -p verify/out/sbom
+          mkdir -p "${{ runner.temp }}/sbom"
           python3 -c '
-          import json, subprocess, datetime
+          import json, os, subprocess, datetime
           meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1"], text=True))
           components = []
           for pkg in meta.get("packages", []):
               name = pkg["name"]
+              ver = pkg["version"]
               assert not name.startswith("gix"), f"Forbidden gix crate: {name}"
               assert "celir" not in name.lower(), f"Forbidden celir crate: {name}"
               components.append({
                   "type": "library",
                   "name": name,
-                  "version": pkg["version"],
+                  "version": ver,
                   "licenses": [{"expression": pkg.get("license") or "UNKNOWN"}],
-                  "purl": f"pkg:cargo/{name}@{pkg[\"version\"]}",
+                  "purl": f"pkg:cargo/{name}@{ver}",
               })
           sbom = {
               "bomFormat": "CycloneDX",
@@ -93,7 +94,8 @@ jobs:
               },
               "components": components,
           }
-          with open("verify/out/sbom/arks-cyclonedx.json", "w", encoding="utf-8") as f:
+          out_path = os.path.join(os.environ["RUNNER_TEMP"], "sbom", "arks-cyclonedx.json")
+          with open(out_path, "w", encoding="utf-8") as f:
               json.dump(sbom, f, indent=2)
           print(f"Generated CycloneDX SBOM with {len(components)} components (0 gix, 0 celir)")
           '
@@ -106,5 +108,5 @@ jobs:
           path: |
             verify/out/v100-zero-partial-verified/
             verify/out/v110-edge-parity-soak/
-            verify/out/sbom/
+            ${{ runner.temp }}/sbom/
           retention-days: 14
