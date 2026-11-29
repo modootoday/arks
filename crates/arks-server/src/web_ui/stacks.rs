@@ -204,6 +204,14 @@ pub fn handle_kinetic_api(
                 &serde_json::json!({ "ok": true, "badges": badges }),
             ))
         }
+        ("GET", "graph") => Some(super::kinetic_ui::api_get_graph(repo, &req.query)),
+        ("POST", "graph/rebase") => Some(super::kinetic_ui::api_post_graph_rebase(repo, req)),
+        ("POST", "graph/undo") => Some(super::kinetic_ui::api_post_graph_undo(repo, req)),
+        ("GET", s) if s.starts_with("evolution/") => {
+            let uid = s.trim_start_matches("evolution/");
+            Some(super::kinetic_ui::api_get_evolution(repo, uid))
+        }
+        ("GET", "topology") => Some(super::kinetic_ui::api_get_topology(repo)),
         _ => None,
     }
 }

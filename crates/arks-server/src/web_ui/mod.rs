@@ -18,6 +18,7 @@ mod enterprise;
 mod forge;
 mod forge_extras;
 mod highlight;
+pub(crate) mod kinetic_ui;
 mod merge;
 mod multi_repo;
 mod polish;
@@ -30,6 +31,7 @@ pub(crate) use auth_api::check_git_http_auth;
 pub(crate) use forge_extras::{
     dispatch_webhook_event, is_branch_delete_protected, is_force_push_blocked,
 };
+pub use kinetic_ui::{generate_local_ui_csrf_token, local_kinetic_ui_page_handler};
 pub use multi_repo::{init_bare_repo, multi_repo_page_handler};
 
 use crate::http::{HttpRequest, HttpResponse};
@@ -384,6 +386,17 @@ pub(crate) fn decorate_html_for_session(
         );
         html = html.replacen(sign_in_btn, &signed_in, 1);
     }
+    if let Some(head_end) = html.find("</head>") {
+        let meta = format!(
+            "<meta name=\"arks-csrf\" content=\"{}\">",
+            html_escape(csrf_token)
+        );
+        let mut with_meta = String::with_capacity(html.len() + meta.len());
+        with_meta.push_str(&html[..head_end]);
+        with_meta.push_str(&meta);
+        with_meta.push_str(&html[head_end..]);
+        html = with_meta;
+    }
     // Inject hidden `_csrf` field into every POST `<form ...>` tag.
     let csrf_input = format!(
         "<input type=\"hidden\" name=\"_csrf\" value=\"{}\" />",
@@ -465,6 +478,20 @@ fn handle_web_ui_inner(
                 return Some(static_asset(
                     "application/javascript; charset=utf-8",
                     APP_JS.as_bytes(),
+                    false,
+                ));
+            }
+            "/assets/kinetic_graph.js" => {
+                return Some(static_asset(
+                    "application/javascript; charset=utf-8",
+                    kinetic_ui::KINETIC_GRAPH_JS,
+                    false,
+                ));
+            }
+            "/assets/kinetic_graph.css" => {
+                return Some(static_asset(
+                    "text/css; charset=utf-8",
+                    kinetic_ui::KINETIC_GRAPH_CSS,
                     false,
                 ));
             }
@@ -899,6 +926,12 @@ fn handle_web_ui_inner(
     }
     if path == "/agents" {
         return Some(enterprise::render_agents_dashboard(&repo, &ctx));
+    }
+    if path == "/agents/topology" {
+        return Some(kinetic_ui::render_agent_topology(&repo, &ctx));
+    }
+    if path == "/graph" {
+        return Some(kinetic_ui::render_kinetic_graph(&repo, &ctx));
     }
     if path == "/releases" {
         return Some(forge_extras::render_releases(&repo, &ctx));
