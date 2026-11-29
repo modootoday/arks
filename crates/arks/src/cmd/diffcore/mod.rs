@@ -305,6 +305,15 @@ pub fn tree_pairs(
     Ok(out)
 }
 
+#[inline]
+fn cmp_tree_key(a_name: &[u8], a_tree: bool, b_name: &[u8], b_tree: bool) -> std::cmp::Ordering {
+    a_name
+        .iter()
+        .copied()
+        .chain(a_tree.then_some(b'/'))
+        .cmp(b_name.iter().copied().chain(b_tree.then_some(b'/')))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tree_pairs_into(
     repo: &Repository,
@@ -316,26 +325,75 @@ fn tree_pairs_into(
     specs: &[String],
     out: &mut Vec<Pair>,
 ) -> CliResult<()> {
-    let (ea, eb) = (tree_level(repo, a)?, tree_level(repo, b)?);
-    let mut names: Vec<&String> = ea.keys().chain(eb.keys()).collect();
-    // Tree order: a directory sorts as if its name ended in '/'.
-    let sort_key = |n: &String| -> Vec<u8> {
-        let t = ea.get(n).or(eb.get(n)).is_some_and(|e| e.0 == MODE_TREE);
-        let mut k = n.as_bytes().to_vec();
-        if t {
-            k.push(b'/');
-        }
-        k
+    if a == b {
+        return Ok(());
+    }
+    let oid_kind = repo.oid_kind();
+    let obj_a = match a {
+        Some(t) => Some(repo.store().get_shared(t)?),
+        None => None,
     };
-    names.sort_by_key(|n| sort_key(n));
-    names.dedup();
-    for name in names {
-        let (x, y) = (ea.get(name).copied(), eb.get(name).copied());
-        if x == y {
-            continue;
-        }
+    let obj_b = match b {
+        Some(t) => Some(repo.store().get_shared(t)?),
+        None => None,
+    };
+    let mut va: Vec<(u32, &[u8], Oid)> = Vec::new();
+    if let Some(obj) = &obj_a {
+        Tree::visit_raw(&obj.payload, oid_kind, |m, n, o| {
+            va.push((tree_mode(m), n, o));
+        })?;
+    }
+    let mut vb: Vec<(u32, &[u8], Oid)> = Vec::new();
+    if let Some(obj) = &obj_b {
+        Tree::visit_raw(&obj.payload, oid_kind, |m, n, o| {
+            vb.push((tree_mode(m), n, o));
+        })?;
+    }
+
+    let (mut ia, mut ib) = (0usize, 0usize);
+    while ia < va.len() || ib < vb.len() {
+        let (name_bytes, x, y) = match (va.get(ia), vb.get(ib)) {
+            (Some(&(ma, na, oa)), Some(&(mb, nb, ob))) => {
+                if na == nb && (ma == MODE_TREE) == (mb == MODE_TREE) {
+                    ia += 1;
+                    ib += 1;
+                    if ma == mb && oa == ob {
+                        continue;
+                    }
+                    (na, Some((ma, oa)), Some((mb, ob)))
+                } else {
+                    match cmp_tree_key(na, ma == MODE_TREE, nb, mb == MODE_TREE) {
+                        std::cmp::Ordering::Less => {
+                            ia += 1;
+                            (na, Some((ma, oa)), None)
+                        }
+                        std::cmp::Ordering::Greater => {
+                            ib += 1;
+                            (nb, None, Some((mb, ob)))
+                        }
+                        std::cmp::Ordering::Equal => {
+                            ia += 1;
+                            ib += 1;
+                            (na, Some((ma, oa)), Some((mb, ob)))
+                        }
+                    }
+                }
+            }
+            (Some(&(ma, na, oa)), None) => {
+                ia += 1;
+                (na, Some((ma, oa)), None)
+            }
+            (None, Some(&(mb, nb, ob))) => {
+                ib += 1;
+                (nb, None, Some((mb, ob)))
+            }
+            (None, None) => break,
+        };
+
+        let name = std::str::from_utf8(name_bytes)
+            .map_err(|_| crate::error::CliError::Msg("non-utf8 tree entry name".into()))?;
         let path = if prefix.is_empty() {
-            name.clone()
+            name.to_owned()
         } else {
             format!("{prefix}/{name}")
         };
@@ -380,7 +438,6 @@ fn tree_pairs_into(
         if (is_tree(x) || is_tree(y)) && !spec_may_descend(&path, specs) {
             continue;
         }
-        // A blob replaced by a tree (or back) is a delete plus an add.
         if x.is_some() && y.is_some() && is_tree(x) != is_tree(y) {
             out.push(Pair::new(side(x), None));
             out.push(Pair::new(None, side(y)));

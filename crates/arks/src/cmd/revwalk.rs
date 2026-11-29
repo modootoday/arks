@@ -758,12 +758,153 @@ pub fn message_filter(o: &RevOpts) -> impl Fn(&Commit) -> bool + '_ {
     }
 }
 
-/// One walked commit: id, parsed commit, rewritten parents, and whether
-/// pathspec simplification kept it (TREESAME commits are dropped).
-type RawEntry = (Oid, Commit, Vec<Oid>, bool);
+/// One walked commit: id, lightweight header, optional full commit (decoded lazily
+/// only for kept commits), rewritten parents, and whether pathspec simplification kept it.
+type RawEntry = (
+    Oid,
+    crate::cmd::shared::CommitLite,
+    Option<Commit>,
+    Vec<Oid>,
+    bool,
+);
+
+/// Literal pathspec probe: returns `Some((mode, oid))` at `spec` inside `tree`,
+/// honoring trailing `/` (must match a tree).
+fn literal_spec_entry(
+    repo: &Repository,
+    tree: &Oid,
+    spec: &str,
+) -> Option<(arks_object::TreeMode, Oid)> {
+    let want_dir = spec.ends_with('/');
+    let trimmed = spec.trim_end_matches('/');
+    let hit = crate::cmd::shared::tree_entry_mode_at(repo, tree, trimmed)?;
+    if want_dir && !hit.0.is_tree() {
+        return None;
+    }
+    Some(hit)
+}
+
+fn specs_are_all_literal(specs: &[String]) -> bool {
+    !specs.is_empty()
+        && specs
+            .iter()
+            .all(|s| !s.contains(['*', '?', '[']) && !s.starts_with(':'))
+}
+
+fn trees_same_for_literal_specs(
+    repo: &Repository,
+    tree_a: &Oid,
+    tree_b: &Oid,
+    specs: &[String],
+) -> bool {
+    if tree_a == tree_b {
+        return true;
+    }
+    for s in specs {
+        let want_dir = s.ends_with('/');
+        let trimmed = s.trim_end_matches('/');
+        if !matches!(
+            crate::cmd::shared::compare_path_in_trees(repo, tree_a, tree_b, trimmed, want_dir),
+            crate::cmd::shared::TreePathCmp::Same
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Fast commit count for `rev-list --count` when no message/date/pathspec/cherry
+/// filters require decoding full commit bodies. Uses `commit-graph` when present,
+/// else scans only `parent ` header lines (zero `String` / `Commit` allocations).
+pub fn count_commits_fast(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliResult<Option<usize>> {
+    if !o.specs.is_empty()
+        || o.no_walk.is_some()
+        || o.simplify_by_decoration
+        || o.simplify_merges
+        || o.boundary
+        || o.cherry_pick
+        || o.cherry_mark
+        || o.left_right
+        || o.left_only
+        || o.right_only
+        || o.walk_reflogs
+        || o.ancestry_path.is_some()
+        || o.since.is_some()
+        || o.until.is_some()
+        || !o.authors.is_empty()
+        || !o.committers.is_empty()
+        || !o.greps.is_empty()
+        || o.min_parents.is_some()
+        || o.max_parents.is_some()
+        || o.skip != 0
+        || o.max_count.is_some()
+        || tips.symmetric
+    {
+        return Ok(None);
+    }
+
+    let graph = crate::cmd::commit_graph::CommitGraphIndex::open(repo);
+    let get_parents_into = |oid: &Oid, first_only: bool, out: &mut Vec<Oid>| -> CliResult<()> {
+        out.clear();
+        if let Some(g) = &graph {
+            if first_only {
+                if let Some(p1) = g.first_parent(oid) {
+                    if let Some(p) = p1 {
+                        out.push(p);
+                    }
+                    return Ok(());
+                }
+            } else if let Some(meta) = g.lookup(oid) {
+                out.extend(meta.parents);
+                return Ok(());
+            }
+        }
+        if first_only {
+            if let Some(p) = crate::cmd::shared::commit_first_parent_fast(repo, oid)? {
+                out.push(p);
+            }
+            Ok(())
+        } else {
+            crate::cmd::shared::commit_parents_fast_into(repo, oid, out)
+        }
+    };
+
+    let mut parents_buf: Vec<Oid> = Vec::with_capacity(2);
+    let mut hidden: HashSet<Oid> = HashSet::new();
+    let mut stack: Vec<Oid> = tips.exclude.clone();
+    while let Some(oid) = stack.pop() {
+        if !hidden.insert(oid) {
+            continue;
+        }
+        get_parents_into(&oid, o.exclude_first_parent_only, &mut parents_buf)?;
+        for &p in &parents_buf {
+            if !hidden.contains(&p) {
+                stack.push(p);
+            }
+        }
+    }
+
+    let mut seen: HashSet<Oid> = HashSet::new();
+    let mut count = 0usize;
+    let mut inc_stack: Vec<Oid> = tips.include.clone();
+    while let Some(oid) = inc_stack.pop() {
+        if hidden.contains(&oid) || !seen.insert(oid) {
+            continue;
+        }
+        count += 1;
+        get_parents_into(&oid, o.first_parent, &mut parents_buf)?;
+        for &p in &parents_buf {
+            if !hidden.contains(&p) && !seen.contains(&p) {
+                inc_stack.push(p);
+            }
+        }
+    }
+    Ok(Some(count))
+}
 
 /// Committer-date ordered walk with pathspec simplification. Returns the
 /// walked commits with their (possibly simplified) parents.
+#[allow(clippy::too_many_arguments)]
 fn raw_walk(
     repo: &Repository,
     o: &RevOpts,
@@ -771,8 +912,13 @@ fn raw_walk(
     hidden: &HashSet<Oid>,
     stop_at: &HashSet<Oid>,
     decorated: Option<&HashSet<Oid>>,
+    early_limit: Option<usize>,
+    early_keep: Option<&dyn Fn(&Commit) -> bool>,
 ) -> CliResult<Vec<RawEntry>> {
+    use crate::cmd::shared::{CommitLite, read_commit_lite};
     let specs = &o.specs;
+    let all_literal = specs_are_all_literal(specs);
+    let graph = crate::cmd::commit_graph::CommitGraphIndex::open(repo);
     let mut tree_cache: HashMap<Oid, HashMap<String, Oid>> = HashMap::new();
     let mut filtered = |tree: Oid| -> CliResult<HashMap<String, Oid>> {
         if let Some(m) = tree_cache.get(&tree) {
@@ -787,29 +933,35 @@ fn raw_walk(
         tree_cache.insert(tree, m.clone());
         Ok(m)
     };
+
     let mut heap: BinaryHeap<(i64, u64)> = BinaryHeap::new();
-    let mut by_seq: HashMap<u64, Oid> = HashMap::new();
+    // Store lightweight commit headers + backing RawObject so hidden commits never
+    // pay for full Commit/String decoding, and prefetched parents are read only once.
+    let mut by_seq: HashMap<u64, (Oid, CommitLite, std::sync::Arc<arks_object::RawObject>)> =
+        HashMap::new();
+    let mut prefetched: HashMap<Oid, (CommitLite, std::sync::Arc<arks_object::RawObject>)> =
+        HashMap::new();
     let mut seen: HashSet<Oid> = HashSet::new();
     let mut seq = u64::MAX;
     for x in include {
         if seen.insert(*x) {
-            let c = read_commit(repo, x)?;
-            heap.push((c.committer.timestamp, seq));
-            by_seq.insert(seq, *x);
+            let (lite, raw) = read_commit_lite(repo, x)?;
+            heap.push((lite.committer_ts, seq));
+            by_seq.insert(seq, (*x, lite, raw));
             seq -= 1;
         }
     }
     let mut out = Vec::new();
+    let mut matched_count = 0usize;
     while let Some((_, key)) = heap.pop() {
-        let oid = by_seq.remove(&key).unwrap_or_else(|| unreachable!());
+        let (oid, lite, raw) = by_seq.remove(&key).unwrap_or_else(|| unreachable!());
         if stop_at.contains(&oid) {
             continue;
         }
-        let c = read_commit(repo, &oid)?;
         let mut parents: Vec<Oid> = if o.first_parent {
-            c.parents.iter().take(1).copied().collect()
+            lite.parents.iter().take(1).copied().collect()
         } else {
-            c.parents.clone()
+            lite.parents.clone()
         };
         let mut show = true;
         if let (true, Some(d)) = (specs.is_empty(), decorated) {
@@ -818,45 +970,129 @@ fn raw_walk(
             let merge_kept = parents.len() > 1 && o.rewrite;
             show = d.contains(&oid) || merge_kept || o.sparse;
         } else if !specs.is_empty() {
-            let mine = filtered(c.tree)?;
-            if parents.is_empty() {
-                show = !mine.is_empty();
-            } else {
-                let mut same = None;
-                let mut all_same = true;
-                for p in &parents {
-                    if filtered(read_commit(repo, p)?.tree)? == mine {
-                        same.get_or_insert(*p);
-                    } else {
-                        all_same = false;
+            if all_literal {
+                if parents.is_empty() {
+                    show = specs
+                        .iter()
+                        .any(|s| literal_spec_entry(repo, &lite.tree, s).is_some());
+                } else {
+                    let mut same = None;
+                    let mut all_same = true;
+                    for p in &parents {
+                        let p_tree = if let Some(meta) = graph.as_ref().and_then(|g| g.lookup(p)) {
+                            meta.tree
+                        } else if let Some((pl, _)) = prefetched.get(p) {
+                            pl.tree
+                        } else {
+                            let (pl, pr) = read_commit_lite(repo, p)?;
+                            let pt = pl.tree;
+                            if !seen.contains(p) {
+                                prefetched.insert(*p, (pl, pr));
+                            }
+                            pt
+                        };
+                        if trees_same_for_literal_specs(repo, &lite.tree, &p_tree, specs) {
+                            same.get_or_insert(*p);
+                        } else {
+                            all_same = false;
+                        }
+                    }
+                    let first_same = same.is_some() && same == parents.first().copied();
+                    if o.full_history {
+                        show = !all_same || o.sparse || (parents.len() > 1 && o.rewrite);
+                    } else if let Some(p) = same {
+                        show = o.sparse || (o.show_pulls && parents.len() > 1 && !first_same);
+                        parents = vec![p];
+                    } else if o.remove_empty
+                        && !specs
+                            .iter()
+                            .any(|s| literal_spec_entry(repo, &lite.tree, s).is_some())
+                    {
+                        parents.clear();
                     }
                 }
-                let first_same = same.is_some() && same == parents.first().copied();
-                if o.full_history {
-                    // A merge is hidden only when TREESAME to every parent;
-                    // with parent rewriting merges always stay.
-                    show = !all_same || o.sparse || (parents.len() > 1 && o.rewrite);
-                } else if let Some(p) = same {
-                    // `--show-pulls`: a merge that differs from its first
-                    // parent but brought the path in from another one.
-                    show = o.sparse || (o.show_pulls && parents.len() > 1 && !first_same);
-                    parents = vec![p];
-                } else if o.remove_empty && mine.is_empty() {
-                    parents.clear();
+            } else {
+                let mine = filtered(lite.tree)?;
+                if parents.is_empty() {
+                    show = !mine.is_empty();
+                } else {
+                    let mut same = None;
+                    let mut all_same = true;
+                    for p in &parents {
+                        let p_tree = if let Some(meta) = graph.as_ref().and_then(|g| g.lookup(p)) {
+                            meta.tree
+                        } else if let Some((pl, _)) = prefetched.get(p) {
+                            pl.tree
+                        } else {
+                            let (pl, pr) = read_commit_lite(repo, p)?;
+                            let pt = pl.tree;
+                            if !seen.contains(p) {
+                                prefetched.insert(*p, (pl, pr));
+                            }
+                            pt
+                        };
+                        if p_tree == lite.tree || filtered(p_tree)? == mine {
+                            same.get_or_insert(*p);
+                        } else {
+                            all_same = false;
+                        }
+                    }
+                    let first_same = same.is_some() && same == parents.first().copied();
+                    if o.full_history {
+                        // A merge is hidden only when TREESAME to every parent;
+                        // with parent rewriting merges always stay.
+                        show = !all_same || o.sparse || (parents.len() > 1 && o.rewrite);
+                    } else if let Some(p) = same {
+                        // `--show-pulls`: a merge that differs from its first
+                        // parent but brought the path in from another one.
+                        show = o.sparse || (o.show_pulls && parents.len() > 1 && !first_same);
+                        parents = vec![p];
+                    } else if o.remove_empty && mine.is_empty() {
+                        parents.clear();
+                    }
                 }
-            }
-        }
-        for p in &parents {
-            if seen.insert(*p) {
-                let pc = read_commit(repo, p)?;
-                heap.push((pc.committer.timestamp, seq));
-                by_seq.insert(seq, *p);
-                seq -= 1;
             }
         }
         let is_hidden = hidden.contains(&oid);
-        out.push((oid, c, parents, show && !is_hidden));
-        let _ = is_hidden;
+        let visible = show && !is_hidden;
+        let decoded_commit = if visible {
+            Some(Commit::decode(&raw.payload)?)
+        } else {
+            None
+        };
+        let early_stop_now = if let Some(lim) = early_limit {
+            if let Some(ref c) = decoded_commit {
+                let np = lite.parents.len();
+                let passes = o.since.is_none_or(|t| lite.committer_ts >= t)
+                    && o.until.is_none_or(|t| lite.committer_ts <= t)
+                    && o.min_parents.is_none_or(|m| np >= m)
+                    && o.max_parents.is_none_or(|m| np <= m)
+                    && early_keep.is_none_or(|f| f(c));
+                if passes {
+                    matched_count += 1;
+                }
+            }
+            matched_count >= lim
+        } else {
+            false
+        };
+        if !early_stop_now {
+            for p in &parents {
+                if seen.insert(*p) {
+                    let (pl, pr) = match prefetched.remove(p) {
+                        Some(hit) => hit,
+                        None => read_commit_lite(repo, p)?,
+                    };
+                    heap.push((pl.committer_ts, seq));
+                    by_seq.insert(seq, (*p, pl, pr));
+                    seq -= 1;
+                }
+            }
+        }
+        out.push((oid, lite, decoded_commit, parents, visible));
+        if early_stop_now {
+            break;
+        }
     }
     Ok(out)
 }
@@ -867,7 +1103,7 @@ fn raw_walk(
 fn rewrite_parents(walked: &mut [RawEntry], hidden: &HashSet<Oid>) {
     let info: HashMap<Oid, (Vec<Oid>, bool)> = walked
         .iter()
-        .map(|(oid, _, ps, show)| (*oid, (ps.clone(), *show)))
+        .map(|(oid, _, _, ps, show)| (*oid, (ps.clone(), *show)))
         .collect();
     let mut memo: HashMap<Oid, Vec<Oid>> = HashMap::new();
     // Resolve one commit to the shown commits that stand in for it.
@@ -906,7 +1142,7 @@ fn rewrite_parents(walked: &mut [RawEntry], hidden: &HashSet<Oid>) {
         }
         memo.get(&start).cloned().unwrap_or_default()
     };
-    for (_, _, ps, show) in walked.iter_mut() {
+    for (_, _, _, ps, show) in walked.iter_mut() {
         if !*show {
             continue;
         }
@@ -941,7 +1177,7 @@ fn simplify_merges(
     };
     let mut replaced: HashMap<Oid, Vec<Oid>> = HashMap::new();
     for i in (0..walked.len()).rev() {
-        let (oid, c, ps, show) = &mut walked[i];
+        let (oid, lite, _, ps, show) = &mut walked[i];
         if !*show {
             continue;
         }
@@ -969,12 +1205,12 @@ fn simplify_merges(
             }
             v = keep;
         }
-        if c.parents.len() > 1 && v.len() <= 1 {
+        if lite.parents.len() > 1 && v.len() <= 1 {
             // Compare with the one parent left (none left: the first).
-            let base = v.first().copied().unwrap_or(c.parents[0]);
+            let base = v.first().copied().unwrap_or(lite.parents[0]);
             let same = match decorated {
                 Some(d) => !d.contains(oid),
-                None => filtered(&c.tree)? == filtered(&read_commit(repo, &base)?.tree)?,
+                None => filtered(&lite.tree)? == filtered(&read_commit(repo, &base)?.tree)?,
             };
             if same {
                 *show = false;
@@ -1083,16 +1319,41 @@ pub fn walk(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliResult<Vec<Walked
     } else {
         None
     };
+    let keep = message_filter(o);
+    let can_early_stop = !o.reverse
+        && o.order.is_none()
+        && !o.boundary
+        && !o.rewrite
+        && !o.simplify_merges
+        && !o.simplify_by_decoration
+        && !tips.symmetric
+        && o.ancestry_path.is_none()
+        && !o.left_only
+        && !o.right_only;
+    let early_limit = can_early_stop
+        .then(|| o.max_count.map(|m| o.skip.saturating_add(m)))
+        .flatten();
     let stop = HashSet::new();
-    let mut walked = raw_walk(repo, o, &tips.include, &hidden, &stop, decorated.as_ref())?;
-    if !o.specs.is_empty() || decorated.is_some() {
+    let mut walked = raw_walk(
+        repo,
+        o,
+        &tips.include,
+        &hidden,
+        &stop,
+        decorated.as_ref(),
+        early_limit,
+        early_limit.map(|_| &keep as &dyn Fn(&Commit) -> bool),
+    )?;
+    if (!o.specs.is_empty() || decorated.is_some())
+        && early_limit.is_none()
+        && (o.rewrite || o.simplify_merges || o.order.is_some())
+    {
         rewrite_parents(&mut walked, &hidden);
         if o.simplify_merges {
             let dec = decorated.as_ref().filter(|_| o.specs.is_empty());
             simplify_merges(repo, &o.specs, dec, &mut walked)?;
         }
     }
-    let keep = message_filter(o);
     // Ancestry path: only commits that are descendants of the bottoms
     // (or of the given commits) and ancestors of the tips.
     let ancestry: Option<HashSet<Oid>> = match &o.ancestry_path {
@@ -1103,7 +1364,7 @@ pub fn walk(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliResult<Vec<Walked
             }
             let mut set = HashSet::new();
             // Commits whose ancestry contains a bottom.
-            for (oid, _, _, _) in &walked {
+            for (oid, _, _, _, _) in &walked {
                 let anc = arks_repo::ancestor_set(repo, *oid)?;
                 if bottoms.iter().any(|b| anc.contains(b) && b != oid) {
                     set.insert(*oid);
@@ -1114,39 +1375,43 @@ pub fn walk(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliResult<Vec<Walked
         None => None,
     };
     let mut list: Vec<Walked> = Vec::new();
-    for (oid, c, parents, show) in &walked {
+    for (oid, lite, commit_opt, parents, show) in walked {
         if !show {
             continue;
         }
         if let Some(t) = o.since {
-            if c.committer.timestamp < t {
+            if lite.committer_ts < t {
                 continue;
             }
         }
-        if o.until.is_some_and(|t| c.committer.timestamp > t) {
+        if o.until.is_some_and(|t| lite.committer_ts > t) {
             continue;
         }
-        let np = c.parents.len();
+        let np = lite.parents.len();
         if o.min_parents.is_some_and(|m| np < m) || o.max_parents.is_some_and(|m| np > m) {
             continue;
         }
-        if !keep(c) {
+        let c = match commit_opt {
+            Some(c) => c,
+            None => read_commit(repo, &oid)?,
+        };
+        if !keep(&c) {
             continue;
         }
-        if ancestry.as_ref().is_some_and(|s| !s.contains(oid)) {
+        if ancestry.as_ref().is_some_and(|s| !s.contains(&oid)) {
             continue;
         }
         let side = tips
             .left
             .as_ref()
-            .map(|l| if l.contains(oid) { '<' } else { '>' });
+            .map(|l| if l.contains(&oid) { '<' } else { '>' });
         list.push(Walked {
-            oid: *oid,
-            commit: c.clone(),
+            oid,
+            commit: c,
             side,
             boundary: false,
             cherry: None,
-            parents: parents.clone(),
+            parents,
             reflog: None,
         });
     }

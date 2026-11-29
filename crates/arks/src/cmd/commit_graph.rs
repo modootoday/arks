@@ -427,6 +427,154 @@ impl Graph {
     }
 }
 
+/// Fast metadata decoded from `objects/info/commit-graph` (or split chain)
+/// without inflating commit objects from packfiles.
+#[derive(Debug, Clone)]
+pub(crate) struct CommitGraphMeta {
+    pub tree: Oid,
+    pub parents: Vec<Oid>,
+}
+
+struct LoadedLayer {
+    graph: Graph,
+    fanout: [u32; 256],
+    cdat_start: usize,
+    edge_start: Option<usize>,
+    edge_end: usize,
+}
+
+/// Read-only multi-layer index over `objects/info/commit-graph` or
+/// `objects/info/commit-graphs/commit-graph-chain`.
+pub(crate) struct CommitGraphIndex {
+    layers: Vec<LoadedLayer>,
+    all_oids: Vec<Oid>,
+    oid_kind: arks_oid::OidKind,
+}
+
+impl CommitGraphIndex {
+    /// Open existing commit-graph layer(s) for `repo`, returning `None` if absent or unreadable.
+    pub(crate) fn open(repo: &Repository) -> Option<Self> {
+        let obj_dir = repo.common_dir().join("objects");
+        let layer_paths = existing_layers(&obj_dir);
+        if layer_paths.is_empty() {
+            return None;
+        }
+        let format = repo.object_format();
+        let mut layers = Vec::with_capacity(layer_paths.len());
+        let mut all_oids = Vec::new();
+        for (path, _) in &layer_paths {
+            let graph = Graph::read(path, format).ok()?;
+            let (fs_, fe) = *graph.chunks.get(b"OIDF")?;
+            if fe.saturating_sub(fs_) < 256 * 4 {
+                return None;
+            }
+            let mut fanout = [0u32; 256];
+            for (i, slot) in fanout.iter_mut().enumerate() {
+                let at = fs_ + i * 4;
+                *slot = u32::from_be_bytes(graph.data[at..at + 4].try_into().ok()?);
+            }
+            let (cdat_start, cdat_end) = *graph.chunks.get(b"CDAT")?;
+            let rec_len = graph.hash_len + 16;
+            if cdat_end.saturating_sub(cdat_start) < graph.oids.len().saturating_mul(rec_len) {
+                return None;
+            }
+            let (edge_start, edge_end) = match graph.chunks.get(b"EDGE").copied() {
+                Some((s, e)) => (Some(s), e),
+                None => (None, 0),
+            };
+            all_oids.extend_from_slice(&graph.oids);
+            layers.push(LoadedLayer {
+                graph,
+                fanout,
+                cdat_start,
+                edge_start,
+                edge_end,
+            });
+        }
+        Some(Self {
+            layers,
+            all_oids,
+            oid_kind: repo_kind(format),
+        })
+    }
+
+    fn find_layer_pos(&self, oid: &Oid) -> Option<(usize, usize)> {
+        let target = oid.as_bytes();
+        let b0 = usize::from(*target.first()?);
+        for (li, layer) in self.layers.iter().enumerate() {
+            let mut lo = if b0 == 0 {
+                0
+            } else {
+                layer.fanout[b0 - 1] as usize
+            };
+            let mut hi = (layer.fanout[b0] as usize).min(layer.graph.oids.len());
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                match layer.graph.oids[mid].as_bytes().cmp(target) {
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                    std::cmp::Ordering::Equal => return Some((li, mid)),
+                }
+            }
+        }
+        None
+    }
+
+    /// Look up root tree and parents of `oid`.
+    pub(crate) fn lookup(&self, oid: &Oid) -> Option<CommitGraphMeta> {
+        let (li, idx) = self.find_layer_pos(oid)?;
+        let layer = &self.layers[li];
+        let hl = layer.graph.hash_len;
+        let rec_len = hl + 16;
+        let r = &layer.graph.data[layer.cdat_start + idx * rec_len..][..rec_len];
+        let tree = Oid::from_bytes(self.oid_kind, &r[..hl]).ok()?;
+        let p1 = u32::from_be_bytes(r[hl..hl + 4].try_into().ok()?);
+        let p2 = u32::from_be_bytes(r[hl + 4..hl + 8].try_into().ok()?);
+        let mut parents = Vec::new();
+        if p1 != NO_PARENT {
+            parents.push(*self.all_oids.get(p1 as usize)?);
+            if p2 != NO_PARENT {
+                if p2 & EXTRA_EDGES != 0 {
+                    let edge_start = layer.edge_start?;
+                    let mut ei = (p2 & !EXTRA_EDGES) as usize;
+                    loop {
+                        let off = edge_start + ei * 4;
+                        if off + 4 > layer.edge_end {
+                            return None;
+                        }
+                        let val =
+                            u32::from_be_bytes(layer.graph.data[off..off + 4].try_into().ok()?);
+                        let pos = (val & !LAST_EDGE) as usize;
+                        parents.push(*self.all_oids.get(pos)?);
+                        if val & LAST_EDGE != 0 {
+                            break;
+                        }
+                        ei += 1;
+                    }
+                } else {
+                    parents.push(*self.all_oids.get(p2 as usize)?);
+                }
+            }
+        }
+        Some(CommitGraphMeta { tree, parents })
+    }
+
+    /// Fast first-parent lookup (`None` when root commit or absent from graph).
+    pub(crate) fn first_parent(&self, oid: &Oid) -> Option<Option<Oid>> {
+        let (li, idx) = self.find_layer_pos(oid)?;
+        let layer = &self.layers[li];
+        let hl = layer.graph.hash_len;
+        let rec_len = hl + 16;
+        let r = &layer.graph.data[layer.cdat_start + idx * rec_len..][..rec_len];
+        let p1 = u32::from_be_bytes(r[hl..hl + 4].try_into().ok()?);
+        if p1 == NO_PARENT {
+            Some(None)
+        } else {
+            self.all_oids.get(p1 as usize).copied().map(Some)
+        }
+    }
+}
+
 fn read_commit(repo: &Repository, oid: &Oid) -> Option<Commit> {
     let obj = repo.get_object(oid).ok()?;
     (obj.kind == ObjectKind::Commit)

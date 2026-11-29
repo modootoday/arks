@@ -993,7 +993,22 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
     if opts.diff.follow && opts.rev.specs.len() != 1 {
         return Err(CliError::fatal("--follow requires exactly one pathspec"));
     }
+    let selects = opts.diff.pickaxe.is_some()
+        || opts.diff.find_object.is_some()
+        || opts.diff.diff_filter.is_some();
+    let can_limit_in_walk = !opts.graph
+        && !opts.source
+        && opts.line_ranges.is_empty()
+        && !opts.diff.follow
+        && !selects
+        && cmd != "whatchanged"
+        && !opts.rev.reverse
+        && opts.rev.order.is_none()
+        && !opts.rev.boundary
+        && !opts.children;
+    let mut already_sliced = false;
     let mut list = if opts.rev.walk_reflogs {
+        already_sliced = true;
         revwalk::walk_reflogs(&repo, &opts.rev)?
     } else {
         let tips = revwalk::resolve_tips(&repo, &opts.rev, Some("HEAD"))?;
@@ -1018,11 +1033,15 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
             return Ok(());
         }
         // Diff-based limiting and the graph see past `-n` / `--skip`:
-        // walk unlimited, limit (and reverse) afterwards.
+        // walk unlimited only when a post-walk pass needs full history.
         let mut ro = opts.rev.clone();
-        ro.max_count = None;
-        ro.skip = 0;
-        ro.reverse = false;
+        if can_limit_in_walk {
+            already_sliced = true;
+        } else {
+            ro.max_count = None;
+            ro.skip = 0;
+            ro.reverse = false;
+        }
         let mut l = revwalk::walk(&repo, &ro, &tips)?;
         if opts.source {
             let src = sources(&repo, &tips, &l)?;
@@ -1047,9 +1066,6 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
     });
     // `-q` in log does not suppress diffs (only `show -q` does).
     let wants_diff = opts.diff.any_format();
-    let selects = opts.diff.pickaxe.is_some()
-        || opts.diff.find_object.is_some()
-        || opts.diff.diff_filter.is_some();
     let diff_filter_opts = opts.diff.clone();
     // Pickaxe / --diff-filter limit commits by their (first-parent) diff.
     if selects {
@@ -1156,7 +1172,7 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
         HashMap::new()
     };
     let mut graph_parents = graph_parents;
-    if !opts.rev.walk_reflogs {
+    if !already_sliced {
         list = list
             .into_iter()
             .skip(opts.rev.skip)
