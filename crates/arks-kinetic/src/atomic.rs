@@ -40,6 +40,16 @@ pub fn now_ms() -> u64 {
 /// Creates parent directories if missing. Handles Windows rename-over-existing
 /// semantics safely without leaving `.tmp` residue.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), KineticError> {
+    write_atomic_inner(path, bytes, true)
+}
+
+/// Atomic sibling-temp write without `fsync`, suitable for reconstructible caches and
+/// ephemeral workspace records where `K-Journal` remains the fsync'd durability boundary.
+pub fn write_atomic_nosync(path: &Path, bytes: &[u8]) -> Result<(), KineticError> {
+    write_atomic_inner(path, bytes, false)
+}
+
+fn write_atomic_inner(path: &Path, bytes: &[u8], do_sync: bool) -> Result<(), KineticError> {
     if let Some(parent) = path.parent() {
         if !parent.is_dir() {
             fs::create_dir_all(parent)?;
@@ -55,7 +65,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), KineticError> {
     let write_res = (|| -> std::io::Result<()> {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        if do_sync {
+            f.sync_all()?;
+        }
         Ok(())
     })();
     if let Err(err) = write_res {

@@ -21,11 +21,14 @@ pub mod absorb;
 pub mod atomic;
 pub mod attest;
 pub mod conflict;
+pub mod cow_ws;
 pub mod dag;
+pub mod dirstate_v2;
 pub mod envelope;
 pub mod error;
 pub mod format;
 pub mod journal;
+pub mod mem_ws;
 pub mod resolvers;
 pub mod snapshot;
 pub mod store;
@@ -43,7 +46,13 @@ pub use conflict::{
     SameChangePolicy, TextMergeResult, merge_text_algebraic, merge_text_three_way,
     merge_trees_algebraic,
 };
+pub use cow_ws::{
+    SparseProfile, WorkspaceRecord, WorkspaceTier, list_workspace_records, load_workspace_record,
+    materialize_sparse_cone, remove_workspace_record, save_workspace_record,
+    spawn_in_memory_workspace,
+};
 pub use dag::{DagNode, DagSegmentHeader, KineticDag, PathBloom};
+pub use dirstate_v2::{DirMerkleNode, DirstateScanReport, DirstateV2, FileStatRecord};
 pub use envelope::{
     ActorKind, CHANGE_ID_TRAILER_KEY, ChangeUid, KineticEnvelope, MutationCause, MutationEdge,
     ProvenanceHeader, Visibility, extract_change_id_trailer, upsert_change_id_trailer,
@@ -56,6 +65,9 @@ pub use format::{
 };
 pub use journal::{
     GcJournalReport, Operation, OperationJournal, RefState, RepoView, UndoPreview, WorkspaceView,
+};
+pub use mem_ws::{
+    InMemoryWorkspace, OverlayDiffEntry, OverlayEdit, apply_overlay_to_tree, lookup_tree_path,
 };
 pub use resolvers::{ResolverKind, ResolverRegistry, ResolverRule, glob_match};
 pub use snapshot::{
