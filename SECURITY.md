@@ -12,4 +12,4 @@ When reporting, include enough detail to reproduce the issue. Do **not** include
 
 ## Supported Versions
 
-This project is pre-1.0 (workspace version `0.3.0`; public binary releases start at `v0.1.0`). Until a stable 1.0 release policy is published, security fixes apply to the default branch (`main`) and the latest `v*` release line.
+This project is pre-1.0 (workspace version `0.4.0`; public binary releases start at `v0.1.0`). Until a stable 1.0 release policy is published, security fixes apply to the default branch (`main`) and the latest `v*` release line.
