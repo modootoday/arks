@@ -33,9 +33,9 @@ Do **not** bump crate version or cut a `v*` tag from specification revisions alo
 
 On a live `v*` tag (after `symmetry-precheck`):
 
-1. Cross-OS **dist** builds of **`arks`** only (`linux-gnu`, `windows-msvc`, `aarch64-apple-darwin`).
-2. Archives plus `SHA256SUMS` (checksum / unsigned).
-3. **Draft** GitHub Release with those assets.
+1. Cross-OS **dist** builds of **`arks`** only (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`).
+2. Archives, `SHA256SUMS`, CycloneDX 1.5 SBOM (`arks-<tag>-cyclonedx.sbom.json`), Homebrew formula (`arks.rb`), and GitHub Artifact Attestations (`actions/attest-build-provenance`).
+3. **Draft** GitHub Release with those assets, followed by multi-arch GHCR server container publish (`ghcr.io/modootoday/arks`, `linux/amd64` + `linux/arm64`).
 4. Approve-gated OIDC registry jobs (`crates`, `npm`, `pypi`, `rubygems`), each enforcing tag policy `v*` and required reviewer `myso-kr`.
 
 ## Channel model
@@ -44,14 +44,16 @@ All external registry channels use **GitHub Actions OIDC** (no long-lived regist
 
 | Channel / Environment | Job / Workflow | Packaging status | Live registry status |
 |-----------------------|----------------|------------------|----------------------|
-| **GitHub Releases** | `github-release` in `release.yml` | Ready (3-OS archives + `SHA256SUMS`) | **Live (`v0.1.0`+)** |
+| **GitHub Releases** | `github-release` in `release.yml` | Ready (5-target archives + `SHA256SUMS` + CycloneDX SBOM + `arks.rb` + build attestations) | **Live (`v1.0.0`)**; 5-target + SBOM/attestation assets ship starting next `1.x` tag |
 | **GitHub Pages** | `.github/workflows/pages.yml` (`github-pages`) | Ready (`docs/` Jekyll build) | **Live** ([modootoday.github.io/arks](https://modootoday.github.io/arks/)) |
-| `crates` (**crates.io**) | `publish-crates` (`scripts/bootstrap-crates-publish.sh`) | Verified (`18/18` crates via `cargo package --locked`) | `18/18` bootstrapped at `0.1.0`; Trusted Publishers bound; OIDC live (`v0.1.1`+) |
-| `pypi` (**PyPI**, `arks-cli`) | `publish-pypi` (`packaging/pypi/build_wheels.py`) | Verified (3 PEP 427/600 wheels + venv pip smoke) | Trusted Publisher bound; OIDC live (`v0.1.1`+) |
-| `npm` (**npm**, `@modootoday/arks`) | `publish-npm` (`packaging/npm/build_packages.mjs`) | Verified (`@modootoday/arks` + 3 scoped platform pkgs + offline smoke) | Trusted Publishers bound on all 4 `@modootoday/*` pkgs; OIDC live (`v0.1.1`+) |
-| `rubygems` (**RubyGems**, `arks`) | `publish-rubygems` (`packaging/rubygems/build_gems.rb`) | Verified (3 platform gems + isolated gem smoke) | Trusted Publisher bound (`owner: "255203"`); OIDC live (`v0.2.0`+) |
+| **Homebrew Tap** | `packaging/homebrew/render_formula.py` → [`modootoday/homebrew-tap`](https://github.com/modootoday/homebrew-tap) | Ready (checksummed GitHub Release tarballs; no Apple notarization claimed) | **Live (`v1.0.0`)** (`brew install modootoday/tap/arks`) |
+| **GHCR Container** | `publish-ghcr` in `release.yml` (`deploy/Dockerfile.release`) | Ready (`linux/amd64` + `linux/arm64`, non-root `arks` user + provenance attestation) | Automated on next `v*` tag (`ghcr.io/modootoday/arks`) |
+| `crates` (**crates.io**) | `publish-crates` (`scripts/bootstrap-crates-publish.sh`) | Verified (`18/18` crates via `cargo package --locked`) | Trusted Publishers bound; OIDC live (`v1.0.0`) |
+| `pypi` (**PyPI**, `arks-cli`) | `publish-pypi` (`packaging/pypi/build_wheels.py`) | Ready (5 PEP 427/600/656 wheels incl. Linux arm64 & musl + `Production/Stable`) | Trusted Publisher bound; OIDC live (`v1.0.0`); 5-target wheels ship next `1.x` tag |
+| `npm` (**npm**, `@modootoday/arks`) | `publish-npm` (`packaging/npm/build_packages.mjs`) | Verified (`@modootoday/arks` + 3 OIDC-bound scoped platform pkgs + offline smoke) | Trusted Publishers bound on all 4 `@modootoday/*` pkgs; OIDC live (`v1.0.0`) |
+| `rubygems` (**RubyGems**, `arks`) | `publish-rubygems` (`packaging/rubygems/build_gems.rb`) | Ready (5 platform gems incl. Linux arm64 & musl + isolated gem smoke) | Trusted Publisher bound (`owner: "255203"`); OIDC live (`v1.0.0`); 5-target gems ship next `1.x` tag |
 
-Ungated on every `v*` tag: cross-OS **dist** binaries and a **draft** GitHub Release with `SHA256SUMS`. Signing-constrained catalogs (winget, signed apt repositories, Authenticode, Apple notarization, Chocolatey) remain out of scope.
+Ungated on every `v*` tag: 5-target **dist** binaries, CycloneDX SBOM, Homebrew `arks.rb`, build provenance attestations, a **draft** GitHub Release with `SHA256SUMS`, and the multi-arch GHCR server container. Signing-constrained catalogs (winget, signed apt repositories, Authenticode, Apple notarization, Chocolatey) remain out of scope.
 
 Trusted publishers must be configured in each registry UI; workflow YAML cannot register external accounts. Design details live in [external-distribution-and-registry-publishing](https://github.com/modootoday/arks/blob/main/.spec/sot/external-distribution-and-registry-publishing.sot.md) and `.github/workflows/release.yml`.
 

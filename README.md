@@ -41,9 +41,10 @@ arks doctor
 irm https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.ps1 | iex
 ```
 
-Or install from any of the four live package registries:
+Or install from Homebrew or any of the four live package registries:
 
 ```bash
+brew install modootoday/tap/arks        # Homebrew (macOS arm64 / Linux)
 cargo install arks                      # crates.io (Rust 1.85+)
 pip install arks-cli                    # PyPI (or: uv tool install arks-cli)
 npm install -g @modootoday/arks         # npm (or: npx @modootoday/arks)

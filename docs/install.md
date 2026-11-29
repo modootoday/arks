@@ -13,7 +13,7 @@ sections:
 
 # Install & setup
 
-**arks** ships as a **single native binary** (`arks`) on Linux (`x86_64`), macOS (`arm64`), and Windows (`x86_64`). There are no separate `arks-daemon`, `arks-hub`, or `arks-agent` binaries to install, and end users never need Docker.
+**arks** ships as a **single native binary** (`arks`) for Linux (`x86_64` glibc/musl, `arm64`), macOS (`arm64`), and Windows (`x86_64`). There are no separate `arks-daemon`, `arks-hub`, or `arks-agent` binaries to install, and end users never need Docker. (`Linux arm64` and static `musl` prebuilt archives join the release pipeline starting with the next `1.x` tag after `v1.0.0`.)
 
 ## Choose an installation method
 
@@ -21,15 +21,16 @@ sections:
 
 | Method | Command | Best for |
 |--------|---------|----------|
-| **Shell installer** (Linux / macOS) | `curl -fsSL https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.sh \| bash` | Fastest zero-dependency binary install |
-| **PowerShell installer** (Windows) | `irm https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.ps1 \| iex` | Windows workstations & CI runners |
+| **Shell installer** (Linux / macOS) | `curl -fsSL https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.sh \| bash` | Fastest zero-dependency binary install with `SHA256SUMS` verification |
+| **PowerShell installer** (Windows) | `irm https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.ps1 \| iex` | Windows workstations & CI runners with `SHA256SUMS` verification |
+| **Homebrew** (`modootoday/homebrew-tap`) | `brew install modootoday/tap/arks` | macOS (`arm64`) & Linux developers (checksummed release tarballs; unsigned) |
 | **Cargo** (`crates.io`) | `cargo install arks` | Rust developers (`rustc 1.85+`) |
 | **PyPI** (`arks-cli`) | `pip install arks-cli` (or `uv tool install arks-cli`) | Python environments & CI |
 | **npm** (`@modootoday/arks`) | `npm install -g @modootoday/arks` (or `npx @modootoday/arks`) | Node.js / frontend toolchains |
 | **RubyGems** (`arks`) | `gem install arks` | Ruby / Jekyll / Rails environments |
-| **GitHub Releases** | Download archive + `SHA256SUMS` from [Releases](https://github.com/modootoday/arks/releases) | Air-gapped or checksum-pinned deploys |
+| **GitHub Releases** | Download archive + `SHA256SUMS` + CycloneDX SBOM from [Releases](https://github.com/modootoday/arks/releases) | Air-gapped or checksum-pinned deploys |
 
-All four package registries (`crates.io`, `PyPI`, `npm`, `RubyGems`) publish via zero-token GitHub Actions OIDC Trusted Publishing on `v*` releases. See [Release channels](../release/).
+All four language package registries (`crates.io`, `PyPI`, `npm`, `RubyGems`) publish via zero-token GitHub Actions OIDC Trusted Publishing on `v*` releases. See [Release channels](../release/).
 
 ## Verify checksums (GitHub Releases)
 
