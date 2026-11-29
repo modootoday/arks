@@ -20,6 +20,7 @@ arks-object = { workspace = true }
 arks-store = { workspace = true }
 arks-refs = { workspace = true }
 arks-repo = { workspace = true }
+arks-kinetic = { workspace = true }
 flate2 = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }

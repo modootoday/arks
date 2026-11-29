@@ -21,6 +21,7 @@ mod leaves;
 mod local_tls_smoke;
 pub mod sealed_box;
 pub mod serve;
+pub mod stack;
 mod store;
 
 use http_min::http_exchange;
