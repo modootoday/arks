@@ -43,8 +43,10 @@
 
 .arks-widget-group {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.2rem;
+  max-width: 100%;
   padding: 0.18rem;
   border: 1px solid #d0d7de;
   border-radius: 8px;
@@ -71,6 +73,15 @@
 .arks-btn.is-active {
   background: #0969da;
   color: #ffffff;
+}
+
+.arks-btn:focus-visible,
+.arks-chip:focus-visible,
+.arks-copy-btn:focus-visible,
+.arks-explorer-input:focus-visible,
+.arks-builder-check input:focus-visible {
+  outline: 2px solid #0969da;
+  outline-offset: 2px;
 }
 
 .arks-sim-canvas {
@@ -126,6 +137,12 @@
   color: #0969da;
 }
 
+.arks-explorer-meta {
+  margin: 0 0 0.55rem;
+  font-size: 0.78rem;
+  opacity: 0.8;
+}
+
 .arks-explorer-result {
   padding: 0.9rem 1rem;
   border-radius: 8px;
@@ -165,9 +182,13 @@
   margin-top: 0.6rem;
 }
 
+.arks-code-block > button:not(.arks-copy-btn) {
+  display: none;
+}
+
 .arks-code-pre {
   margin: 0;
-  padding: 0.85rem 1rem;
+  padding: 0.85rem 4.75rem 0.85rem 1rem;
   border-radius: 8px;
   border: 1px solid #d0d7de;
   background: #ffffff;
@@ -182,9 +203,10 @@
   position: absolute;
   top: 0.45rem;
   right: 0.5rem;
+  z-index: 2;
   border: 1px solid #d0d7de;
   border-radius: 6px;
-  padding: 0.2rem 0.55rem;
+  padding: 0.25rem 0.6rem;
   font-size: 0.74rem;
   font-weight: 600;
   cursor: pointer;
@@ -194,6 +216,26 @@
 
 .arks-copy-btn:hover {
   border-color: #0969da;
+}
+
+@media (max-width: 640px) {
+  .arks-widget {
+    padding: 0.95rem;
+  }
+  .arks-btn {
+    min-height: 36px;
+    padding: 0.38rem 0.62rem;
+  }
+  .arks-chip {
+    min-height: 34px;
+    padding: 0.28rem 0.65rem;
+  }
+  .arks-copy-btn {
+    min-height: 32px;
+  }
+  .arks-sim-canvas {
+    height: 360px;
+  }
 }
 
 /* Dark theme via manual html[data-theme="dark"] OR OS preference when not forced light */

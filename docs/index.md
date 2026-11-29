@@ -41,4 +41,4 @@ Full table, ratio honesty (**19/19** measured journeys at or under 0.8× wall-cl
 
 ## Next
 
-[Build and try it](getting-started/) [Read the contention story](concurrent-sessions/) [See completeness](completion/) [See the limits](limits/)
+[Install & setup](install/) [Read the contention story](concurrent-sessions/) [See completeness](completion/) [See the limits](limits/)

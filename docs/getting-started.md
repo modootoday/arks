@@ -12,9 +12,9 @@ sections:
 
 # Getting started
 
-Install **arks** as a normal local CLI. You do not need Docker to use the product — containers are for maintainer verification only.
+Install **arks** as a normal local CLI and walk through your first repository below. You do not need Docker to use the product — containers are for maintainer verification only.
 
-If you landed here from multi-agent orchestration pain: start with a single-session smoke test below, then read [Concurrent sessions](../concurrent-sessions/) and [Alias `git` → `arks`](../alias-git-arks/) for the adopt path.
+> **Picking the right onboarding guide:** Use [Install & setup](../install/) for package managers (`crates.io`, `PyPI`, `npm`, `RubyGems`) and checksum verification; stay here for your **first repository & remote walkthrough**; jump to [Quickstart & Migration](../quickstart-migration/) for IDE shims and self-hosted team setup.
 
 ## Install or build the native CLI
 
@@ -29,22 +29,16 @@ arks doctor
 irm https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.ps1 | iex
 ```
 
-2. **Prebuilt binary:** download the archive for Linux (`x86_64`), macOS (`arm64`), or Windows (`x86_64`) plus `SHA256SUMS` from [GitHub Releases](https://github.com/modootoday/arks/releases) and place `arks` on your `PATH`.
-3. **From source (Rust 1.85+):** install directly or build locally:
+2. **Package managers & prebuilt archives:** install via `cargo install arks`, `pip install arks-cli`, `npm install -g @modootoday/arks`, `gem install arks`, or download checksummed binaries from [GitHub Releases](https://github.com/modootoday/arks/releases) — see [Install & setup](../install/) for the interactive recipe builder.
+3. **From source (Rust 1.85+):** build locally without installing:
 
 `file:build.sh`
 
 ```bash
-# Direct install from repository:
-cargo install --git https://github.com/modootoday/arks arks
-
-# Or build from a local checkout:
 git clone https://github.com/modootoday/arks.git
 cd arks
 cargo build -p arks --release
 ```
-
-For IDE shim setup (`arks shim install`), shell completion (`arks completion bash|zsh|fish`), and 5-minute migration recipes, see [Quickstart & Migration](../quickstart-migration/).
 
 Without installing:
 
@@ -53,17 +47,6 @@ Without installing:
 ```bash
 cargo run -p arks -- --help
 ```
-
-Or install from any live package registry (`crates.io`, `PyPI`, `npm`, or `RubyGems`):
-
-```bash
-cargo install arks
-# or: pip install arks-cli
-# or: npm install -g @modootoday/arks
-# or: gem install arks
-```
-
-For full multi-registry instructions, shell completions (`arks completion --install`), PATH shims (`arks shim install`), and `arks doctor --fix`, see [Install & setup](../install/). For release channel details, see [Release channels](../release/).
 
 ## First repository
 

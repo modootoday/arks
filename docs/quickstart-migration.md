@@ -51,12 +51,13 @@ Host a single repository (HTTP Git + LFS + Embedded Forge Web UI + Unified `/api
 arks serve --listen 127.0.0.1:8080 ./my-repo.git
 ```
 
-Host multiple repositories with a Web Dashboard and browser repository creation:
+Host multiple repositories with the embedded Forge Web UI, RBAC, and browser repository creation:
 
 ```bash
-arks serve --no-ssh --no-forge --root /srv/git-repos --listen 127.0.0.1:8080
+arks serve --root /srv/git-repos --listen 127.0.0.1:8080
 ```
 
 - First user to visit `/register` receives the `admin` role and enables RBAC (`admin` / `maintainer` / `reader`) across Web UI and `/api/v1/*`.
+- Add `--no-ssh --no-forge` only when you want bare Smart HTTP Git transport without SSH or the embedded forge.
 - Authorize CLI clients against your own self-hosted server via RFC 8628 OAuth Device Flow (`/login/device/code` and `/login/device`).
 - Enable opt-in local `.arks/workflows/*.yml` execution with `--allow-local-actions`.
