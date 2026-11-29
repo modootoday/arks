@@ -18,6 +18,7 @@ pub mod revset_cmd;
 pub mod sl;
 pub mod split_fold;
 pub mod stack;
+pub mod ui;
 pub mod undo_op;
 pub mod ws;
 
@@ -75,6 +76,7 @@ pub fn is_kinetic_leaf(cmd: &str) -> bool {
             | "ws"
             | "fabric"
             | "stack"
+            | "ui"
     )
 }
 
@@ -100,6 +102,7 @@ pub fn dispatch_kinetic(cmd: &str, args: &[String]) -> CliResult<()> {
         "ws" => ws::cmd_ws(args),
         "fabric" => fabric::cmd_fabric(args),
         "stack" => stack::cmd_stack(args),
+        "ui" => ui::cmd_ui(args),
         other => Err(CliError::Usage(format!(
             "unknown kinetic command `{other}`"
         ))),

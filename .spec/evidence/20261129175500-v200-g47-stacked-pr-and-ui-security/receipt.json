@@ -1,0 +1,21 @@
+{
+  "gate": "v2.0-g47-stacked-pr-and-ui-security",
+  "sot": "arks-v2-nextgen-kinetic-architecture",
+  "plan": "plan:root/20261129160000",
+  "status": "PASS",
+  "in_docker": true,
+  "stock_git_version": "git version 2.39.5",
+  "dast_findings": 0,
+  "keepalive_soak_requests": 120,
+  "keepalive_fd_delta": 0,
+  "git_fsck_errors": 0,
+  "checks": {
+    "zero_node_strict_csp_embedded_assets": "PASS",
+    "drag_drop_clean_and_non_blocking_conflict_rebase": "PASS",
+    "change_uid_evolution_and_inter_diff_api": "PASS",
+    "kjournal_visual_undo_scrubber": "PASS",
+    "dast_xss_csrf_origin_rbac_private_401_archived_403": "PASS",
+    "local_arks_ui_csrf_and_keepalive_fd_delta_zero": "PASS",
+    "stacked_pr_github_gitlab_lifecycle": "PASS"
+  }
+}
