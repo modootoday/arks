@@ -18,6 +18,7 @@ mod enterprise;
 mod forge;
 mod forge_extras;
 mod highlight;
+pub(crate) mod kinetic_api;
 pub(crate) mod kinetic_ui;
 mod merge;
 mod multi_repo;

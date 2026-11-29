@@ -212,11 +212,21 @@ pub fn handle_kinetic_api(
             Some(super::kinetic_ui::api_get_evolution(repo, uid))
         }
         ("GET", "topology") => Some(super::kinetic_ui::api_get_topology(repo)),
+        ("GET", "tree") => Some(super::kinetic_api::api_headless_tree(repo, &req.query)),
+        ("GET", "blob") => Some(super::kinetic_api::api_headless_blob(repo, &req.query)),
+        ("POST", "patch") => Some(super::kinetic_api::api_headless_patch(repo, req)),
+        ("POST", "merge-check") => Some(super::kinetic_api::api_headless_merge_check(repo, req)),
+        ("POST", "commit") => Some(super::kinetic_api::api_headless_commit(repo, req)),
+        ("POST", "attest") => Some(super::kinetic_api::api_headless_post_attest(repo, req)),
+        ("GET", "attest") => Some(super::kinetic_api::api_headless_get_attest(
+            repo, &req.query,
+        )),
+        ("POST", "stack") => Some(super::kinetic_api::api_headless_post_stack(repo, ctx, req)),
         _ => None,
     }
 }
 
-fn upsert_stack(
+pub(crate) fn upsert_stack(
     repo: &Repository,
     ctx: &RepoContext,
     req: &HttpRequest,

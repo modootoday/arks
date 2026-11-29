@@ -15,9 +15,11 @@ pub mod fabric;
 pub mod mode;
 pub mod push_onto;
 pub mod revset_cmd;
+pub mod sandbox;
 pub mod sl;
 pub mod split_fold;
 pub mod stack;
+pub mod swarm;
 pub mod ui;
 pub mod undo_op;
 pub mod ws;
@@ -77,6 +79,8 @@ pub fn is_kinetic_leaf(cmd: &str) -> bool {
             | "fabric"
             | "stack"
             | "ui"
+            | "sandbox"
+            | "swarm"
     )
 }
 
@@ -103,6 +107,8 @@ pub fn dispatch_kinetic(cmd: &str, args: &[String]) -> CliResult<()> {
         "fabric" => fabric::cmd_fabric(args),
         "stack" => stack::cmd_stack(args),
         "ui" => ui::cmd_ui(args),
+        "sandbox" => sandbox::cmd_sandbox(args),
+        "swarm" => swarm::cmd_swarm(args),
         other => Err(CliError::Usage(format!(
             "unknown kinetic command `{other}`"
         ))),

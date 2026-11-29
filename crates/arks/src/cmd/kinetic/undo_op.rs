@@ -28,7 +28,7 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
         }
     }
 
-    let (repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
     let (_, cur_view) = kstore
         .journal()
         .current_view()
@@ -83,7 +83,7 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
         .undo(steps, default_actor(), default_workspace_id())
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
-    sync_git_refs_and_worktree(&repo, &restored_view, prev_wc.as_ref())?;
+    sync_git_refs_and_worktree(&mut repo, &restored_view, prev_wc.as_ref())?;
     println!(
         "Undid {steps} operation(s) -> op {}",
         &op.op_id[..12.min(op.op_id.len())]
@@ -93,7 +93,7 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
 
 pub fn cmd_redo(_args: &[String]) -> CliResult<()> {
     // Redo is simply undoing the most recent undo operation in the immutable K-Journal!
-    let (repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
     let (_, cur_view) = kstore
         .journal()
         .current_view()
@@ -115,7 +115,7 @@ pub fn cmd_redo(_args: &[String]) -> CliResult<()> {
         .journal()
         .undo(1, default_actor(), default_workspace_id())
         .map_err(|e| CliError::Msg(e.to_string()))?;
-    sync_git_refs_and_worktree(&repo, &restored_view, prev_wc.as_ref())?;
+    sync_git_refs_and_worktree(&mut repo, &restored_view, prev_wc.as_ref())?;
     println!(
         "Redid operation -> op {}",
         &op.op_id[..12.min(op.op_id.len())]
@@ -193,7 +193,7 @@ fn cmd_op_restore(args: &[String]) -> CliResult<()> {
             "usage: arks op restore <op-id-prefix>".into(),
         ));
     };
-    let (repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
     let (_, cur_view) = kstore
         .journal()
         .current_view()
@@ -204,7 +204,7 @@ fn cmd_op_restore(args: &[String]) -> CliResult<()> {
         .journal()
         .restore_op(target, default_actor(), default_workspace_id())
         .map_err(|e| CliError::Msg(e.to_string()))?;
-    sync_git_refs_and_worktree(&repo, &restored_view, prev_wc.as_ref())?;
+    sync_git_refs_and_worktree(&mut repo, &restored_view, prev_wc.as_ref())?;
     println!(
         "Restored repository to op {} -> new op {}",
         target,
@@ -219,7 +219,7 @@ fn cmd_op_revert(args: &[String]) -> CliResult<()> {
             "usage: arks op revert <op-id-prefix>".into(),
         ));
     };
-    let (repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
     let (_, cur_view) = kstore
         .journal()
         .current_view()
@@ -230,7 +230,7 @@ fn cmd_op_revert(args: &[String]) -> CliResult<()> {
         .journal()
         .revert_op(target, default_actor(), default_workspace_id())
         .map_err(|e| CliError::Msg(e.to_string()))?;
-    sync_git_refs_and_worktree(&repo, &reverted_view, prev_wc.as_ref())?;
+    sync_git_refs_and_worktree(&mut repo, &reverted_view, prev_wc.as_ref())?;
     println!(
         "Reverted op {} -> new op {}",
         target,
@@ -240,10 +240,20 @@ fn cmd_op_revert(args: &[String]) -> CliResult<()> {
 }
 
 fn sync_git_refs_and_worktree(
-    repo: &arks_repo::Repository,
+    repo: &mut arks_repo::Repository,
     target_view: &arks_kinetic::RepoView,
     prev_wc: Option<&Oid>,
 ) -> CliResult<()> {
+    for (ref_name, state) in &target_view.refs {
+        if !(ref_name.starts_with("refs/heads/") || ref_name.starts_with("refs/tags/")) {
+            continue;
+        }
+        if let arks_kinetic::RefState::Resolved(hex) = state {
+            if let Ok(oid) = Oid::from_hex(hex) {
+                let _ = repo.refs_mut().update(ref_name, &oid, None);
+            }
+        }
+    }
     if let Some(new_wc) = current_wc_oid(target_view) {
         materialize_commit_to_worktree(repo, &new_wc, prev_wc)?;
     }
