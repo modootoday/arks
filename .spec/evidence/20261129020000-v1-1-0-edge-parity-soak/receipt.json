@@ -1,0 +1,31 @@
+{
+  "gate": "v1-1-0-edge-parity-verified-and-production-soak-P1-P4",
+  "spec": ".spec/sot/v1-1-0-edge-parity-verified-and-production-soak.sot.md",
+  "timestamp_utc": "2026-11-29T02:07:09Z",
+  "tip_sha": "2d00cc7",
+  "in_docker": true,
+  "stock_git": "git version 2.39.5",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "soak_metrics": {
+    "requests": 128,
+    "fd_before": 5,
+    "fd_after": 5,
+    "fd_delta": 0,
+    "rss_before_kb": 20704,
+    "rss_after_kb": 21100
+  },
+  "invariants": {
+    "zero_gix": true,
+    "zero_celir": true,
+    "zero_external_cdn": true,
+    "zero_product_git_gh_spawns": true
+  },
+  "epics": {
+    "P1_bisect_cherry_pick_detached_lease_json": "PASS",
+    "P2a_all_in_one_tls_ssh_webui_lfs_stock_git": "PASS",
+    "P2b_128_request_rss_fd_leak_soak": "PASS",
+    "P3_claimed_to_verified_sot_and_matrix_harmonization": "PASS",
+    "P4_nightly_sbom_and_matrix_ci": "PASS"
+  },
+  "overall": "PASS"
+}

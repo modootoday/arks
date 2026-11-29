@@ -1,0 +1,3 @@
+[PASS] P1: p1_edge_parity_cli 4/4 PASS in Docker clean-room
+[PASS] P2a: Single-process All-in-One TLS + In-Process SSH + Web UI + LFS + stock git 2.39.5 clone/push/fsck PASS
+[PASS] P2b: 128-Request TLS Soak PASS (fd_before=5, fd_after=5, fd_delta=0, rss_after_kb=21100)

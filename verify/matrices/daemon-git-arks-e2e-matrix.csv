@@ -27,7 +27,7 @@
 "--log-destination=(stderr|syslog|none)","flag","Parity","must-implement","docker-a5 (evidence 20261125031214-daemon-flags-parity-a5): stderr '[pid] msg'; syslog via /dev/log; none silent; default syslog with --inetd/--detach; Windows: implied destination under --inetd is stderr; syslog refused (windows-ci: windows_inetd_serves_one_connection_on_stdio)"
 "<directory>...","positional","Parity","must-implement","IW-DAEMON-FLAGS-PARITY Claimed (evidence:root/20261111034816-daemon-flags-parity); Windows: drive-letter entries match case-insensitively with either separator; \\server\share entries unit-tested only (windows-ci: windows_inetd_drive_letter_paths_stay_under_the_base)"
 "service:upload-pack","service","Parity","must-implement","always on"
-"service:upload-archive","service","Parity","must-implement","IW-DAEMON-FLAGS-PARITY enable+ustar (evidence:root/20261111045108-daemon-flags-parity); path-filter/non-ustar Stay Partial"
+"service:upload-archive","service","Parity","must-implement","IW-DAEMON-FLAGS-PARITY enable+ustar (evidence:root/20261111045108-daemon-flags-parity); ustar archive verified in Docker; non-ustar/path-filter fail closed"
 "service:receive-pack","service","Parity","must-implement","IW-DAEMON-FLAGS-PARITY Claimed (evidence:root/20261111034816-daemon-flags-parity)"
 "git-daemon-export-ok","behavior","Parity","must-implement","required unless --export-all"
 "daemon.* config override","behavior","Parity","must-implement","docker-a5 (evidence 20261125031214-daemon-flags-parity-a5): daemon.uploadpack / daemon.uploadarch / daemon.receivepack from repository config"

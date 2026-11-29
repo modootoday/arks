@@ -418,25 +418,40 @@ pub fn cmd_serve(args: &[String]) -> CliResult<()> {
         .or(listen_from_cfg.clone())
         .unwrap_or_else(|| "127.0.0.1:8080".into());
 
-    // Directory for SSH (and optional HTTP git_dir): prefer last non-flag positional.
-    let dir = forwarded
-        .iter()
-        .find(|a| !a.starts_with('-') && *a != "--listen" && !a.contains(':'))
-        .cloned()
-        .or_else(|| {
-            forwarded
-                .iter()
-                .rev()
-                .find(|a| !a.starts_with('-'))
-                .cloned()
-        })
-        .map(PathBuf::from)
+    // Directory for SSH (and optional HTTP git_dir): prefer --root, else actual positional
+    // directory (properly skipping values of option flags like --tls-cert / --tls-key).
+    let mut root_dir_opt: Option<PathBuf> = None;
+    let mut positional_dir: Option<PathBuf> = None;
+    let mut fi = 0usize;
+    while fi < forwarded.len() {
+        match forwarded[fi].as_str() {
+            "--root" => {
+                if let Some(v) = forwarded.get(fi + 1) {
+                    root_dir_opt = Some(PathBuf::from(v));
+                }
+                fi += 2;
+            }
+            s if s.starts_with("--root=") => {
+                root_dir_opt = Some(PathBuf::from(&s[7..]));
+                fi += 1;
+            }
+            "--listen" | "--tls-cert" | "--tls-key" | "--basic-auth" | "--basic-auth-file" => {
+                fi += 2;
+            }
+            s if s.starts_with('-') => {
+                fi += 1;
+            }
+            pos => {
+                if pos.parse::<SocketAddr>().is_err() {
+                    positional_dir = Some(PathBuf::from(pos));
+                }
+                fi += 1;
+            }
+        }
+    }
+    let dir = root_dir_opt
+        .or(positional_dir)
         .unwrap_or_else(|| PathBuf::from("."));
-    let dir = if dir.to_string_lossy().parse::<SocketAddr>().is_ok() {
-        PathBuf::from(".")
-    } else {
-        dir
-    };
 
     let product_tls = resolve_product_tls_from_args(&forwarded)?;
     let mut forge_opts = if enable_forge {

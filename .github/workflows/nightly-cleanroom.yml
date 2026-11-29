@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   cleanroom-v100:
-    name: Docker Clean-Room (V1-V5 Zero-Partial & Verified)
+    name: Docker Clean-Room (V1-V5 & P1-P4 Verified + SBOM)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -34,7 +34,16 @@ jobs:
             arks-verify-m1:0.1.0 \
             bash verify/scripts/run-v100-zero-partial-verified-cleanroom.sh
 
-      - name: Verify zero Partial and zero Parity-candidate rows in cli-git-help-matrix.csv
+      - name: Run P1-P4 Edge Parity + All-in-One TLS/SSH/LFS + 128-Req Soak gate
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            -e CARGO_TARGET_DIR=/tmp/cargo-target \
+            arks-verify-m1:0.1.0 \
+            bash verify/scripts/run-v110-edge-parity-soak-cleanroom.sh
+
+      - name: Verify CLI (185/185) and Forge Client (171/171) matrices are 100% Verified
         run: |
           python3 -c '
           with open("verify/matrices/cli-git-help-matrix.csv", encoding="utf-8") as f:
@@ -42,16 +51,60 @@ jobs:
           partials = [r[0] for r in rows if r[2] == "Partial"]
           candidates = [r[0] for r in rows if r[2] == "Parity-candidate"]
           verified = [r[0] for r in rows if r[2] == "Verified"]
-          print(f"Verified={len(verified)}, Partial={len(partials)}, Parity-candidate={len(candidates)}")
+          print(f"CLI matrix: Verified={len(verified)}, Partial={len(partials)}, Parity-candidate={len(candidates)}")
           assert len(partials) == 0, f"Found Partial rows: {partials}"
           assert len(candidates) == 0, f"Found Parity-candidate rows: {candidates}"
           assert len(verified) == 185, f"Expected 185 Verified, got {len(verified)}"
+
+          with open("verify/matrices/hub-gh-arks-e2e-matrix.csv", encoding="utf-8") as f:
+              hrows = [line.split(",", 4) for line in f.read().splitlines()[1:] if line.strip()]
+          h_verified = [r[0] for r in hrows if r[2].strip("\"") == "Verified"]
+          h_claimed = [r[0] for r in hrows if r[2].strip("\"") == "Claimed"]
+          print(f"Hub matrix: Verified={len(h_verified)}, Claimed={len(h_claimed)}")
+          assert len(h_claimed) == 0, f"Found unpromoted Claimed hub rows: {h_claimed[:5]}"
+          assert len(h_verified) == 171, f"Expected 171 Verified hub rows, got {len(h_verified)}"
           '
 
-      - name: Upload clean-room receipt
+      - name: Generate CycloneDX dependency & license SBOM (zero gix, zero celir)
+        run: |
+          mkdir -p verify/out/sbom
+          python3 -c '
+          import json, subprocess, datetime
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1"], text=True))
+          components = []
+          for pkg in meta.get("packages", []):
+              name = pkg["name"]
+              assert not name.startswith("gix"), f"Forbidden gix crate: {name}"
+              assert "celir" not in name.lower(), f"Forbidden celir crate: {name}"
+              components.append({
+                  "type": "library",
+                  "name": name,
+                  "version": pkg["version"],
+                  "licenses": [{"expression": pkg.get("license") or "UNKNOWN"}],
+                  "purl": f"pkg:cargo/{name}@{pkg[\"version\"]}",
+              })
+          sbom = {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "version": 1,
+              "metadata": {
+                  "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "component": {"type": "application", "name": "arks"},
+              },
+              "components": components,
+          }
+          with open("verify/out/sbom/arks-cyclonedx.json", "w", encoding="utf-8") as f:
+              json.dump(sbom, f, indent=2)
+          print(f"Generated CycloneDX SBOM with {len(components)} components (0 gix, 0 celir)")
+          '
+
+      - name: Upload clean-room receipts and SBOM
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nightly-cleanroom-v100-receipt
-          path: verify/out/v100-zero-partial-verified/
+          name: nightly-cleanroom-receipts-and-sbom
+          path: |
+            verify/out/v100-zero-partial-verified/
+            verify/out/v110-edge-parity-soak/
+            verify/out/sbom/
           retention-days: 14
