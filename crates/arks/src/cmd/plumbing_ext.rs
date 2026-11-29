@@ -627,6 +627,8 @@ pub(crate) fn reachable_with_name_hashes(
     // is preserved for delta window locality.
     let mut stack: Vec<(Oid, u32, bool)> =
         tips.into_iter().rev().map(|o| (o, 0u32, false)).collect();
+    let mut parents: Vec<Oid> = Vec::with_capacity(4);
+    let mut subtrees: Vec<(Oid, u32, bool)> = Vec::new();
     while let Some((oid, dir_hash, has_prefix)) = stack.pop() {
         if !seen.insert(oid) {
             continue;
@@ -639,9 +641,9 @@ pub(crate) fn reachable_with_name_hashes(
             ObjectKind::Commit => {
                 // Fast header scan: only `tree ` and `parent ` lines before blank line.
                 let mut tree_oid: Option<Oid> = None;
-                let mut parents: Vec<Oid> = Vec::new();
+                parents.clear();
                 for line in obj.payload.split(|&b| b == b'\n') {
-                    if line.is_empty() {
+                    if line.is_empty() || line.starts_with(b"author ") {
                         break;
                     }
                     if let Some(rest) = line.strip_prefix(b"tree ") {
@@ -658,7 +660,7 @@ pub(crate) fn reachable_with_name_hashes(
                 }
                 // Push parents first, tree last -> pop tree immediately after its commit,
                 // then pop first parent next (chronological newest-to-oldest order!).
-                for p in parents.into_iter().rev() {
+                for &p in parents.iter().rev() {
                     if !seen.contains(&p) {
                         stack.push((p, 0, false));
                     }
@@ -675,7 +677,7 @@ pub(crate) fn reachable_with_name_hashes(
                 } else {
                     dir_hash
                 };
-                let mut subtrees = Vec::new();
+                subtrees.clear();
                 let _ =
                     arks_object::Tree::visit_raw(&obj.payload, oid_kind, |mode, name, e_oid| {
                         if mode == arks_object::TreeMode::Gitlink {
@@ -692,8 +694,9 @@ pub(crate) fn reachable_with_name_hashes(
                             ordered.push((e_oid, child_hash));
                         }
                     });
-                subtrees.reverse();
-                stack.extend(subtrees);
+                for item in subtrees.drain(..).rev() {
+                    stack.push(item);
+                }
             }
             ObjectKind::Tag => {
                 if let Some(t) = crate::cmd::shared::tag_target(&obj.payload) {

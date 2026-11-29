@@ -154,9 +154,9 @@ pub fn hash_bytes(format: ObjectFormat, data: &[u8]) -> Result<Digest, HashError
 /// Fast container-trailer digest for non-object Git container files (`.git/index`,
 /// `.pack`, `.idx`, `commit-graph`, `multi-pack-index`).
 ///
-/// Uses pure-Rust RFC 3174 SHA-1 (or SHA-256) without Marc Stevens collision-detection
-/// state tracking, matching stock Git's separation between object-ID hashing and
-/// container integrity trailers.
+/// Uses runtime-dispatched hardware SHA-1 / SHA-256 (`ring::digest`, SHA-NI/AVX2/ARMv8)
+/// without Marc Stevens collision-detection state tracking, matching stock Git's
+/// separation between object-ID hashing and container integrity trailers.
 ///
 /// **OBJ-004 invariant:** NEVER use this function to compute or verify Git object OIDs
 /// (`blob`, `tree`, `commit`, `tag`). All Git object identity MUST use [`hash_object`]
@@ -164,121 +164,14 @@ pub fn hash_bytes(format: ObjectFormat, data: &[u8]) -> Result<Digest, HashError
 pub fn hash_container_bytes(format: ObjectFormat, data: &[u8]) -> Digest {
     match format {
         ObjectFormat::Sha1 => {
-            let raw = sha1_rfc3174(data);
-            Digest::from_bytes(ObjectFormat::Sha1, &raw).expect("20-byte sha1 digest")
+            let out = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, data);
+            Digest::from_bytes(ObjectFormat::Sha1, out.as_ref()).expect("20-byte sha1 digest")
         }
         ObjectFormat::Sha256 => {
-            use sha2::Digest as _;
-            let out = sha2::Sha256::digest(data);
-            Digest::from_bytes(ObjectFormat::Sha256, out.as_slice()).expect("32-byte sha256 digest")
+            let out = ring::digest::digest(&ring::digest::SHA256, data);
+            Digest::from_bytes(ObjectFormat::Sha256, out.as_ref()).expect("32-byte sha256 digest")
         }
     }
-}
-
-/// Pure safe-Rust RFC 3174 SHA-1 for non-object container trailers.
-#[inline]
-fn sha1_rfc3174(data: &[u8]) -> [u8; 20] {
-    let mut state: [u32; 5] = [
-        0x6745_2301,
-        0xEFCD_AB89,
-        0x98BA_DCFE,
-        0x1032_5476,
-        0xC3D2_E1F0,
-    ];
-    let chunks = data.chunks_exact(64);
-    let rem = chunks.remainder();
-    for block in chunks {
-        sha1_compress(&mut state, block);
-    }
-    let mut tail = [0u8; 64];
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-    if rem.len() >= 56 {
-        sha1_compress(&mut state, &tail);
-        tail = [0u8; 64];
-    }
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
-    sha1_compress(&mut state, &tail);
-
-    let mut out = [0u8; 20];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
-
-#[inline(always)]
-fn sha1_compress(state: &mut [u32; 5], block: &[u8]) {
-    let mut w = [0u32; 80];
-    for (slot, chunk) in w[..16].iter_mut().zip(block.chunks_exact(4)) {
-        *slot = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-    }
-    for i in 16..80 {
-        w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-    }
-    let [mut a, mut b, mut c, mut d, mut e] = *state;
-    for &wi in &w[0..20] {
-        let f = d ^ (b & (c ^ d));
-        let t = a
-            .rotate_left(5)
-            .wrapping_add(f)
-            .wrapping_add(e)
-            .wrapping_add(0x5A82_7999)
-            .wrapping_add(wi);
-        e = d;
-        d = c;
-        c = b.rotate_left(30);
-        b = a;
-        a = t;
-    }
-    for &wi in &w[20..40] {
-        let f = b ^ c ^ d;
-        let t = a
-            .rotate_left(5)
-            .wrapping_add(f)
-            .wrapping_add(e)
-            .wrapping_add(0x6ED9_EBA1)
-            .wrapping_add(wi);
-        e = d;
-        d = c;
-        c = b.rotate_left(30);
-        b = a;
-        a = t;
-    }
-    for &wi in &w[40..60] {
-        let f = (b & c) | (d & (b | c));
-        let t = a
-            .rotate_left(5)
-            .wrapping_add(f)
-            .wrapping_add(e)
-            .wrapping_add(0x8F1B_BCDC)
-            .wrapping_add(wi);
-        e = d;
-        d = c;
-        c = b.rotate_left(30);
-        b = a;
-        a = t;
-    }
-    for &wi in &w[60..80] {
-        let f = b ^ c ^ d;
-        let t = a
-            .rotate_left(5)
-            .wrapping_add(f)
-            .wrapping_add(e)
-            .wrapping_add(0xCA62_C1D6)
-            .wrapping_add(wi);
-        e = d;
-        d = c;
-        c = b.rotate_left(30);
-        b = a;
-        a = t;
-    }
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
 }
 
 /// Hash uncompressed Git object bytes: `type SP size NUL` + `payload`.

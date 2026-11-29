@@ -1,7 +1,7 @@
 //! Core porcelain: init / objects / index / commit / log / show.
 
 use crate::cmd::shared::{
-    collect_untracked, committer_signature, file_mode, file_times, index_stat_matches, resolve_rev,
+    committer_signature, file_mode, file_times, index_stat_matches, resolve_rev,
 };
 use crate::error::{CliError, CliResult};
 use crate::util::{FORMAT, cwd, open_repo, read_index, work_tree, write_index};
@@ -889,36 +889,79 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     }
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
+    let cwd_is_work = cwd().ok().as_deref() == Some(work.as_path());
     let mut index = read_index(&repo)?;
-    let mut paths: Vec<String> = Vec::new();
+    let mut tracked_idxs: Vec<usize> = Vec::new();
+    let mut new_paths: Vec<String> = Vec::new();
+    let mut select_all_tracked = false;
+
+    let stage0_exact = |entries: &[IndexEntry], rel: &str| -> Option<usize> {
+        let start = entries.partition_point(|e| e.path.as_str() < rel);
+        let mut i = start;
+        while i < entries.len() && entries[i].path == rel {
+            if entries[i].stage() == 0 {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    };
+
     if all || update {
-        let indexed: std::collections::HashSet<_> =
-            index.entries.iter().map(|e| e.path.clone()).collect();
+        let mut specs: Vec<String> = Vec::with_capacity(positional.len());
+        for p in &positional {
+            specs.push(pathspec_rel(&work, p)?);
+        }
+        let unfiltered = specs.is_empty() || specs.iter().any(|s| s.is_empty());
         if all {
             let mut untracked = Vec::new();
-            collect_untracked(&work, &work, &indexed, &mut untracked)?;
-            paths.extend(untracked);
-        }
-        for e in index.entries.iter().filter(|e| e.stage() == 0) {
-            paths.push(e.path.clone());
-        }
-        paths.sort();
-        paths.dedup();
-        // git-add: with pathspecs, -A / -u only touch paths that match them.
-        if !positional.is_empty() {
-            let mut specs = Vec::with_capacity(positional.len());
-            for p in &positional {
-                specs.push(pathspec_rel(&work, p)?);
+            crate::cmd::shared::collect_untracked_sorted(
+                &work,
+                &work,
+                &index.entries,
+                &mut untracked,
+                true,
+            )?;
+            if unfiltered {
+                new_paths.extend(untracked);
+            } else {
+                new_paths.extend(
+                    untracked
+                        .into_iter()
+                        .filter(|x| crate::cmd::log_format::path_in_specs(x, &specs)),
+                );
             }
-            if !specs.iter().any(|s| s.is_empty()) {
-                paths.retain(|x| crate::cmd::log_format::path_in_specs(x, &specs));
+        }
+        if unfiltered {
+            select_all_tracked = true;
+            if !update {
+                let mut prev_unmerged = "";
+                for e in &index.entries {
+                    if e.stage() != 0 && e.path != prev_unmerged {
+                        prev_unmerged = &e.path;
+                        if stage0_exact(&index.entries, &e.path).is_none() {
+                            new_paths.push(e.path.clone());
+                        }
+                    }
+                }
+            }
+        } else {
+            for (idx, e) in index.entries.iter().enumerate() {
+                if !crate::cmd::log_format::path_in_specs(&e.path, &specs) {
+                    continue;
+                }
+                if e.stage() == 0 {
+                    tracked_idxs.push(idx);
+                } else if !update && stage0_exact(&index.entries, &e.path).is_none() {
+                    new_paths.push(e.path.clone());
+                }
             }
         }
     }
+
     // Pathspecs (git-add §DESCRIPTION): a directory (including `.` = the whole
     // tree) adds untracked files below it and stages modifications and
     // removals of tracked files below it.
-    let mut removable: HashSet<String> = HashSet::new();
     let mut ignore = crate::cmd::ignore::Ignore::new(&work);
     let mut ignored_named: Vec<String> = Vec::new();
     for p in &positional {
@@ -928,53 +971,96 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         } else {
             work.join(&rel)
         };
-        let prefix = if rel.is_empty() {
-            String::new()
+        let mut matched_tracked = false;
+        let mut has_exact_stage0 = false;
+        if rel.is_empty() {
+            select_all_tracked = true;
+            matched_tracked = index.entries.iter().any(|e| e.stage() == 0);
+            if !update {
+                let mut prev_unmerged = "";
+                for e in &index.entries {
+                    if e.stage() != 0 && e.path != prev_unmerged {
+                        prev_unmerged = &e.path;
+                        if stage0_exact(&index.entries, &e.path).is_none() {
+                            new_paths.push(e.path.clone());
+                        }
+                    }
+                }
+            }
         } else {
-            format!("{rel}/")
-        };
-        let tracked: Vec<String> = index
-            .entries
-            .iter()
-            .filter(|e| e.stage() == 0 && (e.path == rel || e.path.starts_with(&prefix)))
-            .map(|e| e.path.clone())
-            .collect();
+            let prefix = format!("{rel}/");
+            let start = index
+                .entries
+                .partition_point(|e| e.path.as_str() < rel.as_str());
+            for (idx, e) in index.entries.iter().enumerate().skip(start) {
+                if e.path == rel {
+                    if e.stage() == 0 {
+                        matched_tracked = true;
+                        has_exact_stage0 = true;
+                        if !select_all_tracked {
+                            tracked_idxs.push(idx);
+                        }
+                    } else if !update && stage0_exact(&index.entries, &e.path).is_none() {
+                        new_paths.push(e.path.clone());
+                    }
+                } else if e.path.starts_with(&prefix) {
+                    if e.stage() == 0 {
+                        matched_tracked = true;
+                        if !select_all_tracked {
+                            tracked_idxs.push(idx);
+                        }
+                    } else if !update && stage0_exact(&index.entries, &e.path).is_none() {
+                        new_paths.push(e.path.clone());
+                    }
+                } else if e.path.as_bytes() > prefix.as_bytes() {
+                    break;
+                }
+            }
+        }
         if abs.is_dir() {
-            let mut nested = Vec::new();
-            let indexed: std::collections::HashSet<_> = std::collections::HashSet::new();
-            if force {
-                crate::cmd::shared::collect_untracked_with(
+            if !update {
+                crate::cmd::shared::collect_untracked_sorted(
                     &work,
                     &abs,
-                    &indexed,
-                    &mut nested,
-                    None,
+                    &index.entries,
+                    &mut new_paths,
+                    !force,
                 )?;
-            } else {
-                collect_untracked(&work, &abs, &indexed, &mut nested)?;
             }
-            if !update {
-                paths.extend(nested);
-            }
-        } else if fs::symlink_metadata(&abs).is_err() && tracked.is_empty() {
+        } else if fs::symlink_metadata(&abs).is_err() && !matched_tracked {
             if ignore_missing {
                 continue;
             }
             return Err(CliError::fatal(format!(
                 "pathspec '{p}' did not match any files"
             )));
-        } else if !tracked.contains(&rel) {
+        } else if !has_exact_stage0 {
             if !force && ignore.is_ignored(&rel, false) {
                 ignored_named.push(rel.clone());
             } else if !update {
-                paths.push(rel.clone());
+                new_paths.push(rel.clone());
             }
         }
-        removable.extend(tracked.iter().cloned());
-        paths.extend(tracked);
     }
-    paths.sort();
-    paths.dedup();
+
+    if select_all_tracked {
+        tracked_idxs.clear();
+        tracked_idxs.reserve(index.entries.len());
+        for (idx, e) in index.entries.iter().enumerate() {
+            if e.stage() == 0 {
+                tracked_idxs.push(idx);
+            }
+        }
+    } else {
+        tracked_idxs.sort_unstable();
+        tracked_idxs.dedup();
+    }
+    new_paths.sort();
+    new_paths.dedup();
+    if !new_paths.is_empty() && !index.entries.is_empty() {
+        new_paths.retain(|p| stage0_exact(&index.entries, p).is_none());
+    }
+
     if !ignored_named.is_empty() {
         let mut msg =
             String::from("The following paths are ignored by one of your .gitignore files:\n");
@@ -985,62 +1071,131 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         msg.push_str("hint: Use -f if you really want to add them.");
         return Err(CliError::Exit(1, msg));
     }
+
     let mut updates: HashMap<String, IndexEntry> = HashMap::new();
     let mut removals: HashSet<String> = HashSet::new();
-    // Pf4-2: classify dirty paths serially (stat short-circuit), then parallel
-    // content-addressed loose writes (safe; OID path rename). Index lock stays serial.
     let mut dirty: Vec<String> = Vec::new();
     let mut intents: Vec<String> = Vec::new();
-    {
-        let stage0: HashMap<&str, &IndexEntry> = index
-            .entries
-            .iter()
-            .filter(|e| e.stage() == 0)
-            .map(|e| (e.path.as_str(), e))
-            .collect();
-        for rel in paths {
-            let abs = work.join(&rel);
-            let Ok(meta) = fs::symlink_metadata(&abs) else {
-                if !no_removal && (all || update || removable.contains(&rel)) {
-                    removals.insert(rel);
+
+    // Parallel stat classification of tracked stage-0 entries (ce_match_stat
+    // short-circuit; gitformat-index). Uses relative paths when cwd == work.
+    if !tracked_idxs.is_empty() {
+        let entries = &index.entries;
+        let workers = parallel_workers(tracked_idxs.len());
+        let classify_slice = |slice: &[usize]| -> (Vec<String>, Vec<String>) {
+            let mut local_dirty = Vec::new();
+            let mut local_removals = Vec::new();
+            for &idx in slice {
+                let existing = &entries[idx];
+                let meta_res = if cwd_is_work {
+                    fs::symlink_metadata(Path::new(&existing.path))
+                } else {
+                    fs::symlink_metadata(work.join(&existing.path))
+                };
+                let Ok(meta) = meta_res else {
+                    if !no_removal {
+                        local_removals.push(existing.path.clone());
+                    }
+                    continue;
+                };
+                let is_link = meta.file_type().is_symlink();
+                if !is_link && !meta.file_type().is_file() {
+                    if !no_removal {
+                        local_removals.push(existing.path.clone());
+                    }
+                    continue;
                 }
-                continue;
-            };
-            let is_link = meta.file_type().is_symlink();
-            if !is_link && !meta.file_type().is_file() {
-                if !no_removal && (all || update || removable.contains(&rel)) {
-                    removals.insert(rel);
-                }
-                continue;
-            }
-            if update && !stage0.contains_key(rel.as_str()) {
-                continue;
-            }
-            // Git-style ce_match_stat short-circuit: unchanged stage-0 entries skip
-            // re-hash/re-write (git-add / index refresh). Cite: gitformat-index.
-            if chmod_mode.is_none() && !renormalize {
-                if let Some(existing) = stage0.get(rel.as_str()) {
+                if chmod_mode.is_none() && !renormalize {
                     let expected_mode = if is_link { 0o120000 } else { file_mode(&meta) };
                     if existing.mode == expected_mode && index_stat_matches(existing, &meta) {
                         continue;
                     }
                 }
+                local_dirty.push(existing.path.clone());
             }
-            if intent && !stage0.contains_key(rel.as_str()) {
-                intents.push(rel);
-                continue;
+            (local_dirty, local_removals)
+        };
+
+        if workers <= 1 {
+            let (d, r) = classify_slice(&tracked_idxs);
+            dirty.extend(d);
+            removals.extend(r);
+        } else {
+            let chunk = tracked_idxs.len().div_ceil(workers);
+            let mut parts: Vec<(Vec<String>, Vec<String>)> = Vec::with_capacity(workers);
+            thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for slice in tracked_idxs.chunks(chunk) {
+                    handles.push(scope.spawn(move || classify_slice(slice)));
+                }
+                for h in handles {
+                    parts.push(h.join().expect("add stat worker"));
+                }
+            });
+            for (d, r) in parts {
+                dirty.extend(d);
+                removals.extend(r);
             }
-            dirty.push(rel);
         }
     }
+
+    // Classify untracked / unmerged candidate paths (skip on `-u`).
+    if !update && !new_paths.is_empty() {
+        let workers = parallel_workers(new_paths.len());
+        let classify_new = |slice: &[String]| -> Vec<String> {
+            let mut keep = Vec::new();
+            for rel in slice {
+                let meta_res = if cwd_is_work {
+                    fs::symlink_metadata(Path::new(rel))
+                } else {
+                    fs::symlink_metadata(work.join(rel))
+                };
+                let Ok(meta) = meta_res else {
+                    continue;
+                };
+                if !meta.file_type().is_symlink() && !meta.file_type().is_file() {
+                    continue;
+                }
+                keep.push(rel.clone());
+            }
+            keep
+        };
+        let valid_new = if workers <= 1 {
+            classify_new(&new_paths)
+        } else {
+            let chunk = new_paths.len().div_ceil(workers);
+            let mut out = Vec::with_capacity(new_paths.len());
+            thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for slice in new_paths.chunks(chunk) {
+                    handles.push(scope.spawn(move || classify_new(slice)));
+                }
+                for h in handles {
+                    out.extend(h.join().expect("add new-path stat worker"));
+                }
+            });
+            out
+        };
+        if intent {
+            intents.extend(valid_new);
+        } else {
+            dirty.extend(valid_new);
+        }
+    }
+
     // `--dry-run` / `--verbose`: name each path, in path order.
     if verbose {
         // Tracked updates and removals first, then new files, each in path order.
-        let tracked: HashSet<&str> = index.entries.iter().map(|e| e.path.as_str()).collect();
         let mut shown: Vec<(bool, &String, &str)> = dirty
             .iter()
             .chain(intents.iter())
-            .map(|r| (!tracked.contains(r.as_str()), r, "add"))
+            .map(|r| {
+                (
+                    !crate::cmd::shared::index_contains_path(&index.entries, r),
+                    r,
+                    "add",
+                )
+            })
             .chain(removals.iter().map(|r| (false, r, "remove")))
             .collect();
         shown.sort();

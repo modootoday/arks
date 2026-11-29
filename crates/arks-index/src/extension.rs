@@ -53,6 +53,42 @@ pub(crate) fn read_extensions(
     Ok((out, offset))
 }
 
+/// Validate extension headers and bounds without cloning extension payloads.
+pub(crate) fn validate_extensions(
+    data: &[u8],
+    mut offset: usize,
+    checksum_len: usize,
+) -> Result<usize, IndexError> {
+    let end = data.len().saturating_sub(checksum_len);
+    while offset < end {
+        if offset + 8 > end {
+            return Err(IndexError::Truncated);
+        }
+        let mut sig = [0u8; 4];
+        sig.copy_from_slice(&data[offset..offset + 4]);
+        offset += 4;
+        let size = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        if offset + size > end {
+            return Err(IndexError::Truncated);
+        }
+        if &sig == LINK {
+            return Err(IndexError::RefusedExtension("LINK split-index".into()));
+        }
+        if &sig == SDIR {
+            return Err(IndexError::RefusedExtension("SDIR sparse directory".into()));
+        }
+        if !sig[0].is_ascii_uppercase() {
+            return Err(IndexError::Corrupt(format!(
+                "invalid extension signature {:?}",
+                std::str::from_utf8(&sig)
+            )));
+        }
+        offset += size;
+    }
+    Ok(offset)
+}
+
 pub(crate) fn write_extensions(buf: &mut Vec<u8>, extensions: &[IndexExtension]) {
     for ext in extensions {
         buf.extend_from_slice(&ext.signature);
