@@ -155,8 +155,11 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         ]
     )
 
+    long_lived = {"main", "v2.0"}
     open_heads = {pr["headRefName"] for pr in open_prs}
-    orphans = [b for b in sorted(remote_branches) if b != "main" and b not in open_heads]
+    orphans = [
+        b for b in sorted(remote_branches) if b not in long_lived and b not in open_heads
+    ]
     agent_prs = [
         pr
         for pr in open_prs
