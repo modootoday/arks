@@ -78,7 +78,7 @@ Targeted clean-room optimization rounds (Docker against stock Git **2.39.5**) ac
 
 ## Summary
 
-All 19 shared journeys meet the ≤0.8× wall-clock bar, and the latest sole-Docker hardlink run keeps all 19/19 at or below 0.5×. Absolute milliseconds are not comparable across seed or receipt generations without reading the receipt. Clone HTTP runs through the native `arks` HTTP server with pack reuse. For cgroup-capped multi-agent overload contention, 5× HTTP backpressure, 340-client Forge write storms, and chaos injection receipts (including open hardening findings), see [Stress & resilience](../resilience/).
+All 19 shared journeys meet the ≤0.8× wall-clock bar, and the latest sole-Docker hardlink run keeps all 19/19 at or below 0.5×. Absolute milliseconds are not comparable across seed or receipt generations without reading the receipt. Clone HTTP runs through the native `arks` HTTP server with pack reuse. For cgroup-capped multi-agent overload contention, 5× HTTP backpressure, 340-client Forge write storms, 10,002-file monorepo caps, 5-minute endurance soak, and chaos injection receipts (**6/6 suites PASS · 0 open findings**), see [Stress & resilience](../resilience/).
 
 > [!NOTE]
 > Charts track the clean-room timing receipts on disk. When a new comparative run lands under `.spec/evidence/`, update `_data/charts/` and this page together — never invent timings.

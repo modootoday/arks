@@ -452,18 +452,24 @@ pub(crate) fn collect_untracked_with(
 ) -> CliResult<()> {
     // Pf4-1: recurse without per-directory sort; sort once at the top call.
     let before = out.len();
-    collect_untracked_rec(work, dir, indexed, out, &mut ignore)?;
+    let mut rel_buf = dir
+        .strip_prefix(work)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    collect_untracked_rec(dir, &mut rel_buf, indexed, out, &mut ignore)?;
     out[before..].sort();
     Ok(())
 }
 
 fn collect_untracked_rec(
-    work: &Path,
     dir: &Path,
+    rel_buf: &mut String,
     indexed: &std::collections::HashSet<String>,
     out: &mut Vec<String>,
     ignore: &mut Option<&mut crate::cmd::ignore::Ignore>,
 ) -> CliResult<()> {
+    let base_len = rel_buf.len();
     let rd = fs::read_dir(dir)?;
     for ent in rd {
         let ent = ent?;
@@ -471,25 +477,32 @@ fn collect_untracked_rec(
         if name == ".git" {
             continue;
         }
-        let path = ent.path();
-        let rel = path
-            .strip_prefix(work)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        let is_dir = path.is_dir();
-        if !indexed.contains(&rel) {
+        let name_str = name.to_string_lossy();
+        if base_len > 0 {
+            rel_buf.push('/');
+        }
+        rel_buf.push_str(&name_str);
+        // Use dirent file_type() (d_type on Linux avoids an extra stat() per entry)
+        // and never follow symlinks into directories (matches git-status).
+        let is_dir = ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        let is_indexed = indexed.contains(rel_buf.as_str());
+        let mut ignored = false;
+        if !is_indexed {
             if let Some(ig) = ignore.as_deref_mut() {
-                if ig.is_ignored(&rel, is_dir) {
-                    continue;
+                if ig.is_ignored(rel_buf.as_str(), is_dir) {
+                    ignored = true;
                 }
             }
         }
-        if is_dir {
-            collect_untracked_rec(work, &path, indexed, out, ignore)?;
-        } else if !indexed.contains(&rel) {
-            out.push(rel);
+        if !ignored {
+            if is_dir {
+                let child_dir = dir.join(&name);
+                collect_untracked_rec(&child_dir, rel_buf, indexed, out, ignore)?;
+            } else if !is_indexed {
+                out.push(rel_buf.clone());
+            }
         }
+        rel_buf.truncate(base_len);
     }
     Ok(())
 }
@@ -525,8 +538,16 @@ pub(crate) fn index_stat_matches(entry: &arks_index::IndexEntry, meta: &fs::Meta
     if entry.size != size {
         return false;
     }
-    let (_c_s, _c_n, mtime_sec, mtime_nsec) = file_times(meta);
-    entry.mtime_sec == mtime_sec && entry.mtime_nsec == mtime_nsec
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        entry.mtime_sec == meta.mtime() as u32 && entry.mtime_nsec == meta.mtime_nsec() as u32
+    }
+    #[cfg(not(unix))]
+    {
+        let (_c_s, _c_n, mtime_sec, mtime_nsec) = file_times(meta);
+        entry.mtime_sec == mtime_sec && entry.mtime_nsec == mtime_nsec
+    }
 }
 
 pub(crate) fn file_mode(meta: &fs::Metadata) -> u32 {

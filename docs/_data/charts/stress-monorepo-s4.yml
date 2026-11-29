@@ -1,5 +1,5 @@
 # Docker cgroup 10002-file monorepo stress — wall-clock (ms)
-# Source: .spec/evidence/20261129162421-v1-2-0-wave2-s1-s6-baseline/receipt.json
+# Source: .spec/evidence/20261129164822-v1-2-0-final-s1-s6-zero-findings/receipt.json
 # Venue: Docker cgroup (arks version 1.2.0 vs git version 2.43.0, cgroup_mem=536870912)
 label: Operation
 labels:
@@ -12,6 +12,6 @@ labels:
   - Clone --bare
 series:
   - name: Stock Git (ms)
-    values: [3965.2, 156.2, 32.4, 37.0, 65.9, 994.0, 12.9]
+    values: [2161.3, 188.3, 25.2, 39.2, 58.8, 1072.4, 15.4]
   - name: arks (ms)
-    values: [788.0, 30.0, 114.5, 119.3, 216.4, 1094.2, 5.0]
+    values: [2749.9, 33.3, 56.6, 58.4, 53.7, 1183.3, 4.5]

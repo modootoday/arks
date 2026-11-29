@@ -261,7 +261,7 @@ pub fn handle_resolve_inline(repo: &Repository, branch: &str, id_str: &str) -> H
 
 /// Render `GET /releases` with release notes, downloadable binary assets (SHA-256), and creation form.
 pub fn render_releases(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let mut cards = String::new();
     for rel in store.releases.iter().rev() {
         let badges = format!(
@@ -477,7 +477,7 @@ pub fn handle_download_asset(repo: &Repository, id_str: &str, filename: &str) ->
 
 /// Render `GET /settings/webhooks`.
 pub fn render_webhooks(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let mut rows = String::new();
     for wh in &store.webhooks {
         rows.push_str(&format!(
@@ -649,7 +649,7 @@ fn deliver_http_webhook(url: &str, event: &str, sig_hex: &str, payload: &[u8]) -
 
 /// Render `GET /settings/branches` — Branch Protection Rules UI.
 pub fn render_branch_rules(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let mut rows = String::new();
     for r in &store.branch_rules {
         rows.push_str(&format!(
@@ -735,7 +735,7 @@ pub fn handle_delete_branch_rule(repo: &Repository, pattern: &str) -> HttpRespon
 
 /// Check if a branch is protected against deletion by a configured `BranchRule`.
 pub fn is_branch_delete_protected(repo: &Repository, branch: &str) -> bool {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     store
         .branch_rules
         .iter()
@@ -755,7 +755,7 @@ pub fn required_reviews_for_branch(store: &ForgeStore, branch: &str) -> u32 {
 
 /// Check if force-push is blocked for `branch` by any matching `BranchRule`.
 pub fn is_force_push_blocked(common_dir: &std::path::Path, branch: &str) -> bool {
-    let store = ForgeStore::load(common_dir);
+    let store = ForgeStore::load_shared(common_dir);
     store
         .branch_rules
         .iter()
@@ -834,7 +834,7 @@ pub fn pr_approval_summary(store: &ForgeStore, branch: &str) -> (usize, usize) {
 /// Dispatch an HMAC-SHA256 signed webhook event to all active webhooks subscribed to `event` (or `*`),
 /// recording each delivery in `ForgeStore`.
 pub fn dispatch_webhook_event(common_dir: &std::path::Path, event: &str, payload_json: &str) {
-    let store = ForgeStore::load(common_dir);
+    let store = ForgeStore::load_shared(common_dir);
     let targets: Vec<(u64, String, String)> = store
         .webhooks
         .iter()

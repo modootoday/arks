@@ -1207,16 +1207,23 @@ fn stage_blob_entry(
     let obj = RawObject::new(ObjectKind::Blob, payload);
     let oid = write_loose(objects_dir, format, &obj)?;
     let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec) = file_times(&meta);
+    #[cfg(unix)]
+    let (dev, ino, uid, gid) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev() as u32, meta.ino() as u32, meta.uid(), meta.gid())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino, uid, gid) = (0, 0, 0, 0);
     Ok(IndexEntry {
         ctime_sec,
         ctime_nsec,
         mtime_sec,
         mtime_nsec,
-        dev: 0,
-        ino: 0,
+        dev,
+        ino,
         mode,
-        uid: 0,
-        gid: 0,
+        uid,
+        gid,
         size,
         oid,
         flags: (rel.len().min(0x0fff)) as u16,
@@ -1724,6 +1731,9 @@ pub(crate) fn collapse_untracked_dirs(
     untracked: &[String],
     indexed: &std::collections::HashSet<String>,
 ) -> Vec<String> {
+    if untracked.is_empty() {
+        return Vec::new();
+    }
     let mut tracked_dirs: HashSet<&str> = HashSet::new();
     for p in indexed {
         let mut cut = p.len();

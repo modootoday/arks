@@ -357,7 +357,7 @@ pub fn handle_web_ui_with_actions(
 ) -> Option<HttpResponse> {
     let resp = handle_web_ui_inner(git_dir, req, allow_local_actions)?;
     if resp.content_type.starts_with("text/html") {
-        let store = store::ForgeStore::load(git_dir);
+        let store = store::ForgeStore::load_shared(git_dir);
         if let Some((user, csrf)) = auth_api::resolve_session_with_csrf(&store, req) {
             return Some(decorate_html_for_session(resp, &user, &csrf));
         }
@@ -507,7 +507,7 @@ fn handle_web_ui_inner(
         }
 
         // Enforce RBAC on all state-mutating Web UI routes when user accounts exist.
-        let store_check = store::ForgeStore::load(repo.common_dir());
+        let store_check = store::ForgeStore::load_shared(repo.common_dir());
         if let Err(denied) = auth_api::enforce_write_rbac(&store_check, req) {
             return Some(denied);
         }
@@ -792,7 +792,7 @@ fn handle_web_ui_inner(
     if path == "/login/device" {
         return Some(auth_api::render_device_approve(&repo, &ctx));
     }
-    let vis_store = store::ForgeStore::load(repo.common_dir());
+    let vis_store = store::ForgeStore::load_shared(repo.common_dir());
     if let Err(denied) = auth_api::enforce_read_visibility(&vis_store, req) {
         return Some(denied);
     }
@@ -866,21 +866,21 @@ fn handle_web_ui_inner(
         }
     }
     if path == "/admin/audit/verify" {
-        let store_check = store::ForgeStore::load(repo.common_dir());
+        let store_check = store::ForgeStore::load_shared(repo.common_dir());
         if let Err(denied) = auth_api::enforce_admin_rbac(&store_check, req) {
             return Some(denied);
         }
         return Some(admin_2fa::handle_verify_audit_chain(&repo));
     }
     if path == "/admin/audit.csv" || path == "/admin/audit.jsonl" {
-        let store_check = store::ForgeStore::load(repo.common_dir());
+        let store_check = store::ForgeStore::load_shared(repo.common_dir());
         if let Err(denied) = auth_api::enforce_admin_rbac(&store_check, req) {
             return Some(denied);
         }
         return Some(polish::export_audit_log(&repo, path.ends_with(".jsonl")));
     }
     if path == "/admin" {
-        let store_check = store::ForgeStore::load(repo.common_dir());
+        let store_check = store::ForgeStore::load_shared(repo.common_dir());
         if let Err(denied) = auth_api::enforce_admin_rbac(&store_check, req) {
             return Some(denied);
         }

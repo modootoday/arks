@@ -36,7 +36,7 @@ Selected medians from a Docker clean-room receipt (stock Git 2.39.5 vs release `
 
 *Median wall-clock ms on selected journeys (Docker clean-room measurement at tip `79fc9bf`, comparing stock Git 2.39.5 and release `arks`)*
 
-Full table, ratio honesty (**19/19** measured journeys at or under 0.8× wall-clock time; **19/19** at or under 0.5× in the sole Docker hardlink run), and evidence links: [Performance](performance/). Overload saturation, 100-agent contention, and chaos injection receipts (including open hardening findings): [Stress & resilience](resilience/). Supported vs. out-of-scope features: [Git vs arks](git-vs-arks/). Overall readiness and honest limits: [Completeness](completion/). Multi-registry installation: [Install & setup](install/).
+Full table, ratio honesty (**19/19** measured journeys at or under 0.8× wall-clock time; **19/19** at or under 0.5× in the sole Docker hardlink run), and evidence links: [Performance](performance/). Overload saturation, 100-agent contention, 10k-file monorepo, 5-minute soak, and chaos injection receipts (**6/6 suites PASS · 0 open findings**): [Stress & resilience](resilience/). Supported vs. out-of-scope features: [Git vs arks](git-vs-arks/). Overall readiness and honest limits: [Completeness](completion/). Multi-registry installation: [Install & setup](install/).
 
 
 ## Next

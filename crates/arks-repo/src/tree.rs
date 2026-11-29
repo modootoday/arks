@@ -18,6 +18,7 @@ pub fn flatten_tree(
 ) -> Result<(), RepoError> {
     let mut entries = Vec::new();
     flatten_tree_entries(repo, tree_oid, prefix, &mut entries)?;
+    out.reserve(entries.len());
     for (path, oid) in entries {
         out.insert(path, oid);
     }

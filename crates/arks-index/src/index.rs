@@ -36,7 +36,9 @@ impl Index {
             } else {
                 read_entry_v2_v3(bytes, offset, version, hash_kind)?
             };
-            prev_path = entry.path.clone();
+            if version == 4 {
+                prev_path = entry.path.clone();
+            }
             offset = next;
             entries.push(entry);
         }

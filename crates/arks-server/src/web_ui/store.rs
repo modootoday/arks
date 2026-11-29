@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PROJECT_COLUMNS: &[(&str, &str)] = &[
@@ -389,7 +390,7 @@ impl std::ops::DerefMut for ForgeStoreTx {
 impl ForgeStoreTx {
     /// Atomically persist all mutations and release the per-repository mutex.
     pub fn commit(self) -> std::io::Result<()> {
-        self.store.save_unlocked(&self.git_dir)
+        self.store.save_owned_unlocked(&self.git_dir)
     }
 }
 
@@ -561,29 +562,37 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     })
 }
 
-fn store_cache()
--> &'static std::sync::RwLock<std::collections::HashMap<PathBuf, (FileStamp, ForgeStore)>> {
+type StoreCacheMap = std::collections::HashMap<PathBuf, (FileStamp, Arc<ForgeStore>)>;
+
+fn store_cache() -> &'static std::sync::RwLock<StoreCacheMap> {
     use std::collections::HashMap;
     use std::sync::{OnceLock, RwLock};
-    static CACHE: OnceLock<RwLock<HashMap<PathBuf, (FileStamp, ForgeStore)>>> = OnceLock::new();
+    static CACHE: OnceLock<RwLock<StoreCacheMap>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 impl ForgeStore {
-    pub fn load(git_dir: &Path) -> Self {
+    /// Load a shared read-only snapshot of the forge store without deep-cloning
+    /// on cache hits. Prefer this over [`load`](Self::load) for all read handlers.
+    pub fn load_shared(git_dir: &Path) -> Arc<Self> {
         sweep_stale_temps_once(git_dir);
         let path = store_path(git_dir);
         if let Some(stamp) = file_stamp(&path) {
             let cache = store_cache().read().unwrap_or_else(|e| e.into_inner());
             if let Some((cached_stamp, cached_store)) = cache.get(&path) {
                 if *cached_stamp == stamp {
-                    return cached_store.clone();
+                    return Arc::clone(cached_store);
                 }
             }
         }
         let lock = store_mutex(git_dir);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        Self::load_unlocked(git_dir)
+        Self::load_shared_unlocked(git_dir)
+    }
+
+    #[cfg(test)]
+    pub fn load(git_dir: &Path) -> Self {
+        (*Self::load_shared(git_dir)).clone()
     }
 
     /// Acquire the per-repository mutex and load the store for an atomic transaction.
@@ -592,7 +601,7 @@ impl ForgeStore {
         let guard = store_mutex(git_dir)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let store = Self::load_unlocked(git_dir);
+        let store = (*Self::load_shared_unlocked(git_dir)).clone();
         ForgeStoreTx {
             git_dir: git_dir.to_path_buf(),
             store,
@@ -600,24 +609,24 @@ impl ForgeStore {
         }
     }
 
-    fn load_unlocked(git_dir: &Path) -> Self {
+    fn load_shared_unlocked(git_dir: &Path) -> Arc<Self> {
         let path = store_path(git_dir);
         let stamp = file_stamp(&path);
         if let Some(st) = stamp {
             let cache = store_cache().read().unwrap_or_else(|e| e.into_inner());
             if let Some((cached_stamp, cached_store)) = cache.get(&path) {
                 if *cached_stamp == st {
-                    return cached_store.clone();
+                    return Arc::clone(cached_store);
                 }
             }
         }
         let Ok(raw) = fs::read_to_string(&path) else {
-            return Self {
+            return Arc::new(Self {
                 next_id: 1,
                 next_card_id: 1,
                 next_run_id: 1,
                 ..Self::default()
-            };
+            });
         };
         let mut s: Self = serde_json::from_str(&raw).unwrap_or_default();
         if s.next_id == 0 {
@@ -629,34 +638,40 @@ impl ForgeStore {
         if s.next_run_id == 0 {
             s.next_run_id = s.workflow_runs.iter().map(|r| r.id).max().unwrap_or(0) + 1;
         }
+        let arc = Arc::new(s);
         if let Some(st) = stamp {
             let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
-            cache.insert(path, (st, s.clone()));
+            cache.insert(path, (st, Arc::clone(&arc)));
         }
-        s
+        arc
     }
 
-    fn save_unlocked(&self, git_dir: &Path) -> std::io::Result<()> {
+    fn save_owned_unlocked(self, git_dir: &Path) -> std::io::Result<()> {
         let path = store_path(git_dir);
-        let data = serde_json::to_vec_pretty(self)
+        let data = serde_json::to_vec_pretty(&self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         atomic_write_file(&path, &data)?;
         let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
         if let Some(st) = file_stamp(&path) {
-            cache.insert(path, (st, self.clone()));
+            cache.insert(path, (st, Arc::new(self)));
         } else {
             cache.remove(&path);
         }
         Ok(())
     }
 
+    #[cfg(test)]
+    fn save_unlocked(&self, git_dir: &Path) -> std::io::Result<()> {
+        self.clone().save_owned_unlocked(git_dir)
+    }
+
     /// Execute an atomic load-modify-save transaction under the per-repository mutex.
     pub fn update<R>(git_dir: &Path, f: impl FnOnce(&mut Self) -> R) -> std::io::Result<R> {
         let lock = store_mutex(git_dir);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut store = Self::load_unlocked(git_dir);
+        let mut store = (*Self::load_shared_unlocked(git_dir)).clone();
         let out = f(&mut store);
-        store.save_unlocked(git_dir)?;
+        store.save_owned_unlocked(git_dir)?;
         Ok(out)
     }
 

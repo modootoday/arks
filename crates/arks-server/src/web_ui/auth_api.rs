@@ -177,6 +177,19 @@ pub fn json_response(status: u16, value: &serde_json::Value) -> HttpResponse {
     }
 }
 
+pub fn json_serialize_response<T: serde::Serialize + ?Sized>(
+    status: u16,
+    value: &T,
+) -> HttpResponse {
+    HttpResponse {
+        status,
+        content_type: "application/json; charset=utf-8".into(),
+        body: serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec()),
+        www_authenticate: None,
+        extra_headers: vec![("X-Content-Type-Options".into(), "nosniff".into())],
+    }
+}
+
 /// Decode standard Base64 (RFC 4648) for `Authorization: Basic ...` parsing.
 fn decode_base64_basic(input: &str) -> Option<String> {
     let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
@@ -314,7 +327,7 @@ pub fn check_git_http_auth(
     req: &HttpRequest,
     is_write: bool,
 ) -> Result<(), HttpResponse> {
-    let store = ForgeStore::load(git_dir);
+    let store = ForgeStore::load_shared(git_dir);
     if is_write && store.archived {
         return Err(HttpResponse {
             status: 403,
@@ -544,7 +557,7 @@ pub fn render_login(_repo: &Repository, ctx: &RepoContext) -> HttpResponse {
 
 /// Render `GET /register`.
 pub fn render_register(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let role_note = if store.users.is_empty() {
         "First registered account automatically receives the <strong>admin</strong> role."
     } else {
@@ -780,7 +793,7 @@ fn sync_authorized_keys(git_dir: &Path, store: &ForgeStore) {
 
 /// Render `GET /settings/keys` — self-service SSH key management.
 pub fn render_ssh_keys(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let actor = resolve_actor(&store, req)
         .map(|(u, _)| u)
         .unwrap_or_else(|| "operator".into());
@@ -874,7 +887,7 @@ pub fn handle_add_ssh_key(repo: &Repository, ctx: &RepoContext, req: &HttpReques
 
 /// Render `GET /settings/tokens` — Personal Access Token management.
 pub fn render_tokens(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let actor = resolve_actor(&store, req)
         .map(|(u, _)| u)
         .unwrap_or_else(|| "operator".into());
@@ -1121,6 +1134,15 @@ pub fn handle_unified_api(
     req: &HttpRequest,
 ) -> Option<HttpResponse> {
     let path = req.path.as_str();
+    if !path.starts_with("/repos/") && !path.starts_with("/api/v1/") {
+        return None;
+    }
+
+    // Read-only GET requests must never acquire the per-repo write mutex or deep-clone ForgeStore.
+    if req.method == "GET" {
+        return handle_unified_api_get(repo, ctx, req);
+    }
+
     let mut store = ForgeStore::lock_mut(repo.common_dir());
 
     // GitHub-compatible `/repos/{owner}/{repo}/...` bridge for `arks pr` / `arks issue` / `arks release`.
@@ -1133,67 +1155,11 @@ pub fn handle_unified_api(
         let _repo_name = parts.next().unwrap_or("");
         let sub = parts.next().unwrap_or("");
         let method = req.method.as_str();
-        if store.archived && method != "GET" {
+        if store.archived {
             return Some(json_response(
                 403,
                 &serde_json::json!({"message": "Repository is archived (read-only)"}),
             ));
-        }
-        if method == "GET" && sub.is_empty() {
-            return Some(json_response(
-                200,
-                &serde_json::json!({
-                    "name": ctx.name,
-                    "description": ctx.description,
-                    "default_branch": ctx.default_branch,
-                    "private": store.visibility == "private",
-                    "archived": store.archived,
-                }),
-            ));
-        }
-        if method == "GET" && sub == "issues" {
-            let items: Vec<serde_json::Value> = store
-                .issues
-                .iter()
-                .map(|i| {
-                    serde_json::json!({
-                        "number": i.id,
-                        "id": i.id,
-                        "title": i.title,
-                        "body": i.body,
-                        "state": i.state,
-                        "user": { "login": i.author },
-                        "labels": i.labels.iter().map(|l| serde_json::json!({"name": l})).collect::<Vec<_>>(),
-                        "html_url": format!("/issues/{}", i.id),
-                    })
-                })
-                .collect();
-            return Some(json_response(200, &serde_json::Value::Array(items)));
-        }
-        if method == "GET" {
-            if let Some(id_str) = sub.strip_prefix("issues/") {
-                if let Ok(id) = id_str.parse::<u64>() {
-                    if let Some(i) = store.issues.iter().find(|i| i.id == id) {
-                        return Some(json_response(
-                            200,
-                            &serde_json::json!({
-                                "number": i.id,
-                                "id": i.id,
-                                "title": i.title,
-                                "body": i.body,
-                                "state": i.state,
-                                "user": { "login": i.author },
-                                "labels": i.labels.iter().map(|l| serde_json::json!({"name": l})).collect::<Vec<_>>(),
-                                "html_url": format!("/issues/{}", i.id),
-                            }),
-                        ));
-                    }
-                    return Some(json_response(
-                        404,
-                        &serde_json::json!({"message": "Not Found"}),
-                    ));
-                }
-            }
         }
         if method == "POST" && sub == "issues" {
             let actor = match enforce_write_rbac(&store, req) {
@@ -1438,66 +1404,6 @@ pub fn handle_unified_api(
                 }),
             ));
         }
-        if method == "GET" && sub == "pulls" {
-            let items: Vec<serde_json::Value> = store
-                .pull_requests
-                .iter()
-                .map(|p| {
-                    serde_json::json!({
-                        "number": p.number,
-                        "id": p.number,
-                        "title": p.title,
-                        "body": p.body,
-                        "state": p.state,
-                        "head": { "ref": p.head_branch },
-                        "base": { "ref": p.base_branch },
-                        "user": { "login": p.author },
-                        "html_url": format!("/pulls/{}", p.head_branch),
-                    })
-                })
-                .collect();
-            return Some(json_response(200, &serde_json::Value::Array(items)));
-        }
-        if method == "GET" && sub == "releases" {
-            let items: Vec<serde_json::Value> = store
-                .releases
-                .iter()
-                .map(|r| {
-                    serde_json::json!({
-                        "id": r.id,
-                        "tag_name": r.tag,
-                        "name": r.title,
-                        "body": r.notes,
-                        "author": { "login": r.author },
-                        "html_url": "/releases",
-                    })
-                })
-                .collect();
-            return Some(json_response(200, &serde_json::Value::Array(items)));
-        }
-        if method == "GET" && sub == "actions/runs" {
-            let runs: Vec<serde_json::Value> = store
-                .workflow_runs
-                .iter()
-                .map(|r| {
-                    serde_json::json!({
-                        "id": r.id,
-                        "name": r.workflow,
-                        "status": r.status,
-                        "conclusion": r.status,
-                        "created_at": r.started_at,
-                        "html_url": format!("/actions/runs/{}", r.id),
-                    })
-                })
-                .collect();
-            return Some(json_response(
-                200,
-                &serde_json::json!({
-                    "total_count": runs.len(),
-                    "workflow_runs": runs,
-                }),
-            ));
-        }
         return None;
     }
 
@@ -1507,7 +1413,7 @@ pub fn handle_unified_api(
     if let Err(denied) = enforce_read_visibility(&store, req) {
         return Some(denied);
     }
-    if store.archived && req.method != "GET" {
+    if store.archived {
         return Some(json_response(
             403,
             &serde_json::json!({"error": "repository is archived (read-only)"}),
@@ -1548,37 +1454,6 @@ pub fn handle_unified_api(
         }
     }
     match (req.method.as_str(), path) {
-        ("GET", "/api/v1/repo") => Some(json_response(
-            200,
-            &serde_json::json!({
-                "name": ctx.name,
-                "description": ctx.description,
-                "default_branch": ctx.default_branch,
-                "archived": store.archived,
-                "branches": ctx.branches.len(),
-                "tags": ctx.tags.len(),
-                "issues_count": store.issues.len(),
-                "releases_count": store.releases.len(),
-            }),
-        )),
-        ("GET", "/api/v1/leases") => {
-            let lease_dir = repo.common_dir().join("arks-leases");
-            let mut leases = Vec::new();
-            if let Ok(entries) = fs::read_dir(&lease_dir) {
-                for entry in entries.flatten() {
-                    if entry.path().is_file() {
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                        leases.push(serde_json::json!({ "name": name, "bytes": size }));
-                    }
-                }
-            }
-            Some(json_response(200, &serde_json::Value::Array(leases)))
-        }
-        ("GET", "/api/v1/issues") => Some(json_response(
-            200,
-            &serde_json::to_value(&store.issues).unwrap_or_default(),
-        )),
         ("POST", "/api/v1/issues") => {
             let actor = match enforce_write_rbac(&store, req) {
                 Ok(a) => a,
@@ -1621,19 +1496,184 @@ pub fn handle_unified_api(
             let id = store.create_issue(title.to_string(), body, author, labels, None);
             let created = store.issues.iter().find(|i| i.id == id).cloned();
             let _ = store.commit();
-            Some(json_response(
-                201,
-                &serde_json::to_value(created).unwrap_or_default(),
-            ))
+            Some(json_serialize_response(201, &created))
         }
-        ("GET", "/api/v1/pulls") => Some(json_response(
-            200,
-            &serde_json::to_value(&store.pull_requests).unwrap_or_default(),
+        _ => Some(json_response(
+            404,
+            &serde_json::json!({"error": "unknown /api/v1 endpoint"}),
         )),
-        ("GET", "/api/v1/releases") => Some(json_response(
+    }
+}
+
+/// Lock-free GET dispatch for `/repos/{owner}/{repo}/*` and `/api/v1/*` using
+/// shared cached [`Arc<ForgeStore>`](ForgeStore::load_shared).
+fn handle_unified_api_get(
+    repo: &Repository,
+    ctx: &RepoContext,
+    req: &HttpRequest,
+) -> Option<HttpResponse> {
+    let path = req.path.as_str();
+    let store = ForgeStore::load_shared(repo.common_dir());
+
+    if let Some(rest) = path.strip_prefix("/repos/") {
+        if let Err(denied) = enforce_read_visibility(&store, req) {
+            return Some(denied);
+        }
+        let mut parts = rest.splitn(3, '/');
+        let _owner = parts.next().unwrap_or("");
+        let _repo_name = parts.next().unwrap_or("");
+        let sub = parts.next().unwrap_or("");
+        if sub.is_empty() {
+            return Some(json_response(
+                200,
+                &serde_json::json!({
+                    "name": ctx.name,
+                    "description": ctx.description,
+                    "default_branch": ctx.default_branch,
+                    "private": store.visibility == "private",
+                    "archived": store.archived,
+                }),
+            ));
+        }
+        if sub == "issues" {
+            let items: Vec<serde_json::Value> = store
+                .issues
+                .iter()
+                .map(|i| {
+                    serde_json::json!({
+                        "number": i.id,
+                        "id": i.id,
+                        "title": i.title,
+                        "body": i.body,
+                        "state": i.state,
+                        "user": { "login": i.author },
+                        "labels": i.labels.iter().map(|l| serde_json::json!({"name": l})).collect::<Vec<_>>(),
+                        "html_url": format!("/issues/{}", i.id),
+                    })
+                })
+                .collect();
+            return Some(json_response(200, &serde_json::Value::Array(items)));
+        }
+        if let Some(id_str) = sub.strip_prefix("issues/") {
+            if let Ok(id) = id_str.parse::<u64>() {
+                if let Some(i) = store.issues.iter().find(|i| i.id == id) {
+                    return Some(json_response(
+                        200,
+                        &serde_json::json!({
+                            "number": i.id,
+                            "id": i.id,
+                            "title": i.title,
+                            "body": i.body,
+                            "state": i.state,
+                            "user": { "login": i.author },
+                            "labels": i.labels.iter().map(|l| serde_json::json!({"name": l})).collect::<Vec<_>>(),
+                            "html_url": format!("/issues/{}", i.id),
+                        }),
+                    ));
+                }
+                return Some(json_response(
+                    404,
+                    &serde_json::json!({"message": "Not Found"}),
+                ));
+            }
+        }
+        if sub == "pulls" {
+            let items: Vec<serde_json::Value> = store
+                .pull_requests
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "number": p.number,
+                        "id": p.number,
+                        "title": p.title,
+                        "body": p.body,
+                        "state": p.state,
+                        "head": { "ref": p.head_branch },
+                        "base": { "ref": p.base_branch },
+                        "user": { "login": p.author },
+                        "html_url": format!("/pulls/{}", p.head_branch),
+                    })
+                })
+                .collect();
+            return Some(json_response(200, &serde_json::Value::Array(items)));
+        }
+        if sub == "releases" {
+            let items: Vec<serde_json::Value> = store
+                .releases
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "id": r.id,
+                        "tag_name": r.tag,
+                        "name": r.title,
+                        "body": r.notes,
+                        "author": { "login": r.author },
+                        "html_url": "/releases",
+                    })
+                })
+                .collect();
+            return Some(json_response(200, &serde_json::Value::Array(items)));
+        }
+        if sub == "actions/runs" {
+            let runs: Vec<serde_json::Value> = store
+                .workflow_runs
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "id": r.id,
+                        "name": r.workflow,
+                        "status": r.status,
+                        "conclusion": r.status,
+                        "created_at": r.started_at,
+                        "html_url": format!("/actions/runs/{}", r.id),
+                    })
+                })
+                .collect();
+            return Some(json_response(
+                200,
+                &serde_json::json!({
+                    "total_count": runs.len(),
+                    "workflow_runs": runs,
+                }),
+            ));
+        }
+        return None;
+    }
+
+    if let Err(denied) = enforce_read_visibility(&store, req) {
+        return Some(denied);
+    }
+    match path {
+        "/api/v1/repo" => Some(json_response(
             200,
-            &serde_json::to_value(&store.releases).unwrap_or_default(),
+            &serde_json::json!({
+                "name": ctx.name,
+                "description": ctx.description,
+                "default_branch": ctx.default_branch,
+                "archived": store.archived,
+                "branches": ctx.branches.len(),
+                "tags": ctx.tags.len(),
+                "issues_count": store.issues.len(),
+                "releases_count": store.releases.len(),
+            }),
         )),
+        "/api/v1/leases" => {
+            let lease_dir = repo.common_dir().join("arks-leases");
+            let mut leases = Vec::new();
+            if let Ok(entries) = fs::read_dir(&lease_dir) {
+                for entry in entries.flatten() {
+                    if entry.path().is_file() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        leases.push(serde_json::json!({ "name": name, "bytes": size }));
+                    }
+                }
+            }
+            Some(json_response(200, &serde_json::Value::Array(leases)))
+        }
+        "/api/v1/issues" => Some(json_serialize_response(200, &store.issues)),
+        "/api/v1/pulls" => Some(json_serialize_response(200, &store.pull_requests)),
+        "/api/v1/releases" => Some(json_serialize_response(200, &store.releases)),
         _ => Some(json_response(
             404,
             &serde_json::json!({"error": "unknown /api/v1 endpoint"}),
