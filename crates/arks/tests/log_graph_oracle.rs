@@ -232,6 +232,7 @@ fn revwalk_early_stop_pathspec_diff_blame_commit_graph_parity() {
     };
 
     run_git(&["init", "-q", "-b", "main"], b"");
+    run_git(&["config", "core.autocrlf", "false"], b"");
     let mut stream = String::from(
         "commit refs/heads/main\nmark :1\n\
          author Oracle <oracle@example.com> 1700000000 +0000\n\
