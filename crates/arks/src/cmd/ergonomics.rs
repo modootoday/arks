@@ -403,12 +403,22 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
         }
     }
 
-    let tmp = store_path.with_extension("json.migrate.tmp");
-    fs::write(
-        &tmp,
-        serde_json::to_vec_pretty(&store).map_err(|e| CliError::Msg(e.to_string()))?,
-    )?;
-    fs::rename(&tmp, &store_path)?;
+    static MIGRATE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = MIGRATE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = store_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("forge-store.json");
+    let tmp = store_path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let payload = serde_json::to_vec_pretty(&store).map_err(|e| CliError::Msg(e.to_string()))?;
+    if let Err(e) = fs::write(&tmp, payload) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = fs::rename(&tmp, &store_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     println!(
         "migrated into {}: issues={imported_issues}, releases={imported_releases}, wiki_pages={imported_wiki}",
         Path::new(&git_dir).display()

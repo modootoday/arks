@@ -178,15 +178,27 @@ pub fn write_loose(
         }
     }
     let compressed = zlib_compress_object(obj.kind, &obj.payload)?;
-    // Atomic-ish: write temp then rename when possible.
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, &compressed).map_err(|e| ObjectError::Io(e.to_string()))?;
+    // Atomic unique temp file per writer so concurrent identical-OID writes never collide.
+    static LOOSE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = LOOSE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("obj");
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, &compressed) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ObjectError::Io(e.to_string()));
+    }
     // If a concurrent writer raced us into place, treat as success and drop tmp.
     if path.is_file() {
         let _ = std::fs::remove_file(&tmp);
         return Ok(oid);
     }
-    std::fs::rename(&tmp, &path).map_err(|e| ObjectError::Io(e.to_string()))?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        if path.is_file() {
+            return Ok(oid);
+        }
+        return Err(ObjectError::Io(e.to_string()));
+    }
     Ok(oid)
 }
 
@@ -441,6 +453,38 @@ mod tests {
         let oid2 = write_loose(&objects, ObjectFormat::Sha1, &obj).unwrap();
         assert_eq!(oid1, oid2);
         assert_eq!(read_loose(&objects, &oid1).unwrap(), obj);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_loose_32_threads_identical_oid_no_race_or_tmp_leak() {
+        let (root, objects) = temp_objects();
+        let objects = std::sync::Arc::new(objects);
+        let expected = RawObject::new(
+            ObjectKind::Blob,
+            b"v1.6.0-concurrent-identical-blob-payload",
+        );
+        let expected_oid = expected.oid(ObjectFormat::Sha1).unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..32 {
+            let dir = std::sync::Arc::clone(&objects);
+            let obj = expected.clone();
+            handles.push(std::thread::spawn(move || {
+                write_loose(&dir, ObjectFormat::Sha1, &obj).unwrap()
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap(), expected_oid);
+        }
+        assert_eq!(read_loose(&objects, &expected_oid).unwrap(), expected);
+        let fanout = objects.join(&expected_oid.to_hex()[..2]);
+        let leftovers: Vec<_> = std::fs::read_dir(&fanout)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
