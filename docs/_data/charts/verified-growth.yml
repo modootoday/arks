@@ -1,0 +1,14 @@
+# Clean-room Docker CLI survey Verified progression across committed receipts.
+# Sources:
+# - 20261125033117-cli-survey-currency-q20/receipt.json (128 Verified)
+# - 20261128144000-cli-partial-promotions-11-cmds/receipt.json (139 Verified)
+# - 20261129010000-v1-0-0-zero-partial-verified (164 -> 185 Verified, 0 Partial)
+label: Milestone
+labels:
+  - v0.1.0 Survey
+  - v0.2.0 Promotions
+  - Zero-Partial (PR #174)
+  - Full 185/185 (PR #177)
+series:
+  - name: Verified CLI Commands (Docker)
+    values: [128, 139, 164, 185]

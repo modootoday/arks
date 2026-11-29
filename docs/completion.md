@@ -7,6 +7,7 @@ sections:
   - milestone
   - pillars
   - {c: chart, name: coverage, type: bar, horizontal: true, data: symmetry-pillars}
+  - {c: chart, name: growth, type: bar, data: verified-growth}
   - partial
   - non-goals
   - verify
@@ -44,6 +45,10 @@ Short public answer to "is arks ready?" without overstating coverage or inventin
 ## Three-pillar verification coverage
 
 *Clean-room Docker percentages across Git CLI options (1,852/1,852), flag corpus (4,446/4,549 identical, 0 unreasoned), CLI survey (185/185 Verified, 0 Partial, 0 Parity-candidate), `arks daemon` (37/37 Parity), and Forge client v1 (171/171 Verified).*
+
+## CLI verification progression
+
+*Receipt-backed Docker clean-room CLI survey progression from initial 128 Verified commands to 185/185 Verified (`0 Partial`).*
 
 ## Verified surface inventory
 

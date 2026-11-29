@@ -4,9 +4,9 @@
   position: relative;
   width: 100vw;
   margin-left: calc(50% - 50vw);
-  height: calc(100svh - 56px);
-  height: calc(100dvh - 56px);
-  min-height: 580px;
+  height: calc(100svh - 104px);
+  height: calc(100dvh - 104px);
+  min-height: 540px;
   max-height: 1080px;
   overflow: hidden;
   background: #060911;

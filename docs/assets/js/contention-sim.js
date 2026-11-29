@@ -63,6 +63,7 @@
   });
   controls.appendChild(workGroup);
 
+  var actionGroup = el("div", "arks-widget-group");
   var playBtn = el("button", "arks-btn", state.playing ? "Pause" : "Play");
   playBtn.type = "button";
   playBtn.addEventListener("click", function () {
@@ -70,7 +71,7 @@
     playBtn.textContent = state.playing ? "Pause" : "Play";
     if (state.playing) loop();
   });
-  controls.appendChild(playBtn);
+  actionGroup.appendChild(playBtn);
 
   var resetBtn = el("button", "arks-btn", "Reset");
   resetBtn.type = "button";
@@ -78,7 +79,8 @@
     state.tick = 0;
     draw();
   });
-  controls.appendChild(resetBtn);
+  actionGroup.appendChild(resetBtn);
+  controls.appendChild(actionGroup);
   mount.appendChild(controls);
 
   var canvas = el("canvas", "arks-sim-canvas");
@@ -101,6 +103,13 @@
     }
   }
 
+  function isDarkTheme() {
+    var explicit = document.documentElement.getAttribute("data-theme");
+    if (explicit === "dark") return true;
+    if (explicit === "light") return false;
+    return !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  }
+
   function draw() {
     var dpr = window.devicePixelRatio || 1;
     var rect = canvas.getBoundingClientRect();
@@ -113,7 +122,7 @@
     var ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    var dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    var dark = isDarkTheme();
     var bg = dark ? "#0d1117" : "#ffffff";
     var fg = dark ? "#e6edf3" : "#1f2328";
     var muted = dark ? "#8b949e" : "#59636e";
@@ -149,7 +158,6 @@
       var y = topY + i * rowH;
       var barH = Math.max(8, rowH - 7);
 
-      // Left: Stock Git serialized queue
       ctx.fillStyle = trackBg;
       ctx.fillRect(padX, y, colW, barH);
       var slotStart = (i / lanes) * meta.gitSerial;
@@ -165,7 +173,6 @@
         ctx.fillRect(padX + colW * slotStart, y, colW * runW, barH);
       }
 
-      // Right: arks parallel leases
       ctx.fillStyle = trackBg;
       ctx.fillRect(split + padX, y, colW, barH);
       var arksStart = (i % 2) * 0.06;
@@ -177,7 +184,6 @@
       }
     }
 
-    // Legend
     var legY = h - 10;
     ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
     ctx.fillStyle = stall;
@@ -188,15 +194,20 @@
     ctx.fillText("■ Coordinated lease + batch commit", split + padX, legY);
   }
 
-  var rafId = 0;
   function loop() {
     if (!state.playing) return;
     state.tick += 1;
     draw();
-    rafId = window.requestAnimationFrame(loop);
+    window.requestAnimationFrame(loop);
   }
 
   window.addEventListener("resize", draw);
+  if (typeof MutationObserver !== "undefined") {
+    new MutationObserver(draw).observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"]
+    });
+  }
   draw();
   if (state.playing) loop();
 })();

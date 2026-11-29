@@ -15,3 +15,11 @@
 <link rel="stylesheet" href="{{ '/assets/css/interactive-widgets.css' | relative_url }}">
 <script src="{{ '/assets/js/cli-explorer.js' | relative_url }}" defer></script>
 {%- endif -%}
+{%- if page.interactive_widget == 'serve-builder' -%}
+<link rel="stylesheet" href="{{ '/assets/css/interactive-widgets.css' | relative_url }}">
+<script src="{{ '/assets/js/serve-builder.js' | relative_url }}" defer></script>
+{%- endif -%}
+{%- if page.interactive_widget == 'install-builder' -%}
+<link rel="stylesheet" href="{{ '/assets/css/interactive-widgets.css' | relative_url }}">
+<script src="{{ '/assets/js/install-builder.js' | relative_url }}" defer></script>
+{%- endif -%}

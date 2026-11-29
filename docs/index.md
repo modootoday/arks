@@ -22,13 +22,13 @@ arks status
 
 arks keeps the **same `.git` on disk**, a **symmetric CLI**, and an adopt path of `alias git=arks` (optional `alias gh=arks`). Self-host via **`arks serve`**; forge client leaves are flat (`arks pr`, …). It is the revision layer for those environments — **not** an agent framework.
 
-[Getting started](getting-started/) [Completeness](completion/) [Self-host](self-host/) [Concurrent sessions](concurrent-sessions/) [Source](https://github.com/modootoday/arks)
+[Install & setup](install/) [Forge Web UI](forge-web-ui/) [Completeness](completion/) [Self-host](self-host/) [Concurrent sessions](concurrent-sessions/) [Source](https://github.com/modootoday/arks)
 
 ## Why try arks
 
-- **Built for contention** — Many concurrent sessions committing, checking out, merging, and moving worktrees. Product leases and claimed high-concurrency shapes target that load without abandoning Git interchange. `status:available`
-- **Same repositories** — Everyday init, add, commit, branch, fetch, and push target ordinary Git object, ref, and index formats. `status:available`
-- **Adopt by alias** — Familiar argv where claimed. Alias `git` / `gh` to `arks` (or use a PATH shim) while you evaluate. Native binary — Docker is for maintainer clean-room verification only. `status:partial`
+- **185/185 CLI Verified (0 Partial)** — Everyday Git porcelain, Reftable v1/v2, native Git LFS, `replay`, `maintenance`, and `subtree` verified in Docker against stock Git 2.39.5 with zero `git`/`gh` subprocesses. `status:available`
+- **Built for multi-session contention** — Product leases, batch-apply, worktree/ref-shard, and shared-index N-way coordination on the same filesystem `.git` directory. `status:available`
+- **Single-binary self-hosted forge** — `arks serve --root` ships Smart HTTP, in-process SSH & TLS, 171/171 verified forge client commands, and an embedded SSR Web UI with RBAC, 2FA, and audit logs. `status:available`
 
 ## Clean-room timings (sample)
 
