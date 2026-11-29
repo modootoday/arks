@@ -5,6 +5,8 @@
     - {title: Install & setup, url: /install/}
     - {title: Getting started, url: /getting-started/}
     - {title: Quickstart & migration, url: /quickstart-migration/}
+    - {title: Kinetic Mode (v2.0), url: /kinetic/}
+    - {title: From Git / jj / Sapling, url: /migrating-from-jj-sapling/}
     - {title: Workflows, url: /workflows/}
 - title: Guides
   items:
