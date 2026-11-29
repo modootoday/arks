@@ -1,0 +1,65 @@
+name: Bug Report
+description: Report a bug in arks CLI, daemon, forge client, or self-hosted server
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do not report security vulnerabilities here — use [GitHub Security Advisories](https://github.com/modootoday/arks/security/advisories/new) instead.
+        Do not paste secrets, tokens, or private keys.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands or configuration that reproduce the issue.
+      placeholder: |
+        1. arks init demo
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: arks version
+      description: Output of `arks --version`
+      placeholder: "arks version 1.0.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system & architecture
+      options:
+        - Linux (x86_64)
+        - Linux (arm64)
+        - macOS (arm64)
+        - Windows (x86_64)
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Affected surface
+      options:
+        - Git CLI (`arks` / `git` personality)
+        - Forge client (`arks pr` / `issue` / `auth` / `gh` personality)
+        - Self-hosted server (`arks serve` / Web UI / REST API / SSH / LFS)
+        - Git daemon (`arks daemon`)
+        - Installer / Packaging / Container
+        - Optional agent (`arks agent`)
+    validations:
+      required: true

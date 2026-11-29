@@ -1,0 +1,41 @@
+name: Git Compatibility Discrepancy
+description: Report a behavior, exit-code, or output mismatch between stock git and arks
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form when `arks` behaves differently from stock `git` on the same repository state.
+        Standards compatibility comes first — include the exact command and both outputs so we can add a 1:1 oracle test.
+  - type: input
+    id: versions
+    attributes:
+      label: Tool versions
+      description: Output of `arks --version` and `git --version`
+      placeholder: "arks version 1.0.0 / git version 2.39.5"
+    validations:
+      required: true
+  - type: textarea
+    id: commands
+    attributes:
+      label: Minimal reproduction script
+      description: Commands that run identically in two fresh repos (one with `git`, one with `arks`).
+    validations:
+      required: true
+  - type: textarea
+    id: git_output
+    attributes:
+      label: "Stock `git` output & exit code"
+    validations:
+      required: true
+  - type: textarea
+    id: arks_output
+    attributes:
+      label: "`arks` output & exit code"
+    validations:
+      required: true
+  - type: input
+    id: doc_ref
+    attributes:
+      label: Primary git-scm documentation link (optional)
+      placeholder: "https://git-scm.com/docs/git-status"
