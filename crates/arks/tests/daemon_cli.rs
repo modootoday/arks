@@ -131,11 +131,26 @@ fn owns_listener(pid: u32, port: u16) -> Option<bool> {
         }
     }
     let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
-    Some(
-        fds.filter_map(Result::ok)
-            .filter_map(|e| std::fs::read_link(e.path()).ok())
-            .any(|link| sockets.iter().any(|s| link.as_os_str() == s.as_str())),
-    )
+    let mut readable = 0usize;
+    let mut denied = 0usize;
+    for entry in fds.filter_map(Result::ok) {
+        match std::fs::read_link(entry.path()) {
+            Ok(link) => {
+                readable += 1;
+                if sockets.iter().any(|s| link.as_os_str() == s.as_str()) {
+                    return Some(true);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                denied += 1;
+            }
+            Err(_) => {}
+        }
+    }
+    if readable == 0 && denied > 0 {
+        return None;
+    }
+    Some(false)
 }
 
 #[cfg(not(target_os = "linux"))]
