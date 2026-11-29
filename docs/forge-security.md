@@ -27,18 +27,19 @@ sections:
 | **Password hashing** | Salted **100,000-iteration PBKDF2-HMAC-SHA256** |
 | **Session tokens** | **192-bit OS CSPRNG** session IDs with `Secure` cookie attributes under HTTPS |
 | **Two-factor auth (2FA)** | RFC 4226 / RFC 6238 **TOTP** with inline SVG QR enrollment and one-time recovery codes (supported on both single-repo and multi-repo root `/login`) |
-| **OAuth Device Flow** | Self-hosted **RFC 8628** Device Authorization Grant (`/login/device`) usable directly from `arks auth login --web` |
+| **OAuth Device Flow** | Self-hosted **RFC 8628** Device Authorization Grant (`/login/device`) usable from `arks auth login --web`; approval requires an authenticated session (`401`), valid cookie-session CSRF (`403`), and binds `approved_user` strictly to the authenticated actor to prevent impersonation |
 | **Personal Access Tokens & Basic Auth** | Unified across Smart HTTP Git, LFS, and REST API endpoints |
-| **SSH keys** | Automatically wired `authorized_keys` management for multi-repo SSH access |
+| **SSH keys** | Automatically wired `authorized_keys` management with crash-safe atomic writes for multi-repo SSH access |
 
 ## Defense-in-depth HTTP headers & CSRF
 
-- **Mandatory CSRF & Origin checks:** State-changing Web UI requests require valid `_csrf` tokens and matching `Origin` headers.
+- **Mandatory CSRF & Origin checks:** State-changing Web UI requests (including multi-repo root actions, `/admin`, and OAuth device approvals) require valid `_csrf` tokens and matching `Origin` headers.
 - **Security headers:** Central `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`, strict Content Security Policy (`script-src 'none'` on SSR HTML), HTTPS `Strict-Transport-Security` (HSTS), and `/robots.txt`.
 - **Rate and body limits:** Root `POST /login` rate limiting plus `413` (payload too large), `429` (too many requests), and `503` (overload) responses.
 
 ## Access control, visibility, and revocation
 
+- **Registration & role controls:** Lock down self-registration with `ARKS_DISABLE_REGISTRATION=1` and configure the default role for new accounts via `ARKS_DEFAULT_REGISTER_ROLE`. Repository deletion is restricted to `admin` role users.
 - **Private repository visibility (`401`):** Repositories marked `private` are hidden from unauthenticated root `/` listings and cross-repo `/search`, and return `401` across Smart HTTP, LFS, Web UI GET routes, `/repos/*`, and `/api/v1/*`.
 - **Archived repository read-only enforcement (`403`):** Archived repositories block `git-receive-pack` (both HTTP and SSH), `PUT /info/lfs/*`, REST API writes, and Web UI POST mutations (except `/settings/repo` to unarchive).
 - **Global session revocation:** Logging out via multi-repo root `POST /logout` immediately purges revoked `arks_gsess_*` sessions across all child repositories.
@@ -48,11 +49,12 @@ sections:
 - Outbound HTTP/HTTPS webhooks signed with **RFC 4231 HMAC-SHA256** (`X-Hub-Signature-256`) with SSRF protection and exponential backoff retry (clean-room verified in Docker).
 - Configured per repository via Web UI settings or REST API; never commit webhook secrets to the repository tree.
 
-## Admin audit log (`/admin`)
+## Admin audit log, durability & supply chain (`/admin`)
 
-- Strictly restricted to `admin` role users.
-- Supports **CSV** and **JSONL** audit exports with bounded retention via `ARKS_AUDIT_MAX_ENTRIES`.
-- Tamper-evident SHA-256 hash-chained audit log with live chain verification (`GET /admin/audit/verify`) and crash-consistent atomic forge state persistence (clean-room verified in Docker, [receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129010000-v1-0-0-zero-partial-verified/receipt.json)).
+- Strictly restricted to `admin` role users, with **CSV** and **JSONL** exports bounded by `ARKS_AUDIT_MAX_ENTRIES`.
+- Tamper-evident SHA-256 hash-chained audit log with live chain verification (`GET /admin/audit/verify`).
+- **Atomic durability & zero production unwraps:** All 68 Web UI write paths run through per-repo mutex `ForgeStoreTx` atomic transactions (`atomic_write_file`, Windows-safe retry) with zero production `.unwrap()` calls in `arks-server/src/web_ui/`.
+- **CVE-zero supply chain:** Verified at `0/135` OSV.dev RustSec/CVE advisories (`rustls-pki-types`, `url >= 2.5.9`), guarded by nightly OSV-Scanner and CycloneDX SBOM CI ([atomic store receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129030000-v1-2-0-atomic-store-v2/receipt.json) · [CVE-zero receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129034500-v1-3-0-cve-security-durability/receipt.json) · [OAuth device auth receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129041500-v1-4-0-oauth-device-auth-ci/receipt.json)).
 
 ## Next
 
