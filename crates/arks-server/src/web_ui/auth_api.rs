@@ -1016,15 +1016,31 @@ pub fn handle_device_approve(
     let form = parse_form_urlencoded(&req.body);
     let code = form.get("user_code").map(|s| s.trim()).unwrap_or("");
     let mut store = ForgeStore::lock_mut(repo.common_dir());
-    let user = resolve_actor(&store, req)
-        .map(|(u, _)| u)
-        .or_else(|| {
-            form.get("username")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-        })
-        .unwrap_or_else(|| "operator".into());
+    if let Err(denied) = verify_csrf_if_mutating(&store, req) {
+        return denied;
+    }
+    let user = if store.users.is_empty() {
+        form.get("username")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| "operator".into())
+    } else {
+        match resolve_actor(&store, req) {
+            Some((u, _)) => u,
+            None => {
+                return HttpResponse {
+                    status: 401,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    body:
+                        b"Authentication required: sign in at /login before authorizing a device.\n"
+                            .to_vec(),
+                    www_authenticate: Some("Basic realm=\"arks\"".into()),
+                    extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+                };
+            }
+        }
+    };
     if let Some(rec) = store
         .device_codes
         .iter_mut()

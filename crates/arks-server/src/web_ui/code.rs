@@ -991,7 +991,9 @@ fn linkify_refs(escaped: &str) -> String {
                 continue;
             }
         }
-        let ch = escaped[i..].chars().next().unwrap();
+        let Some(ch) = escaped[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }

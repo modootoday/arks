@@ -819,10 +819,11 @@ fn serve_wave3_auth_rbac_ssh_keys_oauth_device_and_unified_api() {
     );
     assert!(body_pend.contains("authorization_pending"));
 
-    let (st_app, _, _) = http_post(
+    let (st_app, _, _) = http_post_headers(
         addr,
         "/login/device",
-        &format!("user_code={user_code}&username=alice"),
+        &format!("user_code={user_code}&_csrf={alice_csrf}"),
+        &[("Cookie", &alice_cookie)],
     );
     assert_eq!(st_app, 200);
 
@@ -3009,4 +3010,142 @@ fn serve_v130_multi_repo_csrf_admin_delete_and_registration_controls() {
         st_rdr_create, 403,
         "ARKS_DEFAULT_REGISTER_ROLE=reader must assign reader role blocking POST /new-repo"
     );
+}
+
+#[test]
+fn serve_v140_device_approval_auth_csrf_and_no_impersonation() {
+    let dir = tempfile::tempdir().unwrap();
+    ok(dir.path(), &["init"]);
+    fs::write(dir.path().join("README.md"), "# Device Auth\n").unwrap();
+    ok(dir.path(), &["add", "README.md"]);
+    ok(dir.path(), &["commit", "-m", "initial"]);
+
+    let git_dir = dir.path().join(".git");
+    let (addr, stop, handle) = spawn_loopback_with_opts(
+        git_dir.clone(),
+        ServeHttpOptions {
+            pages: Some(web_ui_page_handler(git_dir.clone())),
+            ..ServeHttpOptions::default()
+        },
+    )
+    .unwrap();
+
+    // Register admin (alice) and reader (bob)
+    let (st_a, h_a, _) = http_post(addr, "/register", "username=alice&password=password123");
+    assert_eq!(st_a, 303);
+    let alice_cookie = extract_session_cookie(&h_a);
+    let alice_csrf = fetch_csrf_token(addr, &alice_cookie);
+
+    let (st_b, h_b, _) = http_post(
+        addr,
+        "/register",
+        "username=bob&password=password123&role=reader",
+    );
+    assert_eq!(st_b, 303);
+    let bob_cookie = extract_session_cookie(&h_b);
+    let bob_csrf = fetch_csrf_token(addr, &bob_cookie);
+
+    // Request device code #1
+    let (st_dc1, _, b_dc1) = http_post(addr, "/login/device/code", "");
+    assert_eq!(st_dc1, 200);
+    let dc1: serde_json::Value = serde_json::from_str(&b_dc1).unwrap();
+    let device_code_1 = dc1["device_code"].as_str().unwrap();
+    let user_code_1 = dc1["user_code"].as_str().unwrap();
+
+    // 1. Anonymous approval with forged username=alice MUST fail 401
+    let (st_anon, _, _) = http_post(
+        addr,
+        "/login/device",
+        &format!("user_code={user_code_1}&username=alice"),
+    );
+    assert_eq!(
+        st_anon, 401,
+        "unauthenticated POST /login/device must return 401"
+    );
+    let (_, _, pend_body) = http_post(
+        addr,
+        "/login/oauth/access_token",
+        &format!("device_code={device_code_1}"),
+    );
+    assert!(
+        pend_body.contains("authorization_pending"),
+        "anonymous approval must not approve device code"
+    );
+
+    // 2. Cookie-authenticated approval WITHOUT _csrf MUST fail 403
+    let (st_nocsrf, _, _) = http_post_headers(
+        addr,
+        "/login/device",
+        &format!("user_code={user_code_1}"),
+        &[("Cookie", &alice_cookie)],
+    );
+    assert_eq!(
+        st_nocsrf, 403,
+        "cookie-authenticated POST /login/device without _csrf must return 403"
+    );
+
+    // 3. Authenticated reader (bob) attempting username=alice MUST NOT impersonate alice
+    let (st_bob_app, _, _) = http_post_headers(
+        addr,
+        "/login/device",
+        &format!("user_code={user_code_1}&username=alice&_csrf={bob_csrf}"),
+        &[("Cookie", &bob_cookie)],
+    );
+    assert_eq!(st_bob_app, 200);
+    let (st_bob_tok, _, b_bob_tok) = http_post(
+        addr,
+        "/login/oauth/access_token",
+        &format!("device_code={device_code_1}"),
+    );
+    assert_eq!(st_bob_tok, 200);
+    let bob_pat = serde_json::from_str::<serde_json::Value>(&b_bob_tok).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st_bob_write, _, _) = http_post_headers(
+        addr,
+        "/api/v1/issues",
+        "title=Impersonated&body=should_fail",
+        &[("Authorization", &format!("Bearer {bob_pat}"))],
+    );
+    assert_eq!(
+        st_bob_write, 403,
+        "bob PAT minted with forged username=alice must still have bob's reader role (403)"
+    );
+
+    // 4. Authenticated admin (alice) WITH valid _csrf approves device code #2 and receives admin PAT
+    let (st_dc2, _, b_dc2) = http_post(addr, "/login/device/code", "");
+    assert_eq!(st_dc2, 200);
+    let dc2: serde_json::Value = serde_json::from_str(&b_dc2).unwrap();
+    let device_code_2 = dc2["device_code"].as_str().unwrap();
+    let user_code_2 = dc2["user_code"].as_str().unwrap();
+
+    let (st_alice_app, _, _) = http_post_headers(
+        addr,
+        "/login/device",
+        &format!("user_code={user_code_2}&_csrf={alice_csrf}"),
+        &[("Cookie", &alice_cookie)],
+    );
+    assert_eq!(st_alice_app, 200);
+    let (st_alice_tok, _, b_alice_tok) = http_post(
+        addr,
+        "/login/oauth/access_token",
+        &format!("device_code={device_code_2}"),
+    );
+    assert_eq!(st_alice_tok, 200);
+    let alice_pat =
+        serde_json::from_str::<serde_json::Value>(&b_alice_tok).unwrap()["access_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let (st_alice_write, _, _) = http_post_headers(
+        addr,
+        "/api/v1/issues",
+        "title=AliceDevicePAT&body=ok",
+        &[("Authorization", &format!("Bearer {alice_pat}"))],
+    );
+    assert_eq!(st_alice_write, 201);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
 }
