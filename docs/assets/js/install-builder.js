@@ -22,13 +22,17 @@
   var controls = el("div", "arks-widget-controls");
 
   var osGroup = el("div", "arks-widget-group");
+  osGroup.setAttribute("role", "group");
+  osGroup.setAttribute("aria-label", "Operating system");
   [
     ["linux", "Linux / macOS"],
     ["windows", "Windows"]
   ].forEach(function (p) {
-    var b = el("button", "arks-btn" + (state.os === p[0] ? " is-active" : ""), p[1]);
+    var active = state.os === p[0];
+    var b = el("button", "arks-btn" + (active ? " is-active" : ""), p[1]);
     b.type = "button";
     b.dataset.os = p[0];
+    b.setAttribute("aria-pressed", String(active));
     b.addEventListener("click", function () {
       state.os = p[0];
       syncGroup(osGroup, "os", p[0]);
@@ -39,6 +43,8 @@
   controls.appendChild(osGroup);
 
   var pkgGroup = el("div", "arks-widget-group");
+  pkgGroup.setAttribute("role", "group");
+  pkgGroup.setAttribute("aria-label", "Package manager");
   [
     ["shell", "Installer"],
     ["cargo", "Cargo"],
@@ -46,9 +52,11 @@
     ["npm", "npm"],
     ["gem", "RubyGems"]
   ].forEach(function (p) {
-    var b = el("button", "arks-btn" + (state.pkg === p[0] ? " is-active" : ""), p[1]);
+    var active = state.pkg === p[0];
+    var b = el("button", "arks-btn" + (active ? " is-active" : ""), p[1]);
     b.type = "button";
     b.dataset.pkg = p[0];
+    b.setAttribute("aria-pressed", String(active));
     b.addEventListener("click", function () {
       state.pkg = p[0];
       syncGroup(pkgGroup, "pkg", p[0]);
@@ -59,14 +67,18 @@
   controls.appendChild(pkgGroup);
 
   var adoptGroup = el("div", "arks-widget-group");
+  adoptGroup.setAttribute("role", "group");
+  adoptGroup.setAttribute("aria-label", "Adoption mode");
   [
     ["shim", "PATH shims"],
     ["alias", "Shell alias"],
     ["migrate", "Migrate remote"]
   ].forEach(function (p) {
-    var b = el("button", "arks-btn" + (state.adopt === p[0] ? " is-active" : ""), p[1]);
+    var active = state.adopt === p[0];
+    var b = el("button", "arks-btn" + (active ? " is-active" : ""), p[1]);
     b.type = "button";
     b.dataset.adopt = p[0];
+    b.setAttribute("aria-pressed", String(active));
     b.addEventListener("click", function () {
       state.adopt = p[0];
       syncGroup(adoptGroup, "adopt", p[0]);
@@ -79,8 +91,10 @@
 
   var codeWrap = el("div", "arks-code-block");
   var pre = el("pre", "arks-code-pre");
+  pre.setAttribute("aria-live", "polite");
   var copyBtn = el("button", "arks-copy-btn", "Copy");
   copyBtn.type = "button";
+  copyBtn.setAttribute("aria-label", "Copy install recipe to clipboard");
   copyBtn.addEventListener("click", function () {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(pre.textContent).then(function () {
@@ -98,7 +112,9 @@
   function syncGroup(group, key, val) {
     var btns = group.querySelectorAll("button");
     for (var i = 0; i < btns.length; i++) {
-      btns[i].classList.toggle("is-active", btns[i].dataset[key] === val);
+      var isAct = btns[i].dataset[key] === val;
+      btns[i].classList.toggle("is-active", isAct);
+      btns[i].setAttribute("aria-pressed", String(isAct));
     }
   }
 

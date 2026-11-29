@@ -6,7 +6,7 @@
   if (!mount) return;
 
   var dataUrl = mount.getAttribute("data-router-url") || "../assets/data/cli-router.json";
-  var state = { personality: "arks", cat: "all", query: "", rows: [] };
+  var state = { personality: "arks", cat: "all", query: "", selectedCmd: "", rows: [] };
 
   function el(tag, cls, text) {
     var node = document.createElement(tag);
@@ -22,10 +22,14 @@
 
   var controls = el("div", "arks-widget-controls");
   var pGroup = el("div", "arks-widget-group");
+  pGroup.setAttribute("role", "group");
+  pGroup.setAttribute("aria-label", "CLI personality");
   ["arks", "git", "gh"].forEach(function (p) {
-    var b = el("button", "arks-btn" + (p === state.personality ? " is-active" : ""), "personality: " + p);
+    var active = p === state.personality;
+    var b = el("button", "arks-btn" + (active ? " is-active" : ""), "personality: " + p);
     b.type = "button";
     b.dataset.personality = p;
+    b.setAttribute("aria-pressed", String(active));
     b.addEventListener("click", function () {
       state.personality = p;
       updateActive(pGroup, "personality", p);
@@ -36,6 +40,8 @@
   controls.appendChild(pGroup);
 
   var cGroup = el("div", "arks-widget-group");
+  cGroup.setAttribute("role", "group");
+  cGroup.setAttribute("aria-label", "Command category");
   [
     ["all", "All"],
     ["git", "Git"],
@@ -44,12 +50,15 @@
     ["ops", "Serve/Ops"],
     ["refuse", "Fail-closed"]
   ].forEach(function (pair) {
-    var b = el("button", "arks-btn" + (pair[0] === state.cat ? " is-active" : ""), pair[1]);
+    var active = pair[0] === state.cat;
+    var b = el("button", "arks-btn" + (active ? " is-active" : ""), pair[1]);
     b.type = "button";
     b.dataset.cat = pair[0];
+    b.setAttribute("aria-pressed", String(active));
     b.addEventListener("click", function () {
       state.cat = pair[0];
       state.query = "";
+      state.selectedCmd = "";
       input.value = "";
       updateActive(cGroup, "cat", pair[0]);
       renderChips();
@@ -66,20 +75,31 @@
   input.setAttribute("aria-label", "Filter arks command");
   input.addEventListener("input", function () {
     state.query = input.value.trim().toLowerCase();
+    state.selectedCmd = "";
+    renderChips();
     render();
   });
   mount.appendChild(input);
 
+  var metaLine = el("p", "arks-explorer-meta", "");
+  metaLine.setAttribute("aria-live", "polite");
+  mount.appendChild(metaLine);
+
   var chips = el("div", "arks-explorer-chips");
+  chips.setAttribute("role", "group");
+  chips.setAttribute("aria-label", "Matching commands");
   mount.appendChild(chips);
 
   var result = el("div", "arks-explorer-result", "Loading command routes...");
+  result.setAttribute("aria-live", "polite");
   mount.appendChild(result);
 
   function updateActive(group, key, val) {
     var btns = group.querySelectorAll("button");
     for (var i = 0; i < btns.length; i++) {
-      btns[i].classList.toggle("is-active", btns[i].dataset[key] === val);
+      var isAct = btns[i].dataset[key] === val;
+      btns[i].classList.toggle("is-active", isAct);
+      btns[i].setAttribute("aria-pressed", String(isAct));
     }
   }
 
@@ -95,22 +115,35 @@
     });
   }
 
+  function activeMatch(matches) {
+    if (!matches.length) return null;
+    if (state.selectedCmd) {
+      for (var i = 0; i < matches.length; i++) {
+        if (matches[i].cmd === state.selectedCmd) return matches[i];
+      }
+    }
+    return matches[0];
+  }
+
   function renderChips() {
     chips.textContent = "";
-    state.rows
-      .filter(function (r) {
-        return state.cat === "all" || r.cat === state.cat;
-      })
-      .forEach(function (row) {
-        var c = el("button", "arks-chip", row.cmd);
-        c.type = "button";
-        c.addEventListener("click", function () {
-          input.value = row.cmd;
-          state.query = row.cmd.toLowerCase();
-          render();
-        });
-        chips.appendChild(c);
+    var matches = filteredRows();
+    var current = activeMatch(matches);
+    metaLine.textContent = matches.length
+      ? "Showing " + matches.length + " matching command" + (matches.length === 1 ? "" : "s") + " — select any chip to inspect:"
+      : "0 matching commands";
+    matches.forEach(function (row) {
+      var isSel = !!(current && current.cmd === row.cmd);
+      var c = el("button", "arks-chip" + (isSel ? " is-active" : ""), row.cmd);
+      c.type = "button";
+      c.setAttribute("aria-pressed", String(isSel));
+      c.addEventListener("click", function () {
+        state.selectedCmd = row.cmd;
+        renderChips();
+        render();
       });
+      chips.appendChild(c);
+    });
   }
 
   function render() {
@@ -122,7 +155,7 @@
       return;
     }
 
-    var match = matches[0];
+    var match = activeMatch(matches);
     var accepted = match.personalities.indexOf(state.personality) !== -1;
 
     var inv = el("p", "");

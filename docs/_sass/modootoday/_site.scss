@@ -38,3 +38,29 @@ html[data-theme="dark"] img[src*="/assets/diagrams/"] {
   border-color: rgba(240, 246, 252, 0.16);
   box-shadow: 0 10px 32px rgba(0, 0, 0, 0.45);
 }
+
+// Preserve WCAG AA contrast when inline <code> appears inside CTA buttons
+a[class*="btn"] code,
+button code,
+.mt-cta a code {
+  background: transparent !important;
+  color: inherit !important;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  padding: 0.05em 0.3em;
+}
+
+// Prevent mobile table column crushing on narrow viewports
+@media (max-width: 640px) {
+  main table {
+    display: block;
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  main td code,
+  main th code {
+    white-space: nowrap;
+  }
+}
+

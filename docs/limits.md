@@ -67,7 +67,7 @@ All **19/19** measured clean-room journeys meet the ≤0.8× wall-clock target, 
 
 ### Live harnesses?
 
-May SKIP without secrets; never invent PASS. Maintainer dry-run / Environment wiring notes: [Forge scale harness](../forge-scale/).
+Live third-party forge harnesses skip when secrets are absent and never report synthetic passes. For maintainer dry-run and environment wiring notes, see [Forge scale harness](../forge-scale/).
 
 ## Performance wording
 

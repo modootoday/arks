@@ -2202,10 +2202,11 @@
     elArchStack.style.opacity = showArch ? '1' : '0';
     elArchStack.style.visibility = showArch ? 'visible' : 'hidden';
 
-    const m = Math.floor(t / 60), s = Math.floor(t % 60);
+    const ct = Math.max(0, Math.min(DURATION, Number.isFinite(t) ? t : 0));
+    const m = Math.floor(ct / 60), s = Math.floor(ct % 60);
     elTime.textContent = `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
-    elFill.style.width = `${(t / DURATION) * 100}%`;
-    syncSubtitles(t);
+    elFill.style.width = `${(ct / DURATION) * 100}%`;
+    syncSubtitles(ct);
   }
 
   // ============================================================================

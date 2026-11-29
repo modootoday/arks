@@ -244,6 +244,20 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
         if rel_path.exists() and ws_version not in read_text(rel_path):
             warnings.append(f"docs/release.md does not reference current workspace version {ws_version}")
 
+    # 12. Verify repo-internal GitHub links in README.md and docs/*.md resolve on disk
+    repo_link_re = re.compile(r"https://github\.com/modootoday/arks/(?:tree|blob)/main/([^)\s\"<>#]+)")
+    broken_repo_links = 0
+    for md_path in [ROOT / "README.md", *sorted(DOCS.glob("*.md"))]:
+        if not md_path.exists():
+            continue
+        rel_md = md_path.relative_to(ROOT).as_posix()
+        for m in repo_link_re.finditer(read_text(md_path)):
+            target_rel = m.group(1).rstrip("/")
+            if not (ROOT / target_rel).exists():
+                broken_repo_links += 1
+                errors.append(f"Broken repo-internal GitHub link in {rel_md}: {target_rel}")
+    stats["broken_repo_links"] = broken_repo_links
+
     return errors, warnings, stats
 
 

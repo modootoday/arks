@@ -617,13 +617,18 @@
 
 .arks-pill-btn:hover {
   color: #ffffff;
-  background: rgba(51, 180, 247, 0.16);
+  background: rgba(51, 180, 247, 0.2);
+}
+
+.arks-pill-btn:focus-visible {
+  outline: 2px solid #7dd3fc;
+  outline-offset: 2px;
 }
 
 .arks-pill-btn.active {
   color: #ffffff;
-  background: rgba(51, 180, 247, 0.24);
-  border-color: rgba(51, 180, 247, 0.62);
+  background: #0c4a6e;
+  border-color: #38bdf8;
   box-shadow: 0 0 14px rgba(51, 180, 247, 0.25);
 }
 

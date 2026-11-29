@@ -31,13 +31,17 @@
   var controls = el("div", "arks-widget-controls");
 
   var modeGroup = el("div", "arks-widget-group");
+  modeGroup.setAttribute("role", "group");
+  modeGroup.setAttribute("aria-label", "Repository hosting mode");
   [
     ["multi", "Multi-repo (--root)"],
     ["single", "Single repo"]
   ].forEach(function (p) {
-    var b = el("button", "arks-btn" + (state.mode === p[0] ? " is-active" : ""), p[1]);
+    var active = state.mode === p[0];
+    var b = el("button", "arks-btn" + (active ? " is-active" : ""), p[1]);
     b.type = "button";
     b.dataset.mode = p[0];
+    b.setAttribute("aria-pressed", String(active));
     b.addEventListener("click", function () {
       state.mode = p[0];
       syncGroup(modeGroup, "mode", p[0]);
@@ -48,13 +52,17 @@
   controls.appendChild(modeGroup);
 
   var portGroup = el("div", "arks-widget-group");
+  portGroup.setAttribute("role", "group");
+  portGroup.setAttribute("aria-label", "Port profile");
   [
     ["normative", "Production (443/22)"],
     ["demo", "Local demo (8080/2222)"]
   ].forEach(function (p) {
-    var b = el("button", "arks-btn" + (state.ports === p[0] ? " is-active" : ""), p[1]);
+    var active = state.ports === p[0];
+    var b = el("button", "arks-btn" + (active ? " is-active" : ""), p[1]);
     b.type = "button";
     b.dataset.ports = p[0];
+    b.setAttribute("aria-pressed", String(active));
     b.addEventListener("click", function () {
       state.ports = p[0];
       syncGroup(portGroup, "ports", p[0]);
@@ -65,14 +73,18 @@
   controls.appendChild(portGroup);
 
   var outGroup = el("div", "arks-widget-group");
+  outGroup.setAttribute("role", "group");
+  outGroup.setAttribute("aria-label", "Output format");
   [
     ["cli", "CLI"],
     ["caddy", "Caddyfile"],
     ["compose", "docker-compose"]
   ].forEach(function (p) {
-    var b = el("button", "arks-btn" + (state.output === p[0] ? " is-active" : ""), p[1]);
+    var active = state.output === p[0];
+    var b = el("button", "arks-btn" + (active ? " is-active" : ""), p[1]);
     b.type = "button";
     b.dataset.output = p[0];
+    b.setAttribute("aria-pressed", String(active));
     b.addEventListener("click", function () {
       state.output = p[0];
       syncGroup(outGroup, "output", p[0]);
@@ -107,8 +119,10 @@
 
   var codeWrap = el("div", "arks-code-block");
   var pre = el("pre", "arks-code-pre");
+  pre.setAttribute("aria-live", "polite");
   var copyBtn = el("button", "arks-copy-btn", "Copy");
   copyBtn.type = "button";
+  copyBtn.setAttribute("aria-label", "Copy serve configuration to clipboard");
   copyBtn.addEventListener("click", function () {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(pre.textContent).then(function () {
@@ -134,7 +148,9 @@
   function syncGroup(group, key, val) {
     var btns = group.querySelectorAll("button");
     for (var i = 0; i < btns.length; i++) {
-      btns[i].classList.toggle("is-active", btns[i].dataset[key] === val);
+      var isAct = btns[i].dataset[key] === val;
+      btns[i].classList.toggle("is-active", isAct);
+      btns[i].setAttribute("aria-pressed", String(isAct));
     }
   }
 
@@ -147,7 +163,11 @@
       parts.push("/srv/arks/my-repo.git");
     }
     parts.push("--listen 127.0.0.1:8080");
-    if (!state.ssh) parts.push("--no-ssh");
+    if (state.ssh) {
+      parts.push(state.ports === "normative" ? "--ssh-listen 0.0.0.0:22" : "--ssh-listen 127.0.0.1:2222");
+    } else {
+      parts.push("--no-ssh");
+    }
     if (!state.lfs) parts.push("--no-lfs");
     if (!state.webui) parts.push("--no-web-ui");
     if (state.actions) parts.push("--allow-local-actions");
@@ -157,10 +177,16 @@
   function render() {
     var cli = buildCli();
     if (state.output === "cli") {
-      pre.textContent = cli;
+      var headerNote =
+        state.ports === "normative"
+          ? "# Place Caddy/nginx TLS (443) in front of 127.0.0.1:8080\n"
+          : "# Local loopback demo (HTTP :8080, SSH :2222)\n";
+      pre.textContent = headerNote + cli;
     } else if (state.output === "caddy") {
+      var siteBlock = state.ports === "normative" ? "git.example.com" : "http://localhost:8080";
       pre.textContent =
-        "git.example.com {\n" +
+        siteBlock +
+        " {\n" +
         "  encode zstd gzip\n" +
         "  reverse_proxy 127.0.0.1:8080\n" +
         "}\n" +
@@ -177,9 +203,9 @@
           return '"' + t + '"';
         })
         .join(", ");
-      var sshPort = state.ports === "normative" ? '      - "22:2222"\n' : '      - "2222:2222"\n';
+      var sshPort = state.ports === "normative" ? '      - "22:22"\n' : '      - "2222:2222"\n';
       var envBlock = state.disableReg
-        ? '    environment:\n      - ARKS_DISABLE_REGISTRATION=1\n'
+        ? "    environment:\n      - ARKS_DISABLE_REGISTRATION=1\n"
         : "";
       pre.textContent =
         "services:\n" +
