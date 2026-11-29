@@ -213,9 +213,22 @@ fn handle_put_object(
         fs::create_dir_all(parent)?;
     }
     if !dst.is_file() {
-        let tmp = dst.with_extension("tmp");
-        fs::write(&tmp, &req.body)?;
-        fs::rename(&tmp, &dst)?;
+        static LFS_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = LFS_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("lfs");
+        let tmp = dst.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+        if let Err(e) = fs::write(&tmp, &req.body) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if dst.is_file() {
+            let _ = fs::remove_file(&tmp);
+        } else if let Err(e) = fs::rename(&tmp, &dst) {
+            let _ = fs::remove_file(&tmp);
+            if !dst.is_file() {
+                return Err(e.into());
+            }
+        }
     }
     Ok(HttpResponse {
         status: 200,
@@ -277,4 +290,62 @@ fn handle_verify(repo: &Repository, req: &HttpRequest) -> Result<HttpResponse, S
         www_authenticate: None,
         extra_headers: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lfs_put_16_threads_identical_oid_no_race_or_tmp_leak() {
+        let dir =
+            std::env::temp_dir().join(format!("arks-lfs-v160-concurrent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let git_dir = dir.join(".git");
+        fs::create_dir_all(git_dir.join("objects")).unwrap();
+        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let payload = b"v1.6.0-lfs-concurrent-identical-object-payload".to_vec();
+        let oid = hex_lower(&Sha256::digest(&payload));
+
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let gd = git_dir.clone();
+            let o = oid.clone();
+            let body = payload.clone();
+            handles.push(std::thread::spawn(move || {
+                let repo = Repository::open(&gd).unwrap();
+                let req = HttpRequest {
+                    method: "PUT".into(),
+                    path: format!("/info/lfs/objects/{o}"),
+                    query: String::new(),
+                    body,
+                    git_protocol: None,
+                    authorization: None,
+                    destination: None,
+                    lock_token: None,
+                    host: None,
+                    cookie: None,
+                    origin: None,
+                    forwarded_proto: None,
+                };
+                let resp = handle_put_object(&repo, &req, &o).unwrap();
+                assert_eq!(resp.status, 200);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let repo = Repository::open(&git_dir).unwrap();
+        let obj_path = lfs_object_path(&repo, &oid).unwrap();
+        assert_eq!(fs::read(&obj_path).unwrap(), payload);
+        let leftovers: Vec<_> = fs::read_dir(obj_path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

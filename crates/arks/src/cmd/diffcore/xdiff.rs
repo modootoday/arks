@@ -21,6 +21,7 @@
 //! gives them.
 
 use crate::cmd::bre::Bre;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Above this many lines on both sides combined, fall back to one replace.
@@ -68,8 +69,21 @@ pub struct LineOpts {
 }
 
 impl LineOpts {
+    /// Returns true when line comparison uses raw byte identity (no whitespace normalization).
+    #[inline]
+    fn is_raw_identity(&self) -> bool {
+        !self.ignore_all_space
+            && !self.ignore_space_change
+            && !self.ignore_space_at_eol
+            && !self.ignore_cr_at_eol
+    }
+
     /// Comparison key of one line (newline presence is kept).
-    fn key(&self, line: &[u8]) -> Vec<u8> {
+    /// Zero-allocation fast path when no whitespace/CR normalization flags are active.
+    fn key<'a>(&self, line: &'a [u8]) -> Cow<'a, [u8]> {
+        if self.is_raw_identity() {
+            return Cow::Borrowed(line);
+        }
         let (body, nl) = match line.strip_suffix(b"\n") {
             Some(b) => (b, true),
             None => (line, false),
@@ -87,7 +101,7 @@ impl LineOpts {
                 .collect()
         } else if self.ignore_space_change {
             let trimmed = trim_end_ws(body);
-            let mut v = Vec::with_capacity(trimmed.len());
+            let mut v = Vec::with_capacity(trimmed.len() + usize::from(nl));
             let mut in_ws = false;
             for &c in trimmed {
                 if c.is_ascii_whitespace() {
@@ -102,14 +116,19 @@ impl LineOpts {
             }
             v
         } else if self.ignore_space_at_eol {
-            trim_end_ws(body).to_vec()
+            let trimmed = trim_end_ws(body);
+            let mut v = Vec::with_capacity(trimmed.len() + usize::from(nl));
+            v.extend_from_slice(trimmed);
+            v
         } else {
-            body.to_vec()
+            let mut v = Vec::with_capacity(body.len() + usize::from(nl));
+            v.extend_from_slice(body);
+            v
         };
         if nl {
             k.push(b'\n');
         }
-        k
+        Cow::Owned(k)
     }
 }
 
@@ -142,33 +161,61 @@ pub fn diff_lines(a: &[&[u8]], b: &[&[u8]], o: &LineOpts) -> Vec<Op> {
         s.extend(std::iter::repeat_n(Op::Ins, b.len()));
         return s;
     }
-    let mut ids: HashMap<Vec<u8>, u32> = HashMap::new();
-    let mut intern = |l: &[u8]| -> u32 {
+    // Trim byte-identical common prefix and suffix before hashing/interning.
+    let mut pre = 0usize;
+    while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
+        pre += 1;
+    }
+    let mut suf = 0usize;
+    while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf]
+    {
+        suf += 1;
+    }
+    let (ra, rb) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
+    if ra.is_empty() || rb.is_empty() {
+        let mut ops = Vec::with_capacity(pre + ra.len() + rb.len() + suf);
+        ops.extend(std::iter::repeat_n(Op::Eq, pre));
+        ops.extend(std::iter::repeat_n(Op::Del, ra.len()));
+        ops.extend(std::iter::repeat_n(Op::Ins, rb.len()));
+        ops.extend(std::iter::repeat_n(Op::Eq, suf));
+        return ops;
+    }
+    let mut ids: HashMap<Cow<'_, [u8]>, u32> = HashMap::with_capacity(ra.len().max(rb.len()));
+    let mut ai = Vec::with_capacity(ra.len());
+    for &l in ra {
         let k = o.key(l);
         let n = ids.len() as u32;
-        *ids.entry(k).or_insert(n)
-    };
-    let ai: Vec<u32> = a.iter().map(|l| intern(l)).collect();
-    let bi: Vec<u32> = b.iter().map(|l| intern(l)).collect();
-    let mut ops = Vec::with_capacity(a.len() + b.len());
+        ai.push(*ids.entry(k).or_insert(n));
+    }
+    let mut bi = Vec::with_capacity(rb.len());
+    for &l in rb {
+        let k = o.key(l);
+        let n = ids.len() as u32;
+        bi.push(*ids.entry(k).or_insert(n));
+    }
+    let mut inner = Vec::with_capacity(ra.len() + rb.len());
     match o.algo {
         Algo::Myers | Algo::Minimal if o.anchors.is_empty() => {
-            ops = myers(&ai, &bi);
+            inner = myers(&ai, &bi);
         }
-        Algo::Histogram if o.anchors.is_empty() => histogram(&ai, &bi, &mut ops),
+        Algo::Histogram if o.anchors.is_empty() => histogram(&ai, &bi, &mut inner),
         _ => {
-            let anchored: Vec<bool> = a
+            let anchored: Vec<bool> = ra
                 .iter()
                 .map(|l| o.anchors.iter().any(|t| l.starts_with(t.as_bytes())))
                 .collect();
-            patience(&ai, &bi, &anchored, &mut ops)
+            patience(&ai, &bi, &anchored, &mut inner)
         }
     }
+    let mut ops = Vec::with_capacity(pre + inner.len() + suf);
+    ops.extend(std::iter::repeat_n(Op::Eq, pre));
+    ops.extend(inner);
+    ops.extend(std::iter::repeat_n(Op::Eq, suf));
     normalize_runs(&mut ops);
     ops
 }
 
-/// Myers' greedy shortest edit script with trace backtracking.
+/// Myers' greedy shortest edit script with compact O(D^2) trace backtracking.
 fn myers(a: &[u32], b: &[u32]) -> Vec<Op> {
     // Common prefix / suffix are trivially equal.
     let mut pre = 0;
@@ -181,21 +228,26 @@ fn myers(a: &[u32], b: &[u32]) -> Vec<Op> {
         suf += 1;
     }
     let (a, b) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
-    let mut ops = vec![Op::Eq; pre];
+    let mut ops = Vec::with_capacity(pre + a.len() + b.len() + suf);
+    ops.extend(std::iter::repeat_n(Op::Eq, pre));
     let n = a.len() as isize;
     let m = b.len() as isize;
-    let max = (n + m) as usize;
-    let off = max as isize + 1;
-    let mut v = vec![0isize; 2 * max + 3];
-    let mut trace: Vec<Vec<isize>> = Vec::new();
     if n == 0 || m == 0 {
         ops.extend(std::iter::repeat_n(Op::Del, a.len()));
         ops.extend(std::iter::repeat_n(Op::Ins, b.len()));
         ops.extend(std::iter::repeat_n(Op::Eq, suf));
         return ops;
     }
+    let max = (n + m) as usize;
+    let off = max as isize + 1;
+    let mut v = vec![0isize; 2 * max + 3];
+    // Compact trace: at step d, store only v[(off - d)..=(off + d)] (length 2*d + 1).
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+    let mut final_d = 0isize;
     'outer: for d in 0..=max as isize {
-        trace.push(v.clone());
+        let lo = (off - d) as usize;
+        let hi = (off + d) as usize;
+        trace.push(v[lo..=hi].to_vec());
         let mut k = -d;
         while k <= d {
             let idx = (k + off) as usize;
@@ -211,24 +263,23 @@ fn myers(a: &[u32], b: &[u32]) -> Vec<Op> {
             }
             v[idx] = x;
             if x >= n && y >= m {
-                trace.push(v.clone());
+                final_d = d;
                 break 'outer;
             }
             k += 2;
         }
     }
-    let mut rev = Vec::with_capacity(max);
+    let mut rev = Vec::with_capacity(a.len() + b.len());
     let (mut x, mut y) = (n, m);
-    for d in (1..trace.len() as isize - 1).rev() {
-        let v = &trace[d as usize];
+    for d in (1..=final_d).rev() {
+        let vt = &trace[d as usize];
         let k = x - y;
-        let prev_k = if k == -d || (k != d && v[(k - 1 + off) as usize] < v[(k + 1 + off) as usize])
-        {
+        let prev_k = if k == -d || (k != d && vt[(k - 1 + d) as usize] < vt[(k + 1 + d) as usize]) {
             k + 1
         } else {
             k - 1
         };
-        let prev_x = v[(prev_k + off) as usize];
+        let prev_x = vt[(prev_k + d) as usize];
         let prev_y = prev_x - prev_k;
         while x > prev_x && y > prev_y {
             rev.push(Op::Eq);

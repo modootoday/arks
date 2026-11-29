@@ -170,11 +170,13 @@ pub fn serve_http_with_opts(
         });
         match listener.accept() {
             Ok((stream, _)) => {
-                let dir = git_dir.clone();
-                let opts = opts.clone();
-                thread::spawn(move || {
-                    let _ = handle_connection(stream, &dir, &opts);
-                });
+                if let Some(stream) = accept_or_fast_reject_503(stream) {
+                    let dir = git_dir.clone();
+                    let opts = opts.clone();
+                    thread::spawn(move || {
+                        let _ = handle_connection(stream, &dir, &opts);
+                    });
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(std::time::Duration::from_millis(1));
@@ -184,11 +186,13 @@ pub fn serve_http_with_opts(
         for (old_listener, _, _) in &draining {
             match old_listener.accept() {
                 Ok((stream, _)) => {
-                    let dir = git_dir.clone();
-                    let opts = opts.clone();
-                    thread::spawn(move || {
-                        let _ = handle_connection(stream, &dir, &opts);
-                    });
+                    if let Some(stream) = accept_or_fast_reject_503(stream) {
+                        let dir = git_dir.clone();
+                        let opts = opts.clone();
+                        thread::spawn(move || {
+                            let _ = handle_connection(stream, &dir, &opts);
+                        });
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(e) => eprintln!("arks serve-http: draining listener accept error: {e}"),
@@ -225,11 +229,13 @@ pub fn spawn_loopback_with_opts(
         while !stop2.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let dir = git_dir.clone();
-                    let opts = opts.clone();
-                    thread::spawn(move || {
-                        let _ = handle_connection(stream, &dir, &opts);
-                    });
+                    if let Some(stream) = accept_or_fast_reject_503(stream) {
+                        let dir = git_dir.clone();
+                        let opts = opts.clone();
+                        thread::spawn(move || {
+                            let _ = handle_connection(stream, &dir, &opts);
+                        });
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(std::time::Duration::from_millis(1));
@@ -242,9 +248,46 @@ pub fn spawn_loopback_with_opts(
     Ok((addr, stop, handle))
 }
 
+/// Fast-reject excess connections before spawning a worker thread when the concurrency cap is hit.
+fn accept_or_fast_reject_503(mut stream: TcpStream) -> Option<TcpStream> {
+    if active_http_connections() >= max_http_concurrency() {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let resp = HttpResponse {
+            status: 503,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: b"Service Unavailable: max concurrent connections reached\n".to_vec(),
+            www_authenticate: None,
+            extra_headers: vec![("Retry-After".into(), "1".into())],
+        };
+        let _ = write_http_response(&mut stream, &resp);
+        return None;
+    }
+    Some(stream)
+}
+
 /// Scheme label for listen banners (`http` or `https`).
 pub fn serve_http_scheme(opts: &ServeHttpOptions) -> &'static str {
     if opts.tls.is_some() { "https" } else { "http" }
+}
+
+const MAX_KEEP_ALIVE_REQUESTS: usize = 64;
+const KEEP_ALIVE_IDLE_SECS: u64 = 5;
+
+trait HttpStream: Read + Write {
+    fn set_stream_read_timeout(&mut self, timeout: Duration);
+}
+
+impl HttpStream for TcpStream {
+    fn set_stream_read_timeout(&mut self, timeout: Duration) {
+        let _ = self.set_read_timeout(Some(timeout));
+    }
+}
+
+impl HttpStream for rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
+    fn set_stream_read_timeout(&mut self, timeout: Duration) {
+        let _ = self.sock.set_read_timeout(Some(timeout));
+    }
 }
 
 fn handle_connection(
@@ -253,7 +296,6 @@ fn handle_connection(
     opts: &ServeHttpOptions,
 ) -> Result<(), ServerError> {
     let _ = SERVER_START.get_or_init(Instant::now);
-    HTTP_REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed);
     let prev = HTTP_ACTIVE_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
     let _guard = ActiveConnGuard;
     if prev >= max_http_concurrency() {
@@ -286,311 +328,406 @@ fn handle_connection(
     }
 }
 
-fn handle_connection_io<S: Read + Write>(
+fn handle_connection_io<S: HttpStream>(
     stream: &mut S,
     git_dir: &Path,
     opts: &ServeHttpOptions,
 ) -> Result<(), ServerError> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 8192];
-    let mut header_end = None;
-    // Read headers in O(N) by scanning only newly arrived bytes (plus 3-byte overlap).
-    loop {
-        let prev_len = buf.len();
-        let n = stream.read(&mut tmp)?;
-        if n == 0 {
-            break;
+    for req_idx in 0..MAX_KEEP_ALIVE_REQUESTS {
+        if req_idx > 0 {
+            stream.set_stream_read_timeout(Duration::from_secs(KEEP_ALIVE_IDLE_SECS));
         }
-        buf.extend_from_slice(&tmp[..n]);
-        let search_from = prev_len.saturating_sub(3);
-        if let Some(rel) = buf[search_from..].windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = Some(search_from + rel);
-            break;
-        }
-        if buf.len() > 1024 * 1024 {
-            return Err(ServerError::Protocol("headers too large".into()));
-        }
-    }
-    let header_end =
-        header_end.ok_or_else(|| ServerError::Protocol("incomplete headers".into()))?;
-    let header_bytes = &buf[..header_end];
-    let header_text = std::str::from_utf8(header_bytes)
-        .map_err(|_| ServerError::Protocol("headers not utf-8".into()))?;
-    let mut lines = header_text.split("\r\n");
-    let request_line = lines
-        .next()
-        .ok_or_else(|| ServerError::Protocol("missing request line".into()))?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or_else(|| ServerError::Protocol("bad request line".into()))?
-        .to_string();
-    let target = parts
-        .next()
-        .ok_or_else(|| ServerError::Protocol("bad request line".into()))?;
-    let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (target.to_string(), String::new()),
-    };
-    let mut content_length = 0usize;
-    let mut expect_continue = false;
-    let mut content_encoding = String::new();
-    let mut git_protocol = None;
-    let mut authorization = None;
-    let mut destination = None;
-    let mut lock_token = None;
-    let mut host = None;
-    let mut cookie = None;
-    let mut origin = None;
-    let mut forwarded_proto = None;
-    for line in lines {
-        let lower = line.to_ascii_lowercase();
-        if let Some(v) = lower.strip_prefix("content-length:") {
-            content_length = v.trim().parse().unwrap_or(0);
-        }
-        if lower.starts_with("host:") {
-            if let Some((_, v)) = line.split_once(':') {
-                host = Some(v.trim().to_string());
+        let mut header_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+        // Read headers in O(N) by scanning only newly arrived bytes (plus 3-byte overlap).
+        while header_end.is_none() {
+            let prev_len = buf.len();
+            match stream.read(&mut tmp) {
+                Ok(0) => {
+                    if req_idx > 0 && buf.is_empty() {
+                        return Ok(());
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    if req_idx > 0 && prev_len == 0 {
+                        stream.set_stream_read_timeout(Duration::from_secs(30));
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    let search_from = prev_len.saturating_sub(3);
+                    if let Some(rel) = buf[search_from..].windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(search_from + rel);
+                        break;
+                    }
+                    if buf.len() > 1024 * 1024 {
+                        return Err(ServerError::Protocol("headers too large".into()));
+                    }
+                }
+                Err(e)
+                    if req_idx > 0
+                        && buf.is_empty()
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::UnexpectedEof
+                        ) =>
+                {
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
             }
         }
-        if lower.starts_with("cookie:") {
-            if let Some((_, v)) = line.split_once(':') {
-                cookie = Some(v.trim().to_string());
+        let Some(header_end) = header_end else {
+            if req_idx > 0 && buf.is_empty() {
+                return Ok(());
             }
-        }
-        if lower.starts_with("origin:") {
-            if let Some((_, v)) = line.split_once(':') {
-                origin = Some(v.trim().to_string());
+            return Err(ServerError::Protocol("incomplete headers".into()));
+        };
+        HTTP_REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed);
+        let header_bytes = &buf[..header_end];
+        let header_text = std::str::from_utf8(header_bytes)
+            .map_err(|_| ServerError::Protocol("headers not utf-8".into()))?;
+        let mut lines = header_text.split("\r\n");
+        let request_line = lines
+            .next()
+            .ok_or_else(|| ServerError::Protocol("missing request line".into()))?;
+        let mut parts = request_line.split_whitespace();
+        let method = parts
+            .next()
+            .ok_or_else(|| ServerError::Protocol("bad request line".into()))?
+            .to_string();
+        let target = parts
+            .next()
+            .ok_or_else(|| ServerError::Protocol("bad request line".into()))?;
+        let http_version = parts.next().unwrap_or("HTTP/1.1");
+        let (path, query) = match target.split_once('?') {
+            Some((p, q)) => (p.to_string(), q.to_string()),
+            None => (target.to_string(), String::new()),
+        };
+        let mut content_length = 0usize;
+        let mut expect_continue = false;
+        let mut content_encoding = String::new();
+        let mut connection_close = false;
+        let mut connection_keep_alive = false;
+        let mut git_protocol = None;
+        let mut authorization = None;
+        let mut destination = None;
+        let mut lock_token = None;
+        let mut host = None;
+        let mut cookie = None;
+        let mut origin = None;
+        let mut forwarded_proto = None;
+        for line in lines {
+            let lower = line.to_ascii_lowercase();
+            if let Some(v) = lower.strip_prefix("content-length:") {
+                content_length = v.trim().parse().unwrap_or(0);
             }
-        }
-        if lower.starts_with("x-forwarded-proto:") {
-            if let Some((_, v)) = line.split_once(':') {
-                forwarded_proto = Some(v.trim().to_string());
+            if let Some(v) = lower.strip_prefix("connection:") {
+                if v.contains("close") {
+                    connection_close = true;
+                }
+                if v.contains("keep-alive") {
+                    connection_keep_alive = true;
+                }
             }
-        }
-        if lower.starts_with("expect:") && lower.contains("100-continue") {
-            // git/curl POST often waits for 100 before sending the pack body
-            // (gitprotocol-http / HTTP/1.1). Without this, clients see empty replies.
-            expect_continue = true;
-        }
-        if let Some(v) = lower.strip_prefix("content-encoding:") {
-            content_encoding = v.trim().to_string();
-        }
-        // gitprotocol-v2: clients send `Git-Protocol: version=2`.
-        if lower.starts_with("git-protocol:") {
-            if let Some((_, v)) = line.split_once(':') {
-                git_protocol = Some(v.trim().to_string());
+            if lower.starts_with("host:") {
+                if let Some((_, v)) = line.split_once(':') {
+                    host = Some(v.trim().to_string());
+                }
             }
-        }
-        if lower.starts_with("authorization:") {
-            if let Some((_, v)) = line.split_once(':') {
-                authorization = Some(v.trim().to_string());
+            if lower.starts_with("cookie:") {
+                if let Some((_, v)) = line.split_once(':') {
+                    cookie = Some(v.trim().to_string());
+                }
             }
-        }
-        // WebDAV (RFC 4918) — dumb HTTP push (git-http-push).
-        if lower.starts_with("destination:") {
-            if let Some((_, v)) = line.split_once(':') {
-                destination = Some(v.trim().to_string());
+            if lower.starts_with("origin:") {
+                if let Some((_, v)) = line.split_once(':') {
+                    origin = Some(v.trim().to_string());
+                }
             }
-        }
-        if lower.starts_with("lock-token:") {
-            if let Some((_, v)) = line.split_once(':') {
-                lock_token = Some(v.trim().to_string());
+            if lower.starts_with("x-forwarded-proto:") {
+                if let Some((_, v)) = line.split_once(':') {
+                    forwarded_proto = Some(v.trim().to_string());
+                }
             }
-        }
-        if lower.starts_with("if:") && lock_token.is_none() {
-            // git-http-push sends `If: (<opaquelocktoken:…>)` with the lock.
-            if let Some((_, v)) = line.split_once(':') {
-                let v = v.trim();
-                if let Some(start) = v.find("opaquelocktoken:") {
-                    let rest = &v[start..];
-                    let end = rest
-                        .find(|c: char| c == ')' || c == '>' || c.is_whitespace())
-                        .unwrap_or(rest.len());
-                    lock_token = Some(rest[..end].to_string());
+            if lower.starts_with("expect:") && lower.contains("100-continue") {
+                // git/curl POST often waits for 100 before sending the pack body
+                // (gitprotocol-http / HTTP/1.1). Without this, clients see empty replies.
+                expect_continue = true;
+            }
+            if let Some(v) = lower.strip_prefix("content-encoding:") {
+                content_encoding = v.trim().to_string();
+            }
+            // gitprotocol-v2: clients send `Git-Protocol: version=2`.
+            if lower.starts_with("git-protocol:") {
+                if let Some((_, v)) = line.split_once(':') {
+                    git_protocol = Some(v.trim().to_string());
+                }
+            }
+            if lower.starts_with("authorization:") {
+                if let Some((_, v)) = line.split_once(':') {
+                    authorization = Some(v.trim().to_string());
+                }
+            }
+            // WebDAV (RFC 4918) — dumb HTTP push (git-http-push).
+            if lower.starts_with("destination:") {
+                if let Some((_, v)) = line.split_once(':') {
+                    destination = Some(v.trim().to_string());
+                }
+            }
+            if lower.starts_with("lock-token:") {
+                if let Some((_, v)) = line.split_once(':') {
+                    lock_token = Some(v.trim().to_string());
+                }
+            }
+            if lower.starts_with("if:") && lock_token.is_none() {
+                // git-http-push sends `If: (<opaquelocktoken:…>)` with the lock.
+                if let Some((_, v)) = line.split_once(':') {
+                    let v = v.trim();
+                    if let Some(start) = v.find("opaquelocktoken:") {
+                        let rest = &v[start..];
+                        let end = rest
+                            .find(|c: char| c == ')' || c == '>' || c.is_whitespace())
+                            .unwrap_or(rest.len());
+                        lock_token = Some(rest[..end].to_string());
+                    }
                 }
             }
         }
-    }
-    if path == "/healthz" || path == "/readyz" {
-        let body = b"{\"status\":\"ok\"}\n";
-        let resp = HttpResponse {
-            status: 200,
-            content_type: "application/json; charset=utf-8".into(),
-            body: body.to_vec(),
-            www_authenticate: None,
-            extra_headers: vec![("Cache-Control".into(), "no-store".into())],
+        let want_keep_alive = if http_version.eq_ignore_ascii_case("HTTP/1.0") {
+            connection_keep_alive && !connection_close
+        } else {
+            !connection_close
         };
-        return write_http_response(stream, &resp);
-    }
-    if path == "/metrics" {
-        let total = HTTP_REQUESTS_TOTAL.load(Ordering::Relaxed);
-        let active = HTTP_ACTIVE_CONNECTIONS.load(Ordering::Relaxed);
-        let uptime = SERVER_START.get_or_init(Instant::now).elapsed().as_secs();
-        let metrics = format!(
-            "# HELP arks_http_requests_total Total HTTP requests handled by arks serve.\n\
-             # TYPE arks_http_requests_total counter\n\
-             arks_http_requests_total {total}\n\
-             # HELP arks_http_active_connections Currently active HTTP worker connections.\n\
-             # TYPE arks_http_active_connections gauge\n\
-             arks_http_active_connections {active}\n\
-             # HELP arks_uptime_seconds Server process uptime in seconds.\n\
-             # TYPE arks_uptime_seconds gauge\n\
-             arks_uptime_seconds {uptime}\n"
-        );
-        let resp = HttpResponse {
-            status: 200,
-            content_type: "text/plain; version=0.0.4; charset=utf-8".into(),
-            body: metrics.into_bytes(),
-            www_authenticate: None,
-            extra_headers: vec![("Cache-Control".into(), "no-store".into())],
-        };
-        return write_http_response(stream, &resp);
-    }
-    let max_body = max_http_body_bytes();
-    if content_length > max_body {
-        let resp = HttpResponse {
-            status: 413,
-            content_type: "text/plain; charset=utf-8".into(),
-            body: format!("Payload Too Large (max {max_body} bytes)\n").into_bytes(),
-            www_authenticate: None,
-            extra_headers: Vec::new(),
-        };
-        return write_http_response(stream, &resp);
-    }
-    if expect_continue && content_length > 0 {
-        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
-        stream.flush()?;
-    }
-    let mut body = buf[header_end + 4..].to_vec();
-    while body.len() < content_length {
-        let n = stream.read(&mut tmp)?;
-        if n == 0 {
-            break;
-        }
-        body.extend_from_slice(&tmp[..n]);
-    }
-    body.truncate(content_length);
-    // Stock git/curl may gzip the upload-pack / receive-pack POST once the prior
-    // advertisement is large (observed ~32+ refs). Accept Content-Encoding: gzip
-    // and gzip magic even if the header is omitted — except for raw binary LFS PUTs!
-    let is_lfs = crate::lfs::is_lfs_path(&path);
-    let gzip_magic = !is_lfs && body.len() >= 2 && body[0] == 0x1f && body[1] == 0x8b;
-    if content_encoding.contains("gzip") || gzip_magic {
-        use flate2::read::GzDecoder;
-        use std::io::Read as _;
-        let mut decoder = GzDecoder::new(body.as_slice());
-        let mut decoded = Vec::new();
-        decoder
-            .read_to_end(&mut decoded)
-            .map_err(|e| ServerError::Protocol(format!("gzip body: {e}")))?;
-        body = decoded;
-    }
-
-    let mut req = HttpRequest {
-        method,
-        path: path.clone(),
-        query: query.clone(),
-        body,
-        git_protocol,
-        authorization,
-        destination,
-        lock_token,
-        host,
-        cookie,
-        origin,
-        forwarded_proto: forwarded_proto.or_else(|| {
-            if opts.tls.is_some() {
-                Some("https".into())
-            } else {
-                None
-            }
-        }),
-    };
-    let resp = if opts.multi_repo_root {
-        match opts.pages.as_ref().and_then(|p| p(&req)) {
-            Some(r) => r,
-            None => HttpResponse {
-                status: 404,
-                content_type: "text/plain; charset=utf-8".into(),
-                body: b"repository or path not found\n".to_vec(),
-                www_authenticate: None,
-                extra_headers: Vec::new(),
-            },
-        }
-    } else {
-        let mut repo = Repository::open(git_dir).map_err(|e| ServerError::Msg(e.to_string()))?;
-        // dumb_only: strip service= so discovery uses dumb info/refs (smart clients fall back).
-        if opts.dumb_only && (req.path.ends_with("info/refs") || req.path.ends_with("/info/refs")) {
-            req.query = String::new();
-        }
-        let is_git_rpc = req.path.contains("/git-upload-pack")
-            || req.path.contains("/git-receive-pack")
-            || req.path.contains("/info/refs");
-        let page = match &opts.pages {
-            Some(pages)
-                if matches!(req.method.as_str(), "GET" | "POST" | "PATCH" | "DELETE")
-                    && !is_lfs
-                    && !is_git_rpc =>
-            {
-                pages(&req)
-            }
-            _ => None,
-        };
-        let scheme = serve_http_scheme(opts);
-        let is_git_write = req.path.contains("/git-receive-pack")
-            || (req.path.contains("/info/refs") && req.query.contains("git-receive-pack"))
-            || (req.path.contains("/info/lfs/") && req.method == "PUT");
-        let auth_denied = if page.is_none() && opts.basic_auth.is_none() {
-            crate::web_ui::check_git_http_auth(git_dir, &req, is_git_write).err()
+        let keep_alive_rem = if want_keep_alive && req_idx + 1 < MAX_KEEP_ALIVE_REQUESTS {
+            Some(MAX_KEEP_ALIVE_REQUESTS - req_idx - 1)
         } else {
             None
         };
-        match page.or(auth_denied).map(Ok).unwrap_or_else(|| {
-            handle_smart_http_auth_opts(
-                &mut repo,
-                &req,
-                opts.basic_auth.as_ref(),
-                !opts.disable_lfs,
-                scheme,
-            )
-        }) {
-            Ok(r) => r,
-            Err(e) => {
-                // Fail closed with an HTTP error body (never silent empty close).
-                let msg = e.to_string();
-                let hex: String = req
-                    .body
-                    .iter()
-                    .take(32)
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                eprintln!(
-                    "arks serve-http error path={path} query={query} body_len={} hex32=[{hex}] : {msg}",
-                    req.body.len()
-                );
-                HttpResponse {
-                    status: 500,
-                    content_type: "text/plain".into(),
-                    body: msg.into_bytes(),
+        let body_start = header_end + 4;
+        if path == "/healthz" || path == "/readyz" {
+            let body = b"{\"status\":\"ok\"}\n";
+            let resp = HttpResponse {
+                status: 200,
+                content_type: "application/json; charset=utf-8".into(),
+                body: body.to_vec(),
+                www_authenticate: None,
+                extra_headers: vec![("Cache-Control".into(), "no-store".into())],
+            };
+            buf.drain(..body_start.min(buf.len()));
+            write_http_response_with_options(stream, &resp, opts.tls.is_some(), keep_alive_rem)?;
+            if keep_alive_rem.is_some() {
+                continue;
+            }
+            return Ok(());
+        }
+        if path == "/metrics" {
+            let total = HTTP_REQUESTS_TOTAL.load(Ordering::Relaxed);
+            let active = HTTP_ACTIVE_CONNECTIONS.load(Ordering::Relaxed);
+            let uptime = SERVER_START.get_or_init(Instant::now).elapsed().as_secs();
+            let metrics = format!(
+                "# HELP arks_http_requests_total Total HTTP requests handled by arks serve.\n\
+                 # TYPE arks_http_requests_total counter\n\
+                 arks_http_requests_total {total}\n\
+                 # HELP arks_http_active_connections Currently active HTTP worker connections.\n\
+                 # TYPE arks_http_active_connections gauge\n\
+                 arks_http_active_connections {active}\n\
+                 # HELP arks_uptime_seconds Server process uptime in seconds.\n\
+                 # TYPE arks_uptime_seconds gauge\n\
+                 arks_uptime_seconds {uptime}\n"
+            );
+            let resp = HttpResponse {
+                status: 200,
+                content_type: "text/plain; version=0.0.4; charset=utf-8".into(),
+                body: metrics.into_bytes(),
+                www_authenticate: None,
+                extra_headers: vec![("Cache-Control".into(), "no-store".into())],
+            };
+            buf.drain(..body_start.min(buf.len()));
+            write_http_response_with_options(stream, &resp, opts.tls.is_some(), keep_alive_rem)?;
+            if keep_alive_rem.is_some() {
+                continue;
+            }
+            return Ok(());
+        }
+        let max_body = max_http_body_bytes();
+        if content_length > max_body {
+            let resp = HttpResponse {
+                status: 413,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: format!("Payload Too Large (max {max_body} bytes)\n").into_bytes(),
+                www_authenticate: None,
+                extra_headers: Vec::new(),
+            };
+            return write_http_response(stream, &resp);
+        }
+        if expect_continue && content_length > 0 {
+            stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+            stream.flush()?;
+        }
+        let total_needed = body_start.saturating_add(content_length);
+        while buf.len() < total_needed {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let avail_end = total_needed.min(buf.len());
+        let mut body = buf[body_start..avail_end].to_vec();
+        buf.drain(..avail_end);
+        // Stock git/curl may gzip the upload-pack / receive-pack POST once the prior
+        // advertisement is large (observed ~32+ refs). Accept Content-Encoding: gzip
+        // and gzip magic even if the header is omitted — except for raw binary LFS PUTs!
+        let is_lfs = crate::lfs::is_lfs_path(&path);
+        let gzip_magic = !is_lfs && body.len() >= 2 && body[0] == 0x1f && body[1] == 0x8b;
+        if content_encoding.contains("gzip") || gzip_magic {
+            use flate2::read::GzDecoder;
+            use std::io::Read as _;
+            let decoder = GzDecoder::new(body.as_slice());
+            let mut decoded = Vec::new();
+            decoder
+                .take((max_body as u64).saturating_add(1))
+                .read_to_end(&mut decoded)
+                .map_err(|e| ServerError::Protocol(format!("gzip body: {e}")))?;
+            if decoded.len() > max_body {
+                let resp = HttpResponse {
+                    status: 413,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    body: format!(
+                        "Payload Too Large (decompressed exceeds max {max_body} bytes)\n"
+                    )
+                    .into_bytes(),
                     www_authenticate: None,
                     extra_headers: Vec::new(),
+                };
+                return write_http_response(stream, &resp);
+            }
+            body = decoded;
+        }
+
+        let mut req = HttpRequest {
+            method,
+            path: path.clone(),
+            query: query.clone(),
+            body,
+            git_protocol,
+            authorization,
+            destination,
+            lock_token,
+            host,
+            cookie,
+            origin,
+            forwarded_proto: forwarded_proto.or_else(|| {
+                if opts.tls.is_some() {
+                    Some("https".into())
+                } else {
+                    None
+                }
+            }),
+        };
+        let resp = if opts.multi_repo_root {
+            match opts.pages.as_ref().and_then(|p| p(&req)) {
+                Some(r) => r,
+                None => HttpResponse {
+                    status: 404,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    body: b"repository or path not found\n".to_vec(),
+                    www_authenticate: None,
+                    extra_headers: Vec::new(),
+                },
+            }
+        } else {
+            let mut repo =
+                Repository::open(git_dir).map_err(|e| ServerError::Msg(e.to_string()))?;
+            // dumb_only: strip service= so discovery uses dumb info/refs (smart clients fall back).
+            if opts.dumb_only
+                && (req.path.ends_with("info/refs") || req.path.ends_with("/info/refs"))
+            {
+                req.query = String::new();
+            }
+            let is_git_rpc = req.path.contains("/git-upload-pack")
+                || req.path.contains("/git-receive-pack")
+                || req.path.contains("/info/refs");
+            let page = match &opts.pages {
+                Some(pages)
+                    if matches!(req.method.as_str(), "GET" | "POST" | "PATCH" | "DELETE")
+                        && !is_lfs
+                        && !is_git_rpc =>
+                {
+                    pages(&req)
+                }
+                _ => None,
+            };
+            let scheme = serve_http_scheme(opts);
+            let is_git_write = req.path.contains("/git-receive-pack")
+                || (req.path.contains("/info/refs") && req.query.contains("git-receive-pack"))
+                || (req.path.contains("/info/lfs/") && req.method == "PUT");
+            let auth_denied = if page.is_none() && opts.basic_auth.is_none() {
+                crate::web_ui::check_git_http_auth(git_dir, &req, is_git_write).err()
+            } else {
+                None
+            };
+            match page.or(auth_denied).map(Ok).unwrap_or_else(|| {
+                handle_smart_http_auth_opts(
+                    &mut repo,
+                    &req,
+                    opts.basic_auth.as_ref(),
+                    !opts.disable_lfs,
+                    scheme,
+                )
+            }) {
+                Ok(r) => r,
+                Err(e) => {
+                    // Fail closed with an HTTP error body (never silent empty close).
+                    let msg = e.to_string();
+                    let hex: String = req
+                        .body
+                        .iter()
+                        .take(32)
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    eprintln!(
+                        "arks serve-http error path={path} query={query} body_len={} hex32=[{hex}] : {msg}",
+                        req.body.len()
+                    );
+                    HttpResponse {
+                        status: 500,
+                        content_type: "text/plain".into(),
+                        body: msg.into_bytes(),
+                        www_authenticate: None,
+                        extra_headers: Vec::new(),
+                    }
                 }
             }
+        };
+        let keep_alive = if matches!(resp.status, 413 | 503) {
+            None
+        } else {
+            keep_alive_rem
+        };
+        write_http_response_with_options(stream, &resp, req.is_https(), keep_alive)?;
+        if keep_alive.is_none() {
+            return Ok(());
         }
-    };
-    write_http_response_with_scheme(stream, &resp, req.is_https())
+    }
+    Ok(())
 }
 
 fn write_http_response<S: Write>(stream: &mut S, resp: &HttpResponse) -> Result<(), ServerError> {
-    write_http_response_with_scheme(stream, resp, false)
+    write_http_response_with_options(stream, resp, false, None)
 }
 
-fn write_http_response_with_scheme<S: Write>(
+fn write_http_response_with_options<S: Write>(
     stream: &mut S,
     resp: &HttpResponse,
     is_https: bool,
+    keep_alive_remaining: Option<usize>,
 ) -> Result<(), ServerError> {
     let status_text = match resp.status {
         200 => "OK",
@@ -614,12 +751,19 @@ fn write_http_response_with_scheme<S: Write>(
         503 => "Service Unavailable",
         _ => "Error",
     };
+    let conn_header = match keep_alive_remaining {
+        Some(rem) => format!(
+            "Connection: keep-alive\r\nKeep-Alive: timeout={KEEP_ALIVE_IDLE_SECS}, max={rem}\r\n"
+        ),
+        None => "Connection: close\r\n".to_string(),
+    };
     let mut header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}",
         resp.status,
         status_text,
         resp.content_type,
-        resp.body.len()
+        resp.body.len(),
+        conn_header
     );
     if let Some(ref wa) = resp.www_authenticate {
         header.push_str(&format!("WWW-Authenticate: {wa}\r\n"));

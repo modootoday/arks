@@ -137,11 +137,41 @@ fn file_store(dir: &Path, key: &str, desc: &Credential) -> Result<(), RemoteErro
         out.push_str(&format!("password={p}\n"));
     }
     out.push('\n');
-    let tmp = path.with_extension("cred.tmp");
-    fs::write(&tmp, out.as_bytes())
-        .map_err(|e| RemoteError::Msg(format!("wallet write {}: {e}", tmp.display())))?;
-    fs::rename(&tmp, &path)
-        .map_err(|e| RemoteError::Msg(format!("wallet rename {}: {e}", path.display())))?;
+    static WALLET_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = WALLET_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("cred");
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(e) = fs::write(&tmp, out.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(RemoteError::Msg(format!(
+            "wallet write {}: {e}",
+            tmp.display()
+        )));
+    }
+    let mut rename_err = None;
+    for attempt in 0..8u32 {
+        match fs::rename(&tmp, &path) {
+            Ok(()) => {
+                rename_err = None;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 7 => {
+                rename_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(5 * u64::from(attempt + 1)));
+            }
+            Err(e) => {
+                rename_err = Some(e);
+                break;
+            }
+        }
+    }
+    if let Some(e) = rename_err {
+        let _ = fs::remove_file(&tmp);
+        return Err(RemoteError::Msg(format!(
+            "wallet rename {}: {e}",
+            path.display()
+        )));
+    }
     Ok(())
 }
 

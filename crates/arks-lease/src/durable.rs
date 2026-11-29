@@ -3,8 +3,37 @@
 use crate::error::LeaseError;
 use crate::manager::LeaseManager;
 use crate::types::LeaseRecord;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_tmp_path(target: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("leases.json");
+    target.with_file_name(format!(".{name}.{pid}.{seq}.tmp"))
+}
+
+fn atomic_rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..8u32 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 7 => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(5 * u64::from(attempt + 1)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
 
 /// Relative durable path (stock Git ignores unknown `.git` subtrees).
 pub const LEASES_REL: &str = "arks/leases/leases.json";
@@ -57,7 +86,7 @@ impl DurableLeaseStore {
         Ok(())
     }
 
-    /// Persist current manager snapshot.
+    /// Persist current manager snapshot atomically using a unique sibling temp file.
     pub fn save(&self) -> Result<(), LeaseError> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| LeaseError::Io(e.to_string()))?;
@@ -65,9 +94,68 @@ impl DurableLeaseStore {
         let records = self.manager.snapshot();
         let bytes =
             serde_json::to_vec_pretty(&records).map_err(|e| LeaseError::Corrupt(e.to_string()))?;
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, &bytes).map_err(|e| LeaseError::Io(e.to_string()))?;
-        fs::rename(&tmp, &self.path).map_err(|e| LeaseError::Io(e.to_string()))?;
+        let tmp = unique_tmp_path(&self.path);
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(LeaseError::Io(e.to_string()));
+        }
+        if let Err(e) = atomic_rename_with_retry(&tmp, &self.path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(LeaseError::Io(e.to_string()));
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn durable_lease_32_threads_concurrent_save_no_corruption_or_tmp_leak() {
+        let dir =
+            std::env::temp_dir().join(format!("arks-lease-v160-concurrent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dir = Arc::new(dir);
+
+        let mut handles = Vec::new();
+        for tid in 0..32u32 {
+            let d = Arc::clone(&dir);
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..8u32 {
+                    let mut store = DurableLeaseStore::open(d.as_path()).unwrap();
+                    let _ = store.manager_mut().grant_at(
+                        format!("refs/heads/agent-{tid}-{iter}"),
+                        format!("agent-{tid}"),
+                        Duration::from_secs(60),
+                        1_700_000_000_000 + u64::from(tid) * 100 + u64::from(iter),
+                    );
+                    store.save().unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Final file must parse cleanly as valid JSON with zero leftover .tmp files.
+        let final_store = DurableLeaseStore::open(dir.as_path()).unwrap();
+        assert!(!final_store.manager().snapshot().is_empty());
+        let leases_dir = dir.join("arks/leases");
+        let leftovers: Vec<_> = fs::read_dir(&leases_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let _ = fs::remove_dir_all(dir.as_path());
     }
 }
