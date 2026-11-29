@@ -75,11 +75,32 @@ else
   echo "- Homebrew tap: formula renderer present (\`packaging/homebrew/render_formula.py\` -> \`modootoday/homebrew-tap\`, non-cert checksummed tarballs)"
 fi
 
+if [[ ! -f packaging/scoop/render_manifest.py ]]; then
+  echo "- Scoop bucket: **skip expected** — no \`packaging/scoop/render_manifest.py\` yet"
+  skip_notes+=("scoop")
+else
+  echo "- Scoop bucket: manifest renderer present (\`packaging/scoop/render_manifest.py\` -> \`modootoday/scoop-bucket\`, non-cert checksummed zips)"
+fi
+
+if [[ ! -f flake.nix ]]; then
+  echo "- Nix Flake: **skip expected** — no root \`flake.nix\` yet"
+  skip_notes+=("nix")
+else
+  echo "- Nix Flake: root \`flake.nix\` present (\`nix run github:modootoday/arks\`, tracks \`Cargo.lock\`)"
+fi
+
+if [[ ! -f packaging/aur/render_pkgbuild.py ]]; then
+  echo "- Arch Linux AUR: **skip expected** — no \`packaging/aur/render_pkgbuild.py\` yet"
+  skip_notes+=("aur")
+else
+  echo "- Arch Linux AUR: recipe renderer present (\`packaging/aur/render_pkgbuild.py\` -> \`PKGBUILD\` + \`.SRCINFO\` release assets; owner SSH push to AUR)"
+fi
+
 echo
 echo "### Workflow triggers"
-echo "- Tag \`v*\` push: ungated 5-target dist + CycloneDX SBOM + Homebrew \`arks.rb\` + Artifact Attestations + draft GitHub Release + GHCR multi-arch container;"
+echo "- Tag \`v*\` push: ungated 8-target dist + CycloneDX SBOM + Homebrew \`arks.rb\` + Scoop \`arks.json\` + AUR \`PKGBUILD\`/\`.SRCINFO\` + Artifact Attestations + draft GitHub Release + GHCR multi-arch container;"
 echo "  then Environment-gated OIDC publish jobs (approve to proceed)."
-echo "- \`workflow_dispatch\` dry-run: 5-target dist + packaging/container/SBOM smokes + this readiness report only —"
+echo "- \`workflow_dispatch\` dry-run: 8-target dist + packaging/container/SBOM smokes + this readiness report only —"
 echo "  **no** draft Release, **no** GHCR push, **no** OIDC publish, **no** invented PASS."
 echo
 echo "### OUT / Deferred (do not treat as missing L4)"

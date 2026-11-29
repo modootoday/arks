@@ -41,10 +41,11 @@ def parse_checksums(path: Path) -> dict[str, str]:
 def render_formula(tag: str, version: str, sums: dict[str, str]) -> str:
     base = f"https://github.com/{REPO}/releases/download/{tag}"
     mac_arm = sums.get("arks-aarch64-apple-darwin.tar.gz")
+    mac_x64 = sums.get("arks-x86_64-apple-darwin.tar.gz")
     lin_x64 = sums.get("arks-x86_64-unknown-linux-gnu.tar.gz")
     lin_arm = sums.get("arks-aarch64-unknown-linux-gnu.tar.gz")
 
-    if not mac_arm and not lin_x64 and not lin_arm:
+    if not mac_arm and not mac_x64 and not lin_x64 and not lin_arm:
         raise SystemExit("FAIL: SHA256SUMS contains no Unix release archives for Homebrew")
 
     lines = [
@@ -56,18 +57,27 @@ def render_formula(tag: str, version: str, sums: dict[str, str]) -> str:
         "",
     ]
 
-    if mac_arm:
-        lines.extend(
-            [
-                "  on_macos do",
-                "    on_arm do",
-                f'      url "{base}/arks-aarch64-apple-darwin.tar.gz"',
-                f'      sha256 "{mac_arm}"',
-                "    end",
-                "  end",
-                "",
-            ]
-        )
+    if mac_arm or mac_x64:
+        lines.append("  on_macos do")
+        if mac_arm:
+            lines.extend(
+                [
+                    "    on_arm do",
+                    f'      url "{base}/arks-aarch64-apple-darwin.tar.gz"',
+                    f'      sha256 "{mac_arm}"',
+                    "    end",
+                ]
+            )
+        if mac_x64:
+            lines.extend(
+                [
+                    "    on_intel do",
+                    f'      url "{base}/arks-x86_64-apple-darwin.tar.gz"',
+                    f'      sha256 "{mac_x64}"',
+                    "    end",
+                ]
+            )
+        lines.extend(["  end", ""])
 
     if lin_x64 or lin_arm:
         lines.append("  on_linux do")

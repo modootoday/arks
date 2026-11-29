@@ -38,15 +38,30 @@ TARGET_SPECS = {
         "bin_name": "arks",
         "wheel_tag": "musllinux_1_2_x86_64",
     },
+    "aarch64-unknown-linux-musl": {
+        "archive": "arks-aarch64-unknown-linux-musl.tar.gz",
+        "bin_name": "arks",
+        "wheel_tag": "musllinux_1_2_aarch64",
+    },
     "aarch64-apple-darwin": {
         "archive": "arks-aarch64-apple-darwin.tar.gz",
         "bin_name": "arks",
         "wheel_tag": "macosx_11_0_arm64",
     },
+    "x86_64-apple-darwin": {
+        "archive": "arks-x86_64-apple-darwin.tar.gz",
+        "bin_name": "arks",
+        "wheel_tag": "macosx_10_12_x86_64",
+    },
     "x86_64-pc-windows-msvc": {
         "archive": "arks-x86_64-pc-windows-msvc.zip",
         "bin_name": "arks.exe",
         "wheel_tag": "win_amd64",
+    },
+    "aarch64-pc-windows-msvc": {
+        "archive": "arks-aarch64-pc-windows-msvc.zip",
+        "bin_name": "arks.exe",
+        "wheel_tag": "win_arm64",
     },
 }
 

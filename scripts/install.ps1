@@ -1,11 +1,29 @@
 # One-liner installer for arks (Windows PowerShell).
 # Downloads the release archive from GitHub Releases, verifies its SHA-256
 # checksum against SHA256SUMS, and installs to $HOME\.local\bin\arks.exe.
+#
+# Environment overrides:
+#   ARKS_VERSION        Release tag to install (default: latest)
+#   ARKS_INSTALL_DIR    Destination directory (default: $HOME\.local\bin)
+#   ARKS_ARCH           x64 or arm64 (default: auto-detect)
+#   ARKS_SKIP_CHECKSUM  Set to 1 to skip SHA256SUMS verification (not recommended)
 $ErrorActionPreference = "Stop"
 $Repo = "modootoday/arks"
 $InstallDir = if ($env:ARKS_INSTALL_DIR) { $env:ARKS_INSTALL_DIR } else { Join-Path $HOME ".local\bin" }
 $Tag = if ($env:ARKS_VERSION) { $env:ARKS_VERSION } else { "latest" }
-$Triple = "x86_64-pc-windows-msvc"
+$IsArm64 = $false
+if ($env:ARKS_ARCH -eq "arm64") {
+    $IsArm64 = $true
+} elseif ($env:ARKS_ARCH -eq "x64") {
+    $IsArm64 = $false
+} else {
+    try {
+        $IsArm64 = ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq "Arm64")
+    } catch {
+        $IsArm64 = ($env:PROCESSOR_ARCHITECTURE -eq "ARM64")
+    }
+}
+$Triple = if ($IsArm64) { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
 $Archive = "arks-$Triple.zip"
 
 if ($Tag -eq "latest") {

@@ -28,10 +28,20 @@ TARGETS = {
     bin_name: "arks",
     platform: "x86_64-linux-musl"
   },
+  "aarch64-unknown-linux-musl" => {
+    archive: "arks-aarch64-unknown-linux-musl.tar.gz",
+    bin_name: "arks",
+    platform: "aarch64-linux-musl"
+  },
   "aarch64-apple-darwin" => {
     archive: "arks-aarch64-apple-darwin.tar.gz",
     bin_name: "arks",
     platform: "arm64-darwin"
+  },
+  "x86_64-apple-darwin" => {
+    archive: "arks-x86_64-apple-darwin.tar.gz",
+    bin_name: "arks",
+    platform: "x86_64-darwin"
   },
   "x86_64-pc-windows-msvc" => {
     archive: "arks-x86_64-pc-windows-msvc.zip",

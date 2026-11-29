@@ -6,7 +6,7 @@
 # Environment overrides:
 #   ARKS_VERSION        Release tag to install (default: latest)
 #   ARKS_INSTALL_DIR    Destination directory (default: $HOME/.local/bin)
-#   ARKS_LIBC           On Linux x86_64: gnu or musl (default: auto-detect)
+#   ARKS_LIBC           On Linux (x86_64/aarch64): gnu or musl (default: auto-detect)
 #   ARKS_SKIP_CHECKSUM  Set to 1 to skip SHA256SUMS verification (not recommended)
 set -euo pipefail
 
@@ -40,14 +40,21 @@ case "$OS:$ARCH" in
     fi
     ;;
   Linux:aarch64|Linux:arm64)
-    TRIPLE="aarch64-unknown-linux-gnu"
+    if is_musl_linux; then
+      TRIPLE="aarch64-unknown-linux-musl"
+    else
+      TRIPLE="aarch64-unknown-linux-gnu"
+    fi
     ;;
   Darwin:arm64|Darwin:aarch64)
     TRIPLE="aarch64-apple-darwin"
     ;;
+  Darwin:x86_64|Darwin:amd64)
+    TRIPLE="x86_64-apple-darwin"
+    ;;
   *)
     echo "Unsupported prebuilt platform: ${OS}/${ARCH}." >&2
-    echo "Prebuilt Unix archives support Linux (x86_64 gnu/musl, aarch64) and macOS (arm64)." >&2
+    echo "Prebuilt Unix archives support Linux (x86_64/aarch64 gnu/musl) and macOS (arm64/x86_64)." >&2
     echo "Install from source with: cargo install arks" >&2
     exit 1
     ;;
