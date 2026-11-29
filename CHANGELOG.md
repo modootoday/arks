@@ -6,6 +6,55 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-29
+
+Zero-Partial, 100% Clean-Room Verified, CVE-zero, and full atomic forge durability release
+(covering Docker clean-room verified tracks `V1`–`V5`, `P1`–`P4`, `Q1`–`Q3`, `S1`–`S4`, and
+`T1`–`T3`).
+
+### Added
+
+- **100% Zero-Partial CLI & Forge Client Verification:** achieved **185/185 CLI survey commands
+  Verified (`0 Partial`, `0 Parity-candidate`)**, **37/37 `arks daemon` Parity**, and **171/171
+  Forge client commands Verified (`0 Claimed`)** in Docker clean-room against stock Git 2.39.5.
+- **Native CLI Edge Parity:** completed native `repo structure`, `history reword`, `diff-pairs`,
+  `format-rev`, full `url-parse`, `bisect skip`/`run` (exit 125)/`reset <commit>`/multi-good/`--
+  <pathspec>`, `cherry-pick -m`/detached `HEAD` replay, and `lease --json`.
+- **Wire Protocol v2 Fetch Packfile Parsing:** added Protocol v2 `fetch` packfile response
+  extraction (`Delim`/`ResponseEnd`/section headers) in `arks-remote`.
+- **All-in-One TLS + SSH + Web UI + LFS Soak & Nightly Supply-Chain Gates:** verified single-process
+  HTTPS TLS + In-Process SSH + Web UI + LFS with 128-request soak (`fd_delta=0`), CycloneDX 1.5
+  SBOM generation, and live OSV.dev RustSec/CVE-zero enforcement in `.github/workflows/nightly-cleanroom.yml`.
+
+### Changed
+
+- **Full Atomic `ForgeStoreTx` Persistence:** migrated all 68 `web_ui` write paths to RAII per-repo
+  mutex transactions (`ForgeStore::lock_mut`/`commit`), compile-time gated `ForgeStore::save` to
+  `#[cfg(test)]`, and verified 60-thread heterogeneous concurrent writes with zero lost updates.
+- **Cross-OS Atomic Writes & Windows Durability:** introduced `atomic_write_file` (temp +
+  `sync_all` + Windows `PermissionDenied` retry `rename`) for both `ForgeStore` and SSH
+  `authorized_keys` synchronization.
+- **Node 24 Zero-Warning CI:** upgraded `actions/upload-artifact@v7` and
+  `actions/download-artifact@v8` across release and nightly workflows (zero Node 20 deprecation
+  warnings).
+
+### Security
+
+- **Zero RustSec/CVE Advisories (`0/135` crates):** upgraded `url` to `2.5.9` (resolves
+  `RUSTSEC-2026-0592` / `GHSA-hrj5-67jp-wqp9`) and removed unmaintained `rustls-pemfile 2.2.0`
+  (`RUSTSEC-2025-0134`) in favor of `rustls::pki_types::pem::PemObject`.
+- **OAuth Device Flow Auth, CSRF & Anti-Impersonation:** hardened `POST /login/device` to require
+  an authenticated actor (`401`), valid cookie-session `_csrf` (`403`), and strict binding of
+  `approved_user` to the authenticated actor.
+- **Multi-Repo CSRF, Admin-Only Delete & Registration Controls:** wired `verify_csrf_if_mutating`
+  into both `enforce_write_rbac` and `enforce_admin_rbac`, elevated `POST /<repo>/settings/repo/delete`
+  to admin-only RBAC, and added `ARKS_DISABLE_REGISTRATION=1` (`403`) and
+  `ARKS_DEFAULT_REGISTER_ROLE` (`reader`/`maintainer`) controls.
+- **Constant-Time Secret Comparisons & Zero-Unwrap Web UI:** migrated PAT hashes, session tokens,
+  CSRF tokens, and 2FA recovery codes to `subtle::ConstantTimeEq` (`ct_str_eq`), added SHA-256
+  tamper-evident `audit.jsonl` chain verification (`/admin/audit/verify`) and Webhook SSRF guard,
+  and eliminated all production `.unwrap()` calls under `crates/arks-server/src/web_ui/`.
+
 ## [0.3.0] - 2026-11-28
 
 Major self-hosted forge, multi-repository, security hardening, and adoption ergonomics release
