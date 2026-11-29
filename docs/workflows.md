@@ -70,23 +70,27 @@ arks verify-tag v1.0
 > [!NOTE]
 > OpenPGP / X.509 commit signing and `tag -s` / `verify-tag` are clean-room verified via spawned `gpg` / `gpgsm`. Hosted forge signature verification UX is out of scope — see [Limits](../limits/) and [Git vs arks](../git-vs-arks/).
 
-## Self-host and forge client (Partial)
+## History replay, maintenance, Reftable, and LFS
+
+| Goal | Commands |
+|------|----------|
+| Worktree-free commit replay | `arks replay --onto <base> <range>` |
+| Repository maintenance | `arks maintenance run`, `arks maintenance register` |
+| Subtree management | `arks subtree add`, `arks subtree split`, `arks subtree pull` |
+| Migrate ref backend (`files` ↔ `reftable`) | `arks refs migrate --ref-format=reftable`, `arks refs verify` |
+| Native Git LFS | `arks lfs track`, `arks lfs pull`, `arks lfs push` |
+| Environment check & shims | `arks doctor --fix`, `arks shim install`, `arks completion --install` |
+
+## Self-host, forge client, and daemon
 
 ```bash
-arks serve --no-ssh --no-forge /path/to/repos
+arks serve /path/to/repos
 arks pr list
+arks workflow list
 arks daemon --help
 ```
 
-Hosting umbrella and ports: [Self-host](../self-host/) · [Ports](../ports/). Flat forge client: [Forge client](../arks-hub/). Honesty: [Completeness](../completion/).
-
-## Host environment advisory
-
-```bash
-arks host-env .
-```
-
-Reports cloud-sync / OneDrive placeholder hazards as **advisory** only — not a Claimed multi-device sync product. See [Limits](../limits/).
+Hosting umbrella and ports: [Self-host](../self-host/) · [Ports](../ports/). Flat forge client: [Forge client](../arks-hub/). Readiness: [Completeness](../completion/).
 
 ## Next
 

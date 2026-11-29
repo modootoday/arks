@@ -172,6 +172,7 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
     guarded_human_docs = (
         "index.md",
         "overview.md",
+        "install.md",
         "getting-started.md",
         "quickstart-migration.md",
         "concurrent-sessions.md",

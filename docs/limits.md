@@ -20,12 +20,12 @@ arks aims for Git-compatible CLI use with the same `.git` on disk, aimed at mult
 ## Out of product scope here
 
 - Agent frameworks, orchestrators, and IDE products (arks is the **revision** layer those systems call)
-- Embedding full GUI front-ends (`gitk`, `git-gui`) inside the CLI binary — external handoff fails closed with a clear message rather than embedding a GUI
-- Git LFS — **trimmed** from the arks Git-compat CLI; use external `git-lfs` (stock git has no LFS builtin)
-- Claiming WAN “secure by default” self-host without TLS/ops — see [Self-host](../self-host/) (`arks serve` umbrella; ops owns firewall/DNS/reverse-proxy TLS off localhost; in-process SSH/TLS cover their evidenced scopes only)
-- Treating `arks hub serve` as the primary host, or overstating partial surfaces beyond their clean-room receipts — see [Completeness](../completion/)
-- Shipping arks as a Docker-based end-user runtime — the product is the **native CLI**
-- Absolute SHA-1 collision **immunity**, full cloud-sync safety on `.git`, embedded forge OAuth UX, and external registry publish timing — documented out-of-scope / advisory / owner-policy (see [Git vs arks](../git-vs-arks/))
+- Embedding full GUI front-ends (`gitk`, `git-gui`) inside the CLI binary; external handoff fails closed with a clear message rather than embedding a GUI
+- Unrelated companion tools (`scalar` and the trimmed `arks host-env` cloud-sync probe); note that native Git LFS v1 client (`arks lfs`) and `arks serve` LFS server (`/info/lfs/*`) **are** supported and clean-room verified
+- Claiming WAN "secure by default" self-host without TLS/ops; see [Self-host](../self-host/) (`arks serve` umbrella; ops owns firewall/DNS/reverse-proxy TLS off localhost; in-process SSH/TLS cover their evidenced scopes only)
+- Treating `arks hub serve` as the primary host, or overstating partial surfaces beyond their clean-room receipts; see [Completeness](../completion/)
+- Shipping arks as a Docker-based end-user runtime; the product is the **native CLI**
+- Absolute SHA-1 collision **immunity**, full cloud-sync safety on `.git`, third-party browser OAuth UX, and external registry publish timing; documented out-of-scope / advisory / owner-policy (see [Git vs arks](../git-vs-arks/))
 
 ## Storage
 
@@ -50,11 +50,11 @@ SSH create/verify for commit `gpgsig` works natively (`gpg.format=ssh`). OpenPGP
 
 ### Credentials?
 
-Helper / askpass / TTY / first-party OS wallets (`wincred` / `libsecret` / `osxkeychain`) are supported; embedded third-party forge OAuth UX is out of scope.
+Helper / askpass / TTY / first-party OS wallets (`wincred` / `libsecret` / `osxkeychain`) plus RFC 8628 OAuth Device Flow (`arks auth login --web`) are supported; embedded third-party browser OAuth UX is out of scope.
 
 ### Interactive / patch?
 
-Hunk-level `add -p` (TTY or `ARKS_ADD_PATCH_ANSWERS`), `add -i` menu, `add -e`, `stash -p`, and `rebase -i` via sequence/editor fallback are supported. `clone --bundle-uri` accepts local paths and `http(s)://` with concurrent-lock and `Content-Length` checks. Checkout honors stock `filter.*.smudge` only. `fsck` refuses OID mismatches; SHA-1 uses collision **detect+refuse** (`sha1collisiondetection`); absolute collision immunity remains out of scope; SHA-256 porcelain is supported. See [Git vs arks](../git-vs-arks/).
+Hunk-level `add -p` (TTY or `ARKS_ADD_PATCH_ANSWERS`), `add -i` menu, `add -e`, `stash -p`, and `rebase -i` via sequence/editor fallback are supported. `clone --bundle-uri` accepts local paths and `http(s)://` with concurrent-lock and `Content-Length` checks. Checkout honors stock `filter.*.smudge` and native `filter=lfs`. `fsck` refuses OID mismatches; SHA-1 uses collision **detect+refuse** (`sha1collisiondetection`); absolute collision immunity remains out of scope; SHA-256 porcelain is supported. See [Git vs arks](../git-vs-arks/).
 
 ### Alias coverage?
 
@@ -62,7 +62,7 @@ Unimplemented commands fail closed (non-zero, no repo mutation). See [Alias `git
 
 ### Aggressive ≤0.5× journeys?
 
-All **19/19** measured clean-room journeys meet the ≤0.8× wall-clock target. Stricter ≤0.5× targets remain partial where shell-alias process overhead applies. Absolute SHA-1 collision **immunity** remains out of scope (detect+refuse is the verified bar). See [Performance](../performance/).
+All **19/19** measured clean-room journeys meet the ≤0.8× wall-clock target, and the sole Docker hardlink run reaches **19/19** at ≤0.5× (prior partial alias-overhead receipts remain archived). Absolute SHA-1 collision **immunity** remains out of scope (detect+refuse is the verified bar). See [Performance](../performance/).
 
 
 ### Live harnesses?

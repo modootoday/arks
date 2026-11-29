@@ -34,9 +34,9 @@ arks keeps the **same `.git` on disk**, a **symmetric CLI**, and an adopt path o
 
 Selected medians from a Docker clean-room receipt (stock Git 2.39.5 vs release `arks`). Read them as wall-clock evidence on shared journeys — including ones that show up under parallel workflows — **not** as a “faster than Git” slogan.
 
-*Median wall-clock ms — selected journeys (Docker clean-room measurement at tip `c1b0b24`)*
+*Median wall-clock ms on selected journeys (Docker clean-room measurement at tip `79fc9bf`, comparing stock Git 2.39.5 and release `arks`)*
 
-Full table, ratio honesty (**19/19** measured journeys at or under 0.8× wall-clock time; stricter 0.5× targets remain partial where shell alias process overhead applies), and evidence links: [Performance](performance/). Supported vs advisory vs out-of-scope features: [Git vs arks](git-vs-arks/). Overall readiness and honest limits: [Completeness](completion/).
+Full table, ratio honesty (**19/19** measured journeys at or under 0.8× wall-clock time; **19/19** at or under 0.5× in the sole Docker hardlink run), and evidence links: [Performance](performance/). Supported vs. out-of-scope features: [Git vs arks](git-vs-arks/). Overall readiness and honest limits: [Completeness](completion/). Multi-registry installation: [Install & setup](install/).
 
 
 ## Next

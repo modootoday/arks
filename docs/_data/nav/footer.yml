@@ -3,6 +3,7 @@ columns:
   - title: Get Started & Guides
     items:
       - {title: Overview, url: /overview/}
+      - {title: Install & setup, url: /install/}
       - {title: Getting started, url: /getting-started/}
       - {title: Quickstart & migration, url: /quickstart-migration/}
       - {title: Workflows, url: /workflows/}
