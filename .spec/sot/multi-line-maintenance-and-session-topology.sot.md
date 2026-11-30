@@ -217,7 +217,7 @@ autonomous patrol pipeline (`.github/workflows/daily-sec-patrol.yml`):
      `agent: "antigravity-preview-09-2026"`, `background: true`, and an isolated remote Linux
      sandbox (`environment.type: "remote"`).
    - **Zero-secret-in-sandbox guarantee:** Passes `ARKS_PORT_BOT_TOKEN` strictly via Egress Proxy
-     `network[].transform` headers (`Bearer` for `api.github.com`, `Basic` `x-access-token` for
+     `network.allowlist[].transform` headers (`Bearer` for `api.github.com`, `Basic` `x-access-token` for
      `github.com`) alongside a minimal domain allowlist (`api.github.com`, `github.com`,
      `raw.githubusercontent.com`, `objects.githubusercontent.com`, `api.osv.dev`, `crates.io`,
      `index.crates.io`, `static.crates.io`, `static.rust-lang.org`, `sh.rustup.rs`). The raw
