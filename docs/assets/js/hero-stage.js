@@ -10,12 +10,13 @@
   if (!ctx) return;
 
   const audioBase = (heroEl.dataset.audioBase || '/assets/audio/hero/en').replace(/\/+$/, '');
-  const logoSrc = heroEl.dataset.logoSrc || '/assets/icons/arks-icon-128.png';
+  const logoSrc = heroEl.dataset.logoSrc || '/assets/icons/arks-icon-mono.svg';
+  const logoDarkSrc = heroEl.dataset.logoDarkSrc || '/assets/icons/arks-icon-dark.svg';
 
   const ac = new AbortController();
   const { signal } = ac;
 
-  // Load canonical 1024 ASCII ark SVG for live rendering inside Canvas badges
+  // Load transparent vector Ark marks (dark ink for light cards, light ink for dark cards)
   let logoImg = null;
   let logoReady = false;
   if (logoSrc) {
@@ -26,6 +27,17 @@
       draw();
     };
     logoImg.src = logoSrc;
+  }
+  let logoDarkImg = null;
+  let logoDarkReady = false;
+  if (logoDarkSrc) {
+    logoDarkImg = new Image();
+    logoDarkImg.decoding = 'async';
+    logoDarkImg.onload = () => {
+      logoDarkReady = true;
+      draw();
+    };
+    logoDarkImg.src = logoDarkSrc;
   }
 
   // ---------------------------------------------------------------------------
@@ -717,19 +729,14 @@
     ctx.stroke();
   }
 
-  function drawArksMark(x, y, size) {
+  function drawArksMark(P, x, y, size) {
+    const img = P.isLight ? (logoReady ? logoImg : null) : (logoDarkReady ? logoDarkImg : null);
     ctx.save();
-    const rad = Math.round(size * 0.16);
-    ctx.beginPath();
-    ctx.roundRect(x, y, size, size, rad);
-    ctx.clip();
-    if (logoReady && logoImg) {
-      ctx.drawImage(logoImg, x, y, size, size);
+    if (img) {
+      ctx.drawImage(img, x, y, size, size);
     } else {
-      ctx.fillStyle = '#000000';
-      ctx.fillRect(x, y, size, size);
-      ctx.fillStyle = '#ffffff';
-      ctx.font = 'bold ' + Math.round(size * 0.44) + 'px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = P.isLight ? '#0f172a' : '#f8fafc';
+      ctx.font = 'bold ' + Math.round(size * 0.48) + 'px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText('</>', x + size / 2, y + size * 0.52);
@@ -886,7 +893,7 @@
     } else {
       drawElevatedCard(P, hubX, hubY, hubW, hubH, 16, P.surfaceGlass, P.border, true);
       const mSz = compact ? 24 : 30;
-      drawArksMark(hubX + (compact ? 12 : 16), midY - mSz / 2, mSz);
+      drawArksMark(P, hubX + (compact ? 12 : 16), midY - mSz / 2, mSz);
       ctx.fillStyle = P.text;
       ctx.font = 'bold ' + (compact ? 14 : 17) + 'px system-ui, -apple-system, sans-serif';
       ctx.textAlign = 'left';
@@ -1027,7 +1034,7 @@
 
     drawElevatedCard(P, lx, y, cardW, cardH, 20, P.surface, P.border, true);
     const mSz = 38;
-    drawArksMark(lx + (cardW - mSz) / 2, y + 18, mSz);
+    drawArksMark(P, lx + (cardW - mSz) / 2, y + 18, mSz);
     ctx.fillStyle = P.text;
     ctx.font = 'bold 16px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'center';
