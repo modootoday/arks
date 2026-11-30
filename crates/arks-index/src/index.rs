@@ -65,14 +65,17 @@ impl Index {
 
         let (entries, extensions) = if bytes.len() >= PARALLEL_CHECKSUM_MIN_BYTES {
             let fmt = object_format(hash_kind);
-            let (parsed, digest) = std::thread::scope(|s| {
+            let (parsed, digest_res) = std::thread::scope(|s| {
                 let hash_handle =
                     s.spawn(move || arks_hash::hash_container_bytes(fmt, &bytes[..csum_start]));
                 let parsed = parse_body();
-                let digest = hash_handle.join().expect("index checksum thread");
-                (parsed, digest)
+                let digest_res = hash_handle
+                    .join()
+                    .map_err(|_| IndexError::Io("index checksum worker panicked".into()));
+                (parsed, digest_res)
             });
             let (entries, extensions, ext_end) = parsed?;
+            let digest = digest_res?;
             verify_checksum_precomputed(bytes, ext_end, hash_kind, digest)?;
             (entries, extensions)
         } else {

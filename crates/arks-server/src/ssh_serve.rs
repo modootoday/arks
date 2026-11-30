@@ -286,11 +286,7 @@ fn parse_openssh_ed25519_bin(bin: &[u8]) -> Result<HostEd25519, String> {
     if cipher.as_slice() != b"none" || kdf.as_slice() != b"none" {
         return Err("encrypted OpenSSH host key not Partial-wired (none/none only)".into());
     }
-    if off + 4 > bin.len() {
-        return Err("num_keys short".into());
-    }
-    let nkeys = u32::from_be_bytes(bin[off..off + 4].try_into().unwrap());
-    off += 4;
+    let nkeys = read_u32(bin, &mut off).map_err(|_| "num_keys short".to_string())?;
     if nkeys != 1 {
         return Err(format!("num_keys={nkeys} (Partial expects 1)"));
     }
@@ -328,12 +324,12 @@ fn parse_openssh_ed25519_bin(bin: &[u8]) -> Result<HostEd25519, String> {
 }
 
 fn read_u32(buf: &[u8], off: &mut usize) -> Result<u32, String> {
-    if *off + 4 > buf.len() {
-        return Err("u32 short".into());
-    }
-    let v = u32::from_be_bytes(buf[*off..*off + 4].try_into().unwrap());
+    let slice = buf
+        .get(*off..off.saturating_add(4))
+        .ok_or_else(|| "u32 short".to_string())?;
+    let bytes: [u8; 4] = slice.try_into().map_err(|_| "u32 short".to_string())?;
     *off += 4;
-    Ok(v)
+    Ok(u32::from_be_bytes(bytes))
 }
 
 fn build_ssh_ed25519_public_blob(pub32: &[u8; 32]) -> Vec<u8> {
@@ -1917,5 +1913,35 @@ mod tests {
             err.contains("archived"),
             "SSH receive-pack must reject archived repo: {err}"
         );
+    }
+
+    #[test]
+    fn parse_openssh_ed25519_bin_rejects_truncated_inputs_without_panic() {
+        assert!(parse_openssh_ed25519_bin(b"").is_err());
+        assert!(parse_openssh_ed25519_bin(b"openssh-key-v1\0").is_err());
+
+        // Valid magic + cipher=none + kdf=none + kdfopts="" + truncated nkeys (2 bytes)
+        let mut short_nkeys = b"openssh-key-v1\0".to_vec();
+        short_nkeys.extend(ssh_string(b"none"));
+        short_nkeys.extend(ssh_string(b"none"));
+        short_nkeys.extend(ssh_string(b""));
+        short_nkeys.extend_from_slice(&[0u8, 1u8]);
+        assert!(parse_openssh_ed25519_bin(&short_nkeys).is_err());
+
+        // Truncated private block (only 3 bytes inside priv_block before checkint u32s)
+        let mut short_priv = b"openssh-key-v1\0".to_vec();
+        short_priv.extend(ssh_string(b"none"));
+        short_priv.extend(ssh_string(b"none"));
+        short_priv.extend(ssh_string(b""));
+        short_priv.extend_from_slice(&1u32.to_be_bytes());
+        short_priv.extend(ssh_string(b"pub"));
+        short_priv.extend(ssh_string(b"abc"));
+        assert!(parse_openssh_ed25519_bin(&short_priv).is_err());
+
+        // Direct read_u32 bounds check including usize::MAX overflow safety
+        let mut off = 2usize;
+        assert!(read_u32(&[1, 2, 3], &mut off).is_err());
+        let mut max_off = usize::MAX;
+        assert!(read_u32(&[1, 2, 3, 4], &mut max_off).is_err());
     }
 }

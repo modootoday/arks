@@ -105,7 +105,7 @@ impl DecodedPack {
                 let csum_handle = s
                     .spawn(|| checksum_matches(&bytes[..body_limit], &bytes[body_limit..], format));
                 let inflated = inflate_all();
-                let csum_ok = csum_handle.join().expect("pack checksum thread");
+                let csum_ok = csum_handle.join().unwrap_or(false);
                 (inflated, csum_ok)
             });
             let res = inflated?;
@@ -251,7 +251,10 @@ fn hash_ready_slots(slots: &[Slot], format: ObjectFormat) -> Result<Vec<Oid>, Pa
             }));
         }
         for h in handles {
-            parts.push(h.join().expect("pack oid hash worker"));
+            parts
+                .push(h.join().unwrap_or_else(|_| {
+                    Err(PackError::Io("pack oid hash worker panicked".into()))
+                }));
         }
     });
     let mut oids = Vec::with_capacity(n);

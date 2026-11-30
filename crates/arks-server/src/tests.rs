@@ -692,3 +692,61 @@ fn unified_api_get_and_non_api_routes_never_block_on_forgestore_write_lock() {
     drop(_held_write_lock);
     handle.join().unwrap();
 }
+
+#[test]
+fn http_request_smuggling_headers_rejected_with_400_and_server_stays_healthy() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let dir = TempDir::new().unwrap();
+    let (git, _) = seed_bare(dir.path());
+    let (addr, stop, handle) = spawn_loopback_with_opts(git, ServeHttpOptions::default()).unwrap();
+
+    let send_raw = |raw: &[u8]| -> String {
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        sock.write_all(raw).unwrap();
+        let _ = sock.shutdown(std::net::Shutdown::Write);
+        let mut buf = Vec::new();
+        let _ = sock.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    // 1. Conflicting duplicate Content-Length headers (RFC 9112 §6.3)
+    let resp_dup = send_raw(
+        b"POST /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nContent-Length: 8\r\nConnection: close\r\n\r\nbody",
+    );
+    assert!(
+        resp_dup.starts_with("HTTP/1.1 400 "),
+        "conflicting duplicate Content-Length must return 400, got: {resp_dup:?}"
+    );
+
+    // 2. Malformed non-numeric Content-Length header
+    let resp_bad_cl = send_raw(
+        b"POST /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 12abc\r\nConnection: close\r\n\r\n",
+    );
+    assert!(
+        resp_bad_cl.starts_with("HTTP/1.1 400 "),
+        "malformed Content-Length must return 400, got: {resp_bad_cl:?}"
+    );
+
+    // 3. Ambiguous Transfer-Encoding + Content-Length (CL.TE / TE.CL smuggling)
+    let resp_te_cl = send_raw(
+        b"POST /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: close\r\n\r\n0\r\n\r\n",
+    );
+    assert!(
+        resp_te_cl.starts_with("HTTP/1.1 400 "),
+        "ambiguous Transfer-Encoding + Content-Length must return 400, got: {resp_te_cl:?}"
+    );
+
+    // 4. Subsequent valid request still succeeds cleanly.
+    let resp_ok =
+        send_raw(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    assert!(
+        resp_ok.starts_with("HTTP/1.1 200 "),
+        "server must remain healthy after rejecting smuggling probes, got: {resp_ok:?}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

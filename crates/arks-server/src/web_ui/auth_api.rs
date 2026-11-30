@@ -420,8 +420,16 @@ pub fn verify_csrf_if_mutating(store: &ForgeStore, req: &HttpRequest) -> Result<
     if let Some(sid) = sid {
         if let Some(sess) = store.sessions.iter().find(|s| ct_str_eq(&s.token, sid)) {
             let form = parse_form_urlencoded(&req.body);
-            let provided = form.get("_csrf").map(String::as_str).unwrap_or("");
-            if !ct_str_eq(provided, &sess.csrf_token) {
+            let provided_owned: String = form
+                .get("_csrf")
+                .cloned()
+                .or_else(|| {
+                    serde_json::from_slice::<serde_json::Value>(&req.body)
+                        .ok()
+                        .and_then(|v| v.get("_csrf").and_then(|c| c.as_str()).map(String::from))
+                })
+                .unwrap_or_default();
+            if !ct_str_eq(&provided_owned, &sess.csrf_token) {
                 return Err(HttpResponse {
                     status: 403,
                     content_type: "text/plain; charset=utf-8".into(),
@@ -1757,6 +1765,32 @@ mod tests {
         req_valid.cookie = Some("arks_session=tok_abc".into());
         assert_eq!(
             enforce_write_rbac(&store, &req_valid).unwrap(),
+            Some("admin".into())
+        );
+
+        let mut req_json_bad = HttpRequest::new(
+            "POST",
+            "/api/v1/issues",
+            "",
+            br#"{"title":"hello","_csrf":"wrong"}"#.to_vec(),
+        );
+        req_json_bad.cookie = Some("arks_session=tok_abc".into());
+        assert_eq!(
+            enforce_write_rbac(&store, &req_json_bad)
+                .unwrap_err()
+                .status,
+            403
+        );
+
+        let mut req_json_ok = HttpRequest::new(
+            "POST",
+            "/api/v1/issues",
+            "",
+            br#"{"title":"hello","_csrf":"csrf_xyz"}"#.to_vec(),
+        );
+        req_json_ok.cookie = Some("arks_session=tok_abc".into());
+        assert_eq!(
+            enforce_write_rbac(&store, &req_json_ok).unwrap(),
             Some("admin".into())
         );
     }

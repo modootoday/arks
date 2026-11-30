@@ -548,7 +548,9 @@ fn handle_connection_io<S: HttpStream>(
             Some((p, q)) => (p.to_string(), q.to_string()),
             None => (target.to_string(), String::new()),
         };
-        let mut content_length = 0usize;
+        let mut content_length_opt: Option<usize> = None;
+        let mut has_transfer_encoding = false;
+        let mut header_smuggle_error: Option<&'static str> = None;
         let mut expect_continue = false;
         let mut content_encoding = String::new();
         let mut connection_close = false;
@@ -564,7 +566,23 @@ fn handle_connection_io<S: HttpStream>(
         for line in lines {
             let lower = line.to_ascii_lowercase();
             if let Some(v) = lower.strip_prefix("content-length:") {
-                content_length = v.trim().parse().unwrap_or(0);
+                match v.trim().parse::<usize>() {
+                    Ok(parsed) => {
+                        if let Some(prev) = content_length_opt {
+                            if prev != parsed {
+                                header_smuggle_error = Some("conflicting Content-Length headers");
+                            }
+                        } else {
+                            content_length_opt = Some(parsed);
+                        }
+                    }
+                    Err(_) => {
+                        header_smuggle_error = Some("invalid Content-Length header");
+                    }
+                }
+            }
+            if lower.starts_with("transfer-encoding:") {
+                has_transfer_encoding = true;
             }
             if let Some(v) = lower.strip_prefix("connection:") {
                 if v.contains("close") {
@@ -638,6 +656,20 @@ fn handle_connection_io<S: HttpStream>(
                 }
             }
         }
+        if header_smuggle_error.is_none() && has_transfer_encoding && content_length_opt.is_some() {
+            header_smuggle_error = Some("ambiguous Transfer-Encoding and Content-Length headers");
+        }
+        if let Some(reason) = header_smuggle_error {
+            let resp = HttpResponse {
+                status: 400,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: format!("Bad Request: {reason}\n").into_bytes(),
+                www_authenticate: None,
+                extra_headers: Vec::new(),
+            };
+            return write_http_response(stream, &resp);
+        }
+        let content_length = content_length_opt.unwrap_or(0);
         let want_keep_alive = if http_version.eq_ignore_ascii_case("HTTP/1.0") {
             connection_keep_alive && !connection_close
         } else {
