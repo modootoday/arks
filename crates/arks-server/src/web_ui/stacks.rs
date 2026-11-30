@@ -904,6 +904,7 @@ mod tests {
             has_lfs: false,
             mount: crate::web::core::ctx::MountPrefix::root(),
             session: None,
+            csrf_override: None,
             htmx: crate::web::core::ctx::HtmxInfo::default(),
             store: None,
         };

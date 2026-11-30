@@ -90,7 +90,7 @@
   text-align: center;
 }
 .kg-uid {
-  color: #58a6ff;
+  color: var(--accent);
 }
 .kg-oid {
   opacity: 0.75;

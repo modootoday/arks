@@ -1216,63 +1216,6 @@ pub fn render_agent_topology(repo: &Repository, ctx: &RepoContext) -> HttpRespon
     )
 }
 
-/// Inject `<input type="hidden" name="_csrf" value="...">` immediately inside every
-/// `<form ... method="post"...>` tag (case-insensitive) that does not already carry `_csrf`.
-pub(crate) fn inject_csrf_into_post_forms(html: &str, csrf_token: &str) -> String {
-    let hidden = format!(
-        "<input type=\"hidden\" name=\"_csrf\" value=\"{}\" />",
-        html_escape(csrf_token)
-    );
-    let bytes = html.as_bytes();
-    let lower = html.to_ascii_lowercase();
-    let lower_bytes = lower.as_bytes();
-    let mut out = String::with_capacity(html.len() + 256);
-    let mut cursor = 0usize;
-
-    while cursor < bytes.len() {
-        let Some(rel_start) = lower[cursor..].find("<form") else {
-            out.push_str(&html[cursor..]);
-            break;
-        };
-        let form_start = cursor + rel_start;
-        // Ensure `<form` is followed by ASCII whitespace or `>`.
-        let after_tag_name = form_start + 5;
-        let valid_form_tag = lower_bytes
-            .get(after_tag_name)
-            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>');
-        if !valid_form_tag {
-            out.push_str(&html[cursor..after_tag_name]);
-            cursor = after_tag_name;
-            continue;
-        }
-        let Some(rel_gt) = html[form_start..].find('>') else {
-            out.push_str(&html[cursor..]);
-            break;
-        };
-        let tag_end = form_start + rel_gt + 1;
-        out.push_str(&html[cursor..tag_end]);
-
-        let tag_lower = &lower[form_start..tag_end];
-        let is_post = tag_lower.contains("method=\"post\"")
-            || tag_lower.contains("method='post'")
-            || tag_lower.contains("method=post ")
-            || tag_lower.contains("method=post>");
-
-        if is_post {
-            let form_close = lower[tag_end..]
-                .find("</form>")
-                .map(|r| tag_end + r)
-                .unwrap_or(html.len());
-            let body_lower = &lower[tag_end..form_close];
-            if !body_lower.contains("name=\"_csrf\"") && !body_lower.contains("name='_csrf'") {
-                out.push_str(&hidden);
-            }
-        }
-        cursor = tag_end;
-    }
-    out
-}
-
 /// Build a dedicated loopback [`PageHandler`] for `arks ui` with mandatory per-process
 /// CSRF token enforcement on every state-mutating request.
 pub fn local_kinetic_ui_page_handler(
@@ -1311,6 +1254,7 @@ pub fn local_kinetic_ui_page_handler(
             let provided = form
                 .get("_csrf")
                 .cloned()
+                .or_else(|| req.header("X-CSRF-Token").map(String::from))
                 .or_else(|| {
                     serde_json::from_slice::<serde_json::Value>(&req.body)
                         .ok()
@@ -1331,27 +1275,13 @@ pub fn local_kinetic_ui_page_handler(
             }
         }
 
-        let mut resp = super::handle_web_ui_with_actions(&dir, req, false)?;
-        if resp.content_type.starts_with("text/html") {
-            if let Ok(html) = String::from_utf8(resp.body.clone()) {
-                let meta = format!(
-                    "<meta name=\"arks-csrf\" content=\"{}\">",
-                    html_escape(&local_csrf_token)
-                );
-                let with_meta = if let Some(pos) = html.find("</head>") {
-                    let mut injected = String::with_capacity(html.len() + meta.len());
-                    injected.push_str(&html[..pos]);
-                    injected.push_str(&meta);
-                    injected.push_str(&html[pos..]);
-                    injected
-                } else {
-                    html
-                };
-                let with_forms = inject_csrf_into_post_forms(&with_meta, &local_csrf_token);
-                resp.body = with_forms.into_bytes();
-            }
-        }
-        Some(resp)
+        super::handle_web_ui_with_mount_and_csrf(
+            &dir,
+            req,
+            false,
+            crate::web::core::ctx::MountPrefix::root(),
+            Some(local_csrf_token.as_str()),
+        )
     })
 }
 
@@ -1567,6 +1497,7 @@ mod tests {
             has_lfs: false,
             mount: crate::web::core::ctx::MountPrefix::root(),
             session: None,
+            csrf_override: None,
             htmx: crate::web::core::ctx::HtmxInfo::default(),
             store: None,
         };
@@ -1594,23 +1525,7 @@ mod tests {
     }
 
     #[test]
-    fn inject_csrf_into_post_forms_handles_mixed_case_and_local_ui_stacks_page() {
-        let sample = "<FORM class=\"x\" METHOD=\"POST\" action=\"/a\"><button>Go</button></FORM>\
-                      <form method=\"get\" action=\"/b\"><button>Get</button></form>\
-                      <form method='Post' action='/c'><input name=\"_csrf\" value=\"keep\"></form>";
-        let injected = inject_csrf_into_post_forms(sample, "tok_123");
-        assert!(injected.contains(
-            "<FORM class=\"x\" METHOD=\"POST\" action=\"/a\"><input type=\"hidden\" name=\"_csrf\" value=\"tok_123\" />"
-        ));
-        assert!(
-            !injected.contains(
-                "<form method=\"get\" action=\"/b\"><input type=\"hidden\" name=\"_csrf\""
-            )
-        );
-        // Does not duplicate when already present.
-        assert_eq!(injected.matches("name=\"_csrf\"").count(), 2);
-
-        // Verify local_kinetic_ui_page_handler injects hidden _csrf into `/stacks` POST forms.
+    fn local_kinetic_ui_emits_native_first_pass_csrf_on_stacks_and_graph() {
         let (_dir, bare, repo, oid) = init_classic_repo();
         {
             let mut st = ForgeStore::lock_mut(repo.common_dir());
@@ -1638,7 +1553,12 @@ mod tests {
         assert_eq!(resp.status, 200);
         let html = String::from_utf8(resp.body).unwrap();
         assert!(html.contains("<meta name=\"arks-csrf\" content=\"local_tok_abc\">"));
-        assert!(html.contains("<input type=\"hidden\" name=\"_csrf\" value=\"local_tok_abc\" />"));
+        assert!(html.contains("<input type=\"hidden\" name=\"_csrf\" value=\"local_tok_abc\">"));
+
+        let graph = handler(&HttpRequest::new("GET", "/graph", "", Vec::new())).unwrap();
+        assert_eq!(graph.status, 200);
+        let graph_html = String::from_utf8(graph.body).unwrap();
+        assert!(graph_html.contains("<meta name=\"arks-csrf\" content=\"local_tok_abc\">"));
     }
 
     #[test]

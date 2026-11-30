@@ -206,7 +206,7 @@ fn render_diff_section(diffs: &[FileDiff]) -> String {
            <button type=\"button\" class=\"btn active\" data-diff-mode=\"line-by-line\">Unified</button>\
            <button type=\"button\" class=\"btn\" data-diff-mode=\"side-by-side\">Split</button>\
          </div></div>\n\
-         <script type=\"text/plain\" id=\"raw-diff-payload\">{}</script>\n\
+         <textarea id=\"raw-diff-payload\" hidden>{}</textarea>\n\
          <div id=\"diff2html-mount\" data-diff2html-raw=\"raw-diff-payload\"></div>\n",
         diffs.len(),
         total_adds,
