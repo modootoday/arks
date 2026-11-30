@@ -3,8 +3,8 @@ id: sot:root/arks-self-host-server
 title: arks product self-host server
 status: active
 created: 2026-11-10T19:40:00Z
-updated: 2026-11-25T12:00:00Z
-tags: [self-host, server, serve, serve-flags, serve-config, daemon, lan, wan, bind, ports, auth, http-basic, tls, ssh, forge-api, product-hosting, single-release, no-invent-claimed, ssh-durable-partial, claimed-residual]
+updated: 2026-11-30T04:40:00Z
+tags: [self-host, server, serve, serve-flags, serve-config, daemon, lan, wan, bind, ports, auth, http-basic, tls, ssh, forge-api, product-hosting, single-release, no-invent-claimed, ssh-durable-partial, claimed-residual, v2-interop, zero-coercion]
 verify: manual
 rel:
   depends_on:
@@ -37,7 +37,7 @@ rel:
 
 # arks product self-host server
 
-Version **0.3.1**. Normative **product hosting story** (document revision — **not** a product release; workspace crate remains `0.0.0`): run an **independent self-hosted forge** (git remotes + arks forge API; not a port of GitHub — [[adr:root/20261119230000]]) using **only the published `arks` binary** — **git remotes (HTTP/SSH)** plus **forge API (PR/issue/…)** in **one** `arks serve` process — reachable from **localhost**, **intranet (LAN)**, and/or **internet (WAN)** when the operator chooses bind + ops fronting.
+Version **0.4.0**. Normative **product hosting story** (document revision — **not** a product release; workspace crate remains `0.0.0`): run an **independent self-hosted forge** (git remotes + arks forge API; not a port of GitHub — [[adr:root/20261119230000]]) using **only the published `arks` binary** — **git remotes (HTTP/SSH)** plus **forge API (PR/issue/…)** in **one** `arks serve` process — reachable from **localhost**, **intranet (LAN)**, and/or **internet (WAN)** when the operator chooses bind + ops fronting.
 
 **Honesty:** This SoT makes the story **EXPLICIT**. **Design intent ≠ Claimed.** Do not invent Claimed from this SoT alone. Wire/unit ownership for Git transports remains [[sot:root/arks-server]]. Daemon **flag** symmetry remains [[sot:root/arks-daemon-product-intent]] / [[sot:root/arks-daemon-git-command-matrix]]. **`arks hub`** is the **forge client** ([[sot:root/arks-hub-product-intent]]) — not the primary way to start the host.
 
@@ -208,6 +208,24 @@ arks product self-host (THIS SoT) — independent forge host
 35. **Already carrying (wire, not hosting e2e):** G15 / G29–G32 / G36 — cite residual register; do not re-stamp. Ops-SSHD stdio ≠ in-process serve SSH Claimed. Transitional `arks hub serve` Partial ≠ forge-in-serve Claimed.
 36. **Hosting e2e (IW-FORGE-SERVE Claimed):** compose `dod-self-host` → `verify/scripts/run-self-host-e2e.sh` proves arks-only `arks serve` forge module + **PR create/list and issue create/list** ([[evidence:root/20261111011425-self-host-forge-e2e]]); **B3 client remote ≠ this row**. Gate: [[sot:root/arks-partial-residual-wave]] + [[sot:root/arks-verify-docker-e2e-claim-wave]] + [[research:root/20261111093543]].
 37. **Claimed residual deepen (adjacent):** Docker slots under [[sot:root/arks-claimed-residual-gates]] — **B1+B2** ([[evidence:root/20261110235116-claimed-ssh]]), **B7 HTTP+SSH+forge** ([[evidence:root/20261110233659-claimed-rebind]], [[evidence:root/20261111092000-claimed-rebind-ssh]], [[evidence:root/20261111092000-claimed-rebind-forge]]), **B9** ([[evidence:root/20261110233652-claimed-tls]]), **B5** ([[evidence:root/20261111091600-claimed-daemon-archive]]). **B5+** syslog **Refuse terminal**. Partial leftovers (forge-in-serve hosting e2e / hub flat / personality drop-in / daemon flags) stay under [[sot:root/arks-partial-residual-wave]].
+
+### v2.0 Mixed-Mode, Kinetic Coexistence & Zero-Coercion Server Contract
+
+Normative **design intent** for `v2.0` (`arks serve`, `arks ui`, `arks daemon`, `arks hub`) operating concurrently for both pure stock-`git` clients (e.g., security-regulated environments) and `arks` Kinetic clients — **Pending `G51` clean-room receipt (not Claimed from this SoT alone)**:
+
+38. **Internal ref wire confidentiality (`refs/arks/*`):** Every Git wire advertisement and dumb-HTTP listing (`upload-pack` v1, `receive-pack` v1, Protocol v2 `ls-refs` & `arks-kinetic-v1` `dag-segments`, `arks daemon`, SSH stdio, dumb `info/refs`, and direct `/refs/arks/*` HTTP reads) MUST hide `refs/arks/*` (`refs/arks/v2/keep/*`, `refs/arks/fabric/*`). `receive-pack` MUST reject any external client push attempting to create, overwrite, or delete `refs/arks/*`.
+39. **Atomic ref CAS & `packed-refs` deletion (`arks-refs`):** Every ref update MUST acquire `.lock` BEFORE verifying `old_oid` (eliminating TOCTOU lost updates). Deleting a packed-only or loose-over-packed ref MUST atomically rewrite `packed-refs.lock` so deleted branches never fail to delete and never resurrect historical commits after `git gc` / `pack-refs`.
+40. **Unified `RefUpdateGate` for all server writes:** Every ref-mutating server surface — Smart HTTP `receive-pack`, SSH `receive-pack`, `arks daemon`, Web UI editor/PR merge, `POST /api/v1/kinetic/push-onto`, Headless API `commit`, `graph/rebase`, `graph/undo`, `stacks/land-bottom`, and `fabric` — MUST route through a shared `RefUpdateGate` enforcing: (a) cross-process OS file lock (`flock`) + CAS, (b) `branch_rules` and `PushPolicy` rulesets, (c) Git server hooks (`pre-receive`, `update`, `post-receive`, `post-update`), (d) non-bare checkout safety (`receive.denyCurrentBranch` refuse or guarded worktree+index sync), (e) webhooks, Actions CI triggers, and `update_server_info` (`info/refs`), and (f) conditional `K-Journal` reconciliation when Kinetic mode is already enabled on the repository.
+41. **OD-1 read-only safety on classic & archived bare repositories:** Read-only server requests (`GET /graph`, `GET /api/v1/kinetic/graph`, `GET /api/v1/kinetic/evolution/*`, `GET /agents/topology`, `GET /api/v1/kinetic/topology`, `GET /api/v1/kinetic/fabric/recover/*`, and Protocol v2 `arks-kinetic-v1` `op=envelopes`) MUST inspect `is_kinetic_enabled()` first and operate read-only without creating `arks/v2/` or writing `K-Journal` ops on classic or archived repositories.
+42. **Multi-repo `--root`, `--basic-auth`, and `arks ui` security parity:**
+    - `--root` mode MUST route both `/<repo>/api/v1/kinetic/*` and `/api/v1/repos/{owner}/{repo}/kinetic/*`, rewrite `data-api-prefix` in rendered `/<repo>/graph` HTML, and propagate `--basic-auth`, `--no-lfs`, `--dumb-only`, and TLS scheme (`https`) uniformly across Smart HTTP, LFS, Web UI, and SSH multi-repo access.
+    - `--basic-auth` MUST protect Web UI and `/api/v1/kinetic/*` as well as Smart HTTP/LFS.
+    - Local `arks ui` MUST inject `_csrf` hidden inputs into SSR `<form method="post">` tags AND enforce its loopback Origin/CSRF guard on `/git-receive-pack`, LFS `PUT`, and WebDAV writes.
+    - `arks serve` CLI MUST honor all documented disable/opt-in flags (`--no-web-ui`, `--no-lfs`, `--allow-local-actions`), and Web UI path parsing MUST support slash-containing branch names (e.g. `arks/stack/<uid>`).
+43. **Server hardening, fork isolation, and daemon policy parity:**
+    - `arks-hub` MUST NOT accept any hardcoded bypass token (e.g. `"local-dev-token"`), MUST persist `db.json` atomically (`temp + fsync + rename`) under OS `flock` and fail closed on corruption (matching `ForgeStore`), and `fork()` MUST copy only standard Git objects/refs (NEVER `arks-forge/`, `arks/v2/`, or `refs/arks/*`).
+    - In-process SSH MUST bind the authenticated username/key fingerprint into `Pusher` for RBAC/ruleset enforcement and implement bidirectional RFC 4254 `SSH_MSG_CHANNEL_WINDOW_ADJUST` flow control for payloads >2 MiB; `authorized_keys` management MUST reject newlines/untrusted options and support key deletion; Webhook delivery and test endpoints MUST enforce pre-resolved DNS IP SSRF checks, `.redirects(0)`, and default loopback blocking.
+    - Headless Kinetic API MUST bind authenticated principals (forbidding unprivileged `actor` spoofing) and verify signed/structured attestations against rulesets; `arks daemon` MUST enforce `private`/`archived` repo states; Protocol v2 and pack walking MUST reflect `repo.object_format()` (SHA-1 and SHA-256).
 
 ## Why
 
