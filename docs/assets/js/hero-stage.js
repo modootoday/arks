@@ -10,7 +10,7 @@
   if (!ctx) return;
 
   const audioBase = (heroEl.dataset.audioBase || '/assets/audio/hero/en').replace(/\/+$/, '');
-  const logoSrc = heroEl.dataset.logoSrc || '/assets/icons/arks-icon.svg';
+  const logoSrc = heroEl.dataset.logoSrc || '/assets/icons/arks-icon-128.png';
 
   const ac = new AbortController();
   const { signal } = ac;
@@ -1090,7 +1090,7 @@
       ctx.fillText('#' + op.op, ox + pillW / 2, topY + 20.5);
     });
 
-    const swarmW = compact ? 54 : 84;
+    const swarmW = compact ? 60 : 84;
     const swarmX = padX + 12;
     const bodyTop = topY + 34;
     const bodyH = topH - 44;
@@ -1117,9 +1117,9 @@
     }
     ctx.globalAlpha = 1;
     ctx.fillStyle = P.muted;
-    ctx.font = 'bold 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.font = 'bold ' + (compact ? '8.5px' : '9px') + ' ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.textAlign = 'center';
-    ctx.fillText('100+ agents', swarmX + swarmW / 2, bodyTop + bodyH - 10);
+    ctx.fillText(compact ? '100+ agt' : '100+ agents', swarmX + swarmW / 2, bodyTop + bodyH - 10);
 
     const gx0 = swarmX + swarmW + (compact ? 22 : 34);
     const gx1 = padX + cardW - (compact ? 26 : 36);

@@ -203,9 +203,9 @@
   font-size: 0.88em;
   padding: 0.08rem 0.36rem;
   border-radius: 0.375rem;
-  background: var(--arks-muted);
-  border: 1px solid var(--arks-border);
-  color: var(--arks-fg);
+  background: var(--mt-muted, #f8fafc);
+  border: 1px solid var(--mt-border, #e2e8f0);
+  color: var(--mt-foreground, #0f172a);
 }
 
 /* CTA Row */

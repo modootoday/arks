@@ -10,7 +10,7 @@
   items:
     - {title: Arks Kinetic overview, url: /kinetic/}
     - {title: Workspaces & monorepo scale, url: /kinetic-workspaces/}
-    - {title: Stacks, push --onto & UI, url: /kinetic-forge-ui/}
+    - {title: "Stacks, push --onto & UI", url: /kinetic-forge-ui/}
     - {title: Agent swarms & headless API, url: /kinetic-swarm/}
     - {title: From Git / jj / Sapling, url: /migrating-from-jj-sapling/}
 - title: Guides
