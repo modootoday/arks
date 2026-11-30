@@ -92,6 +92,8 @@ code, pre { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consola
   gap: 12px; padding-bottom: 10px;
 }
 .repo-title { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 600; min-width: 0; }
+.repo-title img { display: block; flex-shrink: 0; filter: brightness(0) invert(1); }
+[data-theme="light"] .repo-title img { filter: brightness(0); }
 .repo-title a { color: var(--fg); }
 .head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
