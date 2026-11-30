@@ -4,6 +4,7 @@ description: How to contribute to arks — bugs, docs, and maintainer paths
 nav_order: 80
 sections:
   - {c: steps, name: humans}
+  - branches
   - docs
   - maintainers
   - {c: cta, name: next}
@@ -19,6 +20,18 @@ Bug reports and pull requests are welcome on [modootoday/arks](https://github.co
 2. Keep secrets out of the tree (tokens, `.env`, private keys, unredacted private traces).
 3. Say what you tried with the **native** `arks` CLI (`arks --version` / build tip) when reporting bugs.
 4. If the bug is multi-session contention, say how many writers / worktrees / remotes you used — without pasting credentials.
+
+## Target branches & backports
+
+Open pull requests against the branch that owns the surface you are changing:
+
+| Change type | Target branch | Cross-line policy |
+|-------------|---------------|-------------------|
+| Public docs, `arks.build` site, shared workflows | `main` | Docs-only PRs use CI fast-pass (no Rust rebuild); do not duplicate docs to `v1.0`/`v2.0` (`main` is the sole site source) |
+| `1.x` bug fixes, security fixes, stability hardening | `v1.0` | Feature-frozen GA LTS (planned EOL `2027-11-30`); label `port/all-active`, `port/<line>`, or `port/none` + `Port-Waiver:` |
+| `2.x` features and next-major changes | `v2.0` | Active next-major line; bug/security fixes affecting `1.x` declare `port/v1.0` or `port/all-active` |
+
+Report security vulnerabilities privately via [`SECURITY.md`](https://github.com/modootoday/arks/blob/main/SECURITY.md) (coordinated multi-line remediation). See [Release channels](../release/) for the full active release-line manifest.
 
 ## Docs on this site
 

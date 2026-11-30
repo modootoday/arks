@@ -190,6 +190,6 @@ Maintainer specifications, clean-room matrices, and agent routing live under [`.
 
 ## Contributing, License & Security
 
-- **Contributing:** Bug reports and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/contribute.md](docs/contribute.md).
+- **Contributing:** Bug reports and pull requests are welcome (`main` for docs/control plane, `v1.0` for `1.x` GA LTS fixes, `v2.0` for next-major work). See [CONTRIBUTING.md](CONTRIBUTING.md), [docs/contribute.md](docs/contribute.md), and [Release channels](docs/release.md).
 - **License:** Dual-licensed under **Apache-2.0 OR MIT** ([`LICENSE`](LICENSE), [`LICENSE-APACHE`](LICENSE-APACHE), [`LICENSE-MIT`](LICENSE-MIT)).
-- **Security:** Report vulnerabilities privately via GitHub Security Advisories. See [`SECURITY.md`](SECURITY.md).
+- **Security:** Report vulnerabilities privately via GitHub Security Advisories for coordinated multi-line remediation across `main`, `v1.0`, and `v2.0`. See [`SECURITY.md`](SECURITY.md).
