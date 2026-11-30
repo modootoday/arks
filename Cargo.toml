@@ -85,16 +85,18 @@ sha1collisiondetection = { version = "0.3.4", default-features = false, features
 sha2 = { version = "0.10", default-features = false }
 # SSH serve Partial KEX (curve25519 ECDH) + optional ed25519 host-key sign Partial;
 # not a Claimed SSH stack / russh substitute.
-x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "getrandom"] }
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+x25519-dalek = { version = "3.0", default-features = false, features = ["static_secrets", "getrandom"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["alloc", "fast"] }
 # OpenSSH's chacha20-poly1305@openssh.com transport uses two legacy-nonce
 # ChaCha20 keys plus a per-packet Poly1305 key (PROTOCOL.chacha20).
 chacha20 = { version = "0.9", default-features = false }
 poly1305 = { version = "0.8", default-features = false }
 subtle = { version = "2.6", default-features = false }
 base64 = "0.22"
-# Pure-Rust NaCl/libsodium crypto_box_seal (X25519 + BLAKE2b-192 + XSalsa20Poly1305) for Actions secrets (E2).
-crypto_box = { version = "0.9", features = ["seal"] }
+# Pure-Rust NaCl/libsodium crypto_box_seal (X25519 + HSalsa20 + BLAKE2b-192 + XSalsa20Poly1305) for Actions secrets (E2).
+crypto_secretbox = { version = "0.1", default-features = false, features = ["alloc", "salsa20"] }
+salsa20 = { version = "0.10", default-features = false }
+blake2 = { version = "0.10", default-features = false }
 thiserror = "2.0"
 windows = { version = "0.58", default-features = false, features = [
     "Win32_Foundation",
