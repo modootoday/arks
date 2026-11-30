@@ -14,20 +14,20 @@ sections:
 
 # Workspaces & monorepo scale
 
-When dozens of developers or autonomous agents work against a 50,000-file repository at once, full working-tree clones multiply disk usage and I/O wait. Kinetic Mode's **`K-Scale`** layer gives every session an isolated workspace backed by a **single shared `.git` object store** while keeping snapshot and graph costs proportional to the files you actually touch.
+Full working-tree clones waste disk space and I/O when dozens of agents touch a 50,000-file repo at once. Kinetic Mode (`K-Scale`) gives each session an isolated workspace backed by **one shared `.git` object store**. Snapshot and graph costs scale with the files you actually edit.
 
 ## Four-tier workspace model
 
 | Tier | Backing mechanism | Best for | Shipping status |
 |------|-------------------|----------|-----------------|
 | **Tier 1A (`--in-memory`)** | Zero-disk overlay directly over `arks-store` | Automated agents, speculative edits, CI bots that never need OS files on disk | **Default in `arks`** (clean-room verified at 80 concurrent agents on 50k files) |
-| **Tier 1B (`--cow --profile`)** | OS-native copy-on-write / reflink (`FICLONE`, `clonefile`, ReFS) + sparse profiles | Parallel compilers, builds, and agents that require real filesystem paths for a focused directory slice | **Default in `arks`** (clean-room verified at 20 concurrent agents with profile inheritance) |
+| **Tier 1B (`--cow --profile`)** | OS-native copy-on-write / reflink (`FICLONE`, `clonefile`, ReFS) + sparse profiles | Parallel compilers, builds, and agents that need real paths for one directory slice | **Default in `arks`** (clean-room verified at 20 concurrent agents with profile inheritance) |
 | **Tier 3 (`dirstate-v2` + watcher)** | Hierarchical Merkle working-copy state + cross-platform FS watcher | `O(changed files)` status and snapshotting in large physical checkouts | **Default in `arks`** (clean-room verified) |
-| **Tier 2 (`--vfs`)** | Optional pure-Rust `arks-vfs` (`VirtualTreeFs` + FUSE v7 frame codec) | Demand-paged virtual working trees on hosts with kernel VFS support | **Opt-in (`--features vfs`)** — preserves minimal static musl builds by default |
+| **Tier 2 (`--vfs`)** | Optional pure-Rust `arks-vfs` (`VirtualTreeFs` + FUSE v7 frame codec) | Demand-paged virtual working trees on hosts with kernel VFS support | **Opt-in (`--features vfs`)** — keeps default static musl builds minimal |
 
 ## Managing workspaces with `arks workspace` (alias `arks ws`)
 
-Every workspace shares one `.git/objects/` store and records mutations cleanly into the lock-free `K-Journal`. Both `arks workspace <subcmd>`, the shorthand `arks ws <subcmd>`, and the umbrella form `arks kinetic workspace <subcmd>` are 100% equivalent:
+Every workspace shares one `.git/objects/` store and logs mutations into the lock-free operation journal (`K-Journal`). `arks workspace <subcmd>`, shorthand `arks ws <subcmd>`, and umbrella `arks kinetic workspace <subcmd>` are identical:
 
 ```bash
 # Spawn a zero-disk Tier 1A in-memory workspace:
@@ -49,11 +49,11 @@ arks workspace remove agent-01 --json
 arks ws rm agent-02
 ```
 
-Pass `--keep-files` to `arks workspace remove` (`arks ws rm`) if you want to unregister a workspace while preserving its directory on disk.
+Pass `--keep-files` to `arks workspace remove` (`arks ws rm`) to unregister a workspace while keeping its files on disk.
 
 ## Versioned sparse profiles (`.arks/profiles/*.toml`)
 
-Define reusable sparse workspace slices in `.arks/profiles/` and compose them via profile inheritance:
+Define reusable sparse slices in `.arks/profiles/` and compose them via profile inheritance:
 
 ```toml
 # .arks/profiles/core.toml
@@ -68,29 +68,29 @@ Clone directly into a profiled sparse checkout:
 arks clone --profile core https://example.com/org/monorepo.git
 ```
 
-## Monorepo `K-DAG` & Merkle `dirstate-v2`
+## Monorepo change graph & Merkle `dirstate-v2`
 
-- **Segmented `K-DAG` index:** Assigns interval labels across commit history so ancestry checks (`is_ancestor`, merge-base selection, and Revset evaluation) operate in `O(1)` without full graph walks. Verified in Docker clean-room across **100,000 commits** and **20,000 ancestry queries**.
-- **Hierarchical Merkle `dirstate-v2`:** Hashes directory subtrees incrementally so status and snapshot scans skip unchanged subtrees in `O(changed files)` rather than stat-scanning every tracked path.
+- **Segmented change-graph index (`K-DAG`):** Assigns interval labels across commit history so ancestry checks (`is_ancestor`, merge-base selection, and revset queries) run in `O(1)` without full walks. Verified in Docker across **100,000 commits** and **20,000 ancestry queries**.
+- **Hierarchical Merkle `dirstate-v2`:** Hashes directory subtrees incrementally. Status and snapshot scans skip unchanged folders in `O(changed files)` instead of stat-scanning every tracked path.
 
 ## Optional `arks-vfs` (`--features vfs`) & honest host boundary
 
-The `arks-vfs` crate provides a clean-room pure-Rust virtual tree projection (`VirtualTreeFs`), FUSE v7 wire frame dispatch, OS reflink/CoW helper, and filesystem watcher. It is gated behind Cargo feature `--features vfs` so standard static Linux musl binaries ship with zero kernel FUSE dependencies:
+The `arks-vfs` crate provides a pure-Rust virtual tree projection (`VirtualTreeFs`), FUSE v7 frame codec, OS reflink helper, and filesystem watcher. It stays behind Cargo feature `--features vfs` so standard static Linux musl binaries ship with zero kernel FUSE dependencies:
 
 ```bash
 cargo build -p arks --release --features vfs
 ```
 
 > [!NOTE]
-> **Host boundary honesty:** Standard Docker clean-room containers do not expose `/dev/fuse` (`dev_fuse_kernel_mount_available: false`). The clean-room suite verifies `VirtualTreeFs` projection, FUSE v7 wire framing, CoW/reflink helpers, the watcher, and `--features vfs` compilation; live kernel `/dev/fuse` mounts remain host-gated on Linux/macOS/Windows environments with VFS support enabled. See [Limits](../limits/).
+> **Host boundary honesty:** Standard Docker clean-room containers do not expose `/dev/fuse` (`dev_fuse_kernel_mount_available: false`). Clean-room suites verify `VirtualTreeFs` projection, FUSE v7 wire framing, CoW helpers, the watcher, and `--features vfs` builds. Live kernel `/dev/fuse` mounts stay host-gated on Linux/macOS/Windows hosts with VFS support. See [Limits](../limits/).
 
 ## Clean-room verification receipts
 
 | Scale workload | Docker clean-room result | Receipt |
 |----------------|--------------------------|---------|
-| **100 concurrent agent workspaces** | 80 Tier 1A in-memory + 20 Tier 1B CoW sparse-profile agents on a **50,000-file** repo; `0` cross-workspace contamination, `0` teardown disk leaks, `0` `K-Journal` lost ops, `git fsck --full --strict` PASS | [100-agent workspace receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129170000-v200-g44-100agent-workspace-scale/receipt.json) |
-| **100k-commit `K-DAG` & `dirstate-v2`** | **100,000** synthetic commits, **20,000** `O(1)` ancestry queries, Merkle `O(changed)` incremental scan, `arks-vfs` codec + `--features vfs` build PASS | [monorepo K-DAG receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129170500-v200-g45-monorepo-kdag-scale/receipt.json) |
+| **100 concurrent agent workspaces** | 80 Tier 1A in-memory + 20 Tier 1B CoW agents on a **50,000-file** repo; `0` contamination, `0` disk leaks, `0` lost journal ops, `git fsck` PASS. | [100-agent receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129170000-v200-g44-100agent-workspace-scale/receipt.json) |
+| **100k-commit graph & `dirstate-v2`** | **100,000** commits, **20,000** `O(1)` ancestry queries, Merkle `O(changed)` scan, `arks-vfs` codec + `--features vfs` build PASS. | [100k graph receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129170500-v200-g45-monorepo-kdag-scale/receipt.json) |
 
 ## Next
 
-[Kinetic Mode overview](../kinetic/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [Agent swarms & headless API](../kinetic-swarm/) [Concurrent sessions](../concurrent-sessions/) [Performance](../performance/)
+[Kinetic Mode overview](../kinetic/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [Agent swarms & headless API](../kinetic-swarm/) [Performance](../performance/)

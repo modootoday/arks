@@ -78,7 +78,7 @@ Side-by-side comparison of stock **Git** and **arks**. Every **Verified** row is
 | Large-scale 24-workload benchmark (`v1.3.0`, 10k monorepo & 1k packed history) | Oracle (2.43.0) | **22/24** `≤ 1.00×` (`0/24 > 1.20×`, **`0.697×`** geomean, `0.98×` pack size, `21.9 MiB` RSS) | **Verified** |
 | Multi-session leases, batch-apply, worktree/ref-shard, shared-index N-way | N/A | Clean-room verified concurrency modes on standard `.git` (**100/100** commits under 100-agent storm) | **Verified** |
 | **Kinetic Mode (`v2.0`, opt-in):** stable `ChangeUid`, non-blocking conflicts, full `K-Journal` undo, `arks sl`/`absorb`/Revsets | N/A | Dual-plane `.git/arks/v2/` keeps `.git` 100% `git fsck --full --strict` pure across 1,000 interleaved ops; 64-process MVCC `0` lost ops ([Kinetic Mode](../kinetic/)) | **Verified** (`v2.0`) |
-| **Kinetic scale & swarms (`v2.0`):** `arks ws` (Tier 1A/1B), `push --onto`, Stacked PRs, Zero-Node `arks ui`, `arks sandbox`/`swarm`, Headless API | N/A | **100/100** workspaces on 50k files, **100k** `K-DAG`, **32/32** first-attempt `push --onto`, `0` DAST findings on `arks ui`, **24/24** attested swarm E2E, **`0/140`** OSV CVEs; `--features vfs` kernel `/dev/fuse` mount stays host-gated | **Verified** (`v2.0`) |
+| **Kinetic scale & swarms (`v2.0`):** `arks ws` (Tier 1A/1B), `push --onto`, Stacked PRs, Zero-Node `arks ui`, `arks sandbox`/`swarm`, Headless API | N/A | **100/100** workspaces on 50k files, **100k** graph, **32/32** `push --onto`, `0` UI DAST findings, **24/24** swarm, **`0/140`** CVEs; `/dev/fuse` host-gated. | **Verified** (`v2.0`) |
 | Live third-party forge latency SLO | N/A | Secrets-gated operator harness ready; unmeasured without secrets (honest SKIP) | **Owner policy** |
 
 ## Explicit non-goals and boundaries
@@ -93,4 +93,4 @@ Side-by-side comparison of stock **Git** and **arks**. Every **Verified** row is
 
 ## Next
 
-[Kinetic Mode](../kinetic/) [From Git / jj / Sapling](../migrating-from-jj-sapling/) [Completeness](../completion/) [Limits](../limits/) [Performance](../performance/) [Alias `git` → `arks`](../alias-git-arks/)
+[Kinetic Mode](../kinetic/) [From Git / jj / Sapling](../migrating-from-jj-sapling/) [Completeness](../completion/) [Limits](../limits/)

@@ -84,4 +84,4 @@ Source: [modootoday/arks](https://github.com/modootoday/arks)
 
 ## Next
 
-[Completeness](../completion/) [Self-host](../self-host/) [Ports](../ports/) [Git vs arks](../git-vs-arks/) [Getting started](../getting-started/) [Concurrent sessions](../concurrent-sessions/) [Contribute](../contribute/)
+[Completeness](../completion/) [Git vs arks](../git-vs-arks/) [Self-host](../self-host/) [Getting started](../getting-started/)

@@ -14,18 +14,18 @@ sections:
 
 # Agent swarms & headless API
 
-Kinetic Mode's **`K-Agent`** layer provides deterministic, auditable revision primitives for autonomous multi-agent coding swarms — while keeping LLM orchestration strictly outside the core engine (see [arks agent](../agent/) for the optional LLM review extension).
+Kinetic Mode gives multi-agent coding swarms safe, auditable Git primitives (`K-Agent`). LLM orchestration stays outside the core engine. See [arks agent](../agent/) for the optional review tool.
 
 ## Deterministic revision substrate vs agent frameworks
 
 ![arks v2.0 Autonomous Multi-Agent Swarm Pipeline](../assets/diagrams/kinetic-swarm-pipeline.svg)
 
-`arks` is **not** an LLM orchestrator or prompt framework. Instead, it gives any orchestrator or cloud coding agent four atomic building blocks on top of standard `.git` — all reachable both flat (`arks sandbox`, `arks swarm`, `arks workspace`, `arks lease`) and under the canonical `arks kinetic <cmd>` umbrella, with full machine introspection via `arks help --json`:
+`arks` is **not** an LLM orchestrator or prompt framework. It gives any runner four atomic primitives on standard `.git` — available flat (`arks sandbox`, `arks swarm`, `arks workspace`, `arks lease`) or under `arks kinetic <cmd>`, with `arks help --json` for machine discovery:
 
-1. **Speculative ephemeral sandboxes (`arks sandbox` / `arks kinetic sandbox`)** — Fork isolated candidate environments in milliseconds (`--in-memory` or `--cow`), test candidates independently, and promote only verified winners.
-2. **SHA-256-chained verification attestations** — Cryptographically link every test/linter execution (`exit_code`, `stdout_digest`, `tree_oid`, `change_uid`, `policy_id`) to its commit inside `.git/arks/v2/attestations/`.
-3. **Atomic swarm fan-in (`arks swarm integrate` / `arks kinetic swarm integrate`)** — Collapse N parallel agent revisions onto a target branch using algebraic `K-Merge`, delegating only genuine overlaps as structured conflict tickets, with one-command wave rollback via `arks undo`.
-4. **Zero-checkout Headless Commit API & unified leases (`arks lease`)** — Let stateless cloud agents inspect trees/blobs, stage patches, check merges, coordinate path/resource leases (`arks lease acquire|grant|check|release|list --json`), attest results, and commit over HTTPS with scoped RBAC Bearer tokens and **zero local clone**.
+1. **Ephemeral sandboxes (`arks sandbox`)** — Fork isolated test sandboxes in milliseconds (`--in-memory` or `--cow`). Run checks independently and promote only verified winners.
+2. **SHA-256 verification attestations** — Link each test run (`exit_code`, `stdout_digest`, `tree_oid`, `change_uid`, `policy_id`) to its commit under `.git/arks/v2/attestations/`.
+3. **Atomic swarm fan-in (`arks swarm integrate`)** — Combine parallel agent commits onto a target branch using non-blocking merges. True overlaps become conflict tickets, and `arks undo` rolls back the full wave in one command.
+4. **Zero-checkout Headless Commit API & unified leases (`arks lease`)** — Cloud agents read trees, check merges, coordinate path leases (`arks lease acquire|check|release --json`), attach proofs, and commit over HTTPS with **no local clone**.
 
 ## Speculative sandboxes (`arks sandbox`)
 
@@ -47,11 +47,11 @@ arks sandbox promote bot-00
 arks sandbox discard bot-01
 ```
 
-Discarded sandbox mutations remain auditable in `K-Journal` (`arks op log`), and any promoted revision can be undone atomically.
+Discarded sandbox edits stay logged in the operation journal (`K-Journal`, via `arks op log`). You can undo any promoted commit atomically.
 
 ## Structured provenance & verification attestations
 
-Every sandbox commit or draft can attach `--intent`, `--task`, and `--actor` metadata (or `ARKS_AGENT_*` environment variables). Verification runs recorded via `arks sandbox eval` or `POST /api/v1/kinetic/attest` chain via `prev_attest_oid` so downstream reviewers and CI policies can verify proof integrity and filter with Revsets:
+Any sandbox commit or draft accepts `--intent`, `--task`, and `--actor` flags (or `ARKS_AGENT_*` env vars). Runs logged with `arks sandbox eval` or `POST /api/v1/kinetic/attest` chain via `prev_attest_oid`. Reviewers and CI can verify the chain and query commits with revsets:
 
 ```bash
 arks revset 'agent("*") & verified()'
@@ -60,7 +60,7 @@ arks revset 'draft() & ~conflicts()'
 
 ## Multi-agent swarm fan-in (`arks swarm integrate`)
 
-Fold completed work from multiple sandboxes or agent revisions into a single converged commit atop `main`:
+Combine completed edits from multiple sandboxes into one commit atop `main`:
 
 ```bash
 # Atomically compose 4 agent sandboxes onto main:
@@ -70,12 +70,12 @@ arks swarm integrate bot-00,bot-01,bot-02,bot-03 --onto main --json
 arks undo
 ```
 
-- **Non-overlapping edits:** Converge cleanly in a single atomic `K-Journal` transaction.
-- **Overlapping edits:** Produce minimal, machine-readable conflict delegation descriptors (`--allow-conflicts` or structured conflict output) so a dedicated conflict-resolver agent or human reviewer can resolve them without blocking the rest of the swarm.
+- **Disjoint edits:** Merge cleanly inside a single atomic journal transaction.
+- **Overlapping edits:** Emit compact conflict tickets (`--allow-conflicts` or JSON output). A resolver agent or human can fix those files without blocking the rest of the swarm.
 
 ## Zero-checkout Headless Cloud Commit API
 
-Stateless cloud coding agents running without persistent disks can interact with any `arks serve` repository purely over HTTPS using standard RBAC Bearer tokens:
+Stateless cloud agents without local disks can drive any `arks serve` repo over HTTPS using RBAC Bearer tokens:
 
 ```bash
 # 1. Inspect a tree and read a blob at main:
@@ -111,9 +111,9 @@ Full 21-endpoint Kinetic REST table (including `patch`, `attest`, `stack`, `push
 
 | Autonomous swarm test | Docker clean-room result | Receipt |
 |-----------------------|--------------------------|---------|
-| **24-agent autonomous swarm E2E** | **12** local speculative sandboxes + **12** headless cloud API agents = **24/24** converged cleanly (**12/12** cloud first-attempt success, **`0`** rejections, **24/24** SHA-256 attestation chains verified, conflict delegation tickets verified, 1-command wave rollback verified, RBAC & CSRF enforced, `git fsck` **`0`** errors) | [24-agent swarm E2E receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129182000-v200-g48-autonomous-swarm-e2e/receipt.json) |
-| **Post-`v1.3.0` integrated prerelease** | All 10 Kinetic clean-room suites + `v1.x` non-regression + `--features vfs` + **`0/140`** OSV CVEs + **`0`** stubs/partials + **`0`** production `.unwrap()` | [integrated prerelease receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json) |
+| **24-agent autonomous swarm E2E** | **24/24** converged (12 local sandboxes + 12 cloud API agents, `0` rejects), **24/24** SHA-256 proofs, conflict tickets & wave undo verified, `git fsck` `0` errors. | [24-agent swarm receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129182000-v200-g48-autonomous-swarm-e2e/receipt.json) |
+| **Post-`v1.3.0` integrated prerelease** | All 10 Kinetic suites + `v1.x` non-regression + `--features vfs` + **`0/140`** OSV CVEs + **`0`** stubs + **`0`** prod `.unwrap()`. | [integrated receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json) |
 
 ## Next
 
-[Kinetic Mode overview](../kinetic/) [Workspaces & monorepo scale](../kinetic-workspaces/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [REST API reference](../rest-api/) [arks agent](../agent/)
+[Kinetic Mode overview](../kinetic/) [Workspaces & monorepo scale](../kinetic-workspaces/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [REST API reference](../rest-api/)

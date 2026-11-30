@@ -103,7 +103,7 @@ alias gh=arks
 
 ## Self-host (optional)
 
-HTTP git wire that is Claimed today (opt out of Partial modules):
+Minimal HTTP-only Git server (opt out of SSH and forge modules):
 
 ```bash
 arks serve --no-ssh --no-forge /path/to/repos

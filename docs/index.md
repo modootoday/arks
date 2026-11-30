@@ -50,9 +50,10 @@ Selected medians from a Docker clean-room receipt (stock Git 2.39.5 vs release `
 
 *Median wall-clock ms on selected journeys (Docker clean-room measurement at tip `79fc9bf`, comparing stock Git 2.39.5 and release `arks`)*
 
-Full table, ratio honesty (**19/19** measured journeys at or under 0.8× wall-clock time; **19/19** at or under 0.5× in the sole Docker hardlink run; **22/24** `v1.3.0` 10k-monorepo & deep-history scale workloads at `0.697×` geometric mean and `0.98×` pack size; **10/10** `v2.0` Kinetic scale & swarm suites PASS with `0/140` OSV CVEs), and evidence links: [Performance](performance/) and [Kinetic Mode](kinetic/). Overload saturation, 100-agent contention, 10k-file monorepo, 5-minute soak, and chaos injection receipts (**6/6 suites PASS · 0 open findings**): [Stress & resilience](resilience/). Supported vs. out-of-scope features: [Git vs arks](git-vs-arks/). Overall readiness and honest limits: [Completeness](completion/). Multi-registry installation: [Install & setup](install/).
+Clean-room Docker receipts cover **19/19** journeys at or under `0.8×` wall-clock time (**19/19** at or under `0.5×` in the sole hardlink run), **22/24** `v1.3.0` scale workloads (`0.697×` geomean), and **10/10** `v2.0` Kinetic suites (`0/140` OSV CVEs). See [Performance](performance/) and [Kinetic Mode](kinetic/).
 
+Overload saturation, 100-agent contention, 10k-file monorepos, 5-minute soaks, and chaos drills passed **6/6** suites with **0** findings ([Stress & resilience](resilience/)). For feature boundaries and install channels, see [Git vs arks](git-vs-arks/), [Completeness](completion/), and [Install & setup](install/).
 
 ## Next
 
-[Install & setup](install/) [Explore Kinetic Mode](kinetic/) [Read the contention story](concurrent-sessions/) [Stress & resilience](resilience/) [See completeness](completion/) [See the limits](limits/)
+[Install & setup](install/) [Explore Kinetic Mode](kinetic/) [Stress & resilience](resilience/) [See completeness](completion/)

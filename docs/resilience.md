@@ -102,21 +102,21 @@ Both `arks` and stock Git ran identically generated 10,002-file repositories und
 | **Disk-full `ENOSPC` (`16 MiB` tmpfs)** | **PASS** | `arks add` and `arks commit` failed closed with exit `1` (no crash); existing files and `.git` passed `git fsck --full --strict` after space recovered |
 | **Low file-descriptor cap (`RLIMIT_NOFILE=128`, 180 sockets)** | **PASS** | `arks serve` backed off cleanly on transient `EMFILE` accept errors, stayed alive, and recovered to `/healthz` `200` |
 | **Live `SIGHUP` reload storm (`×10` under 24 active clients)** | **PASS** | **5,623/5,623** HTTP `200` responses (**0** client errors); server survived and `/healthz` returned `200` |
-| **Kinetic `K-Journal` 64-process MVCC & Commit Fabric crash recovery (`v2.0`)** | **PASS** | **64** concurrent OS processes writing `K-Journal` (`0` lost ops, `0` `.tmp` residue), simulated pod crash recovered `100%` of mirrored drafts via `arks fabric recover`, and Zero-Node `arks ui` passed 120-request Keep-Alive soak with **`fd_delta = 0`** ([MVCC receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129162500-v200-g42-algebraic-mvcc-stress/receipt.json) · [fabric receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129172000-v200-g46-fabric-push-onto/receipt.json) · [UI soak receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129175500-v200-g47-stacked-pr-and-ui-security/receipt.json)) |
+| **Kinetic journal (`K-Journal`) 64-process MVCC & Fabric recovery (`v2.0`)** | **PASS** | **64** processes writing the operation journal (`0` lost ops, `0` `.tmp` files), pod-crash draft recovery `100%`, and `arks ui` 120-req soak **`fd_delta=0`** ([MVCC](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129162500-v200-g42-algebraic-mvcc-stress/receipt.json) · [fabric](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129172000-v200-g46-fabric-push-onto/receipt.json)). |
 
 ## What overload testing caught and fixed
 
-Running these suites intentionally exposed six real production edge cases — all six are now fixed, regression-tested, and verified at **zero open findings**:
+These suites uncovered six real edge cases. All six are now fixed, regression-tested, and verified at **zero open findings**:
 
 **Server & crash resilience**
-- **Transient FD exhaustion (`EMFILE`):** Added rate-limited `25ms` accept backoff and fail-closed thread spawning so hitting `RLIMIT_NOFILE` no longer exits the listener loop.
-- **Slowloris header pinning:** Added a cumulative header deadline (`ARKS_HTTP_HEADER_TIMEOUT_SECS`, default `10s`) that evicts stalled clients with `408 Request Timeout` and cleanly closes the socket.
-- **Pre-spawn concurrency race:** Replaced non-atomic connection checks with lock-free CAS slot reservation before thread creation, keeping peak threads strictly bounded to `cap + 2`.
-- **Orphan `.tmp` files after `SIGKILL`:** Added startup and first-load garbage collection for dead-PID temporary store files so abrupt crashes leave zero stray files behind.
+- **Transient FD exhaustion (`EMFILE`):** Added `25ms` accept backoff and safe thread spawning. Hitting `RLIMIT_NOFILE` no longer kills the listener loop.
+- **Slowloris header pinning:** Added a header deadline (`ARKS_HTTP_HEADER_TIMEOUT_SECS`, default `10s`). Stalled clients get `408 Request Timeout` and close cleanly.
+- **Pre-spawn concurrency race:** Replaced non-atomic checks with lock-free CAS slot reservation before spawning threads. Peak threads stay bounded at `cap + 2`.
+- **Orphan `.tmp` files after `SIGKILL`:** Added startup garbage collection for dead-PID temp files. Hard crashes leave zero stray files behind.
 
 **Monorepo & sustained-load performance**
-- **10k-file monorepo `status` and `diff`:** Populated full Unix index stat fields (`dev`/`ino`/`uid`/`gid`), eliminated redundant `stat()` syscalls, switched untracked directory walks to dirent `file_type()`, and added a clean-entry fast path in `diff` — speeding up `diff --stat` by **4.0×** (`0.91×` Git), full `diff` by **3.5×** (`0.77×` Git), and `status` by **2.0×**.
-- **Lock-free `ForgeStore` reads:** Switched cached store snapshots to shared `Arc<ForgeStore>` with direct JSON streaming on `GET` routes, cutting 5-minute soak p95 latency by **4.1×** (`4.89ms → 1.18ms`) and eliminating RSS drift (**`+7.4 MiB → 0.0 kB`**).
+- **10k-file monorepo `status` and `diff`:** Populated full Unix index stat fields (`dev`/`ino`/`uid`/`gid`), cut redundant `stat()` calls, used dirent `file_type()`, and added a clean-entry fast path. This sped up `diff --stat` by **4.0×** (`0.91×` Git), full `diff` by **3.5×**, and `status` by **2.0×**.
+- **Lock-free `ForgeStore` reads:** Switched cached snapshots to shared `Arc<ForgeStore>` with direct JSON streaming on `GET` routes. Five-minute soak p95 latency fell **4.1×** (`4.89ms → 1.18ms`) with **`0.0 kB`** RSS drift.
 
 ## Reproduce locally
 
@@ -135,4 +135,4 @@ Receipts, telemetry CSVs, and Markdown summaries are written to `verify/out/stre
 
 ## Next
 
-[Kinetic Mode](../kinetic/) [Performance](../performance/) [Concurrent sessions](../concurrent-sessions/) [Operations & deploy](../operations/) [Forge security & auth](../forge-security/) [Completeness](../completion/) [Limits](../limits/)
+[Kinetic Mode](../kinetic/) [Performance](../performance/) [Operations & deploy](../operations/) [Completeness](../completion/)

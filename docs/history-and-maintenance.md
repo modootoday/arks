@@ -33,7 +33,7 @@ arks replay --onto main --contained --ref-action=print main..feature
 
 ## Repository maintenance (`arks maintenance`)
 
-Keep large or high-churn repositories packed and fast without racing active sessions:
+Keep large or busy repos packed and fast without blocking active sessions:
 
 ```bash
 # Run scheduled maintenance tasks once:
@@ -48,15 +48,15 @@ arks maintenance start
 arks maintenance stop
 ```
 
-Honors `maintenance.lock` concurrency guards and performs race-safe `incremental-repack` so active writers do not lose objects.
+It honors `maintenance.lock` guards and runs safe `incremental-repack` so active writers never lose objects.
 
-**Scale traversal & verification (`v1.3.0`):** History commands read `objects/info/commit-graph` with `max_count` early-stop and equal-subtree-OID pruning (`log --oneline` across 1,000 packed commits in `13.1ms`, `0.71×` stock Git), `repack -ad` runs multi-threaded `OBJ_OFS_DELTA` compression (`0.29×` wall-clock on 10k loose files), and `fsck --full` runs single-pass parallel OID verification (`0.82×` Git). See [Performance](../performance/).
+**Scale traversal & verification (`v1.3.0`):** History commands read `commit-graph` with early-stop and equal-subtree pruning (`log --oneline` over 1,000 commits in `13.1ms`, `0.71×` Git). Multi-threaded `repack -ad` writes `OBJ_OFS_DELTA` packs (`0.29×` wall-clock on 10k files), and `fsck --full` checks OIDs in parallel (`0.82×` Git). See [Performance](../performance/).
 
-**Kinetic `K-DAG` & operation-journal compaction (`v2.0`):** Repositories using Kinetic Mode add a segmented interval `K-DAG` index for `O(1)` ancestry queries across 100k+ commits and bounded operation-log compaction via `arks kinetic gc-journal --retain <n>`. See [Kinetic Mode](../kinetic/) and [Workspaces & monorepo scale](../kinetic-workspaces/).
+**Kinetic change graph & journal compaction (`v2.0`):** Kinetic Mode repos add an interval graph index (`K-DAG`) for `O(1)` ancestry lookups across 100k+ commits. Compact old journal entries anytime with `arks kinetic gc-journal --retain <n>`. See [Kinetic Mode](../kinetic/) and [Workspaces & monorepo scale](../kinetic-workspaces/).
 
 ## Native subtree management (`arks subtree`)
 
-Embed and synchronize sub-repositories without external shell scripts:
+Embed and sync sub-repositories without external shell scripts:
 
 ```bash
 # Add an external repository under a prefix:
@@ -68,7 +68,7 @@ arks subtree split --prefix=vendor/lib -b lib-export
 arks subtree push --prefix=vendor/lib https://example.com/lib.git main
 ```
 
-Supports `add`, `merge`, `split`, `pull`, and `push` with standard `git-subtree-dir`, `git-subtree-mainline`, and `git-subtree-split` trailers and topological DAG projection.
+Supports `add`, `merge`, `split`, `pull`, and `push` with standard `git-subtree-dir`, `git-subtree-mainline`, and `git-subtree-split` trailers.
 
 ## Next
 

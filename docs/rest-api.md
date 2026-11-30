@@ -13,7 +13,11 @@ sections:
 
 # REST API reference
 
-`arks serve` exposes a **GitHub-compatible REST surface** (`/repos/{owner}/{repo}/*`) for `arks pr` / `arks issue` / `arks api`, **arks-native ops endpoints** (`/api/v1/leases`, LFS, probes), and the **21-endpoint Kinetic Mode API** (`/api/v1/kinetic/*` or multi-repo `/api/v1/repos/{owner}/{repo}/kinetic/*`) for atomic `push --onto`, Commit Fabric, Stacked PRs, embedded Graph UI actions, and zero-checkout cloud agent commits.
+`arks serve` exposes three HTTP API groups on one port:
+
+- **GitHub-compatible endpoints** (`/repos/{owner}/{repo}/*`) used by `arks pr`, `arks issue`, and `arks api`.
+- **Native ops endpoints** (`/api/v1/leases`, Git LFS, `/healthz`, and `/metrics`).
+- **21 Kinetic Mode endpoints** (`/api/v1/kinetic/*` or `/api/v1/repos/{owner}/{repo}/kinetic/*`) for atomic `push --onto`, Commit Fabric, Stacked PRs, Graph UI actions, and headless agent commits.
 
 ## Authentication
 
@@ -56,7 +60,7 @@ arks api repos/acme/demo/issues --jq '.[].title'
 
 ## Kinetic Mode & Headless Agent API (`/api/v1/kinetic/*`)
 
-Available both in single-repo mode (`/api/v1/kinetic/<subpath>`) and multi-repo mode (`/api/v1/repos/{owner}/{repo}/kinetic/<subpath>`). Every route enforces private-repository `401` visibility; every non-`GET` mutation enforces write RBAC, CSRF (for browser sessions), and archived-repository `403` immutability.
+These routes work in both single-repo mode (`/api/v1/kinetic/<subpath>`) and multi-repo mode (`/api/v1/repos/{owner}/{repo}/kinetic/<subpath>`). Every route hides private repos (`401`). Non-`GET` writes also check RBAC roles, browser CSRF tokens, and archived-repo locks (`403`).
 
 | Subpath | Method | Purpose |
 |---------|--------|---------|
@@ -69,7 +73,7 @@ Available both in single-repo mode (`/api/v1/kinetic/<subpath>`) and multi-repo 
 | `badges` | `GET` | Live PR, review, and CI status badges consumed by `arks sl --live` |
 | `graph` | `GET` | Query commit DAG nodes, `ChangeUid`s, and conflict metadata for `/graph` & `arks ui` |
 | `graph/rebase` | `POST` | Non-blocking drag-and-drop algebraic rebase executed server-side |
-| `graph/undo` | `POST` | Visual `K-Journal` undo scrubber mutation |
+| `graph/undo` | `POST` | Visual operation-journal undo scrubber mutation |
 | `evolution/{uid}` | `GET` | Retrieve revision evolution lineage and inter-diff metadata for a `ChangeUid` |
 | `topology` | `GET` | Live multi-agent workspace, lease, and swarm topology snapshot |
 | `tree` | `GET` | Headless read of tree entries at `?rev=...&path=...` (zero local checkout) |
@@ -95,4 +99,4 @@ Examples and workflows: [Stacks, `push --onto` & Kinetic UI](../kinetic-forge-ui
 
 ## Next
 
-[Agent swarms & headless API](../kinetic-swarm/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [Forge Web UI](../forge-web-ui/) [Forge security & auth](../forge-security/) [Operations & deploy](../operations/)
+[Agent swarms & headless API](../kinetic-swarm/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [Forge Web UI](../forge-web-ui/) [Forge security & auth](../forge-security/)

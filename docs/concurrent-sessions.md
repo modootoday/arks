@@ -95,4 +95,4 @@ Detailed verification matrices and residual registers live under `.spec/` and `v
 
 ## Next
 
-[Kinetic workspaces & scale](../kinetic-workspaces/) [Agent swarms & headless API](../kinetic-swarm/) [Stress & resilience](../resilience/) [Alias `git` → `arks`](../alias-git-arks/) [Completeness](../completion/) [Performance](../performance/)
+[Kinetic workspaces & scale](../kinetic-workspaces/) [Agent swarms & headless API](../kinetic-swarm/) [Stress & resilience](../resilience/) [Alias `git` → `arks`](../alias-git-arks/)
