@@ -100,7 +100,11 @@ Targeted clean-room optimization rounds (Docker against stock Git **2.39.5**) ac
 
 ## Summary
 
-All 19 shared journeys meet the ≤0.8× wall-clock bar, and the latest sole-Docker hardlink run keeps all 19/19 at or below 0.5×. Absolute milliseconds are not comparable across seed or receipt generations without reading the receipt. Clone HTTP runs through the native `arks` HTTP server with pack reuse. For cgroup-capped multi-agent overload contention, 5× HTTP backpressure, 340-client Forge write storms, 10,002-file monorepo caps, 5-minute endurance soak, and chaos injection receipts (**6/6 suites PASS · 0 open findings**), see [Stress & resilience](../resilience/).
+All 19 shared journeys meet the ≤0.8× wall-clock bar, the latest sole-Docker hardlink run keeps all 19/19 at or below 0.5×, and the `v1.3.0` 24-workload scale suite puts **22/24** monorepo and deep-history workloads at or below `1.00×` stock Git 2.43.0 (`0.697×` geomean). Absolute milliseconds are not comparable across seed or receipt generations without reading the receipt. Clone HTTP runs through the native `arks` HTTP server with pack reuse.
+
+**Kinetic Mode (`v2.0`) scale & concurrency receipts:** Inside Docker clean-room (`arks-verify-m1:0.1.0`, stock Git `2.39.5`), Kinetic Mode verified **100/100** concurrent isolated agent workspaces (80 Tier 1A in-memory + 20 Tier 1B CoW) over a 50,000-file repository (`0` contamination, `0` leaks), **100,000** synthetic commits / **20,000** `O(1)` `K-DAG` ancestry queries with Merkle `dirstate-v2`, **64** OS-process lock-free `K-Journal` MVCC writes (`0` lost ops), **32/32** concurrent first-attempt server-side `push --onto` lands (`0` retry rejects), and **24/24** autonomous swarm agents converging with SHA-256 attestations ([100-agent WS receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129170000-v200-g44-100agent-workspace-scale/receipt.json) · [100k K-DAG receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129170500-v200-g45-monorepo-kdag-scale/receipt.json) · [32-agent push --onto receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129172000-v200-g46-fabric-push-onto/receipt.json) · [post-v1.3.0 integrated receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json)).
+
+For cgroup-capped multi-agent overload contention, 5× HTTP backpressure, 340-client Forge write storms, 10,002-file monorepo caps, 5-minute endurance soak, and chaos injection receipts (**6/6 suites PASS · 0 open findings**), see [Stress & resilience](../resilience/).
 
 > [!NOTE]
 > Charts track the clean-room timing receipts on disk. When a new comparative run lands under `.spec/evidence/`, update `_data/charts/` and this page together — never invent timings.
@@ -116,4 +120,4 @@ If a page ever sounded like “run arks in Docker,” that was verification fram
 
 ## Next
 
-[Stress & resilience](../resilience/) [Concurrent sessions](../concurrent-sessions/) [Limits](../limits/) [Getting started](../getting-started/)
+[Kinetic workspaces & scale](../kinetic-workspaces/) [Stress & resilience](../resilience/) [Concurrent sessions](../concurrent-sessions/) [Limits](../limits/) [Getting started](../getting-started/)
