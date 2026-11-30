@@ -381,6 +381,7 @@ All ten `v2.0` verification gates passed inside Docker clean-room (`arks-verify-
 | **G48** | 24-agent autonomous swarm (12 sandboxes + 12 headless cloud), chained attestations, RBAC | `.spec/evidence/20261129182000-v200-g48-autonomous-swarm-e2e/receipt.json` | PASS |
 | **G49** | Integrated prerelease: `G40–G48` + `0/140` OSV CVEs + `--features vfs` + `v1.x` non-regression | `.spec/evidence/20261129190000-v200-g49-integrated-prerelease/receipt.json` | PASS |
 | **G49 (post-sync)** | Post-`origin/main` (`v1.3.0` + `P0–P5` + `S1–S6`) sync verification (`0/140` OSV CVEs, `git fsck`, `v1.x` non-regression) | `.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json` | PASS |
+| **CLI UX & Adaptive Factory (`U1–U8`)** | Option C Two-Tier Hybrid CLI, Adaptive `CommandFactory`/`CommandRegistry`, `arks help --json`, unified `lease`, OD-1 read-only safety, `65/65` help cases, `0` leaked tokens, `G40` (`0` violations), `K1–K6` `6/6` PASS | `.spec/evidence/20261130034205-v200-cli-ux-governance/receipt.json` · `report.md` | PASS |
 
 ### 13.1 Docker Cgroup Reliability, Stability & Performance Receipts (`v2.0` Release Binary)
 
