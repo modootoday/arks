@@ -2,8 +2,8 @@
 
 use crate::cmd::kinetic::push_onto::resolve_remote_url;
 use crate::cmd::kinetic::{
-    build_revset_ctx, commit_subject, current_wc_oid, emit_kinetic_disabled_notice,
-    load_view_and_dag, open_kinetic_if_enabled, wants_help_flag,
+    build_revset_ctx, colocated, commit_subject, emit_kinetic_disabled_notice, load_view_and_dag,
+    open_kinetic_if_enabled, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_hub::stack::{LivePrBadge, StackForgeProvider, fetch_live_pr_badges};
@@ -34,13 +34,14 @@ struct SmartlogRow {
 pub fn cmd_sl(args: &[String]) -> CliResult<()> {
     if wants_help_flag(args) {
         println!(
-            "Usage: arks sl [-r <revset>] [--all] [--live] [--remote <name|url>] [--provider arks|github|gitlab] [--repo <o/r>] [--json]\n\n\
-             Render a concise Kinetic Smartlog DAG (also `arks kinetic sl` or `arks log --smart`)."
+            "Usage: arks sl [-r <revset>] [--all] [--snapshot] [--live] [--remote <name|url>] [--provider arks|github|gitlab] [--repo <o/r>] [--json]\n\n\
+             Render a concise Kinetic Smartlog DAG (read-only by default; pass `--snapshot` to snapshot working-copy edits; also `arks kinetic sl` or `arks log --smart`)."
         );
         return Ok(());
     }
     let mut revset_arg: Option<String> = None;
     let mut show_all = false;
+    let mut snapshot_opt = false;
     let mut live_mode = false;
     let mut api_base_arg: Option<String> = None;
     let mut remote_arg: Option<String> = None;
@@ -58,6 +59,10 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
             }
             "--all" => {
                 show_all = true;
+                i += 1;
+            }
+            "--snapshot" => {
+                snapshot_opt = true;
                 i += 1;
             }
             "--live" => {
@@ -92,7 +97,11 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
         }
     }
 
-    let Some((repo, kstore, _)) = open_kinetic_if_enabled(true)? else {
+    if snapshot_opt {
+        colocated::preflight_mutation("sl --snapshot")?;
+    }
+
+    let Some((repo, kstore, _)) = open_kinetic_if_enabled(snapshot_opt)? else {
         return emit_kinetic_disabled_notice("sl", json_out);
     };
     let (_heads, view, dag) = load_view_and_dag(&repo, &kstore)?;
@@ -111,7 +120,7 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
         .into_iter()
         .map(|o| o.to_hex())
         .collect();
-    let wc_hex = current_wc_oid(&view).map(|o| o.to_hex());
+    let wc_hex = colocated::current_wc_oid_for_repo(&repo, &view).map(|o| o.to_hex());
     let (v_commits, v_changes) =
         verified_commit_and_change_sets(kstore.common_dir()).unwrap_or_default();
 

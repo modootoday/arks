@@ -184,7 +184,8 @@ fn humanish_progress(p: &Parsed, dest: &Path, bare: bool) {
 }
 
 /// Network clone through the claimed `arks_remote` clients; options that
-/// shape the result beyond depth / filter / config are refused honestly.
+/// shape the result beyond depth / filter / no-checkout / config are refused
+/// honestly.
 fn clone_network(p: &Parsed, url: &str, dest: &Path) -> CliResult<()> {
     for k in [
         "bare",
@@ -195,11 +196,10 @@ fn clone_network(p: &Parsed, url: &str, dest: &Path) -> CliResult<()> {
         "separate-git-dir",
         "shared",
         "sparse",
-        "no-checkout",
         "shallow-since",
         "shallow-exclude",
     ] {
-        if p.on(k) || (p.value(k).is_some() && k != "no-checkout") {
+        if p.on(k) || p.value(k).is_some() {
             return Err(CliError::NotImplemented(format!(
                 "clone --{k} is claimed for local-path / file:// sources only"
             )));
@@ -221,7 +221,17 @@ fn clone_network(p: &Parsed, url: &str, dest: &Path) -> CliResult<()> {
         tags: no_tags.then_some(false),
         ..Default::default()
     };
-    if arks_remote::HttpRemoteUrl::parse(url).is_ok() {
+    let mut extra: Vec<String> = p.values("config");
+    if p.on("no-checkout") {
+        let head_branch = clone_network_no_checkout(p, url, dest, &opts)?;
+        if let Some(short) = head_branch
+            .as_deref()
+            .and_then(|b| b.strip_prefix("refs/heads/"))
+        {
+            extra.push(format!("branch.{short}.remote=origin"));
+            extra.push(format!("branch.{short}.merge=refs/heads/{short}"));
+        }
+    } else if arks_remote::HttpRemoteUrl::parse(url).is_ok() {
         arks_remote::clone_http_with(url, dest, &opts)?;
     } else if arks_remote::SshRemoteUrl::parse(url).is_ok() {
         arks_remote::clone_ssh_with(url, dest, &opts)?;
@@ -232,7 +242,6 @@ fn clone_network(p: &Parsed, url: &str, dest: &Path) -> CliResult<()> {
             "repository '{url}' does not exist"
         )));
     }
-    let mut extra: Vec<String> = p.values("config");
     if no_tags {
         // git clone --no-tags also records remote.origin.tagOpt for later fetches.
         extra.push("remote.origin.tagOpt=--no-tags".into());
@@ -249,6 +258,113 @@ fn clone_network(p: &Parsed, url: &str, dest: &Path) -> CliResult<()> {
         fs::write(cfg, text)?;
     }
     Ok(())
+}
+
+/// Network clone with `--no-checkout`: initializes `.git`, configures `origin`,
+/// fetches objects/refs/tags over HTTP(S)/SSH/`git://`, updates `HEAD` and the
+/// default branch ref, and skips worktree materialization and index population.
+fn clone_network_no_checkout(
+    p: &Parsed,
+    url: &str,
+    dest: &Path,
+    opts: &arks_remote::FetchOptions,
+) -> CliResult<Option<String>> {
+    enum NetTransport {
+        Http,
+        Ssh,
+        Git,
+    }
+    let transport = if arks_remote::HttpRemoteUrl::parse(url).is_ok() {
+        NetTransport::Http
+    } else if arks_remote::SshRemoteUrl::parse(url).is_ok() {
+        NetTransport::Ssh
+    } else if arks_remote::GitDaemonUrl::parse(url).is_ok() {
+        NetTransport::Git
+    } else {
+        return Err(CliError::fatal(format!(
+            "repository '{url}' does not exist"
+        )));
+    };
+
+    let dest_existed = dest.exists();
+    let git_dir = dest.join(".git");
+    let cleanup = |dest_existed: bool, dest: &Path, git_dir: &Path| {
+        if !dest_existed {
+            let _ = fs::remove_dir_all(dest);
+        } else {
+            let _ = fs::remove_dir_all(git_dir);
+        }
+    };
+
+    let run = || -> CliResult<Option<String>> {
+        fs::create_dir_all(git_dir.join("objects/info"))?;
+        fs::create_dir_all(git_dir.join("objects/pack"))?;
+        fs::create_dir_all(git_dir.join("refs/heads"))?;
+        fs::create_dir_all(git_dir.join("refs/tags"))?;
+        fs::create_dir_all(git_dir.join("info"))?;
+        fs::create_dir_all(git_dir.join("hooks"))?;
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n")?;
+        fs::write(
+            git_dir.join("description"),
+            b"Unnamed repository; edit this file 'description' to name the repository.\n",
+        )?;
+        let mut core_cfg = ConfigOut::default();
+        core_cfg.set("core.repositoryformatversion", "0");
+        core_cfg.set("core.filemode", if cfg!(unix) { "true" } else { "false" });
+        core_cfg.set("core.bare", "false");
+        core_cfg.set("core.logallrefupdates", "true");
+        let config_path = git_dir.join("config");
+        fs::write(&config_path, core_cfg.render())?;
+        arks_remote::add_remote(&config_path, "origin", url.trim())?;
+
+        let mut repo = Repository::open(&git_dir).map_err(|e| CliError::Msg(e.to_string()))?;
+        let mut fetch_opts = opts.clone();
+        fetch_opts.defer_pack_disk = false;
+        // git clone copies every tag unless --no-tags.
+        fetch_opts.tags = fetch_opts.tags.or(Some(true));
+
+        let outcome = match transport {
+            NetTransport::Http => {
+                arks_remote::fetch_http_with(&mut repo, url, "origin", &fetch_opts)?
+            }
+            NetTransport::Ssh => {
+                arks_remote::fetch_ssh_with(&mut repo, url, "origin", &fetch_opts)?
+            }
+            NetTransport::Git => {
+                arks_remote::fetch_git_with(&mut repo, url, "origin", &fetch_opts)?
+            }
+        };
+
+        let message = format!("clone: from {}", url.trim());
+        match (outcome.head_branch.clone(), outcome.head_oid) {
+            (Some(branch), Some(oid)) => {
+                repo.refs_mut().update(&branch, &oid, None)?;
+                repo.refs_mut().set_symbolic("HEAD", &branch)?;
+                let _ = crate::reflog::append_reflog(&repo, &branch, None, &oid, &message);
+                let _ = crate::reflog::append_reflog(&repo, "HEAD", None, &oid, &message);
+                Ok(Some(branch))
+            }
+            (None, Some(oid)) => {
+                repo.refs_mut().update("HEAD", &oid, None)?;
+                let _ = crate::reflog::append_reflog(&repo, "HEAD", None, &oid, &message);
+                Ok(None)
+            }
+            (_, None) => {
+                if !p.on("quiet") {
+                    eprintln!("warning: You appear to have cloned an empty repository.");
+                }
+                Ok(outcome.head_branch)
+            }
+        }
+    };
+
+    match run() {
+        Ok(branch) => Ok(branch),
+        Err(err) => {
+            cleanup(dest_existed, dest, &git_dir);
+            Err(err)
+        }
+    }
 }
 
 /// Hardlink (or copy) every file under `src` into `dst`.

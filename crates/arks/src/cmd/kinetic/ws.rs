@@ -5,8 +5,8 @@
 //! OD-1: `arks ws spawn` enables Kinetic mode by default.
 
 use crate::cmd::kinetic::{
-    current_wc_oid, default_actor, default_signature, default_workspace_id, load_view_and_dag,
-    resolve_single_rev, wants_help_flag,
+    colocated, default_actor, default_signature, load_view_and_dag, resolve_single_rev,
+    wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
@@ -95,6 +95,8 @@ pub fn cmd_ws(args: &[String]) -> CliResult<()> {
 }
 
 fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
+    colocated::preflight_mutation("workspace spawn")?;
+
     let mut ws_id: Option<String> = None;
     let mut tier = WorkspaceTier::InMemory;
     let mut from_expr: Option<String> = None;
@@ -151,13 +153,14 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
 
     // OD-1: `arks ws spawn` defaults Kinetic mode ON!
     let repo = open_repo()?;
+    let cur_ws = colocated::workspace_id_for_repo(&repo);
     let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
-    let _ = kstore.reconcile_external_git(&repo, default_workspace_id());
+    let _ = kstore.reconcile_external_git(&repo, &cur_ws);
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
 
     let base_oid = if let Some(expr) = from_expr {
         resolve_single_rev(&expr, &repo, &kstore, &dag, &view)?
-    } else if let Some(wc) = current_wc_oid(&view) {
+    } else if let Some(wc) = colocated::current_wc_oid_for_repo(&repo, &view) {
         wc
     } else if let Ok(h) = repo.head_oid() {
         h
@@ -190,9 +193,7 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
             };
 
             let target_dir = dir_override.unwrap_or_else(|| {
-                repo.common_dir()
-                    .join("arks/v2/workspaces")
-                    .join(format!("wt-{ws_id}"))
+                colocated::default_external_workspace_root(&repo, &format!("wt-{ws_id}"))
             });
             let cow_src = if tier == WorkspaceTier::Cow {
                 work_tree(&repo).ok().filter(|p| p.is_dir())
@@ -208,6 +209,25 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
                 clone_cow_helper,
             )
             .map_err(|e| CliError::Msg(e.to_string()))?;
+
+            // Register standard Git linked worktree metadata so stock `git`, `arks`, and IDEs
+            // operate natively inside the spawned workspace.
+            if let Some(ref prof) = profile {
+                colocated::register_linked_worktree_for_workspace_with_profile(
+                    &repo,
+                    &ws_id,
+                    &target_dir,
+                    &base_oid,
+                    Some(prof),
+                )?;
+            } else {
+                colocated::register_linked_worktree_for_workspace(
+                    &repo,
+                    &ws_id,
+                    &target_dir,
+                    &base_oid,
+                )?;
+            }
 
             // Initialize Merkle dirstate-v2 for fast O(changed) future scans!
             if let Ok((ds, _)) = DirstateV2::build_full(&target_dir) {
@@ -365,6 +385,10 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
         }
     }
 
+    if write_path.is_some() || delete_path.is_some() || do_commit {
+        colocated::reject_at_op_on_mutation("workspace exec")?;
+    }
+
     let mut repo = open_repo()?;
     let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
     let mut rec = load_workspace_record(repo.common_dir(), &ws_id)
@@ -402,11 +426,13 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
     }
 
     if let Some(p) = write_path {
+        let norm =
+            InMemoryWorkspace::normalize_path(&p).map_err(|e| CliError::Msg(e.to_string()))?;
         let body = content.unwrap_or_default();
-        mem.write_file(&p, body.as_bytes().to_vec(), TreeMode::File)
+        mem.write_file(&norm, body.as_bytes().to_vec(), TreeMode::File)
             .map_err(|e| CliError::Msg(e.to_string()))?;
         if let Some(ref root) = rec.root_path {
-            let full = Path::new(root).join(&p);
+            let full = Path::new(root).join(&norm);
             if let Some(parent) = full.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -414,10 +440,12 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
         }
     }
     if let Some(p) = delete_path {
-        mem.delete_file(&p)
+        let norm =
+            InMemoryWorkspace::normalize_path(&p).map_err(|e| CliError::Msg(e.to_string()))?;
+        mem.delete_file(&norm)
             .map_err(|e| CliError::Msg(e.to_string()))?;
         if let Some(ref root) = rec.root_path {
-            let _ = fs::remove_file(Path::new(root).join(&p));
+            let _ = fs::remove_file(Path::new(root).join(&norm));
         }
     }
 
@@ -441,6 +469,35 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
         let (new_oid, env) = mem
             .commit_to_store(&mut repo, &kstore, sig, &actor, commit_msg, None)
             .map_err(|e| CliError::Msg(e.to_string()))?;
+        let _ = kstore.pin_gc_keep_ref(&mut repo, &new_oid);
+        if let Some(ref root) = rec.root_path {
+            let admin = repo
+                .common_dir()
+                .join("worktrees")
+                .join(format!("arks-{ws_id}"));
+            if admin.is_dir() {
+                let profile = rec.profile.as_deref().and_then(|pname| {
+                    SparseProfile::load_resolved_from_tree(&repo, &new_oid, pname)
+                        .or_else(|_| SparseProfile::load_resolved_from_dir(Path::new(root), pname))
+                        .or_else(|_| {
+                            work_tree(&repo)
+                                .map_err(|e| {
+                                    arks_kinetic::KineticError::InvalidFormat(e.to_string())
+                                })
+                                .and_then(|wt| SparseProfile::load_resolved_from_dir(&wt, pname))
+                        })
+                        .ok()
+                });
+                let _ = fs::write(admin.join("HEAD"), format!("{}\n", new_oid.to_hex()));
+                let _ = colocated::sync_index_to_tree_at(
+                    &repo,
+                    Some(Path::new(root)),
+                    &admin.join("index"),
+                    &new_oid,
+                    profile.as_ref(),
+                );
+            }
+        }
         rec.current_commit_oid = new_oid.to_hex();
         rec.in_memory = Some(mem);
         save_workspace_record(repo.common_dir(), &rec).map_err(|e| CliError::Msg(e.to_string()))?;
@@ -512,6 +569,8 @@ fn cmd_ws_list(args: &[String]) -> CliResult<()> {
 }
 
 fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
+    colocated::reject_at_op_on_mutation("workspace remove")?;
+
     let keep_files = args.iter().any(|a| a == "--keep-files");
     let json_out = args.iter().any(|a| a == "--json");
     let Some(ws_id) = args.iter().find(|a| !a.starts_with('-')).cloned() else {
@@ -520,6 +579,8 @@ fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
         ));
     };
     let repo = open_repo()?;
+    let cur_ws = colocated::workspace_id_for_repo(&repo);
+    colocated::unregister_linked_worktree_for_workspace(&repo, &ws_id)?;
     remove_workspace_record(repo.common_dir(), &ws_id, !keep_files)
         .map_err(|e| CliError::Msg(e.to_string()))?;
     if let Ok(kstore) = KineticStore::open(repo.common_dir()) {
@@ -529,7 +590,7 @@ fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
                     heads,
                     &view,
                     default_actor(),
-                    default_workspace_id(),
+                    &cur_ws,
                     vec!["arks".into(), "ws".into(), "remove".into(), ws_id.clone()],
                     format!("remove workspace `{ws_id}`"),
                 );
@@ -665,6 +726,7 @@ pub fn cmd_clone_with_profile(args: &[String]) -> CliResult<()> {
 
     let git_dir = dest.join(".git");
     let repo = Repository::open(&git_dir)?;
+    let ws_id = colocated::workspace_id_for_repo(&repo);
     let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
     let head_oid = repo.head_oid()?;
     let profile = SparseProfile::load_resolved_from_tree(&repo, &head_oid, &profile_name)
@@ -678,9 +740,14 @@ pub fn cmd_clone_with_profile(args: &[String]) -> CliResult<()> {
         clone_cow_helper,
     )
     .map_err(|e| CliError::Msg(e.to_string()))?;
-    let _ = kstore.reconcile_external_git(&repo, default_workspace_id());
+    if !profile.include.is_empty() {
+        let _ = colocated::set_repo_config_kv(&repo, "core", "sparseCheckout", "true");
+    }
+    colocated::sync_index_to_tree_sparse(&repo, &head_oid, Some(&profile))?;
+    let _ = colocated::configure_kinetic_hide_refs(&repo, true);
+    let _ = kstore.reconcile_external_git(&repo, &ws_id);
     let rec = WorkspaceRecord {
-        workspace_id: default_workspace_id().to_string(),
+        workspace_id: ws_id,
         tier: WorkspaceTier::Physical,
         base_commit_oid: head_oid.to_hex(),
         current_commit_oid: head_oid.to_hex(),

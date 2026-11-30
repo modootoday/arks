@@ -2,8 +2,8 @@
 //! owning mutable ancestor commits and restacks descendants non-modally.
 
 use crate::cmd::kinetic::{
-    build_revset_ctx, current_wc_oid, default_actor, default_workspace_id, load_view_and_dag,
-    materialize_commit_to_worktree, open_kinetic_and_sync, set_workspace_head, wants_help_flag,
+    build_revset_ctx, colocated, default_actor, load_view_and_dag, materialize_commit_to_worktree,
+    open_kinetic_and_sync, set_workspace_head, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::{ResolverRegistry, SameChangePolicy, apply_absorb, plan_absorb};
@@ -24,9 +24,15 @@ pub fn cmd_absorb(args: &[String]) -> CliResult<()> {
     let dry_run = args.iter().any(|a| a == "-n" || a == "--dry-run");
     let json_out = args.iter().any(|a| a == "--json");
 
-    let (mut repo, kstore, _) = open_kinetic_and_sync(true)?;
+    if !dry_run {
+        colocated::preflight_mutation("absorb")?;
+    }
+
+    let (mut repo, kstore, _) =
+        open_kinetic_and_sync(!dry_run || crate::cmd::kinetic::current_at_op().is_none())?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
-    let wc_oid = current_wc_oid(&view)
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let wc_oid = colocated::current_wc_oid_for_repo(&repo, &view)
         .ok_or_else(|| CliError::Msg("no active working copy revision `@`".into()))?;
 
     let ctx = build_revset_ctx(&repo, &kstore, &dag, &view);
@@ -101,6 +107,10 @@ pub fn cmd_absorb(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
 
+    colocated::run_kinetic_hook(&repo, "pre-commit", &[], None)?;
+    let head_branch_at_wc = colocated::checked_out_branch_if_at(&repo, &wc_oid);
+    let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
+
     let actor = default_actor();
     let outcome = apply_absorb(
         &mut repo,
@@ -111,10 +121,11 @@ pub fn cmd_absorb(args: &[String]) -> CliResult<()> {
         &actor,
         SameChangePolicy::Accept,
         &ResolverRegistry::default(),
-        true,
+        emit_trailer,
     )
     .map_err(|e| CliError::Msg(e.to_string()))?;
 
+    let mut rewrites = Vec::with_capacity(outcome.rewritten.len());
     for (old_oid, new_oid, env) in &outcome.rewritten {
         kstore
             .pin_gc_keep_ref(&mut repo, new_oid)
@@ -124,14 +135,24 @@ pub fn cmd_absorb(args: &[String]) -> CliResult<()> {
             &new_oid.to_hex(),
             Some(&old_oid.to_hex()),
         );
+        rewrites.push((*old_oid, *new_oid));
     }
+
+    colocated::update_local_branches_pointing_at(&mut repo, &mut view, &rewrites)?;
+    materialize_commit_to_worktree(&repo, &outcome.new_tip_oid, Some(&wc_oid))?;
+    colocated::sync_colocated_head_and_index(
+        &mut repo,
+        &outcome.new_tip_oid,
+        head_branch_at_wc.as_deref(),
+    )?;
+    colocated::record_colocated_head_in_view(&repo, &mut view);
 
     let tip_env = kstore
         .get_or_synth_envelope(&repo, &outcome.new_tip_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
     set_workspace_head(
         &mut view,
-        default_workspace_id(),
+        &ws_id,
         &outcome.new_tip_oid,
         Some(tip_env.change_uid.to_base32()),
     );
@@ -141,7 +162,7 @@ pub fn cmd_absorb(args: &[String]) -> CliResult<()> {
             heads,
             &view,
             &actor,
-            default_workspace_id(),
+            &ws_id,
             vec!["arks".into(), "absorb".into()],
             format!(
                 "absorb {} hunk(s), restacked {} commit(s)",
@@ -150,8 +171,6 @@ pub fn cmd_absorb(args: &[String]) -> CliResult<()> {
             ),
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
-
-    materialize_commit_to_worktree(&repo, &outcome.new_tip_oid, Some(&wc_oid))?;
 
     if json_out {
         println!(

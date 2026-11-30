@@ -206,6 +206,7 @@ SUBCOMMANDS:
   unregister [--config-file=<path>] [--force]
   start [--scheduler=<auto|crontab|systemd-timer|launchd|schtasks>]
   stop
+  gc-journal [--retain <N>] [--json]
 
 TASKS: gc, commit-graph, prefetch, loose-objects, incremental-repack, pack-refs
 ";
@@ -223,10 +224,11 @@ pub fn cmd_maintenance(args: &[String]) -> CliResult<()> {
         "unregister" => cmd_maintenance_unregister(rest),
         "start" => cmd_maintenance_start(rest),
         "stop" => cmd_maintenance_stop(rest),
+        "gc-journal" => crate::cmd::kinetic::mode::run_gc_journal_cmd(rest),
         other => Err(CliError::Exit(
             129,
             format!(
-                "maintenance: unknown subcommand {other:?} (expected run|register|unregister|start|stop)"
+                "maintenance: unknown subcommand {other:?} (expected run|register|unregister|start|stop|gc-journal)"
             ),
         )),
     }

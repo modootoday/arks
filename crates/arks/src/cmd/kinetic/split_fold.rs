@@ -2,20 +2,34 @@
 //! while preserving `ChangeUid` lineage in `K-Store` and restacking descendants.
 
 use crate::cmd::kinetic::{
-    build_revset_ctx, current_wc_oid, default_actor, default_signature, default_workspace_id,
-    flatten_tree_local, linear_mutable_descendants, load_view_and_dag,
-    materialize_commit_to_worktree, open_kinetic_and_sync, resolve_single_rev, set_workspace_head,
-    wants_help_flag,
+    build_revset_ctx, colocated, default_actor, default_signature, flatten_tree_local,
+    load_view_and_dag, materialize_commit_to_worktree, open_kinetic_and_sync, resolve_single_rev,
+    set_workspace_head, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::{
-    ChangeUid, KineticCommitSpec, MutationCause, MutationEdge, ResolverRegistry, SameChangePolicy,
-    Visibility, write_flat_tree,
+    ChangeUid, ConflictExpr, KineticCommitSpec, MutationCause, MutationEdge, ResolverRegistry,
+    SameChangePolicy, Visibility, merge_trees_algebraic, write_flat_tree,
 };
-use arks_object::Commit;
-use arks_oid::OidKind;
+use arks_object::{Commit, TreeMode};
+use arks_oid::{Oid, OidKind};
 use arks_revset::evaluate;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+fn check_no_file_dir_collision(flat: &BTreeMap<String, (TreeMode, Oid)>) -> CliResult<()> {
+    for path in flat.keys() {
+        let mut cursor = path.as_str();
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if flat.contains_key(parent) {
+                return Err(CliError::Msg(format!(
+                    "split would create a file/directory path collision between `{parent}` and `{path}`; include both paths together in the same split half"
+                )));
+            }
+            cursor = parent;
+        }
+    }
+    Ok(())
+}
 
 pub fn cmd_split(args: &[String]) -> CliResult<()> {
     if wants_help_flag(args) {
@@ -25,6 +39,8 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
         );
         return Ok(());
     }
+    colocated::preflight_mutation("split")?;
+
     let mut target_expr = String::from("@");
     let mut first_paths: Vec<String> = Vec::new();
     let mut msg1: Option<String> = None;
@@ -76,7 +92,9 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(true)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
-    let wc_oid = current_wc_oid(&view);
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let wc_oid = colocated::current_wc_oid_for_repo(&repo, &view);
+    let head_branch_at_wc = wc_oid.and_then(|w| colocated::checked_out_branch_if_at(&repo, &w));
     let rev_oid = resolve_single_rev(&target_expr, &repo, &kstore, &dag, &view)?;
     let rev_commit = Commit::decode(&repo.get_object(&rev_oid)?.payload)?;
     let rev_env = kstore
@@ -94,7 +112,7 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
             let pc = Commit::decode(&repo.get_object(p)?.payload)?;
             flatten_tree_local(&repo, oid_kind, pc.tree)?
         }
-        None => std::collections::BTreeMap::new(),
+        None => BTreeMap::new(),
     };
     let full_flat = flatten_tree_local(&repo, oid_kind, rev_commit.tree)?;
 
@@ -108,10 +126,13 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
         }
     }
 
+    check_no_file_dir_collision(&first_flat)?;
+
     let first_tree =
         write_flat_tree(&mut repo, fmt, &first_flat).map_err(|e| CliError::Msg(e.to_string()))?;
     let actor = default_actor();
     let sig = default_signature(&repo);
+    let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
 
     let mut preds1 = rev_env.predecessors.clone();
     preds1.push(MutationEdge {
@@ -120,52 +141,53 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
         timestamp_ms: arks_kinetic::atomic::now_ms(),
         actor: actor.clone(),
     });
-    let (c1_oid, c1_env) = kstore
-        .create_kinetic_commit(
-            &mut repo,
-            KineticCommitSpec {
-                tree_oid: first_tree,
-                parents: rev_commit.parents,
-                author: rev_commit.author.clone(),
-                committer: sig.clone(),
-                message: msg1.unwrap_or_else(|| format!("split(1): {}", rev_commit.message)),
-                change_uid: rev_env.change_uid,
-                predecessors: preds1,
-                conflict_manifest: None,
-                provenance: rev_env.provenance.clone(),
-                visibility: Visibility::Draft,
-                emit_change_id_trailer: true,
-            },
-        )
-        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let rev_had_gpgsig = rev_commit.gpgsig.is_some();
+    let (c1_oid, c1_env) = colocated::create_kinetic_commit_honoring_gpgsign(
+        &mut repo,
+        &kstore,
+        KineticCommitSpec {
+            tree_oid: first_tree,
+            parents: rev_commit.parents,
+            author: rev_commit.author.clone(),
+            committer: sig.clone(),
+            message: msg1.unwrap_or_else(|| format!("split(1): {}", rev_commit.message)),
+            change_uid: rev_env.change_uid,
+            predecessors: preds1,
+            conflict_manifest: None,
+            provenance: rev_env.provenance.clone(),
+            visibility: Visibility::Draft,
+            emit_change_id_trailer: emit_trailer,
+        },
+        Some((&rev_oid, rev_had_gpgsig)),
+    )?;
     kstore
         .pin_gc_keep_ref(&mut repo, &c1_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
     let uid2 = ChangeUid::generate();
-    let (c2_oid, c2_env) = kstore
-        .create_kinetic_commit(
-            &mut repo,
-            KineticCommitSpec {
-                tree_oid: rev_commit.tree,
-                parents: vec![c1_oid],
-                author: rev_commit.author,
-                committer: sig,
-                message: msg2.unwrap_or_else(|| format!("split(2): {}", rev_commit.message)),
-                change_uid: uid2,
-                predecessors: vec![MutationEdge {
-                    old_commit_oid: rev_oid.to_hex(),
-                    cause: MutationCause::Split,
-                    timestamp_ms: arks_kinetic::atomic::now_ms(),
-                    actor: actor.clone(),
-                }],
-                conflict_manifest: None,
-                provenance: rev_env.provenance,
-                visibility: Visibility::Draft,
-                emit_change_id_trailer: true,
-            },
-        )
-        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let (c2_oid, c2_env) = colocated::create_kinetic_commit_honoring_gpgsign(
+        &mut repo,
+        &kstore,
+        KineticCommitSpec {
+            tree_oid: rev_commit.tree,
+            parents: vec![c1_oid],
+            author: rev_commit.author,
+            committer: sig,
+            message: msg2.unwrap_or_else(|| format!("split(2): {}", rev_commit.message)),
+            change_uid: uid2,
+            predecessors: vec![MutationEdge {
+                old_commit_oid: rev_oid.to_hex(),
+                cause: MutationCause::Split,
+                timestamp_ms: arks_kinetic::atomic::now_ms(),
+                actor: actor.clone(),
+            }],
+            conflict_manifest: None,
+            provenance: rev_env.provenance,
+            visibility: Visibility::Draft,
+            emit_change_id_trailer: emit_trailer,
+        },
+        None,
+    )?;
     kstore
         .pin_gc_keep_ref(&mut repo, &c2_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
@@ -175,62 +197,44 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
     view.record_change_commit(&u1, &c1_oid.to_hex(), Some(&rev_oid.to_hex()));
     view.record_change_commit(&u2, &c2_oid.to_hex(), None);
 
-    // Restack linear descendants onto c2_oid.
+    // Restack all mutable descendants onto c2_oid (safe across branching stacks).
     let ctx = build_revset_ctx(&repo, &kstore, &dag, &view);
     let mutable_set: BTreeSet<String> = evaluate("mutable()", &ctx)
         .unwrap_or_default()
         .into_iter()
         .map(|o| o.to_hex())
         .collect();
-    let descs = linear_mutable_descendants(&dag, &rev_oid, &mutable_set);
-    let mut prev_old = rev_oid;
-    let mut prev_new = c2_oid;
     let resolvers = ResolverRegistry::default();
-    let mut new_wc = if wc_oid == Some(rev_oid) {
-        Some(c2_oid)
-    } else {
-        wc_oid
-    };
+    let (rewrites, new_wc, _) = crate::cmd::kinetic::restack_mutable_descendants(
+        &mut repo,
+        &kstore,
+        &mut view,
+        &dag,
+        &mutable_set,
+        rev_oid,
+        c2_oid,
+        &actor,
+        &resolvers,
+        emit_trailer,
+        wc_oid,
+    )?;
 
-    for desc in descs {
-        let (rebased, renv, _) = kstore
-            .rebase_commit_algebraic(
-                &mut repo,
-                &desc,
-                &prev_old,
-                &prev_new,
-                &actor,
-                MutationCause::Restack,
-                SameChangePolicy::Accept,
-                &resolvers,
-                true,
-            )
-            .map_err(|e| CliError::Msg(e.to_string()))?;
-        kstore
-            .pin_gc_keep_ref(&mut repo, &rebased)
-            .map_err(|e| CliError::Msg(e.to_string()))?;
-        view.record_change_commit(
-            &renv.change_uid.to_base32(),
-            &rebased.to_hex(),
-            Some(&desc.to_hex()),
-        );
-        if wc_oid == Some(desc) {
-            new_wc = Some(rebased);
-        }
-        prev_old = desc;
-        prev_new = rebased;
-    }
+    colocated::update_local_branches_pointing_at(&mut repo, &mut view, &rewrites)?;
 
     if let Some(nwc) = new_wc {
         let wc_env = kstore
             .get_or_synth_envelope(&repo, &nwc)
             .map_err(|e| CliError::Msg(e.to_string()))?;
-        set_workspace_head(
-            &mut view,
-            default_workspace_id(),
-            &nwc,
-            Some(wc_env.change_uid.to_base32()),
-        );
+        set_workspace_head(&mut view, &ws_id, &nwc, Some(wc_env.change_uid.to_base32()));
+        if Some(nwc) != wc_oid {
+            materialize_commit_to_worktree(&repo, &nwc, wc_oid.as_ref())?;
+            colocated::sync_colocated_head_and_index(
+                &mut repo,
+                &nwc,
+                head_branch_at_wc.as_deref(),
+            )?;
+            colocated::record_colocated_head_in_view(&repo, &mut view);
+        }
     }
 
     kstore
@@ -239,7 +243,7 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
             heads,
             &view,
             &actor,
-            default_workspace_id(),
+            &ws_id,
             vec!["arks".into(), "split".into()],
             format!(
                 "split into k-{} and k-{}",
@@ -277,10 +281,12 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
     if wants_help_flag(args) {
         println!(
             "Usage: arks fold [--from <rev>] [--into <rev>] [-m <msg>] [--json]\n\n\
-             Fold adjacent revisions (default `@` into `@-`) preserving ChangeUid lineage (also `arks kinetic fold`)."
+             Fold revisions (default `@` into `@-`) preserving ChangeUid lineage and restacking descendants (also `arks kinetic fold`)."
         );
         return Ok(());
     }
+    colocated::preflight_mutation("fold")?;
+
     let mut from_expr = String::from("@");
     let mut into_expr = String::from("@-");
     let mut msg_override: Option<String> = None;
@@ -311,17 +317,84 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(true)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
-    let wc_oid = current_wc_oid(&view);
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let wc_oid = colocated::current_wc_oid_for_repo(&repo, &view);
+    let head_branch_at_wc = wc_oid.and_then(|w| colocated::checked_out_branch_if_at(&repo, &w));
     let from_oid = resolve_single_rev(&from_expr, &repo, &kstore, &dag, &view)?;
     let into_oid = resolve_single_rev(&into_expr, &repo, &kstore, &dag, &view)?;
+
+    if from_oid == into_oid {
+        return Err(CliError::Msg("cannot fold a revision into itself".into()));
+    }
+
+    let ctx = build_revset_ctx(&repo, &kstore, &dag, &view);
+    let mutable_set: BTreeSet<String> = evaluate("mutable()", &ctx)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|o| o.to_hex())
+        .collect();
+    if !mutable_set.contains(&from_oid.to_hex()) {
+        return Err(CliError::Msg(format!(
+            "cannot fold immutable revision `{}`",
+            &from_oid.to_hex()[..8]
+        )));
+    }
+    if !mutable_set.contains(&into_oid.to_hex()) {
+        return Err(CliError::Msg(format!(
+            "cannot fold into immutable revision `{}`",
+            &into_oid.to_hex()[..8]
+        )));
+    }
 
     let from_c = Commit::decode(&repo.get_object(&from_oid)?.payload)?;
     let into_c = Commit::decode(&repo.get_object(&into_oid)?.payload)?;
     let into_env = kstore
         .get_or_synth_envelope(&repo, &into_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    let from_env = kstore
+        .get_or_synth_envelope(&repo, &from_oid)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
     let actor = default_actor();
     let sig = default_signature(&repo);
+    let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
+    let resolvers = ResolverRegistry::default();
+
+    let is_adjacent = from_c.parents.len() == 1 && from_c.parents[0] == into_oid;
+    let from_is_desc_of_into = dag.is_ancestor(&into_oid.to_hex(), &from_oid.to_hex());
+
+    let (folded_tree, folded_conflict) = if is_adjacent {
+        let cm = from_env
+            .conflict_ref
+            .as_deref()
+            .and_then(|cid| kstore.get_conflict_manifest(cid).ok());
+        (from_c.tree, cm)
+    } else {
+        let Some(&from_parent) = from_c.parents.first() else {
+            return Err(CliError::Msg(
+                "cannot fold root commit into a non-adjacent revision".into(),
+            ));
+        };
+        let from_parent_expr = kstore
+            .commit_tree_expr(&repo, &from_parent)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        let from_expr_tree = kstore
+            .commit_tree_expr(&repo, &from_oid)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        let into_expr_tree = kstore
+            .commit_tree_expr(&repo, &into_oid)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        let merged_expr = ConflictExpr::merge(&from_parent_expr, &into_expr_tree, &from_expr_tree);
+        let fmt = repo.object_format();
+        let outcome = merge_trees_algebraic(
+            repo.store_mut(),
+            fmt,
+            &merged_expr,
+            SameChangePolicy::Accept,
+            &resolvers,
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+        (outcome.git_tree_oid, outcome.conflict_manifest)
+    };
 
     let combined_msg = msg_override
         .unwrap_or_else(|| format!("{}\n\n{}\n", into_c.message.trim(), from_c.message.trim()));
@@ -340,43 +413,150 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
         actor: actor.clone(),
     });
 
-    let (folded_oid, folded_env) = kstore
-        .create_kinetic_commit(
-            &mut repo,
-            KineticCommitSpec {
-                tree_oid: from_c.tree,
-                parents: into_c.parents,
-                author: into_c.author,
-                committer: sig,
-                message: combined_msg,
-                change_uid: into_env.change_uid,
-                predecessors: preds,
-                conflict_manifest: None,
-                provenance: into_env.provenance,
-                visibility: Visibility::Draft,
-                emit_change_id_trailer: true,
-            },
-        )
-        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let into_had_gpgsig = into_c.gpgsig.is_some();
+    let (folded_oid, folded_env) = colocated::create_kinetic_commit_honoring_gpgsign(
+        &mut repo,
+        &kstore,
+        KineticCommitSpec {
+            tree_oid: folded_tree,
+            parents: into_c.parents,
+            author: into_c.author,
+            committer: sig,
+            message: combined_msg,
+            change_uid: into_env.change_uid,
+            predecessors: preds,
+            conflict_manifest: folded_conflict,
+            provenance: into_env.provenance,
+            visibility: Visibility::Draft,
+            emit_change_id_trailer: emit_trailer,
+        },
+        Some((&into_oid, into_had_gpgsig)),
+    )?;
     kstore
         .pin_gc_keep_ref(&mut repo, &folded_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
     let folded_uid = folded_env.change_uid.to_base32();
     view.record_change_commit(&folded_uid, &folded_oid.to_hex(), Some(&into_oid.to_hex()));
-    if let Ok(from_env) = kstore.get_or_synth_envelope(&repo, &from_oid) {
-        let fuid = from_env.change_uid.to_base32();
-        if let Some(list) = view.change_index.get_mut(&fuid) {
-            list.retain(|o| o != &from_oid.to_hex());
+    let fuid = from_env.change_uid.to_base32();
+    if let Some(list) = view.change_index.get_mut(&fuid) {
+        list.retain(|o| o != &from_oid.to_hex());
+    }
+    view.visible_heads.remove(&from_oid.to_hex());
+
+    // Collect ALL mutable descendants of `into_oid` and `from_oid` in topological order
+    // so intermediate commits and branches are preserved and restacked cleanly.
+    let mut desc_hexes: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    queue.push_back(into_oid.to_hex());
+    queue.push_back(from_oid.to_hex());
+    while let Some(cur) = queue.pop_front() {
+        for child in dag.children_of(&cur) {
+            if mutable_set.contains(&child) && desc_hexes.insert(child.clone()) {
+                queue.push_back(child);
+            }
         }
-        view.visible_heads.remove(&from_oid.to_hex());
+    }
+    desc_hexes.remove(&into_oid.to_hex());
+    if is_adjacent {
+        desc_hexes.remove(&from_oid.to_hex());
     }
 
+    let mut ordered_descs: Vec<String> = desc_hexes.into_iter().collect();
+    ordered_descs.sort_by_key(|h| (dag.node(h).map(|n| n.generation).unwrap_or(0), h.clone()));
+
+    let mut rewritten_map: std::collections::HashMap<Oid, Oid> = std::collections::HashMap::new();
+    rewritten_map.insert(into_oid, folded_oid);
+    if is_adjacent {
+        rewritten_map.insert(from_oid, folded_oid);
+    }
+    let mut restacked_count = 0usize;
+
+    for desc_hex in ordered_descs {
+        let Ok(desc_oid) = Oid::from_hex(&desc_hex) else {
+            continue;
+        };
+        if desc_oid == from_oid {
+            // Non-adjacent fold: `from_oid`'s delta is already inside `folded_oid`,
+            // so collapse `from_oid` to its (possibly restacked) first parent.
+            if let Some(&fp) = from_c.parents.first() {
+                let replacement = rewritten_map.get(&fp).copied().unwrap_or(fp);
+                rewritten_map.insert(from_oid, replacement);
+            } else {
+                rewritten_map.insert(from_oid, folded_oid);
+            }
+            continue;
+        }
+        let desc_commit = Commit::decode(&repo.get_object(&desc_oid)?.payload)?;
+        let Some(&old_parent) = desc_commit.parents.first() else {
+            continue;
+        };
+        let Some(&new_parent) = rewritten_map.get(&old_parent) else {
+            continue;
+        };
+        if new_parent == old_parent {
+            continue;
+        }
+        let (rebased, renv, _) = kstore
+            .rebase_commit_algebraic(
+                &mut repo,
+                &desc_oid,
+                &old_parent,
+                &new_parent,
+                &actor,
+                MutationCause::Restack,
+                SameChangePolicy::Accept,
+                &resolvers,
+                emit_trailer,
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        kstore
+            .pin_gc_keep_ref(&mut repo, &rebased)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        view.record_change_commit(
+            &renv.change_uid.to_base32(),
+            &rebased.to_hex(),
+            Some(&desc_oid.to_hex()),
+        );
+        rewritten_map.insert(desc_oid, rebased);
+        restacked_count += 1;
+    }
+
+    if !rewritten_map.contains_key(&from_oid) {
+        let replacement = from_c
+            .parents
+            .first()
+            .and_then(|fp| rewritten_map.get(fp).copied().or(Some(*fp)))
+            .unwrap_or(folded_oid);
+        rewritten_map.insert(from_oid, replacement);
+    }
+
+    let new_wc = match wc_oid {
+        Some(w) if w == from_oid => {
+            if from_is_desc_of_into {
+                rewritten_map.get(&from_oid).copied().unwrap_or(folded_oid)
+            } else {
+                folded_oid
+            }
+        }
+        Some(w) => rewritten_map.get(&w).copied().unwrap_or(w),
+        None => folded_oid,
+    };
+
+    let rewrites: Vec<(Oid, Oid)> = rewritten_map.into_iter().collect();
+    colocated::update_local_branches_pointing_at(&mut repo, &mut view, &rewrites)?;
+    materialize_commit_to_worktree(&repo, &new_wc, wc_oid.as_ref())?;
+    colocated::sync_colocated_head_and_index(&mut repo, &new_wc, head_branch_at_wc.as_deref())?;
+    colocated::record_colocated_head_in_view(&repo, &mut view);
+
+    let new_wc_env = kstore
+        .get_or_synth_envelope(&repo, &new_wc)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
     set_workspace_head(
         &mut view,
-        default_workspace_id(),
-        &folded_oid,
-        Some(folded_uid.clone()),
+        &ws_id,
+        &new_wc,
+        Some(new_wc_env.change_uid.to_base32()),
     );
 
     kstore
@@ -385,13 +565,15 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
             heads,
             &view,
             &actor,
-            default_workspace_id(),
+            &ws_id,
             vec!["arks".into(), "fold".into()],
-            format!("fold into k-{}", &folded_uid[..8.min(folded_uid.len())]),
+            format!(
+                "fold into k-{} (restacked {restacked_count})",
+                &folded_uid[..8.min(folded_uid.len())]
+            ),
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
-    materialize_commit_to_worktree(&repo, &folded_oid, wc_oid.as_ref())?;
     if json_out {
         println!(
             "{}",
@@ -400,15 +582,18 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
                 "commit_oid": folded_oid.to_hex(),
                 "change_uid": folded_uid,
                 "from_oid": from_oid.to_hex(),
-                "into_oid": into_oid.to_hex()
+                "into_oid": into_oid.to_hex(),
+                "working_copy_oid": new_wc.to_hex(),
+                "restacked_descendants": restacked_count
             }))
             .map_err(|e| CliError::Msg(e.to_string()))?
         );
     } else {
         println!(
-            "Folded into k-{} ({})",
+            "Folded into k-{} ({}); restacked {} descendant(s)",
             &folded_uid[..8.min(folded_uid.len())],
-            &folded_oid.to_hex()[..8]
+            &folded_oid.to_hex()[..8],
+            restacked_count
         );
     }
     Ok(())
