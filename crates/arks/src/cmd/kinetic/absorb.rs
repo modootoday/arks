@@ -3,7 +3,7 @@
 
 use crate::cmd::kinetic::{
     build_revset_ctx, current_wc_oid, default_actor, default_workspace_id, load_view_and_dag,
-    materialize_commit_to_worktree, open_kinetic_and_sync, set_workspace_head,
+    materialize_commit_to_worktree, open_kinetic_and_sync, set_workspace_head, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::{ResolverRegistry, SameChangePolicy, apply_absorb, plan_absorb};
@@ -13,6 +13,14 @@ use arks_revset::evaluate;
 use std::collections::BTreeSet;
 
 pub fn cmd_absorb(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!(
+            "Usage: arks absorb [-n|--dry-run] [--json]\n\n\
+             Route working-copy hunks into their owning mutable ancestor commits and restack descendants\n\
+             (also `arks kinetic absorb`)."
+        );
+        return Ok(());
+    }
     let dry_run = args.iter().any(|a| a == "-n" || a == "--dry-run");
     let json_out = args.iter().any(|a| a == "--json");
 

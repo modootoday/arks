@@ -13,7 +13,7 @@
 
 use crate::cmd::kinetic::{
     current_wc_oid, default_actor, default_signature, default_workspace_id, load_view_and_dag,
-    materialize_commit_to_worktree, open_kinetic_and_sync, resolve_single_rev,
+    materialize_commit_to_worktree, open_kinetic_and_sync, resolve_single_rev, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::{
@@ -33,6 +33,21 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static EVAL_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const SANDBOX_HELP: &str = "\
+Usage: arks sandbox <fork|write|commit|eval|promote|discard|list> [options]
+
+Manage speculative ephemeral sandboxes and SHA-256-chained verification attestations
+for autonomous coding agents (also `arks kinetic sandbox`; distinct from `arks agent` LLM bot).
+
+Subcommands:
+  fork    --count <N> [--from <rev>] [--prefix <p>] [--in-memory|--cow] [--json]
+  write   <id> <path> --content <text> [--json]
+  commit  <id> -m <msg> [--intent <txt>] [--task <id>] [--actor <id>] [--json]
+  eval    <id> [--policy <id>] [--actor <id>] [--json] -- <cmd...>
+  promote <id> [--onto <branch>] [--actor <id>] [--json]
+  discard (<id> | --all) [--json]       (alias: rm)
+  list    [--json]                      (alias: ls)";
 
 struct EphemeralDir(PathBuf);
 
@@ -71,20 +86,71 @@ impl Drop for EphemeralDir {
 
 pub fn cmd_sandbox(args: &[String]) -> CliResult<()> {
     let sub = args.first().map(String::as_str).unwrap_or("help");
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
     match sub {
-        "fork" => cmd_sandbox_fork(&args[1..]),
-        "write" => cmd_sandbox_write(&args[1..]),
-        "commit" => cmd_sandbox_commit(&args[1..]),
-        "eval" => cmd_sandbox_eval(&args[1..]),
-        "promote" => cmd_sandbox_promote(&args[1..]),
-        "discard" | "rm" => cmd_sandbox_discard(&args[1..]),
-        "list" | "ls" => cmd_sandbox_list(&args[1..]),
+        "fork" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks sandbox fork --count <N> [--from <rev>] [--prefix <p>] [--in-memory|--cow] [--json]"
+                );
+                return Ok(());
+            }
+            cmd_sandbox_fork(rest)
+        }
+        "write" => {
+            if wants_help_flag(rest) {
+                println!("Usage: arks sandbox write <id> <path> --content <text> [--json]");
+                return Ok(());
+            }
+            cmd_sandbox_write(rest)
+        }
+        "commit" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks sandbox commit <id> -m <msg> [--intent <txt>] [--task <id>] [--actor <id>] [--json]"
+                );
+                return Ok(());
+            }
+            cmd_sandbox_commit(rest)
+        }
+        "eval" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks sandbox eval <id> [--policy <id>] [--actor <id>] [--json] -- <cmd...>"
+                );
+                return Ok(());
+            }
+            cmd_sandbox_eval(rest)
+        }
+        "promote" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks sandbox promote <id> [--onto <branch>] [--actor <id>] [--json]"
+                );
+                return Ok(());
+            }
+            cmd_sandbox_promote(rest)
+        }
+        "discard" | "rm" => {
+            if wants_help_flag(rest) {
+                println!("Usage: arks sandbox discard (<id> | --all) [--json]");
+                return Ok(());
+            }
+            cmd_sandbox_discard(rest)
+        }
+        "list" | "ls" => {
+            if wants_help_flag(rest) {
+                println!("Usage: arks sandbox list [--json]");
+                return Ok(());
+            }
+            cmd_sandbox_list(rest)
+        }
         "help" | "-h" | "--help" => {
-            println!("Usage: arks sandbox <fork|write|commit|eval|promote|discard|list> [options]");
+            println!("{SANDBOX_HELP}");
             Ok(())
         }
         other => Err(CliError::Usage(format!(
-            "unknown `arks sandbox` subcommand `{other}`"
+            "unknown `arks sandbox` subcommand `{other}` (expected fork|write|commit|eval|promote|discard|list)"
         ))),
     }
 }

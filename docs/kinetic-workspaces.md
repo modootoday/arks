@@ -25,31 +25,31 @@ When dozens of developers or autonomous agents work against a 50,000-file reposi
 | **Tier 3 (`dirstate-v2` + watcher)** | Hierarchical Merkle working-copy state + cross-platform FS watcher | `O(changed files)` status and snapshotting in large physical checkouts | **Default in `arks`** (clean-room verified) |
 | **Tier 2 (`--vfs`)** | Optional pure-Rust `arks-vfs` (`VirtualTreeFs` + FUSE v7 frame codec) | Demand-paged virtual working trees on hosts with kernel VFS support | **Opt-in (`--features vfs`)** — preserves minimal static musl builds by default |
 
-## Managing workspaces with `arks ws`
+## Managing workspaces with `arks workspace` (alias `arks ws`)
 
-Every workspace shares one `.git/objects/` store and records mutations cleanly into the lock-free `K-Journal`:
+Every workspace shares one `.git/objects/` store and records mutations cleanly into the lock-free `K-Journal`. Both `arks workspace <subcmd>`, the shorthand `arks ws <subcmd>`, and the umbrella form `arks kinetic workspace <subcmd>` are 100% equivalent:
 
 ```bash
 # Spawn a zero-disk Tier 1A in-memory workspace:
-arks ws spawn agent-01 --in-memory --from main
+arks workspace spawn agent-01 --in-memory --from main
 
 # Read, edit, diff, and commit directly inside the in-memory workspace:
-arks ws exec agent-01 --read Cargo.toml
-arks ws exec agent-01 --write src/lib.rs --content "pub fn version() -> u32 { 2 }\n"
-arks ws exec agent-01 --diff
-arks ws exec agent-01 --commit -m "feat: bump internal version" --json
+arks workspace exec agent-01 --read Cargo.toml
+arks workspace exec agent-01 --write src/lib.rs --content "pub fn version() -> u32 { 2 }\n"
+arks workspace exec agent-01 --diff
+arks workspace exec agent-01 --commit -m "feat: bump internal version" --json
 
-# Spawn a Tier 1B copy-on-write workspace restricted to a sparse profile:
+# Spawn a Tier 1B copy-on-write workspace restricted to a sparse profile (using `ws` shorthand):
 arks ws spawn agent-02 --cow --profile core
 
 # Inspect incremental status, list active workspaces, and tear down cleanly:
-arks ws scan agent-02 --json
-arks ws list --json
-arks ws rm agent-01
+arks workspace scan agent-02 --json
+arks workspace list --json
+arks workspace remove agent-01 --json
 arks ws rm agent-02
 ```
 
-Pass `--keep-files` to `arks ws rm` if you want to unregister a workspace while preserving its directory on disk.
+Pass `--keep-files` to `arks workspace remove` (`arks ws rm`) if you want to unregister a workspace while preserving its directory on disk.
 
 ## Versioned sparse profiles (`.arks/profiles/*.toml`)
 

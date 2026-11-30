@@ -48,7 +48,7 @@ impl From<arks_refs::RefsError> for CliError {
     fn from(e: arks_refs::RefsError) -> Self {
         match e {
             arks_refs::RefsError::LockFailed(m) => Self::Msg(format!(
-                "{m}; AGENT-003: backoff/retry with jitter — blind retry herds amplify lock storms; no lease scheduler in M12"
+                "{m}; wait and retry with jitter (consider coordinating writers with `arks lease`)"
             )),
             other => Self::Msg(other.to_string()),
         }
@@ -71,7 +71,7 @@ impl From<arks_index::IndexError> for CliError {
     fn from(e: arks_index::IndexError) -> Self {
         match e {
             arks_index::IndexError::LockFailed(m) => Self::Msg(format!(
-                "{m}; AGENT-003: backoff/retry with jitter — blind retry herds amplify lock storms; no lease scheduler in M12"
+                "{m}; wait and retry with jitter (consider isolated workspaces via `arks workspace spawn` or `arks lease`)"
             )),
             other => Self::Msg(other.to_string()),
         }
@@ -101,7 +101,7 @@ impl From<arks_remote::RemoteError> for CliError {
         match e {
             arks_remote::RemoteError::NotImplemented(m) => Self::NotImplemented(m),
             arks_remote::RemoteError::UnsupportedUrl(u) => Self::NotImplemented(format!(
-                "unsupported remote URL (claimed: http(s), ssh://, user@host:path, local/file://): {u}"
+                "unsupported remote URL (supported: http(s)://, ssh://, git://, user@host:path, local/file://): {u}"
             )),
             other => Self::Msg(other.to_string()),
         }
@@ -115,7 +115,7 @@ impl From<arks_lease::LeaseError> for CliError {
                 resource_id,
                 holder,
             } => Self::Msg(format!(
-                "lease already held by {holder} on {resource_id}; AGENT-003: wait/backoff with jitter — do not stampede Git locks (M13 Cd-1 lease coordination; lease ≠ skip locks)"
+                "lease already held by {holder} on {resource_id}; wait and retry with jitter"
             )),
             other => Self::Msg(other.to_string()),
         }

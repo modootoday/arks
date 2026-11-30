@@ -682,9 +682,6 @@ pub fn cmd_serve_config(args: &[String]) -> CliResult<()> {
             if !raw.ends_with('\n') {
                 println!();
             }
-            eprintln!(
-                "note: Partial file store — design ≠ Claimed ([[sot:root/arks-self-host-server]])"
-            );
             Ok(())
         }
         "set" => {
@@ -704,7 +701,7 @@ pub fn cmd_serve_config(args: &[String]) -> CliResult<()> {
             map.insert(key.clone(), value.clone());
             save_serve_config_map(&map)?;
             eprintln!(
-                "arks serve config set: {key}={value} → {} (Partial; not Claimed)",
+                "arks serve config set: {key}={value} -> {}",
                 serve_config_path().display()
             );
             Ok(())
@@ -967,16 +964,14 @@ fn serve_config_apply_reload(label: &str, seed_defaults: bool) -> CliResult<()> 
     request_live_rebind_partial(&mut map);
     save_serve_config_map(&map)?;
     eprintln!(
-        "arks serve config {label}: wrote runtime_* + runtime_probe_* + runtime_rebind → {} \
-         (Partial bind apply/reload + live rebind when same-process listeners armed; \
-         clap still wins; Claimed zero-downtime hot-rebind Missing; not Claimed sync e2e)",
+        "arks serve config {label}: updated runtime state in {} (CLI flags still take precedence)",
         serve_config_path().display()
     );
     if all_ok {
         Ok(())
     } else {
         Err(CliError::Msg(format!(
-            "arks serve config {label}: one or more live bind probes failed (Partial; not Claimed)"
+            "arks serve config {label}: one or more live bind probes failed"
         )))
     }
 }
@@ -1292,8 +1287,7 @@ fn run_serve_http_listener(args: &[String], label: &str) -> CliResult<()> {
         .map_err(|e| CliError::Usage(format!("bad --listen address: {e}")))?;
     if !addr.ip().is_loopback() {
         eprintln!(
-            "{label}: non-loopback bind (LAN/WAN) — product self-host Partial; ops owns firewall/TLS \
-             ([[sot:root/arks-self-host-server]]); prefer --basic-auth + HTTPS front before exposure"
+            "{label}: non-loopback bind (LAN/WAN) — configure firewall, --basic-auth, and TLS/HTTPS before exposing publicly"
         );
     }
     let basic_auth = resolve_basic_auth(basic_auth_cli.as_deref(), basic_auth_file.as_deref())?;
@@ -2011,7 +2005,7 @@ See:     arks serve --help
 fn print_serve_config_help() {
     print!(
         "\
-arks serve config — self-host server configuration (Partial; not Claimed)
+arks serve config — self-host server configuration
 
 Usage:
   arks serve config show
@@ -2022,22 +2016,22 @@ Usage:
   arks serve config apply|reload
   arks serve config watch [--duration SECS] [--interval-ms MS]
 
-Not `arks config` (git-repo config). Not hub forge settings.
-File: ~/.config/arks/serve.conf (or ARKS_SERVE_CONFIG).
-Keys (Partial): bind, http, ssh, forge, forge_listen, ssh_listen, forge_data,
+Note: Distinct from `arks config` (repository Git config) and `arks hub` client settings.
+Config file: ~/.config/arks/serve.conf (or ARKS_SERVE_CONFIG).
+
+Keys:
+  bind, http, ssh, forge, forge_listen, ssh_listen, forge_data,
   basic_auth_file, ssh_host_key, allow_paths, tls_note,
   ssh_authorized_keys, runtime_bind, runtime_forge_listen,
   runtime_ssh_listen, runtime_synced_at, runtime_probe_*, runtime_apply_op,
   runtime_watch_mtime, runtime_watch_signal, runtime_rebind.
-Partial: file store seeds `arks serve` defaults; clap flags still win;
-  `serve` / `config sync|apply|reload|watch` write runtime_* + live-bind honesty;
-  validate probes bind/forge_listen/ssh_listen.
-  Unix: running `arks serve` arms SIGHUP → apply/reload + live HTTP/forge/SSH rebind Partial
-  (same-process; Claimed zero-downtime Missing).
-  Windows: SIGHUP N/A; in-process file-mtime reload Partial armed inside `arks serve`
-  (plus out-of-process apply|reload|watch; same-process rebind only).
-  Also: `arks serve ssh-smoke [--git-pack]` banner/durable self smoke Partial (Claimed e2e Missing).
-  Design ≠ Claimed sync e2e / Claimed zero-downtime hot-rebind.
+
+Behavior:
+  - Config file values seed `arks serve` defaults; explicit CLI flags take precedence.
+  - `validate` probes configured bind/forge_listen/ssh_listen addresses.
+  - Unix: running `arks serve` handles SIGHUP to reload and rebind listeners in-process.
+  - Windows: running `arks serve` monitors config file mtime for in-process reloads.
+  - Diagnostic smoke: `arks serve ssh-smoke [--git-pack]`.
 "
     );
 }

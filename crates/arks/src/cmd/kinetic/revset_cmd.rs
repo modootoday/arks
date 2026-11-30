@@ -1,7 +1,8 @@
 //! `arks revset <expr> [--json]`: evaluate declarative Kinetic Revsets over `K-DAG` & `K-Store`.
 
 use crate::cmd::kinetic::{
-    build_revset_ctx, commit_subject, load_view_and_dag, open_kinetic_and_sync,
+    build_revset_ctx, commit_subject, emit_kinetic_disabled_notice, load_view_and_dag,
+    open_kinetic_if_enabled, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_object::Commit;
@@ -16,13 +17,24 @@ struct RevsetMatch {
 }
 
 pub fn cmd_revset(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!(
+            "Usage: arks revset <expr> [--json]\n\n\
+             Evaluate declarative Kinetic Revset expressions (also `arks kinetic revset` or `arks log -r <expr>`).\n\
+             Predicates: trunk(), mutable(), immutable(), heads(x), roots(x), conflicts(), divergent(),\n\
+             mine(), author(p), description(p), file(f), bookmark(p), change(uid), agent(id), verified(), leased()."
+        );
+        return Ok(());
+    }
     let json_out = args.iter().any(|a| a == "--json");
     let expr = args
         .iter()
         .find(|a| !a.starts_with('-'))
         .ok_or_else(|| CliError::Usage("usage: arks revset <expr> [--json]".into()))?;
 
-    let (repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let Some((repo, kstore, _)) = open_kinetic_if_enabled(false)? else {
+        return emit_kinetic_disabled_notice("revset", json_out);
+    };
     let (_heads, view, dag) = load_view_and_dag(&repo, &kstore)?;
     let ctx = build_revset_ctx(&repo, &kstore, &dag, &view);
     let oids = evaluate(expr, &ctx).map_err(|e| CliError::Msg(e.to_string()))?;

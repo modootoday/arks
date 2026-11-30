@@ -224,9 +224,9 @@ Repositories MAY commit declarative sparse checkout profiles at `.arks/profiles/
 2. **Kinetic workspace mode** (opt-in via `arks init --kinetic`, `arks kinetic enable`, or default on `arks ws spawn`):
    - **Working-copy-as-draft (`@`):** Commands automatically snapshot modified working files into the current ephemeral draft revision `@` (eliminating `stash` and dirty-tree switch errors).
    - **Three Safety Gates (preventing auto-snapshot footguns):**
-     1. *Size Fence:* Untracked files exceeding `kinetic.snapshot.max-file-bytes` (default `10 MiB`) are NOT auto-tracked; `arks` emits an actionable warning requiring explicit `arks track <path>` or `.gitignore`.
-     2. *Secret Quarantine:* Built-in high-precision pattern guard (private key headers, `.env*`, common token formats — configurable via `kinetic.snapshot.secret-guard = warn|block`) refuses/quarantines suspicious untracked secret files before they ever enter `.git/objects/`.
-     3. *Build-System HEAD Stabilization:* `.git/HEAD` and `.git/index` only update on explicit commit/switch/Git-personality boundaries (not on every speculative working-copy snapshot), preventing spurious rebuild cascades in Cargo/Bazel/Mozilla-style build systems!
+      1. *Size Fence:* Untracked files exceeding `kinetic.snapshot.max-file-bytes` (default `10 MiB`) are NOT auto-tracked; `arks` emits an actionable warning pointing to `arks lfs track <path>` or `.gitignore`.
+      2. *Secret Quarantine:* Built-in high-precision pattern guard (private key headers, `.env*`, common token formats — configurable via `kinetic.snapshot.secret-guard = warn|block`) refuses/quarantines suspicious untracked secret files before they ever enter `.git/objects/`.
+      3. *Build-System HEAD Stabilization:* `.git/HEAD` and `.git/index` only update on explicit commit/switch/Git-personality boundaries (not on every speculative working-copy snapshot), preventing spurious rebuild cascades in Cargo/Bazel/Mozilla-style build systems!
    - **Optional Draft Lens (Selective Staging Compatibility):** Users who prefer partial staging can use `arks split -i`, `arks squash -i`, OR classic `arks add -p` without mode friction.
 
 ### 7.2 Orthogonal Kinetic commands (native `arks` personality)
@@ -250,6 +250,30 @@ Clean-room recursive-descent parser + cost-based optimizer evaluating over `K-DA
 - **Core Revset Operators:** `@` (working draft), `x-` (parents), `x+` (children), `::x` (ancestors), `x::` (descendants), `x..y` (`::y & ~::x`), `x::y` (DAG range), `|` (union), `&` (intersection), `~` (negation).
 - **Core Revset Predicates:** `trunk()`, `mutable()`, `immutable()`, `heads(x)`, `roots(x)`, `conflicts()`, `divergent()`, `mine()`, `author(pat)`, `description(pat)`, `file(fileset)`, `bookmark(pat)`, `change(uid)`, `agent(id)`, `verified()`, `unverified()`, `leased()`.
 - **Core Filesets:** Path globs, `root:<path>`, union/intersection/difference (`src/** & ~**/*.generated.rs`).
+
+### 7.4 Option C — Two-Tier Hybrid CLI Surface & Agent Governance Contract (`v2.0`)
+
+To serve classic Git drop-in adopters, daily stacked-diff developers, and autonomous multi-agent orchestrators without namespace clutter or discoverability gaps, native `arks` personality exposes a **Two-Tier Hybrid CLI** (100% backward-compatible with all `v2.0` flat verbs; `git` and `gh` personalities remain strictly isolated):
+
+1. **Universal Canonical Umbrella (`arks kinetic <subcmd>`):**
+   - `arks kinetic` acts as the complete, self-documenting namespace for **every** `v2.0` capability: lifecycle/admin (`enable`, `status`, `gc-journal`), advanced/cloud (`compose`, `converge`, `fabric`), AND transparent forwarding to every Kinetic workflow and multi-agent verb (`sl`, `draft`, `next`, `prev`, `amend`, `absorb`, `split`, `fold`, `undo`, `redo`, `op`, `conflict`, `revset`, `stack`, `ui`, `workspace`/`ws`, `sandbox`, `swarm`, `lease`).
+   - `arks kinetic --help` prints the complete `v2.0` map in one screen, providing a single entry point for new adopters and allow-listable permission policies (`arks kinetic *`) for enterprise/agent governance.
+2. **Curated First-Class Shortcuts (Tier 1) vs Umbrella-Primary Verbs (Tier 2):**
+   - **Tier 1 (Daily Flow & Stacks):** `sl`, `draft`, `next`, `prev`, `amend`, `absorb`, `split`, `fold`, `undo`, `redo`, `op`, `conflict`, `revset`, `stack`, `ui` remain first-class two-token commands in `arks --help`.
+   - **Tier 1 (Multi-Agent & Coordination):** `workspace` (canonical full noun; `ws` preserved as first-class shorthand alias), `sandbox`, `swarm`, and unified `lease`.
+   - **Tier 2 (Umbrella-Primary in `--help`, Flat Aliases Preserved):** `enable`, `status`, `gc-journal`, `compose`, `converge`, `fabric` are taught canonically under `arks kinetic <cmd>` while keeping flat `arks compose` / `arks converge` / `arks fabric` working for backward compatibility.
+3. **Unified `arks lease` Surface:**
+   - Unifies `v1.x` durable resource leases (`grant|inspect|expire`) and `v2.0` Scoped Intent Leases (`acquire|check|release|list`, `--path`, `--change`, `--ttl`, `--intent`, `--json`) under one `arks lease` noun (`arks kinetic lease` forwards transparently). `ARKS_PERSONALITY=git` preserves `v1.x` durable lease behavior unchanged.
+4. **Help, Introspection (`arks help --json`), Completions & Diagnostics:**
+   - Top-level `arks --help` organizes commands into five clear domains (Classic Git, Kinetic Daily Flow & Stacks, Multi-Agent & Workspaces, Kinetic Admin & Advanced, Forge / Server & Ops) and distinguishes `arks ui` (browser Kinetic Graph) from `arks gui` (terminal git-gui) and `arks agent` (LLM review bot) from `arks sandbox`/`swarm` (multi-agent VCS).
+   - Every Kinetic verb and nested subcommand (`arks workspace spawn --help`, `arks sandbox fork --help`, etc.) emits accurate, consistent `Usage:` help (never falling back to generic `git-<cmd>(1)` text).
+   - `arks help --json` returns a machine-readable catalog of tiers, commands, aliases, subcommands, personalities, and `--json` support for zero-shot AI agent discovery.
+   - `arks completion` (bash/zsh/fish/pwsh), fuzzy typo suggestions (`Did you mean?`), and `arks doctor` (text + `--json`) cover all `v2.0` commands and Kinetic repo state.
+5. **100% `--json` Symmetry & Read-Only OD-1 Safety:**
+   - Every Kinetic command and unified `lease` subcommand supports `--json` structured output.
+   - Read-only Kinetic inspection commands (`arks sl`, `arks revset`, `arks conflict list|inspect`, `arks op log`) MUST NOT silently create `.git/arks/v2/` when run inside a repository where Kinetic Mode is disabled (OD-1); they emit a clean non-mutating status/guidance response instead. Explicit/auto-enable commands (`init --kinetic`, `kinetic enable`, `workspace spawn`, `sandbox fork`) retain their OD-1 activation behavior.
+6. **Zero Internal Governance Jargon on User-Facing CLI (Rule 80):**
+   - End-user `--help`, stdout, and stderr MUST NOT leak internal Specfold/program tokens (`[[sot:...]]`, `[[adr:...]]`, `M13 Cd-1`, `AGENT-003`, `FS6`, `FS7`, `B4 Docker receipt`, or stale `Partial; not Claimed` labels on verified surfaces).
 
 ---
 
@@ -357,6 +381,7 @@ All ten `v2.0` verification gates passed inside Docker clean-room (`arks-verify-
 | **G48** | 24-agent autonomous swarm (12 sandboxes + 12 headless cloud), chained attestations, RBAC | `.spec/evidence/20261129182000-v200-g48-autonomous-swarm-e2e/receipt.json` | PASS |
 | **G49** | Integrated prerelease: `G40–G48` + `0/140` OSV CVEs + `--features vfs` + `v1.x` non-regression | `.spec/evidence/20261129190000-v200-g49-integrated-prerelease/receipt.json` | PASS |
 | **G49 (post-sync)** | Post-`origin/main` (`v1.3.0` + `P0–P5` + `S1–S6`) sync verification (`0/140` OSV CVEs, `git fsck`, `v1.x` non-regression) | `.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json` | PASS |
+| **CLI UX & Adaptive Factory (`U1–U8`)** | Option C Two-Tier Hybrid CLI, Adaptive `CommandFactory`/`CommandRegistry`, `arks help --json`, unified `lease`, OD-1 read-only safety, `65/65` help cases, `0` leaked tokens, `G40` (`0` violations), `K1–K6` `6/6` PASS | `.spec/evidence/20261130034205-v200-cli-ux-governance/receipt.json` · `report.md` | PASS |
 
 ### 13.1 Docker Cgroup Reliability, Stability & Performance Receipts (`v2.0` Release Binary)
 

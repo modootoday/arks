@@ -1,14 +1,32 @@
-//! `arks undo [N] [--preview|-i]`, `arks redo`, and `arks op log|restore|revert`.
+//! `arks undo [N] [--preview|-i] [--json]`, `arks redo [--json]`, and `arks op log|restore|revert [--json]`.
 
 use crate::cmd::kinetic::{
-    current_wc_oid, default_actor, default_workspace_id, materialize_commit_to_worktree,
-    open_kinetic_and_sync,
+    current_wc_oid, default_actor, default_workspace_id, emit_kinetic_disabled_notice,
+    materialize_commit_to_worktree, open_kinetic_and_sync, open_kinetic_if_enabled,
+    wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_oid::Oid;
 use std::io::{self, Write};
 
+const OP_HELP: &str = "\
+Usage: arks op <log|restore|revert> [<args>]
+
+Inspect or travel through immutable K-Journal operation history (also `arks kinetic op`).
+
+Subcommands:
+  log     [-n|--limit <N>] [--json]        Show recent K-Journal operations
+  restore <op-id-prefix> [--json]          Restore repository state to a historical operation
+  revert  <op-id-prefix> [--json]          Revert the effect of a specific operation";
+
 pub fn cmd_undo(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!(
+            "Usage: arks undo [<N>] [--preview] [-i|--interactive] [--json]\n\n\
+             Atomically undo the last N K-Journal operations (default: 1; also `arks kinetic undo`)."
+        );
+        return Ok(());
+    }
     let mut steps: usize = 1;
     let mut preview = false;
     let mut interactive = false;
@@ -84,15 +102,36 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
     sync_git_refs_and_worktree(&mut repo, &restored_view, prev_wc.as_ref())?;
-    println!(
-        "Undid {steps} operation(s) -> op {}",
-        &op.op_id[..12.min(op.op_id.len())]
-    );
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "steps": steps,
+                "op_id": op.op_id,
+                "target_op_id": p.target_op_id,
+                "working_copy_oid": current_wc_oid(&restored_view).map(|o| o.to_hex())
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Undid {steps} operation(s) -> op {}",
+            &op.op_id[..12.min(op.op_id.len())]
+        );
+    }
     Ok(())
 }
 
-pub fn cmd_redo(_args: &[String]) -> CliResult<()> {
-    // Redo is simply undoing the most recent undo operation in the immutable K-Journal!
+pub fn cmd_redo(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!(
+            "Usage: arks redo [--json]\n\n\
+             Redo the most recent undo operation in the K-Journal (also `arks kinetic redo`)."
+        );
+        return Ok(());
+    }
+    let json_out = args.iter().any(|a| a == "--json");
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
     let (_, cur_view) = kstore
         .journal()
@@ -116,30 +155,50 @@ pub fn cmd_redo(_args: &[String]) -> CliResult<()> {
         .undo(1, default_actor(), default_workspace_id())
         .map_err(|e| CliError::Msg(e.to_string()))?;
     sync_git_refs_and_worktree(&mut repo, &restored_view, prev_wc.as_ref())?;
-    println!(
-        "Redid operation -> op {}",
-        &op.op_id[..12.min(op.op_id.len())]
-    );
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "op_id": op.op_id,
+                "working_copy_oid": current_wc_oid(&restored_view).map(|o| o.to_hex())
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Redid operation -> op {}",
+            &op.op_id[..12.min(op.op_id.len())]
+        );
+    }
     Ok(())
 }
 
 pub fn cmd_op(args: &[String]) -> CliResult<()> {
     let Some(sub) = args.first().map(String::as_str) else {
-        println!("usage: arks op <log|restore|revert> [<args>]");
+        println!("{OP_HELP}");
         return Ok(());
     };
+    if matches!(sub, "-h" | "--help" | "help") {
+        println!("{OP_HELP}");
+        return Ok(());
+    }
     let rest = &args[1..];
     match sub {
         "log" => cmd_op_log(rest),
         "restore" => cmd_op_restore(rest),
         "revert" => cmd_op_revert(rest),
         other => Err(CliError::Usage(format!(
-            "unknown `arks op` subcommand `{other}`"
+            "unknown `arks op` subcommand `{other}` (expected log|restore|revert)"
         ))),
     }
 }
 
 fn cmd_op_log(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!("Usage: arks op log [-n|--limit <N>] [--json]");
+        return Ok(());
+    }
     let mut limit: usize = 30;
     let mut json_out = false;
     let mut i = 0;
@@ -158,7 +217,9 @@ fn cmd_op_log(args: &[String]) -> CliResult<()> {
             _ => i += 1,
         }
     }
-    let (_repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let Some((_repo, kstore, _)) = open_kinetic_if_enabled(false)? else {
+        return emit_kinetic_disabled_notice("op log", json_out);
+    };
     let ops = kstore
         .journal()
         .op_log(limit)
@@ -188,9 +249,14 @@ fn cmd_op_log(args: &[String]) -> CliResult<()> {
 }
 
 fn cmd_op_restore(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!("Usage: arks op restore <op-id-prefix> [--json]");
+        return Ok(());
+    }
+    let json_out = args.iter().any(|a| a == "--json");
     let Some(target) = args.iter().find(|a| !a.starts_with('-')) else {
         return Err(CliError::Usage(
-            "usage: arks op restore <op-id-prefix>".into(),
+            "usage: arks op restore <op-id-prefix> [--json]".into(),
         ));
     };
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
@@ -205,18 +271,36 @@ fn cmd_op_restore(args: &[String]) -> CliResult<()> {
         .restore_op(target, default_actor(), default_workspace_id())
         .map_err(|e| CliError::Msg(e.to_string()))?;
     sync_git_refs_and_worktree(&mut repo, &restored_view, prev_wc.as_ref())?;
-    println!(
-        "Restored repository to op {} -> new op {}",
-        target,
-        &op.op_id[..12.min(op.op_id.len())]
-    );
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "restored_target": target,
+                "op_id": op.op_id,
+                "working_copy_oid": current_wc_oid(&restored_view).map(|o| o.to_hex())
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Restored repository to op {} -> new op {}",
+            target,
+            &op.op_id[..12.min(op.op_id.len())]
+        );
+    }
     Ok(())
 }
 
 fn cmd_op_revert(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!("Usage: arks op revert <op-id-prefix> [--json]");
+        return Ok(());
+    }
+    let json_out = args.iter().any(|a| a == "--json");
     let Some(target) = args.iter().find(|a| !a.starts_with('-')) else {
         return Err(CliError::Usage(
-            "usage: arks op revert <op-id-prefix>".into(),
+            "usage: arks op revert <op-id-prefix> [--json]".into(),
         ));
     };
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
@@ -231,11 +315,24 @@ fn cmd_op_revert(args: &[String]) -> CliResult<()> {
         .revert_op(target, default_actor(), default_workspace_id())
         .map_err(|e| CliError::Msg(e.to_string()))?;
     sync_git_refs_and_worktree(&mut repo, &reverted_view, prev_wc.as_ref())?;
-    println!(
-        "Reverted op {} -> new op {}",
-        target,
-        &op.op_id[..12.min(op.op_id.len())]
-    );
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "reverted_target": target,
+                "op_id": op.op_id,
+                "working_copy_oid": current_wc_oid(&reverted_view).map(|o| o.to_hex())
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Reverted op {} -> new op {}",
+            target,
+            &op.op_id[..12.min(op.op_id.len())]
+        );
+    }
     Ok(())
 }
 

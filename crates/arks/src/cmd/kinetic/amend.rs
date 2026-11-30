@@ -4,7 +4,7 @@
 use crate::cmd::kinetic::{
     build_revset_ctx, current_wc_oid, default_actor, default_signature, default_workspace_id,
     linear_mutable_descendants, load_view_and_dag, materialize_commit_to_worktree,
-    open_kinetic_and_sync, resolve_single_rev, set_workspace_head,
+    open_kinetic_and_sync, resolve_single_rev, set_workspace_head, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::{
@@ -16,8 +16,17 @@ use arks_revset::evaluate;
 use std::collections::BTreeSet;
 
 pub fn cmd_amend(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!(
+            "Usage: arks amend [--to <rev>] [-m <msg>] [--json]\n\n\
+             Amend working copy `@` (or fold into ancestor `--to <rev>`) and auto-restack mutable descendants\n\
+             (also `arks kinetic amend`)."
+        );
+        return Ok(());
+    }
     let mut to_expr: Option<String> = None;
     let mut new_msg: Option<String> = None;
+    let mut json_out = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -29,6 +38,10 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
             "-m" | "--message" if i + 1 < args.len() => {
                 new_msg = Some(format!("{}\n", args[i + 1].trim_end_matches('\n')));
                 i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
             }
             _ => i += 1,
         }
@@ -62,6 +75,7 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
                 new_msg,
                 &actor,
                 &resolvers,
+                json_out,
             );
         }
 
@@ -187,12 +201,25 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
             )
             .map_err(|e| CliError::Msg(e.to_string()))?;
         materialize_commit_to_worktree(&repo, &new_wc, Some(&wc_oid))?;
-        println!(
-            "Amended into k-{} ({}) and restacked {} descendant(s)",
-            &uid_str[..8.min(uid_str.len())],
-            &amended_target_oid.to_hex()[..8],
-            restacked_count
-        );
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "commit_oid": amended_target_oid.to_hex(),
+                    "change_uid": uid_str,
+                    "restacked_descendants": restacked_count
+                }))
+                .map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else {
+            println!(
+                "Amended into k-{} ({}) and restacked {} descendant(s)",
+                &uid_str[..8.min(uid_str.len())],
+                &amended_target_oid.to_hex()[..8],
+                restacked_count
+            );
+        }
         return Ok(());
     }
 
@@ -207,6 +234,7 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
         new_msg,
         &actor,
         &resolvers,
+        json_out,
     )
 }
 
@@ -222,6 +250,7 @@ fn amend_in_place(
     new_msg: Option<String>,
     actor: &str,
     resolvers: &ResolverRegistry,
+    json_out: bool,
 ) -> CliResult<()> {
     let raw = repo.get_object(&wc_oid)?;
     let commit = Commit::decode(&raw.payload)?;
@@ -312,11 +341,24 @@ fn amend_in_place(
             ),
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
-    println!(
-        "Amended k-{} ({}); restacked {} descendant(s)",
-        &uid_str[..8.min(uid_str.len())],
-        &new_oid.to_hex()[..8],
-        restacked
-    );
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "commit_oid": new_oid.to_hex(),
+                "change_uid": uid_str,
+                "restacked_descendants": restacked
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Amended k-{} ({}); restacked {} descendant(s)",
+            &uid_str[..8.min(uid_str.len())],
+            &new_oid.to_hex()[..8],
+            restacked
+        );
+    }
     Ok(())
 }

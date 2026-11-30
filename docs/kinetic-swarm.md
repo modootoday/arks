@@ -20,12 +20,12 @@ Kinetic Mode's **`K-Agent`** layer provides deterministic, auditable revision pr
 
 ![arks v2.0 Autonomous Multi-Agent Swarm Pipeline](../assets/diagrams/kinetic-swarm-pipeline.svg)
 
-`arks` is **not** an LLM orchestrator or prompt framework. Instead, it gives any orchestrator or cloud coding agent four atomic building blocks on top of standard `.git`:
+`arks` is **not** an LLM orchestrator or prompt framework. Instead, it gives any orchestrator or cloud coding agent four atomic building blocks on top of standard `.git` — all reachable both flat (`arks sandbox`, `arks swarm`, `arks workspace`, `arks lease`) and under the canonical `arks kinetic <cmd>` umbrella, with full machine introspection via `arks help --json`:
 
-1. **Speculative ephemeral sandboxes (`arks sandbox`)** — Fork isolated candidate environments in milliseconds (`--in-memory` or `--cow`), test candidates independently, and promote only verified winners.
+1. **Speculative ephemeral sandboxes (`arks sandbox` / `arks kinetic sandbox`)** — Fork isolated candidate environments in milliseconds (`--in-memory` or `--cow`), test candidates independently, and promote only verified winners.
 2. **SHA-256-chained verification attestations** — Cryptographically link every test/linter execution (`exit_code`, `stdout_digest`, `tree_oid`, `change_uid`, `policy_id`) to its commit inside `.git/arks/v2/attestations/`.
-3. **Atomic swarm fan-in (`arks swarm integrate`)** — Collapse N parallel agent revisions onto a target branch using algebraic `K-Merge`, delegating only genuine overlaps as structured conflict tickets, with one-command wave rollback via `arks undo`.
-4. **Zero-checkout Headless Commit API** — Let stateless cloud agents inspect trees/blobs, stage patches, check merges, attest results, and commit over HTTPS with scoped RBAC Bearer tokens and **zero local clone**.
+3. **Atomic swarm fan-in (`arks swarm integrate` / `arks kinetic swarm integrate`)** — Collapse N parallel agent revisions onto a target branch using algebraic `K-Merge`, delegating only genuine overlaps as structured conflict tickets, with one-command wave rollback via `arks undo`.
+4. **Zero-checkout Headless Commit API & unified leases (`arks lease`)** — Let stateless cloud agents inspect trees/blobs, stage patches, check merges, coordinate path/resource leases (`arks lease acquire|grant|check|release|list --json`), attest results, and commit over HTTPS with scoped RBAC Bearer tokens and **zero local clone**.
 
 ## Speculative sandboxes (`arks sandbox`)
 

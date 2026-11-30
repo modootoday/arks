@@ -217,13 +217,13 @@ pub fn serve_forge_api(opts: ForgeServeOptions, stop: Arc<AtomicBool>) -> Result
     let mut current = opts.listen;
     let scheme = forge_serve_scheme(&opts);
     eprintln!(
-        "arks forge API listening on {scheme}://{}/ (data={}; Partial local API — IW-B7-FORGE drain)",
+        "arks forge API listening on {scheme}://{}/ (data={})",
         listener.local_addr().map_err(|e| e.to_string())?,
         opts.data_dir.display()
     );
     if opts.tls.is_some() {
         eprintln!(
-            "arks forge API: in-process TLS terminate armed (operator PEMs; same pattern as arks serve HTTP B9)"
+            "arks forge API: in-process TLS termination active (operator-supplied PEM certificate/key)"
         );
     }
     // Bounded dual-bind drain (mirror HTTP B7 Claimed; research:root/20261111090827).

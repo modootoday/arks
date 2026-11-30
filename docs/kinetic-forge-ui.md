@@ -33,22 +33,22 @@ arks push origin --onto main --rev @ --json
 
 ## Commit Fabric (cross-machine & crash recovery)
 
-Mirror local Kinetic draft commits into a private per-actor server namespace (`refs/arks/fabric/<actor>/*`) without polluting shared branches:
+Mirror local Kinetic draft commits into a private per-actor server namespace (`refs/arks/fabric/<actor>/*`) without polluting shared branches (canonical umbrella `arks kinetic fabric`, with flat alias `arks fabric` preserved):
 
 ```bash
 # Mirror active local drafts to the remote Commit Fabric:
-arks fabric sync
+arks kinetic fabric sync
 
 # List mirrored drafts on the server:
-arks fabric list --json
+arks kinetic fabric list --json
 
 # Recover a draft by ChangeUid on a fresh machine or after pod eviction:
-arks fabric recover <change-uid> --checkout
+arks kinetic fabric recover <change-uid> --checkout
 ```
 
 ## Stacked PRs & live Smartlog (`arks stack` & `arks sl --live`)
 
-Author small, reviewable commits in a linear stack and synchronize their base branches and pull requests in one command — targeting `arks serve` natively, or GitHub and GitLab via `arks-hub`:
+Author small, reviewable commits in a linear stack and synchronize their base branches and pull requests in one command — targeting `arks serve` natively, or GitHub and GitLab via `arks-hub` (also reachable via `arks kinetic stack`):
 
 ```bash
 # Submit every draft commit in your stack as linked PRs targeting main:
@@ -66,7 +66,7 @@ Pass `--provider github` or `--provider gitlab` (with `--repo owner/repo`) when 
 
 ## Embedded Zero-Node Kinetic Graph UI (`arks ui`)
 
-Launch a local interactive commit graph, evolution diff viewer, and visual undo scrubber directly from the `arks` binary — **zero Node.js, zero npm, zero external CDNs**, enforced by strict Content Security Policy (`default-src 'self'`):
+Launch a local interactive commit graph, evolution diff viewer, and visual undo scrubber directly from the `arks` binary — **zero Node.js, zero npm, zero external CDNs**, enforced by strict Content Security Policy (`default-src 'self'`). Note that `arks ui` (or `arks kinetic ui`) is the browser-based Kinetic Graph UI, distinct from terminal `arks gui` (`git-gui`):
 
 ```bash
 # Launch local Kinetic UI on 127.0.0.1 (auto-opens browser unless --no-open is passed):
@@ -74,6 +74,7 @@ arks ui
 
 # Bind a specific port or run a non-blocking readiness check:
 arks ui --host 127.0.0.1 --port 8787 --no-open
+arks ui --check --json
 ```
 
 Hosted repositories running under `arks serve` expose the exact same Zero-Node views directly inside the forge web interface:

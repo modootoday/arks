@@ -62,30 +62,33 @@ Kinetic Mode splits repository state into two strictly separated planes so exter
 - **Portable identity across hosts:** Optional standard Git commit trailers (`Arks-Change-Id: <crockford-base32>`) preserve revision identity when pushing to GitHub, GitLab, or any plain Git server.
 - **External `git` reconciliation:** If an IDE, hook, or teammate runs stock `git commit` or `git rebase` directly in the repository, Kinetic Mode detects and imports the external mutations cleanly on the next operation.
 
-## Everyday `K-Flow` commands
+## Everyday `K-Flow` commands (Two-Tier Hybrid CLI)
 
-All 22 Kinetic verbs live strictly under the native `arks` personality (see [CLI personality](../cli-personality/)):
+Every Kinetic v2.0 command is reachable both through the canonical **`arks kinetic <subcmd>`** umbrella (`arks kinetic --help` prints the complete v2.0 map) and as a first-class flat shortcut strictly under the native **`arks`** personality (`git` and `gh` personalities stay 100% isolated; run `arks help --json` for machine-readable agent discovery — see [CLI personality](../cli-personality/)):
 
-| Goal | Command | Notes |
-|------|---------|-------|
-| Inspect active stacks | `arks sl`, `arks sl --all`, `arks sl --live` | Add `--live` for PR, review, and CI badges; `-r <revset>` to filter |
-| Create & navigate drafts | `arks draft -m "..."`, `arks next`, `arks prev` | Optional `--intent`, `--task`, `--agent` provenance headers |
-| Amend & route hunks | `arks amend [--to <rev>]`, `arks absorb [-n]` | Automatically restacks descendant commits while preserving `ChangeUid` |
-| Split & fold history | `arks split --paths <p1,p2> -m "..."`, `arks fold --from <a> --into <b>` | Non-interactive, script-friendly history shaping |
-| Multi-parent megamerge | `arks compose <rev1> <rev2> [-m "..."]` | Composes parallel streams non-modally via algebraic `K-Merge` |
-| Resolve divergent changes | `arks converge [<change-uid>]` | Algebraically merges divergent rewrites sharing one `ChangeUid` |
-| Inspect non-blocking conflicts | `arks conflict list [--json]`, `arks conflict inspect [<rev>] [--json]` | Edit conflicted files and run `arks amend` to resolve and propagate across descendants |
-| Full undo & time-travel | `arks undo [--preview\|-i]`, `arks redo`, `arks op log\|restore\|revert` | Query historical states safely with `--at-op <op-id>`; compact with `arks kinetic gc-journal --retain <n>` |
+| Goal | Command (flat shortcut or `arks kinetic <cmd>`) | Notes |
+|------|------------------------------------------------|-------|
+| Inspect active stacks | `arks sl`, `arks sl --all`, `arks sl --live` | Read-only safe on classic repos; add `--live` for PR/CI badges; `-r <revset>` to filter |
+| Create & navigate drafts | `arks draft -m "..."`, `arks next`, `arks prev` | Optional `--intent`, `--task`, `--agent` provenance headers; full `--json` support |
+| Amend & route hunks | `arks amend [--to <rev>]`, `arks absorb [-n]` | Automatically restacks descendant commits while preserving `ChangeUid`; full `--json` support |
+| Split & fold history | `arks split --paths <p1,p2> -m "..."`, `arks fold --from <a> --into <b>` | Non-interactive, script-friendly history shaping with `--json` |
+| Multi-parent megamerge | `arks kinetic compose <rev1> <rev2> [-m "..."]` | Composes parallel streams non-modally via algebraic `K-Merge` (flat alias `arks compose` preserved) |
+| Resolve divergent changes | `arks kinetic converge [<change-uid>]` | Algebraically merges divergent rewrites sharing one `ChangeUid` (flat alias `arks converge` preserved) |
+| Inspect non-blocking conflicts | `arks conflict list [--json]`, `arks conflict inspect [<rev>] [--json]` | Read-only safe on classic repos; edit conflicted files and run `arks amend` to resolve and propagate |
+| Full undo & time-travel | `arks undo [--preview\|-i]`, `arks redo`, `arks op log\|restore\|revert` | Full `--json` support; query safely with `--at-op <op-id>`; compact with `arks kinetic gc-journal --retain <n>` |
+| Parallel workspaces & swarms | `arks workspace` (alias `ws`), `arks sandbox`, `arks swarm integrate` | Isolated Tier 1A/1B workspaces, attested sandboxes, and atomic multi-agent fan-in |
 
 ## Guarded auto-snapshot safety gates
 
 Working-copy snapshotting in Kinetic Mode enforces three built-in safety boundaries before touching `.git/objects/`:
 
-1. **Size fence:** Oversized binaries above the configured byte limit are skipped automatically with a warning instead of bloating the object store.
+1. **Size fence:** Oversized binaries above the configured byte limit are skipped automatically with a warning (`arks lfs track <path>` or `.gitignore`) instead of bloating the object store.
 2. **Secret quarantine:** High-entropy secret patterns (cloud credentials, API tokens, private key headers) are flagged and blocked before entering `.git/objects/`.
 3. **`.git/HEAD` stabilization:** External tools (`cargo`, `rustc`, IDE Git plugins, `git status`, `git diff`) always observe a valid `.git/HEAD` and index — never a broken detached state mid-edit.
 
-## Revset queries & scoped intent leases
+Read-only queries (`arks sl`, `arks revset`, `arks conflict list|inspect`, `arks op log`, `arks doctor`) never mutate a classic repository or create `.git/arks/v2/` before you explicitly opt in.
+
+## Revset queries & unified leases (`arks lease`)
 
 Query commit graphs and working sets concisely with the pure-Rust `arks-revset` evaluator:
 
@@ -96,13 +99,13 @@ arks revset 'agent("*") & verified()'
 arks revset 'mutable()' --json
 ```
 
-Coordinate parallel sessions declaratively with path-prefix and `ChangeUid`-scoped intent leases bound to `K-Journal` epochs:
+Coordinate parallel sessions declaratively with **`arks lease`** (unified durable resource leases + v2 path/`ChangeUid` scoped intent leases; also reachable via `arks kinetic lease`):
 
 ```bash
-arks kinetic lease acquire --path crates/arks-core --holder agent-01 --ttl 300 --intent "refactor parser"
-arks kinetic lease list --json
-arks kinetic lease check --holder agent-01 --path crates/arks-core
-arks kinetic lease release --holder agent-01 --path crates/arks-core
+arks lease acquire --path crates/arks-core --holder agent-01 --ttl 300 --intent "refactor parser" --json
+arks lease list --json
+arks lease check --holder agent-01 --path crates/arks-core --json
+arks lease release --holder agent-01 --path crates/arks-core --json
 ```
 
 ## Clean-room verification summary
@@ -115,6 +118,7 @@ All Kinetic Mode pillars are verified inside Docker clean-room (`git version 2.3
 | **Dual-plane `git fsck` purity** | 1,000 randomized interleaved Kinetic + stock `git` mutations (incl. conflicts), `0` `git fsck` errors, `0` tree leaks | [dual-plane integrity receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129162000-v200-g41-dual-plane-fsck/receipt.json) |
 | **Algebraic `K-Merge` & 64-proc `K-Journal`** | 256-seed cancellation & 4-commit stack propagation PASS; 64-OS-process concurrent write storm, `0` lost ops, `0` `.tmp` residue | [algebraic MVCC receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129162500-v200-g42-algebraic-mvcc-stress/receipt.json) |
 | **`K-Flow` UX, Revsets & personality isolation** | Secret quarantine `0` bypasses, `v1.x` CLI exhaustive oracle `0` regressions, strict `git`/`gh` personality isolation | [UX & personality receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129164000-v200-g43-kinetic-ux-and-personality/receipt.json) |
+| **Two-Tier Hybrid CLI & adaptive factory** | `65/65` help cases (`0` bogus manpage fallbacks), `arks help --json` (`127` commands), unified `arks lease`, read-only opt-in safety (`0` sidecar writes), `0` leaked internal tokens, `K1–K6` `6/6` PASS | [CLI UX & factory receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130034205-v200-cli-ux-governance/receipt.json) · [report](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130034205-v200-cli-ux-governance/report.md) |
 
 Dive deeper into each Kinetic subsystem:
 - [Workspaces & monorepo scale](../kinetic-workspaces/) — 100-agent `arks ws`, 100k-commit `K-DAG`, `dirstate-v2`, optional `--features vfs`

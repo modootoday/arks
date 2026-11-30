@@ -6,7 +6,7 @@
 
 use crate::cmd::kinetic::{
     current_wc_oid, default_actor, default_signature, default_workspace_id, load_view_and_dag,
-    resolve_single_rev,
+    resolve_single_rev, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
@@ -22,28 +22,74 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+const WORKSPACE_HELP: &str = "\
+Usage: arks workspace <spawn|exec|list|remove|scan> [<args>]
+       arks ws <spawn|exec|list|remove|scan> [<args>]
+
+Manage isolated parallel workspaces sharing one `.git` object store
+(also `arks kinetic workspace` / `arks kinetic ws`).
+
+Subcommands:
+  spawn  <id> [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--json]
+  exec   <id> [--read <p> | --write <p> --content <s> | --delete <p> | --diff | --commit -m <msg>] [--json]
+  list   [--json]
+  remove <id> [--keep-files] [--json]       (alias: rm)
+  scan   <id> [--dirty <dir1,dir2>] [--json]";
+
 pub fn cmd_ws(args: &[String]) -> CliResult<()> {
     let Some(sub) = args.first().map(String::as_str) else {
-        println!(
-            "usage: arks ws <spawn|exec|list|remove|scan> [<args>]\n\n\
-             Subcommands:\n\
-               spawn <id> [--in-memory|--cow|--vfs] [--from <rev>] [--profile <name>] [--dir <path>] [--json]\n\
-               exec  <id> [--read <p> | --write <p> --content <s> | --delete <p> | --diff | --commit -m <msg>] [--json]\n\
-               list  [--json]\n\
-               remove <id> [--keep-files]\n\
-               scan  <id> [--dirty <dir1,dir2>] [--json]"
-        );
+        println!("{WORKSPACE_HELP}");
         return Ok(());
     };
+    if matches!(sub, "-h" | "--help" | "help") {
+        println!("{WORKSPACE_HELP}");
+        return Ok(());
+    }
     let rest = &args[1..];
     match sub {
-        "spawn" => cmd_ws_spawn(rest),
-        "exec" => cmd_ws_exec(rest),
-        "list" => cmd_ws_list(rest),
-        "remove" | "rm" => cmd_ws_remove(rest),
-        "scan" => cmd_ws_scan(rest),
+        "spawn" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks workspace spawn <id> [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--json]\n\n\
+                     Spawn a new isolated workspace (auto-enables Kinetic mode if not already active)."
+                );
+                return Ok(());
+            }
+            cmd_ws_spawn(rest)
+        }
+        "exec" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks workspace exec <id> [--read <p> | --write <p> --content <s> | --delete <p> | --diff | --commit -m <msg>] [--json]\n\n\
+                     Read, write, diff, or commit files inside a spawned workspace."
+                );
+                return Ok(());
+            }
+            cmd_ws_exec(rest)
+        }
+        "list" | "ls" => {
+            if wants_help_flag(rest) {
+                println!("Usage: arks workspace list [--json]");
+                return Ok(());
+            }
+            cmd_ws_list(rest)
+        }
+        "remove" | "rm" => {
+            if wants_help_flag(rest) {
+                println!("Usage: arks workspace remove <id> [--keep-files] [--json]");
+                return Ok(());
+            }
+            cmd_ws_remove(rest)
+        }
+        "scan" => {
+            if wants_help_flag(rest) {
+                println!("Usage: arks workspace scan <id> [--dirty <dir1,dir2>] [--json]");
+                return Ok(());
+            }
+            cmd_ws_scan(rest)
+        }
         other => Err(CliError::Usage(format!(
-            "unknown `arks ws` subcommand `{other}`"
+            "unknown `arks workspace` subcommand `{other}` (expected spawn|exec|list|remove|scan)"
         ))),
     }
 }
@@ -467,8 +513,11 @@ fn cmd_ws_list(args: &[String]) -> CliResult<()> {
 
 fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
     let keep_files = args.iter().any(|a| a == "--keep-files");
+    let json_out = args.iter().any(|a| a == "--json");
     let Some(ws_id) = args.iter().find(|a| !a.starts_with('-')).cloned() else {
-        return Err(CliError::Usage("usage: arks ws remove <id>".into()));
+        return Err(CliError::Usage(
+            "usage: arks workspace remove <id> [--keep-files] [--json]".into(),
+        ));
     };
     let repo = open_repo()?;
     remove_workspace_record(repo.common_dir(), &ws_id, !keep_files)
@@ -487,7 +536,19 @@ fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
             }
         }
     }
-    println!("Removed workspace `{ws_id}`");
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "removed": ws_id,
+                "kept_files": keep_files
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!("Removed workspace `{ws_id}`");
+    }
     Ok(())
 }
 
