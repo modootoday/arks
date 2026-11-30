@@ -37,7 +37,7 @@ pub use pipeline::{
 pub use resource::{
     PREFIX_DOMAIN_SUBMODULE, PREFIX_DOMAIN_WORKTREE, PREFIX_HOOK, PREFIX_INDEX, PREFIX_MAINT,
     PREFIX_REFNS, domain_submodule, domain_worktree, hook_scope, index_scope, is_typed,
-    maint_scope, refns,
+    maint_scope, refns, validate_resource_id,
 };
 pub use shared_index::{
     SHARED_INDEX_RESOURCE, SharedIndexWriteReceipt, apply_shared_index_entries,

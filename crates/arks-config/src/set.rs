@@ -72,7 +72,14 @@ impl ConfigSet {
             let _ = set.add_file(&p, ConfigScope::Global);
         }
         if let Some(dir) = git_dir {
-            let _ = set.add_file(&dir.join("config"), ConfigScope::Local);
+            let common = resolve_common_dir(dir);
+            let is_linked = paths_differ(dir, &common);
+            let _ = set.add_file(&common.join("config"), ConfigScope::Local);
+            let wt_cfg_enabled = set.get_bool("extensions.worktreeconfig").unwrap_or(false);
+            let wt_cfg_path = dir.join("config.worktree");
+            if wt_cfg_path.is_file() && (is_linked || wt_cfg_enabled) {
+                let _ = set.add_file(&wt_cfg_path, ConfigScope::Local);
+            }
         }
         set.add_env_count();
         if let Ok(params) = env::var("GIT_CONFIG_PARAMETERS") {
@@ -337,7 +344,7 @@ fn global_config_paths() -> Vec<PathBuf> {
 
 /// `GIT_DIR` or the nearest `.git` (dir or gitfile) walking up from `start`.
 pub fn discover_git_dir(start: &Path) -> Option<PathBuf> {
-    if let Some(d) = env::var_os("GIT_DIR") {
+    if let Some(d) = env::var_os("GIT_DIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(d));
     }
     let mut cur = Some(start);
@@ -348,15 +355,50 @@ pub fn discover_git_dir(start: &Path) -> Option<PathBuf> {
         }
         if dotgit.is_file() {
             if let Ok(text) = fs::read_to_string(&dotgit) {
-                if let Some(p) = text.trim().strip_prefix("gitdir:") {
-                    let p = PathBuf::from(p.trim());
-                    return Some(if p.is_relative() { dir.join(p) } else { p });
+                if let Some(line) = text.lines().next() {
+                    if let Some(p) = line.trim().strip_prefix("gitdir:") {
+                        let p = PathBuf::from(p.trim());
+                        let resolved = if p.is_relative() { dir.join(p) } else { p };
+                        return Some(fs::canonicalize(&resolved).unwrap_or(resolved));
+                    }
                 }
             }
         }
         cur = dir.parent();
     }
     None
+}
+
+/// Resolve the common Git directory for `git_dir` (`$GIT_COMMON_DIR`, then
+/// `<git_dir>/commondir`, else `git_dir` itself).
+///
+/// Cite: <https://git-scm.com/docs/gitrepository-layout> (`commondir`).
+pub fn resolve_common_dir(git_dir: &Path) -> PathBuf {
+    if let Some(env_cd) = env::var_os("GIT_COMMON_DIR").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(env_cd);
+        let resolved = if p.is_absolute() { p } else { git_dir.join(p) };
+        return fs::canonicalize(&resolved).unwrap_or(resolved);
+    }
+    let commondir_file = git_dir.join("commondir");
+    if let Ok(text) = fs::read_to_string(&commondir_file) {
+        if let Some(line) = text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            let p = PathBuf::from(line);
+            let resolved = if p.is_absolute() { p } else { git_dir.join(p) };
+            return fs::canonicalize(&resolved).unwrap_or(resolved);
+        }
+    }
+    git_dir.to_path_buf()
+}
+
+fn paths_differ(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca != cb,
+        _ => a != b,
+    }
 }
 
 #[cfg(test)]
@@ -407,5 +449,82 @@ mod tests {
                 ("flag".into(), None),
             ]
         );
+    }
+
+    #[test]
+    fn linked_worktree_reads_common_config_and_worktree_overrides() {
+        let root = tempfile::tempdir().unwrap();
+        let main_git = root.path().join("main/.git");
+        let wt_admin = main_git.join("worktrees/wt1");
+        let wt_tree = root.path().join("wt1");
+        let wt_nested = wt_tree.join("crates/sub");
+        fs::create_dir_all(&wt_admin).unwrap();
+        fs::create_dir_all(&wt_nested).unwrap();
+
+        // Main repository config under common_dir (no config under wt_admin).
+        fs::write(
+            main_git.join("config"),
+            "[user]\n\tname = Common Author\n\temail = common@example.com\n[core]\n\tautocrlf = false\n",
+        )
+        .unwrap();
+        // Linked worktree gitfile + relative commondir pointer.
+        fs::write(wt_admin.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            wt_tree.join(".git"),
+            format!("gitdir: {}\n", wt_admin.display()),
+        )
+        .unwrap();
+
+        // Both direct load(wt_admin) and load_discovered(nested subdir) read common_dir/config.
+        let cfg_direct = ConfigSet::load(Some(&wt_admin));
+        assert_eq!(
+            cfg_direct.get("user.name").as_deref(),
+            Some("Common Author")
+        );
+        assert_eq!(
+            cfg_direct.get("user.email").as_deref(),
+            Some("common@example.com")
+        );
+        assert_eq!(cfg_direct.get_bool("core.autocrlf"), Some(false));
+
+        if env::var_os("GIT_DIR").is_none() {
+            let cfg_disc = ConfigSet::load_discovered(&wt_nested);
+            assert_eq!(cfg_disc.get("user.name").as_deref(), Some("Common Author"));
+            assert_eq!(
+                cfg_disc.get("user.email").as_deref(),
+                Some("common@example.com")
+            );
+        }
+
+        // Worktree overlay `<gitdir>/config.worktree` overrides common_dir/config while
+        // preserving un-overridden keys from common_dir/config.
+        fs::write(
+            wt_admin.join("config.worktree"),
+            "[user]\n\tname = Worktree Author\n[core]\n\tsparseCheckout = true\n",
+        )
+        .unwrap();
+        let cfg_overlay = ConfigSet::load(Some(&wt_admin));
+        assert_eq!(
+            cfg_overlay.get("user.name").as_deref(),
+            Some("Worktree Author")
+        );
+        assert_eq!(
+            cfg_overlay.get("user.email").as_deref(),
+            Some("common@example.com")
+        );
+        assert_eq!(cfg_overlay.get_bool("core.sparseCheckout"), Some(true));
+        assert_eq!(cfg_overlay.get_bool("core.autocrlf"), Some(false));
+
+        if env::var_os("GIT_DIR").is_none() {
+            let cfg_disc_overlay = ConfigSet::load_discovered(&wt_nested);
+            assert_eq!(
+                cfg_disc_overlay.get("user.name").as_deref(),
+                Some("Worktree Author")
+            );
+            assert_eq!(
+                cfg_disc_overlay.get("user.email").as_deref(),
+                Some("common@example.com")
+            );
+        }
     }
 }
