@@ -51,9 +51,11 @@ pub use store::{
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::serve::PageHandler;
-use crate::web::core::ctx::{HtmxInfo, MountPrefix, SessionCtx, UiCtx};
+use crate::web::core::ctx::{HtmxInfo, MountPrefix, RouteParams, SessionCtx, UiCtx};
 use crate::web::core::html::{Render, SanitizedHtml};
-use crate::web::ui::shell::{Page, RepoHeaderView, RepoTab, ShellKind, respond_page};
+use crate::web::core::route::AccessPolicy;
+use crate::web::core::router::{Method, RouteMatch, Router};
+use crate::web::ui::shell::{NavTab, Page, RepoHeaderView, RepoTab, ShellKind, respond_page};
 use arks_object::{Commit, ObjectKind};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
@@ -273,14 +275,33 @@ pub(crate) fn render_partial(status: u16, fragment: &str) -> HttpResponse {
     }
 }
 
-/// Render a typed [`Render`] main view inside the unified strict-CSP [`Page`] shell.
-pub(crate) fn render_view<M: Render>(
+/// Render a typed [`Render`] main view inside the unified strict-CSP [`Page`] shell
+/// with optional `v2.0` extra CSS/JS assets loaded cleanly in `<head>` and `Graph`/`Stacks` tabs.
+pub(crate) fn render_view_ext<M: Render>(
     status: u16,
     ctx: &RepoContext,
-    tab: ActiveTab,
+    tab: RepoTab,
     title: &str,
     main: M,
+    extra_css: &[&str],
+    extra_js: &[&str],
 ) -> HttpResponse {
+    let graph_href = ctx.path("/graph");
+    let stacks_href = ctx.path("/stacks");
+    let extra_tabs = [
+        NavTab {
+            label: "Graph",
+            href: &graph_href,
+            active: tab == RepoTab::Custom("Graph"),
+            counter: None,
+        },
+        NavTab {
+            label: "Stacks",
+            href: &stacks_href,
+            active: tab == RepoTab::Custom("Stacks"),
+            counter: None,
+        },
+    ];
     respond_page(
         ctx,
         Page {
@@ -289,13 +310,52 @@ pub(crate) fn render_view<M: Render>(
             description: &ctx.description,
             shell: ShellKind::Repo {
                 header: RepoHeaderView::from_legacy(ctx),
-                tab: RepoTab::from_legacy(tab),
-                extra_tabs: &[],
+                tab,
+                extra_tabs: &extra_tabs,
             },
             main,
-            extra_css: &[],
-            extra_js: &[],
+            extra_css,
+            extra_js,
         },
+    )
+}
+
+/// Render a typed [`Render`] main view inside the unified strict-CSP [`Page`] shell.
+pub(crate) fn render_view<M: Render>(
+    status: u16,
+    ctx: &RepoContext,
+    tab: ActiveTab,
+    title: &str,
+    main: M,
+) -> HttpResponse {
+    render_view_ext(
+        status,
+        ctx,
+        RepoTab::from_legacy(tab),
+        title,
+        main,
+        &[],
+        &[],
+    )
+}
+
+pub(crate) fn render_page_ext(
+    status: u16,
+    ctx: &RepoContext,
+    tab: RepoTab,
+    title: &str,
+    main_html: &str,
+    extra_css: &[&str],
+    extra_js: &[&str],
+) -> HttpResponse {
+    render_view_ext(
+        status,
+        ctx,
+        tab,
+        title,
+        SanitizedHtml::from_audited(main_html.to_string()),
+        extra_css,
+        extra_js,
     )
 }
 
@@ -459,574 +519,1087 @@ fn handle_web_ui_inner(
         return Some(api_resp);
     }
 
-    if req.method == "POST" {
-        // Public auth & RFC 8628 OAuth Device Flow endpoints (no prior session required).
-        if path == "/register" {
-            return Some(auth_api::handle_register(&repo, &ctx, req));
-        }
-        if path == "/login" {
-            return Some(auth_api::handle_login(&repo, &ctx, req));
-        }
-        if path == "/logout" {
-            return Some(auth_api::handle_logout(&repo, &ctx, req));
-        }
-        if path == "/login/device/code" {
-            return Some(auth_api::handle_device_code(&repo, &ctx));
-        }
-        if path == "/login/device" {
-            return Some(auth_api::handle_device_approve(&repo, &ctx, req));
-        }
-        if path == "/login/oauth/access_token" {
-            return Some(auth_api::handle_device_token(&repo, req));
-        }
-
-        // Enforce RBAC on all state-mutating Web UI routes when user accounts exist.
-        let store_check = ctx.forge_store(repo.common_dir());
-        if let Err(denied) = auth_api::enforce_write_rbac(&store_check, req) {
-            return Some(denied);
-        }
-        // Archived repositories reject all write mutations except `/settings/repo` (to unarchive).
-        if store_check.archived && path != "/settings/repo" {
-            return Some(HttpResponse {
-                status: 403,
-                content_type: "text/plain; charset=utf-8".into(),
-                body: b"Forbidden: repository is archived (read-only).\n".to_vec(),
-                www_authenticate: None,
-                extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
-            });
-        }
-
-        if path == "/settings/keys" {
-            return Some(auth_api::handle_add_ssh_key(&repo, &ctx, req));
-        }
-        if let Some(rest) = path.strip_prefix("/settings/keys/") {
-            if let Some(user_and_idx) = rest.strip_suffix("/delete") {
-                if let Some((user, idx_str)) = user_and_idx.rsplit_once('/') {
-                    return Some(auth_api::handle_delete_ssh_key(
-                        &repo, &ctx, req, user, idx_str,
-                    ));
-                }
+    let store_check = ctx.forge_store(repo.common_dir());
+    let router = repo_router();
+    match router.match_request(&req.method, path) {
+        RouteMatch::Matched { route, params } => {
+            if let Err(denied) =
+                enforce_access_policy(route.policy, route.method, &store_check, req)
+            {
+                return Some(denied);
             }
-        }
-        if path == "/settings/tokens" {
-            return Some(auth_api::handle_create_token(&repo, &ctx, req));
-        }
-        if let Some(rest) = path.strip_prefix("/settings/tokens/") {
-            if let Some(id_str) = rest.strip_suffix("/revoke") {
-                return Some(auth_api::handle_revoke_token(&repo, &ctx, id_str));
-            }
-        }
-        if path == "/settings/webhooks" {
-            return Some(forge_extras::handle_create_webhook(&repo, &ctx, req));
-        }
-        if let Some(rest) = path.strip_prefix("/settings/webhooks/") {
-            if let Some(id_str) = rest.strip_suffix("/delete") {
-                return Some(forge_extras::handle_delete_webhook(&repo, id_str));
-            }
-            if let Some(id_str) = rest.strip_suffix("/test") {
-                return Some(forge_extras::handle_test_webhook(&repo, &ctx, id_str));
-            }
-        }
-        if path == "/settings/branches" {
-            return Some(forge_extras::handle_create_branch_rule(&repo, &ctx, req));
-        }
-        if path == "/settings/access" {
-            return Some(enterprise::handle_access_settings(&repo, &ctx, req));
-        }
-        if path == "/notifications/mark-read" {
-            return Some(enterprise::handle_mark_notifications_read(&repo, &ctx, req));
-        }
-        if path == "/watch" {
-            return Some(enterprise::handle_toggle_watch(&repo, &ctx, req));
-        }
-        if let Some(rest) = path.strip_prefix("/settings/branches/") {
-            if let Some(pat) = rest.strip_suffix("/delete") {
-                return Some(forge_extras::handle_delete_branch_rule(&repo, pat));
-            }
-        }
-        if path == "/releases" {
-            return Some(forge_extras::handle_create_release(&repo, &ctx, req));
-        }
-        if let Some(rest) = path.strip_prefix("/releases/") {
-            if let Some(id_str) = rest.strip_suffix("/assets") {
-                return Some(forge_extras::handle_upload_asset(&repo, &ctx, id_str, req));
-            }
-        }
-        if path == "/pulls/new" {
-            return Some(forge_extras::handle_create_pr(&repo, &ctx, req));
-        }
-        if path == "/issues" {
-            return Some(forge::handle_create_issue(&repo, &ctx, req));
-        }
-        if let Some(rest) = path.strip_prefix("/issues/") {
-            if let Some((id_str, c_rest)) = rest.split_once("/comments/") {
-                if let Some(idx_str) = c_rest.strip_suffix("/edit") {
-                    return Some(forge::handle_edit_issue_comment(
-                        &repo, id_str, idx_str, req,
-                    ));
-                }
-                if let Some(idx_str) = c_rest.strip_suffix("/delete") {
-                    return Some(forge::handle_delete_issue_comment(&repo, id_str, idx_str));
-                }
-            }
-            if let Some(id_str) = rest.strip_suffix("/comment") {
-                return Some(forge::handle_issue_comment(&repo, &ctx, id_str, req));
-            }
-            if let Some(id_str) = rest.strip_suffix("/edit") {
-                return Some(forge::handle_edit_issue(&repo, id_str, req));
-            }
-            if let Some(id_str) = rest.strip_suffix("/delete") {
-                return Some(forge::handle_delete_issue(&repo, id_str));
-            }
-            if let Some(id_str) = rest.strip_suffix("/react") {
-                return Some(polish::handle_issue_react(&repo, &ctx, id_str, req));
-            }
-            if let Some(id_str) = rest.strip_suffix("/state") {
-                return Some(forge::handle_issue_state(&repo, &ctx, id_str));
-            }
-            if let Some(id_str) = rest.strip_suffix("/meta") {
-                return Some(forge::handle_issue_meta(&repo, &ctx, id_str, req));
-            }
-        }
-        if let Some(rest) = path.strip_prefix("/pulls/") {
-            if let Some(branch) = rest.strip_suffix("/edit") {
-                return Some(forge::handle_edit_pr(&repo, branch, req));
-            }
-            if let Some(branch) = rest.strip_suffix("/draft") {
-                return Some(polish::handle_toggle_pr_draft(&repo, &ctx, branch));
-            }
-            if let Some(branch) = rest.strip_suffix("/reviewers") {
-                return Some(polish::handle_assign_pr_reviewers(&repo, &ctx, branch, req));
-            }
-            if let Some(branch) = rest.strip_suffix("/state") {
-                return Some(polish::handle_toggle_pr_state(&repo, &ctx, branch));
-            }
-            if let Some(branch) = rest.strip_suffix("/inline-comment") {
-                return Some(forge_extras::handle_inline_comment(
-                    &repo, &ctx, branch, req,
-                ));
-            }
-            if let Some((branch_part, id_part)) = rest.rsplit_once("/inline-comment/") {
-                if let Some(id_str) = id_part.strip_suffix("/resolve") {
-                    return Some(forge_extras::handle_resolve_inline(
-                        &repo,
-                        branch_part,
-                        id_str,
-                    ));
-                }
-            }
-            if let Some(branch) = rest.strip_suffix("/review") {
-                return Some(forge_extras::handle_pr_review_verdict(&repo, branch, req));
-            }
-            if let Some(branch) = rest.strip_suffix("/comment") {
-                return Some(forge::handle_pr_comment(&repo, branch, req));
-            }
-            if let Some(branch) = rest.strip_suffix("/merge") {
-                return Some(forge::handle_pr_merge(&mut repo, &ctx, branch, req));
-            }
-            if let Some(branch) = rest.strip_suffix("/delete-branch") {
-                return Some(forge::handle_pr_delete_branch_with_req(
-                    &mut repo,
-                    &ctx,
-                    branch,
-                    Some(req),
-                ));
-            }
-        }
-        if let Some(rest) = path.strip_prefix("/stacks/") {
-            if let Some(id_str) = rest.strip_suffix("/land-bottom") {
-                return Some(stacks::handle_web_land_stack_bottom_with_req(
-                    &repo,
-                    id_str,
-                    Some(req),
-                ));
-            }
-        }
-        if path == "/actions/run" {
-            return Some(actions::handle_run_workflow(
-                &repo,
+            Some(dispatch_repo_route(
+                route.handler,
+                &mut repo,
                 &ctx,
                 req,
+                query,
+                &params,
                 allow_local_actions,
-            ));
+            ))
         }
-        if let Some(rest) = path.strip_prefix("/actions/runs/") {
-            if let Some(id_str) = rest.strip_suffix("/cancel") {
-                return Some(actions::handle_cancel_workflow_run(
-                    &repo,
-                    &ctx,
-                    id_str,
-                    allow_local_actions,
-                ));
-            }
-            if let Some(id_str) = rest.strip_suffix("/rerun") {
-                return Some(polish::handle_rerun_workflow(
-                    &repo,
-                    &ctx,
-                    id_str,
-                    req,
-                    allow_local_actions,
-                ));
-            }
-            if let Some(id_str) = rest.strip_suffix("/artifacts") {
-                return Some(admin_2fa::handle_upload_artifact(&repo, &ctx, id_str, req));
-            }
-        }
-        if path == "/settings/repo" {
-            return Some(polish::handle_repo_settings(&repo, &ctx, req));
-        }
-        if path == "/settings/profile/password" {
-            return Some(polish::handle_change_password(&repo, &ctx, req));
-        }
-        if path == "/settings/profile/sessions/revoke" {
-            return Some(polish::handle_revoke_other_sessions(&repo, &ctx, req));
-        }
-        if path == "/agents/leases/unlock" {
-            return Some(polish::handle_force_unlock_lease(&repo, &ctx, req));
-        }
-        if path == "/markdown/preview" {
-            return Some(polish::handle_markdown_preview(&ctx, req));
-        }
-        if path == "/settings/2fa" {
-            return Some(admin_2fa::handle_enable_2fa(&repo, &ctx, req));
-        }
-        if path == "/settings/2fa/disable" {
-            return Some(admin_2fa::handle_disable_2fa(&repo, &ctx, req));
-        }
-        if path == "/settings/secrets" {
-            return Some(actions::handle_upsert_secret(&repo, req));
-        }
-        if let Some(rest) = path.strip_prefix("/settings/secrets/") {
-            if let Some(name) = rest.strip_suffix("/delete") {
-                return Some(actions::handle_delete_secret(&repo, name));
-            }
-        }
-        if let Some(rest) = path.strip_prefix("/admin/users/") {
-            if let Some(username) = rest.strip_suffix("/role") {
-                if let Err(denied) = auth_api::enforce_admin_rbac(&store_check, req) {
+        RouteMatch::MethodNotAllowed { allow } => {
+            if req.method == "POST" {
+                if let Err(denied) =
+                    enforce_access_policy(AccessPolicy::WriteRepo, Method::Post, &store_check, req)
+                {
                     return Some(denied);
                 }
-                return Some(admin_2fa::handle_admin_update_role(
-                    &repo, &ctx, username, req,
-                ));
+            } else if let Err(denied) =
+                enforce_access_policy(AccessPolicy::ReadRepo, Method::Get, &store_check, req)
+            {
+                return Some(denied);
             }
+            Some(method_not_allowed_response(&ctx, &allow))
         }
-        if let Some(rest) = path.strip_prefix("/edit/") {
-            let (rev, subpath) = split_rev_and_path(&repo, rest);
-            return Some(editor::handle_save_file(&mut repo, &ctx, rev, subpath, req));
-        }
-        if let Some(rest) = path.strip_prefix("/delete/") {
-            let (rev, subpath) = split_rev_and_path(&repo, rest);
-            return Some(editor::handle_delete_file(
-                &mut repo, &ctx, rev, subpath, req,
-            ));
-        }
-        if let Some(rev) = path.strip_prefix("/upload/") {
-            if !rev.is_empty() {
-                return Some(editor::handle_upload_file(&mut repo, &ctx, rev, req));
+        RouteMatch::NotFound => {
+            if req.method == "POST" {
+                if let Err(denied) =
+                    enforce_access_policy(AccessPolicy::WriteRepo, Method::Post, &store_check, req)
+                {
+                    return Some(denied);
+                }
+                return Some(method_not_allowed_response(&ctx, &[]));
             }
-        }
-        if let Some(rev) = path.strip_prefix("/new/") {
-            if !rev.is_empty() {
-                return Some(editor::handle_create_file(&mut repo, &ctx, rev, req));
+            if let Err(denied) =
+                enforce_access_policy(AccessPolicy::ReadRepo, Method::Get, &store_check, req)
+            {
+                return Some(denied);
             }
+            Some(not_found_response(&ctx))
         }
-        if path == "/branches/create" {
-            return Some(editor::handle_create_branch(&mut repo, &ctx, req));
-        }
-        if path == "/tags/create" {
-            return Some(editor::handle_create_tag(&mut repo, &ctx, req));
-        }
-        if path == "/projects/cards" {
-            return Some(projects_wiki::handle_create_card(&repo, &ctx, req));
-        }
-        if let Some(rest) = path.strip_prefix("/projects/cards/") {
-            if let Some(id_str) = rest.strip_suffix("/move") {
-                return Some(projects_wiki::handle_move_card(&repo, &ctx, id_str, req));
-            }
-            if let Some(id_str) = rest.strip_suffix("/delete") {
-                return Some(projects_wiki::handle_delete_card(&repo, &ctx, id_str));
-            }
-        }
-        if path == "/wiki" {
-            return Some(projects_wiki::handle_upsert_wiki(&repo, &ctx, None, req));
-        }
-        if let Some(rest) = path.strip_prefix("/wiki/") {
-            if let Some(slug) = rest.strip_suffix("/delete") {
-                return Some(projects_wiki::handle_delete_wiki(&repo, &ctx, slug));
-            }
-            if !rest.is_empty() && !rest.contains('/') {
-                return Some(projects_wiki::handle_upsert_wiki(
-                    &repo,
-                    &ctx,
-                    Some(rest),
-                    req,
-                ));
-            }
-        }
-        return Some(render_page(
-            405,
-            &ctx,
-            ActiveTab::Code,
-            "405 Method Not Allowed",
-            "<div class=\"card\"><div class=\"card-body\">Method not allowed for this route.</div></div>",
-        ));
     }
+}
 
-    if path == "/robots.txt" {
-        return Some(HttpResponse {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepoRoute {
+    // Public auth & metadata
+    PostRegister,
+    PostLogin,
+    PostLogout,
+    PostDeviceCode,
+    PostDeviceApprove,
+    PostDeviceToken,
+    GetRobots,
+    GetLogin,
+    GetRegister,
+    GetDeviceApprove,
+    // Settings & auth mutations
+    PostAddSshKey,
+    PostDeleteSshKey,
+    PostCreateToken,
+    PostRevokeToken,
+    PostCreateWebhook,
+    PostDeleteWebhook,
+    PostTestWebhook,
+    PostCreateBranchRule,
+    PostDeleteBranchRule,
+    PostAccessSettings,
+    PostNotificationsMarkRead,
+    PostToggleWatch,
+    PostRepoSettings,
+    PostChangePassword,
+    PostRevokeOtherSessions,
+    PostForceUnlockLease,
+    PostMarkdownPreview,
+    PostEnable2fa,
+    PostDisable2fa,
+    PostUpsertSecret,
+    PostDeleteSecret,
+    PostAdminUpdateRole,
+    // Releases, issues, PRs, actions, editor, projects, wiki mutations
+    PostCreateRelease,
+    PostUploadAsset,
+    PostCreatePr,
+    PostCreateIssue,
+    PostEditIssueComment,
+    PostDeleteIssueComment,
+    PostIssueComment,
+    PostEditIssue,
+    PostDeleteIssue,
+    PostIssueReact,
+    PostIssueState,
+    PostIssueMeta,
+    PostPullWildcard,
+    PostLandStackBottom,
+    PostRunWorkflow,
+    PostCancelWorkflowRun,
+    PostRerunWorkflow,
+    PostUploadArtifact,
+    PostEditFile,
+    PostDeleteFile,
+    PostUploadFile,
+    PostCreateFile,
+    PostCreateBranch,
+    PostCreateTag,
+    PostCreateCard,
+    PostMoveCard,
+    PostDeleteCard,
+    PostUpsertWikiRoot,
+    PostDeleteWiki,
+    PostUpsertWikiSlug,
+    // Read-only settings & admin
+    GetSettingsKeys,
+    GetSettingsTokens,
+    GetSettingsWebhooks,
+    GetSettingsBranches,
+    GetSettingsAccess,
+    GetSettings2fa,
+    GetSettingsSecrets,
+    GetSettingsRepo,
+    GetSettingsProfile,
+    GetAdminAuditVerify,
+    GetAdminAuditCsv,
+    GetAdminAuditJsonl,
+    GetAdminDashboard,
+    // Read-only forge & repository browsing
+    GetArchive,
+    GetCommitWildcard,
+    GetPullsNew,
+    GetPullsWildcard,
+    GetCommitsAtom,
+    GetReleasesAtom,
+    GetActionLogPartial,
+    GetActionDownloadArtifact,
+    GetActionRunStream,
+    GetActionRun,
+    GetAgents,
+    GetAgentTopology,
+    GetKineticGraph,
+    GetStacks,
+    GetReleases,
+    GetDownloadReleaseAsset,
+    GetHome,
+    GetSearch,
+    GetNotifications,
+    GetEditFile,
+    GetNewFile,
+    GetBranches,
+    GetTags,
+    GetCommitsDefault,
+    GetCommitsRev,
+    GetCompareDefault,
+    GetCompareSpec,
+    GetTree,
+    GetBlob,
+    GetBlame,
+    GetRaw,
+    GetIssues,
+    GetIssueDetail,
+    GetPulls,
+    GetActions,
+    GetProjects,
+    GetWiki,
+    GetWikiPage,
+    GetSecurity,
+    GetInsights,
+    GetSettings,
+}
+
+fn repo_router() -> &'static Router<RepoRoute> {
+    static ROUTER: std::sync::OnceLock<Router<RepoRoute>> = std::sync::OnceLock::new();
+    ROUTER.get_or_init(|| {
+        let mut r = Router::new();
+        // Public auth & metadata routes
+        r.post("/register", AccessPolicy::Public, RepoRoute::PostRegister)
+            .post("/login", AccessPolicy::Public, RepoRoute::PostLogin)
+            .post("/logout", AccessPolicy::Public, RepoRoute::PostLogout)
+            .post(
+                "/login/device/code",
+                AccessPolicy::Public,
+                RepoRoute::PostDeviceCode,
+            )
+            .post(
+                "/login/device",
+                AccessPolicy::Public,
+                RepoRoute::PostDeviceApprove,
+            )
+            .post(
+                "/login/oauth/access_token",
+                AccessPolicy::Public,
+                RepoRoute::PostDeviceToken,
+            )
+            .get("/robots.txt", AccessPolicy::Public, RepoRoute::GetRobots)
+            .get("/login", AccessPolicy::Public, RepoRoute::GetLogin)
+            .get("/register", AccessPolicy::Public, RepoRoute::GetRegister)
+            .get(
+                "/login/device",
+                AccessPolicy::Public,
+                RepoRoute::GetDeviceApprove,
+            );
+
+        // State-mutating POST routes (centralized WriteRepo / WriteRepoUnarchive / Admin policies)
+        r.post(
+            "/settings/keys",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostAddSshKey,
+        )
+        .post(
+            "/settings/keys/*rest",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostDeleteSshKey,
+        )
+        .post(
+            "/settings/tokens",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostCreateToken,
+        )
+        .post(
+            "/settings/tokens/:id/revoke",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostRevokeToken,
+        )
+        .post(
+            "/settings/webhooks",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostCreateWebhook,
+        )
+        .post(
+            "/settings/webhooks/:id/delete",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostDeleteWebhook,
+        )
+        .post(
+            "/settings/webhooks/:id/test",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostTestWebhook,
+        )
+        .post(
+            "/settings/branches",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostCreateBranchRule,
+        )
+        .post(
+            "/settings/branches/*rest",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostDeleteBranchRule,
+        )
+        .post(
+            "/settings/access",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostAccessSettings,
+        )
+        .post(
+            "/notifications/mark-read",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostNotificationsMarkRead,
+        )
+        .post(
+            "/watch",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostToggleWatch,
+        )
+        .post(
+            "/settings/repo",
+            AccessPolicy::WriteRepoUnarchive,
+            RepoRoute::PostRepoSettings,
+        )
+        .post(
+            "/settings/profile/password",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostChangePassword,
+        )
+        .post(
+            "/settings/profile/sessions/revoke",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostRevokeOtherSessions,
+        )
+        .post(
+            "/agents/leases/unlock",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostForceUnlockLease,
+        )
+        .post(
+            "/markdown/preview",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostMarkdownPreview,
+        )
+        .post(
+            "/settings/2fa",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostEnable2fa,
+        )
+        .post(
+            "/settings/2fa/disable",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostDisable2fa,
+        )
+        .post(
+            "/settings/secrets",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostUpsertSecret,
+        )
+        .post(
+            "/settings/secrets/:name/delete",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostDeleteSecret,
+        )
+        .post(
+            "/admin/users/:username/role",
+            AccessPolicy::Admin,
+            RepoRoute::PostAdminUpdateRole,
+        )
+        .post(
+            "/releases",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostCreateRelease,
+        )
+        .post(
+            "/releases/:id/assets",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostUploadAsset,
+        )
+        .post(
+            "/pulls/new",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostCreatePr,
+        )
+        .post(
+            "/pulls/*rest",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostPullWildcard,
+        )
+        .post(
+            "/stacks/:id/land-bottom",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostLandStackBottom,
+        )
+        .post(
+            "/issues",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostCreateIssue,
+        )
+        .post(
+            "/issues/:id/comments/:idx/edit",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostEditIssueComment,
+        )
+        .post(
+            "/issues/:id/comments/:idx/delete",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostDeleteIssueComment,
+        )
+        .post(
+            "/issues/:id/comment",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostIssueComment,
+        )
+        .post(
+            "/issues/:id/edit",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostEditIssue,
+        )
+        .post(
+            "/issues/:id/delete",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostDeleteIssue,
+        )
+        .post(
+            "/issues/:id/react",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostIssueReact,
+        )
+        .post(
+            "/issues/:id/state",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostIssueState,
+        )
+        .post(
+            "/issues/:id/meta",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostIssueMeta,
+        )
+        .post(
+            "/actions/run",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostRunWorkflow,
+        )
+        .post(
+            "/actions/runs/:id/cancel",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostCancelWorkflowRun,
+        )
+        .post(
+            "/actions/runs/:id/rerun",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostRerunWorkflow,
+        )
+        .post(
+            "/actions/runs/:id/artifacts",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostUploadArtifact,
+        )
+        .post(
+            "/edit/*rest",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostEditFile,
+        )
+        .post(
+            "/delete/*rest",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostDeleteFile,
+        )
+        .post(
+            "/upload/*rev",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostUploadFile,
+        )
+        .post(
+            "/new/*rev",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostCreateFile,
+        )
+        .post(
+            "/branches/create",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostCreateBranch,
+        )
+        .post(
+            "/tags/create",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostCreateTag,
+        )
+        .post(
+            "/projects/cards",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostCreateCard,
+        )
+        .post(
+            "/projects/cards/:id/move",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostMoveCard,
+        )
+        .post(
+            "/projects/cards/:id/delete",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostDeleteCard,
+        )
+        .post(
+            "/wiki",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostUpsertWikiRoot,
+        )
+        .post(
+            "/wiki/:slug/delete",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostDeleteWiki,
+        )
+        .post(
+            "/wiki/:slug",
+            AccessPolicy::WriteRepo,
+            RepoRoute::PostUpsertWikiSlug,
+        );
+
+        // Read-only settings, admin, and forge routes (centralized ReadRepo / Admin policies)
+        r.get(
+            "/settings/keys",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetSettingsKeys,
+        )
+        .get(
+            "/settings/tokens",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetSettingsTokens,
+        )
+        .get(
+            "/settings/webhooks",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetSettingsWebhooks,
+        )
+        .get(
+            "/settings/branches",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetSettingsBranches,
+        )
+        .get(
+            "/settings/access",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetSettingsAccess,
+        )
+        .get(
+            "/settings/2fa",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetSettings2fa,
+        )
+        .get(
+            "/settings/secrets",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetSettingsSecrets,
+        )
+        .get(
+            "/settings/repo",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetSettingsRepo,
+        )
+        .get(
+            "/settings/profile",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetSettingsProfile,
+        )
+        .get(
+            "/admin/audit/verify",
+            AccessPolicy::Admin,
+            RepoRoute::GetAdminAuditVerify,
+        )
+        .get(
+            "/admin/audit.csv",
+            AccessPolicy::Admin,
+            RepoRoute::GetAdminAuditCsv,
+        )
+        .get(
+            "/admin/audit.jsonl",
+            AccessPolicy::Admin,
+            RepoRoute::GetAdminAuditJsonl,
+        )
+        .get("/admin", AccessPolicy::Admin, RepoRoute::GetAdminDashboard)
+        .get(
+            "/archive/*file",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetArchive,
+        )
+        .get(
+            "/commit/*rest",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetCommitWildcard,
+        )
+        .get("/pulls/new", AccessPolicy::ReadRepo, RepoRoute::GetPullsNew)
+        .get("/pulls", AccessPolicy::ReadRepo, RepoRoute::GetPulls)
+        .get(
+            "/pulls/*rest",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetPullsWildcard,
+        )
+        .get(
+            "/commits.atom",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetCommitsAtom,
+        )
+        .get(
+            "/releases.atom",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetReleasesAtom,
+        )
+        .get(
+            "/actions/runs/:id/log-partial",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetActionLogPartial,
+        )
+        .get(
+            "/actions/runs/:id/artifacts/*name",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetActionDownloadArtifact,
+        )
+        .get(
+            "/actions/runs/:id/stream",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetActionRunStream,
+        )
+        .get(
+            "/actions/runs/:id",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetActionRun,
+        )
+        .get("/actions", AccessPolicy::ReadRepo, RepoRoute::GetActions)
+        .get("/agents", AccessPolicy::ReadRepo, RepoRoute::GetAgents)
+        .get(
+            "/agents/topology",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetAgentTopology,
+        )
+        .get("/graph", AccessPolicy::ReadRepo, RepoRoute::GetKineticGraph)
+        .get("/stacks", AccessPolicy::ReadRepo, RepoRoute::GetStacks)
+        .get("/releases", AccessPolicy::ReadRepo, RepoRoute::GetReleases)
+        .get(
+            "/releases/:id/assets/*filename",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetDownloadReleaseAsset,
+        )
+        .get("/", AccessPolicy::ReadRepo, RepoRoute::GetHome)
+        .get("/search", AccessPolicy::ReadRepo, RepoRoute::GetSearch)
+        .get(
+            "/notifications",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetNotifications,
+        )
+        .get(
+            "/edit/*rest",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetEditFile,
+        )
+        .get("/new/*rev", AccessPolicy::ReadRepo, RepoRoute::GetNewFile)
+        .get("/branches", AccessPolicy::ReadRepo, RepoRoute::GetBranches)
+        .get("/refs", AccessPolicy::ReadRepo, RepoRoute::GetBranches)
+        .get("/tags", AccessPolicy::ReadRepo, RepoRoute::GetTags)
+        .get(
+            "/commits",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetCommitsDefault,
+        )
+        .get(
+            "/commits/*rev",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetCommitsRev,
+        )
+        .get(
+            "/compare",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetCompareDefault,
+        )
+        .get(
+            "/compare/*spec",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetCompareSpec,
+        )
+        .get("/tree/*rest", AccessPolicy::ReadRepo, RepoRoute::GetTree)
+        .get("/blob/*rest", AccessPolicy::ReadRepo, RepoRoute::GetBlob)
+        .get("/blame/*rest", AccessPolicy::ReadRepo, RepoRoute::GetBlame)
+        .get("/raw/*rest", AccessPolicy::ReadRepo, RepoRoute::GetRaw)
+        .get("/issues", AccessPolicy::ReadRepo, RepoRoute::GetIssues)
+        .get(
+            "/issues/:id",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetIssueDetail,
+        )
+        .get("/projects", AccessPolicy::ReadRepo, RepoRoute::GetProjects)
+        .get("/wiki", AccessPolicy::ReadRepo, RepoRoute::GetWiki)
+        .get(
+            "/wiki/:slug",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetWikiPage,
+        )
+        .get("/security", AccessPolicy::ReadRepo, RepoRoute::GetSecurity)
+        .get("/insights", AccessPolicy::ReadRepo, RepoRoute::GetInsights)
+        .get("/settings", AccessPolicy::ReadRepo, RepoRoute::GetSettings);
+        r
+    })
+}
+
+fn archived_repo_response() -> HttpResponse {
+    HttpResponse {
+        status: 403,
+        content_type: "text/plain; charset=utf-8".into(),
+        body: b"Forbidden: repository is archived (read-only).\n".to_vec(),
+        www_authenticate: None,
+        extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+    }
+}
+
+fn enforce_access_policy(
+    policy: AccessPolicy,
+    method: Method,
+    store: &store::ForgeStore,
+    req: &HttpRequest,
+) -> Result<(), HttpResponse> {
+    match policy {
+        AccessPolicy::Public => Ok(()),
+        AccessPolicy::ReadRepo => auth_api::enforce_read_visibility(store, req),
+        AccessPolicy::WriteRepo => {
+            auth_api::enforce_write_rbac(store, req)?;
+            if store.archived {
+                return Err(archived_repo_response());
+            }
+            Ok(())
+        }
+        AccessPolicy::WriteRepoUnarchive => auth_api::enforce_write_rbac(store, req).map(|_| ()),
+        AccessPolicy::Admin => {
+            if method == Method::Get {
+                auth_api::enforce_read_visibility(store, req)?;
+                auth_api::enforce_admin_rbac(store, req)
+            } else {
+                auth_api::enforce_write_rbac(store, req)?;
+                if store.archived {
+                    return Err(archived_repo_response());
+                }
+                auth_api::enforce_admin_rbac(store, req)
+            }
+        }
+    }
+}
+
+fn method_not_allowed_response(ctx: &RepoContext, allow: &[Method]) -> HttpResponse {
+    let mut resp = render_page(
+        405,
+        ctx,
+        ActiveTab::Code,
+        "405 Method Not Allowed",
+        "<div class=\"card\"><div class=\"card-body\">Method not allowed for this route.</div></div>",
+    );
+    if !allow.is_empty() {
+        let header = allow
+            .iter()
+            .map(|m| m.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        resp.extra_headers.push(("Allow".into(), header));
+    }
+    resp
+}
+
+fn not_found_response(ctx: &RepoContext) -> HttpResponse {
+    render_page(
+        404,
+        ctx,
+        ActiveTab::Code,
+        "404 Not Found",
+        "<div class=\"card\"><div class=\"card-body\">Page not found.</div></div>",
+    )
+}
+
+fn dispatch_repo_route(
+    route: RepoRoute,
+    repo: &mut Repository,
+    ctx: &RepoContext,
+    req: &HttpRequest,
+    query: &str,
+    params: &RouteParams,
+    allow_local_actions: bool,
+) -> HttpResponse {
+    match route {
+        RepoRoute::PostRegister => auth_api::handle_register(repo, ctx, req),
+        RepoRoute::PostLogin => auth_api::handle_login(repo, ctx, req),
+        RepoRoute::PostLogout => auth_api::handle_logout(repo, ctx, req),
+        RepoRoute::PostDeviceCode => auth_api::handle_device_code(repo, ctx),
+        RepoRoute::PostDeviceApprove => auth_api::handle_device_approve(repo, ctx, req),
+        RepoRoute::PostDeviceToken => auth_api::handle_device_token(repo, req),
+        RepoRoute::GetRobots => HttpResponse {
             status: 200,
             content_type: "text/plain; charset=utf-8".into(),
             body: b"User-agent: *\nDisallow: /admin\nDisallow: /settings\n".to_vec(),
             www_authenticate: None,
             extra_headers: vec![("X-Content-Type-Options".into(), "nosniff".into())],
-        });
-    }
-    if path == "/login" {
-        return Some(auth_api::render_login(&repo, &ctx));
-    }
-    if path == "/register" {
-        return Some(auth_api::render_register(&repo, &ctx));
-    }
-    if path == "/login/device" {
-        return Some(auth_api::render_device_approve(&repo, &ctx));
-    }
-    let vis_store = ctx.forge_store(repo.common_dir());
-    if let Err(denied) = auth_api::enforce_read_visibility(&vis_store, req) {
-        return Some(denied);
-    }
-    if path == "/settings/keys" {
-        return Some(auth_api::render_ssh_keys(&repo, &ctx, req));
-    }
-    if path == "/settings/tokens" {
-        return Some(auth_api::render_tokens(&repo, &ctx, req));
-    }
-    if path == "/settings/webhooks" {
-        return Some(forge_extras::render_webhooks(&repo, &ctx));
-    }
-    if path == "/settings/branches" {
-        return Some(forge_extras::render_branch_rules(&repo, &ctx));
-    }
-    if path == "/settings/access" {
-        return Some(enterprise::render_access_settings(&repo, &ctx));
-    }
-    if path == "/settings/2fa" {
-        return Some(admin_2fa::render_2fa_settings(&repo, &ctx, req));
-    }
-    if path == "/settings/secrets" {
-        return Some(actions::render_secrets_settings(&repo, &ctx));
-    }
-    if let Some(file) = path.strip_prefix("/archive/") {
-        if !file.is_empty() {
-            return Some(archives::handle_archive_download(&repo, &ctx.name, file));
+        },
+        RepoRoute::GetLogin => auth_api::render_login(repo, ctx),
+        RepoRoute::GetRegister => auth_api::render_register(repo, ctx),
+        RepoRoute::GetDeviceApprove => auth_api::render_device_approve(repo, ctx),
+        RepoRoute::PostAddSshKey => auth_api::handle_add_ssh_key(repo, ctx, req),
+        RepoRoute::PostDeleteSshKey => {
+            let rest = params.get("rest").unwrap_or("");
+            if let Some(user_and_idx) = rest.strip_suffix("/delete") {
+                if let Some((user, idx_str)) = user_and_idx.rsplit_once('/') {
+                    return auth_api::handle_delete_ssh_key(repo, ctx, req, user, idx_str);
+                }
+            }
+            method_not_allowed_response(ctx, &[])
         }
-    }
-    if let Some(rest) = path.strip_prefix("/commit/") {
-        if let Some(rev) = rest.strip_suffix(".patch") {
-            return Some(archives::handle_commit_patch(&repo, rev, true));
+        RepoRoute::PostCreateToken => auth_api::handle_create_token(repo, ctx, req),
+        RepoRoute::PostRevokeToken => {
+            auth_api::handle_revoke_token(repo, ctx, params.get("id").unwrap_or(""))
         }
-        if let Some(rev) = rest.strip_suffix(".diff") {
-            return Some(archives::handle_commit_patch(&repo, rev, false));
+        RepoRoute::PostCreateWebhook => forge_extras::handle_create_webhook(repo, ctx, req),
+        RepoRoute::PostDeleteWebhook => {
+            forge_extras::handle_delete_webhook(repo, ctx, params.get("id").unwrap_or(""))
         }
-    }
-    if let Some(rest) = path.strip_prefix("/pulls/") {
-        if let Some(branch) = rest.strip_suffix(".patch") {
-            return Some(archives::handle_pr_patch(
-                &repo,
-                &ctx.default_branch,
-                branch,
-                true,
-            ));
+        RepoRoute::PostTestWebhook => {
+            forge_extras::handle_test_webhook(repo, ctx, params.get("id").unwrap_or(""))
         }
-        if let Some(branch) = rest.strip_suffix(".diff") {
-            return Some(archives::handle_pr_patch(
-                &repo,
-                &ctx.default_branch,
-                branch,
-                false,
-            ));
+        RepoRoute::PostCreateBranchRule => forge_extras::handle_create_branch_rule(repo, ctx, req),
+        RepoRoute::PostDeleteBranchRule => {
+            let rest = params.get("rest").unwrap_or("");
+            if let Some(pat) = rest.strip_suffix("/delete") {
+                return forge_extras::handle_delete_branch_rule(repo, ctx, pat);
+            }
+            method_not_allowed_response(ctx, &[])
         }
-    }
-    if path == "/settings/repo" {
-        return Some(polish::render_repo_settings(&repo, &ctx));
-    }
-    if path == "/settings/profile" {
-        return Some(polish::render_profile_settings(&repo, &ctx, req));
-    }
-    if path == "/commits.atom" {
-        return Some(polish::render_commits_atom(&repo, &ctx));
-    }
-    if path == "/releases.atom" {
-        return Some(polish::render_releases_atom(&repo, &ctx));
-    }
-    if let Some(rest) = path.strip_prefix("/actions/runs/") {
-        if let Some(id_str) = rest.strip_suffix("/log-partial") {
-            return Some(polish::render_action_log_partial(&repo, &ctx, id_str));
+        RepoRoute::PostAccessSettings => enterprise::handle_access_settings(repo, ctx, req),
+        RepoRoute::PostNotificationsMarkRead => {
+            enterprise::handle_mark_notifications_read(repo, ctx, req)
         }
-    }
-    if path == "/admin/audit/verify" {
-        if let Err(denied) = auth_api::enforce_admin_rbac(&vis_store, req) {
-            return Some(denied);
+        RepoRoute::PostToggleWatch => enterprise::handle_toggle_watch(repo, ctx, req),
+        RepoRoute::PostRepoSettings => polish::handle_repo_settings(repo, ctx, req),
+        RepoRoute::PostChangePassword => polish::handle_change_password(repo, ctx, req),
+        RepoRoute::PostRevokeOtherSessions => polish::handle_revoke_other_sessions(repo, ctx, req),
+        RepoRoute::PostForceUnlockLease => polish::handle_force_unlock_lease(repo, ctx, req),
+        RepoRoute::PostMarkdownPreview => polish::handle_markdown_preview(ctx, req),
+        RepoRoute::PostEnable2fa => admin_2fa::handle_enable_2fa(repo, ctx, req),
+        RepoRoute::PostDisable2fa => admin_2fa::handle_disable_2fa(repo, ctx, req),
+        RepoRoute::PostUpsertSecret => actions::handle_upsert_secret(repo, ctx, req),
+        RepoRoute::PostDeleteSecret => {
+            actions::handle_delete_secret(repo, ctx, params.get("name").unwrap_or(""))
         }
-        return Some(admin_2fa::handle_verify_audit_chain(&repo));
-    }
-    if path == "/admin/audit.csv" || path == "/admin/audit.jsonl" {
-        if let Err(denied) = auth_api::enforce_admin_rbac(&vis_store, req) {
-            return Some(denied);
+        RepoRoute::PostAdminUpdateRole => admin_2fa::handle_admin_update_role(
+            repo,
+            ctx,
+            params.get("username").unwrap_or(""),
+            req,
+        ),
+        RepoRoute::PostCreateRelease => forge_extras::handle_create_release(repo, ctx, req),
+        RepoRoute::PostUploadAsset => {
+            forge_extras::handle_upload_asset(repo, ctx, params.get("id").unwrap_or(""), req)
         }
-        return Some(polish::export_audit_log(
-            &repo,
-            &ctx,
-            path.ends_with(".jsonl"),
-        ));
-    }
-    if path == "/admin" {
-        if let Err(denied) = auth_api::enforce_admin_rbac(&vis_store, req) {
-            return Some(denied);
+        RepoRoute::PostCreatePr => forge_extras::handle_create_pr(repo, ctx, req),
+        RepoRoute::PostCreateIssue => forge::handle_create_issue(repo, ctx, req),
+        RepoRoute::PostEditIssueComment => forge::handle_edit_issue_comment(
+            repo,
+            ctx,
+            params.get("id").unwrap_or(""),
+            params.get("idx").unwrap_or(""),
+            req,
+        ),
+        RepoRoute::PostDeleteIssueComment => forge::handle_delete_issue_comment(
+            repo,
+            ctx,
+            params.get("id").unwrap_or(""),
+            params.get("idx").unwrap_or(""),
+        ),
+        RepoRoute::PostIssueComment => {
+            forge::handle_issue_comment(repo, ctx, params.get("id").unwrap_or(""), req)
         }
-        return Some(admin_2fa::render_admin_dashboard(&repo, &ctx, query));
-    }
-    if path == "/agents" {
-        return Some(enterprise::render_agents_dashboard(&repo, &ctx));
-    }
-    if path == "/agents/topology" {
-        return Some(kinetic_ui::render_agent_topology(&repo, &ctx));
-    }
-    if path == "/graph" {
-        return Some(kinetic_ui::render_kinetic_graph(&repo, &ctx));
-    }
-    if path == "/releases" {
-        return Some(forge_extras::render_releases(&repo, &ctx));
-    }
-    if let Some(rest) = path.strip_prefix("/releases/") {
-        if let Some((id_str, filename)) = rest.split_once("/assets/") {
-            return Some(forge_extras::handle_download_asset(&repo, id_str, filename));
+        RepoRoute::PostEditIssue => {
+            forge::handle_edit_issue(repo, ctx, params.get("id").unwrap_or(""), req)
         }
-    }
-    if path == "/pulls/new" {
-        return Some(forge_extras::render_new_pr(&repo, &ctx));
-    }
-    if path == "/" || path.is_empty() {
-        return Some(code::render_tree(&repo, &ctx, &ctx.default_branch, ""));
-    }
-    if path == "/search" {
-        return Some(code::render_search_partial(&repo, &ctx, query));
-    }
-    if path == "/notifications" {
-        return Some(editor::render_notifications(&repo, &ctx, query));
-    }
-    if let Some(rest) = path.strip_prefix("/edit/") {
-        let (rev, subpath) = split_rev_and_path(&repo, rest);
-        return Some(editor::render_edit_file(&repo, &ctx, rev, subpath));
-    }
-    if let Some(rev) = path.strip_prefix("/new/") {
-        if !rev.is_empty() {
-            return Some(editor::render_new_file(&repo, &ctx, rev));
+        RepoRoute::PostDeleteIssue => {
+            forge::handle_delete_issue(repo, ctx, params.get("id").unwrap_or(""))
         }
-    }
-    if path == "/branches" || path == "/refs" {
-        return Some(code::render_branches(&ctx));
-    }
-    if path == "/tags" {
-        return Some(code::render_tags(&ctx));
-    }
-    if path == "/commits" {
-        return Some(code::render_commits(
-            &repo,
-            &ctx,
-            &ctx.default_branch,
-            query,
-        ));
-    }
-    if let Some(rev) = path.strip_prefix("/commits/") {
-        return Some(code::render_commits(&repo, &ctx, rev, query));
-    }
-    if let Some(oid_str) = path.strip_prefix("/commit/") {
-        return Some(diff::render_commit(&repo, &ctx, oid_str));
-    }
-    if path == "/compare" {
-        return Some(diff::render_compare(&repo, &ctx, ""));
-    }
-    if let Some(spec) = path.strip_prefix("/compare/") {
-        return Some(diff::render_compare(&repo, &ctx, spec));
-    }
-    if let Some(rest) = path.strip_prefix("/tree/") {
-        let (rev, subpath) = split_rev_and_path(&repo, rest);
-        return Some(code::render_tree(&repo, &ctx, rev, subpath));
-    }
-    if let Some(rest) = path.strip_prefix("/blob/") {
-        let (rev, subpath) = split_rev_and_path(&repo, rest);
-        return Some(code::render_blob(&repo, &ctx, rev, subpath));
-    }
-    if let Some(rest) = path.strip_prefix("/blame/") {
-        let (rev, subpath) = split_rev_and_path(&repo, rest);
-        return Some(code::render_blame(&repo, &ctx, rev, subpath));
-    }
-    if let Some(rest) = path.strip_prefix("/raw/") {
-        let (rev, subpath) = split_rev_and_path(&repo, rest);
-        return Some(code::render_raw(&repo, rev, subpath));
-    }
-    if path == "/issues" {
-        return Some(forge::render_issues(&repo, &ctx, query));
-    }
-    if let Some(id_str) = path.strip_prefix("/issues/") {
-        if id_str.chars().all(|c| c.is_ascii_digit()) && !id_str.is_empty() {
-            return Some(forge::render_issue_detail(&repo, &ctx, id_str));
+        RepoRoute::PostIssueReact => {
+            polish::handle_issue_react(repo, ctx, params.get("id").unwrap_or(""), req)
         }
-    }
-    if path == "/pulls" {
-        return Some(forge::render_pulls(&repo, &ctx));
-    }
-    if path == "/stacks" {
-        return Some(stacks::render_stacks(&repo, &ctx));
-    }
-    if let Some(branch) = path.strip_prefix("/pulls/") {
-        if !branch.is_empty() {
-            return Some(forge::render_pr_detail(&repo, &ctx, branch));
+        RepoRoute::PostIssueState => {
+            forge::handle_issue_state(repo, ctx, params.get("id").unwrap_or(""))
         }
-    }
-    if path == "/actions" {
-        return Some(actions::render_actions(&repo, &ctx, allow_local_actions));
-    }
-    if let Some(rest) = path.strip_prefix("/actions/runs/") {
-        if let Some((id_str, name)) = rest.split_once("/artifacts/") {
-            return Some(admin_2fa::handle_download_artifact(&repo, id_str, name));
+        RepoRoute::PostIssueMeta => {
+            forge::handle_issue_meta(repo, ctx, params.get("id").unwrap_or(""), req)
         }
-        if let Some(id_str) = rest.strip_suffix("/stream") {
-            return Some(actions::render_action_run_stream(&repo, id_str));
+        RepoRoute::PostPullWildcard => {
+            let rest = params.get("rest").unwrap_or("");
+            if let Some(branch) = rest.strip_suffix("/edit") {
+                return forge::handle_edit_pr(repo, ctx, branch, req);
+            }
+            if let Some(branch) = rest.strip_suffix("/draft") {
+                return polish::handle_toggle_pr_draft(repo, ctx, branch);
+            }
+            if let Some(branch) = rest.strip_suffix("/reviewers") {
+                return polish::handle_assign_pr_reviewers(repo, ctx, branch, req);
+            }
+            if let Some(branch) = rest.strip_suffix("/state") {
+                return polish::handle_toggle_pr_state(repo, ctx, branch);
+            }
+            if let Some(branch) = rest.strip_suffix("/inline-comment") {
+                return forge_extras::handle_inline_comment(repo, ctx, branch, req);
+            }
+            if let Some((branch_part, id_part)) = rest.rsplit_once("/inline-comment/") {
+                if let Some(id_str) = id_part.strip_suffix("/resolve") {
+                    return forge_extras::handle_resolve_inline(repo, ctx, branch_part, id_str);
+                }
+            }
+            if let Some(branch) = rest.strip_suffix("/review") {
+                return forge_extras::handle_pr_review_verdict(repo, ctx, branch, req);
+            }
+            if let Some(branch) = rest.strip_suffix("/comment") {
+                return forge::handle_pr_comment(repo, ctx, branch, req);
+            }
+            if let Some(branch) = rest.strip_suffix("/merge") {
+                return forge::handle_pr_merge(repo, ctx, branch, req);
+            }
+            if let Some(branch) = rest.strip_suffix("/delete-branch") {
+                return forge::handle_pr_delete_branch_with_req(repo, ctx, branch, Some(req));
+            }
+            method_not_allowed_response(ctx, &[])
         }
-        if rest.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() {
-            return Some(actions::render_action_run(&repo, &ctx, rest));
+        RepoRoute::PostLandStackBottom => stacks::handle_web_land_stack_bottom_with_req(
+            repo,
+            ctx,
+            params.get("id").unwrap_or(""),
+            Some(req),
+        ),
+        RepoRoute::PostRunWorkflow => {
+            actions::handle_run_workflow(repo, ctx, req, allow_local_actions)
         }
-    }
-    if path == "/projects" {
-        return Some(projects_wiki::render_projects(&repo, &ctx));
-    }
-    if path == "/wiki" {
-        return Some(projects_wiki::render_wiki(&repo, &ctx));
-    }
-    if let Some(slug) = path.strip_prefix("/wiki/") {
-        if !slug.is_empty() && !slug.contains('/') {
-            return Some(projects_wiki::render_wiki_page(&repo, &ctx, slug));
+        RepoRoute::PostCancelWorkflowRun => actions::handle_cancel_workflow_run(
+            repo,
+            ctx,
+            params.get("id").unwrap_or(""),
+            allow_local_actions,
+        ),
+        RepoRoute::PostRerunWorkflow => polish::handle_rerun_workflow(
+            repo,
+            ctx,
+            params.get("id").unwrap_or(""),
+            req,
+            allow_local_actions,
+        ),
+        RepoRoute::PostUploadArtifact => {
+            admin_2fa::handle_upload_artifact(repo, ctx, params.get("id").unwrap_or(""), req)
         }
+        RepoRoute::PostEditFile => {
+            let rest = params.get("rest").unwrap_or("");
+            let (rev, subpath) = split_rev_and_path(repo, rest);
+            let (rev_s, sub_s) = (rev.to_string(), subpath.to_string());
+            editor::handle_save_file(repo, ctx, &rev_s, &sub_s, req)
+        }
+        RepoRoute::PostDeleteFile => {
+            let rest = params.get("rest").unwrap_or("");
+            let (rev, subpath) = split_rev_and_path(repo, rest);
+            let (rev_s, sub_s) = (rev.to_string(), subpath.to_string());
+            editor::handle_delete_file(repo, ctx, &rev_s, &sub_s, req)
+        }
+        RepoRoute::PostUploadFile => {
+            let rev = params.get("rev").unwrap_or("");
+            if rev.is_empty() {
+                return method_not_allowed_response(ctx, &[]);
+            }
+            editor::handle_upload_file(repo, ctx, rev, req)
+        }
+        RepoRoute::PostCreateFile => {
+            let rev = params.get("rev").unwrap_or("");
+            if rev.is_empty() {
+                return method_not_allowed_response(ctx, &[]);
+            }
+            editor::handle_create_file(repo, ctx, rev, req)
+        }
+        RepoRoute::PostCreateBranch => editor::handle_create_branch(repo, ctx, req),
+        RepoRoute::PostCreateTag => editor::handle_create_tag(repo, ctx, req),
+        RepoRoute::PostCreateCard => projects_wiki::handle_create_card(repo, ctx, req),
+        RepoRoute::PostMoveCard => {
+            projects_wiki::handle_move_card(repo, ctx, params.get("id").unwrap_or(""), req)
+        }
+        RepoRoute::PostDeleteCard => {
+            projects_wiki::handle_delete_card(repo, ctx, params.get("id").unwrap_or(""))
+        }
+        RepoRoute::PostUpsertWikiRoot => projects_wiki::handle_upsert_wiki(repo, ctx, None, req),
+        RepoRoute::PostDeleteWiki => {
+            projects_wiki::handle_delete_wiki(repo, ctx, params.get("slug").unwrap_or(""))
+        }
+        RepoRoute::PostUpsertWikiSlug => {
+            projects_wiki::handle_upsert_wiki(repo, ctx, params.get("slug"), req)
+        }
+        RepoRoute::GetSettingsKeys => auth_api::render_ssh_keys(repo, ctx, req),
+        RepoRoute::GetSettingsTokens => auth_api::render_tokens(repo, ctx, req),
+        RepoRoute::GetSettingsWebhooks => forge_extras::render_webhooks(repo, ctx),
+        RepoRoute::GetSettingsBranches => forge_extras::render_branch_rules(repo, ctx),
+        RepoRoute::GetSettingsAccess => enterprise::render_access_settings(repo, ctx),
+        RepoRoute::GetSettings2fa => admin_2fa::render_2fa_settings(repo, ctx, req),
+        RepoRoute::GetSettingsSecrets => actions::render_secrets_settings(repo, ctx),
+        RepoRoute::GetSettingsRepo => polish::render_repo_settings(repo, ctx),
+        RepoRoute::GetSettingsProfile => polish::render_profile_settings(repo, ctx, req),
+        RepoRoute::GetAdminAuditVerify => admin_2fa::handle_verify_audit_chain(repo),
+        RepoRoute::GetAdminAuditCsv => polish::export_audit_log(repo, ctx, false),
+        RepoRoute::GetAdminAuditJsonl => polish::export_audit_log(repo, ctx, true),
+        RepoRoute::GetAdminDashboard => admin_2fa::render_admin_dashboard(repo, ctx, query),
+        RepoRoute::GetArchive => {
+            let file = params.get("file").unwrap_or("");
+            if file.is_empty() {
+                return not_found_response(ctx);
+            }
+            archives::handle_archive_download(repo, &ctx.name, file)
+        }
+        RepoRoute::GetCommitWildcard => {
+            let rest = params.get("rest").unwrap_or("");
+            if let Some(rev) = rest.strip_suffix(".patch") {
+                return archives::handle_commit_patch(repo, rev, true);
+            }
+            if let Some(rev) = rest.strip_suffix(".diff") {
+                return archives::handle_commit_patch(repo, rev, false);
+            }
+            diff::render_commit(repo, ctx, rest)
+        }
+        RepoRoute::GetPullsNew => forge_extras::render_new_pr(repo, ctx),
+        RepoRoute::GetPullsWildcard => {
+            let rest = params.get("rest").unwrap_or("");
+            if let Some(branch) = rest.strip_suffix(".patch") {
+                return archives::handle_pr_patch(repo, &ctx.default_branch, branch, true);
+            }
+            if let Some(branch) = rest.strip_suffix(".diff") {
+                return archives::handle_pr_patch(repo, &ctx.default_branch, branch, false);
+            }
+            if rest.is_empty() {
+                return not_found_response(ctx);
+            }
+            forge::render_pr_detail(repo, ctx, rest)
+        }
+        RepoRoute::GetCommitsAtom => polish::render_commits_atom(repo, ctx),
+        RepoRoute::GetReleasesAtom => polish::render_releases_atom(repo, ctx),
+        RepoRoute::GetActionLogPartial => {
+            polish::render_action_log_partial(repo, ctx, params.get("id").unwrap_or(""))
+        }
+        RepoRoute::GetActionDownloadArtifact => admin_2fa::handle_download_artifact(
+            repo,
+            params.get("id").unwrap_or(""),
+            params.get("name").unwrap_or(""),
+        ),
+        RepoRoute::GetActionRunStream => {
+            actions::render_action_run_stream(repo, ctx, params.get("id").unwrap_or(""))
+        }
+        RepoRoute::GetActionRun => {
+            let id_str = params.get("id").unwrap_or("");
+            if !id_str.chars().all(|c| c.is_ascii_digit()) || id_str.is_empty() {
+                return not_found_response(ctx);
+            }
+            actions::render_action_run(repo, ctx, id_str)
+        }
+        RepoRoute::GetAgents => enterprise::render_agents_dashboard(repo, ctx),
+        RepoRoute::GetAgentTopology => kinetic_ui::render_agent_topology(repo, ctx),
+        RepoRoute::GetKineticGraph => kinetic_ui::render_kinetic_graph(repo, ctx),
+        RepoRoute::GetStacks => stacks::render_stacks(repo, ctx),
+        RepoRoute::GetReleases => forge_extras::render_releases(repo, ctx),
+        RepoRoute::GetDownloadReleaseAsset => forge_extras::handle_download_asset(
+            repo,
+            params.get("id").unwrap_or(""),
+            params.get("filename").unwrap_or(""),
+        ),
+        RepoRoute::GetHome => code::render_tree(repo, ctx, &ctx.default_branch, ""),
+        RepoRoute::GetSearch => code::render_search_partial(repo, ctx, query),
+        RepoRoute::GetNotifications => editor::render_notifications(repo, ctx, query),
+        RepoRoute::GetEditFile => {
+            let rest = params.get("rest").unwrap_or("");
+            let (rev, subpath) = split_rev_and_path(repo, rest);
+            editor::render_edit_file(repo, ctx, rev, subpath)
+        }
+        RepoRoute::GetNewFile => {
+            let rev = params.get("rev").unwrap_or("");
+            if rev.is_empty() {
+                return not_found_response(ctx);
+            }
+            editor::render_new_file(repo, ctx, rev)
+        }
+        RepoRoute::GetBranches => code::render_branches(ctx),
+        RepoRoute::GetTags => code::render_tags(ctx),
+        RepoRoute::GetCommitsDefault => code::render_commits(repo, ctx, &ctx.default_branch, query),
+        RepoRoute::GetCommitsRev => {
+            code::render_commits(repo, ctx, params.get("rev").unwrap_or(""), query)
+        }
+        RepoRoute::GetCompareDefault => diff::render_compare(repo, ctx, ""),
+        RepoRoute::GetCompareSpec => {
+            diff::render_compare(repo, ctx, params.get("spec").unwrap_or(""))
+        }
+        RepoRoute::GetTree => {
+            let rest = params.get("rest").unwrap_or("");
+            let (rev, subpath) = split_rev_and_path(repo, rest);
+            code::render_tree(repo, ctx, rev, subpath)
+        }
+        RepoRoute::GetBlob => {
+            let rest = params.get("rest").unwrap_or("");
+            let (rev, subpath) = split_rev_and_path(repo, rest);
+            code::render_blob(repo, ctx, rev, subpath)
+        }
+        RepoRoute::GetBlame => {
+            let rest = params.get("rest").unwrap_or("");
+            let (rev, subpath) = split_rev_and_path(repo, rest);
+            code::render_blame(repo, ctx, rev, subpath)
+        }
+        RepoRoute::GetRaw => {
+            let rest = params.get("rest").unwrap_or("");
+            let (rev, subpath) = split_rev_and_path(repo, rest);
+            code::render_raw(repo, rev, subpath)
+        }
+        RepoRoute::GetIssues => forge::render_issues(repo, ctx, query),
+        RepoRoute::GetIssueDetail => {
+            let id_str = params.get("id").unwrap_or("");
+            if !id_str.chars().all(|c| c.is_ascii_digit()) || id_str.is_empty() {
+                return not_found_response(ctx);
+            }
+            forge::render_issue_detail(repo, ctx, id_str)
+        }
+        RepoRoute::GetPulls => forge::render_pulls(repo, ctx),
+        RepoRoute::GetActions => actions::render_actions(repo, ctx, allow_local_actions),
+        RepoRoute::GetProjects => projects_wiki::render_projects(repo, ctx),
+        RepoRoute::GetWiki => projects_wiki::render_wiki(repo, ctx),
+        RepoRoute::GetWikiPage => {
+            projects_wiki::render_wiki_page(repo, ctx, params.get("slug").unwrap_or(""))
+        }
+        RepoRoute::GetSecurity => forge::render_security(repo, ctx),
+        RepoRoute::GetInsights => forge::render_insights(repo, ctx),
+        RepoRoute::GetSettings => forge::render_settings(repo, ctx),
     }
-    if path == "/security" {
-        return Some(forge::render_security(&repo, &ctx));
-    }
-    if path == "/insights" {
-        return Some(forge::render_insights(&repo, &ctx));
-    }
-    if path == "/settings" {
-        return Some(forge::render_settings(&repo, &ctx));
-    }
-
-    Some(render_page(
-        404,
-        &ctx,
-        ActiveTab::Code,
-        "404 Not Found",
-        "<div class=\"card\"><div class=\"card-body\">Page not found.</div></div>",
-    ))
 }
 
 fn is_safe_rev_candidate(cand: &str) -> bool {

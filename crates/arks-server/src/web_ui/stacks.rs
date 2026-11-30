@@ -12,7 +12,7 @@ use super::auth_api::{
 };
 use super::kinetic_api::resolve_kinetic_actor;
 use super::store::{ForgeStore, PullRequestRecord, StackItemRecord, StackRecord, now_unix};
-use super::{ActiveTab, RepoContext, html_escape, redirect_see_other, render_page};
+use super::{RepoContext, html_escape};
 use crate::fabric::{
     FabricSyncRequest, handle_fabric_recover, handle_fabric_sync_as, list_fabric_drafts,
 };
@@ -671,7 +671,9 @@ fn collect_live_badges(store: &ForgeStore) -> Vec<LiveBadge> {
 
 /// Render strict-CSP SSR page `GET /stacks`.
 pub fn render_stacks(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load_shared(repo.common_dir());
+    let m = ctx.mount_prefix();
+    let csrf = ctx.csrf_hidden();
+    let store = ctx.forge_store(repo.common_dir());
     let mut cards = String::new();
     if store.stacks.is_empty() {
         cards.push_str(
@@ -703,7 +705,8 @@ pub fn render_stacks(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
             let has_open = stack.items.iter().any(|i| i.state == "open");
             let land_btn = if has_open {
                 format!(
-                    "<form method=\"post\" action=\"/stacks/{}/land-bottom\" class=\"u-inline-form\">\
+                    "<form method=\"post\" action=\"{m}/stacks/{}/land-bottom\" class=\"u-inline-form\">\
+                     {csrf}\
                      <button class=\"btn btn-primary\" type=\"submit\">Land Bottom &amp; Retarget</button>\
                      </form>",
                     stack.id
@@ -734,38 +737,45 @@ pub fn render_stacks(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
          <span class=\"muted\">{} stack(s)</span></div>{cards}",
         store.stacks.len()
     );
-    render_page(
+    super::render_page_ext(
         200,
         ctx,
-        ActiveTab::Pulls,
+        crate::web::ui::shell::RepoTab::Custom("Stacks"),
         &format!("Stacks — {}", ctx.name),
         &body,
+        &[],
+        &[],
     )
 }
 
 /// Handle `POST /stacks/<id>/land-bottom` from SSR Web UI with authenticated request identity.
 pub fn handle_web_land_stack_bottom_with_req(
     repo: &Repository,
+    ctx: &RepoContext,
     id_str: &str,
     req: Option<&HttpRequest>,
 ) -> HttpResponse {
     if let Ok(id) = id_str.parse::<u64>() {
         let pusher = match req {
             Some(r) => {
-                let store = ForgeStore::load_shared(repo.common_dir());
+                let store = ctx.forge_store(repo.common_dir());
                 pusher_from_http(&store, r)
             }
             None => Pusher::local(),
         };
         let _ = land_stack_bottom_as(repo, id, &pusher);
     }
-    redirect_see_other("/stacks")
+    ctx.redirect("/stacks")
 }
 
 /// Handle `POST /stacks/<id>/land-bottom` from SSR Web UI.
 #[allow(dead_code)]
-pub fn handle_web_land_stack_bottom(repo: &Repository, id_str: &str) -> HttpResponse {
-    handle_web_land_stack_bottom_with_req(repo, id_str, None)
+pub fn handle_web_land_stack_bottom(
+    repo: &Repository,
+    ctx: &RepoContext,
+    id_str: &str,
+) -> HttpResponse {
+    handle_web_land_stack_bottom_with_req(repo, ctx, id_str, None)
 }
 
 #[cfg(test)]
