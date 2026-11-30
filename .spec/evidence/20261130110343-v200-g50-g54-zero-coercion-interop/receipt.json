@@ -1,0 +1,141 @@
+{
+  "gate": "G50-G54",
+  "name": "v2.0 Zero-Coercion Cross-Mode Interop, Canonical Layout & Portable Notes History Clean-Room Gate",
+  "status": "PASS",
+  "in_docker": true,
+  "started_at": "2026-11-30T11:03:46Z",
+  "finished_at": "2026-11-30T11:12:56Z",
+  "head_sha": "c40d0b6",
+  "docker_venues": {
+    "cleanroom_interop_and_cli_ux": {
+      "image": "arks-verify-m1:0.1.0",
+      "git_version": "git version 2.39.5",
+      "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+      "in_docker": true
+    },
+    "kinetic_bench_k1_k6": {
+      "image": "arks-stress:latest",
+      "git_version": "git version 2.43.0",
+      "cpus": 2,
+      "memory_bytes": 805306368,
+      "in_docker": true,
+      "suites_passed": 6,
+      "suites_total": 6,
+      "peak_child_rss_kb": 24756
+    }
+  },
+  "gates_verified": [
+    "G40",
+    "G41",
+    "G42",
+    "G43",
+    "G44",
+    "G45",
+    "G46",
+    "G47",
+    "G48",
+    "G50",
+    "G51",
+    "G52",
+    "G53",
+    "G54",
+    "U1-U8",
+    "K1-K6"
+  ],
+  "zero_convergence_counters": {
+    "z1_sot_and_governance_defects": 0,
+    "z2_local_colocated_and_roundtrip_defects": 0,
+    "z3_refs_wire_and_fork_isolation_defects": 0,
+    "z4_server_security_ref_gate_and_od1_defects": 0,
+    "z5_plain_remote_mixed_team_and_notes_history_defects": 0,
+    "z6_build_clippy_v1_and_personality_regressions": 0,
+    "z7_docker_cleanroom_failures": 0,
+    "z8_unmerged_prs_or_main_contamination": 0
+  },
+  "g40_cleanroom_ip": {
+    "packages": 161,
+    "ws_members": 21,
+    "rs_scanned": 443,
+    "violations": 0,
+    "status": "PASS"
+  },
+  "cargo_cleanroom_tests": {
+    "total_passed": 396,
+    "total_failed": 0,
+    "total_ignored": 0,
+    "suites": {
+      "arks_kinetic_lib": 32,
+      "g41_dual_plane_fsck": 3,
+      "g42_algebraic_mvcc_stress": 7,
+      "g44_100agent_workspace_scale": 1,
+      "g45_monorepo_kdag_scale": 2,
+      "arks_lease_lib": 20,
+      "g26_branch_pr_sim": 5,
+      "g34_shared_index_contention": 3,
+      "arks_hub_lib": 90,
+      "arks_server_lib": 169,
+      "arks_server_fuzz_resilience": 4,
+      "cli_ux_governance": 7,
+      "g43_kinetic_ux_and_personality": 3,
+      "g44_ws_cli": 1,
+      "g46_fabric_and_push_onto": 2,
+      "g47_stacked_pr_and_ui_security": 1,
+      "g48_autonomous_swarm_e2e": 1,
+      "g50_g54_local_zero_coercion_interop": 7,
+      "g51_g53_server_and_mixed_team_interop": 5,
+      "onboarding_cli": 6,
+      "serve_web_ui_cli": 27
+    }
+  },
+  "cli_ux_u1_u8": {
+    "status": "PASS",
+    "help_cases_verified": 72,
+    "arks_help_json_commands": 128,
+    "bogus_git_manpage_fallbacks": 0,
+    "leaked_internal_tokens": 0,
+    "od1_sidecar_mutations_on_readonly": 0,
+    "git_fsck_errors": 0
+  },
+  "shell_oracle_git_2_39_5": {
+    "canonical_layout_verified": true,
+    "legacy_v2_dir_absent": true,
+    "notes_rewrite_stock_amend_preserved": true,
+    "remote_notes_roundtrip_reconstructed": true,
+    "reconstructed_change_uid": "2f6m9yr00gpfrjff1yn4wmxavw",
+    "disable_purge_zero_sidecar_and_zero_arks_refs": true,
+    "git_fsck_full_strict": "PASS",
+    "git_gc_prune_now": "PASS",
+    "push_mirror_zero_arks_ref_leak": true
+  },
+  "kinetic_bench_k1_k6": {
+    "status": "PASS",
+    "suites_passed": 6,
+    "suites_total": 6,
+    "k1_sl_p50_ms": 6.13,
+    "k1_revset_p50_ms": 5.08,
+    "k1_undo_p50_ms": 27.65,
+    "k3_100_workspaces_cross_contamination": 0,
+    "k4_32_agents_push_onto_success": "32/32",
+    "k4_32_agents_rejections": 0,
+    "k4_server_fd_delta": 0,
+    "k5_ui_keepalive_200": "256/256",
+    "k5_ui_strict_csp": "96/96",
+    "k5_ui_p50_ms": 0.57,
+    "k5_ui_p99_ms": 1.98,
+    "k5_server_fd_delta": 0,
+    "k6_24_agent_swarm_converged": "24/24",
+    "k6_24_agent_swarm_wall_ms": 1959.97,
+    "k6_server_fd_delta": 0,
+    "peak_child_rss_kb": 24756
+  },
+  "metrics": {
+    "v2_prod_unwrap_todo_hits": 0,
+    "v2_prod_hangul_hits": 0,
+    "optional_vfs_feature_check": "PASS"
+  },
+  "honesty_notes": [
+    "All gates G50-G54 plus G40-G48, U1-U8, and K1-K6 verified on dedicated integration branch v2.0 inside Docker clean-room images (arks-verify-m1:0.1.0 with stock git 2.39.5 and arks-stress:latest with cgroup caps 2 CPU / 768 MiB).",
+    "main and v1.0 remain strictly frozen pending Level A2 owner promotion and release tagging.",
+    "Container runner lacks /dev/fuse kernel mount capability (dev_fuse_kernel_mount_available: false); optional --features vfs compilation verified clean."
+  ]
+}

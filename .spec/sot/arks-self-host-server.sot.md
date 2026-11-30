@@ -211,7 +211,7 @@ arks product self-host (THIS SoT) — independent forge host
 
 ### v2.0 Mixed-Mode, Kinetic Coexistence & Zero-Coercion Server Contract
 
-Normative **design intent** for `v2.0` (`arks serve`, `arks ui`, `arks daemon`, `arks hub`) operating concurrently for both pure stock-`git` clients (e.g., security-regulated environments) and `arks` Kinetic clients — **Pending `G51` clean-room receipt (not Claimed from this SoT alone)**:
+Verified on dedicated `v2.0` branch for `arks serve`, `arks ui`, `arks daemon`, and `arks hub` operating concurrently for pure stock-`git` and `arks` Kinetic clients — **Docker clean-room `G51` PASS** (`.spec/evidence/20261130110343-v200-g50-g54-zero-coercion-interop/receipt.json`; `main` & `v1.0` frozen pending Level A2 promotion):
 
 38. **Internal ref wire confidentiality (`refs/arks/*`):** Every Git wire advertisement and dumb-HTTP listing (`upload-pack` v1, `receive-pack` v1, Protocol v2 `ls-refs` & `arks-kinetic-v1` `dag-segments`, `arks daemon`, SSH stdio, dumb `info/refs`, and direct `/refs/arks/*` HTTP reads) MUST hide `refs/arks/*` (`refs/arks/keep/*`, `refs/arks/fabric/*`). `receive-pack` MUST reject any external client push attempting to create, overwrite, or delete `refs/arks/*`. Portable `refs/notes/arks/*` notes are standard `git-notes(1)` refs governed by [[sot:root/arks-repository-layout-and-history-preservation]].
 39. **Atomic ref CAS & `packed-refs` deletion (`arks-refs`):** Every ref update MUST acquire `.lock` BEFORE verifying `old_oid` (eliminating TOCTOU lost updates). Deleting a packed-only or loose-over-packed ref MUST atomically rewrite `packed-refs.lock` so deleted branches never fail to delete and never resurrect historical commits after `git gc` / `pack-refs`.
