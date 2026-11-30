@@ -1394,12 +1394,43 @@ mod tests {
         let redir_addr = redir_listener.local_addr().unwrap();
         let r_handle = std::thread::spawn(move || {
             let (mut s, _) = redir_listener.accept().unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = s.read(&mut buf);
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut req = Vec::new();
+            let mut buf = [0u8; 2048];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        req.extend_from_slice(&buf[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdrs = String::from_utf8_lossy(&req[..pos]);
+                                for line in hdrs.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if req.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             let resp = format!(
                 "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+            let _ = s.shutdown(std::net::Shutdown::Write);
         });
 
         let status = deliver_webhook_ureq_with_policy(
