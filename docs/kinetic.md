@@ -10,6 +10,7 @@ sections:
   - safety
   - revsets
   - verification
+  - benchmarks
   - {c: cta, name: next}
 ---
 
@@ -87,10 +88,10 @@ Working-copy snapshotting in Kinetic Mode enforces three built-in safety boundar
 Query commit graphs and working sets concisely with the pure-Rust `arks-revset` evaluator:
 
 ```bash
-arks revset 'draft() & ~conflicts()'
+arks revset 'mutable() & ~conflicts()'
 arks revset 'ancestors(main) & author("alice")'
 arks revset 'agent("*") & verified()'
-arks revset 'draft()' --json
+arks revset 'mutable()' --json
 ```
 
 Coordinate parallel sessions declaratively with path-prefix and `ChangeUid`-scoped intent leases bound to `K-Journal` epochs:
@@ -117,6 +118,31 @@ Dive deeper into each Kinetic subsystem:
 - [Workspaces & monorepo scale](../kinetic-workspaces/) — 100-agent `arks ws`, 100k-commit `K-DAG`, `dirstate-v2`, optional `--features vfs`
 - [Stacks, `push --onto` & Kinetic UI](../kinetic-forge-ui/) — 32-agent zero-reject `push --onto`, Commit Fabric, Stacked PRs, embedded Zero-Node `arks ui`
 - [Agent swarms & headless API](../kinetic-swarm/) — 24-agent `arks sandbox`, SHA-256 attestations, `arks swarm integrate`, zero-checkout cloud API
+
+## Measured reliability, stability & performance
+
+The compiled `v2.0` release binary has been measured inside resource-capped Docker containers (`--cpus=2`, `--memory=768m`, `--nofile=1024:1024`, stock Git **2.43.0** oracle, `git fsck --full --strict` verified after every suite):
+
+| Dimension | Measured Docker cgroup result | Integrity & resource footprint |
+|---|---|---|
+| **Kinetic stack & undo latency** | `arks sl` p50 **`5.76ms`**, `arks revset` p50 **`4.64ms`**, `arks undo` p50 **`17.53ms`**, `arks redo` p50 **`17.72ms`**, `arks amend` p50 **`48.81ms`**, `arks draft` p50 **`54.12ms`**, `arks absorb` p50 **`77.24ms`** | `git fsck` clean, `0` dummy conflict entries |
+| **Non-blocking conflict handling** | Conflicted swarm integrate **`37.71ms`** with structured delegation ticket; single-command `arks undo` **`16.15ms`** | `git fsck` clean during conflict and after rollback |
+| **100-agent in-memory workspaces** | **`45.37 spawns/s`** (`p50 = 21.37ms`, `p95 = 25.61ms`) + 100 concurrent isolated writes | **`0`** cross-contamination, **`0`** `.tmp` residue |
+| **32-agent concurrent `push --onto`** | **`32 / 32`** first-attempt success (**`0` rejections**), **`19.16 commits/s`**, p50 `740.13ms` | Server peak RSS **`17.0 MiB`**, **`fd_delta = 0`**, `git fsck` clean |
+| **Embedded Kinetic UI Keep-Alive soak** | 256 Keep-Alive requests across `/graph`, `/stacks`, `/agents/topology` & JSON API: p50 **`0.51ms`**, p95 **`1.23ms`**, p99 **`1.84ms`** | **`256/256`** HTTP 200, **`96/96`** strict CSP verified, **`fd_delta = 0`** |
+| **24-agent autonomous swarm (12+12)** | 12 local attested sandboxes (`swarm integrate` **`30.76ms`**) + 12 concurrent zero-checkout cloud agents (**`12/12`** HTTP 201) converged in **`1.28s`** | **`24/24`** files landed, **`0`** rejections, **`fd_delta = 0`**, `git fsck` clean |
+| **24-workload scale suite vs Git 2.43.0** | **`21 / 24`** workloads `<= 1.00×` Git (**`16/16`** on 10,002-file monorepo: `add` `0.36×`, `commit` `0.22×`, `repack` `0.31×`, `checkout` `0.48×–0.63×`, `clone` `0.60×`), **`0`** above `1.20×`, geometric mean **`0.73×`** | 1,000-commit pack ratio **`0.98×`** (`637 KB` vs `653 KB`), peak RSS **`22.1 MiB`** |
+| **Overload, chaos & 5-minute soak** | 100/100 coordinated commits (`71.13 commits/s`); `48/48` Slowloris evicted (`408`), `16/16` bombs blocked, `180/180` concurrent Forge writes (`0` lost); `SIGKILL ×3` (`71/71` persisted, `0` orphan `.tmp`), `ENOSPC`, `RLIMIT_NOFILE=128`, `SIGHUP ×10`; 300s soak (**46,669** HTTP 200, **1,304** Forge writes, **196** pushes, **196** LFS, **142** SSH) | **`0` open findings**, soak p95 `2.00ms` → **`1.58ms`**, peak RSS **`16.4 MiB`**, **`fd_delta = 0`** |
+
+Receipts: [Kinetic benchmark report](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261130022149-v2-0-kinetic-bench/report.md) · [24-workload scale report](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261130021459-v2-0-scale-bench/report.md) · [Overload, chaos & 5-minute soak report](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261130022115-v2-0-stress-s1-s6-zero-findings/report.md) · [`findings.json`](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261130022115-v2-0-stress-s1-s6-zero-findings/findings.json).
+
+Reproduce locally inside Docker:
+
+```bash
+bash verify/bench/run-kinetic-bench-docker.sh --arks-bin target/release/arks
+bash verify/bench/run-scale-docker.sh --arks-bin target/release/arks --repeats 3 --assert-targets
+bash verify/stress/run-stress-docker.sh --profile overload --scenarios s1,s2,s3,s4,s5,s6 --soak-minutes 5 --arks-bin target/release/arks
+```
 
 ## Next
 
