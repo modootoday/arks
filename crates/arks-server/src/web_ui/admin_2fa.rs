@@ -8,10 +8,7 @@ use super::store::{
     ActionArtifact, AuditEntry, ForgeStore, active_forge_dir, forge_dir, now_unix,
     parse_form_urlencoded, resolve_forge_file_for_read,
 };
-use super::{
-    ActiveTab, RepoContext, WEB_UI_CSP, format_timestamp, html_escape, redirect_see_other,
-    render_page,
-};
+use super::{ActiveTab, RepoContext, WEB_UI_CSP, format_timestamp, html_escape, render_page};
 use crate::http::{HttpRequest, HttpResponse};
 use arks_repo::Repository;
 use sha2::{Digest, Sha256};
@@ -174,7 +171,9 @@ pub fn record_audit(common_dir: &Path, actor: &str, action: &str, target: &str) 
 
 /// Render `GET /admin` — Admin user role management & filterable/exportable Audit Log viewer.
 pub fn render_admin_dashboard(repo: &Repository, ctx: &RepoContext, query: &str) -> HttpResponse {
-    let store = ForgeStore::load_shared(repo.common_dir());
+    let m = ctx.mount_prefix();
+    let csrf = ctx.csrf_hidden();
+    let store = ctx.forge_store(repo.common_dir());
     let params = parse_form_urlencoded(query.as_bytes());
     let actor_filter = params.get("actor").map(|s| s.trim()).unwrap_or("");
     let action_filter = params.get("action").map(|s| s.trim()).unwrap_or("");
@@ -189,7 +188,8 @@ pub fn render_admin_dashboard(repo: &Repository, ctx: &RepoContext, query: &str)
             "<tr><td><strong>@{}</strong> {twofa}</td>\
              <td class=\"mono\">{}</td>\
              <td class=\"u-right\">\
-               <form method=\"post\" action=\"/admin/users/{}/role\" class=\"u-inline-flex u-gap-1\">\
+               <form method=\"post\" action=\"{m}/admin/users/{}/role\" class=\"u-inline-flex u-gap-1\">\
+                 {csrf}\
                  <select class=\"input\" name=\"role\">\
                    <option value=\"admin\">admin</option>\
                    <option value=\"maintainer\">maintainer</option>\
@@ -233,8 +233,8 @@ pub fn render_admin_dashboard(repo: &Repository, ctx: &RepoContext, query: &str)
 
     let body = format!(
         "<div class=\"toolbar\"><strong>Admin Dashboard &amp; Audit Log</strong> \
-         <a class=\"btn\" href=\"/admin/audit.csv\">Export CSV</a> \
-         <a class=\"btn\" href=\"/admin/audit.jsonl\">Export JSONL</a></div>\
+         <a class=\"btn\" href=\"{m}/admin/audit.csv\">Export CSV</a> \
+         <a class=\"btn\" href=\"{m}/admin/audit.jsonl\">Export JSONL</a></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Users &amp; Roles</strong></div>\
          <table class=\"tree-table\">{user_rows}</table></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Audit Log</strong></div>\
@@ -252,6 +252,7 @@ pub fn render_admin_dashboard(repo: &Repository, ctx: &RepoContext, query: &str)
 /// Handle `POST /admin/users/<username>/role`.
 pub fn handle_admin_update_role(
     repo: &Repository,
+    ctx: &RepoContext,
     username: &str,
     req: &HttpRequest,
 ) -> HttpResponse {
@@ -275,7 +276,7 @@ pub fn handle_admin_update_role(
             &format!("{username} -> {new_role}"),
         );
     }
-    redirect_see_other("/admin")
+    ctx.redirect("/admin")
 }
 
 fn is_safe_artifact_name(name: &str) -> bool {
@@ -351,7 +352,7 @@ pub fn handle_upload_artifact(
         created_at: now_unix(),
     });
     let _ = store.commit();
-    redirect_see_other(&format!("/actions/runs/{run_id}"))
+    ctx.redirect(&format!("/actions/runs/{run_id}"))
 }
 
 /// Handle `GET /actions/runs/<id>/artifacts/<name>` serving a stored Actions build artifact.
@@ -472,7 +473,9 @@ pub fn render_2fa_settings(
     ctx: &RepoContext,
     req: &HttpRequest,
 ) -> HttpResponse {
-    let store = ForgeStore::load_shared(repo.common_dir());
+    let m = ctx.mount_prefix();
+    let csrf = ctx.csrf_hidden();
+    let store = ctx.forge_store(repo.common_dir());
     let actor = super::auth_api::resolve_actor(&store, req).map(|(u, _)| u);
     let enabled = actor.as_deref().is_some_and(|u| {
         store
@@ -491,15 +494,18 @@ pub fn render_2fa_settings(
         format!("otpauth://totp/arks:{account_label}?secret={generated_secret}&issuer=arks");
     let qr_svg = render_totp_qr_svg(&otpauth_uri);
     let disable_section = if enabled {
-        "<div class=\"card u-mt-3\"><div class=\"card-header\"><strong>Disable 2FA</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/settings/2fa/disable\">\
-           <button class=\"btn\" type=\"submit\">Disable TOTP 2FA</button>\
-         </form></div>"
+        format!(
+            "<div class=\"card u-mt-3\"><div class=\"card-header\"><strong>Disable 2FA</strong></div>\
+             <form class=\"card-body\" method=\"post\" action=\"{m}/settings/2fa/disable\">\
+               {csrf}\
+               <button class=\"btn\" type=\"submit\">Disable TOTP 2FA</button>\
+             </form></div>"
+        )
     } else {
-        ""
+        String::new()
     };
     let body = format!(
-        "<div class=\"toolbar\"><a href=\"/settings\">← Settings</a> \
+        "<div class=\"toolbar\"><a href=\"{m}/settings\">← Settings</a> \
          <strong>Two-Factor Authentication (RFC 6238 TOTP)</strong> {status_badge}</div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Enroll TOTP Authenticator</strong></div>\
          <div class=\"card-body u-flex u-gap-4 u-wrap u-items-center\">\
@@ -507,7 +513,8 @@ pub fn render_2fa_settings(
            <div class=\"u-grow u-min-w-lg\">\
              <div class=\"muted u-mb-1\">Auto-generated provisioning URI:</div>\
              <code class=\"mono u-break-all u-mb-25\">{}</code>\
-             <form method=\"post\" action=\"/settings/2fa\" class=\"u-stack u-gap-25\">\
+             <form method=\"post\" action=\"{m}/settings/2fa\" class=\"u-stack u-gap-25\">\
+               {csrf}\
                <input class=\"input mono\" type=\"text\" name=\"secret\" value=\"{}\" required />\
                <input class=\"input\" type=\"text\" name=\"code\" placeholder=\"Current 6-digit TOTP code\" required />\
                <button class=\"btn btn-primary\" type=\"submit\">Verify &amp; Enable 2FA</button>\
@@ -528,6 +535,7 @@ pub fn render_2fa_settings(
 
 /// Handle `POST /settings/2fa` verifying a live 6-digit TOTP code before enabling 2FA.
 pub fn handle_enable_2fa(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> HttpResponse {
+    let m = ctx.mount_prefix();
     let form = parse_form_urlencoded(&req.body);
     let secret = form
         .get("secret")
@@ -567,7 +575,7 @@ pub fn handle_enable_2fa(repo: &Repository, ctx: &RepoContext, req: &HttpRequest
     let body = format!(
         "<div class=\"card\"><div class=\"card-header\"><strong>2FA Enabled — Save Your Recovery Codes</strong></div>\
          <div class=\"card-body\"><p>Store these 8 one-time recovery codes in a safe place. Each code can be used once in place of a TOTP code:</p>\
-         <ul>{codes_html}</ul><a class=\"btn btn-primary\" href=\"/settings/2fa\">Done</a></div></div>"
+         <ul>{codes_html}</ul><a class=\"btn btn-primary\" href=\"{m}/settings/2fa\">Done</a></div></div>"
     );
     render_page(
         200,
@@ -596,7 +604,7 @@ pub fn handle_disable_2fa(repo: &Repository, ctx: &RepoContext, req: &HttpReques
         let _ = store.commit();
         record_audit(repo.common_dir(), &user, "user.2fa_disabled", &user);
     }
-    redirect_see_other("/settings/2fa")
+    ctx.redirect("/settings/2fa")
 }
 
 /// Decode RFC 4648 Base32 (ignoring whitespace and `=` padding).

@@ -331,6 +331,7 @@ pub fn render_commit(repo: &Repository, ctx: &RepoContext, oid_str: &str) -> Htt
         "<span class=\"badge\">Unsigned</span>"
     };
 
+    let m = ctx.mount_prefix();
     let oid_hex = oid.to_hex();
     let subject = commit.message.lines().next().unwrap_or("(no message)");
     let body = format!(
@@ -338,7 +339,7 @@ pub fn render_commit(repo: &Repository, ctx: &RepoContext, oid_str: &str) -> Htt
          <div><strong>{}</strong> {}</div>\
          <div class=\"u-flex u-gap-2 u-items-center\">\
            <span class=\"mono muted\">{}</span>\
-           <a class=\"btn\" href=\"/commit/{}.patch\">.patch</a>\
+           <a class=\"btn\" href=\"{m}/commit/{}.patch\">.patch</a>\
          </div></div>\
          <div class=\"card-body\">\
            <div class=\"muted\">Author: <strong>{}</strong> &lt;{}&gt; · {}</div>\
