@@ -168,7 +168,7 @@
 }
 
 .arks-summary-box {
-  height: 46px;
+  height: 64px;
   margin-top: 0.5rem;
   display: flex;
   align-items: flex-start;
@@ -178,15 +178,21 @@
   margin: 0;
   max-width: 36rem;
   font-size: 0.875rem;
-  line-height: 1.55;
+  line-height: 1.5;
   color: var(--arks-muted-fg);
 }
 
 .arks-clamp-2 {
   display: -webkit-box;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+@media (min-width: 640px) {
+  .arks-clamp-2 {
+    -webkit-line-clamp: 2;
+  }
 }
 
 .arks-slide-fade {

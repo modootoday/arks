@@ -4,7 +4,7 @@ lang: en
 url: https://arks.build
 baseurl: ""
 repository: modootoday/arks
-remote_theme: modootoday/jekyll-theme-modootoday@v1.8.0
+remote_theme: modootoday/jekyll-theme-modootoday@v1.8.1
 plugins: [jekyll-remote-theme, jekyll-optional-front-matter, jekyll-titles-from-headings, jekyll-sitemap]
 markdown: kramdown
 kramdown: {input: GFM, syntax_highlighter: rouge}
