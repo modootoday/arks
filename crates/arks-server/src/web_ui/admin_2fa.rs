@@ -4,7 +4,10 @@
 //! Zero external crypto crates added for HOTP/TOTP: pure-Rust SHA-1 (FIPS 180-4),
 //! HMAC-SHA1 (RFC 2104), HOTP (RFC 4226), and TOTP (RFC 6238).
 
-use super::store::{ActionArtifact, AuditEntry, ForgeStore, now_unix, parse_form_urlencoded};
+use super::store::{
+    ActionArtifact, AuditEntry, ForgeStore, active_forge_dir, forge_dir, now_unix,
+    parse_form_urlencoded, resolve_forge_file_for_read,
+};
 use super::{
     ActiveTab, RepoContext, WEB_UI_CSP, format_timestamp, html_escape, redirect_see_other,
     render_page,
@@ -53,9 +56,9 @@ fn last_audit_chain_hash(jsonl_path: &Path) -> String {
         .unwrap_or_else(|| AUDIT_GENESIS_HASH.to_string())
 }
 
-/// Verify the tamper-evident SHA-256 hash chain of `arks-forge/audit.jsonl`.
+/// Verify the tamper-evident SHA-256 hash chain of `arks/forge/audit.jsonl` (with v1.x fallback).
 pub fn verify_audit_chain(common_dir: &Path) -> Result<usize, String> {
-    let jsonl_path = common_dir.join("arks-forge").join("audit.jsonl");
+    let jsonl_path = resolve_forge_file_for_read(common_dir, "audit.jsonl");
     let Ok(raw) = fs::read_to_string(&jsonl_path) else {
         return Ok(0);
     };
@@ -120,7 +123,7 @@ pub fn handle_verify_audit_chain(repo: &Repository) -> HttpResponse {
     }
 }
 
-/// Record an audit event into `ForgeStore` and append a hash-chained record to `arks-forge/audit.jsonl`.
+/// Record an audit event into `ForgeStore` and append a hash-chained record to `arks/forge/audit.jsonl`.
 pub fn record_audit(common_dir: &Path, actor: &str, action: &str, target: &str) {
     use std::io::Write as _;
     let mut store = ForgeStore::lock_mut(common_dir);
@@ -132,7 +135,7 @@ pub fn record_audit(common_dir: &Path, actor: &str, action: &str, target: &str) 
         target: target.to_string(),
         created_at: now_unix(),
     };
-    let forge_dir = common_dir.join("arks-forge");
+    let forge_dir = active_forge_dir(common_dir);
     let _ = fs::create_dir_all(&forge_dir);
     let jsonl_path = forge_dir.join("audit.jsonl");
     let prev_hash = last_audit_chain_hash(&jsonl_path);
@@ -316,9 +319,7 @@ pub fn handle_upload_artifact(
         .cloned()
         .unwrap_or_default()
         .into_bytes();
-    let dir = repo
-        .common_dir()
-        .join("arks-forge")
+    let dir = forge_dir(repo.common_dir())
         .join("artifacts")
         .join(format!("run-{run_id}"));
     if fs::create_dir_all(&dir).is_err() || fs::write(dir.join(name), &content).is_err() {
@@ -373,12 +374,10 @@ pub fn handle_download_artifact(repo: &Repository, id_str: &str, name: &str) -> 
             extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
         };
     }
-    let path = repo
-        .common_dir()
-        .join("arks-forge")
-        .join("artifacts")
+    let rel = Path::new("artifacts")
         .join(format!("run-{run_id}"))
         .join(name);
+    let path = resolve_forge_file_for_read(repo.common_dir(), &rel);
     let Ok(bytes) = fs::read(&path) else {
         return HttpResponse {
             status: 404,
@@ -768,5 +767,39 @@ mod tests {
             "000000",
             59
         ));
+    }
+
+    #[test]
+    fn download_artifact_resolves_canonical_and_legacy_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let git = tmp.path();
+        fs::create_dir_all(git.join("objects")).unwrap();
+        fs::create_dir_all(git.join("refs").join("heads")).unwrap();
+        fs::write(git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(git.join("config"), b"[core]\n\tbare = true\n").unwrap();
+        let repo = Repository::open(git).unwrap();
+
+        // 1. Legacy v1.x `arks-forge/artifacts/run-7/out.txt` fallback works when canonical absent.
+        let legacy_path = git
+            .join("arks-forge")
+            .join("artifacts")
+            .join("run-7")
+            .join("out.txt");
+        fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        fs::write(&legacy_path, b"legacy-artifact").unwrap();
+        let resp_legacy = handle_download_artifact(&repo, "7", "out.txt");
+        assert_eq!(resp_legacy.status, 200);
+        assert_eq!(resp_legacy.body, b"legacy-artifact");
+
+        // 2. Canonical `arks/forge/artifacts/run-7/out.txt` takes precedence once present.
+        let canonical_path = forge_dir(git)
+            .join("artifacts")
+            .join("run-7")
+            .join("out.txt");
+        fs::create_dir_all(canonical_path.parent().unwrap()).unwrap();
+        fs::write(&canonical_path, b"canonical-artifact").unwrap();
+        let resp_canon = handle_download_artifact(&repo, "7", "out.txt");
+        assert_eq!(resp_canon.status, 200);
+        assert_eq!(resp_canon.body, b"canonical-artifact");
     }
 }

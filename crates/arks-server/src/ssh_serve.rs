@@ -1528,11 +1528,9 @@ fn dispatch_git_exec_live(
     let mut repo = open_ssh_repo(repo_path, exec_cmd)?;
     let is_single_repo =
         repo_path.join("HEAD").is_file() || repo_path.join(".git").join("HEAD").is_file();
-    if !is_single_repo
-        && repo.common_dir() != repo_path
-        && repo_path.join(".arks-global-auth").exists()
-    {
-        let global_store = ForgeStore::load_shared(&repo_path.join(".arks-global-auth"));
+    let global_dir = crate::web_ui::multi_repo_auth_dir(repo_path);
+    if !is_single_repo && repo.common_dir() != repo_path && global_dir.exists() {
+        let global_store = ForgeStore::load_shared(&global_dir);
         if global_store.corrupt {
             let reason = "global forge store is corrupted (fail-closed)".to_string();
             pipe.send_stderr_notice(&format!("remote: {reason}\n"));
@@ -2649,6 +2647,8 @@ mod tests {
             "git-upload-pack '/../secret.git'",
             "git-upload-pack '/alpha/../../secret.git'",
             "git-upload-pack '/alpha\0.git'",
+            "git-upload-pack '/.arks-server'",
+            "git-upload-pack '/.arks-server/auth'",
             "git-upload-pack '/.arks-global-auth'",
             "git-upload-pack '/.git'",
             "git-upload-pack '/..\\secret.git'",
@@ -2771,7 +2771,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("multi");
         let child = root.join("demo.git");
-        let global = root.join(".arks-global-auth");
+        let global = crate::web_ui::multi_repo_auth_dir(&root);
         std::fs::create_dir_all(child.join("objects")).unwrap();
         std::fs::create_dir_all(child.join("refs/heads")).unwrap();
         std::fs::write(child.join("HEAD"), "ref: refs/heads/main\n").unwrap();

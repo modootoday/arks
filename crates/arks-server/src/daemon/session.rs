@@ -404,8 +404,9 @@ mod tests {
         // Corrupt store.json fails closed for both services.
         let corrupt_dir = root.path().join("corrupt.git");
         bare(&corrupt_dir, true);
-        std::fs::create_dir_all(corrupt_dir.join("arks-forge")).unwrap();
-        std::fs::write(corrupt_dir.join("arks-forge").join("store.json"), b"{bad").unwrap();
+        let corrupt_forge = crate::web_ui::store::forge_dir(&corrupt_dir);
+        std::fs::create_dir_all(&corrupt_forge).unwrap();
+        std::fs::write(corrupt_forge.join("store.json"), b"{bad").unwrap();
         let (out_c_up, text_c_up) = ask(&opts, b"git-upload-pack /corrupt.git\0");
         assert_eq!(out_c_up, Outcome::Refused);
         assert!(

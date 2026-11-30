@@ -591,7 +591,7 @@ fn atomic_concurrency_slot_reservation_never_exceeds_limit() {
 #[test]
 fn forgestore_startup_gc_sweeps_dead_pid_temps_only() {
     let dir = TempDir::new().unwrap();
-    let forge_dir = dir.path().join("arks-forge");
+    let forge_dir = crate::web_ui::store::forge_dir(dir.path());
     std::fs::create_dir_all(&forge_dir).unwrap();
 
     let canonical = forge_dir.join("store.json");

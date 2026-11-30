@@ -272,12 +272,44 @@ fn collect_workflow_files(repo: &Repository, default_branch: &str) -> Vec<String
     let Some(commit) = load_commit(repo, &head_oid) else {
         return workflows;
     };
+    let mut seen_names = std::collections::BTreeSet::new();
     for dir_path in [".arks/workflows", ".github/workflows"] {
-        collect_dir_names(repo, commit.tree, dir_path, &mut workflows);
+        let mut dir_entries = Vec::new();
+        collect_dir_names(repo, commit.tree, dir_path, &mut dir_entries);
+        for full in dir_entries {
+            if !(full.ends_with(".yml") || full.ends_with(".yaml")) {
+                continue;
+            }
+            let file_name = full
+                .rsplit_once('/')
+                .map(|(_, f)| f)
+                .unwrap_or(full.as_str())
+                .to_string();
+            if seen_names.insert(file_name) {
+                workflows.push(full);
+            }
+        }
     }
-    workflows.retain(|p| p.ends_with(".yml") || p.ends_with(".yaml"));
     workflows.sort();
     workflows
+}
+
+/// Resolve a local reusable composite action referenced by `uses:` (such as
+/// `./.arks/actions/<name>`, `./.github/actions/<name>`, or `<name>`) using strict
+/// `.arks/` -> `.github/` -> root precedence.
+#[allow(dead_code)]
+pub fn resolve_local_action(
+    repo: &Repository,
+    rev: &str,
+    uses_ref: &str,
+) -> Option<(String, String)> {
+    let trimmed = uses_ref.trim().trim_start_matches("./");
+    let action_name = trimmed
+        .strip_prefix(".arks/actions/")
+        .or_else(|| trimmed.strip_prefix(".github/actions/"))
+        .or_else(|| trimmed.strip_prefix("actions/"))
+        .unwrap_or(trimmed);
+    super::forge_extras::resolve_local_composite_action_at_rev(repo, rev, action_name)
 }
 
 fn collect_dir_names(repo: &Repository, root_tree: Oid, dir_path: &str, out: &mut Vec<String>) {
@@ -745,7 +777,7 @@ pub fn handle_run_workflow(
             if let Ok(mut map) = active_runs().lock() {
                 map.remove(&run_id);
             }
-            let logs_dir = common_dir.join("arks-forge").join("logs");
+            let logs_dir = super::store::forge_dir(&common_dir).join("logs");
             let _ = fs::create_dir_all(&logs_dir);
             let _ = fs::write(logs_dir.join(format!("run-{run_id}.log")), &log);
             let mut st = ForgeStore::lock_mut(&common_dir);

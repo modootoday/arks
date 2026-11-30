@@ -928,7 +928,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let common_dir_bg = repo.common_dir().to_path_buf();
-        let lock_path_bg = common_dir_bg.join("arks-ref-gate.lock");
+        let lock_path_bg = crate::ref_gate::ref_gate_lock_path(&common_dir_bg);
 
         let srv = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();

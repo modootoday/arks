@@ -422,7 +422,7 @@ mod tests {
             .update("refs/heads/main", &oid, None)
             .unwrap();
         repo.refs_mut()
-            .update("refs/arks/v2/keep/pin1", &oid, None)
+            .update("refs/arks/keep/pin1", &oid, None)
             .unwrap();
         repo.refs_mut()
             .update("refs/arks/fabric/alice/change1", &oid, None)

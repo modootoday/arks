@@ -788,7 +788,7 @@ pub fn api_post_graph_undo(repo: &Repository, req: &HttpRequest) -> HttpResponse
 }
 
 /// Handle `GET /api/v1/kinetic/evolution/<change_uid>` — evolution history & inter-diff.
-/// Read-only (`INT-S07`): never initializes `.git/arks/v2/` on classic repositories.
+/// Read-only (`INT-S07`): never initializes `.git/arks/kinetic/` on classic repositories.
 pub fn api_get_evolution(repo: &Repository, uid_query: &str) -> HttpResponse {
     let norm = uid_query
         .trim()
@@ -940,45 +940,51 @@ pub fn api_get_topology(repo: &Repository) -> HttpResponse {
 
 fn collect_topology_leases(common_dir: &Path) -> Vec<TopologyLeaseDto> {
     let mut out = Vec::new();
-    // 1. Scoped Intent Leases v2 under `.git/arks/leases/intents/`.
-    let intent_dir = common_dir.join("arks").join("leases").join("intents");
-    if let Ok(rd) = fs::read_dir(&intent_dir) {
-        for ent in rd.flatten() {
-            if ent.path().extension().and_then(|e| e.to_str()) == Some("json") {
-                if let Ok(raw) = fs::read_to_string(ent.path()) {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                        out.push(TopologyLeaseDto {
-                            kind: "intent-v2".into(),
-                            name: v
-                                .get("lease_id")
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("lease")
-                                .to_string(),
-                            holder: v
-                                .get("holder")
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("agent")
-                                .to_string(),
-                            scope: v
-                                .get("scope")
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| "*".into()),
-                        });
-                    }
-                }
+    // 1. Scoped Intent Leases under canonical `.git/arks/leases/intent.json`.
+    let intent_file = common_dir.join("arks").join("leases").join("intent.json");
+    if let Ok(raw) = fs::read_to_string(&intent_file) {
+        if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+            for v in arr {
+                out.push(TopologyLeaseDto {
+                    kind: "intent".into(),
+                    name: v
+                        .get("resource_id")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("intent")
+                        .to_string(),
+                    holder: v
+                        .get("holder")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("agent")
+                        .to_string(),
+                    scope: v
+                        .get("workspace_id")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("*")
+                        .to_string(),
+                });
             }
         }
     }
-    // 2. Classic v1 leases under `.git/arks-leases/`.
-    if let Ok(rd) = fs::read_dir(common_dir.join("arks-leases")) {
-        for ent in rd.flatten() {
-            if ent.path().is_file() {
-                out.push(TopologyLeaseDto {
-                    kind: "lease-v1".into(),
-                    name: ent.file_name().to_string_lossy().into_owned(),
-                    holder: "session".into(),
-                    scope: "repo".into(),
-                });
+    // 2. Server agent leases under canonical `.git/arks/leases/server/` + legacy `.git/arks-leases/`.
+    let mut seen_server_leases = BTreeSet::new();
+    for dir in [
+        super::store::server_leases_dir(common_dir),
+        super::store::legacy_server_leases_dir(common_dir),
+    ] {
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                if ent.path().is_file() {
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    if seen_server_leases.insert(name.clone()) {
+                        out.push(TopologyLeaseDto {
+                            kind: "lease-v1".into(),
+                            name,
+                            holder: "session".into(),
+                            scope: "repo".into(),
+                        });
+                    }
+                }
             }
         }
     }
@@ -1578,7 +1584,7 @@ mod tests {
         assert_eq!(evo.status, 404);
 
         assert!(!arks_kinetic::is_kinetic_enabled(repo.common_dir()));
-        assert!(!repo.common_dir().join("arks").join("v2").exists());
+        assert!(!repo.common_dir().join("arks").join("kinetic").exists());
     }
 
     #[test]
@@ -1627,5 +1633,62 @@ mod tests {
         let html = String::from_utf8(resp.body).unwrap();
         assert!(html.contains("<meta name=\"arks-csrf\" content=\"local_tok_abc\">"));
         assert!(html.contains("<input type=\"hidden\" name=\"_csrf\" value=\"local_tok_abc\" />"));
+    }
+
+    #[test]
+    fn collect_topology_leases_reads_canonical_and_v1_and_ignores_unreleased_intents_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let common = dir.path();
+
+        // 1. Canonical `.git/arks/leases/intent.json`.
+        let leases_dir = common.join("arks").join("leases");
+        fs::create_dir_all(&leases_dir).unwrap();
+        fs::write(
+            leases_dir.join("intent.json"),
+            r#"[{"resource_id":"refs/heads/main","holder":"agent-a","workspace_id":"ws-1"}]"#,
+        )
+        .unwrap();
+
+        // 2. Unreleased v2.0 `.git/arks/leases/intents/*.json` MUST be ignored.
+        let intents_dir = leases_dir.join("intents");
+        fs::create_dir_all(&intents_dir).unwrap();
+        fs::write(
+            intents_dir.join("stale.json"),
+            r#"{"lease_id":"stale-intent","holder":"ghost","scope":"*"}"#,
+        )
+        .unwrap();
+
+        // 3. Canonical server leases + GA v1.x `arks-leases/` (deduplicated by filename).
+        let canonical_srv = super::super::store::server_leases_dir(common);
+        let legacy_srv = super::super::store::legacy_server_leases_dir(common);
+        fs::create_dir_all(&canonical_srv).unwrap();
+        fs::create_dir_all(&legacy_srv).unwrap();
+        fs::write(canonical_srv.join("shared.lease"), "v2").unwrap();
+        fs::write(legacy_srv.join("shared.lease"), "v1").unwrap();
+        fs::write(legacy_srv.join("legacy-only.lease"), "v1").unwrap();
+
+        let leases = collect_topology_leases(common);
+        assert!(
+            leases.iter().any(|l| l.kind == "intent"
+                && l.name == "refs/heads/main"
+                && l.holder == "agent-a"),
+            "canonical intent.json must be collected: {leases:?}"
+        );
+        assert!(
+            !leases.iter().any(|l| l.name == "stale-intent"),
+            "unreleased arks/leases/intents/ directory must be ignored: {leases:?}"
+        );
+        let srv_names: Vec<&str> = leases
+            .iter()
+            .filter(|l| l.kind == "lease-v1")
+            .map(|l| l.name.as_str())
+            .collect();
+        assert_eq!(
+            srv_names.len(),
+            2,
+            "duplicate server lease must be deduped: {srv_names:?}"
+        );
+        assert!(srv_names.contains(&"shared.lease"));
+        assert!(srv_names.contains(&"legacy-only.lease"));
     }
 }

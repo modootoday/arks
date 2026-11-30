@@ -1,6 +1,7 @@
-//! Atomic JSON-backed local forge store (`<git_dir>/arks-forge/store.json`) for
-//! self-hosted Issues, PR review comments, Projects Kanban cards, Wiki pages,
-//! and local Actions workflow run logs.
+//! Atomic JSON-backed local forge store (`<git_dir>/arks/forge/store.json`, with
+//! v1.x GA read-fallback to `<git_dir>/arks-forge/store.json`) for self-hosted
+//! Issues, PR review comments, Projects Kanban cards, Wiki pages, and local
+//! Actions workflow run logs.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -344,8 +345,66 @@ pub struct BranchRule {
     pub require_attestation: bool,
 }
 
+/// Canonical `$GIT_COMMON_DIR/arks/forge` directory for `arks serve` ForgeStore state.
+pub fn forge_dir(common_dir: &Path) -> PathBuf {
+    common_dir.join("arks").join("forge")
+}
+
+/// Resolve the ForgeStore directory for read operations:
+/// returns canonical `arks/forge` if it exists; otherwise falls back to GA v1.x
+/// `arks-forge` if present; otherwise returns canonical `arks/forge`.
+pub fn resolve_forge_dir_for_read(common_dir: &Path) -> PathBuf {
+    let canonical = forge_dir(common_dir);
+    if canonical.exists() {
+        canonical
+    } else {
+        let legacy = common_dir.join("arks-forge");
+        if legacy.exists() { legacy } else { canonical }
+    }
+}
+
+/// Resolve the active ForgeStore directory for `store.json` reads, writes, and locks.
+///
+/// Selects GA v1.x `arks-forge` ONLY when canonical `arks/forge/store.json` does not
+/// exist yet and legacy `arks-forge/store.json` exists, ensuring `ForgeStore::load_shared`
+/// and `ForgeStore::update` never split updates across two files.
+pub fn active_forge_dir(common_dir: &Path) -> PathBuf {
+    let canonical = forge_dir(common_dir);
+    if !canonical.join("store.json").exists()
+        && common_dir.join("arks-forge").join("store.json").exists()
+    {
+        common_dir.join("arks-forge")
+    } else {
+        canonical
+    }
+}
+
+/// Resolve an individual file inside the forge directory (`audit.jsonl`, `logs/run-N.log`,
+/// `artifacts/...`, `releases/...`), preferring canonical `arks/forge/<rel>` and falling
+/// back to GA v1.x `arks-forge/<rel>` if canonical is absent and legacy exists.
+pub fn resolve_forge_file_for_read(common_dir: &Path, rel: impl AsRef<Path>) -> PathBuf {
+    let rel = rel.as_ref();
+    let canonical = forge_dir(common_dir).join(rel);
+    if canonical.exists() {
+        canonical
+    } else {
+        let legacy = common_dir.join("arks-forge").join(rel);
+        if legacy.exists() { legacy } else { canonical }
+    }
+}
+
+/// Canonical `$GIT_COMMON_DIR/arks/leases/server` directory for `arks serve` agent leases.
+pub fn server_leases_dir(common_dir: &Path) -> PathBuf {
+    common_dir.join("arks").join("leases").join("server")
+}
+
+/// Legacy GA v1.x `$GIT_COMMON_DIR/arks-leases` directory retained for read/unlock fallback.
+pub fn legacy_server_leases_dir(common_dir: &Path) -> PathBuf {
+    common_dir.join("arks-leases")
+}
+
 fn store_path(git_dir: &Path) -> PathBuf {
-    git_dir.join("arks-forge").join("store.json")
+    active_forge_dir(git_dir).join("store.json")
 }
 
 pub fn now_unix() -> i64 {
@@ -514,7 +573,7 @@ fn acquire_store_file_lock_with(
 }
 
 fn store_lock_path(git_dir: &Path) -> PathBuf {
-    git_dir.join("arks-forge").join("store.json.lock")
+    active_forge_dir(git_dir).join("store.json.lock")
 }
 
 /// RAII atomic read-modify-write transaction guard for [`ForgeStore`].
@@ -681,13 +740,17 @@ where
 
 /// Sweep stale dead-PID `.store.json.*.tmp` files for a single repository (or multi-repo root).
 pub(crate) fn sweep_stale_temps(git_dir: &Path, multi_repo_root: bool) -> usize {
-    let mut removed =
-        sweep_stale_temps_in_dir_with(&git_dir.join("arks-forge"), is_other_pid_alive);
+    let mut removed = sweep_stale_temps_in_dir_with(&forge_dir(git_dir), is_other_pid_alive);
+    removed += sweep_stale_temps_in_dir_with(&git_dir.join("arks-forge"), is_other_pid_alive);
     if multi_repo_root {
+        let auth_dir = super::multi_repo::multi_repo_auth_dir(git_dir);
+        removed += sweep_stale_temps_in_dir_with(&forge_dir(&auth_dir), is_other_pid_alive);
+        removed += sweep_stale_temps_in_dir_with(&auth_dir.join("arks-forge"), is_other_pid_alive);
         if let Ok(entries) = fs::read_dir(git_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if p.is_dir() {
+                    removed += sweep_stale_temps_in_dir_with(&forge_dir(&p), is_other_pid_alive);
                     removed +=
                         sweep_stale_temps_in_dir_with(&p.join("arks-forge"), is_other_pid_alive);
                 }
@@ -702,13 +765,13 @@ fn sweep_stale_temps_once(git_dir: &Path) {
     use std::sync::{Mutex, OnceLock};
     static SWEPT: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
     let set = SWEPT.get_or_init(|| Mutex::new(HashSet::new()));
-    let forge_dir = git_dir.join("arks-forge");
+    let active_dir = active_forge_dir(git_dir);
     let first_time = {
         let mut g = set.lock().unwrap_or_else(|e| e.into_inner());
-        g.insert(forge_dir.clone())
+        g.insert(active_dir.clone())
     };
     if first_time {
-        let _ = sweep_stale_temps_in_dir_with(&forge_dir, is_other_pid_alive);
+        let _ = sweep_stale_temps_in_dir_with(&active_dir, is_other_pid_alive);
     }
 }
 
@@ -1161,5 +1224,90 @@ mod tests {
         assert!(lock_path.is_file());
         drop(fl);
         assert!(!lock_path.exists());
+    }
+
+    #[test]
+    fn canonical_forge_dir_writes_under_arks_forge_and_reads_v1_legacy_fallback() {
+        // 1. Fresh repository uses canonical `arks/forge/store.json` without creating `arks-forge/`.
+        let fresh = TempDir::new().unwrap();
+        assert_eq!(
+            forge_dir(fresh.path()),
+            fresh.path().join("arks").join("forge")
+        );
+        assert_eq!(
+            resolve_forge_dir_for_read(fresh.path()),
+            fresh.path().join("arks").join("forge")
+        );
+        assert_eq!(
+            server_leases_dir(fresh.path()),
+            fresh.path().join("arks").join("leases").join("server")
+        );
+        assert_eq!(
+            legacy_server_leases_dir(fresh.path()),
+            fresh.path().join("arks-leases")
+        );
+
+        ForgeStore::update(fresh.path(), |s| {
+            s.create_issue(
+                "canonical".into(),
+                "body".into(),
+                "alice".into(),
+                vec![],
+                None,
+            );
+        })
+        .unwrap();
+        assert!(fresh.path().join("arks/forge/store.json").is_file());
+        assert!(!fresh.path().join("arks-forge").exists());
+        let loaded_fresh = ForgeStore::load_shared(fresh.path());
+        assert_eq!(loaded_fresh.issues.len(), 1);
+        assert_eq!(loaded_fresh.issues[0].title, "canonical");
+
+        // 2. Existing GA v1.x repository with `arks-forge/store.json` seamlessly loads and updates
+        //    without splitting state across two store files.
+        let legacy = TempDir::new().unwrap();
+        let legacy_dir = legacy.path().join("arks-forge");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let mut seed = ForgeStore::default();
+        seed.create_issue(
+            "v1-issue".into(),
+            "from v1.3".into(),
+            "bob".into(),
+            vec![],
+            None,
+        );
+        fs::write(
+            legacy_dir.join("store.json"),
+            serde_json::to_vec_pretty(&seed).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(resolve_forge_dir_for_read(legacy.path()), legacy_dir);
+        assert_eq!(active_forge_dir(legacy.path()), legacy_dir);
+        let loaded_legacy = ForgeStore::load_shared(legacy.path());
+        assert_eq!(loaded_legacy.issues.len(), 1);
+        assert_eq!(loaded_legacy.issues[0].title, "v1-issue");
+
+        ForgeStore::update(legacy.path(), |s| {
+            s.create_issue(
+                "v2-added".into(),
+                "no split".into(),
+                "alice".into(),
+                vec![],
+                None,
+            );
+        })
+        .unwrap();
+        assert!(!legacy.path().join("arks/forge/store.json").exists());
+        let reloaded = ForgeStore::load_shared(legacy.path());
+        assert_eq!(reloaded.issues.len(), 2);
+        assert_eq!(reloaded.issues[1].title, "v2-added");
+
+        // 3. Once canonical `arks/forge/` exists, `resolve_forge_dir_for_read` prefers canonical.
+        fs::create_dir_all(forge_dir(legacy.path())).unwrap();
+        assert_eq!(
+            resolve_forge_dir_for_read(legacy.path()),
+            forge_dir(legacy.path())
+        );
     }
 }

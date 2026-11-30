@@ -444,7 +444,7 @@ mod tests {
         for method in ["PUT", "DELETE", "LOCK", "MOVE"] {
             let mut req = HttpRequest::new(
                 method,
-                "/repo.git/refs/arks/v2/keep/pin1",
+                "/repo.git/refs/arks/keep/pin1",
                 "",
                 b"1111111111111111111111111111111111111111\n".to_vec(),
             );
@@ -470,17 +470,17 @@ mod tests {
     fn raw_path_targets_internal_arks_ref_blocks_normalized_and_case_bypasses() {
         let (_dir, mut repo) = seed_repo(ObjectFormat::Sha1);
         for bypass_path in [
-            "/refs/./arks/v2/keep/x",
-            "/refs//arks/v2/keep/x",
-            "/refs/ARKS/v2/keep/x",
+            "/refs/./arks/keep/x",
+            "/refs//arks/keep/x",
+            "/refs/ARKS/keep/x",
             "/REFS/ARKS",
-            "/repo.git/refs/./arks/v2/keep/x",
-            "/repo.git/refs//ARKS/v2/keep/x",
-            "/refs%2farks/v2/keep/x",
-            "/refs%2F%2e%2FARKS/v2/keep/x",
-            "/refs/%2E/arks/v2/keep/x",
-            "/refs/heads/../arks/v2/keep/x",
-            "/refs/heads/%2e%2e/ARKS/v2/keep/x",
+            "/repo.git/refs/./arks/keep/x",
+            "/repo.git/refs//ARKS/keep/x",
+            "/refs%2farks/keep/x",
+            "/refs%2F%2e%2FARKS/keep/x",
+            "/refs/%2E/arks/keep/x",
+            "/refs/heads/../arks/keep/x",
+            "/refs/heads/%2e%2e/ARKS/keep/x",
         ] {
             assert!(
                 raw_path_targets_internal_arks_ref(bypass_path),
