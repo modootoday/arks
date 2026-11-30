@@ -1,47 +1,283 @@
-//! CommandLayer Registry skeleton — personality → exclusive / overlap dispatch.
-//! Cite: `.spec/sot/arks-cli-personality-factory.sot.md`
+//! Adaptive `CommandFactory` and Single-Source-of-Truth `CommandRegistry` (`v1.0` 7-layer domain).
 //!
-//! Flat forge leaves forward to `arks-hub` Partial stubs (exit 2). Agent
-//! forwards to `arks-agent` Partial stubs. Design ≠ Claimed.
+//! Assembles composable [`CommandLayer`] implementations into a single indexed
+//! [`CommandRegistry`] that drives O(1) command dispatch, [`FlagExtension`]
+//! interception, and live `--help` / `arks help --json` / `arks completion` /
+//! typo-suggestion generation.
+//!
+//! Spec: `.spec/sot/arks-cli-personality-factory.sot.md` rules 23-29.
 
-use super::exit_code::{ExitClass, ExitCodePolicy, LayerOutcome};
-use super::git_dispatch::{
-    dispatch_git_leaf, is_exclusive_forge_leaf, is_overlap_leaf, is_serve_leaf,
+use super::core::{
+    Command, CommandContext, CommandLayer, CommandMeta, FlagExtension, FlagExtensionMeta, HelpMode,
+    LayerId, print_version, wants_help_flag,
 };
-use super::overlap::dispatch_overlap;
+use super::exit_code::{ExitClass, ExitCodePolicy};
+use super::global_opts::{GlobalOptions, GlobalParseAction, parse_global_options};
+use super::help_render;
+use super::layers;
 use super::personality::{Personality, resolve_personality};
+use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::process::ExitCode;
+use std::sync::OnceLock;
 
-const HELP: &str = "\
-arks — Git-compatible CLI, forge client, and self-hosted Git server
+/// Builder passed to each [`CommandLayer::register`] during [`CommandFactory::build`].
+#[derive(Default)]
+pub struct CommandRegistryBuilder {
+    commands: Vec<Box<dyn Command>>,
+    extensions: Vec<Box<dyn FlagExtension>>,
+    index: HashMap<(Personality, &'static str), usize>,
+}
 
-Usage:
-  arks [--version] [--help] [-C <path>] [-c <name>=<value>] <command> [<args>]
+impl CommandRegistryBuilder {
+    /// Register a [`Command`] and index its name and aliases across all declared personalities.
+    pub fn register_command<C: Command + 'static>(&mut self, cmd: C) {
+        let idx = self.commands.len();
+        let meta = *cmd.meta();
+        for &p in meta.personalities {
+            self.index.entry((p, meta.name)).or_insert(idx);
+            for &alias in meta.aliases {
+                self.index.entry((p, alias)).or_insert(idx);
+            }
+        }
+        self.commands.push(Box::new(cmd));
+    }
 
-Everyday Git commands:
-  init, clone, status, add, commit, diff, log, show, branch, switch, checkout,
-  merge, rebase, replay, cherry-pick, revert, reset, restore, stash, tag,
-  fetch, pull, push, remote, worktree, submodule, subtree, maintenance, refs, lfs
+    /// Register a personality-scoped [`FlagExtension`] interceptor.
+    #[allow(dead_code)]
+    pub fn register_flag_extension<E: FlagExtension + 'static>(&mut self, ext: E) {
+        self.extensions.push(Box::new(ext));
+    }
 
-Forge & collaboration commands (GitHub-compatible & self-hosted):
-  auth, pr, issue, repo, release, run, workflow, cache, secret, variable,
-  label, search, api, org, ruleset, ssh-key, gpg-key
+    fn finish(self, layers: Vec<Box<dyn CommandLayer>>) -> CommandRegistry {
+        CommandRegistry {
+            layers,
+            commands: self.commands,
+            extensions: self.extensions,
+            index: self.index,
+        }
+    }
+}
 
-Self-hosted server & daemon:
-  serve       Self-hosted HTTP/TLS, SSH, LFS, REST API, and embedded Forge Web UI
-  daemon      Git protocol daemon (git://)
+/// Composable factory that constructs a [`CommandRegistry`] from registered [`CommandLayer`]s.
+pub struct CommandFactory {
+    layers: Vec<Box<dyn CommandLayer>>,
+}
 
-Onboarding & diagnostics:
-  completion  Generate shell completions (bash | zsh | fish | powershell)
-  shim        Install or remove `git` / `gh` drop-in symlinks
-  doctor      Diagnose binary, PATH, personality, SSH, TLS, and repo health
+impl CommandFactory {
+    /// Create a new empty factory (for custom composition or unit testing).
+    #[allow(dead_code)]
+    pub fn new() -> Self {
+        Self { layers: Vec::new() }
+    }
 
-Personality (drop-in compatibility):
-  ARKS_PERSONALITY=git|gh|arks (or symlink basename `git` / `gh` / `arks`)
-";
+    /// Create a factory pre-loaded with the default 7 `v1.0` arks CLI layers.
+    pub fn with_default_layers() -> Self {
+        Self {
+            layers: layers::default_layers(),
+        }
+    }
 
-/// Top-level argv dispatch after personality resolution.
+    /// Append a custom [`CommandLayer`] to the factory pipeline.
+    #[allow(dead_code)]
+    pub fn with_layer<L: CommandLayer + 'static>(mut self, layer: L) -> Self {
+        self.layers.push(Box::new(layer));
+        self
+    }
+
+    /// Build the immutable O(1) [`CommandRegistry`].
+    pub fn build(self) -> CommandRegistry {
+        let mut builder = CommandRegistryBuilder::default();
+        for layer in &self.layers {
+            layer.register(&mut builder);
+        }
+        builder.finish(self.layers)
+    }
+
+    /// Build the default `v1.0` arks [`CommandRegistry`].
+    pub fn build_default() -> CommandRegistry {
+        Self::with_default_layers().build()
+    }
+}
+
+impl Default for CommandFactory {
+    fn default() -> Self {
+        Self::with_default_layers()
+    }
+}
+
+/// Authoritative runtime registry of all CLI commands, flag extensions, and layers.
+pub struct CommandRegistry {
+    layers: Vec<Box<dyn CommandLayer>>,
+    commands: Vec<Box<dyn Command>>,
+    extensions: Vec<Box<dyn FlagExtension>>,
+    index: HashMap<(Personality, &'static str), usize>,
+}
+
+impl CommandRegistry {
+    /// Resolve a top-level command or alias for `personality` in O(1).
+    pub fn resolve(&self, personality: Personality, verb: &str) -> Option<&dyn Command> {
+        let &idx = self.index.get(&(personality, verb))?;
+        self.commands.get(idx).map(|b| b.as_ref())
+    }
+
+    /// Return the owning [`LayerId`] for `(verb, personality)` in O(1).
+    pub fn layer_of(&self, verb: &str, personality: Personality) -> Option<LayerId> {
+        self.resolve(personality, verb).map(|c| c.meta().layer)
+    }
+
+    /// Find the first matching [`FlagExtension`] for `(personality, cmd, args)`.
+    pub fn find_flag_extension(
+        &self,
+        personality: Personality,
+        cmd: &str,
+        args: &[String],
+    ) -> Option<&dyn FlagExtension> {
+        self.extensions.iter().find_map(|ext| {
+            let meta = ext.meta();
+            if meta.target_command == cmd
+                && meta.personalities.contains(&personality)
+                && ext.matches(args)
+            {
+                Some(ext.as_ref())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Iterate all command descriptors registered for `personality` in registration order.
+    pub fn commands_for(&self, personality: Personality) -> impl Iterator<Item = &CommandMeta> {
+        self.commands
+            .iter()
+            .map(|c| c.meta())
+            .filter(move |m| m.supports_personality(personality))
+    }
+
+    /// Iterate registered layer IDs in composition order.
+    pub fn layer_ids(&self) -> impl Iterator<Item = LayerId> + '_ {
+        self.layers.iter().map(|l| l.id())
+    }
+
+    /// Iterate all flag extension descriptors registered for `personality`.
+    pub fn extensions_for(
+        &self,
+        personality: Personality,
+    ) -> impl Iterator<Item = &FlagExtensionMeta> {
+        self.extensions
+            .iter()
+            .map(|e| e.meta())
+            .filter(move |m| m.personalities.contains(&personality))
+    }
+
+    /// Sorted, deduplicated list of all registered command names and aliases for `personality`
+    /// (live SSOT feeding `arks completion`).
+    pub fn completion_names(&self, personality: Personality) -> Vec<&'static str> {
+        let mut names = BTreeSet::new();
+        for meta in self.commands_for(personality) {
+            names.insert(meta.name);
+            for &alias in meta.aliases {
+                names.insert(alias);
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    /// Suggest up to 3 closest command names registered for `personality` (live SSOT feeding
+    /// `Did you mean?` diagnostics).
+    pub fn suggest_similar(&self, personality: Personality, unknown: &str) -> Vec<&'static str> {
+        let q = unknown.trim().to_ascii_lowercase();
+        if q.is_empty() || q.len() > 40 {
+            return Vec::new();
+        }
+        let mut seen = BTreeSet::new();
+        let mut scored: Vec<(usize, &'static str)> = Vec::new();
+        for meta in self.commands_for(personality) {
+            for &cand in std::iter::once(&meta.name).chain(meta.aliases.iter()) {
+                if !seen.insert(cand) {
+                    continue;
+                }
+                let d = crate::cmd::ergonomics::levenshtein(&q, cand);
+                let max_d = if cand.len() <= 3 { 1 } else { 2 };
+                if d <= max_d || (q.len() >= 3 && cand.starts_with(&q)) {
+                    scored.push((d, cand));
+                }
+            }
+        }
+        scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        scored.truncate(3);
+        scored.into_iter().map(|(_, name)| name).collect()
+    }
+
+    /// Dispatch a parsed command invocation through the registry.
+    pub fn dispatch(&self, personality: Personality, raw_args: Vec<String>) -> ExitCode {
+        match parse_global_options(personality, raw_args) {
+            GlobalParseAction::PrintHelp => {
+                help_render::print_top_help(self, personality);
+                ExitCode::SUCCESS
+            }
+            GlobalParseAction::PrintVersion => {
+                print_version(personality);
+                ExitCode::SUCCESS
+            }
+            GlobalParseAction::Exit(code) => code,
+            GlobalParseAction::Dispatch { cmd, args, opts } => {
+                self.dispatch_command(personality, &cmd, &args, &opts)
+            }
+        }
+    }
+
+    fn dispatch_command(
+        &self,
+        personality: Personality,
+        cmd: &str,
+        args: &[String],
+        opts: &GlobalOptions,
+    ) -> ExitCode {
+        let ctx = CommandContext {
+            personality,
+            invoked_as: cmd,
+            global_opts: opts,
+            registry: self,
+        };
+
+        // 1. Adaptive personality-scoped flag extensions.
+        if let Some(ext) = self.find_flag_extension(personality, cmd, args) {
+            return ext.execute(&ctx, args);
+        }
+
+        // 2. Direct O(1) lookup in the registered command table.
+        if let Some(command) = self.resolve(personality, cmd) {
+            let meta = command.meta();
+            if meta.help_mode == HelpMode::CatalogSummary
+                && wants_help_flag(args, meta.preserve_short_h)
+            {
+                help_render::print_subcommand_help(personality, meta);
+                return ExitCode::SUCCESS;
+            }
+            return command.execute(&ctx, args);
+        }
+
+        // 3. Ordered layer fallback dispatch (peer-isolation errors + 185-command Git matrix).
+        for layer in &self.layers {
+            if let Some(code) = layer.fallback_dispatch(&ctx, cmd, args) {
+                return code;
+            }
+        }
+
+        eprintln!("error: unknown command `{cmd}`");
+        ExitCodePolicy::from_class(ExitClass::StubOrUsage)
+    }
+}
+
+static DEFAULT_REGISTRY: OnceLock<CommandRegistry> = OnceLock::new();
+
+/// Process-wide singleton [`CommandRegistry`] built once via [`CommandFactory::build_default`].
+pub fn default_registry() -> &'static CommandRegistry {
+    DEFAULT_REGISTRY.get_or_init(CommandFactory::build_default)
+}
+
+/// Top-level CLI entry point invoked by `main.rs`.
 pub fn dispatch_argv() -> ExitCode {
     let argv0 = env::args().next();
     let personality = match resolve_personality(argv0.as_deref()) {
@@ -53,508 +289,226 @@ pub fn dispatch_argv() -> ExitCode {
     };
     arks_hub::set_gh_faithful_exit(personality == Personality::Gh);
 
-    let mut args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty()
-        || args.first().map(String::as_str) == Some("--help")
-        || args.first().map(String::as_str) == Some("-h")
-    {
-        print_help(personality);
-        return ExitCode::SUCCESS;
-    }
-    if args.first().map(String::as_str) == Some("--version") {
-        print_version(personality);
-        return ExitCode::SUCCESS;
-    }
-
-    // Full `git(1) §OPTIONS` global options: `-C <path>` / `-C<path>`, `-c <k>=<v>` / `-c<k>=<v>`,
-    // `--git-dir[=]<path>`, `--work-tree[=]<path>`, `--bare`, `--namespace[=]<ns>`,
-    // `--config-env[=]<k>=<env>`, `--exec-path[=<p>]`, `--html-path`, `--man-path`, `--info-path`,
-    // `--literal-pathspecs`, `--glob-pathspecs`, `--noglob-pathspecs`, `--icase-pathspecs`,
-    // `--no-replace-objects`, `--no-pager`/`-P`/`-p`/`--paginate`, `--no-optional-locks`,
-    // and `-v`/`--version`/`--help`/`-h` even after other global options.
-    let mut bare_flag = false;
-    let mut explicit_git_dir = false;
-    while let Some(first) = args.first().cloned() {
-        let take_opt_val = |args: &mut Vec<String>, flag: &str| -> Result<String, ExitCode> {
-            if args.len() < 2 {
-                eprintln!("error: option requires a value: {flag}");
-                return Err(ExitCodePolicy::map(
-                    personality,
-                    &[LayerOutcome::StubOrUsage],
-                ));
-            }
-            let val = args.remove(1);
-            args.remove(0);
-            Ok(val)
-        };
-        if first == "-v" || first == "--version" {
-            print_version(personality);
-            return ExitCode::SUCCESS;
-        }
-        if first == "--help" || first == "-h" {
-            print_help(personality);
-            return ExitCode::SUCCESS;
-        }
-        if first == "--exec-path" {
-            let dir = env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.display().to_string()))
-                .unwrap_or_else(|| "/usr/local/bin".to_string());
-            println!("{dir}");
-            return ExitCode::SUCCESS;
-        }
-        if let Some(p) = first.strip_prefix("--exec-path=") {
-            let _ = p;
-            args.remove(0);
-            continue;
-        }
-        if matches!(first.as_str(), "--html-path" | "--man-path" | "--info-path") {
-            let sub = first.trim_start_matches("--").trim_end_matches("-path");
-            println!("/usr/share/doc/arks/{sub}");
-            return ExitCode::SUCCESS;
-        }
-        if first == "-C" {
-            let val = match take_opt_val(&mut args, "-C") {
-                Ok(v) => v,
-                Err(code) => return code,
-            };
-            if !val.is_empty() {
-                if let Err(e) = env::set_current_dir(&val) {
-                    eprintln!("fatal: cannot change to '{val}': {e}");
-                    return ExitCodePolicy::map(personality, &[LayerOutcome::StubOrUsage]);
-                }
-            }
-            continue;
-        }
-        if let Some(val) = first.strip_prefix("-C") {
-            if !val.is_empty() {
-                args.remove(0);
-                if let Err(e) = env::set_current_dir(val) {
-                    eprintln!("fatal: cannot change to '{val}': {e}");
-                    return ExitCodePolicy::map(personality, &[LayerOutcome::StubOrUsage]);
-                }
-                continue;
-            }
-        }
-        if first == "-c" {
-            let val = match take_opt_val(&mut args, "-c") {
-                Ok(v) => v,
-                Err(code) => return code,
-            };
-            arks_config::push_cli_override(&val);
-            continue;
-        }
-        if let Some(val) = first.strip_prefix("-c") {
-            if !val.is_empty() {
-                args.remove(0);
-                arks_config::push_cli_override(val);
-                continue;
-            }
-        }
-        if first == "--config-env" {
-            let val = match take_opt_val(&mut args, "--config-env") {
-                Ok(v) => v,
-                Err(code) => return code,
-            };
-            if let Some((k, env_name)) = val.split_once('=') {
-                if let Ok(env_val) = env::var(env_name) {
-                    arks_config::push_cli_override(&format!("{k}={env_val}"));
-                }
-            }
-            continue;
-        }
-        if let Some(val) = first.strip_prefix("--config-env=") {
-            args.remove(0);
-            if let Some((k, env_name)) = val.split_once('=') {
-                if let Ok(env_val) = env::var(env_name) {
-                    arks_config::push_cli_override(&format!("{k}={env_val}"));
-                }
-            }
-            continue;
-        }
-        if first == "--git-dir" {
-            let val = match take_opt_val(&mut args, "--git-dir") {
-                Ok(v) => v,
-                Err(code) => return code,
-            };
-            crate::util::set_cli_git_dir(std::path::PathBuf::from(val));
-            explicit_git_dir = true;
-            continue;
-        }
-        if let Some(val) = first.strip_prefix("--git-dir=") {
-            args.remove(0);
-            crate::util::set_cli_git_dir(std::path::PathBuf::from(val));
-            explicit_git_dir = true;
-            continue;
-        }
-        if first == "--work-tree" {
-            let val = match take_opt_val(&mut args, "--work-tree") {
-                Ok(v) => v,
-                Err(code) => return code,
-            };
-            crate::util::set_cli_work_tree(std::path::PathBuf::from(val));
-            continue;
-        }
-        if let Some(val) = first.strip_prefix("--work-tree=") {
-            args.remove(0);
-            crate::util::set_cli_work_tree(std::path::PathBuf::from(val));
-            continue;
-        }
-        if first == "--bare" {
-            args.remove(0);
-            bare_flag = true;
-            continue;
-        }
-        if first == "--namespace" {
-            if take_opt_val(&mut args, "--namespace").is_err() {
-                return ExitCodePolicy::map(personality, &[LayerOutcome::StubOrUsage]);
-            }
-            continue;
-        }
-        if first.starts_with("--namespace=") {
-            args.remove(0);
-            continue;
-        }
-        if matches!(
-            first.as_str(),
-            "--no-pager"
-                | "-P"
-                | "-p"
-                | "--paginate"
-                | "--no-optional-locks"
-                | "--literal-pathspecs"
-                | "--glob-pathspecs"
-                | "--noglob-pathspecs"
-                | "--icase-pathspecs"
-                | "--no-replace-objects"
-        ) {
-            args.remove(0);
-            continue;
-        }
-        break;
-    }
-    if bare_flag && !explicit_git_dir {
-        crate::util::set_cli_git_dir(std::path::PathBuf::from("."));
-    }
-    if args.is_empty() {
-        print_help(personality);
-        return ExitCode::SUCCESS;
-    }
-    let cmd = args.remove(0);
-    if cmd.starts_with('-') {
-        eprintln!("error: unsupported global option: {cmd}");
-        // Peer drop-in: git collapses usage to exit 1; gh/arks keep stub/usage 2.
-        return match personality {
-            Personality::Git => ExitCodePolicy::map(personality, &[LayerOutcome::StubOrUsage]),
-            Personality::Gh | Personality::Arks => {
-                ExitCodePolicy::from_class(ExitClass::StubOrUsage)
-            }
-        };
-    }
-
-    // Transitional HubAliasLayer → arks-hub.
-    if cmd == "hub" {
-        return arks_hub::run_from_args(&args);
-    }
-    // AgentLayer → arks-agent Partial stubs.
-    if cmd == "agent" {
-        return arks_agent::run_from_args(&args);
-    }
-
-    if cmd == "help" {
-        if let Some(target) = args.iter().find(|a| !a.starts_with('-')) {
-            print_subcommand_help(personality, target);
-        } else {
-            print_help(personality);
-        }
-        return ExitCode::SUCCESS;
-    }
-    if cmd == "version" {
-        print_version(personality);
-        return ExitCode::SUCCESS;
-    }
-    if matches!(cmd.as_str(), "completion" | "shim" | "doctor" | "migrate")
-        && personality != Personality::Git
-    {
-        if wants_subcommand_help(&cmd, &args) {
-            print_subcommand_help(personality, &cmd);
-            return ExitCode::SUCCESS;
-        }
-        let res = match cmd.as_str() {
-            "completion" => crate::cmd::cmd_completion(&args),
-            "shim" => crate::cmd::cmd_shim(&args),
-            "doctor" => crate::cmd::cmd_doctor(&args),
-            "migrate" => crate::cmd::cmd_migrate(&args),
-            _ => unreachable!(),
-        };
-        return match res {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                if !e.to_string().is_empty() {
-                    eprintln!("error: {e}");
-                }
-                ExitCode::from(1)
-            }
-        };
-    }
-
-    // OverlapFacade.
-    if is_overlap_leaf(&cmd) {
-        if wants_subcommand_help(&cmd, &args) {
-            print_subcommand_help(personality, &cmd);
-            return ExitCode::SUCCESS;
-        }
-        return dispatch_overlap(personality, &cmd, &args).exit;
-    }
-
-    // Exclusive forge leaves (flat) → arks-hub.
-    if is_exclusive_forge_leaf(&cmd) {
-        return dispatch_forge(personality, &cmd, &args);
-    }
-
-    // Serve tip leaf.
-    if is_serve_leaf(&cmd) {
-        return run_serve_leaf(&cmd, &args);
-    }
-
-    // Personality=gh should not pretend to own exclusive git porcelain.
-    if personality == Personality::Gh {
-        eprintln!(
-            "error: `{cmd}` is not a gh-personality leaf; use ARKS_PERSONALITY=git|arks \
-             or a forge leaf ([[sot:root/arks-cli-personality-factory]])"
-        );
-        return ExitCodePolicy::from_class(ExitClass::StubOrUsage);
-    }
-
-    // Universal Git subcommand `--help` / `-h` (preserving `grep -h` = `--no-filename`).
-    if wants_subcommand_help(&cmd, &args) {
-        print_subcommand_help(personality, &cmd);
-        return ExitCode::SUCCESS;
-    }
-
-    // GitPorcelainLayer (+ daemon and remaining inventory).
-    run_git_preserving(&cmd, &args)
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    default_registry().dispatch(personality, raw_args)
 }
 
-fn wants_subcommand_help(cmd: &str, args: &[String]) -> bool {
-    if cmd == "daemon" {
-        return false;
-    }
-    for a in args {
-        if a == "--" {
-            break;
-        }
-        if a == "--help" {
-            return true;
-        }
-        // `git grep -h` means `--no-filename`; `git show-ref -h` means `--head`.
-        if a == "-h" && !matches!(cmd, "grep" | "show-ref") {
-            return true;
-        }
-    }
-    false
-}
-
-fn print_subcommand_help(personality: Personality, cmd: &str) {
-    let bin = match personality {
-        Personality::Git => "git",
-        Personality::Gh => "gh",
-        Personality::Arks => "arks",
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::factory::core::{
+        ARKS_ONLY, CommandDomain, CommandMeta, CommandTier, FlagExtensionMeta, FnCommand,
+        FnFlagExtension, HelpMode, LayerId,
     };
-    let summary = match cmd {
-        "init" => "Create an empty Git repository or reinitialize an existing one",
-        "clone" => "Clone a repository into a new directory",
-        "status" => {
-            "Show the working tree status (`--short`, `--porcelain[=v1|v2]`, `--branch`, `-z`)"
-        }
-        "add" => "Add file contents to the index (`-A`, `-u`, `-p`, `-f`, `--chmod=+x|-x`, `-N`)",
-        "commit" => {
-            "Record changes to the repository (`-m`, `-a`, `--amend`, `--no-edit`, `--allow-empty`, `-S`)"
-        }
-        "diff" => {
-            "Show changes between commits, commit and working tree, etc. (`--cached`, `--stat`, `--name-only`)"
-        }
-        "log" => {
-            "Show commit logs (`--oneline`, `--graph`, `--decorate`, `-n`, `--stat`, `--format`)"
-        }
-        "show" => "Show various types of objects (`--stat`, `--name-only`, `--format`)",
-        "branch" => "List, create, or delete branches (`-a`, `-r`, `-d`, `-D`, `-m`, `-M`, `-vv`)",
-        "checkout" => {
-            "Switch branches or restore working tree files (`-b`, `-B`, `--orphan`, `--detach`, `-- <paths>`)"
-        }
-        "switch" => "Switch branches (`-c`, `-C`, `--orphan`, `--detach`)",
-        "restore" => "Restore working tree files (`--staged`, `--worktree`, `--source=<tree>`)",
-        "merge" => {
-            "Join two or more development histories together (`--ff-only`, `--no-ff`, `--squash`, `--abort`, `--continue`)"
-        }
-        "rebase" => {
-            "Reapply commits on top of another base tip (`-i`, `--onto`, `--abort`, `--continue`, `--skip`)"
-        }
-        "cherry-pick" => {
-            "Apply the changes introduced by some existing commits (`--no-commit`, `--abort`, `--continue`)"
-        }
-        "revert" => "Revert some existing commits (`--no-commit`, `--abort`, `--continue`)",
-        "reset" => "Reset current HEAD to the specified state (`--soft`, `--mixed`, `--hard`)",
-        "stash" => {
-            "Stash the changes in a dirty working directory away (`push`, `pop`, `apply`, `list`, `drop`, `clear`)"
-        }
-        "tag" => "Create, list, delete or verify a tag object (`-a`, `-s`, `-d`, `-l`, `-v`)",
-        "fetch" => {
-            "Download objects and refs from another repository (`--all`, `--prune`, `--tags`, `--depth`)"
-        }
-        "pull" => {
-            "Fetch from and integrate with another repository or a local branch (`--rebase`, `--ff-only`)"
-        }
-        "push" => {
-            "Update remote refs along with associated objects (`-u`, `--force`, `--force-with-lease`, `--tags`, `--delete`)"
-        }
-        "remote" => {
-            "Manage set of tracked repositories (`add`, `remove`, `rename`, `get-url`, `set-url`, `-v`)"
-        }
-        "worktree" => "Manage multiple working trees (`add`, `list`, `remove`, `prune`, `move`)",
-        "submodule" => {
-            "Initialize, update or inspect submodules (`add`, `status`, `init`, `update`, `deinit`)"
-        }
-        "archive" => {
-            "Create an archive of files from a named tree (`--format=tar|zip`, `--prefix`, `-o`)"
-        }
-        "grep" => "Print lines matching a pattern (`-n`, `-i`, `-l`, `-c`, `-h`, `-E`, `-F`)",
-        "rev-parse" => {
-            "Pick out and massage parameters (`--show-toplevel`, `--git-dir`, `--abbrev-ref`, `--verify`)"
-        }
-        "ls-files" => {
-            "Show information about files in the index and the working tree (`-s`, `-o`, `-m`, `-d`, `-z`)"
-        }
-        "ls-tree" => {
-            "List the contents of a tree object (`-r`, `-t`, `--name-only`, `--full-tree`)"
-        }
-        "cat-file" => {
-            "Provide content or type and size information for repository objects (`-t`, `-s`, `-p`, `-e`, `--batch`)"
-        }
-        "hash-object" => {
-            "Compute object ID and optionally create an object (`-w`, `-t`, `--stdin`)"
-        }
-        "fsck" => {
-            "Verify the connectivity and validity of the objects in the database (`--full`, `--strict`)"
-        }
-        "gc" => {
-            "Cleanup unnecessary files and optimize the local repository (`--aggressive`, `--prune`)"
-        }
-        "repack" => "Pack unpacked objects in a repository (`-a`, `-d`, `-f`)",
-        "config" => {
-            "Get and set repository or global options (`--list`, `--get`, `--unset`, `--global`, `--local`)"
-        }
-        "daemon" => {
-            "A really simple server for Git repositories (`--listen`, `--port`, `--base-path`, `--export-all`)"
-        }
-        "serve" => "Self-hosted HTTP/TLS, SSH, LFS, REST API, and embedded Forge Web UI",
-        "completion" => "Generate shell completions (`bash | zsh | fish | powershell`)",
-        "shim" => "Install or remove `git` / `gh` drop-in symlinks (`install`, `remove`, `status`)",
-        "doctor" => "Diagnose binary, PATH, personality, SSH, TLS, and repo health (`--json`)",
-        "migrate" => "Import issues, releases, and wiki pages into local arks forge store",
-        _ => "Git-compatible subcommand (see `git-<cmd>(1)` / https://git-scm.com/docs)",
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
     };
-    println!("usage: {bin} {cmd} [<options>] [<args>]");
-    println!();
-    println!("    {summary}");
-}
 
-fn dispatch_forge(personality: Personality, leaf: &str, args: &[String]) -> ExitCode {
-    if personality == Personality::Git {
-        eprintln!(
-            "error: `{leaf}` is a forge leaf; not available under git personality \
-             (set ARKS_PERSONALITY=arks|gh or invoke flat under arks)"
+    /// Proof that adding ONE `Command` + ONE `FlagExtension` inside a custom `CommandLayer`
+    /// automatically wires dispatch, `--help`, `help --json`, shell completions, and fuzzy typo
+    /// suggestions with zero changes to `registry.rs` or `help_render.rs`.
+    struct CustomDemoLayer {
+        cmd_hits: Arc<AtomicUsize>,
+        ext_hits: Arc<AtomicUsize>,
+    }
+
+    impl CommandLayer for CustomDemoLayer {
+        fn id(&self) -> LayerId {
+            LayerId::Ops
+        }
+
+        fn register(&self, builder: &mut CommandRegistryBuilder) {
+            let cmd_hits = Arc::clone(&self.cmd_hits);
+            builder.register_command(FnCommand::new(
+                CommandMeta {
+                    name: "audit-repo",
+                    aliases: &["ar"],
+                    layer: LayerId::Ops,
+                    domain: CommandDomain::Ops,
+                    tier: CommandTier::Core,
+                    personalities: ARKS_ONLY,
+                    canonical_path: "arks audit-repo",
+                    json_support: true,
+                    help_mode: HelpMode::Delegated,
+                    preserve_short_h: false,
+                    subcommands: &["check", "fix"],
+                    summary: "Adaptive demo command proving single-point SSOT registration",
+                    arks_summary: None,
+                    show_in_top_help: true,
+                },
+                move |_ctx, _args| {
+                    cmd_hits.fetch_add(1, Ordering::SeqCst);
+                    ExitCode::SUCCESS
+                },
+            ));
+
+            let ext_hits = Arc::clone(&self.ext_hits);
+            builder.register_flag_extension(FnFlagExtension::new(
+                FlagExtensionMeta {
+                    target_command: "commit",
+                    flag_syntax: "arks commit --adaptive-demo",
+                    personalities: ARKS_ONLY,
+                    summary: "Adaptive flag extension proof",
+                },
+                |args| args.iter().any(|a| a == "--adaptive-demo"),
+                move |_ctx, _args| {
+                    ext_hits.fetch_add(1, Ordering::SeqCst);
+                    ExitCode::SUCCESS
+                },
+            ));
+        }
+    }
+
+    #[test]
+    fn adaptive_layer_auto_wires_dispatch_help_json_completions_and_typos() {
+        let cmd_hits = Arc::new(AtomicUsize::new(0));
+        let ext_hits = Arc::new(AtomicUsize::new(0));
+        let reg = CommandFactory::with_default_layers()
+            .with_layer(CustomDemoLayer {
+                cmd_hits: Arc::clone(&cmd_hits),
+                ext_hits: Arc::clone(&ext_hits),
+            })
+            .build();
+
+        // 1. Direct O(1) dispatch via canonical name and alias under `arks` only.
+        assert_eq!(
+            reg.dispatch(Personality::Arks, vec!["audit-repo".into()]),
+            ExitCode::SUCCESS
         );
-        return ExitCodePolicy::from_class(ExitClass::StubOrUsage);
-    }
-    let mut hub_argv = Vec::with_capacity(args.len() + 1);
-    hub_argv.push(leaf.to_string());
-    hub_argv.extend(args.iter().cloned());
-    arks_hub::run_from_args(&hub_argv)
-}
+        assert_eq!(
+            reg.dispatch(Personality::Arks, vec!["ar".into()]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(cmd_hits.load(Ordering::SeqCst), 2);
+        assert!(reg.resolve(Personality::Git, "audit-repo").is_none());
+        assert!(reg.resolve(Personality::Gh, "audit-repo").is_none());
 
-fn run_git_preserving(cmd: &str, args: &[String]) -> ExitCode {
-    match dispatch_git_leaf(cmd, args) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(crate::error::CliError::Exit(code, m)) => {
-            if !m.is_empty() {
-                eprintln!("{m}");
-            }
-            if (m.contains("not a git command") || m.contains("unknown command"))
-                && !m.contains("most similar")
-            {
-                let suggestions = crate::cmd::ergonomics::suggest_similar_commands(cmd);
-                if !suggestions.is_empty() {
-                    eprintln!("\nThe most similar command is");
-                    for s in suggestions {
-                        eprintln!("\t{s}");
-                    }
-                }
-            }
-            ExitCode::from(code)
-        }
-        Err(e) => {
-            let msg = e.to_string();
-            eprintln!("error: {msg}");
-            if (msg.contains("not a git command")
-                || msg.contains("unknown command")
-                || msg.contains("command not implemented"))
-                && !msg.contains("most similar")
-            {
-                let suggestions = crate::cmd::ergonomics::suggest_similar_commands(cmd);
-                if !suggestions.is_empty() {
-                    eprintln!("\nThe most similar command is");
-                    for s in suggestions {
-                        eprintln!("\t{s}");
-                    }
-                }
-            }
-            let _ = LayerOutcome::Failed;
-            ExitCode::from(ExitClass::GenericFailure as u8)
-        }
-    }
-}
+        // 2. Adaptive FlagExtension intercepts only under declared personality (`arks`).
+        assert_eq!(
+            reg.dispatch(
+                Personality::Arks,
+                vec!["commit".into(), "--adaptive-demo".into()]
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(ext_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            reg.find_flag_extension(Personality::Git, "commit", &["--adaptive-demo".into()])
+                .is_none()
+        );
 
-fn run_serve_leaf(cmd: &str, args: &[String]) -> ExitCode {
-    use crate::error::CliError;
-    match dispatch_git_leaf(cmd, args) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(CliError::Usage(m)) | Err(CliError::NotImplemented(m)) => {
-            eprintln!("error: {m}");
-            ExitCodePolicy::from_class(ExitClass::StubOrUsage)
-        }
-        Err(CliError::Msg(m)) => {
-            eprintln!("error: {m}");
-            ExitCode::from(ExitClass::GenericFailure as u8)
-        }
-        Err(CliError::Exit(code, m)) => {
-            if !m.is_empty() {
-                eprintln!("{m}");
+        // 3. Completions, typo suggestions, top help, and help --json derive live from SSOT.
+        let arks_completions = reg.completion_names(Personality::Arks);
+        assert!(arks_completions.contains(&"audit-repo"));
+        assert!(arks_completions.contains(&"ar"));
+        assert!(
+            !reg.completion_names(Personality::Git)
+                .contains(&"audit-repo")
+        );
+
+        let typos = reg.suggest_similar(Personality::Arks, "audit-rep");
+        assert!(typos.contains(&"audit-repo"));
+        assert!(
+            !reg.suggest_similar(Personality::Git, "audit-rep")
+                .contains(&"audit-repo")
+        );
+
+        let top_help = help_render::render_top_help(&reg, Personality::Arks);
+        assert!(top_help.contains("audit-repo"));
+        assert!(top_help.contains("commit --adaptive-demo"));
+
+        let json_str = help_render::render_help_json(&reg, Personality::Arks).expect("help json");
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid json");
+        assert_eq!(parsed["schema"], "arks-cli-help/v1");
+        assert!(
+            parsed["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == "audit-repo" && c["supports_json"] == true)
+        );
+        assert!(
+            parsed["flag_extensions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["flag_syntax"] == "arks commit --adaptive-demo")
+        );
+    }
+
+    #[test]
+    fn default_v1_registry_has_seven_layers_and_zero_kinetic_commands() {
+        let reg = default_registry();
+        let layer_ids: Vec<&str> = reg.layer_ids().map(LayerId::as_str).collect();
+        assert_eq!(
+            layer_ids,
+            vec![
+                "hub-alias",
+                "agent",
+                "ops",
+                "overlap",
+                "forge",
+                "serve",
+                "git"
+            ]
+        );
+
+        // Pure v1.0: zero v2.0 Kinetic commands exist under any personality.
+        for verb in [
+            "kinetic",
+            "sl",
+            "ws",
+            "workspace",
+            "sandbox",
+            "swarm",
+            "fabric",
+            "stack",
+            "draft",
+            "absorb",
+            "undo",
+            "op",
+            "revset",
+            "compose",
+            "converge",
+        ] {
+            for p in [Personality::Arks, Personality::Git, Personality::Gh] {
+                assert!(
+                    reg.resolve(p, verb).is_none(),
+                    "v2.0 Kinetic verb `{verb}` must NOT be registered in v1.0 ({p:?})"
+                );
             }
-            ExitCode::from(code)
         }
-    }
-}
 
-fn print_version(personality: Personality) {
-    // Under `git`/`gh` personality, report a peer-compatible base version so IDEs
-    // (VS Code, JetBrains, Lazygit) and CI scripts checking `git >= 2.20` succeed.
-    match personality {
-        Personality::Git => {
-            println!("git version 2.39.5.arks.{}", env!("CARGO_PKG_VERSION"));
+        // Overlap leaves resolve in O(1) across all 3 personalities.
+        for leaf in ["status", "config", "repo"] {
+            for p in [Personality::Arks, Personality::Git, Personality::Gh] {
+                assert_eq!(
+                    reg.resolve(p, leaf).map(|c| c.meta().layer),
+                    Some(LayerId::Overlap),
+                    "overlap leaf `{leaf}` under {p:?}"
+                );
+            }
         }
-        Personality::Gh => {
-            println!("gh version 2.65.0-arks.{}", env!("CARGO_PKG_VERSION"));
-        }
-        Personality::Arks => {
-            println!("arks version {}", env!("CARGO_PKG_VERSION"));
-        }
-    }
-}
 
-fn print_help(personality: Personality) {
-    print!("{HELP}");
-    if personality != Personality::Arks {
-        eprintln!("\n(active personality: {})", personality.as_str());
+        // Forge-exclusive leaves are absent under `git` personality.
+        for leaf in ["pr", "issue", "release", "auth", "api", "search"] {
+            assert!(reg.resolve(Personality::Arks, leaf).is_some());
+            assert!(reg.resolve(Personality::Gh, leaf).is_some());
+            assert!(reg.resolve(Personality::Git, leaf).is_none());
+        }
+
+        // `lease` maps to GitPorcelainLayer (v1 durable lease) under both `arks` and `git`.
+        assert_eq!(
+            reg.resolve(Personality::Arks, "lease")
+                .map(|c| c.meta().layer),
+            Some(LayerId::Git)
+        );
+        assert_eq!(
+            reg.resolve(Personality::Git, "lease")
+                .map(|c| c.meta().layer),
+            Some(LayerId::Git)
+        );
+        assert!(reg.resolve(Personality::Gh, "lease").is_none());
     }
 }

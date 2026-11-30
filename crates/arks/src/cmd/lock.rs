@@ -106,7 +106,7 @@ fn lock_inspect(args: &[String]) -> CliResult<()> {
 
 fn print_lock_honesty_notes(repo: &arks_repo::Repository, reports: &[LockReport]) {
     println!(
-        "note: AGENT-003 — on lock contention, backoff/retry with jitter; blind herds amplify storms (no M12 lease scheduler)"
+        "note: on lock contention, wait and retry with jitter or coordinate parallel sessions with `arks lease`"
     );
     if reports
         .iter()

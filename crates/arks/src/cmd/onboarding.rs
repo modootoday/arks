@@ -3,67 +3,11 @@
 //! Spec: `sot:root/v0-3-0-adoption-and-self-hosted-forge` (A1).
 
 use crate::error::{CliError, CliResult};
+use crate::factory::{Personality, default_registry};
 use crate::util::open_repo;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-const COMPLETION_COMMANDS: &[&str] = &[
-    "add",
-    "agent",
-    "auth",
-    "bisect",
-    "blame",
-    "branch",
-    "checkout",
-    "cherry-pick",
-    "clean",
-    "clone",
-    "commit",
-    "completion",
-    "config",
-    "daemon",
-    "diff",
-    "doctor",
-    "fetch",
-    "grep",
-    "init",
-    "issue",
-    "lease",
-    "lfs",
-    "log",
-    "maintenance",
-    "merge",
-    "mv",
-    "pr",
-    "pull",
-    "push",
-    "rebase",
-    "reflog",
-    "refs",
-    "release",
-    "remote",
-    "replay",
-    "repo",
-    "reset",
-    "restore",
-    "revert",
-    "rm",
-    "run",
-    "secret",
-    "serve",
-    "shim",
-    "show",
-    "stash",
-    "status",
-    "submodule",
-    "subtree",
-    "switch",
-    "tag",
-    "variable",
-    "workflow",
-    "worktree",
-];
 
 /// `arks completion <bash|zsh|fish|powershell> [--install] [--dest <path>]` — emit or install shell tab-completion script.
 pub fn cmd_completion(args: &[String]) -> CliResult<()> {
@@ -84,7 +28,8 @@ pub fn cmd_completion(args: &[String]) -> CliResult<()> {
         .map(PathBuf::from)
         .or_else(|| env::var_os("ARKS_COMPLETION_DEST").map(PathBuf::from));
 
-    let words = COMPLETION_COMMANDS.join(" ");
+    let sorted_cmds = default_registry().completion_names(Personality::Arks);
+    let words = sorted_cmds.join(" ");
     let (script, default_rel) = match shell {
         "bash" => (
             format!(
@@ -111,7 +56,7 @@ pub fn cmd_completion(args: &[String]) -> CliResult<()> {
             ".zshrc",
         ),
         "fish" => (
-            COMPLETION_COMMANDS
+            sorted_cmds
                 .iter()
                 .map(|cmd| format!("complete -c arks -n '__fish_use_subcommand' -a '{cmd}'"))
                 .collect::<Vec<_>>()
@@ -119,10 +64,7 @@ pub fn cmd_completion(args: &[String]) -> CliResult<()> {
             ".config/fish/completions/arks.fish",
         ),
         "powershell" | "pwsh" => {
-            let quoted: Vec<String> = COMPLETION_COMMANDS
-                .iter()
-                .map(|c| format!("'{c}'"))
-                .collect();
+            let quoted: Vec<String> = sorted_cmds.iter().map(|c| format!("'{c}'")).collect();
             (
                 format!(
                     "Register-ArgumentCompleter -Native -CommandName arks -ScriptBlock {{\n\
@@ -175,12 +117,12 @@ pub fn cmd_completion(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-/// `arks shim <install|uninstall|status> [--dir <path>] [--force]` — manage `git`/`gh` drop-in shims.
+/// `arks shim <install|uninstall|remove|status> [--dir <path>] [--force]` — manage `git`/`gh` drop-in shims.
 pub fn cmd_shim(args: &[String]) -> CliResult<()> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     if sub == "-h" || sub == "--help" {
         println!(
-            "usage: arks shim <install|uninstall|status> [--dir <path>] [--force]\n\n\
+            "usage: arks shim <install|uninstall|remove|status> [--dir <path>] [--force]\n\n\
              Safely create or remove `git` and `gh` drop-in symlinks pointing to `arks`."
         );
         return Ok(());
@@ -258,7 +200,7 @@ pub fn cmd_shim(args: &[String]) -> CliResult<()> {
             );
             Ok(())
         }
-        "uninstall" => {
+        "uninstall" | "remove" => {
             for name in shim_names {
                 let link = dir.join(name);
                 if fs::symlink_metadata(&link).is_err() {
@@ -279,7 +221,7 @@ pub fn cmd_shim(args: &[String]) -> CliResult<()> {
             Ok(())
         }
         other => Err(CliError::Usage(format!(
-            "shim: unknown subcommand '{other}' (expected install|uninstall|status)"
+            "shim: unknown subcommand '{other}' (expected install|uninstall|remove|status)"
         ))),
     }
 }

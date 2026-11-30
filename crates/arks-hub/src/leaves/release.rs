@@ -277,8 +277,7 @@ pub(crate) fn run(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
             Ok(())
         }
         "verify" | "verify-asset" => usage(format!(
-            "release {sub}: GitHub-platform-only (attestations) — out of scope for the arks forge \
-             ([[adr:root/20261119230000]]); refuse exit 2"
+            "release {sub}: GitHub-platform-only (attestations) — out of scope for the arks forge"
         )),
         other => usage(format!(
             "unknown command {other:?} for \"arks release\"\n{HELP}"

@@ -13,11 +13,27 @@ use std::time::Duration;
 
 const DEFAULT_TTL_SECS: u64 = 60;
 
+const LEASE_HELP: &str = "\
+Usage: arks lease <grant|release|inspect|list|expire> [options]
+
+Manage advisory durable resource leases for multi-session repository coordination:
+  grant   <resource_id> --holder <name> [--ttl-secs <N>] [--json]
+  release <resource_id> --holder <name> [--json]
+  inspect [<resource_id>] [--json]
+  list    [--json]
+  expire  [--json]
+
+Note: Advisory leases coordinate parallel sessions and do not bypass Git `.lock` files.";
+
 pub fn cmd_lease(args: &[String]) -> CliResult<()> {
-    let sub = args
-        .first()
-        .map(String::as_str)
-        .ok_or_else(|| CliError::Usage("lease <grant|release|inspect|list|expire>".into()))?;
+    let Some(sub) = args.first().map(String::as_str) else {
+        println!("{LEASE_HELP}");
+        return Ok(());
+    };
+    if matches!(sub, "-h" | "--help" | "help") {
+        println!("{LEASE_HELP}");
+        return Ok(());
+    }
     let rest = &args[1..];
     match sub {
         "grant" => lease_grant(rest),
@@ -25,8 +41,8 @@ pub fn cmd_lease(args: &[String]) -> CliResult<()> {
         "inspect" => lease_inspect(rest),
         "list" => lease_list(rest),
         "expire" => lease_expire(rest),
-        other => Err(CliError::NotImplemented(format!(
-            "lease {other} not claimed; see M13 Cd-1 (grant/release/inspect/list/expire)"
+        other => Err(CliError::Usage(format!(
+            "unknown lease subcommand `{other}` (expected grant|release|inspect|list|expire)"
         ))),
     }
 }
@@ -42,7 +58,7 @@ fn lease_err(e: LeaseError) -> CliError {
             resource_id,
             holder,
         } => CliError::Msg(format!(
-            "lease already held by {holder} on {resource_id}; AGENT-003: wait/backoff with jitter — do not stampede Git locks (M13 Cd-1 lease coordination; lease ≠ skip locks)"
+            "lease already held by {holder} on {resource_id}; wait and retry with exponential backoff + jitter (advisory leases do not bypass Git locks)"
         )),
         LeaseError::HighConcurrencyRefused => CliError::Msg(e.to_string()),
         other => CliError::Msg(other.to_string()),

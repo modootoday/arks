@@ -85,9 +85,7 @@ pub fn dispatch_overlap(personality: Personality, leaf: &str, args: &[String]) -
             outcomes.push(g);
             println!("=== Forge ({leaf}) ===");
             eprintln!(
-                "note: arks {leaf}: forge unified section Partial — skipped (not Claimed); \
-                 use --forge-only or ARKS_PERSONALITY=gh for hub facet \
-                 ([[sot:root/arks-cli-output-exit-contract]])"
+                "note: arks {leaf}: run `arks {leaf} --forge-only` or `ARKS_PERSONALITY=gh arks {leaf}` for forge details"
             );
             outcomes.push(LayerOutcome::Skipped);
         }
