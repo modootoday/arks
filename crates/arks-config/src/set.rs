@@ -64,7 +64,7 @@ impl ConfigSet {
     pub fn load(git_dir: Option<&Path>) -> Self {
         let mut set = Self::new();
         if env::var_os("GIT_CONFIG_NOSYSTEM").is_none_or(|v| !is_truthy(&v.to_string_lossy())) {
-            if let Some(p) = system_config_path() {
+            for p in system_config_paths() {
                 let _ = set.add_file(&p, ConfigScope::System);
             }
         }
@@ -187,6 +187,17 @@ impl ConfigSet {
 
     pub fn get_bool(&self, key: &str) -> Option<bool> {
         self.get(key).and_then(|v| parse_bool(&v))
+    }
+
+    /// Return whether `core.autocrlf` enables CRLF-to-LF normalization on check-in (`true` or `input`).
+    pub fn autocrlf_to_lf(&self) -> bool {
+        match self.get("core.autocrlf") {
+            Some(v) => {
+                let t = v.trim();
+                t.eq_ignore_ascii_case("input") || parse_bool(t) == Some(true)
+            }
+            None => false,
+        }
     }
 
     /// `~` / `~/` expanded path value.
@@ -312,14 +323,35 @@ fn expand_path(v: &str) -> PathBuf {
     PathBuf::from(v)
 }
 
-fn system_config_path() -> Option<PathBuf> {
+fn system_config_paths() -> Vec<PathBuf> {
     if let Some(p) = env::var_os("GIT_CONFIG_SYSTEM") {
-        return Some(PathBuf::from(p));
+        return vec![PathBuf::from(p)];
     }
     if cfg!(unix) {
-        Some(PathBuf::from("/etc/gitconfig"))
+        vec![PathBuf::from("/etc/gitconfig")]
     } else {
-        env::var_os("PROGRAMDATA").map(|p| PathBuf::from(p).join("Git").join("config"))
+        let mut out = Vec::new();
+        // Git for Windows installs its system config under `<prefix>/etc/gitconfig`
+        // (setting defaults such as `core.autocrlf = true`) and also supports
+        // `%PROGRAMDATA%\Git\config` as a machine-wide override.
+        if let Some(pf) = env::var_os("PROGRAMFILES") {
+            let base = PathBuf::from(pf).join("Git");
+            out.push(base.join("etc").join("gitconfig"));
+            out.push(base.join("mingw64").join("etc").join("gitconfig"));
+        }
+        if let Some(pf86) = env::var_os("PROGRAMFILES(X86)") {
+            let p = PathBuf::from(pf86)
+                .join("Git")
+                .join("etc")
+                .join("gitconfig");
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        if let Some(pd) = env::var_os("PROGRAMDATA") {
+            out.push(PathBuf::from(pd).join("Git").join("config"));
+        }
+        out
     }
 }
 

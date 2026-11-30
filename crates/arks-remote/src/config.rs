@@ -59,8 +59,9 @@ pub fn add_remote(config_file: &Path, name: &str, url: &str) -> Result<(), Remot
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
+    let encoded_url = encode_config_value(url);
     text.push_str(&format!(
-        "[remote \"{name}\"]\n\turl = {url}\n\tfetch = {}\n",
+        "[remote \"{name}\"]\n\turl = {encoded_url}\n\tfetch = {}\n",
         default_fetch_spec(name)
     ));
     fs::write(config_file, text).map_err(|e| RemoteError::Config(e.to_string()))?;
@@ -154,7 +155,8 @@ pub fn set_remote_url(config_file: &Path, name: &str, url: &str) -> Result<(), R
         return Err(RemoteError::UnsupportedUrl(url.to_string()));
     }
     let text = fs::read_to_string(config_file).map_err(|e| RemoteError::Config(e.to_string()))?;
-    let mut out = String::with_capacity(text.len() + url.len());
+    let encoded_url = encode_config_value(url);
+    let mut out = String::with_capacity(text.len() + encoded_url.len());
     let mut in_remote = false;
     let mut found = false;
     let mut url_written = false;
@@ -162,7 +164,7 @@ pub fn set_remote_url(config_file: &Path, name: &str, url: &str) -> Result<(), R
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
             if in_remote && !url_written {
-                out.push_str(&format!("\turl = {url}\n"));
+                out.push_str(&format!("\turl = {encoded_url}\n"));
                 url_written = true;
             }
             in_remote = remote_header_name(trimmed).as_deref() == Some(name);
@@ -176,7 +178,7 @@ pub fn set_remote_url(config_file: &Path, name: &str, url: &str) -> Result<(), R
         if in_remote {
             if let Some((k, _)) = trimmed.split_once('=') {
                 if k.trim().eq_ignore_ascii_case("url") && !url_written {
-                    out.push_str(&format!("\turl = {url}\n"));
+                    out.push_str(&format!("\turl = {encoded_url}\n"));
                     url_written = true;
                     continue;
                 }
@@ -185,7 +187,7 @@ pub fn set_remote_url(config_file: &Path, name: &str, url: &str) -> Result<(), R
         out.push_str(line);
     }
     if in_remote && !url_written {
-        out.push_str(&format!("\turl = {url}\n"));
+        out.push_str(&format!("\turl = {encoded_url}\n"));
         url_written = true;
     }
     if !found {
@@ -317,13 +319,77 @@ fn remote_header_name(header: &str) -> Option<String> {
     }
 }
 
+fn encode_config_value(v: &str) -> String {
+    let quote = v.starts_with(|c: char| c.is_ascii_whitespace())
+        || v.ends_with(|c: char| c.is_ascii_whitespace())
+        || v.contains(';')
+        || v.contains('#');
+    let mut s = String::with_capacity(v.len() + 2);
+    if quote {
+        s.push('"');
+    }
+    for c in v.chars() {
+        match c {
+            '\n' => s.push_str("\\n"),
+            '\t' => s.push_str("\\t"),
+            '"' => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            c => s.push(c),
+        }
+    }
+    if quote {
+        s.push('"');
+    }
+    s
+}
+
+fn decode_config_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_ws = String::new();
+    let mut in_quote = false;
+    let mut chars = raw.trim_start().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                out.push_str(&pending_ws);
+                pending_ws.clear();
+                in_quote = !in_quote;
+            }
+            '\\' => {
+                out.push_str(&pending_ws);
+                pending_ws.clear();
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('b') => out.push('\u{0008}'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => {}
+                }
+            }
+            '#' | ';' if !in_quote => break,
+            c if c.is_ascii_whitespace() && !in_quote => pending_ws.push(c),
+            c => {
+                out.push_str(&pending_ws);
+                pending_ws.clear();
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
 fn split_key(line: &str) -> Option<(String, String)> {
     let (key, value) = line.split_once('=')?;
-    let key = key.trim();
+    let key = key.trim().to_ascii_lowercase();
     if key.is_empty() {
         return None;
     }
-    Some((key.to_string(), value.trim().to_string()))
+    Some((key, decode_config_value(value)))
 }
 
 fn validate_name(name: &str) -> Result<(), RemoteError> {

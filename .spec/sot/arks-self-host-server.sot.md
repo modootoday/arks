@@ -3,7 +3,7 @@ id: sot:root/arks-self-host-server
 title: arks product self-host server
 status: active
 created: 2026-11-10T19:40:00Z
-updated: 2026-11-25T12:00:00Z
+updated: 2026-11-30T09:55:00Z
 tags: [self-host, server, serve, serve-flags, serve-config, daemon, lan, wan, bind, ports, auth, http-basic, tls, ssh, forge-api, product-hosting, single-release, no-invent-claimed, ssh-durable-partial, claimed-residual]
 verify: manual
 rel:
@@ -37,7 +37,7 @@ rel:
 
 # arks product self-host server
 
-Version **0.3.1**. Normative **product hosting story** (document revision — **not** a product release; workspace crate remains `0.0.0`): run an **independent self-hosted forge** (git remotes + arks forge API; not a port of GitHub — [[adr:root/20261119230000]]) using **only the published `arks` binary** — **git remotes (HTTP/SSH)** plus **forge API (PR/issue/…)** in **one** `arks serve` process — reachable from **localhost**, **intranet (LAN)**, and/or **internet (WAN)** when the operator chooses bind + ops fronting.
+Version **0.4.0**. Normative **product hosting story** (document revision — **not** a product release; workspace crate remains `0.0.0`): run an **independent self-hosted forge** (git remotes + arks forge API; not a port of GitHub — [[adr:root/20261119230000]]) using **only the published `arks` binary** — **git remotes (HTTP/SSH)** plus **forge API (PR/issue/…)** in **one** `arks serve` process — reachable from **localhost**, **intranet (LAN)**, and/or **internet (WAN)** when the operator chooses bind + ops fronting.
 
 **Honesty:** This SoT makes the story **EXPLICIT**. **Design intent ≠ Claimed.** Do not invent Claimed from this SoT alone. Wire/unit ownership for Git transports remains [[sot:root/arks-server]]. Daemon **flag** symmetry remains [[sot:root/arks-daemon-product-intent]] / [[sot:root/arks-daemon-git-command-matrix]]. **`arks hub`** is the **forge client** ([[sot:root/arks-hub-product-intent]]) — not the primary way to start the host.
 
@@ -208,6 +208,23 @@ arks product self-host (THIS SoT) — independent forge host
 35. **Already carrying (wire, not hosting e2e):** G15 / G29–G32 / G36 — cite residual register; do not re-stamp. Ops-SSHD stdio ≠ in-process serve SSH Claimed. Transitional `arks hub serve` Partial ≠ forge-in-serve Claimed.
 36. **Hosting e2e (IW-FORGE-SERVE Claimed):** compose `dod-self-host` → `verify/scripts/run-self-host-e2e.sh` proves arks-only `arks serve` forge module + **PR create/list and issue create/list** ([[evidence:root/20261111011425-self-host-forge-e2e]]); **B3 client remote ≠ this row**. Gate: [[sot:root/arks-partial-residual-wave]] + [[sot:root/arks-verify-docker-e2e-claim-wave]] + [[research:root/20261111093543]].
 37. **Claimed residual deepen (adjacent):** Docker slots under [[sot:root/arks-claimed-residual-gates]] — **B1+B2** ([[evidence:root/20261110235116-claimed-ssh]]), **B7 HTTP+SSH+forge** ([[evidence:root/20261110233659-claimed-rebind]], [[evidence:root/20261111092000-claimed-rebind-ssh]], [[evidence:root/20261111092000-claimed-rebind-forge]]), **B9** ([[evidence:root/20261110233652-claimed-tls]]), **B5** ([[evidence:root/20261111091600-claimed-daemon-archive]]). **B5+** syslog **Refuse terminal**. Partial leftovers (forge-in-serve hosting e2e / hub flat / personality drop-in / daemon flags) stay under [[sot:root/arks-partial-residual-wave]].
+
+### v1.x Server Security, Unified `RefUpdateGate` & Transport Hardening Contract
+
+Normative contract for `v1.0` GA servers (`arks serve`, `arks daemon`, `arks hub`) operating for standard Git and arks clients:
+
+38. **Internal ref wire confidentiality (`refs/arks/*`):** Every Git wire advertisement and dumb-HTTP listing (`upload-pack` v1, `receive-pack` v1, Protocol v2 `ls-refs`, `arks daemon`, SSH stdio, dumb `info/refs`, and direct `/refs/arks/*` HTTP reads) MUST hide `refs/arks/*` (ASCII case-insensitively). `receive-pack` and WebDAV (`PUT`/`DELETE`/`MOVE`) MUST reject external client attempts to create, overwrite, or delete `refs/arks/*`.
+39. **Atomic ref CAS & `packed-refs` deletion (`arks-refs`):** Every ref update MUST acquire `.lock` BEFORE verifying `old_oid` (eliminating TOCTOU lost updates). Deleting a packed-only or loose-over-packed ref MUST atomically rewrite `packed-refs.lock` so deleted branches never resurrect after `git gc` / `pack-refs`.
+40. **Unified `RefUpdateGate` for all server writes:** Every ref-mutating `v1.x` server surface — Smart HTTP `receive-pack` (including `proc-receive`), SSH `receive-pack`, WebDAV, and Web UI editor/PR merge/branch delete — MUST route through a shared leak-free `RefUpdateGate` enforcing: (a) cross-process OS file lock (`arks-ref-gate.lock`) + CAS, (b) `branch_rules` and `PushPolicy` rulesets, (c) Git server hooks (`pre-receive`, `update`, `post-receive`, `post-update`), (d) non-bare checkout safety (`receive.denyCurrentBranch` refuse or guarded worktree+index atomic sync via `arks-index`), and (e) dropping the gate lock BEFORE external webhooks, Actions CI triggers, and `update_server_info`.
+41. **Multi-repo `--root`, `--basic-auth`, and CSRF/origin parity:**
+    - `--root` mode MUST propagate `--basic-auth`, `--no-web-ui`, `--no-lfs`, `--allow-local-actions`, `--gitweb`, `--dumb-only`, and TLS / `X-Forwarded-Proto: https` scheme uniformly across Smart HTTP, LFS, WebDAV, Web UI, and SSH multi-repo access.
+    - `--basic-auth` MUST protect Web UI and REST APIs ahead of page routing.
+    - Mutating Git/LFS/WebDAV and Web UI writes MUST enforce `Origin` / `Sec-Fetch-Site: cross-site` checks, cookie-session `_csrf` (form + JSON), logout CSRF, and no cookie fallback on invalid `Authorization` headers; HTTP request readers MUST reject RFC 9112 smuggling headers (`400`), enforce cumulative body timeouts (`408`, Slow-POST), and never dump raw HTTP bodies to logs.
+42. **Hub auth, fork isolation, SSH flow control, SSRF & daemon parity:**
+    - `arks-hub` MUST NOT accept any hardcoded bypass token (e.g. `"local-dev-token"`), MUST use constant-time token comparison, MUST persist `db.json` atomically (`temp + fsync + rename`) under an exclusive lockfile and fail closed on corruption (matching `ForgeStore`), and `fork()` MUST copy only standard Git objects/refs (NEVER `arks-forge/`, `arks-leases/`, `hooks/`, or `refs/arks/*`).
+    - In-process SSH MUST bind verified Ed25519 key identity into `Pusher` for RBAC/ruleset enforcement, block `reader` pushes, fail closed on corrupt stores, and implement bidirectional RFC 4254 `SSH_MSG_CHANNEL_WINDOW_ADJUST` flow control for payloads >2 MiB; `authorized_keys` management MUST reject newlines/untrusted options and support key deletion.
+    - Webhook delivery and test endpoints MUST enforce connect-time pre-resolved DNS IP SSRF checks (`ureq::Resolver`), `.redirects(0)`, and blocking of `0.0.0.0/8`, loopback, private, and IPv4-compatible IPv6 ranges by default.
+    - `arks daemon` MUST enforce `private`/`archived` repository states; Protocol v2 and pack walking MUST reflect `repo.object_format()` (SHA-1 and SHA-256).
 
 ## Why
 
