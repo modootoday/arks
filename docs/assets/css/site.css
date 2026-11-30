@@ -1,5 +1,15 @@
 /* Site-specific CSS rules loaded via modootoday.site_css (CSP-strict). */
 
+/* Crisp transparent monochrome header logo: dark ink in light mode, pure white in dark mode */
+html[data-theme="dark"] .mt-logo {
+  filter: brightness(0) invert(1);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .mt-logo {
+    filter: brightness(0) invert(1);
+  }
+}
+
 /* Framed borders for real Forge Web UI captures and architecture SVGs */
 img[src*="/assets/images/forge-ui/"],
 img[src*="/assets/diagrams/"] {
