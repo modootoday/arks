@@ -1,7 +1,6 @@
 ---
 layout: landing
 hero_cinema: true
-full_width: true
 toc: false
 title: arks for Git
 short_title: arks
