@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-time manual crates.io bootstrap publisher for the 18 arks workspace crates.
+# One-time manual crates.io bootstrap publisher for all 21 arks workspace crates.
 #
 # Why this exists (crates.io Trusted Publishing / RFC 3691):
 #   crates.io requires each brand-new crate to be published manually once with a
@@ -46,7 +46,7 @@ if [[ -z "$VERSION" || "$VERSION" == "0.0.0" ]]; then
   exit 1
 fi
 
-# Exact topological dependency order (17 library crates + final `arks` CLI binary).
+# Exact topological dependency order (20 library crates + final `arks` CLI binary).
 CRATES=(
   arks-config
   arks-hash
@@ -62,6 +62,9 @@ CRATES=(
   arks-store
   arks-lease
   arks-repo
+  arks-kinetic
+  arks-revset
+  arks-vfs
   arks-hub
   arks-server
   arks-remote
