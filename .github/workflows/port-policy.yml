@@ -1,0 +1,25 @@
+# PR port-policy caller workflow.
+# Delegates to the centralized reusable control plane so all active release lines
+# share one single port-intent gate definition.
+#
+# Cite: .spec/sot/multi-line-maintenance-and-session-topology.sot.md
+
+name: port-policy
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: port-policy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    uses: ./.github/workflows/_reusable-port-policy.yml
+    with:
+      pr_number: ${{ github.event.pull_request.number }}

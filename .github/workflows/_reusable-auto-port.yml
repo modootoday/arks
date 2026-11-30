@@ -1,0 +1,69 @@
+# Reusable centralized cross-branch auto-port workflow.
+# Triggered ONLY after a PR merges into a protected branch (or via maintainer
+# workflow_dispatch). Cherry-picks linear topic commits (MERGE^1..MERGE^2) with
+# owner noreply identity onto target release lines, opening clean port PRs or
+# filing port-conflict issues when manual resolution is required.
+#
+# Zero required secrets: uses optional ARKS_PORT_BOT_TOKEN if provisioned,
+# falling back cleanly to ephemeral GITHUB_TOKEN.
+#
+# Cite: .spec/sot/multi-line-maintenance-and-session-topology.sot.md
+
+name: _reusable-auto-port
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: "Merged pull request number to port"
+        required: true
+        type: number
+      targets:
+        description: "Optional comma-separated target branch override (e.g. v1.0,v2.0)"
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "Perform cherry-pick check without pushing branches or opening PRs"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      ARKS_PORT_BOT_TOKEN:
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  port:
+    name: Auto-port PR #${{ inputs.pr_number }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository control plane (main)
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.ARKS_PORT_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Run automated cross-branch cherry-pick port
+        env:
+          GH_TOKEN: ${{ secrets.ARKS_PORT_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+          ARKS_PORT_BOT_CUSTOM_TOKEN: ${{ secrets.ARKS_PORT_BOT_TOKEN != '' }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          TARGETS: ${{ inputs.targets }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          ARGS=(auto-port --pr-number "$PR_NUMBER")
+          if [ -n "$TARGETS" ]; then
+            ARGS+=(--targets "$TARGETS")
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          python3 -I scripts/port-control.py "${ARGS[@]}"

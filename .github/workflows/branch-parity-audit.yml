@@ -1,0 +1,78 @@
+# Daily Cross-Branch Patch & Cargo.lock OSV Parity Audit for arks.
+#
+# Runs from main across all active release lines declared in
+# .github/release-lines.json to surface unported/unwaived fix/code PRs
+# and cross-branch Cargo.lock OSV CVE skew.
+#
+# Cite: .spec/sot/multi-line-maintenance-and-session-topology.sot.md
+
+name: Branch Parity Audit
+
+on:
+  schedule:
+    # Daily 06:30 UTC
+    - cron: "30 6 * * *"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Lookback window in days"
+        type: number
+        default: 30
+      fail_on_cve:
+        description: "Fail run if any active branch has Cargo.lock OSV CVE findings"
+        type: boolean
+        default: true
+      fail_on_unported:
+        description: "Fail run if unported/unwaived fix PRs are found"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+
+concurrency:
+  group: branch-parity-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  parity:
+    name: Cross-branch patch & CVE parity audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Run cross-branch patch & Cargo.lock OSV parity auditor
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LOOKBACK_DAYS: ${{ inputs.days || 30 }}
+          FAIL_ON_CVE: ${{ github.event_name == 'schedule' || inputs.fail_on_cve == true }}
+          FAIL_ON_UNPORTED: ${{ inputs.fail_on_unported == true }}
+        run: |
+          set -euo pipefail
+          mkdir -p out/parity
+          ARGS=(
+            --days "$LOOKBACK_DAYS"
+            --out-json out/parity/branch-parity-audit.json
+            --out-md out/parity/branch-parity-audit.md
+          )
+          if [ "$FAIL_ON_CVE" = "true" ]; then
+            ARGS+=(--fail-on-cve)
+          fi
+          if [ "$FAIL_ON_UNPORTED" = "true" ]; then
+            ARGS+=(--fail-on-unported)
+          fi
+          python3 -I scripts/branch-parity-audit.py "${ARGS[@]}"
+
+      - name: Upload branch parity report (30 days)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: branch-parity-audit
+          path: out/parity/
+          retention-days: 30
+          if-no-files-found: warn
