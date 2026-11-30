@@ -3,8 +3,8 @@ id: sot:root/arks-repository-layout-and-history-preservation
 title: arks Canonical Repository Layout, .arks/.github Symmetry & Portable History Preservation
 status: active
 created: 2026-11-30T09:30:00Z
-updated: 2026-11-30T09:30:00Z
-tags: [sot, layout, git-compat, zero-coercion, kinetic, notes, history, github-symmetry, config, v2]
+updated: 2026-11-30T11:15:00Z
+tags: [sot, layout, git-compat, zero-coercion, kinetic, notes, history, github-symmetry, config, v2, verified]
 verify: manual
 rel:
   depends_on:
@@ -15,13 +15,15 @@ rel:
     - sot:root/structural-conventions
     - sot:root/public-surface
     - sot:root/product-verification-clean-room
+  evidence:
+    - evidence:root/20261130110343-v200-g50-g54-zero-coercion-interop
 ---
 
 # arks Canonical Repository Layout, `.arks/`↔`.github/` Symmetry & Portable History Preservation
 
 Version **0.1.0** (SoT document revision — **not** a Cargo or product release tag).
 
-**Honesty class: NORMATIVE DESIGN INTENT — PENDING PR 3.5 IMPLEMENTATION & PR 4 DOCKER CLEAN-ROOM RECEIPTS (`G50–G54`).** Do not claim clean-room verification for layout cutover or `refs/notes/arks/*` history preservation until authoritative Docker receipts land under `.spec/evidence/`.
+**Honesty class: VERIFIED ON `v2.0` BRANCH (DOCKER CLEAN-ROOM `G50–G54` PASS — `.spec/evidence/20261130110343-v200-g50-g54-zero-coercion-interop/receipt.json`).** `main` and `v1.0` remain strictly frozen pending Level A2 owner promotion.
 
 ## Primary Git Standards Cited
 
