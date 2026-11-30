@@ -7,8 +7,8 @@ use crate::fileset::matches_fileset;
 use crate::optimizer::optimize;
 use crate::parser::parse_revset;
 use arks_kinetic::{
-    ActorKind, KineticDag, KineticStore, RepoView, Visibility, glob_match,
-    verified_commit_and_change_sets,
+    ActorKind, KineticDag, KineticStore, RepoView, Visibility, glob_match, list_remote_head_refs,
+    resolve_symbolic_ref_target, verified_commit_and_change_sets,
 };
 use arks_object::{Commit, ObjectKind, Tree};
 use arks_oid::{Oid, OidKind};
@@ -41,7 +41,7 @@ impl<'a> RevsetContext<'a> {
             dag,
             view,
             workspace_id: "default".into(),
-            trunk_ref: detect_trunk_ref(view),
+            trunk_ref: detect_trunk_ref(repo, view),
             me_author: None,
             active_leased_changes: BTreeSet::new(),
         }
@@ -108,6 +108,11 @@ fn eval_set(
                     if universe.contains(t) {
                         set.insert(t.to_string());
                     }
+                }
+            } else if let Ok(oid) = ctx.repo.refs().resolve(&ctx.trunk_ref) {
+                let hex = oid.to_hex();
+                if universe.contains(&hex) {
+                    set.insert(hex);
                 }
             }
             Ok(set)
@@ -611,7 +616,41 @@ fn resolve_symbol(
     Err(RevsetError::UnknownSymbol(sym.to_string()))
 }
 
-fn detect_trunk_ref(view: &RepoView) -> String {
+fn detect_trunk_ref(repo: &Repository, view: &RepoView) -> String {
+    // 1. Resolve `refs/remotes/origin/HEAD` first, then any other `refs/remotes/<r>/HEAD`
+    //    symbolic target before falling back to hardcoded branch names.
+    let mut remote_heads = list_remote_head_refs(repo);
+    for name in view.refs.keys() {
+        if let Some(rest) = name.strip_prefix("refs/remotes/") {
+            if let Some(remote) = rest.strip_suffix("/HEAD") {
+                if !remote.is_empty() && !remote.contains('/') && !remote_heads.contains(name) {
+                    if name == "refs/remotes/origin/HEAD" {
+                        remote_heads.insert(0, name.clone());
+                    } else {
+                        remote_heads.push(name.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    for remote_head in &remote_heads {
+        if let Some(sym_target) = resolve_symbolic_ref_target(repo, remote_head) {
+            if view.refs.contains_key(&sym_target) {
+                return sym_target;
+            }
+            if view.refs.contains_key(remote_head) {
+                return remote_head.clone();
+            }
+            if repo.refs().resolve(&sym_target).is_ok() {
+                return sym_target;
+            }
+        } else if view.refs.contains_key(remote_head) {
+            return remote_head.clone();
+        }
+    }
+
+    // 2. Standard fallback precedence when no remote HEAD symbolic target is present.
     for candidate in [
         "refs/remotes/origin/main",
         "refs/remotes/origin/master",
@@ -623,4 +662,163 @@ fn detect_trunk_ref(view: &RepoView) -> String {
         }
     }
     "refs/heads/main".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arks_hash::ObjectFormat;
+    use arks_kinetic::{ChangeUid, KineticCommitSpec, RefState};
+    use arks_object::{RawObject, Signature, TreeEntry, TreeMode};
+    use arks_store::ObjectStore;
+    use std::fs;
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    fn init_repo(dir: &Path) -> Repository {
+        let git_dir = dir.join(".git");
+        fs::create_dir_all(git_dir.join("objects")).unwrap();
+        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(
+            git_dir.join("config"),
+            b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+        )
+        .unwrap();
+        Repository::open(&git_dir).unwrap()
+    }
+
+    fn mk_commit(
+        repo: &mut Repository,
+        kstore: &KineticStore,
+        parents: Vec<Oid>,
+        msg: &str,
+        ts: i64,
+    ) -> Oid {
+        let blob = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Blob, msg.as_bytes()),
+            )
+            .unwrap();
+        let tree_payload = Tree::new(vec![TreeEntry {
+            mode: TreeMode::File,
+            name: "f.txt".into(),
+            oid: blob,
+        }])
+        .unwrap()
+        .encode()
+        .unwrap();
+        let tree_oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Tree, tree_payload),
+            )
+            .unwrap();
+        let sig = Signature {
+            name: "Dev".into(),
+            email: "dev@example.com".into(),
+            timestamp: ts,
+            timezone: "+0000".into(),
+        };
+        kstore
+            .create_kinetic_commit(
+                repo,
+                KineticCommitSpec {
+                    tree_oid,
+                    parents,
+                    author: sig.clone(),
+                    committer: sig,
+                    message: msg.into(),
+                    change_uid: ChangeUid::generate(),
+                    predecessors: vec![],
+                    conflict_manifest: None,
+                    provenance: None,
+                    visibility: Visibility::Public,
+                    emit_change_id_trailer: true,
+                },
+            )
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn trunk_resolves_origin_head_symbolic_target_before_fallbacks() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+        let c_main = mk_commit(&mut repo, &kstore, vec![], "main\n", 10);
+        let c_dev = mk_commit(&mut repo, &kstore, vec![c_main], "develop\n", 20);
+
+        repo.refs_mut()
+            .update("refs/heads/main", &c_main, None)
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/remotes/origin/main", &c_main, None)
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/remotes/origin/develop", &c_dev, None)
+            .unwrap();
+        repo.refs_mut()
+            .set_symbolic("refs/remotes/origin/HEAD", "refs/remotes/origin/develop")
+            .unwrap();
+
+        kstore.reconcile_external_git(&repo, "default").unwrap();
+        let (_, view) = kstore.journal().current_view().unwrap();
+        let dag = KineticDag::build_from_repo(&repo, &[c_main, c_dev]).unwrap();
+        let ctx = RevsetContext::new(&repo, &kstore, &dag, &view);
+
+        assert_eq!(ctx.trunk_ref, "refs/remotes/origin/develop");
+        assert_eq!(evaluate("trunk()", &ctx).unwrap(), vec![c_dev]);
+    }
+
+    #[test]
+    fn trunk_resolves_non_origin_remote_head_symbolic_target() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+        let c_local = mk_commit(&mut repo, &kstore, vec![], "local main\n", 10);
+        let c_upstream = mk_commit(&mut repo, &kstore, vec![c_local], "upstream trunk\n", 20);
+
+        repo.refs_mut()
+            .update("refs/heads/main", &c_local, None)
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/remotes/upstream/trunk", &c_upstream, None)
+            .unwrap();
+        repo.refs_mut()
+            .set_symbolic("refs/remotes/upstream/HEAD", "refs/remotes/upstream/trunk")
+            .unwrap();
+
+        kstore.reconcile_external_git(&repo, "default").unwrap();
+        let (_, view) = kstore.journal().current_view().unwrap();
+        let dag = KineticDag::build_from_repo(&repo, &[c_local, c_upstream]).unwrap();
+        let ctx = RevsetContext::new(&repo, &kstore, &dag, &view);
+
+        assert_eq!(ctx.trunk_ref, "refs/remotes/upstream/trunk");
+        assert_eq!(evaluate("trunk()", &ctx).unwrap(), vec![c_upstream]);
+    }
+
+    #[test]
+    fn trunk_falls_back_when_no_remote_head_exists() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+        let c_master = mk_commit(&mut repo, &kstore, vec![], "master\n", 10);
+        let mut view = RepoView::default();
+        view.refs.insert(
+            "refs/heads/master".into(),
+            RefState::resolved(c_master.to_hex()),
+        );
+        let dag = KineticDag::build_from_repo(&repo, &[c_master]).unwrap();
+        let ctx = RevsetContext::new(&repo, &kstore, &dag, &view);
+
+        assert_eq!(ctx.trunk_ref, "refs/heads/master");
+        assert_eq!(evaluate("trunk()", &ctx).unwrap(), vec![c_master]);
+    }
 }

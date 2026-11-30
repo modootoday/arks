@@ -77,8 +77,23 @@ impl InMemoryWorkspace {
         })
     }
 
-    /// Normalize a repository-relative path (rejecting traversal segments).
+    /// Normalize a repository-relative path (rejecting absolute paths and traversal segments).
     pub fn normalize_path(path: &str) -> Result<String, KineticError> {
+        if path.contains('\0') {
+            return Err(KineticError::InvalidFormat(format!(
+                "forbidden NUL byte in workspace path `{path}`"
+            )));
+        }
+        if path.starts_with('/')
+            || path.starts_with('\\')
+            || (path.len() >= 2
+                && path.as_bytes()[0].is_ascii_alphabetic()
+                && path.as_bytes()[1] == b':')
+        {
+            return Err(KineticError::InvalidFormat(format!(
+                "absolute workspace path rejected `{path}`"
+            )));
+        }
         let clean = path.replace('\\', "/");
         let mut parts = Vec::new();
         for seg in clean.split('/') {
@@ -120,7 +135,7 @@ impl InMemoryWorkspace {
         let Some((mode, blob_oid)) = lookup_tree_path(repo, oid_kind, tree_oid, &norm)? else {
             return Ok(None);
         };
-        if mode.is_tree() {
+        if mode.is_tree() || mode == TreeMode::Gitlink {
             return Ok(None);
         }
         Ok(Some(repo.get_object(&blob_oid)?.payload))
@@ -369,7 +384,12 @@ fn patch_tree_rec(
         let sub_raw = repo.get_object(&new_sub_oid)?;
         let sub_tree = Tree::decode(&sub_raw.payload, oid_kind)?;
         if sub_tree.entries.is_empty() {
-            entries_map.remove(sub_name);
+            if entries_map
+                .get(sub_name)
+                .is_some_and(|(mode, _)| mode.is_tree())
+            {
+                entries_map.remove(sub_name);
+            }
         } else {
             entries_map.insert(sub_name.clone(), (TreeMode::Tree, new_sub_oid));
         }
@@ -384,4 +404,95 @@ fn patch_tree_rec(
         .store_mut()
         .put(format, &RawObject::new(ObjectKind::Tree, payload))?;
     Ok(oid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    fn init_repo(dir: &Path) -> Repository {
+        let git_dir = dir.join(".git");
+        fs::create_dir_all(git_dir.join("objects")).unwrap();
+        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(
+            git_dir.join("config"),
+            b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+        )
+        .unwrap();
+        Repository::open(&git_dir).unwrap()
+    }
+
+    #[test]
+    fn in_memory_workspace_skips_gitlink_without_reading_missing_submodule_object() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_repo(dir.path());
+
+        let blob = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Blob, b"ok\n"),
+            )
+            .unwrap();
+        let sub_oid = Oid::from_hex("8888888888888888888888888888888888888888").unwrap();
+        let tree_payload = Tree::new(vec![
+            TreeEntry {
+                mode: TreeMode::File,
+                name: "readme.md".into(),
+                oid: blob,
+            },
+            TreeEntry {
+                mode: TreeMode::Gitlink,
+                name: "sub".into(),
+                oid: sub_oid,
+            },
+        ])
+        .unwrap()
+        .encode()
+        .unwrap();
+        let tree_oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Tree, tree_payload),
+            )
+            .unwrap();
+        let sig = Signature {
+            name: "Dev".into(),
+            email: "dev@example.com".into(),
+            timestamp: 100,
+            timezone: "+0000".into(),
+        };
+        let commit_oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(
+                    ObjectKind::Commit,
+                    Commit {
+                        tree: tree_oid,
+                        parents: vec![],
+                        author: sig.clone(),
+                        committer: sig,
+                        gpgsig: None,
+                        message: "with gitlink\n".into(),
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+
+        let ws = InMemoryWorkspace::spawn(&repo, "agent-1", commit_oid).unwrap();
+        assert_eq!(
+            ws.read_file(&repo, "readme.md").unwrap(),
+            Some(b"ok\n".to_vec())
+        );
+        // Must return Ok(None) without calling repo.get_object on missing submodule OID.
+        assert_eq!(ws.read_file(&repo, "sub").unwrap(), None);
+    }
 }

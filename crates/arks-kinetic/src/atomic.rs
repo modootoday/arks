@@ -79,29 +79,54 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], do_sync: bool) -> Result<(), Ki
     }
 
     match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            if do_sync {
+                sync_parent_dir(path);
+            }
+            Ok(())
+        }
         Err(first_err) => {
+            #[cfg(windows)]
+            let mut last_err = first_err;
+            #[cfg(not(windows))]
+            let last_err = first_err;
             #[cfg(windows)]
             {
                 // On Windows NTFS, replacing an existing file under multi-thread
                 // contention can hit ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32).
+                // Never unlink `path` first (that creates a non-atomic visibility gap);
+                // retry `fs::rename(&tmp, path)` directly with backoff.
                 for attempt in 0..16u64 {
-                    let _ = fs::remove_file(path);
-                    if fs::rename(&tmp, path).is_ok() {
-                        return Ok(());
-                    }
                     std::thread::sleep(std::time::Duration::from_millis(1 + (attempt % 5)));
+                    match fs::rename(&tmp, path) {
+                        Ok(()) => return Ok(()),
+                        Err(err) => last_err = err,
+                    }
                 }
             }
             let _ = fs::remove_file(&tmp);
             Err(KineticError::Io(format!(
-                "atomic rename {} -> {}: {first_err}",
+                "atomic rename {} -> {}: {last_err}",
                 tmp.display(),
                 path.display()
             )))
         }
     }
 }
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) {}
 
 /// Write content-addressed `bytes` under `dir/<id>.<ext>` idempotently.
 ///
@@ -153,6 +178,7 @@ pub fn write_content_addressed(
             path.display()
         )));
     }
+    sync_parent_dir(&path);
     Ok(())
 }
 
@@ -160,15 +186,15 @@ pub fn write_content_addressed(
 ///
 /// On Windows NTFS, concurrent unlinks of the same file can transiently return
 /// `ERROR_ACCESS_DENIED` (5, `STATUS_DELETE_PENDING`) or `ERROR_SHARING_VIOLATION` (32);
-/// retry briefly so lock-free multi-writer head pruning converges cleanly.
+/// retry briefly and propagate any persistent non-`NotFound` error.
 pub fn remove_file_if_exists(path: &Path) -> Result<(), KineticError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         #[cfg(windows)]
-        Err(err)
-            if err.kind() == std::io::ErrorKind::PermissionDenied
-                || matches!(err.raw_os_error(), Some(5) | Some(32)) =>
+        Err(mut last_err)
+            if last_err.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(last_err.raw_os_error(), Some(5) | Some(32)) =>
         {
             for attempt in 0..20u64 {
                 std::thread::sleep(std::time::Duration::from_millis(1 + (attempt % 5)));
@@ -179,6 +205,7 @@ pub fn remove_file_if_exists(path: &Path) -> Result<(), KineticError> {
                         if e.kind() == std::io::ErrorKind::PermissionDenied
                             || matches!(e.raw_os_error(), Some(5) | Some(32)) =>
                     {
+                        last_err = e;
                         continue;
                     }
                     Err(e) => {
@@ -186,13 +213,47 @@ pub fn remove_file_if_exists(path: &Path) -> Result<(), KineticError> {
                     }
                 }
             }
-            // If another concurrent writer already placed the file in STATUS_DELETE_PENDING
-            // or removed it, treat concurrent unlink convergence as non-fatal.
-            Ok(())
+            Err(KineticError::Io(format!(
+                "remove {}: {last_err}",
+                path.display()
+            )))
         }
         Err(err) => Err(KineticError::Io(format!(
             "remove {}: {err}",
             path.display()
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn write_atomic_overwrites_cleanly_and_leaves_no_tmp() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("state.json");
+        write_atomic(&target, b"v1").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"v1");
+        write_atomic(&target, b"v2").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"v2");
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn remove_file_if_exists_ignores_missing_and_propagates_non_not_found() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("absent.json");
+        assert!(remove_file_if_exists(&missing).is_ok());
+
+        let subdir = dir.path().join("not-a-file");
+        fs::create_dir(&subdir).unwrap();
+        assert!(remove_file_if_exists(&subdir).is_err());
     }
 }
