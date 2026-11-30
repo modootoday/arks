@@ -932,13 +932,44 @@ mod tests {
 
         let srv = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut req = Vec::new();
             let mut buf = [0u8; 2048];
-            let _ = stream.read(&mut buf);
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        req.extend_from_slice(&buf[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdrs = String::from_utf8_lossy(&req[..pos]);
+                                for line in hdrs.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if req.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             let lock_file_absent = !lock_path_bg.exists();
             let acquired_in_webhook =
                 crate::ref_gate::acquire_repo_ref_lock(&common_dir_bg).is_ok();
             let _ = stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
             (lock_file_absent, acquired_in_webhook)
         });
 
