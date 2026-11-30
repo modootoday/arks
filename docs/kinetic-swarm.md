@@ -18,6 +18,8 @@ Kinetic Mode's **`K-Agent`** layer provides deterministic, auditable revision pr
 
 ## Deterministic revision substrate vs agent frameworks
 
+![arks v2.0 Autonomous Multi-Agent Swarm Pipeline](../assets/diagrams/kinetic-swarm-pipeline.svg)
+
 `arks` is **not** an LLM orchestrator or prompt framework. Instead, it gives any orchestrator or cloud coding agent four atomic building blocks on top of standard `.git`:
 
 1. **Speculative ephemeral sandboxes (`arks sandbox`)** — Fork isolated candidate environments in milliseconds (`--in-memory` or `--cow`), test candidates independently, and promote only verified winners.

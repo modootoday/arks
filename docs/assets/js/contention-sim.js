@@ -9,14 +9,30 @@
   var state = {
     sessions: 12,
     workload: "commit",
+    mode: "kinetic",
     playing: !reducedMotion,
     tick: 0
   };
 
   var WORKLOAD_META = {
-    commit: { label: "Concurrent commits", gitSerial: 0.78, arksParallel: 0.22 },
-    worktree: { label: "Worktree add / switch", gitSerial: 0.72, arksParallel: 0.20 },
-    "ref-update": { label: "Ref updates / pushes", gitSerial: 0.84, arksParallel: 0.18 }
+    commit: { label: "Concurrent commits", gitSerial: 0.78, arksV1: 0.22, arksV2: 0.12 },
+    worktree: { label: "Worktree / workspace spawn", gitSerial: 0.72, arksV1: 0.20, arksV2: 0.10 },
+    "ref-update": { label: "Ref updates / push --onto", gitSerial: 0.84, arksV1: 0.18, arksV2: 0.11 }
+  };
+
+  var MODE_META = {
+    classic: {
+      btn: "arks v1 (leases)",
+      title: "arks v1 — leases + batch-apply + ref-shard",
+      sub: "Same filesystem .git · coordinated worktrees",
+      legend: "■ Coordinated lease + batch commit"
+    },
+    kinetic: {
+      btn: "arks v2 Kinetic",
+      title: "arks v2 Kinetic — in-memory WS + push --onto",
+      sub: "0 B disk checkout · lock-free K-Journal · 0 rejects",
+      legend: "■ In-memory sandbox + atomic push --onto"
+    }
   };
 
   function el(tag, cls, text) {
@@ -32,6 +48,26 @@
   mount.appendChild(header);
 
   var controls = el("div", "arks-widget-controls");
+
+  var modeGroup = el("div", "arks-widget-group");
+  modeGroup.setAttribute("role", "group");
+  modeGroup.setAttribute("aria-label", "arks concurrency mode");
+  ["classic", "kinetic"].forEach(function (m) {
+    var active = state.mode === m;
+    var b = el("button", "arks-btn" + (active ? " is-active" : ""), MODE_META[m].btn);
+    b.type = "button";
+    b.dataset.mode = m;
+    b.setAttribute("aria-pressed", String(active));
+    b.addEventListener("click", function () {
+      state.mode = m;
+      state.tick = 0;
+      updateButtons(modeGroup, "mode", m);
+      syncA11y();
+      draw();
+    });
+    modeGroup.appendChild(b);
+  });
+  controls.appendChild(modeGroup);
 
   var sessionGroup = el("div", "arks-widget-group");
   sessionGroup.setAttribute("role", "group");
@@ -108,20 +144,25 @@
 
   function syncA11y() {
     var meta = WORKLOAD_META[state.workload];
+    var mm = MODE_META[state.mode];
     var summary =
       state.sessions +
       " sessions (" +
       meta.label +
-      "): stock Git serializes on .git/index.lock while arks coordinates leases and ref-shards (" +
+      "): stock Git serializes on .git/index.lock while " +
+      mm.title +
+      " runs in parallel (" +
       (state.playing ? "playing" : "paused") +
       ").";
     canvas.setAttribute("aria-label", summary);
     liveNote.textContent =
       "Conceptual illustration (" +
+      mm.btn +
+      " · " +
       state.sessions +
       " sessions · " +
       meta.label +
-      ") — not a synthetic benchmark. See Performance and the Docker clean-room receipts above for measured numbers.";
+      ") — not a synthetic benchmark. See Performance, Stress & resilience, and Kinetic Mode for measured Docker clean-room receipts.";
   }
 
   function updateButtons(group, key, val) {
@@ -159,22 +200,26 @@
     var muted = dark ? "#8b949e" : "#59636e";
     var stall = dark ? "#f85149" : "#cf222e";
     var work = dark ? "#58a6ff" : "#0969da";
-    var ok = dark ? "#3fb950" : "#1a7f37";
+    var ok = state.mode === "kinetic"
+      ? (dark ? "#d2a8ff" : "#8250df")
+      : (dark ? "#3fb950" : "#1a7f37");
     var trackBg = dark ? "#161b22" : "#f6f8fa";
 
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 
     var meta = WORKLOAD_META[state.workload];
+    var mm = MODE_META[state.mode];
     var lanes = Math.min(stacked ? 6 : 8, state.sessions);
     var padX = 14;
     var progress = (state.tick % 180) / 180;
+    var arksDur = state.mode === "kinetic" ? meta.arksV2 + 0.08 : meta.arksV1 + 0.14;
+    var stagger = state.mode === "kinetic" ? 0.02 : 0.06;
 
     if (stacked) {
       var barW = w - padX * 2;
       var secH = Math.floor((h - 24) / 2);
 
-      // Top panel: Stock Git
       ctx.font = "600 12px -apple-system, BlinkMacSystemFont, sans-serif";
       ctx.fillStyle = fg;
       ctx.fillText("Stock Git — .git/index.lock serialization", padX, 20);
@@ -208,14 +253,13 @@
       ctx.fillStyle = work;
       ctx.fillText("■ Serialized write", padX + 128, secH - 4);
 
-      // Bottom panel: arks
       var base2 = secH + 14;
       ctx.font = "600 12px -apple-system, BlinkMacSystemFont, sans-serif";
       ctx.fillStyle = fg;
-      ctx.fillText("arks — leases + batch-apply + ref-shard", padX, base2 + 14);
+      ctx.fillText(mm.title, padX, base2 + 14);
       ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.fillStyle = muted;
-      ctx.fillText("Same filesystem .git · coordinated writes", padX, base2 + 30);
+      ctx.fillText(mm.sub, padX, base2 + 30);
 
       var topY2 = base2 + 40;
       var rowH2 = Math.floor((secH - 64) / lanes);
@@ -224,8 +268,7 @@
         var bh2 = Math.max(7, rowH2 - 5);
         ctx.fillStyle = trackBg;
         ctx.fillRect(padX, y2, barW, bh2);
-        var arksStart = (j % 2) * 0.06;
-        var arksDur = meta.arksParallel + 0.14;
+        var arksStart = (j % 2) * stagger;
         if (progress > arksStart) {
           var doneW = Math.min(progress - arksStart, arksDur);
           ctx.fillStyle = ok;
@@ -234,7 +277,7 @@
       }
       ctx.font = "11px -apple-system, BlinkMacSystemFont, sans-serif";
       ctx.fillStyle = ok;
-      ctx.fillText("■ Coordinated lease + batch commit", padX, h - 10);
+      ctx.fillText(mm.legend, padX, h - 10);
       return;
     }
 
@@ -244,12 +287,12 @@
     ctx.font = "600 13px -apple-system, BlinkMacSystemFont, sans-serif";
     ctx.fillStyle = fg;
     ctx.fillText("Stock Git — .git/index.lock serialization", padX, 24);
-    ctx.fillText("arks — leases + batch-apply + ref-shard", split + padX, 24);
+    ctx.fillText(mm.title, split + padX, 24);
 
     ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.fillStyle = muted;
     ctx.fillText(state.sessions + " sessions · " + meta.label, padX, 42);
-    ctx.fillText("Same filesystem .git · coordinated writes", split + padX, 42);
+    ctx.fillText(mm.sub, split + padX, 42);
 
     var topY = 58;
     var rowH = Math.floor((h - topY - 26) / lanes);
@@ -275,10 +318,9 @@
 
       ctx.fillStyle = trackBg;
       ctx.fillRect(split + padX, y, colW, barH);
-      var aStart = (k % 2) * 0.06;
-      var aDur = meta.arksParallel + 0.14;
+      var aStart = (k % 2) * stagger;
       if (progress > aStart) {
-        var dW = Math.min(progress - aStart, aDur);
+        var dW = Math.min(progress - aStart, arksDur);
         ctx.fillStyle = ok;
         ctx.fillRect(split + padX + colW * aStart, y, colW * dW, barH);
       }
@@ -291,7 +333,7 @@
     ctx.fillStyle = work;
     ctx.fillText("■ Serialized write", padX + 125, legY);
     ctx.fillStyle = ok;
-    ctx.fillText("■ Coordinated lease + batch commit", split + padX, legY);
+    ctx.fillText(mm.legend, split + padX, legY);
   }
 
   function loop() {

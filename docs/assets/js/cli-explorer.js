@@ -17,7 +17,7 @@
 
   var header = el("div", "arks-widget-header");
   header.appendChild(el("h3", "arks-widget-title", "Interactive CLI Personality Router"));
-  header.appendChild(el("span", "arks-widget-badge", "Single binary: arks · 185/185 Verified"));
+  header.appendChild(el("span", "arks-widget-badge", "Single binary: arks · 185/185 Git + 22 Kinetic"));
   mount.appendChild(header);
 
   var controls = el("div", "arks-widget-controls");
@@ -45,6 +45,7 @@
   [
     ["all", "All"],
     ["git", "Git"],
+    ["kinetic", "Kinetic (v2.0)"],
     ["storage", "Storage/LFS"],
     ["forge", "Forge"],
     ["ops", "Serve/Ops"],
@@ -71,7 +72,7 @@
 
   var input = el("input", "arks-explorer-input");
   input.type = "search";
-  input.placeholder = "Filter commands (e.g. bisect skip, refs migrate, lfs track, pr merge, lease --json, codespace)";
+  input.placeholder = "Filter commands (e.g. sl --live, absorb, ws spawn, push --onto, sandbox fork, bisect skip, pr merge)";
   input.setAttribute("aria-label", "Filter arks command");
   input.addEventListener("input", function () {
     state.query = input.value.trim().toLowerCase();
