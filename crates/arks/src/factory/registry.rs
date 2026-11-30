@@ -245,6 +245,31 @@ impl CommandRegistry {
         args: &[String],
         opts: &GlobalOptions,
     ) -> ExitCode {
+        struct AtOpResetGuard;
+        impl Drop for AtOpResetGuard {
+            fn drop(&mut self) {
+                crate::cmd::kinetic::set_at_op_override(None);
+            }
+        }
+        crate::cmd::kinetic::set_at_op_override(opts.at_op.clone());
+        let _at_op_guard = AtOpResetGuard;
+
+        if let Some(ref at_op) = opts.at_op {
+            let is_flag_ext = self.find_flag_extension(personality, cmd, args).is_some();
+            if matches!(cmd, "log" | "show" | "diff" | "status")
+                && !is_flag_ext
+                && !wants_help_flag(args, false)
+            {
+                return crate::factory::core::cli_result_to_exit(
+                    crate::cmd::kinetic::dispatch_at_op_classic(cmd, args, at_op),
+                );
+            }
+            if !is_read_only_at_op_invocation(cmd, args) {
+                eprintln!("error: `--at-op` is read-only and cannot be used with `{cmd}`");
+                return ExitCodePolicy::from_class(ExitClass::StubOrUsage);
+            }
+        }
+
         let ctx = CommandContext {
             personality,
             invoked_as: cmd,
@@ -279,6 +304,30 @@ impl CommandRegistry {
 
         eprintln!("error: unknown command `{cmd}`");
         ExitCodePolicy::from_class(ExitClass::StubOrUsage)
+    }
+}
+
+fn is_read_only_at_op_invocation(cmd: &str, args: &[String]) -> bool {
+    if wants_help_flag(args, false) {
+        return true;
+    }
+    let first_sub = args.first().map(String::as_str);
+    match cmd {
+        "sl" => !args.iter().any(|a| a == "--snapshot"),
+        "revset" | "help" | "version" | "log" | "show" | "diff" | "status" => true,
+        "conflict" => matches!(first_sub, None | Some("list" | "inspect" | "help")),
+        "op" => matches!(first_sub, None | Some("log" | "help")),
+        "kinetic" => match first_sub {
+            None | Some("status" | "help" | "revset") => true,
+            Some("sl") => !args.iter().any(|a| a == "--snapshot"),
+            Some("conflict") => matches!(
+                args.get(1).map(String::as_str),
+                None | Some("list" | "inspect" | "help")
+            ),
+            Some("op") => matches!(args.get(1).map(String::as_str), None | Some("log" | "help")),
+            _ => false,
+        },
+        _ => false,
     }
 }
 

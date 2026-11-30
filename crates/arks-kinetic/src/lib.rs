@@ -59,9 +59,10 @@ pub use envelope::{
 };
 pub use error::KineticError;
 pub use format::{
-    KINETIC_FORMAT_MARKER, attestations_dir, conflicts_dir, dag_dir, ensure_kinetic_layout,
-    format_path, is_kinetic_enabled, journal_dir, journal_heads_dir, journal_ops_dir,
-    journal_views_dir, kinetic_root, kmeta_dir, workspaces_dir,
+    KINETIC_FORMAT_DISABLED_MARKER, KINETIC_FORMAT_MARKER, attestations_dir, conflicts_dir,
+    dag_dir, disable_kinetic_marker, ensure_kinetic_layout, format_path, is_kinetic_enabled,
+    journal_dir, journal_heads_dir, journal_ops_dir, journal_views_dir, kinetic_root, kmeta_dir,
+    purge_kinetic_sidecar, workspaces_dir,
 };
 pub use journal::{
     GcJournalReport, Operation, OperationJournal, RefState, RepoView, UndoPreview, WorkspaceView,
@@ -74,4 +75,7 @@ pub use snapshot::{
     DEFAULT_MAX_AUTO_TRACK_BYTES, OversizedFile, SecretFinding, SecretGuardMode, SnapshotPolicy,
     SnapshotReport, detect_secret, snapshot_working_copy,
 };
-pub use store::{ExternalReconcileReport, KEEP_REF_PREFIX, KineticCommitSpec, KineticStore};
+pub use store::{
+    ExternalReconcileReport, KEEP_REF_PREFIX, KineticCommitSpec, KineticStore,
+    list_remote_head_refs, resolve_symbolic_ref_target,
+};

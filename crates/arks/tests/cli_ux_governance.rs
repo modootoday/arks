@@ -169,8 +169,10 @@ fn u1_top_help_kinetic_help_and_all_subcommand_help_never_fallback_to_git_manpag
     let help_cases: &[&[&str]] = &[
         &["kinetic", "--help"],
         &["kinetic", "enable", "--help"],
+        &["kinetic", "disable", "--help"],
         &["kinetic", "status", "--help"],
         &["kinetic", "gc-journal", "--help"],
+        &["maintenance", "gc-journal", "--help"],
         &["sl", "--help"],
         &["draft", "--help"],
         &["next", "--help"],
@@ -190,6 +192,7 @@ fn u1_top_help_kinetic_help_and_all_subcommand_help_never_fallback_to_git_manpag
         &["conflict", "--help"],
         &["conflict", "list", "--help"],
         &["conflict", "inspect", "--help"],
+        &["conflict", "resolve", "--help"],
         &["revset", "--help"],
         &["stack", "--help"],
         &["stack", "submit", "--help"],
@@ -784,6 +787,7 @@ fn u4_od1_readonly_kinetic_queries_never_mutate_classic_repo() {
         &["conflict", "list", "--json"],
         &["conflict", "inspect", "--json"],
         &["op", "log", "--json"],
+        &["sandbox", "list", "--json"],
         &["doctor", "--json"],
     ];
     for q in queries {

@@ -2,8 +2,8 @@
 //! using the `K-Merge` algebraic conflict lattice while preserving `ChangeUid`.
 
 use crate::cmd::kinetic::{
-    current_wc_oid, default_actor, default_signature, default_workspace_id, load_view_and_dag,
-    materialize_commit_to_worktree, open_kinetic_and_sync, set_workspace_head, wants_help_flag,
+    colocated, default_actor, default_signature, load_view_and_dag, materialize_commit_to_worktree,
+    open_kinetic_and_sync, set_workspace_head, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::{
@@ -21,12 +21,15 @@ pub fn cmd_converge(args: &[String]) -> CliResult<()> {
         );
         return Ok(());
     }
+    colocated::preflight_mutation("converge")?;
+
     let json_out = args.iter().any(|a| a == "--json");
     let target_uid_arg = args.iter().find(|a| !a.starts_with('-')).cloned();
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
-    let prev_wc = current_wc_oid(&view);
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let prev_wc = colocated::current_wc_oid_for_repo(&repo, &view);
 
     let divergent: Vec<(String, Vec<String>)> = view
         .divergent_changes()
@@ -66,6 +69,10 @@ pub fn cmd_converge(args: &[String]) -> CliResult<()> {
     for h in &oids_hex {
         oids.push(Oid::from_hex(h)?);
     }
+    let head_branch = oids
+        .iter()
+        .find_map(|o| colocated::checked_out_branch_if_at(&repo, o));
+
     let first_c = Commit::decode(&repo.get_object(&oids[0])?.payload)?;
     let first_env = kstore
         .get_or_synth_envelope(&repo, &oids[0])
@@ -105,6 +112,7 @@ pub fn cmd_converge(args: &[String]) -> CliResult<()> {
 
     let actor = default_actor();
     let sig = default_signature(&repo);
+    let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
     let mut preds = first_env.predecessors.clone();
     for h in &oids_hex {
         preds.push(MutationEdge {
@@ -115,27 +123,34 @@ pub fn cmd_converge(args: &[String]) -> CliResult<()> {
         });
     }
 
-    let (merged_oid, merged_env) = kstore
-        .create_kinetic_commit(
-            &mut repo,
-            KineticCommitSpec {
-                tree_oid: outcome.git_tree_oid,
-                parents: first_c.parents,
-                author: first_c.author,
-                committer: sig,
-                message: first_c.message,
-                change_uid: first_env.change_uid,
-                predecessors: preds,
-                conflict_manifest: outcome.conflict_manifest.clone(),
-                provenance: first_env.provenance,
-                visibility: Visibility::Draft,
-                emit_change_id_trailer: true,
-            },
-        )
-        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let first_had_gpgsig = first_c.gpgsig.is_some();
+    let (merged_oid, merged_env) = colocated::create_kinetic_commit_honoring_gpgsign(
+        &mut repo,
+        &kstore,
+        KineticCommitSpec {
+            tree_oid: outcome.git_tree_oid,
+            parents: first_c.parents,
+            author: first_c.author,
+            committer: sig,
+            message: first_c.message,
+            change_uid: first_env.change_uid,
+            predecessors: preds,
+            conflict_manifest: outcome.conflict_manifest.clone(),
+            provenance: first_env.provenance,
+            visibility: Visibility::Draft,
+            emit_change_id_trailer: emit_trailer,
+        },
+        Some((&oids[0], first_had_gpgsig)),
+    )?;
     kstore
         .pin_gc_keep_ref(&mut repo, &merged_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    let rewrites: Vec<(Oid, Oid)> = oids.iter().map(|&o| (o, merged_oid)).collect();
+    colocated::update_local_branches_pointing_at(&mut repo, &mut view, &rewrites)?;
+    materialize_commit_to_worktree(&repo, &merged_oid, prev_wc.as_ref())?;
+    colocated::sync_colocated_head_and_index(&mut repo, &merged_oid, head_branch.as_deref())?;
+    colocated::record_colocated_head_in_view(&repo, &mut view);
 
     view.change_index
         .insert(uid_str.clone(), vec![merged_oid.to_hex()]);
@@ -145,7 +160,7 @@ pub fn cmd_converge(args: &[String]) -> CliResult<()> {
     view.visible_heads.insert(merged_oid.to_hex());
     set_workspace_head(
         &mut view,
-        default_workspace_id(),
+        &ws_id,
         &merged_oid,
         Some(merged_env.change_uid.to_base32()),
     );
@@ -156,7 +171,7 @@ pub fn cmd_converge(args: &[String]) -> CliResult<()> {
             heads,
             &view,
             &actor,
-            default_workspace_id(),
+            &ws_id,
             vec!["arks".into(), "converge".into()],
             format!(
                 "converge {} divergent copies of k-{}",
@@ -166,7 +181,6 @@ pub fn cmd_converge(args: &[String]) -> CliResult<()> {
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
-    materialize_commit_to_worktree(&repo, &merged_oid, prev_wc.as_ref())?;
     let conflicts = outcome
         .conflict_manifest
         .as_ref()

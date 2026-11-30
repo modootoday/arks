@@ -4,7 +4,7 @@
 //!
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §3–§5.
 
-use crate::atomic::{now_ms, sha256_hex, write_content_addressed};
+use crate::atomic::{now_ms, remove_file_if_exists, sha256_hex, write_content_addressed};
 use crate::conflict::{
     AlgebraicMergeOutcome, ConflictExpr, ConflictManifest, SameChangePolicy, merge_trees_algebraic,
 };
@@ -13,20 +13,24 @@ use crate::envelope::{
     extract_change_id_trailer, upsert_change_id_trailer,
 };
 use crate::error::KineticError;
-use crate::format::{conflicts_dir, ensure_kinetic_layout, kmeta_dir};
-use crate::journal::{Operation, OperationJournal, RefState};
+use crate::format::{conflicts_dir, ensure_kinetic_layout, is_kinetic_enabled, kmeta_dir};
+use crate::journal::{GcJournalReport, Operation, OperationJournal, RefState, WorkspaceView};
 use crate::resolvers::ResolverRegistry;
 use arks_object::{Commit, ObjectKind, RawObject, Signature};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Prefix for hidden GC keep-refs protecting conflict-input trees/commits.
 pub const KEEP_REF_PREFIX: &str = "refs/arks/v2/keep/";
+
+const GC_PIN_AUTHOR_NAME: &str = "arks-gc-pin";
+const GC_PIN_AUTHOR_EMAIL: &str = "gc@example.invalid";
+const GC_PIN_MESSAGE_PREFIX: &str = "arks-kinetic-gc-pin: tree ";
 
 /// Input options when writing a Kinetic commit onto the Dual-Plane repository.
 #[derive(Debug, Clone)]
@@ -72,6 +76,22 @@ impl KineticStore {
         })
     }
 
+    /// Open an existing Kinetic Sidecar Plane strictly read-only.
+    ///
+    /// Returns `Ok(None)` without writing or creating any directory on disk when
+    /// Kinetic Mode is disabled or uninitialized.
+    pub fn open_readonly(common_dir: impl AsRef<Path>) -> Result<Option<Self>, KineticError> {
+        let common_dir = common_dir.as_ref().to_path_buf();
+        if !is_kinetic_enabled(&common_dir) {
+            return Ok(None);
+        }
+        let journal = OperationJournal::open_readonly(&common_dir)?;
+        Ok(Some(Self {
+            common_dir,
+            journal,
+        }))
+    }
+
     pub fn common_dir(&self) -> &Path {
         &self.common_dir
     }
@@ -99,6 +119,15 @@ impl KineticStore {
         }
         let bytes = fs::read(&path)?;
         Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    /// Return `true` only when `oid` has an explicit persisted `kmeta` envelope
+    /// marked `Visibility::Draft`.
+    pub fn is_explicit_draft(&self, oid: &Oid) -> bool {
+        self.get_envelope(oid)
+            .ok()
+            .flatten()
+            .is_some_and(|e| e.visibility == Visibility::Draft)
     }
 
     /// Load `KineticEnvelope` from `kmeta/`, or deterministically synthesize one
@@ -176,11 +205,197 @@ impl KineticStore {
     }
 
     /// Write a hidden GC keep-ref (`refs/arks/v2/keep/<oid>`) so `git gc` never
-    /// prunes commits/trees referenced by Kinetic conflict manifests or op-logs.
+    /// prunes commits referenced by Kinetic conflict manifests or op-logs.
     pub fn pin_gc_keep_ref(&self, repo: &mut Repository, oid: &Oid) -> Result<(), KineticError> {
         let refname = format!("{KEEP_REF_PREFIX}{}", oid.to_hex());
         repo.refs_mut().update(&refname, oid, None)?;
         Ok(())
+    }
+
+    /// Wrap a raw `tree_oid` in a deterministic synthetic commit object and pin that commit
+    /// at `refs/arks/v2/keep/<pin_commit_oid>` so no Git ref ever points directly to a raw tree.
+    pub fn pin_gc_tree(&self, repo: &mut Repository, tree_oid: &Oid) -> Result<Oid, KineticError> {
+        let sig = Signature {
+            name: GC_PIN_AUTHOR_NAME.to_string(),
+            email: GC_PIN_AUTHOR_EMAIL.to_string(),
+            timestamp: 0,
+            timezone: "+0000".to_string(),
+        };
+        let commit = Commit {
+            tree: *tree_oid,
+            parents: Vec::new(),
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: format!("{GC_PIN_MESSAGE_PREFIX}{}\n", tree_oid.to_hex()),
+        };
+        let payload = commit.encode()?;
+        let format = repo.object_format();
+        let pin_commit_oid = repo
+            .store_mut()
+            .put(format, &RawObject::new(ObjectKind::Commit, payload))?;
+        self.pin_gc_keep_ref(repo, &pin_commit_oid)?;
+        Ok(pin_commit_oid)
+    }
+
+    /// Delete all `refs/arks/v2/keep/*` GC keep-refs and return the count deleted.
+    pub fn unpin_all_keep_refs(&self, repo: &mut Repository) -> Result<usize, KineticError> {
+        let keep_refs = repo.refs().list_refs(KEEP_REF_PREFIX)?;
+        let mut deleted = 0usize;
+        for (name, _) in keep_refs {
+            repo.refs_mut().delete(&name, None)?;
+            deleted += 1;
+        }
+        Ok(deleted)
+    }
+
+    /// Prune unreachable `kmeta/*.json`, `conflicts/*.json` (not referenced by any surviving
+    /// `kmeta`), and obsolete `refs/arks/v2/keep/*` (keeping refs targeting live commits OR
+    /// synthetic gc-pin commits whose tree is referenced by a surviving conflict manifest).
+    ///
+    /// Returns `(pruned_kmeta, pruned_conflicts, pruned_keep_refs)`.
+    pub fn prune_unreferenced_sidecars(
+        &self,
+        repo: &mut Repository,
+        live_commit_oids: &BTreeSet<String>,
+    ) -> Result<(usize, usize, usize), KineticError> {
+        let mut pruned_kmeta = 0usize;
+        let mut live_conflicts: BTreeSet<String> = BTreeSet::new();
+
+        let kdir = kmeta_dir(&self.common_dir);
+        if kdir.is_dir() {
+            for entry in fs::read_dir(&kdir)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || name.ends_with(".tmp") {
+                    continue;
+                }
+                let Some(stem) = name.strip_suffix(".json") else {
+                    continue;
+                };
+                if !live_commit_oids.contains(stem) {
+                    remove_file_if_exists(&entry.path())?;
+                    pruned_kmeta += 1;
+                } else if let Ok(bytes) = fs::read(entry.path()) {
+                    if let Ok(env) = serde_json::from_slice::<KineticEnvelope>(&bytes) {
+                        if let Some(cid) = env.conflict_ref {
+                            live_conflicts.insert(cid);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut pruned_conflicts = 0usize;
+        let mut live_conflict_trees: BTreeSet<String> = BTreeSet::new();
+        let cdir = conflicts_dir(&self.common_dir);
+        if cdir.is_dir() {
+            for entry in fs::read_dir(&cdir)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || name.ends_with(".tmp") {
+                    continue;
+                }
+                let Some(stem) = name.strip_suffix(".json") else {
+                    continue;
+                };
+                if !live_conflicts.contains(stem) {
+                    remove_file_if_exists(&entry.path())?;
+                    pruned_conflicts += 1;
+                } else if let Ok(bytes) = fs::read(entry.path()) {
+                    if let Ok(manifest) = serde_json::from_slice::<ConflictManifest>(&bytes) {
+                        for hex in manifest
+                            .root_tree_expr
+                            .adds
+                            .iter()
+                            .chain(manifest.root_tree_expr.removes.iter())
+                            .flatten()
+                        {
+                            live_conflict_trees.insert(hex.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut pruned_keep_refs = 0usize;
+        let keep_refs = repo.refs().list_refs(KEEP_REF_PREFIX)?;
+        for (refname, target_oid) in keep_refs {
+            let target_hex = target_oid.to_hex();
+            if live_commit_oids.contains(&target_hex) {
+                continue;
+            }
+            let keep_for_conflict_tree = if let Ok(raw) = repo.get_object(&target_oid) {
+                match raw.kind {
+                    ObjectKind::Commit => Commit::decode(&raw.payload).ok().is_some_and(|c| {
+                        c.author.name == GC_PIN_AUTHOR_NAME
+                            && c.message.starts_with(GC_PIN_MESSAGE_PREFIX)
+                            && live_conflict_trees.contains(&c.tree.to_hex())
+                    }),
+                    ObjectKind::Tree => live_conflict_trees.contains(&target_hex),
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if !keep_for_conflict_tree {
+                repo.refs_mut().delete(&refname, None)?;
+                pruned_keep_refs += 1;
+            }
+        }
+
+        Ok((pruned_kmeta, pruned_conflicts, pruned_keep_refs))
+    }
+
+    /// Run bounded journal compaction and prune all unreferenced Kinetic sidecars
+    /// (`kmeta/*.json`, `conflicts/*.json`, and obsolete `refs/arks/v2/keep/*`).
+    pub fn gc_and_prune_all(
+        &self,
+        repo: &mut Repository,
+        retain_count: usize,
+    ) -> Result<(GcJournalReport, usize, usize, usize), KineticError> {
+        let gc_report = self.journal.gc_journal(retain_count)?;
+        let mut live = self.journal.collect_retained_commit_oids()?;
+
+        if let Ok(head_oid) = repo.head_oid() {
+            if let Some(peeled) = peel_to_commit_oid(repo, &head_oid) {
+                live.insert(peeled.to_hex());
+            } else {
+                live.insert(head_oid.to_hex());
+            }
+        }
+        for prefix in ["refs/heads/", "refs/tags/", "refs/remotes/"] {
+            for (_, oid) in repo.refs().list_refs(prefix)? {
+                if let Some(peeled) = peel_to_commit_oid(repo, &oid) {
+                    live.insert(peeled.to_hex());
+                }
+            }
+        }
+
+        // Expand active commit parent ancestry so live branch history keeps its kmeta/conflicts
+        // while abandoned predecessors/deleted branches are pruned.
+        let mut queue: VecDeque<Oid> = live
+            .iter()
+            .filter_map(|hex| Oid::from_hex(hex).ok())
+            .collect();
+        while let Some(oid) = queue.pop_front() {
+            if let Ok(raw) = repo.get_object(&oid) {
+                if raw.kind == ObjectKind::Commit {
+                    if let Ok(commit) = Commit::decode(&raw.payload) {
+                        for parent in commit.parents {
+                            let hex = parent.to_hex();
+                            if live.insert(hex) {
+                                queue.push_back(parent);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let (pruned_kmeta, pruned_conflicts, pruned_keep_refs) =
+            self.prune_unreferenced_sidecars(repo, &live)?;
+        Ok((gc_report, pruned_kmeta, pruned_conflicts, pruned_keep_refs))
     }
 
     /// Create a Canonical Git commit + matching `KineticEnvelope` (+ optional conflict manifest).
@@ -188,6 +403,17 @@ impl KineticStore {
         &self,
         repo: &mut Repository,
         spec: KineticCommitSpec,
+    ) -> Result<(Oid, KineticEnvelope), KineticError> {
+        self.create_kinetic_commit_signed(repo, spec, None)
+    }
+
+    /// Create a Canonical Git commit (with optional `gpgsig` armor) + matching `KineticEnvelope`
+    /// (+ optional conflict manifest pinned via deterministic synthetic GC-pin commits).
+    pub fn create_kinetic_commit_signed(
+        &self,
+        repo: &mut Repository,
+        spec: KineticCommitSpec,
+        gpgsig: Option<String>,
     ) -> Result<(Oid, KineticEnvelope), KineticError> {
         let message = if spec.emit_change_id_trailer {
             upsert_change_id_trailer(&spec.message, spec.change_uid)
@@ -200,7 +426,7 @@ impl KineticStore {
             parents: spec.parents,
             author: spec.author,
             committer: spec.committer,
-            gpgsig: None,
+            gpgsig,
             message,
         };
         let payload = commit.encode()?;
@@ -211,8 +437,8 @@ impl KineticStore {
 
         let conflict_ref = match spec.conflict_manifest {
             Some(manifest) if !manifest.is_empty() => {
-                // Pin both the commit and every conflict-input tree OID so `git gc --prune=now`
-                // can never collect algebraic base/side inputs before resolution.
+                // Pin both the commit and every conflict-input tree (wrapped in a synthetic commit)
+                // so `git gc --prune=now` can never collect algebraic base/side inputs before resolution.
                 let cid = self.put_conflict_manifest(&manifest)?;
                 self.pin_gc_keep_ref(repo, &commit_oid)?;
                 for hex in manifest
@@ -223,7 +449,7 @@ impl KineticStore {
                     .flatten()
                 {
                     let tree_oid = Oid::from_hex(hex)?;
-                    self.pin_gc_keep_ref(repo, &tree_oid)?;
+                    self.pin_gc_tree(repo, &tree_oid)?;
                 }
                 Some(cid)
             }
@@ -246,8 +472,9 @@ impl KineticStore {
     ///
     /// Computes `tree(new_base) + (tree(commit) - tree(old_base))` in the algebraic
     /// conflict lattice — ALWAYS succeeds even if any input or result has conflicts,
-    /// cancels duplicate terms (`D + ((C + (B - A)) - C) == D + (B - A)`), and preserves
-    /// `ChangeUid` + lineage edge!
+    /// cancels duplicate terms (`D + ((C + (B - A)) - C) == D + (B - A)`), preserves
+    /// secondary parents on multi-parent merge commits, pins both old and new commits
+    /// for GC safety, and preserves `ChangeUid` + lineage edge!
     #[allow(clippy::too_many_arguments)]
     pub fn rebase_commit_algebraic(
         &self,
@@ -274,6 +501,34 @@ impl KineticStore {
         let outcome =
             merge_trees_algebraic(repo.store_mut(), format, &merged_expr, policy, resolvers)?;
 
+        let new_parents = if orig_commit.parents.len() > 1 {
+            let mut replaced = false;
+            let mut parents: Vec<Oid> = orig_commit
+                .parents
+                .iter()
+                .map(|&p| {
+                    if !replaced && p == *old_base_oid {
+                        replaced = true;
+                        *new_base_oid
+                    } else {
+                        p
+                    }
+                })
+                .collect();
+            if !replaced {
+                parents[0] = *new_base_oid;
+            }
+            let mut deduped = Vec::with_capacity(parents.len());
+            for p in parents {
+                if !deduped.contains(&p) {
+                    deduped.push(p);
+                }
+            }
+            deduped
+        } else {
+            vec![*new_base_oid]
+        };
+
         let mut predecessors = orig_env.predecessors.clone();
         predecessors.push(MutationEdge {
             old_commit_oid: commit_oid.to_hex(),
@@ -286,7 +541,7 @@ impl KineticStore {
             repo,
             KineticCommitSpec {
                 tree_oid: outcome.git_tree_oid,
-                parents: vec![*new_base_oid],
+                parents: new_parents,
                 author: orig_commit.author,
                 committer: orig_commit.committer,
                 message: orig_commit.message,
@@ -298,6 +553,8 @@ impl KineticStore {
                 emit_change_id_trailer: emit_trailer,
             },
         )?;
+        self.pin_gc_keep_ref(repo, commit_oid)?;
+        self.pin_gc_keep_ref(repo, &new_oid)?;
         Ok((new_oid, new_env, outcome))
     }
 
@@ -343,26 +600,39 @@ impl KineticStore {
                 emit_change_id_trailer: emit_trailer,
             },
         )?;
+        self.pin_gc_keep_ref(repo, conflicted_oid)?;
+        self.pin_gc_keep_ref(repo, &resolved_oid)?;
 
         let mut rewritten = vec![(*conflicted_oid, resolved_oid, resolved_env)];
-        let mut prev_old = *conflicted_oid;
-        let mut prev_new = resolved_oid;
+        let mut rewritten_map: std::collections::HashMap<Oid, Oid> =
+            std::collections::HashMap::new();
+        rewritten_map.insert(*conflicted_oid, resolved_oid);
 
         for &desc_oid in descendant_oids {
+            let desc_commit = Commit::decode(&repo.get_object(&desc_oid)?.payload)?;
+            let Some(&old_parent) = desc_commit
+                .parents
+                .iter()
+                .find(|p| rewritten_map.contains_key(p))
+            else {
+                continue;
+            };
+            let Some(&new_parent) = rewritten_map.get(&old_parent) else {
+                continue;
+            };
             let (new_desc_oid, new_desc_env, _) = self.rebase_commit_algebraic(
                 repo,
                 &desc_oid,
-                &prev_old,
-                &prev_new,
+                &old_parent,
+                &new_parent,
                 actor,
                 MutationCause::Restack,
                 policy,
                 resolvers,
                 emit_trailer,
             )?;
+            rewritten_map.insert(desc_oid, new_desc_oid);
             rewritten.push((desc_oid, new_desc_oid, new_desc_env));
-            prev_old = desc_oid;
-            prev_new = new_desc_oid;
         }
         Ok(rewritten)
     }
@@ -407,34 +677,78 @@ impl KineticStore {
         let (live_head_ref, live_head_oid) = snapshot_git_head(repo);
 
         let mut changed_refs = Vec::new();
-        let mut all_names: std::collections::BTreeSet<String> = live_refs.keys().cloned().collect();
+        let mut potentially_unreferenced: BTreeSet<String> = BTreeSet::new();
+        let mut all_names: BTreeSet<String> = live_refs.keys().cloned().collect();
         for existing in view.refs.keys() {
-            if !existing.starts_with(KEEP_REF_PREFIX) {
+            if !is_ignored_reconcile_ref(existing) {
                 all_names.insert(existing.clone());
             }
         }
 
         for name in all_names {
-            let live = live_refs.get(&name).cloned().map(RefState::Resolved);
+            let live_hex = live_refs.get(&name).cloned();
             let tracked = view.refs.get(&name).cloned();
-            if live != tracked {
-                changed_refs.push(name.clone());
-                match live {
-                    Some(state) => {
-                        if let RefState::Resolved(ref oid_hex) = state {
-                            if let Ok(oid) = Oid::from_hex(oid_hex) {
-                                if let Ok(env) = self.get_or_synth_envelope(repo, &oid) {
-                                    view.record_change_commit(
-                                        &env.change_uid.to_base32(),
-                                        oid_hex,
-                                        None,
-                                    );
+            match live_hex {
+                Some(ref oid_hex) => {
+                    // Unchanged resolved ref -> skip.
+                    if matches!(tracked, Some(RefState::Resolved(ref old)) if old == oid_hex) {
+                        continue;
+                    }
+                    // Preserve first-class RefState::Conflicted if live OID is already one of its targets.
+                    if matches!(tracked, Some(RefState::Conflicted(ref targets)) if targets.iter().any(|t| t == oid_hex))
+                    {
+                        continue;
+                    }
+
+                    changed_refs.push(name.clone());
+
+                    let old_commit_hex = match tracked {
+                        Some(RefState::Resolved(ref old_hex)) => {
+                            let peeled = peel_hex_to_commit_hex(repo, old_hex);
+                            potentially_unreferenced.insert(old_hex.clone());
+                            if let Some(ref p) = peeled {
+                                potentially_unreferenced.insert(p.clone());
+                            }
+                            peeled.or_else(|| Some(old_hex.clone()))
+                        }
+                        Some(RefState::Conflicted(ref targets)) => {
+                            for t in targets {
+                                potentially_unreferenced.insert(t.clone());
+                                if let Some(p) = peel_hex_to_commit_hex(repo, t) {
+                                    potentially_unreferenced.insert(p);
                                 }
                             }
+                            None
                         }
-                        view.refs.insert(name, state);
+                        None => None,
+                    };
+
+                    if let Ok(raw_oid) = Oid::from_hex(oid_hex) {
+                        if let Some(commit_oid) = peel_to_commit_oid(repo, &raw_oid) {
+                            let commit_hex = commit_oid.to_hex();
+                            if let Ok(env) = self.get_or_synth_envelope(repo, &commit_oid) {
+                                let replaced = old_commit_hex
+                                    .as_deref()
+                                    .filter(|old| *old != commit_hex.as_str());
+                                view.record_change_commit(
+                                    &env.change_uid.to_base32(),
+                                    &commit_hex,
+                                    replaced,
+                                );
+                            }
+                        }
                     }
-                    None => {
+                    view.refs.insert(name, RefState::Resolved(oid_hex.clone()));
+                }
+                None => {
+                    if let Some(old_state) = tracked {
+                        changed_refs.push(name.clone());
+                        for old_target in old_state.targets() {
+                            potentially_unreferenced.insert(old_target.to_string());
+                            if let Some(p) = peel_hex_to_commit_hex(repo, old_target) {
+                                potentially_unreferenced.insert(p);
+                            }
+                        }
                         view.refs.remove(&name);
                     }
                 }
@@ -443,9 +757,72 @@ impl KineticStore {
 
         let head_changed = view.head_ref != live_head_ref || view.head_oid != live_head_oid;
         if head_changed {
+            if let Some(old_ws) = view.workspaces.get(workspace_id) {
+                potentially_unreferenced.insert(old_ws.commit_oid.clone());
+            }
+            if let Some(ref old_h) = view.head_oid {
+                potentially_unreferenced.insert(old_h.clone());
+            }
             view.head_ref = live_head_ref;
-            view.head_oid = live_head_oid;
+            view.head_oid = live_head_oid.clone();
+            if let Some(ref h) = live_head_oid {
+                let commit_hex = peel_hex_to_commit_hex(repo, h).unwrap_or_else(|| h.clone());
+                let change_uid = Oid::from_hex(&commit_hex)
+                    .ok()
+                    .and_then(|oid| self.get_or_synth_envelope(repo, &oid).ok())
+                    .map(|env| {
+                        let uid_str = env.change_uid.to_base32();
+                        view.record_change_commit(&uid_str, &commit_hex, None);
+                        uid_str
+                    });
+                view.workspaces.insert(
+                    workspace_id.to_string(),
+                    WorkspaceView {
+                        workspace_id: workspace_id.to_string(),
+                        commit_oid: commit_hex.clone(),
+                        change_uid,
+                    },
+                );
+                view.visible_heads.insert(commit_hex);
+            } else {
+                // External Git switched to an unborn orphan branch; clear stale workspace pointer.
+                view.workspaces.remove(workspace_id);
+            }
             changed_refs.push("HEAD".to_string());
+        }
+
+        // Reconcile `visible_heads` for any moved/deleted targets: remove strictly
+        // unreferenced old OIDs while keeping any OID still targeted by another ref/workspace.
+        if !potentially_unreferenced.is_empty() {
+            let mut still_referenced: BTreeSet<String> = BTreeSet::new();
+            for state in view.refs.values() {
+                for t in state.targets() {
+                    still_referenced.insert(t.to_string());
+                    if let Some(p) = peel_hex_to_commit_hex(repo, t) {
+                        still_referenced.insert(p);
+                    }
+                }
+            }
+            for ws in view.workspaces.values() {
+                still_referenced.insert(ws.commit_oid.clone());
+            }
+            if let Some(ref h) = view.head_oid {
+                still_referenced.insert(h.clone());
+            }
+
+            for old in potentially_unreferenced {
+                if still_referenced.contains(&old) {
+                    if let Ok(oid) = Oid::from_hex(&old) {
+                        if peel_to_commit_oid(repo, &oid) == Some(oid) {
+                            view.visible_heads.insert(old);
+                        }
+                    } else {
+                        view.visible_heads.insert(old);
+                    }
+                } else {
+                    view.visible_heads.remove(&old);
+                }
+            }
         }
 
         if changed_refs.is_empty() && !heads.is_empty() {
@@ -477,6 +854,99 @@ impl KineticStore {
     }
 }
 
+/// Follow a symbolic ref (up to 8 hops) and return its resolved refname target, or `None`
+/// if `refname` is direct or missing. Works for both loose/packed and Reftable ref stores.
+pub fn resolve_symbolic_ref_target(repo: &Repository, refname: &str) -> Option<String> {
+    let mut cur = refname.to_string();
+    let mut followed = false;
+    for _ in 0..8 {
+        match repo.refs().read(&cur) {
+            Ok(RefTarget::Symbolic(next)) => {
+                cur = next;
+                followed = true;
+            }
+            _ => break,
+        }
+    }
+    if followed { Some(cur) } else { None }
+}
+
+/// List remote HEAD refs (`refs/remotes/<remote>/HEAD`), placing `refs/remotes/origin/HEAD`
+/// first when present followed by remaining remotes in deterministic sorted order.
+pub fn list_remote_head_refs(repo: &Repository) -> Vec<String> {
+    let mut remotes: BTreeSet<String> = BTreeSet::new();
+    if repo.refs().read("refs/remotes/origin/HEAD").is_ok() {
+        remotes.insert("refs/remotes/origin/HEAD".to_string());
+    }
+    if let Ok(listed) = repo.refs().list_refs("refs/remotes/") {
+        for (name, _) in listed {
+            if let Some(rest) = name.strip_prefix("refs/remotes/") {
+                if let Some(remote) = rest.strip_suffix("/HEAD") {
+                    if !remote.is_empty() && !remote.contains('/') {
+                        remotes.insert(name);
+                    }
+                }
+            }
+        }
+    }
+    let remotes_dir = repo.common_dir().join("refs").join("remotes");
+    if let Ok(entries) = fs::read_dir(&remotes_dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                let remote_name = entry.file_name().to_string_lossy().into_owned();
+                if !remote_name.is_empty() && !remote_name.contains('/') {
+                    let head_file = entry.path().join("HEAD");
+                    if head_file.is_file() {
+                        remotes.insert(format!("refs/remotes/{remote_name}/HEAD"));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(remotes.len());
+    if remotes.remove("refs/remotes/origin/HEAD") {
+        ordered.push("refs/remotes/origin/HEAD".to_string());
+    }
+    ordered.extend(remotes);
+    ordered
+}
+
+fn is_ignored_reconcile_ref(name: &str) -> bool {
+    name.starts_with("refs/arks/") || name == "refs/stash"
+}
+
+fn peel_hex_to_commit_hex(repo: &Repository, oid_hex: &str) -> Option<String> {
+    let oid = Oid::from_hex(oid_hex).ok()?;
+    peel_to_commit_oid(repo, &oid).map(|c| c.to_hex())
+}
+
+fn peel_to_commit_oid(repo: &Repository, start: &Oid) -> Option<Oid> {
+    let mut cur = *start;
+    for _ in 0..16 {
+        let raw = repo.get_object(&cur).ok()?;
+        match raw.kind {
+            ObjectKind::Commit => return Some(cur),
+            ObjectKind::Tag => {
+                let text = std::str::from_utf8(&raw.payload).ok()?;
+                let mut target_hex = None;
+                for line in text.lines() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = line.strip_prefix("object ") {
+                        target_hex = Some(rest.trim());
+                        break;
+                    }
+                }
+                cur = Oid::from_hex(target_hex?).ok()?;
+            }
+            ObjectKind::Tree | ObjectKind::Blob => return None,
+        }
+    }
+    None
+}
+
 fn snapshot_git_head(repo: &Repository) -> (Option<String>, Option<String>) {
     let head_ref = match repo.head_target() {
         Ok(RefTarget::Symbolic(sym)) => Some(sym),
@@ -490,10 +960,453 @@ fn snapshot_git_refs(repo: &Repository) -> Result<BTreeMap<String, String>, Kine
     let mut out = BTreeMap::new();
     let listed = repo.refs().list_refs("refs/")?;
     for (name, oid) in listed {
-        if name.starts_with(KEEP_REF_PREFIX) {
+        if is_ignored_reconcile_ref(&name) {
             continue;
         }
         out.insert(name, oid.to_hex());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::{disable_kinetic_marker, kinetic_root};
+    use arks_hash::ObjectFormat;
+    use arks_object::{Tree, TreeEntry, TreeMode};
+    use tempfile::TempDir;
+
+    fn init_temp_repo(dir: &Path) -> Repository {
+        let git_dir = dir.join(".git");
+        fs::create_dir_all(git_dir.join("objects")).unwrap();
+        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(
+            git_dir.join("config"),
+            b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+        )
+        .unwrap();
+        Repository::open(&git_dir).unwrap()
+    }
+
+    fn sig(ts: i64) -> Signature {
+        Signature {
+            name: "Tester".into(),
+            email: "tester@example.com".into(),
+            timestamp: ts,
+            timezone: "+0000".into(),
+        }
+    }
+
+    fn put_single_file_tree(repo: &mut Repository, name: &str, content: &[u8]) -> Oid {
+        let blob = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Blob, content),
+            )
+            .unwrap();
+        let tree_payload = Tree::new(vec![TreeEntry {
+            mode: TreeMode::File,
+            name: name.into(),
+            oid: blob,
+        }])
+        .unwrap()
+        .encode()
+        .unwrap();
+        repo.store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Tree, tree_payload),
+            )
+            .unwrap()
+    }
+
+    fn put_raw_commit(
+        repo: &mut Repository,
+        tree: Oid,
+        parents: Vec<Oid>,
+        msg: &str,
+        ts: i64,
+    ) -> Oid {
+        let payload = Commit {
+            tree,
+            parents,
+            author: sig(ts),
+            committer: sig(ts),
+            gpgsig: None,
+            message: msg.into(),
+        }
+        .encode()
+        .unwrap();
+        repo.store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Commit, payload),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn open_readonly_respects_disabled_and_absent_without_disk_writes() {
+        let dir = TempDir::new().unwrap();
+        let repo = init_temp_repo(dir.path());
+        assert!(
+            KineticStore::open_readonly(repo.common_dir())
+                .unwrap()
+                .is_none()
+        );
+        assert!(!kinetic_root(repo.common_dir()).exists());
+
+        let _ks = KineticStore::open(repo.common_dir()).unwrap();
+        assert!(
+            KineticStore::open_readonly(repo.common_dir())
+                .unwrap()
+                .is_some()
+        );
+
+        disable_kinetic_marker(repo.common_dir()).unwrap();
+        assert!(
+            KineticStore::open_readonly(repo.common_dir())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pin_gc_tree_wraps_tree_in_synthetic_commit_and_unpin_all_clears_keep_refs() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_temp_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+        let tree_oid = put_single_file_tree(&mut repo, "a.txt", b"hello\n");
+        let pin_commit_oid = kstore.pin_gc_tree(&mut repo, &tree_oid).unwrap();
+        assert_ne!(pin_commit_oid, tree_oid);
+
+        let raw = repo.get_object(&pin_commit_oid).unwrap();
+        assert_eq!(raw.kind, ObjectKind::Commit);
+        let commit = Commit::decode(&raw.payload).unwrap();
+        assert_eq!(commit.tree, tree_oid);
+        assert!(commit.parents.is_empty());
+        assert_eq!(commit.author.name, "arks-gc-pin");
+        assert_eq!(commit.author.email, "gc@example.invalid");
+        assert_eq!(commit.author.timestamp, 0);
+        assert_eq!(
+            commit.message,
+            format!("arks-kinetic-gc-pin: tree {}\n", tree_oid.to_hex())
+        );
+
+        let keeps = repo.refs().list_refs(KEEP_REF_PREFIX).unwrap();
+        assert_eq!(keeps.len(), 1);
+        assert_eq!(keeps[0].1, pin_commit_oid);
+
+        let removed = kstore.unpin_all_keep_refs(&mut repo).unwrap();
+        assert_eq!(removed, 1);
+        assert!(repo.refs().list_refs(KEEP_REF_PREFIX).unwrap().is_empty());
+    }
+
+    #[test]
+    fn create_kinetic_commit_signed_preserves_gpgsig() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_temp_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+        let tree = put_single_file_tree(&mut repo, "signed.txt", b"ok\n");
+        let armor =
+            "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n".to_string();
+
+        let (oid, env) = kstore
+            .create_kinetic_commit_signed(
+                &mut repo,
+                KineticCommitSpec {
+                    tree_oid: tree,
+                    parents: vec![],
+                    author: sig(100),
+                    committer: sig(100),
+                    message: "signed commit\n".into(),
+                    change_uid: ChangeUid::generate(),
+                    predecessors: vec![],
+                    conflict_manifest: None,
+                    provenance: None,
+                    visibility: Visibility::Draft,
+                    emit_change_id_trailer: true,
+                },
+                Some(armor.clone()),
+            )
+            .unwrap();
+
+        let decoded = Commit::decode(&repo.get_object(&oid).unwrap().payload).unwrap();
+        assert_eq!(decoded.gpgsig, Some(armor));
+        assert!(kstore.is_explicit_draft(&oid));
+        assert_eq!(env.commit_oid, oid.to_hex());
+    }
+
+    #[test]
+    fn reconcile_external_git_skips_arks_and_stash_peels_tags_preserves_conflict_and_updates_ws() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_temp_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+        let t1 = put_single_file_tree(&mut repo, "f.txt", b"v1\n");
+        let c1 = put_raw_commit(&mut repo, t1, vec![], "c1\n", 10);
+        let t2 = put_single_file_tree(&mut repo, "f.txt", b"v2\n");
+        let c2 = put_raw_commit(&mut repo, t2, vec![c1], "c2\n", 20);
+        let t3 = put_single_file_tree(&mut repo, "f.txt", b"v3\n");
+        let c3 = put_raw_commit(&mut repo, t3, vec![c2], "c3\n", 30);
+
+        // Annotated tag pointing to c1 + annotated tag pointing to a raw blob.
+        let tag_commit_payload = format!(
+            "object {}\ntype commit\ntag v1.0\ntagger T <t@e> 10 +0000\n\nrelease\n",
+            c1.to_hex()
+        );
+        let tag_commit_oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Tag, tag_commit_payload.as_bytes()),
+            )
+            .unwrap();
+        let blob_oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Blob, b"raw"),
+            )
+            .unwrap();
+        let tag_blob_payload = format!(
+            "object {}\ntype blob\ntag raw-blob\ntagger T <t@e> 10 +0000\n\nblob tag\n",
+            blob_oid.to_hex()
+        );
+        let tag_blob_oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Tag, tag_blob_payload.as_bytes()),
+            )
+            .unwrap();
+
+        repo.refs_mut()
+            .update("refs/heads/main", &c1, None)
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/tags/v1.0", &tag_commit_oid, None)
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/tags/raw-blob", &tag_blob_oid, None)
+            .unwrap();
+        repo.refs_mut().update("refs/stash", &c1, None).unwrap();
+        repo.refs_mut()
+            .update("refs/arks/fabric/agent-1", &c1, None)
+            .unwrap();
+        kstore.pin_gc_keep_ref(&mut repo, &c1).unwrap();
+
+        kstore.reconcile_external_git(&repo, "default").unwrap();
+        let (_, view1) = kstore.journal().current_view().unwrap();
+        assert!(!view1.refs.contains_key("refs/stash"));
+        assert!(!view1.refs.contains_key("refs/arks/fabric/agent-1"));
+        assert!(!view1.visible_heads.contains(&tag_commit_oid.to_hex()));
+        assert!(!view1.visible_heads.contains(&tag_blob_oid.to_hex()));
+        assert!(!view1.visible_heads.contains(&blob_oid.to_hex()));
+        assert!(view1.visible_heads.contains(&c1.to_hex()));
+        assert_eq!(
+            view1
+                .workspaces
+                .get("default")
+                .map(|w| w.commit_oid.as_str()),
+            Some(c1.to_hex().as_str())
+        );
+
+        // Inject a RefState::Conflicted for refs/heads/topic containing [c1, c2], live is c1.
+        repo.refs_mut()
+            .update("refs/heads/topic", &c1, None)
+            .unwrap();
+        let (heads, mut conf_view) = kstore.journal().current_view().unwrap();
+        conf_view.refs.insert(
+            "refs/heads/topic".into(),
+            RefState::Conflicted(vec![c1.to_hex(), c2.to_hex()]),
+        );
+        kstore
+            .journal()
+            .commit_op(
+                heads,
+                &conf_view,
+                "tester",
+                "default",
+                vec![],
+                "inject conflict",
+            )
+            .unwrap();
+
+        // Advance main from c1 -> c2 (HEAD follows main), while topic stays conflicted.
+        repo.refs_mut()
+            .update("refs/heads/main", &c2, None)
+            .unwrap();
+        kstore.reconcile_external_git(&repo, "default").unwrap();
+        let (_, view2) = kstore.journal().current_view().unwrap();
+        assert!(
+            matches!(
+                view2.refs.get("refs/heads/topic"),
+                Some(RefState::Conflicted(_))
+            ),
+            "reconcile must preserve RefState::Conflicted when live OID is in targets"
+        );
+        assert_eq!(
+            view2
+                .workspaces
+                .get("default")
+                .map(|w| w.commit_oid.as_str()),
+            Some(c2.to_hex().as_str())
+        );
+
+        // Detach HEAD directly to c3 (no branch ref points to c3) and delete refs/heads/main?
+        // Update HEAD directly to c3 and delete refs/heads/topic & refs/tags/v1.0.
+        repo.refs_mut().update("HEAD", &c3, None).unwrap();
+        repo.refs_mut().delete("refs/heads/topic", None).unwrap();
+        repo.refs_mut().delete("refs/tags/v1.0", None).unwrap();
+        kstore.reconcile_external_git(&repo, "default").unwrap();
+        let (_, view3) = kstore.journal().current_view().unwrap();
+        assert_eq!(
+            view3
+                .workspaces
+                .get("default")
+                .map(|w| w.commit_oid.as_str()),
+            Some(c3.to_hex().as_str())
+        );
+        assert!(view3.visible_heads.contains(&c3.to_hex()));
+        // c1 is no longer referenced by any ref or workspace -> pruned from visible_heads.
+        assert!(!view3.visible_heads.contains(&c1.to_hex()));
+        // c2 is still referenced by refs/heads/main -> retained in visible_heads.
+        assert!(view3.visible_heads.contains(&c2.to_hex()));
+    }
+
+    #[test]
+    fn rebase_commit_algebraic_preserves_merge_secondary_parents_and_pins_refs() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_temp_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+        let t0 = put_single_file_tree(&mut repo, "a.txt", b"base\n");
+        let c0 = put_raw_commit(&mut repo, t0, vec![], "base\n", 10);
+        let t_new = put_single_file_tree(&mut repo, "a.txt", b"base\nnew\n");
+        let c_new = put_raw_commit(&mut repo, t_new, vec![c0], "new base\n", 11);
+        let t_side = put_single_file_tree(&mut repo, "b.txt", b"side\n");
+        let c_side = put_raw_commit(&mut repo, t_side, vec![c0], "side\n", 12);
+
+        let c_merge = put_raw_commit(&mut repo, t_side, vec![c0, c_side], "merge\n", 13);
+        let (rebased, _, _) = kstore
+            .rebase_commit_algebraic(
+                &mut repo,
+                &c_merge,
+                &c0,
+                &c_new,
+                "tester",
+                MutationCause::Rebase,
+                SameChangePolicy::Accept,
+                &ResolverRegistry::default(),
+                true,
+            )
+            .unwrap();
+
+        let decoded = Commit::decode(&repo.get_object(&rebased).unwrap().payload).unwrap();
+        assert_eq!(decoded.parents, vec![c_new, c_side]);
+
+        let keep_oids: BTreeSet<String> = repo
+            .refs()
+            .list_refs(KEEP_REF_PREFIX)
+            .unwrap()
+            .into_iter()
+            .map(|(_, o)| o.to_hex())
+            .collect();
+        assert!(keep_oids.contains(&c_merge.to_hex()));
+        assert!(keep_oids.contains(&rebased.to_hex()));
+    }
+
+    #[test]
+    fn gc_and_prune_all_cleans_obsolete_kmeta_conflicts_and_keep_refs() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_temp_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+        let t_base = put_single_file_tree(&mut repo, "f.txt", b"a\n");
+        let t_ours = put_single_file_tree(&mut repo, "f.txt", b"b\n");
+        let t_theirs = put_single_file_tree(&mut repo, "f.txt", b"c\n");
+        let outcome = merge_trees_algebraic(
+            repo.store_mut(),
+            ObjectFormat::Sha1,
+            &ConflictExpr::three_way(Some(t_base), Some(t_ours), Some(t_theirs)),
+            SameChangePolicy::Accept,
+            &ResolverRegistry::default(),
+        )
+        .unwrap();
+
+        // Create an obsolete conflicted commit that is NOT pointed to by any ref.
+        let (c_dead, env_dead) = kstore
+            .create_kinetic_commit(
+                &mut repo,
+                KineticCommitSpec {
+                    tree_oid: outcome.git_tree_oid,
+                    parents: vec![],
+                    author: sig(100),
+                    committer: sig(100),
+                    message: "dead conflict\n".into(),
+                    change_uid: ChangeUid::generate(),
+                    predecessors: vec![],
+                    conflict_manifest: outcome.conflict_manifest.clone(),
+                    provenance: None,
+                    visibility: Visibility::Draft,
+                    emit_change_id_trailer: true,
+                },
+            )
+            .unwrap();
+        let dead_cid = env_dead.conflict_ref.clone().unwrap();
+
+        // Create a live commit on refs/heads/main and push 4 journal ops so journal retains 2.
+        let (c_live, _) = kstore
+            .create_kinetic_commit(
+                &mut repo,
+                KineticCommitSpec {
+                    tree_oid: t_base,
+                    parents: vec![],
+                    author: sig(200),
+                    committer: sig(200),
+                    message: "live\n".into(),
+                    change_uid: ChangeUid::generate(),
+                    predecessors: vec![],
+                    conflict_manifest: None,
+                    provenance: None,
+                    visibility: Visibility::Public,
+                    emit_change_id_trailer: true,
+                },
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &c_live, None)
+            .unwrap();
+        let mut prev = Vec::new();
+        for i in 0..4usize {
+            let mut v = crate::journal::RepoView::default();
+            if i == 0 {
+                v.visible_heads.insert(c_dead.to_hex());
+            } else {
+                v.refs.insert(
+                    "refs/heads/main".into(),
+                    RefState::resolved(c_live.to_hex()),
+                );
+            }
+            let op = kstore
+                .journal()
+                .commit_op(prev, &v, "tester", "default", vec![], format!("op {i}"))
+                .unwrap();
+            prev = vec![op.op_id];
+        }
+
+        let (gc_rep, pruned_kmeta, pruned_conflicts, pruned_keeps) =
+            kstore.gc_and_prune_all(&mut repo, 2).unwrap();
+        assert_eq!(gc_rep.retained_ops, 2);
+        assert_eq!(pruned_kmeta, 1);
+        assert_eq!(pruned_conflicts, 1);
+        assert!(pruned_keeps >= 4); // c_dead + 3 synthetic tree pin commits
+        assert!(kstore.get_envelope(&c_dead).unwrap().is_none());
+        assert!(kstore.get_conflict_manifest(&dead_cid).is_err());
+        assert!(kstore.get_envelope(&c_live).unwrap().is_some());
+    }
 }

@@ -1,13 +1,13 @@
 //! Filesystem ref store under a Git directory.
 
 use crate::RefsError;
-use crate::lock::{delete_ref_locked, write_ref_locked};
+use crate::lock::{RefLock, ref_lock_path, write_ref_locked};
 use crate::loose::{format_direct, format_symbolic, read_loose_at, ref_file_path};
-use crate::packed::read_packed_refs;
+use crate::packed::{filter_out_packed_ref, parse_packed_refs, read_packed_refs};
 use crate::refname::{is_valid_refname, is_valid_refname_allow_onelevel};
 use crate::target::RefTarget;
 use arks_oid::Oid;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 const RESOLVE_MAX: usize = 32;
@@ -92,6 +92,10 @@ impl FilesystemRefStore {
         self.common_dir.as_deref().unwrap_or(&self.git_dir)
     }
 
+    fn is_linked_worktree(&self) -> bool {
+        self.git_dir != self.shared_root()
+    }
+
     fn ref_root_for(&self, name: &str) -> &Path {
         if Self::is_per_worktree_ref(name) {
             &self.git_dir
@@ -128,21 +132,56 @@ impl FilesystemRefStore {
         crate::reftable::ReftableStack::open(self.shared_root().join("reftable"), oid_kind)
     }
 
+    /// Open the linked worktree's private `ReftableStack` (`$GIT_DIR/reftable`)
+    /// if this store is a linked worktree and `$GIT_DIR/reftable` exists.
+    pub fn worktree_reftable_stack(&self) -> Option<crate::reftable::ReftableStack> {
+        if self.is_linked_worktree() && self.git_dir.join("reftable").is_dir() {
+            let oid_kind = crate::reftable::detect_oid_kind(self.shared_root());
+            Some(crate::reftable::ReftableStack::open(
+                self.git_dir.join("reftable"),
+                oid_kind,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Select the reftable stack that owns `name`, or `None` when loose/packed
+    /// storage should be used (either non-reftable repo, or a per-worktree ref
+    /// in a linked worktree without `$GIT_DIR/reftable`).
+    fn reftable_stack_for(&self, name: &str) -> Option<crate::reftable::ReftableStack> {
+        if !self.is_reftable() {
+            return None;
+        }
+        if self.is_linked_worktree() && Self::is_per_worktree_ref(name) {
+            self.worktree_reftable_stack()
+        } else {
+            Some(self.reftable_stack())
+        }
+    }
+
+    fn read_loose_or_packed(&self, name: &str, path: &Path) -> Result<RefTarget, RefsError> {
+        if let Some(t) = read_loose_at(path)? {
+            return Ok(t);
+        }
+        // Per-worktree refs and reftable repositories never fall back to shared `packed-refs`.
+        if !Self::is_per_worktree_ref(name) && !self.is_reftable() {
+            let packed = self.read_packed_map()?;
+            if let Some(oid) = packed.get(name) {
+                return Ok(RefTarget::Direct(*oid));
+            }
+        }
+        Err(RefsError::NotFound(name.to_string()))
+    }
+
     /// Read one hop (does not follow symbolic refs).
     pub fn read(&self, name: &str) -> Result<RefTarget, RefsError> {
         Self::require_valid(name)?;
-        if self.is_reftable() {
-            return self.reftable_stack().read_ref(name);
+        if let Some(stack) = self.reftable_stack_for(name) {
+            return stack.read_ref(name);
         }
         let path = self.ref_path(name);
-        if let Some(t) = read_loose_at(&path)? {
-            return Ok(t);
-        }
-        let packed = self.read_packed_map()?;
-        if let Some(oid) = packed.get(name) {
-            return Ok(RefTarget::Direct(*oid));
-        }
-        Err(RefsError::NotFound(name.to_string()))
+        self.read_loose_or_packed(name, &path)
     }
 
     /// Follow symbolic refs to a direct OID.
@@ -181,9 +220,16 @@ impl FilesystemRefStore {
 
     pub fn update(&mut self, name: &str, new: &Oid, old: Option<&Oid>) -> Result<(), RefsError> {
         Self::require_valid(name)?;
+        if let Some(stack) = self.reftable_stack_for(name) {
+            stack.update_checked(name, *new, old)?;
+            return Ok(());
+        }
+        // Acquire `.lock` FIRST, then re-read current value (loose or packed) and
+        // run CAS check while holding `.lock` to prevent TOCTOU lost updates.
+        // Durability matches stock Git 2.39 when `core.fsync` is unset (sync = false).
         let path = self.ref_path(name);
-        // Loose or packed may supply the current value (loose wins in `read`).
-        match self.read(name) {
+        let lock = RefLock::acquire(&path)?;
+        match self.read_loose_or_packed(name, &path) {
             Ok(current) => Self::check_old(&current, old)?,
             Err(RefsError::NotFound(_)) => {
                 if let Some(expected) = old {
@@ -195,65 +241,90 @@ impl FilesystemRefStore {
             }
             Err(e) => return Err(e),
         }
-        if self.is_reftable() {
-            let stack = self.reftable_stack();
-            stack.append_transaction(
-                vec![(name.to_string(), crate::reftable::RefValue::Direct(*new))],
-                vec![],
-            )?;
-            return Ok(());
-        }
-        // Write loose ref (overrides packed for the same name). No packed-refs rewrite in M3.
         let payload = format_direct(new);
-        write_ref_locked(&path, payload.as_bytes())
+        lock.commit(payload.as_bytes(), false)
     }
 
     pub fn delete(&mut self, name: &str, old: Option<&Oid>) -> Result<(), RefsError> {
         Self::require_valid(name)?;
-        if self.is_reftable() {
-            match self.read(name) {
-                Ok(current) => {
-                    Self::check_old(&current, old)?;
-                    let stack = self.reftable_stack();
-                    stack.append_transaction(
-                        vec![(name.to_string(), crate::reftable::RefValue::Deletion)],
-                        vec![],
-                    )?;
-                    return Ok(());
-                }
-                Err(RefsError::NotFound(_)) => {
-                    return if old.is_some() {
-                        Err(RefsError::NotFound(name.to_string()))
-                    } else {
-                        Ok(())
-                    };
-                }
-                Err(e) => return Err(e),
-            }
+        if let Some(stack) = self.reftable_stack_for(name) {
+            stack.delete_checked(name, old)?;
+            return Ok(());
         }
+
         let path = self.ref_path(name);
-        match self.read(name) {
-            Ok(current) => {
-                Self::check_old(&current, old)?;
-                if path.exists() {
-                    // Loose delete; packed entry may remain until pack-refs rewrite (out of M3).
-                    delete_ref_locked(&path)
-                } else {
-                    // Packed-only: cannot delete without packed-refs write (M3 out of scope).
-                    Err(RefsError::Io(format!(
-                        "cannot delete packed-only ref without packed-refs rewrite: {name}"
-                    )))
+        // Acquire loose `.lock` FIRST to serialize against concurrent updates/deletes
+        // and block `pack_refs_all()` from packing this ref while deletion is in flight.
+        let loose_lock = RefLock::acquire(&path)?;
+        let loose_target = read_loose_at(&path)?;
+
+        let packed_path = self.packed_path();
+        let check_packed = !Self::is_per_worktree_ref(name) && !self.is_reftable();
+
+        // Acquire `packed-refs.lock` unconditionally for shared refs so a concurrent
+        // `pack_refs_all()` cannot pack `name` between our check and loose unlink.
+        let mut packed_lock_opt: Option<RefLock> = None;
+        let mut packed_raw_opt: Option<String> = None;
+        let mut packed_oid: Option<Oid> = None;
+        if check_packed {
+            let packed_lock = RefLock::acquire_packed(&packed_path)?;
+            match std::fs::read_to_string(&packed_path) {
+                Ok(raw) => {
+                    let map = parse_packed_refs(&raw)?;
+                    packed_oid = map.get(name).copied();
+                    packed_raw_opt = Some(raw);
+                    packed_lock_opt = Some(packed_lock);
                 }
-            }
-            Err(RefsError::NotFound(_)) => {
-                if old.is_some() {
-                    Err(RefsError::NotFound(name.to_string()))
-                } else {
-                    Ok(())
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    packed_lock_opt = Some(packed_lock);
                 }
+                Err(e) => return Err(RefsError::Io(e.to_string())),
             }
-            Err(e) => Err(e),
         }
+
+        // Effective current target under locks (loose wins over packed).
+        let current = loose_target
+            .clone()
+            .or_else(|| packed_oid.map(RefTarget::Direct));
+
+        let Some(current_target) = current else {
+            return if old.is_some() {
+                Err(RefsError::NotFound(name.to_string()))
+            } else {
+                Ok(())
+            };
+        };
+
+        Self::check_old(&current_target, old)?;
+
+        // Rewrite `packed-refs` atomically FIRST so removing the loose file can
+        // never resurrect the older packed OID for concurrent readers.
+        if packed_oid.is_some() {
+            if let (Some(packed_lock), Some(raw)) = (packed_lock_opt.take(), packed_raw_opt.take())
+            {
+                let (new_body, removed) = filter_out_packed_ref(&raw, name)?;
+                if removed {
+                    packed_lock.commit(new_body.as_bytes(), true)?;
+                } else {
+                    packed_lock.release()?;
+                }
+            }
+        }
+
+        // Remove loose ref if present while still holding `loose_lock` (and
+        // `packed_lock_opt` if `packed-refs` was unchanged).
+        if loose_target.is_some() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(RefsError::Io(e.to_string())),
+            }
+        }
+
+        if let Some(packed_lock) = packed_lock_opt {
+            packed_lock.release()?;
+        }
+        loose_lock.release()
     }
 
     pub fn set_symbolic(&mut self, name: &str, target: &str) -> Result<(), RefsError> {
@@ -261,8 +332,7 @@ impl FilesystemRefStore {
         if !is_valid_refname(target) && target != "HEAD" {
             return Err(RefsError::InvalidRefname(target.to_string()));
         }
-        if self.is_reftable() {
-            let stack = self.reftable_stack();
+        if let Some(stack) = self.reftable_stack_for(name) {
             stack.append_transaction(
                 vec![(
                     name.to_string(),
@@ -320,9 +390,61 @@ impl FilesystemRefStore {
         Ok(out)
     }
 
+    fn list_reftable_linked(&self, prefix: &str) -> Result<Vec<(String, Oid)>, RefsError> {
+        use crate::reftable::RefValue;
+
+        // Shared refs from `$GIT_COMMON_DIR/reftable`, excluding the main worktree's
+        // per-worktree refs.
+        let mut combined: BTreeMap<String, RefValue> = self
+            .reftable_stack()
+            .merged_refs()?
+            .into_iter()
+            .filter(|(k, _)| !Self::is_per_worktree_ref(k))
+            .collect();
+
+        if let Some(wt_stack) = self.worktree_reftable_stack() {
+            for (k, v) in wt_stack.merged_refs()? {
+                if Self::is_per_worktree_ref(&k) {
+                    combined.insert(k, v);
+                }
+            }
+        } else {
+            let head_path = self.git_dir.join("HEAD");
+            if let Some(t) = read_loose_at(&head_path)? {
+                let val = match t {
+                    RefTarget::Direct(oid) => RefValue::Direct(oid),
+                    RefTarget::Symbolic(sym) => RefValue::Symbolic(sym),
+                };
+                combined.insert("HEAD".into(), val);
+            }
+            let private_refs = self.git_dir.join("refs");
+            if private_refs.is_dir() {
+                for (name, oid) in self.list_loose_under(prefix, &private_refs, "refs")? {
+                    if Self::is_per_worktree_ref(&name) {
+                        combined.insert(name, RefValue::Direct(oid));
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for (name, val) in &combined {
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            if let Some(oid) = resolve_reftable_value(&combined, val) {
+                out.push((name.clone(), oid));
+            }
+        }
+        Ok(out)
+    }
+
     /// List resolved direct OIDs for refs matching `prefix` (loose overrides packed).
     pub fn list_refs(&self, prefix: &str) -> Result<Vec<(String, Oid)>, RefsError> {
         if self.is_reftable() {
+            if self.is_linked_worktree() {
+                return self.list_reftable_linked(prefix);
+            }
             return self.reftable_stack().list_refs(prefix);
         }
         let mut map: HashMap<String, Oid> = self.read_packed_map()?;
@@ -372,26 +494,73 @@ impl FilesystemRefStore {
         if self.is_reftable() {
             let stack = self.reftable_stack();
             stack.compact_all()?;
+            if let Some(wt_stack) = self.worktree_reftable_stack() {
+                wt_stack.compact_all()?;
+            }
             return Ok(stack.merged_refs()?.len());
         }
-        let mut refs = self.list_refs("refs/")?;
-        refs.retain(|(name, _)| name.starts_with("refs/"));
-        refs.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut body = String::from("# pack-refs with: peeled\n");
-        for (name, oid) in &refs {
-            body.push_str(&format!("{} {}\n", oid.to_hex(), name));
-        }
         let packed = self.packed_path();
-        write_ref_locked(&packed, body.as_bytes())?;
-        // Remove loose copies under shared (and per-worktree) refs trees.
-        for (name, _) in &refs {
-            let path = self.ref_path(name);
-            if path.is_file() {
-                let _ = delete_ref_locked(&path);
+        let packed_lock = RefLock::acquire_packed(&packed)?;
+
+        let mut merged: BTreeMap<String, Oid> = self.read_packed_map()?.into_iter().collect();
+        let mut packed_loose: Vec<(String, Oid)> = Vec::new();
+        let shared_refs = self.shared_root().join("refs");
+        if shared_refs.is_dir() {
+            for (name, oid) in self.list_loose_under("refs/", &shared_refs, "refs")? {
+                if !name.starts_with("refs/") || Self::is_per_worktree_ref(&name) {
+                    continue;
+                }
+                let loose_path = self.ref_path(&name);
+                // Skip any loose ref actively locked by a concurrent update/delete so we
+                // neither resurrect a deletion nor deadlock against `loose -> packed`.
+                if ref_lock_path(&loose_path).exists() {
+                    continue;
+                }
+                merged.insert(name.clone(), oid);
+                packed_loose.push((name, oid));
             }
         }
-        Ok(refs.len())
+
+        let mut body = String::from("# pack-refs with: peeled\n");
+        for (name, oid) in &merged {
+            body.push_str(&format!("{} {}\n", oid.to_hex(), name));
+        }
+        packed_lock.commit(body.as_bytes(), true)?;
+
+        // Remove loose copies only under a non-blocking `.lock` after confirming
+        // the loose OID still matches what was written to `packed-refs`.
+        for (name, packed_oid) in &packed_loose {
+            let path = self.ref_path(name);
+            let Ok(Some(loose_lock)) = RefLock::try_acquire(&path) else {
+                continue;
+            };
+            if let Ok(Some(RefTarget::Direct(cur_oid))) = read_loose_at(&path) {
+                if cur_oid == *packed_oid {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            let _ = loose_lock.release();
+        }
+        Ok(merged.len())
     }
+}
+
+fn resolve_reftable_value(
+    map: &BTreeMap<String, crate::reftable::RefValue>,
+    val: &crate::reftable::RefValue,
+) -> Option<Oid> {
+    use crate::reftable::RefValue;
+    let mut cur = val;
+    for _ in 0..RESOLVE_MAX {
+        match cur {
+            RefValue::Direct(oid) | RefValue::Peeled { value: oid, .. } => return Some(*oid),
+            RefValue::Symbolic(target) => {
+                cur = map.get(target)?;
+            }
+            RefValue::Deletion => return None,
+        }
+    }
+    None
 }
 
 fn parse_loose_file(path: &Path) -> Result<RefTarget, RefsError> {
@@ -523,15 +692,282 @@ mod tests {
     }
 
     #[test]
-    fn delete_packed_only_refuses_without_rewrite() {
+    fn delete_packed_only_succeeds_and_removes_peeled_line() {
         let tmp = TempDir::new().unwrap();
-        let store_init = init_repo(tmp.path());
-        drop(store_init);
-        let name = "refs/heads/main";
-        let packed = oid(4);
-        let mut packed_file = std::fs::File::create(tmp.path().join("packed-refs")).unwrap();
-        writeln!(packed_file, "{packed} {name}").unwrap();
+        let _init = init_repo(tmp.path());
+        let packed_main = oid(4);
+        let tag_v1 = oid(5);
+        let tag_v1_peeled = oid(6);
+        let tag_v2 = oid(7);
+        let tag_v2_peeled = oid(8);
+
+        let packed_path = tmp.path().join("packed-refs");
+        std::fs::write(
+            &packed_path,
+            format!(
+                "# pack-refs with: peeled fully-peeled sorted \n\
+                 {packed_main} refs/heads/main\n\
+                 {tag_v1} refs/tags/v1\n\
+                 ^{tag_v1_peeled}\n\
+                 {tag_v2} refs/tags/v2\n\
+                 ^{tag_v2_peeled}\n"
+            ),
+        )
+        .unwrap();
+
         let mut store = FilesystemRefStore::open(tmp.path()).unwrap();
-        assert!(store.delete(name, Some(&packed)).is_err());
+        // Wrong expected old OID must fail closed without mutating packed-refs.
+        assert!(matches!(
+            store.delete("refs/tags/v1", Some(&oid(99))),
+            Err(RefsError::UpdateRejected { .. })
+        ));
+        assert_eq!(store.resolve("refs/tags/v1").unwrap(), tag_v1);
+
+        // Delete packed-only annotated tag: drops both tag line and following ^peeled line.
+        store.delete("refs/tags/v1", Some(&tag_v1)).unwrap();
+        assert!(matches!(
+            store.read("refs/tags/v1"),
+            Err(RefsError::NotFound(_))
+        ));
+        let body = std::fs::read_to_string(&packed_path).unwrap();
+        assert!(body.starts_with("# pack-refs with: peeled fully-peeled sorted \n"));
+        assert!(!body.contains("refs/tags/v1"));
+        assert!(!body.contains(&format!("^{tag_v1_peeled}")));
+        assert!(body.contains("refs/heads/main"));
+        assert!(body.contains(&format!("^{tag_v2_peeled}")));
+        assert!(!tmp.path().join("packed-refs.lock").exists());
+
+        // Delete packed-only branch too.
+        store.delete("refs/heads/main", Some(&packed_main)).unwrap();
+        assert!(matches!(
+            store.read("refs/heads/main"),
+            Err(RefsError::NotFound(_))
+        ));
+        assert_eq!(store.resolve("refs/tags/v2").unwrap(), tag_v2);
+    }
+
+    #[test]
+    fn delete_loose_over_packed_never_resurrects_packed_oid() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = init_repo(tmp.path());
+        let name = "refs/heads/main";
+        let packed_oid = oid(10);
+        let loose_oid = oid(11);
+        let other_oid = oid(12);
+
+        let packed_path = tmp.path().join("packed-refs");
+        std::fs::write(
+            &packed_path,
+            format!(
+                "# pack-refs with: peeled\n\
+                 {packed_oid} {name}\n\
+                 {other_oid} refs/heads/other\n"
+            ),
+        )
+        .unwrap();
+        store.update(name, &loose_oid, Some(&packed_oid)).unwrap();
+        assert_eq!(store.resolve(name).unwrap(), loose_oid);
+
+        // Wrong expected old (stale packed OID) must be rejected without resurrection.
+        assert!(matches!(
+            store.delete(name, Some(&packed_oid)),
+            Err(RefsError::UpdateRejected { .. })
+        ));
+        assert_eq!(store.resolve(name).unwrap(), loose_oid);
+
+        // Correct expected old deletes BOTH loose file and packed-refs entry.
+        store.delete(name, Some(&loose_oid)).unwrap();
+        assert!(matches!(store.read(name), Err(RefsError::NotFound(_))));
+        assert!(!tmp.path().join(name).exists());
+        let body = std::fs::read_to_string(&packed_path).unwrap();
+        assert!(!body.contains(name));
+        assert!(body.contains("refs/heads/other"));
+        assert_eq!(store.resolve("refs/heads/other").unwrap(), other_oid);
+        assert!(!tmp.path().join("packed-refs.lock").exists());
+    }
+
+    #[test]
+    fn concurrent_cas_update_prevents_lost_updates() {
+        use std::sync::{Arc, Barrier};
+
+        fn oid_u32(n: u32) -> Oid {
+            Oid::from_hex(&format!("{n:040x}")).unwrap()
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let mut store = init_repo(tmp.path());
+        let name = "refs/heads/contended";
+        let initial = oid_u32(1);
+        store.update(name, &initial, None).unwrap();
+
+        // Phase 1: 8 threads race with the exact same expected old OID -> exactly 1 winner.
+        let threads = 8usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let root = Arc::new(tmp.path().to_path_buf());
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let b = Arc::clone(&barrier);
+            let r = Arc::clone(&root);
+            handles.push(std::thread::spawn(move || {
+                let mut s = FilesystemRefStore::open(r.as_path()).unwrap();
+                let next = oid_u32(100 + tid as u32);
+                b.wait();
+                s.update(name, &next, Some(&initial))
+            }));
+        }
+        let mut wins = 0usize;
+        let mut rejected = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(()) => wins += 1,
+                Err(RefsError::UpdateRejected { .. }) => rejected += 1,
+                Err(other) => panic!("unexpected CAS error: {other:?}"),
+            }
+        }
+        assert_eq!(wins, 1, "exactly one concurrent CAS writer must win");
+        assert_eq!(
+            rejected,
+            threads - 1,
+            "all other writers must see UpdateRejected"
+        );
+
+        // Phase 2: 6 threads each advance the ref 5 times via CAS loop -> all 30 transitions land.
+        let workers = 6u32;
+        let iters = 5u32;
+        let barrier2 = Arc::new(Barrier::new(workers as usize));
+        let mut handles2 = Vec::new();
+        for w in 0..workers {
+            let b = Arc::clone(&barrier2);
+            let r = Arc::clone(&root);
+            handles2.push(std::thread::spawn(move || {
+                let mut s = FilesystemRefStore::open(r.as_path()).unwrap();
+                b.wait();
+                let mut committed = 0u32;
+                for step in 0..iters {
+                    let target = oid_u32(1000 + w * 100 + step);
+                    loop {
+                        let cur = s.resolve(name).unwrap();
+                        match s.update(name, &target, Some(&cur)) {
+                            Ok(()) => {
+                                committed += 1;
+                                break;
+                            }
+                            Err(RefsError::UpdateRejected { .. })
+                            | Err(RefsError::LockFailed(_)) => continue,
+                            Err(e) => panic!("unexpected error in CAS loop: {e:?}"),
+                        }
+                    }
+                }
+                committed
+            }));
+        }
+        let total_committed: u32 = handles2.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(total_committed, workers * iters);
+        assert!(!crate::lock::ref_lock_path(&tmp.path().join(name)).exists());
+    }
+
+    #[test]
+    fn linked_worktree_reftable_head_isolation() {
+        use arks_oid::OidKind;
+
+        let tmp = TempDir::new().unwrap();
+        let common_dir = tmp.path().join("common.git");
+        let wt1_dir = common_dir.join("worktrees/wt1");
+        let wt2_dir = common_dir.join("worktrees/wt2");
+        std::fs::create_dir_all(&common_dir).unwrap();
+        std::fs::create_dir_all(&wt1_dir).unwrap();
+        std::fs::create_dir_all(&wt2_dir).unwrap();
+
+        // Initialize shared reftable stack in common_dir.
+        let shared_stack =
+            crate::reftable::ReftableStack::open(common_dir.join("reftable"), OidKind::Sha1);
+        shared_stack.init().unwrap();
+        let mut main_store = FilesystemRefStore::open(&common_dir).unwrap();
+        assert!(main_store.is_reftable());
+
+        let o_main = oid(1);
+        let o_feat = oid(2);
+        let o_wt_ref = oid(3);
+        let o_fetch = oid(4);
+        let o_shared_new = oid(5);
+        main_store.update("refs/heads/main", &o_main, None).unwrap();
+        main_store
+            .update("refs/heads/feature", &o_feat, None)
+            .unwrap();
+        main_store.set_symbolic("HEAD", "refs/heads/main").unwrap();
+
+        // Case A: linked worktree with its own `$GIT_DIR/reftable`.
+        let wt1_stack =
+            crate::reftable::ReftableStack::open(wt1_dir.join("reftable"), OidKind::Sha1);
+        wt1_stack.init().unwrap();
+        let mut wt1 = FilesystemRefStore::open_with_common(&wt1_dir, Some(&common_dir)).unwrap();
+        wt1.set_symbolic("HEAD", "refs/heads/feature").unwrap();
+        wt1.update("refs/worktree/private", &o_wt_ref, None)
+            .unwrap();
+
+        assert_eq!(
+            wt1.read("HEAD").unwrap(),
+            RefTarget::Symbolic("refs/heads/feature".into())
+        );
+        assert_eq!(wt1.resolve("HEAD").unwrap(), o_feat);
+        assert_eq!(
+            wt1.read("refs/worktree/private").unwrap(),
+            RefTarget::Direct(o_wt_ref)
+        );
+        // Main worktree HEAD and shared reftable MUST remain untouched.
+        assert_eq!(
+            main_store.read("HEAD").unwrap(),
+            RefTarget::Symbolic("refs/heads/main".into())
+        );
+        assert_eq!(main_store.resolve("HEAD").unwrap(), o_main);
+        assert!(matches!(
+            main_store.read("refs/worktree/private"),
+            Err(RefsError::NotFound(_))
+        ));
+        // Linked worktree list_refs reports its own HEAD, not main's HEAD.
+        let wt1_list = wt1.list_refs("").unwrap();
+        assert!(wt1_list.contains(&("HEAD".into(), o_feat)));
+        assert!(wt1_list.contains(&("refs/heads/main".into(), o_main)));
+        assert!(wt1_list.contains(&("refs/worktree/private".into(), o_wt_ref)));
+
+        wt1.delete("refs/worktree/private", Some(&o_wt_ref))
+            .unwrap();
+        assert!(matches!(
+            wt1.read("refs/worktree/private"),
+            Err(RefsError::NotFound(_))
+        ));
+
+        // Case B: linked worktree WITHOUT `$GIT_DIR/reftable` falls back to per-worktree loose refs.
+        let mut wt2 = FilesystemRefStore::open_with_common(&wt2_dir, Some(&common_dir)).unwrap();
+        wt2.set_symbolic("HEAD", "refs/heads/feature").unwrap();
+        wt2.update("FETCH_HEAD", &o_fetch, None).unwrap();
+        assert!(wt2_dir.join("HEAD").is_file());
+        assert_eq!(
+            wt2.read("HEAD").unwrap(),
+            RefTarget::Symbolic("refs/heads/feature".into())
+        );
+        assert_eq!(wt2.resolve("HEAD").unwrap(), o_feat);
+        assert_eq!(wt2.read("FETCH_HEAD").unwrap(), RefTarget::Direct(o_fetch));
+        assert_eq!(
+            main_store.read("HEAD").unwrap(),
+            RefTarget::Symbolic("refs/heads/main".into())
+        );
+        assert!(matches!(
+            main_store.read("FETCH_HEAD"),
+            Err(RefsError::NotFound(_))
+        ));
+        wt2.delete("FETCH_HEAD", Some(&o_fetch)).unwrap();
+        assert!(matches!(
+            wt2.read("FETCH_HEAD"),
+            Err(RefsError::NotFound(_))
+        ));
+
+        // Shared branch writes from a linked worktree still update `$GIT_COMMON_DIR/reftable`.
+        wt2.update("refs/heads/from-wt2", &o_shared_new, None)
+            .unwrap();
+        assert_eq!(
+            main_store.resolve("refs/heads/from-wt2").unwrap(),
+            o_shared_new
+        );
     }
 }

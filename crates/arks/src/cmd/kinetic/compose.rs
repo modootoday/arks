@@ -2,9 +2,8 @@
 //! ("megamerge") composed non-modally via the `K-Merge` algebraic conflict lattice.
 
 use crate::cmd::kinetic::{
-    current_wc_oid, default_actor, default_signature, default_workspace_id, load_view_and_dag,
-    materialize_commit_to_worktree, open_kinetic_and_sync, resolve_single_rev, set_workspace_head,
-    wants_help_flag,
+    colocated, default_actor, default_signature, load_view_and_dag, materialize_commit_to_worktree,
+    open_kinetic_and_sync, resolve_single_rev, set_workspace_head, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::{
@@ -21,6 +20,8 @@ pub fn cmd_compose(args: &[String]) -> CliResult<()> {
         );
         return Ok(());
     }
+    colocated::preflight_mutation("compose")?;
+
     let mut rev_exprs: Vec<String> = Vec::new();
     let mut message = String::from("compose: multi-stream kinetic integration\n");
     let mut json_out = false;
@@ -52,7 +53,8 @@ pub fn cmd_compose(args: &[String]) -> CliResult<()> {
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(true)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
-    let prev_wc = current_wc_oid(&view);
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let prev_wc = colocated::current_wc_oid_for_repo(&repo, &view);
 
     let mut parents: Vec<Oid> = Vec::with_capacity(rev_exprs.len());
     for expr in &rev_exprs {
@@ -104,35 +106,34 @@ pub fn cmd_compose(args: &[String]) -> CliResult<()> {
 
     let sig = default_signature(&repo);
     let uid = ChangeUid::generate();
-    let (new_oid, env) = kstore
-        .create_kinetic_commit(
-            &mut repo,
-            KineticCommitSpec {
-                tree_oid: outcome.git_tree_oid,
-                parents: parents.clone(),
-                author: sig.clone(),
-                committer: sig,
-                message,
-                change_uid: uid,
-                predecessors: Vec::new(),
-                conflict_manifest: outcome.conflict_manifest.clone(),
-                provenance: None,
-                visibility: Visibility::Draft,
-                emit_change_id_trailer: true,
-            },
-        )
-        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
+    let (new_oid, env) = colocated::create_kinetic_commit_honoring_gpgsign(
+        &mut repo,
+        &kstore,
+        KineticCommitSpec {
+            tree_oid: outcome.git_tree_oid,
+            parents: parents.clone(),
+            author: sig.clone(),
+            committer: sig,
+            message,
+            change_uid: uid,
+            predecessors: Vec::new(),
+            conflict_manifest: outcome.conflict_manifest.clone(),
+            provenance: None,
+            visibility: Visibility::Draft,
+            emit_change_id_trailer: emit_trailer,
+        },
+        None,
+    )?;
     kstore
         .pin_gc_keep_ref(&mut repo, &new_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
     let uid_str = env.change_uid.to_base32();
-    set_workspace_head(
-        &mut view,
-        default_workspace_id(),
-        &new_oid,
-        Some(uid_str.clone()),
-    );
+    materialize_commit_to_worktree(&repo, &new_oid, prev_wc.as_ref())?;
+    colocated::sync_colocated_head_and_index(&mut repo, &new_oid, None)?;
+    colocated::record_colocated_head_in_view(&repo, &mut view);
+    set_workspace_head(&mut view, &ws_id, &new_oid, Some(uid_str.clone()));
     view.record_change_commit(&uid_str, &new_oid.to_hex(), None);
     kstore
         .journal()
@@ -140,7 +141,7 @@ pub fn cmd_compose(args: &[String]) -> CliResult<()> {
             heads,
             &view,
             default_actor(),
-            default_workspace_id(),
+            &ws_id,
             vec!["arks".into(), "compose".into()],
             format!(
                 "compose {} revisions into k-{}",
@@ -150,7 +151,6 @@ pub fn cmd_compose(args: &[String]) -> CliResult<()> {
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
-    materialize_commit_to_worktree(&repo, &new_oid, prev_wc.as_ref())?;
     let conflict_count = outcome
         .conflict_manifest
         .as_ref()

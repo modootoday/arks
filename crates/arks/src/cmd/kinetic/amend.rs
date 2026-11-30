@@ -2,9 +2,9 @@
 //! revision `<rev>` and automatically restacks all mutable descendants non-modally!
 
 use crate::cmd::kinetic::{
-    build_revset_ctx, current_wc_oid, default_actor, default_signature, default_workspace_id,
-    linear_mutable_descendants, load_view_and_dag, materialize_commit_to_worktree,
-    open_kinetic_and_sync, resolve_single_rev, set_workspace_head, wants_help_flag,
+    build_revset_ctx, colocated, default_actor, default_signature, load_view_and_dag,
+    materialize_commit_to_worktree, open_kinetic_and_sync, resolve_single_rev, set_workspace_head,
+    wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::{
@@ -24,6 +24,8 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
         );
         return Ok(());
     }
+    colocated::preflight_mutation("amend")?;
+
     let mut to_expr: Option<String> = None;
     let mut new_msg: Option<String> = None;
     let mut json_out = false;
@@ -47,12 +49,17 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
         }
     }
 
-    let (mut repo, kstore, _) = open_kinetic_and_sync(true)?;
+    let (mut repo, kstore, snap_report) = open_kinetic_and_sync(true)?;
+    colocated::run_kinetic_hook(&repo, "pre-commit", &[], None)?;
+
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
-    let wc_oid = current_wc_oid(&view)
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let wc_oid = colocated::current_wc_oid_for_repo(&repo, &view)
         .ok_or_else(|| CliError::Msg("no active working copy revision `@`".into()))?;
     let actor = default_actor();
     let resolvers = ResolverRegistry::default();
+    let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
+    let snap_changed = snap_report.as_ref().is_some_and(|r| r.changed);
 
     let ctx = build_revset_ctx(&repo, &kstore, &dag, &view);
     let mutable_set: BTreeSet<String> = evaluate("mutable()", &ctx)
@@ -64,6 +71,7 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
     if let Some(target_expr) = to_expr {
         let target_oid = resolve_single_rev(&target_expr, &repo, &kstore, &dag, &view)?;
         if target_oid == wc_oid {
+            let _ = snap_changed;
             return amend_in_place(
                 &mut repo,
                 &kstore,
@@ -74,7 +82,9 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
                 wc_oid,
                 new_msg,
                 &actor,
+                &ws_id,
                 &resolvers,
+                emit_trailer,
                 json_out,
             );
         }
@@ -91,6 +101,8 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
         let target_env = kstore
             .get_or_synth_envelope(&repo, &target_oid)
             .map_err(|e| CliError::Msg(e.to_string()))?;
+
+        let head_branch_at_wc = colocated::checked_out_branch_if_at(&repo, &wc_oid);
 
         let wc_parent_expr = kstore
             .commit_tree_expr(&repo, &wc_parent_oid)
@@ -113,6 +125,25 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
+        let conflict_manifest = if outcome.conflict_manifest.is_some() {
+            outcome.conflict_manifest
+        } else if let Some(ref cid) = target_env.conflict_ref {
+            match kstore.get_conflict_manifest(cid) {
+                Ok(m) => colocated::retain_unresolved_conflict_manifest(
+                    &repo,
+                    &outcome.git_tree_oid,
+                    Some(&target_commit.tree),
+                    &m,
+                )?,
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        let raw_msg = new_msg.unwrap_or(target_commit.message);
+        let final_msg = colocated::run_commit_msg_hook(&repo, &raw_msg)?;
+
         let mut preds = target_env.predecessors.clone();
         preds.push(MutationEdge {
             old_commit_oid: target_oid.to_hex(),
@@ -122,24 +153,25 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
         });
 
         let sig = default_signature(&repo);
-        let (amended_target_oid, amended_env) = kstore
-            .create_kinetic_commit(
-                &mut repo,
-                KineticCommitSpec {
-                    tree_oid: outcome.git_tree_oid,
-                    parents: target_commit.parents,
-                    author: target_commit.author,
-                    committer: sig,
-                    message: new_msg.unwrap_or(target_commit.message),
-                    change_uid: target_env.change_uid,
-                    predecessors: preds,
-                    conflict_manifest: outcome.conflict_manifest,
-                    provenance: target_env.provenance,
-                    visibility: target_env.visibility,
-                    emit_change_id_trailer: true,
-                },
-            )
-            .map_err(|e| CliError::Msg(e.to_string()))?;
+        let target_had_gpgsig = target_commit.gpgsig.is_some();
+        let (amended_target_oid, amended_env) = colocated::create_kinetic_commit_honoring_gpgsign(
+            &mut repo,
+            &kstore,
+            KineticCommitSpec {
+                tree_oid: outcome.git_tree_oid,
+                parents: target_commit.parents,
+                author: target_commit.author,
+                committer: sig,
+                message: final_msg,
+                change_uid: target_env.change_uid,
+                predecessors: preds,
+                conflict_manifest,
+                provenance: target_env.provenance,
+                visibility: target_env.visibility,
+                emit_change_id_trailer: emit_trailer,
+            },
+            Some((&target_oid, target_had_gpgsig)),
+        )?;
         kstore
             .pin_gc_keep_ref(&mut repo, &amended_target_oid)
             .map_err(|e| CliError::Msg(e.to_string()))?;
@@ -151,40 +183,33 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
             Some(&target_oid.to_hex()),
         );
 
-        // Restack all linear mutable descendants of `target_oid`!
-        let descs = linear_mutable_descendants(&dag, &target_oid, &mutable_set);
-        let mut prev_old = target_oid;
-        let mut prev_new = amended_target_oid;
-        let mut new_wc = wc_oid;
-        let mut restacked_count = 0usize;
-
-        for desc in descs {
-            let (rebased, renv, _) = kstore
-                .rebase_commit_algebraic(
-                    &mut repo,
-                    &desc,
-                    &prev_old,
-                    &prev_new,
-                    &actor,
-                    MutationCause::Restack,
-                    SameChangePolicy::Accept,
-                    &resolvers,
-                    true,
-                )
-                .map_err(|e| CliError::Msg(e.to_string()))?;
-            kstore
-                .pin_gc_keep_ref(&mut repo, &rebased)
-                .map_err(|e| CliError::Msg(e.to_string()))?;
-            let r_uid = renv.change_uid.to_base32();
-            view.record_change_commit(&r_uid, &rebased.to_hex(), Some(&desc.to_hex()));
-            if desc == wc_oid {
-                new_wc = rebased;
-                set_workspace_head(&mut view, default_workspace_id(), &new_wc, Some(r_uid));
-            }
-            prev_old = desc;
-            prev_new = rebased;
-            restacked_count += 1;
+        let (rewrites, new_wc_opt, restacked_count) =
+            crate::cmd::kinetic::restack_mutable_descendants(
+                &mut repo,
+                &kstore,
+                &mut view,
+                &dag,
+                &mutable_set,
+                target_oid,
+                amended_target_oid,
+                &actor,
+                &resolvers,
+                emit_trailer,
+                Some(wc_oid),
+            )?;
+        let new_wc = new_wc_opt.unwrap_or(wc_oid);
+        if new_wc != wc_oid {
+            let wc_uid = kstore
+                .get_or_synth_envelope(&repo, &new_wc)
+                .ok()
+                .map(|e| e.change_uid.to_base32());
+            set_workspace_head(&mut view, &ws_id, &new_wc, wc_uid);
         }
+
+        colocated::update_local_branches_pointing_at(&mut repo, &mut view, &rewrites)?;
+        materialize_commit_to_worktree(&repo, &new_wc, Some(&wc_oid))?;
+        colocated::sync_colocated_head_and_index(&mut repo, &new_wc, head_branch_at_wc.as_deref())?;
+        colocated::record_colocated_head_in_view(&repo, &mut view);
 
         kstore
             .journal()
@@ -192,7 +217,7 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
                 heads,
                 &view,
                 &actor,
-                default_workspace_id(),
+                &ws_id,
                 vec!["arks".into(), "amend".into(), "--to".into(), target_expr],
                 format!(
                     "amend into k-{} + restack {restacked_count} descendant(s)",
@@ -200,7 +225,7 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
                 ),
             )
             .map_err(|e| CliError::Msg(e.to_string()))?;
-        materialize_commit_to_worktree(&repo, &new_wc, Some(&wc_oid))?;
+
         if json_out {
             println!(
                 "{}",
@@ -223,6 +248,7 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
 
+    let _ = snap_changed;
     amend_in_place(
         &mut repo,
         &kstore,
@@ -233,7 +259,9 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
         wc_oid,
         new_msg,
         &actor,
+        &ws_id,
         &resolvers,
+        emit_trailer,
         json_out,
     )
 }
@@ -249,7 +277,9 @@ fn amend_in_place(
     wc_oid: arks_oid::Oid,
     new_msg: Option<String>,
     actor: &str,
+    ws_id: &str,
     resolvers: &ResolverRegistry,
+    emit_trailer: bool,
     json_out: bool,
 ) -> CliResult<()> {
     let raw = repo.get_object(&wc_oid)?;
@@ -257,6 +287,29 @@ fn amend_in_place(
     let env = kstore
         .get_or_synth_envelope(repo, &wc_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    let head_branch_at_wc = colocated::checked_out_branch_if_at(repo, &wc_oid);
+
+    // `snapshot_working_copy` already evaluated non-text conflict preservation against
+    // the pre-snapshot tree; pass `Some(&commit.tree)` so unchanged non-text conflicts
+    // are never silently dropped on `arks amend -m ...`.
+    let conflict_manifest = if let Some(ref cid) = env.conflict_ref {
+        match kstore.get_conflict_manifest(cid) {
+            Ok(m) => colocated::retain_unresolved_conflict_manifest(
+                repo,
+                &commit.tree,
+                Some(&commit.tree),
+                &m,
+            )?,
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let raw_msg = new_msg.unwrap_or(commit.message);
+    let final_msg = colocated::run_commit_msg_hook(repo, &raw_msg)?;
+
     let mut preds = env.predecessors.clone();
     preds.push(MutationEdge {
         old_commit_oid: wc_oid.to_hex(),
@@ -265,67 +318,51 @@ fn amend_in_place(
         actor: actor.to_string(),
     });
     let sig = default_signature(repo);
-    let (new_oid, new_env) = kstore
-        .create_kinetic_commit(
-            repo,
-            KineticCommitSpec {
-                tree_oid: commit.tree,
-                parents: commit.parents,
-                author: commit.author,
-                committer: sig,
-                message: new_msg.unwrap_or(commit.message),
-                change_uid: env.change_uid,
-                predecessors: preds,
-                conflict_manifest: None,
-                provenance: env.provenance,
-                visibility: env.visibility,
-                emit_change_id_trailer: true,
-            },
-        )
-        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let old_had_gpgsig = commit.gpgsig.is_some();
+    let (new_oid, new_env) = colocated::create_kinetic_commit_honoring_gpgsign(
+        repo,
+        kstore,
+        KineticCommitSpec {
+            tree_oid: commit.tree,
+            parents: commit.parents,
+            author: commit.author,
+            committer: sig,
+            message: final_msg,
+            change_uid: env.change_uid,
+            predecessors: preds,
+            conflict_manifest,
+            provenance: env.provenance,
+            visibility: env.visibility,
+            emit_change_id_trailer: emit_trailer,
+        },
+        Some((&wc_oid, old_had_gpgsig)),
+    )?;
     kstore
         .pin_gc_keep_ref(repo, &new_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
     let uid_str = new_env.change_uid.to_base32();
-    set_workspace_head(
-        view,
-        default_workspace_id(),
-        &new_oid,
-        Some(uid_str.clone()),
-    );
+    set_workspace_head(view, ws_id, &new_oid, Some(uid_str.clone()));
     view.record_change_commit(&uid_str, &new_oid.to_hex(), Some(&wc_oid.to_hex()));
 
-    let descs = linear_mutable_descendants(dag, &wc_oid, mutable_set);
-    let mut prev_old = wc_oid;
-    let mut prev_new = new_oid;
-    let mut restacked = 0usize;
-    for desc in descs {
-        let (rebased, renv, _) = kstore
-            .rebase_commit_algebraic(
-                repo,
-                &desc,
-                &prev_old,
-                &prev_new,
-                actor,
-                MutationCause::Restack,
-                SameChangePolicy::Accept,
-                resolvers,
-                true,
-            )
-            .map_err(|e| CliError::Msg(e.to_string()))?;
-        kstore
-            .pin_gc_keep_ref(repo, &rebased)
-            .map_err(|e| CliError::Msg(e.to_string()))?;
-        view.record_change_commit(
-            &renv.change_uid.to_base32(),
-            &rebased.to_hex(),
-            Some(&desc.to_hex()),
-        );
-        prev_old = desc;
-        prev_new = rebased;
-        restacked += 1;
-    }
+    let (rewrites, _, restacked) = crate::cmd::kinetic::restack_mutable_descendants(
+        repo,
+        kstore,
+        view,
+        dag,
+        mutable_set,
+        wc_oid,
+        new_oid,
+        actor,
+        resolvers,
+        emit_trailer,
+        None,
+    )?;
+
+    colocated::update_local_branches_pointing_at(repo, view, &rewrites)?;
+    materialize_commit_to_worktree(repo, &new_oid, Some(&wc_oid))?;
+    colocated::sync_colocated_head_and_index(repo, &new_oid, head_branch_at_wc.as_deref())?;
+    colocated::record_colocated_head_in_view(repo, view);
 
     kstore
         .journal()
@@ -333,7 +370,7 @@ fn amend_in_place(
             heads,
             view,
             actor,
-            default_workspace_id(),
+            ws_id,
             vec!["arks".into(), "amend".into()],
             format!(
                 "amend k-{} (restacked {restacked})",

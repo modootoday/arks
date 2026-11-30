@@ -11,9 +11,8 @@
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §9.4.
 
 use crate::cmd::kinetic::{
-    build_revset_ctx, current_wc_oid, default_actor, default_signature, default_workspace_id,
-    load_view_and_dag, materialize_commit_to_worktree, open_kinetic_and_sync, resolve_single_rev,
-    wants_help_flag,
+    build_revset_ctx, colocated, default_actor, default_signature, load_view_and_dag,
+    materialize_commit_to_worktree, open_kinetic_and_sync, resolve_single_rev, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::{
@@ -67,6 +66,8 @@ pub fn cmd_swarm(args: &[String]) -> CliResult<()> {
 }
 
 fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
+    colocated::preflight_mutation("swarm integrate")?;
+
     let mut spec_tokens: Vec<String> = Vec::new();
     let mut onto_target: Option<String> = None;
     let mut actor_arg: Option<String> = None;
@@ -111,6 +112,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
+    let ws_id = colocated::workspace_id_for_repo(&repo);
     let target_oid = resolve_single_rev(&onto, &repo, &kstore, &dag, &view)?;
 
     // Resolve candidate agent commits from revset expression OR comma/space-separated sandbox/commit ids.
@@ -153,19 +155,30 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         ));
     }
 
-    // Algebraic N-way fan-in: fold every agent delta `(tree(A_i) - tree(base(A_i)))` onto `target_oid`.
+    // Algebraic N-way fan-in: fold every agent stack delta `(tree(A_i) - tree(merge_base(target, A_i)))`
+    // onto `target_oid` so multi-commit agent stacks preserve all intermediate commits.
     let mut acc_expr = kstore
         .commit_tree_expr(&repo, &target_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    let target_anc = dag.ancestors_of(&[target_oid.to_hex()]);
     let mut integrated_uids: Vec<String> = Vec::new();
     let actor = actor_arg.unwrap_or_else(default_actor);
     let ts_ms = arks_kinetic::atomic::now_ms();
     let mut predecessors: Vec<arks_kinetic::MutationEdge> = Vec::with_capacity(agent_oids.len());
 
     for oid in &agent_oids {
-        let raw = repo.get_object(oid)?;
-        let commit = Commit::decode(&raw.payload)?;
-        let base_oid = commit.parents.first().copied().unwrap_or(target_oid);
+        let agent_anc = dag.ancestors_of(&[oid.to_hex()]);
+        let base_oid = target_anc
+            .intersection(&agent_anc)
+            .max_by_key(|h| dag.node(h).map(|n| n.generation).unwrap_or(0))
+            .and_then(|h| Oid::from_hex(h).ok())
+            .unwrap_or_else(|| {
+                repo.get_object(oid)
+                    .ok()
+                    .and_then(|raw| Commit::decode(&raw.payload).ok())
+                    .and_then(|c| c.parents.first().copied())
+                    .unwrap_or(target_oid)
+            });
         let base_expr = kstore
             .commit_tree_expr(&repo, &base_oid)
             .map_err(|e| CliError::Msg(e.to_string()))?;
@@ -204,6 +217,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
 
     let sig = default_signature(&repo);
     let wave_uid = ChangeUid::generate();
+    let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
 
     let (integrated_oid, integrated_env) = kstore
         .create_kinetic_commit(
@@ -233,9 +247,12 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                     attestation_oids: Vec::new(),
                 }),
                 visibility: Visibility::Draft,
-                emit_change_id_trailer: true,
+                emit_change_id_trailer: emit_trailer,
             },
         )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    kstore
+        .pin_gc_keep_ref(&mut repo, &integrated_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
     let mut tickets = Vec::new();
@@ -253,8 +270,13 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         }
     }
 
-    // Advance target branch ref when clean (or when `--allow-conflicts` is explicitly passed).
+    let prev_wc = colocated::current_wc_oid_for_repo(&repo, &view);
+    materialize_commit_to_worktree(&repo, &integrated_oid, prev_wc.as_ref())?;
+
+    // Advance target branch ref when clean (or when `--allow-conflicts` is explicitly passed)
+    // and keep colocated HEAD + `.git/index` synchronized.
     let mut updated_ref: Option<String> = None;
+    let mut head_advanced = false;
     if !has_conflicts || allow_conflicts {
         let candidate_ref = if onto.starts_with("refs/") {
             onto.clone()
@@ -262,19 +284,30 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             format!("refs/heads/{onto}")
         };
         if repo.refs().resolve(&candidate_ref).is_ok() {
-            repo.refs_mut()
-                .update(&candidate_ref, &integrated_oid, None)?;
+            let is_checked_out =
+                colocated::current_symbolic_head(&repo).as_deref() == Some(candidate_ref.as_str());
+            if is_checked_out {
+                colocated::sync_colocated_head_and_index(
+                    &mut repo,
+                    &integrated_oid,
+                    Some(&candidate_ref),
+                )?;
+                head_advanced = true;
+            } else {
+                repo.refs_mut()
+                    .update(&candidate_ref, &integrated_oid, None)?;
+            }
             view.refs.insert(
                 candidate_ref.clone(),
                 RefState::Resolved(integrated_oid.to_hex()),
             );
-            view.head_oid = repo.refs().resolve("HEAD").ok().map(|o| o.to_hex());
             updated_ref = Some(candidate_ref);
         }
     }
-
-    let prev_wc = current_wc_oid(&view);
-    let _ = materialize_commit_to_worktree(&repo, &integrated_oid, prev_wc.as_ref());
+    if !head_advanced {
+        colocated::sync_colocated_head_and_index(&mut repo, &integrated_oid, None)?;
+    }
+    colocated::record_colocated_head_in_view(&repo, &mut view);
 
     view.visible_heads.insert(integrated_oid.to_hex());
     view.change_index.insert(
@@ -282,9 +315,9 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         vec![integrated_oid.to_hex()],
     );
     view.workspaces.insert(
-        default_workspace_id().to_string(),
+        ws_id.clone(),
         WorkspaceView {
-            workspace_id: default_workspace_id().to_string(),
+            workspace_id: ws_id.clone(),
             commit_oid: integrated_oid.to_hex(),
             change_uid: Some(integrated_env.change_uid.to_base32()),
         },
@@ -296,7 +329,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             heads,
             &view,
             actor,
-            default_workspace_id(),
+            &ws_id,
             vec![
                 "arks".into(),
                 "swarm".into(),

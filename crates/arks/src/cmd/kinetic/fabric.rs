@@ -8,8 +8,8 @@
 
 use crate::cmd::kinetic::push_onto::{auth_header_from_token, resolve_remote_url};
 use crate::cmd::kinetic::{
-    current_wc_oid, default_actor, default_workspace_id, load_view_and_dag,
-    materialize_commit_to_worktree, open_kinetic_and_sync, wants_help_flag,
+    current_wc_oid, default_actor, load_view_and_dag, materialize_commit_to_worktree,
+    open_kinetic_and_sync, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::WorkspaceView;
@@ -203,7 +203,7 @@ fn cmd_fabric_list(args: &[String]) -> CliResult<()> {
         }
     }
 
-    let (repo, _kstore, _) = open_kinetic_and_sync(false)?;
+    let repo = crate::util::open_repo()?;
     let (_, remote_url) = resolve_remote_url(&repo, remote_arg.as_deref())?;
     let auth = auth_header_from_token(token_arg.as_deref());
     let drafts = fabric_list_http(&remote_url, actor_arg.as_deref(), auth.as_deref())
@@ -272,6 +272,7 @@ fn cmd_fabric_recover(args: &[String]) -> CliResult<()> {
     let uid_query = target_uid.ok_or_else(|| {
         CliError::Usage("`arks fabric recover <change-uid>` requires a ChangeUid or prefix".into())
     })?;
+    crate::cmd::kinetic::colocated::preflight_mutation("fabric recover")?;
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
     let (_, remote_url) = resolve_remote_url(&repo, remote_arg.as_deref())?;
@@ -307,6 +308,7 @@ fn cmd_fabric_recover(args: &[String]) -> CliResult<()> {
         .journal()
         .current_view()
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    let ws = crate::cmd::kinetic::colocated::workspace_id_for_repo(&repo);
     view.visible_heads.insert(resp.commit_oid.clone());
     let entry = view
         .change_index
@@ -316,12 +318,18 @@ fn cmd_fabric_recover(args: &[String]) -> CliResult<()> {
         entry.push(resp.commit_oid.clone());
     }
     if do_checkout {
-        let prev_oid = current_wc_oid(&view);
+        let prev_oid = crate::cmd::kinetic::current_wc_oid_for(&view, &ws);
         materialize_commit_to_worktree(&repo, &commit_oid, prev_oid.as_ref())?;
+        crate::cmd::kinetic::colocated::sync_colocated_head_and_index(
+            &mut repo,
+            &commit_oid,
+            None,
+        )?;
+        crate::cmd::kinetic::colocated::record_colocated_head_in_view(&repo, &mut view);
         view.workspaces.insert(
-            default_workspace_id().to_string(),
+            ws.clone(),
             WorkspaceView {
-                workspace_id: default_workspace_id().to_string(),
+                workspace_id: ws.clone(),
                 commit_oid: resp.commit_oid.clone(),
                 change_uid: Some(resp.change_uid.clone()),
             },
@@ -333,7 +341,7 @@ fn cmd_fabric_recover(args: &[String]) -> CliResult<()> {
             heads,
             &view,
             default_actor(),
-            default_workspace_id(),
+            &ws,
             vec![
                 "arks".into(),
                 "fabric".into(),

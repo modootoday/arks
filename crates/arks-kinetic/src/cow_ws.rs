@@ -8,7 +8,8 @@ use crate::error::KineticError;
 use crate::format::{ensure_kinetic_layout, workspaces_dir};
 use crate::mem_ws::InMemoryWorkspace;
 use crate::resolvers::glob_match;
-use arks_object::{Commit, ObjectKind, Tree, TreeMode};
+use arks_hash::ObjectFormat;
+use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeMode};
 use arks_oid::{Oid, OidKind};
 use arks_repo::Repository;
 use serde::{Deserialize, Serialize};
@@ -98,13 +99,21 @@ impl SparseProfile {
         profile_name: &str,
     ) -> Result<Self, KineticError> {
         let oid_kind = match repo.object_format() {
-            arks_hash::ObjectFormat::Sha1 => OidKind::Sha1,
-            arks_hash::ObjectFormat::Sha256 => OidKind::Sha256,
+            ObjectFormat::Sha1 => OidKind::Sha1,
+            ObjectFormat::Sha256 => OidKind::Sha256,
         };
         let raw = repo.get_object(commit_oid)?;
         let commit = Commit::decode(&raw.payload)?;
+        let mut visiting = BTreeSet::new();
         let mut visited = BTreeSet::new();
-        load_profile_rec_tree(repo, oid_kind, commit.tree, profile_name, &mut visited)
+        load_profile_rec_tree(
+            repo,
+            oid_kind,
+            commit.tree,
+            profile_name,
+            &mut visiting,
+            &mut visited,
+        )
     }
 
     /// Load and recursively resolve `extends = [...]` from `<work_tree>/.arks/profiles/<name>.toml`.
@@ -112,8 +121,9 @@ impl SparseProfile {
         work_tree: &Path,
         profile_name: &str,
     ) -> Result<Self, KineticError> {
+        let mut visiting = BTreeSet::new();
         let mut visited = BTreeSet::new();
-        load_profile_rec_dir(work_tree, profile_name, &mut visited)
+        load_profile_rec_dir(work_tree, profile_name, &mut visiting, &mut visited)
     }
 
     /// True iff repository-relative `path` belongs to this sparse profile cone.
@@ -231,9 +241,10 @@ fn load_profile_rec_tree(
     oid_kind: OidKind,
     root_tree: Oid,
     name: &str,
+    visiting: &mut BTreeSet<String>,
     visited: &mut BTreeSet<String>,
 ) -> Result<SparseProfile, KineticError> {
-    if !visited.insert(name.to_string()) {
+    if !visiting.insert(name.to_string()) {
         return Err(KineticError::InvalidFormat(format!(
             "cyclic sparse profile inheritance involving `{name}`"
         )));
@@ -241,6 +252,7 @@ fn load_profile_rec_tree(
     let rel = format!(".arks/profiles/{name}.toml");
     let Some((_, blob_oid)) = crate::mem_ws::lookup_tree_path(repo, oid_kind, root_tree, &rel)?
     else {
+        visiting.remove(name);
         return Err(KineticError::NotFound(format!("sparse profile `{rel}`")));
     };
     let text = String::from_utf8_lossy(&repo.get_object(&blob_oid)?.payload).into_owned();
@@ -253,21 +265,51 @@ fn load_profile_rec_tree(
         exclude: Vec::new(),
     };
     for parent in &own.extends {
-        let p = load_profile_rec_tree(repo, oid_kind, root_tree, parent, visited)?;
+        if visiting.contains(parent) {
+            visiting.remove(name);
+            return Err(KineticError::InvalidFormat(format!(
+                "cyclic sparse profile inheritance involving `{parent}`"
+            )));
+        }
+        if visited.contains(parent) {
+            continue;
+        }
+        let p = load_profile_rec_tree(repo, oid_kind, root_tree, parent, visiting, visited)?;
         merged.include.extend(p.include);
         merged.exclude.extend(p.exclude);
     }
     merged.include.extend(own.include);
     merged.exclude.extend(own.exclude);
+    visiting.remove(name);
+    visited.insert(name.to_string());
     Ok(merged)
+}
+
+fn validate_profile_name(name: &str) -> Result<(), KineticError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains(':')
+        || name.contains("..")
+    {
+        return Err(KineticError::InvalidFormat(format!(
+            "invalid sparse profile name `{name}`"
+        )));
+    }
+    Ok(())
 }
 
 fn load_profile_rec_dir(
     work_tree: &Path,
     name: &str,
+    visiting: &mut BTreeSet<String>,
     visited: &mut BTreeSet<String>,
 ) -> Result<SparseProfile, KineticError> {
-    if !visited.insert(name.to_string()) {
+    validate_profile_name(name)?;
+    if !visiting.insert(name.to_string()) {
         return Err(KineticError::InvalidFormat(format!(
             "cyclic sparse profile inheritance involving `{name}`"
         )));
@@ -277,6 +319,7 @@ fn load_profile_rec_dir(
         .join("profiles")
         .join(format!("{name}.toml"));
     if !path.is_file() {
+        visiting.remove(name);
         return Err(KineticError::NotFound(format!(
             "sparse profile `{}`",
             path.display()
@@ -291,12 +334,23 @@ fn load_profile_rec_dir(
         exclude: Vec::new(),
     };
     for parent in &own.extends {
-        let p = load_profile_rec_dir(work_tree, parent, visited)?;
+        if visiting.contains(parent) {
+            visiting.remove(name);
+            return Err(KineticError::InvalidFormat(format!(
+                "cyclic sparse profile inheritance involving `{parent}`"
+            )));
+        }
+        if visited.contains(parent) {
+            continue;
+        }
+        let p = load_profile_rec_dir(work_tree, parent, visiting, visited)?;
         merged.include.extend(p.include);
         merged.exclude.extend(p.exclude);
     }
     merged.include.extend(own.include);
     merged.exclude.extend(own.exclude);
+    visiting.remove(name);
+    visited.insert(name.to_string());
     Ok(merged)
 }
 
@@ -396,7 +450,8 @@ pub fn remove_workspace_record(
 }
 
 /// Materialize a sparse cone of `commit_oid` into `target_dir` (optionally cloning from
-/// `cow_source_dir` via caller-supplied `clone_fn` when unchanged files exist on disk!).
+/// `cow_source_dir` via caller-supplied `clone_fn` ONLY when the source file matches the
+/// exact Git blob OID and mode!).
 ///
 /// Lazily skips entire Git subtrees outside `profile` (`O(cone size)` instead of `O(monorepo)`!).
 pub fn materialize_sparse_cone<F>(
@@ -410,9 +465,10 @@ pub fn materialize_sparse_cone<F>(
 where
     F: FnMut(&Path, &Path) -> std::io::Result<()>,
 {
-    let oid_kind = match repo.object_format() {
-        arks_hash::ObjectFormat::Sha1 => OidKind::Sha1,
-        arks_hash::ObjectFormat::Sha256 => OidKind::Sha256,
+    let format = repo.object_format();
+    let oid_kind = match format {
+        ObjectFormat::Sha1 => OidKind::Sha1,
+        ObjectFormat::Sha256 => OidKind::Sha256,
     };
     let raw = repo.get_object(commit_oid)?;
     let commit = Commit::decode(&raw.payload)?;
@@ -421,6 +477,7 @@ where
     let mut written = 0usize;
     materialize_tree_rec(
         repo,
+        format,
         oid_kind,
         commit.tree,
         "",
@@ -436,6 +493,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn materialize_tree_rec<F>(
     repo: &Repository,
+    format: ObjectFormat,
     oid_kind: OidKind,
     tree_oid: Oid,
     prefix: &str,
@@ -467,6 +525,7 @@ where
         if entry.mode.is_tree() {
             materialize_tree_rec(
                 repo,
+                format,
                 oid_kind,
                 entry.oid,
                 &rel,
@@ -484,12 +543,37 @@ where
             }
         }
         let dst = target_dir.join(&rel);
+        if entry.mode == TreeMode::Gitlink {
+            // Submodule gitlink: create empty mount directory without calling repo.get_object!
+            fs::create_dir_all(&dst)?;
+            *written += 1;
+            continue;
+        }
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
+        if entry.mode == TreeMode::Symlink {
+            let bytes = repo.get_object(&entry.oid)?.payload;
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let target = std::ffi::OsStr::from_bytes(&bytes);
+                if dst.symlink_metadata().is_ok() {
+                    let _ = fs::remove_file(&dst);
+                }
+                std::os::unix::fs::symlink(target, &dst)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::write(&dst, &bytes)?;
+            }
+            *written += 1;
+            continue;
+        }
+
         let cloned_via_cow = if let Some(src_root) = cow_source_dir {
             let src = src_root.join(&rel);
-            if src.is_file() && entry.mode != TreeMode::Symlink {
+            if source_matches_blob_and_mode(&src, &entry.oid, entry.mode, format) {
                 clone_fn(&src, &dst).is_ok()
             } else {
                 false
@@ -509,6 +593,38 @@ where
         *written += 1;
     }
     Ok(())
+}
+
+fn source_matches_blob_and_mode(
+    src: &Path,
+    expected_oid: &Oid,
+    expected_mode: TreeMode,
+    format: ObjectFormat,
+) -> bool {
+    let Ok(meta) = fs::symlink_metadata(src) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let is_exec = meta.permissions().mode() & 0o111 != 0;
+        let want_exec = expected_mode == TreeMode::Executable;
+        if is_exec != want_exec {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_mode;
+
+    let Ok(bytes) = fs::read(src) else {
+        return false;
+    };
+    RawObject::new(ObjectKind::Blob, bytes)
+        .oid(format)
+        .is_ok_and(|actual| actual == *expected_oid)
 }
 
 /// Spawn a Tier 1A in-memory workspace and register it durably under `.git/arks/v2/workspaces/`.
@@ -545,4 +661,173 @@ fn validate_workspace_id(id: &str) -> Result<(), KineticError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::absorb::write_flat_tree;
+    use arks_object::Signature;
+    use arks_store::ObjectStore;
+    use std::collections::BTreeMap;
+    use tempfile::TempDir;
+
+    fn init_repo(dir: &Path) -> Repository {
+        let git_dir = dir.join(".git");
+        fs::create_dir_all(git_dir.join("objects")).unwrap();
+        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(
+            git_dir.join("config"),
+            b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+        )
+        .unwrap();
+        Repository::open(&git_dir).unwrap()
+    }
+
+    #[test]
+    fn diamond_sparse_profile_inheritance_succeeds_and_true_cycles_fail() {
+        let dir = TempDir::new().unwrap();
+        let prof_dir = dir.path().join(".arks/profiles");
+        fs::create_dir_all(&prof_dir).unwrap();
+
+        fs::write(prof_dir.join("a.toml"), b"include = [\"shared/**\"]\n").unwrap();
+        fs::write(
+            prof_dir.join("b.toml"),
+            b"extends = [\"a\"]\ninclude = [\"svc-b/**\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            prof_dir.join("c.toml"),
+            b"extends = [\"a\"]\ninclude = [\"svc-c/**\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            prof_dir.join("d.toml"),
+            b"extends = [\"b\", \"c\"]\ninclude = [\"svc-d/**\"]\n",
+        )
+        .unwrap();
+
+        let resolved = SparseProfile::load_resolved_from_dir(dir.path(), "d").unwrap();
+        assert_eq!(
+            resolved.include,
+            vec!["shared/**", "svc-b/**", "svc-c/**", "svc-d/**"]
+        );
+
+        // True cycle must still error cleanly.
+        fs::write(prof_dir.join("cyc1.toml"), b"extends = [\"cyc2\"]\n").unwrap();
+        fs::write(prof_dir.join("cyc2.toml"), b"extends = [\"cyc1\"]\n").unwrap();
+        assert!(matches!(
+            SparseProfile::load_resolved_from_dir(dir.path(), "cyc1"),
+            Err(KineticError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn materialize_sparse_cone_verifies_cow_oid_and_handles_gitlink_and_symlink() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_repo(dir.path());
+
+        let clean_blob = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Blob, b"clean\n"),
+            )
+            .unwrap();
+        let dirty_blob = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Blob, b"committed\n"),
+            )
+            .unwrap();
+        let sym_blob = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Blob, b"clean.txt"),
+            )
+            .unwrap();
+        let missing_sub_oid = Oid::from_hex("9999999999999999999999999999999999999999").unwrap();
+
+        let mut flat = BTreeMap::new();
+        flat.insert("clean.txt".into(), (TreeMode::File, clean_blob));
+        flat.insert("dirty.txt".into(), (TreeMode::File, dirty_blob));
+        flat.insert("link.txt".into(), (TreeMode::Symlink, sym_blob));
+        flat.insert("submod".into(), (TreeMode::Gitlink, missing_sub_oid));
+        let tree = write_flat_tree(&mut repo, ObjectFormat::Sha1, &flat).unwrap();
+
+        let sig = Signature {
+            name: "Dev".into(),
+            email: "dev@example.com".into(),
+            timestamp: 100,
+            timezone: "+0000".into(),
+        };
+        let commit_oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(
+                    ObjectKind::Commit,
+                    Commit {
+                        tree,
+                        parents: vec![],
+                        author: sig.clone(),
+                        committer: sig,
+                        gpgsig: None,
+                        message: "cow test\n".into(),
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+
+        // Source dir has clean.txt matching OID and dirty.txt modified locally.
+        let src_dir = TempDir::new().unwrap();
+        fs::write(src_dir.path().join("clean.txt"), b"clean\n").unwrap();
+        fs::write(
+            src_dir.path().join("dirty.txt"),
+            b"LOCAL DIRTY UNCOMMITTED\n",
+        )
+        .unwrap();
+
+        let dst_dir = TempDir::new().unwrap();
+        let mut cloned_paths = Vec::new();
+        let count = materialize_sparse_cone(
+            &repo,
+            &commit_oid,
+            dst_dir.path(),
+            None,
+            Some(src_dir.path()),
+            |src, dst| {
+                cloned_paths.push(src.file_name().unwrap().to_string_lossy().into_owned());
+                fs::copy(src, dst).map(|_| ())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(count, 4);
+        assert_eq!(cloned_paths, vec!["clean.txt"]);
+        assert_eq!(
+            fs::read(dst_dir.path().join("clean.txt")).unwrap(),
+            b"clean\n"
+        );
+        assert_eq!(
+            fs::read(dst_dir.path().join("dirty.txt")).unwrap(),
+            b"committed\n"
+        );
+        assert!(dst_dir.path().join("submod").is_dir());
+
+        #[cfg(unix)]
+        {
+            let link_meta = fs::symlink_metadata(dst_dir.path().join("link.txt")).unwrap();
+            assert!(link_meta.file_type().is_symlink());
+            assert_eq!(
+                fs::read_link(dst_dir.path().join("link.txt")).unwrap(),
+                PathBuf::from("clean.txt")
+            );
+        }
+    }
 }
