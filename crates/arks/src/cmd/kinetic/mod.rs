@@ -196,6 +196,7 @@ pub fn load_snapshot_policy(repo: &Repository) -> SnapshotPolicy {
             policy.respect_symlinks = false;
         }
     }
+    policy.autocrlf = cfg.autocrlf_to_lf();
     policy.emit_change_id_trailer = colocated::should_emit_change_id_trailer(repo);
     if let Ok(v) = std::env::var("ARKS_KINETIC_MAX_FILE_BYTES") {
         if let Ok(n) = v.trim().parse::<u64>() {

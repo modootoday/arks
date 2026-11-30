@@ -60,6 +60,10 @@ pub struct SnapshotPolicy {
     /// Emit portable `Arks-Change-Id: <uid>` trailer on snapshotted draft commits.
     #[serde(default = "default_true")]
     pub emit_change_id_trailer: bool,
+    /// Mirror Git `core.autocrlf = true|input`: normalize CRLF to LF on non-binary text
+    /// files when the previous tracked blob did not intentionally contain CRLF.
+    #[serde(default)]
+    pub autocrlf: bool,
 }
 
 impl Default for SnapshotPolicy {
@@ -72,6 +76,7 @@ impl Default for SnapshotPolicy {
             respect_filemode: true,
             respect_symlinks: true,
             emit_change_id_trailer: true,
+            autocrlf: false,
         }
     }
 }
@@ -921,7 +926,7 @@ fn walk_work_tree(
                 });
                 continue;
             }
-            let bytes = fs::read(&full)?;
+            let mut bytes = fs::read(&full)?;
             // Safety Gate 2: Secret Quarantine for untracked files.
             if !already_tracked {
                 if let Some(rule) = detect_secret(&rel, &bytes) {
@@ -948,6 +953,19 @@ fn walk_work_tree(
                     _ => TreeMode::File,
                 }
             };
+            if policy.autocrlf
+                && mode != TreeMode::Symlink
+                && !bytes[..bytes.len().min(8000)].contains(&0)
+                && bytes.windows(2).any(|w| w == b"\r\n")
+            {
+                let prev_had_crlf = prev_files
+                    .get(&rel)
+                    .and_then(|(_, prev_oid)| repo.get_object(prev_oid).ok())
+                    .is_some_and(|raw| raw.payload.windows(2).any(|w| w == b"\r\n"));
+                if !prev_had_crlf {
+                    bytes = strip_crlf_to_lf(&bytes);
+                }
+            }
             let oid = repo
                 .store_mut()
                 .put(format, &RawObject::new(ObjectKind::Blob, bytes))?;
@@ -955,6 +973,21 @@ fn walk_work_tree(
         }
     }
     Ok(())
+}
+
+fn strip_crlf_to_lf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 #[cfg(unix)]
@@ -1419,5 +1452,117 @@ mod tests {
         )
         .unwrap();
         assert!(!snapped_commit.message.contains("Arks-Change-Id:"));
+    }
+
+    #[test]
+    fn snapshot_autocrlf_normalizes_text_but_preserves_binary_and_existing_crlf() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+        let format = repo.object_format();
+
+        let lf_blob = repo
+            .store_mut()
+            .put(
+                format,
+                &RawObject::new(ObjectKind::Blob, b"base\n".to_vec()),
+            )
+            .unwrap();
+        let crlf_blob = repo
+            .store_mut()
+            .put(
+                format,
+                &RawObject::new(ObjectKind::Blob, b"keep\r\n".to_vec()),
+            )
+            .unwrap();
+        let bin_blob = repo
+            .store_mut()
+            .put(
+                format,
+                &RawObject::new(ObjectKind::Blob, b"\x00\x01\r\n".to_vec()),
+            )
+            .unwrap();
+        let mut init_files = BTreeMap::new();
+        init_files.insert("base.txt".into(), (TreeMode::File, lf_blob));
+        init_files.insert("keep_crlf.txt".into(), (TreeMode::File, crlf_blob));
+        init_files.insert("data.bin".into(), (TreeMode::File, bin_blob));
+        let init_tree = write_flat_tree(&mut repo, format, &init_files).unwrap();
+        let c1 = repo
+            .store_mut()
+            .put(
+                format,
+                &RawObject::new(
+                    ObjectKind::Commit,
+                    Commit {
+                        tree: init_tree,
+                        parents: vec![],
+                        author: sig(10),
+                        committer: sig(10),
+                        gpgsig: None,
+                        message: "base\n".into(),
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &c1, None)
+            .unwrap();
+        kstore.reconcile_external_git(&repo, "default").unwrap();
+
+        // Simulate Windows Git checkout: base.txt gets CRLF on disk even though blob is LF.
+        fs::write(dir.path().join("base.txt"), b"base\r\n").unwrap();
+        fs::write(dir.path().join("keep_crlf.txt"), b"keep\r\n").unwrap();
+        fs::write(dir.path().join("data.bin"), b"\x00\x01\r\n").unwrap();
+
+        let policy = SnapshotPolicy {
+            autocrlf: true,
+            ..SnapshotPolicy::default()
+        };
+        let rep = snapshot_working_copy(
+            &mut repo,
+            &kstore,
+            dir.path(),
+            "default",
+            "dev",
+            sig(20),
+            &policy,
+        )
+        .unwrap();
+        assert!(
+            !rep.changed,
+            "CRLF checkout of LF blob must not trigger spurious snapshot diff under core.autocrlf=true"
+        );
+        assert_eq!(rep.commit_oid, c1.to_hex());
+
+        // Adding a new text file with CRLF normalizes it to LF while leaving keep_crlf.txt and data.bin untouched.
+        fs::write(dir.path().join("new.txt"), b"hello\r\nworld\r\n").unwrap();
+        let rep2 = snapshot_working_copy(
+            &mut repo,
+            &kstore,
+            dir.path(),
+            "default",
+            "dev",
+            sig(30),
+            &policy,
+        )
+        .unwrap();
+        assert!(rep2.changed);
+        let flat2 =
+            flatten_tree_with_mode(&repo, OidKind::Sha1, Oid::from_hex(&rep2.tree_oid).unwrap())
+                .unwrap();
+        assert_eq!(
+            repo.get_object(&flat2["new.txt"].1).unwrap().payload,
+            b"hello\nworld\n"
+        );
+        assert_eq!(
+            repo.get_object(&flat2["keep_crlf.txt"].1).unwrap().payload,
+            b"keep\r\n"
+        );
+        assert_eq!(
+            repo.get_object(&flat2["data.bin"].1).unwrap().payload,
+            b"\x00\x01\r\n"
+        );
     }
 }

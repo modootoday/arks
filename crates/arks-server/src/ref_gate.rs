@@ -389,7 +389,13 @@ pub(crate) fn check_non_bare_deny_current_branch_with_default(
     match mode.trim().to_ascii_lowercase().as_str() {
         "ignore" | "false" | "warn" => Ok(false),
         "updateinstead" => {
-            verify_worktree_clean_for_update_instead(repo, work_tree, refname, new_oid)?;
+            verify_worktree_clean_for_update_instead(
+                repo,
+                work_tree,
+                refname,
+                new_oid,
+                cfg.autocrlf_to_lf(),
+            )?;
             Ok(true)
         }
         _ => Err(GateReject::Conflict(format!(
@@ -398,16 +404,59 @@ pub(crate) fn check_non_bare_deny_current_branch_with_default(
     }
 }
 
-fn read_worktree_entry_bytes(path: &Path) -> Option<Vec<u8>> {
+fn read_worktree_entry_bytes(path: &Path) -> Option<(Vec<u8>, bool)> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() {
         let target = fs::read_link(path).ok()?;
-        Some(target.to_string_lossy().as_bytes().to_vec())
+        Some((target.to_string_lossy().as_bytes().to_vec(), true))
     } else if meta.is_file() {
-        fs::read(path).ok()
+        Some((fs::read(path).ok()?, false))
     } else {
         None
     }
+}
+
+fn crlf_to_lf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn worktree_bytes_match_blob(
+    repo: &Repository,
+    disk_bytes: &[u8],
+    is_symlink: bool,
+    expected_oid: &Oid,
+    autocrlf: bool,
+) -> Result<bool, GateReject> {
+    let format = repo.object_format();
+    let actual_oid = RawObject::new(ObjectKind::Blob, disk_bytes.to_vec())
+        .oid(format)
+        .map_err(|e| GateReject::Internal(format!("blob hash error: {e}")))?;
+    if actual_oid == *expected_oid {
+        return Ok(true);
+    }
+    if !is_symlink
+        && autocrlf
+        && !disk_bytes[..disk_bytes.len().min(8000)].contains(&0)
+        && disk_bytes.windows(2).any(|w| w == b"\r\n")
+    {
+        let normalized = crlf_to_lf(disk_bytes);
+        let norm_oid = RawObject::new(ObjectKind::Blob, normalized)
+            .oid(format)
+            .map_err(|e| GateReject::Internal(format!("blob hash error: {e}")))?;
+        return Ok(norm_oid == *expected_oid);
+    }
+    Ok(false)
 }
 
 fn verify_worktree_clean_for_update_instead(
@@ -415,8 +464,8 @@ fn verify_worktree_clean_for_update_instead(
     work_tree: &Path,
     refname: &str,
     new_oid: Option<&Oid>,
+    autocrlf: bool,
 ) -> Result<(), GateReject> {
-    let format = repo.object_format();
     let head_files = match repo.refs().resolve(refname).ok() {
         Some(cur_head) => commit_tree_map(repo, &cur_head)
             .map_err(|e| GateReject::Internal(format!("failed to read HEAD tree: {e}")))?,
@@ -430,15 +479,12 @@ fn verify_worktree_clean_for_update_instead(
             )));
         }
         let full = work_tree.join(rel_path);
-        let Some(disk_bytes) = read_worktree_entry_bytes(&full) else {
+        let Some((disk_bytes, is_symlink)) = read_worktree_entry_bytes(&full) else {
             return Err(GateReject::Conflict(format!(
                 "refusing updateInstead on '{refname}': working tree has missing or modified tracked path '{rel_path}'"
             )));
         };
-        let actual_oid = RawObject::new(ObjectKind::Blob, disk_bytes)
-            .oid(format)
-            .map_err(|e| GateReject::Internal(format!("blob hash error: {e}")))?;
-        if actual_oid != *expected_oid {
+        if !worktree_bytes_match_blob(repo, &disk_bytes, is_symlink, expected_oid, autocrlf)? {
             return Err(GateReject::Conflict(format!(
                 "refusing updateInstead on '{refname}': working tree has uncommitted modifications at '{rel_path}'"
             )));
@@ -459,8 +505,11 @@ fn verify_worktree_clean_for_update_instead(
                 let full = work_tree.join(&rel_path);
                 if fs::symlink_metadata(&full).is_ok() {
                     let matches_new = read_worktree_entry_bytes(&full)
-                        .and_then(|b| RawObject::new(ObjectKind::Blob, b).oid(format).ok())
-                        .is_some_and(|o| o == new_blob_oid);
+                        .and_then(|(b, is_sym)| {
+                            worktree_bytes_match_blob(repo, &b, is_sym, &new_blob_oid, autocrlf)
+                                .ok()
+                        })
+                        .unwrap_or(false);
                     if !matches_new {
                         return Err(GateReject::Conflict(format!(
                             "refusing updateInstead on '{refname}': untracked working tree file '{rel_path}' would be overwritten"
@@ -1391,5 +1440,43 @@ mod tests {
         let st = ForgeStore::load_shared(repo.common_dir());
         assert_eq!(st.webhook_deliveries.len(), 1);
         assert_eq!(st.webhook_deliveries[0].status, 200);
+    }
+
+    #[test]
+    fn update_instead_accepts_crlf_checkout_when_core_autocrlf_enabled() {
+        let tmp = TempDir::new().unwrap();
+        let wt = tmp.path();
+        let git_dir = wt.join(".git");
+        fs::create_dir_all(git_dir.join("objects")).unwrap();
+        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(
+            git_dir.join("config"),
+            b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tautocrlf = true\n[receive]\n\tdenyCurrentBranch = updateInstead\n",
+        )
+        .unwrap();
+        let mut repo = Repository::open(&git_dir).unwrap();
+        let (c1, _) = make_commit(&mut repo, vec![], &[("f.txt", b"line1\nline2\n")], "c1\n");
+        let (c2, _) = make_commit(&mut repo, vec![c1], &[("f.txt", b"line1\nline3\n")], "c2\n");
+        repo.refs_mut()
+            .update("refs/heads/main", &c1, None)
+            .unwrap();
+
+        // Simulate Windows Git checkout with CRLF on disk matching LF blob in HEAD.
+        fs::write(wt.join("f.txt"), b"line1\r\nline2\r\n").unwrap();
+        assert!(
+            check_non_bare_deny_current_branch(&repo, "refs/heads/main", Some(&c2)).unwrap(),
+            "CRLF checkout of LF blob must be considered clean when core.autocrlf=true"
+        );
+
+        // Actual content modification must still fail closed with 409 Conflict.
+        fs::write(wt.join("f.txt"), b"line1\r\ndirty\r\n").unwrap();
+        assert!(
+            matches!(
+                check_non_bare_deny_current_branch(&repo, "refs/heads/main", Some(&c2)),
+                Err(GateReject::Conflict(_))
+            ),
+            "actual uncommitted edit must still be rejected"
+        );
     }
 }
