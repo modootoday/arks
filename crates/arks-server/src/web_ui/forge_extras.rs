@@ -75,15 +75,15 @@ pub fn render_new_pr(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
     let body = format!(
         "<div class=\"toolbar\"><a href=\"/pulls\">← Pull Requests</a> <strong>New Pull Request</strong></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Open Pull Request</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/pulls/new\" style=\"display:flex;flex-direction:column;gap:10px\">\
-           <div style=\"display:flex;gap:8px;flex-wrap:wrap\">\
+         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/pulls/new\">\
+           <div class=\"u-flex u-gap-2 u-wrap\">\
              <label>Base: <select class=\"input\" name=\"base_branch\">{branch_opts}</select></label>\
              <label>Compare: <select class=\"input\" name=\"head_branch\">{branch_opts}</select></label>\
-             <label style=\"display:flex;align-items:center;gap:4px\"><input type=\"checkbox\" name=\"draft\" value=\"1\" /> Draft PR</label>\
+             <label class=\"u-flex u-items-center u-gap-xs\"><input type=\"checkbox\" name=\"draft\" value=\"1\" /> Draft PR</label>\
            </div>\
            <input class=\"input\" type=\"text\" name=\"title\" placeholder=\"Pull request title\" required />\
            <textarea class=\"input\" name=\"body\" rows=\"5\" placeholder=\"Describe your changes...\">{}</textarea>\
-           <div style=\"display:flex;gap:8px\">\
+           <div class=\"u-flex u-gap-2\">\
              <input class=\"input\" type=\"text\" name=\"author\" placeholder=\"Author (default: operator)\" />\
              <button class=\"btn btn-primary\" type=\"submit\">Create Pull Request</button>\
            </div>\
@@ -457,7 +457,7 @@ pub fn render_releases(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
             asset_rows.push_str(&format!(
                 "<tr><td><a href=\"/releases/{}/assets/{}\"><strong>{}</strong></a></td>\
                  <td class=\"muted\">{} B</td>\
-                 <td class=\"muted mono\" style=\"font-size:11px\">sha256:{}</td></tr>",
+                 <td class=\"muted mono u-text-xs\">sha256:{}</td></tr>",
                 rel.id,
                 html_escape(&a.name),
                 html_escape(&a.name),
@@ -477,9 +477,9 @@ pub fn render_releases(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
                <span class=\"muted\">by {} · {}</span></div>\
              <div class=\"card-body readme-body\">{notes_html}</div>\
              <table class=\"tree-table\">{asset_rows}</table>\
-             <form class=\"card-body\" method=\"post\" action=\"/releases/{}/assets\" style=\"display:flex;gap:8px;flex-wrap:wrap\">\
+             <form class=\"card-body u-flex u-gap-2 u-wrap\" method=\"post\" action=\"/releases/{}/assets\">\
                <input class=\"input\" type=\"text\" name=\"name\" placeholder=\"Asset filename (e.g. arks.tar.gz)\" required />\
-               <input class=\"input\" type=\"text\" name=\"content\" placeholder=\"Asset payload\" required style=\"flex:2\" />\
+               <input class=\"input u-grow-2\" type=\"text\" name=\"content\" placeholder=\"Asset payload\" required />\
                <button class=\"btn\" type=\"submit\">Upload Asset</button>\
              </form></div>",
             html_escape(&rel.tag),
@@ -498,10 +498,10 @@ pub fn render_releases(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
          <span class=\"badge badge-green\">{} releases</span></div>\
          {cards}\
          <div class=\"card\"><div class=\"card-header\"><strong>Draft a New Release</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/releases\" style=\"display:flex;flex-direction:column;gap:10px\">\
-           <div style=\"display:flex;gap:8px;flex-wrap:wrap\">\
+         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/releases\">\
+           <div class=\"u-flex u-gap-2 u-wrap\">\
              <input class=\"input\" type=\"text\" name=\"tag\" placeholder=\"Tag (e.g. v0.3.0)\" required />\
-             <input class=\"input\" type=\"text\" name=\"title\" placeholder=\"Release title\" required style=\"flex:2\" />\
+             <input class=\"input u-grow-2\" type=\"text\" name=\"title\" placeholder=\"Release title\" required />\
              <label><input type=\"checkbox\" name=\"prerelease\" value=\"1\" /> Pre-release</label>\
            </div>\
            <textarea class=\"input\" name=\"notes\" rows=\"4\" placeholder=\"Release notes (GFM Markdown)...\"></textarea>\
@@ -659,7 +659,7 @@ pub fn render_webhooks(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
     for wh in &store.webhooks {
         rows.push_str(&format!(
             "<tr><td><strong>{}</strong> <span class=\"badge\">{}</span></td>\
-             <td style=\"text-align:right;display:flex;gap:6px;justify-content:flex-end\">\
+             <td class=\"u-right u-flex u-gap-1 u-end\">\
                <form method=\"post\" action=\"/settings/webhooks/{}/test\">\
                  <button class=\"btn\" type=\"submit\">Send Ping</button></form>\
                <form method=\"post\" action=\"/settings/webhooks/{}/delete\">\
@@ -692,8 +692,8 @@ pub fn render_webhooks(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
          <div class=\"card\"><div class=\"card-header\"><strong>Configured Webhooks</strong></div>\
          <table class=\"tree-table\">{rows}</table></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Add Webhook</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/settings/webhooks\" style=\"display:flex;gap:8px;flex-wrap:wrap\">\
-           <input class=\"input\" type=\"url\" name=\"url\" placeholder=\"http://127.0.0.1:9000/hook\" required style=\"flex:2\" />\
+         <form class=\"card-body u-flex u-gap-2 u-wrap\" method=\"post\" action=\"/settings/webhooks\">\
+           <input class=\"input u-grow-2\" type=\"url\" name=\"url\" placeholder=\"http://127.0.0.1:9000/hook\" required />\
            <input class=\"input\" type=\"text\" name=\"secret\" placeholder=\"HMAC secret\" />\
            <input class=\"input\" type=\"text\" name=\"events\" value=\"push,issues,pull_request,release\" />\
            <button class=\"btn btn-primary\" type=\"submit\">Add Webhook</button>\
@@ -814,7 +814,7 @@ pub fn render_branch_rules(repo: &Repository, ctx: &RepoContext) -> HttpResponse
         rows.push_str(&format!(
             "<tr><td><code>{}</code></td>\
              <td>require_pr={} · required_reviews={} · block_force_push={} · block_delete={} · require_attestation={}</td>\
-             <td style=\"text-align:right\"><form method=\"post\" action=\"/settings/branches/{}/delete\">\
+             <td class=\"u-right\"><form method=\"post\" action=\"/settings/branches/{}/delete\">\
              <button class=\"btn\" type=\"submit\">Delete</button></form></td></tr>",
             html_escape(&r.pattern),
             r.require_pr,
@@ -833,9 +833,9 @@ pub fn render_branch_rules(repo: &Repository, ctx: &RepoContext) -> HttpResponse
          <div class=\"card\"><div class=\"card-header\"><strong>Active Rules</strong></div>\
          <table class=\"tree-table\">{rows}</table></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Add Branch Protection Rule</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/settings/branches\" style=\"display:flex;gap:10px;flex-wrap:wrap;align-items:center\">\
+         <form class=\"card-body u-flex u-gap-25 u-wrap u-items-center\" method=\"post\" action=\"/settings/branches\">\
            <input class=\"input\" type=\"text\" name=\"pattern\" placeholder=\"Branch name (e.g. main)\" required />\
-           <label>Required reviews <input class=\"input\" type=\"number\" name=\"required_reviews\" value=\"0\" min=\"0\" max=\"10\" style=\"width:68px\" /></label>\
+           <label>Required reviews <input class=\"input u-w-xs\" type=\"number\" name=\"required_reviews\" value=\"0\" min=\"0\" max=\"10\" /></label>\
            <label><input type=\"checkbox\" name=\"require_pr\" value=\"1\" checked /> Require PR</label>\
            <label><input type=\"checkbox\" name=\"block_force_push\" value=\"1\" checked /> Block force-push</label>\
            <label><input type=\"checkbox\" name=\"block_delete\" value=\"1\" checked /> Block delete</label>\

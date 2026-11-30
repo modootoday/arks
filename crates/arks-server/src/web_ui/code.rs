@@ -152,7 +152,7 @@ pub fn render_tree(repo: &Repository, ctx: &RepoContext, rev: &str, subpath: &st
         let route = if is_dir { "tree" } else { "blob" };
         rows.push_str(&format!(
             "<tr><td>{icon} <a href=\"/{route}/{}/{}\">{}</a></td>\
-             <td class=\"mono muted\" style=\"text-align:right\">{}</td></tr>",
+             <td class=\"mono muted u-right\">{}</td></tr>",
             html_escape(rev),
             html_escape(&full),
             html_escape(&e.name),
@@ -174,22 +174,23 @@ pub fn render_tree(repo: &Repository, ctx: &RepoContext, rev: &str, subpath: &st
         })
         .unwrap_or_default();
 
-    // Languages bar
+    // Languages bar (strict-CSP: SVG presentation geometry + CSS language color classes)
     let lang_stats = compute_language_stats(repo, commit.tree, 300);
-    let mut lang_bar = String::new();
+    let mut lang_rects = String::new();
     let mut lang_legend = String::new();
+    let mut x_offset = 0.0_f64;
     for st in &lang_stats {
-        lang_bar.push_str(&format!(
-            "<div style=\"width:{:.1}%;background:{}\" title=\"{} {:.1}%\"></div>",
-            st.pct.max(1.5),
-            st.color,
-            st.name,
-            st.pct
+        let cls = st.css_class;
+        let seg_w = st.pct.max(1.5).min((100.0 - x_offset).max(0.0));
+        lang_rects.push_str(&format!(
+            "<rect x=\"{x_offset:.1}\" y=\"0\" width=\"{seg_w:.1}\" height=\"8\" class=\"{cls}\"><title>{} {:.1}%</title></rect>",
+            st.name, st.pct
         ));
+        x_offset = (x_offset + seg_w).min(100.0);
         lang_legend.push_str(&format!(
-            "<span><i class=\"lang-dot\" style=\"background:{}\"></i><strong>{}</strong> \
+            "<span><i class=\"lang-dot {cls}\"></i><strong>{}</strong> \
              <span class=\"muted\">{:.1}%</span></span>",
-            st.color, st.name, st.pct
+            st.name, st.pct
         ));
     }
     let langs_section = if lang_stats.is_empty() {
@@ -197,7 +198,7 @@ pub fn render_tree(repo: &Repository, ctx: &RepoContext, rev: &str, subpath: &st
     } else {
         format!(
             "<div class=\"sidebar-section\"><h3>Languages</h3>\
-             <div class=\"lang-bar\">{lang_bar}</div>\
+             <svg class=\"lang-bar-svg\" viewBox=\"0 0 100 8\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"Language breakdown\">{lang_rects}</svg>\
              <div class=\"lang-legend\">{lang_legend}</div></div>"
         )
     };
@@ -365,7 +366,7 @@ pub fn render_search_partial(repo: &Repository, ctx: &RepoContext, query: &str) 
         for (path, line_no, snippet) in content_matches {
             html.push_str(&format!(
                 "<tr><td>{ICON_FILE} <a href=\"/blob/{}/{}#L{line_no}\"><strong>{}:{line_no}</strong></a>\
-                 <div class=\"muted mono\" style=\"font-size:12px\">{}</div></td></tr>",
+                 <div class=\"muted mono u-text-sm\">{}</div></td></tr>",
                 html_escape(rev),
                 html_escape(&path),
                 html_escape(&path),
@@ -447,18 +448,18 @@ pub fn render_blob(repo: &Repository, ctx: &RepoContext, rev: &str, path: &str) 
 
     let content_html = if let Some((lfs_oid, lfs_size)) = parse_lfs_pointer(&bytes) {
         format!(
-            "<div class=\"card-body\" style=\"text-align:center;padding:32px\">\
+            "<div class=\"card-body u-center u-pad-8\">\
              <span class=\"badge badge-gold\">Stored with Git LFS</span>\
-             <h3 style=\"margin:12px 0 6px\">Git LFS Pointer ({} bytes)</h3>\
+             <h3 class=\"u-my-2\">Git LFS Pointer ({} bytes)</h3>\
              <code class=\"muted\">sha256:{}</code>\
-             <div style=\"margin-top:14px\"><a class=\"btn btn-primary\" href=\"{raw_href}\">Download Pointer / Raw</a></div></div>",
+             <div class=\"u-mt-35\"><a class=\"btn btn-primary\" href=\"{raw_href}\">Download Pointer / Raw</a></div></div>",
             lfs_size,
             html_escape(&lfs_oid)
         )
     } else if is_image_path(path) {
         format!(
-            "<div class=\"card-body\" style=\"text-align:center;padding:24px\">\
-             <img src=\"{raw_href}\" alt=\"{}\" style=\"max-width:100%;max-height:520px;border-radius:6px\"></div>",
+            "<div class=\"card-body u-center u-pad-6\">\
+             <img src=\"{raw_href}\" alt=\"{}\" class=\"media-preview\"></div>",
             html_escape(path)
         )
     } else if bytes.contains(&0) {
@@ -644,7 +645,7 @@ pub fn render_commits(
         rows.push_str(&format!(
             "<tr><td><a href=\"/commit/{}\"><strong>{}</strong></a>\
              <div class=\"muted\">{} · {}</div></td>\
-             <td class=\"mono\" style=\"text-align:right\"><a href=\"/commit/{}\">{}</a></td></tr>",
+             <td class=\"mono u-right\"><a href=\"/commit/{}\">{}</a></td></tr>",
             html_escape(&oid.to_hex()),
             html_escape(subject),
             html_escape(&c.author.name),
@@ -655,7 +656,7 @@ pub fn render_commits(
     }
     if let Some(next) = next_oid {
         rows.push_str(&format!(
-            "<tr id=\"load-more-row\"><td colspan=\"2\" style=\"text-align:center;padding:12px\">\
+            "<tr id=\"load-more-row\"><td colspan=\"2\" class=\"u-center u-pad-3\">\
              <button type=\"button\" class=\"btn\" hx-get=\"/commits/{}?after={}&amp;partial=1\" \
              hx-target=\"#load-more-row\" hx-swap=\"outerHTML\">Load more commits</button></td></tr>",
             html_escape(rev),
@@ -692,8 +693,8 @@ pub fn render_branches(ctx: &RepoContext) -> HttpResponse {
         };
         rows.push_str(&format!(
             "<tr><td><a href=\"/tree/{}\"><strong>{}</strong></a>{def}</td>\
-             <td class=\"mono\" style=\"text-align:right\"><a href=\"/commit/{}\">{}</a> \
-             <a class=\"btn\" style=\"margin-left:8px\" href=\"/compare/{}..{}\">Compare</a></td></tr>",
+             <td class=\"mono u-right\"><a href=\"/commit/{}\">{}</a> \
+             <a class=\"btn u-ml-2\" href=\"/compare/{}..{}\">Compare</a></td></tr>",
             html_escape(b),
             html_escape(b),
             html_escape(&oid.to_hex()),
@@ -721,7 +722,7 @@ pub fn render_tags(ctx: &RepoContext) -> HttpResponse {
     for (t, oid) in &ctx.tags {
         rows.push_str(&format!(
             "<tr><td><a href=\"/tree/{}\"><strong>{}</strong></a></td>\
-             <td class=\"mono\" style=\"text-align:right\"><a href=\"/commit/{}\">{}</a></td></tr>",
+             <td class=\"mono u-right\"><a href=\"/commit/{}\">{}</a></td></tr>",
             html_escape(t),
             html_escape(t),
             html_escape(&oid.to_hex()),
