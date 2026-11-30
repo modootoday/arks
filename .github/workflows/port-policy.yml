@@ -1,0 +1,24 @@
+# PR port-policy caller workflow (v1.0 line -> central @main control plane).
+# Delegates all logic and manifest reads to main so release lines never drift.
+#
+# Cite: .spec/sot/multi-line-maintenance-and-session-topology.sot.md (main)
+
+name: port-policy
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: port-policy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    uses: modootoday/arks/.github/workflows/_reusable-port-policy.yml@main
+    with:
+      pr_number: ${{ github.event.pull_request.number }}
