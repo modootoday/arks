@@ -6,9 +6,10 @@
 
 - **Runtime:** agy
 - **Tier:** Tier A (Integrator wave) | Tier B (Disjoint lane)
-- **Lane:** L-core | L-cli | L-remote | L-hub | L-serve | L-agent | L-verify | L-gov
+- **Lane:** L-core | L-cli | L-remote | L-hub | L-serve | L-agent | L-verify | L-docs | L-security | L-gov
 - **Hot files touched:** none
 - **Base tip:** `<short-sha>`
+- **Port-Waiver:** `<required only when labeled port/none; remove or leave N/A when porting>`
 
 ## Verification
 

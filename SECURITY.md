@@ -12,4 +12,16 @@ When reporting, include enough detail to reproduce the issue. Do **not** include
 
 ## Supported Versions
 
-Security fixes apply to the default branch (`main`) and the active `1.x` GA release line (current `v1.3.0`, starting at `v1.0.0`). Pre-1.0 releases (`0.x`) are superseded by `1.x`.
+Security fixes are coordinated across all active release lines and tracked via weekly multi-branch OSV.dev audits and automated cross-line backporting:
+
+| Release Line | Branch | Status | Support Scope |
+|--------------|--------|--------|---------------|
+| `1.x` (current `v1.3.0`, starting at `v1.0.0`) | `v1.0` | Active GA Maintenance (Feature-Frozen) | Security fixes, bug fixes, and 1.x stability hardening (planned EOL: `2027-11-30`) |
+| `2.x` (pre-GA) | `v2.0` | Active Next-Major Development | Security fixes, bug fixes, and next-major features |
+| Control Plane & Docs | `main` | Active Default Branch | Kept OSV CVE-0 alongside active release lines |
+| `0.x` (pre-1.0) | — | End of Life | Superseded by `1.x` |
+
+## Coordinated Multi-Line Remediation
+
+- Confirmed vulnerabilities affecting shared crates or dependencies are developed in a private advisory fork when embargoed and remediated across **every** affected active release line before coordinated patch releases are tagged.
+- Public bug and security fixes declare explicit cross-branch propagation intent (`port/all-active`, `port/<line>`, or documented `port/none` waiver) so fixes landed on one line are automatically ported to all other affected lines.

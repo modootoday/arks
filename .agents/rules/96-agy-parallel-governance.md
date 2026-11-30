@@ -1,23 +1,24 @@
 # agy parallel-development governance
 
-Canon: `.spec/sot/agy-automated-development.sot.md`; decision `.spec/adr/20261128035000-agy-parallel-governance-and-branch-taxonomy.adr.md`; runbook skill `agy-parallel-orchestration`.
+Canon: `.spec/sot/agy-automated-development.sot.md`, `.spec/sot/multi-line-maintenance-and-session-topology.sot.md`; decisions `.spec/adr/20261128035000-agy-parallel-governance-and-branch-taxonomy.adr.md`, `.spec/adr/20261130113500-centralized-multi-line-maintenance-and-4-session-topology.adr.md`; runbook skill `agy-parallel-orchestration`.
 
 ## Must
 
-1. **Step 0 sweep first:** before starting new work, run `git fetch origin main`, `git ls-remote --heads origin`, and `gh pr list --state open` to detect red `main`, orphan remote branches, stale/conflicting PRs, and open PR count.
-2. **Task-scoped branch taxonomy:** create one fresh branch `agy/<lane>/<slug>` (`lane` in `feat|fix|refactor|docs|test|verify|gov|int|revert`) from `origin/main` per work package or wave. Never reuse an old branch across unrelated PRs.
+1. **Multi-line Step 0 sweep first:** before starting new work, run `python3 -I verify/scripts/agy-governance-check.py sweep` to check all active branches in `.github/release-lines.json` (`main`, `v1.0`, `v2.0`), orphan branches, per-base PR caps, per-base lane/hot-file locks, and open `port-conflict` / `security-tracking` issues.
+2. **Task-scoped branch taxonomy:** create one fresh branch `agy/<lane>/<slug>` (`lane` in `feat|fix|refactor|docs|test|verify|gov|int|revert`) from `origin/<target-line>` per work package or wave. Never reuse an old branch across unrelated PRs.
 3. **Zero-orphan invariant:** every push of an `agy/*` branch MUST open a Draft or Ready PR in the same turn.
-4. **Two-Tier parallelism:**
+4. **Two-Tier & 4-Session parallelism:**
    - **Tier A (default):** one Integrator session fans out `invoke_subagent` workers on strictly disjoint paths, integrates serially, runs the portable fast gate once, and opens **one PR**. Subagents never push, open PRs, or merge.
-   - **Tier B (cross-session):** at most **3 open agent PRs** repo-wide, strictly on disjoint Ownership Lanes (`L-core`, `L-cli`, `L-remote`, `L-hub`, `L-serve`, `L-agent`, `L-verify`, `L-gov`), with zero concurrent edits to shared hot files (`Cargo.toml`, `Cargo.lock`, `cmd/mod.rs`, `git_dispatch.rs`, `porcelain_opts.rs`, `build-fixture.sh`, roadmap/register/queue/completion/AGENTS).
-5. **Portable pre-push gate:** before pushing, verify Rust `fmt`/`clippy`/`test` (when `crates/` or `Cargo.*` changed), H1–H7 commit history (Conventional Commits ≤72 chars, no merge commits, owner noreply identity, zero trailers), zero Hangul in tracked files/commits, zero secrets/private terms, and Specfold link/frontmatter integrity.
-6. **PR Lease Header & Autonomy Levels:** include `Parallel Lease` (runtime, tier, lane, hot files, base tip), `Verification`, and `Class` (`A0` auto-merge, `A1` `needs-human` + measurement, `A2` owner-only via `needs-owner` issue / Korean chat).
+   - **Tier B (cross-session / 4-session model):** `S-v1` (`v1.0`), `S-v2` (`v2.0`), `S-docs` (`main` / `L-docs`), and `S-sec` (control plane + cross-line CVE/bugs / `L-security` + `L-gov`). Open agent PRs are capped at **3 per base branch / 6 repo-wide**. Ownership Lanes (`L-core`, `L-cli`, `L-remote`, `L-hub`, `L-serve`, `L-agent`, `L-verify`, `L-docs`, `L-security`, `L-gov`) and Hot-File locks (`Cargo.toml`, `Cargo.lock`, `cmd/mod.rs`, `git_dispatch.rs`, `porcelain_opts.rs`, `build-fixture.sh`, roadmap/register/queue/completion/AGENTS) are enforced **per target base branch**.
+5. **Port-policy declaration:** every `fix`/`security`/`revert` PR or PR modifying `crates/`, `Cargo.toml`, `Cargo.lock`, or `SECURITY.md` MUST declare a `port/*` label (`port/all-active`, `port/<branch>`, or `port/none` with `Port-Waiver: <reason>` in the PR body). Keep shared-core security/bugfix commits atomic and separate from version-only commits.
+6. **Portable pre-push gate:** before pushing, run `python3 -I verify/scripts/agy-governance-check.py gate --base origin/<target-line>` to verify Rust `fmt`/`clippy`/`test`, H1–H7 commit history, zero Hangul, zero secrets/private terms, and Specfold integrity.
+7. **PR Lease Header & Autonomy Levels:** include `Parallel Lease` (`Runtime`, `Tier`, `Lane`, `Hot files touched`, `Base tip`, plus `Port policy`), `Verification`, and `Class` (`A0` auto-merge, `A1` `needs-human` + measurement, `A2` owner-only via `needs-owner` issue / Korean chat).
 
 ## Must not
 
-- Push `main`, tags, `claude/*`, or another session's `agy/*` branch.
+- Push protected branches (`main`, `v*`, `release/*`), tags, `claude/*`, or another session's `agy/*` branch.
 - Leave a pushed `agy/*` branch without a linked Pull Request.
 - Delete foreign or legacy remote branches without explicit owner authorization (A2).
-- Modify a Hot File concurrently with another open PR, or open a 4th concurrent agent PR.
-- Edit `.claude/settings*.json` or `.cursor/hooks*`, or weaken required CI checks / tests.
+- Modify a Hot File or claim an Ownership Lane concurrently with another open PR **targeting the same base branch**, or exceed the per-base (3) / repo-wide (6) PR cap.
+- Duplicate marketing/brand redesigns onto feature-frozen maintenance lines (`v1.0`) or edit `.claude/settings*.json` / `.cursor/hooks*` / weaken required CI checks.
 - Run concurrent Docker clean-room sessions on the same host (sole-runner lock applies).

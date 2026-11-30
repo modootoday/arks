@@ -1,0 +1,27 @@
+# Automated cross-branch cherry-pick caller workflow (v1.0 line -> central @main).
+# Runs on merged PRs carrying port/* labels so fixes landed on v1.0 propagate
+# automatically to v2.0 and main without manual duplication.
+#
+# Cite: .spec/sot/multi-line-maintenance-and-session-topology.sot.md (main)
+
+name: auto-port
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  on_merge:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      !contains(github.event.pull_request.labels.*.name, 'auto-port')
+    uses: modootoday/arks/.github/workflows/_reusable-auto-port.yml@main
+    with:
+      pr_number: ${{ github.event.pull_request.number }}
+    secrets: inherit
