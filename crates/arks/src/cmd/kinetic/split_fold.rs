@@ -8,13 +8,91 @@ use crate::cmd::kinetic::{
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::{
-    ChangeUid, ConflictExpr, KineticCommitSpec, MutationCause, MutationEdge, ResolverRegistry,
-    SameChangePolicy, Visibility, merge_trees_algebraic, write_flat_tree,
+    ChangeUid, ConflictExpr, KineticCommitSpec, KineticEnvelope, MutationCause, MutationEdge,
+    ResolverRegistry, SameChangePolicy, Visibility, merge_trees_algebraic, write_flat_tree,
 };
 use arks_object::{Commit, TreeMode};
 use arks_oid::{Oid, OidKind};
 use arks_revset::evaluate;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+fn normalize_split_path(raw: &str) -> CliResult<String> {
+    if raw.contains('\0') {
+        return Err(CliError::Msg(format!(
+            "invalid split path `{raw}`: NUL byte is not allowed"
+        )));
+    }
+    let replaced = raw.replace('\\', "/");
+    if replaced.starts_with('/') {
+        return Err(CliError::Msg(format!(
+            "invalid split path `{raw}`: absolute paths are not allowed"
+        )));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in replaced.split('/') {
+        match segment {
+            "" | "." => continue,
+            ".." => {
+                return Err(CliError::Msg(format!(
+                    "invalid split path `{raw}`: parent directory traversal (`..`) is not allowed"
+                )));
+            }
+            seg => parts.push(seg),
+        }
+    }
+    if parts.is_empty() {
+        return Err(CliError::Msg(format!(
+            "invalid split path `{raw}`: path must not be empty"
+        )));
+    }
+    Ok(parts.join("/"))
+}
+
+fn validate_split_target(rev_commit: &Commit, rev_env: &KineticEnvelope) -> CliResult<()> {
+    if rev_env.conflict_ref.is_some() {
+        return Err(CliError::Msg(
+            "cannot split a revision with unresolved algebraic conflicts; run `arks conflict resolve` first"
+                .into(),
+        ));
+    }
+    if rev_commit.parents.len() > 1 {
+        return Err(CliError::Msg(
+            "cannot split a multi-parent merge commit; split individual parent revisions instead"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_fold_targets(
+    from_oid: &Oid,
+    from_c: &Commit,
+    from_env: &KineticEnvelope,
+    into_oid: &Oid,
+    into_c: &Commit,
+    into_env: &KineticEnvelope,
+) -> CliResult<()> {
+    if from_env.conflict_ref.is_some() || into_env.conflict_ref.is_some() {
+        return Err(CliError::Msg(
+            "cannot fold a revision with unresolved algebraic conflicts; run `arks conflict resolve` first"
+                .into(),
+        ));
+    }
+    if from_c.parents.len() > 1 {
+        return Err(CliError::Msg(
+            "cannot fold a multi-parent merge commit; fold individual parent revisions instead"
+                .into(),
+        ));
+    }
+    let is_adjacent = from_c.parents.len() == 1 && from_c.parents[0] == *into_oid;
+    if into_c.parents.len() > 1 && (!is_adjacent || into_c.parents.contains(from_oid)) {
+        return Err(CliError::Msg(
+            "cannot non-adjacently fold into a multi-parent merge commit without dropping merge parents; fold an adjacent child or rebase first"
+                .into(),
+        ));
+    }
+    Ok(())
+}
 
 fn check_no_file_dir_collision(flat: &BTreeMap<String, (TreeMode, Oid)>) -> CliResult<()> {
     for path in flat.keys() {
@@ -90,6 +168,11 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
         ));
     }
 
+    let mut normalized_paths: Vec<String> = Vec::with_capacity(first_paths.len());
+    for raw in &first_paths {
+        normalized_paths.push(normalize_split_path(raw)?);
+    }
+
     let (mut repo, kstore, _) = open_kinetic_and_sync(true)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
     let ws_id = colocated::workspace_id_for_repo(&repo);
@@ -100,6 +183,7 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
     let rev_env = kstore
         .get_or_synth_envelope(&repo, &rev_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    validate_split_target(&rev_commit, &rev_env)?;
 
     let oid_kind = match repo.object_format() {
         arks_hash::ObjectFormat::Sha1 => OidKind::Sha1,
@@ -116,13 +200,12 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
     };
     let full_flat = flatten_tree_local(&repo, oid_kind, rev_commit.tree)?;
 
-    // Apply only selected paths into the first split commit.
-    for path in &first_paths {
-        let norm = path.replace('\\', "/");
-        if let Some(&entry) = full_flat.get(&norm) {
-            first_flat.insert(norm, entry);
+    // Apply only selected normalized paths into the first split commit.
+    for norm in &normalized_paths {
+        if let Some(&entry) = full_flat.get(norm) {
+            first_flat.insert(norm.clone(), entry);
         } else {
-            first_flat.remove(&norm);
+            first_flat.remove(norm);
         }
     }
 
@@ -356,6 +439,8 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
     let from_env = kstore
         .get_or_synth_envelope(&repo, &from_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    validate_fold_targets(&from_oid, &from_c, &from_env, &into_oid, &into_c, &into_env)?;
+
     let actor = default_actor();
     let sig = default_signature(&repo);
     let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
@@ -365,11 +450,7 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
     let from_is_desc_of_into = dag.is_ancestor(&into_oid.to_hex(), &from_oid.to_hex());
 
     let (folded_tree, folded_conflict) = if is_adjacent {
-        let cm = from_env
-            .conflict_ref
-            .as_deref()
-            .and_then(|cid| kstore.get_conflict_manifest(cid).ok());
-        (from_c.tree, cm)
+        (from_c.tree, None)
     } else {
         let Some(&from_parent) = from_c.parents.first() else {
             return Err(CliError::Msg(
@@ -491,7 +572,11 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
             continue;
         }
         let desc_commit = Commit::decode(&repo.get_object(&desc_oid)?.payload)?;
-        let Some(&old_parent) = desc_commit.parents.first() else {
+        let Some(&old_parent) = desc_commit
+            .parents
+            .iter()
+            .find(|p| rewritten_map.contains_key(p))
+        else {
             continue;
         };
         let Some(&new_parent) = rewritten_map.get(&old_parent) else {
@@ -601,4 +686,217 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arks_object::Signature;
+
+    fn test_oid(n: u64) -> Oid {
+        Oid::from_hex(&format!("{n:040x}")).unwrap()
+    }
+
+    fn test_commit(parents: Vec<Oid>) -> Commit {
+        let sig = Signature {
+            name: "Dev".to_string(),
+            email: "dev@example.com".to_string(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".to_string(),
+        };
+        Commit {
+            tree: test_oid(999),
+            parents,
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: "test commit\n".to_string(),
+        }
+    }
+
+    fn test_envelope(oid: &Oid, conflict_ref: Option<&str>) -> KineticEnvelope {
+        let mut env = KineticEnvelope::new_draft(oid, ChangeUid::generate());
+        env.conflict_ref = conflict_ref.map(ToOwned::to_owned);
+        env
+    }
+
+    #[test]
+    fn normalize_split_path_strips_prefixes_slashes_and_rejects_traversal() {
+        assert_eq!(normalize_split_path("./a/b.txt").unwrap(), "a/b.txt");
+        assert_eq!(
+            normalize_split_path("././dir///sub//file.rs/").unwrap(),
+            "dir/sub/file.rs"
+        );
+        assert_eq!(
+            normalize_split_path(r"dir\sub\file.rs").unwrap(),
+            "dir/sub/file.rs"
+        );
+        assert_eq!(normalize_split_path(r".\a\\.\\b.txt").unwrap(), "a/b.txt");
+        assert_eq!(
+            normalize_split_path("file..v2.txt").unwrap(),
+            "file..v2.txt"
+        );
+        assert_eq!(normalize_split_path(".hidden").unwrap(), ".hidden");
+
+        for invalid in [
+            "",
+            ".",
+            "./",
+            "./.",
+            "///",
+            "..",
+            "../secret.txt",
+            "a/../b.txt",
+            "a/..",
+            "/abs/path.txt",
+            r"\abs\path.txt",
+            "bad\0name.txt",
+        ] {
+            assert!(
+                normalize_split_path(invalid).is_err(),
+                "expected `{invalid:?}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn check_no_file_dir_collision_rejects_nested_file_under_file() {
+        let mut clean = BTreeMap::new();
+        clean.insert("dir/a.txt".to_string(), (TreeMode::File, test_oid(1)));
+        clean.insert("dir/b.txt".to_string(), (TreeMode::File, test_oid(2)));
+        clean.insert("root.txt".to_string(), (TreeMode::File, test_oid(3)));
+        assert!(check_no_file_dir_collision(&clean).is_ok());
+
+        let mut colliding = BTreeMap::new();
+        colliding.insert("foo".to_string(), (TreeMode::File, test_oid(1)));
+        colliding.insert("foo/bar/baz.txt".to_string(), (TreeMode::File, test_oid(2)));
+        let err = check_no_file_dir_collision(&colliding)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("file/directory path collision"));
+    }
+
+    #[test]
+    fn validate_split_target_fails_closed_on_conflicts_and_merge_commits() {
+        let rev_oid = test_oid(10);
+        let p1 = test_oid(1);
+        let p2 = test_oid(2);
+
+        let clean_root = test_commit(vec![]);
+        let clean_linear = test_commit(vec![p1]);
+        let clean_env = test_envelope(&rev_oid, None);
+        assert!(validate_split_target(&clean_root, &clean_env).is_ok());
+        assert!(validate_split_target(&clean_linear, &clean_env).is_ok());
+
+        let conflicted_env = test_envelope(&rev_oid, Some("deadbeef"));
+        let conflict_err = validate_split_target(&clean_linear, &conflicted_env)
+            .unwrap_err()
+            .to_string();
+        assert!(conflict_err.contains("unresolved algebraic conflicts"));
+        assert!(conflict_err.contains("arks conflict resolve"));
+
+        let merge_commit = test_commit(vec![p1, p2]);
+        let merge_err = validate_split_target(&merge_commit, &clean_env)
+            .unwrap_err()
+            .to_string();
+        assert!(merge_err.contains("multi-parent merge commit"));
+    }
+
+    #[test]
+    fn validate_fold_targets_fails_closed_on_conflicts_and_merge_commits() {
+        let p1 = test_oid(1);
+        let p2 = test_oid(2);
+        let into_oid = test_oid(10);
+        let from_oid = test_oid(20);
+        let other_oid = test_oid(30);
+
+        let into_linear = test_commit(vec![p1]);
+        let from_adjacent = test_commit(vec![into_oid]);
+        let into_clean_env = test_envelope(&into_oid, None);
+        let from_clean_env = test_envelope(&from_oid, None);
+
+        // Normal adjacent fold succeeds.
+        assert!(
+            validate_fold_targets(
+                &from_oid,
+                &from_adjacent,
+                &from_clean_env,
+                &into_oid,
+                &into_linear,
+                &into_clean_env,
+            )
+            .is_ok()
+        );
+
+        // Adjacent fold of a single-parent child onto a merge target preserves all merge parents.
+        let into_merge = test_commit(vec![p1, p2]);
+        assert!(
+            validate_fold_targets(
+                &from_oid,
+                &from_adjacent,
+                &from_clean_env,
+                &into_oid,
+                &into_merge,
+                &into_clean_env,
+            )
+            .is_ok()
+        );
+
+        // Conflicted source fails closed.
+        let from_conflicted_env = test_envelope(&from_oid, Some("conflict_src"));
+        let err_src_conflict = validate_fold_targets(
+            &from_oid,
+            &from_adjacent,
+            &from_conflicted_env,
+            &into_oid,
+            &into_linear,
+            &into_clean_env,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_src_conflict.contains("unresolved algebraic conflicts"));
+        assert!(err_src_conflict.contains("arks conflict resolve"));
+
+        // Conflicted target fails closed.
+        let into_conflicted_env = test_envelope(&into_oid, Some("conflict_dst"));
+        let err_dst_conflict = validate_fold_targets(
+            &from_oid,
+            &from_adjacent,
+            &from_clean_env,
+            &into_oid,
+            &into_linear,
+            &into_conflicted_env,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_dst_conflict.contains("unresolved algebraic conflicts"));
+
+        // Multi-parent merge source fails closed.
+        let from_merge = test_commit(vec![into_oid, p2]);
+        let err_from_merge = validate_fold_targets(
+            &from_oid,
+            &from_merge,
+            &from_clean_env,
+            &into_oid,
+            &into_linear,
+            &into_clean_env,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_from_merge.contains("multi-parent merge commit"));
+
+        // Non-adjacent fold into a multi-parent merge target fails closed.
+        let from_non_adjacent = test_commit(vec![other_oid]);
+        let err_into_merge = validate_fold_targets(
+            &from_oid,
+            &from_non_adjacent,
+            &from_clean_env,
+            &into_oid,
+            &into_merge,
+            &into_clean_env,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_into_merge.contains("multi-parent merge commit"));
+    }
 }

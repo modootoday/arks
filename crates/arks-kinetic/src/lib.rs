@@ -47,9 +47,9 @@ pub use attest::{
     record_attestation, verified_commit_and_change_sets, verify_attestation_chain,
 };
 pub use conflict::{
-    AlgebraicMergeOutcome, ConflictExpr, ConflictManifest, EntryTerm, PathConflict,
-    SameChangePolicy, TextMergeResult, merge_text_algebraic, merge_text_three_way,
-    merge_trees_algebraic,
+    AlgebraicMergeOutcome, ConflictExpr, ConflictManifest, DetectedRename, EntryTerm, PathConflict,
+    SameChangePolicy, TextMergeResult, find_all_lcas, merge_commits_with_lcas,
+    merge_text_algebraic, merge_text_three_way, merge_trees_algebraic, similarity_percent,
 };
 pub use cow_ws::{
     SparseProfile, WorkspaceRecord, WorkspaceTier, list_workspace_records, load_workspace_record,
