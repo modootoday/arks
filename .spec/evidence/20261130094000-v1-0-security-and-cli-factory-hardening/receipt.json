@@ -1,0 +1,446 @@
+{
+  "schema": "arks-v1-hardening-convergence/v1",
+  "timestamp_utc": "2026-11-30T09:40:00Z",
+  "branch": "v1.0",
+  "base_commit": "191c09c3024a3c6a6b528ab2154b94d2ca918bd9",
+  "waves_merged_to_v1_0": [
+    {
+      "wave": 1,
+      "pr": 279,
+      "commit": "a909fec",
+      "scope": "dalek 3.0 0-CVE upgrade, pure-Rust sealed_box, unprivileged Docker daemon_cli test"
+    },
+    {
+      "wave": 2,
+      "pr": 282,
+      "commit": "1e0fcba",
+      "scope": "core atomic refs/locks, lease path traversal fail-closed, worktree config, duplicate tree rejection, core.hooksPath"
+    },
+    {
+      "wave": 3,
+      "pr": 283,
+      "commit": "507b3ef",
+      "scope": "v1.0 7-layer Adaptive CommandFactory, SSOT CommandRegistry, arks help --json, live completion/typos, vocabulary cleanup"
+    },
+    {
+      "wave": 4,
+      "pr": 284,
+      "commit": "9ffc13c",
+      "scope": "cookie JSON _csrf, RFC 9112 HTTP smuggling 400 rejection, zero-panic binary/store parsers, pure v1.x OpenAPI 3.1.0"
+    },
+    {
+      "wave": 5,
+      "pr": 285,
+      "commit": "191c09c",
+      "scope": "CI docs-only fast-pass, Drift Checks #13-#16, mobile hero-stage CSS, 0-warning v1.0 public surface"
+    }
+  ],
+  "boundary_audit": {
+    "workspace_crate_count": 18,
+    "kinetic_crates": 0,
+    "kinetic_files": 0,
+    "kinetic_routes_in_openapi": 0,
+    "openapi_v1_paths": 16,
+    "pass": true
+  },
+  "osv_supply_chain": {
+    "source": "https://api.osv.dev/v1/querybatch",
+    "crates_io_packages_audited": 140,
+    "cve_count": 0,
+    "rustsec_2026_0620_eliminated": true,
+    "curve25519_dalek_versions": [
+      "5.1.0"
+    ],
+    "x25519_dalek_versions": [
+      "3.0.0"
+    ],
+    "ed25519_dalek_versions": [
+      "3.0.0"
+    ],
+    "pass": true
+  },
+  "docker_cli_ux_v1": {
+    "schema": "arks-v1-cli-ux-verify/v1",
+    "in_docker": true,
+    "arks_bin": "/usr/local/bin/arks",
+    "layers": [
+      "hub-alias",
+      "agent",
+      "ops",
+      "overlap",
+      "forge",
+      "serve",
+      "git"
+    ],
+    "catalog_counts": {
+      "arks": 105,
+      "git": 67,
+      "gh": 42
+    },
+    "checks": {
+      "personality_top_help": "PASS",
+      "help_json_ssot": "PASS",
+      "delegated_help_clean": "PASS",
+      "preserve_short_h": "PASS",
+      "completion_and_typos": "PASS",
+      "zero_kinetic_leakage": "PASS"
+    },
+    "failures": [],
+    "overall_pass": true
+  },
+  "docker_stress_s1_s6": {
+    "schema": "arks-stress-receipt/v1",
+    "timestamp_utc": "2026-11-30T09:35:54Z",
+    "environment": {
+      "in_docker": true,
+      "arks_version": "arks version 1.3.0",
+      "stock_git": "git version 2.43.0",
+      "cpus": 2,
+      "cgroup_memory": "536870912",
+      "nofile_limit": "1024:1024"
+    },
+    "scenarios_pass": {
+      "S1": true,
+      "S2": true,
+      "S3": true,
+      "S4": true,
+      "S5": true,
+      "S6": true
+    },
+    "open_findings_count": 0,
+    "overall_pass": true,
+    "highlights": {
+      "s1_100_agent_coordinated_success_pct": 100.0,
+      "s2_slowloris_evicted_408": 48,
+      "s2_fd_delta": 0,
+      "s3_lost_updates": 0,
+      "s3_fd_delta": 0,
+      "s4_10002_files_peak_rss_kb": 64344,
+      "s5_sigkill_orphan_tmps": 0,
+      "s6_soak_http_200": 46750,
+      "s6_soak_lost_updates": 0,
+      "s6_soak_fd_delta": 0
+    }
+  },
+  "docker_scale_24": {
+    "schema": "arks-scale-bench/v1",
+    "timestamp_utc": "2026-11-30T09:39:34Z",
+    "environment": {
+      "in_docker": true,
+      "arks_version": "arks version 1.3.0",
+      "stock_git": "git version 2.43.0",
+      "cpus": 2,
+      "cgroup_memory": "805306368"
+    },
+    "summary": {
+      "total_workloads": 24,
+      "faster_or_equal_count": 23,
+      "over_1_20x_count": 0,
+      "geomean_ratio": 0.69,
+      "deep_repack_git_kb": 653,
+      "deep_repack_arks_kb": 637,
+      "deep_repack_pack_ratio": 0.98,
+      "peak_rss_kb": 22688,
+      "all_integrity_ok": true,
+      "all_targets_met": true
+    },
+    "workloads": [
+      {
+        "id": "mono_add_initial",
+        "suite": "monorepo_10k",
+        "label": "add . (10002 files)",
+        "git_ms": 1920.38,
+        "git_rss_kb": 19652,
+        "arks_ms": 646.57,
+        "arks_rss_kb": 19652,
+        "ratio": 0.34,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "mono_commit_initial",
+        "suite": "monorepo_10k",
+        "label": "commit (initial)",
+        "git_ms": 135.98,
+        "git_rss_kb": 19652,
+        "arks_ms": 42.53,
+        "arks_rss_kb": 19652,
+        "ratio": 0.31,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "mono_status_clean_loose",
+        "suite": "monorepo_10k",
+        "label": "status --porcelain (clean, loose)",
+        "git_ms": 28.37,
+        "git_rss_kb": 19652,
+        "arks_ms": 25.33,
+        "arks_rss_kb": 19652,
+        "ratio": 0.89,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "mono_ls_files",
+        "suite": "monorepo_10k",
+        "label": "ls-files (10k)",
+        "git_ms": 6.49,
+        "git_rss_kb": 19652,
+        "arks_ms": 4.92,
+        "arks_rss_kb": 19652,
+        "ratio": 0.76,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "mono_grep_literal",
+        "suite": "monorepo_10k",
+        "label": "grep literal (10k)",
+        "git_ms": 124.65,
+        "git_rss_kb": 19652,
+        "arks_ms": 62.52,
+        "arks_rss_kb": 19652,
+        "ratio": 0.5,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "mono_status_dirty",
+        "suite": "monorepo_10k",
+        "label": "status --porcelain (dirty)",
+        "git_ms": 30.71,
+        "git_rss_kb": 19652,
+        "arks_ms": 25.36,
+        "arks_rss_kb": 19652,
+        "ratio": 0.83,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "mono_diff_stat",
+        "suite": "monorepo_10k",
+        "label": "diff --stat (50d+4k xdiff)",
+        "git_ms": 30.92,
+        "git_rss_kb": 19652,
+        "arks_ms": 26.74,
+        "arks_rss_kb": 19652,
+        "ratio": 0.86,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "mono_diff_full",
+        "suite": "monorepo_10k",
+        "label": "diff full (50d+4k xdiff)",
+        "git_ms": 37.22,
+        "git_rss_kb": 19652,
+        "arks_ms": 32.22,
+        "arks_rss_kb": 19652,
+        "ratio": 0.87,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "mono_add_incremental",
+        "suite": "monorepo_10k",
+        "label": "add . (incremental 71f)",
+        "git_ms": 50.13,
+        "git_rss_kb": 19652,
+        "arks_ms": 39.03,
+        "arks_rss_kb": 19652,
+        "ratio": 0.78,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "mono_commit_incremental",
+        "suite": "monorepo_10k",
+        "label": "commit (incremental)",
+        "git_ms": 67.71,
+        "git_rss_kb": 19652,
+        "arks_ms": 31.56,
+        "arks_rss_kb": 19652,
+        "ratio": 0.47,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "mono_repack_10k",
+        "suite": "monorepo_10k",
+        "label": "repack -ad (10k loose)",
+        "git_ms": 1657.92,
+        "git_rss_kb": 19652,
+        "arks_ms": 451.27,
+        "arks_rss_kb": 22688,
+        "ratio": 0.27,
+        "parity_ok": true,
+        "note": "pack_kb: git=1331 arks=961"
+      },
+      {
+        "id": "mono_status_clean_packed",
+        "suite": "monorepo_10k",
+        "label": "status --porcelain (clean, packed)",
+        "git_ms": 30.56,
+        "git_rss_kb": 19652,
+        "arks_ms": 24.56,
+        "arks_rss_kb": 19652,
+        "ratio": 0.8,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "mono_checkout_prev",
+        "suite": "monorepo_10k",
+        "label": "checkout HEAD~1 (10k wt)",
+        "git_ms": 51.45,
+        "git_rss_kb": 19652,
+        "arks_ms": 25.74,
+        "arks_rss_kb": 19652,
+        "ratio": 0.5,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "mono_checkout_main",
+        "suite": "monorepo_10k",
+        "label": "checkout main (10k wt)",
+        "git_ms": 47.64,
+        "git_rss_kb": 19652,
+        "arks_ms": 23.22,
+        "arks_rss_kb": 19652,
+        "ratio": 0.49,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "mono_clone_full",
+        "suite": "monorepo_10k",
+        "label": "clone --no-hardlinks (10k)",
+        "git_ms": 427.92,
+        "git_rss_kb": 19652,
+        "arks_ms": 280.07,
+        "arks_rss_kb": 19652,
+        "ratio": 0.65,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "mono_fsck_full",
+        "suite": "monorepo_10k",
+        "label": "fsck --full (10k packed)",
+        "git_ms": 87.82,
+        "git_rss_kb": 19652,
+        "arks_ms": 71.63,
+        "arks_rss_kb": 19652,
+        "ratio": 0.82,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "deep_log_50",
+        "suite": "deep_1000",
+        "label": "log -n 50 --oneline",
+        "git_ms": 5.1,
+        "git_rss_kb": 19652,
+        "arks_ms": 4.7,
+        "arks_rss_kb": 19652,
+        "ratio": 0.92,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "deep_log_all_1000",
+        "suite": "deep_1000",
+        "label": "log --oneline (all 1,000)",
+        "git_ms": 19.62,
+        "git_rss_kb": 19652,
+        "arks_ms": 15.23,
+        "arks_rss_kb": 19652,
+        "ratio": 0.78,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "deep_rev_list_count",
+        "suite": "deep_1000",
+        "label": "rev-list --count HEAD",
+        "git_ms": 8.71,
+        "git_rss_kb": 19652,
+        "arks_ms": 8.15,
+        "arks_rss_kb": 19652,
+        "ratio": 0.94,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "deep_log_path",
+        "suite": "deep_1000",
+        "label": "log -- path (1,000 commits)",
+        "git_ms": 25.29,
+        "git_rss_kb": 19652,
+        "arks_ms": 23.05,
+        "arks_rss_kb": 19652,
+        "ratio": 0.91,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "deep_blame",
+        "suite": "deep_1000",
+        "label": "blame file (50 touches)",
+        "git_ms": 30.71,
+        "git_rss_kb": 19652,
+        "arks_ms": 29.96,
+        "arks_rss_kb": 19652,
+        "ratio": 0.98,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "deep_diff_500",
+        "suite": "deep_1000",
+        "label": "diff --stat HEAD~500 HEAD",
+        "git_ms": 8.12,
+        "git_rss_kb": 19652,
+        "arks_ms": 7.61,
+        "arks_rss_kb": 19652,
+        "ratio": 0.94,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "deep_show_250",
+        "suite": "deep_1000",
+        "label": "show --stat HEAD~250",
+        "git_ms": 5.94,
+        "git_rss_kb": 19652,
+        "arks_ms": 5.8,
+        "arks_rss_kb": 19652,
+        "ratio": 0.98,
+        "parity_ok": true,
+        "note": ""
+      },
+      {
+        "id": "deep_repack_1000",
+        "suite": "deep_1000",
+        "label": "repack -ad (1,000 commits)",
+        "git_ms": 71.7,
+        "git_rss_kb": 19652,
+        "arks_ms": 77.48,
+        "arks_rss_kb": 22220,
+        "ratio": 1.08,
+        "parity_ok": true,
+        "note": "pack_kb: git=653 arks=637"
+      }
+    ],
+    "overall_pass": true
+  },
+  "packaging_and_drift": {
+    "cargo_package_workspace_crates": "18/18 PASS (--locked --allow-dirty --no-verify)",
+    "public_surface_drift_strict_errors": 0,
+    "public_surface_drift_strict_warnings": 0,
+    "pass": true
+  },
+  "overall_pass": true
+}
