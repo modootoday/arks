@@ -664,7 +664,7 @@ fn dispatch_git_exec_to_pack(repo_path: &Path, exec_cmd: &str) -> Result<String,
             )),
         },
         "git-receive-pack" => {
-            if crate::web_ui::store::ForgeStore::load(repo.common_dir()).archived {
+            if crate::web_ui::store::ForgeStore::load_shared(repo.common_dir()).archived {
                 return Err("repository is archived (read-only)".into());
             }
             match receive_pack_stream_as(&mut repo, &mut buf, &Pusher::ssh()) {
@@ -1163,7 +1163,7 @@ fn dispatch_git_exec_live(
             Err(e) => Err(format!("channel_exec=git-upload-pack live err={e}")),
         },
         "git-receive-pack" => {
-            if crate::web_ui::store::ForgeStore::load(repo.common_dir()).archived {
+            if crate::web_ui::store::ForgeStore::load_shared(repo.common_dir()).archived {
                 return Err("repository is archived (read-only)".into());
             }
             match receive_pack_stream_as(&mut repo, pipe, &Pusher::ssh()) {

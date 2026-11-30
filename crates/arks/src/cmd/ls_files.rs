@@ -538,6 +538,59 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
     }
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
+    let cwd_is_work = crate::util::cwd().ok().as_deref() == Some(work.as_path());
+    if o.cached
+        && !o.stage
+        && !o.deleted
+        && !o.modified
+        && !o.others
+        && !o.killed
+        && !o.ignored
+        && !o.tags
+        && !o.eol
+        && !o.debug
+        && !o.unmerged
+        && o.format.is_none()
+        && o.specs.is_empty()
+        && o.with_tree.is_none()
+        && (cwd_is_work || o.full_name)
+        && !o.dedup
+    {
+        let idx_path = repo.index_path();
+        if idx_path.is_file() {
+            let term = if o.nul { b"\0" } else { b"\n" };
+            let mut buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+            let streamed = arks_index::Index::visit_paths_v2_v3(
+                &idx_path,
+                repo.oid_kind(),
+                |raw| -> CliResult<()> {
+                    if o.nul
+                        || raw
+                            .iter()
+                            .all(|&b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
+                    {
+                        buf.extend_from_slice(raw);
+                    } else {
+                        let s = String::from_utf8_lossy(raw);
+                        buf.extend_from_slice(
+                            crate::cmd::diffcore::emit::quote_path(&s).as_bytes(),
+                        );
+                    }
+                    buf.extend_from_slice(term);
+                    Ok(())
+                },
+            )?;
+            if let Some(res) = streamed {
+                res?;
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(&buf)?;
+                stdout.flush()?;
+                return Ok(());
+            }
+        } else {
+            return Ok(());
+        }
+    }
     let mut index = read_index(&repo)?;
     if let Some(t) = &o.with_tree {
         // Paths of the tree missing from the index count as present.
@@ -623,9 +676,41 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
         prefix,
         term: if o.nul { "\0" } else { "\n" },
     };
-    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-    let indexed: HashSet<String> = index.entries.iter().map(|e| e.path.clone()).collect();
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
+    if o.cached
+        && !o.stage
+        && !o.deleted
+        && !o.modified
+        && !o.others
+        && !o.killed
+        && !o.ignored
+        && !o.tags
+        && !o.eol
+        && !o.debug
+        && !o.unmerged
+        && o.format.is_none()
+        && o.specs.is_empty()
+        && ctx.prefix.is_empty()
+        && !o.dedup
+    {
+        let term = if o.nul { b"\0" } else { b"\n" };
+        for e in &index.entries {
+            if o.nul
+                || e.path
+                    .bytes()
+                    .all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
+            {
+                out.write_all(e.path.as_bytes())?;
+            } else {
+                out.write_all(crate::cmd::diffcore::emit::quote_path(&e.path).as_bytes())?;
+            }
+            out.write_all(term)?;
+        }
+        out.flush()?;
+        return Ok(());
+    }
     if o.others || o.killed {
+        let indexed: HashSet<String> = index.entries.iter().map(|e| e.path.clone()).collect();
         let mut tracked_dirs = HashSet::new();
         for p in &indexed {
             let mut d = p.as_str();
@@ -725,19 +810,16 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
             let skip_worktree = e.flags_extended.is_some_and(|f| f & 0x4000 != 0);
             let assume = e.flags & 0x8000 != 0;
             if (o.cached || o.stage) && !(o.unmerged && !unmerged && !o.cached) {
-                let mut tag = if unmerged {
-                    "M"
-                } else if skip_worktree {
-                    "S"
-                } else {
-                    "H"
-                }
-                .to_string();
-                if o.lower_assume && assume {
-                    tag = tag.to_lowercase();
-                }
+                let tag: &str = match (unmerged, skip_worktree, o.lower_assume && assume) {
+                    (true, _, true) => "m",
+                    (true, _, false) => "M",
+                    (false, true, true) => "s",
+                    (false, true, false) => "S",
+                    (false, false, true) => "h",
+                    (false, false, false) => "H",
+                };
                 if show_name(&e.path, &mut last_shown) {
-                    ctx.entry_line(&mut out, &tag, e)?;
+                    ctx.entry_line(&mut out, tag, e)?;
                 }
             }
             if !(o.deleted || o.modified) || skip_worktree {

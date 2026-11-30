@@ -171,7 +171,7 @@ pub fn record_audit(common_dir: &Path, actor: &str, action: &str, target: &str) 
 
 /// Render `GET /admin` — Admin user role management & filterable/exportable Audit Log viewer.
 pub fn render_admin_dashboard(repo: &Repository, ctx: &RepoContext, query: &str) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let params = parse_form_urlencoded(query.as_bytes());
     let actor_filter = params.get("actor").map(|s| s.trim()).unwrap_or("");
     let action_filter = params.get("action").map(|s| s.trim()).unwrap_or("");
@@ -473,7 +473,7 @@ pub fn render_2fa_settings(
     ctx: &RepoContext,
     req: &HttpRequest,
 ) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let actor = super::auth_api::resolve_actor(&store, req).map(|(u, _)| u);
     let enabled = actor.as_deref().is_some_and(|u| {
         store

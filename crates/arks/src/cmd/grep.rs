@@ -551,12 +551,12 @@ const C_LNO: &str = "\x1b[32m";
 const C_MATCH: &str = "\x1b[1;31m";
 const C_RESET: &str = "\x1b[m";
 
-struct Out<'a> {
+struct Out<'a, W: Write> {
     o: &'a Opts,
-    w: std::io::BufWriter<std::io::StdoutLock<'static>>,
+    w: W,
 }
 
-impl Out<'_> {
+impl<W: Write> Out<'_, W> {
     fn paint(&mut self, color: &str, text: &[u8]) -> CliResult<()> {
         if self.o.color && !text.is_empty() {
             self.w.write_all(color.as_bytes())?;
@@ -582,6 +582,128 @@ impl Out<'_> {
         }
         Ok(())
     }
+}
+
+/// Whole-buffer byte prefilter for single positive literal patterns.
+///
+/// When present, any file whose raw bytes do not contain the literal needle
+/// cannot possibly match any line, letting workers skip line splitting and
+/// `Bre` matching in sub-microsecond time without relaxing any grep flag.
+enum LiteralPrefilter<'a> {
+    Exact(&'a [u8]),
+    AsciiIcase(Vec<u8>),
+}
+
+impl<'a> LiteralPrefilter<'a> {
+    fn from_query(o: &Opts, expr: &Expr, patterns: &'a [String]) -> Option<Self> {
+        if !matches!(expr, Expr::Pat(0)) || o.invert || o.files_without {
+            return None;
+        }
+        let pat = patterns.first()?.as_str();
+        if pat.is_empty() || pat.contains('\n') {
+            return None;
+        }
+        let is_literal = match o.syntax {
+            Syntax::Fixed => true,
+            Syntax::Basic => !pat
+                .bytes()
+                .any(|b| matches!(b, b'.' | b'[' | b']' | b'\\' | b'*' | b'^' | b'$')),
+            Syntax::Extended | Syntax::Perl => !pat.bytes().any(|b| {
+                matches!(
+                    b,
+                    b'.' | b'['
+                        | b']'
+                        | b'\\'
+                        | b'*'
+                        | b'^'
+                        | b'$'
+                        | b'+'
+                        | b'?'
+                        | b'('
+                        | b')'
+                        | b'|'
+                        | b'{'
+                        | b'}'
+                )
+            }),
+        };
+        if !is_literal {
+            return None;
+        }
+        if !o.icase {
+            Some(Self::Exact(pat.as_bytes()))
+        } else if pat.is_ascii() {
+            Some(Self::AsciiIcase(
+                pat.as_bytes().iter().map(u8::to_ascii_lowercase).collect(),
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn may_match(&self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Exact(needle) => contains_subslice(bytes, needle),
+            Self::AsciiIcase(lower) => contains_ascii_icase(bytes, lower),
+        }
+    }
+}
+
+#[inline]
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    let n = needle.len();
+    if n == 0 {
+        return true;
+    }
+    if haystack.len() < n {
+        return false;
+    }
+    let first = needle[0];
+    if n == 1 {
+        return haystack.contains(&first);
+    }
+    let last_idx = n - 1;
+    let last = needle[last_idx];
+    let end = haystack.len() - last_idx;
+    let mut pos = 0;
+    while let Some(rel) = haystack[pos..end].iter().position(|&b| b == first) {
+        let i = pos + rel;
+        if haystack[i + last_idx] == last && &haystack[i..i + n] == needle {
+            return true;
+        }
+        pos = i + 1;
+    }
+    false
+}
+
+#[inline]
+fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if haystack.len() < n {
+        return false;
+    }
+    let first = needle_lower[0];
+    let last_idx = n - 1;
+    let last = needle_lower[last_idx];
+    let end = haystack.len() - last_idx;
+    let mut pos = 0;
+    while let Some(rel) = haystack[pos..end]
+        .iter()
+        .position(|b| b.to_ascii_lowercase() == first)
+    {
+        let i = pos + rel;
+        if haystack[i + last_idx].to_ascii_lowercase() == last
+            && haystack[i..i + n].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        pos = i + 1;
+    }
+    false
 }
 
 /// One searched file: display name and bytes.
@@ -649,6 +771,23 @@ fn walk_dir(
     Ok(())
 }
 
+fn format_display_path(path: &str, prefix: &str, full_name: bool) -> String {
+    if prefix.is_empty() || full_name {
+        return path.to_string();
+    }
+    let pre: Vec<&str> = prefix.split('/').collect();
+    let comps: Vec<&str> = path.split('/').collect();
+    let mut common = 0;
+    while common < pre.len() && common + 1 < comps.len() && pre[common] == comps[common] {
+        common += 1;
+    }
+    format!(
+        "{}{}",
+        "../".repeat(pre.len() - common),
+        comps[common..].join("/")
+    )
+}
+
 pub fn cmd_grep(args: &[String]) -> CliResult<()> {
     let Parsed {
         o,
@@ -685,9 +824,9 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
         .collect();
     let mut positive = Vec::new();
     expr.positive(false, &mut positive);
+    let prefilter = LiteralPrefilter::from_query(&o, &expr, &patterns);
 
     let cwd = crate::util::cwd()?;
-    let mut sources: Vec<Source> = Vec::new();
     if o.no_index {
         if o.cached || o.untracked {
             return Err(CliError::fatal(
@@ -714,133 +853,642 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
         };
         let mut files = Vec::new();
         walk_dir(&cwd, "", &mut ignore, &base, &mut files)?;
-        for f in files {
+        files.retain(|f| {
             let in_spec = specs.is_empty()
                 || specs
                     .iter()
-                    .any(|s| s == "." || f == *s || f.starts_with(&format!("{s}/")));
-            if !in_spec || !depth_ok(&f, &specs, o.max_depth) {
+                    .any(|s| s == "." || f == s || f.starts_with(&format!("{s}/")));
+            in_spec && depth_ok(f, &specs, o.max_depth)
+        });
+        return search_worktree_streaming(
+            &o,
+            &expr,
+            &pats,
+            &positive,
+            prefilter.as_ref(),
+            &cwd,
+            true,
+            "",
+            &files,
+        );
+    }
+
+    let repo = open_repo()?;
+    let work = work_tree(&repo)?;
+    let mut revs: Vec<(String, arks_oid::Oid)> = Vec::new();
+    // Arguments before `--` are revisions while they resolve.
+    let mut in_paths = false;
+    let mut extra_paths = Vec::new();
+    for r in rest {
+        if !in_paths {
+            if let Ok(oid) = crate::cmd::shared::resolve_rev(&repo, &r) {
+                revs.push((r, oid));
                 continue;
             }
-            if let Ok(bytes) = fs::read(cwd.join(&f)) {
-                sources.push(Source { name: f, bytes });
+            if dashdash {
+                return Err(CliError::fatal(format!("unable to resolve revision: {r}")));
             }
+            in_paths = true;
         }
+        extra_paths.push(r);
+    }
+    extra_paths.extend(paths);
+    if !revs.is_empty() && (o.cached || o.untracked) {
+        return Err(CliError::fatal(
+            "--cached or --untracked cannot be used with revisions",
+        ));
+    }
+    let cwd_is_work = cwd.as_path() == work.as_path();
+    let prefix = if cwd_is_work {
+        String::new()
     } else {
-        let repo = open_repo()?;
-        let work = work_tree(&repo)?;
-        let mut revs: Vec<(String, arks_oid::Oid)> = Vec::new();
-        // Arguments before `--` are revisions while they resolve.
-        let mut in_paths = false;
-        let mut extra_paths = Vec::new();
-        for r in rest {
-            if !in_paths {
-                if let Ok(oid) = crate::cmd::shared::resolve_rev(&repo, &r) {
-                    revs.push((r, oid));
-                    continue;
-                }
-                if dashdash {
-                    return Err(CliError::fatal(format!("unable to resolve revision: {r}")));
-                }
-                in_paths = true;
-            }
-            extra_paths.push(r);
-        }
-        extra_paths.extend(paths);
-        if !revs.is_empty() && (o.cached || o.untracked) {
-            return Err(CliError::fatal(
-                "--cached or --untracked cannot be used with revisions",
-            ));
-        }
         let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-        let prefix = canon(&cwd)
+        canon(&cwd)
             .strip_prefix(canon(&work))
             .map(|r| r.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        let mut specs: Vec<String> = Vec::new();
-        for p in &extra_paths {
-            specs.push(crate::cmd::core::pathspec_rel(&work, p)?);
-        }
-        if specs.is_empty() && !prefix.is_empty() {
-            specs.push(prefix.clone());
-        }
-        let in_spec = |p: &str| {
-            (specs.is_empty()
-                || specs
-                    .iter()
-                    .any(|s| s.is_empty() || p == s || p.starts_with(&format!("{s}/"))))
-                && depth_ok(p, &specs, o.max_depth)
-        };
-        let show = |p: &str| -> String {
-            if prefix.is_empty() || o.full_name {
-                return p.to_string();
+            .unwrap_or_default()
+    };
+    let mut specs: Vec<String> = Vec::new();
+    for p in &extra_paths {
+        specs.push(crate::cmd::core::pathspec_rel(&work, p)?);
+    }
+    if specs.is_empty() && !prefix.is_empty() {
+        specs.push(prefix.clone());
+    }
+    let in_spec = |p: &str| {
+        (specs.is_empty()
+            || specs
+                .iter()
+                .any(|s| s.is_empty() || p == s || p.starts_with(&format!("{s}/"))))
+            && depth_ok(p, &specs, o.max_depth)
+    };
+
+    if revs.is_empty() && !o.cached {
+        // Streaming parallel working-tree grep: avoid loading all files into RAM
+        // and skip parsing full `IndexEntry` metadata when scanning the whole index.
+        let mut wt_paths: Vec<String> = Vec::new();
+        let mut streamed_index = false;
+        if !o.untracked && specs.is_empty() && prefix.is_empty() && o.max_depth.is_none() {
+            let idx_path = repo.index_path();
+            if idx_path.is_file() {
+                let mut prev: Vec<u8> = Vec::new();
+                if let Some(res) = arks_index::Index::visit_paths_v2_v3(
+                    &idx_path,
+                    repo.oid_kind(),
+                    |raw| -> CliResult<()> {
+                        if raw != prev.as_slice() {
+                            prev.clear();
+                            prev.extend_from_slice(raw);
+                            wt_paths.push(String::from_utf8_lossy(raw).into_owned());
+                        }
+                        Ok(())
+                    },
+                )? {
+                    res?;
+                    streamed_index = true;
+                }
+            } else {
+                streamed_index = true;
             }
-            let pre: Vec<&str> = prefix.split('/').collect();
-            let comps: Vec<&str> = p.split('/').collect();
-            let mut common = 0;
-            while common < pre.len() && common + 1 < comps.len() && pre[common] == comps[common] {
-                common += 1;
-            }
-            format!(
-                "{}{}",
-                "../".repeat(pre.len() - common),
-                comps[common..].join("/")
-            )
-        };
-        if revs.is_empty() {
+        }
+        if !streamed_index {
             let index = read_index(&repo)?;
             let mut last = String::new();
-            let mut names: Vec<(String, Option<arks_oid::Oid>)> = Vec::new();
             for e in &index.entries {
                 if e.path == last || !in_spec(&e.path) {
                     continue;
                 }
                 last = e.path.clone();
-                names.push((e.path.clone(), Some(e.oid)));
+                wt_paths.push(e.path.clone());
             }
             if o.untracked {
-                let indexed: HashSet<String> =
-                    index.entries.iter().map(|e| e.path.clone()).collect();
                 let mut un = Vec::new();
                 if o.exclude_standard == Some(false) {
+                    let indexed: HashSet<String> =
+                        index.entries.iter().map(|e| e.path.clone()).collect();
                     crate::cmd::shared::collect_untracked_with(
                         &work, &work, &indexed, &mut un, None,
                     )?;
                 } else {
-                    crate::cmd::shared::collect_untracked(&work, &work, &indexed, &mut un)?;
+                    crate::cmd::shared::collect_untracked_sorted(
+                        &work,
+                        &work,
+                        &index.entries,
+                        &mut un,
+                        true,
+                    )?;
                 }
-                names.extend(un.into_iter().filter(|p| in_spec(p)).map(|p| (p, None)));
-                names.sort_by(|a, b| a.0.cmp(&b.0));
+                wt_paths.extend(un.into_iter().filter(|p| in_spec(p)));
+                wt_paths.sort();
             }
-            for (path, oid) in names {
-                let bytes = match (o.cached, oid) {
-                    (true, Some(oid)) => repo.get_object(&oid)?.payload,
-                    _ => match fs::read(work.join(&path)) {
-                        Ok(b) => b,
-                        Err(_) => continue,
-                    },
-                };
+        }
+        return search_worktree_streaming(
+            &o,
+            &expr,
+            &pats,
+            &positive,
+            prefilter.as_ref(),
+            &work,
+            cwd_is_work,
+            &prefix,
+            &wt_paths,
+        );
+    }
+
+    let mut sources: Vec<Source> = Vec::new();
+    if revs.is_empty() {
+        // `--cached`: search blobs stored in the index.
+        let index = read_index(&repo)?;
+        let mut last = String::new();
+        for e in &index.entries {
+            if e.path == last || !in_spec(&e.path) {
+                continue;
+            }
+            last = e.path.clone();
+            let obj = repo.store().get_shared(&e.oid)?;
+            if prefilter
+                .as_ref()
+                .is_some_and(|pf| !pf.may_match(&obj.payload))
+            {
+                continue;
+            }
+            sources.push(Source {
+                name: format_display_path(&e.path, &prefix, o.full_name),
+                bytes: obj.payload.clone(),
+            });
+        }
+    } else {
+        for (name, oid) in &revs {
+            let map = crate::cmd::shared::tree_blob_map(&repo, oid)?;
+            let mut keys: Vec<&String> = map.keys().filter(|k| in_spec(k)).collect();
+            keys.sort();
+            for k in keys {
+                let obj = repo.store().get_shared(&map[k])?;
+                if prefilter
+                    .as_ref()
+                    .is_some_and(|pf| !pf.may_match(&obj.payload))
+                {
+                    continue;
+                }
                 sources.push(Source {
-                    name: show(&path),
-                    bytes,
+                    name: format!("{name}:{}", format_display_path(k, &prefix, o.full_name)),
+                    bytes: obj.payload.clone(),
                 });
-            }
-        } else {
-            for (name, oid) in &revs {
-                let map = crate::cmd::shared::tree_blob_map(&repo, oid)?;
-                let mut keys: Vec<&String> = map.keys().filter(|k| in_spec(k)).collect();
-                keys.sort();
-                for k in keys {
-                    let bytes = repo.get_object(&map[k])?.payload;
-                    sources.push(Source {
-                        name: format!("{name}:{}", show(k)),
-                        bytes,
-                    });
-                }
             }
         }
     }
-    search(&o, &expr, &pats, &positive, &sources)
+    search(&o, &expr, &pats, &positive, prefilter.as_ref(), &sources)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_worktree_streaming(
+    o: &Opts,
+    expr: &Expr,
+    pats: &[Bre],
+    positive: &[usize],
+    prefilter: Option<&LiteralPrefilter<'_>>,
+    base_dir: &std::path::Path,
+    use_rel_paths: bool,
+    prefix: &str,
+    files: &[String],
+) -> CliResult<()> {
+    let pager_on = match &o.pager {
+        Some(Some(_)) => true,
+        Some(None) => std::io::IsTerminal::is_terminal(&std::io::stdout()),
+        None => false,
+    };
+    let ctx_on = o.before > 0 || o.after > 0 || o.function_context;
+    let alternatives = expr.alternatives();
+    let need_per_file_framing = o.brk || ctx_on;
+
+    let workers = if files.len() >= 128 {
+        std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+            .clamp(1, 4)
+    } else {
+        1
+    };
+
+    struct ChunkRes {
+        any: bool,
+        listed_without: bool,
+        pager_files: Vec<String>,
+        flat_out: Vec<u8>,
+        framed_out: Vec<(bool, Vec<u8>)>,
+    }
+
+    let quiet_hit = std::sync::atomic::AtomicBool::new(false);
+    let chunk_size = files.len().div_ceil(workers).max(1);
+    let mut results: Vec<CliResult<ChunkRes>> = Vec::with_capacity(workers);
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for slice in files.chunks(chunk_size) {
+            let quiet_ref = &quiet_hit;
+            let alt_ref = &alternatives;
+            handles.push(scope.spawn(move || -> CliResult<ChunkRes> {
+                use std::io::Read as _;
+                let mut buf: Vec<u8> = Vec::with_capacity(8192);
+                let mut any = false;
+                let mut listed_without = false;
+                let mut pager_files: Vec<String> = Vec::new();
+                let mut flat_out = Out {
+                    o,
+                    w: Vec::<u8>::new(),
+                };
+                let mut framed_out: Vec<(bool, Vec<u8>)> = Vec::new();
+
+                for rel in slice {
+                    if o.quiet && quiet_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut file = if use_rel_paths {
+                        match fs::File::open(std::path::Path::new(rel)) {
+                            Ok(f) => f,
+                            Err(_) => continue,
+                        }
+                    } else {
+                        match fs::File::open(base_dir.join(rel)) {
+                            Ok(f) => f,
+                            Err(_) => continue,
+                        }
+                    };
+                    buf.clear();
+                    if file.read_to_end(&mut buf).is_err() {
+                        continue;
+                    }
+                    if let Some(pf) = prefilter {
+                        if !pf.may_match(&buf) {
+                            continue;
+                        }
+                    }
+                    let shown_owned;
+                    let name: &str = if prefix.is_empty() || o.full_name {
+                        rel.as_str()
+                    } else {
+                        shown_owned = format_display_path(rel, prefix, o.full_name);
+                        shown_owned.as_str()
+                    };
+                    if need_per_file_framing {
+                        let mut one = Out {
+                            o,
+                            w: Vec::<u8>::new(),
+                        };
+                        let mut first_local = true;
+                        let mut group_local = false;
+                        let res = process_file(
+                            o,
+                            expr,
+                            pats,
+                            positive,
+                            alt_ref,
+                            None,
+                            pager_on,
+                            ctx_on,
+                            name,
+                            &buf,
+                            &mut one,
+                            &mut first_local,
+                            &mut group_local,
+                            &mut pager_files,
+                        )?;
+                        any |= res.any;
+                        listed_without |= res.listed_without;
+                        if !one.w.is_empty() {
+                            framed_out.push((!first_local, one.w));
+                        }
+                    } else {
+                        let mut first_local = true;
+                        let mut group_local = false;
+                        let res = process_file(
+                            o,
+                            expr,
+                            pats,
+                            positive,
+                            alt_ref,
+                            None,
+                            pager_on,
+                            ctx_on,
+                            name,
+                            &buf,
+                            &mut flat_out,
+                            &mut first_local,
+                            &mut group_local,
+                            &mut pager_files,
+                        )?;
+                        any |= res.any;
+                        listed_without |= res.listed_without;
+                    }
+                    if o.quiet && any {
+                        quiet_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                }
+                Ok(ChunkRes {
+                    any,
+                    listed_without,
+                    pager_files,
+                    flat_out: flat_out.w,
+                    framed_out,
+                })
+            }));
+        }
+        for h in handles {
+            results.push(h.join().expect("grep worker thread"));
+        }
+    });
+
+    let mut any = false;
+    let mut listed_without = false;
+    let mut pager_files: Vec<String> = Vec::new();
+    let stdout = std::io::stdout();
+    let mut out = Out {
+        o,
+        w: std::io::BufWriter::new(stdout.lock()),
+    };
+    let mut first_file = true;
+    let mut printed_any_group = false;
+
+    for chunk_res in results {
+        let chunk = chunk_res?;
+        any |= chunk.any;
+        listed_without |= chunk.listed_without;
+        pager_files.extend(chunk.pager_files);
+        if need_per_file_framing {
+            for (is_text_match, bytes) in chunk.framed_out {
+                if is_text_match {
+                    if o.brk && !first_file {
+                        writeln!(out.w)?;
+                    } else if ctx_on && printed_any_group {
+                        out.paint(C_SEP, b"--")?;
+                        writeln!(out.w)?;
+                    }
+                    first_file = false;
+                    printed_any_group = true;
+                }
+                out.w.write_all(&bytes)?;
+            }
+        } else if !chunk.flat_out.is_empty() {
+            out.w.write_all(&chunk.flat_out)?;
+        }
+    }
+    out.w.flush()?;
+    finish_grep(o, pager_on, &pager_files, any, listed_without)
+}
+
+struct FileResult {
+    any: bool,
+    listed_without: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_file<W: Write>(
+    o: &Opts,
+    expr: &Expr,
+    pats: &[Bre],
+    positive: &[usize],
+    alternatives: &[&Expr],
+    prefilter: Option<&LiteralPrefilter<'_>>,
+    pager_on: bool,
+    ctx_on: bool,
+    name: &str,
+    bytes: &[u8],
+    out: &mut Out<'_, W>,
+    first_file: &mut bool,
+    printed_any_group: &mut bool,
+    pager_files: &mut Vec<String>,
+) -> CliResult<FileResult> {
+    if let Some(pf) = prefilter {
+        if !pf.may_match(bytes) {
+            return Ok(FileResult {
+                any: false,
+                listed_without: false,
+            });
+        }
+    }
+    let binary = !o.text && bytes[..bytes.len().min(8000)].contains(&0);
+    if binary && o.skip_binary {
+        return Ok(FileResult {
+            any: false,
+            listed_without: false,
+        });
+    }
+    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let lines: Vec<&[u8]> = if bytes.is_empty() {
+        Vec::new()
+    } else {
+        body.split(|c| *c == b'\n').collect()
+    };
+    // Per line: which patterns hit, and whether the line is selected.
+    let mut hits_per: Vec<Vec<Vec<(usize, usize)>>> = Vec::with_capacity(lines.len());
+    let mut selected: Vec<bool> = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let hits: Vec<Vec<(usize, usize)>> =
+            pats.iter().map(|p| pat_matches(p, line, o.word)).collect();
+        let m = expr.eval(&|i| !hits[i].is_empty());
+        selected.push(m != o.invert);
+        hits_per.push(hits);
+    }
+    if o.all_match && !o.invert {
+        let all = alternatives
+            .iter()
+            .all(|alt| hits_per.iter().any(|h| alt.eval(&|i| !h[i].is_empty())));
+        if !all {
+            let mut listed_without = false;
+            if o.files_without {
+                listed_without = true;
+                out.paint(C_FILE, name.as_bytes())?;
+                out.w.write_all(if o.null { b"\0" } else { b"\n" })?;
+            }
+            return Ok(FileResult {
+                any: false,
+                listed_without,
+            });
+        }
+    }
+    // Apply --max-count.
+    let mut count = 0usize;
+    let mut chosen: Vec<usize> = Vec::new();
+    for (n, s) in selected.iter().enumerate() {
+        if *s {
+            if o.max_count.is_some_and(|m| count >= m) {
+                break;
+            }
+            count += 1;
+            chosen.push(n);
+        }
+    }
+    let any = count > 0;
+    if o.quiet {
+        return Ok(FileResult {
+            any,
+            listed_without: false,
+        });
+    }
+    if pager_on {
+        if any {
+            pager_files.push(name.to_string());
+        }
+        return Ok(FileResult {
+            any,
+            listed_without: false,
+        });
+    }
+    if o.files_with || o.files_without {
+        let list = if o.files_with { count > 0 } else { count == 0 };
+        let mut listed_without = false;
+        if list {
+            listed_without = o.files_without;
+            out.paint(C_FILE, name.as_bytes())?;
+            out.w.write_all(if o.null { b"\0" } else { b"\n" })?;
+        }
+        return Ok(FileResult {
+            any,
+            listed_without,
+        });
+    }
+    if o.count {
+        if count > 0 {
+            if !o.no_filename {
+                out.name(name, b':')?;
+            }
+            writeln!(out.w, "{count}")?;
+        }
+        return Ok(FileResult {
+            any,
+            listed_without: false,
+        });
+    }
+    if count == 0 {
+        return Ok(FileResult {
+            any: false,
+            listed_without: false,
+        });
+    }
+    if binary {
+        writeln!(out.w, "Binary file {name} matches")?;
+        return Ok(FileResult {
+            any,
+            listed_without: false,
+        });
+    }
+    if o.brk && !*first_file {
+        writeln!(out.w)?;
+    } else if ctx_on && *printed_any_group {
+        out.paint(C_SEP, b"--")?;
+        writeln!(out.w)?;
+    }
+    *first_file = false;
+    if o.heading && !o.no_filename {
+        out.paint(C_FILE, name.as_bytes())?;
+        writeln!(out.w)?;
+    }
+    // Lines to print: matches plus context / function context.
+    let n = lines.len();
+    let mut show: Vec<Option<u8>> = vec![None; n];
+    for &m in &chosen {
+        show[m] = Some(b':');
+    }
+    // Walk matches in order as git prints them: the function line
+    // (`-p`) before the pre-context, the pre-context (function lines in
+    // it marked `=` with `-p`), the match, then the after-context.
+    let mut printed_to: Option<usize> = None;
+    for &m in &chosen {
+        let floor = printed_to.map_or(0, |p| p + 1);
+        let pre_start = m.saturating_sub(o.before).max(floor);
+        if o.show_function && !o.function_context && m >= floor {
+            let found = (floor..pre_start.min(m))
+                .rev()
+                .find(|&y| is_funcname(lines[y]));
+            let in_pre = (pre_start..m).any(|y| is_funcname(lines[y]));
+            if let (Some(f), false) = (found, in_pre) {
+                show[f] = Some(b'=');
+            }
+        }
+        // The nearest function line in the pre-context is the `=` one.
+        let pre_func = if o.show_function {
+            (pre_start..m).rev().find(|&y| is_funcname(lines[y]))
+        } else {
+            None
+        };
+        for (x, slot) in show.iter_mut().enumerate().take(m).skip(pre_start) {
+            if slot.is_none() {
+                *slot = Some(if Some(x) == pre_func { b'=' } else { b'-' });
+            }
+        }
+        let hi = (m + o.after).min(n.saturating_sub(1));
+        let mut reach = hi.max(m);
+        for slot in show.iter_mut().take(reach + 1).skip(m + 1) {
+            if slot.is_none() {
+                *slot = Some(b'-');
+            }
+        }
+        if o.function_context {
+            let start = (0..=m).rev().find(|&x| is_funcname(lines[x])).unwrap_or(0);
+            let end = (m + 1..n).find(|&x| is_funcname(lines[x])).unwrap_or(n);
+            for x in start..end {
+                if show[x].is_none() {
+                    show[x] = Some(if x == start && is_funcname(lines[x]) {
+                        b'='
+                    } else {
+                        b'-'
+                    });
+                }
+            }
+            reach = reach.max(end.saturating_sub(1));
+        }
+        printed_to = Some(printed_to.map_or(reach, |p| p.max(reach)));
+    }
+    let mut prev: Option<usize> = None;
+    for (x, s) in show.iter().enumerate() {
+        let Some(sep) = *s else { continue };
+        if ctx_on {
+            let gap = prev.is_some_and(|p| x > p + 1);
+            if gap {
+                out.paint(C_SEP, b"--")?;
+                writeln!(out.w)?;
+            }
+        }
+        prev = Some(x);
+        *printed_any_group = true;
+        let line = lines[x];
+        let hits = union_hits(
+            positive
+                .iter()
+                .flat_map(|i| hits_per[x][*i].iter().copied())
+                .collect(),
+        );
+        if o.only && sep == b':' {
+            if o.invert {
+                continue;
+            }
+            for (s0, e0) in hits {
+                write_lead(out, o, name, x, Some(s0), sep)?;
+                out.paint(C_MATCH, &line[s0..e0])?;
+                writeln!(out.w)?;
+            }
+            continue;
+        }
+        let col = (sep == b':').then(|| hits.first().map_or(0, |h| h.0));
+        write_lead(out, o, name, x, col, sep)?;
+        if o.color && sep == b':' && !o.invert {
+            let mut at = 0;
+            for (s0, e0) in &hits {
+                out.w.write_all(&line[at..*s0])?;
+                out.paint(C_MATCH, &line[*s0..*e0])?;
+                at = *e0;
+            }
+            out.w.write_all(&line[at..])?;
+        } else {
+            out.w.write_all(line)?;
+        }
+        writeln!(out.w)?;
+    }
+    Ok(FileResult {
+        any,
+        listed_without: false,
+    })
 }
 
 fn search(
@@ -848,9 +1496,10 @@ fn search(
     expr: &Expr,
     pats: &[Bre],
     positive: &[usize],
+    prefilter: Option<&LiteralPrefilter<'_>>,
     sources: &[Source],
 ) -> CliResult<()> {
-    let stdout: &'static std::io::Stdout = Box::leak(Box::new(std::io::stdout()));
+    let stdout = std::io::stdout();
     let mut out = Out {
         o,
         w: std::io::BufWriter::new(stdout.lock()),
@@ -870,207 +1519,39 @@ fn search(
     let mut printed_any_group = false;
     let alternatives = expr.alternatives();
     for src in sources {
-        let bytes = &src.bytes;
-        let name = &src.name;
-        let binary = !o.text && bytes[..bytes.len().min(8000)].contains(&0);
-        if binary && o.skip_binary {
-            continue;
-        }
-        let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-        let lines: Vec<&[u8]> = if bytes.is_empty() {
-            Vec::new()
-        } else {
-            body.split(|c| *c == b'\n').collect()
-        };
-        // Per line: which patterns hit, and whether the line is selected.
-        let mut hits_per: Vec<Vec<Vec<(usize, usize)>>> = Vec::with_capacity(lines.len());
-        let mut selected: Vec<bool> = Vec::with_capacity(lines.len());
-        for line in &lines {
-            let hits: Vec<Vec<(usize, usize)>> =
-                pats.iter().map(|p| pat_matches(p, line, o.word)).collect();
-            let m = expr.eval(&|i| !hits[i].is_empty());
-            selected.push(m != o.invert);
-            hits_per.push(hits);
-        }
-        if o.all_match && !o.invert {
-            let all = alternatives
-                .iter()
-                .all(|alt| hits_per.iter().any(|h| alt.eval(&|i| !h[i].is_empty())));
-            if !all {
-                if o.files_without {
-                    listed_without = true;
-                    out.paint(C_FILE, name.as_bytes())?;
-                    out.w.write_all(if o.null { b"\0" } else { b"\n" })?;
-                }
-                continue;
-            }
-        }
-        // Apply --max-count.
-        let mut count = 0usize;
-        let mut chosen: Vec<usize> = Vec::new();
-        for (n, s) in selected.iter().enumerate() {
-            if *s {
-                if o.max_count.is_some_and(|m| count >= m) {
-                    break;
-                }
-                count += 1;
-                chosen.push(n);
-            }
-        }
-        if count > 0 {
-            any = true;
-        }
-        if o.quiet {
-            if any {
-                break;
-            }
-            continue;
-        }
-        if pager_on {
-            if count > 0 {
-                pager_files.push(name.clone());
-            }
-            continue;
-        }
-        if o.files_with || o.files_without {
-            let list = if o.files_with { count > 0 } else { count == 0 };
-            if list {
-                listed_without |= o.files_without;
-                out.paint(C_FILE, name.as_bytes())?;
-                out.w.write_all(if o.null { b"\0" } else { b"\n" })?;
-            }
-            continue;
-        }
-        if o.count {
-            if count > 0 {
-                if !o.no_filename {
-                    out.name(name, b':')?;
-                }
-                writeln!(out.w, "{count}")?;
-            }
-            continue;
-        }
-        if count == 0 {
-            continue;
-        }
-        if binary {
-            writeln!(out.w, "Binary file {name} matches")?;
-            continue;
-        }
-        if o.brk && !first_file {
-            writeln!(out.w)?;
-        } else if ctx_on && printed_any_group {
-            out.paint(C_SEP, b"--")?;
-            writeln!(out.w)?;
-        }
-        first_file = false;
-        if o.heading && !o.no_filename {
-            out.paint(C_FILE, name.as_bytes())?;
-            writeln!(out.w)?;
-        }
-        // Lines to print: matches plus context / function context.
-        let n = lines.len();
-        let mut show: Vec<Option<u8>> = vec![None; n];
-        for &m in &chosen {
-            show[m] = Some(b':');
-        }
-        // Walk matches in order as git prints them: the function line
-        // (`-p`) before the pre-context, the pre-context (function lines in
-        // it marked `=` with `-p`), the match, then the after-context.
-        let mut printed_to: Option<usize> = None;
-        for &m in &chosen {
-            let floor = printed_to.map_or(0, |p| p + 1);
-            let pre_start = m.saturating_sub(o.before).max(floor);
-            if o.show_function && !o.function_context && m >= floor {
-                let found = (floor..pre_start.min(m))
-                    .rev()
-                    .find(|&y| is_funcname(lines[y]));
-                let in_pre = (pre_start..m).any(|y| is_funcname(lines[y]));
-                if let (Some(f), false) = (found, in_pre) {
-                    show[f] = Some(b'=');
-                }
-            }
-            // The nearest function line in the pre-context is the `=` one.
-            let pre_func = if o.show_function {
-                (pre_start..m).rev().find(|&y| is_funcname(lines[y]))
-            } else {
-                None
-            };
-            for (x, slot) in show.iter_mut().enumerate().take(m).skip(pre_start) {
-                if slot.is_none() {
-                    *slot = Some(if Some(x) == pre_func { b'=' } else { b'-' });
-                }
-            }
-            let hi = (m + o.after).min(n.saturating_sub(1));
-            let mut reach = hi.max(m);
-            for slot in show.iter_mut().take(reach + 1).skip(m + 1) {
-                if slot.is_none() {
-                    *slot = Some(b'-');
-                }
-            }
-            if o.function_context {
-                let start = (0..=m).rev().find(|&x| is_funcname(lines[x])).unwrap_or(0);
-                let end = (m + 1..n).find(|&x| is_funcname(lines[x])).unwrap_or(n);
-                for x in start..end {
-                    if show[x].is_none() {
-                        show[x] = Some(if x == start && is_funcname(lines[x]) {
-                            b'='
-                        } else {
-                            b'-'
-                        });
-                    }
-                }
-                reach = reach.max(end.saturating_sub(1));
-            }
-            printed_to = Some(printed_to.map_or(reach, |p| p.max(reach)));
-        }
-        let mut prev: Option<usize> = None;
-        for (x, s) in show.iter().enumerate() {
-            let Some(sep) = *s else { continue };
-            if ctx_on {
-                let gap = prev.is_some_and(|p| x > p + 1);
-                if gap {
-                    out.paint(C_SEP, b"--")?;
-                    writeln!(out.w)?;
-                }
-            }
-            prev = Some(x);
-            printed_any_group = true;
-            let line = lines[x];
-            let hits = union_hits(
-                positive
-                    .iter()
-                    .flat_map(|i| hits_per[x][*i].iter().copied())
-                    .collect(),
-            );
-            if o.only && sep == b':' {
-                if o.invert {
-                    continue;
-                }
-                for (s0, e0) in hits {
-                    write_lead(&mut out, o, name, x, Some(s0), sep)?;
-                    out.paint(C_MATCH, &line[s0..e0])?;
-                    writeln!(out.w)?;
-                }
-                continue;
-            }
-            let col = (sep == b':').then(|| hits.first().map_or(0, |h| h.0));
-            write_lead(&mut out, o, name, x, col, sep)?;
-            if o.color && sep == b':' && !o.invert {
-                let mut at = 0;
-                for (s0, e0) in &hits {
-                    out.w.write_all(&line[at..*s0])?;
-                    out.paint(C_MATCH, &line[*s0..*e0])?;
-                    at = *e0;
-                }
-                out.w.write_all(&line[at..])?;
-            } else {
-                out.w.write_all(line)?;
-            }
-            writeln!(out.w)?;
+        let res = process_file(
+            o,
+            expr,
+            pats,
+            positive,
+            &alternatives,
+            prefilter,
+            pager_on,
+            ctx_on,
+            &src.name,
+            &src.bytes,
+            &mut out,
+            &mut first_file,
+            &mut printed_any_group,
+            &mut pager_files,
+        )?;
+        any |= res.any;
+        listed_without |= res.listed_without;
+        if o.quiet && any {
+            break;
         }
     }
     out.w.flush()?;
+    finish_grep(o, pager_on, &pager_files, any, listed_without)
+}
+
+fn finish_grep(
+    o: &Opts,
+    pager_on: bool,
+    pager_files: &[String],
+    any: bool,
+    listed_without: bool,
+) -> CliResult<()> {
     if let (Some(pager), true) = (&o.pager, pager_on) {
         if !pager_files.is_empty() {
             let cmd = pager
@@ -1082,7 +1563,7 @@ fn search(
                 .arg("-c")
                 .arg(format!("{cmd} \"$@\""))
                 .arg(&cmd)
-                .args(&pager_files)
+                .args(pager_files)
                 .status()?;
             if !status.success() {
                 return Err(CliError::silent(status.code().unwrap_or(1) as u8));
@@ -1095,8 +1576,8 @@ fn search(
 }
 
 /// `name:lineno:col:` prefix of one output line.
-fn write_lead(
-    out: &mut Out<'_>,
+fn write_lead<W: Write>(
+    out: &mut Out<'_, W>,
     o: &Opts,
     name: &str,
     x: usize,
@@ -1107,7 +1588,7 @@ fn write_lead(
         out.name(name, sep)?;
     }
     // With -z every field separator is a NUL.
-    let field_sep = |out: &mut Out<'_>| -> CliResult<()> {
+    let field_sep = |out: &mut Out<'_, W>| -> CliResult<()> {
         if o.null {
             out.w.write_all(b"\0")?;
             Ok(())

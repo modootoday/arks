@@ -58,24 +58,40 @@ pub(crate) fn stat_clean(e: &IndexEntry, meta: &fs::Metadata) -> bool {
     }
 }
 
-/// Work-tree side of an index entry (`None`: file gone). With `refresh`,
-/// stat-dirty files are hashed and keep the index id when unchanged.
-pub fn worktree_side(
+/// Fast path for index-vs-worktree diff: returns `Ok(None)` when the working-tree
+/// entry matches the index entry without allocating `Side` or cloning `e.path`.
+/// Returns `Ok(Some(None))` when deleted on disk, or `Ok(Some(Some(side)))` when modified.
+pub fn worktree_side_if_changed(
     repo: &Repository,
     work: &Path,
     e: &IndexEntry,
     refresh: bool,
-) -> CliResult<Option<Side>> {
-    let abs = work.join(&e.path);
-    let Ok(meta) = fs::symlink_metadata(&abs) else {
-        return Ok(None);
+) -> CliResult<Option<Option<Side>>> {
+    worktree_side_if_changed_at(repo, work, false, e, refresh)
+}
+
+/// Same as [`worktree_side_if_changed`], using relative `Path::new(&e.path)` when
+/// `cwd_is_work` is true to avoid per-entry `PathBuf` allocations and extra VFS lookups.
+pub fn worktree_side_if_changed_at(
+    repo: &Repository,
+    work: &Path,
+    cwd_is_work: bool,
+    e: &IndexEntry,
+    refresh: bool,
+) -> CliResult<Option<Option<Side>>> {
+    let meta = if cwd_is_work {
+        fs::symlink_metadata(Path::new(&e.path))
+    } else {
+        fs::symlink_metadata(work.join(&e.path))
+    };
+    let Ok(meta) = meta else {
+        return Ok(Some(None));
     };
     if e.mode == MODE_GITLINK {
-        // Submodule content is not inspected; a checkout dir keeps the id.
-        return Ok(Some(index_side(e)));
+        return Ok(None);
     }
     if meta.is_dir() {
-        return Ok(None);
+        return Ok(Some(None));
     }
     let mode = if meta.file_type().is_symlink() {
         MODE_LINK
@@ -83,8 +99,9 @@ pub fn worktree_side(
         crate::cmd::shared::file_mode(&meta)
     };
     if stat_clean(e, &meta) && mode == e.mode {
-        return Ok(Some(index_side(e)));
+        return Ok(None);
     }
+    let abs = work.join(&e.path);
     let mut side = Side {
         path: e.path.clone(),
         mode,
@@ -102,11 +119,28 @@ pub fn worktree_side(
         };
         let oid = RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())?;
         if oid == e.oid {
+            if mode == e.mode {
+                return Ok(None);
+            }
             side.oid = Some(oid);
             side.work = None;
         }
     }
-    Ok(Some(side))
+    Ok(Some(Some(side)))
+}
+
+/// Work-tree side of an index entry (`None`: file gone). With `refresh`,
+/// stat-dirty files are hashed and keep the index id when unchanged.
+pub fn worktree_side(
+    repo: &Repository,
+    work: &Path,
+    e: &IndexEntry,
+    refresh: bool,
+) -> CliResult<Option<Side>> {
+    match worktree_side_if_changed(repo, work, e, refresh)? {
+        None => Ok(Some(index_side(e))),
+        Some(changed) => Ok(changed),
+    }
 }
 
 /// Flat `Side` map of a tree.

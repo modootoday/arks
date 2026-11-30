@@ -15,12 +15,14 @@ use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_object::{ObjectKind, RawObject, Tree, TreeMode};
 use arks_oid::Oid;
-use arks_pack::{PackIndex, PackWriter};
+use arks_pack::{DeltaIndex, PackCompressor, PackIndex, PackIndexView, PackWriter, WrittenPack};
 use arks_repo::Repository;
-use std::collections::{HashMap, HashSet};
+use arks_store::ObjectStore;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const USAGE: &str = "usage: git pack-objects --stdout [<options>] [< <ref-list> | < <object-list>]
    or: git pack-objects [<options>] <base-name> [< <ref-list> | < <object-list>]
@@ -147,7 +149,7 @@ fn load_packs(repo: &Repository) -> Vec<PackInfo> {
     idx.sort();
     for p in idx {
         let Ok(bytes) = fs::read(&p) else { continue };
-        let Ok(index) = PackIndex::decode(&bytes, repo.object_format()) else {
+        let Ok(view) = PackIndexView::from_bytes(bytes, repo.object_format()) else {
             continue;
         };
         let base = p.with_extension("");
@@ -160,7 +162,7 @@ fn load_packs(repo: &Repository) -> Vec<PackInfo> {
             promisor: base.with_extension("promisor").is_file(),
             base,
             name,
-            objects: index.entries.iter().map(|e| e.oid).collect(),
+            objects: view.iter_oids().collect(),
         });
     }
     out
@@ -171,12 +173,22 @@ fn pack_matches(p: &PackInfo, arg: &str) -> bool {
     a == format!("{}.pack", p.name) || a == p.name || a == format!("{}.idx", p.name)
 }
 
+pub(crate) fn resolve_threads(explicit: Option<usize>) -> usize {
+    match explicit {
+        Some(n) if n > 0 => n.clamp(1, 16),
+        _ => std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 16),
+    }
+}
+
 struct Opts {
     stdout: bool,
     quiet: bool,
     progress: bool,
     window: usize,
     depth: usize,
+    threads: usize,
     ofs_delta: bool,
     level: Option<u32>,
     max_pack_size: u64,
@@ -209,7 +221,7 @@ pub fn cmd_pack_objects(args: &[String]) -> CliResult<()> {
     }
     let window = int_opt(&p, "window")?.unwrap_or(10).max(0) as usize;
     let depth = int_opt(&p, "depth")?.unwrap_or(50).clamp(0, 4095) as usize;
-    let _threads = int_opt(&p, "threads")?;
+    let threads = resolve_threads(int_opt(&p, "threads")?.and_then(|n| usize::try_from(n).ok()));
     let level = match int_opt(&p, "compression")? {
         None | Some(-1) => None,
         Some(n) if (0..=9).contains(&n) => Some(n as u32),
@@ -281,6 +293,7 @@ pub fn cmd_pack_objects(args: &[String]) -> CliResult<()> {
         progress: p.on("progress") || p.on("all-progress"),
         window,
         depth,
+        threads,
         ofs_delta: p.on("delta-base-offset"),
         level,
         max_pack_size,
@@ -793,13 +806,14 @@ fn walk_tree_objects(
                 if hidden.contains(&e.oid) || seen.contains(&e.oid) {
                     continue;
                 }
-                if missing == "error" && repo.get_object(&e.oid).is_err() {
-                    return Err(CliError::fatal(format!(
-                        "unable to read {}",
-                        e.oid.to_hex()
-                    )));
-                }
-                if repo.get_object(&e.oid).is_err() {
+                let present = repo.store().exists(&e.oid).unwrap_or(false);
+                if !present {
+                    if missing == "error" {
+                        return Err(CliError::fatal(format!(
+                            "unable to read {}",
+                            e.oid.to_hex()
+                        )));
+                    }
                     continue;
                 }
                 seen.insert(e.oid);
@@ -818,13 +832,21 @@ fn walk_tree_objects(
     Ok(())
 }
 
-/// Delta grouping key: objects with the same trailing path sort together.
-fn name_hash(name: &str) -> u32 {
-    let mut h: u32 = 0;
-    for c in name.bytes().filter(|c| !c.is_ascii_whitespace()) {
-        h = (h >> 2).wrapping_add(u32::from(c) << 24);
+/// Incremental Git-style trailing path hash (`pack-objects.c` `pack_name_hash`).
+#[inline]
+pub(crate) fn pack_name_hash_extend(mut h: u32, bytes: &[u8]) -> u32 {
+    for &c in bytes {
+        if !c.is_ascii_whitespace() {
+            h = (h >> 2).wrapping_add(u32::from(c) << 24);
+        }
     }
     h
+}
+
+/// Delta grouping key: objects with the same trailing path sort together.
+#[inline]
+pub(crate) fn pack_name_hash(name: &str) -> u32 {
+    pack_name_hash_extend(0, name.as_bytes())
 }
 
 fn kind_rank(k: ObjectKind) -> u8 {
@@ -838,16 +860,88 @@ fn kind_rank(k: ObjectKind) -> u8 {
 
 struct Entry {
     oid: Oid,
-    obj: RawObject,
-    /// Delta base and instruction stream, when deltified.
+    obj: Arc<RawObject>,
+    name_hash: u32,
+    /// Delta base index and instruction stream, when deltified.
     delta: Option<(usize, Vec<u8>)>,
-    depth: usize,
 }
 
-/// Choose delta bases: a sliding window over objects sorted by type, name
-/// hash and size (largest first), keeping the smallest delta found.
-fn find_deltas(entries: &mut [Entry], names: &[String], window: usize, max_depth: usize) {
-    if window == 0 || max_depth == 0 {
+/// Load object payloads across `threads` workers using lock-free `get_shared`.
+fn load_entries_parallel(
+    repo: &Repository,
+    wants: &[(Oid, u32)],
+    missing_mode: &str,
+    threads: usize,
+) -> CliResult<Vec<Entry>> {
+    if wants.is_empty() {
+        return Ok(Vec::new());
+    }
+    let store = repo.store();
+    let n_workers = threads.min((wants.len() / 64).max(1)).max(1);
+    if n_workers == 1 {
+        let mut entries = Vec::with_capacity(wants.len());
+        for &(oid, nh) in wants {
+            match store.get_shared(&oid) {
+                Ok(obj) => entries.push(Entry {
+                    oid,
+                    obj,
+                    name_hash: nh,
+                    delta: None,
+                }),
+                Err(_) if missing_mode != "error" => {}
+                Err(_) => {
+                    return Err(CliError::fatal(format!("unable to read {}", oid.to_hex())));
+                }
+            }
+        }
+        return Ok(entries);
+    }
+
+    let chunk_size = wants.len().div_ceil(n_workers);
+    let results: Vec<CliResult<Vec<Entry>>> = std::thread::scope(|s| {
+        let handles: Vec<_> = wants
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for &(oid, nh) in chunk {
+                        match store.get_shared(&oid) {
+                            Ok(obj) => local.push(Entry {
+                                oid,
+                                obj,
+                                name_hash: nh,
+                                delta: None,
+                            }),
+                            Err(_) if missing_mode != "error" => {}
+                            Err(_) => {
+                                return Err(CliError::fatal(format!(
+                                    "unable to read {}",
+                                    oid.to_hex()
+                                )));
+                            }
+                        }
+                    }
+                    Ok(local)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("pack loader worker"))
+            .collect()
+    });
+
+    let mut entries = Vec::with_capacity(wants.len());
+    for part in results {
+        entries.extend(part?);
+    }
+    Ok(entries)
+}
+
+/// Choose delta bases across `threads` workers using a reusable `DeltaIndex`
+/// per sliding-window slot over objects sorted by `(kind, name_hash, -size)`.
+fn find_deltas_parallel(entries: &mut [Entry], window: usize, max_depth: usize, threads: usize) {
+    if window == 0 || max_depth == 0 || entries.len() < 2 {
         return;
     }
     let mut order: Vec<usize> = (0..entries.len()).collect();
@@ -855,45 +949,433 @@ fn find_deltas(entries: &mut [Entry], names: &[String], window: usize, max_depth
         let (ea, eb) = (&entries[*a], &entries[*b]);
         kind_rank(ea.obj.kind)
             .cmp(&kind_rank(eb.obj.kind))
-            .then(name_hash(&names[*a]).cmp(&name_hash(&names[*b])))
+            .then(ea.name_hash.cmp(&eb.name_hash))
             .then(eb.obj.payload.len().cmp(&ea.obj.payload.len()))
     });
-    for (pos, &i) in order.iter().enumerate() {
-        let size = entries[i].obj.payload.len();
-        if size < 64 {
-            continue;
-        }
-        let max = size / 2 - 20;
-        let mut best: Option<(usize, Vec<u8>)> = None;
-        for &j in order[pos.saturating_sub(window)..pos].iter().rev() {
-            if entries[j].obj.kind != entries[i].obj.kind || entries[j].depth >= max_depth {
-                continue;
-            }
-            // A base may not depend on the target (no cycles).
-            let mut k = j;
-            let mut cyclic = false;
-            while let Some((b, _)) = &entries[k].delta {
-                if *b == i {
-                    cyclic = true;
-                    break;
-                }
-                k = *b;
-            }
-            if cyclic {
-                continue;
-            }
-            let limit = best.as_ref().map_or(max, |(_, d)| d.len());
-            if let Some(d) =
-                arks_pack::create_delta(&entries[j].obj.payload, &entries[i].obj.payload, limit)
+
+    let n_workers = threads.min((order.len() / 64).max(1)).max(1);
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(n_workers);
+    let base_chunk = order.len().div_ceil(n_workers);
+    let mut start = 0usize;
+    while start < order.len() {
+        let mut end = (start + base_chunk).min(order.len());
+        // Avoid splitting right through a same-(kind, name_hash) revision group.
+        if end < order.len() {
+            let k = entries[order[end - 1]].obj.kind;
+            let nh = entries[order[end - 1]].name_hash;
+            let limit = (end + 64).min(order.len());
+            while end < limit
+                && entries[order[end]].obj.kind == k
+                && entries[order[end]].name_hash == nh
             {
-                best = Some((j, d));
+                end += 1;
             }
         }
-        if let Some((j, d)) = best {
-            entries[i].depth = entries[j].depth + 1;
-            entries[i].delta = Some((j, d));
+        ranges.push((start, end));
+        start = end;
+    }
+
+    let entries_ref: &[Entry] = entries;
+    let order_ref: &[usize] = &order;
+
+    let run_slice = |slice: &[usize]| -> Vec<(usize, usize, Vec<u8>)> {
+        let mut found = Vec::new();
+        let mut win: VecDeque<(usize, usize, Option<DeltaIndex<'_>>)> =
+            VecDeque::with_capacity(window + 1);
+        for &i in slice {
+            let target_obj = &entries_ref[i].obj;
+            let target = &target_obj.payload;
+            let target_kind = target_obj.kind;
+            let mut best: Option<(usize, usize, Vec<u8>)> = None;
+
+            if target.len() >= 50 {
+                let max_size = target.len() / 2 - 20;
+                for (j, j_depth, j_idx) in win.iter_mut().rev() {
+                    if *j_depth >= max_depth {
+                        continue;
+                    }
+                    let base_obj = &entries_ref[*j].obj;
+                    if base_obj.kind != target_kind {
+                        break;
+                    }
+                    let base = &base_obj.payload;
+                    if base.len() < 16
+                        || base.len() > target.len().saturating_mul(32)
+                        || target.len() > base.len().saturating_mul(32)
+                    {
+                        continue;
+                    }
+                    let scaled_max = max_size * (max_depth - *j_depth) / (max_depth + 1);
+                    if scaled_max <= 2 {
+                        continue;
+                    }
+                    let limit = best
+                        .as_ref()
+                        .map_or(scaled_max, |(_, _, d)| d.len().min(scaled_max));
+                    if target.len() > base.len() && target.len() - base.len() >= limit {
+                        continue;
+                    }
+                    if j_idx.is_none() {
+                        *j_idx = DeltaIndex::build(base);
+                    }
+                    if let Some(idx) = j_idx.as_ref() {
+                        if let Some(d) = idx.create_delta(target, limit) {
+                            best = Some((*j, *j_depth + 1, d));
+                        }
+                    }
+                }
+            }
+
+            let my_depth = if let Some((base_idx, d_depth, delta)) = best {
+                found.push((i, base_idx, delta));
+                d_depth
+            } else {
+                0
+            };
+            if win.len() == window {
+                win.pop_front();
+            }
+            win.push_back((i, my_depth, None));
+        }
+        found
+    };
+
+    let all_found: Vec<Vec<(usize, usize, Vec<u8>)>> = if ranges.len() == 1 {
+        vec![run_slice(order_ref)]
+    } else {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = ranges
+                .iter()
+                .map(|&(lo, hi)| s.spawn(move || run_slice(&order_ref[lo..hi])))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("delta worker"))
+                .collect()
+        })
+    };
+
+    for batch in all_found {
+        for (target_idx, base_idx, delta) in batch {
+            entries[target_idx].delta = Some((base_idx, delta));
         }
     }
+}
+
+/// Topological pack write order: commits, tags, trees, blobs, with every delta
+/// base emitted strictly before any object depending on it.
+fn compute_write_order(entries: &[Entry]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_key(|i| kind_rank(entries[*i].obj.kind));
+    let mut write_order = Vec::with_capacity(entries.len());
+    let mut placed = vec![false; entries.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for &start in &order {
+        if placed[start] {
+            continue;
+        }
+        stack.push(start);
+        while let Some(&i) = stack.last() {
+            if placed[i] {
+                stack.pop();
+                continue;
+            }
+            if let Some((b, _)) = &entries[i].delta {
+                if !placed[*b] {
+                    stack.push(*b);
+                    continue;
+                }
+            }
+            stack.pop();
+            placed[i] = true;
+            write_order.push(i);
+        }
+    }
+    write_order
+}
+
+/// Compress all entries in `write_order` across `threads` workers, reusing one
+/// `PackCompressor` per worker thread.
+fn compress_entries_parallel(
+    entries: &[Entry],
+    write_order: &[usize],
+    level: Option<u32>,
+    threads: usize,
+) -> CliResult<Vec<Vec<u8>>> {
+    if write_order.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n_workers = threads.min((write_order.len() / 64).max(1)).max(1);
+    let compress_chunk = |indices: &[usize]| -> Result<Vec<Vec<u8>>, arks_pack::PackError> {
+        let mut comp = PackCompressor::new(level);
+        let mut out = Vec::with_capacity(indices.len());
+        for &i in indices {
+            let raw: &[u8] = match &entries[i].delta {
+                Some((_, d)) => d,
+                None => &entries[i].obj.payload,
+            };
+            out.push(comp.compress(raw)?);
+        }
+        Ok(out)
+    };
+
+    let compressed_chunks: Vec<Result<Vec<Vec<u8>>, arks_pack::PackError>> = if n_workers == 1 {
+        vec![compress_chunk(write_order)]
+    } else {
+        let chunk_size = write_order.len().div_ceil(n_workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = write_order
+                .chunks(chunk_size)
+                .map(|chunk| s.spawn(move || compress_chunk(chunk)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("pack deflate worker"))
+                .collect()
+        })
+    };
+
+    let mut compressed: Vec<Vec<u8>> = Vec::with_capacity(write_order.len());
+    for part in compressed_chunks {
+        compressed.extend(part?);
+    }
+    Ok(compressed)
+}
+
+/// Compress all entries in `write_order` across `threads` workers and assemble a single `WrittenPack`.
+fn assemble_single_pack(
+    format: arks_hash::ObjectFormat,
+    entries: &[Entry],
+    ofs_delta: bool,
+    level: Option<u32>,
+    threads: usize,
+) -> CliResult<(WrittenPack, usize)> {
+    let write_order = compute_write_order(entries);
+    let compressed = compress_entries_parallel(entries, &write_order, level, threads)?;
+    let mut byte_hint: usize = 64;
+    for z in &compressed {
+        byte_hint += z.len() + 16;
+    }
+
+    let mut writer = PackWriter::with_capacity(format, write_order.len() as u32, level, byte_hint);
+    let mut deltas = 0usize;
+    for (&i, z) in write_order.iter().zip(compressed.iter()) {
+        let e = &entries[i];
+        match &e.delta {
+            Some((b, d)) => {
+                if ofs_delta {
+                    writer.add_ofs_delta_precompressed(
+                        e.oid,
+                        &entries[*b].oid,
+                        d.len() as u64,
+                        z,
+                    )?;
+                } else {
+                    writer.add_ref_delta_precompressed(
+                        e.oid,
+                        &entries[*b].oid,
+                        d.len() as u64,
+                        z,
+                    )?;
+                }
+                deltas += 1;
+            }
+            None => {
+                writer.add_full_precompressed(e.oid, e.obj.kind, e.obj.payload.len() as u64, z)?;
+            }
+        }
+    }
+    Ok((writer.finish(), deltas))
+}
+
+/// Build one deltified pack (`OBJ_OFS_DELTA`) in parallel for `arks repack`,
+/// optionally reusing already-compressed objects and deltas from `source_packs`
+/// (matching Git's default `--reuse-object` / `--reuse-delta`, disabled by `-F`/`-f`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_repack_pack(
+    repo: &Repository,
+    wants: &[(Oid, u32)],
+    source_packs: &[PathBuf],
+    reuse_object: bool,
+    reuse_delta: bool,
+    window: usize,
+    depth: usize,
+    threads: usize,
+    level: Option<u32>,
+) -> CliResult<Option<WrittenPack>> {
+    if wants.is_empty() {
+        return Ok(None);
+    }
+    let format = repo.object_format();
+
+    // Load source pack buffers + indices for zero-inflate/zero-deflate reuse.
+    let mut loaded_sources: Vec<(Vec<u8>, PackIndexView)> = Vec::new();
+    if reuse_object && !source_packs.is_empty() {
+        for base in source_packs {
+            let Ok(pack_bytes) = fs::read(base.with_extension("pack")) else {
+                continue;
+            };
+            let Ok(idx_bytes) = fs::read(base.with_extension("idx")) else {
+                continue;
+            };
+            let Ok(view) = PackIndexView::from_bytes(idx_bytes, format) else {
+                continue;
+            };
+            loaded_sources.push((pack_bytes, view));
+        }
+    }
+
+    let want_set: HashSet<Oid> = wants.iter().map(|&(o, _)| o).collect();
+    let mut raw_reused: HashMap<Oid, arks_pack::ReusablePackEntry<'_>> = HashMap::new();
+    for (pack_bytes, view) in &loaded_sources {
+        let Ok(scanned) = arks_pack::scan_reusable_entries(pack_bytes, view) else {
+            continue;
+        };
+        for entry in scanned {
+            if !want_set.contains(&entry.oid) || raw_reused.contains_key(&entry.oid) {
+                continue;
+            }
+            match entry.repr {
+                arks_pack::ReusableRepr::Full(_) => {
+                    raw_reused.insert(entry.oid, entry);
+                }
+                arks_pack::ReusableRepr::Delta { base_oid }
+                    if reuse_delta && want_set.contains(&base_oid) =>
+                {
+                    raw_reused.insert(entry.oid, entry);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Validate reusable delta chains: every accepted delta must terminate at a
+    // Full entry in `raw_reused` without cycles and within `depth`.
+    let mut reused_kind: HashMap<Oid, ObjectKind> = HashMap::with_capacity(raw_reused.len());
+    let mut accepted_reused: Vec<Oid> = Vec::with_capacity(raw_reused.len());
+    let mut chain_buf: Vec<Oid> = Vec::new();
+    for &(oid, _) in wants {
+        if !raw_reused.contains_key(&oid) {
+            continue;
+        }
+        if reused_kind.contains_key(&oid) {
+            accepted_reused.push(oid);
+            continue;
+        }
+        chain_buf.clear();
+        let mut cur = oid;
+        let resolved: Option<ObjectKind> = loop {
+            if let Some(&k) = reused_kind.get(&cur) {
+                break Some(k);
+            }
+            let Some(e) = raw_reused.get(&cur) else {
+                break None;
+            };
+            match e.repr {
+                arks_pack::ReusableRepr::Full(k) => {
+                    reused_kind.insert(cur, k);
+                    break Some(k);
+                }
+                arks_pack::ReusableRepr::Delta { base_oid } => {
+                    if chain_buf.len() >= depth || chain_buf.contains(&cur) || base_oid == cur {
+                        break None;
+                    }
+                    chain_buf.push(cur);
+                    cur = base_oid;
+                }
+            }
+        };
+        if let Some(k) = resolved {
+            for c in &chain_buf {
+                reused_kind.insert(*c, k);
+            }
+            accepted_reused.push(oid);
+        }
+    }
+    let reused_set: HashSet<Oid> = accepted_reused.iter().copied().collect();
+
+    // Only objects not reused from existing packs need loading, delta search, and deflate.
+    let fresh_wants: Vec<(Oid, u32)> = wants
+        .iter()
+        .copied()
+        .filter(|(o, _)| !reused_set.contains(o))
+        .collect();
+    let mut fresh_entries = load_entries_parallel(repo, &fresh_wants, "allow-any", threads)?;
+    if accepted_reused.is_empty() && fresh_entries.is_empty() {
+        return Ok(None);
+    }
+
+    let eff_level = level.or(Some(1));
+    find_deltas_parallel(&mut fresh_entries, window, depth, threads);
+    let fresh_order = compute_write_order(&fresh_entries);
+    let fresh_compressed =
+        compress_entries_parallel(&fresh_entries, &fresh_order, eff_level, threads)?;
+
+    // Topologically order reused entries (commits, tags, trees, blobs; bases first).
+    accepted_reused.sort_by_key(|o| kind_rank(reused_kind[o]));
+    let mut reused_order: Vec<Oid> = Vec::with_capacity(accepted_reused.len());
+    let mut reused_placed: HashSet<Oid> = HashSet::with_capacity(accepted_reused.len());
+    let mut rstack: Vec<Oid> = Vec::new();
+    for &start in &accepted_reused {
+        if reused_placed.contains(&start) {
+            continue;
+        }
+        rstack.push(start);
+        while let Some(&o) = rstack.last() {
+            if reused_placed.contains(&o) {
+                rstack.pop();
+                continue;
+            }
+            if let arks_pack::ReusableRepr::Delta { base_oid } = raw_reused[&o].repr {
+                if !reused_placed.contains(&base_oid) {
+                    rstack.push(base_oid);
+                    continue;
+                }
+            }
+            rstack.pop();
+            reused_placed.insert(o);
+            reused_order.push(o);
+        }
+    }
+
+    let total_count = reused_order.len() + fresh_order.len();
+    let mut byte_hint: usize = 64;
+    for o in &reused_order {
+        byte_hint += raw_reused[o].compressed.len() + 16;
+    }
+    for z in &fresh_compressed {
+        byte_hint += z.len() + 16;
+    }
+
+    let mut writer = PackWriter::with_capacity(format, total_count as u32, eff_level, byte_hint);
+    for o in &reused_order {
+        let e = &raw_reused[o];
+        match e.repr {
+            arks_pack::ReusableRepr::Full(kind) => {
+                writer.add_full_precompressed(e.oid, kind, e.raw_len, e.compressed)?;
+            }
+            arks_pack::ReusableRepr::Delta { base_oid } => {
+                writer.add_ofs_delta_precompressed(e.oid, &base_oid, e.raw_len, e.compressed)?;
+            }
+        }
+    }
+    for (&i, z) in fresh_order.iter().zip(fresh_compressed.iter()) {
+        let e = &fresh_entries[i];
+        match &e.delta {
+            Some((b, d)) => {
+                writer.add_ofs_delta_precompressed(
+                    e.oid,
+                    &fresh_entries[*b].oid,
+                    d.len() as u64,
+                    z,
+                )?;
+            }
+            None => {
+                writer.add_full_precompressed(e.oid, e.obj.kind, e.obj.payload.len() as u64, z)?;
+            }
+        }
+    }
+    Ok(Some(writer.finish()))
 }
 
 fn write_packs(
@@ -904,77 +1386,67 @@ fn write_packs(
     mtimes: Option<&HashMap<Oid, u32>>,
 ) -> CliResult<()> {
     let format = repo.object_format();
-    let mut entries: Vec<Entry> = Vec::new();
-    let mut names: Vec<String> = Vec::new();
-    for w in wants {
-        match repo.get_object(&w.oid) {
-            Ok(obj) => {
-                entries.push(Entry {
-                    oid: w.oid,
-                    obj,
-                    delta: None,
-                    depth: 0,
-                });
-                names.push(w.name.clone());
-            }
-            Err(_) if o.missing != "error" => {}
-            Err(_) => {
-                return Err(CliError::fatal(format!(
-                    "unable to read {}",
-                    w.oid.to_hex()
-                )));
-            }
-        }
-    }
+    let want_hashes: Vec<(Oid, u32)> = wants
+        .iter()
+        .map(|w| (w.oid, pack_name_hash(&w.name)))
+        .collect();
+    let mut entries = load_entries_parallel(repo, &want_hashes, &o.missing, o.threads)?;
     if entries.is_empty() && o.non_empty {
         return Ok(());
     }
-    find_deltas(&mut entries, &names, o.window, o.depth);
-    // Write order: commits, tags, trees, blobs (each in walk order), with
-    // every delta base before the objects depending on it.
-    let mut order: Vec<usize> = (0..entries.len()).collect();
-    order.sort_by_key(|i| kind_rank(entries[*i].obj.kind));
-    let mut packs: Vec<arks_pack::WrittenPack> = Vec::new();
-    let mut writer = PackWriter::new(format, 0, o.level);
-    let mut placed: Vec<Option<usize>> = vec![None; entries.len()];
-    let mut stack: Vec<usize> = Vec::new();
-    let (mut deltas, mut total) = (0usize, 0usize);
-    for &start in &order {
-        stack.push(start);
-        while let Some(&i) = stack.last() {
-            if placed[i].is_some() {
-                stack.pop();
-                continue;
-            }
-            if let Some((b, _)) = &entries[i].delta {
-                if placed[*b].is_none() {
-                    stack.push(*b);
+    find_deltas_parallel(&mut entries, o.window, o.depth, o.threads);
+
+    let (packs, total, deltas) = if o.max_pack_size == 0 {
+        let total = entries.len();
+        let (pk, deltas) = assemble_single_pack(format, &entries, o.ofs_delta, o.level, o.threads)?;
+        (vec![pk], total, deltas)
+    } else {
+        // Split-pack path (`--max-pack-size`): respect pack boundaries for delta bases.
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        order.sort_by_key(|i| kind_rank(entries[*i].obj.kind));
+        let mut packs: Vec<WrittenPack> = Vec::new();
+        let mut writer = PackWriter::new(format, 0, o.level);
+        let mut placed: Vec<Option<usize>> = vec![None; entries.len()];
+        let mut stack: Vec<usize> = Vec::new();
+        let (mut deltas, mut total) = (0usize, 0usize);
+        for &start in &order {
+            stack.push(start);
+            while let Some(&i) = stack.last() {
+                if placed[i].is_some() {
+                    stack.pop();
                     continue;
                 }
-            }
-            stack.pop();
-            if o.max_pack_size > 0 && !writer.is_empty() && writer.len() >= o.max_pack_size {
-                let full = std::mem::replace(&mut writer, PackWriter::new(format, 0, o.level));
-                packs.push(full.finish());
-            }
-            let e = &entries[i];
-            let here = packs.len();
-            match &e.delta {
-                Some((b, d)) if placed[*b] == Some(here) => {
-                    if o.ofs_delta {
-                        writer.add_ofs_delta(e.oid, &entries[*b].oid, d)?;
-                    } else {
-                        writer.add_ref_delta(e.oid, &entries[*b].oid, d)?;
+                if let Some((b, _)) = &entries[i].delta {
+                    if placed[*b].is_none() {
+                        stack.push(*b);
+                        continue;
                     }
-                    deltas += 1;
                 }
-                _ => writer.add_full(e.oid, e.obj.kind, &e.obj.payload)?,
+                stack.pop();
+                if !writer.is_empty() && writer.len() >= o.max_pack_size {
+                    let full = std::mem::replace(&mut writer, PackWriter::new(format, 0, o.level));
+                    packs.push(full.finish());
+                }
+                let e = &entries[i];
+                let here = packs.len();
+                match &e.delta {
+                    Some((b, d)) if placed[*b] == Some(here) => {
+                        if o.ofs_delta {
+                            writer.add_ofs_delta(e.oid, &entries[*b].oid, d)?;
+                        } else {
+                            writer.add_ref_delta(e.oid, &entries[*b].oid, d)?;
+                        }
+                        deltas += 1;
+                    }
+                    _ => writer.add_full(e.oid, e.obj.kind, &e.obj.payload)?,
+                }
+                total += 1;
+                placed[i] = Some(here);
             }
-            total += 1;
-            placed[i] = Some(here);
         }
-    }
-    packs.push(writer.finish());
+        packs.push(writer.finish());
+        (packs, total, deltas)
+    };
     if o.progress && !o.quiet {
         eprintln!("Total {total} (delta {deltas}), reused 0 (delta 0), pack-reused 0");
     }

@@ -35,7 +35,7 @@ sections:
 
 - **Mandatory CSRF & Origin checks:** State-changing Web UI requests (including multi-repo root actions, `/admin`, and OAuth device approvals) require valid `_csrf` tokens and matching `Origin` headers.
 - **Security headers:** Central `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`, strict Content Security Policy (`script-src 'none'` on SSR HTML), HTTPS `Strict-Transport-Security` (HSTS), and `/robots.txt`.
-- **Rate, body, and decompression limits:** Root `POST /login` rate limiting (`429`), request body and **gzip decompression bomb caps** (`413 Payload Too Large`), plus pre-spawn concurrency capping (`503 Service Unavailable` + `Retry-After: 1`).
+- **Rate, Slowloris, body, and decompression limits:** Root `POST /login` rate limiting (`429`), cumulative header-timeout Slowloris eviction (`ARKS_HTTP_HEADER_TIMEOUT_SECS`, `408 Request Timeout`), request body and **gzip decompression bomb caps** (`413 Payload Too Large`), plus lock-free CAS pre-spawn concurrency capping (`503 Service Unavailable` + `Retry-After: 1`). See [Stress & resilience](../resilience/) for cgroup-capped saturation receipts.
 
 ## Access control, visibility, and revocation
 

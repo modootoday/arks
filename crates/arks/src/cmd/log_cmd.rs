@@ -81,7 +81,14 @@ struct LogOpts {
     line_ranges: Vec<String>,
 }
 
-fn parse_opts(args: &[String], cmd: &str) -> CliResult<(LogOpts, Vec<String>)> {
+type ParsedLogOpts = (
+    LogOpts,
+    Vec<String>,
+    Option<Repository>,
+    arks_config::ConfigSet,
+);
+
+fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts> {
     let (head, paths): (Vec<String>, Vec<String>) = match args.iter().position(|a| a == "--") {
         Some(i) => (args[..i].to_vec(), args[i + 1..].to_vec()),
         None => (args.to_vec(), Vec::new()),
@@ -97,8 +104,12 @@ fn parse_opts(args: &[String], cmd: &str) -> CliResult<(LogOpts, Vec<String>)> {
     let pretty = take_pretty(&mut head)?;
     let remerge_patch = head.iter().any(|a| a == "--remerge-diff");
     let repo = open_repo().ok();
+    let cfg = match &repo {
+        Some(r) => arks_config::ConfigSet::load(Some(r.common_dir())),
+        None => arks_config::ConfigSet::load(None),
+    };
     let mut diff = DiffOptions::default();
-    crate::cmd::diff_cmd::porcelain_defaults(repo.as_ref(), &mut diff);
+    crate::cmd::diff_cmd::porcelain_defaults_from_config(&cfg, &mut diff);
     let mut o = LogOpts {
         pretty,
         diff,
@@ -121,8 +132,7 @@ fn parse_opts(args: &[String], cmd: &str) -> CliResult<(LogOpts, Vec<String>)> {
         diff_given: false,
         line_ranges: Vec::new(),
     };
-    if let Some(r) = &repo {
-        let cfg = arks_config::ConfigSet::load(Some(r.common_dir()));
+    if repo.is_some() {
         if cfg.get_bool("log.mailmap") == Some(true) {
             o.mailmap = true;
         }
@@ -193,7 +203,7 @@ fn parse_opts(args: &[String], cmd: &str) -> CliResult<(LogOpts, Vec<String>)> {
         o.diff.patch = true;
         o.diff_given = true;
     }
-    Ok((o, paths))
+    Ok((o, paths, repo, cfg))
 }
 
 fn take_log_opt(o: &mut LogOpts, a: &mut Args<'_>) -> CliResult<bool> {
@@ -882,7 +892,7 @@ fn diff_against(
 ) -> CliResult<Vec<Pair>> {
     let repo = content.repo;
     let pt = match parent {
-        Some(p) => Some(read_commit(repo, p)?.tree),
+        Some(p) => Some(crate::cmd::shared::commit_tree_fast(repo, p)?),
         None => None,
     };
     let mut pairs = diffcore::tree_pairs(repo, pt.as_ref(), Some(&c.tree), true, false, specs)?;
@@ -972,7 +982,7 @@ fn line_log_select(
 }
 
 fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
-    let (mut opts, paths) = parse_opts(args, cmd)?;
+    let (mut opts, paths, parsed_repo, parsed_cfg) = parse_opts(args, cmd)?;
     if cmd == "whatchanged" && !opts.diff.any_format() {
         opts.diff.raw = true;
         opts.diff_given = true;
@@ -982,7 +992,10 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
             "options '--reverse' and '--graph' cannot be used together",
         ));
     }
-    let repo = open_repo()?;
+    let repo = match parsed_repo {
+        Some(r) => r,
+        None => open_repo()?,
+    };
     opts.rev.specs = pathspecs(&repo, &paths);
     if opts.parents || opts.children || opts.graph {
         opts.rev.rewrite = true;
@@ -993,7 +1006,22 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
     if opts.diff.follow && opts.rev.specs.len() != 1 {
         return Err(CliError::fatal("--follow requires exactly one pathspec"));
     }
+    let selects = opts.diff.pickaxe.is_some()
+        || opts.diff.find_object.is_some()
+        || opts.diff.diff_filter.is_some();
+    let can_limit_in_walk = !opts.graph
+        && !opts.source
+        && opts.line_ranges.is_empty()
+        && !opts.diff.follow
+        && !selects
+        && cmd != "whatchanged"
+        && !opts.rev.reverse
+        && opts.rev.order.is_none()
+        && !opts.rev.boundary
+        && !opts.children;
+    let mut already_sliced = false;
     let mut list = if opts.rev.walk_reflogs {
+        already_sliced = true;
         revwalk::walk_reflogs(&repo, &opts.rev)?
     } else {
         let tips = revwalk::resolve_tips(&repo, &opts.rev, Some("HEAD"))?;
@@ -1018,11 +1046,15 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
             return Ok(());
         }
         // Diff-based limiting and the graph see past `-n` / `--skip`:
-        // walk unlimited, limit (and reverse) afterwards.
+        // walk unlimited only when a post-walk pass needs full history.
         let mut ro = opts.rev.clone();
-        ro.max_count = None;
-        ro.skip = 0;
-        ro.reverse = false;
+        if can_limit_in_walk {
+            already_sliced = true;
+        } else {
+            ro.max_count = None;
+            ro.skip = 0;
+            ro.reverse = false;
+        }
         let mut l = revwalk::walk(&repo, &ro, &tips)?;
         if opts.source {
             let src = sources(&repo, &tips, &l)?;
@@ -1047,9 +1079,6 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
     });
     // `-q` in log does not suppress diffs (only `show -q` does).
     let wants_diff = opts.diff.any_format();
-    let selects = opts.diff.pickaxe.is_some()
-        || opts.diff.find_object.is_some()
-        || opts.diff.diff_filter.is_some();
     let diff_filter_opts = opts.diff.clone();
     // Pickaxe / --diff-filter limit commits by their (first-parent) diff.
     if selects {
@@ -1127,8 +1156,7 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
         None
     };
     let mailmap = if opts.mailmap {
-        let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
-        Some(Mailmap::load(work_tree(&repo).ok().as_deref(), &cfg))
+        Some(Mailmap::load(work_tree(&repo).ok().as_deref(), &parsed_cfg))
     } else {
         None
     };
@@ -1156,7 +1184,7 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
         HashMap::new()
     };
     let mut graph_parents = graph_parents;
-    if !opts.rev.walk_reflogs {
+    if !already_sliced {
         list = list
             .into_iter()
             .skip(opts.rev.skip)
@@ -1420,8 +1448,11 @@ pub fn cmd_whatchanged(args: &[String]) -> CliResult<()> {
 
 pub fn cmd_show(args: &[String]) -> CliResult<()> {
     // Cite: https://git-scm.com/docs/git-show
-    let (mut opts, paths) = parse_opts(args, "show")?;
-    let repo = open_repo()?;
+    let (mut opts, paths, parsed_repo, parsed_cfg) = parse_opts(args, "show")?;
+    let repo = match parsed_repo {
+        Some(r) => r,
+        None => open_repo()?,
+    };
     let specs = pathspecs(&repo, &paths);
     if !opts.diff.any_format() && !opts.diff.no_output {
         opts.diff.patch = true;
@@ -1446,8 +1477,7 @@ pub fn cmd_show(args: &[String]) -> CliResult<()> {
         None
     };
     let mailmap = if opts.mailmap {
-        let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
-        Some(Mailmap::load(work_tree(&repo).ok().as_deref(), &cfg))
+        Some(Mailmap::load(work_tree(&repo).ok().as_deref(), &parsed_cfg))
     } else {
         None
     };
@@ -1507,7 +1537,7 @@ pub fn cmd_show(args: &[String]) -> CliResult<()> {
         }
         let mut oid = resolve_rev(&repo, rev)?;
         loop {
-            let obj = repo.get_object(&oid)?;
+            let obj = repo.store().get_shared(&oid)?;
             match obj.kind {
                 ObjectKind::Commit => {
                     let c = Commit::decode(&obj.payload)?;

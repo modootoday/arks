@@ -81,7 +81,7 @@ def render_manifest(tag: str, version: str, sums: dict[str, str]) -> dict:
     return {
         "version": version,
         "description": "Native Rust Git-compatible revision CLI, daemon, forge client, and self-hosted server",
-        "homepage": "https://modootoday.github.io/arks/",
+        "homepage": "https://arks.build/",
         "license": "Apache-2.0 OR MIT",
         "architecture": architecture,
         "bin": "arks.exe",

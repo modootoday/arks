@@ -10,7 +10,7 @@ use arks_repo::Repository;
 
 /// Render `/projects` — 4-column interactive Kanban board backed by `ForgeStore`.
 pub fn render_projects(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
 
     let mut cols_html = String::new();
     for (col_key, col_label) in PROJECT_COLUMNS {
@@ -200,7 +200,7 @@ pub fn handle_delete_card(repo: &Repository, ctx: &RepoContext, id_str: &str) ->
 
 /// Render `/wiki` index with saved Wiki pages + New Page form.
 pub fn render_wiki(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let mut pages_list = String::new();
     for page in &store.wiki_pages {
         pages_list.push_str(&format!(
@@ -252,7 +252,7 @@ pub fn render_wiki(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
 
 /// Render `/wiki/<slug>` with safe GFM markdown preview and inline Edit / Delete forms.
 pub fn render_wiki_page(repo: &Repository, ctx: &RepoContext, slug: &str) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let Some(page) = store.wiki_pages.iter().find(|p| p.slug == slug) else {
         return render_page(
             404,

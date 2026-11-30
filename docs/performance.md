@@ -4,6 +4,8 @@ description: Clean-room git vs arks timings — parallelism evidence, not slogan
 nav_order: 60
 sections:
   - read
+  - scale-bench
+  - {c: chart, name: scale-bench-ratios, type: bar, horizontal: true, data: scale-bench-24-ratios}
   - hotpath-rounds
   - {c: chart, name: hotpath-ratios, type: bar, horizontal: true, data: perf-hotpath-ratios}
   - bars
@@ -44,6 +46,26 @@ Carrying receipts:
 - [Alias amortization notes (historical 7/8)](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261111001400-fw-pf5-na-amortization-g19-7of8)
 - Journey catalog notes: [verify/matrices/matrix-g016-journey-compare.md](https://github.com/modootoday/arks/blob/main/verify/matrices/matrix-g016-journey-compare.md)
 
+## Scale benchmark (10k monorepo & 1,000-commit deep history)
+
+Inside a cgroup-capped Docker container (`--cpus=2 --memory=768m`, stock Git **2.43.0**), `arks v1.3.0` was benchmarked across **24 large-scale workloads** (16 operations on a 10,002-file monorepo + 8 operations on a 1,000-commit packed history) with `git fsck` + `git verify-pack` integrity checks:
+
+| Metric | `v1.2.0` baseline | `v1.3.0` final | Highlight |
+|---|---:|---:|---|
+| **Workloads `≤ 1.00×` Git 2.43.0** | `4 / 24` | **`22 / 24`** | `0 / 24` above `1.20×` (max `1.03×`) |
+| **Geometric mean ratio (`arks`/`git`)** | `3.011×` | **`0.697×`** | **4.3×** overall speedup |
+| **`log --oneline` (all 1,000 packed commits)** | `62.31×` (`1,013.7ms`) | **`0.71×` (`13.1ms`)** | **77×** faster via random-access `.idx` v2 + `commit-graph` |
+| **`repack -ad` (1,000 commits) pack size** | `8.68×` (`5,608 KB`) | **`0.98×` (`637 KB`)** | Smaller than stock Git (`653 KB`) via `OBJ_OFS_DELTA` |
+| **`repack -ad` (10k loose files) wall-clock** | `5.91×` | **`0.29×`** | Reusable `DeltaIndex` + parallel deflate (`961 KB` vs `1,331 KB`) |
+| **`checkout` (10k worktree)** | `3.35×` | **`0.51×–0.52×`** | `TREE` cache-tree + parallel `preload-index` + `O(changed)` switch |
+| **Peak child RSS** | `42.4 MiB` | **`21.9 MiB`** | Well under `256 MiB` limit (`git fsck` + `verify-pack` PASS) |
+
+Evidence: [final 24-workload report](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129201620-v1-2-0-scale-bench-final/report.md) · [final `receipt.json`](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129201620-v1-2-0-scale-bench-final/receipt.json) · [baseline report](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129171427-v1-2-0-scale-bench-baseline/report.md). Reproduce locally with `bash verify/bench/run-scale-docker.sh`.
+
+## Scale benchmark ratios (arks / Git 2.43.0)
+
+*Lower ratio = less wall-clock time for `arks` (`1.0×` = parity). Selected 12 of 24 Docker cgroup workloads from the `v1.3.0` [scale benchmark receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129201620-v1-2-0-scale-bench-final/report.md).*
+
 ## Recent hot-path & server optimization rounds
 
 Targeted clean-room optimization rounds (Docker against stock Git **2.39.5**) accelerated CLI hot paths, hardened multi-agent atomic file durability, and improved `arks serve` throughput:
@@ -78,7 +100,7 @@ Targeted clean-room optimization rounds (Docker against stock Git **2.39.5**) ac
 
 ## Summary
 
-All 19 shared journeys meet the ≤0.8× wall-clock bar, and the latest sole-Docker hardlink run keeps all 19/19 at or below 0.5×. Absolute milliseconds are not comparable across seed or receipt generations without reading the receipt. Clone HTTP runs through the native `arks` HTTP server with pack reuse.
+All 19 shared journeys meet the ≤0.8× wall-clock bar, and the latest sole-Docker hardlink run keeps all 19/19 at or below 0.5×. Absolute milliseconds are not comparable across seed or receipt generations without reading the receipt. Clone HTTP runs through the native `arks` HTTP server with pack reuse. For cgroup-capped multi-agent overload contention, 5× HTTP backpressure, 340-client Forge write storms, 10,002-file monorepo caps, 5-minute endurance soak, and chaos injection receipts (**6/6 suites PASS · 0 open findings**), see [Stress & resilience](../resilience/).
 
 > [!NOTE]
 > Charts track the clean-room timing receipts on disk. When a new comparative run lands under `.spec/evidence/`, update `_data/charts/` and this page together — never invent timings.
@@ -94,4 +116,4 @@ If a page ever sounded like “run arks in Docker,” that was verification fram
 
 ## Next
 
-[Concurrent sessions](../concurrent-sessions/) [Limits](../limits/) [Getting started](../getting-started/)
+[Stress & resilience](../resilience/) [Concurrent sessions](../concurrent-sessions/) [Limits](../limits/) [Getting started](../getting-started/)

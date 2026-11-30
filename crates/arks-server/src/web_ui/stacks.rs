@@ -96,7 +96,7 @@ pub fn handle_kinetic_api(
     let method = req.method.as_str();
 
     // Enforce visibility on every Kinetic API request.
-    let vis_store = ForgeStore::load(repo.common_dir());
+    let vis_store = ForgeStore::load_shared(repo.common_dir());
     if let Err(denied) = enforce_read_visibility(&vis_store, req) {
         return Some(denied);
     }
@@ -165,7 +165,7 @@ pub fn handle_kinetic_api(
             ))
         }
         ("GET", "stacks") => {
-            let store = ForgeStore::load(repo.common_dir());
+            let store = ForgeStore::load_shared(repo.common_dir());
             Some(json_response(
                 200,
                 &serde_json::json!({ "ok": true, "stacks": store.stacks }),
@@ -197,7 +197,7 @@ pub fn handle_kinetic_api(
             Some(json_response(status, &payload))
         }
         ("GET", "badges") => {
-            let store = ForgeStore::load(repo.common_dir());
+            let store = ForgeStore::load_shared(repo.common_dir());
             let badges = collect_live_badges(&store);
             Some(json_response(
                 200,
@@ -583,7 +583,7 @@ fn collect_live_badges(store: &ForgeStore) -> Vec<LiveBadge> {
 
 /// Render strict-CSP SSR page `GET /stacks`.
 pub fn render_stacks(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let mut cards = String::new();
     if store.stacks.is_empty() {
         cards.push_str(

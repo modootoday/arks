@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 /// Render `/issues` backed by persistent `<git_dir>/arks-forge/store.json` with filter bar and New Issue form.
 pub fn render_issues(repo: &Repository, ctx: &RepoContext, query: &str) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let params = parse_form_urlencoded(query.as_bytes());
     let state_filter = params
         .get("state")
@@ -199,7 +199,7 @@ pub fn render_issue_detail(repo: &Repository, ctx: &RepoContext, id_str: &str) -
             "Invalid issue ID.",
         );
     };
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let Some(issue) = store.issues.iter().find(|i| i.id == id) else {
         return render_page(404, ctx, ActiveTab::Issues, "Not found", "Issue not found.");
     };
@@ -517,7 +517,7 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
         )
     };
 
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let mut inline_html = String::new();
     if let Some(pr) = store.pull_requests.iter().find(|p| p.head_branch == branch) {
         for ic in &pr.inline_comments {
@@ -680,7 +680,7 @@ pub fn handle_pr_merge(
     branch: &str,
     req: &HttpRequest,
 ) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     if store
         .pull_requests
         .iter()

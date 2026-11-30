@@ -34,5 +34,6 @@
     - {title: Completeness, url: /completion/}
     - {title: Git vs arks, url: /git-vs-arks/}
     - {title: Performance, url: /performance/}
+    - {title: Stress & resilience, url: /resilience/}
     - {title: Limits, url: /limits/}
 - {title: Contribute, url: /contribute/}
