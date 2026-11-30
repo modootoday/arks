@@ -232,7 +232,10 @@ def cmd_sweep(args: argparse.Namespace) -> int:
 
     if not args.no_fetch:
         for branch in active_branches:
-            run(["git", "fetch", "origin", branch], check=False)
+            run(
+                ["git", "fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
+                check=False,
+            )
 
     remote_branches = list_remote_branches(repo)
 
@@ -486,7 +489,7 @@ def cmd_gate(args: argparse.Namespace) -> int:
         if not diff_tree:
             errors.append(f"{short}: empty commit is forbidden (H3)")
 
-    changed = run(["git", "diff", "--name-only", rev_range]).splitlines()
+    changed = run(["git", "diff", "--name-only", f"{base}...HEAD"]).splitlines()
     for fpath in changed:
         for prefix in DENY_EDIT_PREFIXES:
             if fpath.startswith(prefix):

@@ -6,6 +6,73 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+Target maintenance release: **`1.3.1`** (prepared on feature-frozen `v1.0` GA maintenance line;
+18 workspace crates, zero `v2.0` Kinetic infrastructure; version bump and tagging remain owner-gated).
+
+### Security & Supply Chain
+
+- **0-CVE Cryptography & Pure-Rust `sealed_box` (`Cargo.toml`, `Cargo.lock`, `crates/arks-hub`):**
+  upgraded `x25519-dalek` / `ed25519-dalek` to `3.0` (`curve25519-dalek 5.1.0`), eliminating
+  `RUSTSEC-2026-0620` (`0/140` live OSV.dev advisories across `Cargo.lock`), and replaced
+  `crypto_box 0.9` with a pure-Rust libsodium `crypto_box_seal` implementation.
+- **Unified `RefUpdateGate`, Wire Isolation & Transport Hardening (`crates/arks-server`):**
+  - Added leak-free `Arc<RepoSlot>` + `Weak` + cross-process `arks-ref-gate.lock` `RefUpdateGate`
+    across `receive-pack` (including `proc-receive`), WebDAV, and Web UI merge/editor/forge
+    writes with clean non-bare `updateInstead` worktree and `.git/index` sync (`arks-index`,
+    failing closed `409` on dirty worktrees) and immediate Linux `/proc` dead-PID lockfile
+    reclamation plus startup GC (`sweep_stale_temps`).
+  - Hidden and rejected internal `refs/arks/*` case-insensitively across Smart HTTP v1, Protocol
+    v2 `ls-refs`, dumb HTTP, WebDAV (`PUT`/`DELETE`/`MOVE`), SSH, `arks daemon`, and
+    `arks push --mirror`; added Protocol v2 `object-format=sha256` advertisement and dynamic OID
+    walking; enforced `arks daemon` private/archived repository checks.
+  - Bound verified SSH Ed25519 identities into `Pusher` (removing keyless `request_user` spoofing
+    and blocking `reader` pushes), added bidirectional RFC 4254 `SSH_MSG_CHANNEL_WINDOW_ADJUST`
+    flow control (>2 MiB), and eliminated parser panics (`read_u32` truncation handling).
+  - Hardened HTTP/Web UI security: RFC 9112 request-smuggling rejection (`400`), connect-time
+    `ureq::Resolver` DNS-rebinding SSRF guard + `.redirects(0)` + default loopback blocking,
+    fail-closed corrupt `ForgeStore` (`503`), OpenSSH key validation/deletion/global sync,
+    `Sec-Fetch-Site: cross-site` and logout CSRF enforcement, no cookie fallback on bogus
+    `Authorization`, Slow-POST cumulative timeout (`408`), removal of raw body hex logs, and
+    multi-repo CLI flag forwarding (`--no-web-ui`, `--no-lfs`, `--allow-local-actions`, `--gitweb`).
+- **Forge Client Hardening (`crates/arks-hub`):**
+  removed `local-dev-token` auth bypass, enforced fail-closed corrupt `db.json` and atomic locked
+  persistence, and isolated `repo fork` from leaking private forge/lease/lock/hook state.
+
+### Fixed & Hardened (Core Engine & CLI)
+
+- **Core Atomicity, Locking & Integrity (`arks-refs`, `arks-lease`, `arks-object`, `arks-config`, `arks`):**
+  enforced `O_CREAT|O_EXCL` atomic `<ref>.lock` / `packed-refs.lock` / reftable `tables.list.lock`
+  with Windows/POSIX contention retries and `packed-refs.lock` delete coordination (preventing
+  branch resurrection), isolated linked-worktree reftable `HEAD`, added atomic `<leases.json>.lock`
+  RMW + path-traversal fail-closed rejection and `shared_index` stage-0 deduplication, rejected
+  duplicate tree entries in `Tree::new`/`Tree::decode`, hardened linked-worktree `commondir` /
+  `extensions.worktreeConfig` / `core.hooksPath` resolution, and fixed Windows config backslash
+  escaping and network `clone --no-checkout`.
+- **`arks migrate` Durability (`crates/arks/src/cmd/ergonomics.rs`):**
+  removed all `.unwrap()` panics, refused to overwrite corrupted or non-object
+  `arks-forge/store.json`, synchronized writes under exclusive sibling `store.json.lock` (with
+  dead-PID reclaim), and added `sync_all()` prior to atomic rename.
+- **CLI Architecture & Governance (`crates/arks/src/factory/`):**
+  adopted the 7-layer `v1.x` Adaptive `CommandFactory` and single-source-of-truth
+  `CommandRegistry` (`HubAlias`, `Agent`, `Ops`, `Overlap`, `Forge`, `Serve`, `Git`), separated
+  `global_opts`, dynamic `arks help --json` (`arks-cli-help/v1`), dynamic shell completion and
+  personality-filtered typo suggestions, `HelpMode::Delegated` + `preserve_short_h`, and pure
+  `v1.x` OpenAPI 3.1.0 schema (`docs/assets/data/openapi.json`).
+- **CI & Multi-Line Maintenance Control Plane:**
+  connected `v1.0` to the central `@main` multi-line maintenance control plane (`port-policy.yml`,
+  `auto-port.yml`, `agy-hygiene.yml`), added docs-only CI fast-pass and Drift Checks #13–#16, and
+  fixed the Windows Winsock TCP RST drain race in mock redirect webhook tests.
+
+### Verification (Docker Clean-Room `v1.0`)
+
+- **5/5** authoritative gates PASS on `v1.0` (`.spec/evidence/20261130112000-v1-0-full-security-and-brand-convergence/`):
+  `18` workspace crates (`18/18` `cargo package --locked`), `0` Kinetic files/leaks, `0/140` live
+  OSV.dev CVEs, `0` strict drift errors/warnings, Docker CLI UX `6/6` PASS, Docker cgroup
+  `S1`–`S6` (`512 MiB`, 5-minute soak) `6/6` PASS with `0` findings (`S5a` `SIGKILL x3` `73/73`
+  persisted & `orphan_locks=0`; `S6` `46,733/46,733` HTTP 200 & `fd_delta=0`), and Docker cgroup
+  24-workload scale benchmark EXIT 0 PASS (`21/24 <= 1.00x`, `0 > 1.20x`, `0.723x` geomean,
+  `0.98x` pack size, `22.0 MiB` peak RSS).
+
 ## [1.3.0] - 2026-11-29
 
 Large-scale Git engine performance overhaul (22/24 monorepo and deep-history workloads faster than
