@@ -1,6 +1,12 @@
 /* arks Keynote Dynamic Slide Hero — Scoped, CSP-Strict, Daylight + Dark Mode Native */
 
-/* Remove top padding on full-width landing main so Hero sits flush below untouched theme header */
+/* Keep standard theme .mt-main container intact while letting #arks-hero-section bleed edge-to-edge */
+html:has(#arks-hero-section),
+body:has(#arks-hero-section) {
+  overflow-x: clip;
+}
+
+/* Remove top padding on landing main so Hero sits flush below untouched theme header */
 #mt-main:has(#arks-hero-section) {
   padding-top: 0;
 }
@@ -19,7 +25,8 @@
   --arks-warning: var(--mt-warning, #d97706);
   --arks-error: var(--mt-caution, #dc2626);
 
-  width: 100%;
+  width: 100vw;
+  margin-inline: calc(50% - 50vw);
   height: calc(100vh - var(--mt-header-height, 4rem));
   height: calc(100svh - var(--mt-header-height, 4rem));
   height: calc(100dvh - var(--mt-header-height, 4rem));
@@ -794,9 +801,14 @@
   color: var(--mt-primary-foreground, #ffffff);
 }
 
-/* Landing Doc Content Below Hero */
+/* Landing Doc Content Below Hero — shares .mt-main container & --mt-gutter */
 #arks-doc-content {
-  padding: 2.5rem var(--mt-gutter, 1.5rem) 0;
+  padding: 2.5rem 0 0;
+}
+
+#arks-doc-content ~ p:has(> .mt-back-to-top) {
+  max-width: var(--mt-measure, 45rem);
+  margin-inline: auto;
 }
 
 /* Responsive: Tablet (sm >= 640px) */
