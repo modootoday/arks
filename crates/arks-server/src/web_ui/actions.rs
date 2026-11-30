@@ -181,7 +181,7 @@ pub fn redact_secrets(log: &str, secrets: &std::collections::BTreeMap<String, St
 
 /// Render `GET /settings/secrets` — self-hosted Actions Secrets management (values never echoed).
 pub fn render_secrets_settings(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let mut rows = String::new();
     for name in store.action_secrets.keys() {
         rows.push_str(&format!(
@@ -311,7 +311,7 @@ pub fn render_actions(
     allow_local_actions: bool,
 ) -> HttpResponse {
     let workflows = collect_workflow_files(repo, &ctx.default_branch);
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
 
     let runner_badge = if allow_local_actions {
         "<span class=\"badge badge-green\">Local Runner Enabled</span>"
@@ -411,7 +411,7 @@ pub fn render_action_run(repo: &Repository, ctx: &RepoContext, id_str: &str) -> 
     let Ok(id) = id_str.parse::<u64>() else {
         return render_page(404, ctx, ActiveTab::Actions, "Not found", "Invalid run ID.");
     };
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let Some(run) = store.workflow_runs.iter().find(|r| r.id == id) else {
         return render_page(
             404,
@@ -496,7 +496,7 @@ pub fn render_action_run_stream(repo: &Repository, id_str: &str) -> HttpResponse
             extra_headers: vec![("Content-Security-Policy".into(), super::WEB_UI_CSP.into())],
         };
     };
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let Some(run) = store.workflow_runs.iter().find(|r| r.id == id) else {
         return HttpResponse {
             status: 404,

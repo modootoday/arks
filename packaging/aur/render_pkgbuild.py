@@ -17,7 +17,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REPO = "modootoday/arks"
 PKGDESC = "Native Rust Git-compatible revision CLI, daemon, forge client, and self-hosted server"
-HOMEPAGE = "https://modootoday.github.io/arks/"
+HOMEPAGE = "https://arks.build/"
 
 
 def read_workspace_version() -> str:

@@ -103,23 +103,175 @@ pub(crate) fn resolve_rev(repo: &Repository, rev: &str) -> CliResult<Oid> {
                 .map_err(|_| CliError::Msg(format!("unknown revision: {rev}")))?
         };
         oid = peel_to_kind(repo, &oid, ObjKind::Commit, rev)?;
-        let parents = |o: &Oid| -> CliResult<Vec<Oid>> {
-            let obj = repo.get_object(o)?;
-            Ok(arks_object::Commit::decode(&obj.payload)?.parents)
-        };
         if op == b'~' {
+            let graph = if n >= 4 {
+                crate::cmd::commit_graph::CommitGraphIndex::open(repo)
+            } else {
+                None
+            };
             for _ in 0..n {
-                oid = *parents(&oid)?
-                    .first()
+                if let Some(Some(p1)) = graph.as_ref().and_then(|g| g.first_parent(&oid)) {
+                    oid = p1;
+                    continue;
+                }
+                oid = commit_first_parent_fast(repo, &oid)?
                     .ok_or_else(|| CliError::Msg(format!("{rev}: no first parent")))?;
             }
         } else if n > 0 {
-            oid = *parents(&oid)?
+            oid = *commit_parents_fast(repo, &oid)?
                 .get(n - 1)
                 .ok_or_else(|| CliError::Msg(format!("{rev}: no parent {n}")))?;
         }
     }
     Ok(oid)
+}
+
+/// Fast zero-String-allocation extraction of a commit's first parent OID.
+pub(crate) fn commit_first_parent_fast(repo: &Repository, oid: &Oid) -> CliResult<Option<Oid>> {
+    repo.store().visit_object(oid, |kind, payload| {
+        if kind != arks_object::ObjectKind::Commit {
+            return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
+        }
+        for line in payload.split(|&b| b == b'\n') {
+            if line.is_empty() || line.starts_with(b"author ") {
+                break;
+            }
+            if let Some(rest) = line.strip_prefix(b"parent ") {
+                let s = std::str::from_utf8(rest)
+                    .map_err(|_| CliError::Msg("invalid commit parent utf-8".into()))?;
+                return Ok(Some(Oid::from_hex(s)?));
+            }
+        }
+        Ok(None)
+    })?
+}
+
+/// Fast zero-String-allocation extraction of a commit's parent OID list.
+pub(crate) fn commit_parents_fast(repo: &Repository, oid: &Oid) -> CliResult<Vec<Oid>> {
+    let mut parents = Vec::new();
+    commit_parents_fast_into(repo, oid, &mut parents)?;
+    Ok(parents)
+}
+
+/// Fast zero-String-allocation extraction of a commit's parent OID list into `out`.
+pub(crate) fn commit_parents_fast_into(
+    repo: &Repository,
+    oid: &Oid,
+    out: &mut Vec<Oid>,
+) -> CliResult<()> {
+    out.clear();
+    repo.store().visit_object(oid, |kind, payload| {
+        if kind != arks_object::ObjectKind::Commit {
+            return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
+        }
+        for line in payload.split(|&b| b == b'\n') {
+            if line.is_empty() || line.starts_with(b"author ") {
+                break;
+            }
+            if let Some(rest) = line.strip_prefix(b"parent ") {
+                let s = std::str::from_utf8(rest)
+                    .map_err(|_| CliError::Msg("invalid commit parent utf-8".into()))?;
+                out.push(Oid::from_hex(s)?);
+            }
+        }
+        Ok(())
+    })?
+}
+
+/// Fast zero-String-allocation extraction of a commit's root tree OID.
+pub(crate) fn commit_tree_fast(repo: &Repository, oid: &Oid) -> CliResult<Oid> {
+    repo.store().visit_object(oid, |kind, payload| {
+        if kind != arks_object::ObjectKind::Commit {
+            return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
+        }
+        for line in payload.split(|&b| b == b'\n') {
+            if line.is_empty() {
+                break;
+            }
+            if let Some(rest) = line.strip_prefix(b"tree ") {
+                let s = std::str::from_utf8(rest)
+                    .map_err(|_| CliError::Msg("invalid commit tree utf-8".into()))?;
+                return Ok(Oid::from_hex(s)?);
+            }
+        }
+        Err(CliError::Msg(format!(
+            "{}: commit missing tree",
+            oid.to_hex()
+        )))
+    })?
+}
+
+/// Lightweight commit header parsed without allocating author/committer/message strings.
+#[derive(Clone, Debug)]
+pub(crate) struct CommitLite {
+    pub tree: Oid,
+    pub parents: Vec<Oid>,
+    pub committer_ts: i64,
+}
+
+fn parse_commit_lite(
+    oid: &Oid,
+    kind: arks_object::ObjectKind,
+    payload: &[u8],
+) -> CliResult<CommitLite> {
+    if kind != arks_object::ObjectKind::Commit {
+        return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
+    }
+    let mut tree: Option<Oid> = None;
+    let mut parents = Vec::new();
+    let mut committer_ts: i64 = 0;
+    for line in payload.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(b"tree ") {
+            let s = std::str::from_utf8(rest)
+                .map_err(|_| CliError::Msg("invalid commit tree utf-8".into()))?;
+            tree = Some(Oid::from_hex(s)?);
+        } else if let Some(rest) = line.strip_prefix(b"parent ") {
+            let s = std::str::from_utf8(rest)
+                .map_err(|_| CliError::Msg("invalid commit parent utf-8".into()))?;
+            parents.push(Oid::from_hex(s)?);
+        } else if let Some(rest) = line.strip_prefix(b"committer ") {
+            // Format: `Name <email> <unix_ts> <tz>`
+            if let Some(gt) = rest.iter().rposition(|&b| b == b'>') {
+                let tail = &rest[gt + 1..];
+                if let Ok(s) = std::str::from_utf8(tail) {
+                    if let Some(ts_str) = s.split_whitespace().next() {
+                        if let Ok(ts) = ts_str.parse::<i64>() {
+                            committer_ts = ts;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+    let tree =
+        tree.ok_or_else(|| CliError::Msg(format!("{}: commit missing tree", oid.to_hex())))?;
+    Ok(CommitLite {
+        tree,
+        parents,
+        committer_ts,
+    })
+}
+
+/// Zero-payload-allocation commit header parse for pass-through walks (e.g. `blame`).
+pub(crate) fn read_commit_lite_only(repo: &Repository, oid: &Oid) -> CliResult<CommitLite> {
+    repo.store()
+        .visit_object(oid, |kind, payload| parse_commit_lite(oid, kind, payload))?
+}
+
+/// Read a commit object once and parse only `tree`, `parent`, and committer timestamp.
+/// Returns the backing `Arc<RawObject>` so callers that keep the commit can decode the
+/// full `Commit` without a second object-store lookup.
+pub(crate) fn read_commit_lite(
+    repo: &Repository,
+    oid: &Oid,
+) -> CliResult<(CommitLite, std::sync::Arc<arks_object::RawObject>)> {
+    let obj = repo.store().get_shared(oid)?;
+    let lite = parse_commit_lite(oid, obj.kind, &obj.payload)?;
+    Ok((lite, obj))
 }
 
 /// Peel target for `^{<type>}` and tree-ish contexts.
@@ -156,7 +308,7 @@ pub(crate) fn tag_target(payload: &[u8]) -> Option<Oid> {
 pub(crate) fn peel_tags(repo: &Repository, oid: &Oid) -> CliResult<Oid> {
     let mut cur = *oid;
     loop {
-        let obj = repo.get_object(&cur)?;
+        let obj = repo.store().get_shared(&cur)?;
         if obj.kind != arks_object::ObjectKind::Tag {
             return Ok(cur);
         }
@@ -173,13 +325,11 @@ pub(crate) fn peel_to_kind(
     rev: &str,
 ) -> CliResult<Oid> {
     let cur = peel_tags(repo, oid)?;
-    let obj = repo.get_object(&cur)?;
+    let obj = repo.store().get_shared(&cur)?;
     match (obj.kind, want) {
         (arks_object::ObjectKind::Commit, ObjKind::Commit)
         | (arks_object::ObjectKind::Tree, ObjKind::Tree) => Ok(cur),
-        (arks_object::ObjectKind::Commit, ObjKind::Tree) => {
-            Ok(arks_object::Commit::decode(&obj.payload)?.tree)
-        }
+        (arks_object::ObjectKind::Commit, ObjKind::Tree) => commit_tree_fast(repo, &cur),
         _ => Err(CliError::Msg(format!(
             "{rev}: expected {}",
             if want == ObjKind::Commit {
@@ -191,18 +341,137 @@ pub(crate) fn peel_to_kind(
     }
 }
 
-/// Object at `path` below `tree` (empty path = the tree itself).
-pub(crate) fn tree_entry_at(repo: &Repository, tree: &Oid, path: &str) -> Option<Oid> {
+/// Zero-allocation walk of `path` inside `tree`, returning `(TreeMode, Oid)`.
+/// Empty path or `.` returns `(TreeMode::Tree, *tree)`.
+pub(crate) fn tree_entry_mode_at(
+    repo: &Repository,
+    tree: &Oid,
+    path: &str,
+) -> Option<(arks_object::TreeMode, Oid)> {
     let mut cur = *tree;
+    let mut cur_mode = arks_object::TreeMode::Tree;
+    let oid_kind = repo.oid_kind();
     for comp in path.split('/').filter(|c| !c.is_empty() && *c != ".") {
-        let obj = repo.get_object(&cur).ok()?;
-        if obj.kind != arks_object::ObjectKind::Tree {
+        if !cur_mode.is_tree() {
             return None;
         }
-        let t = arks_object::Tree::decode(&obj.payload, repo.oid_kind()).ok()?;
-        cur = t.entries.iter().find(|e| e.name == comp)?.oid;
+        let (mode, oid) = tree_single_entry(repo, &cur, oid_kind, comp)?;
+        cur_mode = mode;
+        cur = oid;
     }
-    Some(cur)
+    Some((cur_mode, cur))
+}
+
+#[inline]
+fn tree_single_entry(
+    repo: &Repository,
+    tree: &Oid,
+    oid_kind: arks_oid::OidKind,
+    name: &str,
+) -> Option<(arks_object::TreeMode, Oid)> {
+    let obj = repo.store().get_shared(tree).ok()?;
+    if obj.kind != arks_object::ObjectKind::Tree {
+        return None;
+    }
+    arks_object::Tree::find_raw_entry(&obj.payload, oid_kind, name.as_bytes()).ok()?
+}
+
+/// Result of comparing a literal path across two trees with subtree OID short-circuiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TreePathCmp {
+    /// Both trees map `path` identically (including both absent or identical ancestor subtree).
+    Same,
+    /// Trees differ at `path`; carries the resolved `(mode, oid)` in `tree_b`, if any.
+    Differs(Option<(arks_object::TreeMode, Oid)>),
+}
+
+/// Compare `path` simultaneously in `tree_a` and `tree_b`, short-circuiting immediately
+/// at the first ancestor directory whose subtree OID is equal in both trees.
+pub(crate) fn compare_path_in_trees(
+    repo: &Repository,
+    tree_a: &Oid,
+    tree_b: &Oid,
+    path: &str,
+    want_dir: bool,
+) -> TreePathCmp {
+    if tree_a == tree_b {
+        return TreePathCmp::Same;
+    }
+    let oid_kind = repo.oid_kind();
+    let mut parts = path
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .peekable();
+    if parts.peek().is_none() {
+        return TreePathCmp::Differs(Some((arks_object::TreeMode::Tree, *tree_b)));
+    }
+    let mut cur_a = *tree_a;
+    let mut cur_b = *tree_b;
+    while let Some(comp) = parts.next() {
+        let is_last = parts.peek().is_none();
+        let ea = tree_single_entry(repo, &cur_a, oid_kind, comp);
+        let eb = tree_single_entry(repo, &cur_b, oid_kind, comp);
+        if ea == eb {
+            return TreePathCmp::Same;
+        }
+        if is_last {
+            let fa = if want_dir {
+                ea.filter(|(m, _)| m.is_tree())
+            } else {
+                ea
+            };
+            let fb = if want_dir {
+                eb.filter(|(m, _)| m.is_tree())
+            } else {
+                eb
+            };
+            return if fa == fb {
+                TreePathCmp::Same
+            } else {
+                TreePathCmp::Differs(fb)
+            };
+        }
+        match (ea, eb) {
+            (Some((ma, oa)), Some((mb, ob))) if ma.is_tree() && mb.is_tree() => {
+                cur_a = oa;
+                cur_b = ob;
+            }
+            (a_opt, b_opt) => {
+                let mut cur_opt_a = a_opt.filter(|(m, _)| m.is_tree());
+                let mut cur_opt_b = b_opt.filter(|(m, _)| m.is_tree());
+                for rest in parts {
+                    cur_opt_a = cur_opt_a.and_then(|(m, o)| {
+                        if !m.is_tree() {
+                            return None;
+                        }
+                        tree_single_entry(repo, &o, oid_kind, rest)
+                    });
+                    cur_opt_b = cur_opt_b.and_then(|(m, o)| {
+                        if !m.is_tree() {
+                            return None;
+                        }
+                        tree_single_entry(repo, &o, oid_kind, rest)
+                    });
+                    if cur_opt_a.is_none() && cur_opt_b.is_none() {
+                        return TreePathCmp::Same;
+                    }
+                }
+                let fa = cur_opt_a.filter(|(m, _)| !want_dir || m.is_tree());
+                let fb = cur_opt_b.filter(|(m, _)| !want_dir || m.is_tree());
+                return if fa == fb {
+                    TreePathCmp::Same
+                } else {
+                    TreePathCmp::Differs(fb)
+                };
+            }
+        }
+    }
+    TreePathCmp::Same
+}
+
+/// Object at `path` below `tree` (empty path = the tree itself).
+pub(crate) fn tree_entry_at(repo: &Repository, tree: &Oid, path: &str) -> Option<Oid> {
+    tree_entry_mode_at(repo, tree, path).map(|(_, oid)| oid)
 }
 
 /// `:<path>` / `:<n>:<path>` -- blob recorded in the index at stage `n` (default 0).
@@ -367,7 +636,8 @@ pub(crate) fn abbrev_hex(repo: &Repository, oid: &Oid, min: usize) -> String {
     let hex = oid.to_hex();
     let mut n = min.clamp(4, hex.len());
     while n < hex.len() {
-        if matches!(resolve_abbrev(repo, &hex[..n]), Ok(Some(_))) {
+        let hits = repo.store().find_oid_prefix(&hex[..n], 2);
+        if hits.len() <= 1 {
             break;
         }
         n += 1;
@@ -381,35 +651,7 @@ fn resolve_abbrev(repo: &Repository, prefix: &str) -> CliResult<Option<Oid>> {
     if p.len() < 4 || p.len() > 64 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(None);
     }
-    let objects = repo.common_dir().join("objects");
-    let mut hits: Vec<Oid> = Vec::new();
-    if let Ok(rd) = fs::read_dir(objects.join(&p[..2])) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with(&p[2..]) {
-                if let Ok(o) = Oid::from_hex(&format!("{}{name}", &p[..2])) {
-                    hits.push(o);
-                }
-            }
-        }
-    }
-    if let Ok(rd) = fs::read_dir(objects.join("pack")) {
-        for e in rd.flatten() {
-            let path = e.path();
-            if path.extension().and_then(|x| x.to_str()) != Some("idx") {
-                continue;
-            }
-            let Ok(bytes) = fs::read(&path) else { continue };
-            let Ok(idx) = arks_pack::PackIndex::decode(&bytes, repo.object_format()) else {
-                continue;
-            };
-            for ent in &idx.entries {
-                if ent.oid.to_hex().starts_with(&p) && !hits.contains(&ent.oid) {
-                    hits.push(ent.oid);
-                }
-            }
-        }
-    }
+    let hits = repo.store().find_oid_prefix(&p, 2);
     match hits.len() {
         0 => Ok(None),
         1 => Ok(Some(hits[0])),
@@ -452,18 +694,24 @@ pub(crate) fn collect_untracked_with(
 ) -> CliResult<()> {
     // Pf4-1: recurse without per-directory sort; sort once at the top call.
     let before = out.len();
-    collect_untracked_rec(work, dir, indexed, out, &mut ignore)?;
+    let mut rel_buf = dir
+        .strip_prefix(work)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    collect_untracked_rec(dir, &mut rel_buf, indexed, out, &mut ignore)?;
     out[before..].sort();
     Ok(())
 }
 
 fn collect_untracked_rec(
-    work: &Path,
     dir: &Path,
+    rel_buf: &mut String,
     indexed: &std::collections::HashSet<String>,
     out: &mut Vec<String>,
     ignore: &mut Option<&mut crate::cmd::ignore::Ignore>,
 ) -> CliResult<()> {
+    let base_len = rel_buf.len();
     let rd = fs::read_dir(dir)?;
     for ent in rd {
         let ent = ent?;
@@ -471,27 +719,185 @@ fn collect_untracked_rec(
         if name == ".git" {
             continue;
         }
-        let path = ent.path();
-        let rel = path
-            .strip_prefix(work)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        let is_dir = path.is_dir();
-        if !indexed.contains(&rel) {
+        let name_str = name.to_string_lossy();
+        if base_len > 0 {
+            rel_buf.push('/');
+        }
+        rel_buf.push_str(&name_str);
+        // Use dirent file_type() (d_type on Linux avoids an extra stat() per entry)
+        // and never follow symlinks into directories (matches git-status).
+        let is_dir = ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        let is_indexed = indexed.contains(rel_buf.as_str());
+        let mut ignored = false;
+        if !is_indexed {
             if let Some(ig) = ignore.as_deref_mut() {
-                if ig.is_ignored(&rel, is_dir) {
-                    continue;
+                if ig.is_ignored(rel_buf.as_str(), is_dir) {
+                    ignored = true;
                 }
             }
         }
-        if is_dir {
-            collect_untracked_rec(work, &path, indexed, out, ignore)?;
-        } else if !indexed.contains(&rel) {
-            out.push(rel);
+        if !ignored {
+            if is_dir {
+                let child_dir = dir.join(&name);
+                collect_untracked_rec(&child_dir, rel_buf, indexed, out, ignore)?;
+            } else if !is_indexed {
+                out.push(rel_buf.clone());
+            }
         }
+        rel_buf.truncate(base_len);
     }
     Ok(())
+}
+
+/// Binary-search whether sorted `entries` contains `path` (any stage).
+#[inline]
+pub(crate) fn index_contains_path(entries: &[arks_index::IndexEntry], path: &str) -> bool {
+    entries
+        .binary_search_by(|e| e.path.as_bytes().cmp(path.as_bytes()))
+        .is_ok()
+}
+
+/// Binary-search whether sorted `entries` contains any entry strictly under directory `dir/`.
+#[inline]
+pub(crate) fn index_has_tracked_under_dir(entries: &[arks_index::IndexEntry], dir: &str) -> bool {
+    let d = dir.as_bytes();
+    let idx = entries.partition_point(|e| {
+        let p = e.path.as_bytes();
+        match p.get(..d.len()) {
+            Some(head) if head == d => p.get(d.len()).is_none_or(|&b| b < b'/'),
+            _ => p < d,
+        }
+    });
+    entries.get(idx).is_some_and(|e| {
+        e.path.as_bytes().starts_with(d) && e.path.as_bytes().get(d.len()) == Some(&b'/')
+    })
+}
+
+/// Return the contiguous sub-slice of sorted `entries` strictly under `dir/`.
+#[inline]
+fn index_slice_under_dir<'a>(
+    entries: &'a [arks_index::IndexEntry],
+    dir: &str,
+) -> &'a [arks_index::IndexEntry] {
+    let d = dir.as_bytes();
+    let start = entries.partition_point(|e| {
+        let p = e.path.as_bytes();
+        match p.get(..d.len()) {
+            Some(head) if head == d => p.get(d.len()).is_none_or(|&b| b < b'/'),
+            _ => p < d,
+        }
+    });
+    let rest = &entries[start..];
+    let len = rest.partition_point(|e| {
+        let p = e.path.as_bytes();
+        p.starts_with(d) && p.get(d.len()) == Some(&b'/')
+    });
+    &rest[..len]
+}
+
+/// Walk untracked files under `dir` directly against sorted `entries` without
+/// cloning all indexed paths into a `HashSet<String>`.
+pub(crate) fn collect_untracked_sorted(
+    work: &Path,
+    dir: &Path,
+    entries: &[arks_index::IndexEntry],
+    out: &mut Vec<String>,
+    ignore_rules: bool,
+) -> CliResult<()> {
+    let mut ig = ignore_rules.then(|| crate::cmd::ignore::Ignore::new(work));
+    let before = out.len();
+    let mut rel_buf = dir
+        .strip_prefix(work)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let slice = if rel_buf.is_empty() {
+        entries
+    } else {
+        index_slice_under_dir(entries, &rel_buf)
+    };
+    collect_untracked_sorted_rec(dir, &mut rel_buf, slice, out, ig.as_mut())?;
+    out[before..].sort();
+    Ok(())
+}
+
+fn collect_untracked_sorted_rec(
+    dir: &Path,
+    rel_buf: &mut String,
+    entries: &[arks_index::IndexEntry],
+    out: &mut Vec<String>,
+    ignore: Option<&mut crate::cmd::ignore::Ignore>,
+) -> CliResult<()> {
+    let mut ignore = ignore;
+    let base_len = rel_buf.len();
+    let rd = fs::read_dir(dir)?;
+    for ent in rd {
+        let ent = ent?;
+        let name = ent.file_name();
+        if name == ".git" {
+            continue;
+        }
+        let name_str = name.to_string_lossy();
+        if base_len > 0 {
+            rel_buf.push('/');
+        }
+        rel_buf.push_str(&name_str);
+        let is_dir = ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        let is_indexed = index_contains_path(entries, rel_buf.as_str());
+        let mut ignored = false;
+        if !is_indexed {
+            if let Some(ig) = ignore.as_deref_mut() {
+                if ig.is_ignored(rel_buf.as_str(), is_dir) {
+                    ignored = true;
+                }
+            }
+        }
+        if !ignored {
+            if is_dir {
+                let child_entries = index_slice_under_dir(entries, rel_buf.as_str());
+                let child_dir = dir.join(&name);
+                collect_untracked_sorted_rec(
+                    &child_dir,
+                    rel_buf,
+                    child_entries,
+                    out,
+                    ignore.as_deref_mut(),
+                )?;
+            } else if !is_indexed {
+                out.push(rel_buf.clone());
+            }
+        }
+        rel_buf.truncate(base_len);
+    }
+    Ok(())
+}
+
+/// Collapse untracked file paths into top-most untracked `dir/` entries directly
+/// against sorted `entries` (zero `HashSet` allocations).
+pub(crate) fn collapse_untracked_dirs_sorted(
+    untracked: &[String],
+    entries: &[arks_index::IndexEntry],
+) -> Vec<String> {
+    if untracked.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for p in untracked {
+        let mut shown = p.clone();
+        let mut search = 0;
+        while let Some(off) = p[search..].find('/') {
+            let dir = &p[..search + off];
+            if !index_has_tracked_under_dir(entries, dir) {
+                shown = format!("{dir}/");
+                break;
+            }
+            search += off + 1;
+        }
+        if out.last() != Some(&shown) {
+            out.push(shown);
+        }
+    }
+    out
 }
 
 /// `(ctime_sec, ctime_nsec, mtime_sec, mtime_nsec)` for an index entry.
@@ -525,8 +931,16 @@ pub(crate) fn index_stat_matches(entry: &arks_index::IndexEntry, meta: &fs::Meta
     if entry.size != size {
         return false;
     }
-    let (_c_s, _c_n, mtime_sec, mtime_nsec) = file_times(meta);
-    entry.mtime_sec == mtime_sec && entry.mtime_nsec == mtime_nsec
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        entry.mtime_sec == meta.mtime() as u32 && entry.mtime_nsec == meta.mtime_nsec() as u32
+    }
+    #[cfg(not(unix))]
+    {
+        let (_c_s, _c_n, mtime_sec, mtime_nsec) = file_times(meta);
+        entry.mtime_sec == mtime_sec && entry.mtime_nsec == mtime_nsec
+    }
 }
 
 pub(crate) fn file_mode(meta: &fs::Metadata) -> u32 {

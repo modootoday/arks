@@ -144,11 +144,34 @@ impl Hasher {
     }
 }
 
-/// Hash arbitrary bytes with the given object format.
+/// Hash arbitrary bytes with the given object format (with OBJ-004 SHA-1 collision detection).
 pub fn hash_bytes(format: ObjectFormat, data: &[u8]) -> Result<Digest, HashError> {
     let mut h = Hasher::new(format);
     h.update(data);
     h.finalize()
+}
+
+/// Fast container-trailer digest for non-object Git container files (`.git/index`,
+/// `.pack`, `.idx`, `commit-graph`, `multi-pack-index`).
+///
+/// Uses runtime-dispatched hardware SHA-1 / SHA-256 (`ring::digest`, SHA-NI/AVX2/ARMv8)
+/// without Marc Stevens collision-detection state tracking, matching stock Git's
+/// separation between object-ID hashing and container integrity trailers.
+///
+/// **OBJ-004 invariant:** NEVER use this function to compute or verify Git object OIDs
+/// (`blob`, `tree`, `commit`, `tag`). All Git object identity MUST use [`hash_object`]
+/// or [`Hasher`] (`sha1collisiondetection`).
+pub fn hash_container_bytes(format: ObjectFormat, data: &[u8]) -> Digest {
+    match format {
+        ObjectFormat::Sha1 => {
+            let out = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, data);
+            Digest::from_bytes(ObjectFormat::Sha1, out.as_ref()).expect("20-byte sha1 digest")
+        }
+        ObjectFormat::Sha256 => {
+            let out = ring::digest::digest(&ring::digest::SHA256, data);
+            Digest::from_bytes(ObjectFormat::Sha256, out.as_ref()).expect("32-byte sha256 digest")
+        }
+    }
 }
 
 /// Hash uncompressed Git object bytes: `type SP size NUL` + `payload`.
@@ -381,6 +404,23 @@ mod tests {
         let bytes = std::fs::read(&path).expect("read shattered fixture");
         let err = hash_bytes(ObjectFormat::Sha1, &bytes).expect_err("must detect collision");
         assert_eq!(err, HashError::Sha1Collision);
+    }
+
+    #[test]
+    fn container_hash_matches_standard_sha1_and_sha256_across_boundaries() {
+        for len in [0usize, 1, 3, 55, 56, 57, 63, 64, 65, 127, 128, 129, 65_536] {
+            let data: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+            assert_eq!(
+                hash_container_bytes(ObjectFormat::Sha1, &data),
+                hash_bytes(ObjectFormat::Sha1, &data).unwrap(),
+                "sha1 mismatch at len={len}"
+            );
+            assert_eq!(
+                hash_container_bytes(ObjectFormat::Sha256, &data),
+                hash_bytes(ObjectFormat::Sha256, &data).unwrap(),
+                "sha256 mismatch at len={len}"
+            );
+        }
     }
 }
 

@@ -50,6 +50,8 @@ arks maintenance stop
 
 Honors `maintenance.lock` concurrency guards and performs race-safe `incremental-repack` so active writers do not lose objects.
 
+**Scale traversal & verification (`v1.3.0`):** History commands read `objects/info/commit-graph` with `max_count` early-stop and equal-subtree-OID pruning (`log --oneline` across 1,000 packed commits in `13.1ms`, `0.71×` stock Git), `repack -ad` runs multi-threaded `OBJ_OFS_DELTA` compression (`0.29×` wall-clock on 10k loose files), and `fsck --full` runs single-pass parallel OID verification (`0.82×` Git). See [Performance](../performance/).
+
 ## Native subtree management (`arks subtree`)
 
 Embed and synchronize sub-repositories without external shell scripts:

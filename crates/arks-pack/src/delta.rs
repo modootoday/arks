@@ -208,13 +208,37 @@ mod tests {
 
 const BLOCK: usize = 16;
 const MAX_CANDIDATES: usize = 64;
+const EMPTY_SLOT: u32 = u32::MAX;
 
-fn block_hash(b: &[u8]) -> u64 {
-    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
-        (h ^ u64::from(*c)).wrapping_mul(0x0100_0000_01b3)
-    })
+#[inline]
+fn hash_block16(b: &[u8]) -> u32 {
+    let lo = u64::from_le_bytes(b[0..8].try_into().unwrap());
+    let hi = u64::from_le_bytes(b[8..16].try_into().unwrap());
+    let mut h = lo.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ hi.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    (h ^ (h >> 32)) as u32
 }
 
+#[inline]
+fn match_len(a: &[u8], b: &[u8]) -> usize {
+    let max = a.len().min(b.len());
+    let mut n = 0usize;
+    while n + 8 <= max {
+        let wa = u64::from_ne_bytes(a[n..n + 8].try_into().unwrap());
+        let wb = u64::from_ne_bytes(b[n..n + 8].try_into().unwrap());
+        if wa != wb {
+            break;
+        }
+        n += 8;
+    }
+    while n < max && a[n] == b[n] {
+        n += 1;
+    }
+    n
+}
+
+#[inline]
 fn push_insert(out: &mut Vec<u8>, lit: &[u8]) {
     for chunk in lit.chunks(0x7f) {
         out.push(chunk.len() as u8);
@@ -222,30 +246,199 @@ fn push_insert(out: &mut Vec<u8>, lit: &[u8]) {
     }
 }
 
+#[inline]
 fn push_copy(out: &mut Vec<u8>, mut off: usize, mut len: usize) {
     while len > 0 {
         let n = len.min(0x10000);
         let mut cmd = 0x80u8;
-        let mut args = Vec::with_capacity(7);
-        for (bit, shift) in [(0x01u8, 0u32), (0x02, 8), (0x04, 16), (0x08, 24)] {
-            let b = ((off >> shift) & 0xff) as u8;
-            if b != 0 {
-                cmd |= bit;
-                args.push(b);
-            }
+        let mut args = [0u8; 7];
+        let mut argc = 0usize;
+        if off & 0xff != 0 {
+            cmd |= 0x01;
+            args[argc] = (off & 0xff) as u8;
+            argc += 1;
+        }
+        if (off >> 8) & 0xff != 0 {
+            cmd |= 0x02;
+            args[argc] = ((off >> 8) & 0xff) as u8;
+            argc += 1;
+        }
+        if (off >> 16) & 0xff != 0 {
+            cmd |= 0x04;
+            args[argc] = ((off >> 16) & 0xff) as u8;
+            argc += 1;
+        }
+        if (off >> 24) & 0xff != 0 {
+            cmd |= 0x08;
+            args[argc] = ((off >> 24) & 0xff) as u8;
+            argc += 1;
         }
         let size = if n == 0x10000 { 0 } else { n };
-        for (bit, shift) in [(0x10u8, 0u32), (0x20, 8), (0x40, 16)] {
-            let b = ((size >> shift) & 0xff) as u8;
-            if b != 0 {
-                cmd |= bit;
-                args.push(b);
-            }
+        if size & 0xff != 0 {
+            cmd |= 0x10;
+            args[argc] = (size & 0xff) as u8;
+            argc += 1;
+        }
+        if (size >> 8) & 0xff != 0 {
+            cmd |= 0x20;
+            args[argc] = ((size >> 8) & 0xff) as u8;
+            argc += 1;
+        }
+        if (size >> 16) & 0xff != 0 {
+            cmd |= 0x40;
+            args[argc] = ((size >> 16) & 0xff) as u8;
+            argc += 1;
         }
         out.push(cmd);
-        out.extend_from_slice(&args);
+        out.extend_from_slice(&args[..argc]);
         off += n;
         len -= n;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct IndexEntry {
+    hash: u32,
+    pos: u32,
+    next: u32,
+}
+
+/// Reusable 16-byte block index over a delta base object.
+///
+/// Built once per sliding-window base with a flat open-chaining table (two
+/// contiguous `Vec` allocations total) and queried across multiple targets.
+pub struct DeltaIndex<'a> {
+    base: &'a [u8],
+    head: Vec<u32>,
+    entries: Vec<IndexEntry>,
+    mask: usize,
+}
+
+impl<'a> DeltaIndex<'a> {
+    /// Build a reusable block index over `base`.
+    /// Returns `None` if `base` is shorter than 16 bytes or exceeds 4 GiB.
+    pub fn build(base: &'a [u8]) -> Option<Self> {
+        if base.len() < BLOCK || base.len() > u32::MAX as usize {
+            return None;
+        }
+        let n_blocks = base.len() / BLOCK;
+        let buckets = (n_blocks * 2).next_power_of_two().clamp(16, 1 << 20);
+        let mask = buckets - 1;
+        let mut head = vec![EMPTY_SLOT; buckets];
+        let mut bucket_counts = vec![0u8; buckets];
+        let mut entries = Vec::with_capacity(n_blocks);
+
+        let mut p = 0usize;
+        while p + BLOCK <= base.len() {
+            let h = hash_block16(&base[p..p + BLOCK]);
+            let slot = (h as usize) & mask;
+            if usize::from(bucket_counts[slot]) < MAX_CANDIDATES {
+                let idx = entries.len() as u32;
+                entries.push(IndexEntry {
+                    hash: h,
+                    pos: p as u32,
+                    next: head[slot],
+                });
+                head[slot] = idx;
+                bucket_counts[slot] = bucket_counts[slot].saturating_add(1);
+            }
+            p += BLOCK;
+        }
+
+        Some(Self {
+            base,
+            head,
+            entries,
+            mask,
+        })
+    }
+
+    /// Length of the indexed base buffer.
+    pub fn base_len(&self) -> usize {
+        self.base.len()
+    }
+
+    /// Encode a gitformat-pack delta turning `self.base` into `target`.
+    /// Returns `None` when the delta would not be strictly smaller than `max_size`.
+    pub fn create_delta(&self, target: &[u8], max_size: usize) -> Option<Vec<u8>> {
+        if max_size <= 2 {
+            return None;
+        }
+        // Lower bound: a delta must emit at least `target.len() - base.len()` literal bytes.
+        if target.len() > self.base.len() && target.len() - self.base.len() >= max_size {
+            return None;
+        }
+        let mut out = Vec::with_capacity(max_size.min(target.len() / 2 + 32).min(4096));
+        write_size(&mut out, self.base.len() as u64);
+        write_size(&mut out, target.len() as u64);
+        if out.len() >= max_size {
+            return None;
+        }
+
+        let base = self.base;
+        let mut lit_start = 0usize;
+        let mut lit_len = 0usize;
+        let mut i = 0usize;
+
+        while i < target.len() {
+            let mut best_pos = 0usize;
+            let mut best_len = 0usize;
+            if i + BLOCK <= target.len() {
+                let h = hash_block16(&target[i..i + BLOCK]);
+                let mut cur = self.head[(h as usize) & self.mask];
+                let t_first8 = u64::from_ne_bytes(target[i..i + 8].try_into().unwrap());
+                while cur != EMPTY_SLOT {
+                    let e = self.entries[cur as usize];
+                    if e.hash == h {
+                        let c = e.pos as usize;
+                        if u64::from_ne_bytes(base[c..c + 8].try_into().unwrap()) == t_first8 {
+                            let n = 8 + match_len(&base[c + 8..], &target[i + 8..]);
+                            if n > best_len {
+                                best_pos = c;
+                                best_len = n;
+                                if n >= 4096 || i + n == target.len() || c + n == base.len() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    cur = e.next;
+                }
+            }
+            if best_len < BLOCK {
+                if lit_len == 0 {
+                    lit_start = i;
+                }
+                lit_len += 1;
+                i += 1;
+                // Literal overhead is at least `lit_len + ceil(lit_len / 127)`.
+                if out.len() + lit_len >= max_size {
+                    return None;
+                }
+                continue;
+            }
+            // Grow match backwards over pending literals (zero extra copy).
+            let mut c = best_pos;
+            let mut n = best_len;
+            while c > 0 && lit_len > 0 && target[lit_start + lit_len - 1] == base[c - 1] {
+                lit_len -= 1;
+                c -= 1;
+                n += 1;
+            }
+            if lit_len > 0 {
+                push_insert(&mut out, &target[lit_start..lit_start + lit_len]);
+                lit_len = 0;
+            }
+            push_copy(&mut out, c, n);
+            i = i - (best_pos - c) + n;
+            if out.len() >= max_size {
+                return None;
+            }
+        }
+        if lit_len > 0 {
+            push_insert(&mut out, &target[lit_start..lit_start + lit_len]);
+        }
+        (out.len() < max_size).then_some(out)
     }
 }
 
@@ -253,64 +446,7 @@ fn push_copy(out: &mut Vec<u8>, mut off: usize, mut len: usize) {
 /// base, longest verified match per position). `None` when the delta is
 /// not shorter than `max_size` or the base is too large to address.
 pub(crate) fn create(base: &[u8], target: &[u8], max_size: usize) -> Option<Vec<u8>> {
-    if base.is_empty() || base.len() > u32::MAX as usize {
-        return None;
-    }
-    let mut out = Vec::new();
-    write_size(&mut out, base.len() as u64);
-    write_size(&mut out, target.len() as u64);
-    let mut index: std::collections::HashMap<u64, Vec<usize>> = std::collections::HashMap::new();
-    let mut p = 0;
-    while p + BLOCK <= base.len() {
-        let v = index.entry(block_hash(&base[p..p + BLOCK])).or_default();
-        if v.len() < MAX_CANDIDATES {
-            v.push(p);
-        }
-        p += BLOCK;
-    }
-    let mut lit: Vec<u8> = Vec::new();
-    let mut i = 0;
-    while i < target.len() {
-        let mut best = (0usize, 0usize);
-        if i + BLOCK <= target.len() {
-            if let Some(cands) = index.get(&block_hash(&target[i..i + BLOCK])) {
-                for &c in cands {
-                    let mut n = 0;
-                    while c + n < base.len() && i + n < target.len() && base[c + n] == target[i + n]
-                    {
-                        n += 1;
-                    }
-                    if n > best.1 {
-                        best = (c, n);
-                    }
-                }
-            }
-        }
-        if best.1 < BLOCK {
-            lit.push(target[i]);
-            i += 1;
-            if out.len() + lit.len() >= max_size {
-                return None;
-            }
-            continue;
-        }
-        // Grow the match backwards over pending literals.
-        let (mut c, mut n) = best;
-        while c > 0 && lit.last().is_some_and(|l| *l == base[c - 1]) {
-            lit.pop();
-            c -= 1;
-            n += 1;
-        }
-        push_insert(&mut out, &lit);
-        lit.clear();
-        push_copy(&mut out, c, n);
-        i = i - (best.0 - c) + n;
-        if out.len() >= max_size {
-            return None;
-        }
-    }
-    push_insert(&mut out, &lit);
-    (out.len() < max_size).then_some(out)
+    DeltaIndex::build(base)?.create_delta(target, max_size)
 }
 
 #[cfg(test)]
@@ -328,5 +464,20 @@ mod create_tests {
         assert!(d.len() < target.len() / 4);
         assert_eq!(apply_delta(&base, &d).unwrap(), target);
         assert!(create(&base, b"short", 3).is_none());
+    }
+
+    #[test]
+    fn delta_index_reuses_across_multiple_targets() {
+        let base: Vec<u8> = (0..8192u32).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+        let idx = DeltaIndex::build(&base).expect("index");
+        assert_eq!(idx.base_len(), base.len());
+        for step in 0..8usize {
+            let mut target = base.clone();
+            let pos = step * 900 + 33;
+            target[pos..pos + 24].copy_from_slice(b"changed-slice-0123456789");
+            let d = idx.create_delta(&target, target.len() / 2).expect("delta");
+            assert!(d.len() < 128, "expected compact delta, got {}", d.len());
+            assert_eq!(apply_delta(&base, &d).unwrap(), target);
+        }
     }
 }

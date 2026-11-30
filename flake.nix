@@ -35,7 +35,7 @@
 
           meta = with pkgs.lib; {
             description = "Native Rust Git-compatible revision CLI, daemon, forge client, and self-hosted server";
-            homepage = "https://modootoday.github.io/arks/";
+            homepage = "https://arks.build/";
             license = with licenses; [ asl20 mit ];
             mainProgram = "arks";
             platforms = platforms.unix;

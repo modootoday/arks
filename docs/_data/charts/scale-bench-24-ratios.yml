@@ -1,0 +1,20 @@
+# Docker cgroup 24-workload scale benchmark — wall-clock ratio (arks / Stock Git 2.43.0)
+# Source: .spec/evidence/20261129201620-v1-2-0-scale-bench-final/report.md
+# Venue: Docker cgroup (--cpus=2, --memory=768m). 22/24 workloads <= 1.00x, 0/24 > 1.20x, 0.697x geomean.
+label: Scale workload (10k monorepo & 1,000-commit packed history)
+labels:
+  - Initial commit (10k)
+  - Repack -ad (10k loose)
+  - Incremental commit (10k)
+  - Initial add . (10k)
+  - Checkout main (10k)
+  - Clone --no-hardlinks (10k)
+  - Log --oneline (1,000 packed)
+  - Diff --stat (10k)
+  - Grep literal (10k)
+  - Status clean (10k packed)
+  - Fsck --full (10k packed)
+  - Repack -ad (1,000 commits)
+series:
+  - name: arks / Stock Git 2.43.0 (lower is faster)
+    values: [0.25, 0.29, 0.40, 0.46, 0.51, 0.56, 0.71, 0.73, 0.75, 0.81, 0.82, 0.99]

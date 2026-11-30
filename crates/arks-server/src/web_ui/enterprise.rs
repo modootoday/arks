@@ -103,7 +103,7 @@ pub fn render_agents_dashboard(repo: &Repository, ctx: &RepoContext) -> HttpResp
 
 /// Render `GET /settings/access` for Organization namespace, Public/Private visibility, and Collaborators.
 pub fn render_access_settings(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load(repo.common_dir());
+    let store = ForgeStore::load_shared(repo.common_dir());
     let vis = if store.visibility == "private" {
         "private"
     } else {

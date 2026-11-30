@@ -206,3 +206,115 @@ fn commit_graph_and_midx_verify_with_stock_git() {
     let (ok, _, err) = cmd(d, "git", &["multi-pack-index", "verify"], b"");
     assert!(ok, "multi-pack-index verify: {err}");
 }
+
+#[test]
+fn repack_deltifies_and_passes_stock_verify_pack_and_fsck() {
+    if !git_available() {
+        return;
+    }
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_g = tempfile::tempdir().unwrap();
+    let mut stream = String::from(
+        "commit refs/heads/main\nmark :1\n\
+         author Oracle <oracle@example.com> 1700000000 +0000\n\
+         committer Oracle <oracle@example.com> 1700000000 +0000\n\
+         data 4\ninit\n",
+    );
+    for f in 0..30 {
+        let body = (0..40)
+            .map(|l| format!("line {l:02}: rev 0 file {f:02}\n"))
+            .collect::<String>();
+        stream.push_str(&format!(
+            "M 100644 inline src/f{f:02}.txt\ndata {}\n{body}",
+            body.len()
+        ));
+    }
+    for c in 2..=60 {
+        let f = c % 10;
+        let body = (0..40)
+            .map(|l| {
+                format!(
+                    "line {l:02}: rev {} file {f:02}\n",
+                    if l == c % 40 { c } else { 0 }
+                )
+            })
+            .collect::<String>();
+        let msg = format!("rev {c}");
+        stream.push_str(&format!(
+            "commit refs/heads/main\nmark :{c}\n\
+             author Oracle <oracle@example.com> {} +0000\n\
+             committer Oracle <oracle@example.com> {} +0000\n\
+             data {}\n{msg}\nfrom :{}\n\
+             M 100644 inline src/f{f:02}.txt\ndata {}\n{body}",
+            1700000000 + c * 60,
+            1700000000 + c * 60,
+            msg.len(),
+            c - 1,
+            body.len()
+        ));
+    }
+    for d in [dir_a.path(), dir_g.path()] {
+        git(d, &["init", "-q", "-b", "main"]);
+        let (ok, _, err) = cmd(d, "git", &["fast-import", "--quiet"], stream.as_bytes());
+        assert!(ok, "fast-import: {err}");
+        git(d, &["checkout", "-q", "main"]);
+    }
+
+    arks(dir_a.path(), &["repack", "-ad", "-q"], b"");
+    git(dir_g.path(), &["repack", "-ad", "-q"]);
+
+    let pack_size = |root: &std::path::Path| -> (u64, Vec<std::path::PathBuf>) {
+        let mut total = 0u64;
+        let mut idxs = Vec::new();
+        for e in std::fs::read_dir(root.join(".git/objects/pack"))
+            .unwrap()
+            .flatten()
+        {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "pack") {
+                total += e.metadata().unwrap().len();
+            } else if p.extension().is_some_and(|x| x == "idx") {
+                idxs.push(p);
+            }
+        }
+        (total, idxs)
+    };
+    let (arks_bytes, arks_idxs) = pack_size(dir_a.path());
+    let (git_bytes, _) = pack_size(dir_g.path());
+    assert_eq!(arks_idxs.len(), 1, "repack -ad should yield one pack");
+    let ratio = arks_bytes as f64 / git_bytes.max(1) as f64;
+    assert!(
+        ratio <= 1.25,
+        "arks deltified pack {arks_bytes}B vs git {git_bytes}B (ratio {ratio:.2}x > 1.25x)"
+    );
+
+    let idx_str = arks_idxs[0].to_string_lossy().into_owned();
+    let (ok, out_bytes, err) = cmd(dir_a.path(), "git", &["verify-pack", "-v", &idx_str], b"");
+    assert!(ok, "verify-pack: {err}");
+    let out = String::from_utf8_lossy(&out_bytes);
+    assert!(
+        out.contains("chain length = 1"),
+        "expected delta chains in verify-pack output:\n{out}"
+    );
+    let (ok, _, err) = cmd(dir_a.path(), "git", &["fsck", "--full", "--strict"], b"");
+    assert!(ok, "fsck: {err}");
+
+    // Second repack without -f exercises zero-inflate/zero-deflate pack reuse.
+    arks(dir_a.path(), &["repack", "-ad", "-q"], b"");
+    let (reused_bytes, reused_idxs) = pack_size(dir_a.path());
+    assert_eq!(reused_idxs.len(), 1);
+    assert!(
+        reused_bytes as f64 / git_bytes.max(1) as f64 <= 1.25,
+        "reused pack {reused_bytes}B vs git {git_bytes}B"
+    );
+    let reused_idx_str = reused_idxs[0].to_string_lossy().into_owned();
+    let (ok, _, err) = cmd(
+        dir_a.path(),
+        "git",
+        &["verify-pack", "-v", &reused_idx_str],
+        b"",
+    );
+    assert!(ok, "verify-pack (reused): {err}");
+    let (ok, _, err) = cmd(dir_a.path(), "git", &["fsck", "--full", "--strict"], b"");
+    assert!(ok, "fsck (reused): {err}");
+}

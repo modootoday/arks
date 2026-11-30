@@ -125,7 +125,7 @@ pub fn handle_multi_repo(
     if req.method == "GET" && (path == "/" || path.is_empty()) {
         let resp = render_dashboard(root, host, req);
         let global_dir = root.join(".arks-global-auth");
-        let gstore = super::store::ForgeStore::load(&global_dir);
+        let gstore = super::store::ForgeStore::load_shared(&global_dir);
         if let Some((user, csrf)) = super::auth_api::resolve_session_with_csrf(&gstore, req) {
             return Some(super::decorate_html_for_session(resp, &user, &csrf));
         }
@@ -368,7 +368,7 @@ pub fn handle_multi_repo(
     if req.method == "POST" && path == "/new-repo" {
         // Enforce RBAC when global user accounts exist so anonymous users cannot create repos.
         let global_dir = root.join(".arks-global-auth");
-        let gstore = super::store::ForgeStore::load(&global_dir);
+        let gstore = super::store::ForgeStore::load_shared(&global_dir);
         if let Err(denied) = super::auth_api::enforce_write_rbac(&gstore, req) {
             return Some(denied);
         }
@@ -425,9 +425,9 @@ pub fn handle_multi_repo(
     sync_global_auth_into_repo(root, &git_dir);
 
     if req.method == "POST" && rest == "/settings/repo/delete" {
-        let gstore = super::store::ForgeStore::load(&root.join(".arks-global-auth"));
+        let gstore = super::store::ForgeStore::load_shared(&root.join(".arks-global-auth"));
         let rbac_store = if gstore.users.is_empty() {
-            super::store::ForgeStore::load(&git_dir)
+            super::store::ForgeStore::load_shared(&git_dir)
         } else {
             gstore
         };
@@ -567,7 +567,7 @@ fn render_dashboard(root: &Path, host: &str, req: &HttpRequest) -> HttpResponse 
     let mut visible_count = 0usize;
     for (name, git_dir, desc) in &repos {
         sync_global_auth_into_repo(root, git_dir);
-        let rstore = super::store::ForgeStore::load(git_dir);
+        let rstore = super::store::ForgeStore::load_shared(git_dir);
         if !super::auth_api::can_read_repo(&rstore, req) {
             continue;
         }
@@ -665,7 +665,7 @@ fn sync_global_auth_into_repo(root: &Path, git_dir: &Path) {
         return;
     }
 
-    let gstore = super::store::ForgeStore::load(&global_dir);
+    let gstore = super::store::ForgeStore::load_shared(&global_dir);
     let mut rstore = super::store::ForgeStore::lock_mut(git_dir);
     let mut changed = false;
     for u in &gstore.users {
@@ -692,15 +692,15 @@ fn sync_global_auth_into_repo(root: &Path, git_dir: &Path) {
     if rstore.sessions.len() != before_sessions {
         changed = true;
     }
-    for s in gstore.sessions {
+    for s in &gstore.sessions {
         if !rstore.sessions.iter().any(|e| e.token == s.token) {
-            rstore.sessions.push(s);
+            rstore.sessions.push(s.clone());
             changed = true;
         }
     }
-    for p in gstore.pats {
+    for p in &gstore.pats {
         if !rstore.pats.iter().any(|e| e.token_hash == p.token_hash) {
-            rstore.pats.push(p);
+            rstore.pats.push(p.clone());
             changed = true;
         }
     }
@@ -755,7 +755,7 @@ fn render_cross_repo_search(root: &Path, query: &str, req: &HttpRequest) -> Http
     if !q_low.is_empty() {
         for (repo_name, git_dir, _) in &repos {
             sync_global_auth_into_repo(root, git_dir);
-            let store = super::store::ForgeStore::load(git_dir);
+            let store = super::store::ForgeStore::load_shared(git_dir);
             if !super::auth_api::can_read_repo(&store, req) {
                 continue;
             }

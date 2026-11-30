@@ -28,9 +28,6 @@ pub use unified_patch::{FilePatch, Hunk, HunkLine, apply_hunks, parse_unified_di
 use arks_hash::{Digest, HashError, ObjectFormat, hash_object};
 use arks_oid::{Oid, OidError, OidKind};
 use flate2::Compression;
-use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Claimed Git object kinds for M1 loose encode/decode.
@@ -127,25 +124,99 @@ impl RawObject {
     }
 }
 
+use std::cell::RefCell;
+
+thread_local! {
+    static LOOSE_COMPRESS: RefCell<flate2::Compress> =
+        RefCell::new(flate2::Compress::new(Compression::fast(), true));
+    static LOOSE_DECOMPRESS: RefCell<flate2::Decompress> =
+        RefCell::new(flate2::Decompress::new(true));
+}
+
+fn compress_parts(parts: &[&[u8]]) -> Result<Vec<u8>, ObjectError> {
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    LOOSE_COMPRESS.with(|cell| {
+        let mut comp = cell.borrow_mut();
+        comp.reset();
+        let mut out = Vec::with_capacity((total / 2).max(64));
+        for (idx, part) in parts.iter().enumerate() {
+            let flush = if idx + 1 == parts.len() {
+                flate2::FlushCompress::Finish
+            } else {
+                flate2::FlushCompress::None
+            };
+            let mut pos = 0usize;
+            loop {
+                if out.len() == out.capacity() {
+                    out.reserve(out.capacity().max(64));
+                }
+                let in_before = comp.total_in();
+                let status = comp
+                    .compress_vec(&part[pos..], &mut out, flush)
+                    .map_err(|e| ObjectError::Io(e.to_string()))?;
+                pos += (comp.total_in() - in_before) as usize;
+                match status {
+                    flate2::Status::StreamEnd => return Ok(out),
+                    flate2::Status::Ok | flate2::Status::BufError => {
+                        if matches!(flush, flate2::FlushCompress::None) && pos >= part.len() {
+                            break;
+                        }
+                        if out.len() == out.capacity() {
+                            out.reserve(out.capacity().max(256));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    })
+}
+
 /// zlib-compress uncompressed object bytes for a loose object file.
 ///
 /// Uses `Compression::fast()` — OID is over uncompressed content; any valid
 /// zlib framing of the same bytes is interchangeable for loose objects
 /// (stock Git accepts varying zlib levels). M17 Pf3-2 hot path.
 pub fn zlib_compress(uncompressed: &[u8]) -> Result<Vec<u8>, ObjectError> {
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
-    enc.write_all(uncompressed)
-        .map_err(|e| ObjectError::Io(e.to_string()))?;
-    enc.finish().map_err(|e| ObjectError::Io(e.to_string()))
+    compress_parts(&[uncompressed])
 }
 
 /// zlib-decompress a loose object file body to uncompressed object bytes.
 pub fn zlib_decompress(compressed: &[u8]) -> Result<Vec<u8>, ObjectError> {
-    let mut dec = ZlibDecoder::new(compressed);
-    let mut out = Vec::new();
-    dec.read_to_end(&mut out)
-        .map_err(|e| ObjectError::Io(e.to_string()))?;
-    Ok(out)
+    LOOSE_DECOMPRESS.with(|cell| {
+        let mut dec = cell.borrow_mut();
+        dec.reset(true);
+        let mut out = Vec::with_capacity(compressed.len().saturating_mul(2).max(128));
+        let mut pos = 0usize;
+        loop {
+            if out.len() == out.capacity() {
+                out.reserve(out.capacity().max(128));
+            }
+            let in_before = dec.total_in();
+            let out_before = dec.total_out();
+            let status = dec
+                .decompress_vec(&compressed[pos..], &mut out, flate2::FlushDecompress::None)
+                .map_err(|e| ObjectError::Io(e.to_string()))?;
+            let consumed = (dec.total_in() - in_before) as usize;
+            let produced = (dec.total_out() - out_before) as usize;
+            pos += consumed;
+            match status {
+                flate2::Status::StreamEnd => return Ok(out),
+                flate2::Status::Ok => {
+                    if consumed == 0 && produced == 0 {
+                        return Err(ObjectError::Io("truncated zlib stream".into()));
+                    }
+                }
+                flate2::Status::BufError => {
+                    if out.len() == out.capacity() {
+                        out.reserve(out.capacity().max(256));
+                    } else if consumed == 0 && produced == 0 {
+                        return Err(ObjectError::Io("truncated zlib stream".into()));
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// Loose object path relative to `objects/`: `aa/bbbb…`.
@@ -206,18 +277,7 @@ pub fn write_loose(
 fn zlib_compress_object(kind: ObjectKind, payload: &[u8]) -> Result<Vec<u8>, ObjectError> {
     let type_name = kind.as_str();
     let size = payload.len().to_string();
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
-    enc.write_all(type_name.as_bytes())
-        .map_err(|e| ObjectError::Io(e.to_string()))?;
-    enc.write_all(b" ")
-        .map_err(|e| ObjectError::Io(e.to_string()))?;
-    enc.write_all(size.as_bytes())
-        .map_err(|e| ObjectError::Io(e.to_string()))?;
-    enc.write_all(&[0])
-        .map_err(|e| ObjectError::Io(e.to_string()))?;
-    enc.write_all(payload)
-        .map_err(|e| ObjectError::Io(e.to_string()))?;
-    enc.finish().map_err(|e| ObjectError::Io(e.to_string()))
+    compress_parts(&[type_name.as_bytes(), b" ", size.as_bytes(), &[0], payload])
 }
 
 /// Read a loose object from `objects_dir` by OID.

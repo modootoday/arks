@@ -1339,6 +1339,7 @@ fn run_serve_http_listener(args: &[String], label: &str) -> CliResult<()> {
         pages,
         disable_lfs,
         multi_repo_root: is_multi_repo,
+        header_timeout: None,
     };
     let scheme = serve_http_scheme(&http_opts);
     eprintln!("{label} listening on {scheme}://{addr}/ (dumb_only={dumb_only}; {auth_label})");

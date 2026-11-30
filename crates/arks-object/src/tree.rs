@@ -144,6 +144,101 @@ impl Tree {
         validate_entries(&entries)?;
         Ok(Self { entries })
     }
+
+    /// Zero-allocation iterator over raw Git tree entries `(mode, name_bytes, oid)`.
+    pub fn visit_raw<'a>(
+        bytes: &'a [u8],
+        hash_kind: OidKind,
+        mut f: impl FnMut(TreeMode, &'a [u8], Oid),
+    ) -> Result<(), ObjectError> {
+        let oid_len = hash_kind.digest_len();
+        let mut i = 0;
+        while i < bytes.len() {
+            let mode_start = i;
+            while i < bytes.len() && bytes[i] != b' ' {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return Err(ObjectError::BadTreeEntry("truncated mode".into()));
+            }
+            let mode_bytes = &bytes[mode_start..i];
+            let mode = parse_mode_bytes(mode_bytes)?;
+            i += 1; // space
+            let name_start = i;
+            while i < bytes.len() && bytes[i] != 0 {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return Err(ObjectError::BadTreeEntry("truncated name".into()));
+            }
+            let name = &bytes[name_start..i];
+            i += 1; // NUL
+            if bytes.len() < i + oid_len {
+                return Err(ObjectError::BadTreeEntry("truncated oid".into()));
+            }
+            let oid =
+                Oid::from_bytes(hash_kind, &bytes[i..i + oid_len]).map_err(ObjectError::Oid)?;
+            i += oid_len;
+            f(mode, name, oid);
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation lookup of a single entry name inside raw Git tree bytes.
+    pub fn find_raw_entry(
+        bytes: &[u8],
+        hash_kind: OidKind,
+        target_name: &[u8],
+    ) -> Result<Option<(TreeMode, Oid)>, ObjectError> {
+        let oid_len = hash_kind.digest_len();
+        let mut i = 0;
+        while i < bytes.len() {
+            let mode_start = i;
+            while i < bytes.len() && bytes[i] != b' ' {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return Err(ObjectError::BadTreeEntry("truncated mode".into()));
+            }
+            let mode_bytes = &bytes[mode_start..i];
+            i += 1;
+            let name_start = i;
+            while i < bytes.len() && bytes[i] != 0 {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return Err(ObjectError::BadTreeEntry("truncated name".into()));
+            }
+            let name = &bytes[name_start..i];
+            i += 1;
+            if bytes.len() < i + oid_len {
+                return Err(ObjectError::BadTreeEntry("truncated oid".into()));
+            }
+            if name == target_name {
+                let mode = parse_mode_bytes(mode_bytes)?;
+                let oid =
+                    Oid::from_bytes(hash_kind, &bytes[i..i + oid_len]).map_err(ObjectError::Oid)?;
+                return Ok(Some((mode, oid)));
+            }
+            i += oid_len;
+        }
+        Ok(None)
+    }
+}
+
+#[inline]
+fn parse_mode_bytes(bytes: &[u8]) -> Result<TreeMode, ObjectError> {
+    match bytes {
+        b"100644" => Ok(TreeMode::File),
+        b"100755" => Ok(TreeMode::Executable),
+        b"120000" => Ok(TreeMode::Symlink),
+        b"40000" => Ok(TreeMode::Tree),
+        b"160000" => Ok(TreeMode::Gitlink),
+        other => TreeMode::parse(
+            std::str::from_utf8(other)
+                .map_err(|_| ObjectError::BadTreeEntry("mode utf-8".into()))?,
+        ),
+    }
 }
 
 fn validate_entries(entries: &[TreeEntry]) -> Result<(), ObjectError> {

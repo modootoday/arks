@@ -27,7 +27,7 @@ use crate::cmd::opt_parse::{Item, Mode, OptDef, Takes, o, parse};
 use crate::cmd::shared::{ObjKind, abbrev_hex, peel_to_kind, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
-use arks_object::{Commit, ObjectKind, Signature};
+use arks_object::{Commit, Signature};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -86,7 +86,7 @@ struct Origin {
     commit: Oid,
     path: String,
     blob: Option<Oid>,
-    lines: Vec<Vec<u8>>,
+    lines: std::sync::Arc<Vec<Vec<u8>>>,
     previous: Option<usize>,
 }
 
@@ -117,6 +117,7 @@ struct Engine<'a> {
     origins: Vec<Origin>,
     by_key: HashMap<(Oid, String), usize>,
     commits: HashMap<Oid, Commit>,
+    lites: HashMap<Oid, crate::cmd::shared::CommitLite>,
     fake: Option<Oid>,
     line_opts: LineOpts,
     move_score: Option<usize>,
@@ -159,19 +160,32 @@ impl<'a> Engine<'a> {
         Ok(&self.commits[&oid])
     }
 
+    fn commit_lite(&mut self, oid: Oid) -> CliResult<&crate::cmd::shared::CommitLite> {
+        if !self.lites.contains_key(&oid) {
+            let lite = if let Some(c) = self.commits.get(&oid) {
+                crate::cmd::shared::CommitLite {
+                    tree: c.tree,
+                    parents: c.parents.clone(),
+                    committer_ts: c.committer.timestamp,
+                }
+            } else {
+                crate::cmd::shared::read_commit_lite_only(self.repo, &oid)?
+            };
+            self.lites.insert(oid, lite);
+        }
+        Ok(&self.lites[&oid])
+    }
+
     fn date(&mut self, oid: Oid) -> CliResult<i64> {
-        Ok(self.commit(oid)?.committer.timestamp)
+        Ok(self.commit_lite(oid)?.committer_ts)
     }
 
     fn blob_in(&mut self, commit: Oid, path: &str) -> CliResult<Option<Oid>> {
-        let tree = self.commit(commit)?.tree;
+        let tree = self.commit_lite(commit)?.tree;
         Ok(
-            crate::cmd::shared::tree_entry_at(self.repo, &tree, path).filter(|o| {
-                self.repo
-                    .get_object(o)
-                    .map(|x| x.kind == ObjectKind::Blob)
-                    .unwrap_or(false)
-            }),
+            crate::cmd::shared::tree_entry_mode_at(self.repo, &tree, path)
+                .filter(|(m, _)| !m.is_tree() && *m != arks_object::TreeMode::Gitlink)
+                .map(|(_, o)| o),
         )
     }
 
@@ -179,17 +193,39 @@ impl<'a> Engine<'a> {
         if let Some(i) = self.by_key.get(&(commit, path.to_string())) {
             return Ok(*i);
         }
-        let content = self.repo.get_object(&blob)?.payload;
+        let content = self.repo.store().get_shared(&blob)?;
         self.origins.push(Origin {
             commit,
             path: path.to_string(),
             blob: Some(blob),
-            lines: to_lines(&content),
+            lines: std::sync::Arc::new(to_lines(&content.payload)),
             previous: None,
         });
         let i = self.origins.len() - 1;
         self.by_key.insert((commit, path.to_string()), i);
         Ok(i)
+    }
+
+    fn get_origin_shared(
+        &mut self,
+        commit: Oid,
+        path: &str,
+        blob: Oid,
+        shared_lines: std::sync::Arc<Vec<Vec<u8>>>,
+    ) -> usize {
+        if let Some(i) = self.by_key.get(&(commit, path.to_string())) {
+            return *i;
+        }
+        self.origins.push(Origin {
+            commit,
+            path: path.to_string(),
+            blob: Some(blob),
+            lines: shared_lines,
+            previous: None,
+        });
+        let i = self.origins.len() - 1;
+        self.by_key.insert((commit, path.to_string()), i);
+        i
     }
 
     /// The parents blame passes to (children with `--reverse`).
@@ -199,7 +235,7 @@ impl<'a> Engine<'a> {
         } else if let Some(g) = self.grafts.get(&c) {
             g.clone()
         } else {
-            self.commit(c)?.parents.clone()
+            self.commit_lite(c)?.parents.clone()
         };
         if self.first_parent {
             v.truncate(1);
@@ -216,8 +252,8 @@ impl<'a> Engine<'a> {
             return Ok(None);
         }
         // Whole-file rename: the most similar file deleted by `child`.
-        let ptree = self.commit(parent)?.tree;
-        let ctree = self.commit(child)?.tree;
+        let ptree = self.commit_lite(parent)?.tree;
+        let ctree = self.commit_lite(child)?.tree;
         let pf = crate::cmd::diffcore::flat_tree(self.repo, &ptree)?;
         let cf = crate::cmd::diffcore::flat_tree(self.repo, &ctree)?;
         let Some((_, dst_oid)) = cf.get(path) else {
@@ -259,7 +295,7 @@ impl<'a> Engine<'a> {
                 return Ok(true);
             }
         }
-        Ok(self.commit(c)?.parents.is_empty() && !self.show_root)
+        Ok(self.commit_lite(c)?.parents.is_empty() && !self.show_root)
     }
 
     /// Diff `parent` against `target` and hand unchanged parts of `entries`
@@ -532,9 +568,60 @@ impl<'a> Engine<'a> {
         }
         let path = self.origins[target].path.clone();
         let parents = self.scapegoats(c)?;
+        let target_blob = self.origins[target].blob;
+        let target_tree = if Some(c) != self.fake {
+            Some(self.commit_lite(c)?.tree)
+        } else {
+            None
+        };
         let mut porigins: Vec<Option<usize>> = Vec::new();
         for p in &parents {
-            let po = self.find_origin(*p, c, &path)?;
+            let mut prefound_parent_origin: Option<usize> = None;
+            if let Some(tb) = target_blob {
+                if let Some(tt) = target_tree {
+                    let pt = self.commit_lite(*p)?.tree;
+                    match crate::cmd::shared::compare_path_in_trees(
+                        self.repo, &tt, &pt, &path, false,
+                    ) {
+                        crate::cmd::shared::TreePathCmp::Same => {
+                            let shared = std::sync::Arc::clone(&self.origins[target].lines);
+                            let po = self.get_origin_shared(*p, &path, tb, shared);
+                            let moved: Vec<Entry> = entries
+                                .into_iter()
+                                .map(|e| Entry { origin: po, ..e })
+                                .collect();
+                            return Ok((moved, Vec::new()));
+                        }
+                        crate::cmd::shared::TreePathCmp::Differs(Some((m, b)))
+                            if !m.is_tree() && m != arks_object::TreeMode::Gitlink =>
+                        {
+                            if b == tb {
+                                let shared = std::sync::Arc::clone(&self.origins[target].lines);
+                                let po = self.get_origin_shared(*p, &path, tb, shared);
+                                let moved: Vec<Entry> = entries
+                                    .into_iter()
+                                    .map(|e| Entry { origin: po, ..e })
+                                    .collect();
+                                return Ok((moved, Vec::new()));
+                            }
+                            prefound_parent_origin = Some(self.get_origin(*p, &path, b)?);
+                        }
+                        crate::cmd::shared::TreePathCmp::Differs(_) => {}
+                    }
+                } else if self.blob_in(*p, &path)? == Some(tb) {
+                    let shared = std::sync::Arc::clone(&self.origins[target].lines);
+                    let po = self.get_origin_shared(*p, &path, tb, shared);
+                    let moved: Vec<Entry> = entries
+                        .into_iter()
+                        .map(|e| Entry { origin: po, ..e })
+                        .collect();
+                    return Ok((moved, Vec::new()));
+                }
+            }
+            let po = match prefound_parent_origin {
+                Some(po) => Some(po),
+                None => self.find_origin(*p, c, &path)?,
+            };
             if let Some(po) = po {
                 if self.origins[po].blob.is_some()
                     && self.origins[po].blob == self.origins[target].blob
@@ -581,13 +668,13 @@ impl<'a> Engine<'a> {
             let ctree = if Some(c) == self.fake {
                 None
             } else {
-                Some(self.commit(c)?.tree)
+                Some(self.commit_lite(c)?.tree)
             };
             for (i, p) in parents.iter().enumerate() {
                 if entries.is_empty() {
                     break;
                 }
-                let ptree = self.commit(*p)?.tree;
+                let ptree = self.commit_lite(*p)?.tree;
                 let pf = crate::cmd::diffcore::flat_tree(self.repo, &ptree)?;
                 let cf = match ctree {
                     Some(t) => crate::cmd::diffcore::flat_tree(self.repo, &t)?,
@@ -947,6 +1034,7 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
         origins: Vec::new(),
         by_key: HashMap::new(),
         commits: HashMap::new(),
+        lites: HashMap::new(),
         fake: None,
         line_opts: LineOpts {
             algo: if minimal { Algo::Minimal } else { Algo::Myers },
@@ -1125,8 +1213,7 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
             timezone: "+0000".into(),
         };
         let tree = parent
-            .and_then(|h| read_commit(&repo, &h).ok())
-            .map(|c| c.tree)
+            .and_then(|h| crate::cmd::shared::commit_tree_fast(&repo, &h).ok())
             .unwrap_or(fake);
         eng.commits.insert(
             fake,
@@ -1145,7 +1232,7 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
             commit: fake,
             path: path.clone(),
             blob: None,
-            lines: to_lines(&content),
+            lines: std::sync::Arc::new(to_lines(&content)),
             previous: None,
         });
         final_origin = eng.origins.len() - 1;
@@ -1159,7 +1246,7 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
     }
     let _ = fake_label;
 
-    let final_lines: Vec<Vec<u8>> = eng.origins[final_origin].lines.clone();
+    let final_lines = std::sync::Arc::clone(&eng.origins[final_origin].lines);
     let total = final_lines.len();
     let plain: Vec<&[u8]> = final_lines
         .iter()
@@ -1242,7 +1329,7 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
                     let hex = oc.to_hex();
                     writeln!(out, "{hex} {} {} {}", e.s_lno + 1, e.lno + 1, e.num)?;
                     if emitted_info.insert(oc) {
-                        write_info(&mut out, &eng, oc, &mailmap)?;
+                        write_info(&mut out, &mut eng, oc, &mailmap)?;
                     }
                     write_filename_info(&mut out, &eng, e.origin)?;
                 }
@@ -1298,7 +1385,7 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
                 }
                 let first = seen.insert(oc);
                 if st.line_porcelain || (k == 0 && first) {
-                    write_info(&mut out, &eng, oc, &mailmap)?;
+                    write_info(&mut out, &mut eng, oc, &mailmap)?;
                     write_filename_info(&mut out, &eng, e.origin)?;
                 } else if k == 0 && eng.multi_path.contains(&oc) {
                     write_filename_info(&mut out, &eng, e.origin)?;
@@ -1537,12 +1624,13 @@ fn write_stats(out: &mut impl Write, eng: &Engine<'_>) -> CliResult<()> {
 
 fn write_info(
     out: &mut impl Write,
-    eng: &Engine<'_>,
+    eng: &mut Engine<'_>,
     oc: Oid,
     mailmap: &crate::cmd::mailmap::Mailmap,
 ) -> CliResult<()> {
-    let c = &eng.commits[&oc];
     let fake = Some(oc) == eng.fake;
+    let is_boundary = eng.boundary.contains(&oc);
+    let c = eng.commit(oc)?;
     let map = |s: &Signature| -> (String, String) {
         if fake {
             (s.name.clone(), s.email.clone())
@@ -1561,7 +1649,7 @@ fn write_info(
     writeln!(out, "committer-time {}", c.committer.timestamp)?;
     writeln!(out, "committer-tz {}", c.committer.timezone)?;
     writeln!(out, "summary {}", subject_line(&c.message))?;
-    if eng.boundary.contains(&oc) {
+    if is_boundary {
         writeln!(out, "boundary")?;
     }
     Ok(())

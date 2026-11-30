@@ -1,0 +1,363 @@
+   Compiling arks-hash v1.3.0 (/workspace/crates/arks-hash)
+   Compiling arks-net v1.3.0 (/workspace/crates/arks-net)
+   Compiling arks-object v1.3.0 (/workspace/crates/arks-object)
+   Compiling arks-pack v1.3.0 (/workspace/crates/arks-pack)
+   Compiling arks-store v1.3.0 (/workspace/crates/arks-store)
+   Compiling arks-repo v1.3.0 (/workspace/crates/arks-repo)
+   Compiling arks-hub v1.3.0 (/workspace/crates/arks-hub)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 24.11s
+     Running unittests src/lib.rs (/cargo-target/debug/deps/arks_hub-9d5fe02afc94f556)
+
+running 74 tests
+test device_flow::tests::form_encoding_is_rfc3986_safe ... ok
+test device_flow::tests::state_machine_fails_closed_on_denied_and_expired ... ok
+test device_flow::tests::loopback_http_fixture_end_to_end ... ok
+test device_flow::tests::validates_https_and_loopback_only ... ok
+test device_flow::tests::state_machine_handles_pending_slow_down_and_approval ... ok
+test forge::autolink::tests::validate_prefix_and_template ... ok
+test forge::gist::tests::files_patch_rename_delete_add ... ok
+test forge::gist::tests::legacy_name_list_loads_as_empty_files ... ok
+test forge::archive::tests::tar_header_checksum_and_zip_signature ... ok
+test forge::git::tests::hunks_have_git_shape ... ok
+test forge::project::tests::coerce_values_by_type ... ok
+test forge::project::tests::content_refs_parse ... ok
+test forge::project::tests::legacy_repo_project_loads_and_counts_as_linked ... ok
+test forge::push_rules::tests::bypass_actors_honoured_by_mode_and_type ... ok
+test forge::push_rules::tests::creation_update_and_pull_request_apply_by_kind ... ok
+test forge::push_rules::tests::deletion_and_force_push_refused_fast_forward_allowed ... ok
+test forge::push_rules::tests::enforcement_evaluate_and_disabled_do_not_block ... ok
+test forge::push_rules::tests::linear_history_status_checks_and_tags ... ok
+test forge::push_rules::tests::pusher_login_from_forge_token ... ok
+test forge::git::tests::bare_repo_roundtrip_and_merge ... ok
+test forge::push_rules::tests::tag_rulesets_target_tags ... ok
+test forge::rules::tests::globs ... ok
+test forge::search::tests::qualifiers_and_ranges ... ok
+test forge::tests::iso8601_known_points ... ok
+test jq::tests::evaluates_paths_arrays_pipes_length_and_keys ... ok
+test key_formats::tests::fingerprints_match_gnupg_and_openssh ... ok
+test key_formats::tests::pgp_key_parses_v4_fingerprint_and_email ... ok
+test key_formats::tests::pgp_key_rejects_bad_inputs ... ok
+test key_formats::tests::ssh_key_accepts_wellformed_and_fingerprints ... ok
+test key_formats::tests::ssh_key_rejects_bad_inputs ... ok
+test leaves::actions::tests::actions_rest_fixture_workflow_run_cache_variable_and_sealed_secret ... ok
+test leaves::actions::tests::zip_slip_paths_are_rejected_fail_closed ... ok
+test leaves::args_tests::export_json_jq_template ... ok
+test leaves::args_tests::pflag_spellings ... ok
+test leaves::args_tests::refusals_and_help ... ok
+test leaves::common::tests::slugs_and_numbers ... ok
+test leaves::gotmpl::tests::errors_are_reported ... ok
+test leaves::gotmpl::tests::fields_range_if_and_helpers ... ok
+test leaves::jq::tests::errors_are_reported ... ok
+test leaves::jq::tests::paths_iteration_and_strings ... ok
+test leaves::misc::tests::api_field_nesting ... ok
+test forge::push_rules::tests::repo_history_and_push_verdicts_over_a_forge_repository ... ok
+test leaves::tests::deploy_key_and_autolink_leaves ... ok
+test leaves::tests::discussion_leaves_round_trip ... ok
+test leaves::tests::leaves_without_token_map_to_auth_failure ... ok
+test leaves::tests::per_account_keys_gists_and_projects ... ok
+test leaves::tests::gist_leaves_round_trip ... ok
+test leaves::tests::ssh_and_gpg_key_leaves ... ok
+test leaves::tests::project_leaves_round_trip ... ok
+test leaves::tests_gh::concurrent_list_edits_are_deltas ... ok
+test leaves::tests_gh::issue_develop_artifacts_and_search ... ok
+test leaves::tests_gh::pr_view_json_files_commits_comments ... ok
+test leaves::tests_gh::pr_checks_rulesets_and_merge ... ok
+test leaves::tests_gh::update_branch_squash_and_conflicts ... ok
+test leaves::tests_hub_native::forge_validates_milestone_state ... ok
+test leaves::tests_gh::releases_labels_and_templates ... ok
+test sealed_box::tests::rejects_invalid_public_keys_fail_closed ... ok
+test sealed_box::tests::sealed_box_roundtrip_and_overhead ... ok
+test sealed_box::tests::sealed_box_tampered_ciphertext_fails_closed ... ok
+test serve::tests::bad_argv_is_usage_class ... ok
+test serve::tests::bind_failure_is_runtime_class ... ok
+test serve::tests::lan_bind_serves_over_loopback ... ok
+test serve::tests::listen_defaults_and_spellings ... ok
+test stack::tests::mock_github_and_gitlab_cascading_stack_submit_and_retarget ... ok
+test stack::tests::stack_table_upsert_is_idempotent ... ok
+test store::tests::legacy_core_records_load_with_defaults ... ok
+test store::tests::legacy_db_with_actions_keys_loads ... ok
+test store::tests::legacy_db_with_old_group_records_loads ... ok
+test tests::formerly_later_rows_are_in_scope_groups ... ok
+test tests::hub_serve_bad_argv_exit_2 ... ok
+test tests::platform_only_groups_refuse_exit_2 ... ok
+test tests::platform_only_leaves_refuse_exit_2 ... ok
+test tests::review_group_refuses_exit_2 ... ok
+test leaves::tests_hub_native::milestone_leaves_round_trip ... ok
+
+test result: ok. 74 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.76s
+
+   Compiling arks-hash v1.3.0 (/workspace/crates/arks-hash)
+   Compiling arks-object v1.3.0 (/workspace/crates/arks-object)
+   Compiling arks-index v1.3.0 (/workspace/crates/arks-index)
+   Compiling arks-pack v1.3.0 (/workspace/crates/arks-pack)
+   Compiling arks-store v1.3.0 (/workspace/crates/arks-store)
+   Compiling arks-repo v1.3.0 (/workspace/crates/arks-repo)
+   Compiling arks-kinetic v1.3.0 (/workspace/crates/arks-kinetic)
+   Compiling arks-server v1.3.0 (/workspace/crates/arks-server)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 28.77s
+     Running unittests src/lib.rs (/cargo-target/debug/deps/arks_server-7e4a335aa36cc8cc)
+
+running 98 tests
+test auth::tests::accepts_valid_basic ... ok
+test auth::tests::password_may_contain_colon ... ok
+test auth::tests::roundtrip_base64 ... ok
+test auth::tests::rejects_missing_and_wrong ... ok
+test daemon::access_hook::tests::hook_receives_documented_arguments_env_and_cwd ... ok
+test daemon::archive::archive_path_filter_tests::archive_format_honesty_tar_only_partial ... ok
+test daemon::archive::archive_path_filter_tests::parse_archive_exclude_only_keeps_default_treeish ... ok
+test daemon::archive::archive_path_filter_tests::parse_archive_unknown_option_refuse_partial ... ok
+test daemon::archive::archive_path_filter_tests::parse_prefix_includes_excludes ... ok
+test daemon::archive::archive_path_filter_tests::path_filter_exclude_segment_name ... ok
+test daemon::archive::archive_path_filter_tests::path_filter_include_exclude_parity_partial ... ok
+test daemon::archive::archive_path_filter_tests::path_filter_nested_include_exclude_partial ... ok
+test daemon::archive::archive_path_filter_tests::prepare_header_octal_widths_match_git_v2_39_5 ... ok
+test daemon::archive::archive_path_filter_tests::prepare_header_writes_device_fields_and_space_chksum ... ok
+test daemon::access_hook::tests::declined_hook_reports_first_stdout_line ... ok
+test daemon::archive::archive_path_filter_tests::upload_archive_empty_tree_ustar_partial ... ok
+test daemon::archive::archive_path_filter_tests::upload_archive_zip_format_refuse_partial ... ok
+test daemon::archive::archive_path_filter_tests::upload_archive_protocol_body_applies_path_filter ... ok
+test daemon::listen::tests::closed_connection_logs_fatal_and_numbered_disconnect ... ok
+test daemon::listen::tests::host_port_listen_value_is_not_a_host ... ok
+test daemon::listen::tests::inetd_refusal_reports_refused ... ok
+test daemon::listen::tests::connection_rechecks_base_path ... ok
+test daemon::listen::tests::short_request_is_the_hung_up_fatal ... ok
+test daemon::log::tests::destination_values_follow_git_daemon ... ok
+test daemon::log::tests::info_lines_need_verbose ... ok
+test daemon::log::tests::none_destination_is_silent ... ok
+test daemon::log::tests::syslog_datagram_uses_daemon_facility ... ok
+test daemon::listen::tests::repeated_listen_and_host_names_bind ... ok
+test daemon::options::tests::defaults_match_git_daemon ... ok
+test daemon::log::tests::syslog_sink_writes_to_local_socket ... ok
+test daemon::options::tests::service_names_and_config_keys_follow_git_daemon ... ok
+test daemon::path::tests::alias_rules_match_stock_git_daemon ... ok
+test daemon::path::tests::base_path_and_suffixes ... ok
+test daemon::path::tests::base_path_relaxed_retries_raw_path ... ok
+test daemon::path::tests::interpolation_expands_known_placeholders_only ... ok
+test daemon::path::tests::interpolated_path_needs_host_and_beats_base_path ... ok
+test daemon::path::tests::strict_paths_need_exact_names ... ok
+test daemon::path::tests::user_path_expands_home_and_keeps_validated_tilde ... ok
+test daemon::path::tests::windows_alias_rules_split_on_backslash_and_trimmed_dots ... ok
+test daemon::path::tests::whitelist_prefix_needs_slash_boundary ... ok
+test daemon::path::tests::windows_base_path_and_template_prefix_verbatim ... ok
+test daemon::path::tests::windows_comparable_form_unifies_separators_and_drive_case ... ok
+test daemon::path::tests::windows_whitelist_takes_drive_letters_and_unc_shares ... ok
+test daemon::platform::tests::passwd_home_reads_sixth_field ... ok
+test daemon::platform::tests::std_lookup_resolves_numeric_hosts ... ok
+test daemon::request::tests::duplicate_host_is_invalid_request ... ok
+test daemon::request::tests::host_sanitizing_matches_stock_git_daemon ... ok
+test daemon::request::tests::parses_command_path_host_and_extra ... ok
+test daemon::request::tests::request_without_nul_still_parses ... ok
+test daemon::request::tests::windows_host_sanitizing_drops_drive_and_unc_characters ... ok
+test daemon::request::tests::verbose_logs_extended_attributes ... ok
+test daemon::session::tests::default_errors_are_generic ... ok
+test daemon::session::tests::export_all_serves_unmarked_repository ... ok
+test daemon::session::tests::informative_errors_name_the_reason ... ok
+test daemon::session::tests::per_repo_override_and_forbid_override ... ok
+test daemon::session::tests::access_hook_decline_message_needs_informative_errors ... ok
+test daemon::session::tests::unknown_service_is_a_protocol_error_without_reply ... ok
+test ssh_openssh_chacha::tests::packet_roundtrip_and_length_is_encrypted ... ok
+test lfs::tests::lfs_put_16_threads_identical_oid_no_race_or_tmp_leak ... ok
+test ssh_openssh_chacha::tests::packet_tag_rejects_tampering ... ok
+test ssh_serve::tests::chacha_aead_roundtrip_partial ... ok
+test ssh_serve::tests::parse_git_exec_services ... ok
+test ssh_serve::tests::rfc8731_shared_secret_mpint_encoding ... ok
+test ssh_serve::tests::authorized_keys_verify_partial ... ok
+test ssh_serve::tests::ssh_receive_pack_rejects_archived_repo ... ok
+test tests::basic_auth_reports_the_authorized_user ... ok
+test tests::forgestore_load_shared_reuses_arc_and_invalidates_on_commit ... ok
+test tests::forgestore_startup_gc_sweeps_dead_pid_temps_only ... ok
+test tests::atomic_concurrency_slot_reservation_never_exceeds_limit ... ok
+test tests::receive_advertises_delete_refs_and_report_status_v2 ... ok
+test tests::receive_advertises_proc_receive_when_hook_present ... ok
+test tests::receive_post_receive_runs_after_success ... ok
+test tests::receive_pre_receive_hook_rejects_entire_push ... ok
+test tests::receive_push_policy_refuses_one_ref_and_keeps_the_other ... ok
+test tests::receive_push_policy_wrong_arity_fails_closed ... ok
+test tests::loopback_serves_info_refs ... ok
+test tests::receive_update_hook_rejects_one_ref ... ok
+test tests::smart_http_basic_auth_challenge_and_accept ... ok
+test tests::smart_http_info_refs_upload ... ok
+test tests::transient_accept_error_classifies_emfile_and_aborted_without_exiting ... ok
+test tests::unified_api_get_and_non_api_routes_never_block_on_forgestore_write_lock ... ok
+test tests::upload_advertisement_includes_main ... ok
+test tests::upload_pack_include_tag_adds_tags_pointing_into_the_pack ... ok
+test tests::v2_advertises_and_serves_bundle_uri ... ok
+test tls::tests::load_server_config_from_testdata_pems ... ok
+test tls::tests::load_server_config_rejects_missing ... ok
+test web_ui::actions::tests::parses_single_and_multiline_workflow_steps ... ok
+test web_ui::actions::tests::rejects_traversal_workflow_paths ... ok
+test web_ui::admin_2fa::tests::rfc_4226_and_6238_totp_known_answer_vectors ... ok
+test web_ui::archives::tests::builds_valid_targz_and_zip_archives ... ok
+test web_ui::auth_api::tests::csprng_tokens_have_192_bits_and_unique ... ok
+test tests::slowloris_header_dribble_evicted_with_408_request_timeout ... ok
+test web_ui::auth_api::tests::mandatory_csrf_rejects_omitted_token_for_cookie_sessions ... ok
+test web_ui::auth_api::tests::pbkdf2_hmac_sha256_known_answer_vectors ... ok
+test web_ui::auth_api::tests::secure_cookie_flag_follows_https_scheme ... ok
+test web_ui::forge_extras::tests::hmac_sha256_matches_rfc_4231_test_vector_2 ... ok
+test web_ui::forge_extras::tests::webhook_ssrf_guard_blocks_metadata_private_and_non_http_schemes ... ok
+test web_ui::auth_api::tests::password_hash_uses_pbkdf2_and_supports_legacy ... ok
+
+test result: ok. 98 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.26s
+
+     Running tests/fuzz_resilience.rs (/cargo-target/debug/deps/fuzz_resilience-dd768e9334182ef7)
+
+running 4 tests
+test fuzz_git_protocol_pktline_and_capabilities_never_panic ... ok
+test fuzz_git_object_patch_and_zlib_parsers_never_panic ... ok
+test fuzz_live_ssh_wire_frames_and_stay_alive ... ok
+test fuzz_live_http_smart_git_lfs_archive_and_stay_healthy ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.28s
+
+   Compiling arks v1.3.0 (/workspace/crates/arks)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.82s
+     Running tests/cli_exhaustive_oracle.rs (/cargo-target/debug/deps/cli_exhaustive_oracle-1781b8f8e94ca361)
+
+running 7 tests
+test x1_symlink_staging_and_mode_120000_exact_stock_git_parity ... ok
+test x2_porcelain_and_short_status_zero_banner_pollution ... ok
+test x4_unborn_head_checkout_b_switch_c_and_log_parity ... ok
+test x3_global_git_options_and_git_dir_work_tree_parity ... ok
+test x6_merge_conflict_state_machine_and_subdir_spaces_parity ... ok
+test x5_subcommand_help_and_help_cmd_consistency ... ok
+test x6_plumbing_and_pipe_stdin_oracle_matrix ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+
+     Running tests/daemon_cli.rs (/cargo-target/debug/deps/daemon_cli-9da59fb795abac82)
+
+running 7 tests
+test argv_errors_match_git_daemon ... ok
+test host_port_listen_value_fails_like_git ... ok
+test inetd_conflicts_log_to_the_chosen_destination ... ok
+test detach_writes_pid_of_serving_process ... ok
+test inetd_serves_one_connection_on_stdio ... ok
+test user_drops_privileges_after_binding_when_root ... ok
+test tcp_errors_hook_and_log_destinations ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+     Running tests/lfs_cli.rs (/cargo-target/debug/deps/lfs_cli-9176c43c0fdf10df)
+
+running 1 test
+test lfs_clean_smudge_track_and_batch_push_pull_roundtrip ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+     Running tests/log_graph_oracle.rs (/cargo-target/debug/deps/log_graph_oracle-a5f70a263386bc52)
+
+running 7 tests
+test criss_cross_merges ... ok
+test merge_whose_first_parent_lies_left ... ok
+test cache_tree_status_checkout_stock_git_interop ... ok
+test octopus_merges ... ok
+test revwalk_early_stop_pathspec_diff_blame_commit_graph_parity ... ok
+test parallel_grep_incremental_add_and_single_pass_fsck_parity ... ok
+test two_branches_with_several_commits_each ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.08s
+
+     Running tests/p1_edge_parity_cli.rs (/cargo-target/debug/deps/p1_edge_parity_cli-701fbe65489b5b0a)
+
+running 5 tests
+test add_populates_unix_index_stat_cache_and_diff_status_fast_path_parity ... ok
+test p1_bisect_run_exit_125_skips_and_finishes ... ok
+test p1_bisect_skip_reset_commit_multi_good_and_pathspec ... ok
+test p1_cherry_pick_merge_mainline_and_detached_head ... ok
+test p1_lease_inspect_list_expire_json ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+     Running tests/pack_oracle.rs (/cargo-target/debug/deps/pack_oracle-5a6c994364073a64)
+
+running 5 tests
+test bitmaps_pass_stock_test_bitmap ... ok
+test commit_graph_and_midx_verify_with_stock_git ... ok
+test fast_export_streams_import_into_stock_git ... ok
+test packs_read_back_by_stock_git ... ok
+test repack_deltifies_and_passes_stock_verify_pack_and_fsck ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.60s
+
+     Running tests/patch_oracle.rs (/cargo-target/debug/deps/patch_oracle-cb8dec5d3aad3df2)
+
+running 3 tests
+test reset_checkout_restore_patch_answers ... ok
+test add_patch_answers ... ok
+test stash_patch_answers ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.80s
+
+     Running tests/push_http_cli.rs (/cargo-target/debug/deps/push_http_cli-510a3f622a02f1a6)
+
+running 3 tests
+test short_deletion_resolves_against_the_advertised_refs ... ok
+test mixed_report_status_prints_per_ref_table ... ok
+test status_table_shortens_full_source_names ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+
+     Running tests/reftable_cli.rs (/cargo-target/debug/deps/reftable_cli-64a3bd5454b70eee)
+
+running 1 test
+test refs_migrate_files_to_reftable_live_ops_and_roundtrip_back ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+
+     Running tests/serve_lfs_cli.rs (/cargo-target/debug/deps/serve_lfs_cli-3308841240d68a9e)
+
+running 1 test
+test serve_lfs_push_pull_verify_and_no_lfs_opt_out ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+     Running tests/serve_rulesets_e2e.rs (/cargo-target/debug/deps/serve_rulesets_e2e-71167af2a8c52417)
+
+running 2 tests
+test serve_refuses_ruleset_violations_with_arks_client ... ok
+test serve_refuses_ruleset_violations_with_stock_git_when_present ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.47s
+
+     Running tests/serve_ssh_smoke.rs (/cargo-target/debug/deps/serve_ssh_smoke-0e39ba09e5035170)
+
+running 3 tests
+test ssh_smoke_fails_when_nothing_listens ... ok
+test ssh_smoke_git_pack_reads_kexinit ... ok
+test ssh_smoke_reports_banner_of_running_serve ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running tests/serve_web_ui_cli.rs (/cargo-target/debug/deps/serve_web_ui_cli-dec6499f4bffa3df)
+
+running 27 tests
+test serve_embedded_web_ui_renders_escapes_xss_sets_csp_and_coexists_with_git ... ok
+test serve_interactive_forge_issues_comments_and_pr_fast_forward_merge ... ok
+test serve_local_actions_fail_closed_and_opt_in_execution ... ok
+test serve_p3_async_actions_cancel_stream_csrf_and_nav_links ... ok
+test serve_phase3_projects_wiki_issue_filters_and_3way_squash_merge ... ok
+test serve_v040_wave2_concurrency_file_ops_branches_tags_and_global_auth ... ok
+test serve_v040_wave4_agents_visibility_watch_and_mark_read ... ok
+test serve_v040_wave1_p0_multirepo_auth_webhooks_verdicts_rules ... ok
+test serve_v040_wave5_admin_audit_artifacts_cross_search_and_totp_2fa ... ok
+test serve_v050_wave2_p0_webhooks_unified_repos_api_and_async_actions ... ok
+test serve_v050_wave3_p1_ops_2fa_qr_edit_delete_secrets_and_archives ... ok
+test serve_v050_wave1_p0_security_hardening ... ok
+test serve_v060_round1_archived_enforcement_ui_wiring_rest_writes_and_headers ... ok
+test serve_v070_round2_archived_rest_ssh_hsts_ui_wiring_and_apis ... ok
+test serve_v050_wave5_p2_p3_enterprise_polish ... ok
+test serve_v080_round3_private_visibility_web_rest_search_and_login_2fa ... ok
+test serve_v100_verified_dast_ssrf_audit_chain_stress_and_backup_restore ... ok
+test serve_v120_heterogeneous_60_thread_atomic_store_zero_lost_updates ... ok
+test serve_v090_round4_global_logout_revocation_and_lfs_write_guard ... ok
+test serve_v140_device_approval_auth_csrf_and_no_impersonation ... ok
+test serve_v150_cached_reads_256_concurrent_and_interleaved_writes ... ok
+test serve_v160_keepalive_reuse_and_256_soak_fd_stable ... ok
+test serve_wave2_human_dates_code_grep_gfm_web_editor_and_mentions ... ok
+test serve_v130_multi_repo_csrf_admin_delete_and_registration_controls ... ok
+test serve_wave4_prs_inline_review_releases_webhooks_and_branch_rules ... ok
+test serve_wave5_multi_repo_dashboard_create_and_clone ... ok
+test serve_wave3_auth_rbac_ssh_keys_oauth_device_and_unified_api ... ok
+
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 45.38s
+

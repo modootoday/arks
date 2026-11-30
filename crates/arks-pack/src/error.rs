@@ -63,4 +63,6 @@ pub enum PackError {
     Oid(#[from] OidError),
     #[error("bundle: {0}")]
     Bundle(String),
+    #[error("io: {0}")]
+    Io(String),
 }

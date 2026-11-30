@@ -175,7 +175,7 @@ fn collect_graph_state(repo: &Repository, limit: usize) -> Result<GraphState, St
 
     let (v_commits, v_changes) =
         verified_commit_and_change_sets(kstore.common_dir()).unwrap_or_default();
-    let fstore = ForgeStore::load(repo.common_dir());
+    let fstore = ForgeStore::load_shared(repo.common_dir());
 
     // Sort commits newest-first by commit timestamp then OID for deterministic layout.
     let mut ordered: Vec<(i64, String, Commit)> = Vec::new();

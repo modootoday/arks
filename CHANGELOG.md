@@ -6,6 +6,64 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-11-29
+
+Large-scale Git engine performance overhaul (22/24 monorepo and deep-history workloads faster than
+stock Git 2.43.0 at `0.697x` geometric mean inside Docker cgroups, `0/24` above `1.20x`, `0.98x`
+pack size, `21.9 MiB` peak RSS), overload stress and chaos hardening across `arks serve` and
+`ForgeStore` (6/6 Docker cgroup stress suites PASS, 0 open findings), and custom domain migration
+to `https://arks.build/`.
+
+### Performance
+
+- **Random-Access `.idx` v2 Pack Reader & OID Prefix Cache (`crates/arks-pack`, `crates/arks-store`, `crates/arks`):**
+  replaced eager full-pack decoding with zero-copy `.idx` v2 binary search (`PackIndexView`) and
+  safe-Rust 64 KiB `OnceLock` demand-paged chunk reads (`PackReader`, `#![forbid(unsafe_code)]`),
+  single-pass inflate sizing, lock-free delta-cache probes, and 256-bucket `loose_dir_mask`
+  prefix caching (cutting `log --oneline` on 1,000 packed commits from `62.31x` to `0.71x` Git).
+- **Deltified Multi-Threaded `repack` & `pack-objects` (`crates/arks-pack/src/delta.rs`, `crates/arks/src/cmd/pack_objects.rs`):**
+  introduced reusable flat-table `DeltaIndex`, `OBJ_OFS_DELTA` compression (`window=10`, `depth=50`),
+  `std::thread::scope` parallel delta search and deflate, and raw loose zlib stream reuse — reducing
+  1,000-commit `repack -ad` pack size from `8.68x` (`5,608 KB`) to `0.98x` (`637 KB` vs Git `653 KB`)
+  and 10k-file `repack -ad` to `0.29x` Git.
+- **History Traversal & Tree Diff Acceleration (`crates/arks/src/cmd/revwalk.rs`, `diffcore/`, `blame.rs`):**
+  added `max_count` early termination, `objects/info/commit-graph` reading, zero-alloc `CommitLite`
+  headers, and equal-subtree-OID pruning for `diff A B`, `show --stat`, `log -- <path>`, and `blame`.
+- **Monorepo `TREE` Cache-Tree, Parallel `preload-index`, Fast `checkout` & Container SHA-1 (`crates/arks-index`, `crates/arks-hash`, `crates/arks`):**
+  implemented Git-standard `TREE` cache-tree read/write, parallel `symlink_metadata()` index preload,
+  `O(changed)` subtree-diff `switch_tree` with full Unix `dev`/`ino`/`uid`/`gid` stat cache
+  persistence, read-only index path scanning (`Index::visit_paths_v2_v3`), and hardware-accelerated
+  `ring::digest` strictly for non-object container trailers (`.git/index`, `.pack`, `.idx`,
+  `commit-graph`) while keeping `sha1collisiondetection` on all Git object OID hashes (`OBJ-004`).
+- **Parallel `grep`, Incremental `add` & Single-Pass `fsck` (`crates/arks/src/cmd/{grep,core,inspect}.rs`):**
+  added worker-pooled streaming `grep` with whole-buffer literal prefiltering, fixed directory-arg
+  untracked scanning and parallelized stat classification in `add`, and switched `fsck` to
+  single-pass `DecodedPack::decode` with parallel `OBJ-004` OID verification and `.idx`
+  cross-checks.
+- **Lock-Free `ForgeStore` GET Path (`crates/arks-server`):** cached `Arc<ForgeStore>` snapshots
+  and served read-only Forge REST/UI GET endpoints lock-free under high concurrency.
+
+### Fixed
+
+- **HTTP Server Overload & Chaos Hardening (`crates/arks-server/src/serve.rs`, `web_ui/store.rs`):**
+  - Survived transient OS `accept()` errors (`EMFILE`/`ENFILE`/`ECONNABORTED`/`EINTR`) with bounded
+    backoff instead of terminating the listener, and switched worker spawns to `thread::Builder`
+    failing closed with HTTP `503 Service Unavailable` (`Retry-After: 1`) on thread exhaustion.
+  - Added per-connection cumulative HTTP header timeout (`ARKS_HTTP_HEADER_TIMEOUT_SECS`, default
+    `10s`) returning `408 Request Timeout` (`Connection: close`) to neutralize Slowloris drips.
+  - Reserved concurrency slots via atomic CAS before spawning worker threads and added graceful TCP
+    write shutdown on `408`/`503` responses for Windows clients.
+  - Added safe dead-PID garbage collection of orphaned `.store.json.<pid>.*.tmp` files on startup.
+
+### Added
+
+- **Docker Cgroup Verification Harnesses (`verify/stress/`, `verify/bench/`):** added reproducible
+  cgroup-isolated `S1`–`S6` overload/chaos/soak stress suite (`--memory=512m`, 6/6 PASS, 0 open
+  findings) and 24-workload scale benchmark suite (`--cpus=2 --memory=768m`, 10,002-file monorepo +
+  1,000-commit packed history) with immutable `.spec/evidence/` receipt promoters.
+- **Custom Documentation Domain (`docs/CNAME`):** migrated public documentation site to
+  `https://arks.build/`.
+
 ## [1.2.0] - 2026-11-29
 
 Universal 8-target zero-cost distribution expansion (Linux ARM64 static musl, Intel macOS, Windows

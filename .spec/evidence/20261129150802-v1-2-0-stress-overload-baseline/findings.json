@@ -1,0 +1,56 @@
+{
+  "schema": "arks-stress-findings/v1",
+  "source_receipt": ".spec/evidence/20261129150802-v1-2-0-stress-overload-baseline/receipt.json",
+  "timestamp_utc": "2026-11-29T15:08:02Z",
+  "arks_version": "arks version 1.2.0",
+  "overall_pass": false,
+  "open_findings_count": 4,
+  "by_severity": {
+    "P0": 1,
+    "P1": 1,
+    "P2": 1,
+    "P3": 1
+  },
+  "findings": [
+    {
+      "id": "F1",
+      "severity": "P0",
+      "status": "open",
+      "scenario": "S5c",
+      "title": "HTTP accept loop exits on EMFILE (os error 24) under low RLIMIT_NOFILE",
+      "location": "crates/arks-server/src/serve.rs:184,243",
+      "observed": "RLIMIT_NOFILE=128 with 180 connections terminated arks serve (exit_code=1)",
+      "remediation": "Treat transient accept() OS errors (EMFILE/ENFILE/ECONNABORTED/EINTR) with brief backoff instead of exiting serve_http_with_opts; use thread::Builder::spawn fail-closed 503 on thread exhaustion."
+    },
+    {
+      "id": "F2",
+      "severity": "P1",
+      "status": "open",
+      "scenario": "S2",
+      "title": "Slowloris partial-header dribble pins concurrency slots without cumulative header deadline",
+      "location": "crates/arks-server/src/serve.rs:315,344-366",
+      "observed": "48 Slowloris clients held slots for 2s+ and completed HTTP 200 while pushing flood clients to 1052 503s",
+      "remediation": "Enforce cumulative header-read deadline (ARKS_HTTP_HEADER_TIMEOUT_SECS) and evict slow header dribbles with HTTP 408 Request Timeout."
+    },
+    {
+      "id": "F3",
+      "severity": "P2",
+      "status": "open",
+      "scenario": "S2",
+      "title": "Concurrency slot check and worker-thread increment race under simultaneous bursts",
+      "location": "crates/arks-server/src/serve.rs:252-267,299-311",
+      "observed": "accept_or_fast_reject_503 reads HTTP_ACTIVE_CONNECTIONS before thread::spawn while fetch_add(1) runs inside the spawned worker thread.",
+      "remediation": "Atomically reserve a concurrency slot via CAS before spawning and transfer ActiveConnGuard into the worker thread."
+    },
+    {
+      "id": "F4",
+      "severity": "P3",
+      "status": "open",
+      "scenario": "S5a",
+      "title": "SIGKILL mid-write leaves dead-PID .store.json.*.tmp files uncollected on restart",
+      "location": "crates/arks-server/src/web_ui/store.rs:412",
+      "observed": "3 leftover temp files after 3 SIGKILL cycles (canonical store.json 100% intact, 79/79 persisted)",
+      "remediation": "Sweep stale .store.json.<dead_pid>.*.tmp files during server startup / store init without touching live PIDs or canonical store.json."
+    }
+  ]
+}
