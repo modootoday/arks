@@ -7,10 +7,14 @@ use super::store::{
     parse_form_urlencoded, parse_labels_csv,
 };
 use super::{
-    ActiveTab, RepoContext, WEB_UI_CSP, format_timestamp, html_escape, redirect_see_other,
-    render_page,
+    ActiveTab, RepoContext, WEB_UI_CSP, format_timestamp, redirect_see_other, render_page,
+    render_view,
 };
 use crate::http::{HttpRequest, HttpResponse};
+use crate::web::core::ctx::{SessionCtx, UiCtx, UserRole};
+use crate::web::core::html::{Attr, HtmlBuf, Render};
+use crate::web::core::route::AppRoute;
+use crate::web::ui::components::{Badge, BadgeTone, Card, Form, TextInput};
 use arks_repo::Repository;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -357,6 +361,22 @@ pub fn resolve_session_with_csrf(
     None
 }
 
+/// Resolve the active browser session into a typed [`SessionCtx`] (username, role, CSRF token).
+pub fn resolve_session_ctx(store: &ForgeStore, req: &HttpRequest) -> Option<SessionCtx> {
+    let (username, csrf_token) = resolve_session_with_csrf(store, req)?;
+    let role = store
+        .users
+        .iter()
+        .find(|u| u.username == username)
+        .map(|u| UserRole::parse(&u.role))
+        .unwrap_or(UserRole::Viewer);
+    Some(SessionCtx {
+        username,
+        role,
+        csrf_token,
+    })
+}
+
 /// Unified Git Smart HTTP authentication against `ForgeStore` users/PATs.
 /// When zero users exist, loopback access stays open; once users exist, `git-receive-pack`
 /// requires an `admin` or `maintainer` credential (Basic password, Basic PAT, or Bearer PAT).
@@ -693,53 +713,111 @@ pub fn enforce_read_visibility(store: &ForgeStore, req: &HttpRequest) -> Result<
 
 /// Render `GET /login`.
 pub fn render_login(_repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let body = "\
-        <div class=\"card u-max-w-sm u-center-box\">\
-        <div class=\"card-header\"><strong>Sign in to arks Forge</strong></div>\
-        <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/login\">\
-          <input class=\"input\" type=\"text\" name=\"username\" placeholder=\"Username\" required />\
-          <input class=\"input\" type=\"password\" name=\"password\" placeholder=\"Password\" required />\
-          <input class=\"input\" type=\"text\" name=\"totp\" placeholder=\"6-digit 2FA code (if enabled)\" />\
-          <button class=\"btn btn-primary\" type=\"submit\">Sign in</button>\
-          <div class=\"muted\">New here? <a href=\"/register\">Create an account</a></div>\
-        </form></div>";
-    render_page(
+    let login_action = ctx.url(AppRoute::Login);
+    let register_href = ctx.url(AppRoute::Register);
+    render_view(
         200,
         ctx,
         ActiveTab::Settings,
         &format!("Sign in — {}", ctx.name),
-        body,
+        |out: &mut HtmlBuf| {
+            out.el(
+                "div",
+                &[Attr::Class("card u-max-w-sm u-center-box")],
+                |c: &mut HtmlBuf| {
+                    c.el("div", &[Attr::Class("card-header")], |h: &mut HtmlBuf| {
+                        h.el("strong", &[], "Sign in to arks Forge");
+                    });
+                    Form::post(
+                        ctx,
+                        &login_action,
+                        "card-body u-stack u-gap-25",
+                        |f: &mut HtmlBuf| {
+                            TextInput::text("username", "", "Username")
+                                .required()
+                                .render_to(f);
+                            TextInput::password("password", "Password")
+                                .required()
+                                .render_to(f);
+                            TextInput::text("totp", "", "6-digit 2FA code (if enabled)")
+                                .render_to(f);
+                            f.el(
+                                "button",
+                                &[Attr::Class("btn btn-primary"), Attr::Type("submit")],
+                                "Sign in",
+                            );
+                            f.el("div", &[Attr::Class("muted")], |d: &mut HtmlBuf| {
+                                d.text("New here? ");
+                                d.el("a", &[Attr::Href(&register_href)], "Create an account");
+                            });
+                        },
+                    )
+                    .render_to(c);
+                },
+            );
+        },
     )
 }
 
 /// Render `GET /register`.
 pub fn render_register(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load_shared(repo.common_dir());
-    let role_note = if store.users.is_empty() {
-        "First registered account automatically receives the <strong>admin</strong> role."
-    } else {
-        "New accounts receive the <strong>maintainer</strong> role (or choose reader)."
-    };
-    let body = format!(
-        "<div class=\"card u-max-w-sm u-center-box\">\
-         <div class=\"card-header\"><strong>Register Account</strong></div>\
-         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/register\">\
-           <p class=\"muted u-m-0\">{role_note}</p>\
-           <input class=\"input\" type=\"text\" name=\"username\" placeholder=\"Username\" required />\
-           <input class=\"input\" type=\"password\" name=\"password\" placeholder=\"Password\" required />\
-           <select class=\"input\" name=\"role\">\
-             <option value=\"maintainer\">maintainer</option>\
-             <option value=\"reader\">reader</option>\
-           </select>\
-           <button class=\"btn btn-primary\" type=\"submit\">Create Account</button>\
-         </form></div>"
-    );
-    render_page(
+    let store = ctx.forge_store(repo.common_dir());
+    let first_user = store.users.is_empty();
+    let reg_action = ctx.url(AppRoute::Register);
+    render_view(
         200,
         ctx,
         ActiveTab::Settings,
         &format!("Register — {}", ctx.name),
-        &body,
+        |out: &mut HtmlBuf| {
+            out.el(
+                "div",
+                &[Attr::Class("card u-max-w-sm u-center-box")],
+                |c: &mut HtmlBuf| {
+                    c.el("div", &[Attr::Class("card-header")], |h: &mut HtmlBuf| {
+                        h.el("strong", &[], "Register Account");
+                    });
+                    Form::post(
+                        ctx,
+                        &reg_action,
+                        "card-body u-stack u-gap-25",
+                        |f: &mut HtmlBuf| {
+                            f.el("p", &[Attr::Class("muted u-m-0")], |p: &mut HtmlBuf| {
+                                if first_user {
+                                    p.text("First registered account automatically receives the ");
+                                    p.el("strong", &[], "admin");
+                                    p.text(" role.");
+                                } else {
+                                    p.text("New accounts receive the ");
+                                    p.el("strong", &[], "maintainer");
+                                    p.text(" role (or choose reader).");
+                                }
+                            });
+                            TextInput::text("username", "", "Username")
+                                .required()
+                                .render_to(f);
+                            TextInput::password("password", "Password")
+                                .required()
+                                .render_to(f);
+                            f.el(
+                                "select",
+                                &[Attr::Class("input"), Attr::Name("role")],
+                                |s: &mut HtmlBuf| {
+                                    s.el("option", &[Attr::Value("maintainer")], "maintainer");
+                                    s.el("option", &[Attr::Value("reader")], "reader");
+                                },
+                            );
+                            f.el(
+                                "button",
+                                &[Attr::Class("btn btn-primary"), Attr::Type("submit")],
+                                "Create Account",
+                            );
+                        },
+                    )
+                    .render_to(c);
+                },
+            );
+        },
     )
 }
 
@@ -811,7 +889,7 @@ pub fn handle_register(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
         expires_at: now_unix() + 86_400 * 7,
     });
     let _ = store.commit();
-    let mut resp = redirect_see_other("/");
+    let mut resp = ctx.redirect("/");
     resp.extra_headers
         .push(("Set-Cookie".into(), session_cookie_header(&tok, req, false)));
     resp
@@ -913,7 +991,7 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
         expires_at: now_unix() + 86_400 * 7,
     });
     let _ = store.commit();
-    let mut resp = redirect_see_other("/");
+    let mut resp = ctx.redirect("/");
     resp.extra_headers
         .push(("Set-Cookie".into(), session_cookie_header(&tok, req, false)));
     resp
@@ -1030,53 +1108,107 @@ pub(crate) fn sync_authorized_keys(git_dir: &Path, store: &ForgeStore) {
 
 /// Render `GET /settings/keys` — self-service SSH key management.
 pub fn render_ssh_keys(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> HttpResponse {
-    let store = ForgeStore::load_shared(repo.common_dir());
+    let store = ctx.forge_store(repo.common_dir());
     if store.corrupt {
         return corrupt_store_response();
     }
     let actor = resolve_actor(&store, req)
         .map(|(u, _)| u)
         .unwrap_or_else(|| "operator".into());
-    let mut rows = String::new();
-    for u in &store.users {
-        for (idx, k) in u.ssh_keys.iter().enumerate() {
-            rows.push_str(&format!(
-                "<tr><td><strong>{}</strong> <span class=\"badge\">@{}</span>\
-                 <div class=\"muted mono u-text-sm\">{}</div></td>\
-                 <td class=\"u-right\"><form method=\"post\" action=\"/settings/keys/{}/{idx}/delete\">\
-                 <button class=\"btn\" type=\"submit\">Delete</button></form></td></tr>",
-                html_escape(&k.title),
-                html_escape(&u.username),
-                html_escape(&k.public_key.chars().take(60).collect::<String>()),
-                html_escape(&u.username),
-            ));
-        }
-    }
-    if rows.is_empty() {
-        rows.push_str(
-            "<tr><td colspan=\"2\" class=\"muted\">No SSH public keys registered yet.</td></tr>",
-        );
-    }
-    let body = format!(
-        "<div class=\"toolbar\"><strong>SSH Public Keys</strong>\
-         <span class=\"muted\">Synced to <code>arks/forge/authorized_keys</code></span></div>\
-         <div class=\"card\"><div class=\"card-header\"><strong>Registered Keys</strong></div>\
-         <table class=\"tree-table\">{rows}</table></div>\
-         <div class=\"card\"><div class=\"card-header\"><strong>Add SSH Key</strong></div>\
-         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/settings/keys\">\
-           <input class=\"input\" type=\"text\" name=\"username\" value=\"{}\" placeholder=\"Username\" required />\
-           <input class=\"input\" type=\"text\" name=\"title\" placeholder=\"Key title (e.g. Laptop Ed25519)\" required />\
-           <textarea class=\"input mono\" name=\"public_key\" rows=\"3\" placeholder=\"ssh-ed25519 AAAA...\" required></textarea>\
-           <button class=\"btn btn-primary\" type=\"submit\">Add SSH Key</button>\
-         </form></div>",
-        html_escape(&actor),
-    );
-    render_page(
+    let add_action = ctx.path("/settings/keys");
+    render_view(
         200,
         ctx,
         ActiveTab::Settings,
         &format!("SSH Keys — {}", ctx.name),
-        &body,
+        |out: &mut HtmlBuf| {
+            out.el("div", &[Attr::Class("toolbar")], |tb: &mut HtmlBuf| {
+                tb.el("strong", &[], "SSH Public Keys");
+                tb.el("span", &[Attr::Class("muted")], |s: &mut HtmlBuf| {
+                    s.text("Synced to ");
+                    s.el("code", &[], "arks/forge/authorized_keys");
+                });
+            });
+            Card::flush_simple("Registered Keys", |c: &mut HtmlBuf| {
+                c.el("table", &[Attr::Class("tree-table")], |t: &mut HtmlBuf| {
+                    let mut count = 0usize;
+                    for u in &store.users {
+                        for (idx, k) in u.ssh_keys.iter().enumerate() {
+                            count += 1;
+                            let user_badge = format!("@{}", u.username);
+                            let key_preview: String = k.public_key.chars().take(60).collect();
+                            let del_action =
+                                ctx.path(&format!("/settings/keys/{}/{idx}/delete", u.username));
+                            t.el("tr", &[], |tr: &mut HtmlBuf| {
+                                tr.el("td", &[], |td: &mut HtmlBuf| {
+                                    td.el("strong", &[], k.title.as_str());
+                                    td.text(" ");
+                                    Badge::new(&user_badge, BadgeTone::Neutral).render_to(td);
+                                    td.el(
+                                        "div",
+                                        &[Attr::Class("muted mono u-text-sm")],
+                                        key_preview.as_str(),
+                                    );
+                                });
+                                tr.el("td", &[Attr::Class("u-right")], |td: &mut HtmlBuf| {
+                                    Form::post(ctx, &del_action, "", |f: &mut HtmlBuf| {
+                                        f.el(
+                                            "button",
+                                            &[Attr::Class("btn"), Attr::Type("submit")],
+                                            "Delete",
+                                        );
+                                    })
+                                    .render_to(td);
+                                });
+                            });
+                        }
+                    }
+                    if count == 0 {
+                        t.el("tr", &[], |tr: &mut HtmlBuf| {
+                            tr.el(
+                                "td",
+                                &[Attr::Colspan("2"), Attr::Class("muted")],
+                                "No SSH public keys registered yet.",
+                            );
+                        });
+                    }
+                });
+            })
+            .render_to(out);
+            Card::flush_simple("Add SSH Key", |c: &mut HtmlBuf| {
+                Form::post(
+                    ctx,
+                    &add_action,
+                    "card-body u-stack u-gap-25",
+                    |f: &mut HtmlBuf| {
+                        TextInput::text("username", &actor, "Username")
+                            .required()
+                            .render_to(f);
+                        TextInput::text("title", "", "Key title (e.g. Laptop Ed25519)")
+                            .required()
+                            .render_to(f);
+                        f.el(
+                            "textarea",
+                            &[
+                                Attr::Class("input mono"),
+                                Attr::Name("public_key"),
+                                Attr::Rows("3"),
+                                Attr::Placeholder("ssh-ed25519 AAAA..."),
+                                Attr::Required,
+                            ],
+                            (),
+                        );
+                        f.el(
+                            "button",
+                            &[Attr::Class("btn btn-primary"), Attr::Type("submit")],
+                            "Add SSH Key",
+                        );
+                    },
+                )
+                .render_to(c);
+            })
+            .render_to(out);
+        },
     )
 }
 
@@ -1107,15 +1239,16 @@ pub fn handle_add_ssh_key(repo: &Repository, ctx: &RepoContext, req: &HttpReques
     let normalized_pubkey = match validate_openssh_public_key(raw_pubkey) {
         Ok(k) => k,
         Err(msg) => {
-            return render_page(
+            return render_view(
                 400,
                 ctx,
                 ActiveTab::Settings,
                 "Invalid SSH public key",
-                &format!(
-                    "<div class=\"card\"><div class=\"card-body\">{}</div></div>",
-                    html_escape(&msg)
-                ),
+                |out: &mut HtmlBuf| {
+                    out.el("div", &[Attr::Class("card")], |c: &mut HtmlBuf| {
+                        c.el("div", &[Attr::Class("card-body")], msg.as_str());
+                    });
+                },
             );
         }
     };
@@ -1226,50 +1359,90 @@ pub fn handle_delete_ssh_key(
 
 /// Render `GET /settings/tokens` — Personal Access Token management.
 pub fn render_tokens(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> HttpResponse {
-    let store = ForgeStore::load_shared(repo.common_dir());
+    let store = ctx.forge_store(repo.common_dir());
     if store.corrupt {
         return corrupt_store_response();
     }
     let actor = resolve_actor(&store, req)
         .map(|(u, _)| u)
         .unwrap_or_else(|| "operator".into());
-    let mut rows = String::new();
-    for p in &store.pats {
-        rows.push_str(&format!(
-            "<tr><td><strong>{}</strong> <span class=\"badge\">@{}</span> \
-             <code class=\"muted\">{}…</code> <span class=\"muted\">{}</span></td>\
-             <td class=\"u-right\"><form method=\"post\" action=\"/settings/tokens/{}/revoke\">\
-             <button class=\"btn\" type=\"submit\">Revoke</button></form></td></tr>",
-            html_escape(&p.name),
-            html_escape(&p.username),
-            html_escape(&p.prefix),
-            html_escape(&format_timestamp(p.created_at)),
-            p.id,
-        ));
-    }
-    if rows.is_empty() {
-        rows.push_str(
-            "<tr><td colspan=\"2\" class=\"muted\">No Personal Access Tokens issued yet.</td></tr>",
-        );
-    }
-    let body = format!(
-        "<div class=\"toolbar\"><strong>Personal Access Tokens (PAT)</strong></div>\
-         <div class=\"card\"><div class=\"card-header\"><strong>Active Tokens</strong></div>\
-         <table class=\"tree-table\">{rows}</table></div>\
-         <div class=\"card\"><div class=\"card-header\"><strong>Generate Token</strong></div>\
-         <form class=\"card-body u-flex u-gap-2 u-wrap\" method=\"post\" action=\"/settings/tokens\">\
-           <input class=\"input\" type=\"text\" name=\"username\" value=\"{}\" placeholder=\"Username\" required />\
-           <input class=\"input u-grow-2\" type=\"text\" name=\"name\" placeholder=\"Token label (e.g. CI bot)\" required />\
-           <button class=\"btn btn-primary\" type=\"submit\">Generate PAT</button>\
-         </form></div>",
-        html_escape(&actor),
-    );
-    render_page(
+    let create_action = ctx.path("/settings/tokens");
+    render_view(
         200,
         ctx,
         ActiveTab::Settings,
         &format!("Tokens — {}", ctx.name),
-        &body,
+        |out: &mut HtmlBuf| {
+            out.el("div", &[Attr::Class("toolbar")], |tb: &mut HtmlBuf| {
+                tb.el("strong", &[], "Personal Access Tokens (PAT)");
+            });
+            Card::flush_simple("Active Tokens", |c: &mut HtmlBuf| {
+                c.el("table", &[Attr::Class("tree-table")], |t: &mut HtmlBuf| {
+                    if store.pats.is_empty() {
+                        t.el("tr", &[], |tr: &mut HtmlBuf| {
+                            tr.el(
+                                "td",
+                                &[Attr::Colspan("2"), Attr::Class("muted")],
+                                "No Personal Access Tokens issued yet.",
+                            );
+                        });
+                    } else {
+                        for p in &store.pats {
+                            let user_badge = format!("@{}", p.username);
+                            let prefix_lbl = format!("{}…", p.prefix);
+                            let created = format_timestamp(p.created_at);
+                            let revoke_action =
+                                ctx.path(&format!("/settings/tokens/{}/revoke", p.id));
+                            t.el("tr", &[], |tr: &mut HtmlBuf| {
+                                tr.el("td", &[], |td: &mut HtmlBuf| {
+                                    td.el("strong", &[], p.name.as_str());
+                                    td.text(" ");
+                                    Badge::new(&user_badge, BadgeTone::Neutral).render_to(td);
+                                    td.text(" ");
+                                    td.el("code", &[Attr::Class("muted")], prefix_lbl.as_str());
+                                    td.text(" ");
+                                    td.el("span", &[Attr::Class("muted")], created.as_str());
+                                });
+                                tr.el("td", &[Attr::Class("u-right")], |td: &mut HtmlBuf| {
+                                    Form::post(ctx, &revoke_action, "", |f: &mut HtmlBuf| {
+                                        f.el(
+                                            "button",
+                                            &[Attr::Class("btn"), Attr::Type("submit")],
+                                            "Revoke",
+                                        );
+                                    })
+                                    .render_to(td);
+                                });
+                            });
+                        }
+                    }
+                });
+            })
+            .render_to(out);
+            Card::flush_simple("Generate Token", |c: &mut HtmlBuf| {
+                Form::post(
+                    ctx,
+                    &create_action,
+                    "card-body u-flex u-gap-2 u-wrap",
+                    |f: &mut HtmlBuf| {
+                        TextInput::text("username", &actor, "Username")
+                            .required()
+                            .render_to(f);
+                        TextInput::text("name", "", "Token label (e.g. CI bot)")
+                            .with_class("u-grow-2")
+                            .required()
+                            .render_to(f);
+                        f.el(
+                            "button",
+                            &[Attr::Class("btn btn-primary"), Attr::Type("submit")],
+                            "Generate PAT",
+                        );
+                    },
+                )
+                .render_to(c);
+            })
+            .render_to(out);
+        },
     )
 }
 
@@ -1304,14 +1477,27 @@ pub fn handle_create_token(
         created_at: now_unix(),
     });
     let _ = store.commit();
-    let body = format!(
-        "<div class=\"card\"><div class=\"card-header\"><strong>Token Created (copy now)</strong></div>\
-         <div class=\"card-body\"><p>Your new Personal Access Token:</p>\
-         <pre class=\"mono\">{}</pre>\
-         <a class=\"btn\" href=\"/settings/tokens\">Back to Tokens</a></div></div>",
-        html_escape(&raw_tok),
-    );
-    render_page(200, ctx, ActiveTab::Settings, "Token Created", &body)
+    let back_href = ctx.path("/settings/tokens");
+    render_view(
+        200,
+        ctx,
+        ActiveTab::Settings,
+        "Token Created",
+        |out: &mut HtmlBuf| {
+            Card::flush_simple("Token Created (copy now)", |c: &mut HtmlBuf| {
+                c.el("div", &[Attr::Class("card-body")], |b: &mut HtmlBuf| {
+                    b.el("p", &[], "Your new Personal Access Token:");
+                    b.el("pre", &[Attr::Class("mono")], raw_tok.as_str());
+                    b.el(
+                        "a",
+                        &[Attr::Class("btn"), Attr::Href(&back_href)],
+                        "Back to Tokens",
+                    );
+                });
+            })
+            .render_to(out);
+        },
+    )
 }
 
 /// Handle `POST /settings/tokens/<id>/revoke`.
@@ -1358,20 +1544,42 @@ pub fn handle_device_code(repo: &Repository, ctx: &RepoContext) -> HttpResponse 
 
 /// Render `GET /login/device` browser approval form.
 pub fn render_device_approve(_repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let body = "\
-        <div class=\"card u-max-w-md u-center-box\">\
-        <div class=\"card-header\"><strong>Authorize CLI Device</strong></div>\
-        <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/login/device\">\
-          <input class=\"input mono\" type=\"text\" name=\"user_code\" placeholder=\"XXXX-YYYY\" required />\
-          <input class=\"input\" type=\"text\" name=\"username\" placeholder=\"Username (default: operator)\" />\
-          <button class=\"btn btn-primary\" type=\"submit\">Approve Device</button>\
-        </form></div>";
-    render_page(
+    let action = ctx.path("/login/device");
+    render_view(
         200,
         ctx,
         ActiveTab::Settings,
         &format!("Authorize Device — {}", ctx.name),
-        body,
+        |out: &mut HtmlBuf| {
+            out.el(
+                "div",
+                &[Attr::Class("card u-max-w-md u-center-box")],
+                |c: &mut HtmlBuf| {
+                    c.el("div", &[Attr::Class("card-header")], |h: &mut HtmlBuf| {
+                        h.el("strong", &[], "Authorize CLI Device");
+                    });
+                    Form::post(
+                        ctx,
+                        &action,
+                        "card-body u-stack u-gap-25",
+                        |f: &mut HtmlBuf| {
+                            TextInput::text("user_code", "", "XXXX-YYYY")
+                                .with_class("mono")
+                                .required()
+                                .render_to(f);
+                            TextInput::text("username", "", "Username (default: operator)")
+                                .render_to(f);
+                            f.el(
+                                "button",
+                                &[Attr::Class("btn btn-primary"), Attr::Type("submit")],
+                                "Approve Device",
+                            );
+                        },
+                    )
+                    .render_to(c);
+                },
+            );
+        },
     )
 }
 
@@ -2228,6 +2436,10 @@ mod tests {
             branches: Vec::new(),
             tags: Vec::new(),
             has_lfs: false,
+            mount: crate::web::core::ctx::MountPrefix::root(),
+            session: None,
+            htmx: crate::web::core::ctx::HtmxInfo::default(),
+            store: None,
         };
 
         // Title containing newline must be rejected with 400.
@@ -2310,6 +2522,10 @@ mod tests {
             branches: Vec::new(),
             tags: Vec::new(),
             has_lfs: false,
+            mount: crate::web::core::ctx::MountPrefix::root(),
+            session: None,
+            htmx: crate::web::core::ctx::HtmxInfo::default(),
+            store: None,
         };
         let resp = handle_unified_api(&repo, &ctx, &req).unwrap();
         assert_eq!(resp.status, 503);
@@ -2461,6 +2677,10 @@ mod tests {
             branches: Vec::new(),
             tags: Vec::new(),
             has_lfs: false,
+            mount: crate::web::core::ctx::MountPrefix::root(),
+            session: None,
+            htmx: crate::web::core::ctx::HtmxInfo::default(),
+            store: None,
         };
 
         let canon_dir = super::super::store::server_leases_dir(repo.common_dir());

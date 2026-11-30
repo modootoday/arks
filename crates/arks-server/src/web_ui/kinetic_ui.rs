@@ -1563,6 +1563,10 @@ mod tests {
             branches: vec![("main".into(), oid)],
             tags: Vec::new(),
             has_lfs: false,
+            mount: crate::web::core::ctx::MountPrefix::root(),
+            session: None,
+            htmx: crate::web::core::ctx::HtmxInfo::default(),
+            store: None,
         };
 
         let g_api = api_get_graph(&repo, "");

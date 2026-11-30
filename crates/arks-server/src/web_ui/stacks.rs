@@ -892,6 +892,10 @@ mod tests {
             tags: Vec::new(),
             clone_url: "http://127.0.0.1/".into(),
             has_lfs: false,
+            mount: crate::web::core::ctx::MountPrefix::root(),
+            session: None,
+            htmx: crate::web::core::ctx::HtmxInfo::default(),
+            store: None,
         };
         let resp = render_stacks(&repo, &ctx);
         assert_eq!(resp.status, 200);

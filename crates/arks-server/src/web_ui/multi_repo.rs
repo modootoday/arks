@@ -5,9 +5,16 @@
 //! and Git Smart HTTP (`/<repo>.git/info/refs`, `git-upload-pack`, `git-receive-pack`).
 
 use super::store::parse_form_urlencoded;
-use super::{WEB_UI_CSP, handle_web_ui_with_actions, html_escape, redirect_see_other};
+use super::{
+    WEB_UI_CSP, handle_web_ui_with_actions, handle_web_ui_with_mount, html_escape,
+    redirect_see_other,
+};
 use crate::http::{HttpRequest, HttpResponse, handle_smart_http_auth_opts};
 use crate::serve::PageHandler;
+use crate::web::core::ctx::{MountPrefix, RequestCtx};
+use crate::web::core::html::{Attr, HtmlBuf, Render};
+use crate::web::ui::components::{Badge, BadgeTone, Card, Form, TextInput};
+use crate::web::ui::shell::{Page, ShellKind, respond_page};
 use arks_repo::Repository;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -272,13 +279,8 @@ pub fn handle_multi_repo_full(
 
     if !disable_web_ui {
         if req.method == "GET" && (path == "/" || path.is_empty()) {
-            let resp = render_dashboard(root, host, scheme, req);
-            let global_dir = multi_repo_auth_dir(root);
-            let gstore = super::store::ForgeStore::load_shared(&global_dir);
-            if let Some((user, csrf)) = super::auth_api::resolve_session_with_csrf(&gstore, req) {
-                return Some(super::decorate_html_for_session(resp, &user, &csrf));
-            }
-            return Some(resp);
+            let req_ctx = global_request_ctx(root, req);
+            return Some(render_dashboard(root, host, scheme, &req_ctx));
         }
         if req.method == "GET" && path == "/robots.txt" {
             return Some(HttpResponse {
@@ -291,33 +293,33 @@ pub fn handle_multi_repo_full(
             });
         }
         if req.method == "GET" && path == "/search" {
-            return Some(render_cross_repo_search(root, &req.query, req));
+            let req_ctx = global_request_ctx(root, req);
+            return Some(render_cross_repo_search(root, &req.query, &req_ctx));
         }
         // Global multi-repo auth (`/register`, `/login`, `/logout`) shared across all child repos.
         if matches!(path, "/register" | "/login" | "/logout") {
             let global_dir = multi_repo_auth_dir(root);
             let _ = fs::create_dir_all(&global_dir);
-            let ctx = super::RepoContext {
-                name: "arks Multi-Repo Forge".into(),
-                description: "Global multi-repository authentication".into(),
-                default_branch: "main".into(),
-                branches: Vec::new(),
-                tags: Vec::new(),
-                clone_url: format!("{scheme}://{host}/"),
-                has_lfs: false,
-            };
+            let req_ctx = global_request_ctx(root, req);
             if req.method == "GET" && path == "/register" {
-                return Some(render_root_auth_form("Create Global Account", "/register"));
+                return Some(render_root_auth_form(
+                    &req_ctx,
+                    "Create Global Account",
+                    "/register",
+                ));
             }
             if req.method == "GET" && path == "/login" {
-                return Some(render_root_auth_form("Sign in (Global)", "/login"));
+                return Some(render_root_auth_form(
+                    &req_ctx,
+                    "Sign in (Global)",
+                    "/login",
+                ));
             }
             if req.method == "POST" && path == "/register" {
                 if super::auth_api::registration_disabled() {
-                    return Some(super::render_page(
+                    return Some(render_root_auth_message(
+                        &req_ctx,
                         403,
-                        &ctx,
-                        super::ActiveTab::Settings,
                         "Registration Disabled",
                         "Public self-registration is disabled by operator policy (ARKS_DISABLE_REGISTRATION).",
                     ));
@@ -326,10 +328,9 @@ pub fn handle_multi_repo_full(
                 let username = form.get("username").map(|s| s.trim()).unwrap_or("");
                 let password = form.get("password").map(|s| s.as_str()).unwrap_or("");
                 if username.is_empty() || password.len() < 4 {
-                    return Some(super::render_page(
+                    return Some(render_root_auth_message(
+                        &req_ctx,
                         400,
-                        &ctx,
-                        super::ActiveTab::Settings,
                         "Invalid registration",
                         "Username required and password must be at least 4 characters.",
                     ));
@@ -339,10 +340,9 @@ pub fn handle_multi_repo_full(
                     return Some(super::auth_api::corrupt_store_response());
                 }
                 if gstore.users.iter().any(|u| u.username == username) {
-                    return Some(super::render_page(
+                    return Some(render_root_auth_message(
+                        &req_ctx,
                         409,
-                        &ctx,
-                        super::ActiveTab::Settings,
                         "User exists",
                         "Username already exists.",
                     ));
@@ -391,12 +391,11 @@ pub fn handle_multi_repo_full(
                 let username = form.get("username").map(|s| s.trim()).unwrap_or("");
                 let password = form.get("password").map(String::as_str).unwrap_or("");
                 if super::auth_api::is_login_rate_limited(username) {
-                    let mut resp = super::render_page(
+                    let mut resp = render_root_auth_message(
+                        &req_ctx,
                         429,
-                        &ctx,
-                        super::ActiveTab::Settings,
                         "Too Many Requests",
-                        "<div class=\"card\"><div class=\"card-body\">Too many failed login attempts. Try again in 60 seconds.</div></div>",
+                        "Too many failed login attempts. Try again in 60 seconds.",
                     );
                     resp.extra_headers.push(("Retry-After".into(), "60".into()));
                     return Some(resp);
@@ -419,12 +418,11 @@ pub fn handle_multi_repo_full(
                     .cloned()
                 else {
                     super::auth_api::record_login_failure(username);
-                    return Some(super::render_page(
+                    return Some(render_root_auth_message(
+                        &req_ctx,
                         401,
-                        &ctx,
-                        super::ActiveTab::Settings,
                         "Invalid credentials",
-                        "<div class=\"card\"><div class=\"card-body\">Invalid username or password.</div></div>",
+                        "Invalid username or password.",
                     ));
                 };
                 if let Some(ref secret) = acct.totp_secret_b32 {
@@ -449,12 +447,11 @@ pub fn handle_multi_repo_full(
                     }
                     if !totp_ok && !used_recovery {
                         super::auth_api::record_login_failure(username);
-                        return Some(super::render_page(
+                        return Some(render_root_auth_message(
+                            &req_ctx,
                             401,
-                            &ctx,
-                            super::ActiveTab::Settings,
                             "2FA Required",
-                            "<div class=\"card\"><div class=\"card-body\">Valid 6-digit TOTP 2FA code or recovery code required.</div></div>",
+                            "Valid 6-digit TOTP 2FA code or recovery code required.",
                         ));
                     }
                 }
@@ -712,8 +709,13 @@ pub fn handle_multi_repo_full(
         && (rest == "/settings/keys"
             || (rest.starts_with("/settings/keys/") && rest.ends_with("/delete")));
     let prefix = format!("/{repo_prefix_key}");
-    let resp = handle_web_ui_with_actions(&git_dir, &sub_req, allow_local_actions)
-        .map(|resp| rewrite_response_for_repo_prefix(resp, &prefix));
+    let resp = handle_web_ui_with_mount(
+        &git_dir,
+        &sub_req,
+        allow_local_actions,
+        MountPrefix::new(&prefix),
+    )
+    .map(|resp| rewrite_response_for_repo_prefix(resp, &prefix));
     if is_ssh_key_mutation {
         if let Some(ref r) = resp {
             if r.status == 303 {
@@ -722,6 +724,37 @@ pub fn handle_multi_repo_full(
         }
     }
     resp
+}
+
+fn global_request_ctx<'a>(root: &Path, req: &'a HttpRequest) -> RequestCtx<'a> {
+    let global_dir = multi_repo_auth_dir(root);
+    let gstore = super::store::ForgeStore::load_shared(&global_dir);
+    let session = super::auth_api::resolve_session_ctx(&gstore, req);
+    RequestCtx::new(req, MountPrefix::root())
+        .with_session(session)
+        .with_store(gstore)
+}
+
+fn render_root_auth_message(
+    req_ctx: &RequestCtx<'_>,
+    status: u16,
+    title: &str,
+    message: &str,
+) -> HttpResponse {
+    respond_page(
+        req_ctx,
+        Page {
+            status,
+            title,
+            description: "Global multi-repository authentication",
+            shell: ShellKind::MinimalAuth,
+            main: Card::flush_simple(title, |b: &mut HtmlBuf| {
+                b.el("div", &[Attr::Class("card-body")], message);
+            }),
+            extra_css: &[],
+            extra_js: &[],
+        },
+    )
 }
 
 /// Rewrite root-relative links, forms, HTMX attributes, `data-api-prefix`, and `Location`
@@ -802,84 +835,113 @@ pub(crate) fn rewrite_repo_prefix_html(html: &str, prefix: &str) -> String {
     out
 }
 
-fn render_dashboard(root: &Path, host: &str, scheme: &str, req: &HttpRequest) -> HttpResponse {
+fn render_dashboard(
+    root: &Path,
+    host: &str,
+    scheme: &str,
+    req_ctx: &RequestCtx<'_>,
+) -> HttpResponse {
     let repos = list_repos(root);
-    let mut rows = String::new();
-    let mut visible_count = 0usize;
+    let mut visible: Vec<(String, String, String, bool)> = Vec::new();
     for (name, git_dir, desc) in &repos {
         sync_global_auth_into_repo(root, git_dir);
         let rstore = super::store::ForgeStore::load_shared(git_dir);
-        if !super::auth_api::can_read_repo(&rstore, req) {
+        if !super::auth_api::can_read_repo(&rstore, req_ctx.req) {
             continue;
         }
-        visible_count += 1;
         let clone_url = format!("{scheme}://{host}/{name}.git");
-        let vis_badge = if rstore.visibility == "private" {
-            " <span class=\"badge\">private</span>"
-        } else {
-            ""
-        };
-        rows.push_str(&format!(
-            "<tr><td><a href=\"/{}/\"><strong>{}</strong></a>{vis_badge}\
-             <div class=\"muted\">{}</div></td>\
-             <td class=\"mono mr-clone-cell\"><code>arks clone {}</code></td>\
-             <td class=\"mr-action-cell\"><a class=\"btn\" href=\"/{}/\">Open</a></td></tr>",
-            html_escape(name),
-            html_escape(name),
-            html_escape(desc),
-            html_escape(&clone_url),
-            html_escape(name),
-        ));
+        let is_private = rstore.visibility == "private";
+        visible.push((name.clone(), desc.clone(), clone_url, is_private));
     }
-    if rows.is_empty() {
-        rows.push_str(
-            "<tr><td colspan=\"3\" class=\"muted\">No repositories yet. Create your first repository below.</td></tr>",
-        );
-    }
-    let html = format!(
-        "<!doctype html><html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>arks Multi-Repo Forge</title>\
-         <link rel=\"stylesheet\" href=\"/style.css\"></head><body>\
-         <header class=\"mr-header\">\
-           <div class=\"mr-header-inner\">\
-             <div class=\"mr-brand\">\
-               <a href=\"/\"><strong>arks Multi-Repo Forge</strong></a>\
-               <span class=\"badge badge-green\">{visible_count} repos</span>\
-               <a class=\"muted\" href=\"/search\">Search</a>\
-               <a class=\"muted\" href=\"/healthz\">Health</a>\
-             </div>\
-             <form class=\"mr-search-form\" method=\"get\" action=\"/search\">\
-               <input class=\"input\" type=\"search\" name=\"q\" placeholder=\"Search across repos...\" />\
-               <button class=\"btn\" type=\"submit\">Search</button>\
-             </form>\
-             <div class=\"mr-auth-actions\">\
-               <a class=\"btn\" href=\"/login\">Sign in</a>\
-               <a class=\"btn\" href=\"/register\">Register</a>\
-             </div>\
-           </div>\
-         </header>\
-         <main class=\"mr-main\">\
-           <div class=\"card\"><div class=\"card-header\"><strong>Repositories</strong></div>\
-           <table class=\"tree-table\">{rows}</table></div>\
-           <div class=\"card\"><div class=\"card-header\"><strong>New Repository</strong></div>\
-           <form class=\"card-body mr-new-repo-form\" method=\"post\" action=\"/new-repo\">\
-             <input class=\"input\" type=\"text\" name=\"name\" placeholder=\"Repository name (e.g. backend)\" required />\
-             <input class=\"input mr-new-repo-desc\" type=\"text\" name=\"description\" placeholder=\"Description (optional)\" />\
-             <button class=\"btn btn-primary\" type=\"submit\">Create Repository</button>\
-           </form></div>\
-         </main></body></html>"
-    );
-    HttpResponse {
-        status: 200,
-        content_type: "text/html; charset=utf-8".into(),
-        body: html.into_bytes(),
-        www_authenticate: None,
-        extra_headers: vec![
-            ("Content-Security-Policy".into(), WEB_UI_CSP.into()),
-            ("X-Content-Type-Options".into(), "nosniff".into()),
-        ],
-    }
+    let visible_count = visible.len();
+
+    respond_page(
+        req_ctx,
+        Page {
+            status: 200,
+            title: "arks Multi-Repo Forge",
+            description: "Self-hosted multi-repository Git forge powered by arks serve",
+            shell: ShellKind::MultiRepoRoot {
+                repo_count: Some(visible_count),
+            },
+            main: |out: &mut HtmlBuf| {
+                Card::flush_simple("Repositories", |c: &mut HtmlBuf| {
+                    c.el("table", &[Attr::Class("tree-table")], |t: &mut HtmlBuf| {
+                        if visible.is_empty() {
+                            t.el("tr", &[], |tr: &mut HtmlBuf| {
+                                tr.el(
+                                    "td",
+                                    &[Attr::Colspan("3"), Attr::Class("muted")],
+                                    "No repositories yet. Create your first repository below.",
+                                );
+                            });
+                        } else {
+                            for (name, desc, clone_url, is_private) in &visible {
+                                let href = format!("/{name}/");
+                                let clone_cmd = format!("arks clone {clone_url}");
+                                t.el("tr", &[], |tr: &mut HtmlBuf| {
+                                    tr.el("td", &[], |td: &mut HtmlBuf| {
+                                        td.el("a", &[Attr::Href(&href)], |a: &mut HtmlBuf| {
+                                            a.el("strong", &[], name.as_str());
+                                        });
+                                        if *is_private {
+                                            td.text(" ");
+                                            Badge::new("private", BadgeTone::Neutral).render_to(td);
+                                        }
+                                        td.el("div", &[Attr::Class("muted")], desc.as_str());
+                                    });
+                                    tr.el(
+                                        "td",
+                                        &[Attr::Class("mono mr-clone-cell")],
+                                        |td: &mut HtmlBuf| {
+                                            td.el("code", &[], clone_cmd.as_str());
+                                        },
+                                    );
+                                    tr.el(
+                                        "td",
+                                        &[Attr::Class("mr-action-cell")],
+                                        |td: &mut HtmlBuf| {
+                                            td.el(
+                                                "a",
+                                                &[Attr::Class("btn"), Attr::Href(&href)],
+                                                "Open",
+                                            );
+                                        },
+                                    );
+                                });
+                            }
+                        }
+                    });
+                })
+                .render_to(out);
+
+                Card::flush_simple("New Repository", |c: &mut HtmlBuf| {
+                    Form::post(
+                        req_ctx,
+                        "/new-repo",
+                        "card-body mr-new-repo-form",
+                        |f: &mut HtmlBuf| {
+                            TextInput::text("name", "", "Repository name (e.g. backend)")
+                                .required()
+                                .render_to(f);
+                            TextInput::text("description", "", "Description (optional)")
+                                .with_class("mr-new-repo-desc")
+                                .render_to(f);
+                            f.el(
+                                "button",
+                                &[Attr::Class("btn btn-primary"), Attr::Type("submit")],
+                                "Create Repository",
+                            );
+                        },
+                    )
+                    .render_to(c);
+                })
+                .render_to(out);
+            },
+            extra_css: &[],
+            extra_js: &[],
+        },
+    )
 }
 
 fn ssh_keys_equal(a: &[super::store::SshKeyRecord], b: &[super::store::SshKeyRecord]) -> bool {
@@ -1002,67 +1064,81 @@ pub(crate) fn sync_global_auth_into_repo(root: &Path, git_dir: &Path) {
         .insert(key, stamp);
 }
 
-fn render_root_auth_form(title: &str, action: &str) -> HttpResponse {
-    let totp_input = if action == "/login" {
-        "<input class=\"input\" type=\"text\" name=\"totp\" placeholder=\"2FA TOTP or recovery code (if enabled)\" />"
-    } else {
-        ""
-    };
-    let html = format!(
-        "<!doctype html><html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>{title} — arks</title><link rel=\"stylesheet\" href=\"/style.css\"></head><body>\
-         <main class=\"mr-auth-main\">\
-           <div class=\"card\"><div class=\"card-header\"><strong>{title}</strong></div>\
-           <form class=\"card-body mr-auth-form\" method=\"post\" action=\"{action}\">\
-             <input class=\"input\" type=\"text\" name=\"username\" placeholder=\"Username\" required />\
-             <input class=\"input\" type=\"password\" name=\"password\" placeholder=\"Password\" required />\
-             {totp_input}\
-             <button class=\"btn btn-primary\" type=\"submit\">{title}</button>\
-           </form></div>\
-         </main></body></html>"
-    );
-    HttpResponse {
-        status: 200,
-        content_type: "text/html; charset=utf-8".into(),
-        body: html.into_bytes(),
-        www_authenticate: None,
-        extra_headers: vec![
-            ("Content-Security-Policy".into(), WEB_UI_CSP.into()),
-            ("X-Content-Type-Options".into(), "nosniff".into()),
-        ],
-    }
+fn render_root_auth_form(req_ctx: &RequestCtx<'_>, title: &str, action: &str) -> HttpResponse {
+    let page_title = format!("{title} — arks");
+    respond_page(
+        req_ctx,
+        Page {
+            status: 200,
+            title: &page_title,
+            description: "Global multi-repository authentication",
+            shell: ShellKind::MinimalAuth,
+            main: Card::flush_simple(title, |c: &mut HtmlBuf| {
+                Form::post(
+                    req_ctx,
+                    action,
+                    "card-body mr-auth-form",
+                    |f: &mut HtmlBuf| {
+                        TextInput::text("username", "", "Username")
+                            .required()
+                            .render_to(f);
+                        TextInput::password("password", "Password")
+                            .required()
+                            .render_to(f);
+                        if action == "/login" {
+                            TextInput::text("totp", "", "2FA TOTP or recovery code (if enabled)")
+                                .render_to(f);
+                        }
+                        f.el(
+                            "button",
+                            &[Attr::Class("btn btn-primary"), Attr::Type("submit")],
+                            title,
+                        );
+                    },
+                )
+                .render_to(c);
+            }),
+            extra_css: &[],
+            extra_js: &[],
+        },
+    )
 }
 
-fn render_cross_repo_search(root: &Path, query: &str, req: &HttpRequest) -> HttpResponse {
+fn render_cross_repo_search(root: &Path, query: &str, req_ctx: &RequestCtx<'_>) -> HttpResponse {
     let params = parse_form_urlencoded(query.as_bytes());
     let q = params.get("q").map(|s| s.trim()).unwrap_or("");
     let q_low = q.to_ascii_lowercase();
     let repos = list_repos(root);
-    let mut rows = String::new();
-    let mut hits = 0usize;
+    enum SearchHit {
+        Issue {
+            repo: String,
+            id: u64,
+            title: String,
+        },
+        File {
+            repo: String,
+            branch: String,
+            path: String,
+        },
+    }
+    let mut matches: Vec<SearchHit> = Vec::new();
 
     if !q_low.is_empty() {
         for (repo_name, git_dir, _) in &repos {
             sync_global_auth_into_repo(root, git_dir);
             let store = super::store::ForgeStore::load_shared(git_dir);
-            if !super::auth_api::can_read_repo(&store, req) {
+            if !super::auth_api::can_read_repo(&store, req_ctx.req) {
                 continue;
             }
             for iss in &store.issues {
                 if iss.title.to_ascii_lowercase().contains(&q_low)
                     || iss.body.to_ascii_lowercase().contains(&q_low)
                 {
-                    hits += 1;
-                    rows.push_str(&format!(
-                        "<tr><td><span class=\"badge\">issue</span> \
-                         <a href=\"/{}/issues/{}\"><strong>{} #{} — {}</strong></a></td></tr>",
-                        html_escape(repo_name),
-                        iss.id,
-                        html_escape(repo_name),
-                        iss.id,
-                        html_escape(&iss.title),
-                    ));
+                    matches.push(SearchHit::Issue {
+                        repo: repo_name.clone(),
+                        id: iss.id,
+                        title: iss.title.clone(),
+                    });
                 }
             }
             if let Ok(repo) = Repository::open(git_dir) {
@@ -1071,16 +1147,11 @@ fn render_cross_repo_search(root: &Path, query: &str, req: &HttpRequest) -> Http
                     if let Ok(tree) = arks_repo::commit_tree_map(&repo, &oid) {
                         for (path, _) in tree {
                             if path.to_ascii_lowercase().contains(&q_low) {
-                                hits += 1;
-                                rows.push_str(&format!(
-                                    "<tr><td><span class=\"badge badge-green\">file</span> \
-                                     <a href=\"/{}/blob/{}/{}\"><strong>{}/{}</strong></a></td></tr>",
-                                    html_escape(repo_name),
-                                    html_escape(&default_br),
-                                    html_escape(&path),
-                                    html_escape(repo_name),
-                                    html_escape(&path),
-                                ));
+                                matches.push(SearchHit::File {
+                                    repo: repo_name.clone(),
+                                    branch: default_br.clone(),
+                                    path,
+                                });
                             }
                         }
                     }
@@ -1088,32 +1159,72 @@ fn render_cross_repo_search(root: &Path, query: &str, req: &HttpRequest) -> Http
             }
         }
     }
-    if rows.is_empty() {
-        rows.push_str("<tr><td class=\"muted\">No cross-repository matches found.</td></tr>");
-    }
-    let html = format!(
-        "<!doctype html><html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\">\
-         <title>Global Search — arks</title><link rel=\"stylesheet\" href=\"/style.css\"></head><body>\
-         <main class=\"mr-main\">\
-           <h1>Global Cross-Repo Search <span class=\"badge badge-green\">{hits} hits</span></h1>\
-           <form class=\"mr-search-bar\" method=\"get\" action=\"/search\">\
-             <input class=\"input\" type=\"text\" name=\"q\" value=\"{}\" placeholder=\"Search files &amp; issues across all repos...\" />\
-             <button class=\"btn btn-primary\" type=\"submit\">Search</button>\
-           </form>\
-           <div class=\"card\"><table class=\"tree-table\">{rows}</table></div>\
-         </main></body></html>",
-        html_escape(q),
-    );
-    HttpResponse {
-        status: 200,
-        content_type: "text/html; charset=utf-8".into(),
-        body: html.into_bytes(),
-        www_authenticate: None,
-        extra_headers: vec![
-            ("Content-Security-Policy".into(), WEB_UI_CSP.into()),
-            ("X-Content-Type-Options".into(), "nosniff".into()),
-        ],
-    }
+    let hits_label = format!("{} hits", matches.len());
+    respond_page(
+        req_ctx,
+        Page {
+            status: 200,
+            title: "Global Search — arks",
+            description: "Cross-repository file and issue search",
+            shell: ShellKind::MultiRepoRoot { repo_count: None },
+            main: |out: &mut HtmlBuf| {
+                out.el("h1", &[], |h: &mut HtmlBuf| {
+                    h.text("Global Cross-Repo Search ");
+                    Badge::new(&hits_label, BadgeTone::Green).render_to(h);
+                });
+                Form::get("/search", "mr-search-bar", |f: &mut HtmlBuf| {
+                    TextInput::text("q", q, "Search files & issues across all repos...")
+                        .render_to(f);
+                    f.el(
+                        "button",
+                        &[Attr::Class("btn btn-primary"), Attr::Type("submit")],
+                        "Search",
+                    );
+                })
+                .render_to(out);
+                out.el("div", &[Attr::Class("card")], |c: &mut HtmlBuf| {
+                    c.el("table", &[Attr::Class("tree-table")], |t: &mut HtmlBuf| {
+                        if matches.is_empty() {
+                            t.el("tr", &[], |tr: &mut HtmlBuf| {
+                                tr.el(
+                                    "td",
+                                    &[Attr::Class("muted")],
+                                    "No cross-repository matches found.",
+                                );
+                            });
+                        } else {
+                            for hit in &matches {
+                                t.el("tr", &[], |tr: &mut HtmlBuf| {
+                                    tr.el("td", &[], |td: &mut HtmlBuf| match hit {
+                                        SearchHit::Issue { repo, id, title } => {
+                                            Badge::new("issue", BadgeTone::Neutral).render_to(td);
+                                            td.text(" ");
+                                            let href = format!("/{repo}/issues/{id}");
+                                            let label = format!("{repo} #{id} — {title}");
+                                            td.el("a", &[Attr::Href(&href)], |a: &mut HtmlBuf| {
+                                                a.el("strong", &[], label.as_str());
+                                            });
+                                        }
+                                        SearchHit::File { repo, branch, path } => {
+                                            Badge::new("file", BadgeTone::Green).render_to(td);
+                                            td.text(" ");
+                                            let href = format!("/{repo}/blob/{branch}/{path}");
+                                            let label = format!("{repo}/{path}");
+                                            td.el("a", &[Attr::Href(&href)], |a: &mut HtmlBuf| {
+                                                a.el("strong", &[], label.as_str());
+                                            });
+                                        }
+                                    });
+                                });
+                            }
+                        }
+                    });
+                });
+            },
+            extra_css: &[],
+            extra_js: &[],
+        },
+    )
 }
 
 #[cfg(test)]

@@ -67,6 +67,22 @@ pub const CORE_ASSETS: &[EmbeddedAsset] = &[
     },
 ];
 
+/// `v2.0` Kinetic Graph embedded assets registered alongside [`CORE_ASSETS`].
+pub const V2_EXTENSION_ASSETS: &[EmbeddedAsset] = &[
+    EmbeddedAsset {
+        path: "/assets/kinetic_graph.js",
+        content_type: "application/javascript; charset=utf-8",
+        bytes: crate::web_ui::kinetic_ui::KINETIC_GRAPH_JS,
+        immutable: false,
+    },
+    EmbeddedAsset {
+        path: "/assets/kinetic_graph.css",
+        content_type: "text/css; charset=utf-8",
+        bytes: crate::web_ui::kinetic_ui::KINETIC_GRAPH_CSS,
+        immutable: false,
+    },
+];
+
 /// Extensible asset registry allowing `v2.0` (e.g. Kinetic Graph assets) to mount
 /// additional embedded assets without modifying [`CORE_ASSETS`].
 #[derive(Debug, Clone, Default)]
@@ -88,6 +104,7 @@ impl AssetRegistry {
         self.extra
             .iter()
             .chain(CORE_ASSETS.iter())
+            .chain(V2_EXTENSION_ASSETS.iter())
             .find(|a| a.path == path)
     }
 
@@ -106,12 +123,15 @@ pub const fn core_assets() -> &'static [EmbeddedAsset] {
     CORE_ASSETS
 }
 
-/// Serve a core embedded asset directly (usable in both single-repo and empty multi-repo roots).
+/// Serve a core or `v2.0` embedded asset directly (usable in both single-repo and empty multi-repo roots).
 pub fn serve_core_asset(req: &HttpRequest) -> Option<HttpResponse> {
     if req.method != "GET" {
         return None;
     }
-    let asset = CORE_ASSETS.iter().find(|a| a.path == req.path.as_str())?;
+    let asset = CORE_ASSETS
+        .iter()
+        .chain(V2_EXTENSION_ASSETS.iter())
+        .find(|a| a.path == req.path.as_str())?;
     Some(build_asset_response(asset, req))
 }
 
