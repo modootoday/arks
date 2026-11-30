@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-Target release: **`2.0.0`** (prepared on `v2.0`; promotion to `main` and tagging remain owner-gated).
+Ongoing R&D track on `v2.0` (not scheduled for release until Kinetic engine completeness and integrity verification completes; promotion to `main` and tagging remain owner-gated).
 
 ### Added
 

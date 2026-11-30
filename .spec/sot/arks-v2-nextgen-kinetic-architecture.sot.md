@@ -3,7 +3,7 @@ id: sot:root/arks-v2-nextgen-kinetic-architecture
 title: arks v2.0 Next-Generation Kinetic Architecture (Design SoT)
 status: active
 created: 2026-11-29T15:30:00Z
-updated: 2026-11-30T04:40:00Z
+updated: 2026-11-30T14:30:00Z
 tags: [sot, v2, kinetic, verified, clean-room, dual-plane, algebraic-conflicts, mvcc, journal, revset, vfs, stacked-pr, commit-fabric, multi-agent, zero-coercion, interop]
 verify: manual
 rel:
@@ -17,6 +17,7 @@ rel:
     - sot:root/cli-surface
     - sot:root/arks-cli-personality-factory
     - sot:root/arks-repository-layout-and-history-preservation
+    - sot:root/arks-v2-kinetic-completeness-and-integrity-verification
     - sot:root/lease-concurrency-intent
     - sot:root/arks-lease
     - sot:root/arks-self-host-server
@@ -35,9 +36,9 @@ rel:
 
 # `arks v2.0` Next-Generation Kinetic Architecture
 
-Version **0.3.1** (SoT document revision — **not** a Cargo or product release tag).
+Version **0.4.0** (SoT document revision — **not** a Cargo or product release tag).
 
-**Honesty class: VERIFIED ON `v2.0` BRANCH (DOCKER CLEAN-ROOM `G40–G49` PASS); `main` FROZEN ON `v1.x` GA PENDING LEVEL A2 PROMOTION.** All 7 Kinetic pillars (`K-Store`, `K-Merge`, `K-Journal + Lease v2`, `K-Scale`, `K-Flow`, `K-Forge`, `K-Agent`) are implemented in clean-room Room B on dedicated branch `v2.0` and evidenced by Docker clean-room receipts (`arks-verify-m1:0.1.0`, `git version 2.39.5`) for every gate `G40–G49` in §13. Promoting `v2.0` into `main`, tagging `v2.0.0`, and publishing external registry artifacts remain strictly Level A2 (Owner-Only). Container runners lack `/dev/fuse` kernel mount capability (`dev_fuse_kernel_mount_available: false`); FUSE v7 frame dispatch and `VirtualTreeFs` projection are verified in clean-room, and OS-API kernel mount ships opt-in via `--features vfs` (`OD-3`).
+**Honesty class: ONGOING R&D ON `v2.0` BRANCH (`G40–G54` FUNCTIONAL/INTEROP CLEAN-ROOM PASS; ENGINE COMPLETENESS & INTEGRITY VERIFICATION `G55–G60` IN PROGRESS); `main` FROZEN ON `v1.x` GA.** All 7 Kinetic pillars (`K-Store`, `K-Merge`, `K-Journal + Lease v2`, `K-Scale`, `K-Flow`, `K-Forge`, `K-Agent`) and Zero-Coercion cross-mode interop are implemented in clean-room Room B on dedicated branch `v2.0` and evidenced by Docker clean-room receipts (`arks-verify-m1:0.1.0`, `git version 2.39.5`) for gates `G40–G54` in §13–§14. Per owner directive, `v2.0` remains an active R&D line and MUST NOT be released until exhaustive Kinetic engine completeness and integrity verification (`G55–G60`, governed by [[sot:root/arks-v2-kinetic-completeness-and-integrity-verification]]) passes cleanly and receives explicit Level A2 owner approval. Container runners lack `/dev/fuse` kernel mount capability (`dev_fuse_kernel_mount_available: false`); FUSE v7 frame dispatch and `VirtualTreeFs` projection are verified in clean-room, and OS-API kernel mount ships opt-in via `--features vfs` (`OD-3`).
 
 Grounded in [[research:root/20261129153000]] and [[adr:root/20261129153000]]. Preserves all `v1.x` invariants: single binary `arks`, `Apache-2.0 OR MIT`, zero `git`/`gh` product spawns, zero `gix`, zero CELIR, and 100% pure `.git` interoperability.
 
@@ -461,6 +462,12 @@ When security-regulated environments that mandate stock `git` coexist with exter
 | **G52** | `M-3` Plain Stock Git Remotes (`git-http-backend` / OpenSSH / GitHub-GitLab shapes) | `clone --profile` over HTTP/SSH; `push --mirror` zero `refs/arks/*` leak; `push --onto` probe/fallback; real-shaped GitHub/GitLab `stack submit/sync/status` (incl. `<!-- arks:meta -->`), `sl --live`, and fresh `git clone` + `arks history sync` round-trip reconstruction | `.spec/evidence/20261130110343-v200-g50-g54-zero-coercion-interop/receipt.json` · `report.md` | **PASS** |
 | **G53** | `M-4` Mixed-Team Round-Trip (Stock `git` A ↔ Kinetic B) | Stacked PR submit → A squash-merge & review commit → B `stack sync` (`Arks-Change-Id` + `refs/notes/arks/meta` + patch-ID) without losing A's commit; A merge/signed/submodule/tag/delete → B Kinetic pull/ops; `arks.history.trailer=never` regulated-repo workflow | `.spec/evidence/20261130110343-v200-g50-g54-zero-coercion-interop/receipt.json` · `report.md` | **PASS** |
 | **G54** | `M-5` Lossless Round-Trip (`Git → Kinetic → Git → Kinetic`) | `git init` → `arks kinetic enable` (`.git/arks/kinetic/`, `refs/arks/keep/`) → stacks/workspaces/conflict resolve → `arks kinetic disable --branch ... --purge` → pure stock `git 2.39.5` `status`/`log`/`fsck --full --strict`/`gc --prune=now`/`push --mirror`/commits (0 internal refs, 0 sidecars, 0 lost commits) → re-`enable` lossless re-import | `.spec/evidence/20261130110343-v200-g50-g54-zero-coercion-interop/receipt.json` · `report.md` | **PASS** |
+
+---
+
+## 15. Ongoing R&D Completeness & Integrity Verification (`G55–G60`)
+
+Passing `G40–G54` verifies functional integration and bidirectional Git interoperability, not exhaustive engine completeness or adversarial storage/algebraic integrity. Ongoing R&D verification on `v2.0` (`G55` crash durability & pin/epoch-safe GC, `G56` `DirstateV2` racy-git & special entries, `G57` `K-Merge` rename/copy & 10k algebraic property fuzzing, `G58` `K-DAG` & `arks-revset` differential fuzzing & 100k scale, `G59` full POSIX FUSE v7 & dynamic OS watchers, `G60` long-horizon mixed state-machine chaos oracle + Docker clean-room receipts) is governed by [[sot:root/arks-v2-kinetic-completeness-and-integrity-verification]] and [[plan:root/20261130143000]]. `v2.0` MUST NOT be released until `G55–G60` pass cleanly and receive explicit Level A2 owner approval.
 
 
 
