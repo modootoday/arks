@@ -51,6 +51,9 @@ pub use store::{
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::serve::PageHandler;
+use crate::web::core::ctx::{HtmxInfo, MountPrefix, SessionCtx, UiCtx};
+use crate::web::core::html::{Render, SanitizedHtml};
+use crate::web::ui::shell::{Page, RepoHeaderView, RepoTab, ShellKind, respond_page};
 use arks_object::{Commit, ObjectKind};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
@@ -61,12 +64,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const WEB_UI_CSP: &str = "default-src 'self'; script-src 'self'";
-pub(crate) const STYLESHEET: &str = include_str!("../web_ui.css");
-const HTMX_JS: &str = include_str!("../assets/htmx.min.js");
-const DIFF2HTML_JS: &str = include_str!("../assets/diff2html.min.js");
-const DIFF2HTML_CSS: &str = include_str!("../assets/diff2html.min.css");
-const APP_JS: &str = include_str!("../assets/app.js");
-pub(crate) const FAVICON_SVG: &str = include_str!("../assets/favicon.svg");
 
 pub(crate) const ICON_DIR: &str = "<svg class=\"icon icon-dir\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M1.75 1A1.75 1.75 0 0 0 0 2.75v10.5C0 14.216.784 15 1.75 15h12.5A1.75 1.75 0 0 0 16 13.25v-8.5A1.75 1.75 0 0 0 14.25 3H7.5a.25.25 0 0 1-.2-.1l-.9-1.2C6.07 1.26 5.55 1 5 1H1.75Z\"/></svg>";
 pub(crate) const ICON_FILE: &str = "<svg class=\"icon icon-file\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M2 1.75C2 .784 2.784 0 3.75 0h6.586c.464 0 .909.184 1.237.513l2.914 2.914c.329.328.513.773.513 1.237v9.586A1.75 1.75 0 0 1 13.25 16h-9.5A1.75 1.75 0 0 1 2 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h9.5a.25.25 0 0 0 .25-.25V6h-2.75A1.75 1.75 0 0 1 9 4.25V1.5Zm6.75.062V4.25c0 .138.112.25.25.25h2.688l-.011-.013-2.914-2.914-.013-.011Z\"/></svg>";
@@ -92,14 +89,72 @@ pub(crate) struct RepoContext {
     pub tags: Vec<(String, Oid)>,
     pub clone_url: String,
     pub has_lfs: bool,
+    pub mount: MountPrefix,
+    pub session: Option<SessionCtx>,
+    pub htmx: HtmxInfo,
+    pub store: Option<Arc<store::ForgeStore>>,
+}
+
+impl UiCtx for RepoContext {
+    fn mount(&self) -> &MountPrefix {
+        &self.mount
+    }
+
+    fn htmx(&self) -> &HtmxInfo {
+        &self.htmx
+    }
+
+    fn session(&self) -> Option<&SessionCtx> {
+        self.session.as_ref()
+    }
 }
 
 impl RepoContext {
+    #[allow(dead_code)]
     fn from_repo(repo: &Repository, host: Option<&str>) -> Self {
         Self::from_repo_with_scheme(repo, host, false)
     }
 
     fn from_repo_with_scheme(repo: &Repository, host: Option<&str>, is_https: bool) -> Self {
+        Self::build(
+            repo,
+            host,
+            is_https,
+            MountPrefix::root(),
+            None,
+            HtmxInfo::default(),
+            None,
+        )
+    }
+
+    fn from_request(
+        repo: &Repository,
+        req: &HttpRequest,
+        mount: MountPrefix,
+        store: Arc<store::ForgeStore>,
+    ) -> Self {
+        let session = auth_api::resolve_session_ctx(&store, req);
+        let htmx = HtmxInfo::from_request(req);
+        Self::build(
+            repo,
+            req.host.as_deref(),
+            req.is_https(),
+            mount,
+            session,
+            htmx,
+            Some(store),
+        )
+    }
+
+    fn build(
+        repo: &Repository,
+        host: Option<&str>,
+        is_https: bool,
+        mount: MountPrefix,
+        session: Option<SessionCtx>,
+        htmx: HtmxInfo,
+        store: Option<Arc<store::ForgeStore>>,
+    ) -> Self {
         let common = repo.common_dir();
         let name = common
             .file_name()
@@ -136,7 +191,11 @@ impl RepoContext {
             }
         }
         let scheme = if is_https { "https" } else { "http" };
-        let clone_url = format!("{scheme}://{}/", host.unwrap_or("127.0.0.1:8080"));
+        let clone_url = format!(
+            "{scheme}://{}{}",
+            host.unwrap_or("127.0.0.1:8080"),
+            mount.path("/")
+        );
         let has_lfs = common.join("lfs").join("objects").is_dir();
 
         Self {
@@ -147,7 +206,21 @@ impl RepoContext {
             tags,
             clone_url,
             has_lfs,
+            mount,
+            session,
+            htmx,
+            store,
         }
+    }
+
+    pub(crate) fn redirect(&self, rel: &str) -> HttpResponse {
+        redirect_see_other(&self.mount.path(rel))
+    }
+
+    pub(crate) fn forge_store(&self, git_dir: &std::path::Path) -> Arc<store::ForgeStore> {
+        self.store
+            .clone()
+            .unwrap_or_else(|| store::ForgeStore::load_shared(git_dir))
     }
 }
 
@@ -180,6 +253,32 @@ pub(crate) fn render_partial(status: u16, fragment: &str) -> HttpResponse {
     }
 }
 
+/// Render a typed [`Render`] main view inside the unified strict-CSP [`Page`] shell.
+pub(crate) fn render_view<M: Render>(
+    status: u16,
+    ctx: &RepoContext,
+    tab: ActiveTab,
+    title: &str,
+    main: M,
+) -> HttpResponse {
+    respond_page(
+        ctx,
+        Page {
+            status,
+            title,
+            description: &ctx.description,
+            shell: ShellKind::Repo {
+                header: RepoHeaderView::from_legacy(ctx),
+                tab: RepoTab::from_legacy(tab),
+                extra_tabs: &[],
+            },
+            main,
+            extra_css: &[],
+            extra_js: &[],
+        },
+    )
+}
+
 pub(crate) fn render_page(
     status: u16,
     ctx: &RepoContext,
@@ -187,129 +286,13 @@ pub(crate) fn render_page(
     title: &str,
     main_html: &str,
 ) -> HttpResponse {
-    let cls = |t: ActiveTab| if t == tab { "tab active" } else { "tab" };
-    let open_prs = ctx
-        .branches
-        .iter()
-        .filter(|(b, _)| b != &ctx.default_branch)
-        .count();
-    let arks_clone = format!("arks clone {}", ctx.clone_url);
-    let git_clone = format!("git clone {}", ctx.clone_url);
-    let title_esc = html_escape(title);
-    let desc_esc = html_escape(&ctx.description);
-
-    let doc = format!(
-        "<!doctype html>\n<html lang=\"en\" data-theme=\"dark\">\n<head>\n<meta charset=\"utf-8\">\n\
-         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
-         <title>{title_esc}</title>\n\
-         <meta property=\"og:title\" content=\"{title_esc}\">\n\
-         <meta property=\"og:description\" content=\"{desc_esc}\">\n\
-         <meta name=\"arks-mount\" content=\"\">\n\
-         <link rel=\"alternate\" type=\"application/atom+xml\" title=\"Commits\" href=\"/commits.atom\">\n\
-         <link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n\
-         <link rel=\"stylesheet\" href=\"/assets/diff2html.min.css\">\n\
-         <link rel=\"stylesheet\" href=\"/style.css\">\n\
-         <script src=\"/assets/htmx.min.js\" defer></script>\n\
-         <script src=\"/assets/diff2html.min.js\" defer></script>\n\
-         <script src=\"/assets/app.js\" defer></script>\n\
-         </head>\n<body hx-boost=\"true\">\n\
-         <header class=\"topbar\"><div class=\"topbar-inner\">\n\
-         <div class=\"repo-head\">\n\
-           <div class=\"repo-title\"><img src=\"/favicon.svg\" width=\"26\" height=\"26\" alt=\"arks\">\
-           <a href=\"/\">{}</a><span class=\"badge\">arks serve</span>\
-           <span class=\"badge badge-green\">HTMX v2</span></div>\n\
-           <div class=\"head-actions\">\n\
-             <button type=\"button\" class=\"btn\" data-action=\"open-cmd\">Search / ⌘K</button>\n\
-             <a class=\"btn\" href=\"/notifications\">Notifications</a>\n\
-             <a class=\"btn\" href=\"/releases\">Releases</a>\n\
-             <a class=\"btn\" href=\"/login\">Sign in</a>\n\
-             <details class=\"popover\">\n\
-               <summary class=\"btn btn-primary\">&lt;&gt; Code ▾</summary>\n\
-               <div class=\"popover-panel right\">\n\
-                 <div class=\"popover-head\">Clone repository</div>\n\
-                 <div class=\"u-stack u-gap-2 u-pad-sm\">\n\
-                   <div class=\"btn-group\">\n\
-                     <button type=\"button\" class=\"btn active\" data-clone-cmd=\"{}\">arks</button>\n\
-                     <button type=\"button\" class=\"btn\" data-clone-cmd=\"{}\">git</button>\n\
-                   </div>\n\
-                   <div class=\"u-flex u-gap-1 u-items-center\">\n\
-                     <code id=\"clone-cmd-text\" class=\"input u-grow u-truncate\">{}</code>\n\
-                     <button type=\"button\" class=\"btn\" data-copy-target=\"clone-cmd-text\">Copy</button>\n\
-                   </div>\n\
-                 </div>\n\
-               </div>\n\
-             </details>\n\
-             <button type=\"button\" class=\"btn\" data-action=\"toggle-theme\">Theme</button>\n\
-           </div>\n\
-         </div>\n\
-         <nav class=\"tabs\">\n\
-           <a class=\"{}\" href=\"/\">Code</a>\n\
-           <a class=\"{}\" href=\"/issues\">Issues</a>\n\
-           <a class=\"{}\" href=\"/pulls\">Pull Requests <span class=\"counter\">{}</span></a>\n\
-           <a class=\"{}\" href=\"/actions\">Actions</a>\n\
-           <a class=\"{}\" href=\"/projects\">Projects</a>\n\
-           <a class=\"{}\" href=\"/wiki\">Wiki</a>\n\
-           <a class=\"{}\" href=\"/security\">Security</a>\n\
-           <a class=\"{}\" href=\"/insights\">Insights</a>\n\
-           <a class=\"{}\" href=\"/settings\">Settings</a>\n\
-         </nav>\n\
-         </div></header>\n\
-         <main>\n{main_html}\n</main>\n\
-         <div id=\"cmd-modal\" class=\"cmd-backdrop\">\n\
-           <div class=\"cmd-dialog\">\n\
-             <div class=\"popover-head u-flex u-between u-items-center\">\n\
-               <span>Quick Jump (⌘K)</span>\n\
-               <button type=\"button\" class=\"btn\" data-action=\"close-cmd\">ESC</button>\n\
-             </div>\n\
-             <a class=\"cmd-item\" href=\"/\"><span>Code &amp; File Tree</span><span class=\"muted\">/</span></a>\n\
-             <a class=\"cmd-item\" href=\"/commits/{}\"><span>Commits History</span><span class=\"muted\">/commits</span></a>\n\
-             <a class=\"cmd-item\" href=\"/branches\"><span>Branches</span><span class=\"muted\">{}</span></a>\n\
-             <a class=\"cmd-item\" href=\"/tags\"><span>Tags</span><span class=\"muted\">{}</span></a>\n\
-             <a class=\"cmd-item\" href=\"/releases\"><span>Releases &amp; Assets</span><span class=\"muted\">/releases</span></a>\n\
-             <a class=\"cmd-item\" href=\"/pulls/new\"><span>New Pull Request</span><span class=\"muted\">/pulls/new</span></a>\n\
-             <a class=\"cmd-item\" href=\"/notifications\"><span>Notifications (@mentions)</span><span class=\"muted\">/notifications</span></a>\n\
-             <a class=\"cmd-item\" href=\"/compare\"><span>Compare Branches</span><span class=\"muted\">/compare</span></a>\n\
-             <a class=\"cmd-item\" href=\"/actions\"><span>Actions &amp; Workflows</span><span class=\"muted\">/actions</span></a>\n\
-             <a class=\"cmd-item\" href=\"/security\"><span>Security &amp; Signatures</span><span class=\"muted\">/security</span></a>\n\
-             <a class=\"cmd-item\" href=\"/insights\"><span>Insights &amp; Contributors</span><span class=\"muted\">/insights</span></a>\n\
-             <a class=\"cmd-item\" href=\"/settings\"><span>Repository Settings</span><span class=\"muted\">/settings</span></a>\n\
-             <a class=\"cmd-item\" href=\"/settings/webhooks\"><span>Webhooks (HMAC-SHA256)</span><span class=\"muted\">/settings/webhooks</span></a>\n\
-             <a class=\"cmd-item\" href=\"/settings/branches\"><span>Branch Protection Rules</span><span class=\"muted\">/settings/branches</span></a>\n\
-             <a class=\"cmd-item\" href=\"/settings/keys\"><span>SSH Keys</span><span class=\"muted\">/settings/keys</span></a>\n\
-             <a class=\"cmd-item\" href=\"/settings/tokens\"><span>Personal Access Tokens</span><span class=\"muted\">/settings/tokens</span></a>\n\
-           </div>\n\
-         </div>\n\
-         </body>\n</html>\n",
-        html_escape(&ctx.name),
-        html_escape(&arks_clone),
-        html_escape(&git_clone),
-        html_escape(&arks_clone),
-        cls(ActiveTab::Code),
-        cls(ActiveTab::Issues),
-        cls(ActiveTab::Pulls),
-        open_prs,
-        cls(ActiveTab::Actions),
-        cls(ActiveTab::Projects),
-        cls(ActiveTab::Wiki),
-        cls(ActiveTab::Security),
-        cls(ActiveTab::Insights),
-        cls(ActiveTab::Settings),
-        html_escape(&ctx.default_branch),
-        ctx.branches.len(),
-        ctx.tags.len(),
-    );
-    HttpResponse {
+    render_view(
         status,
-        content_type: "text/html; charset=utf-8".into(),
-        body: doc.into_bytes(),
-        www_authenticate: None,
-        extra_headers: vec![
-            ("Content-Security-Policy".into(), WEB_UI_CSP.into()),
-            ("X-Content-Type-Options".into(), "nosniff".into()),
-            ("X-Frame-Options".into(), "DENY".into()),
-            ("Referrer-Policy".into(), "same-origin".into()),
-        ],
-    }
+        ctx,
+        tab,
+        title,
+        SanitizedHtml::from_audited(main_html.to_string()),
+    )
 }
 
 pub(crate) fn redirect_see_other(location: &str) -> HttpResponse {
@@ -322,27 +305,6 @@ pub(crate) fn redirect_see_other(location: &str) -> HttpResponse {
             ("Location".into(), location.into()),
             ("Content-Security-Policy".into(), WEB_UI_CSP.into()),
             ("X-Content-Type-Options".into(), "nosniff".into()),
-        ],
-    }
-}
-
-fn static_asset(content_type: &str, body: &[u8], immutable: bool) -> HttpResponse {
-    HttpResponse {
-        status: 200,
-        content_type: content_type.into(),
-        body: body.to_vec(),
-        www_authenticate: None,
-        extra_headers: vec![
-            ("X-Content-Type-Options".into(), "nosniff".into()),
-            (
-                "Cache-Control".into(),
-                if immutable {
-                    "public, max-age=31536000, immutable"
-                } else {
-                    "public, max-age=86400"
-                }
-                .into(),
-            ),
         ],
     }
 }
@@ -379,7 +341,18 @@ pub fn handle_web_ui_with_actions(
     req: &HttpRequest,
     allow_local_actions: bool,
 ) -> Option<HttpResponse> {
-    let resp = handle_web_ui_inner(git_dir, req, allow_local_actions)?;
+    handle_web_ui_with_mount(git_dir, req, allow_local_actions, MountPrefix::root())
+}
+
+/// Route browser `GET`/`POST` requests with an explicit URL [`MountPrefix`]
+/// (used by multi-repo hosting so views render mount-aware URLs at 1st pass).
+pub(crate) fn handle_web_ui_with_mount(
+    git_dir: &std::path::Path,
+    req: &HttpRequest,
+    allow_local_actions: bool,
+    mount: MountPrefix,
+) -> Option<HttpResponse> {
+    let resp = handle_web_ui_inner(git_dir, req, allow_local_actions, mount)?;
     if resp.content_type.starts_with("text/html") {
         let store = store::ForgeStore::load_shared(git_dir);
         if let Some((user, csrf)) = auth_api::resolve_session_with_csrf(&store, req) {
@@ -407,16 +380,18 @@ pub(crate) fn decorate_html_for_session(
         );
         html = html.replacen(sign_in_btn, &signed_in, 1);
     }
-    if let Some(head_end) = html.find("</head>") {
-        let meta = format!(
-            "<meta name=\"arks-csrf\" content=\"{}\">",
-            html_escape(csrf_token)
-        );
-        let mut with_meta = String::with_capacity(html.len() + meta.len());
-        with_meta.push_str(&html[..head_end]);
-        with_meta.push_str(&meta);
-        with_meta.push_str(&html[head_end..]);
-        html = with_meta;
+    if !html.contains("name=\"arks-csrf\"") {
+        if let Some(head_end) = html.find("</head>") {
+            let meta = format!(
+                "<meta name=\"arks-csrf\" content=\"{}\">",
+                html_escape(csrf_token)
+            );
+            let mut with_meta = String::with_capacity(html.len() + meta.len());
+            with_meta.push_str(&html[..head_end]);
+            with_meta.push_str(&meta);
+            with_meta.push_str(&html[head_end..]);
+            html = with_meta;
+        }
     }
     let out = kinetic_ui::inject_csrf_into_post_forms(&html, csrf_token);
     resp.body = out.into_bytes();
@@ -427,6 +402,7 @@ fn handle_web_ui_inner(
     git_dir: &std::path::Path,
     req: &HttpRequest,
     allow_local_actions: bool,
+    mount: MountPrefix,
 ) -> Option<HttpResponse> {
     if !matches!(req.method.as_str(), "GET" | "POST" | "PATCH" | "DELETE") {
         return None;
@@ -442,68 +418,15 @@ fn handle_web_ui_inner(
     {
         return None;
     }
-    if req.method == "GET" {
-        match path {
-            "/style.css" => {
-                return Some(static_asset(
-                    "text/css; charset=utf-8",
-                    STYLESHEET.as_bytes(),
-                    false,
-                ));
-            }
-            "/assets/htmx.min.js" => {
-                return Some(static_asset(
-                    "application/javascript; charset=utf-8",
-                    HTMX_JS.as_bytes(),
-                    true,
-                ));
-            }
-            "/assets/diff2html.min.js" => {
-                return Some(static_asset(
-                    "application/javascript; charset=utf-8",
-                    DIFF2HTML_JS.as_bytes(),
-                    true,
-                ));
-            }
-            "/assets/diff2html.min.css" => {
-                return Some(static_asset(
-                    "text/css; charset=utf-8",
-                    DIFF2HTML_CSS.as_bytes(),
-                    true,
-                ));
-            }
-            "/assets/app.js" => {
-                return Some(static_asset(
-                    "application/javascript; charset=utf-8",
-                    APP_JS.as_bytes(),
-                    false,
-                ));
-            }
-            "/assets/kinetic_graph.js" => {
-                return Some(static_asset(
-                    "application/javascript; charset=utf-8",
-                    kinetic_ui::KINETIC_GRAPH_JS,
-                    false,
-                ));
-            }
-            "/assets/kinetic_graph.css" => {
-                return Some(static_asset(
-                    "text/css; charset=utf-8",
-                    kinetic_ui::KINETIC_GRAPH_CSS,
-                    false,
-                ));
-            }
-            "/favicon.svg" => {
-                return Some(static_asset("image/svg+xml", FAVICON_SVG.as_bytes(), false));
-            }
-            _ => {}
-        }
+    if let Some(asset_resp) = crate::web::core::assets::serve_core_asset(req) {
+        return Some(asset_resp);
     }
 
     let Ok(mut repo) = Repository::open(git_dir) else {
         return Some(render_partial(500, "Repository unavailable\n"));
     };
-    let ctx = RepoContext::from_repo_with_scheme(&repo, req.host.as_deref(), req.is_https());
+    let shared_store = store::ForgeStore::load_shared(repo.common_dir());
+    let ctx = RepoContext::from_request(&repo, req, mount, shared_store);
     let query = req.query.as_str();
 
     // Kinetic v2.0 K-Forge JSON API (`/api/v1/kinetic/*`, `/api/v1/repos/{o}/{r}/kinetic/*`).
