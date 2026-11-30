@@ -57,7 +57,9 @@ pub use cow_ws::{
     spawn_in_memory_workspace,
 };
 pub use dag::{DagNode, DagSegmentHeader, KineticDag, PathBloom};
-pub use dirstate_v2::{DirMerkleNode, DirstateScanReport, DirstateV2, FileStatRecord};
+pub use dirstate_v2::{
+    DirMerkleNode, DirstateEntryKind, DirstateScanReport, DirstateV2, FileStatRecord,
+};
 pub use envelope::{
     ActorKind, CHANGE_ID_TRAILER_KEY, ChangeUid, KineticEnvelope, MutationCause, MutationEdge,
     ProvenanceHeader, Visibility, extract_change_id_trailer, upsert_change_id_trailer,

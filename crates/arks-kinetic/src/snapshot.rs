@@ -21,7 +21,8 @@ use arks_store::ObjectStore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::ops::Bound;
+use std::path::{Component, Path, PathBuf};
 
 /// Default Size Fence threshold: 10 MiB.
 pub const DEFAULT_MAX_AUTO_TRACK_BYTES: u64 = 10 * 1024 * 1024;
@@ -133,7 +134,14 @@ pub fn detect_secret(rel_path: &str, content: &[u8]) -> Option<String> {
 
     // 2. High-precision content signatures (inspect first 64 KiB for speed).
     let sample = &content[..content.len().min(65_536)];
-    if let Ok(text) = std::str::from_utf8(sample) {
+    let text_opt = match std::str::from_utf8(sample) {
+        Ok(s) => Some(s),
+        Err(err) if err.error_len().is_none() => {
+            std::str::from_utf8(&sample[..err.valid_up_to()]).ok()
+        }
+        Err(_) => None,
+    };
+    if let Some(text) = text_opt {
         if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
             return Some("pem-private-key-header".into());
         }
@@ -223,35 +231,24 @@ pub fn snapshot_working_copy(
     let mut oversized_skipped = Vec::new();
     let mut secret_findings = Vec::new();
 
-    walk_work_tree(
-        repo,
-        format,
-        work_tree,
-        work_tree,
-        &mut ignore_rules,
-        &prev_files,
-        policy,
-        &mut new_flat,
-        &mut oversized_skipped,
-        &mut secret_findings,
-    )?;
+    {
+        let mut walk_ctx = WalkCtx {
+            repo,
+            format,
+            oid_kind,
+            root: work_tree,
+            prev_files: &prev_files,
+            policy,
+            out: &mut new_flat,
+            oversized: &mut oversized_skipped,
+            secrets: &mut secret_findings,
+        };
+        walk_work_tree(&mut walk_ctx, work_tree, &mut ignore_rules, false)?;
+    }
 
     // Preserve out-of-cone sparse-checkout entries (`CE_SKIP_WORKTREE = 0x4000`) from the base
-    // tree so Kinetic snapshots in sparse clones/worktrees never silently delete excluded files.
-    const CE_SKIP_WORKTREE: u16 = 0x4000;
-    if let Ok(index) = arks_index::Index::read_path(&repo.index_path(), oid_kind) {
-        for entry in &index.entries {
-            if entry
-                .flags_extended
-                .is_some_and(|f| (f & CE_SKIP_WORKTREE) != 0)
-                && !new_flat.contains_key(&entry.path)
-            {
-                if let Some((mode, oid)) = prev_files.get(&entry.path) {
-                    new_flat.insert(entry.path.clone(), (*mode, *oid));
-                }
-            }
-        }
-    }
+    // tree without introducing file/directory path collisions against working-tree transitions.
+    preserve_sparse_skip_worktree(repo, oid_kind, &prev_files, &mut new_flat);
 
     let new_tree_oid = write_flat_tree(repo, format, &new_flat)?;
 
@@ -446,6 +443,74 @@ pub fn snapshot_working_copy(
     })
 }
 
+fn preserve_sparse_skip_worktree(
+    repo: &Repository,
+    oid_kind: OidKind,
+    prev_files: &BTreeMap<String, (TreeMode, Oid)>,
+    new_flat: &mut BTreeMap<String, (TreeMode, Oid)>,
+) {
+    const CE_SKIP_WORKTREE: u16 = 0x4000;
+    let Ok(index) = arks_index::Index::read_path(&repo.index_path(), oid_kind) else {
+        return;
+    };
+    for entry in &index.entries {
+        if entry.stage() != 0
+            || !entry
+                .flags_extended
+                .is_some_and(|f| (f & CE_SKIP_WORKTREE) != 0)
+        {
+            continue;
+        }
+        if entry.path.ends_with('/') {
+            // Cone-mode sparse directory entry (`040000` tree with trailing `/`): preserve all
+            // prior tracked files beneath this excluded directory unless the working tree
+            // explicitly materialized a conflicting file or directory entry.
+            let prefix = entry.path.as_str();
+            for (prev_path, &(mode, oid)) in
+                prev_files.range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+            {
+                if !prev_path.starts_with(prefix) {
+                    break;
+                }
+                if !has_path_collision(new_flat, prev_path) {
+                    new_flat.insert(prev_path.clone(), (mode, oid));
+                }
+            }
+        } else if !has_path_collision(new_flat, &entry.path)
+            && let Some(&(mode, oid)) = prev_files.get(&entry.path)
+        {
+            new_flat.insert(entry.path.clone(), (mode, oid));
+        }
+    }
+}
+
+/// Return `true` when `path` is already present in `flat` OR collides as an ancestor/descendant
+/// file-vs-directory entry with any path already present in `flat`.
+fn has_path_collision(flat: &BTreeMap<String, (TreeMode, Oid)>, path: &str) -> bool {
+    if flat.contains_key(path) {
+        return true;
+    }
+    for (idx, byte) in path.bytes().enumerate() {
+        if byte == b'/' && flat.contains_key(&path[..idx]) {
+            return true;
+        }
+    }
+    let dir_prefix = format!("{path}/");
+    has_key_with_prefix_map(flat, &dir_prefix)
+}
+
+fn has_key_with_prefix_map<V>(map: &BTreeMap<String, V>, prefix: &str) -> bool {
+    map.range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+        .next()
+        .is_some_and(|(k, _)| k.starts_with(prefix))
+}
+
+fn has_key_with_prefix_set(set: &BTreeSet<String>, prefix: &str) -> bool {
+    set.range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+        .next()
+        .is_some_and(|k| k.starts_with(prefix))
+}
+
 fn preserve_unresolved_conflicts(
     repo: &Repository,
     kstore: &KineticStore,
@@ -456,8 +521,10 @@ fn preserve_unresolved_conflicts(
     let Some(cid) = conflict_ref else {
         return Ok(None);
     };
-    let Ok(manifest) = kstore.get_conflict_manifest(cid) else {
-        return Ok(None);
+    let manifest = match kstore.get_conflict_manifest(cid) {
+        Ok(m) => m,
+        Err(KineticError::NotFound(_)) => return Ok(None),
+        Err(err) => return Err(err),
     };
 
     let mut remaining = Vec::new();
@@ -465,40 +532,38 @@ fn preserve_unresolved_conflicts(
         let new_entry = new_flat.get(&pc.path).copied();
         let prev_entry = prev_files.get(&pc.path).copied();
         let still_conflicted = match new_entry {
-            Some((mode, new_oid)) if mode != TreeMode::Gitlink => {
-                let new_has_markers = repo
-                    .get_object(&new_oid)
-                    .ok()
-                    .is_some_and(|raw| has_diff3_markers(&raw.payload));
-                if new_has_markers {
-                    true
-                } else if prev_entry == new_entry {
-                    // Non-text conflict (binary / mode / symlink / file-dir / modify-delete)
-                    // that had no diff3 markers originally and was not modified in this snapshot.
-                    let prev_had_markers = prev_entry
-                        .and_then(|(_, poid)| repo.get_object(&poid).ok())
-                        .is_some_and(|raw| has_diff3_markers(&raw.payload));
-                    !prev_had_markers
-                } else {
-                    false
-                }
+            Some((TreeMode::File | TreeMode::Executable, new_oid)) => {
+                // Still conflicted if unchanged from the previous conflicted snapshot
+                // (covers non-text conflicts and untouched diff3 files without a redundant ODB read),
+                // or if the modified file still contains diff3 conflict markers.
+                prev_entry == new_entry
+                    || repo
+                        .get_object(&new_oid)
+                        .ok()
+                        .is_some_and(|raw| has_diff3_markers(&raw.payload))
             }
+            // Symlink (`120000`) or Gitlink (`160000`): never scan symlink target paths or
+            // submodule OIDs for diff3 text markers; resolves cleanly on any mode/target/OID
+            // change (including `file -> symlink`, `dir -> symlink`, or link target edit).
             Some(_) => prev_entry == new_entry,
             None => {
                 // Handle file/dir conflicts where algebraic merge materialized the directory
-                // side (`<path>/...` entries exist instead of a direct `<path>` blob entry).
+                // side (`<path>/...` entries exist instead of a direct `<path>` blob entry),
+                // as well as deletion resolution of a previously-present file or directory.
                 let dir_prefix = format!("{}/", pc.path);
                 let new_sub: Vec<(&String, &(TreeMode, Oid))> = new_flat
-                    .iter()
-                    .filter(|(k, _)| k.starts_with(&dir_prefix))
+                    .range::<str, _>((Bound::Included(dir_prefix.as_str()), Bound::Unbounded))
+                    .take_while(|(k, _)| k.starts_with(&dir_prefix))
+                    .collect();
+                let prev_sub: Vec<(&String, &(TreeMode, Oid))> = prev_files
+                    .range::<str, _>((Bound::Included(dir_prefix.as_str()), Bound::Unbounded))
+                    .take_while(|(k, _)| k.starts_with(&dir_prefix))
                     .collect();
                 if new_sub.is_empty() {
-                    false
+                    // Resolved when a previously-present file or directory was deleted;
+                    // preserved only if the conflict materialized as absent and remains absent.
+                    prev_entry.is_none() && prev_sub.is_empty()
                 } else {
-                    let prev_sub: Vec<(&String, &(TreeMode, Oid))> = prev_files
-                        .iter()
-                        .filter(|(k, _)| k.starts_with(&dir_prefix))
-                        .collect();
                     new_sub == prev_sub
                 }
             }
@@ -549,6 +614,10 @@ struct IgnoreRule {
 
 fn load_initial_ignore_rules(repo: &Repository, work_tree: &Path) -> Vec<IgnoreRule> {
     let mut rules = Vec::new();
+    // Lowest precedence per gitignore(5): `core.excludesFile` (or XDG default).
+    if let Some(excludes_path) = resolve_excludes_file_path(repo, work_tree) {
+        append_ignore_file(&excludes_path, "", &mut rules);
+    }
     let common_exclude = repo.common_dir().join("info").join("exclude");
     append_ignore_file(&common_exclude, "", &mut rules);
     if repo.git_dir() != repo.common_dir() {
@@ -557,6 +626,270 @@ fn load_initial_ignore_rules(repo: &Repository, work_tree: &Path) -> Vec<IgnoreR
     }
     append_ignore_file(&work_tree.join(".gitignore"), "", &mut rules);
     rules
+}
+
+fn env_var_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    env_var_path("HOME").or_else(|| env_var_path("USERPROFILE"))
+}
+
+fn resolve_excludes_file_path(repo: &Repository, work_tree: &Path) -> Option<PathBuf> {
+    let configured = read_effective_core_excludes_file(repo);
+    resolve_excludes_file_value(
+        configured.as_deref(),
+        work_tree,
+        env_var_path("XDG_CONFIG_HOME").as_deref(),
+        home_dir().as_deref(),
+    )
+}
+
+fn join_rel_normalized(base: &Path, rel: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for comp in rel.split(['/', '\\']) {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            normal => out.push(normal),
+        }
+    }
+    out
+}
+
+fn resolve_excludes_file_value(
+    configured: Option<&str>,
+    work_tree: &Path,
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(raw) = configured {
+        let val = raw.trim();
+        if val.is_empty() {
+            // Explicitly setting `core.excludesFile = ""` disables global excludes.
+            return None;
+        }
+        if let Some(rest) = val.strip_prefix("~/").or_else(|| {
+            if cfg!(windows) {
+                val.strip_prefix("~\\")
+            } else {
+                None
+            }
+        }) {
+            return home.map(|h| join_rel_normalized(h, rest));
+        }
+        if val == "~" || val.starts_with('~') {
+            // Refuse unresolved `~` / `~user` forms rather than misinterpreting as relative.
+            return None;
+        }
+        let path = PathBuf::from(val);
+        return Some(if path.is_absolute() {
+            path
+        } else {
+            join_rel_normalized(work_tree, val)
+        });
+    }
+
+    // Default per gitignore(5): `$XDG_CONFIG_HOME/git/ignore` or `$HOME/.config/git/ignore`.
+    if let Some(xdg) = xdg_config_home {
+        return Some(xdg.join("git").join("ignore"));
+    }
+    home.map(|h| h.join(".config").join("git").join("ignore"))
+}
+
+fn read_effective_core_excludes_file(repo: &Repository) -> Option<String> {
+    let mut val: Option<String> = None;
+
+    // 1. Global Git config (`$GIT_CONFIG_GLOBAL` replaces XDG + `~/.gitconfig`).
+    if let Some(global_override) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        if !global_override.is_empty()
+            && let Some(found) = read_core_excludes_file_from_path(Path::new(&global_override))
+        {
+            val = Some(found);
+        }
+    } else {
+        let xdg_cfg = env_var_path("XDG_CONFIG_HOME")
+            .map(|x| x.join("git").join("config"))
+            .or_else(|| home_dir().map(|h| h.join(".config").join("git").join("config")));
+        if let Some(p) = xdg_cfg
+            && let Some(found) = read_core_excludes_file_from_path(&p)
+        {
+            val = Some(found);
+        }
+        if let Some(h) = home_dir()
+            && let Some(found) = read_core_excludes_file_from_path(&h.join(".gitconfig"))
+        {
+            val = Some(found);
+        }
+    }
+
+    // 2. Repository-local config (`$GIT_COMMON_DIR/config`, then optional worktree overlay).
+    if let Some(found) = read_core_excludes_file_from_path(&repo.common_dir().join("config")) {
+        val = Some(found);
+    }
+    let wt_cfg = repo.git_dir().join("config.worktree");
+    if wt_cfg.is_file()
+        && let Some(found) = read_core_excludes_file_from_path(&wt_cfg)
+    {
+        val = Some(found);
+    }
+
+    // 3. Environment config overrides (`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_i` / `GIT_CONFIG_VALUE_i`).
+    if let Some(count) = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|c| c.trim().parse::<usize>().ok())
+    {
+        for i in 0..count {
+            let Ok(k) = std::env::var(format!("GIT_CONFIG_KEY_{i}")) else {
+                continue;
+            };
+            if k.trim().eq_ignore_ascii_case("core.excludesfile")
+                && let Ok(v) = std::env::var(format!("GIT_CONFIG_VALUE_{i}"))
+            {
+                val = Some(v);
+            }
+        }
+    }
+
+    val
+}
+
+fn read_core_excludes_file_from_path(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    parse_core_excludes_file_from_text(&text)
+}
+
+fn parse_core_excludes_file_from_text(text: &str) -> Option<String> {
+    let mut in_core = false;
+    let mut found: Option<String> = None;
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let raw = lines[i].trim_start_matches('\u{feff}');
+        i += 1;
+        let mut rest = raw.trim_start();
+        if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
+            continue;
+        }
+        if let Some(after_open) = rest.strip_prefix('[') {
+            let Some(close_idx) = find_section_close(after_open) else {
+                in_core = false;
+                continue;
+            };
+            let header = after_open[..close_idx].trim();
+            in_core = header.eq_ignore_ascii_case("core");
+            rest = after_open[close_idx + 1..].trim_start();
+            if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
+                continue;
+            }
+        }
+        if !in_core {
+            continue;
+        }
+        let name_end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .unwrap_or(rest.len());
+        let name = &rest[..name_end];
+        if !name.eq_ignore_ascii_case("excludesfile") {
+            continue;
+        }
+        let after_name = rest[name_end..].trim_start();
+        let Some(val_src) = after_name.strip_prefix('=') else {
+            continue;
+        };
+        let mut logical = val_src.trim_end_matches('\r').to_string();
+        while ends_with_unescaped_backslash(&logical) && i < lines.len() {
+            logical.pop();
+            logical.push_str(lines[i].trim_end_matches('\r'));
+            i += 1;
+        }
+        if let Some(parsed) = parse_git_config_value(&logical) {
+            found = Some(parsed);
+        }
+    }
+    found
+}
+
+fn find_section_close(after_open: &str) -> Option<usize> {
+    let mut in_quote = false;
+    let mut escaped = false;
+    for (idx, ch) in after_open.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quote => escaped = true,
+            '"' => in_quote = !in_quote,
+            ']' if !in_quote => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn ends_with_unescaped_backslash(s: &str) -> bool {
+    s.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1
+}
+
+fn parse_git_config_value(src: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut in_quote = false;
+    let mut pending_ws = String::new();
+    let mut started = false;
+    let mut chars = src.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                out.push_str(&pending_ws);
+                pending_ws.clear();
+                in_quote = !in_quote;
+                started = true;
+            }
+            '\\' => {
+                out.push_str(&pending_ws);
+                pending_ws.clear();
+                started = true;
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('b') => {
+                        out.pop();
+                    }
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('\n') => {}
+                    Some(_) => return None,
+                    None => {}
+                }
+            }
+            '#' | ';' if !in_quote => break,
+            c if c.is_whitespace() && !in_quote => {
+                if started {
+                    pending_ws.push(c);
+                }
+            }
+            c => {
+                out.push_str(&pending_ws);
+                pending_ws.clear();
+                out.push(c);
+                started = true;
+            }
+        }
+    }
+    if in_quote {
+        return None;
+    }
+    Some(out)
 }
 
 fn append_ignore_file(path: &Path, base_dir: &str, out: &mut Vec<IgnoreRule>) {
@@ -579,10 +912,8 @@ fn parse_ignore_rule(raw_line: &str, base_dir: &str) -> Option<IgnoreRule> {
 
     let (negated, rest) = if let Some(stripped) = line.strip_prefix('!') {
         (true, stripped)
-    } else if let Some(stripped) = line.strip_prefix("\\!") {
-        (false, stripped)
-    } else if let Some(stripped) = line.strip_prefix("\\#") {
-        (false, stripped)
+    } else if line.starts_with("\\!") || line.starts_with("\\#") {
+        (false, &line[1..])
     } else {
         (false, line)
     };
@@ -591,8 +922,10 @@ fn parse_ignore_rule(raw_line: &str, base_dir: &str) -> Option<IgnoreRule> {
         return None;
     }
 
-    let dir_only = rest.ends_with('/');
-    let trimmed = rest.trim_end_matches('/');
+    let (dir_only, trimmed) = match rest.strip_suffix('/') {
+        Some(s) => (true, s),
+        None => (false, rest),
+    };
     if trimmed.is_empty() {
         return None;
     }
@@ -605,7 +938,7 @@ fn parse_ignore_rule(raw_line: &str, base_dir: &str) -> Option<IgnoreRule> {
 
     Some(IgnoreRule {
         base_dir: base_dir.to_string(),
-        pattern: unescape_trailing_space(pattern),
+        pattern: pattern.to_string(),
         negated,
         dir_only,
         anchored,
@@ -628,10 +961,6 @@ fn trim_unescaped_trailing_spaces(s: &str) -> &str {
         end -= 1;
     }
     &s[..end]
-}
-
-fn unescape_trailing_space(s: &str) -> String {
-    s.replace("\\ ", " ")
 }
 
 fn is_ignored_path(rel: &str, is_dir: bool, rules: &[IgnoreRule]) -> bool {
@@ -666,7 +995,7 @@ fn is_ignored_path(rel: &str, is_dir: bool, rules: &[IgnoreRule]) -> bool {
 }
 
 fn gitignore_glob_match(pattern: &str, path: &str) -> bool {
-    let p_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let p_segs: Vec<&str> = pattern.split('/').collect();
     let t_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if p_segs.is_empty() {
         return t_segs.is_empty();
@@ -756,13 +1085,24 @@ fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)>
             return Some((if negated { !matched } else { matched }, i + 1));
         }
         first = false;
+        let lo = if p[i] == '\\' && i + 1 < p.len() {
+            i += 1;
+            p[i]
+        } else {
+            p[i]
+        };
         if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
-            if ch >= p[i] && ch <= p[i + 2] {
+            let (hi, next_i) = if p[i + 2] == '\\' && i + 3 < p.len() {
+                (p[i + 3], i + 4)
+            } else {
+                (p[i + 2], i + 3)
+            };
+            if (lo..=hi).contains(&ch) {
                 matched = true;
             }
-            i += 3;
+            i = next_i;
         } else {
-            if ch == p[i] {
+            if ch == lo {
                 matched = true;
             }
             i += 1;
@@ -771,7 +1111,7 @@ fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)>
     None
 }
 
-fn resolve_submodule_head(sub_dir: &Path) -> Option<Oid> {
+fn resolve_submodule_head(sub_dir: &Path, expected_oid_kind: OidKind) -> Option<Oid> {
     let dot_git = sub_dir.join(".git");
     let git_dir = if dot_git.is_dir() {
         dot_git
@@ -781,21 +1121,43 @@ fn resolve_submodule_head(sub_dir: &Path) -> Option<Oid> {
     } else {
         return None;
     };
-    Repository::open(&git_dir).ok()?.head_oid().ok()
+    let head = Repository::open(&git_dir).ok()?.head_oid().ok()?;
+    if head.kind() != expected_oid_kind {
+        return None;
+    }
+    Some(head)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_work_tree(
-    repo: &mut Repository,
+#[cfg(unix)]
+fn read_link_target_bytes(path: &Path) -> Result<Vec<u8>, std::io::Error> {
+    use std::os::unix::ffi::OsStrExt;
+    let target = fs::read_link(path)?;
+    Ok(target.as_os_str().as_bytes().to_vec())
+}
+
+#[cfg(not(unix))]
+fn read_link_target_bytes(path: &Path) -> Result<Vec<u8>, std::io::Error> {
+    let target = fs::read_link(path)?;
+    Ok(target.to_string_lossy().into_owned().into_bytes())
+}
+
+struct WalkCtx<'a> {
+    repo: &'a mut Repository,
     format: arks_hash::ObjectFormat,
-    root: &Path,
+    oid_kind: OidKind,
+    root: &'a Path,
+    prev_files: &'a BTreeMap<String, (TreeMode, Oid)>,
+    policy: &'a SnapshotPolicy,
+    out: &'a mut BTreeMap<String, (TreeMode, Oid)>,
+    oversized: &'a mut Vec<OversizedFile>,
+    secrets: &'a mut Vec<SecretFinding>,
+}
+
+fn walk_work_tree(
+    ctx: &mut WalkCtx<'_>,
     dir: &Path,
     ignore_rules: &mut Vec<IgnoreRule>,
-    prev_files: &BTreeMap<String, (TreeMode, Oid)>,
-    policy: &SnapshotPolicy,
-    out: &mut BTreeMap<String, (TreeMode, Oid)>,
-    oversized: &mut Vec<OversizedFile>,
-    secrets: &mut Vec<SecretFinding>,
+    parent_ignored: bool,
 ) -> Result<(), KineticError> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
     entries.sort_by_key(|e| e.file_name());
@@ -808,7 +1170,7 @@ fn walk_work_tree(
         }
         let full = entry.path();
         let rel = full
-            .strip_prefix(root)
+            .strip_prefix(ctx.root)
             .map_err(|e| KineticError::InvalidFormat(e.to_string()))?
             .to_string_lossy()
             .replace('\\', "/");
@@ -817,121 +1179,89 @@ fn walk_work_tree(
         let is_dir = meta.file_type().is_dir();
 
         // Submodule / nested Git repository boundary (`160000` gitlink preservation):
-        // NEVER recurse into a directory that has a `.git` entry or was a Gitlink in `prev_files`.
+        // NEVER recurse into a directory that has a `.git` entry or was a Gitlink in `prev_files`,
+        // and NEVER look up submodule OIDs in the superproject ODB.
         if is_dir {
-            let is_prev_gitlink = matches!(prev_files.get(&rel), Some((TreeMode::Gitlink, _)));
+            let is_prev_gitlink = matches!(ctx.prev_files.get(&rel), Some((TreeMode::Gitlink, _)));
             let has_dot_git = fs::symlink_metadata(full.join(".git")).is_ok();
             if is_prev_gitlink || has_dot_git {
+                let explicitly_tracked = ctx.policy.explicitly_tracked.contains(&rel);
+                if !is_prev_gitlink
+                    && !explicitly_tracked
+                    && (parent_ignored || is_ignored_path(&rel, true, ignore_rules))
+                {
+                    continue;
+                }
                 let resolved_head = if has_dot_git {
-                    resolve_submodule_head(&full)
+                    resolve_submodule_head(&full, ctx.oid_kind)
                 } else {
                     None
                 };
                 if let Some(sub_oid) = resolved_head {
-                    out.insert(rel, (TreeMode::Gitlink, sub_oid));
-                } else if let Some(&(TreeMode::Gitlink, prev_oid)) = prev_files.get(&rel) {
-                    out.insert(rel, (TreeMode::Gitlink, prev_oid));
+                    ctx.out.insert(rel, (TreeMode::Gitlink, sub_oid));
+                } else if let Some(&(TreeMode::Gitlink, prev_oid)) = ctx.prev_files.get(&rel) {
+                    ctx.out.insert(rel, (TreeMode::Gitlink, prev_oid));
                 }
                 continue;
             }
         }
 
-        let already_tracked =
-            prev_files.contains_key(&rel) || policy.explicitly_tracked.contains(&rel);
-
         if is_dir {
             let dir_prefix = format!("{rel}/");
-            let has_tracked_descendant = prev_files.keys().any(|k| k.starts_with(&dir_prefix))
-                || policy
-                    .explicitly_tracked
-                    .iter()
-                    .any(|k| k.starts_with(&dir_prefix));
-            if !already_tracked
+            let has_tracked_descendant = has_key_with_prefix_map(ctx.prev_files, &dir_prefix)
+                || has_key_with_prefix_set(&ctx.policy.explicitly_tracked, &dir_prefix);
+            let dir_ignored = parent_ignored || is_ignored_path(&rel, true, ignore_rules);
+            if dir_ignored
                 && !has_tracked_descendant
-                && is_ignored_path(&rel, true, ignore_rules)
+                && !ctx.policy.explicitly_tracked.contains(&rel)
             {
                 continue;
             }
             let saved_len = ignore_rules.len();
-            append_ignore_file(&full.join(".gitignore"), &rel, ignore_rules);
-            walk_work_tree(
-                repo,
-                format,
-                root,
-                &full,
-                ignore_rules,
-                prev_files,
-                policy,
-                out,
-                oversized,
-                secrets,
-            )?;
+            // Per gitignore(5), files inside an excluded parent directory cannot be re-included;
+            // only load nested `.gitignore` when this directory itself is not excluded, and pass
+            // `dir_ignored` downward so untracked siblings of tracked descendants stay ignored.
+            if !dir_ignored {
+                append_ignore_file(&full.join(".gitignore"), &rel, ignore_rules);
+            }
+            walk_work_tree(ctx, &full, ignore_rules, dir_ignored)?;
             ignore_rules.truncate(saved_len);
-        } else if meta.file_type().is_symlink() {
-            if !already_tracked && is_ignored_path(&rel, false, ignore_rules) {
+            continue;
+        }
+
+        let already_tracked =
+            ctx.prev_files.contains_key(&rel) || ctx.policy.explicitly_tracked.contains(&rel);
+
+        if meta.file_type().is_symlink() {
+            if !already_tracked && (parent_ignored || is_ignored_path(&rel, false, ignore_rules)) {
                 continue;
             }
-            if policy.respect_symlinks {
-                let target = fs::read_link(&full)?;
-                let target_bytes = target.to_string_lossy().as_bytes().to_vec();
-                let oid = repo
+            if ctx.policy.respect_symlinks {
+                let target_bytes = read_link_target_bytes(&full)?;
+                let oid = ctx
+                    .repo
                     .store_mut()
-                    .put(format, &RawObject::new(ObjectKind::Blob, target_bytes))?;
-                out.insert(rel, (TreeMode::Symlink, oid));
+                    .put(ctx.format, &RawObject::new(ObjectKind::Blob, target_bytes))?;
+                ctx.out.insert(rel, (TreeMode::Symlink, oid));
             } else {
                 let bytes = match fs::metadata(&full) {
                     Ok(target_meta) if target_meta.is_file() => {
                         let size = target_meta.len();
-                        if !already_tracked && size > policy.max_file_bytes {
-                            oversized.push(OversizedFile {
+                        if !already_tracked && size > ctx.policy.max_file_bytes {
+                            ctx.oversized.push(OversizedFile {
                                 path: rel,
                                 bytes: size,
-                                limit_bytes: policy.max_file_bytes,
+                                limit_bytes: ctx.policy.max_file_bytes,
                             });
                             continue;
                         }
                         fs::read(&full)?
                     }
-                    _ => fs::read_link(&full)?.to_string_lossy().as_bytes().to_vec(),
+                    _ => read_link_target_bytes(&full)?,
                 };
-                if !already_tracked {
-                    if let Some(rule) = detect_secret(&rel, &bytes) {
-                        let blocked = policy.secret_guard == SecretGuardMode::Block;
-                        secrets.push(SecretFinding {
-                            path: rel.clone(),
-                            rule,
-                            blocked,
-                        });
-                        if blocked {
-                            continue;
-                        }
-                    }
-                }
-                let oid = repo
-                    .store_mut()
-                    .put(format, &RawObject::new(ObjectKind::Blob, bytes))?;
-                out.insert(rel, (TreeMode::File, oid));
-            }
-        } else if meta.file_type().is_file() {
-            if !already_tracked && is_ignored_path(&rel, false, ignore_rules) {
-                continue;
-            }
-            let size = meta.len();
-            // Safety Gate 1: Size Fence for untracked files.
-            if !already_tracked && size > policy.max_file_bytes {
-                oversized.push(OversizedFile {
-                    path: rel,
-                    bytes: size,
-                    limit_bytes: policy.max_file_bytes,
-                });
-                continue;
-            }
-            let mut bytes = fs::read(&full)?;
-            // Safety Gate 2: Secret Quarantine for untracked files.
-            if !already_tracked {
-                if let Some(rule) = detect_secret(&rel, &bytes) {
-                    let blocked = policy.secret_guard == SecretGuardMode::Block;
-                    secrets.push(SecretFinding {
+                if !already_tracked && let Some(rule) = detect_secret(&rel, &bytes) {
+                    let blocked = ctx.policy.secret_guard == SecretGuardMode::Block;
+                    ctx.secrets.push(SecretFinding {
                         path: rel.clone(),
                         rule,
                         blocked,
@@ -940,36 +1270,71 @@ fn walk_work_tree(
                         continue;
                     }
                 }
+                let oid = ctx
+                    .repo
+                    .store_mut()
+                    .put(ctx.format, &RawObject::new(ObjectKind::Blob, bytes))?;
+                ctx.out.insert(rel, (TreeMode::File, oid));
             }
-            let mode = if !policy.respect_symlinks
-                && matches!(prev_files.get(&rel), Some((TreeMode::Symlink, _)))
+        } else if meta.file_type().is_file() {
+            if !already_tracked && (parent_ignored || is_ignored_path(&rel, false, ignore_rules)) {
+                continue;
+            }
+            let size = meta.len();
+            // Safety Gate 1: Size Fence for untracked files.
+            if !already_tracked && size > ctx.policy.max_file_bytes {
+                ctx.oversized.push(OversizedFile {
+                    path: rel,
+                    bytes: size,
+                    limit_bytes: ctx.policy.max_file_bytes,
+                });
+                continue;
+            }
+            let mut bytes = fs::read(&full)?;
+            // Safety Gate 2: Secret Quarantine for untracked files.
+            if !already_tracked && let Some(rule) = detect_secret(&rel, &bytes) {
+                let blocked = ctx.policy.secret_guard == SecretGuardMode::Block;
+                ctx.secrets.push(SecretFinding {
+                    path: rel.clone(),
+                    rule,
+                    blocked,
+                });
+                if blocked {
+                    continue;
+                }
+            }
+            let mode = if !ctx.policy.respect_symlinks
+                && matches!(ctx.prev_files.get(&rel), Some((TreeMode::Symlink, _)))
             {
                 TreeMode::Symlink
-            } else if policy.respect_filemode {
+            } else if ctx.policy.respect_filemode {
                 detect_file_mode(&meta)
             } else {
-                match prev_files.get(&rel) {
+                match ctx.prev_files.get(&rel) {
                     Some(&(TreeMode::Executable, _)) => TreeMode::Executable,
                     _ => TreeMode::File,
                 }
             };
-            if policy.autocrlf
+            if ctx.policy.autocrlf
                 && mode != TreeMode::Symlink
                 && !bytes[..bytes.len().min(8000)].contains(&0)
                 && bytes.windows(2).any(|w| w == b"\r\n")
             {
-                let prev_had_crlf = prev_files
+                let prev_had_crlf = ctx
+                    .prev_files
                     .get(&rel)
-                    .and_then(|(_, prev_oid)| repo.get_object(prev_oid).ok())
+                    .filter(|(pm, _)| matches!(pm, TreeMode::File | TreeMode::Executable))
+                    .and_then(|(_, prev_oid)| ctx.repo.get_object(prev_oid).ok())
                     .is_some_and(|raw| raw.payload.windows(2).any(|w| w == b"\r\n"));
                 if !prev_had_crlf {
                     bytes = strip_crlf_to_lf(&bytes);
                 }
             }
-            let oid = repo
+            let oid = ctx
+                .repo
                 .store_mut()
-                .put(format, &RawObject::new(ObjectKind::Blob, bytes))?;
-            out.insert(rel, (mode, oid));
+                .put(ctx.format, &RawObject::new(ObjectKind::Blob, bytes))?;
+            ctx.out.insert(rel, (mode, oid));
         }
     }
     Ok(())
@@ -1022,7 +1387,7 @@ mod tests {
         fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
         fs::write(
             git_dir.join("config"),
-            b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+            b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\texcludesFile =\n",
         )
         .unwrap();
         Repository::open(&git_dir).unwrap()
@@ -1564,5 +1929,1040 @@ mod tests {
             repo.get_object(&flat2["data.bin"].1).unwrap().payload,
             b"\x00\x01\r\n"
         );
+    }
+
+    #[test]
+    fn snapshot_type_transitions_file_symlink_dir_produce_exact_trees() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+        let policy = SnapshotPolicy::default();
+
+        fs::write(dir.path().join("stable.txt"), b"keep\n").unwrap();
+        fs::write(dir.path().join("entry"), b"target_path").unwrap();
+
+        let rep1 = snapshot_working_copy(
+            &mut repo,
+            &kstore,
+            dir.path(),
+            "default",
+            "dev",
+            sig(100),
+            &policy,
+        )
+        .unwrap();
+        assert!(rep1.changed);
+        let flat1 =
+            flatten_tree_with_mode(&repo, OidKind::Sha1, Oid::from_hex(&rep1.tree_oid).unwrap())
+                .unwrap();
+        assert_eq!(flat1.len(), 2);
+        assert_eq!(flat1.get("entry").map(|(m, _)| *m), Some(TreeMode::File));
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+
+            // 1. file -> symlink with identical blob payload bytes (`100644` -> `120000`).
+            fs::remove_file(dir.path().join("entry")).unwrap();
+            std::os::unix::fs::symlink("target_path", dir.path().join("entry")).unwrap();
+            let rep_sym = snapshot_working_copy(
+                &mut repo,
+                &kstore,
+                dir.path(),
+                "default",
+                "dev",
+                sig(101),
+                &policy,
+            )
+            .unwrap();
+            assert!(rep_sym.changed);
+            let flat_sym = flatten_tree_with_mode(
+                &repo,
+                OidKind::Sha1,
+                Oid::from_hex(&rep_sym.tree_oid).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(flat_sym.len(), 2);
+            assert_eq!(
+                flat_sym.get("entry").map(|(m, _)| *m),
+                Some(TreeMode::Symlink)
+            );
+            assert_eq!(
+                repo.get_object(&flat_sym["entry"].1).unwrap().payload,
+                b"target_path"
+            );
+
+            // 2. Lossless non-UTF-8 Unix symlink target bytes preserved verbatim.
+            fs::remove_file(dir.path().join("entry")).unwrap();
+            let raw_target = Path::new(OsStr::from_bytes(b"raw/\xff/link"));
+            std::os::unix::fs::symlink(raw_target, dir.path().join("entry")).unwrap();
+            let rep_raw = snapshot_working_copy(
+                &mut repo,
+                &kstore,
+                dir.path(),
+                "default",
+                "dev",
+                sig(102),
+                &policy,
+            )
+            .unwrap();
+            assert!(rep_raw.changed);
+            let flat_raw = flatten_tree_with_mode(
+                &repo,
+                OidKind::Sha1,
+                Oid::from_hex(&rep_raw.tree_oid).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                flat_raw.get("entry").map(|(m, _)| *m),
+                Some(TreeMode::Symlink)
+            );
+            assert_eq!(
+                repo.get_object(&flat_raw["entry"].1).unwrap().payload,
+                b"raw/\xff/link"
+            );
+
+            // 3. symlink -> directory (zero stale symlink leaf).
+            fs::remove_file(dir.path().join("entry")).unwrap();
+            fs::create_dir_all(dir.path().join("entry/nested")).unwrap();
+            fs::write(dir.path().join("entry/nested/leaf.txt"), b"inside-dir\n").unwrap();
+            let rep_dir = snapshot_working_copy(
+                &mut repo,
+                &kstore,
+                dir.path(),
+                "default",
+                "dev",
+                sig(103),
+                &policy,
+            )
+            .unwrap();
+            assert!(rep_dir.changed);
+            let flat_dir = flatten_tree_with_mode(
+                &repo,
+                OidKind::Sha1,
+                Oid::from_hex(&rep_dir.tree_oid).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(flat_dir.len(), 2);
+            assert!(!flat_dir.contains_key("entry"));
+            assert_eq!(
+                flat_dir.get("entry/nested/leaf.txt").map(|(m, _)| *m),
+                Some(TreeMode::File)
+            );
+
+            // 4. directory -> symlink (zero stale descendant entries).
+            fs::remove_dir_all(dir.path().join("entry")).unwrap();
+            std::os::unix::fs::symlink("stable.txt", dir.path().join("entry")).unwrap();
+            let rep_d2s = snapshot_working_copy(
+                &mut repo,
+                &kstore,
+                dir.path(),
+                "default",
+                "dev",
+                sig(104),
+                &policy,
+            )
+            .unwrap();
+            assert!(rep_d2s.changed);
+            let flat_d2s = flatten_tree_with_mode(
+                &repo,
+                OidKind::Sha1,
+                Oid::from_hex(&rep_d2s.tree_oid).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(flat_d2s.len(), 2);
+            assert!(!flat_d2s.contains_key("entry/nested/leaf.txt"));
+            assert_eq!(
+                flat_d2s.get("entry").map(|(m, _)| *m),
+                Some(TreeMode::Symlink)
+            );
+
+            // 5. symlink -> regular file with identical payload bytes (`120000` -> `100644`).
+            fs::remove_file(dir.path().join("entry")).unwrap();
+            fs::write(dir.path().join("entry"), b"stable.txt").unwrap();
+            let rep_s2f = snapshot_working_copy(
+                &mut repo,
+                &kstore,
+                dir.path(),
+                "default",
+                "dev",
+                sig(105),
+                &policy,
+            )
+            .unwrap();
+            assert!(rep_s2f.changed);
+            let flat_s2f = flatten_tree_with_mode(
+                &repo,
+                OidKind::Sha1,
+                Oid::from_hex(&rep_s2f.tree_oid).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(flat_s2f.len(), 2);
+            assert_eq!(flat_s2f.get("entry").map(|(m, _)| *m), Some(TreeMode::File));
+        }
+
+        // Cross-platform file -> directory -> file transitions with zero stale entries.
+        fs::remove_file(dir.path().join("entry")).unwrap();
+        fs::create_dir_all(dir.path().join("entry")).unwrap();
+        fs::write(dir.path().join("entry/sub.txt"), b"dir-entry\n").unwrap();
+        let rep_f2d = snapshot_working_copy(
+            &mut repo,
+            &kstore,
+            dir.path(),
+            "default",
+            "dev",
+            sig(106),
+            &policy,
+        )
+        .unwrap();
+        assert!(rep_f2d.changed);
+        let flat_f2d = flatten_tree_with_mode(
+            &repo,
+            OidKind::Sha1,
+            Oid::from_hex(&rep_f2d.tree_oid).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(flat_f2d.len(), 2);
+        assert!(!flat_f2d.contains_key("entry"));
+        assert_eq!(
+            flat_f2d.get("entry/sub.txt").map(|(m, _)| *m),
+            Some(TreeMode::File)
+        );
+
+        fs::remove_dir_all(dir.path().join("entry")).unwrap();
+        fs::write(dir.path().join("entry"), b"file-again\n").unwrap();
+        let rep_d2f = snapshot_working_copy(
+            &mut repo,
+            &kstore,
+            dir.path(),
+            "default",
+            "dev",
+            sig(107),
+            &policy,
+        )
+        .unwrap();
+        assert!(rep_d2f.changed);
+        let flat_d2f = flatten_tree_with_mode(
+            &repo,
+            OidKind::Sha1,
+            Oid::from_hex(&rep_d2f.tree_oid).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(flat_d2f.len(), 2);
+        assert!(!flat_d2f.contains_key("entry/sub.txt"));
+        assert_eq!(flat_d2f.get("entry").map(|(m, _)| *m), Some(TreeMode::File));
+    }
+
+    #[test]
+    fn snapshot_core_filemode_false_preserves_prior_executable_mode_without_false_diffs() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+        let format = repo.object_format();
+
+        let exec_blob = repo
+            .store_mut()
+            .put(
+                format,
+                &RawObject::new(ObjectKind::Blob, b"#!/bin/sh\necho v1\n".to_vec()),
+            )
+            .unwrap();
+        let plain_blob = repo
+            .store_mut()
+            .put(
+                format,
+                &RawObject::new(ObjectKind::Blob, b"hello\n".to_vec()),
+            )
+            .unwrap();
+        let mut init_files = BTreeMap::new();
+        init_files.insert("run.sh".into(), (TreeMode::Executable, exec_blob));
+        init_files.insert("plain.txt".into(), (TreeMode::File, plain_blob));
+        let init_tree = write_flat_tree(&mut repo, format, &init_files).unwrap();
+        let base_commit = repo
+            .store_mut()
+            .put(
+                format,
+                &RawObject::new(
+                    ObjectKind::Commit,
+                    Commit {
+                        tree: init_tree,
+                        parents: vec![],
+                        author: sig(10),
+                        committer: sig(10),
+                        gpgsig: None,
+                        message: "base with executable\n".into(),
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &base_commit, None)
+            .unwrap();
+        kstore.reconcile_external_git(&repo, "default").unwrap();
+
+        let run_path = dir.path().join("run.sh");
+        let plain_path = dir.path().join("plain.txt");
+        fs::write(&run_path, b"#!/bin/sh\necho v1\n").unwrap();
+        fs::write(&plain_path, b"hello\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Flip both executable bits opposite to the tracked modes on disk.
+            fs::set_permissions(&run_path, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::set_permissions(&plain_path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let no_filemode = SnapshotPolicy {
+            respect_filemode: false,
+            ..SnapshotPolicy::default()
+        };
+        let rep1 = snapshot_working_copy(
+            &mut repo,
+            &kstore,
+            dir.path(),
+            "default",
+            "dev",
+            sig(20),
+            &no_filemode,
+        )
+        .unwrap();
+        assert!(
+            !rep1.changed,
+            "core.filemode=false must preserve prior executable modes without false diffs"
+        );
+        assert_eq!(rep1.commit_oid, base_commit.to_hex());
+
+        // Editing content of `run.sh` (still 0o644 on disk) must retain `100755`.
+        fs::write(&run_path, b"#!/bin/sh\necho v2\n").unwrap();
+        let rep2 = snapshot_working_copy(
+            &mut repo,
+            &kstore,
+            dir.path(),
+            "default",
+            "dev",
+            sig(30),
+            &no_filemode,
+        )
+        .unwrap();
+        assert!(rep2.changed);
+        let flat2 =
+            flatten_tree_with_mode(&repo, OidKind::Sha1, Oid::from_hex(&rep2.tree_oid).unwrap())
+                .unwrap();
+        assert_eq!(
+            flat2.get("run.sh").map(|(m, _)| *m),
+            Some(TreeMode::Executable)
+        );
+        assert_eq!(
+            flat2.get("plain.txt").map(|(m, _)| *m),
+            Some(TreeMode::File)
+        );
+        assert_eq!(
+            repo.get_object(&flat2["run.sh"].1).unwrap().payload,
+            b"#!/bin/sh\necho v2\n"
+        );
+
+        #[cfg(unix)]
+        {
+            // With `respect_filemode = true`, the flipped permissions ARE recorded.
+            let rep3 = snapshot_working_copy(
+                &mut repo,
+                &kstore,
+                dir.path(),
+                "default",
+                "dev",
+                sig(40),
+                &SnapshotPolicy::default(),
+            )
+            .unwrap();
+            assert!(rep3.changed);
+            let flat3 = flatten_tree_with_mode(
+                &repo,
+                OidKind::Sha1,
+                Oid::from_hex(&rep3.tree_oid).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(flat3.get("run.sh").map(|(m, _)| *m), Some(TreeMode::File));
+            assert_eq!(
+                flat3.get("plain.txt").map(|(m, _)| *m),
+                Some(TreeMode::Executable)
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_nested_gitignore_negation_ignored_parent_and_core_excludes_file() {
+        let excludes_dir = TempDir::new().unwrap();
+        let excludes_path = excludes_dir.path().join("global ignore.txt");
+        fs::write(&excludes_path, b"*.bak\n*.global\n").unwrap();
+
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_repo(dir.path());
+        let excludes_cfg_val = excludes_path.display().to_string().replace('\\', "/");
+        fs::write(
+            repo.common_dir().join("config"),
+            format!(
+                "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\texcludesFile = \"{excludes_cfg_val}\" # global excludes\n"
+            ),
+        )
+        .unwrap();
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+        let format = repo.object_format();
+
+        // Seed a tracked file inside `blocked_dir/` to verify that even when traversal must
+        // visit an ignored directory for a tracked descendant, untracked files and `!` rules
+        // inside that ignored parent directory can NEVER be re-included.
+        let tracked_blob = repo
+            .store_mut()
+            .put(format, &RawObject::new(ObjectKind::Blob, b"v1\n".to_vec()))
+            .unwrap();
+        let mut init_files = BTreeMap::new();
+        init_files.insert(
+            "blocked_dir/tracked.txt".into(),
+            (TreeMode::File, tracked_blob),
+        );
+        let init_tree = write_flat_tree(&mut repo, format, &init_files).unwrap();
+        let base_commit = repo
+            .store_mut()
+            .put(
+                format,
+                &RawObject::new(
+                    ObjectKind::Commit,
+                    Commit {
+                        tree: init_tree,
+                        parents: vec![],
+                        author: sig(10),
+                        committer: sig(10),
+                        gpgsig: None,
+                        message: "seed tracked inside ignored dir\n".into(),
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &base_commit, None)
+            .unwrap();
+        kstore.reconcile_external_git(&repo, "default").unwrap();
+
+        fs::write(
+            dir.path().join(".gitignore"),
+            b"*.log\n!keep.global\nblocked_dir/\n!blocked_dir/reinclude.txt\npure_blocked/\n!pure_blocked/nope.txt\npartial_dir/*\n!partial_dir/allowed.txt\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(dir.path().join("blocked_dir/nested")).unwrap();
+        fs::write(dir.path().join("blocked_dir/.gitignore"), b"!inner.txt\n").unwrap();
+        fs::write(dir.path().join("blocked_dir/tracked.txt"), b"v2-updated\n").unwrap();
+        fs::write(dir.path().join("blocked_dir/reinclude.txt"), b"nope").unwrap();
+        fs::write(dir.path().join("blocked_dir/inner.txt"), b"nope").unwrap();
+        fs::write(dir.path().join("blocked_dir/untracked.txt"), b"nope").unwrap();
+        fs::write(dir.path().join("blocked_dir/nested/deep.txt"), b"nope").unwrap();
+
+        // Untracked nested Git repo inside an ignored parent must NOT become a gitlink.
+        let ignored_sub = dir.path().join("blocked_dir/nested_repo");
+        fs::create_dir_all(&ignored_sub).unwrap();
+        let mut ignored_sub_repo = init_repo(&ignored_sub);
+        let sub_empty_tree =
+            write_flat_tree(&mut ignored_sub_repo, ObjectFormat::Sha1, &BTreeMap::new()).unwrap();
+        let sub_commit = ignored_sub_repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(
+                    ObjectKind::Commit,
+                    Commit {
+                        tree: sub_empty_tree,
+                        parents: vec![],
+                        author: sig(11),
+                        committer: sig(11),
+                        gpgsig: None,
+                        message: "ignored sub\n".into(),
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+        ignored_sub_repo
+            .refs_mut()
+            .update("refs/heads/main", &sub_commit, None)
+            .unwrap();
+
+        fs::create_dir_all(dir.path().join("pure_blocked")).unwrap();
+        fs::write(dir.path().join("pure_blocked/nope.txt"), b"nope").unwrap();
+
+        fs::create_dir_all(dir.path().join("partial_dir")).unwrap();
+        fs::write(dir.path().join("partial_dir/dropped.txt"), b"drop").unwrap();
+        fs::write(dir.path().join("partial_dir/allowed.txt"), b"allow").unwrap();
+
+        fs::create_dir_all(dir.path().join("pkg/deep")).unwrap();
+        fs::write(
+            dir.path().join("pkg/.gitignore"),
+            b"*.tmp\n!important.tmp\n!sub.log\n/anchored_in_pkg.txt\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("pkg/drop.tmp"), b"drop").unwrap();
+        fs::write(dir.path().join("pkg/important.tmp"), b"keep").unwrap();
+        fs::write(dir.path().join("pkg/sub.log"), b"keep").unwrap();
+        fs::write(dir.path().join("pkg/anchored_in_pkg.txt"), b"drop").unwrap();
+        fs::write(dir.path().join("pkg/deep/anchored_in_pkg.txt"), b"keep").unwrap();
+
+        fs::create_dir_all(dir.path().join("other")).unwrap();
+        fs::write(dir.path().join("other/important.tmp"), b"keep").unwrap();
+        fs::write(dir.path().join("other/sub.log"), b"drop").unwrap();
+
+        fs::write(dir.path().join("drop.bak"), b"drop").unwrap();
+        fs::write(dir.path().join("drop.global"), b"drop").unwrap();
+        fs::write(dir.path().join("keep.global"), b"keep").unwrap();
+
+        let rep = snapshot_working_copy(
+            &mut repo,
+            &kstore,
+            dir.path(),
+            "default",
+            "dev",
+            sig(20),
+            &SnapshotPolicy::default(),
+        )
+        .unwrap();
+        assert!(rep.changed);
+        let flat =
+            flatten_tree_with_mode(&repo, OidKind::Sha1, Oid::from_hex(&rep.tree_oid).unwrap())
+                .unwrap();
+
+        // `core.excludesFile` applied at lowest precedence; root `.gitignore` can negate it.
+        assert!(!flat.contains_key("drop.bak"));
+        assert!(!flat.contains_key("drop.global"));
+        assert!(flat.contains_key("keep.global"));
+
+        // Ignored parent dir: already-tracked file updates, NOTHING untracked is re-included.
+        assert_eq!(
+            repo.get_object(&flat["blocked_dir/tracked.txt"].1)
+                .unwrap()
+                .payload,
+            b"v2-updated\n"
+        );
+        assert!(!flat.contains_key("blocked_dir/reinclude.txt"));
+        assert!(!flat.contains_key("blocked_dir/inner.txt"));
+        assert!(!flat.contains_key("blocked_dir/untracked.txt"));
+        assert!(!flat.contains_key("blocked_dir/nested/deep.txt"));
+        assert!(!flat.contains_key("blocked_dir/nested_repo"));
+        assert!(!flat.contains_key("pure_blocked/nope.txt"));
+
+        // Non-ignored parent (`partial_dir/*`) allows `!partial_dir/allowed.txt`.
+        assert!(!flat.contains_key("partial_dir/dropped.txt"));
+        assert!(flat.contains_key("partial_dir/allowed.txt"));
+
+        // Nested `pkg/.gitignore` scoping & negation.
+        assert!(!flat.contains_key("pkg/drop.tmp"));
+        assert!(flat.contains_key("pkg/important.tmp"));
+        assert!(flat.contains_key("pkg/sub.log"));
+        assert!(!flat.contains_key("pkg/anchored_in_pkg.txt"));
+        assert!(flat.contains_key("pkg/deep/anchored_in_pkg.txt"));
+        assert!(flat.contains_key("other/important.tmp"));
+        assert!(!flat.contains_key("other/sub.log"));
+
+        // Unit-check `core.excludesFile` config parser and safe path resolution directly.
+        let parsed = parse_core_excludes_file_from_text(
+            "[core \"sub\"]\n\texcludesFile = /wrong\n[core]\n\texcludesFile = /first\n\texcludesfile = \"~/my ignore\" ; comment\n",
+        );
+        assert_eq!(parsed.as_deref(), Some("~/my ignore"));
+        let wt = Path::new("/repo");
+        assert_eq!(
+            resolve_excludes_file_value(
+                Some("~/my ignore"),
+                wt,
+                None,
+                Some(Path::new("/srv/test-home"))
+            ),
+            Some(PathBuf::from("/srv/test-home/my ignore"))
+        );
+        assert_eq!(
+            resolve_excludes_file_value(Some("~/my ignore"), wt, None, None),
+            None
+        );
+        assert_eq!(
+            resolve_excludes_file_value(
+                Some("~other/ignore"),
+                wt,
+                None,
+                Some(Path::new("/srv/test-home"))
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_excludes_file_value(
+                Some(""),
+                wt,
+                Some(Path::new("/xdg")),
+                Some(Path::new("/srv/test-home"))
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_excludes_file_value(Some("rel/ex.ignore"), wt, None, None),
+            Some(PathBuf::from("/repo/rel/ex.ignore"))
+        );
+        assert_eq!(
+            resolve_excludes_file_value(
+                None,
+                wt,
+                Some(Path::new("/xdg")),
+                Some(Path::new("/srv/test-home"))
+            ),
+            Some(PathBuf::from("/xdg/git/ignore"))
+        );
+        assert_eq!(
+            resolve_excludes_file_value(None, wt, None, Some(Path::new("/srv/test-home"))),
+            Some(PathBuf::from("/srv/test-home/.config/git/ignore"))
+        );
+        assert_eq!(
+            resolve_excludes_file_value(
+                Some("~/.config/./git/../git\\ignore"),
+                wt,
+                None,
+                Some(Path::new("/srv/test-home"))
+            ),
+            Some(
+                Path::new("/srv/test-home")
+                    .join(".config")
+                    .join("git")
+                    .join("ignore")
+            )
+        );
+        let rel_norm =
+            resolve_excludes_file_value(Some("./sub/../rel\\ex.ignore"), wt, None, None).unwrap();
+        assert_eq!(rel_norm, wt.join("rel").join("ex.ignore"));
+        assert!(!rel_norm.to_string_lossy().contains(".."));
+    }
+
+    #[test]
+    fn parse_ignore_rule_preserves_escaped_leading_hash_and_bang() {
+        let hash_rule = parse_ignore_rule("\\#notes.txt", "").unwrap();
+        assert!(!hash_rule.negated);
+        assert_eq!(hash_rule.pattern, "#notes.txt");
+        assert!(is_ignored_path(
+            "#notes.txt",
+            false,
+            std::slice::from_ref(&hash_rule)
+        ));
+        assert!(!is_ignored_path(
+            "notes.txt",
+            false,
+            std::slice::from_ref(&hash_rule)
+        ));
+
+        let bang_rule = parse_ignore_rule("\\!important.txt", "").unwrap();
+        assert!(!bang_rule.negated);
+        assert_eq!(bang_rule.pattern, "!important.txt");
+        assert!(is_ignored_path(
+            "!important.txt",
+            false,
+            std::slice::from_ref(&bang_rule)
+        ));
+        assert!(!is_ignored_path(
+            "important.txt",
+            false,
+            std::slice::from_ref(&bang_rule)
+        ));
+
+        let bang_inner_rule = parse_ignore_rule("\\!important!.txt", "").unwrap();
+        assert_eq!(bang_inner_rule.pattern, "!important!.txt");
+        assert!(is_ignored_path(
+            "!important!.txt",
+            false,
+            std::slice::from_ref(&bang_inner_rule)
+        ));
+        assert!(!is_ignored_path(
+            "important!.txt",
+            false,
+            std::slice::from_ref(&bang_inner_rule)
+        ));
+
+        let bare_hash = parse_ignore_rule("\\#", "").unwrap();
+        assert_eq!(bare_hash.pattern, "#");
+        assert!(is_ignored_path(
+            "#",
+            false,
+            std::slice::from_ref(&bare_hash)
+        ));
+
+        let bare_bang = parse_ignore_rule("\\!", "").unwrap();
+        assert_eq!(bare_bang.pattern, "!");
+        assert!(is_ignored_path(
+            "!",
+            false,
+            std::slice::from_ref(&bare_bang)
+        ));
+
+        // End-to-end working copy snapshot verifies literal `#` and `!` filenames are ignored
+        // while unprefixed names remain tracked.
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+        fs::write(
+            dir.path().join(".gitignore"),
+            b"\\#notes.txt\n\\!important.txt\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("#notes.txt"), b"ignored-hash").unwrap();
+        fs::write(dir.path().join("notes.txt"), b"tracked-notes").unwrap();
+        fs::write(dir.path().join("!important.txt"), b"ignored-bang").unwrap();
+        fs::write(dir.path().join("important.txt"), b"tracked-important").unwrap();
+
+        let rep = snapshot_working_copy(
+            &mut repo,
+            &kstore,
+            dir.path(),
+            "default",
+            "dev",
+            sig(100),
+            &SnapshotPolicy::default(),
+        )
+        .unwrap();
+        let flat =
+            flatten_tree_with_mode(&repo, OidKind::Sha1, Oid::from_hex(&rep.tree_oid).unwrap())
+                .unwrap();
+        assert!(!flat.contains_key("#notes.txt"));
+        assert!(flat.contains_key("notes.txt"));
+        assert!(!flat.contains_key("!important.txt"));
+        assert!(flat.contains_key("important.txt"));
+    }
+
+    #[test]
+    fn snapshot_detects_same_tick_same_length_file_edit() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+        let policy = SnapshotPolicy::default();
+
+        let racy_path = dir.path().join("racy.txt");
+        fs::write(&racy_path, b"alpha-12345\n").unwrap();
+        let rep1 = snapshot_working_copy(
+            &mut repo,
+            &kstore,
+            dir.path(),
+            "default",
+            "dev",
+            sig(100),
+            &policy,
+        )
+        .unwrap();
+        assert!(rep1.changed);
+
+        let orig_mtime = fs::metadata(&racy_path).unwrap().modified().unwrap();
+        // Rewrite with identical byte length (12 bytes) and explicitly restore identical mtime.
+        fs::write(&racy_path, b"omega-98765\n").unwrap();
+        let file = fs::File::options().write(true).open(&racy_path).unwrap();
+        file.set_modified(orig_mtime).unwrap();
+        drop(file);
+        assert_eq!(fs::metadata(&racy_path).unwrap().len(), 12);
+        assert_eq!(
+            fs::metadata(&racy_path).unwrap().modified().unwrap(),
+            orig_mtime
+        );
+
+        let rep2 = snapshot_working_copy(
+            &mut repo,
+            &kstore,
+            dir.path(),
+            "default",
+            "dev",
+            sig(101),
+            &policy,
+        )
+        .unwrap();
+        assert!(
+            rep2.changed,
+            "same-tick same-length file edit must be detected cleanly"
+        );
+        let flat2 =
+            flatten_tree_with_mode(&repo, OidKind::Sha1, Oid::from_hex(&rep2.tree_oid).unwrap())
+                .unwrap();
+        assert_eq!(
+            repo.get_object(&flat2["racy.txt"].1).unwrap().payload,
+            b"omega-98765\n"
+        );
+
+        let rep3 = snapshot_working_copy(
+            &mut repo,
+            &kstore,
+            dir.path(),
+            "default",
+            "dev",
+            sig(102),
+            &policy,
+        )
+        .unwrap();
+        assert!(!rep3.changed);
+    }
+
+    #[test]
+    fn snapshot_conflict_resolution_and_gitfile_submodule_and_sparse_collision() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+        let format = repo.object_format();
+
+        // 1. file/dir conflict resolved cleanly by replacing directory with regular file.
+        let t_base = write_flat_tree(&mut repo, format, &BTreeMap::new()).unwrap();
+        let dir_side_blob = repo
+            .store_mut()
+            .put(format, &RawObject::new(ObjectKind::Blob, b"dir-side\n"))
+            .unwrap();
+        let mut ours_map = BTreeMap::new();
+        ours_map.insert("item/child.txt".into(), (TreeMode::File, dir_side_blob));
+        let t_ours = write_flat_tree(&mut repo, format, &ours_map).unwrap();
+
+        let file_side_blob = repo
+            .store_mut()
+            .put(format, &RawObject::new(ObjectKind::Blob, b"file-side\n"))
+            .unwrap();
+        let mut theirs_map = BTreeMap::new();
+        theirs_map.insert("item".into(), (TreeMode::File, file_side_blob));
+        let t_theirs = write_flat_tree(&mut repo, format, &theirs_map).unwrap();
+
+        let outcome = merge_trees_algebraic(
+            repo.store_mut(),
+            format,
+            &ConflictExpr::three_way(Some(t_base), Some(t_ours), Some(t_theirs)),
+            SameChangePolicy::Accept,
+            &ResolverRegistry::default(),
+        )
+        .unwrap();
+        assert!(outcome.conflict_manifest.is_some());
+        let (c_conf, _) = kstore
+            .create_kinetic_commit(
+                &mut repo,
+                KineticCommitSpec {
+                    tree_oid: outcome.git_tree_oid,
+                    parents: vec![],
+                    author: sig(100),
+                    committer: sig(100),
+                    message: "file-dir conflicted draft\n".into(),
+                    change_uid: ChangeUid::generate(),
+                    predecessors: vec![],
+                    conflict_manifest: outcome.conflict_manifest,
+                    provenance: None,
+                    visibility: Visibility::Draft,
+                    emit_change_id_trailer: true,
+                },
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &c_conf, None)
+            .unwrap();
+        kstore.reconcile_external_git(&repo, "default").unwrap();
+
+        // Materialize directory side and edit an unrelated file -> conflict MUST remain.
+        fs::create_dir_all(dir.path().join("item")).unwrap();
+        fs::write(dir.path().join("item/child.txt"), b"dir-side\n").unwrap();
+        fs::write(dir.path().join("other.txt"), b"unrelated\n").unwrap();
+        let rep1 = snapshot_working_copy(
+            &mut repo,
+            &kstore,
+            dir.path(),
+            "default",
+            "dev",
+            sig(101),
+            &SnapshotPolicy::default(),
+        )
+        .unwrap();
+        let env1 = kstore
+            .get_envelope(&Oid::from_hex(&rep1.commit_oid).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(env1.has_conflicts());
+
+        // Resolve file/dir conflict by replacing directory `item/` with regular file `item`.
+        fs::remove_dir_all(dir.path().join("item")).unwrap();
+        fs::write(dir.path().join("item"), b"resolved-as-file\n").unwrap();
+        let rep2 = snapshot_working_copy(
+            &mut repo,
+            &kstore,
+            dir.path(),
+            "default",
+            "dev",
+            sig(102),
+            &SnapshotPolicy::default(),
+        )
+        .unwrap();
+        let env2 = kstore
+            .get_envelope(&Oid::from_hex(&rep2.commit_oid).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(!env2.has_conflicts());
+
+        // 2. On Unix, resolving a conflicted file by replacing it with a symlink clears conflict.
+        #[cfg(unix)]
+        {
+            let b_base = repo
+                .store_mut()
+                .put(format, &RawObject::new(ObjectKind::Blob, b"a\nbase\nc\n"))
+                .unwrap();
+            let b_ours = repo
+                .store_mut()
+                .put(format, &RawObject::new(ObjectKind::Blob, b"a\nours\nc\n"))
+                .unwrap();
+            let b_theirs = repo
+                .store_mut()
+                .put(format, &RawObject::new(ObjectKind::Blob, b"a\ntheirs\nc\n"))
+                .unwrap();
+            let mk = |r: &mut Repository, oid: Oid| {
+                let mut m = BTreeMap::new();
+                m.insert("doc.txt".into(), (TreeMode::File, oid));
+                write_flat_tree(r, format, &m).unwrap()
+            };
+            let tb = mk(&mut repo, b_base);
+            let to = mk(&mut repo, b_ours);
+            let tt = mk(&mut repo, b_theirs);
+            let txt_outcome = merge_trees_algebraic(
+                repo.store_mut(),
+                format,
+                &ConflictExpr::three_way(Some(tb), Some(to), Some(tt)),
+                SameChangePolicy::Accept,
+                &ResolverRegistry::default(),
+            )
+            .unwrap();
+            let (c_txt_conf, _) = kstore
+                .create_kinetic_commit(
+                    &mut repo,
+                    KineticCommitSpec {
+                        tree_oid: txt_outcome.git_tree_oid,
+                        parents: vec![],
+                        author: sig(110),
+                        committer: sig(110),
+                        message: "text conflicted draft\n".into(),
+                        change_uid: ChangeUid::generate(),
+                        predecessors: vec![],
+                        conflict_manifest: txt_outcome.conflict_manifest,
+                        provenance: None,
+                        visibility: Visibility::Draft,
+                        emit_change_id_trailer: true,
+                    },
+                )
+                .unwrap();
+            repo.refs_mut()
+                .update("refs/heads/main", &c_txt_conf, None)
+                .unwrap();
+            kstore.reconcile_external_git(&repo, "default").unwrap();
+
+            // Replace conflicted `doc.txt` with a symlink pointing to `other.txt`.
+            std::os::unix::fs::symlink("other.txt", dir.path().join("doc.txt")).unwrap();
+            let rep_sym = snapshot_working_copy(
+                &mut repo,
+                &kstore,
+                dir.path(),
+                "default",
+                "dev",
+                sig(111),
+                &SnapshotPolicy::default(),
+            )
+            .unwrap();
+            let env_sym = kstore
+                .get_envelope(&Oid::from_hex(&rep_sym.commit_oid).unwrap())
+                .unwrap()
+                .unwrap();
+            assert!(!env_sym.has_conflicts());
+            let flat_sym = flatten_tree_with_mode(
+                &repo,
+                OidKind::Sha1,
+                Oid::from_hex(&rep_sym.tree_oid).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                flat_sym.get("doc.txt").map(|(m, _)| *m),
+                Some(TreeMode::Symlink)
+            );
+        }
+
+        // 3. Absorbed `.git` file submodule resolves its own HEAD without touching superproject ODB.
+        let sub_git_dir = repo.common_dir().join("modules/libsub");
+        fs::create_dir_all(sub_git_dir.join("objects")).unwrap();
+        fs::create_dir_all(sub_git_dir.join("refs/heads")).unwrap();
+        fs::write(sub_git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(
+            sub_git_dir.join("config"),
+            b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+        )
+        .unwrap();
+        let mut sub_repo = Repository::open(&sub_git_dir).unwrap();
+        let sub_blob = sub_repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Blob, b"sub-gitfile-inner\n"),
+            )
+            .unwrap();
+        let mut sub_flat = BTreeMap::new();
+        sub_flat.insert("inner.txt".into(), (TreeMode::File, sub_blob));
+        let sub_tree = write_flat_tree(&mut sub_repo, ObjectFormat::Sha1, &sub_flat).unwrap();
+        let sub_commit = sub_repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(
+                    ObjectKind::Commit,
+                    Commit {
+                        tree: sub_tree,
+                        parents: vec![],
+                        author: sig(120),
+                        committer: sig(120),
+                        gpgsig: None,
+                        message: "gitfile submodule\n".into(),
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+        sub_repo
+            .refs_mut()
+            .update("refs/heads/main", &sub_commit, None)
+            .unwrap();
+
+        let sub_wt = dir.path().join("vendor/libsub");
+        fs::create_dir_all(&sub_wt).unwrap();
+        fs::write(sub_wt.join(".git"), b"gitdir: ../../.git/modules/libsub\n").unwrap();
+        fs::write(sub_wt.join("inner.txt"), b"sub-gitfile-inner\n").unwrap();
+        let rep_sub = snapshot_working_copy(
+            &mut repo,
+            &kstore,
+            dir.path(),
+            "default",
+            "dev",
+            sig(121),
+            &SnapshotPolicy::default(),
+        )
+        .unwrap();
+        let flat_sub = flatten_tree_with_mode(
+            &repo,
+            OidKind::Sha1,
+            Oid::from_hex(&rep_sub.tree_oid).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            flat_sub.get("vendor/libsub"),
+            Some(&(TreeMode::Gitlink, sub_commit))
+        );
+        assert!(!flat_sub.contains_key("vendor/libsub/inner.txt"));
+        assert!(repo.get_object(&sub_blob).is_err());
+
+        // 4. Sparse path collision guard rejects ancestor/descendant collisions cleanly.
+        let dummy_oid = Oid::from_hex("1111111111111111111111111111111111111111").unwrap();
+        let mut sparse_flat = BTreeMap::new();
+        sparse_flat.insert("a".into(), (TreeMode::File, dummy_oid));
+        sparse_flat.insert("dir/file.txt".into(), (TreeMode::File, dummy_oid));
+        assert!(has_path_collision(&sparse_flat, "a"));
+        assert!(has_path_collision(&sparse_flat, "a/child.txt"));
+        assert!(has_path_collision(&sparse_flat, "dir"));
+        assert!(has_path_collision(&sparse_flat, "dir/file.txt"));
+        assert!(!has_path_collision(&sparse_flat, "dir/other.txt"));
+        assert!(!has_path_collision(&sparse_flat, "ab/child.txt"));
+        assert!(!has_path_collision(&sparse_flat, "di"));
     }
 }
