@@ -34,5 +34,8 @@ arks-store = { workspace = true }
 # Source archives for `release download --archive` (tar.gz / zip).
 flate2 = { workspace = true }
 crc32fast = { workspace = true }
-# Pure-Rust libsodium sealed box for `secret set` (E2).
-crypto_box = { workspace = true }
+# Pure-Rust libsodium sealed box for `secret set` (E2; zero curve25519-dalek 4.x CVE).
+x25519-dalek = { workspace = true }
+crypto_secretbox = { workspace = true }
+salsa20 = { workspace = true }
+blake2 = { workspace = true }
