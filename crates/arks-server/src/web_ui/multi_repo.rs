@@ -562,24 +562,10 @@ pub fn handle_multi_repo_full(
             };
         }
 
-        // Shared static assets at root (`/style.css`, `/assets/*`, `/favicon.svg`).
-        if req.method == "GET" && path == "/style.css" {
-            return Some(HttpResponse {
-                status: 200,
-                content_type: "text/css; charset=utf-8".into(),
-                body: super::STYLESHEET.as_bytes().to_vec(),
-                www_authenticate: None,
-                extra_headers: vec![("X-Content-Type-Options".into(), "nosniff".into())],
-            });
-        }
-        if req.method == "GET" && path == "/favicon.svg" {
-            return Some(HttpResponse {
-                status: 200,
-                content_type: "image/svg+xml".into(),
-                body: super::FAVICON_SVG.as_bytes().to_vec(),
-                www_authenticate: None,
-                extra_headers: vec![("X-Content-Type-Options".into(), "nosniff".into())],
-            });
+        // Shared static assets at root (`/style.css`, `/assets/*`, `/favicon.svg`),
+        // served independently of repository discovery (works on empty multi-repo roots).
+        if let Some(asset_resp) = crate::web::core::assets::serve_core_asset(req) {
+            return Some(asset_resp);
         }
         if req.method == "GET" && path == "/assets/kinetic_graph.js" {
             return Some(HttpResponse {
@@ -781,10 +767,18 @@ pub(crate) fn rewrite_repo_prefix_location(loc: &str, prefix: &str) -> String {
 }
 
 pub(crate) fn rewrite_repo_prefix_html(html: &str, prefix: &str) -> String {
-    let mut out = html.replace(
-        "data-api-prefix=\"\"",
-        &format!("data-api-prefix=\"{}\"", html_escape(prefix)),
-    );
+    let mut out = html
+        .replace(
+            "data-api-prefix=\"\"",
+            &format!("data-api-prefix=\"{}\"", html_escape(prefix)),
+        )
+        .replace(
+            "<meta name=\"arks-mount\" content=\"\">",
+            &format!(
+                "<meta name=\"arks-mount\" content=\"{}\">",
+                html_escape(prefix)
+            ),
+        );
     for attr in ["href=\"/", "action=\"/", "hx-get=\"/", "hx-post=\"/"] {
         let mut rebuilt = String::with_capacity(out.len() + 256);
         let mut rest = out.as_str();
@@ -1441,5 +1435,19 @@ mod tests {
                 .status,
             201
         );
+    }
+
+    #[test]
+    fn empty_multi_repo_root_serves_core_assets_and_rewrites_mount_meta() {
+        let root = tempfile::tempdir().unwrap();
+        let js_req = HttpRequest::new("GET", "/assets/app.js", "", Vec::new());
+        let js_resp = handle_multi_repo(root.path(), &js_req, false)
+            .expect("empty multi-repo root must serve /assets/app.js");
+        assert_eq!(js_resp.status, 200);
+        assert!(js_resp.extra_headers.iter().any(|(k, _)| k == "ETag"));
+
+        let html = "<head><meta name=\"arks-mount\" content=\"\"></head>";
+        let rewritten = rewrite_repo_prefix_html(html, "/alpha");
+        assert!(rewritten.contains("<meta name=\"arks-mount\" content=\"/alpha\">"));
     }
 }

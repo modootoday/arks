@@ -259,24 +259,33 @@ details.popover > summary::-webkit-details-marker { display: none; }
 
 /* Responsive narrow viewport navigation & layout */
 @media (max-width: 768px) {
-  .head-bar { flex-direction: column; align-items: flex-start; gap: 8px; }
+  .topbar-inner, main { padding: 10px 12px; }
+  .head-bar, .repo-head { flex-direction: column; align-items: flex-start; gap: 8px; }
   .head-actions { flex-wrap: wrap; width: 100%; }
-  .tabs { overflow-x: auto; -webkit-overflow-scrolling: touch; flex-wrap: nowrap; scrollbar-width: none; }
+  .tabs { overflow-x: auto; white-space: nowrap; -webkit-overflow-scrolling: touch; flex-wrap: nowrap; scrollbar-width: none; }
   .tabs a { white-space: nowrap; flex-shrink: 0; }
   .layout-side, .diff-split-grid { grid-template-columns: 1fr; }
   .diff-split-grid > div:first-child { border-right: 0; border-bottom: 1px solid var(--border); }
-}
-
-
-/* Responsive mobile layout (v0.5.0 #29) */
-@media (max-width: 768px) {
-  .topbar-inner, main { padding: 10px 12px; }
-  .repo-head { flex-direction: column; align-items: flex-start; gap: 8px; }
-  .head-actions { flex-wrap: wrap; }
-  .tabs { overflow-x: auto; white-space: nowrap; -webkit-overflow-scrolling: touch; }
   .tree-table { display: block; overflow-x: auto; }
   .toolbar { flex-wrap: wrap; gap: 8px; }
 }
+
+/* Strict-CSP layout utilities (replaces inline style="..." across SSR views) */
+.u-flex { display: flex; }
+.u-stack { display: flex; flex-direction: column; }
+.u-inline-form { display: inline; }
+.u-wrap { flex-wrap: wrap; }
+.u-items-center { align-items: center; }
+.u-between { justify-content: space-between; }
+.u-gap-1 { gap: 6px; }
+.u-gap-2 { gap: 8px; }
+.u-gap-3 { gap: 12px; }
+.u-grow { flex: 1; min-width: 0; }
+.u-truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.u-right { text-align: right; }
+.u-pad-sm { padding: 10px 12px; }
+.u-w-sm { width: 110px; }
+.u-w-md { width: 220px; }
 
 /* Multi-repo root dashboard, auth, and cross-repo search (CSP-strict, zero inline style) */
 .mr-header { border-bottom: 1px solid var(--border); background: var(--surface); padding: 12px 16px; }
