@@ -6,8 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-Target maintenance release: **`1.3.1`** (prepared on feature-frozen `v1.0` GA maintenance line;
-18 workspace crates, zero `v2.0` Kinetic infrastructure; version bump and tagging remain owner-gated).
+## [1.3.1] - 2026-11-30
+
+Feature-frozen `1.x` GA maintenance release (`18` workspace crates, zero `v2.0` Kinetic
+infrastructure): supply-chain `0/140` OSV CVE cryptography (`dalek 3.0`), core engine
+atomicity/locking hardening, 7-layer Adaptive `CommandFactory` + SSOT `CommandRegistry`, unified
+`RefUpdateGate` + SSH/SSRF/CSRF server hardening, post-`SIGKILL` dead-PID lockfile recovery,
+`arks migrate` locking/fail-closed durability, and 5/5 Docker clean-room convergence verification.
 
 ### Security & Supply Chain
 
