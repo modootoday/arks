@@ -37,6 +37,8 @@ arks refs migrate --ref-format=files
 
 `files ↔ reftable` round-trip migration is verified against stock `git fsck` in the Docker clean-room suite.
 
+**Packfile & index engine (`v1.3.0`):** Alongside Reftable, `arks` uses a safe-Rust (`#![forbid(unsafe_code)]`) random-access `.idx` v2 `PackReader` with 64 KiB demand-paged chunks, reusable flat-table `DeltaIndex` + `OBJ_OFS_DELTA` multi-threaded `repack` (`0.98×` stock Git pack size on 1,000 commits), and Git-standard `TREE` cache-tree index extensions with parallel `preload-index` — while preserving `sha1collisiondetection` on all Git object OIDs. See [Performance](../performance/).
+
 ## Native Git LFS v1 client (`arks lfs`)
 
 `arks` handles Git LFS pointers, local content-addressed storage, clean/smudge filters, and HTTP transfers directly in Rust with **zero external `git-lfs` binary required**:

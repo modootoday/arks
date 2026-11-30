@@ -44,7 +44,7 @@ All external registry channels use **GitHub Actions OIDC** (no long-lived regist
 
 | Channel / Environment | Job / Workflow | Packaging status | Live registry status |
 |-----------------------|----------------|------------------|----------------------|
-| **GitHub Releases** | `github-release` in `release.yml` | Verified (8-target dist + `SHA256SUMS` + CycloneDX SBOM + `arks.rb` + `arks.json` + `PKGBUILD`/`.SRCINFO` + attestations) | **Live (`v1.2.0` — 22 assets published; `v1.3.0` on tag)** |
+| **GitHub Releases** | `github-release` in `release.yml` | Verified (8-target dist + `SHA256SUMS` + CycloneDX SBOM + `arks.rb` + `arks.json` + `PKGBUILD`/`.SRCINFO` + attestations) | **Live (`v1.3.0` — 22 assets published)** |
 | **GitHub Pages** | `.github/workflows/pages.yml` (`github-pages`) | Verified (`docs/` Jekyll build + `docs/CNAME`) | **Live** ([arks.build](https://arks.build/)) |
 | **Homebrew Tap** | `packaging/homebrew/render_formula.py` → [`modootoday/homebrew-tap`](https://github.com/modootoday/homebrew-tap) | Verified (brand-wide tap; checksummed unsigned release tarballs; macOS arm64/x64 + Linux x64/arm64) | **Live (`1.2.0`; `1.3.0` on tag)** (`brew install modootoday/tap/arks`) |
 | **Scoop Bucket** | `packaging/scoop/render_manifest.py` → [`modootoday/scoop-bucket`](https://github.com/modootoday/scoop-bucket) | Verified (brand-wide Windows bucket; checksummed unsigned release zips; 64bit + arm64) | **Live (`1.2.0`; `1.3.0` on tag)** (`scoop bucket add modootoday https://github.com/modootoday/scoop-bucket && scoop install modootoday/arks`) |
