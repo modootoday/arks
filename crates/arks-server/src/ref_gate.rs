@@ -830,9 +830,9 @@ pub fn apply_gated_ref_update(
 }
 
 /// Apply a single gated ref update when the caller already holds [`RefGateGuard`]
-/// for `repo.common_dir()`. Executes only lock-scoped effects (`update_server_info` +
-/// OD-1 conditional `K-Journal` reconciliation); callers needing external webhooks/CI
-/// should invoke [`post_receive_external_effects`] after dropping `guard`.
+/// for `repo.common_dir()`. Executes only lock-scoped effects (`update_server_info`);
+/// callers needing external webhooks/CI should invoke [`post_receive_external_effects`]
+/// after dropping `guard`.
 pub fn apply_gated_ref_update_locked(
     repo: &mut Repository,
     upd: &GatedRefUpdate,
@@ -841,7 +841,7 @@ pub fn apply_gated_ref_update_locked(
     apply_gated_ref_update_locked_full(repo, upd, guard, true, false).map(|_| ())
 }
 
-/// Interactive Web UI / local `arks ui` entry point: respects explicit `receive.denyCurrentBranch`
+/// Interactive Web UI entry point: respects explicit `receive.denyCurrentBranch`
 /// config, and when unset defaults to guarded `updateInstead` (failing closed on dirty worktrees
 /// while syncing both working tree and `.git/index` when clean).
 /// Drops [`RefGateGuard`] BEFORE dispatching synchronous webhooks and CI workflows.
