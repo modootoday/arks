@@ -188,9 +188,12 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
             .map_err(|e| CliError::Msg(format!("fetch {url}: {e}")))?
             .into_string()
             .map_err(|e| CliError::Msg(format!("read response from {url}: {e}")))?
-    } else {
-        let p = from.as_ref().unwrap();
+    } else if let Some(ref p) = from {
         fs::read_to_string(p).map_err(|e| CliError::Msg(format!("read {}: {e}", p.display())))?
+    } else {
+        return Err(CliError::Usage(
+            "migrate requires --from <export.json> or --from-url <url>".into(),
+        ));
     };
     let parsed: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| CliError::Msg(format!("parse migration JSON: {e}")))?;
@@ -201,13 +204,24 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
         parsed
     };
 
-    let store_path = git_dir.join("arks-forge").join("store.json");
-    if let Some(parent) = store_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let forge_dir = git_dir.join("arks-forge");
+    let _store_lock = acquire_migrate_store_lock(&forge_dir)?;
+    let store_path = forge_dir.join("store.json");
     let mut store: serde_json::Value = if store_path.is_file() {
         let existing = fs::read_to_string(&store_path)?;
-        serde_json::from_str(&existing).unwrap_or_else(|_| serde_json::json!({}))
+        let parsed: serde_json::Value = serde_json::from_str(&existing).map_err(|e| {
+            CliError::Msg(format!(
+                "refusing to overwrite corrupted forge store {}: {e}",
+                store_path.display()
+            ))
+        })?;
+        if !parsed.is_object() {
+            return Err(CliError::Msg(format!(
+                "refusing to overwrite non-object forge store {}",
+                store_path.display()
+            )));
+        }
+        parsed
     } else {
         serde_json::json!({ "next_id": 1, "issues": [] })
     };
@@ -219,11 +233,13 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
     if let Some(issues) = doc.get("issues").and_then(|v| v.as_array()) {
         let target_issues = store
             .as_object_mut()
-            .unwrap()
+            .ok_or_else(|| CliError::Msg("forge store root must be a JSON object".into()))?
             .entry("issues")
             .or_insert_with(|| serde_json::json!([]))
             .as_array_mut()
-            .unwrap();
+            .ok_or_else(|| {
+                CliError::Msg("forge store `issues` field must be a JSON array".into())
+            })?;
         let mut next_id = target_issues
             .iter()
             .filter_map(|it| it.get("id").and_then(|v| v.as_u64()))
@@ -270,11 +286,13 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
     if let Some(releases) = doc.get("releases").and_then(|v| v.as_array()) {
         let target_rels = store
             .as_object_mut()
-            .unwrap()
+            .ok_or_else(|| CliError::Msg("forge store root must be a JSON object".into()))?
             .entry("releases")
             .or_insert_with(|| serde_json::json!([]))
             .as_array_mut()
-            .unwrap();
+            .ok_or_else(|| {
+                CliError::Msg("forge store `releases` field must be a JSON array".into())
+            })?;
         let mut next_rel = target_rels
             .iter()
             .filter_map(|r| r.get("id").and_then(|v| v.as_u64()))
@@ -303,11 +321,13 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
     if let Some(pages) = doc.get("wiki_pages").and_then(|v| v.as_array()) {
         let target_wiki = store
             .as_object_mut()
-            .unwrap()
+            .ok_or_else(|| CliError::Msg("forge store root must be a JSON object".into()))?
             .entry("wiki_pages")
             .or_insert_with(|| serde_json::json!([]))
             .as_array_mut()
-            .unwrap();
+            .ok_or_else(|| {
+                CliError::Msg("forge store `wiki_pages` field must be a JSON array".into())
+            })?;
         for pg in pages {
             let slug = pg.get("slug").and_then(|v| v.as_str()).unwrap_or("home");
             let title = pg.get("title").and_then(|v| v.as_str()).unwrap_or(slug);
@@ -330,7 +350,14 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
         .unwrap_or("forge-store.json");
     let tmp = store_path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
     let payload = serde_json::to_vec_pretty(&store).map_err(|e| CliError::Msg(e.to_string()))?;
-    if let Err(e) = fs::write(&tmp, payload) {
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&payload)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }
@@ -343,6 +370,89 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
         Path::new(&git_dir).display()
     );
     Ok(())
+}
+
+struct MigrateStoreLock {
+    lock_path: PathBuf,
+}
+
+impl Drop for MigrateStoreLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+fn is_migrate_lock_dead_pid(lock_path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(lock_path) else {
+        return false;
+    };
+    let Some(pid) = text
+        .trim()
+        .strip_prefix("pid=")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&p| p > 0)
+    else {
+        return false;
+    };
+    if pid == std::process::id() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new("/proc/self").exists() {
+            return !Path::new(&format!("/proc/{pid}")).exists();
+        }
+    }
+    false
+}
+
+fn acquire_migrate_store_lock(forge_dir: &Path) -> CliResult<MigrateStoreLock> {
+    use std::io::Write as _;
+    fs::create_dir_all(forge_dir)?;
+    let lock_path = forge_dir.join("store.json.lock");
+    let stale_after = std::time::Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut backoff_ms = 2u64;
+    loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                let payload = format!("pid={}\n", std::process::id());
+                let _ = f.write_all(payload.as_bytes());
+                drop(f);
+                return Ok(MigrateStoreLock { lock_path });
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    let stale = is_migrate_lock_dead_pid(&lock_path)
+                        || fs::metadata(&lock_path)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|mt| mt.elapsed().ok())
+                            .is_some_and(|age| age >= stale_after);
+                    if stale {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(CliError::Msg(format!(
+                        "timed out waiting for forge store lock {}",
+                        lock_path.display()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(20);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -366,5 +476,76 @@ mod tests {
         assert!(colorize_diff_line("+added", true).contains("\x1b[32m"));
         assert!(colorize_diff_line("-removed", true).contains("\x1b[31m"));
         assert!(colorize_diff_line("@@ -1 +1 @@", true).contains("\x1b[36m"));
+    }
+
+    #[test]
+    fn migrate_refuses_corrupt_store_and_releases_lockfile() {
+        static TEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "arks-migrate-hardening-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let repo_dir = root.join("repo");
+        let git_dir = repo_dir.join(".git");
+        let forge_dir = git_dir.join("arks-forge");
+        fs::create_dir_all(&forge_dir).unwrap();
+        fs::create_dir_all(git_dir.join("objects")).unwrap();
+        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+
+        let export_path = root.join("export.json");
+        fs::write(
+            &export_path,
+            br#"{"issues":[{"title":"Migrated issue","body":"details"}]}"#,
+        )
+        .unwrap();
+
+        // 1. Corrupt existing store.json must fail closed and preserve original bytes.
+        let store_path = forge_dir.join("store.json");
+        let corrupt = b"{not-valid-json";
+        fs::write(&store_path, corrupt).unwrap();
+        let args = vec![
+            "--from".into(),
+            export_path.to_string_lossy().into_owned(),
+            "--to".into(),
+            repo_dir.to_string_lossy().into_owned(),
+        ];
+        let err = cmd_migrate(&args).unwrap_err();
+        assert!(
+            err.to_string().contains("corrupted forge store"),
+            "unexpected error for corrupted store.json: {err}"
+        );
+        assert_eq!(fs::read(&store_path).unwrap(), corrupt);
+        assert!(
+            !forge_dir.join("store.json.lock").exists(),
+            "lockfile must be released on fail-closed error"
+        );
+
+        // 2. Non-object JSON store must also fail closed.
+        fs::write(&store_path, b"[1,2,3]").unwrap();
+        let err2 = cmd_migrate(&args).unwrap_err();
+        assert!(
+            err2.to_string().contains("non-object forge store"),
+            "unexpected error for non-object store.json: {err2}"
+        );
+        assert_eq!(fs::read(&store_path).unwrap(), b"[1,2,3]");
+
+        // 3. Valid store + dead-PID lockfile (on Linux) succeeds and releases lockfile.
+        fs::remove_file(&store_path).unwrap();
+        #[cfg(target_os = "linux")]
+        fs::write(forge_dir.join("store.json.lock"), b"pid=999999999\n").unwrap();
+        cmd_migrate(&args).expect("valid migrate should succeed");
+        assert!(
+            !forge_dir.join("store.json.lock").exists(),
+            "lockfile must be removed after successful migrate"
+        );
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&store_path).unwrap()).unwrap();
+        assert_eq!(saved["issues"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["issues"][0]["title"], "Migrated issue");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
