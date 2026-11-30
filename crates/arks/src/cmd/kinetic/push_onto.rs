@@ -89,6 +89,15 @@ fn collect_stack_to_base(
 }
 
 pub fn cmd_push_onto(args: &[String]) -> CliResult<()> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "Usage: arks push --onto <branch> [<remote-or-url>] [-r|--rev <expr>] [--base <rev>] [--actor <id>] [--token <tok>] [--allow-conflicts] [--json]\n\
+             \n\
+             Server-side atomic in-memory push-rebase (K-Merge).\n\
+             Requires Kinetic mode on the target arks forge/server."
+        );
+        return Ok(());
+    }
     let mut target_branch: Option<String> = None;
     let mut rev_arg: Option<String> = None;
     let mut base_arg: Option<String> = None;

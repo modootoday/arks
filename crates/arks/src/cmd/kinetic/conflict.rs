@@ -2,7 +2,8 @@
 //! structured algebraic conflict handoff for humans and conflict-resolver agents.
 
 use crate::cmd::kinetic::{
-    build_revset_ctx, load_view_and_dag, open_kinetic_and_sync, resolve_single_rev,
+    build_revset_ctx, emit_kinetic_disabled_notice, load_view_and_dag, open_kinetic_if_enabled,
+    resolve_single_rev, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_revset::evaluate;
@@ -16,24 +17,44 @@ struct ConflictListItem {
     conflicted_paths: Vec<String>,
 }
 
+const CONFLICT_HELP: &str = "\
+Usage: arks conflict <list|inspect> [<rev>] [--json]
+
+Inspect non-blocking algebraic conflict manifests stored under `.git/arks/v2/conflicts/`
+(also `arks kinetic conflict`).
+
+Subcommands:
+  list                  List revisions with unresolved algebraic conflicts (`--json`)
+  inspect [<rev>]       Inspect conflicted paths and sides for `<rev>` (default `@`, `--json`)";
+
 pub fn cmd_conflict(args: &[String]) -> CliResult<()> {
     let Some(sub) = args.first().map(String::as_str) else {
-        println!("usage: arks conflict <list|inspect> [<rev>] [--json]");
+        println!("{CONFLICT_HELP}");
         return Ok(());
     };
+    if matches!(sub, "-h" | "--help" | "help") {
+        println!("{CONFLICT_HELP}");
+        return Ok(());
+    }
     let rest = &args[1..];
     match sub {
         "list" => cmd_conflict_list(rest),
         "inspect" => cmd_conflict_inspect(rest),
         other => Err(CliError::Usage(format!(
-            "unknown `arks conflict` subcommand `{other}`"
+            "unknown `arks conflict` subcommand `{other}` (expected list|inspect)"
         ))),
     }
 }
 
 fn cmd_conflict_list(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!("Usage: arks conflict list [--json]");
+        return Ok(());
+    }
     let json_out = args.iter().any(|a| a == "--json");
-    let (repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let Some((repo, kstore, _)) = open_kinetic_if_enabled(false)? else {
+        return emit_kinetic_disabled_notice("conflict list", json_out);
+    };
     let (_heads, view, dag) = load_view_and_dag(&repo, &kstore)?;
     let ctx = build_revset_ctx(&repo, &kstore, &dag, &view);
     let oids = evaluate("conflicts()", &ctx).map_err(|e| CliError::Msg(e.to_string()))?;
@@ -80,6 +101,10 @@ fn cmd_conflict_list(args: &[String]) -> CliResult<()> {
 }
 
 fn cmd_conflict_inspect(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!("Usage: arks conflict inspect [<rev>] [--json]");
+        return Ok(());
+    }
     let json_out = args.iter().any(|a| a == "--json");
     let rev_expr = args
         .iter()
@@ -87,7 +112,9 @@ fn cmd_conflict_inspect(args: &[String]) -> CliResult<()> {
         .map(String::as_str)
         .unwrap_or("@");
 
-    let (repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let Some((repo, kstore, _)) = open_kinetic_if_enabled(false)? else {
+        return emit_kinetic_disabled_notice("conflict inspect", json_out);
+    };
     let (_heads, view, dag) = load_view_and_dag(&repo, &kstore)?;
     let oid = resolve_single_rev(rev_expr, &repo, &kstore, &dag, &view)?;
     let env = kstore

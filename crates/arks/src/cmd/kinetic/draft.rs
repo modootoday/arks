@@ -3,6 +3,7 @@
 use crate::cmd::kinetic::{
     current_wc_oid, default_actor, default_signature, default_workspace_id, load_view_and_dag,
     materialize_commit_to_worktree, open_kinetic_and_sync, resolve_single_rev, set_workspace_head,
+    wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::{ActorKind, ChangeUid, KineticCommitSpec, ProvenanceHeader, Visibility};
@@ -10,11 +11,19 @@ use arks_object::{Commit, ObjectKind, RawObject, Tree};
 use arks_store::ObjectStore;
 
 pub fn cmd_draft(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!(
+            "Usage: arks draft [<base-rev>] [-m <msg>] [--intent <summary>] [--task <id>] [--agent <session>] [--json]\n\n\
+             Create an anonymous Kinetic draft revision with a stable ChangeUid (also `arks kinetic draft`)."
+        );
+        return Ok(());
+    }
     let mut base_expr: Option<String> = None;
     let mut message = String::from("wip: kinetic draft\n");
     let mut intent: Option<String> = None;
     let mut task_ref: Option<String> = None;
     let mut agent_session: Option<String> = std::env::var("ARKS_AGENT_SESSION").ok();
+    let mut json_out = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -34,6 +43,10 @@ pub fn cmd_draft(args: &[String]) -> CliResult<()> {
             "--agent" if i + 1 < args.len() => {
                 agent_session = Some(args[i + 1].clone());
                 i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
             }
             s if !s.starts_with('-') && base_expr.is_none() => {
                 base_expr = Some(s.to_string());
@@ -131,15 +144,36 @@ pub fn cmd_draft(args: &[String]) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
     materialize_commit_to_worktree(&repo, &new_oid, prev_wc.as_ref())?;
-    println!(
-        "Working copy now at draft k-{} ({})",
-        &uid_str[..8.min(uid_str.len())],
-        &new_oid.to_hex()[..8]
-    );
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "commit_oid": new_oid.to_hex(),
+                "change_uid": uid_str,
+                "short_change_uid": format!("k-{}", &uid_str[..8.min(uid_str.len())])
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Working copy now at draft k-{} ({})",
+            &uid_str[..8.min(uid_str.len())],
+            &new_oid.to_hex()[..8]
+        );
+    }
     Ok(())
 }
 
-pub fn cmd_prev(_args: &[String]) -> CliResult<()> {
+pub fn cmd_prev(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!(
+            "Usage: arks prev [--json]\n\n\
+             Move working copy `@` to the parent revision in the stack (also `arks kinetic prev`)."
+        );
+        return Ok(());
+    }
+    let json_out = args.iter().any(|a| a == "--json");
     let (repo, kstore, _) = open_kinetic_and_sync(true)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
     let cur = current_wc_oid(&view)
@@ -171,15 +205,36 @@ pub fn cmd_prev(_args: &[String]) -> CliResult<()> {
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
     materialize_commit_to_worktree(&repo, &target, Some(&cur))?;
-    println!(
-        "Moved @ to k-{} ({})",
-        &uid[..8.min(uid.len())],
-        &first_parent_hex[..8]
-    );
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "direction": "prev",
+                "commit_oid": target.to_hex(),
+                "change_uid": uid
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Moved @ to k-{} ({})",
+            &uid[..8.min(uid.len())],
+            &first_parent_hex[..8]
+        );
+    }
     Ok(())
 }
 
-pub fn cmd_next(_args: &[String]) -> CliResult<()> {
+pub fn cmd_next(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!(
+            "Usage: arks next [--json]\n\n\
+             Move working copy `@` to the next child revision in the stack (also `arks kinetic next`)."
+        );
+        return Ok(());
+    }
+    let json_out = args.iter().any(|a| a == "--json");
     let (repo, kstore, _) = open_kinetic_and_sync(true)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
     let cur = current_wc_oid(&view)
@@ -214,10 +269,23 @@ pub fn cmd_next(_args: &[String]) -> CliResult<()> {
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
     materialize_commit_to_worktree(&repo, &target, Some(&cur))?;
-    println!(
-        "Moved @ to k-{} ({})",
-        &uid[..8.min(uid.len())],
-        &next_hex[..8]
-    );
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "direction": "next",
+                "commit_oid": target.to_hex(),
+                "change_uid": uid
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Moved @ to k-{} ({})",
+            &uid[..8.min(uid.len())],
+            &next_hex[..8]
+        );
+    }
     Ok(())
 }

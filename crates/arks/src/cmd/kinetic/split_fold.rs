@@ -5,6 +5,7 @@ use crate::cmd::kinetic::{
     build_revset_ctx, current_wc_oid, default_actor, default_signature, default_workspace_id,
     flatten_tree_local, linear_mutable_descendants, load_view_and_dag,
     materialize_commit_to_worktree, open_kinetic_and_sync, resolve_single_rev, set_workspace_head,
+    wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::{
@@ -17,10 +18,18 @@ use arks_revset::evaluate;
 use std::collections::BTreeSet;
 
 pub fn cmd_split(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!(
+            "Usage: arks split [-r <rev>] [--paths <p1,p2> | <path>...] [-m <msg1>] [--second <msg2>] [--json]\n\n\
+             Split a revision by path into two stacked revisions preserving ChangeUid lineage (also `arks kinetic split`)."
+        );
+        return Ok(());
+    }
     let mut target_expr = String::from("@");
     let mut first_paths: Vec<String> = Vec::new();
     let mut msg1: Option<String> = None;
     let mut msg2: Option<String> = None;
+    let mut json_out = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -46,6 +55,10 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
                 msg2 = Some(format!("{}\n", args[i + 1].trim_end_matches('\n')));
                 i += 2;
             }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
             s if !s.starts_with('-') => {
                 first_paths.push(s.to_string());
                 i += 1;
@@ -56,7 +69,7 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
 
     if first_paths.is_empty() {
         return Err(CliError::Usage(
-            "usage: arks split [-r <rev>] [--paths <p1,p2> | <path>...] [-m <msg1>] [--second <msg2>]"
+            "usage: arks split [-r <rev>] [--paths <p1,p2> | <path>...] [-m <msg1>] [--second <msg2>] [--json]"
                 .into(),
         ));
     }
@@ -236,20 +249,42 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
-    println!(
-        "Split into k-{} ({}) -> k-{} ({})",
-        &u1[..8.min(u1.len())],
-        &c1_oid.to_hex()[..8],
-        &u2[..8.min(u2.len())],
-        &c2_oid.to_hex()[..8]
-    );
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "first_commit_oid": c1_oid.to_hex(),
+                "first_change_uid": u1,
+                "second_commit_oid": c2_oid.to_hex(),
+                "second_change_uid": u2
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Split into k-{} ({}) -> k-{} ({})",
+            &u1[..8.min(u1.len())],
+            &c1_oid.to_hex()[..8],
+            &u2[..8.min(u2.len())],
+            &c2_oid.to_hex()[..8]
+        );
+    }
     Ok(())
 }
 
 pub fn cmd_fold(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!(
+            "Usage: arks fold [--from <rev>] [--into <rev>] [-m <msg>] [--json]\n\n\
+             Fold adjacent revisions (default `@` into `@-`) preserving ChangeUid lineage (also `arks kinetic fold`)."
+        );
+        return Ok(());
+    }
     let mut from_expr = String::from("@");
     let mut into_expr = String::from("@-");
     let mut msg_override: Option<String> = None;
+    let mut json_out = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -265,6 +300,10 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
             "-m" | "--message" if i + 1 < args.len() => {
                 msg_override = Some(format!("{}\n", args[i + 1].trim_end_matches('\n')));
                 i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
             }
             _ => i += 1,
         }
@@ -353,10 +392,24 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
     materialize_commit_to_worktree(&repo, &folded_oid, wc_oid.as_ref())?;
-    println!(
-        "Folded into k-{} ({})",
-        &folded_uid[..8.min(folded_uid.len())],
-        &folded_oid.to_hex()[..8]
-    );
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "commit_oid": folded_oid.to_hex(),
+                "change_uid": folded_uid,
+                "from_oid": from_oid.to_hex(),
+                "into_oid": into_oid.to_hex()
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Folded into k-{} ({})",
+            &folded_uid[..8.min(folded_uid.len())],
+            &folded_oid.to_hex()[..8]
+        );
+    }
     Ok(())
 }

@@ -13,6 +13,7 @@
 use crate::cmd::kinetic::{
     build_revset_ctx, current_wc_oid, default_actor, default_signature, default_workspace_id,
     load_view_and_dag, materialize_commit_to_worktree, open_kinetic_and_sync, resolve_single_rev,
+    wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::{
@@ -35,14 +36,28 @@ pub struct ConflictDelegationTicket {
     pub competing_change_uids: Vec<String>,
 }
 
+const SWARM_HELP: &str = "\
+Usage: arks swarm integrate <revset|ids...> --onto <target> [--actor <id>] [--allow-conflicts] [--json]
+
+Atomically fold N parallel agent revisions into one converged commit via algebraic K-Merge
+(also `arks kinetic swarm`; distinct from `arks agent` LLM review bot).
+
+Subcommands:
+  integrate <revset|ids...> --onto <target> [--actor <id>] [--allow-conflicts] [--json]";
+
 pub fn cmd_swarm(args: &[String]) -> CliResult<()> {
     let sub = args.first().map(String::as_str).unwrap_or("help");
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
     match sub {
-        "integrate" => cmd_swarm_integrate(&args[1..]),
+        "integrate" => {
+            if wants_help_flag(rest) {
+                println!("{SWARM_HELP}");
+                return Ok(());
+            }
+            cmd_swarm_integrate(rest)
+        }
         "help" | "-h" | "--help" => {
-            println!(
-                "Usage: arks swarm integrate <revset|ids...> --onto <target> [--actor <id>] [--allow-conflicts] [--json]"
-            );
+            println!("{SWARM_HELP}");
             Ok(())
         }
         other => Err(CliError::Usage(format!(

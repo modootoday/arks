@@ -9,7 +9,7 @@
 use crate::cmd::kinetic::push_onto::{auth_header_from_token, resolve_remote_url};
 use crate::cmd::kinetic::{
     current_wc_oid, default_actor, default_workspace_id, load_view_and_dag,
-    materialize_commit_to_worktree, open_kinetic_and_sync,
+    materialize_commit_to_worktree, open_kinetic_and_sync, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::WorkspaceView;
@@ -20,19 +20,50 @@ use arks_remote::{
 };
 use std::collections::BTreeMap;
 
+const FABRIC_HELP: &str = "\
+Usage: arks kinetic fabric <sync|list|recover> [options]
+
+Mirror local draft revisions to a private server namespace and recover across machines
+(flat alias: `arks fabric`).
+
+Subcommands:
+  sync    [--remote <name|url>] [--actor <id>] [--token <tok>] [--json]
+  list    [--remote <name|url>] [--actor <id>] [--token <tok>] [--json]
+  recover <change-uid> [--remote <name|url>] [--actor <id>] [--checkout] [--json]";
+
 pub fn cmd_fabric(args: &[String]) -> CliResult<()> {
     let sub = args.first().map(String::as_str).unwrap_or("help");
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
     match sub {
-        "sync" => cmd_fabric_sync(&args[1..]),
-        "list" | "ls" => cmd_fabric_list(&args[1..]),
-        "recover" | "fetch" => cmd_fabric_recover(&args[1..]),
+        "sync" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks kinetic fabric sync [--remote <name|url>] [--actor <id>] [--token <tok>] [--json]"
+                );
+                return Ok(());
+            }
+            cmd_fabric_sync(rest)
+        }
+        "list" | "ls" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks kinetic fabric list [--remote <name|url>] [--actor <id>] [--token <tok>] [--json]"
+                );
+                return Ok(());
+            }
+            cmd_fabric_list(rest)
+        }
+        "recover" | "fetch" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks kinetic fabric recover <change-uid> [--remote <name|url>] [--actor <id>] [--checkout] [--json]"
+                );
+                return Ok(());
+            }
+            cmd_fabric_recover(rest)
+        }
         "help" | "-h" | "--help" => {
-            println!("Usage: arks fabric <sync|list|recover> [options]");
-            println!("  sync    [--remote <name|url>] [--actor <id>] [--token <tok>] [--json]");
-            println!("  list    [--remote <name|url>] [--actor <id>] [--token <tok>] [--json]");
-            println!(
-                "  recover <change-uid> [--remote <name|url>] [--actor <id>] [--checkout] [--json]"
-            );
+            println!("{FABRIC_HELP}");
             Ok(())
         }
         other => Err(CliError::Usage(format!(

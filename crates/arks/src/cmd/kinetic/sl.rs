@@ -2,7 +2,8 @@
 
 use crate::cmd::kinetic::push_onto::resolve_remote_url;
 use crate::cmd::kinetic::{
-    build_revset_ctx, commit_subject, current_wc_oid, load_view_and_dag, open_kinetic_and_sync,
+    build_revset_ctx, commit_subject, current_wc_oid, emit_kinetic_disabled_notice,
+    load_view_and_dag, open_kinetic_if_enabled, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_hub::stack::{LivePrBadge, StackForgeProvider, fetch_live_pr_badges};
@@ -31,6 +32,13 @@ struct SmartlogRow {
 }
 
 pub fn cmd_sl(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!(
+            "Usage: arks sl [-r <revset>] [--all] [--live] [--remote <name|url>] [--provider arks|github|gitlab] [--repo <o/r>] [--json]\n\n\
+             Render a concise Kinetic Smartlog DAG (also `arks kinetic sl` or `arks log --smart`)."
+        );
+        return Ok(());
+    }
     let mut revset_arg: Option<String> = None;
     let mut show_all = false;
     let mut live_mode = false;
@@ -84,7 +92,9 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
         }
     }
 
-    let (repo, kstore, _) = open_kinetic_and_sync(true)?;
+    let Some((repo, kstore, _)) = open_kinetic_if_enabled(true)? else {
+        return emit_kinetic_disabled_notice("sl", json_out);
+    };
     let (_heads, view, dag) = load_view_and_dag(&repo, &kstore)?;
     let ctx = build_revset_ctx(&repo, &kstore, &dag, &view);
 

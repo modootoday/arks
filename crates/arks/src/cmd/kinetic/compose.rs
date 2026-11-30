@@ -4,6 +4,7 @@
 use crate::cmd::kinetic::{
     current_wc_oid, default_actor, default_signature, default_workspace_id, load_view_and_dag,
     materialize_commit_to_worktree, open_kinetic_and_sync, resolve_single_rev, set_workspace_head,
+    wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::{
@@ -13,8 +14,16 @@ use arks_kinetic::{
 use arks_oid::Oid;
 
 pub fn cmd_compose(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!(
+            "Usage: arks kinetic compose <rev1> <rev2> [<rev3>...] [-m <msg>] [--json]\n\n\
+             Create a multi-parent integration revision via algebraic K-Merge (alias: `arks compose`)."
+        );
+        return Ok(());
+    }
     let mut rev_exprs: Vec<String> = Vec::new();
     let mut message = String::from("compose: multi-stream kinetic integration\n");
+    let mut json_out = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -22,6 +31,10 @@ pub fn cmd_compose(args: &[String]) -> CliResult<()> {
             "-m" | "--message" if i + 1 < args.len() => {
                 message = format!("{}\n", args[i + 1].trim_end_matches('\n'));
                 i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
             }
             s if !s.starts_with('-') => {
                 rev_exprs.push(s.to_string());
@@ -33,7 +46,7 @@ pub fn cmd_compose(args: &[String]) -> CliResult<()> {
 
     if rev_exprs.len() < 2 {
         return Err(CliError::Usage(
-            "usage: arks compose <rev1> <rev2> [<rev3>...] [-m <msg>]".into(),
+            "usage: arks kinetic compose <rev1> <rev2> [<rev3>...] [-m <msg>] [--json]".into(),
         ));
     }
 
@@ -143,12 +156,27 @@ pub fn cmd_compose(args: &[String]) -> CliResult<()> {
         .as_ref()
         .map(|m| m.paths.len())
         .unwrap_or(0);
-    println!(
-        "Composed {} revisions into k-{} ({}) [conflicts={}]",
-        parents.len(),
-        &uid_str[..8.min(uid_str.len())],
-        &new_oid.to_hex()[..8],
-        conflict_count
-    );
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "commit_oid": new_oid.to_hex(),
+                "change_uid": uid_str,
+                "parent_count": parents.len(),
+                "parents": parents.iter().map(|p| p.to_hex()).collect::<Vec<_>>(),
+                "conflict_count": conflict_count
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Composed {} revisions into k-{} ({}) [conflicts={}]",
+            parents.len(),
+            &uid_str[..8.min(uid_str.len())],
+            &new_oid.to_hex()[..8],
+            conflict_count
+        );
+    }
     Ok(())
 }

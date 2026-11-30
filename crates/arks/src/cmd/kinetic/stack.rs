@@ -9,7 +9,7 @@
 use crate::cmd::kinetic::push_onto::resolve_remote_url;
 use crate::cmd::kinetic::{
     commit_subject, current_wc_oid, default_actor, default_workspace_id, load_view_and_dag,
-    materialize_commit_to_worktree, open_kinetic_and_sync,
+    materialize_commit_to_worktree, open_kinetic_and_sync, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_hub::stack::{
@@ -21,23 +21,50 @@ use arks_oid::Oid;
 use arks_remote::{PushOptions, PushUpdate, push_http_report};
 use arks_repo::Repository;
 
+const STACK_HELP: &str = "\
+Usage: arks stack <submit|sync|status> [options]
+
+Submit, synchronize, or inspect Stacked PRs across arks serve, GitHub, and GitLab
+(also `arks kinetic stack`).
+
+Subcommands:
+  submit [--remote <name|url>] [--provider arks|github|gitlab] [--api-base <url>] [--repo <o/r>] [--trunk <br>] [--token <t>] [--no-push] [--json]
+  sync   [--remote <name|url>] [--provider arks|github|gitlab] [--api-base <url>] [--repo <o/r>] [--trunk <br>] [--token <t>] [--json]
+  status [--remote <name|url>] [--provider arks|github|gitlab] [--api-base <url>] [--repo <o/r>] [--token <t>] [--json]";
+
 pub fn cmd_stack(args: &[String]) -> CliResult<()> {
     let sub = args.first().map(String::as_str).unwrap_or("help");
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
     match sub {
-        "submit" => cmd_stack_submit(&args[1..]),
-        "sync" => cmd_stack_sync(&args[1..]),
-        "status" => cmd_stack_status(&args[1..]),
+        "submit" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks stack submit [--remote <name|url>] [--provider arks|github|gitlab] [--api-base <url>] [--repo <o/r>] [--trunk <br>] [--token <t>] [--no-push] [--json]"
+                );
+                return Ok(());
+            }
+            cmd_stack_submit(rest)
+        }
+        "sync" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks stack sync [--remote <name|url>] [--provider arks|github|gitlab] [--api-base <url>] [--repo <o/r>] [--trunk <br>] [--token <t>] [--json]"
+                );
+                return Ok(());
+            }
+            cmd_stack_sync(rest)
+        }
+        "status" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks stack status [--remote <name|url>] [--provider arks|github|gitlab] [--api-base <url>] [--repo <o/r>] [--token <t>] [--json]"
+                );
+                return Ok(());
+            }
+            cmd_stack_status(rest)
+        }
         "help" | "-h" | "--help" => {
-            println!("Usage: arks stack <submit|sync|status> [options]");
-            println!(
-                "  submit [--remote <name|url>] [--provider arks|github|gitlab] [--api-base <url>] [--repo <o/r>] [--trunk <br>] [--token <t>] [--no-push] [--json]"
-            );
-            println!(
-                "  sync   [--remote <name|url>] [--provider arks|github|gitlab] [--api-base <url>] [--repo <o/r>] [--trunk <br>] [--token <t>] [--json]"
-            );
-            println!(
-                "  status [--remote <name|url>] [--provider arks|github|gitlab] [--api-base <url>] [--repo <o/r>] [--token <t>] [--json]"
-            );
+            println!("{STACK_HELP}");
             Ok(())
         }
         other => Err(CliError::Usage(format!(

@@ -3,7 +3,7 @@
 
 use crate::cmd::kinetic::{
     current_wc_oid, default_actor, default_signature, default_workspace_id, load_view_and_dag,
-    materialize_commit_to_worktree, open_kinetic_and_sync, set_workspace_head,
+    materialize_commit_to_worktree, open_kinetic_and_sync, set_workspace_head, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::{
@@ -14,6 +14,14 @@ use arks_object::Commit;
 use arks_oid::Oid;
 
 pub fn cmd_converge(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!(
+            "Usage: arks kinetic converge [<change-uid>] [--json]\n\n\
+             Resolve divergent revisions of a ChangeUid via algebraic K-Merge (alias: `arks converge`)."
+        );
+        return Ok(());
+    }
+    let json_out = args.iter().any(|a| a == "--json");
     let target_uid_arg = args.iter().find(|a| !a.starts_with('-')).cloned();
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
@@ -38,7 +46,19 @@ pub fn cmd_converge(args: &[String]) -> CliResult<()> {
     } else if let Some(first) = divergent.into_iter().next() {
         first
     } else {
-        println!("No divergent changes found.");
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "converged": false,
+                    "divergent_count": 0
+                }))
+                .map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else {
+            println!("No divergent changes found.");
+        }
         return Ok(());
     };
 
@@ -152,12 +172,27 @@ pub fn cmd_converge(args: &[String]) -> CliResult<()> {
         .as_ref()
         .map(|m| m.paths.len())
         .unwrap_or(0);
-    println!(
-        "Converged {} divergent revision(s) of k-{} into {} [conflicts={}]",
-        oids.len(),
-        &uid_str[..8.min(uid_str.len())],
-        &merged_oid.to_hex()[..8],
-        conflicts
-    );
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "converged": true,
+                "change_uid": uid_str,
+                "commit_oid": merged_oid.to_hex(),
+                "merged_count": oids.len(),
+                "conflict_count": conflicts
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Converged {} divergent revision(s) of k-{} into {} [conflicts={}]",
+            oids.len(),
+            &uid_str[..8.min(uid_str.len())],
+            &merged_oid.to_hex()[..8],
+            conflicts
+        );
+    }
     Ok(())
 }

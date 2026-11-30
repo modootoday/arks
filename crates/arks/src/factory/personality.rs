@@ -3,7 +3,7 @@
 
 use std::env;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Personality {
     Git,
     Gh,
@@ -38,8 +38,7 @@ impl std::fmt::Display for PersonalityResolveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "unknown ARKS_PERSONALITY=`{}` (expected git|gh|arks); fail-closed \
-             ([[sot:root/arks-cli-personality-factory]])",
+            "unknown ARKS_PERSONALITY=`{}` (expected `git`, `gh`, or `arks`)",
             self.raw
         )
     }

@@ -55,64 +55,17 @@ pub fn current_at_op() -> Option<String> {
     lock.lock().ok().and_then(|g| g.clone())
 }
 
-/// Returns true for all Kinetic top-level verbs (native `arks` personality only).
-pub fn is_kinetic_leaf(cmd: &str) -> bool {
-    matches!(
-        cmd,
-        "kinetic"
-            | "sl"
-            | "draft"
-            | "next"
-            | "prev"
-            | "amend"
-            | "absorb"
-            | "split"
-            | "fold"
-            | "compose"
-            | "converge"
-            | "undo"
-            | "redo"
-            | "op"
-            | "conflict"
-            | "revset"
-            | "ws"
-            | "fabric"
-            | "stack"
-            | "ui"
-            | "sandbox"
-            | "swarm"
-    )
-}
-
-/// Dispatch a Kinetic verb under `Personality::Arks`.
-pub fn dispatch_kinetic(cmd: &str, args: &[String]) -> CliResult<()> {
-    match cmd {
-        "kinetic" => mode::cmd_kinetic(args),
-        "sl" => sl::cmd_sl(args),
-        "draft" => draft::cmd_draft(args),
-        "next" => draft::cmd_next(args),
-        "prev" => draft::cmd_prev(args),
-        "amend" => amend::cmd_amend(args),
-        "absorb" => absorb::cmd_absorb(args),
-        "split" => split_fold::cmd_split(args),
-        "fold" => split_fold::cmd_fold(args),
-        "compose" => compose::cmd_compose(args),
-        "converge" => converge::cmd_converge(args),
-        "undo" => undo_op::cmd_undo(args),
-        "redo" => undo_op::cmd_redo(args),
-        "op" => undo_op::cmd_op(args),
-        "conflict" => conflict::cmd_conflict(args),
-        "revset" => revset_cmd::cmd_revset(args),
-        "ws" => ws::cmd_ws(args),
-        "fabric" => fabric::cmd_fabric(args),
-        "stack" => stack::cmd_stack(args),
-        "ui" => ui::cmd_ui(args),
-        "sandbox" => sandbox::cmd_sandbox(args),
-        "swarm" => swarm::cmd_swarm(args),
-        other => Err(CliError::Usage(format!(
-            "unknown kinetic command `{other}`"
-        ))),
+/// Returns true if `-h` or `--help` appears before any `--` argument separator.
+pub fn wants_help_flag(args: &[String]) -> bool {
+    for a in args {
+        if a == "--" {
+            break;
+        }
+        if a == "-h" || a == "--help" {
+            return true;
+        }
     }
+    false
 }
 
 /// `arks init --kinetic` wrapper (OD-1: `arks init` keeps classic Git-compat default).
@@ -210,6 +163,40 @@ pub fn load_snapshot_policy(repo: &Repository) -> SnapshotPolicy {
     policy
 }
 
+/// Open repo + KineticStore ONLY if Kinetic Mode is already enabled (OD-1 read-only safety).
+/// Never creates `.git/arks/v2/` on classic repositories.
+pub fn open_kinetic_if_enabled(
+    auto_snapshot: bool,
+) -> CliResult<Option<(Repository, KineticStore, Option<SnapshotReport>)>> {
+    let repo = open_repo()?;
+    if !is_kinetic_enabled(repo.common_dir()) {
+        return Ok(None);
+    }
+    drop(repo);
+    open_kinetic_and_sync(auto_snapshot).map(Some)
+}
+
+/// Emit standard non-mutating notice when a read-only Kinetic command runs on a classic repo.
+pub fn emit_kinetic_disabled_notice(command: &str, json_out: bool) -> CliResult<()> {
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "kinetic_enabled": false,
+                "command": command,
+                "hint": "Run `arks kinetic enable` (or `arks init --kinetic`) to opt in."
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Kinetic mode is not enabled in this repository (classic Git mode preserved).\n\
+             Run `arks kinetic enable` to opt in before using `arks {command}`."
+        );
+    }
+    Ok(())
+}
+
 /// Open repo + KineticStore, reconcile any external `git` mutations, and optionally
 /// perform Guarded Auto-Snapshotting when Kinetic mode is active and `--at-op` is unset.
 pub fn open_kinetic_and_sync(
@@ -240,7 +227,7 @@ pub fn open_kinetic_and_sync(
                 .map_err(|e| CliError::Msg(e.to_string()))?;
                 for ov in &report.oversized_skipped {
                     eprintln!(
-                        "warning: [size-fence] skipped auto-tracking `{}` ({} bytes > {} byte limit); use `arks track` or `.gitignore`",
+                        "warning: [size-fence] skipped auto-tracking `{}` ({} bytes > {} byte limit); use `arks lfs track` or `.gitignore`",
                         ov.path, ov.bytes, ov.limit_bytes
                     );
                 }

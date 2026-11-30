@@ -3,67 +3,11 @@
 //! Spec: `sot:root/v0-3-0-adoption-and-self-hosted-forge` (A1).
 
 use crate::error::{CliError, CliResult};
+use crate::factory::{Personality, default_registry};
 use crate::util::open_repo;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-const COMPLETION_COMMANDS: &[&str] = &[
-    "add",
-    "agent",
-    "auth",
-    "bisect",
-    "blame",
-    "branch",
-    "checkout",
-    "cherry-pick",
-    "clean",
-    "clone",
-    "commit",
-    "completion",
-    "config",
-    "daemon",
-    "diff",
-    "doctor",
-    "fetch",
-    "grep",
-    "init",
-    "issue",
-    "lease",
-    "lfs",
-    "log",
-    "maintenance",
-    "merge",
-    "mv",
-    "pr",
-    "pull",
-    "push",
-    "rebase",
-    "reflog",
-    "refs",
-    "release",
-    "remote",
-    "replay",
-    "repo",
-    "reset",
-    "restore",
-    "revert",
-    "rm",
-    "run",
-    "secret",
-    "serve",
-    "shim",
-    "show",
-    "stash",
-    "status",
-    "submodule",
-    "subtree",
-    "switch",
-    "tag",
-    "variable",
-    "workflow",
-    "worktree",
-];
 
 /// `arks completion <bash|zsh|fish|powershell> [--install] [--dest <path>]` — emit or install shell tab-completion script.
 pub fn cmd_completion(args: &[String]) -> CliResult<()> {
@@ -84,7 +28,8 @@ pub fn cmd_completion(args: &[String]) -> CliResult<()> {
         .map(PathBuf::from)
         .or_else(|| env::var_os("ARKS_COMPLETION_DEST").map(PathBuf::from));
 
-    let words = COMPLETION_COMMANDS.join(" ");
+    let sorted_cmds = default_registry().completion_names(Personality::Arks);
+    let words = sorted_cmds.join(" ");
     let (script, default_rel) = match shell {
         "bash" => (
             format!(
@@ -111,7 +56,7 @@ pub fn cmd_completion(args: &[String]) -> CliResult<()> {
             ".zshrc",
         ),
         "fish" => (
-            COMPLETION_COMMANDS
+            sorted_cmds
                 .iter()
                 .map(|cmd| format!("complete -c arks -n '__fish_use_subcommand' -a '{cmd}'"))
                 .collect::<Vec<_>>()
@@ -119,10 +64,7 @@ pub fn cmd_completion(args: &[String]) -> CliResult<()> {
             ".config/fish/completions/arks.fish",
         ),
         "powershell" | "pwsh" => {
-            let quoted: Vec<String> = COMPLETION_COMMANDS
-                .iter()
-                .map(|c| format!("'{c}'"))
-                .collect();
+            let quoted: Vec<String> = sorted_cmds.iter().map(|c| format!("'{c}'")).collect();
             (
                 format!(
                     "Register-ArgumentCompleter -Native -CommandName arks -ScriptBlock {{\n\
@@ -175,12 +117,12 @@ pub fn cmd_completion(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-/// `arks shim <install|uninstall|status> [--dir <path>] [--force]` — manage `git`/`gh` drop-in shims.
+/// `arks shim <install|uninstall|remove|status> [--dir <path>] [--force]` — manage `git`/`gh` drop-in shims.
 pub fn cmd_shim(args: &[String]) -> CliResult<()> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     if sub == "-h" || sub == "--help" {
         println!(
-            "usage: arks shim <install|uninstall|status> [--dir <path>] [--force]\n\n\
+            "usage: arks shim <install|uninstall|remove|status> [--dir <path>] [--force]\n\n\
              Safely create or remove `git` and `gh` drop-in symlinks pointing to `arks`."
         );
         return Ok(());
@@ -258,7 +200,7 @@ pub fn cmd_shim(args: &[String]) -> CliResult<()> {
             );
             Ok(())
         }
-        "uninstall" => {
+        "uninstall" | "remove" => {
             for name in shim_names {
                 let link = dir.join(name);
                 if fs::symlink_metadata(&link).is_err() {
@@ -279,7 +221,7 @@ pub fn cmd_shim(args: &[String]) -> CliResult<()> {
             Ok(())
         }
         other => Err(CliError::Usage(format!(
-            "shim: unknown subcommand '{other}' (expected install|uninstall|status)"
+            "shim: unknown subcommand '{other}' (expected install|uninstall|remove|status)"
         ))),
     }
 }
@@ -337,7 +279,16 @@ pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
         .or_else(|_| env::var("SSL_CERT_FILE"))
         .ok();
 
-    let (in_repo, obj_fmt, ref_fmt, has_lfs) = match open_repo() {
+    let (
+        in_repo,
+        obj_fmt,
+        ref_fmt,
+        has_lfs,
+        kinetic_enabled,
+        kinetic_heads,
+        kinetic_workspaces,
+        kinetic_conflicts,
+    ) = match open_repo() {
         Ok(repo) => {
             let fmt = format!("{:?}", repo.object_format());
             let is_rt = repo
@@ -346,29 +297,76 @@ pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
                 .join("tables.list")
                 .is_file();
             let lfs = repo.common_dir().join("lfs").join("objects").is_dir();
-            (true, fmt, if is_rt { "reftable" } else { "files" }, lfs)
+            let k_en = arks_kinetic::is_kinetic_enabled(repo.common_dir());
+            let (k_heads, k_ws, k_conf) = if k_en {
+                let heads = arks_kinetic::KineticStore::open(repo.common_dir())
+                    .ok()
+                    .and_then(|ks| ks.journal().current_view().ok())
+                    .map(|(h, _)| h.len())
+                    .unwrap_or(0);
+                let ws_n = arks_kinetic::list_workspace_records(repo.common_dir())
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                let conf_n = arks_kinetic::KineticStore::open(repo.common_dir())
+                    .ok()
+                    .and_then(|ks| {
+                        let (_, view) = ks.journal().current_view().ok()?;
+                        let mut count = 0usize;
+                        for oid_hex in view.visible_heads.iter() {
+                            if let Ok(oid) = arks_oid::Oid::from_hex(oid_hex) {
+                                if let Ok(Some(env)) = ks.get_envelope(&oid) {
+                                    if env.conflict_ref.is_some() {
+                                        count += 1;
+                                    }
+                                }
+                            }
+                        }
+                        Some(count)
+                    })
+                    .unwrap_or(0);
+                (heads, ws_n, conf_n)
+            } else {
+                (0, 0, 0)
+            };
+            (
+                true,
+                fmt,
+                if is_rt { "reftable" } else { "files" },
+                lfs,
+                k_en,
+                k_heads,
+                k_ws,
+                k_conf,
+            )
         }
-        Err(_) => (false, "none".into(), "none", false),
+        Err(_) => (false, "none".into(), "none", false, false, 0, 0, 0),
     };
 
     if json_mode {
-        let ca_json = ssl_ca
-            .as_deref()
-            .map(|s| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
-            .unwrap_or_else(|| "null".into());
+        let payload = serde_json::json!({
+            "arks_version": env!("CARGO_PKG_VERSION"),
+            "git_compat_version": format!("2.39.5.arks.{}", env!("CARGO_PKG_VERSION")),
+            "binary": exe,
+            "personality": personality,
+            "ssh_agent": ssh_agent,
+            "ssh_config": ssh_config_exists,
+            "ssl_cainfo": ssl_ca,
+            "repository": {
+                "detected": in_repo,
+                "object_format": obj_fmt,
+                "ref_storage": ref_fmt,
+                "lfs_store": has_lfs,
+                "kinetic": {
+                    "enabled": kinetic_enabled,
+                    "journal_heads": kinetic_heads,
+                    "workspaces": kinetic_workspaces,
+                    "unresolved_conflicts": kinetic_conflicts
+                }
+            }
+        });
         println!(
-            "{{\n  \"arks_version\": \"{}\",\n  \"git_compat_version\": \"2.39.5.arks.{}\",\n  \"binary\": \"{}\",\n  \"personality\": \"{}\",\n  \"ssh_agent\": {},\n  \"ssh_config\": {},\n  \"ssl_cainfo\": {},\n  \"repository\": {{\n    \"detected\": {},\n    \"object_format\": \"{}\",\n    \"ref_storage\": \"{}\",\n    \"lfs_store\": {}\n  }}\n}}",
-            env!("CARGO_PKG_VERSION"),
-            env!("CARGO_PKG_VERSION"),
-            exe.replace('\\', "\\\\").replace('"', "\\\""),
-            personality.replace('"', "\\\""),
-            ssh_agent,
-            ssh_config_exists,
-            ca_json,
-            in_repo,
-            obj_fmt,
-            ref_fmt,
-            has_lfs
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| CliError::Msg(e.to_string()))?
         );
         return Ok(());
     }
@@ -408,6 +406,13 @@ pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
             "    LFS store:     {}",
             if has_lfs { "active" } else { "ready (empty)" }
         );
+        if kinetic_enabled {
+            println!(
+                "    Kinetic mode:  enabled (journal_heads={kinetic_heads}, workspaces={kinetic_workspaces}, conflicts={kinetic_conflicts})"
+            );
+        } else {
+            println!("    Kinetic mode:  disabled (run `arks kinetic enable` to opt in)");
+        }
         if ref_fmt == "reftable" {
             println!(
                 "    note:          reftable requires Git >= 2.45; use `arks refs migrate --ref-format=files` for older tools"

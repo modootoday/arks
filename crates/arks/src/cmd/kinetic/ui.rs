@@ -21,6 +21,7 @@ pub fn cmd_ui(args: &[String]) -> CliResult<()> {
     let mut host = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut no_open = false;
     let mut check_only = false;
+    let mut json_out = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -45,10 +46,16 @@ pub fn cmd_ui(args: &[String]) -> CliResult<()> {
                 check_only = true;
                 i += 1;
             }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
             "-h" | "--help" => {
-                println!("Usage: arks ui [--port <port>] [--host <ip>] [--no-open] [--check]");
                 println!(
-                    "  Launches embedded Zero-Node Kinetic Graph UI (default http://127.0.0.1:3930/graph)"
+                    "Usage: arks ui [--port <port>] [--host <ip>] [--no-open] [--check] [--json]\n\n\
+                     Launch the embedded single-binary Zero-Node Kinetic Graph browser UI\n\
+                     (default http://127.0.0.1:3930/graph; also `arks kinetic ui`).\n\
+                     Note: For the terminal interactive git-gui viewer, use `arks gui`."
                 );
                 return Ok(());
             }
@@ -62,10 +69,25 @@ pub fn cmd_ui(args: &[String]) -> CliResult<()> {
     let addr = SocketAddr::new(host, port);
 
     if check_only {
-        println!(
-            "arks ui ready (zero-Node embedded strict-CSP graph): http://{addr}/graph (repo={})",
-            git_dir.display()
-        );
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "ready": true,
+                    "url": format!("http://{addr}/graph"),
+                    "topology_url": format!("http://{addr}/agents/topology"),
+                    "stacks_url": format!("http://{addr}/stacks"),
+                    "repo": git_dir.display().to_string()
+                }))
+                .map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else {
+            println!(
+                "arks ui ready (zero-Node embedded strict-CSP graph): http://{addr}/graph (repo={})",
+                git_dir.display()
+            );
+        }
         return Ok(());
     }
 

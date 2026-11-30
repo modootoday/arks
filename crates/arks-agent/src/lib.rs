@@ -100,7 +100,7 @@ const PRESETS: &[ProviderPreset] = &[
 pub fn print_help() {
     eprintln!(
         "\
-arks agent — LLM review / CEV bots (Partial; not Claimed)
+arks agent — LLM code review and CEV bot (OpenAI-compatible & local Ollama)
 
 USAGE:
     arks agent [OPTIONS] <COMMAND>
@@ -109,28 +109,21 @@ OPTIONS:
     -h, --help       Print help
     -V, --version    Print version
 
-COMMANDS (Partial honesty):
-    provider      list|show|test|set|smoke LLM endpoints (openai-compat first)
-    config        show|path agent config (secrets redacted)
-    doctor        Config + TCP reachability sanity check
-    chat          Multi-turn openai-compat chat (`--message TEXT` repeated)
-    review        Review stdin/file via openai-compat chat (--smoke [--mock] diagnostic)
-    cev-check     Structural CEV path/config inspection (Partial; no LLM Claimed)
-    run           One-shot job: review|cev-check|doctor (Partial)
-    serve / bot   Loopback health + chat completions proxy (JSON + stream SSE Partial)
+COMMANDS:
+    provider      list|show|test|set|smoke LLM endpoints (OpenAI-compatible / Ollama)
+    config        show|path agent configuration (secrets redacted)
+    doctor        Configuration and TCP reachability check
+    chat          Multi-turn OpenAI-compatible chat (`--message TEXT` repeated)
+    review        Review stdin/file via OpenAI-compatible chat (`--smoke [--mock]` diagnostic)
+    cev-check     Structural CEV path/config inspection
+    run           One-shot job: review|cev-check|doctor
+    serve / bot   Loopback health and chat completions proxy (JSON + SSE streaming)
 
 NOTES:
-    Entry is `arks agent` (single arks release binary). Not a separate arks-agent product.
-    Not required for git alias DoD.
+    For multi-agent Git workspaces, sandboxes, and swarm integration, use `arks workspace`,
+    `arks sandbox`, and `arks swarm` instead.
     Local Ollama default: http://127.0.0.1:11434/v1
-    `provider smoke [ollama|openai-compat|--mock]` — one chat against an http:// or https://
-      endpoint (or the in-process mock); exit 0 only on a 2xx answer; https:// trusts the
-      built-in roots plus GIT_SSL_CAINFO / http.sslCAInfo / SSL_CERT_FILE and honors HTTPS_PROXY
-    `review --smoke [--mock]` — fixed review fixture through the same chat path; exit 1
-      when the provider cannot be reached
-    Smokes are diagnostics; the chat/review e2e proof is the B4 Docker receipt.
-    Native HTTP / TCP only — never spawns git / gh / vendor CLIs (including ollama CLI).
-    Design ≠ Claimed ([[sot:root/arks-agent-cli-surface]]).
+    Native HTTP/TCP only — never spawns git, gh, or external vendor CLIs.
 "
     );
 }
@@ -256,9 +249,7 @@ pub fn run_from_args(args: &[String]) -> ExitCode {
         "run" => cmd_run(&args[1..]),
         "serve" | "bot" => cmd_serve_bot(first, &args[1..]),
         other if GROUPS.contains(&other) => {
-            eprintln!(
-                "arks agent: `{other}` recognized (Partial stub); refuse exit 2 — design ≠ Claimed"
-            );
+            eprintln!("arks agent: `{other}` is not available in this build");
             ExitCode::from(2)
         }
         other => {
@@ -537,9 +528,7 @@ fn cmd_provider(args: &[String]) -> ExitCode {
             eprintln!(
                 "arks agent provider — list|show <id>|test <id>|set <id>|smoke [ollama|--mock] \
                  [--base-url …] [--api-key-env VAR] [--model NAME]\n  \
-                 smoke: one chat against an http:// or https:// openai-compat endpoint or \
-                 --mock (no CLI spawn; https:// uses the git remote CA + proxy policy; \
-                 diagnostic, not the B4 e2e proof)"
+                 smoke: send one test chat request against an http:// or https:// openai-compat endpoint or --mock"
             );
             ExitCode::SUCCESS
         }
@@ -547,7 +536,6 @@ fn cmd_provider(args: &[String]) -> ExitCode {
             for p in PRESETS {
                 println!("{}\t{}\t{}", p.id, p.base_url, p.notes);
             }
-            eprintln!("note: Partial inventory — design ≠ Claimed");
             ExitCode::SUCCESS
         }
         "show" => {
@@ -605,7 +593,7 @@ fn cmd_provider(args: &[String]) -> ExitCode {
                     }
                     if code == 0 || code >= 400 {
                         eprintln!(
-                            "note: Partial probe — non-success HTTP ({}; design ≠ Claimed)",
+                            "note: provider probe returned non-success HTTP ({})",
                             classify_provider_err(&format!("http {code}"))
                         );
                         ExitCode::from(1)
@@ -617,7 +605,6 @@ fn cmd_provider(args: &[String]) -> ExitCode {
                     println!("models_http=skipped");
                     println!("error_class={}", classify_provider_err(&e));
                     eprintln!("{e}");
-                    // TCP ok is enough for local Partial doctor/test honesty.
                     ExitCode::SUCCESS
                 }
             }
@@ -652,7 +639,7 @@ fn cmd_provider(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
             eprintln!(
-                "arks agent provider set: provider={id} → {} (Partial; not Claimed)",
+                "arks agent provider set: provider={id} → {}",
                 config_path().display()
             );
             ExitCode::SUCCESS
@@ -667,8 +654,7 @@ fn cmd_provider(args: &[String]) -> ExitCode {
 
 /// `provider smoke`: TCP + `/models` + one chat request against an `http://` or
 /// `https://` openai-compat endpoint (local Ollama, a fixture, or the in-process `--mock`).
-/// Exit 0 only when the chat answers 2xx. Diagnostic only: the B4 chat/review proof
-/// is the Docker receipt. Never spawns the `ollama` CLI.
+/// Exit 0 only when the chat answers 2xx. Never spawns the `ollama` CLI.
 fn cmd_provider_ollama_smoke(args: &[String]) -> ExitCode {
     let want_mock = args.iter().any(|a| a == "--mock");
     let id = args
@@ -713,7 +699,6 @@ fn cmd_provider_ollama_smoke(args: &[String]) -> ExitCode {
     println!("base_url={base}");
     println!("model={model}");
     println!("spawns_ollama_cli=never");
-    println!("llm_chat_e2e=not_checked_by_smoke (B4 Docker receipt)");
     match tcp_probe(&base) {
         Ok(()) => println!("tcp=ok"),
         Err(e) => {
@@ -1181,11 +1166,9 @@ fn cmd_review(args: &[String]) -> ExitCode {
     if smoke {
         println!("review_smoke=fixture");
         println!("spawns_ollama_cli=never");
-        println!("llm_review_e2e=not_checked_by_smoke (B4 Docker receipt)");
     }
     let input = if smoke {
         "arks agent review --smoke fixture:\n\
-         - do not invent Claimed\n\
          - never spawn git/gh/ollama CLI\n\
          fn example() { /* empty */ }\n"
             .to_string()
@@ -1198,9 +1181,8 @@ fn cmd_review(args: &[String]) -> ExitCode {
             }
         }
     };
-    let prompt = format!(
-        "You are arks agent review (Partial; not Claimed). Review the following diff/text briefly:\n\n{input}"
-    );
+    let prompt =
+        format!("You are arks agent review. Review the following diff/text briefly:\n\n{input}");
     println!(
         "provider={}",
         if want_mock {
@@ -1230,7 +1212,6 @@ fn cmd_review(args: &[String]) -> ExitCode {
                 }
             } else {
                 println!("{body}");
-                eprintln!("note: Partial openai-compat review — design ≠ Claimed");
                 if code == 0 || code >= 400 {
                     ExitCode::from(1)
                 } else {
@@ -1242,7 +1223,6 @@ fn cmd_review(args: &[String]) -> ExitCode {
             println!("chat_http=skipped");
             eprintln!("{e}");
             if smoke {
-                // A smoke that cannot reach its provider failed (exit 1), mock or not.
                 println!("review_smoke=fail");
                 println!("reason={}", failure_reason(&e));
                 println!("error_class={}", classify_provider_err(&e));
@@ -1252,8 +1232,7 @@ fn cmd_review(args: &[String]) -> ExitCode {
                 ExitCode::from(1)
             } else {
                 eprintln!(
-                    "arks agent review: Partial — provider unreachable; structured refuse \
-                     (start ollama/openai-compat or fix base_url). Not Claimed."
+                    "arks agent review: provider unreachable — start ollama/openai-compat or configure base_url"
                 );
                 ExitCode::from(2)
             }
@@ -1270,9 +1249,7 @@ fn cmd_review(args: &[String]) -> ExitCode {
 
 fn cmd_cev_check(args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        eprintln!(
-            "arks agent cev-check [PATH] — structural CEV/config inspection (Partial; no LLM Claimed)"
-        );
+        eprintln!("arks agent cev-check [PATH] — structural repository/config inspection");
         return ExitCode::SUCCESS;
     }
     let target = args
@@ -1297,17 +1274,17 @@ fn cmd_cev_check(args: &[String]) -> ExitCode {
                     && raw.to_ascii_lowercase().contains("pass")
                     && !raw.contains("not Claimed")
                 {
-                    findings
-                        .push("possible invent-Claimed phrasing — review honesty (rule 28)".into());
+                    findings.push(
+                        "possible unverified Claimed phrasing — review evidence honesty".into(),
+                    );
                 }
                 if raw.len() > 512 * 1024 {
-                    findings.push("file >512KiB — CEV depth Partial".into());
+                    findings.push("file >512KiB — large file skipped for full scan".into());
                 }
             }
             Err(e) => findings.push(format!("read error: {e}")),
         }
     } else {
-        // Directory: look for common CEV / evidence markers (structural only).
         let markers = [
             ".spec",
             ".spec.local",
@@ -1331,13 +1308,13 @@ fn cmd_cev_check(args: &[String]) -> ExitCode {
         );
     }
     if findings.is_empty() {
-        println!("cev_check=ok (Partial structural; LLM CEV not Claimed)");
+        println!("cev_check=ok");
         ExitCode::SUCCESS
     } else {
         for f in &findings {
             eprintln!("finding: {f}");
         }
-        println!("cev_check=findings (Partial; not Claimed)");
+        println!("cev_check=findings");
         ExitCode::from(1)
     }
 }
@@ -1346,17 +1323,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let sub = args.first().map(String::as_str).unwrap_or("");
     match sub {
         "" | "-h" | "--help" | "help" => {
-            eprintln!("arks agent run — review|cev-check|doctor [args…] (Partial one-shot)");
+            eprintln!("arks agent run — review|cev-check|doctor [args…]");
             ExitCode::SUCCESS
         }
         "review" => cmd_review(&args[1..]),
         "cev-check" => cmd_cev_check(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
         other => {
-            eprintln!(
-                "arks agent run {other}: Partial — known jobs: review|cev-check|doctor; \
-                 custom bot scripts not Claimed"
-            );
+            eprintln!("arks agent run {other}: unknown job (supported: review|cev-check|doctor)");
             ExitCode::from(2)
         }
     }
@@ -1366,8 +1340,7 @@ fn cmd_serve_bot(kind: &str, args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         eprintln!(
             "arks agent {kind} [--listen HOST:PORT] [--once] — loopback health + \
-             POST /v1/chat/completions openai-compat proxy Partial (JSON body pass-through + \
-             stream=true SSE Partial). The B4 chat/review receipt does not cover this proxy."
+             POST /v1/chat/completions openai-compat proxy (JSON body pass-through + SSE streaming)"
         );
         return ExitCode::SUCCESS;
     }
@@ -1384,7 +1357,7 @@ fn cmd_serve_bot(kind: &str, args: &[String]) -> ExitCode {
     };
     if !addr.ip().is_loopback() {
         eprintln!(
-            "arks agent {kind}: non-loopback bind Partial — ops owns firewall; not Claimed WAN-safe"
+            "arks agent {kind}: non-loopback bind — configure firewall/TLS before exposing outside localhost"
         );
     }
     let listener = match std::net::TcpListener::bind(addr) {
@@ -1406,8 +1379,7 @@ fn cmd_serve_bot(kind: &str, args: &[String]) -> ExitCode {
         .or_else(|| map.get("model").cloned())
         .unwrap_or_else(|| "llama3.2".into());
     eprintln!(
-        "arks agent {kind} listening on http://{}/ (Partial health + chat proxy → {base}; \
-         stream SSE Partial OK; {} )",
+        "arks agent {kind} listening on http://{}/ (health + chat proxy → {base}; {})",
         listener
             .local_addr()
             .map(|a| a.to_string())
