@@ -57,6 +57,10 @@ git clone https://github.com/modootoday/arks.git
 cd arks
 cargo build -p arks --release
 ./target/release/arks --version
+
+# Optional: include pure-Rust arks-vfs virtual tree projection / FUSE v7 codec
+# (omitted from default builds to keep static musl binaries dependency-free):
+cargo build -p arks --release --features vfs
 ```
 
 ## Post-install ergonomics
@@ -86,4 +90,4 @@ arks shim install
 
 ## Next
 
-[Getting started](../getting-started/) [Quickstart & migration](../quickstart-migration/) [CLI personality](../cli-personality/) [Alias `git` → `arks`](../alias-git-arks/) [Workflows](../workflows/)
+[Kinetic Mode](../kinetic/) [Getting started](../getting-started/) [Quickstart & migration](../quickstart-migration/) [CLI personality](../cli-personality/) [Alias `git` → `arks`](../alias-git-arks/) [Workflows](../workflows/)

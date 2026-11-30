@@ -39,6 +39,8 @@ arks refs migrate --ref-format=files
 
 **Packfile & index engine (`v1.3.0`):** Alongside Reftable, `arks` uses a safe-Rust (`#![forbid(unsafe_code)]`) random-access `.idx` v2 `PackReader` with 64 KiB demand-paged chunks, reusable flat-table `DeltaIndex` + `OBJ_OFS_DELTA` multi-threaded `repack` (`0.98×` stock Git pack size on 1,000 commits), and Git-standard `TREE` cache-tree index extensions with parallel `preload-index` — while preserving `sha1collisiondetection` on all Git object OIDs. See [Performance](../performance/).
 
+**Kinetic Dual-Plane sidecar (`v2.0`):** When Kinetic Mode is enabled (`arks kinetic enable`), `ChangeUid` lineage, algebraic conflict manifests, the lock-free `K-Journal`, Merkle `dirstate-v2`, and SHA-256 attestations are stored strictly under `.git/arks/v2/`, keeping `.git/objects` and `.git/refs` 100% stock `git fsck --full --strict` pure. See [Kinetic Mode](../kinetic/) and [Workspaces & monorepo scale](../kinetic-workspaces/).
+
 ## Native Git LFS v1 client (`arks lfs`)
 
 `arks` handles Git LFS pointers, local content-addressed storage, clean/smudge filters, and HTTP transfers directly in Rust with **zero external `git-lfs` binary required**:

@@ -19,9 +19,10 @@ arks aims for Git-compatible CLI use with the same `.git` on disk, aimed at mult
 
 ## Out of product scope here
 
-- Agent frameworks, orchestrators, and IDE products (arks is the **revision** layer those systems call)
-- Embedding full GUI front-ends (`gitk`, `git-gui`) inside the CLI binary; external handoff fails closed with a clear message rather than embedding a GUI
+- Agent frameworks, orchestrators, and IDE products (arks is the deterministic **revision** layer those systems call)
+- Embedding desktop Tk GUI front-ends (`gitk`, `git-gui`) inside the CLI binary; external handoff fails closed with a clear message (`arks ui` is a separate zero-Node browser UI)
 - Unrelated companion tools (`scalar` and the trimmed `arks host-env` cloud-sync probe); note that native Git LFS v1 client (`arks lfs`) and `arks serve` LFS server (`/info/lfs/*`) **are** supported and clean-room verified
+- Proprietary distributed consensus databases (Raft / ZooKeeper) as a prerequisite for local or single-node `arks serve` operation
 - Claiming WAN "secure by default" self-host without TLS/ops; see [Self-host](../self-host/) (`arks serve` umbrella; ops owns firewall/DNS/reverse-proxy TLS off localhost; in-process SSH/TLS cover their evidenced scopes only)
 - Treating `arks hub serve` as the primary host, or overstating partial surfaces beyond their clean-room receipts; see [Completeness](../completion/)
 - Shipping arks as a Docker-based end-user runtime; the product is the **native CLI**
@@ -29,14 +30,16 @@ arks aims for Git-compatible CLI use with the same `.git` on disk, aimed at mult
 
 ## Storage
 
-- In Git-compatible mode, the **object store is filesystem `.git`**.
+- In both Classic and Kinetic Mode, the **Git object store is standard filesystem `.git`** (`git fsck --full --strict` pure).
+- Kinetic Mode isolates all sidecar metadata (`ChangeUid`, algebraic conflict manifests, `K-Journal`, attestations) under `.git/arks/v2/` and never writes `.jjconflict-*` entries into Git trees.
 - arks never silently replaces Git objects with a proprietary object store.
+- **Optional `arks-vfs` (`--features vfs`):** Container clean-room runners lack `/dev/fuse` (`dev_fuse_kernel_mount_available: false`); `VirtualTreeFs` projection, FUSE v7 wire framing, and CoW/reflink helpers are clean-room verified, while live OS kernel VFS mounts stay host-gated and excluded from default static musl binaries.
 
 ## Concurrency honesty
 
-- Product leases and high-concurrency / shared-index paths are **not** a warranty that every multi-writer race is solved.
+- Product leases, shared-index N-way, and Kinetic Mode workspaces/`push --onto` are **not** a warranty that every multi-writer race across arbitrary external tools is impossible.
 - Live third-party forge throughput, Checks, and merge-queue behavior are not claimed as product SLOs.
-- See [Concurrent sessions](../concurrent-sessions/) for the motivation and tradeoffs.
+- See [Concurrent sessions](../concurrent-sessions/) and [Kinetic Mode](../kinetic/) for the motivation and tradeoffs.
 
 ## Partial or refused features
 

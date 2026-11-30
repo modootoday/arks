@@ -102,6 +102,7 @@ Both `arks` and stock Git ran identically generated 10,002-file repositories und
 | **Disk-full `ENOSPC` (`16 MiB` tmpfs)** | **PASS** | `arks add` and `arks commit` failed closed with exit `1` (no crash); existing files and `.git` passed `git fsck --full --strict` after space recovered |
 | **Low file-descriptor cap (`RLIMIT_NOFILE=128`, 180 sockets)** | **PASS** | `arks serve` backed off cleanly on transient `EMFILE` accept errors, stayed alive, and recovered to `/healthz` `200` |
 | **Live `SIGHUP` reload storm (`×10` under 24 active clients)** | **PASS** | **5,623/5,623** HTTP `200` responses (**0** client errors); server survived and `/healthz` returned `200` |
+| **Kinetic `K-Journal` 64-process MVCC & Commit Fabric crash recovery (`v2.0`)** | **PASS** | **64** concurrent OS processes writing `K-Journal` (`0` lost ops, `0` `.tmp` residue), simulated pod crash recovered `100%` of mirrored drafts via `arks fabric recover`, and Zero-Node `arks ui` passed 120-request Keep-Alive soak with **`fd_delta = 0`** ([MVCC receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129162500-v200-g42-algebraic-mvcc-stress/receipt.json) · [fabric receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129172000-v200-g46-fabric-push-onto/receipt.json) · [UI soak receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129175500-v200-g47-stacked-pr-and-ui-security/receipt.json)) |
 
 ## What overload testing caught and fixed
 
@@ -134,4 +135,4 @@ Receipts, telemetry CSVs, and Markdown summaries are written to `verify/out/stre
 
 ## Next
 
-[Performance](../performance/) [Concurrent sessions](../concurrent-sessions/) [Operations & deploy](../operations/) [Forge security & auth](../forge-security/) [Completeness](../completion/) [Limits](../limits/)
+[Kinetic Mode](../kinetic/) [Performance](../performance/) [Concurrent sessions](../concurrent-sessions/) [Operations & deploy](../operations/) [Forge security & auth](../forge-security/) [Completeness](../completion/) [Limits](../limits/)

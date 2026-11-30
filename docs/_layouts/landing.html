@@ -83,16 +83,16 @@ layout: default
   </div>
 
   <div id="arks-hero-copy">
-    <div class="arks-mono arks-hero-kicker">arks for Git</div>
+    <div class="arks-mono arks-hero-kicker">arks for Git · Classic Drop-In + Kinetic Mode</div>
     <h1 id="arks-hero-title">Git built for<br>200 agents at once.</h1>
-    <p id="arks-hero-desc">Keep your existing <code class="arks-mono arks-em-amber">.git</code> folder. Replace <code class="arks-mono">git</code> and <code class="arks-mono">gh</code> with one fast Rust binary.</p>
+    <p id="arks-hero-desc">Keep your existing <code class="arks-mono arks-em-amber">.git</code> folder. Replace <code class="arks-mono">git</code> and <code class="arks-mono">gh</code> with one fast Rust binary — or opt into Kinetic stacks, undo, workspaces, and <code class="arks-mono">arks ui</code>.</p>
     <div class="arks-hero-actions">
       <button id="arks-copy-alias" type="button" class="arks-glass" aria-label="Copy alias git=arks command">
         <span class="arks-mono arks-cmd-prompt">$</span>
         <span class="arks-mono arks-cmd-text">alias git=arks</span>
         <span id="arks-copy-label" class="arks-mono">Copy</span>
       </button>
-      <a id="arks-btn-start" href="{{ '/getting-started/' | relative_url }}">Get Started</a>
+      <a id="arks-btn-start" href="{{ '/kinetic/' | relative_url }}">Kinetic Mode</a>
       <a class="arks-scroll-cue" href="#arks-doc-content">Docs &amp; Benchmarks ↓</a>
     </div>
   </div>
@@ -127,7 +127,7 @@ layout: default
     <button id="arks-qs-close" type="button" aria-label="Close quickstart">✕</button>
     <div class="arks-mono arks-qs-kicker">30-SECOND QUICKSTART</div>
     <h2 id="arks-qs-heading" class="arks-qs-title">Start using arks without changing your repo.</h2>
-    <p class="arks-qs-sub">Your existing .git directory stays 100% standard Git. Roll back anytime with unalias git.</p>
+    <p class="arks-qs-sub">Your existing .git directory stays 100% standard Git. Roll back anytime with unalias git, or opt into Kinetic Mode per repo.</p>
     <div class="arks-qs-cmds arks-mono">
       <div class="arks-qs-cmd-row">
         <code>curl -fsSL https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.sh | bash</code>
@@ -137,13 +137,18 @@ layout: default
         <code class="is-sky">alias git=arks &amp;&amp; alias gh=arks</code>
         <button type="button" class="arks-qs-copy" data-cmd="alias git=arks && alias gh=arks">Copy</button>
       </div>
+      <div class="arks-qs-cmd-row">
+        <code>arks kinetic enable &amp;&amp; arks sl</code>
+        <button type="button" class="arks-qs-copy" data-cmd="arks kinetic enable && arks sl">Copy</button>
+      </div>
     </div>
     <div class="arks-qs-badges">
       <span>✓ Same .git on disk</span>
-      <span>✓ Never spawns git/gh</span>
+      <span>✓ Opt-in Kinetic Mode</span>
       <span>✓ Clean-room verified</span>
     </div>
     <div class="arks-qs-footer">
+      <a class="arks-qs-link-sec" href="{{ '/kinetic/' | relative_url }}">Kinetic Mode</a>
       <a class="arks-qs-link-sec" href="{{ '/quickstart-migration/' | relative_url }}">5-Min Migration</a>
       <a class="arks-qs-link-pri" href="https://github.com/modootoday/arks" target="_blank" rel="noreferrer">View on GitHub ↗</a>
     </div>

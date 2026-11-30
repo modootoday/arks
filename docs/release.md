@@ -18,10 +18,10 @@ Maintainer notes for shipping **arks** binaries and language-registry packages. 
 
 | Layer | Rule |
 |-------|------|
-| Workspace / crate `version` | **`1.3.0`** on `main` (first public binary release [`v0.1.0`](https://github.com/modootoday/arks/releases/tag/v0.1.0), first GA [`v1.0.0`](https://github.com/modootoday/arks/releases/tag/v1.0.0), latest live tag [`v1.2.0`](https://github.com/modootoday/arks/releases/tag/v1.2.0), next tag `v1.3.0`; all 18 workspace crates packaged and verified for crates.io, with only `crates/arks` declaring `[[bin]]`) |
+| Workspace / crate `version` | **`1.3.0`** on `main` / `v1.0` (first public binary release [`v0.1.0`](https://github.com/modootoday/arks/releases/tag/v0.1.0), first GA [`v1.0.0`](https://github.com/modootoday/arks/releases/tag/v1.0.0), live GitHub Release [`v1.3.0`](https://github.com/modootoday/arks/releases/tag/v1.3.0); `18` crates published for `1.x`, expanding to **`20` default workspace crates** on the `v2.0` integration branch with `arks-kinetic`, `arks-revset`, and opt-in `arks-vfs` — only `crates/arks` declares `[[bin]]`) |
 | Specification document versions | Internal spec revisions only; never a crates.io or git-tag product release |
-| Git tag | Push an annotated tag matching `v*` (for example `v1.3.0`) when cutting a public release |
-| Published artifact | **Single binary `arks` only** (no separate `arks-daemon`, `arks-hub`, or `arks-agent` release binaries) |
+| Git tag | Push an annotated tag matching `v*` (for example `v1.3.0`, or `v2.0.0` once promoted from `v2.0` by owner approval) when cutting a public release |
+| Published artifact | **Single binary `arks` only** (no separate `arks-daemon`, `arks-hub`, `arks-agent`, or Node.js UI binaries) |
 
 Do **not** bump crate version or cut a `v*` tag from specification revisions alone. See [arks-dod-behavioral](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-dod-behavioral.sot.md), [release-symmetry-precheck](https://github.com/modootoday/arks/blob/main/.spec/sot/release-symmetry-precheck.sot.md), and [external-distribution-and-registry-publishing](https://github.com/modootoday/arks/blob/main/.spec/sot/external-distribution-and-registry-publishing.sot.md).
 

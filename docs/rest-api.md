@@ -6,13 +6,14 @@ sections:
   - auth
   - github-compat
   - native
+  - kinetic
   - errors
   - {c: cta, name: next}
 ---
 
 # REST API reference
 
-`arks serve` exposes both a **GitHub-compatible REST surface** (`/repos/{owner}/{repo}/*`) for seamless `arks pr` / `arks issue` / `arks api` integration and **arks-native endpoints** (`/api/v1/*`) for leases and self-hosted forge automation.
+`arks serve` exposes a **GitHub-compatible REST surface** (`/repos/{owner}/{repo}/*`) for `arks pr` / `arks issue` / `arks api`, **arks-native ops endpoints** (`/api/v1/leases`, LFS, probes), and the **21-endpoint Kinetic Mode API** (`/api/v1/kinetic/*` or multi-repo `/api/v1/repos/{owner}/{repo}/kinetic/*`) for atomic `push --onto`, Commit Fabric, Stacked PRs, embedded Graph UI actions, and zero-checkout cloud agent commits.
 
 ## Authentication
 
@@ -53,16 +54,45 @@ arks api repos/acme/demo/issues --jq '.[].title'
 | `/healthz` | `GET` | Liveness / readiness probe |
 | `/metrics` | `GET` | Prometheus-format server metrics |
 
+## Kinetic Mode & Headless Agent API (`/api/v1/kinetic/*`)
+
+Available both in single-repo mode (`/api/v1/kinetic/<subpath>`) and multi-repo mode (`/api/v1/repos/{owner}/{repo}/kinetic/<subpath>`). Every route enforces private-repository `401` visibility; every non-`GET` mutation enforces write RBAC, CSRF (for browser sessions), and archived-repository `403` immutability.
+
+| Subpath | Method | Purpose |
+|---------|--------|---------|
+| `push-onto` | `POST` | Server-side atomic in-memory rebase and push onto live trunk (`409` on genuine overlap unless opted in) |
+| `fabric/sync` | `POST` | Mirror local draft revisions into private per-actor Commit Fabric namespace |
+| `fabric/list` | `GET` | List mirrored Commit Fabric drafts (`?actor=...`) |
+| `fabric/recover/{uid}` | `GET` | Recover a mirrored draft by `ChangeUid` across machines or after pod eviction |
+| `stacks` | `GET`, `POST` | List or submit/update native Stacked PR groups |
+| `stacks/{id}/land-bottom` | `POST` | Atomically land the bottom PR in a stack and restack remaining items |
+| `badges` | `GET` | Live PR, review, and CI status badges consumed by `arks sl --live` |
+| `graph` | `GET` | Query commit DAG nodes, `ChangeUid`s, and conflict metadata for `/graph` & `arks ui` |
+| `graph/rebase` | `POST` | Non-blocking drag-and-drop algebraic rebase executed server-side |
+| `graph/undo` | `POST` | Visual `K-Journal` undo scrubber mutation |
+| `evolution/{uid}` | `GET` | Retrieve revision evolution lineage and inter-diff metadata for a `ChangeUid` |
+| `topology` | `GET` | Live multi-agent workspace, lease, and swarm topology snapshot |
+| `tree` | `GET` | Headless read of tree entries at `?rev=...&path=...` (zero local checkout) |
+| `blob` | `GET` | Headless read of blob content at `?rev=...&path=...` |
+| `patch` | `POST` | Stage a headless file-edit overlay against a base revision and compute resulting tree OID |
+| `merge-check` | `POST` | Run server-side algebraic `K-Merge` conflict check across `base_rev`, `ours_rev`, `theirs_rev` |
+| `commit` | `POST` | Create a headless attested commit with `intent`/`task_ref` provenance and optional `auto_rebase: true` |
+| `attest` | `GET`, `POST` | List or append SHA-256-chained verification attestations (`prev_attest_oid`) |
+| `stack` | `POST` | Submit a Stacked PR directly from headless cloud agent commits |
+
+Examples and workflows: [Stacks, `push --onto` & Kinetic UI](../kinetic-forge-ui/) and [Agent swarms & headless API](../kinetic-swarm/).
+
 ## Status codes and guardrails
 
 | Code | Meaning |
 |------|---------|
 | `401 Unauthorized` | Missing/invalid credentials, revoked global session, or unauthenticated access to a `private` repository |
 | `403 Forbidden` | Insufficient RBAC role, CSRF failure, or write attempt against an **archived** repository |
+| `409 Conflict` | Genuine overlapping edit on atomic `push-onto` or headless `commit` with `auto_rebase` (fails closed) |
 | `413 Payload Too Large` | Request body exceeded configured server limit |
 | `429 Too Many Requests` | Rate limit triggered (for example repeated login attempts) |
 | `503 Service Unavailable` | Server overload or graceful shutdown in progress |
 
 ## Next
 
-[Forge Web UI](../forge-web-ui/) [Forge security & auth](../forge-security/) [Forge client](../arks-hub/) [Operations & deploy](../operations/)
+[Agent swarms & headless API](../kinetic-swarm/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [Forge Web UI](../forge-web-ui/) [Forge security & auth](../forge-security/) [Operations & deploy](../operations/)

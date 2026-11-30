@@ -12,7 +12,10 @@ sections:
 
 `arks agent …` is an **explicit extension** for LLM-powered code review and automated consistency/verification checks. It ships on the **same** `arks` binary — there is **no** separate `arks-agent` product release.
 
-Agent features are **not** required for `git`→`arks` alias compatibility, daemon parity, or forge-client workflows.
+Agent features are **not** required for `git`→`arks` alias compatibility, daemon parity, forge-client workflows, or deterministic multi-agent workspaces.
+
+> [!NOTE]
+> **Deterministic swarm substrate vs LLM extension:** For deterministic multi-agent primitives — speculative in-memory/CoW sandboxes (`arks sandbox`), SHA-256 verification attestation chains, atomic multi-agent fan-in (`arks swarm integrate`), and the zero-checkout Headless Cloud Commit API (`/api/v1/.../kinetic/*`) — see [Agent swarms & headless API](../kinetic-swarm/). `arks agent …` stays strictly isolated in Ring 7 as an optional LLM review layer.
 
 ## What it is (design)
 
