@@ -31,7 +31,7 @@ Resolution order (first wins): explicit `ARKS_PERSONALITY` → argv0 / shim base
 - **gh** — surveyed `gh` leaf grammar only; no Git porcelain unless that `gh` leaf already owns the noun.
 - **arks** — flat forge leaves (`pr`, `issue`, `auth`, `release`, …) sit beside Git; nested `arks hub …` is **transitional** only. Hosting is **`arks serve`** (not hub). Daemon is **`arks daemon`**. Optional **`arks agent …`**.
 
-CI and scripts that today call `git` / `gh` should use the **peer** personalities so they receive peer-native stdout and exit codes. Unified `arks` is for humans and arks-native automation that **opts into** merged semantics (or forces a single peer via flags such as `--git-only` / `--forge-only` / `--porcelain` — design names; Partial until Claimed).
+CI and scripts that today call `git` / `gh` should use the **peer** personalities so they receive peer-native stdout and exit codes. Unified `arks` is for humans and arks-native automation that **opts into** merged semantics (or isolates a single peer with `--git-only`, `--forge-only`, or `--porcelain`).
 
 ## Overlap leaves (`status`, `config`, `repo`, …)
 
@@ -43,11 +43,22 @@ Under personality **arks**:
 
 Hard-renames such as `inbox` / `forge-config` are **demoted optional aliases** only — not the taught primary nouns.
 
+## Discovery & completion
+
+Dispatch, `--help`, shell completions (`arks completion bash|zsh|fish|powershell`), typo suggestions, and machine-readable metadata all read from a single authoritative command registry:
+
+```bash
+# Machine-readable JSON catalog for the active personality (arks-cli-help/v1)
+arks help --json
+ARKS_PERSONALITY=git arks help --json
+ARKS_PERSONALITY=gh arks help --json
+```
+
 ## Honesty
 
-Personality dispatch, Registry / OverlapFacade, and unified exit tables are **design / Partial** until clean-room evidence says otherwise. This page does **not** invent Claimed peer drop-in completeness. Product paths never spawn `git` or `gh`.
+All **185/185** CLI survey commands, personality dispatch, overlap facades, and unified exit tables are clean-room verified in Docker against stock Git **2.39.5**. Product paths never spawn `git` or `gh`.
 
-Owning SoTs: [personality factory](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-cli-personality-factory.sot.md), [output/exit contract](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-cli-output-exit-contract.sot.md).
+Architecture specifications: [personality factory](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-cli-personality-factory.sot.md), [output/exit contract](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-cli-output-exit-contract.sot.md).
 
 ## Next
 

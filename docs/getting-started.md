@@ -103,7 +103,7 @@ alias gh=arks
 
 ## Self-host (optional)
 
-HTTP git wire that is Claimed today (opt out of Partial modules):
+HTTP git wire verified in clean-room Docker (opt out of optional modules):
 
 ```bash
 arks serve --no-ssh --no-forge /path/to/repos

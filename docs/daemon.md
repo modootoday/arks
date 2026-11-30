@@ -18,7 +18,7 @@ It is **not** the product forge host. For HTTP/SSH/forge API hosting, use [`arks
 ## What it is
 
 - Single release: still just **`arks`** (internal library may exist; no separate `arks-daemon` product binary)
-- Flag / behavior symmetry vs stock `git-daemon` is a clean-room **DoD pillar** (pillar 2)
+- Flag / behavior symmetry vs stock `git-daemon` is a clean-room **verification pillar** (pillar 2)
 - Must not spawn `git` or `gh` on product paths
 - Typically weak or no auth / no SSL — prefer `arks serve` when auth matters
 
@@ -41,7 +41,7 @@ non-option word starts the directory list). One deliberate difference: without
 | Peer | `git-daemon` | Self-hosted arks forge |
 | Transports | `git://` | HTTP (+ SSH + forge API modules) |
 | Auth story | Weak / usually none | HTTP Basic + ops/in-process TLS; SSH keys (clean-room verified where evidenced) |
-| Required for git alias DoD? | No | No |
+| Required for `git` alias parity? | No | No |
 
 ## Honesty
 
@@ -55,9 +55,9 @@ Additional clean-room receipts:
 | Syslog facility/priority | **Verified** | Docker collector `PRI=30` (`LOG_DAEMON` + `LOG_INFO`); Windows Event Log ≠ POSIX syslog (N/A) |
 | Classic double-fork | **Out of scope** | Peer detach is single-fork + `setsid`; `arks daemon --detach` does the same |
 
-**Partial ≠ Parity Claimed.** Do not treat daemon flag completeness as “self-host Done.”
+**Partial ≠ full parity.** Do not treat daemon flag completeness as full self-host readiness.
 
-Owning SoTs: [daemon product intent](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-daemon-product-intent.sot.md), [daemon command matrix](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-daemon-git-command-matrix.sot.md), [claimed residual gates](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-claimed-residual-gates.sot.md).
+Architecture specifications: [daemon product intent](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-daemon-product-intent.sot.md), [daemon command matrix](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-daemon-git-command-matrix.sot.md), [verification residual gates](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-claimed-residual-gates.sot.md).
 
 ## Next
 

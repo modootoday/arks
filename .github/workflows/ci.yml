@@ -29,74 +29,148 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  lint:
-    name: lint (fmt + clippy)
+  changes:
+    name: detect changed paths
     runs-on: ubuntu-24.04
+    outputs:
+      code_changed: ${{ steps.filter.outputs.code_changed }}
     steps:
       - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+
+      - name: Classify pull request paths
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            echo "Non-PR event ($EVENT_NAME): running full Rust and Docker CI."
+            exit 0
+          fi
+          FILES=$(git diff --name-only "$BASE_SHA...$HEAD_SHA" || true)
+          if [ -z "$FILES" ]; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            echo "Empty diff fallback: running full Rust and Docker CI."
+            exit 0
+          fi
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              docs/*|README.md|CONTRIBUTING.md|SECURITY.md|.spec/*|.agents/*|AGENTS.md)
+                ;;
+              *)
+                echo "code_changed=true" >> "$GITHUB_OUTPUT"
+                echo "Code/infra file changed ($f): running full Rust and Docker CI."
+                exit 0
+                ;;
+            esac
+          done <<< "$FILES"
+          echo "code_changed=false" >> "$GITHUB_OUTPUT"
+          echo "Docs/spec-only PR: skipping Rust and Docker build steps (History and Public surface still run)."
+
+  lint:
+    name: lint (fmt + clippy)
+    needs: [changes]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Docs/spec-only fast-pass
+        if: needs.changes.outputs.code_changed != 'true'
+        run: echo "Docs/spec-only PR — skipping cargo fmt and clippy."
+
+      - uses: actions/checkout@v7
+        if: needs.changes.outputs.code_changed == 'true'
 
       - name: Install stable Rust (rustfmt + clippy)
+        if: needs.changes.outputs.code_changed == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       - name: Cache Cargo
+        if: needs.changes.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v0-arks-lint
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/v') }}
 
       - name: cargo fmt --check
+        if: needs.changes.outputs.code_changed == 'true'
         run: cargo fmt --all -- --check
 
       - name: cargo clippy
+        if: needs.changes.outputs.code_changed == 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
     name: test (${{ matrix.os }})
+    needs: [changes]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2025, macos-15]
     steps:
+      - name: Docs/spec-only fast-pass
+        if: needs.changes.outputs.code_changed != 'true'
+        run: echo "Docs/spec-only PR — skipping cargo test."
+
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.code_changed == 'true'
 
       - name: Install stable Rust
+        if: needs.changes.outputs.code_changed == 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo
+        if: needs.changes.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v0-arks-test
           key: ${{ matrix.os }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/v') }}
 
       - name: cargo test (workspace)
+        if: needs.changes.outputs.code_changed == 'true'
         run: cargo test --workspace
 
   msrv:
     name: msrv (1.88)
+    needs: [changes]
     runs-on: ubuntu-24.04
     steps:
+      - name: Docs/spec-only fast-pass
+        if: needs.changes.outputs.code_changed != 'true'
+        run: echo "Docs/spec-only PR — skipping MSRV test."
+
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.code_changed == 'true'
 
       # Workspace rust-version = "1.88" (Cargo.toml). Keep in sync.
       - name: Install MSRV toolchain
+        if: needs.changes.outputs.code_changed == 'true'
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.88"
 
       - name: Cache Cargo
+        if: needs.changes.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@v2
         env:
           RUSTUP_TOOLCHAIN: "1.88"
         with:
           prefix-key: v0-arks-msrv
           key: "1.88"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/v') }}
 
       - name: cargo test (MSRV)
+        if: needs.changes.outputs.code_changed == 'true'
         env:
           RUSTUP_TOOLCHAIN: "1.88"
         run: |
@@ -105,14 +179,22 @@ jobs:
 
   clean-room-smoke:
     name: clean-room image smoke (advisory vs full matrix)
+    needs: [changes]
     runs-on: ubuntu-24.04
     steps:
+      - name: Docs/spec-only fast-pass
+        if: needs.changes.outputs.code_changed != 'true'
+        run: echo "Docs/spec-only PR — skipping clean-room image smoke build."
+
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.code_changed == 'true'
 
       - name: Build clean-room image (compose toolchain)
+        if: needs.changes.outputs.code_changed == 'true'
         run: docker compose -f verify/docker-compose.yml build toolchain
 
       - name: Honesty note
+        if: needs.changes.outputs.code_changed == 'true'
         run: |
           echo "GHA built the pinned clean-room image tag."
           echo "Full G0–G37 compose receipts remain sole-runner Docker;"
