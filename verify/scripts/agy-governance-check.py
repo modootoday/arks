@@ -28,6 +28,7 @@ OWNER_IDENTITY = "Choi Won <1237913+myso-kr@users.noreply.github.com>"
 BRANCH_RE = re.compile(
     r"^agy/(feat|fix|refactor|docs|test|verify|gov|int|revert)/[a-z0-9][a-z0-9-]{2,47}$"
 )
+LONG_LIVED_BRANCH_RE = re.compile(r"^(main|v[0-9].*|release/.+)$")
 CC_RE = re.compile(
     r"^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .+$"
 )
@@ -156,7 +157,11 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     )
 
     open_heads = {pr["headRefName"] for pr in open_prs}
-    orphans = [b for b in sorted(remote_branches) if b != "main" and b not in open_heads]
+    orphans = [
+        b
+        for b in sorted(remote_branches)
+        if not LONG_LIVED_BRANCH_RE.match(b) and b not in open_heads
+    ]
     agent_prs = [
         pr
         for pr in open_prs
@@ -299,8 +304,10 @@ def cmd_gate(args: argparse.Namespace) -> int:
     base = args.base
 
     branch = run(["git", "rev-parse", "--abbrev-ref", "HEAD"])
-    if branch == "main":
-        errors.append("HEAD is on main; agy work must run on agy/<lane>/<slug>")
+    if LONG_LIVED_BRANCH_RE.match(branch):
+        errors.append(
+            f"HEAD is on protected branch '{branch}'; agy work must run on agy/<lane>/<slug>"
+        )
     elif not args.allow_any_branch and not BRANCH_RE.match(branch):
         errors.append(
             f"branch '{branch}' does not match required pattern agy/<lane>/<slug>"
