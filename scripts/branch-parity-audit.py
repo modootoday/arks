@@ -50,8 +50,19 @@ def run_cmd(cmd: list[str], *, check: bool = True) -> str:
     return proc.stdout
 
 
-def gh_json(args: list[str]) -> Any:
-    return json.loads(run_cmd(["gh", *args]))
+def gh_json(args: list[str], retries: int = 3) -> Any:
+    import time
+
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        try:
+            return json.loads(run_cmd(["gh", *args]))
+        except (RuntimeError, json.JSONDecodeError) as exc:
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(2 * (attempt + 1))
+    assert last_err is not None
+    raise last_err
 
 
 def load_manifest(path: pathlib.Path | str) -> dict[str, Any]:
@@ -145,6 +156,34 @@ def is_ancestor(commit_oid: str, branch: str) -> bool:
     return proc.returncode == 0
 
 
+def expected_targets_for_pr(
+    *,
+    base: str,
+    labels: set[str],
+    active_branches: list[str],
+    port_label_to_branch: dict[str, str] | None = None,
+) -> list[str]:
+    """Determine which target branches a merged PR must be audited against."""
+    if "port/none" in labels:
+        return []
+    if "port/all-active" in labels:
+        return [b for b in active_branches if b != base]
+
+    label_map = port_label_to_branch or {f"port/{b}": b for b in active_branches}
+    explicit = [
+        branch
+        for lbl, branch in label_map.items()
+        if lbl in labels and branch != base and branch in active_branches
+    ]
+    if explicit:
+        # Preserve active_branches order and deduplicate
+        explicit_set = set(explicit)
+        return [b for b in active_branches if b in explicit_set]
+
+    # Legacy or unlabeled PRs fall back to auditing against all other active branches
+    return [b for b in active_branches if b != base]
+
+
 def analyze_pr_parity(
     *,
     active_branches: list[str],
@@ -155,6 +194,7 @@ def analyze_pr_parity(
     req_types: set[str],
     req_prefixes: tuple[str, ...],
     ancestor_checker: Any | None = None,
+    port_label_to_branch: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Return unported/untracked parity gap entries across active branches."""
     # Map (source_pr_num, target_branch) -> status ("merged", "open", "conflict")
@@ -183,7 +223,13 @@ def analyze_pr_parity(
         if not pr_requires_parity(pr, req_types, req_prefixes):
             continue
         labels = {lbl.get("name", "") for lbl in pr.get("labels", [])}
-        if "port/none" in labels:
+        expected_targets = expected_targets_for_pr(
+            base=base,
+            labels=labels,
+            active_branches=active_branches,
+            port_label_to_branch=port_label_to_branch,
+        )
+        if not expected_targets:
             continue
 
         num = int(pr["number"])
@@ -196,9 +242,7 @@ def analyze_pr_parity(
         short_oids = {oid[:7] for oid in commit_oids if len(oid) >= 7}
 
         missing_targets: list[str] = []
-        for target in active_branches:
-            if target == base:
-                continue
+        for target in expected_targets:
             if (num, target) in tracked:
                 continue
             if ancestor_checker and merge_oid and ancestor_checker(merge_oid, target):
@@ -289,9 +333,15 @@ def main() -> int:
 
     manifest = load_manifest(args.manifest)
     repo_flags = ["-R", args.repo] if args.repo else []
-    active_branches = [
-        line["branch"] for line in manifest.get("lines", []) if line.get("status") != "eol"
+    active_line_objs = [
+        line for line in manifest.get("lines", []) if line.get("status") != "eol"
     ]
+    active_branches = [line["branch"] for line in active_line_objs]
+    port_label_to_branch = {
+        line["port_label"]: line["branch"]
+        for line in active_line_objs
+        if line.get("port_label")
+    }
     gov = manifest.get("governance", {})
     req_types = set(gov.get("port_required_commit_types", ["fix", "security", "revert"]))
     req_prefixes = tuple(
@@ -303,7 +353,10 @@ def main() -> int:
 
     if not args.no_fetch:
         for branch in active_branches:
-            run_cmd(["git", "fetch", "origin", branch], check=False)
+            run_cmd(
+                ["git", "fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
+                check=False,
+            )
 
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=args.days)
     raw_merged = gh_json(
@@ -314,7 +367,7 @@ def main() -> int:
             "--state",
             "merged",
             "--limit",
-            "100",
+            "60",
             "--json",
             "number,baseRefName,title,body,labels,mergedAt,mergeCommit,files,url",
         ]
@@ -377,6 +430,7 @@ def main() -> int:
         req_types=req_types,
         req_prefixes=req_prefixes,
         ancestor_checker=is_ancestor,
+        port_label_to_branch=port_label_to_branch,
     )
     lock_audit = analyze_lockfile_parity(active_branches, skip_network=args.skip_network)
 

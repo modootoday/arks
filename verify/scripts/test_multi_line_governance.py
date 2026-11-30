@@ -285,6 +285,76 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         )
         self.assertEqual(gaps, [])
 
+    def test_analyze_pr_parity_respects_explicit_port_target_labels(self) -> None:
+        active = ["main", "v1.0", "v2.0"]
+        label_map = {"port/main": "main", "port/v1.0": "v1.0", "port/v2.0": "v2.0"}
+        merged = [
+            {
+                "number": 301,
+                "baseRefName": "v1.0",
+                "title": "fix(server): drain webhook mock",
+                "body": "Applies to v1.0 and v2.0 only.",
+                "labels": [{"name": "port/v2.0"}],
+                "mergedAt": "2026-11-30T12:56:00Z",
+                "mergeCommit": {"oid": "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+                "commits": [],
+                "files": [{"path": "crates/arks-server/src/web_ui/forge_extras.rs"}],
+                "url": "https://github.com/modootoday/arks/pull/301",
+            },
+            {
+                "number": 303,
+                "baseRefName": "v2.0",
+                "title": "fix(port): [v2.0] port #301",
+                "body": "Ports #301",
+                "labels": [{"name": "auto-port"}, {"name": "port/none"}],
+                "mergedAt": "2026-11-30T13:16:00Z",
+                "mergeCommit": {"oid": "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+                "commits": [],
+                "files": [{"path": "crates/arks-server/src/web_ui/forge_extras.rs"}],
+                "url": "https://github.com/modootoday/arks/pull/303",
+            },
+            {
+                "number": 305,
+                "baseRefName": "v1.0",
+                "title": "fix(cli): lock arks migrate store",
+                "body": "v2.0 already has store lock; port to main only.",
+                "labels": [{"name": "port/main"}],
+                "mergedAt": "2026-11-30T13:07:00Z",
+                "mergeCommit": {"oid": "3333333ccccccccccccccccccccccccccccccccc"},
+                "commits": [],
+                "files": [{"path": "crates/arks/src/cmd/ergonomics.rs"}],
+                "url": "https://github.com/modootoday/arks/pull/305",
+            },
+        ]
+        # #301 is ported to declared target v2.0 (#303) -> NOT flagged for main!
+        # #305 is NOT yet tracked on declared target main -> flagged ONLY for main (not v2.0)!
+        gaps = parity_audit.analyze_pr_parity(
+            active_branches=active,
+            merged_prs=merged,
+            open_prs=[],
+            conflict_issues=[],
+            cherry_picks_by_branch={"main": set(), "v1.0": set(), "v2.0": set()},
+            req_types={"fix", "security", "revert"},
+            req_prefixes=("crates/", "Cargo.toml", "Cargo.lock", "SECURITY.md"),
+            port_label_to_branch=label_map,
+        )
+        self.assertEqual(len(gaps), 1)
+        self.assertEqual(gaps[0]["pr_number"], 305)
+        self.assertEqual(gaps[0]["missing_targets"], ["main"])
+
+        # Once #306 (open PR targeting main with Ports #305) is present -> 0 gaps!
+        gaps_with_open = parity_audit.analyze_pr_parity(
+            active_branches=active,
+            merged_prs=merged,
+            open_prs=[{"number": 306, "baseRefName": "main", "body": "Ports #305"}],
+            conflict_issues=[],
+            cherry_picks_by_branch={"main": set(), "v1.0": set(), "v2.0": set()},
+            req_types={"fix", "security", "revert"},
+            req_prefixes=("crates/", "Cargo.toml", "Cargo.lock", "SECURITY.md"),
+            port_label_to_branch=label_map,
+        )
+        self.assertEqual(gaps_with_open, [])
+
 
 class TestAgyMultiLineGovernance(unittest.TestCase):
     def test_four_concurrent_sessions_across_bases_have_zero_conflicts(self) -> None:
