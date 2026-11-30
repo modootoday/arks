@@ -13,6 +13,8 @@
 //!
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §8.3.
 
+use crate::push_policy::Pusher;
+use crate::ref_gate::{GatedRefUpdate, acquire_repo_ref_lock, apply_gated_ref_update_locked};
 use arks_kinetic::{
     KineticEnvelope, KineticStore, MutationCause, PathConflict, ResolverRegistry, SameChangePolicy,
 };
@@ -22,9 +24,7 @@ use arks_repo::Repository;
 use arks_store::ObjectStore;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::path::Path;
 
 /// Request payload for `POST /api/v1/kinetic/push-onto`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,21 +78,6 @@ pub struct PushOntoResult {
     pub message: Option<String>,
 }
 
-fn push_onto_mutex(common_dir: &Path) -> &'static Mutex<()> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
-    let map_lock = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = common_dir
-        .canonicalize()
-        .unwrap_or_else(|_| common_dir.to_path_buf());
-    let mut map = map_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&m) = map.get(&key) {
-        return m;
-    }
-    let leaked: &'static Mutex<()> = Box::leak(Box::new(Mutex::new(())));
-    map.insert(key, leaked);
-    leaked
-}
-
 /// Validate and normalize a target branch or full ref name.
 pub fn normalize_target_ref(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -112,17 +97,39 @@ pub fn normalize_target_ref(raw: &str) -> Result<String, String> {
     }
 }
 
-/// Execute atomic server-side in-memory `K-Merge` push-rebase against `git_dir`.
+/// Execute atomic server-side in-memory `K-Merge` push-rebase against `git_dir`
+/// as a local pusher.
 ///
 /// Returns `(http_status_code, PushOntoResult)`:
 /// - `200` on clean atomic land
 /// - `400` on malformed request / bad pack
-/// - `409` on genuine algebraic conflict (target ref remains untouched)
+/// - `403` on policy / archived / hook refusal
+/// - `409` on genuine algebraic conflict or non-bare checkout refusal (target ref remains untouched)
+/// - `412` on missing required attestation
 pub fn execute_push_onto(git_dir: &Path, req: &PushOntoRequest) -> (u16, PushOntoResult) {
+    execute_push_onto_as(git_dir, req, &Pusher::local())
+}
+
+/// Execute atomic server-side in-memory `K-Merge` push-rebase against `git_dir`
+/// with an explicit authenticated [`Pusher`] identity routed through [`crate::ref_gate`].
+pub fn execute_push_onto_as(
+    git_dir: &Path,
+    req: &PushOntoRequest,
+    pusher: &Pusher,
+) -> (u16, PushOntoResult) {
     let target_ref = match normalize_target_ref(&req.target_ref) {
         Ok(r) => r,
         Err(msg) => return (400, err_result(&req.target_ref, msg)),
     };
+    if target_ref == "refs/arks" || target_ref.starts_with("refs/arks/") {
+        return (
+            403,
+            err_result(
+                &target_ref,
+                format!("ref `{target_ref}` is reserved for internal arks metadata"),
+            ),
+        );
+    }
     if req.commit_oids.is_empty() {
         return (
             400,
@@ -184,13 +191,33 @@ pub fn execute_push_onto(git_dir: &Path, req: &PushOntoRequest) -> (u16, PushOnt
         );
     };
 
-    // Serialize rebase + ref CAS per repository so concurrent agents converge with 0 push-race rejects.
-    let lock = push_onto_mutex(repo.common_dir());
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    // Serialize rebase + ref CAS per repository across threads and OS processes.
+    let guard = match acquire_repo_ref_lock(repo.common_dir()) {
+        Ok(g) => g,
+        Err(msg) => return (500, err_result(&target_ref, msg)),
+    };
 
     // Re-open inside the lock to see fresh pack/ref state written by prior waiters.
     if let Ok(fresh) = Repository::open(git_dir) {
         repo = fresh;
+    }
+
+    // Fail closed early before mutating ODB or Kinetic sidecar if archived or corrupt.
+    let fstore = crate::web_ui::store::ForgeStore::load_shared(repo.common_dir());
+    if fstore.corrupt {
+        return (
+            500,
+            err_result(
+                &target_ref,
+                "forge store is corrupted; refusing push-onto (fail-closed)",
+            ),
+        );
+    }
+    if fstore.archived {
+        return (
+            403,
+            err_result(&target_ref, "repository is archived (read-only)"),
+        );
     }
 
     if !pack_bytes.is_empty() {
@@ -404,19 +431,20 @@ pub fn execute_push_onto(git_dir: &Path, req: &PushOntoRequest) -> (u16, PushOnt
         }
     };
 
-    // Atomically advance target ref (CAS against live_tip).
-    if let Err(e) = repo
-        .refs_mut()
-        .update(&target_ref, &final_tip, live_tip.as_ref())
-    {
-        return (
-            409,
-            err_result(&target_ref, format!("atomic ref update failed: {e}")),
-        );
+    // Atomically validate rules/policy/hooks/non-bare, advance target ref (CAS against live_tip),
+    // and execute post-receive side effects (update_server_info, K-Journal reconcile, webhooks, CI).
+    let gate_upd = GatedRefUpdate {
+        refname: target_ref.clone(),
+        old_oid: live_tip,
+        new_oid: Some(final_tip),
+        allow_non_ff: false,
+        pusher: pusher.clone(),
+        allow_internal_arks_ref: false,
+        trigger_ci: true,
+    };
+    if let Err(rej) = apply_gated_ref_update_locked(&mut repo, &gate_upd, &guard) {
+        return (rej.http_status(), err_result(&target_ref, rej.message()));
     }
-
-    // Reconcile into server K-Journal for full op-log auditability.
-    let _ = kstore.reconcile_external_git(&repo, "server");
 
     (
         200,

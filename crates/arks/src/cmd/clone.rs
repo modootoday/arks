@@ -81,7 +81,10 @@ impl ConfigOut {
                 None => continue,
             };
             let header = match head.split_once('.') {
-                Some((sec, sub)) => format!("[{sec} \"{sub}\"]"),
+                Some((sec, sub)) => {
+                    let esc_sub = sub.replace('\\', "\\\\").replace('"', "\\\"");
+                    format!("[{sec} \"{esc_sub}\"]")
+                }
                 None => format!("[{head}]"),
             };
             if header != current {
@@ -89,10 +92,37 @@ impl ConfigOut {
                 out.push('\n');
                 current = header;
             }
-            out.push_str(&format!("\t{name} = {v}\n"));
+            let encoded = encode_clone_config_value(v);
+            out.push_str(&format!("\t{name} = {encoded}\n"));
         }
         out
     }
+}
+
+/// Encode a git config value per `git-config(1)` syntax so backslashes (Windows paths),
+/// quotes, comment characters, and edge whitespace parse cleanly in stock Git and arks.
+fn encode_clone_config_value(v: &str) -> String {
+    let quote = v.starts_with(|c: char| c.is_ascii_whitespace())
+        || v.ends_with(|c: char| c.is_ascii_whitespace())
+        || v.contains(';')
+        || v.contains('#');
+    let mut s = String::with_capacity(v.len() + 2);
+    if quote {
+        s.push('"');
+    }
+    for c in v.chars() {
+        match c {
+            '\n' => s.push_str("\\n"),
+            '\t' => s.push_str("\\t"),
+            '"' => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            c => s.push(c),
+        }
+    }
+    if quote {
+        s.push('"');
+    }
+    s
 }
 
 pub fn cmd_clone(args: &[String]) -> CliResult<()> {
@@ -766,4 +796,39 @@ fn sparse_top_level(repo: &Repository, git_dir: &Path, work: &Path) -> CliResult
     }
     crate::util::write_index(repo, &index)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_out_escapes_windows_backslashes_and_special_chars() {
+        let mut cfg = ConfigOut::default();
+        cfg.set("core.repositoryformatversion", "0");
+        cfg.set(
+            "remote.origin.url",
+            r"C:\Users\runner\AppData\Local\Temp\repo.git",
+        );
+        cfg.set("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+        cfg.set("branch.feat#1.description", "  hello # world  ");
+
+        let rendered = cfg.render();
+        assert!(
+            rendered.contains(r"C:\\Users\\runner\\AppData\\Local\\Temp\\repo.git"),
+            "Windows backslashes must be escaped for git-config syntax:\n{rendered}"
+        );
+        let parsed = arks_config::parse_config_text(&rendered)
+            .expect("rendered config must parse cleanly under git-config rules");
+        let url = parsed
+            .iter()
+            .find(|e| e.key == "remote.origin.url")
+            .and_then(|e| e.value.as_deref());
+        assert_eq!(url, Some(r"C:\Users\runner\AppData\Local\Temp\repo.git"));
+        let desc = parsed
+            .iter()
+            .find(|e| e.key == "branch.feat#1.description")
+            .and_then(|e| e.value.as_deref());
+        assert_eq!(desc, Some("  hello # world  "));
+    }
 }

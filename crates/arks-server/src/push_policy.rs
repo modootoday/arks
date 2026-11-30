@@ -35,7 +35,7 @@ impl RefUpdate {
 pub struct Pusher {
     /// `http`, `ssh` or `local`.
     pub transport: &'static str,
-    /// User verified by the server's own HTTP Basic gate, if one is configured.
+    /// User verified by the server's HTTP Basic or SSH public-key gate, if configured.
     pub verified_user: Option<String>,
     /// Raw `Authorization` header sent with the push (HTTP only).
     pub authorization: Option<String>,
@@ -53,6 +53,17 @@ impl Pusher {
         Self {
             transport: "ssh",
             ..Self::default()
+        }
+    }
+
+    /// SSH pusher bound to an authenticated user identity (`SEC-02`).
+    pub fn ssh_user(user: impl Into<String>) -> Self {
+        let user = user.into();
+        let trimmed = user.trim();
+        Self {
+            transport: "ssh",
+            verified_user: (!trimmed.is_empty()).then(|| trimmed.to_string()),
+            authorization: None,
         }
     }
 }
@@ -102,4 +113,21 @@ pub(crate) fn verdicts(
     out.into_iter()
         .map(|v| v.map(|r| r.replace(['\n', '\r'], " ")))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_user_binds_verified_user_and_transport() {
+        let p = Pusher::ssh_user("alice");
+        assert_eq!(p.transport, "ssh");
+        assert_eq!(p.verified_user.as_deref(), Some("alice"));
+        assert_eq!(p.authorization, None);
+
+        let blank = Pusher::ssh_user("   ");
+        assert_eq!(blank.transport, "ssh");
+        assert_eq!(blank.verified_user, None);
+    }
 }

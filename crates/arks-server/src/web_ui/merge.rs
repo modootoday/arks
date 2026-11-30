@@ -3,6 +3,8 @@
 
 use super::load_commit;
 use super::store::now_unix;
+use crate::push_policy::Pusher;
+use crate::ref_gate::{GateReject, GatedRefUpdate, apply_gated_ref_update};
 use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
@@ -32,7 +34,19 @@ pub enum MergeError {
     NotFound(String),
     NonFastForward,
     Conflict(Vec<String>),
+    Forbidden(String),
+    PreconditionFailed(String),
     Failed(String),
+}
+
+impl From<GateReject> for MergeError {
+    fn from(rej: GateReject) -> Self {
+        match rej {
+            GateReject::Forbidden(m) => Self::Forbidden(m),
+            GateReject::PreconditionFailed(m) => Self::PreconditionFailed(m),
+            GateReject::Conflict(m) | GateReject::Internal(m) => Self::Failed(m),
+        }
+    }
 }
 
 pub fn is_ancestor(repo: &Repository, ancestor: &Oid, tip: &Oid) -> bool {
@@ -181,25 +195,27 @@ pub(crate) fn write_nested_tree(
     root.write(repo)
 }
 
-/// Execute a PR merge into `refs/heads/<default_branch>` with atomic CAS ref update.
-pub fn execute_pr_merge(
+/// Execute a PR merge into `refs/heads/<base_branch>` through [`apply_gated_ref_update`]
+/// with the authenticated [`Pusher`] identity.
+pub fn execute_pr_merge_as(
     repo: &mut Repository,
-    default_branch: &str,
+    base_branch: &str,
     head_branch: &str,
     strategy: MergeStrategy,
     custom_message: Option<&str>,
+    pusher: &Pusher,
 ) -> Result<Oid, MergeError> {
-    if head_branch == default_branch {
+    if head_branch == base_branch {
         return Err(MergeError::Failed(
-            "Cannot merge default branch into itself.".into(),
+            "Cannot merge branch into itself.".into(),
         ));
     }
-    let target_ref = format!("refs/heads/{default_branch}");
+    let target_ref = format!("refs/heads/{base_branch}");
     let head_ref = format!("refs/heads/{head_branch}");
     let base_oid = repo
         .refs()
         .resolve(&target_ref)
-        .map_err(|_| MergeError::NotFound(format!("Base branch '{default_branch}' not found")))?;
+        .map_err(|_| MergeError::NotFound(format!("Base branch '{base_branch}' not found")))?;
     let head_oid = repo
         .refs()
         .resolve(&head_ref)
@@ -230,11 +246,11 @@ pub fn execute_pr_merge(
             let author = head_commit.author.clone();
             let default_msg = match strategy {
                 MergeStrategy::Squash => format!(
-                    "Squash merge branch '{head_branch}' into {default_branch}\n\n{}",
+                    "Squash merge branch '{head_branch}' into {base_branch}\n\n{}",
                     head_commit.message.trim()
                 ),
                 MergeStrategy::MergeCommit => {
-                    format!("Merge branch '{head_branch}' into {default_branch}\n")
+                    format!("Merge branch '{head_branch}' into {base_branch}\n")
                 }
                 MergeStrategy::FastForward => unreachable!(),
             };
@@ -270,17 +286,44 @@ pub fn execute_pr_merge(
         }
     };
 
-    repo.refs_mut()
-        .update(&target_ref, &new_oid, Some(&base_oid))
-        .map_err(|e| MergeError::Failed(format!("CAS ref update failed: {e}")))?;
+    let upd = GatedRefUpdate {
+        refname: target_ref,
+        old_oid: Some(base_oid),
+        new_oid: Some(new_oid),
+        allow_non_ff: false,
+        pusher: pusher.clone(),
+        allow_internal_arks_ref: false,
+        trigger_ci: true,
+    };
+    crate::ref_gate::apply_gated_ref_update_interactive(repo, &upd).map_err(MergeError::from)?;
     Ok(new_oid)
 }
 
-/// Safely delete a non-default, non-HEAD branch (`refs/heads/<branch>`).
-pub fn delete_branch(
+/// Execute a PR merge into `refs/heads/<default_branch>` with atomic CAS ref update.
+#[allow(dead_code)]
+pub fn execute_pr_merge(
+    repo: &mut Repository,
+    default_branch: &str,
+    head_branch: &str,
+    strategy: MergeStrategy,
+    custom_message: Option<&str>,
+) -> Result<Oid, MergeError> {
+    execute_pr_merge_as(
+        repo,
+        default_branch,
+        head_branch,
+        strategy,
+        custom_message,
+        &Pusher::local(),
+    )
+}
+
+/// Safely delete a non-default, non-HEAD branch (`refs/heads/<branch>`) through [`apply_gated_ref_update`].
+pub fn delete_branch_as(
     repo: &mut Repository,
     default_branch: &str,
     branch: &str,
+    pusher: &Pusher,
 ) -> Result<(), MergeError> {
     if branch == default_branch {
         return Err(MergeError::Failed(
@@ -299,7 +342,24 @@ pub fn delete_branch(
         .refs()
         .resolve(&full_ref)
         .map_err(|_| MergeError::NotFound(format!("Branch '{branch}' not found")))?;
-    repo.refs_mut()
-        .delete(&full_ref, Some(&oid))
-        .map_err(|e| MergeError::Failed(format!("Failed to delete branch: {e}")))
+    let upd = GatedRefUpdate {
+        refname: full_ref,
+        old_oid: Some(oid),
+        new_oid: None,
+        allow_non_ff: false,
+        pusher: pusher.clone(),
+        allow_internal_arks_ref: false,
+        trigger_ci: false,
+    };
+    apply_gated_ref_update(repo, &upd).map_err(MergeError::from)
+}
+
+/// Safely delete a non-default, non-HEAD branch (`refs/heads/<branch>`).
+#[allow(dead_code)]
+pub fn delete_branch(
+    repo: &mut Repository,
+    default_branch: &str,
+    branch: &str,
+) -> Result<(), MergeError> {
+    delete_branch_as(repo, default_branch, branch, &Pusher::local())
 }

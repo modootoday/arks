@@ -21,6 +21,31 @@ use std::path::{Path, PathBuf};
 
 const CE_SKIP_WORKTREE: u16 = 0x4000;
 
+fn worktree_file_matches_oid(repo: &Repository, full: &Path, mode: TreeMode, oid: &Oid) -> bool {
+    let bytes = if mode == TreeMode::Symlink {
+        let Ok(target) = fs::read_link(full) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            target.as_os_str().as_bytes().to_vec()
+        }
+        #[cfg(not(unix))]
+        {
+            target.to_string_lossy().as_bytes().to_vec()
+        }
+    } else {
+        let Ok(b) = fs::read(full) else {
+            return false;
+        };
+        b
+    };
+    arks_hash::hash_object(repo.object_format(), "blob", &bytes)
+        .map(|d| d.as_bytes() == oid.as_bytes())
+        .unwrap_or(false)
+}
+
 /// Synchronize `.git/index` atomically to match `commit_oid`'s tree (stage 0 entries).
 ///
 /// Preserves `160000` gitlinks without looking up submodule OIDs in the superproject
@@ -56,6 +81,23 @@ pub fn sync_index_to_tree_at(
     let oid_kind = repo.oid_kind();
     let flat = flatten_tree_local(repo, oid_kind, commit.tree)?;
 
+    let existing_skip_worktree: std::collections::HashSet<String> = if profile.is_none() {
+        Index::read_path(index_path, oid_kind)
+            .map(|idx| {
+                idx.entries
+                    .into_iter()
+                    .filter(|e| {
+                        e.flags_extended
+                            .is_some_and(|f| (f & CE_SKIP_WORKTREE) != 0)
+                    })
+                    .map(|e| e.path)
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        std::collections::HashSet::new()
+    };
+
     let mut entries = Vec::with_capacity(flat.len());
     let mut needs_v3 = false;
 
@@ -67,7 +109,10 @@ pub fn sync_index_to_tree_at(
             TreeMode::File | TreeMode::Tree => 0o100644,
         };
 
-        let skip_worktree = profile.is_some_and(|p| !p.matches_path(&rel));
+        let skip_worktree = profile.is_some_and(|p| !p.matches_path(&rel))
+            || (profile.is_none()
+                && existing_skip_worktree.contains(&rel)
+                && wt.is_some_and(|r| !r.join(&rel).exists()));
 
         let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec, dev, ino, uid, gid, size) =
             if mode == TreeMode::Gitlink || skip_worktree {
@@ -76,16 +121,23 @@ pub fn sync_index_to_tree_at(
             } else if let Some(root) = wt {
                 let full = root.join(&rel);
                 if let Ok(meta) = fs::symlink_metadata(&full) {
-                    let (cs, cn, ms, mn) = file_times(&meta);
-                    let sz = meta.len().min(u32::MAX as u64) as u32;
-                    #[cfg(unix)]
-                    let (d, i, u, g) = {
-                        use std::os::unix::fs::MetadataExt;
-                        (meta.dev() as u32, meta.ino() as u32, meta.uid(), meta.gid())
-                    };
-                    #[cfg(not(unix))]
-                    let (d, i, u, g) = (0u32, 0u32, 0u32, 0u32);
-                    (cs, cn, ms, mn, d, i, u, g, sz)
+                    if worktree_file_matches_oid(repo, &full, mode, &oid) {
+                        let (cs, cn, ms, mn) = file_times(&meta);
+                        let sz = meta.len().min(u32::MAX as u64) as u32;
+                        #[cfg(unix)]
+                        let (d, i, u, g) = {
+                            use std::os::unix::fs::MetadataExt;
+                            (meta.dev() as u32, meta.ino() as u32, meta.uid(), meta.gid())
+                        };
+                        #[cfg(not(unix))]
+                        let (d, i, u, g) = (0u32, 0u32, 0u32, 0u32);
+                        (cs, cn, ms, mn, d, i, u, g, sz)
+                    } else {
+                        // File on disk differs from the tree blob (e.g. preserved dirty edit on
+                        // `arks kinetic disable`): zero stat cache so `git diff`/`git status`
+                        // always re-hashes instead of trusting a stale mtime/size on NTFS/macOS.
+                        (0, 0, 0, 0, 0, 0, 0, 0, 0)
+                    }
                 } else {
                     (0, 0, 0, 0, 0, 0, 0, 0, 0)
                 }

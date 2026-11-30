@@ -9,13 +9,13 @@
 //! RFC 4918 / git-http-push (dumb push).
 
 use crate::auth::BasicAuthConfig;
-use crate::dav::{handle_dav, is_dav_method};
+use crate::dav::{handle_dav_as, is_dav_method};
 use crate::dumb::serve_dumb_path;
 use crate::error::ServerError;
 use crate::push_policy::Pusher;
 use crate::receive::{receive_advertisement, receive_pack_as};
 use crate::upload::{upload_advertisement, upload_pack_result};
-use crate::v2::{handle_v2_request, v2_capability_advertisement};
+use crate::v2::{handle_v2_request, v2_capability_advertisement_for};
 use arks_repo::Repository;
 
 const UPLOAD_AD: &str = "application/x-git-upload-pack-advertisement";
@@ -45,6 +45,8 @@ pub struct HttpRequest {
     pub origin: Option<String>,
     /// Effective scheme (`https` when served over TLS or `X-Forwarded-Proto: https`).
     pub forwarded_proto: Option<String>,
+    /// Raw `Sec-Fetch-Site` header (for cross-site mutation CSRF defense when `Origin` is absent).
+    pub sec_fetch_site: Option<String>,
 }
 
 impl HttpRequest {
@@ -67,6 +69,7 @@ impl HttpRequest {
             cookie: None,
             origin: None,
             forwarded_proto: None,
+            sec_fetch_site: None,
         }
     }
 
@@ -118,17 +121,22 @@ pub fn handle_smart_http_auth_opts(
     enable_lfs: bool,
     scheme: &str,
 ) -> Result<HttpResponse, ServerError> {
-    if let Some(cfg) = basic {
-        if !cfg.check_authorization(req.authorization.as_deref()) {
-            return Ok(HttpResponse {
-                status: 401,
-                content_type: "text/plain".into(),
-                body: b"unauthorized\n".to_vec(),
-                www_authenticate: Some(cfg.challenge_header()),
-                extra_headers: Vec::new(),
-            });
+    let verified_basic_user = if let Some(cfg) = basic {
+        match cfg.authorized_user(req.authorization.as_deref()) {
+            Some(user) => Some(user),
+            None => {
+                return Ok(HttpResponse {
+                    status: 401,
+                    content_type: "text/plain".into(),
+                    body: b"unauthorized\n".to_vec(),
+                    www_authenticate: Some(cfg.challenge_header()),
+                    extra_headers: Vec::new(),
+                });
+            }
         }
-    }
+    } else {
+        None
+    };
     if crate::lfs::is_lfs_path(&req.path) {
         if enable_lfs {
             return crate::lfs::handle_lfs(repo, req, scheme);
@@ -141,7 +149,18 @@ pub fn handle_smart_http_auth_opts(
         }
     }
     if is_dav_method(&req.method) {
-        return handle_dav(repo, req);
+        if dav_mutation_targets_internal_arks_ref(req) {
+            return Ok(text(
+                403,
+                b"Forbidden: mutations under refs/arks/ are not permitted\n",
+            ));
+        }
+        let pusher = Pusher {
+            transport: "http",
+            verified_user: verified_basic_user,
+            authorization: req.authorization.clone(),
+        };
+        return handle_dav_as(repo, req, &pusher);
     }
     let path = req.path.as_str();
     let wants_v2 = req
@@ -176,7 +195,7 @@ pub fn handle_smart_http_auth_opts(
                 arks_protocol::encode_packet(&arks_protocol::Packet::Flush)
                     .map_err(|e| ServerError::Protocol(e.to_string()))?,
             );
-            body.extend(v2_capability_advertisement()?);
+            body.extend(v2_capability_advertisement_for(repo)?);
             return Ok(typed(200, UPLOAD_AD, body));
         }
         // receive-pack stays v1 (push over v2 not claimed).
@@ -203,7 +222,7 @@ pub fn handle_smart_http_auth_opts(
     {
         let pusher = Pusher {
             transport: "http",
-            verified_user: basic.and_then(|cfg| cfg.authorized_user(req.authorization.as_deref())),
+            verified_user: verified_basic_user,
             authorization: req.authorization.clone(),
         };
         return Ok(typed(
@@ -231,6 +250,82 @@ pub fn handle_smart_http_auth_opts(
         }
     }
     Ok(text(404, b"not found"))
+}
+
+fn dav_mutation_targets_internal_arks_ref(req: &HttpRequest) -> bool {
+    let method = req.method.to_ascii_uppercase();
+    if !matches!(
+        method.as_str(),
+        "PUT" | "MOVE" | "DELETE" | "LOCK" | "UNLOCK" | "MKCOL"
+    ) {
+        return false;
+    }
+    if raw_path_targets_internal_arks_ref(&req.path) {
+        return true;
+    }
+    if let Some(dest) = req.destination.as_deref() {
+        if raw_path_targets_internal_arks_ref(dest) {
+            return true;
+        }
+    }
+    false
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn raw_path_targets_internal_arks_ref(raw: &str) -> bool {
+    let path_only = if let Some(idx) = raw.find("://") {
+        let after = &raw[idx + 3..];
+        match after.find('/') {
+            Some(slash) => &after[slash..],
+            None => return false,
+        }
+    } else {
+        raw
+    };
+    let without_query = path_only.split(['?', '#']).next().unwrap_or("");
+    let decoded = percent_decode_path(without_query);
+    let normalized = decoded.replace('\\', "/");
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            segments.pop();
+            continue;
+        }
+        segments.push(seg);
+    }
+    segments
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case("refs") && w[1].eq_ignore_ascii_case("arks"))
 }
 
 fn looks_like_v2_command(body: &[u8]) -> bool {
@@ -269,5 +364,158 @@ fn text(status: u16, body: &[u8]) -> HttpResponse {
         body: body.to_vec(),
         www_authenticate: None,
         extra_headers: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
+    use arks_store::{ObjectFormat, ObjectStore};
+    use tempfile::TempDir;
+
+    fn seed_repo(format: ObjectFormat) -> (TempDir, Repository) {
+        let dir = TempDir::new().unwrap();
+        let git = dir.path();
+        std::fs::create_dir_all(git.join("objects")).unwrap();
+        std::fs::create_dir_all(git.join("refs/heads")).unwrap();
+        std::fs::write(git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        if format == ObjectFormat::Sha256 {
+            std::fs::write(
+                git.join("config"),
+                "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n",
+            )
+            .unwrap();
+        } else {
+            std::fs::write(
+                git.join("config"),
+                "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+            )
+            .unwrap();
+        }
+        let mut repo = Repository::open(git).unwrap();
+        let blob = repo
+            .store_mut()
+            .put(format, &RawObject::new(ObjectKind::Blob, b"hi\n".to_vec()))
+            .unwrap();
+        let tree = Tree::new(vec![TreeEntry {
+            mode: TreeMode::File,
+            name: "a.txt".into(),
+            oid: blob,
+        }])
+        .unwrap();
+        let tree_oid = repo
+            .store_mut()
+            .put(
+                format,
+                &RawObject::new(ObjectKind::Tree, tree.encode().unwrap()),
+            )
+            .unwrap();
+        let sig = Signature {
+            name: "arks".into(),
+            email: "arks@example.invalid".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        };
+        let commit = Commit {
+            tree: tree_oid,
+            parents: Vec::new(),
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: "init\n".into(),
+        };
+        let oid = repo
+            .store_mut()
+            .put(
+                format,
+                &RawObject::new(ObjectKind::Commit, commit.encode().unwrap()),
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &oid, None)
+            .unwrap();
+        (dir, repo)
+    }
+
+    #[test]
+    fn webdav_mutations_targeting_refs_arks_return_403() {
+        let (_dir, mut repo) = seed_repo(ObjectFormat::Sha1);
+        for method in ["PUT", "DELETE", "LOCK", "MOVE"] {
+            let mut req = HttpRequest::new(
+                method,
+                "/repo.git/refs/arks/v2/keep/pin1",
+                "",
+                b"1111111111111111111111111111111111111111\n".to_vec(),
+            );
+            if method == "MOVE" {
+                req.destination = Some("http://127.0.0.1:8080/repo.git/refs/heads/other".into());
+            }
+            let resp = handle_smart_http(&mut repo, &req).unwrap();
+            assert_eq!(
+                resp.status, 403,
+                "WebDAV {method} targeting refs/arks/ must return 403"
+            );
+        }
+
+        // MOVE with a normal source but a refs/arks/ Destination must also return 403.
+        let mut move_into_arks = HttpRequest::new("MOVE", "/refs/heads/main", "", Vec::new());
+        move_into_arks.destination =
+            Some("http://127.0.0.1:8080/repo.git/refs/arks/fabric/alice/c1".into());
+        let resp = handle_smart_http(&mut repo, &move_into_arks).unwrap();
+        assert_eq!(resp.status, 403);
+    }
+
+    #[test]
+    fn raw_path_targets_internal_arks_ref_blocks_normalized_and_case_bypasses() {
+        let (_dir, mut repo) = seed_repo(ObjectFormat::Sha1);
+        for bypass_path in [
+            "/refs/./arks/v2/keep/x",
+            "/refs//arks/v2/keep/x",
+            "/refs/ARKS/v2/keep/x",
+            "/REFS/ARKS",
+            "/repo.git/refs/./arks/v2/keep/x",
+            "/repo.git/refs//ARKS/v2/keep/x",
+            "/refs%2farks/v2/keep/x",
+            "/refs%2F%2e%2FARKS/v2/keep/x",
+            "/refs/%2E/arks/v2/keep/x",
+            "/refs/heads/../arks/v2/keep/x",
+            "/refs/heads/%2e%2e/ARKS/v2/keep/x",
+        ] {
+            assert!(
+                raw_path_targets_internal_arks_ref(bypass_path),
+                "must detect internal refs/arks bypass '{bypass_path}'"
+            );
+            let req = HttpRequest::new(
+                "PUT",
+                bypass_path,
+                "",
+                b"1111111111111111111111111111111111111111\n".to_vec(),
+            );
+            let resp = handle_smart_http(&mut repo, &req).unwrap();
+            assert_eq!(
+                resp.status, 403,
+                "PUT {bypass_path} must be rejected with 403"
+            );
+        }
+
+        assert!(!raw_path_targets_internal_arks_ref("/refs/heads/main"));
+        assert!(!raw_path_targets_internal_arks_ref("/refs/heads/arks"));
+        assert!(!raw_path_targets_internal_arks_ref("/refs/arks-other/foo"));
+        assert!(!raw_path_targets_internal_arks_ref(
+            "/repo.git/objects/ab/cdef"
+        ));
+    }
+
+    #[test]
+    fn smart_http_v2_info_refs_advertises_sha256_for_sha256_repo() {
+        let (_dir, mut repo) = seed_repo(ObjectFormat::Sha256);
+        let mut req = HttpRequest::new("GET", "/info/refs", "service=git-upload-pack", Vec::new());
+        req.git_protocol = Some("version=2".into());
+        let resp = handle_smart_http(&mut repo, &req).unwrap();
+        assert_eq!(resp.status, 200);
+        let text = String::from_utf8_lossy(&resp.body);
+        assert!(text.contains("object-format=sha256"), "{text}");
+        assert!(!text.contains("object-format=sha1"), "{text}");
     }
 }

@@ -3,12 +3,13 @@
 //! Primary: <https://git-scm.com/docs/gitprotocol-v2>
 //! Claimed commands only — never invent capabilities ([[sot:root/arks-server]]).
 
+use crate::advertise::is_internal_arks_ref;
 use crate::error::ServerError;
 use crate::fabric::list_fabric_drafts;
 use crate::push_onto::normalize_target_ref;
 use crate::walk::collect_closure;
 use arks_kinetic::{KineticDag, KineticStore};
-use arks_oid::Oid;
+use arks_oid::{Oid, OidKind};
 use arks_pack::EncodedPack;
 use arks_protocol::{
     KINETIC_V1_CAPABILITY, KINETIC_V1_COMMAND, KineticV1Request, Packet, decode_kinetic_v1_args,
@@ -17,22 +18,42 @@ use arks_protocol::{
 };
 use arks_refs::RefTarget;
 use arks_repo::Repository;
-use arks_store::ObjectStore;
+use arks_store::{ObjectFormat, ObjectStore};
 
-/// Capability lines advertised for v2 (commands + agent + optional Kinetic extension).
-pub fn v2_capability_lines() -> Vec<String> {
+fn v2_capability_lines_for_format(format: ObjectFormat) -> Vec<String> {
     // gitprotocol-v2: command features as `fetch=<feature>…` (SP-separated values).
     // G3 / NET-006 server: advertise `bundle-uri` (command handled below).
     // Wave 4 (arks v2.0): advertise `arks-kinetic-v1` (ignored by stock Git clients).
+    // INT-S07: advertise the repository's actual object format (`sha1` or `sha256`).
     // Cite: https://git-scm.com/docs/gitprotocol-v2#_bundle_uri
+    let object_format = match format {
+        ObjectFormat::Sha1 => "object-format=sha1",
+        ObjectFormat::Sha256 => "object-format=sha256",
+    };
     vec![
         "ls-refs".into(),
         "fetch=ofs-delta".into(),
         "bundle-uri".into(),
         KINETIC_V1_CAPABILITY.into(),
         "agent=arks/2.0.0".into(),
-        "object-format=sha1".into(),
+        object_format.into(),
     ]
+}
+
+/// Capability lines advertised for Protocol v2 matching `repo.object_format()` (`INT-S07`).
+pub fn v2_capability_lines_for(repo: &Repository) -> Vec<String> {
+    v2_capability_lines_for_format(repo.object_format())
+}
+
+/// Capability lines advertised for v2 (default SHA-1 compatibility wrapper).
+pub fn v2_capability_lines() -> Vec<String> {
+    v2_capability_lines_for_format(ObjectFormat::Sha1)
+}
+
+/// Encode Protocol v2 capability advertisement for `repo` (SHA-1 or SHA-256).
+pub fn v2_capability_advertisement_for(repo: &Repository) -> Result<Vec<u8>, ServerError> {
+    encode_v2_capability_advertisement(&v2_capability_lines_for(repo))
+        .map_err(|e| ServerError::Protocol(e.to_string()))
 }
 
 pub fn v2_capability_advertisement() -> Result<Vec<u8>, ServerError> {
@@ -122,11 +143,12 @@ fn ls_refs(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> {
         .refs()
         .list_refs("refs/")
         .map_err(|e| ServerError::Msg(e.to_string()))?;
+    refs.retain(|(name, _)| !is_internal_arks_ref(name));
     refs.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut out = Vec::new();
     match repo.head_target() {
-        Ok(RefTarget::Symbolic(target)) => {
+        Ok(RefTarget::Symbolic(target)) if !is_internal_arks_ref(&target) => {
             if let Ok(oid) = repo.refs().resolve("HEAD") {
                 let mut line = format!("{} HEAD", oid.to_hex());
                 if want_symrefs {
@@ -137,6 +159,7 @@ fn ls_refs(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> {
                 );
             }
         }
+        Ok(RefTarget::Symbolic(_)) => {}
         Ok(RefTarget::Direct(oid)) => {
             out.extend(
                 encode_text_line(&format!("{} HEAD", oid.to_hex()))
@@ -196,12 +219,23 @@ fn bundle_uri_command(repo: &Repository) -> Result<Vec<u8>, ServerError> {
 }
 
 fn fetch_v2(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> {
+    let expected_kind = match repo.object_format() {
+        ObjectFormat::Sha1 => OidKind::Sha1,
+        ObjectFormat::Sha256 => OidKind::Sha256,
+    };
     let mut wants = Vec::new();
     let mut done = false;
     for a in args {
         if let Some(hex) = a.strip_prefix("want ") {
             let oid = Oid::from_hex(hex.trim())
                 .map_err(|e| ServerError::Protocol(format!("want oid: {e}")))?;
+            if oid.kind() != expected_kind {
+                return Err(ServerError::Protocol(format!(
+                    "want oid format mismatch: got {:?}, repository uses {:?}",
+                    oid.kind(),
+                    expected_kind
+                )));
+            }
             if !wants.contains(&oid) {
                 wants.push(oid);
             }
@@ -253,16 +287,22 @@ fn fetch_v2(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> 
 /// - `op=envelopes` -> serialized `KineticEnvelope` JSON records for requested commit OIDs
 /// - `op=fabric-lookup` -> Commit Fabric mirrored draft locations
 /// - `op=push-onto-info` -> live target ref tip & HTTP endpoint metadata
+///
+/// Strictly read-only (`OD-1` / `INT-S10`): never creates `.git/arks/v2/` on classic repos.
 fn kinetic_v1_command(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> {
     let req = decode_kinetic_v1_args(args).map_err(|e| ServerError::Protocol(e.to_string()))?;
     let mut lines = Vec::new();
     match req {
         KineticV1Request::DagSegments { max_segments } => {
+            let kinetic_enabled = KineticStore::open_readonly(repo.common_dir())
+                .map_err(|e| ServerError::Msg(e.to_string()))?
+                .is_some();
             let mut heads: Vec<Oid> = repo
                 .refs()
                 .list_refs("refs/")
                 .unwrap_or_default()
                 .into_iter()
+                .filter(|(name, _)| !is_internal_arks_ref(name))
                 .map(|(_, oid)| oid)
                 .collect();
             if let Ok(h) = repo.refs().resolve("HEAD") {
@@ -272,6 +312,7 @@ fn kinetic_v1_command(repo: &Repository, args: &[String]) -> Result<Vec<u8>, Ser
                 .map_err(|e| ServerError::Msg(e.to_string()))?;
             let segments = dag.linear_segments();
             let limit = max_segments.unwrap_or(segments.len());
+            lines.push(format!("kinetic_enabled={kinetic_enabled}"));
             lines.push(format!("commits={}", dag.len()));
             lines.push(format!("segments_total={}", segments.len()));
             for seg in segments.into_iter().take(limit) {
@@ -281,8 +322,14 @@ fn kinetic_v1_command(repo: &Repository, args: &[String]) -> Result<Vec<u8>, Ser
             }
         }
         KineticV1Request::Envelopes { commit_oids } => {
-            let kstore = KineticStore::open(repo.common_dir())
-                .map_err(|e| ServerError::Msg(e.to_string()))?;
+            let Some(kstore) = KineticStore::open_readonly(repo.common_dir())
+                .map_err(|e| ServerError::Msg(e.to_string()))?
+            else {
+                lines.push("kinetic_enabled=false".to_string());
+                lines.push("envelopes=[]".to_string());
+                return encode_kinetic_v1_response(&lines)
+                    .map_err(|e| ServerError::Protocol(e.to_string()));
+            };
             for hex in commit_oids {
                 let oid = Oid::from_hex(&hex)
                     .map_err(|e| ServerError::Protocol(format!("commit oid `{hex}`: {e}")))?;
@@ -294,6 +341,15 @@ fn kinetic_v1_command(repo: &Repository, args: &[String]) -> Result<Vec<u8>, Ser
             }
         }
         KineticV1Request::FabricLookup { change_uid, actor } => {
+            if KineticStore::open_readonly(repo.common_dir())
+                .map_err(|e| ServerError::Msg(e.to_string()))?
+                .is_none()
+            {
+                lines.push("kinetic_enabled=false".to_string());
+                lines.push("drafts=[]".to_string());
+                return encode_kinetic_v1_response(&lines)
+                    .map_err(|e| ServerError::Protocol(e.to_string()));
+            }
             let norm = change_uid
                 .trim()
                 .strip_prefix("k-")
@@ -323,4 +379,204 @@ fn kinetic_v1_command(repo: &Repository, args: &[String]) -> Result<Vec<u8>, Ser
         }
     }
     encode_kinetic_v1_response(&lines).map_err(|e| ServerError::Protocol(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
+    use arks_pack::DecodedPack;
+    use arks_protocol::{
+        decode_kinetic_v1_response, encode_kinetic_v1_request, parse_v2_capability_advertisement,
+    };
+    use tempfile::TempDir;
+
+    fn seed_bare_with_format(format: ObjectFormat) -> (TempDir, Repository, Oid) {
+        let dir = TempDir::new().unwrap();
+        let git = dir.path();
+        std::fs::create_dir_all(git.join("objects")).unwrap();
+        std::fs::create_dir_all(git.join("refs/heads")).unwrap();
+        std::fs::write(git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        if format == ObjectFormat::Sha256 {
+            std::fs::write(
+                git.join("config"),
+                "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n",
+            )
+            .unwrap();
+        } else {
+            std::fs::write(
+                git.join("config"),
+                "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+            )
+            .unwrap();
+        }
+        let mut repo = Repository::open(git).unwrap();
+        let blob = repo
+            .store_mut()
+            .put(
+                format,
+                &RawObject::new(ObjectKind::Blob, b"hello v2\n".to_vec()),
+            )
+            .unwrap();
+        let tree = Tree::new(vec![TreeEntry {
+            mode: TreeMode::File,
+            name: "file.txt".into(),
+            oid: blob,
+        }])
+        .unwrap();
+        let tree_oid = repo
+            .store_mut()
+            .put(
+                format,
+                &RawObject::new(ObjectKind::Tree, tree.encode().unwrap()),
+            )
+            .unwrap();
+        let sig = Signature {
+            name: "arks".into(),
+            email: "arks@example.invalid".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        };
+        let commit = Commit {
+            tree: tree_oid,
+            parents: Vec::new(),
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: "init\n".into(),
+        };
+        let oid = repo
+            .store_mut()
+            .put(
+                format,
+                &RawObject::new(ObjectKind::Commit, commit.encode().unwrap()),
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &oid, None)
+            .unwrap();
+        (dir, repo, oid)
+    }
+
+    #[test]
+    fn v2_ls_refs_filters_internal_arks_refs() {
+        let (_dir, mut repo, oid) = seed_bare_with_format(ObjectFormat::Sha1);
+        repo.refs_mut()
+            .update("refs/arks/v2/keep/pin1", &oid, None)
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/arks/fabric/alice/change1", &oid, None)
+            .unwrap();
+
+        let mut req = encode_text_line("command=ls-refs").unwrap();
+        req.extend(encode_packet(&Packet::Delim).unwrap());
+        req.extend(encode_text_line("symrefs").unwrap());
+        req.extend(encode_packet(&Packet::Flush).unwrap());
+
+        let resp = handle_v2_request(&repo, &req, true).unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.contains("refs/heads/main"), "{text}");
+        assert!(!text.contains("refs/arks/"), "{text}");
+
+        // Even an explicit ref-prefix request for refs/arks/ must return zero internal refs.
+        let mut prefix_req = encode_text_line("command=ls-refs").unwrap();
+        prefix_req.extend(encode_packet(&Packet::Delim).unwrap());
+        prefix_req.extend(encode_text_line("ref-prefix refs/arks/").unwrap());
+        prefix_req.extend(encode_packet(&Packet::Flush).unwrap());
+        let prefix_resp = handle_v2_request(&repo, &prefix_req, true).unwrap();
+        let prefix_text = String::from_utf8_lossy(&prefix_resp);
+        assert!(!prefix_text.contains("refs/arks/"), "{prefix_text}");
+    }
+
+    #[test]
+    fn v2_capability_advertisement_reflects_sha256_and_fetches_sha256_pack() {
+        let (_dir1, sha1_repo, _) = seed_bare_with_format(ObjectFormat::Sha1);
+        let sha1_caps = v2_capability_lines_for(&sha1_repo);
+        assert!(sha1_caps.iter().any(|c| c == "object-format=sha1"));
+        assert!(!sha1_caps.iter().any(|c| c == "object-format=sha256"));
+
+        let (_dir2, sha256_repo, commit_oid) = seed_bare_with_format(ObjectFormat::Sha256);
+        assert_eq!(commit_oid.to_hex().len(), 64);
+        let sha256_caps = v2_capability_lines_for(&sha256_repo);
+        assert!(sha256_caps.iter().any(|c| c == "object-format=sha256"));
+        assert!(!sha256_caps.iter().any(|c| c == "object-format=sha1"));
+
+        let ad = v2_capability_advertisement_for(&sha256_repo).unwrap();
+        let (parsed, _) = parse_v2_capability_advertisement(&ad).unwrap();
+        assert!(parsed.iter().any(|c| c == "object-format=sha256"));
+
+        // Protocol v2 fetch on SHA-256 repo returns a valid SHA-256 packfile.
+        let mut fetch_req = encode_text_line("command=fetch").unwrap();
+        fetch_req.extend(encode_packet(&Packet::Delim).unwrap());
+        fetch_req.extend(encode_text_line(&format!("want {}", commit_oid.to_hex())).unwrap());
+        fetch_req.extend(encode_text_line("done").unwrap());
+        fetch_req.extend(encode_packet(&Packet::Flush).unwrap());
+
+        let fetch_resp = handle_v2_request(&sha256_repo, &fetch_req, true).unwrap();
+        let mut offset = 0usize;
+        let mut pack_bytes = Vec::new();
+        while offset < fetch_resp.len() {
+            let (pkt, n) = decode_packet(&fetch_resp[offset..]).unwrap();
+            offset += n;
+            match pkt {
+                Packet::Data(payload) if payload.first() == Some(&1) => {
+                    pack_bytes.extend_from_slice(&payload[1..]);
+                }
+                Packet::Flush => break,
+                _ => {}
+            }
+        }
+        let decoded = DecodedPack::decode(&pack_bytes, ObjectFormat::Sha256).unwrap();
+        assert_eq!(decoded.objects.len(), 3);
+    }
+
+    #[test]
+    fn v2_kinetic_readonly_commands_never_create_arks_v2_sidecar_od1() {
+        let (_dir, repo, oid) = seed_bare_with_format(ObjectFormat::Sha1);
+        let sidecar = repo.common_dir().join("arks");
+        assert!(!sidecar.exists());
+
+        // 1. Envelopes on a classic repo returns disabled/empty cleanly without creating .git/arks/v2.
+        let env_req = encode_kinetic_v1_request(&KineticV1Request::Envelopes {
+            commit_oids: vec![oid.to_hex()],
+        })
+        .unwrap();
+        let env_resp = handle_v2_request(&repo, &env_req, true).unwrap();
+        let env_lines = decode_kinetic_v1_response(&env_resp).unwrap();
+        assert!(env_lines.iter().any(|l| l == "kinetic_enabled=false"));
+        assert!(env_lines.iter().any(|l| l == "envelopes=[]"));
+        assert!(
+            !sidecar.exists(),
+            "envelopes v2 query must not create arks sidecar dir (OD-1)"
+        );
+
+        // 2. FabricLookup on a classic repo returns disabled/empty cleanly without sidecar creation.
+        let fab_req = encode_kinetic_v1_request(&KineticV1Request::FabricLookup {
+            change_uid: "*".into(),
+            actor: None,
+        })
+        .unwrap();
+        let fab_resp = handle_v2_request(&repo, &fab_req, true).unwrap();
+        let fab_lines = decode_kinetic_v1_response(&fab_resp).unwrap();
+        assert!(fab_lines.iter().any(|l| l == "kinetic_enabled=false"));
+        assert!(fab_lines.iter().any(|l| l == "drafts=[]"));
+        assert!(
+            !sidecar.exists(),
+            "fabric-lookup v2 query must not create arks sidecar dir (OD-1)"
+        );
+
+        // 3. DagSegments on a classic repo computes in-memory without sidecar creation.
+        let seg_req = encode_kinetic_v1_request(&KineticV1Request::DagSegments {
+            max_segments: Some(8),
+        })
+        .unwrap();
+        let seg_resp = handle_v2_request(&repo, &seg_req, true).unwrap();
+        let seg_lines = decode_kinetic_v1_response(&seg_resp).unwrap();
+        assert!(seg_lines.iter().any(|l| l == "kinetic_enabled=false"));
+        assert!(seg_lines.iter().any(|l| l.starts_with("commits=")));
+        assert!(
+            !sidecar.exists(),
+            "dag-segments v2 query must not create arks sidecar dir (OD-1)"
+        );
+    }
 }

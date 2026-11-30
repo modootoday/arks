@@ -32,9 +32,14 @@ fn receive_refs_and_caps(repo: &Repository) -> Result<RefsAndCaps, ServerError> 
         .refs()
         .list_refs("refs/")
         .map_err(|e| ServerError::Msg(e.to_string()))?;
+    refs.retain(|(name, _)| !crate::advertise::is_internal_arks_ref(name));
     refs.sort_by(|a, b| a.0.cmp(&b.0));
     if let Ok(oid) = repo.refs().resolve("HEAD") {
-        if !refs.iter().any(|(n, _)| n == "HEAD") {
+        let head_points_internal = matches!(
+            repo.head_target(),
+            Ok(RefTarget::Symbolic(ref sym)) if crate::advertise::is_internal_arks_ref(sym)
+        );
+        if !head_points_internal && !refs.iter().any(|(n, _)| n == "HEAD") {
             refs.insert(0, ("HEAD".into(), oid));
         }
     } else if let Ok(RefTarget::Direct(oid)) = repo.head_target() {
@@ -91,6 +96,34 @@ pub fn receive_pack_with(
     policy: Option<&dyn PushPolicy>,
 ) -> Result<Vec<u8>, ServerError> {
     let (commands, push_options, pack) = split_commands(body)?;
+
+    // Fail closed on corrupted or archived ForgeStore before touching objects/refs.
+    let store_check = crate::web_ui::store::ForgeStore::load_shared(repo.common_dir());
+    if store_check.corrupt {
+        let declined: Vec<(String, Result<(), String>)> = commands
+            .iter()
+            .map(|cmd| {
+                (
+                    cmd.name.clone(),
+                    Err("forge store is corrupted; refusing push (fail-closed)".into()),
+                )
+            })
+            .collect();
+        return encode_report_status_owned("ok", &declined);
+    }
+    if store_check.archived {
+        let declined: Vec<(String, Result<(), String>)> = commands
+            .iter()
+            .map(|cmd| {
+                (
+                    cmd.name.clone(),
+                    Err("repository is archived (read-only)".into()),
+                )
+            })
+            .collect();
+        return encode_report_status_owned("ok", &declined);
+    }
+
     let quarantine = Quarantine::create(repo.git_dir())?;
     let hook_env = HookEnv {
         quarantine_path: Some(quarantine.path.clone()),
@@ -116,6 +149,41 @@ pub fn receive_pack_with(
                 .put(repo.object_format(), &object.object)
                 .map_err(|e| ServerError::Msg(e.to_string()))?;
         }
+    }
+
+    // Serialize ref verification and mutation across stock `git push`, `arks push --onto`,
+    // Headless API, and Web UI via the shared `RefUpdateGate` repository lock.
+    let gate_lock =
+        crate::ref_gate::acquire_repo_ref_lock(repo.common_dir()).map_err(ServerError::Msg)?;
+
+    // Reload ForgeStore under the ref gate lock so concurrent archive/corrupt transitions
+    // or branch protection updates cannot race past the pre-lock check.
+    let store_check = crate::web_ui::store::ForgeStore::load_shared(repo.common_dir());
+    if store_check.corrupt {
+        quarantine.discard();
+        let declined: Vec<(String, Result<(), String>)> = commands
+            .iter()
+            .map(|cmd| {
+                (
+                    cmd.name.clone(),
+                    Err("forge store is corrupted; refusing push (fail-closed)".into()),
+                )
+            })
+            .collect();
+        return encode_report_status_owned("ok", &declined);
+    }
+    if store_check.archived {
+        quarantine.discard();
+        let declined: Vec<(String, Result<(), String>)> = commands
+            .iter()
+            .map(|cmd| {
+                (
+                    cmd.name.clone(),
+                    Err("repository is archived (read-only)".into()),
+                )
+            })
+            .collect();
+        return encode_report_status_owned("ok", &declined);
     }
 
     // Honor list: pre-receive once after unpack, before any ref update.
@@ -149,9 +217,20 @@ pub fn receive_pack_with(
 
     let mut results: Vec<(String, Result<(), String>)> = Vec::new();
     let mut success_cmds: Vec<ReceiveCommand> = Vec::new();
+    let mut applied_side_effects: Vec<(String, Option<Oid>, Option<Oid>)> = Vec::new();
     let mut diverted: Vec<ReceiveCommand> = Vec::new();
     let mut ordinary: Vec<&ReceiveCommand> = Vec::new();
     for (cmd, refusal) in commands.iter().zip(refused) {
+        if crate::advertise::is_internal_arks_ref(&cmd.name) {
+            results.push((
+                cmd.name.clone(),
+                Err(format!(
+                    "ref '{}' is reserved for internal arks metadata",
+                    cmd.name
+                )),
+            ));
+            continue;
+        }
         if let Some(reason) = refusal {
             results.push((cmd.name.clone(), Err(reason)));
             continue;
@@ -180,6 +259,18 @@ pub fn receive_pack_with(
                 _ => {}
             }
         }
+        let target_new = if is_delete(cmd) { None } else { Some(cmd.new) };
+        let should_update_worktree = match crate::ref_gate::check_non_bare_deny_current_branch(
+            repo,
+            &cmd.name,
+            target_new.as_ref(),
+        ) {
+            Ok(v) => v,
+            Err(rej) => {
+                results.push((cmd.name.clone(), Err(rej.message().to_string())));
+                continue;
+            }
+        };
         let old_hex = cmd.old.to_hex();
         let new_hex = cmd.new.to_hex();
         if run_update(repo.git_dir(), &cmd.name, &old_hex, &new_hex, &hook_env)?
@@ -188,34 +279,18 @@ pub fn receive_pack_with(
             results.push((cmd.name.clone(), Err("hook declined".into())));
             continue;
         }
-        if let Some(branch) = cmd.name.strip_prefix("refs/heads/") {
-            if is_delete(cmd) && crate::web_ui::is_branch_delete_protected(repo, branch) {
-                results.push((
-                    cmd.name.clone(),
-                    Err("branch deletion blocked by branch protection rule".into()),
-                ));
-                continue;
-            }
-            if !is_delete(cmd) {
-                if let Some(old_oid) = old {
-                    if old_oid != cmd.new
-                        && crate::web_ui::is_force_push_blocked(repo.common_dir(), branch)
-                        && !is_commit_ancestor(repo, old_oid, cmd.new)
-                    {
-                        results.push((
-                            cmd.name.clone(),
-                            Err("force push blocked by branch protection rule".into()),
-                        ));
-                        continue;
-                    }
-                }
-            }
+        if let Err(reason) =
+            check_branch_protection_rules(repo, &store_check, &cmd.name, old, target_new)
+        {
+            results.push((cmd.name.clone(), Err(reason)));
+            continue;
         }
         if is_delete(cmd) {
             match repo.refs_mut().delete(&cmd.name, old.as_ref()) {
                 Ok(()) => {
                     results.push((cmd.name.clone(), Ok(())));
                     success_cmds.push(cmd.clone());
+                    applied_side_effects.push((cmd.name.clone(), old, None));
                 }
                 Err(e) => results.push((cmd.name.clone(), Err(e.to_string()))),
             }
@@ -223,17 +298,24 @@ pub fn receive_pack_with(
         }
         match repo.refs_mut().update(&cmd.name, &cmd.new, old.as_ref()) {
             Ok(()) => {
+                if should_update_worktree {
+                    if let Err(rej) = crate::ref_gate::sync_worktree_for_update_instead(
+                        repo,
+                        old.as_ref(),
+                        &cmd.new,
+                    ) {
+                        if let Some(prev) = old.as_ref() {
+                            let _ = repo.refs_mut().update(&cmd.name, prev, Some(&cmd.new));
+                        } else {
+                            let _ = repo.refs_mut().delete(&cmd.name, Some(&cmd.new));
+                        }
+                        results.push((cmd.name.clone(), Err(rej.message().to_string())));
+                        continue;
+                    }
+                }
                 results.push((cmd.name.clone(), Ok(())));
                 success_cmds.push(cmd.clone());
-                crate::web_ui::dispatch_webhook_event(
-                    repo.common_dir(),
-                    "push",
-                    &format!(
-                        "{{\"event\":\"push\",\"ref\":\"{}\",\"before\":\"{old_hex}\",\"after\":\"{new_hex}\"}}",
-                        cmd.name.replace('"', "")
-                    ),
-                );
-                crate::web_ui::trigger_event_workflows(repo.common_dir(), "push");
+                applied_side_effects.push((cmd.name.clone(), old, Some(cmd.new)));
             }
             Err(e) => results.push((cmd.name.clone(), Err(e.to_string()))),
         }
@@ -279,6 +361,19 @@ pub fn receive_pack_with(
             // treat ok as "hook handled ref" without receive-pack updating the
             // original name (stock git behavior for successful proc-receive).
             let target_name = pr.rewrite_ref.clone().unwrap_or_else(|| pr.name.clone());
+            if !arks_refs::is_valid_refname(&target_name) {
+                results.push((pr.name, Err(format!("invalid ref name '{target_name}'"))));
+                continue;
+            }
+            if crate::advertise::is_internal_arks_ref(&target_name) {
+                results.push((
+                    pr.name,
+                    Err(format!(
+                        "ref '{target_name}' is reserved for internal arks metadata"
+                    )),
+                ));
+                continue;
+            }
             let new_oid = if let Some(hex) = &pr.rewrite_new {
                 Oid::from_hex(hex).map_err(|e| ServerError::Msg(e.to_string()))?
             } else {
@@ -288,15 +383,54 @@ pub fn receive_pack_with(
                     .map(|c| c.new)
                     .ok_or_else(|| ServerError::Msg("proc-receive missing cmd".into()))?
             };
+            let live_old = repo.refs().resolve(&target_name).ok();
             let old_hint = if let Some(hex) = &pr.rewrite_old {
                 Some(Oid::from_hex(hex).map_err(|e| ServerError::Msg(e.to_string()))?)
             } else {
-                repo.refs().resolve(&target_name).ok()
+                live_old
             };
-            if new_oid.as_bytes().iter().all(|b| *b == 0) {
+            let is_del = new_oid.as_bytes().iter().all(|b| *b == 0);
+            let target_new = if is_del { None } else { Some(new_oid) };
+            if pr.rewrite_ref.is_some() && policy.is_some() {
+                let target_upd = RefUpdate {
+                    name: target_name.clone(),
+                    old: live_old.unwrap_or_else(zero_oid),
+                    new: new_oid,
+                };
+                if let Some(Some(reason)) = verdicts(policy, repo, pusher, &[target_upd])
+                    .into_iter()
+                    .next()
+                {
+                    results.push((pr.name, Err(reason)));
+                    continue;
+                }
+            }
+            if let Err(reason) = check_branch_protection_rules(
+                repo,
+                &store_check,
+                &target_name,
+                live_old,
+                target_new,
+            ) {
+                results.push((pr.name, Err(reason)));
+                continue;
+            }
+            let should_update_worktree = match crate::ref_gate::check_non_bare_deny_current_branch(
+                repo,
+                &target_name,
+                target_new.as_ref(),
+            ) {
+                Ok(v) => v,
+                Err(rej) => {
+                    results.push((pr.name, Err(rej.message().to_string())));
+                    continue;
+                }
+            };
+            if is_del {
                 match repo.refs_mut().delete(&target_name, old_hint.as_ref()) {
                     Ok(()) => {
                         results.push((pr.name, Ok(())));
+                        applied_side_effects.push((target_name.clone(), old_hint, None));
                         success_cmds.push(ReceiveCommand {
                             old: old_hint.unwrap_or_else(zero_oid),
                             new: new_oid,
@@ -311,7 +445,24 @@ pub fn receive_pack_with(
                     .update(&target_name, &new_oid, old_hint.as_ref())
                 {
                     Ok(()) => {
+                        if should_update_worktree {
+                            if let Err(rej) = crate::ref_gate::sync_worktree_for_update_instead(
+                                repo,
+                                live_old.as_ref(),
+                                &new_oid,
+                            ) {
+                                if let Some(prev) = live_old.as_ref() {
+                                    let _ =
+                                        repo.refs_mut().update(&target_name, prev, Some(&new_oid));
+                                } else {
+                                    let _ = repo.refs_mut().delete(&target_name, Some(&new_oid));
+                                }
+                                results.push((pr.name, Err(rej.message().to_string())));
+                                continue;
+                            }
+                        }
                         results.push((pr.name, Ok(())));
+                        applied_side_effects.push((target_name.clone(), old_hint, Some(new_oid)));
                         success_cmds.push(ReceiveCommand {
                             old: old_hint.unwrap_or_else(zero_oid),
                             new: new_oid,
@@ -329,9 +480,54 @@ pub fn receive_pack_with(
         run_post_receive(repo.git_dir(), &post_stdin, &hook_env);
         let names: Vec<&str> = success_cmds.iter().map(|c| c.name.as_str()).collect();
         run_post_update(repo.git_dir(), &names, &hook_env);
+        crate::ref_gate::post_receive_locked_effects(repo, &applied_side_effects, true);
+    }
+
+    drop(gate_lock);
+
+    if !success_cmds.is_empty() {
+        crate::ref_gate::post_receive_external_effects(repo, &applied_side_effects, true);
     }
 
     encode_report_status_owned("ok", &results)
+}
+
+fn check_branch_protection_rules(
+    repo: &Repository,
+    store: &crate::web_ui::store::ForgeStore,
+    refname: &str,
+    old: Option<Oid>,
+    new_oid: Option<Oid>,
+) -> Result<(), String> {
+    let Some(branch) = refname.strip_prefix("refs/heads/") else {
+        return Ok(());
+    };
+    match new_oid {
+        None => {
+            if crate::web_ui::is_branch_delete_protected(repo, branch) {
+                return Err("branch deletion blocked by branch protection rule".into());
+            }
+        }
+        Some(new_target) => {
+            if let Some(old_oid) = old {
+                if old_oid != new_target
+                    && crate::web_ui::is_force_push_blocked(repo.common_dir(), branch)
+                    && !is_commit_ancestor(repo, old_oid, new_target)
+                {
+                    return Err("force push blocked by branch protection rule".into());
+                }
+            }
+            if store.branch_rules.iter().any(|r| {
+                r.require_attestation && crate::ref_gate::branch_rule_matches(&r.pattern, branch)
+            }) && !crate::ref_gate::has_valid_passing_attestation(repo, &new_target)
+            {
+                return Err(format!(
+                    "branch '{branch}' requires a valid passing verification attestation"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Quarantine object dir under `$GIT_DIR/objects` (git-receive-pack).
@@ -590,4 +786,418 @@ fn is_commit_ancestor(repo: &Repository, ancestor: Oid, descendant: Oid) -> bool
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web_ui::allow_loopback_webhooks_for_repo;
+    use crate::web_ui::store::{ForgeStore, WebhookRecord};
+    use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
+    use tempfile::TempDir;
+
+    fn make_commit(
+        repo: &mut Repository,
+        parents: Vec<Oid>,
+        files: &[(&str, &[u8])],
+        msg: &str,
+    ) -> Oid {
+        let fmt = repo.object_format();
+        let mut entries = Vec::new();
+        for (name, content) in files {
+            let blob_oid = repo
+                .store_mut()
+                .put(fmt, &RawObject::new(ObjectKind::Blob, content.to_vec()))
+                .unwrap();
+            entries.push(TreeEntry {
+                mode: TreeMode::File,
+                name: (*name).to_string(),
+                oid: blob_oid,
+            });
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let tree_oid = repo
+            .store_mut()
+            .put(
+                fmt,
+                &RawObject::new(ObjectKind::Tree, Tree { entries }.encode().unwrap()),
+            )
+            .unwrap();
+        let sig = Signature {
+            name: "test".into(),
+            email: "test@example.invalid".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        };
+        let commit = Commit {
+            tree: tree_oid,
+            parents,
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: msg.into(),
+        };
+        repo.store_mut()
+            .put(
+                fmt,
+                &RawObject::new(ObjectKind::Commit, commit.encode().unwrap()),
+            )
+            .unwrap()
+    }
+
+    fn init_bare(root: &Path) -> (Repository, Oid) {
+        fs::create_dir_all(root.join("objects")).unwrap();
+        fs::create_dir_all(root.join("refs/heads")).unwrap();
+        fs::write(root.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(root.join("config"), b"[core]\n\tbare = true\n").unwrap();
+        let mut repo = Repository::open(root).unwrap();
+        let c1 = make_commit(&mut repo, Vec::new(), &[("a.txt", b"v1\n")], "init\n");
+        repo.refs_mut()
+            .update("refs/heads/main", &c1, None)
+            .unwrap();
+        (repo, c1)
+    }
+
+    fn init_non_bare(root: &Path, config: &str) -> (Repository, Oid) {
+        let git_dir = root.join(".git");
+        fs::create_dir_all(git_dir.join("objects")).unwrap();
+        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(git_dir.join("config"), config).unwrap();
+        fs::write(root.join("a.txt"), b"v1\n").unwrap();
+        let mut repo = Repository::open(&git_dir).unwrap();
+        let c1 = make_commit(&mut repo, Vec::new(), &[("a.txt", b"v1\n")], "init\n");
+        repo.refs_mut()
+            .update("refs/heads/main", &c1, None)
+            .unwrap();
+        (repo, c1)
+    }
+
+    fn make_receive_body(old: Oid, new: Oid, refname: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        let line = format!(
+            "{} {} {}\0report-status\n",
+            old.to_hex(),
+            new.to_hex(),
+            refname
+        );
+        body.extend(encode_packet(&Packet::Data(line.into_bytes())).unwrap());
+        body.extend(encode_packet(&Packet::Flush).unwrap());
+        body
+    }
+
+    #[test]
+    fn receive_pack_propagates_update_instead_worktree_sync_error_and_rolls_back() {
+        let tmp = TempDir::new().unwrap();
+        let (mut repo, c1) = init_non_bare(
+            tmp.path(),
+            "[core]\n\tbare = false\n[receive]\n\tdenyCurrentBranch = updateInstead\n",
+        );
+        let c2 = make_commit(&mut repo, vec![c1], &[("a.txt", b"v2\n")], "v2\n");
+
+        // Pre-create `.git/index.lock` so `sync_worktree_for_update_instead` fails on index write.
+        fs::write(repo.git_dir().join("index.lock"), b"locked\n").unwrap();
+
+        let body = make_receive_body(c1, c2, "refs/heads/main");
+        let report_bytes = receive_pack(&mut repo, &body).unwrap();
+        let report = String::from_utf8_lossy(&report_bytes);
+        assert!(
+            report.contains("ng refs/heads/main "),
+            "worktree sync failure must report ng instead of swallowing error: {report}"
+        );
+        assert!(
+            !report.contains("ok refs/heads/main"),
+            "failed worktree sync must not report ok: {report}"
+        );
+        assert_eq!(
+            repo.refs().resolve("refs/heads/main").unwrap(),
+            c1,
+            "ref update must roll back when updateInstead worktree/index sync fails"
+        );
+    }
+
+    #[test]
+    fn receive_pack_drops_ref_gate_lock_before_webhook_dispatch() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let tmp = TempDir::new().unwrap();
+        let (mut repo, c1) = init_bare(tmp.path());
+        let c2 = make_commit(&mut repo, vec![c1], &[("a.txt", b"v2\n")], "v2\n");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let common_dir_bg = repo.common_dir().to_path_buf();
+        let lock_path_bg = common_dir_bg.join("arks-ref-gate.lock");
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut req = Vec::new();
+            let mut buf = [0u8; 2048];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        req.extend_from_slice(&buf[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdrs = String::from_utf8_lossy(&req[..pos]);
+                                for line in hdrs.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if req.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let lock_file_absent = !lock_path_bg.exists();
+            let acquired_in_webhook =
+                crate::ref_gate::acquire_repo_ref_lock(&common_dir_bg).is_ok();
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            (lock_file_absent, acquired_in_webhook)
+        });
+
+        let _loopback_guard = allow_loopback_webhooks_for_repo(repo.common_dir());
+        ForgeStore::update(repo.common_dir(), |s| {
+            s.next_webhook_id = 2;
+            s.webhooks.push(WebhookRecord {
+                id: 1,
+                url: format!("http://{addr}/hook"),
+                secret: "sec".into(),
+                events: vec!["push".into()],
+                active: true,
+                created_at: 1,
+            });
+        })
+        .unwrap();
+
+        let body = make_receive_body(c1, c2, "refs/heads/main");
+        let report_bytes = receive_pack(&mut repo, &body).unwrap();
+        let report = String::from_utf8_lossy(&report_bytes);
+        assert!(report.contains("ok refs/heads/main"), "report={report}");
+
+        let (lock_file_absent, acquired_in_webhook) = srv.join().unwrap();
+        assert!(
+            lock_file_absent,
+            "ref gate lockfile must be removed before webhook dispatch"
+        );
+        assert!(
+            acquired_in_webhook,
+            "RefGateGuard must be dropped before webhook dispatch"
+        );
+        let st = ForgeStore::load_shared(repo.common_dir());
+        assert_eq!(st.webhook_deliveries.len(), 1);
+        assert_eq!(st.webhook_deliveries[0].status, 200);
+    }
+
+    #[cfg(unix)]
+    fn write_proc_receive_hook(git_dir: &Path, response_lines: &[&str]) {
+        use std::os::unix::fs::PermissionsExt;
+        let hooks_dir = git_dir.join("hooks");
+        fs::create_dir_all(&hooks_dir).unwrap();
+        let mut pkt_out = Vec::new();
+        pkt_out.extend(encode_packet(&Packet::Data(b"version=0\n".to_vec())).unwrap());
+        pkt_out.extend(encode_packet(&Packet::Flush).unwrap());
+        for line in response_lines {
+            let mut payload = line.as_bytes().to_vec();
+            payload.push(b'\n');
+            pkt_out.extend(encode_packet(&Packet::Data(payload)).unwrap());
+        }
+        pkt_out.extend(encode_packet(&Packet::Flush).unwrap());
+        let resp_file = hooks_dir.join("proc-receive.out");
+        fs::write(&resp_file, &pkt_out).unwrap();
+        let hook = hooks_dir.join("proc-receive");
+        let script = format!("#!/bin/sh\ncat >/dev/null\ncat '{}'\n", resp_file.display());
+        fs::write(&hook, script).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proc_receive_enforces_refname_branch_rules_and_non_bare_checks() {
+        use crate::web_ui::store::BranchRule;
+
+        // 1. Bare repo: invalid target refname + branch protection rules (delete, force-push, attestation).
+        let tmp_bare = TempDir::new().unwrap();
+        let (mut bare_repo, c1) = init_bare(tmp_bare.path());
+        fs::write(
+            bare_repo.git_dir().join("config"),
+            b"[core]\n\tbare = true\n[receive]\n\tprocReceiveRefs = refs/for/\n",
+        )
+        .unwrap();
+        let c2 = make_commit(&mut bare_repo, vec![c1], &[("a.txt", b"v2\n")], "v2\n");
+        let c_div = make_commit(&mut bare_repo, Vec::new(), &[("a.txt", b"div\n")], "div\n");
+
+        // Invalid rewritten refname (`..`) rejected.
+        write_proc_receive_hook(
+            bare_repo.git_dir(),
+            &[
+                "ok refs/for/main",
+                "option refname refs/heads/../escape",
+                &format!("option new-oid {}", c2.to_hex()),
+            ],
+        );
+        let rep_invalid = String::from_utf8_lossy(
+            &receive_pack(
+                &mut bare_repo,
+                &make_receive_body(zero_oid(), c2, "refs/for/main"),
+            )
+            .unwrap(),
+        )
+        .into_owned();
+        assert!(
+            rep_invalid.contains("ng refs/for/main invalid ref name"),
+            "invalid proc-receive refname must be rejected: {rep_invalid}"
+        );
+
+        // Configure branch protection on `main`.
+        ForgeStore::update(bare_repo.common_dir(), |s| {
+            s.branch_rules.push(BranchRule {
+                pattern: "main".into(),
+                require_pr: false,
+                block_force_push: true,
+                block_delete: true,
+                required_reviews: 0,
+                require_attestation: true,
+            });
+        })
+        .unwrap();
+
+        // Protected delete rejected.
+        write_proc_receive_hook(
+            bare_repo.git_dir(),
+            &[
+                "ok refs/for/main",
+                "option refname refs/heads/main",
+                &format!("option new-oid {}", zero_oid().to_hex()),
+            ],
+        );
+        let rep_del = String::from_utf8_lossy(
+            &receive_pack(
+                &mut bare_repo,
+                &make_receive_body(zero_oid(), c2, "refs/for/main"),
+            )
+            .unwrap(),
+        )
+        .into_owned();
+        assert!(
+            rep_del.contains("ng refs/for/main branch deletion blocked"),
+            "proc-receive delete of protected branch must be blocked: {rep_del}"
+        );
+        assert_eq!(bare_repo.refs().resolve("refs/heads/main").unwrap(), c1);
+
+        // Protected force-push rejected.
+        write_proc_receive_hook(
+            bare_repo.git_dir(),
+            &[
+                "ok refs/for/main",
+                "option refname refs/heads/main",
+                &format!("option new-oid {}", c_div.to_hex()),
+            ],
+        );
+        let rep_force = String::from_utf8_lossy(
+            &receive_pack(
+                &mut bare_repo,
+                &make_receive_body(zero_oid(), c_div, "refs/for/main"),
+            )
+            .unwrap(),
+        )
+        .into_owned();
+        assert!(
+            rep_force.contains("ng refs/for/main force push blocked"),
+            "proc-receive force-push to protected branch must be blocked: {rep_force}"
+        );
+        assert_eq!(bare_repo.refs().resolve("refs/heads/main").unwrap(), c1);
+
+        // Missing attestation on fast-forward rejected.
+        write_proc_receive_hook(
+            bare_repo.git_dir(),
+            &[
+                "ok refs/for/main",
+                "option refname refs/heads/main",
+                &format!("option new-oid {}", c2.to_hex()),
+            ],
+        );
+        let rep_attest = String::from_utf8_lossy(
+            &receive_pack(
+                &mut bare_repo,
+                &make_receive_body(zero_oid(), c2, "refs/for/main"),
+            )
+            .unwrap(),
+        )
+        .into_owned();
+        assert!(
+            rep_attest.contains(
+                "ng refs/for/main branch 'main' requires a valid passing verification attestation"
+            ),
+            "proc-receive update without required attestation must be blocked: {rep_attest}"
+        );
+        assert_eq!(bare_repo.refs().resolve("refs/heads/main").unwrap(), c1);
+
+        // 2. Non-bare repo: denyCurrentBranch=refuse + updateInstead sync failure rollback.
+        let tmp_nb = TempDir::new().unwrap();
+        let (mut nb_repo, nb_c1) = init_non_bare(
+            tmp_nb.path(),
+            "[core]\n\tbare = false\n[receive]\n\tprocReceiveRefs = refs/for/\n\tdenyCurrentBranch = refuse\n",
+        );
+        let nb_c2 = make_commit(&mut nb_repo, vec![nb_c1], &[("a.txt", b"v2\n")], "v2\n");
+        write_proc_receive_hook(
+            nb_repo.git_dir(),
+            &[
+                "ok refs/for/main",
+                "option refname refs/heads/main",
+                &format!("option new-oid {}", nb_c2.to_hex()),
+            ],
+        );
+        let rep_nb_refuse = String::from_utf8_lossy(
+            &receive_pack(
+                &mut nb_repo,
+                &make_receive_body(zero_oid(), nb_c2, "refs/for/main"),
+            )
+            .unwrap(),
+        )
+        .into_owned();
+        assert!(
+            rep_nb_refuse.contains("ng refs/for/main refusing to update checked-out branch"),
+            "proc-receive to checked-out branch must be refused: {rep_nb_refuse}"
+        );
+        assert_eq!(nb_repo.refs().resolve("refs/heads/main").unwrap(), nb_c1);
+
+        // With updateInstead and a locked index, worktree sync failure must report ng and roll back.
+        fs::write(
+            nb_repo.git_dir().join("config"),
+            b"[core]\n\tbare = false\n[receive]\n\tprocReceiveRefs = refs/for/\n\tdenyCurrentBranch = updateInstead\n",
+        )
+        .unwrap();
+        fs::write(nb_repo.git_dir().join("index.lock"), b"locked\n").unwrap();
+        let rep_nb_sync = String::from_utf8_lossy(
+            &receive_pack(
+                &mut nb_repo,
+                &make_receive_body(zero_oid(), nb_c2, "refs/for/main"),
+            )
+            .unwrap(),
+        )
+        .into_owned();
+        assert!(
+            rep_nb_sync.contains("ng refs/for/main "),
+            "proc-receive worktree sync error must be propagated: {rep_nb_sync}"
+        );
+        assert_eq!(nb_repo.refs().resolve("refs/heads/main").unwrap(), nb_c1);
+    }
 }

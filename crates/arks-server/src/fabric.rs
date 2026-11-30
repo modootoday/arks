@@ -7,6 +7,8 @@
 //!
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §8.3.
 
+use crate::push_policy::Pusher;
+use crate::ref_gate::{GatedRefUpdate, acquire_repo_ref_lock, apply_gated_ref_update_locked};
 use crate::walk::collect_closure;
 use arks_kinetic::{KineticEnvelope, KineticStore};
 use arks_object::{Commit, ObjectKind};
@@ -90,8 +92,18 @@ pub fn sanitize_fabric_component(raw: &str) -> Result<String, String> {
 }
 
 /// Ingest mirrored drafts into the server ODB, persist `KineticEnvelope`s, and update
-/// `refs/arks/fabric/<actor>/<change_uid>` pointers.
+/// `refs/arks/fabric/<actor>/<change_uid>` pointers as a local pusher.
 pub fn handle_fabric_sync(git_dir: &Path, req: &FabricSyncRequest) -> (u16, FabricSyncResponse) {
+    handle_fabric_sync_as(git_dir, req, &Pusher::local())
+}
+
+/// Ingest mirrored drafts with an explicit authenticated [`Pusher`] identity routed
+/// through [`crate::ref_gate`].
+pub fn handle_fabric_sync_as(
+    git_dir: &Path,
+    req: &FabricSyncRequest,
+    pusher: &Pusher,
+) -> (u16, FabricSyncResponse) {
     let actor = match sanitize_fabric_component(&req.actor) {
         Ok(a) => a,
         Err(msg) => {
@@ -118,6 +130,47 @@ pub fn handle_fabric_sync(git_dir: &Path, req: &FabricSyncRequest) -> (u16, Fabr
             },
         );
     };
+
+    let guard = match acquire_repo_ref_lock(repo.common_dir()) {
+        Ok(g) => g,
+        Err(msg) => {
+            return (
+                500,
+                FabricSyncResponse {
+                    ok: false,
+                    synced_changes: 0,
+                    refs: Vec::new(),
+                    message: Some(msg),
+                },
+            );
+        }
+    };
+    if let Ok(fresh) = Repository::open(git_dir) {
+        repo = fresh;
+    }
+    let fstore = crate::web_ui::store::ForgeStore::load_shared(repo.common_dir());
+    if fstore.corrupt {
+        return (
+            500,
+            FabricSyncResponse {
+                ok: false,
+                synced_changes: 0,
+                refs: Vec::new(),
+                message: Some("forge store is corrupted (fail-closed)".into()),
+            },
+        );
+    }
+    if fstore.archived {
+        return (
+            403,
+            FabricSyncResponse {
+                ok: false,
+                synced_changes: 0,
+                refs: Vec::new(),
+                message: Some("repository is archived (read-only)".into()),
+            },
+        );
+    }
 
     if !req.pack_b64.trim().is_empty() {
         let pack_bytes = match base64::engine::general_purpose::STANDARD.decode(req.pack_b64.trim())
@@ -250,14 +303,23 @@ pub fn handle_fabric_sync(git_dir: &Path, req: &FabricSyncRequest) -> (u16, Fabr
             );
         }
         let ref_name = format!("{FABRIC_REF_PREFIX}{actor}/{uid}");
-        if let Err(e) = repo.refs_mut().update(&ref_name, &oid, None) {
+        let gate_upd = GatedRefUpdate {
+            refname: ref_name.clone(),
+            old_oid: None,
+            new_oid: Some(oid),
+            allow_non_ff: true,
+            pusher: pusher.clone(),
+            allow_internal_arks_ref: true,
+            trigger_ci: false,
+        };
+        if let Err(rej) = apply_gated_ref_update_locked(&mut repo, &gate_upd, &guard) {
             return (
-                500,
+                rej.http_status(),
                 FabricSyncResponse {
                     ok: false,
                     synced_changes: written_refs.len(),
                     refs: written_refs,
-                    message: Some(format!("fabric ref update `{ref_name}` failed: {e}")),
+                    message: Some(format!("fabric ref update `{ref_name}` failed: {rej}")),
                 },
             );
         }
@@ -276,6 +338,9 @@ pub fn handle_fabric_sync(git_dir: &Path, req: &FabricSyncRequest) -> (u16, Fabr
 }
 
 /// List Commit Fabric drafts stored on the server (optionally filtered by `actor`).
+///
+/// Strictly read-only (OD-1): uses `KineticStore::open_readonly` if present and never
+/// initializes `.git/arks/v2/` on classic repositories.
 pub fn list_fabric_drafts(
     repo: &Repository,
     actor_filter: Option<&str>,
@@ -284,6 +349,9 @@ pub fn list_fabric_drafts(
         Some(a) => format!("{FABRIC_REF_PREFIX}{a}/"),
         None => FABRIC_REF_PREFIX.to_string(),
     };
+    let _kstore_ro = KineticStore::open_readonly(repo.common_dir())
+        .ok()
+        .flatten();
     let refs = repo.refs().list_refs(&prefix).unwrap_or_default();
     let mut out = Vec::with_capacity(refs.len());
     for (rname, oid) in refs {
@@ -389,8 +457,10 @@ pub fn handle_fabric_recover(
     };
     let pack_b64 = base64::engine::general_purpose::STANDARD.encode(&pack.pack);
 
-    let envelope = KineticStore::open(repo.common_dir())
+    // OD-1 read-only safety: never initialize `.git/arks/v2/` on read-only recover queries.
+    let envelope = KineticStore::open_readonly(repo.common_dir())
         .ok()
+        .flatten()
         .and_then(|k| k.get_or_synth_envelope(&repo, &oid).ok());
 
     (

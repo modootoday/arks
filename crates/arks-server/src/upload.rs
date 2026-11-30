@@ -1,6 +1,8 @@
 //! upload-pack service (fetch/clone path).
 
-use crate::advertise::{encode_http_advertisement, encode_pack_advertisement};
+use crate::advertise::{
+    encode_http_advertisement, encode_pack_advertisement, is_internal_arks_ref,
+};
 use crate::error::ServerError;
 use crate::walk::collect_closure;
 use arks_oid::Oid;
@@ -8,7 +10,7 @@ use arks_pack::EncodedPack;
 use arks_protocol::{Packet, decode_packet, decode_text_line, encode_packet, encode_text_line};
 use arks_refs::RefTarget;
 use arks_repo::Repository;
-use arks_store::ObjectStore;
+use arks_store::{ObjectFormat, ObjectStore};
 
 type RefsAndCaps = (Vec<(String, Oid)>, Vec<String>);
 type RefsAndHead = (Vec<(String, Oid)>, Option<String>);
@@ -22,6 +24,9 @@ fn upload_caps(repo: &Repository) -> Result<RefsAndCaps, ServerError> {
         "include-tag".into(),
         "agent=arks/0.0.0".into(),
     ];
+    if repo.object_format() == ObjectFormat::Sha256 {
+        caps.push("object-format=sha256".into());
+    }
     if let Some(h) = &head {
         caps.insert(0, format!("symref=HEAD:{h}"));
     }
@@ -137,15 +142,20 @@ fn list_refs_and_head(repo: &Repository) -> Result<RefsAndHead, ServerError> {
         .refs()
         .list_refs("refs/")
         .map_err(|e| ServerError::Msg(e.to_string()))?;
+    refs.retain(|(name, _)| !is_internal_arks_ref(name));
     refs.sort_by(|a, b| a.0.cmp(&b.0));
     let head = match repo.head_target() {
         Ok(RefTarget::Symbolic(t)) => {
-            if let Ok(oid) = repo.refs().resolve("HEAD") {
-                if !refs.iter().any(|(n, _)| n == "HEAD") {
-                    refs.insert(0, ("HEAD".into(), oid));
+            if is_internal_arks_ref(&t) {
+                None
+            } else {
+                if let Ok(oid) = repo.refs().resolve("HEAD") {
+                    if !refs.iter().any(|(n, _)| n == "HEAD") {
+                        refs.insert(0, ("HEAD".into(), oid));
+                    }
                 }
+                Some(t)
             }
-            Some(t)
         }
         Ok(RefTarget::Direct(oid)) => {
             if !refs.iter().any(|(n, _)| n == "HEAD") {
@@ -199,7 +209,10 @@ fn include_tags_for(repo: &Repository, wants: &mut Vec<Oid>) -> Result<(), Serve
         .list_refs("refs/tags/")
         .map_err(|e| ServerError::Msg(e.to_string()))?;
     let mut annotated: Vec<(Oid, Oid)> = Vec::new();
-    for (_, oid) in &tags {
+    for (name, oid) in &tags {
+        if is_internal_arks_ref(name) {
+            continue;
+        }
         if let Some(peeled) = peel_annotated(repo, oid)? {
             annotated.push((*oid, peeled));
         }
@@ -349,4 +362,84 @@ fn raw_pack_result(pack: &[u8], include_nak: bool) -> Result<Vec<u8>, ServerErro
     }
     out.extend_from_slice(pack);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
+    use tempfile::TempDir;
+
+    fn seed_repo_with_internal_refs() -> (TempDir, Repository, Oid) {
+        let dir = TempDir::new().unwrap();
+        let git = dir.path();
+        std::fs::create_dir_all(git.join("objects")).unwrap();
+        std::fs::create_dir_all(git.join("refs/heads")).unwrap();
+        std::fs::write(git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        let mut repo = Repository::open(git).unwrap();
+        let blob = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Blob, b"hello\n".to_vec()),
+            )
+            .unwrap();
+        let tree = Tree::new(vec![TreeEntry {
+            mode: TreeMode::File,
+            name: "a.txt".into(),
+            oid: blob,
+        }])
+        .unwrap();
+        let tree_oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Tree, tree.encode().unwrap()),
+            )
+            .unwrap();
+        let sig = Signature {
+            name: "arks".into(),
+            email: "arks@example.invalid".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        };
+        let commit = Commit {
+            tree: tree_oid,
+            parents: Vec::new(),
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: "init\n".into(),
+        };
+        let oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Commit, commit.encode().unwrap()),
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &oid, None)
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/arks/v2/keep/pin1", &oid, None)
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/arks/fabric/alice/change1", &oid, None)
+            .unwrap();
+        (dir, repo, oid)
+    }
+
+    #[test]
+    fn upload_advertisements_hide_internal_arks_refs() {
+        let (_dir, repo, _oid) = seed_repo_with_internal_refs();
+        let http_ad = String::from_utf8_lossy(&upload_advertisement(&repo).unwrap()).into_owned();
+        assert!(http_ad.contains("refs/heads/main"), "{http_ad}");
+        assert!(!http_ad.contains("refs/arks/"), "{http_ad}");
+
+        let pack_ad =
+            String::from_utf8_lossy(&upload_pack_advertisement(&repo).unwrap()).into_owned();
+        assert!(pack_ad.contains("refs/heads/main"), "{pack_ad}");
+        assert!(!pack_ad.contains("refs/arks/"), "{pack_ad}");
+    }
 }

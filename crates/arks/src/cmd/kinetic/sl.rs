@@ -6,7 +6,9 @@ use crate::cmd::kinetic::{
     open_kinetic_if_enabled, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
-use arks_hub::stack::{LivePrBadge, StackForgeProvider, fetch_live_pr_badges};
+use arks_hub::stack::{
+    LivePrBadge, StackForgeProvider, derive_forge_endpoint_from_remote, fetch_live_pr_badges,
+};
 use arks_kinetic::{Visibility, verified_commit_and_change_sets};
 use arks_object::Commit;
 use arks_revset::evaluate;
@@ -126,22 +128,35 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
 
     // Optional live PR / review / CI badges (`arks sl --live`).
     let live_badges: Vec<LivePrBadge> = if live_mode {
-        let base_opt = api_base_arg.clone().or_else(|| {
-            resolve_remote_url(&repo, remote_arg.as_deref())
-                .ok()
-                .map(|(_, u)| u)
-        });
-        if let Some(base) = base_opt {
-            let provider = match provider_arg.as_deref() {
-                Some(p) => StackForgeProvider::parse(p).map_err(CliError::Usage)?,
-                None => StackForgeProvider::detect_from_url(&base),
-            };
-            let slug = repo_slug_arg.as_deref().unwrap_or("local/repo");
-            let tok = token_arg
-                .clone()
-                .or_else(|| std::env::var("ARKS_HUB_TOKEN").ok())
-                .or_else(|| std::env::var("GITHUB_TOKEN").ok());
-            fetch_live_pr_badges(provider, &base, slug, tok.as_deref()).unwrap_or_default()
+        let remote_url = resolve_remote_url(&repo, remote_arg.as_deref())
+            .ok()
+            .map(|(_, u)| u)
+            .unwrap_or_default();
+        let provider_override = match provider_arg.as_deref() {
+            Some(p) => Some(StackForgeProvider::parse(p).map_err(CliError::Usage)?),
+            None => None,
+        };
+        if let Ok((provider, api_base, slug)) = derive_forge_endpoint_from_remote(
+            &remote_url,
+            provider_override,
+            api_base_arg.as_deref(),
+            repo_slug_arg.as_deref(),
+        ) {
+            let env_non_empty = |k: &str| std::env::var(k).ok().filter(|s| !s.trim().is_empty());
+            let tok =
+                token_arg
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| match provider {
+                        StackForgeProvider::GitHub => env_non_empty("GITHUB_TOKEN")
+                            .or_else(|| env_non_empty("ARKS_HUB_TOKEN")),
+                        StackForgeProvider::GitLab => env_non_empty("GITLAB_TOKEN")
+                            .or_else(|| env_non_empty("ARKS_HUB_TOKEN")),
+                        StackForgeProvider::ArksServe => env_non_empty("ARKS_HUB_TOKEN")
+                            .or_else(|| env_non_empty("GITHUB_TOKEN"))
+                            .or_else(|| env_non_empty("GITLAB_TOKEN")),
+                    });
+            fetch_live_pr_badges(provider, &api_base, &slug, tok.as_deref()).unwrap_or_default()
         } else {
             Vec::new()
         }

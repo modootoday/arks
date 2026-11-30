@@ -17,6 +17,7 @@ pub mod lfs;
 pub mod push_onto;
 mod push_policy;
 mod receive;
+pub mod ref_gate;
 mod serve;
 mod ssh_openssh_chacha;
 mod ssh_serve;

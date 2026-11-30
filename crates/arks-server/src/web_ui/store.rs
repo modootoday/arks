@@ -82,6 +82,9 @@ pub struct ForgeStore {
     pub next_stack_id: u64,
     #[serde(default)]
     pub stacks: Vec<StackRecord>,
+    /// Set when an existing `store.json` fails read or JSON parse (SEC-05 fail-closed).
+    #[serde(skip)]
+    pub corrupt: bool,
 }
 
 /// First-class Stacked PR group stored atomically inside `ForgeStoreTx`.
@@ -337,6 +340,8 @@ pub struct BranchRule {
     pub block_delete: bool,
     #[serde(default)]
     pub required_reviews: u32,
+    #[serde(default)]
+    pub require_attestation: bool,
 }
 
 fn store_path(git_dir: &Path) -> PathBuf {
@@ -381,26 +386,150 @@ pub fn is_valid_project_column(col: &str) -> bool {
     PROJECT_COLUMNS.iter().any(|(key, _)| *key == col)
 }
 
-fn store_mutex(git_dir: &Path) -> &'static std::sync::Mutex<()> {
+#[derive(Default)]
+struct StoreSlot {
+    locked: std::sync::Mutex<bool>,
+    cvar: std::sync::Condvar,
+}
+
+struct OwnedStoreSlotGuard {
+    slot: Arc<StoreSlot>,
+}
+
+impl OwnedStoreSlotGuard {
+    fn lock(slot: Arc<StoreSlot>) -> Self {
+        let mut locked = slot.locked.lock().unwrap_or_else(|e| e.into_inner());
+        while *locked {
+            locked = slot.cvar.wait(locked).unwrap_or_else(|e| e.into_inner());
+        }
+        *locked = true;
+        drop(locked);
+        Self { slot }
+    }
+}
+
+impl Drop for OwnedStoreSlotGuard {
+    fn drop(&mut self) {
+        let mut locked = self.slot.locked.lock().unwrap_or_else(|e| e.into_inner());
+        *locked = false;
+        self.slot.cvar.notify_one();
+    }
+}
+
+fn acquire_in_process_store_lock(git_dir: &Path) -> OwnedStoreSlotGuard {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
+    use std::sync::{Mutex, OnceLock, Weak};
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<StoreSlot>>>> = OnceLock::new();
     let map_lock = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let key = store_path(git_dir);
-    let mut map = map_lock.lock().unwrap_or_else(|e| e.into_inner());
-    map.entry(key)
-        .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+    let slot = {
+        let mut map = map_lock.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(&key).and_then(Weak::upgrade) {
+            Some(existing) => existing,
+            None => {
+                if map.len() > 64 {
+                    map.retain(|_, w| w.strong_count() > 0);
+                }
+                let fresh = Arc::new(StoreSlot::default());
+                map.insert(key, Arc::downgrade(&fresh));
+                fresh
+            }
+        }
+    };
+    OwnedStoreSlotGuard::lock(slot)
+}
+
+const STORE_LOCK_STALE_SECS: u64 = 30;
+const STORE_LOCK_TIMEOUT_SECS: u64 = 15;
+
+struct StoreFileLock {
+    lock_path: PathBuf,
+}
+
+impl Drop for StoreFileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+fn is_store_lock_stale(lock_path: &Path, stale_after: std::time::Duration) -> bool {
+    match fs::metadata(lock_path).and_then(|m| m.modified()) {
+        Ok(mtime) => mtime
+            .elapsed()
+            .map(|age| age >= stale_after)
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+fn acquire_store_file_lock_with(
+    lock_path: &Path,
+    stale_after: std::time::Duration,
+    timeout: std::time::Duration,
+) -> std::io::Result<StoreFileLock> {
+    use std::io::Write as _;
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let mut backoff_ms = 2u64;
+    loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock_path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "pid={}", std::process::id());
+                drop(f);
+                return Ok(StoreFileLock {
+                    lock_path: lock_path.to_path_buf(),
+                });
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && is_store_lock_stale(lock_path, stale_after)
+                {
+                    let _ = fs::remove_file(lock_path);
+                    continue;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        format!(
+                            "timed out waiting for forge store lock {}",
+                            lock_path.display()
+                        ),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(20);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn store_lock_path(git_dir: &Path) -> PathBuf {
+    git_dir.join("arks-forge").join("store.json.lock")
 }
 
 /// RAII atomic read-modify-write transaction guard for [`ForgeStore`].
 ///
-/// Holds the per-repository mutex across `load_unlocked → mutate → save_unlocked`,
-/// preventing lost-update races under concurrent requests. Consuming [`commit`](Self::commit)
-/// persists atomically and immediately releases the lock.
+/// Holds both the per-repository in-process mutex and sibling cross-process
+/// `store.json.lock` across `load → mutate → save`, preventing lost-update races
+/// across threads and processes. Consuming [`commit`](Self::commit) persists
+/// atomically (refusing to overwrite a corrupted store) and releases the locks.
 pub struct ForgeStoreTx {
     git_dir: PathBuf,
     store: ForgeStore,
-    _guard: std::sync::MutexGuard<'static, ()>,
+    lock_err: Option<String>,
+    // Field order matters: remove lockfile BEFORE releasing in-process guard.
+    _file_lock: Option<StoreFileLock>,
+    _in_proc: OwnedStoreSlotGuard,
 }
 
 impl std::ops::Deref for ForgeStoreTx {
@@ -417,8 +546,14 @@ impl std::ops::DerefMut for ForgeStoreTx {
 }
 
 impl ForgeStoreTx {
-    /// Atomically persist all mutations and release the per-repository mutex.
+    /// Atomically persist all mutations and release the per-repository locks.
     pub fn commit(self) -> std::io::Result<()> {
+        if let Some(ref err) = self.lock_err {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                err.clone(),
+            ));
+        }
         self.store.save_owned_unlocked(&self.git_dir)
     }
 }
@@ -601,8 +736,14 @@ fn store_cache() -> &'static std::sync::RwLock<StoreCacheMap> {
 }
 
 impl ForgeStore {
+    /// Returns `true` when repository visibility is explicitly `"private"`.
+    pub fn is_private(&self) -> bool {
+        self.visibility == "private"
+    }
+
     /// Load a shared read-only snapshot of the forge store without deep-cloning
-    /// on cache hits. Prefer this over [`load`](Self::load) for all read handlers.
+    /// on cache hits and without blocking on write locks. Prefer this over [`load`](Self::load)
+    /// for all read handlers.
     pub fn load_shared(git_dir: &Path) -> Arc<Self> {
         sweep_stale_temps_once(git_dir);
         let path = store_path(git_dir);
@@ -614,8 +755,6 @@ impl ForgeStore {
                 }
             }
         }
-        let lock = store_mutex(git_dir);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         Self::load_shared_unlocked(git_dir)
     }
 
@@ -624,17 +763,26 @@ impl ForgeStore {
         (*Self::load_shared(git_dir)).clone()
     }
 
-    /// Acquire the per-repository mutex and load the store for an atomic transaction.
+    /// Acquire the per-repository in-process mutex and sibling `store.json.lock`
+    /// and load the store for an atomic transaction.
     pub fn lock_mut(git_dir: &Path) -> ForgeStoreTx {
         sweep_stale_temps_once(git_dir);
-        let guard = store_mutex(git_dir)
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let in_proc = acquire_in_process_store_lock(git_dir);
+        let (file_lock, lock_err) = match acquire_store_file_lock_with(
+            &store_lock_path(git_dir),
+            std::time::Duration::from_secs(STORE_LOCK_STALE_SECS),
+            std::time::Duration::from_secs(STORE_LOCK_TIMEOUT_SECS),
+        ) {
+            Ok(fl) => (Some(fl), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
         let store = (*Self::load_shared_unlocked(git_dir)).clone();
         ForgeStoreTx {
             git_dir: git_dir.to_path_buf(),
             store,
-            _guard: guard,
+            lock_err,
+            _file_lock: file_lock,
+            _in_proc: in_proc,
         }
     }
 
@@ -649,15 +797,36 @@ impl ForgeStore {
                 }
             }
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            return Arc::new(Self {
-                next_id: 1,
-                next_card_id: 1,
-                next_run_id: 1,
-                ..Self::default()
-            });
+        let raw = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Arc::new(Self {
+                    next_id: 1,
+                    next_card_id: 1,
+                    next_run_id: 1,
+                    ..Self::default()
+                });
+            }
+            Err(_) => {
+                let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
+                cache.remove(&path);
+                return Arc::new(Self {
+                    corrupt: true,
+                    ..Self::default()
+                });
+            }
         };
-        let mut s: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let mut s: Self = match serde_json::from_str(&raw) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
+                cache.remove(&path);
+                return Arc::new(Self {
+                    corrupt: true,
+                    ..Self::default()
+                });
+            }
+        };
         if s.next_id == 0 {
             s.next_id = s.issues.iter().map(|i| i.id).max().unwrap_or(0) + 1;
         }
@@ -676,6 +845,12 @@ impl ForgeStore {
     }
 
     fn save_owned_unlocked(self, git_dir: &Path) -> std::io::Result<()> {
+        if self.corrupt {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "refusing to overwrite corrupted forge store.json (fail-closed)",
+            ));
+        }
         let path = store_path(git_dir);
         let data = serde_json::to_vec_pretty(&self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -689,26 +864,29 @@ impl ForgeStore {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn save_unlocked(&self, git_dir: &Path) -> std::io::Result<()> {
-        self.clone().save_owned_unlocked(git_dir)
-    }
-
-    /// Execute an atomic load-modify-save transaction under the per-repository mutex.
+    /// Execute an atomic load-modify-save transaction under the per-repository locks.
     pub fn update<R>(git_dir: &Path, f: impl FnOnce(&mut Self) -> R) -> std::io::Result<R> {
-        let lock = store_mutex(git_dir);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut store = (*Self::load_shared_unlocked(git_dir)).clone();
-        let out = f(&mut store);
-        store.save_owned_unlocked(git_dir)?;
+        let mut tx = Self::lock_mut(git_dir);
+        if tx.corrupt {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "refusing to mutate corrupted forge store.json (fail-closed)",
+            ));
+        }
+        let out = f(&mut tx);
+        tx.commit()?;
         Ok(out)
     }
 
     #[cfg(test)]
     pub fn save(&self, git_dir: &Path) -> std::io::Result<()> {
-        let lock = store_mutex(git_dir);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.save_unlocked(git_dir)
+        let _in_proc = acquire_in_process_store_lock(git_dir);
+        let _file_lock = acquire_store_file_lock_with(
+            &store_lock_path(git_dir),
+            std::time::Duration::from_secs(STORE_LOCK_STALE_SECS),
+            std::time::Duration::from_secs(STORE_LOCK_TIMEOUT_SECS),
+        )?;
+        self.clone().save_owned_unlocked(git_dir)
     }
 
     pub fn create_issue(
@@ -919,4 +1097,69 @@ fn percent_decode(input: &str) -> String {
         }
     }
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn corrupt_store_json_fails_closed_and_refuses_overwrite() {
+        let dir = TempDir::new().unwrap();
+        let path = store_path(dir.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let corrupt_payload = b"{not valid json!!!";
+        fs::write(&path, corrupt_payload).unwrap();
+
+        let loaded = ForgeStore::load_shared(dir.path());
+        assert!(loaded.corrupt, "corrupt JSON must mark ForgeStore::corrupt");
+
+        let tx = ForgeStore::lock_mut(dir.path());
+        assert!(tx.corrupt);
+        let commit_err = tx.commit().unwrap_err();
+        assert_eq!(commit_err.kind(), std::io::ErrorKind::InvalidData);
+
+        let update_err = ForgeStore::update(dir.path(), |s| {
+            s.create_issue("nope".into(), "".into(), "alice".into(), vec![], None);
+        })
+        .unwrap_err();
+        assert_eq!(update_err.kind(), std::io::ErrorKind::InvalidData);
+
+        // Original corrupted bytes must remain untouched for operator inspection/recovery.
+        assert_eq!(fs::read(&path).unwrap(), corrupt_payload);
+    }
+
+    #[test]
+    fn store_tx_holds_and_releases_sibling_lockfile_and_reclaims_stale() {
+        let dir = TempDir::new().unwrap();
+        let lock_path = store_lock_path(dir.path());
+        {
+            let mut tx = ForgeStore::lock_mut(dir.path());
+            assert!(
+                lock_path.is_file(),
+                "store.json.lock must exist while ForgeStoreTx is held"
+            );
+            tx.create_issue("locked".into(), "".into(), "alice".into(), vec![], None);
+            tx.commit().unwrap();
+        }
+        assert!(
+            !lock_path.exists(),
+            "store.json.lock must be removed after ForgeStoreTx commit"
+        );
+
+        // Pre-seed a stale lockfile and verify immediate reclaim with short stale window.
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        fs::write(&lock_path, b"pid=999999\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let fl = acquire_store_file_lock_with(
+            &lock_path,
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_secs(2),
+        )
+        .expect("stale lockfile must be reclaimed");
+        assert!(lock_path.is_file());
+        drop(fl);
+        assert!(!lock_path.exists());
+    }
 }

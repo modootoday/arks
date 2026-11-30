@@ -4,6 +4,7 @@
 //! Writes Git blob, tree, and commit objects directly via `arks-repo` with atomic CAS
 //! ref updates (zero `git` subprocess).
 
+use super::auth_api::pusher_from_http;
 use super::merge::write_nested_tree;
 use super::store::{ForgeStore, now_unix, parse_form_urlencoded};
 use super::{
@@ -11,6 +12,7 @@ use super::{
     render_page, resolve_rev_oid,
 };
 use crate::http::{HttpRequest, HttpResponse};
+use crate::ref_gate::{GatedRefUpdate, apply_gated_ref_update_interactive};
 use arks_object::{Commit, ObjectKind, RawObject, Signature, TreeMode};
 use arks_repo::{Repository, commit_tree_map};
 use arks_store::ObjectStore;
@@ -137,7 +139,7 @@ pub fn handle_save_file(
         .filter(|s| !s.is_empty())
         .unwrap_or("operator")
         .to_string();
-    commit_single_file(repo, ctx, rev, subpath, &content, &msg, &author)
+    commit_single_file(repo, ctx, rev, subpath, &content, &msg, &author, req)
 }
 
 /// Handle `POST /new/<rev>` creating a new file and committing it to `refs/heads/<rev>`.
@@ -162,9 +164,10 @@ pub fn handle_create_file(
         .filter(|s| !s.is_empty())
         .unwrap_or("operator")
         .to_string();
-    commit_single_file(repo, ctx, rev, path, &content, &msg, &author)
+    commit_single_file(repo, ctx, rev, path, &content, &msg, &author, req)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_single_file(
     repo: &mut Repository,
     ctx: &RepoContext,
@@ -173,6 +176,7 @@ fn commit_single_file(
     content: &str,
     message: &str,
     author_name: &str,
+    req: &HttpRequest,
 ) -> HttpResponse {
     if !is_safe_repo_path(rel_path) {
         return render_page(
@@ -270,15 +274,26 @@ fn commit_single_file(
             "Failed to write commit object.",
         );
     };
-    if let Err(e) = repo.refs_mut().update(&full_ref, &new_oid, Some(&base_oid)) {
+    let store = ForgeStore::load_shared(repo.common_dir());
+    let pusher = pusher_from_http(&store, req);
+    let upd = GatedRefUpdate {
+        refname: full_ref,
+        old_oid: Some(base_oid),
+        new_oid: Some(new_oid),
+        allow_non_ff: false,
+        pusher,
+        allow_internal_arks_ref: false,
+        trigger_ci: true,
+    };
+    if let Err(rej) = apply_gated_ref_update_interactive(repo, &upd) {
         return render_page(
-            409,
+            rej.http_status(),
             ctx,
             ActiveTab::Code,
-            "Ref update conflict",
+            "Ref update refused",
             &format!(
-                "<div class=\"card\"><div class=\"card-body\">Branch updated concurrently: {}</div></div>",
-                html_escape(&e.to_string())
+                "<div class=\"card\"><div class=\"card-body\">{}</div></div>",
+                html_escape(rej.message())
             ),
         );
     }
@@ -475,11 +490,20 @@ pub fn handle_delete_file(
         message: format!("{msg}\n"),
     };
     let fmt = repo.object_format();
+    let Ok(commit_bytes) = commit.encode() else {
+        return render_page(
+            500,
+            ctx,
+            ActiveTab::Code,
+            "Error",
+            "Failed to encode commit.",
+        );
+    };
     let Ok(new_commit) = repo.store_mut().put(
         fmt,
         &RawObject {
             kind: ObjectKind::Commit,
-            payload: commit.encode().unwrap_or_default(),
+            payload: commit_bytes,
         },
     ) else {
         return render_page(
@@ -490,16 +514,24 @@ pub fn handle_delete_file(
             "Failed to write commit.",
         );
     };
-    if let Err(e) = repo
-        .refs_mut()
-        .update(&ref_name, &new_commit, Some(&parent_oid))
-    {
+    let store = ForgeStore::load_shared(repo.common_dir());
+    let pusher = pusher_from_http(&store, req);
+    let upd = GatedRefUpdate {
+        refname: ref_name,
+        old_oid: Some(parent_oid),
+        new_oid: Some(new_commit),
+        allow_non_ff: false,
+        pusher,
+        allow_internal_arks_ref: false,
+        trigger_ci: true,
+    };
+    if let Err(rej) = apply_gated_ref_update_interactive(repo, &upd) {
         return render_page(
-            409,
+            rej.http_status(),
             ctx,
             ActiveTab::Code,
-            "Branch updated concurrently",
-            &html_escape(&e.to_string()),
+            "Ref update refused",
+            &html_escape(rej.message()),
         );
     }
     redirect_see_other(&format!("/tree/{rev}"))
@@ -580,11 +612,20 @@ pub fn handle_upload_file(
         gpgsig: None,
         message: format!("{msg}\n"),
     };
+    let Ok(commit_bytes) = commit.encode() else {
+        return render_page(
+            500,
+            ctx,
+            ActiveTab::Code,
+            "Error",
+            "Failed to encode commit.",
+        );
+    };
     let Ok(new_commit) = repo.store_mut().put(
         fmt,
         &RawObject {
             kind: ObjectKind::Commit,
-            payload: commit.encode().unwrap_or_default(),
+            payload: commit_bytes,
         },
     ) else {
         return render_page(
@@ -595,9 +636,26 @@ pub fn handle_upload_file(
             "Failed to write commit.",
         );
     };
-    let _ = repo
-        .refs_mut()
-        .update(&ref_name, &new_commit, parent_oid.as_ref());
+    let store = ForgeStore::load_shared(repo.common_dir());
+    let pusher = pusher_from_http(&store, req);
+    let upd = GatedRefUpdate {
+        refname: ref_name,
+        old_oid: parent_oid,
+        new_oid: Some(new_commit),
+        allow_non_ff: false,
+        pusher,
+        allow_internal_arks_ref: false,
+        trigger_ci: true,
+    };
+    if let Err(rej) = apply_gated_ref_update_interactive(repo, &upd) {
+        return render_page(
+            rej.http_status(),
+            ctx,
+            ActiveTab::Code,
+            "Ref update refused",
+            &html_escape(rej.message()),
+        );
+    }
     redirect_see_other(&format!("/blob/{rev}/{rel_path}"))
 }
 
@@ -685,13 +743,24 @@ pub fn handle_create_branch(
             "Branch already exists.",
         );
     }
-    if let Err(e) = repo.refs_mut().update(&ref_name, &target_oid, None) {
+    let store = ForgeStore::load_shared(repo.common_dir());
+    let pusher = pusher_from_http(&store, req);
+    let upd = GatedRefUpdate {
+        refname: ref_name,
+        old_oid: None,
+        new_oid: Some(target_oid),
+        allow_non_ff: false,
+        pusher,
+        allow_internal_arks_ref: false,
+        trigger_ci: false,
+    };
+    if let Err(rej) = apply_gated_ref_update_interactive(repo, &upd) {
         return render_page(
-            500,
+            rej.http_status(),
             ctx,
             ActiveTab::Code,
             "Error",
-            &html_escape(&e.to_string()),
+            &html_escape(rej.message()),
         );
     }
     redirect_see_other("/branches")
@@ -738,13 +807,24 @@ pub fn handle_create_tag(
             "Tag already exists.",
         );
     }
-    if let Err(e) = repo.refs_mut().update(&ref_name, &target_oid, None) {
+    let store = ForgeStore::load_shared(repo.common_dir());
+    let pusher = pusher_from_http(&store, req);
+    let upd = GatedRefUpdate {
+        refname: ref_name,
+        old_oid: None,
+        new_oid: Some(target_oid),
+        allow_non_ff: false,
+        pusher,
+        allow_internal_arks_ref: false,
+        trigger_ci: false,
+    };
+    if let Err(rej) = apply_gated_ref_update_interactive(repo, &upd) {
         return render_page(
-            500,
+            rej.http_status(),
             ctx,
             ActiveTab::Code,
             "Error",
-            &html_escape(&e.to_string()),
+            &html_escape(rej.message()),
         );
     }
     redirect_see_other("/tags")
