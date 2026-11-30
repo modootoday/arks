@@ -49,7 +49,7 @@ Personality details: [CLI personality](../cli-personality/).
 |--|-------------------|----------------------------|
 | Job | Git CLI, remotes, leases | PRs, issues, releases, forge auth |
 | Familiar peer | `git` | `gh` (mapped rows → flat `arks …`) |
-| Required for Git DoD? | Yes | **No** |
+| Required for Git parity? | Yes | **No** |
 | Separate release binary? | — | **No** (same `arks`) |
 | Host process | — | **`arks serve`** (client is not the host) |
 
@@ -57,7 +57,7 @@ Personality details: [CLI personality](../cli-personality/).
 
 ## Command groups (design)
 
-Surveyed against `gh` help; phases live in Specfold. **v1-shaped** flat groups include:
+Surveyed against `gh` help; tracked in architecture specs. **v1-shaped** flat groups include:
 
 `auth` · `pr` · `issue` · `release` · `repo` · `label` · `search` · `api` · `org` · `alias` · `completion` · `config` · `status` · `browse` · `ruleset` / `rs`
 
@@ -69,7 +69,7 @@ Surveyed against `gh` help; phases live in Specfold. **v1-shaped** flat groups i
 |---------|----------|
 | Repository content (each forge repository has a Git directory under `--forge-git-root`, default `<forge-data>/git`) | `repo create --add-readme/--gitignore/--license`, `repo read-dir` / `read-file`, `pr diff`, real `pr merge` (merge / squash / rebase), `pr update-branch`, `pr revert`, `repo fork`, `repo sync`, `release download --archive` |
 | Commit statuses | `pr checks` (post a status with `arks api -X POST repos/OWNER/REPO/statuses/SHA -f state=success -f context=ci`; exit 8 while pending, 1 on failure) |
-| Rulesets | `ruleset list` / `view` / `check`; create one with `arks api -X POST repos/OWNER/REPO/rulesets --input ruleset.json`. Active rulesets block `pr merge` until required reviews and status checks pass, and refuse pushes to `arks serve` that break them (deletion, force push, creation, update, merge commits, direct pushes under a pull-request rule, missing status checks); refused refs show as `! [remote rejected]` |
+| Rulesets | `ruleset list` / `view` / `check`; create via `arks api -X POST repos/OWNER/REPO/rulesets`. Enforces required reviews/checks on `pr merge` and blocks non-compliant pushes on `arks serve` (`! [remote rejected]`) |
 | Template catalogs | `repo gitignore list|view`, `repo license list|view` (arks's own short templates; licenses point to the SPDX text) |
 | Search | `search issues|prs|repos|code|commits` with `gh`'s qualifiers |
 | Issue extras | `issue develop` (linked branches), `issue artifact create|list|view|edit|download|delete` |

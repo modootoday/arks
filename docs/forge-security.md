@@ -27,7 +27,7 @@ sections:
 | **Password hashing** | Salted **100,000-iteration PBKDF2-HMAC-SHA256** |
 | **Session tokens** | **192-bit OS CSPRNG** session IDs with `Secure` cookie attributes under HTTPS |
 | **Two-factor auth (2FA)** | RFC 4226 / RFC 6238 **TOTP** with inline SVG QR enrollment and one-time recovery codes (supported on both single-repo and multi-repo root `/login`) |
-| **OAuth Device Flow** | Self-hosted **RFC 8628** Device Authorization Grant (`/login/device`) usable from `arks auth login --web`; approval requires an authenticated session (`401`), valid cookie-session CSRF (`403`), and binds `approved_user` strictly to the authenticated actor to prevent impersonation |
+| **OAuth Device Flow** | Self-hosted **RFC 8628** Device Grant (`/login/device`) for `arks auth login --web`; approval requires login (`401`), cookie CSRF (`403`), and binds `approved_user` strictly to the authenticated actor |
 | **Personal Access Tokens & Basic Auth** | Unified across Smart HTTP Git, LFS, and REST API endpoints |
 | **SSH keys** | Automatically wired `authorized_keys` management with crash-safe atomic writes for multi-repo SSH access |
 

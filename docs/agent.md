@@ -1,6 +1,6 @@
 ---
 title: arks agent
-description: Optional LLM review and CEV bots on the same arks binary — clean-room fixture verified
+description: Optional LLM review and continuous-verification bots on the same arks binary — clean-room fixture verified
 nav_order: 46
 sections:
   - what

@@ -8,7 +8,7 @@ on:
     # Run every 6 hours to detect drift introduced by parallel sessions merging into main.
     - cron: "0 */6 * * *"
   push:
-    branches: [main]
+    branches: [main, "v*", "release/*"]
     paths:
       - "README.md"
       - "Cargo.toml"
