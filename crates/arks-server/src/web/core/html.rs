@@ -469,4 +469,61 @@ mod tests {
             violations.join("\n")
         );
     }
+
+    #[test]
+    fn zero_legacy_post_render_html_rewriters_in_server() {
+        use std::path::{Path, PathBuf};
+
+        fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    collect_rs(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs(&src_dir.join("web_ui"), &mut files);
+        collect_rs(&src_dir.join("web"), &mut files);
+        files.sort();
+
+        let forbidden = [
+            "fn decorate_html_for_session",
+            "fn inject_csrf_into_post_forms",
+            "fn rewrite_response_for_repo_prefix",
+            "fn rewrite_repo_prefix_html",
+            "fn rewrite_repo_prefix_location",
+        ];
+
+        let mut violations = Vec::new();
+        for path in &files {
+            if path.ends_with("html.rs") {
+                continue;
+            }
+            let content = std::fs::read_to_string(path).expect("read web source");
+            for (idx, line) in content.lines().enumerate() {
+                for pat in forbidden {
+                    if line.contains(pat) {
+                        violations.push(format!(
+                            "{}:{}: legacy post-processor `{pat}` must not be reintroduced",
+                            path.display(),
+                            idx + 1
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "Legacy post-render HTML rewriter regression:\n{}",
+            violations.join("\n")
+        );
+    }
 }

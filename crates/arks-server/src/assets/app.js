@@ -25,7 +25,7 @@
       var rawId = el.getAttribute('data-diff2html-raw');
       var src = rawId ? document.getElementById(rawId) : null;
       if (!src) return;
-      var diffText = src.textContent || '';
+      var diffText = (typeof src.value === 'string' ? src.value : src.textContent) || '';
       if (!diffText.trim()) return;
       try {
         el.innerHTML = window.Diff2Html.html(diffText, {
@@ -34,6 +34,10 @@
           outputFormat: mode,
           colorScheme: document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark'
         });
+        var uni = document.getElementById('ssr-diff-unified');
+        var spl = document.getElementById('ssr-diff-split');
+        if (uni) uni.hidden = true;
+        if (spl) spl.hidden = true;
       } catch (_) {}
     });
   }
@@ -91,7 +95,7 @@
       });
       var uni = document.getElementById('ssr-diff-unified');
       var spl = document.getElementById('ssr-diff-split');
-      if (uni && spl) {
+      if (uni && spl && typeof window.Diff2Html === 'undefined') {
         uni.hidden = mode !== 'line-by-line';
         spl.hidden = mode !== 'side-by-side';
       }

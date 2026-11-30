@@ -356,111 +356,14 @@ pub fn handle_web_ui_with_actions(
 }
 
 /// Route browser `GET`/`POST` requests with an explicit URL [`MountPrefix`]
-/// (used by multi-repo hosting so views render mount-aware URLs at 1st pass).
+/// (used by multi-repo hosting so views render mount-aware URLs and native CSRF at 1st pass).
 pub(crate) fn handle_web_ui_with_mount(
     git_dir: &std::path::Path,
     req: &HttpRequest,
     allow_local_actions: bool,
     mount: MountPrefix,
 ) -> Option<HttpResponse> {
-    let resp = handle_web_ui_inner(git_dir, req, allow_local_actions, mount)?;
-    if resp.content_type.starts_with("text/html") {
-        let store = store::ForgeStore::load_shared(git_dir);
-        if let Some((user, csrf)) = auth_api::resolve_session_with_csrf(&store, req) {
-            return Some(decorate_html_for_session(resp, &user, &csrf));
-        }
-    }
-    Some(resp)
-}
-
-pub(crate) fn decorate_html_for_session(
-    mut resp: HttpResponse,
-    username: &str,
-    csrf_token: &str,
-) -> HttpResponse {
-    let Ok(mut html) = String::from_utf8(resp.body.clone()) else {
-        return resp;
-    };
-    let sign_in_btn = "<a class=\"btn\" href=\"/login\">Sign in</a>";
-    if html.contains(sign_in_btn) {
-        let signed_in = format!(
-            "<span class=\"badge badge-green\">@{}</span>\
-             <form method=\"post\" action=\"/logout\" class=\"u-inline-form\">\
-             <button class=\"btn\" type=\"submit\">Sign out</button></form>",
-            html_escape(username)
-        );
-        html = html.replacen(sign_in_btn, &signed_in, 1);
-    }
-    if !html.contains("name=\"arks-csrf\"") {
-        if let Some(head_end) = html.find("</head>") {
-            let meta = format!(
-                "<meta name=\"arks-csrf\" content=\"{}\">",
-                html_escape(csrf_token)
-            );
-            let mut with_meta = String::with_capacity(html.len() + meta.len());
-            with_meta.push_str(&html[..head_end]);
-            with_meta.push_str(&meta);
-            with_meta.push_str(&html[head_end..]);
-            html = with_meta;
-        }
-    }
-    let out = inject_csrf_into_post_forms(&html, csrf_token);
-    resp.body = out.into_bytes();
-    resp
-}
-
-pub(crate) fn inject_csrf_into_post_forms(html: &str, csrf_token: &str) -> String {
-    let hidden = format!(
-        "<input type=\"hidden\" name=\"_csrf\" value=\"{}\" />",
-        html_escape(csrf_token)
-    );
-    let bytes = html.as_bytes();
-    let lower = html.to_ascii_lowercase();
-    let lower_bytes = lower.as_bytes();
-    let mut out = String::with_capacity(html.len() + 256);
-    let mut cursor = 0usize;
-
-    while cursor < bytes.len() {
-        let Some(rel_start) = lower[cursor..].find("<form") else {
-            out.push_str(&html[cursor..]);
-            break;
-        };
-        let form_start = cursor + rel_start;
-        let after_tag_name = form_start + 5;
-        let valid_form_tag = lower_bytes
-            .get(after_tag_name)
-            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>');
-        if !valid_form_tag {
-            out.push_str(&html[cursor..after_tag_name]);
-            cursor = after_tag_name;
-            continue;
-        }
-        let Some(rel_gt) = html[form_start..].find('>') else {
-            out.push_str(&html[cursor..]);
-            break;
-        };
-        let tag_end = form_start + rel_gt + 1;
-        out.push_str(&html[cursor..tag_end]);
-
-        let tag_lower = &lower[form_start..tag_end];
-        let is_post = tag_lower.contains("method=\"post\"")
-            || tag_lower.contains("method='post'")
-            || tag_lower.contains("method=post ")
-            || tag_lower.contains("method=post>");
-
-        if is_post {
-            let form_close = lower[tag_end..]
-                .find("</form>")
-                .map(|r| tag_end + r)
-                .unwrap_or(html.len());
-            let body_lower = &lower[tag_end..form_close];
-            if !body_lower.contains("name=\"_csrf\"") && !body_lower.contains("name='_csrf'") {
-                out.push_str(&hidden);
-            }
-        }
-        cursor = tag_end;
-    }
-    out
+    handle_web_ui_inner(git_dir, req, allow_local_actions, mount)
 }
 
 fn handle_web_ui_inner(
