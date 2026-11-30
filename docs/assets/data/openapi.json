@@ -1,0 +1,488 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "arks serve REST & Kinetic Mode API",
+    "version": "2.0.0",
+    "summary": "GitHub-compatible forge REST API, native ops/LFS/lease endpoints, and 21 Kinetic Mode & Headless Cloud Agent endpoints served by single-binary arks serve.",
+    "description": "Every /api/v1/kinetic/* endpoint is also mounted in multi-repo mode at /api/v1/repos/{owner}/{repo}/kinetic/*. All Kinetic routes enforce private-repository visibility (401) on reads, and write RBAC, CSRF (browser sessions), and archived-repository immutability (403) on mutations.",
+    "license": {
+      "name": "Apache-2.0 OR MIT",
+      "url": "https://github.com/modootoday/arks/blob/main/LICENSE"
+    }
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8080",
+      "description": "Local demo default (use normative ports 80/443 behind TLS in production)"
+    },
+    {
+      "url": "https://{host}",
+      "description": "Production self-hosted arks serve instance",
+      "variables": {
+        "host": {
+          "default": "forge.example.com"
+        }
+      }
+    }
+  ],
+  "security": [
+    { "bearerAuth": [] },
+    { "basicAuth": [] }
+  ],
+  "tags": [
+    { "name": "GitHub-Compatible", "description": "Drop-in /repos/{owner}/{repo}/* endpoints for arks pr, arks issue, and arks api." },
+    { "name": "Native Ops & LFS", "description": "Multi-session leases, Git LFS Batch/Basic Transfer, health probes, and Prometheus metrics." },
+    { "name": "Kinetic Forge & Stacks", "description": "Atomic push --onto, Commit Fabric draft mirroring, native Stacked PRs, and live badges." },
+    { "name": "Kinetic Graph UI", "description": "JSON APIs backing embedded Zero-Node /graph, /stacks, and /agents/topology views." },
+    { "name": "Kinetic Headless Agent", "description": "Zero-checkout tree/blob inspection, in-memory patching, algebraic merge checks, attested commits, and attestation chains." }
+  ],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Personal Access Token (PAT) scoped by RBAC role (read, write, admin)."
+      },
+      "basicAuth": {
+        "type": "http",
+        "scheme": "basic",
+        "description": "HTTP Basic authentication with username and PAT or password."
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "Missing/invalid credentials, revoked session, or unauthenticated access to a private repository.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "Forbidden": {
+        "description": "Insufficient RBAC role, CSRF validation failure, or write attempt against an archived repository.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      },
+      "Conflict": {
+        "description": "Genuine overlapping edit detected during atomic push-onto or headless commit auto-rebase (fails closed).",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+      }
+    },
+    "schemas": {
+      "ErrorResponse": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean", "const": false },
+          "error": { "type": "string" }
+        },
+        "required": ["error"]
+      },
+      "HeadlessFileEdit": {
+        "type": "object",
+        "required": ["path"],
+        "properties": {
+          "path": { "type": "string", "description": "Repository-relative POSIX file path." },
+          "content": { "type": "string", "description": "UTF-8 file content." },
+          "content_b64": { "type": "string", "description": "Base64-encoded binary file content." },
+          "delete": { "type": "boolean", "default": false },
+          "mode": { "type": "string", "description": "Git file mode such as 100644 or 100755." }
+        }
+      },
+      "PushOntoRequest": {
+        "type": "object",
+        "required": ["target_ref", "commit_oids"],
+        "properties": {
+          "target_ref": { "type": "string", "example": "refs/heads/main" },
+          "old_base_oid": { "type": ["string", "null"] },
+          "commit_oids": { "type": "array", "items": { "type": "string" } },
+          "pack_b64": { "type": "string", "default": "" },
+          "envelopes": { "type": "array", "items": { "type": "object" } },
+          "actor": { "type": ["string", "null"] },
+          "allow_conflicts": { "type": "boolean", "default": false }
+        }
+      },
+      "FabricSyncRequest": {
+        "type": "object",
+        "required": ["actor", "heads"],
+        "properties": {
+          "actor": { "type": "string" },
+          "pack_b64": { "type": "string", "default": "" },
+          "envelopes": { "type": "array", "items": { "type": "object" } },
+          "heads": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["change_uid", "commit_oid"],
+              "properties": {
+                "change_uid": { "type": "string" },
+                "commit_oid": { "type": "string" }
+              }
+            }
+          }
+        }
+      },
+      "StackSubmitRequest": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "stack_id": { "type": ["integer", "null"] },
+          "title": { "type": ["string", "null"] },
+          "trunk_branch": { "type": ["string", "null"] },
+          "author": { "type": ["string", "null"] },
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["change_uid", "commit_oid", "branch", "title"],
+              "properties": {
+                "change_uid": { "type": "string" },
+                "commit_oid": { "type": "string" },
+                "branch": { "type": "string" },
+                "title": { "type": "string" },
+                "body": { "type": "string", "default": "" }
+              }
+            }
+          }
+        }
+      },
+      "GraphRebaseRequest": {
+        "type": "object",
+        "required": ["source_oid", "dest_oid"],
+        "properties": {
+          "source_oid": { "type": "string" },
+          "dest_oid": { "type": "string" },
+          "actor": { "type": ["string", "null"] }
+        }
+      },
+      "GraphUndoRequest": {
+        "type": "object",
+        "properties": {
+          "steps": { "type": ["integer", "null"], "minimum": 1 },
+          "op_id": { "type": ["string", "null"] },
+          "actor": { "type": ["string", "null"] }
+        }
+      },
+      "HeadlessPatchRequest": {
+        "type": "object",
+        "required": ["files"],
+        "properties": {
+          "base_rev": { "type": ["string", "null"] },
+          "files": { "type": "array", "items": { "$ref": "#/components/schemas/HeadlessFileEdit" } }
+        }
+      },
+      "HeadlessMergeCheckRequest": {
+        "type": "object",
+        "required": ["base_rev", "ours_rev", "theirs_rev"],
+        "properties": {
+          "base_rev": { "type": "string" },
+          "ours_rev": { "type": "string" },
+          "theirs_rev": { "type": "string" }
+        }
+      },
+      "HeadlessCommitRequest": {
+        "type": "object",
+        "required": ["message", "files"],
+        "properties": {
+          "base_rev": { "type": ["string", "null"] },
+          "target_ref": { "type": ["string", "null"] },
+          "message": { "type": "string" },
+          "files": { "type": "array", "items": { "$ref": "#/components/schemas/HeadlessFileEdit" } },
+          "actor": { "type": ["string", "null"] },
+          "change_uid": { "type": ["string", "null"] },
+          "intent": { "type": ["string", "null"] },
+          "task_ref": { "type": ["string", "null"] },
+          "session_id": { "type": ["string", "null"] },
+          "auto_rebase": { "type": "boolean", "default": true }
+        }
+      },
+      "HeadlessAttestRequest": {
+        "type": "object",
+        "required": ["change_uid", "commit_oid", "exit_code", "policy_id"],
+        "properties": {
+          "change_uid": { "type": "string" },
+          "commit_oid": { "type": "string" },
+          "tree_oid": { "type": ["string", "null"] },
+          "command": { "type": "array", "items": { "type": "string" } },
+          "exit_code": { "type": "integer" },
+          "stdout": { "type": ["string", "null"] },
+          "stdout_digest": { "type": ["string", "null"] },
+          "policy_id": { "type": "string" },
+          "actor": { "type": ["string", "null"] },
+          "prev_attest_oid": { "type": ["string", "null"] }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/repos/{owner}/{repo}/issues": {
+      "parameters": [
+        { "name": "owner", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "repo", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "get": { "tags": ["GitHub-Compatible"], "summary": "List repository issues", "responses": { "200": { "description": "JSON array of issues" }, "401": { "$ref": "#/components/responses/Unauthorized" } } },
+      "post": { "tags": ["GitHub-Compatible"], "summary": "Create an issue", "responses": { "201": { "description": "Created issue" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" } } }
+    },
+    "/repos/{owner}/{repo}/issues/{number}": {
+      "parameters": [
+        { "name": "owner", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "repo", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "number", "in": "path", "required": true, "schema": { "type": "integer" } }
+      ],
+      "get": { "tags": ["GitHub-Compatible"], "summary": "Read an issue", "responses": { "200": { "description": "Issue record" }, "401": { "$ref": "#/components/responses/Unauthorized" } } },
+      "patch": { "tags": ["GitHub-Compatible"], "summary": "Update issue state, title, or body", "responses": { "200": { "description": "Updated issue" }, "403": { "$ref": "#/components/responses/Forbidden" } } }
+    },
+    "/repos/{owner}/{repo}/issues/{number}/comments": {
+      "parameters": [
+        { "name": "owner", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "repo", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "number", "in": "path", "required": true, "schema": { "type": "integer" } }
+      ],
+      "get": { "tags": ["GitHub-Compatible"], "summary": "List comments on an issue or pull request", "responses": { "200": { "description": "Comment list" } } },
+      "post": { "tags": ["GitHub-Compatible"], "summary": "Post a comment on an issue or pull request", "responses": { "201": { "description": "Created comment" }, "403": { "$ref": "#/components/responses/Forbidden" } } }
+    },
+    "/repos/{owner}/{repo}/pulls": {
+      "parameters": [
+        { "name": "owner", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "repo", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "get": { "tags": ["GitHub-Compatible"], "summary": "List pull requests", "responses": { "200": { "description": "Pull request array" } } },
+      "post": { "tags": ["GitHub-Compatible"], "summary": "Open a pull request", "responses": { "201": { "description": "Created pull request" }, "403": { "$ref": "#/components/responses/Forbidden" } } }
+    },
+    "/repos/{owner}/{repo}/pulls/{number}": {
+      "parameters": [
+        { "name": "owner", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "repo", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "number", "in": "path", "required": true, "schema": { "type": "integer" } }
+      ],
+      "get": { "tags": ["GitHub-Compatible"], "summary": "Read a pull request", "responses": { "200": { "description": "Pull request record" } } },
+      "patch": { "tags": ["GitHub-Compatible"], "summary": "Update pull request metadata or state", "responses": { "200": { "description": "Updated pull request" }, "403": { "$ref": "#/components/responses/Forbidden" } } }
+    },
+    "/repos/{owner}/{repo}/pulls/{number}/merge": {
+      "parameters": [
+        { "name": "owner", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "repo", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "number", "in": "path", "required": true, "schema": { "type": "integer" } }
+      ],
+      "put": { "tags": ["GitHub-Compatible"], "summary": "Merge a pull request (enforces branch protection and draft guard)", "responses": { "200": { "description": "Merged pull request" }, "403": { "$ref": "#/components/responses/Forbidden" }, "409": { "$ref": "#/components/responses/Conflict" } } }
+    },
+    "/repos/{owner}/{repo}/releases": {
+      "parameters": [
+        { "name": "owner", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "repo", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "get": { "tags": ["GitHub-Compatible"], "summary": "List releases", "responses": { "200": { "description": "Release array" } } },
+      "post": { "tags": ["GitHub-Compatible"], "summary": "Publish a release with SHA-256 assets", "responses": { "201": { "description": "Created release" }, "403": { "$ref": "#/components/responses/Forbidden" } } }
+    },
+    "/repos/{owner}/{repo}/statuses/{sha}": {
+      "parameters": [
+        { "name": "owner", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "repo", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "sha", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "get": { "tags": ["GitHub-Compatible"], "summary": "Read commit CI statuses", "responses": { "200": { "description": "Commit statuses" } } },
+      "post": { "tags": ["GitHub-Compatible"], "summary": "Post a commit CI status", "responses": { "201": { "description": "Created status" }, "403": { "$ref": "#/components/responses/Forbidden" } } }
+    },
+    "/repos/{owner}/{repo}/rulesets": {
+      "parameters": [
+        { "name": "owner", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "repo", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "get": { "tags": ["GitHub-Compatible"], "summary": "List repository push/merge rulesets", "responses": { "200": { "description": "Ruleset list" } } },
+      "post": { "tags": ["GitHub-Compatible"], "summary": "Create a push/merge ruleset", "responses": { "201": { "description": "Created ruleset" }, "403": { "$ref": "#/components/responses/Forbidden" } } }
+    },
+    "/repos/{owner}/{repo}/actions/runs": {
+      "parameters": [
+        { "name": "owner", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "repo", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "get": { "tags": ["GitHub-Compatible"], "summary": "List local async Actions workflow runs", "responses": { "200": { "description": "Workflow run list" } } }
+    },
+    "/api/v1/leases": {
+      "get": { "tags": ["Native Ops & LFS"], "summary": "List active multi-session revision leases", "responses": { "200": { "description": "Active lease array" } } },
+      "delete": { "tags": ["Native Ops & LFS"], "summary": "Force-unlock a stale multi-session lease", "responses": { "200": { "description": "Lease released" }, "403": { "$ref": "#/components/responses/Forbidden" } } }
+    },
+    "/info/lfs/objects/batch": {
+      "post": { "tags": ["Native Ops & LFS"], "summary": "Negotiate Git LFS Batch upload/download actions", "responses": { "200": { "description": "LFS Batch response" }, "401": { "$ref": "#/components/responses/Unauthorized" } } }
+    },
+    "/info/lfs/objects/{oid}": {
+      "parameters": [{ "name": "oid", "in": "path", "required": true, "schema": { "type": "string" } }],
+      "get": { "tags": ["Native Ops & LFS"], "summary": "Download a verified SHA-256 Git LFS object", "responses": { "200": { "description": "Binary LFS object stream" }, "401": { "$ref": "#/components/responses/Unauthorized" } } },
+      "put": { "tags": ["Native Ops & LFS"], "summary": "Upload a SHA-256 Git LFS object", "responses": { "200": { "description": "Object stored" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" } } }
+    },
+    "/info/lfs/verify": {
+      "post": { "tags": ["Native Ops & LFS"], "summary": "Verify uploaded Git LFS object size and SHA-256 digest", "responses": { "200": { "description": "Verified" }, "401": { "$ref": "#/components/responses/Unauthorized" } } }
+    },
+    "/healthz": {
+      "get": { "tags": ["Native Ops & LFS"], "summary": "Liveness and readiness probe", "security": [], "responses": { "200": { "description": "Healthy" }, "503": { "description": "Shutting down or overloaded" } } }
+    },
+    "/metrics": {
+      "get": { "tags": ["Native Ops & LFS"], "summary": "Prometheus text exposition metrics", "responses": { "200": { "description": "Prometheus metrics text" } } }
+    },
+    "/api/v1/kinetic/push-onto": {
+      "post": {
+        "tags": ["Kinetic Forge & Stacks"],
+        "summary": "Atomic server-side rebase and push onto live trunk",
+        "description": "Multi-repo alias: POST /api/v1/repos/{owner}/{repo}/kinetic/push-onto.",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PushOntoRequest" } } } },
+        "responses": { "200": { "description": "Rebased and landed atomically" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "409": { "$ref": "#/components/responses/Conflict" } }
+      }
+    },
+    "/api/v1/kinetic/fabric/sync": {
+      "post": {
+        "tags": ["Kinetic Forge & Stacks"],
+        "summary": "Mirror local draft revisions into private per-actor Commit Fabric",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/FabricSyncRequest" } } } },
+        "responses": { "200": { "description": "Drafts synced" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" } }
+      }
+    },
+    "/api/v1/kinetic/fabric/list": {
+      "get": {
+        "tags": ["Kinetic Forge & Stacks"],
+        "summary": "List mirrored Commit Fabric drafts",
+        "parameters": [{ "name": "actor", "in": "query", "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Fabric draft summaries" }, "401": { "$ref": "#/components/responses/Unauthorized" } }
+      }
+    },
+    "/api/v1/kinetic/fabric/recover/{uid}": {
+      "parameters": [
+        { "name": "uid", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "actor", "in": "query", "schema": { "type": "string" } }
+      ],
+      "get": {
+        "tags": ["Kinetic Forge & Stacks"],
+        "summary": "Recover a mirrored draft by ChangeUid across machines or pod eviction",
+        "responses": { "200": { "description": "Recovered envelope and pack payload" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "404": { "description": "Draft not found" } }
+      }
+    },
+    "/api/v1/kinetic/stacks": {
+      "get": {
+        "tags": ["Kinetic Forge & Stacks"],
+        "summary": "List native Stacked PR groups",
+        "responses": { "200": { "description": "Stack records" }, "401": { "$ref": "#/components/responses/Unauthorized" } }
+      },
+      "post": {
+        "tags": ["Kinetic Forge & Stacks"],
+        "summary": "Submit or update a native Stacked PR group",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StackSubmitRequest" } } } },
+        "responses": { "200": { "description": "Upserted stack" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" } }
+      }
+    },
+    "/api/v1/kinetic/stacks/{id}/land-bottom": {
+      "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }],
+      "post": {
+        "tags": ["Kinetic Forge & Stacks"],
+        "summary": "Atomically land the bottom PR of a stack and restack remaining items",
+        "responses": { "200": { "description": "Bottom item landed and restacked" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "409": { "$ref": "#/components/responses/Conflict" } }
+      }
+    },
+    "/api/v1/kinetic/badges": {
+      "get": {
+        "tags": ["Kinetic Forge & Stacks"],
+        "summary": "Fetch live PR, review, and CI status badges for arks sl --live",
+        "responses": { "200": { "description": "Badge list" }, "401": { "$ref": "#/components/responses/Unauthorized" } }
+      }
+    },
+    "/api/v1/kinetic/graph": {
+      "get": {
+        "tags": ["Kinetic Graph UI"],
+        "summary": "Query commit DAG nodes, ChangeUids, and conflict metadata",
+        "responses": { "200": { "description": "Graph snapshot JSON" }, "401": { "$ref": "#/components/responses/Unauthorized" } }
+      }
+    },
+    "/api/v1/kinetic/graph/rebase": {
+      "post": {
+        "tags": ["Kinetic Graph UI"],
+        "summary": "Execute a non-blocking drag-and-drop algebraic rebase",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GraphRebaseRequest" } } } },
+        "responses": { "200": { "description": "Rebase result" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" } }
+      }
+    },
+    "/api/v1/kinetic/graph/undo": {
+      "post": {
+        "tags": ["Kinetic Graph UI"],
+        "summary": "Undo or restore operation journal state via visual timeline scrubber",
+        "requestBody": { "required": false, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GraphUndoRequest" } } } },
+        "responses": { "200": { "description": "Undo applied" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" } }
+      }
+    },
+    "/api/v1/kinetic/evolution/{uid}": {
+      "parameters": [{ "name": "uid", "in": "path", "required": true, "schema": { "type": "string" } }],
+      "get": {
+        "tags": ["Kinetic Graph UI"],
+        "summary": "Retrieve revision evolution history and inter-diff metadata for a ChangeUid",
+        "responses": { "200": { "description": "Evolution timeline" }, "401": { "$ref": "#/components/responses/Unauthorized" } }
+      }
+    },
+    "/api/v1/kinetic/topology": {
+      "get": {
+        "tags": ["Kinetic Graph UI"],
+        "summary": "Inspect live multi-agent workspaces, leases, and swarm topology",
+        "responses": { "200": { "description": "Swarm topology snapshot" }, "401": { "$ref": "#/components/responses/Unauthorized" } }
+      }
+    },
+    "/api/v1/kinetic/tree": {
+      "get": {
+        "tags": ["Kinetic Headless Agent"],
+        "summary": "Read directory tree entries without a local checkout",
+        "parameters": [
+          { "name": "rev", "in": "query", "schema": { "type": "string", "default": "HEAD" } },
+          { "name": "path", "in": "query", "schema": { "type": "string", "default": "" } }
+        ],
+        "responses": { "200": { "description": "Tree entry array" }, "401": { "$ref": "#/components/responses/Unauthorized" } }
+      }
+    },
+    "/api/v1/kinetic/blob": {
+      "get": {
+        "tags": ["Kinetic Headless Agent"],
+        "summary": "Read file blob content without a local checkout",
+        "parameters": [
+          { "name": "rev", "in": "query", "schema": { "type": "string", "default": "HEAD" } },
+          { "name": "path", "in": "query", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Blob content payload" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "404": { "description": "Blob not found" } }
+      }
+    },
+    "/api/v1/kinetic/patch": {
+      "post": {
+        "tags": ["Kinetic Headless Agent"],
+        "summary": "Stage an in-memory file-edit overlay and compute resulting tree OID without updating refs",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HeadlessPatchRequest" } } } },
+        "responses": { "200": { "description": "Computed tree OID" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" } }
+      }
+    },
+    "/api/v1/kinetic/merge-check": {
+      "post": {
+        "tags": ["Kinetic Headless Agent"],
+        "summary": "Run server-side algebraic conflict probe across base, ours, and theirs revisions",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HeadlessMergeCheckRequest" } } } },
+        "responses": { "200": { "description": "Merge check result with conflict paths if any" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" } }
+      }
+    },
+    "/api/v1/kinetic/commit": {
+      "post": {
+        "tags": ["Kinetic Headless Agent"],
+        "summary": "Create a zero-checkout attested commit with provenance and optional atomic auto_rebase",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HeadlessCommitRequest" } } } },
+        "responses": { "200": { "description": "Commit created and landed" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" }, "409": { "$ref": "#/components/responses/Conflict" } }
+      }
+    },
+    "/api/v1/kinetic/attest": {
+      "get": {
+        "tags": ["Kinetic Headless Agent"],
+        "summary": "List SHA-256-chained verification attestations",
+        "parameters": [{ "name": "change_uid", "in": "query", "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Attestation chain" }, "401": { "$ref": "#/components/responses/Unauthorized" } }
+      },
+      "post": {
+        "tags": ["Kinetic Headless Agent"],
+        "summary": "Append an immutable SHA-256-chained verification attestation",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HeadlessAttestRequest" } } } },
+        "responses": { "201": { "description": "Attestation recorded" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" } }
+      }
+    },
+    "/api/v1/kinetic/stack": {
+      "post": {
+        "tags": ["Kinetic Headless Agent"],
+        "summary": "Submit a Stacked PR directly from headless cloud agent commits",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StackSubmitRequest" } } } },
+        "responses": { "200": { "description": "Stack submitted" }, "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" } }
+      }
+    }
+  }
+}

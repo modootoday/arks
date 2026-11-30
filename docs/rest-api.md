@@ -19,6 +19,8 @@ sections:
 - **Native ops endpoints** (`/api/v1/leases`, Git LFS, `/healthz`, and `/metrics`).
 - **21 Kinetic Mode endpoints** (`/api/v1/kinetic/*` or `/api/v1/repos/{owner}/{repo}/kinetic/*`) for atomic `push --onto`, Commit Fabric, Stacked PRs, Graph UI actions, and headless agent commits.
 
+Machine-readable schema: [OpenAPI 3.1 specification (`/assets/data/openapi.json`)](../assets/data/openapi.json).
+
 ## Authentication
 
 Pass a Personal Access Token (PAT) via `Authorization: Bearer <token>` or HTTP Basic auth, or invoke through the built-in `arks api` client:

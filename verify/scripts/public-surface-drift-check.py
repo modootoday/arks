@@ -193,8 +193,12 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
         if "install.sh" not in read_text(landing_path):
             warnings.append("docs/_layouts/landing.html Quickstart modal does not reference scripts/install.sh")
 
-    # 10. Guard all human-facing docs against internal Specfold gate jargon
-    gate_jargon_re = re.compile(r"\b(?:B[1-9]\+?|G[0-4]?[0-9]|M[0-2]?[0-9]|IW-[A-Z0-9-]+|PF5|FS_final|FS[0-9])\b")
+    # 10. Guard all human-facing docs against internal Specfold gate & process jargon
+    gate_jargon_re = re.compile(
+        r"\b(?:B[1-9]\+?|G[0-4]?[0-9]|M[0-2]?[0-9]|IW-[A-Z0-9-]+|PF5|FS_final|FS[0-9]|"
+        r"SoTs?|Specfold|Claimed|Parity-candidate|CEV|DoD|J-DIFF-01|J-LOCAL-01|J-SUBMODULE-01)\b"
+    )
+    jargon_ignore = {"M1", "M2", "M3", "M4", "B1", "B2"}
     guarded_human_docs = (
         "index.md",
         "overview.md",
@@ -235,19 +239,21 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
         if not p.exists():
             continue
         prose = re.sub(r"https?://[^\s)]+", "", read_text(p))
-        hits = sorted(set(gate_jargon_re.findall(prose)))
+        prose = re.sub(r"```.*?```", "", prose, flags=re.S)
+        hits = sorted({m for m in gate_jargon_re.findall(prose) if m not in jargon_ignore})
         if hits:
-            warnings.append(f"Internal gate jargon in human doc docs/{name}: {', '.join(hits)}")
+            warnings.append(f"Internal Specfold jargon in human doc docs/{name}: {', '.join(hits)}")
 
     for root_doc in ("README.md", "CONTRIBUTING.md", "SECURITY.md"):
         rp = ROOT / root_doc
         if not rp.exists():
             continue
         prose = re.sub(r"https?://[^\s)]+", "", read_text(rp))
+        prose = re.sub(r"```.*?```", "", prose, flags=re.S)
         prose = re.sub(r"\(\.spec/[^)]+\)", "", prose)
-        hits = sorted(set(gate_jargon_re.findall(prose)))
+        hits = sorted({m for m in gate_jargon_re.findall(prose) if m not in jargon_ignore})
         if hits:
-            warnings.append(f"Internal gate jargon in {root_doc}: {', '.join(hits)}")
+            warnings.append(f"Internal Specfold jargon in {root_doc}: {', '.join(hits)}")
 
     # 11. Check workspace version alignment in SECURITY.md and docs/release.md
     if ws_version != "unknown":
@@ -271,6 +277,65 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
                 broken_repo_links += 1
                 errors.append(f"Broken repo-internal GitHub link in {rel_md}: {target_rel}")
     stats["broken_repo_links"] = broken_repo_links
+
+    # 13. Guard against twins: source with YAML front matter (causes 404s on llms.txt)
+    if re.search(r"^\s*twins:\s*source\s*$", cfg, re.MULTILINE):
+        has_fm = any(read_text(DOCS / name).startswith("---\n") for name in doc_pages)
+        if has_fm:
+            errors.append(
+                "docs/_config.yml sets 'twins: source' while docs/*.md pages contain YAML front matter "
+                "(use 'twins: true' with modootoday-stubs to prevent 404s in llms.txt)"
+            )
+
+    # 14. Ensure error/redirect pages opt out of /search.json (search: false)
+    for name in doc_pages:
+        txt = read_text(DOCS / name)
+        if not txt.startswith("---\n"):
+            continue
+        fm_end = txt.find("\n---\n", 4)
+        fm = txt[4:fm_end] if fm_end != -1 else ""
+        is_redirect = bool(re.search(r"^\s*layout:\s*(?:redirect|error)\s*$", fm, re.MULTILINE))
+        if name == "404.md" or is_redirect:
+            if not re.search(r"^\s*search:\s*false\s*$", fm, re.MULTILINE):
+                errors.append(f"Utility page docs/{name} must declare 'search: false' in front matter")
+
+    # 15. Validate OpenAPI 3.1 spec structure when present
+    openapi_path = DOCS / "assets" / "data" / "openapi.json"
+    if openapi_path.exists():
+        try:
+            spec = json.loads(read_text(openapi_path))
+            ver = str(spec.get("openapi", ""))
+            if not ver.startswith("3.1"):
+                errors.append(f"docs/assets/data/openapi.json must declare OpenAPI 3.1.x (got {ver!r})")
+            if not isinstance(spec.get("info"), dict) or not spec["info"].get("title"):
+                errors.append("docs/assets/data/openapi.json missing required info.title")
+            if not isinstance(spec.get("paths"), dict) or len(spec["paths"]) == 0:
+                errors.append("docs/assets/data/openapi.json missing non-empty paths object")
+        except json.JSONDecodeError as exc:
+            errors.append(f"Invalid JSON in docs/assets/data/openapi.json: {exc}")
+
+    # 16. Warn on oversized visible table cells (>260 visible chars) in human docs
+    for md_path in [ROOT / "README.md", *(DOCS / n for n in guarded_human_docs if (DOCS / n).exists())]:
+        if not md_path.exists():
+            continue
+        rel_md = md_path.relative_to(ROOT).as_posix()
+        in_code = False
+        for lineno, line in enumerate(read_text(md_path).splitlines(), 1):
+            if line.strip().startswith("```"):
+                in_code = not in_code
+                continue
+            if in_code or not (line.strip().startswith("|") and line.strip().endswith("|")):
+                continue
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if all(re.fullmatch(r"[:\-\s]+", c) for c in cells if c):
+                continue
+            for cell in cells:
+                vis = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", cell)
+                vis = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", vis)
+                vis = re.sub(r"`([^`]+)`", r"\1", vis)
+                vis = re.sub(r"[*_~]", "", vis).strip()
+                if len(vis) > 260:
+                    warnings.append(f"Oversized table cell ({len(vis)} visible chars > 260) in {rel_md}:{lineno}")
 
     return errors, warnings, stats
 
