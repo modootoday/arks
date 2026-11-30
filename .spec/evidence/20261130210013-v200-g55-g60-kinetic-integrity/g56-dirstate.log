@@ -1,0 +1,12 @@
+   Compiling arks-kinetic v1.3.0 (/work/crates/arks-kinetic)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.57s
+     Running tests/g56_dirstate_racy_git_and_special_entries.rs (/tmp/arks-g60-target/debug/deps/g56_dirstate_racy_git_and_special_entries-25ac181bd3d23b4d)
+
+running 4 tests
+test g56_racy_git_same_tick_same_length_rewrite_always_detected ... ok
+test g56_dirstate_and_snapshot_working_copy_parity ... ok
+test g56_special_entries_symlinks_gitlinks_exec_and_type_transitions ... ok
+test g56_seeded_1000_random_mutations_incremental_vs_full_oracle ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.11s
+

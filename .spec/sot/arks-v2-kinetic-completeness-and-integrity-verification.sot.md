@@ -3,7 +3,7 @@ id: sot:root/arks-v2-kinetic-completeness-and-integrity-verification
 title: arks v2.0 Kinetic Engine Completeness and Integrity R&D Verification SoT (G55-G60)
 status: active
 created: 2026-11-30T14:30:00Z
-updated: 2026-11-30T14:30:00Z
+updated: 2026-11-30T21:10:00Z
 tags: [sot, v2, kinetic, rd, integrity, completeness, crash-consistency, racy-git, algebraic-laws, differential-oracle, vfs, state-machine, clean-room]
 verify: manual
 rel:
@@ -38,10 +38,10 @@ rel:
 
 # `arks v2.0` Kinetic Engine Completeness & Integrity R&D Verification (`G55–G60`)
 
-Version **0.1.0** (SoT document revision — **not** a Cargo or product release tag).
+Version **0.2.0** (SoT document revision — **not** a Cargo or product release tag).
 
-**Program status (normative): ONGOING R&D ON `v2.0` — NOT A RELEASE CANDIDATE.**
-Per owner directive, `v2.0` is an active research-and-development line. Passing feature integration and cross-mode interop gates (`G40–G54` in [[sot:root/arks-v2-nextgen-kinetic-architecture]]) establishes functional compatibility, **not** exhaustive engine completeness or adversarial storage/algebraic integrity. `v2.0` MUST NOT be promoted to `main`, bumped to `2.0.0`, tagged, or published to external registries until every completeness and integrity gate **`G55–G60`** defined below passes in Docker clean-room and is explicitly signed off by the owner (Level A2).
+**Program status (normative): `G55–G60` CLEAN-ROOM VERIFIED ON `v2.0` R&D BRANCH — NOT SCHEDULED FOR RELEASE (LEVEL A2 OWNER-ONLY).**
+Per owner directive, `v2.0` is an active research-and-development line. All six completeness and integrity gates **`G55–G60`** now pass inside Docker clean-room (`arks-verify-m1:0.1.0` `git version 2.39.5` + cgroup-isolated `arks-stress:latest` `--memory=1g --cpus=2`) per receipt `.spec/evidence/20261130210013-v200-g55-g60-kinetic-integrity/receipt.json` (`190/190` clean-room tests PASS, `0` `v1.x` regressions, `0/140` live OSV CVEs, `0` `G40` IP violations; live `/dev/fuse` kernel mounts remain honestly host-gated `dev_fuse_kernel_mount_available: false` inside unprivileged containers). Per §8 below, passing `G55–G60` certifies engine completeness and integrity but does **not** authorize promoting `v2.0` to `main`, bumping `Cargo.toml` (`1.3.0` frozen), tagging, or publishing to external registries without explicit Level A2 owner sign-off.
 
 All existing `v1.x` and `v2.0` invariants remain strictly binding: single binary `arks`, `Apache-2.0 OR MIT` clean-room IP (zero GPL, zero `gix`, zero CELIR, zero `jj`/`sapling` source contamination), zero product `git`/`gh`/Python/Node subprocess spawns, `#![forbid(unsafe_code)]` everywhere except minimal `// SAFETY:`-proven OS FFI inside `crates/arks-vfs`, and 100% pure `.git` compatibility (`git fsck --full --strict`).
 
@@ -189,16 +189,16 @@ The Kinetic engine (`arks-kinetic`, `arks-revset`, `arks-vfs`, and CLI/server in
 2. **Authoritative Docker clean-room execution (`verify/scripts/run-v200-g55-g60-kinetic-integrity.sh`):**
    - Runs `G55–G60` inside `arks-verify-m1:0.1.0` (`git version 2.39.5`) plus cgroup-isolated scale/chaos checks in `arks-stress:latest`, writing immutable receipts to `.spec/evidence/<ts>-v200-g55-g60-kinetic-integrity/{receipt.json,report.md,...}`.
 
-### 7.2 Gate ledger (initial R&D baseline — updated only after clean-room receipts land)
+### 7.2 Gate ledger (authoritative Docker clean-room receipts on `v2.0`)
 
 | Gate | Scope | Clean-Room Status | Receipt |
 |---|---|---|---|
-| **G55** | Storage durability, crash-consistency & pin/epoch-safe `K-Journal` GC | Pending (Wave 1) | — |
-| **G56** | `DirstateV2` racy-git elimination, full stat identity & special entries | Pending (Wave 2) | — |
-| **G57** | `K-Merge` algebraic completeness, rename/copy detection & 10k property fuzz | Pending (Wave 3) | — |
-| **G58** | `K-DAG` & `arks-revset` differential equivalence, 0-FN Bloom & 100k scale | Pending (Wave 4) | — |
-| **G59** | `arks-vfs` complete POSIX FUSE v7 protocol & dynamic OS watchers | Pending (Wave 5) | — |
-| **G60** | Long-horizon mixed `Git <-> Kinetic <-> Notes <-> Serve` state-machine chaos + clean-room certification | Pending (Wave 6) | — |
+| **G55** | Storage durability, crash-consistency & pin/epoch-safe `K-Journal` GC | **PASS** (`90/90` tests + `arks-stress` 1 GiB cgroup) | `.spec/evidence/20261130210013-v200-g55-g60-kinetic-integrity/receipt.json` |
+| **G56** | `DirstateV2` racy-git elimination, full stat identity & special entries | **PASS** (`4/4` suites, 1,050-mutation oracle) | `.spec/evidence/20261130210013-v200-g55-g60-kinetic-integrity/receipt.json` |
+| **G57** | `K-Merge` algebraic completeness, rename/copy detection & 10k property fuzz | **PASS** (`5/5` suites, 10k seeds + 30-case `git 2.39.5` `merge-tree` oracle) | `.spec/evidence/20261130210013-v200-g55-g60-kinetic-integrity/receipt.json` |
+| **G58** | `K-DAG` & `arks-revset` differential equivalence, 0-FN Bloom & 100k scale | **PASS** (`32/32` suites, 5k revset + 1k fileset + 100k K-DAG 191ms under 1 GiB cgroup) | `.spec/evidence/20261130210013-v200-g55-g60-kinetic-integrity/receipt.json` |
+| **G59** | `arks-vfs` complete POSIX FUSE v7 protocol & dynamic OS watchers | **PASS** (`13/13` suites + `--features vfs`; live `/dev/fuse` mount honestly host-gated `false` in container) | `.spec/evidence/20261130210013-v200-g55-g60-kinetic-integrity/receipt.json` |
+| **G60** | Long-horizon mixed `Git <-> Kinetic <-> Notes <-> Serve` state-machine chaos + clean-room certification | **PASS** (`2/2` chaos suites + `44/44` non-regression + `0/140` OSV CVEs + `0` `G40` IP violations + `arks-stress` 1 GiB cgroup) | `.spec/evidence/20261130210013-v200-g55-g60-kinetic-integrity/receipt.json` |
 
 ---
 
