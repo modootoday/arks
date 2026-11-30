@@ -2,7 +2,7 @@
 //! `Security`, `Insights`, `Settings`) surfacing live repository state cleanly.
 
 use super::diff::render_diff_between_commits;
-use super::merge::{MergeError, MergeStrategy, delete_branch, execute_pr_merge, is_ancestor};
+use super::merge::{MergeError, MergeStrategy, delete_branch_as, execute_pr_merge_as, is_ancestor};
 use super::store::{ForgeStore, parse_form_urlencoded, parse_labels_csv};
 use super::{
     ActiveTab, RepoContext, collect_recent_commits, format_timestamp, html_escape,
@@ -681,6 +681,9 @@ pub fn handle_pr_merge(
     req: &HttpRequest,
 ) -> HttpResponse {
     let store = ForgeStore::load_shared(repo.common_dir());
+    if store.corrupt {
+        return super::auth_api::corrupt_store_response();
+    }
     if store
         .pull_requests
         .iter()
@@ -694,7 +697,17 @@ pub fn handle_pr_merge(
             "<div class=\"card\"><div class=\"card-body\">Draft pull requests cannot be merged until marked ready for review.</div></div>",
         );
     }
-    let required = super::forge_extras::required_reviews_for_branch(&store, &ctx.default_branch);
+    let base_branch = store
+        .pull_requests
+        .iter()
+        .find(|p| p.head_branch == branch && p.state == "open")
+        .or_else(|| store.pull_requests.iter().find(|p| p.head_branch == branch))
+        .map(|p| p.base_branch.trim())
+        .filter(|b| !b.is_empty())
+        .unwrap_or(ctx.default_branch.as_str())
+        .to_string();
+
+    let required = super::forge_extras::required_reviews_for_branch(&store, &base_branch);
     let (approved, changes_requested) = super::forge_extras::pr_approval_summary(&store, branch);
     if required > 0 && ((approved as u32) < required || changes_requested > 0) {
         return render_page(
@@ -705,13 +718,38 @@ pub fn handle_pr_merge(
             &format!(
                 "<div class=\"card\"><div class=\"card-header\"><strong>Merge Blocked by Branch Protection</strong></div>\
                  <div class=\"card-body\">Target branch <code>{}</code> requires at least <strong>{}</strong> approval(s) with 0 changes requested (current: {} approved, {} changes requested).</div></div>",
-                html_escape(&ctx.default_branch),
+                html_escape(&base_branch),
                 required,
                 approved,
                 changes_requested,
             ),
         );
     }
+
+    if super::forge_extras::is_attestation_required_for_branch(&store, &base_branch) {
+        let head_ref = format!("refs/heads/{branch}");
+        let head_ok = repo
+            .refs()
+            .resolve(&head_ref)
+            .ok()
+            .is_some_and(|oid| crate::ref_gate::has_valid_passing_attestation(repo, &oid));
+        if !head_ok {
+            return render_page(
+                412,
+                ctx,
+                ActiveTab::Pulls,
+                "Attestation required",
+                &format!(
+                    "<div class=\"card\"><div class=\"card-header\"><strong>Merge Blocked: Attestation Required</strong></div>\
+                     <div class=\"card-body\">Target branch <code>{}</code> requires a valid passing attestation bound to the head commit tree.</div></div>",
+                    html_escape(&base_branch),
+                ),
+            );
+        }
+    }
+
+    let pusher = super::auth_api::pusher_from_http(&store, req);
+    drop(store);
 
     let form = parse_form_urlencoded(&req.body);
     let strategy = form
@@ -720,15 +758,36 @@ pub fn handle_pr_merge(
         .unwrap_or(MergeStrategy::FastForward);
     let custom_message = form.get("message").map(String::as_str);
 
-    match execute_pr_merge(repo, &ctx.default_branch, branch, strategy, custom_message) {
+    match execute_pr_merge_as(
+        repo,
+        &base_branch,
+        branch,
+        strategy,
+        custom_message,
+        &pusher,
+    ) {
         Ok(_) => {
+            let _ = ForgeStore::update(repo.common_dir(), |st| {
+                for pr in &mut st.pull_requests {
+                    if pr.head_branch == branch && pr.state == "open" {
+                        pr.state = "merged".into();
+                    }
+                }
+                for stack in &mut st.stacks {
+                    for item in &mut stack.items {
+                        if item.branch == branch && item.state == "open" {
+                            item.state = "merged".into();
+                        }
+                    }
+                }
+            });
             super::forge_extras::dispatch_webhook_event(
                 repo.common_dir(),
                 "pull_request",
                 &format!(
                     "{{\"event\":\"pull_request\",\"action\":\"merged\",\"branch\":\"{}\",\"base\":\"{}\"}}",
                     branch.replace('"', ""),
-                    ctx.default_branch.replace('"', ""),
+                    base_branch.replace('"', ""),
                 ),
             );
             redirect_see_other(&format!("/pulls/{branch}"))
@@ -738,6 +797,26 @@ pub fn handle_pr_merge(
             ctx,
             ActiveTab::Pulls,
             "Not found",
+            &format!(
+                "<div class=\"card\"><div class=\"card-body\">{}</div></div>",
+                html_escape(&msg)
+            ),
+        ),
+        Err(MergeError::Forbidden(msg)) => render_page(
+            403,
+            ctx,
+            ActiveTab::Pulls,
+            "Merge forbidden",
+            &format!(
+                "<div class=\"card\"><div class=\"card-body\">{}</div></div>",
+                html_escape(&msg)
+            ),
+        ),
+        Err(MergeError::PreconditionFailed(msg)) => render_page(
+            412,
+            ctx,
+            ActiveTab::Pulls,
+            "Attestation required",
             &format!(
                 "<div class=\"card\"><div class=\"card-body\">{}</div></div>",
                 html_escape(&msg)
@@ -755,7 +834,7 @@ pub fn handle_pr_merge(
                 .iter()
                 .map(|p| format!("<li><code>{}</code></li>", html_escape(p)))
                 .collect::<String>();
-            let base_esc = html_escape(&ctx.default_branch);
+            let base_esc = html_escape(&base_branch);
             let br_esc = html_escape(branch);
             render_page(
                 409,
@@ -784,11 +863,12 @@ pub fn handle_pr_merge(
     }
 }
 
-/// Handle `POST /pulls/<branch>/delete-branch` deleting a non-default, unprotected feature branch.
-pub fn handle_pr_delete_branch(
+/// Handle `POST /pulls/<branch>/delete-branch` with authenticated request identity.
+pub fn handle_pr_delete_branch_with_req(
     repo: &mut Repository,
     ctx: &RepoContext,
     branch: &str,
+    req: Option<&HttpRequest>,
 ) -> HttpResponse {
     if super::forge_extras::is_branch_delete_protected(repo, branch) {
         return render_page(
@@ -799,13 +879,40 @@ pub fn handle_pr_delete_branch(
             "<div class=\"card\"><div class=\"card-body\">Branch deletion refused by Branch Protection Rule.</div></div>",
         );
     }
-    match delete_branch(repo, &ctx.default_branch, branch) {
+    let pusher = match req {
+        Some(r) => {
+            let store = ForgeStore::load_shared(repo.common_dir());
+            super::auth_api::pusher_from_http(&store, r)
+        }
+        None => crate::push_policy::Pusher::local(),
+    };
+    match delete_branch_as(repo, &ctx.default_branch, branch, &pusher) {
         Ok(()) => redirect_see_other("/pulls"),
         Err(MergeError::NotFound(msg)) => render_page(
             404,
             ctx,
             ActiveTab::Pulls,
             "Not found",
+            &format!(
+                "<div class=\"card\"><div class=\"card-body\">{}</div></div>",
+                html_escape(&msg)
+            ),
+        ),
+        Err(MergeError::Forbidden(msg)) => render_page(
+            403,
+            ctx,
+            ActiveTab::Pulls,
+            "Branch deletion forbidden",
+            &format!(
+                "<div class=\"card\"><div class=\"card-body\">{}</div></div>",
+                html_escape(&msg)
+            ),
+        ),
+        Err(MergeError::PreconditionFailed(msg)) => render_page(
+            412,
+            ctx,
+            ActiveTab::Pulls,
+            "Precondition failed",
             &format!(
                 "<div class=\"card\"><div class=\"card-body\">{}</div></div>",
                 html_escape(&msg)
@@ -829,6 +936,16 @@ pub fn handle_pr_delete_branch(
             "<div class=\"card\"><div class=\"card-body\">Cannot delete branch.</div></div>",
         ),
     }
+}
+
+/// Handle `POST /pulls/<branch>/delete-branch` deleting a non-default, unprotected feature branch.
+#[allow(dead_code)]
+pub fn handle_pr_delete_branch(
+    repo: &mut Repository,
+    ctx: &RepoContext,
+    branch: &str,
+) -> HttpResponse {
+    handle_pr_delete_branch_with_req(repo, ctx, branch, None)
 }
 
 /// Render `/security` showing real commit signature coverage and repository transport posture.

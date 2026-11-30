@@ -26,17 +26,26 @@ use crate::push_policy::Pusher;
 use crate::serve::ListenRebindSlot;
 use crate::ssh_openssh_chacha::OpenSshChaCha;
 use crate::stdio::{receive_pack_stream_as, upload_pack_stream};
+use crate::web_ui::store::ForgeStore;
 use arks_repo::Repository;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::io::{Cursor, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use x25519_dalek::{PublicKey, StaticSecret};
+
+/// RFC 4254 advertised local receive window (2 MiB).
+const SSH_LOCAL_INITIAL_WINDOW: u32 = 2 * 1024 * 1024;
+/// Replenish local receive window via `SSH_MSG_CHANNEL_WINDOW_ADJUST` once consumed >= 512 KiB.
+const SSH_LOCAL_WINDOW_REFILL_THRESHOLD: u32 = 512 * 1024;
+/// RFC 4254 advertised maximum packet size.
+const SSH_LOCAL_MAX_PACKET: u32 = 32_768;
 
 /// Stop flag + join handle of a background listener thread.
 type ListenerThread = thread::JoinHandle<Result<(), ServerError>>;
@@ -474,49 +483,104 @@ fn curve25519_ecdh_selfcheck() -> Result<String, String> {
     ))
 }
 
-/// Load ssh-ed25519 verifying keys from an OpenSSH `authorized_keys` file (Partial).
-fn load_authorized_ed25519_keys(authorized_keys: &Path) -> Vec<(VerifyingKey, Vec<u8>)> {
+/// One authorized `ssh-ed25519` key entry parsed from `authorized_keys`.
+struct AuthorizedEd25519Key {
+    verifying: VerifyingKey,
+    blob: Vec<u8>,
+    /// Username extracted from an immediately preceding `# <user> (<title>)` comment line, if any.
+    comment_user: Option<String>,
+}
+
+/// Authenticated SSH identity captured from `SSH_MSG_USERAUTH_REQUEST` + verified Ed25519 key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SshAuthIdentity {
+    /// Raw username sent in `SSH_MSG_USERAUTH_REQUEST`.
+    request_user: String,
+    /// Username extracted from `# <user> (<title>)` in `authorized_keys`, if present.
+    key_comment_user: Option<String>,
+    /// Verified SSH wire public key blob (`string "ssh-ed25519" || string pub32`).
+    public_blob: Vec<u8>,
+}
+
+/// Extract `<user>` from a `sync_authorized_keys` comment line of the form `# <user> (<title>)`.
+fn parse_authorized_keys_comment_user(comment_line: &str) -> Option<String> {
+    let rest = comment_line.trim().strip_prefix('#')?.trim();
+    let (user_part, title_part) = rest.split_once('(')?;
+    if !title_part.ends_with(')') {
+        return None;
+    }
+    let user = user_part.trim();
+    if user.is_empty()
+        || user.len() > 80
+        || user.starts_with('.')
+        || !user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    Some(user.to_string())
+}
+
+/// Parse one OpenSSH `ssh-ed25519` public key line into `(VerifyingKey, wire_blob)`.
+fn parse_authorized_ed25519_line(line: &str) -> Option<(VerifyingKey, Vec<u8>)> {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let (alg, b64) = if parts[0].starts_with("ssh-") || parts[0].starts_with("ecdsa-") {
+        (parts[0], parts[1])
+    } else if parts.len() >= 3 && (parts[1].starts_with("ssh-") || parts[1].starts_with("ecdsa-")) {
+        (parts[1], parts[2])
+    } else {
+        return None;
+    };
+    if alg != "ssh-ed25519" {
+        return None;
+    }
+    let blob = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).ok()?;
+    let vk = parse_ssh_ed25519_verifying(&blob)?;
+    Some((vk, blob))
+}
+
+/// Load ssh-ed25519 verifying keys from an OpenSSH `authorized_keys` file, capturing
+/// optional `# <user> (<title>)` comment ownership annotations (`SEC-02`).
+fn load_authorized_ed25519_keys(authorized_keys: &Path) -> Vec<AuthorizedEd25519Key> {
     let mut out = Vec::new();
     let Ok(raw) = std::fs::read_to_string(authorized_keys) else {
         return out;
     };
+    let mut pending_comment_user: Option<String> = None;
     for line in raw.lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
+            pending_comment_user = None;
             continue;
         }
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 2 {
+        if line.starts_with('#') {
+            pending_comment_user = parse_authorized_keys_comment_user(line);
             continue;
         }
-        let (alg, b64) = if parts[0].starts_with("ssh-") || parts[0].starts_with("ecdsa-") {
-            (parts[0], parts[1])
-        } else if parts.len() >= 3
-            && (parts[1].starts_with("ssh-") || parts[1].starts_with("ecdsa-"))
-        {
-            (parts[1], parts[2])
-        } else {
-            continue;
-        };
-        if alg != "ssh-ed25519" {
-            continue;
-        }
-        if let Ok(blob) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64) {
-            if let Some(vk) = parse_ssh_ed25519_verifying(&blob) {
-                out.push((vk, blob));
-            }
+        let comment_user = pending_comment_user.take();
+        if let Some((verifying, blob)) = parse_authorized_ed25519_line(line) {
+            out.push(AuthorizedEd25519Key {
+                verifying,
+                blob,
+                comment_user,
+            });
         }
     }
     out
 }
 
-/// Verify an ed25519 publickey signature against authorized_keys (Partial wire/offline).
+/// Verify an ed25519 publickey signature against `authorized_keys`.
+/// Returns `Ok(comment_user)` when authorized and signature verifies.
 fn verify_publickey_against_authorized(
     authorized_keys: &Path,
     public_blob: &[u8],
     challenge: &[u8],
     signature_blob: &[u8],
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let keys = load_authorized_ed25519_keys(authorized_keys);
     if keys.is_empty() {
         return Err("authorized_keys has no ssh-ed25519 lines".into());
@@ -524,12 +588,11 @@ fn verify_publickey_against_authorized(
     let Some(vk) = parse_ssh_ed25519_verifying(public_blob) else {
         return Err("public blob not ssh-ed25519".into());
     };
-    let authorized = keys
-        .iter()
-        .any(|(k, blob)| k.as_bytes() == vk.as_bytes() || blob.as_slice() == public_blob);
-    if !authorized {
+    let Some(matched) = keys.iter().find(|entry| {
+        entry.verifying.as_bytes() == vk.as_bytes() || entry.blob.as_slice() == public_blob
+    }) else {
         return Err("public key not in authorized_keys".into());
-    }
+    };
     let mut off = 0usize;
     let alg = read_ssh_bytes(signature_blob, &mut off).ok_or("sig alg")?;
     if alg.as_slice() != b"ssh-ed25519" {
@@ -543,7 +606,124 @@ fn verify_publickey_against_authorized(
     arr.copy_from_slice(&sig_bytes);
     let sig = Signature::from_bytes(&arr);
     vk.verify(challenge, &sig)
-        .map_err(|e| format!("ed25519 verify fail: {e}"))
+        .map_err(|e| format!("ed25519 verify fail: {e}"))?;
+    Ok(matched.comment_user.clone())
+}
+
+/// Resolve the effective authenticated username for an SSH session against `ForgeStore` (`SEC-02`).
+///
+/// Trust precedence prevents login-name spoofing:
+/// 1. Cryptographic match of the verified Ed25519 key against `store.users[*].ssh_keys`.
+/// 2. Key-matched `# <user> (<title>)` annotation from `authorized_keys` (cross-checked against
+///    `store.users` when users are configured).
+/// 3. `SSH_MSG_USERAUTH_REQUEST` username ONLY in single-user mode (`store.users.is_empty()`);
+///    when `ForgeStore` users exist, never fall back to an untrusted `request_user` even for
+///    keyless accounts.
+fn resolve_ssh_identity(store: &ForgeStore, auth: &SshAuthIdentity) -> Option<String> {
+    if store.corrupt {
+        return None;
+    }
+    let presented_vk = parse_ssh_ed25519_verifying(&auth.public_blob);
+
+    // 1. Direct cryptographic key match inside ForgeStore user records.
+    if let Some(ref vk) = presented_vk {
+        for acct in &store.users {
+            for rec in &acct.ssh_keys {
+                if let Some((stored_vk, stored_blob)) =
+                    parse_authorized_ed25519_line(rec.public_key.trim())
+                {
+                    if stored_vk.as_bytes() == vk.as_bytes()
+                        || stored_blob.as_slice() == auth.public_blob.as_slice()
+                    {
+                        return Some(acct.username.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. `# <user> (<title>)` ownership annotation from `authorized_keys`.
+    if let Some(ref comment_user) = auth.key_comment_user {
+        let cu = comment_user.trim();
+        if !cu.is_empty() {
+            if store.users.is_empty() {
+                return Some(cu.to_string());
+            }
+            if let Some(acct) = store.users.iter().find(|u| u.username == cu) {
+                return Some(acct.username.clone());
+            }
+            // Key explicitly belongs to an unknown user; never fall back to request_user.
+            return None;
+        }
+    }
+
+    // 3. Fallback to SSH `USERAUTH_REQUEST` username ONLY in single-user mode
+    // (`store.users.is_empty()`). When `ForgeStore` accounts exist, fail closed
+    // so an unannotated key cannot impersonate keyless accounts via `request_user`.
+    if !store.users.is_empty() {
+        return None;
+    }
+    let req_user = auth.request_user.trim();
+    if req_user.is_empty() {
+        return None;
+    }
+    Some(req_user.to_string())
+}
+
+/// Enforce `ForgeStore` repository RBAC on SSH `git-upload-pack` / `git-receive-pack` (`SEC-02`).
+///
+/// Mirrors `web_ui::auth_api`:
+/// - Corrupted `ForgeStore` always fails closed for both reads and writes.
+/// - Archived repositories always reject writes (`git-receive-pack`).
+/// - Single-user mode (`store.users.is_empty()`) stays open.
+/// - Public repositories allow reads (`git-upload-pack`) for any authenticated SSH key.
+/// - Private repository reads require an `admin`, `maintainer`, or explicit `store.collaborators`
+///   account; writes always require an `admin` or `maintainer` (matching HTTP parity).
+fn check_ssh_repo_rbac(
+    store: &ForgeStore,
+    effective_user: Option<&str>,
+    is_write: bool,
+) -> Result<(), String> {
+    if store.corrupt {
+        return Err("forge store is corrupted (fail-closed)".into());
+    }
+    if is_write && store.archived {
+        return Err("repository is archived (read-only)".into());
+    }
+    if store.users.is_empty() {
+        return Ok(());
+    }
+    let is_private = store.visibility == "private";
+    if !is_write && !is_private {
+        return Ok(());
+    }
+    let Some(username) = effective_user else {
+        return Err(if is_write {
+            "permission denied: SSH key is not bound to a repository write account".into()
+        } else {
+            "permission denied: private repository requires an authorized SSH user".into()
+        });
+    };
+    let Some(acct) = store.users.iter().find(|u| u.username == username) else {
+        return Err(format!(
+            "permission denied: SSH user '{username}' is not registered"
+        ));
+    };
+    let is_collaborator = store.collaborators.iter().any(|c| c == username);
+    let is_privileged = acct.role == "admin" || acct.role == "maintainer";
+    if is_privileged || (!is_write && is_collaborator) {
+        Ok(())
+    } else if is_write {
+        Err(format!(
+            "permission denied: role '{}' cannot push to this repository",
+            acct.role
+        ))
+    } else {
+        Err(format!(
+            "permission denied: role '{}' cannot read private repository",
+            acct.role
+        ))
+    }
 }
 
 /// Offline publickey verify Partial: parse authorized_keys + ed25519 verify path.
@@ -571,9 +751,7 @@ fn publickey_verify_scaffold(authorized_keys: &Path, host: Option<&HostEd25519>)
             &challenge,
             &sig_blob,
         ) {
-            Ok(()) => {
-                notes.push("auth_authorized_keys_verify=ok (host key listed; Partial)".into())
-            }
+            Ok(_) => notes.push("auth_authorized_keys_verify=ok (host key listed; Partial)".into()),
             Err(e) => notes.push(format!("auth_authorized_keys_verify=skip ({e})")),
         }
     } else {
@@ -599,6 +777,9 @@ fn parse_ssh_ed25519_verifying(blob: &[u8]) -> Option<VerifyingKey> {
 
 /// Parse `git-upload-pack '|git-receive-pack` from an SSH `exec` command string (Partial).
 fn parse_git_exec_service(cmd: &str) -> Option<&'static str> {
+    if cmd.contains('\0') {
+        return None;
+    }
     let c = cmd.trim().trim_matches('\'').trim_matches('"');
     let first = c.split_whitespace().next().unwrap_or("");
     let base = first.rsplit('/').next().unwrap_or(first);
@@ -609,32 +790,109 @@ fn parse_git_exec_service(cmd: &str) -> Option<&'static str> {
     }
 }
 
-/// Resolve a single repository or multi-repo child under `base_path` from an SSH `exec` command.
-fn open_ssh_repo(base_path: &Path, exec_cmd: &str) -> Result<Repository, String> {
-    if let Ok(repo) =
-        Repository::open(base_path).or_else(|_| Repository::open(base_path.join(".git")))
-    {
-        return Ok(repo);
+fn extract_ssh_exec_path_arg(exec_cmd: &str) -> Result<String, String> {
+    if exec_cmd.contains('\0') {
+        return Err("invalid ssh exec command: NUL byte rejected".into());
     }
-    // Multi-repo root mode: extract target repo argument from `git-upload-pack '/demo.git'`.
-    let arg = exec_cmd
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("")
-        .trim_matches('\'')
-        .trim_matches('"')
-        .trim_start_matches('/');
-    let clean = arg.trim_end_matches(".git");
-    if clean.is_empty() || clean.contains("..") || clean.contains('\\') || clean.starts_with('.') {
+    let trimmed = exec_cmd.trim();
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let _svc = parts.next().unwrap_or("");
+    let raw = parts.next().unwrap_or("").trim();
+    let unquoted = if (raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2)
+        || (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2)
+    {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    if unquoted.contains('\0') {
+        return Err("invalid multi-repo ssh path: NUL byte rejected".into());
+    }
+    Ok(unquoted.to_string())
+}
+
+/// Resolve a single repository or multi-repo child under `base_path` from an SSH `exec` command.
+///
+/// Multi-repo roots (`INT-S04`) accept `<root>/<repo>.git`, `<root>/<repo>`, or
+/// `<root>/<repo>/.git`, strictly rejecting `..`, NUL, backslashes, hidden segments,
+/// and canonical path escapes (including symlinks outside `base_path`).
+fn open_ssh_repo(base_path: &Path, exec_cmd: &str) -> Result<Repository, String> {
+    if exec_cmd.contains('\0') {
+        return Err("invalid ssh exec command: NUL byte rejected".into());
+    }
+    // Single-repo mode: `base_path` (or `base_path/.git`) is itself a repository.
+    if base_path.join("HEAD").is_file() {
+        return Repository::open(base_path)
+            .map_err(|e| format!("open repo {}: {e}", base_path.display()));
+    }
+    let dot_git = base_path.join(".git");
+    if dot_git.join("HEAD").is_file() {
+        return Repository::open(&dot_git)
+            .map_err(|e| format!("open repo {}: {e}", dot_git.display()));
+    }
+
+    // Multi-repo root mode: extract and strictly validate target repo under `base_path`.
+    let arg = extract_ssh_exec_path_arg(exec_cmd)?;
+    if arg.is_empty() || arg.contains("..") || arg.contains('\\') || arg.contains('\0') {
         return Err(format!("invalid multi-repo ssh path: {arg}"));
     }
-    let bare = base_path.join(format!("{clean}.git"));
-    if bare.join("HEAD").is_file() {
-        return Repository::open(&bare).map_err(|e| format!("open repo {}: {e}", bare.display()));
+    let rel = arg.trim_start_matches('/').trim_end_matches('/');
+    if rel.is_empty() || rel.contains("//") {
+        return Err(format!("invalid multi-repo ssh path: {arg}"));
     }
-    let work = base_path.join(clean).join(".git");
-    if work.join("HEAD").is_file() {
-        return Repository::open(&work).map_err(|e| format!("open repo {}: {e}", work.display()));
+    let mut seg_count = 0usize;
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(os) => {
+                let Some(seg) = os.to_str() else {
+                    return Err(format!("invalid multi-repo ssh path: {arg}"));
+                };
+                if seg.is_empty()
+                    || seg.starts_with('.')
+                    || seg.contains("..")
+                    || seg.contains('\\')
+                    || seg.contains('\0')
+                {
+                    return Err(format!("invalid multi-repo ssh path: {arg}"));
+                }
+                seg_count += 1;
+            }
+            _ => return Err(format!("invalid multi-repo ssh path: {arg}")),
+        }
+    }
+    if seg_count == 0 {
+        return Err(format!("invalid multi-repo ssh path: {arg}"));
+    }
+    let clean = rel.trim_end_matches(".git");
+    if clean.is_empty() || clean.ends_with('/') {
+        return Err(format!("invalid multi-repo ssh path: {arg}"));
+    }
+    if Path::new(clean)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_none_or(|n| n.is_empty() || n.starts_with('.'))
+    {
+        return Err(format!("invalid multi-repo ssh path: {arg}"));
+    }
+
+    let canon_base = std::fs::canonicalize(base_path)
+        .map_err(|e| format!("open repo root {}: {e}", base_path.display()))?;
+    let candidates = [
+        base_path.join(format!("{clean}.git")),
+        base_path.join(clean),
+        base_path.join(clean).join(".git"),
+    ];
+    for candidate in candidates {
+        if !candidate.join("HEAD").is_file() {
+            continue;
+        }
+        let canon_cand = std::fs::canonicalize(&candidate)
+            .map_err(|e| format!("open repo {}: {e}", candidate.display()))?;
+        if !canon_cand.starts_with(&canon_base) || canon_cand == canon_base {
+            return Err(format!("invalid multi-repo ssh path (escapes root): {arg}"));
+        }
+        return Repository::open(&canon_cand)
+            .map_err(|e| format!("open repo {}: {e}", canon_cand.display()));
     }
     Err(format!(
         "open repo {}: not found under {}",
@@ -664,7 +922,11 @@ fn dispatch_git_exec_to_pack(repo_path: &Path, exec_cmd: &str) -> Result<String,
             )),
         },
         "git-receive-pack" => {
-            if crate::web_ui::store::ForgeStore::load_shared(repo.common_dir()).archived {
+            let store = ForgeStore::load_shared(repo.common_dir());
+            if store.corrupt {
+                return Err("forge store is corrupted (fail-closed)".into());
+            }
+            if store.archived {
                 return Err("repository is archived (read-only)".into());
             }
             match receive_pack_stream_as(&mut repo, &mut buf, &Pusher::ssh()) {
@@ -828,7 +1090,7 @@ fn continue_after_newkeys(
         }
     }
 
-    let mut authenticated = false;
+    let mut authed_identity: Option<SshAuthIdentity> = None;
     for round in 0..8 {
         let payload = match next {
             Ok(p) => p,
@@ -845,7 +1107,7 @@ fn continue_after_newkeys(
             break;
         }
         notes.push(format!("wire_USERAUTH_REQUEST=seen round={round}"));
-        let (ok, auth_note) = handle_userauth_request_partial(
+        let (identity, auth_note) = handle_userauth_request_partial(
             &payload,
             exchange_hash,
             authorized_keys,
@@ -854,20 +1116,20 @@ fn continue_after_newkeys(
             &mut s2c,
         );
         notes.push(auth_note);
-        if ok {
-            authenticated = true;
+        if let Some(id) = identity {
+            authed_identity = Some(id);
             break;
         }
         next = read_encrypted_packet(stream, &mut c2s, 65_536);
     }
 
-    if !authenticated {
+    let Some(auth_id) = authed_identity else {
         notes.push(publickey_verify_scaffold(authorized_keys, host));
         notes.push(channel_git_hookup_scaffold(repo_path));
         return (SshStage::AuthPublickey, notes.join("; "));
-    }
+    };
 
-    match run_session_channel_pack(stream, &mut c2s, &mut s2c, repo_path, &mut notes) {
+    match run_session_channel_pack(stream, &mut c2s, &mut s2c, repo_path, &auth_id, &mut notes) {
         Ok(()) => (SshStage::ChannelSession, notes.join("; ")),
         Err(e) => {
             notes.push(e);
@@ -883,10 +1145,12 @@ fn run_session_channel_pack(
     c2s: &mut OpenSshChaCha,
     s2c: &mut OpenSshChaCha,
     repo_path: &Path,
+    auth_id: &SshAuthIdentity,
     notes: &mut Vec<String>,
 ) -> Result<(), String> {
     let mut peer_chan: Option<u32> = None;
-    let mut peer_max_packet: u32 = 32_768;
+    let mut peer_initial_window: u32 = 0;
+    let mut peer_max_packet: u32 = SSH_LOCAL_MAX_PACKET;
     let our_chan: u32 = 0;
     let mut exec_cmd: Option<String> = None;
 
@@ -899,10 +1163,12 @@ fn run_session_channel_pack(
                 let mut off = 1usize;
                 let chan_type = read_ssh_bytes(&msg, &mut off).unwrap_or_default();
                 let sender = read_u32(&msg, &mut off).unwrap_or(0);
-                let _window = read_u32(&msg, &mut off).unwrap_or(0);
-                peer_max_packet = read_u32(&msg, &mut off).unwrap_or(32_768).max(1024);
+                peer_initial_window = read_u32(&msg, &mut off).unwrap_or(0);
+                peer_max_packet = read_u32(&msg, &mut off)
+                    .unwrap_or(SSH_LOCAL_MAX_PACKET)
+                    .max(1024);
                 notes.push(format!(
-                    "wire_CHANNEL_OPEN={} sender={sender}",
+                    "wire_CHANNEL_OPEN={} sender={sender} peer_window={peer_initial_window}",
                     String::from_utf8_lossy(&chan_type)
                 ));
                 if chan_type.as_slice() != b"session" {
@@ -918,13 +1184,17 @@ fn run_session_channel_pack(
                 let mut conf = vec![91]; // CHANNEL_OPEN_CONFIRMATION
                 conf.extend_from_slice(&sender.to_be_bytes());
                 conf.extend_from_slice(&our_chan.to_be_bytes());
-                conf.extend_from_slice(&2_097_152u32.to_be_bytes());
-                conf.extend_from_slice(&32_768u32.to_be_bytes());
+                conf.extend_from_slice(&SSH_LOCAL_INITIAL_WINDOW.to_be_bytes());
+                conf.extend_from_slice(&SSH_LOCAL_MAX_PACKET.to_be_bytes());
                 write_encrypted_packet(stream, s2c, &conf)
                     .map_err(|e| format!("channel_open_confirm=write_err ({e})"))?;
             }
             Some(93) => {
-                // WINDOW_ADJUST — ignore; tiny clone fits initial window.
+                // RFC 4254 SSH_MSG_CHANNEL_WINDOW_ADJUST received prior to exec.
+                let mut off = 1usize;
+                let _recip = read_u32(&msg, &mut off).unwrap_or(0);
+                let bytes_to_add = read_u32(&msg, &mut off).unwrap_or(0);
+                peer_initial_window = peer_initial_window.saturating_add(bytes_to_add);
             }
             Some(98) => {
                 // CHANNEL_REQUEST
@@ -1003,10 +1273,14 @@ fn run_session_channel_pack(
             s2c,
             peer_channel: peer,
             max_data: peer_max_packet.min(16_384) as usize,
-            inbox: Vec::new(),
+            local_window_remaining: SSH_LOCAL_INITIAL_WINDOW,
+            local_window_consumed: 0,
+            peer_window_remaining: peer_initial_window,
+            inbox: VecDeque::new(),
             eof: false,
+            closed: false,
         };
-        match dispatch_git_exec_live(repo_path, &cmd, &mut pipe) {
+        match dispatch_git_exec_live(repo_path, &cmd, auth_id, &mut pipe) {
             Ok(pack_note) => {
                 notes.push(pack_note);
                 0
@@ -1069,62 +1343,145 @@ fn send_channel_exit_status(
     write_encrypted_packet(stream, s2c, &pkt).map_err(|e| format!("exit_status=write_err ({e})"))
 }
 
-/// Duplex adapter: SSH CHANNEL_DATA ↔ Read+Write for pack sessions.
+fn send_channel_window_adjust(
+    stream: &mut TcpStream,
+    s2c: &mut OpenSshChaCha,
+    peer_channel: u32,
+    bytes_to_add: u32,
+) -> Result<(), String> {
+    let mut pkt = Vec::with_capacity(9);
+    pkt.push(93); // SSH_MSG_CHANNEL_WINDOW_ADJUST (RFC 4254 §5.2)
+    pkt.extend_from_slice(&peer_channel.to_be_bytes());
+    pkt.extend_from_slice(&bytes_to_add.to_be_bytes());
+    write_encrypted_packet(stream, s2c, &pkt).map_err(|e| format!("window_adjust=write_err ({e})"))
+}
+
+/// Duplex adapter: SSH CHANNEL_DATA ↔ Read+Write for pack sessions, enforcing
+/// bidirectional RFC 4254 `SSH_MSG_CHANNEL_WINDOW_ADJUST` flow control (`NET-02`).
 struct SshChannelPipe<'a> {
     stream: &'a mut TcpStream,
     c2s: &'a mut OpenSshChaCha,
     s2c: &'a mut OpenSshChaCha,
     peer_channel: u32,
     max_data: usize,
-    inbox: Vec<u8>,
+    local_window_remaining: u32,
+    local_window_consumed: u32,
+    peer_window_remaining: u32,
+    inbox: VecDeque<u8>,
     eof: bool,
+    closed: bool,
+}
+
+impl SshChannelPipe<'_> {
+    fn consume_local_window(&mut self, bytes: usize) -> std::io::Result<()> {
+        let delta = u32::try_from(bytes).unwrap_or(u32::MAX);
+        self.local_window_remaining = self.local_window_remaining.saturating_sub(delta);
+        self.local_window_consumed = self.local_window_consumed.saturating_add(delta);
+        if self.local_window_consumed >= SSH_LOCAL_WINDOW_REFILL_THRESHOLD
+            || (self.local_window_remaining < SSH_LOCAL_WINDOW_REFILL_THRESHOLD
+                && self.local_window_consumed > 0)
+        {
+            let add = self.local_window_consumed;
+            send_channel_window_adjust(self.stream, self.s2c, self.peer_channel, add)
+                .map_err(std::io::Error::other)?;
+            self.local_window_remaining = self.local_window_remaining.saturating_add(add);
+            self.local_window_consumed = 0;
+        }
+        Ok(())
+    }
+
+    /// Read and dispatch one incoming encrypted SSH packet, updating inbox,
+    /// local/peer flow-control windows, and EOF/CLOSE flags.
+    fn pump_one_packet(&mut self) -> std::io::Result<()> {
+        let msg =
+            read_encrypted_packet(self.stream, self.c2s, 65_536).map_err(std::io::Error::other)?;
+        match msg.first().copied() {
+            Some(94) => {
+                // SSH_MSG_CHANNEL_DATA
+                let mut off = 1usize;
+                let _recip = read_u32(&msg, &mut off).unwrap_or(0);
+                if let Some(data) = read_ssh_bytes(&msg, &mut off) {
+                    let n = data.len();
+                    self.inbox.extend(data);
+                    self.consume_local_window(n)?;
+                }
+            }
+            Some(95) => {
+                // SSH_MSG_CHANNEL_EXTENDED_DATA also consumes local window per RFC 4254 §5.2.
+                let mut off = 1usize;
+                let _recip = read_u32(&msg, &mut off).unwrap_or(0);
+                let _data_type = read_u32(&msg, &mut off).unwrap_or(0);
+                if let Some(data) = read_ssh_bytes(&msg, &mut off) {
+                    self.consume_local_window(data.len())?;
+                }
+            }
+            Some(93) => {
+                // SSH_MSG_CHANNEL_WINDOW_ADJUST from peer increases our send budget.
+                let mut off = 1usize;
+                let _recip = read_u32(&msg, &mut off).unwrap_or(0);
+                let bytes_to_add = read_u32(&msg, &mut off).unwrap_or(0);
+                self.peer_window_remaining =
+                    self.peer_window_remaining.saturating_add(bytes_to_add);
+            }
+            Some(96) => {
+                // SSH_MSG_CHANNEL_EOF closes peer->server data; peer may still send WINDOW_ADJUST.
+                self.eof = true;
+            }
+            Some(97) => {
+                // SSH_MSG_CHANNEL_CLOSE terminates both directions.
+                self.eof = true;
+                self.closed = true;
+            }
+            Some(98) => {
+                // Unexpected late request — fail if want_reply.
+                let mut off = 1usize;
+                let _ = read_u32(&msg, &mut off);
+                let _ = read_ssh_bytes(&msg, &mut off);
+                let want_reply = msg.get(off).copied().unwrap_or(0) != 0;
+                if want_reply {
+                    let mut fail = vec![100];
+                    fail.extend_from_slice(&self.peer_channel.to_be_bytes());
+                    let _ = write_encrypted_packet(self.stream, self.s2c, &fail);
+                }
+            }
+            Some(2) | Some(4) => {}
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Best-effort stderr diagnostic over `SSH_MSG_CHANNEL_EXTENDED_DATA` (stderr=1).
+    fn send_stderr_notice(&mut self, msg: &str) {
+        if msg.is_empty() || self.closed {
+            return;
+        }
+        let data = msg.as_bytes();
+        let allowed = usize::try_from(self.peer_window_remaining).unwrap_or(usize::MAX);
+        let chunk = data.len().min(self.max_data.max(1)).min(allowed);
+        if chunk == 0 {
+            return;
+        }
+        let mut pkt = vec![95]; // SSH_MSG_CHANNEL_EXTENDED_DATA
+        pkt.extend_from_slice(&self.peer_channel.to_be_bytes());
+        pkt.extend_from_slice(&1u32.to_be_bytes()); // SSH_EXTENDED_DATA_STDERR
+        pkt.extend(ssh_string(&data[..chunk]));
+        if write_encrypted_packet(self.stream, self.s2c, &pkt).is_ok() {
+            self.peer_window_remaining = self
+                .peer_window_remaining
+                .saturating_sub(u32::try_from(chunk).unwrap_or(u32::MAX));
+        }
+    }
 }
 
 impl Read for SshChannelPipe<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         while self.inbox.is_empty() && !self.eof {
-            let msg = match read_encrypted_packet(self.stream, self.c2s, 65_536) {
-                Ok(m) => m,
-                Err(e) => {
-                    return Err(std::io::Error::other(e));
-                }
-            };
-            match msg.first().copied() {
-                Some(94) => {
-                    // CHANNEL_DATA
-                    let mut off = 1usize;
-                    let _recip = read_u32(&msg, &mut off).unwrap_or(0);
-                    if let Some(data) = read_ssh_bytes(&msg, &mut off) {
-                        self.inbox.extend_from_slice(&data);
-                    }
-                }
-                Some(93) => {}
-                Some(96) | Some(97) => {
-                    self.eof = true;
-                }
-                Some(98) => {
-                    // unexpected late request — fail if want_reply
-                    let mut off = 1usize;
-                    let _ = read_u32(&msg, &mut off);
-                    let _ = read_ssh_bytes(&msg, &mut off);
-                    let want_reply = msg.get(off).copied().unwrap_or(0) != 0;
-                    if want_reply {
-                        let mut fail = vec![100];
-                        fail.extend_from_slice(&self.peer_channel.to_be_bytes());
-                        let _ = write_encrypted_packet(self.stream, self.s2c, &fail);
-                    }
-                }
-                Some(2) | Some(4) => {}
-                _ => {}
-            }
+            self.pump_one_packet()?;
         }
         if self.inbox.is_empty() {
             return Ok(0);
         }
-        let n = buf.len().min(self.inbox.len());
-        buf[..n].copy_from_slice(&self.inbox[..n]);
-        self.inbox.drain(..n);
-        Ok(n)
+        self.inbox.read(buf)
     }
 }
 
@@ -1133,11 +1490,24 @@ impl Write for SshChannelPipe<'_> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let chunk = buf.len().min(self.max_data.max(1));
+        while self.peer_window_remaining == 0 {
+            if self.closed {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "SSH peer closed channel with zero send window",
+                ));
+            }
+            self.pump_one_packet()?;
+        }
+        let allowed = usize::try_from(self.peer_window_remaining).unwrap_or(usize::MAX);
+        let chunk = buf.len().min(self.max_data.max(1)).min(allowed);
         let mut pkt = vec![94]; // CHANNEL_DATA
         pkt.extend_from_slice(&self.peer_channel.to_be_bytes());
         pkt.extend(ssh_string(&buf[..chunk]));
         write_encrypted_packet(self.stream, self.s2c, &pkt).map_err(std::io::Error::other)?;
+        self.peer_window_remaining = self
+            .peer_window_remaining
+            .saturating_sub(u32::try_from(chunk).unwrap_or(u32::MAX));
         Ok(chunk)
     }
 
@@ -1149,24 +1519,53 @@ impl Write for SshChannelPipe<'_> {
 fn dispatch_git_exec_live(
     repo_path: &Path,
     exec_cmd: &str,
+    auth_id: &SshAuthIdentity,
     pipe: &mut SshChannelPipe<'_>,
 ) -> Result<String, String> {
     let Some(svc) = parse_git_exec_service(exec_cmd) else {
         return Err(format!("exec not git-upload-pack|receive-pack: {exec_cmd}"));
     };
     let mut repo = open_ssh_repo(repo_path, exec_cmd)?;
+    let is_single_repo =
+        repo_path.join("HEAD").is_file() || repo_path.join(".git").join("HEAD").is_file();
+    if !is_single_repo
+        && repo.common_dir() != repo_path
+        && repo_path.join(".arks-global-auth").exists()
+    {
+        let global_store = ForgeStore::load_shared(&repo_path.join(".arks-global-auth"));
+        if global_store.corrupt {
+            let reason = "global forge store is corrupted (fail-closed)".to_string();
+            pipe.send_stderr_notice(&format!("remote: {reason}\n"));
+            return Err(reason);
+        }
+        crate::web_ui::sync_global_auth_into_repo(repo_path, repo.common_dir());
+    }
+    let store = ForgeStore::load_shared(repo.common_dir());
+    let effective_user = resolve_ssh_identity(&store, auth_id);
     match svc {
-        "git-upload-pack" => match upload_pack_stream(&repo, pipe) {
-            Ok(()) => Ok(
-                "channel_exec=git-upload-pack live upload_pack_stream ok (OpenSSH channel)".into(),
-            ),
-            Err(e) => Err(format!("channel_exec=git-upload-pack live err={e}")),
-        },
-        "git-receive-pack" => {
-            if crate::web_ui::store::ForgeStore::load_shared(repo.common_dir()).archived {
-                return Err("repository is archived (read-only)".into());
+        "git-upload-pack" => {
+            if let Err(reason) = check_ssh_repo_rbac(&store, effective_user.as_deref(), false) {
+                pipe.send_stderr_notice(&format!("remote: {reason}\n"));
+                return Err(reason);
             }
-            match receive_pack_stream_as(&mut repo, pipe, &Pusher::ssh()) {
+            match upload_pack_stream(&repo, pipe) {
+                Ok(()) => Ok(
+                    "channel_exec=git-upload-pack live upload_pack_stream ok (OpenSSH channel)"
+                        .into(),
+                ),
+                Err(e) => Err(format!("channel_exec=git-upload-pack live err={e}")),
+            }
+        }
+        "git-receive-pack" => {
+            if let Err(reason) = check_ssh_repo_rbac(&store, effective_user.as_deref(), true) {
+                pipe.send_stderr_notice(&format!("remote: {reason}\n"));
+                return Err(reason);
+            }
+            let pusher = match effective_user {
+                Some(ref user) => Pusher::ssh_user(user.as_str()),
+                None => Pusher::ssh(),
+            };
+            match receive_pack_stream_as(&mut repo, pipe, &pusher) {
                 Ok(()) => Ok(
                     "channel_exec=git-receive-pack live receive_pack_stream ok (OpenSSH channel)"
                         .into(),
@@ -1178,7 +1577,7 @@ fn dispatch_git_exec_live(
     }
 }
 
-/// Handle one USERAUTH_REQUEST. Returns `(authenticated, notes)`.
+/// Handle one USERAUTH_REQUEST. Returns `(authenticated_identity, notes)`.
 fn handle_userauth_request_partial(
     payload: &[u8],
     session_id: &[u8],
@@ -1186,15 +1585,16 @@ fn handle_userauth_request_partial(
     host: Option<&HostEd25519>,
     stream: &mut TcpStream,
     s2c: &mut OpenSshChaCha,
-) -> (bool, String) {
+) -> (Option<SshAuthIdentity>, String) {
     // SSH_MSG_USERAUTH_REQUEST: 50 || string user || string service || string method || …
     let mut off = 1usize;
     let user = read_ssh_bytes(payload, &mut off).unwrap_or_default();
     let service = read_ssh_bytes(payload, &mut off).unwrap_or_default();
     let method = read_ssh_bytes(payload, &mut off).unwrap_or_default();
+    let request_user = String::from_utf8_lossy(&user).trim().to_string();
     let mut notes = format!(
         "auth_user={} service={} method={}",
-        String::from_utf8_lossy(&user),
+        request_user,
         String::from_utf8_lossy(&service),
         String::from_utf8_lossy(&method)
     );
@@ -1204,7 +1604,7 @@ fn handle_userauth_request_partial(
         failure.extend(ssh_name_list(&["publickey"]));
         failure.push(0); // partial success = false
         let _ = write_encrypted_packet(stream, s2c, &failure);
-        return (false, notes);
+        return (None, notes);
     }
     if off >= payload.len() {
         notes.push_str("; auth=publickey_short");
@@ -1212,7 +1612,7 @@ fn handle_userauth_request_partial(
         failure.extend(ssh_name_list(&["publickey"]));
         failure.push(0);
         let _ = write_encrypted_packet(stream, s2c, &failure);
-        return (false, notes);
+        return (None, notes);
     }
     let has_sig = payload[off] != 0;
     off += 1;
@@ -1226,7 +1626,7 @@ fn handle_userauth_request_partial(
         let keys = load_authorized_ed25519_keys(authorized_keys);
         let ok = keys
             .iter()
-            .any(|(_, blob)| blob.as_slice() == pubkey.as_slice());
+            .any(|entry| entry.blob.as_slice() == pubkey.as_slice());
         notes.push_str(&format!("; auth_pubkey_query_authorized={ok}"));
         if ok {
             let mut pk_ok = vec![60]; // SSH_MSG_USERAUTH_PK_OK
@@ -1239,17 +1639,22 @@ fn handle_userauth_request_partial(
             failure.push(0);
             let _ = write_encrypted_packet(stream, s2c, &failure);
         }
-        return (false, notes);
+        return (None, notes);
     }
     let signed_request_end = off;
     let sig = read_ssh_bytes(payload, &mut off).unwrap_or_default();
     let mut challenge = ssh_string(session_id);
     challenge.extend_from_slice(&payload[..signed_request_end]);
     match verify_publickey_against_authorized(authorized_keys, &pubkey, &challenge, &sig) {
-        Ok(()) => {
+        Ok(key_comment_user) => {
             notes.push_str("; auth_publickey_verify=ok against authorized_keys");
             let _ = write_encrypted_packet(stream, s2c, &[52]); // USERAUTH_SUCCESS
-            (true, notes)
+            let id = SshAuthIdentity {
+                request_user,
+                key_comment_user,
+                public_blob: pubkey,
+            };
+            (Some(id), notes)
         }
         Err(e) => {
             // Offline scaffold note only — must not invent wire auth success.
@@ -1262,7 +1667,7 @@ fn handle_userauth_request_partial(
                     &ch,
                     &sig_blob,
                 ) {
-                    Ok(()) => notes.push_str(
+                    Ok(_) => notes.push_str(
                         "; auth_publickey_verify=wire_sig_fail but authorized_keys path ok offline Partial",
                     ),
                     Err(_) => notes.push_str(&format!("; auth_publickey_verify=fail ({e})")),
@@ -1274,7 +1679,7 @@ fn handle_userauth_request_partial(
             failure.extend(ssh_name_list(&["publickey"]));
             failure.push(0);
             let _ = write_encrypted_packet(stream, s2c, &failure);
-            (false, notes)
+            (None, notes)
         }
     }
 }
@@ -1917,5 +2322,492 @@ mod tests {
             err.contains("archived"),
             "SSH receive-pack must reject archived repo: {err}"
         );
+    }
+
+    #[test]
+    fn ssh_identity_resolution_and_rbac_with_pusher_ssh_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice_sk = SigningKey::from_bytes(&[1u8; 32]);
+        let bob_sk = SigningKey::from_bytes(&[2u8; 32]);
+        let carol_sk = SigningKey::from_bytes(&[3u8; 32]);
+
+        let alice_blob = build_ssh_ed25519_public_blob(alice_sk.verifying_key().as_bytes());
+        let bob_blob = build_ssh_ed25519_public_blob(bob_sk.verifying_key().as_bytes());
+        let carol_blob = build_ssh_ed25519_public_blob(carol_sk.verifying_key().as_bytes());
+
+        let alice_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &alice_blob);
+        let bob_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bob_blob);
+        let carol_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &carol_blob);
+
+        let ak = dir.path().join("authorized_keys");
+        std::fs::write(
+            &ak,
+            format!(
+                "# alice (laptop)\nssh-ed25519 {alice_b64} alice@example.invalid\n\
+                 # bob (reader-key)\nssh-ed25519 {bob_b64} bob@example.invalid\n\
+                 # carol (collab-key)\nssh-ed25519 {carol_b64} carol@example.invalid\n"
+            ),
+        )
+        .unwrap();
+
+        let challenge = b"ssh-userauth-challenge";
+        let alice_sig = sign_ssh_ed25519(
+            &HostEd25519 {
+                signing: alice_sk,
+                public_blob: alice_blob.clone(),
+            },
+            challenge,
+        );
+        let comment_user =
+            verify_publickey_against_authorized(&ak, &alice_blob, challenge, &alice_sig).unwrap();
+        assert_eq!(comment_user.as_deref(), Some("alice"));
+
+        let mut store = ForgeStore {
+            visibility: "private".into(),
+            ..Default::default()
+        };
+        store.users.push(crate::web_ui::store::UserAccount {
+            username: "alice".into(),
+            password_hash: "x".into(),
+            role: "admin".into(),
+            ssh_keys: vec![crate::web_ui::store::SshKeyRecord {
+                title: "laptop".into(),
+                public_key: format!("ssh-ed25519 {alice_b64} alice@example.invalid"),
+                added_at: 1,
+            }],
+            created_at: 1,
+            totp_secret_b32: None,
+            recovery_codes: Vec::new(),
+        });
+        store.users.push(crate::web_ui::store::UserAccount {
+            username: "bob".into(),
+            password_hash: "x".into(),
+            role: "reader".into(),
+            ssh_keys: vec![crate::web_ui::store::SshKeyRecord {
+                title: "reader-key".into(),
+                public_key: format!("ssh-ed25519 {bob_b64} bob@example.invalid"),
+                added_at: 1,
+            }],
+            created_at: 1,
+            totp_secret_b32: None,
+            recovery_codes: Vec::new(),
+        });
+        store.users.push(crate::web_ui::store::UserAccount {
+            username: "carol".into(),
+            password_hash: "x".into(),
+            role: "reader".into(),
+            ssh_keys: vec![crate::web_ui::store::SshKeyRecord {
+                title: "collab-key".into(),
+                public_key: format!("ssh-ed25519 {carol_b64} carol@example.invalid"),
+                added_at: 1,
+            }],
+            created_at: 1,
+            totp_secret_b32: None,
+            recovery_codes: Vec::new(),
+        });
+        store.collaborators.push("carol".into());
+
+        // Connecting as `git@host` with alice's key resolves to `alice` and binds Pusher::ssh_user.
+        let alice_id = SshAuthIdentity {
+            request_user: "git".into(),
+            key_comment_user: Some("alice".into()),
+            public_blob: alice_blob,
+        };
+        let resolved_alice = resolve_ssh_identity(&store, &alice_id);
+        assert_eq!(resolved_alice.as_deref(), Some("alice"));
+        let pusher = Pusher::ssh_user(resolved_alice.as_deref().unwrap());
+        assert_eq!(pusher.transport, "ssh");
+        assert_eq!(pusher.verified_user.as_deref(), Some("alice"));
+        assert!(check_ssh_repo_rbac(&store, resolved_alice.as_deref(), false).is_ok());
+        assert!(check_ssh_repo_rbac(&store, resolved_alice.as_deref(), true).is_ok());
+
+        // Spoofing `alice@host` with bob's key MUST resolve to `bob` (never `alice`) and fail RBAC.
+        let spoof_id = SshAuthIdentity {
+            request_user: "alice".into(),
+            key_comment_user: Some("bob".into()),
+            public_blob: bob_blob,
+        };
+        let resolved_bob = resolve_ssh_identity(&store, &spoof_id);
+        assert_eq!(resolved_bob.as_deref(), Some("bob"));
+        assert!(check_ssh_repo_rbac(&store, resolved_bob.as_deref(), false).is_err());
+        assert!(check_ssh_repo_rbac(&store, resolved_bob.as_deref(), true).is_err());
+
+        // Explicit `"reader"` collaborator (`carol`) passes private read (`upload-pack`)
+        // but is denied push (`receive-pack`) to match HTTP parity.
+        let carol_id = SshAuthIdentity {
+            request_user: "git".into(),
+            key_comment_user: Some("carol".into()),
+            public_blob: carol_blob,
+        };
+        let resolved_carol = resolve_ssh_identity(&store, &carol_id);
+        assert_eq!(resolved_carol.as_deref(), Some("carol"));
+        assert!(check_ssh_repo_rbac(&store, resolved_carol.as_deref(), false).is_ok());
+        assert!(check_ssh_repo_rbac(&store, resolved_carol.as_deref(), true).is_err());
+    }
+
+    #[test]
+    fn ssh_channel_pipe_bidirectional_window_adjust_over_2mib() {
+        let key_c2s = [0x11u8; 64];
+        let key_s2c = [0x22u8; 64];
+        let payload_len = (2 * 1024 * 1024) + (512 * 1024); // 2.5 MiB (> 2 MiB window)
+
+        // Part 1: >2 MiB peer -> server transfer (push) must trigger WINDOW_ADJUST back to peer.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let expected: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+            let client_data = expected.clone();
+
+            let client = thread::spawn(move || -> u64 {
+                let mut sock = TcpStream::connect(addr).unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                sock.set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut c2s = OpenSshChaCha::new(&key_c2s, 0).unwrap();
+                let mut s2c = OpenSshChaCha::new(&key_s2c, 0).unwrap();
+                let mut remote_window: u32 = SSH_LOCAL_INITIAL_WINDOW;
+                let mut total_adjust_received: u64 = 0;
+
+                for chunk in client_data.chunks(16_384) {
+                    while (remote_window as usize) < chunk.len() {
+                        let msg = read_encrypted_packet(&mut sock, &mut s2c, 65_536).unwrap();
+                        assert_eq!(msg.first().copied(), Some(93), "expected WINDOW_ADJUST");
+                        let mut off = 1usize;
+                        let _chan = read_u32(&msg, &mut off).unwrap();
+                        let add = read_u32(&msg, &mut off).unwrap();
+                        remote_window = remote_window.saturating_add(add);
+                        total_adjust_received += u64::from(add);
+                    }
+                    let mut pkt = vec![94]; // CHANNEL_DATA
+                    pkt.extend_from_slice(&0u32.to_be_bytes());
+                    pkt.extend(ssh_string(chunk));
+                    write_encrypted_packet(&mut sock, &mut c2s, &pkt).unwrap();
+                    remote_window -= chunk.len() as u32;
+                }
+                let mut eof = vec![96];
+                eof.extend_from_slice(&0u32.to_be_bytes());
+                write_encrypted_packet(&mut sock, &mut c2s, &eof).unwrap();
+                let _ = sock.shutdown(std::net::Shutdown::Write);
+                while let Ok(msg) = read_encrypted_packet(&mut sock, &mut s2c, 65_536) {
+                    if msg.first().copied() == Some(93) {
+                        let mut off = 1usize;
+                        let _chan = read_u32(&msg, &mut off).unwrap();
+                        let add = read_u32(&msg, &mut off).unwrap();
+                        total_adjust_received += u64::from(add);
+                    }
+                }
+                total_adjust_received
+            });
+
+            let (mut srv_sock, _) = listener.accept().unwrap();
+            srv_sock
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            srv_sock
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut c2s = OpenSshChaCha::new(&key_c2s, 0).unwrap();
+            let mut s2c = OpenSshChaCha::new(&key_s2c, 0).unwrap();
+            let mut pipe = SshChannelPipe {
+                stream: &mut srv_sock,
+                c2s: &mut c2s,
+                s2c: &mut s2c,
+                peer_channel: 7,
+                max_data: 16_384,
+                local_window_remaining: SSH_LOCAL_INITIAL_WINDOW,
+                local_window_consumed: 0,
+                peer_window_remaining: 65_536,
+                inbox: VecDeque::new(),
+                eof: false,
+                closed: false,
+            };
+            let mut received = Vec::with_capacity(payload_len);
+            pipe.read_to_end(&mut received).unwrap();
+            assert_eq!(received.len(), expected.len());
+            assert_eq!(received, expected);
+            let total_adjust = client.join().unwrap();
+            assert!(
+                total_adjust >= 512 * 1024,
+                "server must send WINDOW_ADJUST during >2 MiB push (got {total_adjust})"
+            );
+        }
+
+        // Part 2: >2 MiB server -> peer transfer (clone/fetch) with small 128 KiB peer initial
+        // window must wait for peer WINDOW_ADJUST and preserve interleaved CHANNEL_DATA in inbox.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let expected: Vec<u8> = (0..payload_len).map(|i| ((i * 7) % 251) as u8).collect();
+            let initial_peer_window: u32 = 128 * 1024;
+
+            let client = thread::spawn(move || -> Vec<u8> {
+                let mut sock = TcpStream::connect(addr).unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                sock.set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut c2s = OpenSshChaCha::new(&key_c2s, 0).unwrap();
+                let mut s2c = OpenSshChaCha::new(&key_s2c, 0).unwrap();
+                let mut got = Vec::with_capacity(payload_len);
+                let mut remaining_window: u32 = initial_peer_window;
+                let mut sent_interleaved_data = false;
+
+                while got.len() < payload_len {
+                    let msg = read_encrypted_packet(&mut sock, &mut s2c, 65_536).unwrap();
+                    assert_eq!(msg.first().copied(), Some(94), "expected CHANNEL_DATA");
+                    let mut off = 1usize;
+                    let _chan = read_u32(&msg, &mut off).unwrap();
+                    let data = read_ssh_bytes(&msg, &mut off).unwrap();
+                    assert!(
+                        (data.len() as u32) <= remaining_window,
+                        "server violated peer RFC 4254 window: sent {} with {} remaining",
+                        data.len(),
+                        remaining_window
+                    );
+                    remaining_window -= data.len() as u32;
+                    got.extend_from_slice(&data);
+
+                    if remaining_window == 0 && got.len() < payload_len {
+                        if !sent_interleaved_data {
+                            let mut inter = vec![94]; // interleaved CHANNEL_DATA while server blocks
+                            inter.extend_from_slice(&0u32.to_be_bytes());
+                            inter.extend(ssh_string(b"interleaved-ping"));
+                            write_encrypted_packet(&mut sock, &mut c2s, &inter).unwrap();
+                            sent_interleaved_data = true;
+                        }
+                        let refill: u32 = 256 * 1024;
+                        let mut adj = vec![93]; // WINDOW_ADJUST
+                        adj.extend_from_slice(&0u32.to_be_bytes());
+                        adj.extend_from_slice(&refill.to_be_bytes());
+                        write_encrypted_packet(&mut sock, &mut c2s, &adj).unwrap();
+                        remaining_window += refill;
+                    }
+                }
+                got
+            });
+
+            let (mut srv_sock, _) = listener.accept().unwrap();
+            srv_sock
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            srv_sock
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut c2s = OpenSshChaCha::new(&key_c2s, 0).unwrap();
+            let mut s2c = OpenSshChaCha::new(&key_s2c, 0).unwrap();
+            let mut pipe = SshChannelPipe {
+                stream: &mut srv_sock,
+                c2s: &mut c2s,
+                s2c: &mut s2c,
+                peer_channel: 7,
+                max_data: 16_384,
+                local_window_remaining: SSH_LOCAL_INITIAL_WINDOW,
+                local_window_consumed: 0,
+                peer_window_remaining: initial_peer_window,
+                inbox: VecDeque::new(),
+                eof: false,
+                closed: false,
+            };
+            pipe.write_all(&expected).unwrap();
+            pipe.flush().unwrap();
+
+            let mut buffered = [0u8; 32];
+            let n = pipe.read(&mut buffered).unwrap();
+            assert_eq!(&buffered[..n], b"interleaved-ping");
+
+            let client_got = client.join().unwrap();
+            assert_eq!(client_got.len(), expected.len());
+            assert_eq!(client_got, expected);
+        }
+    }
+
+    #[test]
+    fn open_ssh_repo_multi_repo_hardening() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repos");
+        let outside = dir.path().join("secret.git");
+        std::fs::create_dir_all(&root).unwrap();
+
+        for repo_dir in [
+            root.join("alpha.git"),
+            root.join("beta"),
+            root.join("gamma").join(".git"),
+            outside.clone(),
+        ] {
+            std::fs::create_dir_all(repo_dir.join("objects")).unwrap();
+            std::fs::create_dir_all(repo_dir.join("refs/heads")).unwrap();
+            std::fs::write(repo_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        }
+
+        assert!(open_ssh_repo(&root, "git-upload-pack '/alpha.git'").is_ok());
+        assert!(open_ssh_repo(&root, "git-upload-pack '/alpha'").is_ok());
+        assert!(open_ssh_repo(&root, "git-upload-pack '/beta'").is_ok());
+        assert!(open_ssh_repo(&root, "git-upload-pack '/gamma'").is_ok());
+
+        for bad in [
+            "git-upload-pack '/../secret.git'",
+            "git-upload-pack '/alpha/../../secret.git'",
+            "git-upload-pack '/alpha\0.git'",
+            "git-upload-pack '/.arks-global-auth'",
+            "git-upload-pack '/.git'",
+            "git-upload-pack '/..\\secret.git'",
+            "git-upload-pack '.'",
+        ] {
+            assert!(
+                open_ssh_repo(&root, bad).is_err(),
+                "must reject traversal/invalid ssh path: {bad}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let link = root.join("escape.git");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(
+                open_ssh_repo(&root, "git-upload-pack '/escape.git'").is_err(),
+                "must reject symlink escaping multi-repo root"
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_rbac_corrupt_store_fails_closed() {
+        let corrupt_store = ForgeStore {
+            corrupt: true,
+            ..Default::default()
+        };
+        let auth = SshAuthIdentity {
+            request_user: "alice".into(),
+            key_comment_user: Some("alice".into()),
+            public_blob: Vec::new(),
+        };
+        assert_eq!(resolve_ssh_identity(&corrupt_store, &auth), None);
+        let read_err = check_ssh_repo_rbac(&corrupt_store, Some("alice"), false).unwrap_err();
+        assert!(read_err.contains("corrupted"), "{read_err}");
+        let write_err = check_ssh_repo_rbac(&corrupt_store, Some("alice"), true).unwrap_err();
+        assert!(write_err.contains("corrupted"), "{write_err}");
+    }
+
+    #[test]
+    fn ssh_identity_rejects_keyless_admin_request_user_spoofing() {
+        let attacker_sk = SigningKey::from_bytes(&[42u8; 32]);
+        let attacker_blob = build_ssh_ed25519_public_blob(attacker_sk.verifying_key().as_bytes());
+
+        let mut store = ForgeStore {
+            visibility: "private".into(),
+            ..Default::default()
+        };
+        // Keyless admin account (`ssh_keys` is empty).
+        store.users.push(crate::web_ui::store::UserAccount {
+            username: "admin".into(),
+            password_hash: "x".into(),
+            role: "admin".into(),
+            ssh_keys: Vec::new(),
+            created_at: 1,
+            totp_secret_b32: None,
+            recovery_codes: Vec::new(),
+        });
+
+        // Unannotated key claiming `request_user: "admin"` MUST NOT bind to keyless admin.
+        let spoof = SshAuthIdentity {
+            request_user: "admin".into(),
+            key_comment_user: None,
+            public_blob: attacker_blob.clone(),
+        };
+        assert_eq!(resolve_ssh_identity(&store, &spoof), None);
+        assert!(check_ssh_repo_rbac(&store, None, false).is_err());
+        assert!(check_ssh_repo_rbac(&store, None, true).is_err());
+
+        // Explicit `# admin (ops)` annotation in `authorized_keys` remains trusted.
+        let annotated = SshAuthIdentity {
+            request_user: "git".into(),
+            key_comment_user: Some("admin".into()),
+            public_blob: attacker_blob,
+        };
+        assert_eq!(
+            resolve_ssh_identity(&store, &annotated).as_deref(),
+            Some("admin")
+        );
+        assert!(check_ssh_repo_rbac(&store, Some("admin"), true).is_ok());
+    }
+
+    #[test]
+    fn ssh_reader_collaborator_upload_allowed_receive_denied_and_multi_repo_global_auth_syncs() {
+        let mut store = ForgeStore {
+            visibility: "private".into(),
+            ..Default::default()
+        };
+        store.users.push(crate::web_ui::store::UserAccount {
+            username: "reader_collab".into(),
+            password_hash: "x".into(),
+            role: "reader".into(),
+            ssh_keys: Vec::new(),
+            created_at: 1,
+            totp_secret_b32: None,
+            recovery_codes: Vec::new(),
+        });
+        store.users.push(crate::web_ui::store::UserAccount {
+            username: "maint1".into(),
+            password_hash: "x".into(),
+            role: "maintainer".into(),
+            ssh_keys: Vec::new(),
+            created_at: 1,
+            totp_secret_b32: None,
+            recovery_codes: Vec::new(),
+        });
+        store.collaborators.push("reader_collab".into());
+
+        // Reader collaborator can upload-pack (read) but is denied receive-pack (push).
+        assert!(check_ssh_repo_rbac(&store, Some("reader_collab"), false).is_ok());
+        let err = check_ssh_repo_rbac(&store, Some("reader_collab"), true).unwrap_err();
+        assert!(err.contains("cannot push"), "{err}");
+
+        // Maintainer passes both upload-pack and receive-pack.
+        assert!(check_ssh_repo_rbac(&store, Some("maint1"), false).is_ok());
+        assert!(check_ssh_repo_rbac(&store, Some("maint1"), true).is_ok());
+
+        // Multi-repo root global auth sync populates child repo ForgeStore before RBAC.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("multi");
+        let child = root.join("demo.git");
+        let global = root.join(".arks-global-auth");
+        std::fs::create_dir_all(child.join("objects")).unwrap();
+        std::fs::create_dir_all(child.join("refs/heads")).unwrap();
+        std::fs::write(child.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(&global).unwrap();
+
+        let admin_sk = SigningKey::from_bytes(&[77u8; 32]);
+        let admin_blob = build_ssh_ed25519_public_blob(admin_sk.verifying_key().as_bytes());
+        let admin_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &admin_blob);
+        let mut gstore = ForgeStore::load(&global);
+        gstore.users.push(crate::web_ui::store::UserAccount {
+            username: "global_admin".into(),
+            password_hash: "x".into(),
+            role: "admin".into(),
+            ssh_keys: vec![crate::web_ui::store::SshKeyRecord {
+                title: "deploy".into(),
+                public_key: format!("ssh-ed25519 {admin_b64} global-admin@example.invalid"),
+                added_at: 1,
+            }],
+            created_at: 1,
+            totp_secret_b32: None,
+            recovery_codes: Vec::new(),
+        });
+        gstore.save(&global).unwrap();
+
+        let repo = open_ssh_repo(&root, "git-receive-pack '/demo.git'").unwrap();
+        assert_ne!(repo.common_dir(), root.as_path());
+        crate::web_ui::sync_global_auth_into_repo(&root, repo.common_dir());
+        let synced = ForgeStore::load_shared(repo.common_dir());
+        let id = SshAuthIdentity {
+            request_user: "git".into(),
+            key_comment_user: None,
+            public_blob: admin_blob,
+        };
+        let resolved = resolve_ssh_identity(&synced, &id);
+        assert_eq!(resolved.as_deref(), Some("global_admin"));
+        assert!(check_ssh_repo_rbac(&synced, resolved.as_deref(), true).is_ok());
     }
 }

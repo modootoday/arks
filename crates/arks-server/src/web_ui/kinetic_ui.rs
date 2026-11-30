@@ -7,14 +7,20 @@
 //!
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §8.1 (OD-4).
 
-use super::auth_api::json_response;
+use super::auth_api::{corrupt_store_json_response, json_response, pusher_from_http};
+use super::kinetic_api::resolve_kinetic_actor;
 use super::store::ForgeStore;
 use super::{ActiveTab, RepoContext, WEB_UI_CSP, html_escape, redirect_see_other, render_page};
 use crate::http::{HttpRequest, HttpResponse};
+use crate::ref_gate::{
+    GatedRefUpdate, acquire_repo_ref_lock, apply_gated_ref_update_locked_interactive_opts,
+    check_non_bare_deny_current_branch_with_default, enforce_branch_rules_and_policy,
+};
 use crate::serve::PageHandler;
 use arks_kinetic::{
-    KineticDag, KineticStore, MutationCause, RefState, ResolverRegistry, SameChangePolicy,
-    Visibility, list_attestations, list_workspace_records, verified_commit_and_change_sets,
+    ChangeUid, KineticDag, KineticEnvelope, KineticStore, MutationCause, RefState, RepoView,
+    ResolverRegistry, SameChangePolicy, Visibility, extract_change_id_trailer, list_attestations,
+    list_workspace_records, verified_commit_and_change_sets,
 };
 use arks_object::{Commit, ObjectKind, Tree};
 use arks_oid::{Oid, OidKind};
@@ -117,12 +123,23 @@ struct GraphState {
     nodes: Vec<GraphNodeDto>,
     op_log: Vec<OpLogDto>,
     head_ops: Vec<String>,
+    kinetic_enabled: bool,
+}
+
+fn synth_envelope_in_memory(repo: &Repository, oid: &Oid, commit: &Commit) -> KineticEnvelope {
+    let uid = extract_change_id_trailer(&commit.message)
+        .unwrap_or_else(|| ChangeUid::synthetic_for_commit(oid));
+    let _ = repo;
+    KineticEnvelope::new_draft(oid, uid)
 }
 
 fn collect_graph_state(repo: &Repository, limit: usize) -> Result<GraphState, String> {
-    let kstore = KineticStore::open(repo.common_dir()).map_err(|e| e.to_string())?;
-    let _ = kstore.reconcile_external_git(repo, "web-ui");
-    let (head_ops, view) = kstore.journal().current_view().map_err(|e| e.to_string())?;
+    let kstore = KineticStore::open_readonly(repo.common_dir()).map_err(|e| e.to_string())?;
+    let kinetic_enabled = kstore.is_some();
+    let (head_ops, view) = match &kstore {
+        Some(ks) => ks.journal().current_view().map_err(|e| e.to_string())?,
+        None => (Vec::new(), RepoView::default()),
+    };
 
     let mut seeds: Vec<Oid> = Vec::new();
     let mut seed_set: std::collections::HashSet<Oid> = std::collections::HashSet::new();
@@ -142,24 +159,16 @@ fn collect_graph_state(repo: &Repository, limit: usize) -> Result<GraphState, St
             }
         }
     }
-    if let Ok(head_oid) = repo.refs().resolve("HEAD") {
-        if seed_set.insert(head_oid) {
-            seeds.push(head_oid);
-        }
-    }
-
-    let dag = KineticDag::build_from_repo(repo, &seeds).map_err(|e| e.to_string())?;
-    let all_oids = dag.all_oids();
 
     let mut bookmarks_by_oid: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut trunk_oids: BTreeSet<String> = BTreeSet::new();
     for (rname, state) in &view.refs {
         if let Some(short) = rname.strip_prefix("refs/heads/") {
             for target in state.targets() {
-                bookmarks_by_oid
-                    .entry(target.to_string())
-                    .or_default()
-                    .push(short.to_string());
+                let entry = bookmarks_by_oid.entry(target.to_string()).or_default();
+                if !entry.iter().any(|b| b == short) {
+                    entry.push(short.to_string());
+                }
                 if matches!(short, "main" | "master" | "trunk") {
                     trunk_oids.insert(target.to_string());
                 }
@@ -167,14 +176,43 @@ fn collect_graph_state(repo: &Repository, limit: usize) -> Result<GraphState, St
         }
     }
 
+    // Merge live Git refs/heads/* + HEAD purely in memory (zero disk writes on GET).
+    if let Ok(live_heads) = repo.refs().list_refs("refs/heads/") {
+        for (rname, oid) in live_heads {
+            if repo.get_object(&oid).is_ok() && seed_set.insert(oid) {
+                seeds.push(oid);
+            }
+            if let Some(short) = rname.strip_prefix("refs/heads/") {
+                let hex = oid.to_hex();
+                let entry = bookmarks_by_oid.entry(hex.clone()).or_default();
+                if !entry.iter().any(|b| b == short) {
+                    entry.push(short.to_string());
+                }
+                if matches!(short, "main" | "master" | "trunk") {
+                    trunk_oids.insert(hex);
+                }
+            }
+        }
+    }
+    if let Ok(head_oid) = repo.refs().resolve("HEAD") {
+        if repo.get_object(&head_oid).is_ok() && seed_set.insert(head_oid) {
+            seeds.push(head_oid);
+        }
+    }
+
+    let dag = KineticDag::build_from_repo(repo, &seeds).map_err(|e| e.to_string())?;
+    let all_oids = dag.all_oids();
+
     let wc_oid = view
         .workspaces
         .get("default")
         .map(|w| w.commit_oid.clone())
         .or_else(|| repo.refs().resolve("HEAD").ok().map(|o| o.to_hex()));
 
-    let (v_commits, v_changes) =
-        verified_commit_and_change_sets(kstore.common_dir()).unwrap_or_default();
+    let (v_commits, v_changes) = match &kstore {
+        Some(ks) => verified_commit_and_change_sets(ks.common_dir()).unwrap_or_default(),
+        None => (BTreeSet::new(), BTreeSet::new()),
+    };
     let fstore = ForgeStore::load_shared(repo.common_dir());
 
     // Sort commits newest-first by commit timestamp then OID for deterministic layout.
@@ -204,9 +242,12 @@ fn collect_graph_state(repo: &Repository, limit: usize) -> Result<GraphState, St
         let Ok(oid) = Oid::from_hex(&hex) else {
             continue;
         };
-        let env = kstore
-            .get_or_synth_envelope(repo, &oid)
-            .map_err(|e| e.to_string())?;
+        let env = match &kstore {
+            Some(ks) => ks
+                .get_or_synth_envelope(repo, &oid)
+                .map_err(|e| e.to_string())?,
+            None => synth_envelope_in_memory(repo, &oid, &commit),
+        };
         let uid = env.change_uid.to_base32();
         let short_uid = uid[..8.min(uid.len())].to_string();
         let is_trunk = trunk_oids.contains(&hex) || env.visibility == Visibility::Public;
@@ -224,12 +265,14 @@ fn collect_graph_state(repo: &Repository, limit: usize) -> Result<GraphState, St
             lane_by_oid.entry(first_parent.to_hex()).or_insert(lane);
         }
 
-        let conflict_paths: Vec<String> = env
-            .conflict_ref
-            .as_deref()
-            .and_then(|cid| kstore.get_conflict_manifest(cid).ok())
-            .map(|m| m.paths.into_iter().map(|p| p.path).collect())
-            .unwrap_or_default();
+        let conflict_paths: Vec<String> = match (&kstore, env.conflict_ref.as_deref()) {
+            (Some(ks), Some(cid)) => ks
+                .get_conflict_manifest(cid)
+                .ok()
+                .map(|m| m.paths.into_iter().map(|p| p.path).collect())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
 
         let stack_branch = format!("arks/stack/{short_uid}");
         let bookmarks = bookmarks_by_oid.remove(&hex).unwrap_or_default();
@@ -258,24 +301,28 @@ fn collect_graph_state(repo: &Repository, limit: usize) -> Result<GraphState, St
         });
     }
 
-    let op_log: Vec<OpLogDto> = kstore
-        .journal()
-        .op_log(32)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|op| OpLogDto {
-            op_id: op.op_id,
-            description: op.description,
-            actor: op.actor,
-            workspace_id: op.workspace_id,
-            timestamp_ms: op.timestamp_ms,
-        })
-        .collect();
+    let op_log: Vec<OpLogDto> = match &kstore {
+        Some(ks) => ks
+            .journal()
+            .op_log(32)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|op| OpLogDto {
+                op_id: op.op_id,
+                description: op.description,
+                actor: op.actor,
+                workspace_id: op.workspace_id,
+                timestamp_ms: op.timestamp_ms,
+            })
+            .collect(),
+        None => Vec::new(),
+    };
 
     Ok(GraphState {
         nodes,
         op_log,
         head_ops,
+        kinetic_enabled,
     })
 }
 
@@ -291,6 +338,7 @@ pub fn api_get_graph(repo: &Repository, query: &str) -> HttpResponse {
             200,
             &serde_json::json!({
                 "ok": true,
+                "kinetic_enabled": state.kinetic_enabled,
                 "nodes": state.nodes,
                 "op_log": state.op_log,
                 "head_ops": state.head_ops,
@@ -302,6 +350,10 @@ pub fn api_get_graph(repo: &Repository, query: &str) -> HttpResponse {
 
 /// Handle `POST /api/v1/kinetic/graph/rebase` — non-blocking algebraic rebase via `K-Merge`.
 pub fn api_post_graph_rebase(repo: &Repository, req: &HttpRequest) -> HttpResponse {
+    let fstore = ForgeStore::load_shared(repo.common_dir());
+    if fstore.corrupt {
+        return corrupt_store_json_response();
+    }
     let parsed: GraphRebaseRequest = match serde_json::from_slice(&req.body) {
         Ok(v) => v,
         Err(e) => {
@@ -316,6 +368,15 @@ pub fn api_post_graph_rebase(repo: &Repository, req: &HttpRequest) -> HttpRespon
             500,
             &serde_json::json!({"ok": false, "error": "repository unavailable"}),
         );
+    };
+    let guard = match acquire_repo_ref_lock(mut_repo.common_dir()) {
+        Ok(g) => g,
+        Err(e) => {
+            return json_response(
+                503,
+                &serde_json::json!({"ok": false, "error": format!("ref gate lock error: {e}")}),
+            );
+        }
     };
     let kstore = match KineticStore::open(mut_repo.common_dir()) {
         Ok(k) => k,
@@ -393,13 +454,8 @@ pub fn api_post_graph_rebase(repo: &Repository, req: &HttpRequest) -> HttpRespon
         }
     };
     let old_base_oid = source_commit.parents.first().copied().unwrap_or(dest_oid);
-    let actor = parsed
-        .actor
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("web-ui")
-        .to_string();
+    let actor = resolve_kinetic_actor(&fstore, req, parsed.actor.as_deref(), "web-ui");
+    let pusher = pusher_from_http(&fstore, req);
     let resolvers = ResolverRegistry::default();
 
     let (new_oid, new_env, outcome) = match kstore.rebase_commit_algebraic(
@@ -477,22 +533,57 @@ pub fn api_post_graph_rebase(repo: &Repository, req: &HttpRequest) -> HttpRespon
     view.change_index
         .insert(new_env.change_uid.to_base32(), vec![new_oid.to_hex()]);
 
-    // Move any branches / workspaces pointing at rewritten commits.
-    let mut ref_updates: Vec<(String, Oid)> = Vec::new();
+    // Collect ref updates and pre-validate against RefUpdateGate before mutating refs or journal.
+    let mut ref_updates: Vec<GatedRefUpdate> = Vec::new();
     for (rname, state) in &mut view.refs {
         if let RefState::Resolved(old_target) = state {
             if let Some(new_target) = rewrites.get(old_target) {
-                *old_target = new_target.clone();
                 if rname.starts_with("refs/heads/") {
                     if let Ok(o) = Oid::from_hex(new_target) {
-                        ref_updates.push((rname.clone(), o));
+                        let cur_tip = mut_repo.refs().resolve(rname).ok();
+                        ref_updates.push(GatedRefUpdate {
+                            refname: rname.clone(),
+                            old_oid: cur_tip,
+                            new_oid: Some(o),
+                            allow_non_ff: true,
+                            pusher: pusher.clone(),
+                            allow_internal_arks_ref: false,
+                            trigger_ci: true,
+                        });
                     }
                 }
+                *old_target = new_target.clone();
             }
         }
     }
-    for (rname, new_target_oid) in ref_updates {
-        let _ = mut_repo.refs_mut().update(&rname, &new_target_oid, None);
+    for upd in &ref_updates {
+        if let Err(rej) = enforce_branch_rules_and_policy(&mut_repo, upd) {
+            return json_response(
+                rej.http_status(),
+                &serde_json::json!({"ok": false, "error": rej.message()}),
+            );
+        }
+        if let Err(rej) = check_non_bare_deny_current_branch_with_default(
+            &mut_repo,
+            &upd.refname,
+            upd.new_oid.as_ref(),
+            true,
+        ) {
+            return json_response(
+                rej.http_status(),
+                &serde_json::json!({"ok": false, "error": rej.message()}),
+            );
+        }
+    }
+    for upd in &ref_updates {
+        if let Err(rej) =
+            apply_gated_ref_update_locked_interactive_opts(&mut mut_repo, upd, &guard, false)
+        {
+            return json_response(
+                rej.http_status(),
+                &serde_json::json!({"ok": false, "error": rej.message()}),
+            );
+        }
     }
     for ws in view.workspaces.values_mut() {
         if let Some(new_target) = rewrites.get(&ws.commit_oid) {
@@ -545,6 +636,10 @@ pub fn api_post_graph_rebase(repo: &Repository, req: &HttpRequest) -> HttpRespon
 
 /// Handle `POST /api/v1/kinetic/graph/undo` — visual `K-Journal` undo or point-in-time restore.
 pub fn api_post_graph_undo(repo: &Repository, req: &HttpRequest) -> HttpResponse {
+    let fstore = ForgeStore::load_shared(repo.common_dir());
+    if fstore.corrupt {
+        return corrupt_store_json_response();
+    }
     let parsed: GraphUndoRequest = serde_json::from_slice(&req.body).unwrap_or(GraphUndoRequest {
         steps: Some(1),
         op_id: None,
@@ -556,6 +651,15 @@ pub fn api_post_graph_undo(repo: &Repository, req: &HttpRequest) -> HttpResponse
             &serde_json::json!({"ok": false, "error": "repository unavailable"}),
         );
     };
+    let guard = match acquire_repo_ref_lock(mut_repo.common_dir()) {
+        Ok(g) => g,
+        Err(e) => {
+            return json_response(
+                503,
+                &serde_json::json!({"ok": false, "error": format!("ref gate lock error: {e}")}),
+            );
+        }
+    };
     let kstore = match KineticStore::open(mut_repo.common_dir()) {
         Ok(k) => k,
         Err(e) => {
@@ -565,21 +669,104 @@ pub fn api_post_graph_undo(repo: &Repository, req: &HttpRequest) -> HttpResponse
             );
         }
     };
-    let actor = parsed
-        .actor
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("web-ui");
+    // Reconcile any external Git ref moves before computing the undo target (`INT-S08`).
+    let _ = kstore.reconcile_external_git(&mut_repo, "web-ui");
+
+    let actor = resolve_kinetic_actor(&fstore, req, parsed.actor.as_deref(), "web-ui");
+    let pusher = pusher_from_http(&fstore, req);
+
+    // Preview target view and pre-validate changed refs before committing the undo op.
+    let target_view = if let Some(ref target_op) = parsed.op_id {
+        match kstore.journal().load_at_op(target_op) {
+            Ok((_, view)) => view,
+            Err(e) => {
+                return json_response(
+                    400,
+                    &serde_json::json!({"ok": false, "error": e.to_string()}),
+                );
+            }
+        }
+    } else {
+        let steps = parsed.steps.unwrap_or(1).max(1);
+        match kstore
+            .journal()
+            .preview_undo(steps)
+            .and_then(|p| kstore.journal().load_at_op(&p.target_op_id))
+        {
+            Ok((_, view)) => view,
+            Err(e) => {
+                return json_response(
+                    400,
+                    &serde_json::json!({"ok": false, "error": e.to_string()}),
+                );
+            }
+        }
+    };
+
+    let mut planned_updates: Vec<GatedRefUpdate> = Vec::new();
+    for (rname, state) in &target_view.refs {
+        if rname.starts_with("refs/heads/") {
+            if let RefState::Resolved(hex) = state {
+                if let Ok(oid) = Oid::from_hex(hex) {
+                    let cur = mut_repo.refs().resolve(rname).ok();
+                    if cur == Some(oid) {
+                        continue;
+                    }
+                    planned_updates.push(GatedRefUpdate {
+                        refname: rname.clone(),
+                        old_oid: cur,
+                        new_oid: Some(oid),
+                        allow_non_ff: true,
+                        pusher: pusher.clone(),
+                        allow_internal_arks_ref: false,
+                        trigger_ci: true,
+                    });
+                }
+            }
+        }
+    }
+    for upd in &planned_updates {
+        if let Err(rej) = enforce_branch_rules_and_policy(&mut_repo, upd) {
+            return json_response(
+                rej.http_status(),
+                &serde_json::json!({"ok": false, "error": rej.message()}),
+            );
+        }
+        if let Err(rej) = check_non_bare_deny_current_branch_with_default(
+            &mut_repo,
+            &upd.refname,
+            upd.new_oid.as_ref(),
+            true,
+        ) {
+            return json_response(
+                rej.http_status(),
+                &serde_json::json!({"ok": false, "error": rej.message()}),
+            );
+        }
+    }
+
+    // Apply all changed refs through RefUpdateGate before committing the journal undo op.
+    let mut restored_refs = 0usize;
+    for upd in &planned_updates {
+        if let Err(rej) =
+            apply_gated_ref_update_locked_interactive_opts(&mut mut_repo, upd, &guard, false)
+        {
+            return json_response(
+                rej.http_status(),
+                &serde_json::json!({"ok": false, "error": rej.message()}),
+            );
+        }
+        restored_refs += 1;
+    }
 
     let op_res = if let Some(ref target_op) = parsed.op_id {
-        kstore.journal().restore_op(target_op, actor, "web-ui")
+        kstore.journal().restore_op(target_op, &actor, "web-ui")
     } else {
         kstore
             .journal()
-            .undo(parsed.steps.unwrap_or(1).max(1), actor, "web-ui")
+            .undo(parsed.steps.unwrap_or(1).max(1), &actor, "web-ui")
     };
-    let (op, restored_view) = match op_res {
+    let (op, _restored_view) = match op_res {
         Ok(r) => r,
         Err(e) => {
             return json_response(
@@ -588,20 +775,6 @@ pub fn api_post_graph_undo(repo: &Repository, req: &HttpRequest) -> HttpResponse
             );
         }
     };
-
-    // Synchronize canonical Git branch refs with the restored RepoView.
-    let mut restored_refs = 0usize;
-    for (rname, state) in &restored_view.refs {
-        if rname.starts_with("refs/heads/") {
-            if let RefState::Resolved(hex) = state {
-                if let Ok(oid) = Oid::from_hex(hex) {
-                    if mut_repo.refs_mut().update(rname, &oid, None).is_ok() {
-                        restored_refs += 1;
-                    }
-                }
-            }
-        }
-    }
 
     json_response(
         200,
@@ -615,6 +788,7 @@ pub fn api_post_graph_undo(repo: &Repository, req: &HttpRequest) -> HttpResponse
 }
 
 /// Handle `GET /api/v1/kinetic/evolution/<change_uid>` — evolution history & inter-diff.
+/// Read-only (`INT-S07`): never initializes `.git/arks/v2/` on classic repositories.
 pub fn api_get_evolution(repo: &Repository, uid_query: &str) -> HttpResponse {
     let norm = uid_query
         .trim()
@@ -627,8 +801,18 @@ pub fn api_get_evolution(repo: &Repository, uid_query: &str) -> HttpResponse {
             &serde_json::json!({"ok": false, "error": "change_uid required"}),
         );
     }
-    let kstore = match KineticStore::open(repo.common_dir()) {
-        Ok(k) => k,
+    let kstore = match KineticStore::open_readonly(repo.common_dir()) {
+        Ok(Some(k)) => k,
+        Ok(None) => {
+            return json_response(
+                404,
+                &serde_json::json!({
+                    "ok": false,
+                    "kinetic_enabled": false,
+                    "error": format!("no revision matches ChangeUid `{uid_query}`")
+                }),
+            );
+        }
         Err(e) => {
             return json_response(
                 500,
@@ -802,7 +986,7 @@ fn collect_topology_leases(common_dir: &Path) -> Vec<TopologyLeaseDto> {
 }
 
 fn collect_conflict_hotspots(repo: &Repository) -> Vec<ConflictHotspotDto> {
-    let Ok(kstore) = KineticStore::open(repo.common_dir()) else {
+    let Ok(Some(kstore)) = KineticStore::open_readonly(repo.common_dir()) else {
         return Vec::new();
     };
     let (_, view) = kstore.journal().current_view().unwrap_or_default();
@@ -1024,6 +1208,63 @@ pub fn render_agent_topology(repo: &Repository, ctx: &RepoContext) -> HttpRespon
     )
 }
 
+/// Inject `<input type="hidden" name="_csrf" value="...">` immediately inside every
+/// `<form ... method="post"...>` tag (case-insensitive) that does not already carry `_csrf`.
+pub(crate) fn inject_csrf_into_post_forms(html: &str, csrf_token: &str) -> String {
+    let hidden = format!(
+        "<input type=\"hidden\" name=\"_csrf\" value=\"{}\" />",
+        html_escape(csrf_token)
+    );
+    let bytes = html.as_bytes();
+    let lower = html.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(html.len() + 256);
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        let Some(rel_start) = lower[cursor..].find("<form") else {
+            out.push_str(&html[cursor..]);
+            break;
+        };
+        let form_start = cursor + rel_start;
+        // Ensure `<form` is followed by ASCII whitespace or `>`.
+        let after_tag_name = form_start + 5;
+        let valid_form_tag = lower_bytes
+            .get(after_tag_name)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>');
+        if !valid_form_tag {
+            out.push_str(&html[cursor..after_tag_name]);
+            cursor = after_tag_name;
+            continue;
+        }
+        let Some(rel_gt) = html[form_start..].find('>') else {
+            out.push_str(&html[cursor..]);
+            break;
+        };
+        let tag_end = form_start + rel_gt + 1;
+        out.push_str(&html[cursor..tag_end]);
+
+        let tag_lower = &lower[form_start..tag_end];
+        let is_post = tag_lower.contains("method=\"post\"")
+            || tag_lower.contains("method='post'")
+            || tag_lower.contains("method=post ")
+            || tag_lower.contains("method=post>");
+
+        if is_post {
+            let form_close = lower[tag_end..]
+                .find("</form>")
+                .map(|r| tag_end + r)
+                .unwrap_or(html.len());
+            let body_lower = &lower[tag_end..form_close];
+            if !body_lower.contains("name=\"_csrf\"") && !body_lower.contains("name='_csrf'") {
+                out.push_str(&hidden);
+            }
+        }
+        cursor = tag_end;
+    }
+    out
+}
+
 /// Build a dedicated loopback [`PageHandler`] for `arks ui` with mandatory per-process
 /// CSRF token enforcement on every state-mutating request.
 pub fn local_kinetic_ui_page_handler(
@@ -1089,13 +1330,17 @@ pub fn local_kinetic_ui_page_handler(
                     "<meta name=\"arks-csrf\" content=\"{}\">",
                     html_escape(&local_csrf_token)
                 );
-                if let Some(pos) = html.find("</head>") {
+                let with_meta = if let Some(pos) = html.find("</head>") {
                     let mut injected = String::with_capacity(html.len() + meta.len());
                     injected.push_str(&html[..pos]);
                     injected.push_str(&meta);
                     injected.push_str(&html[pos..]);
-                    resp.body = injected.into_bytes();
-                }
+                    injected
+                } else {
+                    html
+                };
+                let with_forms = inject_csrf_into_post_forms(&with_meta, &local_csrf_token);
+                resp.body = with_forms.into_bytes();
             }
         }
         Some(resp)
@@ -1243,4 +1488,144 @@ fn render_simple_inter_diff(repo: &Repository, old_oid: &Oid, new_oid: &Oid) -> 
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web_ui::store::{StackItemRecord, StackRecord};
+    use arks_object::{RawObject, Signature, TreeEntry, TreeMode};
+    use arks_store::ObjectStore as _;
+
+    fn init_classic_repo() -> (tempfile::TempDir, PathBuf, Repository, Oid) {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = super::super::init_bare_repo(dir.path(), "classic", "Classic").unwrap();
+        let mut repo = Repository::open(&bare).unwrap();
+        let fmt = repo.object_format();
+        let blob = repo
+            .store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Blob, b"hi\n".to_vec()))
+            .unwrap();
+        let tree = Tree::new(vec![TreeEntry {
+            mode: TreeMode::File,
+            name: "a.txt".into(),
+            oid: blob,
+        }])
+        .unwrap();
+        let tree_oid = repo
+            .store_mut()
+            .put(
+                fmt,
+                &RawObject::new(ObjectKind::Tree, tree.encode().unwrap()),
+            )
+            .unwrap();
+        let sig = Signature {
+            name: "dev".into(),
+            email: "dev@example.invalid".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        };
+        let commit = Commit {
+            tree: tree_oid,
+            parents: Vec::new(),
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: "seed commit\n".into(),
+        };
+        let oid = repo
+            .store_mut()
+            .put(
+                fmt,
+                &RawObject::new(ObjectKind::Commit, commit.encode().unwrap()),
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &oid, None)
+            .unwrap();
+        (dir, bare, repo, oid)
+    }
+
+    #[test]
+    fn get_kinetic_ui_routes_on_classic_repo_never_create_kinetic_sidecar() {
+        let (_dir, _bare, repo, oid) = init_classic_repo();
+        let ctx = RepoContext {
+            name: "classic".into(),
+            description: String::new(),
+            default_branch: "main".into(),
+            clone_url: "http://127.0.0.1/".into(),
+            branches: vec![("main".into(), oid)],
+            tags: Vec::new(),
+            has_lfs: false,
+        };
+
+        let g_api = api_get_graph(&repo, "");
+        assert_eq!(g_api.status, 200);
+        let gv: serde_json::Value = serde_json::from_slice(&g_api.body).unwrap();
+        assert_eq!(gv["kinetic_enabled"], false);
+        assert_eq!(gv["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(gv["nodes"][0]["commit_oid"], oid.to_hex());
+
+        let g_html = render_kinetic_graph(&repo, &ctx);
+        assert_eq!(g_html.status, 200);
+        assert!(String::from_utf8_lossy(&g_html.body).contains("seed commit"));
+
+        let top_html = render_agent_topology(&repo, &ctx);
+        assert_eq!(top_html.status, 200);
+        let top_api = api_get_topology(&repo);
+        assert_eq!(top_api.status, 200);
+        let evo = api_get_evolution(&repo, "aaaa");
+        assert_eq!(evo.status, 404);
+
+        assert!(!arks_kinetic::is_kinetic_enabled(repo.common_dir()));
+        assert!(!repo.common_dir().join("arks").join("v2").exists());
+    }
+
+    #[test]
+    fn inject_csrf_into_post_forms_handles_mixed_case_and_local_ui_stacks_page() {
+        let sample = "<FORM class=\"x\" METHOD=\"POST\" action=\"/a\"><button>Go</button></FORM>\
+                      <form method=\"get\" action=\"/b\"><button>Get</button></form>\
+                      <form method='Post' action='/c'><input name=\"_csrf\" value=\"keep\"></form>";
+        let injected = inject_csrf_into_post_forms(sample, "tok_123");
+        assert!(injected.contains(
+            "<FORM class=\"x\" METHOD=\"POST\" action=\"/a\"><input type=\"hidden\" name=\"_csrf\" value=\"tok_123\" />"
+        ));
+        assert!(
+            !injected.contains(
+                "<form method=\"get\" action=\"/b\"><input type=\"hidden\" name=\"_csrf\""
+            )
+        );
+        // Does not duplicate when already present.
+        assert_eq!(injected.matches("name=\"_csrf\"").count(), 2);
+
+        // Verify local_kinetic_ui_page_handler injects hidden _csrf into `/stacks` POST forms.
+        let (_dir, bare, repo, oid) = init_classic_repo();
+        {
+            let mut st = ForgeStore::lock_mut(repo.common_dir());
+            st.stacks.push(StackRecord {
+                id: 1,
+                title: "Stack 1".into(),
+                trunk_branch: "main".into(),
+                author: "dev".into(),
+                items: vec![StackItemRecord {
+                    change_uid: "aaaabbbbccccdddd".into(),
+                    commit_oid: oid.to_hex(),
+                    branch: "feat/one".into(),
+                    base_branch: "main".into(),
+                    pr_number: 1,
+                    title: "One".into(),
+                    state: "open".into(),
+                }],
+                created_at: 1,
+                updated_at: 1,
+            });
+            st.commit().unwrap();
+        }
+        let handler = local_kinetic_ui_page_handler(&bare, "local_tok_abc".into());
+        let resp = handler(&HttpRequest::new("GET", "/stacks", "", Vec::new())).unwrap();
+        assert_eq!(resp.status, 200);
+        let html = String::from_utf8(resp.body).unwrap();
+        assert!(html.contains("<meta name=\"arks-csrf\" content=\"local_tok_abc\">"));
+        assert!(html.contains("<input type=\"hidden\" name=\"_csrf\" value=\"local_tok_abc\" />"));
+    }
 }

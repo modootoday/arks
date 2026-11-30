@@ -16,9 +16,7 @@ use crate::http::{HttpRequest, HttpResponse};
 use arks_repo::Repository;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
+use std::net::ToSocketAddrs;
 
 fn sha256_hex(data: &[u8]) -> String {
     let d = Sha256::digest(data);
@@ -591,8 +589,11 @@ pub fn handle_test_webhook(repo: &Repository, ctx: &RepoContext, id_str: &str) -
     let Ok(id) = id_str.parse::<u64>() else {
         return redirect_see_other("/settings/webhooks");
     };
-    let mut store = ForgeStore::lock_mut(repo.common_dir());
-    let Some(wh) = store.webhooks.iter().find(|w| w.id == id).cloned() else {
+    let wh = {
+        let store = ForgeStore::load_shared(repo.common_dir());
+        store.webhooks.iter().find(|w| w.id == id).cloned()
+    };
+    let Some(wh) = wh else {
         return redirect_see_other("/settings/webhooks");
     };
     let payload = serde_json::json!({
@@ -601,50 +602,29 @@ pub fn handle_test_webhook(repo: &Repository, ctx: &RepoContext, id_str: &str) -
         "timestamp": now_unix(),
     })
     .to_string();
-    let sig = hmac_sha256_hex(wh.secret.as_bytes(), payload.as_bytes());
-    let status = deliver_http_webhook(&wh.url, "ping", &sig, payload.as_bytes());
-    let del_id = store.webhook_deliveries.len() as u64 + 1;
-    store.webhook_deliveries.push(WebhookDelivery {
-        id: del_id,
-        webhook_id: id,
-        event: "ping".into(),
-        status,
-        created_at: now_unix(),
-    });
-    let _ = store.commit();
-    redirect_see_other("/settings/webhooks")
-}
-
-fn deliver_http_webhook(url: &str, event: &str, sig_hex: &str, payload: &[u8]) -> u16 {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return 0;
-    };
-    let (host_port, path) = match rest.split_once('/') {
-        Some((hp, p)) => (hp, format!("/{p}")),
-        None => (rest, "/".to_string()),
-    };
-    let Ok(mut stream) = TcpStream::connect(host_port) else {
-        return 0;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\n\
-         X-Arks-Event: {event}\r\nX-Arks-Signature-256: sha256={sig_hex}\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n",
-        payload.len()
+    let sig_header = format!(
+        "sha256={}",
+        hmac_sha256_hex(wh.secret.as_bytes(), payload.as_bytes())
     );
-    if stream.write_all(req.as_bytes()).is_err() || stream.write_all(payload).is_err() {
-        return 0;
-    }
-    let mut buf = [0u8; 256];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    let head = String::from_utf8_lossy(&buf[..n]);
-    head.lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
+    let status =
+        deliver_webhook_ureq_for(repo.common_dir(), &wh.url, "ping", &sig_header, &payload);
+    let _ = ForgeStore::update(repo.common_dir(), |store| {
+        let del_id = store
+            .webhook_deliveries
+            .iter()
+            .map(|d| d.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        store.webhook_deliveries.push(WebhookDelivery {
+            id: del_id,
+            webhook_id: id,
+            event: "ping".into(),
+            status,
+            created_at: now_unix(),
+        });
+    });
+    redirect_see_other("/settings/webhooks")
 }
 
 /// Render `GET /settings/branches` — Branch Protection Rules UI.
@@ -654,7 +634,7 @@ pub fn render_branch_rules(repo: &Repository, ctx: &RepoContext) -> HttpResponse
     for r in &store.branch_rules {
         rows.push_str(&format!(
             "<tr><td><code>{}</code></td>\
-             <td>require_pr={} · required_reviews={} · block_force_push={} · block_delete={}</td>\
+             <td>require_pr={} · required_reviews={} · block_force_push={} · block_delete={} · require_attestation={}</td>\
              <td style=\"text-align:right\"><form method=\"post\" action=\"/settings/branches/{}/delete\">\
              <button class=\"btn\" type=\"submit\">Delete</button></form></td></tr>",
             html_escape(&r.pattern),
@@ -662,6 +642,7 @@ pub fn render_branch_rules(repo: &Repository, ctx: &RepoContext) -> HttpResponse
             r.required_reviews,
             r.block_force_push,
             r.block_delete,
+            r.require_attestation,
             html_escape(&r.pattern),
         ));
     }
@@ -679,6 +660,7 @@ pub fn render_branch_rules(repo: &Repository, ctx: &RepoContext) -> HttpResponse
            <label><input type=\"checkbox\" name=\"require_pr\" value=\"1\" checked /> Require PR</label>\
            <label><input type=\"checkbox\" name=\"block_force_push\" value=\"1\" checked /> Block force-push</label>\
            <label><input type=\"checkbox\" name=\"block_delete\" value=\"1\" checked /> Block delete</label>\
+           <label><input type=\"checkbox\" name=\"require_attestation\" value=\"1\" /> Require attestation</label>\
            <button class=\"btn btn-primary\" type=\"submit\">Save Rule</button>\
          </form></div>"
     );
@@ -720,6 +702,7 @@ pub fn handle_create_branch_rule(
         block_force_push: form.get("block_force_push").map(String::as_str) == Some("1"),
         block_delete: form.get("block_delete").map(String::as_str) == Some("1"),
         required_reviews,
+        require_attestation: form.get("require_attestation").map(String::as_str) == Some("1"),
     });
     let _ = store.commit();
     redirect_see_other("/settings/branches")
@@ -739,7 +722,7 @@ pub fn is_branch_delete_protected(repo: &Repository, branch: &str) -> bool {
     store
         .branch_rules
         .iter()
-        .any(|r| r.block_delete && (r.pattern == branch || r.pattern == "*"))
+        .any(|r| r.block_delete && crate::ref_gate::branch_rule_matches(&r.pattern, branch))
 }
 
 /// Maximum `required_reviews` count across all `BranchRule`s matching `branch`.
@@ -747,7 +730,7 @@ pub fn required_reviews_for_branch(store: &ForgeStore, branch: &str) -> u32 {
     store
         .branch_rules
         .iter()
-        .filter(|r| r.pattern == branch || r.pattern == "*")
+        .filter(|r| crate::ref_gate::branch_rule_matches(&r.pattern, branch))
         .map(|r| r.required_reviews)
         .max()
         .unwrap_or(0)
@@ -759,7 +742,15 @@ pub fn is_force_push_blocked(common_dir: &std::path::Path, branch: &str) -> bool
     store
         .branch_rules
         .iter()
-        .any(|r| r.block_force_push && (r.pattern == branch || r.pattern == "*"))
+        .any(|r| r.block_force_push && crate::ref_gate::branch_rule_matches(&r.pattern, branch))
+}
+
+/// Check if passing Kinetic verification attestation is required on `branch`.
+pub fn is_attestation_required_for_branch(store: &ForgeStore, branch: &str) -> bool {
+    store
+        .branch_rules
+        .iter()
+        .any(|r| r.require_attestation && crate::ref_gate::branch_rule_matches(&r.pattern, branch))
 }
 
 /// Handle `POST /pulls/<branch>/review` recording an `approved`, `changes_requested`, or `commented` verdict.
@@ -854,7 +845,7 @@ pub fn dispatch_webhook_event(common_dir: &std::path::Path, event: &str, payload
             hmac_sha256_hex(secret.as_bytes(), payload_json.as_bytes())
         );
         // Real HTTP/HTTPS POST delivery with HMAC-SHA256 signature; records honest HTTP status (0 on network error).
-        let status_code = deliver_webhook_ureq(url, event, &sig, payload_json);
+        let status_code = deliver_webhook_ureq_for(common_dir, url, event, &sig, payload_json);
         recorded.push((*wh_id, status_code));
     }
     let _ = ForgeStore::update(common_dir, |s| {
@@ -871,24 +862,43 @@ pub fn dispatch_webhook_event(common_dir: &std::path::Path, event: &str, payload
     });
 }
 
+fn parse_http_host_and_port(url: &str) -> Option<(String, u16)> {
+    let (rest, default_port) = if let Some(r) = url.strip_prefix("http://") {
+        (r, 80u16)
+    } else {
+        (url.strip_prefix("https://")?, 443u16)
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority).trim();
+    if host_port.is_empty() {
+        return None;
+    }
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        let (host, tail) = bracketed.split_once(']')?;
+        let port = match tail.strip_prefix(':') {
+            Some(p) => p.parse::<u16>().ok()?,
+            None if tail.is_empty() => default_port,
+            None => return None,
+        };
+        if host.is_empty() {
+            return None;
+        }
+        return Some((host.to_ascii_lowercase(), port));
+    }
+    match host_port.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() => {
+            let port = p.parse::<u16>().ok()?;
+            Some((h.to_ascii_lowercase(), port))
+        }
+        _ => Some((host_port.to_ascii_lowercase(), default_port)),
+    }
+}
+
 /// Returns `true` when `url` targets a forbidden scheme or private/metadata IP range (SSRF guard).
 pub fn is_ssrf_blocked_url_strict(url: &str, allow_loopback: bool) -> bool {
-    let rest = if let Some(r) = url.strip_prefix("http://") {
-        r
-    } else if let Some(r) = url.strip_prefix("https://") {
-        r
-    } else {
+    let Some((host, _)) = parse_http_host_and_port(url) else {
         return true;
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    }
-    .trim()
-    .to_ascii_lowercase();
     if host.is_empty()
         || host == "metadata.google.internal"
         || host == "metadata"
@@ -911,7 +921,8 @@ fn is_forbidden_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
             if v4.is_loopback() {
                 return !allow_loopback;
             }
-            v4.is_private()
+            v4.octets()[0] == 0
+                || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
@@ -919,32 +930,209 @@ fn is_forbidden_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
                 || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
         }
         std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(std::net::IpAddr::V4(v4), allow_loopback);
+            }
             if v6.is_loopback() {
                 return !allow_loopback;
             }
+            if v6.is_unspecified() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4() {
+                return is_forbidden_ip(std::net::IpAddr::V4(v4), allow_loopback);
+            }
             let seg0 = v6.segments()[0];
-            v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00
-                || (seg0 & 0xffc0) == 0xfe80
+            v6.is_multicast() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
         }
     }
 }
 
-/// Default SSRF check honoring `ARKS_WEBHOOK_ALLOW_PRIVATE=1` and `ARKS_WEBHOOK_BLOCK_LOOPBACK=1`.
+/// Default SSRF check (fail-closed for loopback & private ranges unless explicitly allowed via
+/// `ARKS_WEBHOOK_ALLOW_LOOPBACK=1` or `ARKS_WEBHOOK_ALLOW_PRIVATE=1`).
 pub fn is_ssrf_blocked_url(url: &str) -> bool {
     if std::env::var("ARKS_WEBHOOK_ALLOW_PRIVATE").as_deref() == Ok("1") {
         return false;
     }
-    let allow_loopback = std::env::var("ARKS_WEBHOOK_BLOCK_LOOPBACK").as_deref() != Ok("1");
+    let allow_loopback = std::env::var("ARKS_WEBHOOK_ALLOW_LOOPBACK").as_deref() == Ok("1");
     is_ssrf_blocked_url_strict(url, allow_loopback)
 }
 
-fn deliver_webhook_ureq(url: &str, event: &str, sig: &str, body: &str) -> u16 {
-    if is_ssrf_blocked_url(url) {
+#[cfg(test)]
+fn check_resolved_dns_ssrf(
+    url: &str,
+    allow_private: bool,
+    allow_loopback: bool,
+) -> Result<(), u16> {
+    if allow_private {
+        return Ok(());
+    }
+    if is_ssrf_blocked_url_strict(url, allow_loopback) {
+        return Err(403);
+    }
+    let Some((host, port)) = parse_http_host_and_port(url) else {
+        return Err(403);
+    };
+    let addrs: Vec<std::net::SocketAddr> = match (host.as_str(), port).to_socket_addrs() {
+        Ok(it) => it.collect(),
+        Err(_) => return Err(0),
+    };
+    if addrs.is_empty() {
+        return Err(0);
+    }
+    if addrs
+        .iter()
+        .any(|addr| is_forbidden_ip(addr.ip(), allow_loopback))
+    {
+        return Err(403);
+    }
+    Ok(())
+}
+
+fn loopback_webhook_allowlist()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>> {
+    static ALLOWLIST: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>>,
+    > = std::sync::OnceLock::new();
+    ALLOWLIST.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+fn canonical_webhook_repo_key(common_dir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(common_dir).unwrap_or_else(|_| common_dir.to_path_buf())
+}
+
+/// RAII guard permitting loopback webhook delivery strictly for a single repository `common_dir`
+/// without mutating process-wide environment variables.
+pub struct LoopbackWebhookGuard {
+    key: std::path::PathBuf,
+}
+
+impl Drop for LoopbackWebhookGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = loopback_webhook_allowlist().lock() {
+            if let Some(count) = map.get_mut(&self.key) {
+                if *count <= 1 {
+                    map.remove(&self.key);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
+/// Explicitly allow loopback webhook targets for `common_dir` while the returned guard is alive.
+pub fn allow_loopback_webhooks_for_repo(common_dir: &std::path::Path) -> LoopbackWebhookGuard {
+    let key = canonical_webhook_repo_key(common_dir);
+    if let Ok(mut map) = loopback_webhook_allowlist().lock() {
+        *map.entry(key.clone()).or_insert(0) += 1;
+    }
+    LoopbackWebhookGuard { key }
+}
+
+fn is_loopback_allowed_for_repo(common_dir: &std::path::Path) -> bool {
+    let key = canonical_webhook_repo_key(common_dir);
+    loopback_webhook_allowlist()
+        .lock()
+        .map(|map| map.get(&key).copied().unwrap_or(0) > 0)
+        .unwrap_or(false)
+}
+
+fn deliver_webhook_ureq_for(
+    common_dir: &std::path::Path,
+    url: &str,
+    event: &str,
+    sig: &str,
+    body: &str,
+) -> u16 {
+    let allow_private = std::env::var("ARKS_WEBHOOK_ALLOW_PRIVATE").as_deref() == Ok("1");
+    let allow_loopback = allow_private
+        || std::env::var("ARKS_WEBHOOK_ALLOW_LOOPBACK").as_deref() == Ok("1")
+        || is_loopback_allowed_for_repo(common_dir);
+    deliver_webhook_ureq_with_policy(url, event, sig, body, allow_private, allow_loopback)
+}
+
+fn std_socket_lookup(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    netloc.to_socket_addrs().map(|it| it.collect())
+}
+
+struct SsrfGuardedResolver<F> {
+    allow_private: bool,
+    allow_loopback: bool,
+    lookup: F,
+}
+
+impl<F> ureq::Resolver for SsrfGuardedResolver<F>
+where
+    F: Fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>> + Send + Sync,
+{
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        let addrs = (self.lookup)(netloc)?;
+        if addrs.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "webhook target resolved to no addresses",
+            ));
+        }
+        if !self.allow_private
+            && addrs
+                .iter()
+                .any(|addr| is_forbidden_ip(addr.ip(), self.allow_loopback))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "webhook target blocked by SSRF guard",
+            ));
+        }
+        Ok(addrs)
+    }
+}
+
+fn is_ssrf_permission_denied(transport: &ureq::Transport) -> bool {
+    if transport.kind() != ureq::ErrorKind::Dns {
+        return false;
+    }
+    let mut cur = std::error::Error::source(transport);
+    while let Some(err) = cur {
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                return true;
+            }
+        }
+        cur = std::error::Error::source(err);
+    }
+    false
+}
+
+fn deliver_webhook_ureq_with_policy(
+    url: &str,
+    event: &str,
+    sig: &str,
+    body: &str,
+    allow_private: bool,
+    allow_loopback: bool,
+) -> u16 {
+    if !allow_private && is_ssrf_blocked_url_strict(url, allow_loopback) {
         return 403;
     }
+    let resolver = SsrfGuardedResolver {
+        allow_private,
+        allow_loopback,
+        lookup: std_socket_lookup,
+    };
+    deliver_webhook_ureq_with_resolver(url, event, sig, body, resolver)
+}
+
+fn deliver_webhook_ureq_with_resolver(
+    url: &str,
+    event: &str,
+    sig: &str,
+    body: &str,
+    resolver: impl ureq::Resolver + 'static,
+) -> u16 {
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .resolver(resolver)
         .timeout_connect(std::time::Duration::from_secs(3))
         .timeout(std::time::Duration::from_secs(5))
         .build();
@@ -969,7 +1157,10 @@ fn deliver_webhook_ureq(url: &str, event: &str, sig: &str, body: &str) -> u16 {
                     return code;
                 }
             }
-            Err(_) => {
+            Err(ureq::Error::Transport(transport)) => {
+                if is_ssrf_permission_denied(&transport) {
+                    return 403;
+                }
                 last_status = 0;
             }
         }
@@ -1004,8 +1195,27 @@ mod tests {
         assert!(is_ssrf_blocked_url_strict("http://10.0.0.5/hook", true));
         assert!(is_ssrf_blocked_url_strict("http://172.16.0.1/hook", true));
         assert!(is_ssrf_blocked_url_strict("http://192.168.1.10/hook", true));
+        assert!(is_ssrf_blocked_url_strict("http://0.1.2.3/hook", true));
         assert!(is_ssrf_blocked_url_strict("http://[fc00::1]/hook", true));
         assert!(is_ssrf_blocked_url_strict("http://[fe80::1]/hook", true));
+        assert!(is_ssrf_blocked_url_strict(
+            "http://[::ffff:169.254.169.254]/latest",
+            true
+        ));
+        assert!(is_ssrf_blocked_url_strict(
+            "http://[::ffff:127.0.0.1]/hook",
+            false
+        ));
+        assert!(is_ssrf_blocked_url_strict(
+            "http://[::169.254.169.254]/latest",
+            true
+        ));
+        assert!(is_ssrf_blocked_url_strict(
+            "http://[::127.0.0.1]/hook",
+            false
+        ));
+        assert!(!is_ssrf_blocked_url_strict("http://[::1]:8080/hook", true));
+        assert!(is_ssrf_blocked_url_strict("http://[::1]:8080/hook", false));
         assert!(is_ssrf_blocked_url_strict("file:///etc/passwd", true));
         assert!(is_ssrf_blocked_url_strict(
             "http://127.0.0.1:8080/hook",
@@ -1016,5 +1226,238 @@ mod tests {
             "https://hooks.example.com/arks",
             false
         ));
+    }
+
+    #[test]
+    fn webhook_ssrf_resolver_rejects_rebinding_and_special_ips_with_403() {
+        use std::net::{SocketAddr, TcpListener};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Direct policy checks on 0.0.0.0/8 and IPv4-compatible IPv6 addresses.
+        assert_eq!(
+            deliver_webhook_ureq_with_policy(
+                "http://0.1.2.3/hook",
+                "ping",
+                "sha256=abc",
+                "{}",
+                false,
+                true
+            ),
+            403
+        );
+        assert_eq!(
+            deliver_webhook_ureq_with_policy(
+                "http://[::127.0.0.1]/hook",
+                "ping",
+                "sha256=abc",
+                "{}",
+                false,
+                false
+            ),
+            403
+        );
+        assert_eq!(
+            deliver_webhook_ureq_with_policy(
+                "http://[::169.254.169.254]/latest",
+                "ping",
+                "sha256=abc",
+                "{}",
+                false,
+                true
+            ),
+            403
+        );
+
+        // Connect-time resolver rejection prevents DNS-rebinding TOCTOU to loopback/metadata IPs.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let hit = Arc::new(AtomicBool::new(false));
+        let hit_bg = Arc::clone(&hit);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                if listener.accept().is_ok() {
+                    hit_bg.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+
+        let rebind_loopback = SsrfGuardedResolver {
+            allow_private: false,
+            allow_loopback: false,
+            lookup: move |_: &str| -> std::io::Result<Vec<SocketAddr>> { Ok(vec![addr]) },
+        };
+        let status_loopback = deliver_webhook_ureq_with_resolver(
+            "http://rebind.example.invalid/hook",
+            "push",
+            "sha256=abc",
+            "{}",
+            rebind_loopback,
+        );
+        assert_eq!(status_loopback, 403);
+
+        let rebind_zero_net = SsrfGuardedResolver {
+            allow_private: false,
+            allow_loopback: true,
+            lookup: |_: &str| -> std::io::Result<Vec<SocketAddr>> {
+                Ok(vec!["0.1.2.3:80".parse().unwrap()])
+            },
+        };
+        assert_eq!(
+            deliver_webhook_ureq_with_resolver(
+                "http://rebind.example.invalid/hook",
+                "push",
+                "sha256=abc",
+                "{}",
+                rebind_zero_net,
+            ),
+            403
+        );
+
+        let rebind_v6_compat = SsrfGuardedResolver {
+            allow_private: false,
+            allow_loopback: true,
+            lookup: |_: &str| -> std::io::Result<Vec<SocketAddr>> {
+                Ok(vec!["[::169.254.169.254]:80".parse().unwrap()])
+            },
+        };
+        assert_eq!(
+            deliver_webhook_ureq_with_resolver(
+                "http://rebind.example.invalid/hook",
+                "push",
+                "sha256=abc",
+                "{}",
+                rebind_v6_compat,
+            ),
+            403
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert!(
+            !hit.load(Ordering::SeqCst),
+            "SSRF-guarded resolver must block connection before TCP connect"
+        );
+    }
+
+    #[test]
+    fn webhook_ssrf_default_blocks_loopback_and_does_not_follow_redirects() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Default policy blocks loopback (127.0.0.1 / localhost) with 403 without connecting.
+        assert_eq!(
+            deliver_webhook_ureq_with_policy(
+                "http://127.0.0.1:9/hook",
+                "ping",
+                "sha256=abc",
+                "{}",
+                false,
+                false
+            ),
+            403
+        );
+        assert_eq!(
+            deliver_webhook_ureq_with_policy(
+                "http://localhost:9/hook",
+                "ping",
+                "sha256=abc",
+                "{}",
+                false,
+                false
+            ),
+            403
+        );
+        // Pre-connect DNS resolution check blocks localhost even if string check were bypassed.
+        assert_eq!(
+            check_resolved_dns_ssrf("http://localhost:80/hook", false, false),
+            Err(403)
+        );
+
+        // Redirect non-following (.redirects(0)): 302 redirect to a forbidden second server
+        // must NOT be followed!
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_hit_bg = Arc::clone(&target_hit);
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        target_listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let t_handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                if let Ok((mut s, _)) = target_listener.accept() {
+                    target_hit_bg.store(true, Ordering::SeqCst);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+
+        let redir_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let r_handle = std::thread::spawn(move || {
+            let (mut s, _) = redir_listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+
+        let status = deliver_webhook_ureq_with_policy(
+            &format!("http://{redir_addr}/hook"),
+            "ping",
+            "sha256=abc",
+            "{}",
+            false,
+            true,
+        );
+        r_handle.join().unwrap();
+        stop.store(true, Ordering::SeqCst);
+        t_handle.join().unwrap();
+
+        assert_eq!(status, 302, "redirects(0) must return 302 directly");
+        assert!(
+            !target_hit.load(Ordering::SeqCst),
+            "webhook client MUST NOT follow HTTP redirects to another host"
+        );
+    }
+
+    #[test]
+    fn handle_test_webhook_blocks_ssrf_and_records_403() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("objects")).unwrap();
+        fs::create_dir_all(tmp.path().join("refs/heads")).unwrap();
+        fs::write(tmp.path().join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        let repo = Repository::open(tmp.path()).unwrap();
+        let ctx = RepoContext::from_repo(&repo, None);
+
+        ForgeStore::update(repo.common_dir(), |s| {
+            s.next_webhook_id = 2;
+            s.webhooks.push(WebhookRecord {
+                id: 1,
+                url: "http://169.254.169.254/latest/meta-data/".into(),
+                secret: "sec".into(),
+                events: vec!["push".into()],
+                active: true,
+                created_at: 1,
+            });
+        })
+        .unwrap();
+
+        let resp = handle_test_webhook(&repo, &ctx, "1");
+        assert_eq!(resp.status, 303);
+        let st = ForgeStore::load_shared(repo.common_dir());
+        assert_eq!(st.webhook_deliveries.len(), 1);
+        assert_eq!(st.webhook_deliveries[0].status, 403);
     }
 }

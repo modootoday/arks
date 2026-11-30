@@ -223,9 +223,42 @@ fn decode_base64_basic(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+pub(crate) fn corrupt_store_response() -> HttpResponse {
+    HttpResponse {
+        status: 503,
+        content_type: "text/plain; charset=utf-8".into(),
+        body: b"Service Unavailable: forge store.json is corrupted (fail-closed).\n".to_vec(),
+        www_authenticate: None,
+        extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+    }
+}
+
+pub(crate) fn corrupt_store_json_response() -> HttpResponse {
+    json_response(
+        503,
+        &serde_json::json!({"ok": false, "error": "forge store.json is corrupted (fail-closed)"}),
+    )
+}
+
+/// Build a [`crate::push_policy::Pusher`] carrying the authenticated HTTP user (if any).
+pub(crate) fn pusher_from_http(
+    store: &ForgeStore,
+    req: &HttpRequest,
+) -> crate::push_policy::Pusher {
+    let verified_user = resolve_actor(store, req).map(|(u, _)| u);
+    crate::push_policy::Pusher {
+        transport: "http",
+        verified_user,
+        authorization: req.authorization.clone(),
+    }
+}
+
 /// Resolve the authenticated `(username, role)` from `Authorization: Bearer ...`,
 /// `Authorization: Basic ...` (user:password or user:pat), or `Cookie: arks_session=...`.
 pub fn resolve_actor(store: &ForgeStore, req: &HttpRequest) -> Option<(String, String)> {
+    if store.corrupt {
+        return None;
+    }
     let now = now_unix();
     if let Some(ref auth) = req.authorization {
         if let Some(tok) = auth
@@ -269,6 +302,8 @@ pub fn resolve_actor(store: &ForgeStore, req: &HttpRequest) -> Option<(String, S
                 }
             }
         }
+        // Never fall back to cookie sessions when an explicit Authorization header failed.
+        return None;
     }
     if let Some(ref cookie_hdr) = req.cookie {
         for part in cookie_hdr.split(';') {
@@ -303,6 +338,9 @@ pub fn resolve_session_with_csrf(
     store: &ForgeStore,
     req: &HttpRequest,
 ) -> Option<(String, String)> {
+    if store.corrupt {
+        return None;
+    }
     let now = now_unix();
     let cookie_hdr = req.cookie.as_deref()?;
     for part in cookie_hdr.split(';') {
@@ -328,6 +366,9 @@ pub fn check_git_http_auth(
     is_write: bool,
 ) -> Result<(), HttpResponse> {
     let store = ForgeStore::load_shared(git_dir);
+    if store.corrupt {
+        return Err(corrupt_store_response());
+    }
     if is_write && store.archived {
         return Err(HttpResponse {
             status: 403,
@@ -337,7 +378,7 @@ pub fn check_git_http_auth(
             extra_headers: Vec::new(),
         });
     }
-    let is_private = store.visibility == "private";
+    let is_private = store.is_private();
     if store.users.is_empty() || (!is_write && !is_private) {
         return Ok(());
     }
@@ -386,21 +427,54 @@ pub(super) fn default_registration_role() -> &'static str {
     }
 }
 
-/// Verify cross-origin `Origin` header and cookie-session `_csrf` token on mutating HTTP requests.
+fn extract_origin_host(origin: &str) -> &str {
+    origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .unwrap_or(origin)
+        .split('/')
+        .next()
+        .unwrap_or("")
+}
+
+pub(crate) fn has_matching_same_origin(req: &HttpRequest) -> bool {
+    match (req.origin.as_deref(), req.host.as_deref()) {
+        (Some(origin), Some(host)) => {
+            let origin_host = extract_origin_host(origin);
+            !origin_host.is_empty() && origin_host.eq_ignore_ascii_case(host.trim())
+        }
+        _ => false,
+    }
+}
+
+fn extract_csrf_from_body(body: &[u8]) -> String {
+    let form = parse_form_urlencoded(body);
+    form.get("_csrf")
+        .cloned()
+        .or_else(|| {
+            serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v.get("_csrf").and_then(|c| c.as_str()).map(String::from))
+        })
+        .unwrap_or_default()
+}
+
+/// Verify cross-origin `Origin` header, `Sec-Fetch-Site: cross-site` (when `Origin` is absent),
+/// and cookie-session `_csrf` token on mutating HTTP requests.
 /// Requests authenticated via explicit `Authorization: Bearer|Basic` headers are exempt from `_csrf`.
-pub fn verify_csrf_if_mutating(store: &ForgeStore, req: &HttpRequest) -> Result<(), HttpResponse> {
+pub fn verify_csrf_with_fetch_site(
+    store: &ForgeStore,
+    req: &HttpRequest,
+    sec_fetch_site: Option<&str>,
+) -> Result<(), HttpResponse> {
+    if store.corrupt {
+        return Err(corrupt_store_response());
+    }
     if matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS") {
         return Ok(());
     }
     if let (Some(origin), Some(host)) = (req.origin.as_deref(), req.host.as_deref()) {
-        let origin_host = origin
-            .strip_prefix("http://")
-            .or_else(|| origin.strip_prefix("https://"))
-            .unwrap_or(origin)
-            .split('/')
-            .next()
-            .unwrap_or("");
-        if !origin_host.eq_ignore_ascii_case(host.trim()) {
+        if !extract_origin_host(origin).eq_ignore_ascii_case(host.trim()) {
             return Err(HttpResponse {
                 status: 403,
                 content_type: "text/plain; charset=utf-8".into(),
@@ -409,6 +483,19 @@ pub fn verify_csrf_if_mutating(store: &ForgeStore, req: &HttpRequest) -> Result<
                 extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
             });
         }
+    } else if req.origin.is_none()
+        && req.authorization.is_none()
+        && req.cookie.is_some()
+        && sec_fetch_site.is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+    {
+        return Err(HttpResponse {
+            status: 403,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: b"Forbidden: cross-site cookie mutation rejected (Sec-Fetch-Site: cross-site).\n"
+                .to_vec(),
+            www_authenticate: None,
+            extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+        });
     }
     if store.users.is_empty() || req.authorization.is_some() {
         return Ok(());
@@ -419,16 +506,7 @@ pub fn verify_csrf_if_mutating(store: &ForgeStore, req: &HttpRequest) -> Result<
     });
     if let Some(sid) = sid {
         if let Some(sess) = store.sessions.iter().find(|s| ct_str_eq(&s.token, sid)) {
-            let form = parse_form_urlencoded(&req.body);
-            let provided_owned: String = form
-                .get("_csrf")
-                .cloned()
-                .or_else(|| {
-                    serde_json::from_slice::<serde_json::Value>(&req.body)
-                        .ok()
-                        .and_then(|v| v.get("_csrf").and_then(|c| c.as_str()).map(String::from))
-                })
-                .unwrap_or_default();
+            let provided_owned = extract_csrf_from_body(&req.body);
             if !ct_str_eq(&provided_owned, &sess.csrf_token) {
                 return Err(HttpResponse {
                     status: 403,
@@ -443,12 +521,74 @@ pub fn verify_csrf_if_mutating(store: &ForgeStore, req: &HttpRequest) -> Result<
     Ok(())
 }
 
+/// Verify cross-origin `Origin` header and cookie-session `_csrf` token on mutating HTTP requests.
+/// Requests authenticated via explicit `Authorization: Bearer|Basic` headers are exempt from `_csrf`.
+pub fn verify_csrf_if_mutating(store: &ForgeStore, req: &HttpRequest) -> Result<(), HttpResponse> {
+    verify_csrf_with_fetch_site(store, req, req.sec_fetch_site.as_deref())
+}
+
+/// Enforce CSRF protection on `POST /logout`: only allow logout with a valid `_csrf` token
+/// or an explicit matching same-origin `Origin` header (rejecting cross-site/forged logout).
+pub fn verify_logout_csrf(
+    store: &ForgeStore,
+    req: &HttpRequest,
+    sec_fetch_site: Option<&str>,
+) -> Result<(), HttpResponse> {
+    if store.corrupt {
+        return Err(corrupt_store_response());
+    }
+    if let (Some(origin), Some(host)) = (req.origin.as_deref(), req.host.as_deref()) {
+        if !extract_origin_host(origin).eq_ignore_ascii_case(host.trim()) {
+            return Err(HttpResponse {
+                status: 403,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: b"Forbidden: cross-origin logout rejected (CSRF Origin mismatch).\n".to_vec(),
+                www_authenticate: None,
+                extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+            });
+        }
+    } else if req.origin.is_none()
+        && sec_fetch_site.is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+    {
+        return Err(HttpResponse {
+            status: 403,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: b"Forbidden: cross-site logout rejected (Sec-Fetch-Site: cross-site).\n".to_vec(),
+            www_authenticate: None,
+            extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+        });
+    }
+    let sid = req.cookie.as_deref().and_then(|raw| {
+        raw.split(';')
+            .find_map(|p| p.trim().strip_prefix("arks_session="))
+    });
+    if let Some(sid) = sid {
+        if let Some(sess) = store.sessions.iter().find(|s| ct_str_eq(&s.token, sid)) {
+            let provided = extract_csrf_from_body(&req.body);
+            if ct_str_eq(&provided, &sess.csrf_token) || has_matching_same_origin(req) {
+                return Ok(());
+            }
+            return Err(HttpResponse {
+                status: 403,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: b"Forbidden: logout requires a valid CSRF token or matching same-origin Origin header.\n".to_vec(),
+                www_authenticate: None,
+                extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Check if a write operation is permitted. When zero users are registered, single-user
 /// loopback mode allows writes; once users exist, a valid `admin` or `maintainer` session/PAT is required.
 pub fn enforce_write_rbac(
     store: &ForgeStore,
     req: &HttpRequest,
 ) -> Result<Option<String>, HttpResponse> {
+    if store.corrupt {
+        return Err(corrupt_store_response());
+    }
     verify_csrf_if_mutating(store, req)?;
     if store.users.is_empty() {
         return Ok(None);
@@ -477,6 +617,9 @@ pub fn enforce_write_rbac(
 /// Returns `Ok(())` in single-user bootstrap mode (no registered accounts yet) or when
 /// authenticated as `admin`; returns `401` for anonymous and `403` for non-admin roles or CSRF failure.
 pub fn enforce_admin_rbac(store: &ForgeStore, req: &HttpRequest) -> Result<(), HttpResponse> {
+    if store.corrupt {
+        return Err(corrupt_store_response());
+    }
     verify_csrf_if_mutating(store, req)?;
     if store.users.is_empty() {
         return Ok(());
@@ -503,9 +646,12 @@ pub fn enforce_admin_rbac(store: &ForgeStore, req: &HttpRequest) -> Result<(), H
 
 /// Returns `true` if `req` is authorized to read `store` (always `true` for public repos or
 /// single-user bootstrap mode with no registered accounts; for private repos, requires `admin`,
-/// `maintainer`, or an explicitly listed collaborator).
+/// `maintainer`, or an explicitly listed collaborator; always `false` if `store.corrupt`).
 pub fn can_read_repo(store: &ForgeStore, req: &HttpRequest) -> bool {
-    if store.visibility != "private" || store.users.is_empty() {
+    if store.corrupt {
+        return false;
+    }
+    if !store.is_private() || store.users.is_empty() {
         return true;
     }
     match resolve_actor(store, req) {
@@ -520,6 +666,9 @@ pub fn can_read_repo(store: &ForgeStore, req: &HttpRequest) -> bool {
 
 /// Enforce `ForgeStore::visibility == "private"` on Web UI and REST API read endpoints.
 pub fn enforce_read_visibility(store: &ForgeStore, req: &HttpRequest) -> Result<(), HttpResponse> {
+    if store.corrupt {
+        return Err(corrupt_store_response());
+    }
     if can_read_repo(store, req) {
         return Ok(());
     }
@@ -618,6 +767,9 @@ pub fn handle_register(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
         );
     }
     let mut store = ForgeStore::lock_mut(repo.common_dir());
+    if store.corrupt {
+        return corrupt_store_response();
+    }
     if store
         .users
         .iter()
@@ -709,6 +861,9 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
         return resp;
     }
     let mut store = ForgeStore::lock_mut(repo.common_dir());
+    if store.corrupt {
+        return corrupt_store_response();
+    }
     let Some(acct) = store
         .users
         .iter()
@@ -764,9 +919,12 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
     resp
 }
 
-/// Handle `POST /logout`.
+/// Handle `POST /logout` (requires valid CSRF token or matching same-origin `Origin`).
 pub fn handle_logout(repo: &Repository, req: &HttpRequest) -> HttpResponse {
     let mut store = ForgeStore::lock_mut(repo.common_dir());
+    if let Err(denied) = verify_logout_csrf(&store, req, req.sec_fetch_site.as_deref()) {
+        return denied;
+    }
     if let Some(ref cookie_hdr) = req.cookie {
         for part in cookie_hdr.split(';') {
             if let Some(val) = part.trim().strip_prefix("arks_session=") {
@@ -781,27 +939,100 @@ pub fn handle_logout(repo: &Repository, req: &HttpRequest) -> HttpResponse {
     resp
 }
 
+const ALLOWED_OPENSSH_KEY_TYPES: &[&str] = &[
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+];
+
+/// Strictly validate and normalize an OpenSSH public key line (`SEC-03`).
+///
+/// Rejects `\r`, `\n`, NUL, control characters, authorized_keys option prefixes
+/// (such as `command="..."`, `from="..."`, `restrict`), unknown key types, and
+/// malformed/short base64 key blobs.
+pub fn validate_openssh_public_key(raw: &str) -> Result<String, String> {
+    use base64::Engine as _;
+    if raw
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Err("SSH public key must be a single line without CR, LF, or control chars".into());
+    }
+    let trimmed = raw.trim_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return Err("SSH public key cannot be empty".into());
+    }
+    let mut parts = trimmed.splitn(3, [' ', '\t']);
+    let key_type = parts.next().unwrap_or("");
+    if !ALLOWED_OPENSSH_KEY_TYPES.contains(&key_type) {
+        return Err(format!(
+            "unsupported or unsafe SSH key type/prefix `{key_type}`"
+        ));
+    }
+    let rest_after_type = trimmed[key_type.len()..].trim_start_matches([' ', '\t']);
+    let (key_b64, comment) = match rest_after_type.find([' ', '\t']) {
+        Some(idx) => (
+            &rest_after_type[..idx],
+            rest_after_type[idx..].trim_matches([' ', '\t']),
+        ),
+        None => (rest_after_type, ""),
+    };
+    if key_b64.is_empty() {
+        return Err("SSH public key is missing base64 key blob".into());
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(key_b64)
+        .map_err(|e| format!("invalid base64 SSH key blob: {e}"))?;
+    if decoded.len() < 16 {
+        return Err("SSH public key blob is too short".into());
+    }
+    if comment.is_empty() {
+        Ok(format!("{key_type} {key_b64}"))
+    } else {
+        Ok(format!("{key_type} {key_b64} {comment}"))
+    }
+}
+
+fn sanitize_single_line_label(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0' && !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// Sync all registered user SSH public keys atomically to `<git_dir>/arks-forge/authorized_keys`.
-fn sync_authorized_keys(git_dir: &Path, store: &ForgeStore) {
+pub(crate) fn sync_authorized_keys(git_dir: &Path, store: &ForgeStore) {
     let path = git_dir.join("arks-forge").join("authorized_keys");
     let mut lines = Vec::new();
     for u in &store.users {
+        let safe_user = sanitize_single_line_label(&u.username);
         for k in &u.ssh_keys {
-            lines.push(format!(
-                "# {} ({})\n{}",
-                u.username,
-                k.title,
-                k.public_key.trim()
-            ));
+            let Ok(clean_key) = validate_openssh_public_key(&k.public_key) else {
+                continue;
+            };
+            let safe_title = sanitize_single_line_label(&k.title);
+            lines.push(format!("# {safe_user} ({safe_title})\n{clean_key}"));
         }
     }
-    let payload = lines.join("\n") + "\n";
+    let payload = if lines.is_empty() {
+        String::new()
+    } else {
+        lines.join("\n") + "\n"
+    };
     let _ = super::store::atomic_write_file(&path, payload.as_bytes());
 }
 
 /// Render `GET /settings/keys` — self-service SSH key management.
 pub fn render_ssh_keys(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> HttpResponse {
     let store = ForgeStore::load_shared(repo.common_dir());
+    if store.corrupt {
+        return corrupt_store_response();
+    }
     let actor = resolve_actor(&store, req)
         .map(|(u, _)| u)
         .unwrap_or_else(|| "operator".into());
@@ -851,14 +1082,19 @@ pub fn render_ssh_keys(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
 /// Handle `POST /settings/keys`.
 pub fn handle_add_ssh_key(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> HttpResponse {
     let form = parse_form_urlencoded(&req.body);
-    let title = form.get("title").map(|s| s.trim()).unwrap_or("");
-    let pubkey = form.get("public_key").map(|s| s.trim()).unwrap_or("");
-    let mut store = ForgeStore::lock_mut(repo.common_dir());
-    let username = resolve_actor(&store, req)
-        .map(|(u, _)| u)
-        .or_else(|| form.get("username").map(|s| s.trim().to_string()))
-        .unwrap_or_else(|| "operator".into());
-    if title.is_empty() || pubkey.is_empty() {
+    let raw_title = form.get("title").map(String::as_str).unwrap_or("");
+    if raw_title.contains(['\r', '\n', '\0']) {
+        return render_page(
+            400,
+            ctx,
+            ActiveTab::Settings,
+            "Invalid SSH key title",
+            "SSH key title must not contain newlines or control characters.",
+        );
+    }
+    let title = sanitize_single_line_label(raw_title);
+    let raw_pubkey = form.get("public_key").map(String::as_str).unwrap_or("");
+    if title.is_empty() || raw_pubkey.trim_matches([' ', '\t']).is_empty() {
         return render_page(
             400,
             ctx,
@@ -867,10 +1103,34 @@ pub fn handle_add_ssh_key(repo: &Repository, ctx: &RepoContext, req: &HttpReques
             "Title and public key are required.",
         );
     }
+    let normalized_pubkey = match validate_openssh_public_key(raw_pubkey) {
+        Ok(k) => k,
+        Err(msg) => {
+            return render_page(
+                400,
+                ctx,
+                ActiveTab::Settings,
+                "Invalid SSH public key",
+                &format!(
+                    "<div class=\"card\"><div class=\"card-body\">{}</div></div>",
+                    html_escape(&msg)
+                ),
+            );
+        }
+    };
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
+    if store.corrupt {
+        return corrupt_store_response();
+    }
+    let username = resolve_actor(&store, req)
+        .map(|(u, _)| u)
+        .or_else(|| form.get("username").map(|s| sanitize_single_line_label(s)))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "operator".into());
     if let Some(user) = store.users.iter_mut().find(|u| u.username == username) {
         user.ssh_keys.push(SshKeyRecord {
-            title: title.to_string(),
-            public_key: pubkey.to_string(),
+            title,
+            public_key: normalized_pubkey,
             added_at: now_unix(),
         });
     } else {
@@ -879,8 +1139,8 @@ pub fn handle_add_ssh_key(repo: &Repository, ctx: &RepoContext, req: &HttpReques
             password_hash: String::new(),
             role: "maintainer".into(),
             ssh_keys: vec![SshKeyRecord {
-                title: title.to_string(),
-                public_key: pubkey.to_string(),
+                title,
+                public_key: normalized_pubkey,
                 added_at: now_unix(),
             }],
             created_at: now_unix(),
@@ -893,9 +1153,82 @@ pub fn handle_add_ssh_key(repo: &Repository, ctx: &RepoContext, req: &HttpReques
     redirect_see_other("/settings/keys")
 }
 
+/// Handle `POST /settings/keys/{user}/{idx}/delete` removing an SSH public key and
+/// atomically re-syncing `authorized_keys`.
+pub fn handle_delete_ssh_key(
+    repo: &Repository,
+    ctx: &RepoContext,
+    req: &HttpRequest,
+    user: &str,
+    idx_str: &str,
+) -> HttpResponse {
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
+    if store.corrupt {
+        return corrupt_store_response();
+    }
+    if !store.users.is_empty() {
+        match resolve_actor(&store, req) {
+            Some((actor, role)) if role == "admin" || actor == user => {}
+            Some(_) => {
+                return HttpResponse {
+                    status: 403,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    body: b"Forbidden: you may only delete your own SSH keys unless admin.\n"
+                        .to_vec(),
+                    www_authenticate: None,
+                    extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+                };
+            }
+            None => {
+                return HttpResponse {
+                    status: 401,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    body: b"Authentication required.\n".to_vec(),
+                    www_authenticate: None,
+                    extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+                };
+            }
+        }
+    }
+    let Ok(idx) = idx_str.parse::<usize>() else {
+        return render_page(
+            400,
+            ctx,
+            ActiveTab::Settings,
+            "Invalid key index",
+            "Invalid SSH key index.",
+        );
+    };
+    let Some(acct) = store.users.iter_mut().find(|u| u.username == user) else {
+        return render_page(
+            404,
+            ctx,
+            ActiveTab::Settings,
+            "Not found",
+            "User not found.",
+        );
+    };
+    if idx >= acct.ssh_keys.len() {
+        return render_page(
+            404,
+            ctx,
+            ActiveTab::Settings,
+            "Not found",
+            "SSH key not found.",
+        );
+    }
+    acct.ssh_keys.remove(idx);
+    sync_authorized_keys(repo.common_dir(), &store);
+    let _ = store.commit();
+    redirect_see_other("/settings/keys")
+}
+
 /// Render `GET /settings/tokens` — Personal Access Token management.
 pub fn render_tokens(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> HttpResponse {
     let store = ForgeStore::load_shared(repo.common_dir());
+    if store.corrupt {
+        return corrupt_store_response();
+    }
     let actor = resolve_actor(&store, req)
         .map(|(u, _)| u)
         .unwrap_or_else(|| "operator".into());
@@ -951,6 +1284,9 @@ pub fn handle_create_token(
         .map(|s| s.trim())
         .unwrap_or("default-token");
     let mut store = ForgeStore::lock_mut(repo.common_dir());
+    if store.corrupt {
+        return corrupt_store_response();
+    }
     let username = resolve_actor(&store, req)
         .map(|(u, _)| u)
         .or_else(|| form.get("username").map(|s| s.trim().to_string()))
@@ -981,6 +1317,9 @@ pub fn handle_create_token(
 pub fn handle_revoke_token(repo: &Repository, id_str: &str) -> HttpResponse {
     if let Ok(id) = id_str.parse::<u64>() {
         let mut store = ForgeStore::lock_mut(repo.common_dir());
+        if store.corrupt {
+            return corrupt_store_response();
+        }
         store.pats.retain(|p| p.id != id);
         let _ = store.commit();
     }
@@ -990,6 +1329,9 @@ pub fn handle_revoke_token(repo: &Repository, id_str: &str) -> HttpResponse {
 /// Self-hosted RFC 8628 `POST /login/device/code`.
 pub fn handle_device_code(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
     let mut store = ForgeStore::lock_mut(repo.common_dir());
+    if store.corrupt {
+        return corrupt_store_json_response();
+    }
     let device_code = generate_token("arks_dev_");
     let raw_hex = sha256_hex(device_code.as_bytes()).to_ascii_uppercase();
     let user_code = format!("{}-{}", &raw_hex[..4], &raw_hex[4..8]);
@@ -1041,6 +1383,9 @@ pub fn handle_device_approve(
     let form = parse_form_urlencoded(&req.body);
     let code = form.get("user_code").map(|s| s.trim()).unwrap_or("");
     let mut store = ForgeStore::lock_mut(repo.common_dir());
+    if store.corrupt {
+        return corrupt_store_response();
+    }
     if let Err(denied) = verify_csrf_if_mutating(&store, req) {
         return denied;
     }
@@ -1095,6 +1440,9 @@ pub fn handle_device_token(repo: &Repository, req: &HttpRequest) -> HttpResponse
     let form = parse_form_urlencoded(&req.body);
     let device_code = form.get("device_code").map(|s| s.trim()).unwrap_or("");
     let mut store = ForgeStore::lock_mut(repo.common_dir());
+    if store.corrupt {
+        return corrupt_store_json_response();
+    }
     let now = now_unix();
     let Some(idx) = store
         .device_codes
@@ -1152,6 +1500,9 @@ pub fn handle_unified_api(
     }
 
     let mut store = ForgeStore::lock_mut(repo.common_dir());
+    if store.corrupt {
+        return Some(corrupt_store_json_response());
+    }
 
     // GitHub-compatible `/repos/{owner}/{repo}/...` bridge for `arks pr` / `arks issue` / `arks release`.
     if let Some(rest) = path.strip_prefix("/repos/") {
@@ -1522,6 +1873,9 @@ fn handle_unified_api_get(
 ) -> Option<HttpResponse> {
     let path = req.path.as_str();
     let store = ForgeStore::load_shared(repo.common_dir());
+    if store.corrupt {
+        return Some(corrupt_store_json_response());
+    }
 
     if let Some(rest) = path.strip_prefix("/repos/") {
         if let Err(denied) = enforce_read_visibility(&store, req) {
@@ -1777,5 +2131,302 @@ mod tests {
         let mut https_req = HttpRequest::new("POST", "/login", "", Vec::new());
         https_req.forwarded_proto = Some("https".into());
         assert!(session_cookie_header("t", &https_req, false).contains("; Secure"));
+    }
+
+    #[test]
+    fn openssh_public_key_validator_blocks_injection_and_accepts_valid_keys() {
+        let valid_ed25519 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey alice@example.invalid";
+        assert_eq!(
+            validate_openssh_public_key(valid_ed25519).unwrap(),
+            valid_ed25519
+        );
+
+        // Reject option prefixes, newlines, CR, NUL, unknown types, and invalid base64.
+        assert!(
+            validate_openssh_public_key(
+                "command=\"/bin/sh\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey"
+            )
+            .is_err()
+        );
+        assert!(validate_openssh_public_key(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey"
+        )
+        .is_err());
+        assert!(
+            validate_openssh_public_key("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey\rcomment")
+                .is_err()
+        );
+        assert!(
+            validate_openssh_public_key("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey\0").is_err()
+        );
+        assert!(validate_openssh_public_key("ssh-dss AAAAB3NzaC1kc3MAAACBTest").is_err());
+        assert!(validate_openssh_public_key("ssh-ed25519 !!!not-base64!!!").is_err());
+        assert!(validate_openssh_public_key("ssh-ed25519 AQID").is_err());
+    }
+
+    #[test]
+    fn add_and_delete_ssh_key_enforces_validation_rbac_and_syncs_authorized_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = super::super::init_bare_repo(dir.path(), "demo", "Demo").unwrap();
+        let repo = Repository::open(&bare).unwrap();
+        {
+            let mut st = ForgeStore::lock_mut(repo.common_dir());
+            st.users.push(UserAccount {
+                username: "alice".into(),
+                password_hash: hash_user_password("alice", "pw"),
+                role: "maintainer".into(),
+                ssh_keys: Vec::new(),
+                created_at: 1,
+                totp_secret_b32: None,
+                recovery_codes: Vec::new(),
+            });
+            st.users.push(UserAccount {
+                username: "bob".into(),
+                password_hash: hash_user_password("bob", "pw"),
+                role: "maintainer".into(),
+                ssh_keys: Vec::new(),
+                created_at: 1,
+                totp_secret_b32: None,
+                recovery_codes: Vec::new(),
+            });
+            st.sessions.push(SessionRecord {
+                token: "tok_alice".into(),
+                username: "alice".into(),
+                csrf_token: "csrf_alice".into(),
+                expires_at: now_unix() + 3600,
+            });
+            st.sessions.push(SessionRecord {
+                token: "tok_bob".into(),
+                username: "bob".into(),
+                csrf_token: "csrf_bob".into(),
+                expires_at: now_unix() + 3600,
+            });
+            st.commit().unwrap();
+        }
+        let ctx = super::super::RepoContext {
+            name: "demo".into(),
+            description: String::new(),
+            default_branch: "main".into(),
+            clone_url: "http://127.0.0.1/".into(),
+            branches: Vec::new(),
+            tags: Vec::new(),
+            has_lfs: false,
+        };
+
+        // Title containing newline must be rejected with 400.
+        let mut bad_title_req = HttpRequest::new(
+            "POST",
+            "/settings/keys",
+            "",
+            b"title=bad%0Atitle&public_key=ssh-ed25519+AAAAC3NzaC1lZDI1NTE5AAAAITestKey&_csrf=csrf_alice"
+                .to_vec(),
+        );
+        bad_title_req.cookie = Some("arks_session=tok_alice".into());
+        assert_eq!(handle_add_ssh_key(&repo, &ctx, &bad_title_req).status, 400);
+
+        // Valid add succeeds and writes authorized_keys.
+        let mut add_req = HttpRequest::new(
+            "POST",
+            "/settings/keys",
+            "",
+            b"title=laptop&public_key=ssh-ed25519+AAAAC3NzaC1lZDI1NTE5AAAAITestKey&_csrf=csrf_alice"
+                .to_vec(),
+        );
+        add_req.cookie = Some("arks_session=tok_alice".into());
+        assert_eq!(handle_add_ssh_key(&repo, &ctx, &add_req).status, 303);
+        let auth_keys_path = repo.common_dir().join("arks-forge").join("authorized_keys");
+        let auth_keys = fs::read_to_string(&auth_keys_path).unwrap();
+        assert!(auth_keys.contains("AAAAC3NzaC1lZDI1NTE5AAAAITestKey"));
+
+        // Non-admin bob cannot delete alice's key.
+        let mut bob_del = HttpRequest::new(
+            "POST",
+            "/settings/keys/alice/0/delete",
+            "",
+            b"_csrf=csrf_bob".to_vec(),
+        );
+        bob_del.cookie = Some("arks_session=tok_bob".into());
+        assert_eq!(
+            handle_delete_ssh_key(&repo, &ctx, &bob_del, "alice", "0").status,
+            403
+        );
+
+        // Alice can delete her own key and authorized_keys is emptied.
+        let mut alice_del = HttpRequest::new(
+            "POST",
+            "/settings/keys/alice/0/delete",
+            "",
+            b"_csrf=csrf_alice".to_vec(),
+        );
+        alice_del.cookie = Some("arks_session=tok_alice".into());
+        assert_eq!(
+            handle_delete_ssh_key(&repo, &ctx, &alice_del, "alice", "0").status,
+            303
+        );
+        let auth_keys_after = fs::read_to_string(&auth_keys_path).unwrap();
+        assert!(!auth_keys_after.contains("AAAAC3NzaC1lZDI1NTE5AAAAITestKey"));
+    }
+
+    #[test]
+    fn corrupt_store_fails_closed_with_503_across_auth_and_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = super::super::init_bare_repo(dir.path(), "demo", "Demo").unwrap();
+        let repo = Repository::open(&bare).unwrap();
+        let forge_dir = repo.common_dir().join("arks-forge");
+        fs::create_dir_all(&forge_dir).unwrap();
+        fs::write(forge_dir.join("store.json"), b"{invalid json").unwrap();
+
+        let store = ForgeStore::load_shared(repo.common_dir());
+        assert!(store.corrupt);
+        assert!(!can_read_repo(
+            &store,
+            &HttpRequest::new("GET", "/", "", Vec::new())
+        ));
+
+        let req = HttpRequest::new("GET", "/api/v1/repo", "", Vec::new());
+        let ctx = super::super::RepoContext {
+            name: "demo".into(),
+            description: String::new(),
+            default_branch: "main".into(),
+            clone_url: "http://127.0.0.1/".into(),
+            branches: Vec::new(),
+            tags: Vec::new(),
+            has_lfs: false,
+        };
+        let resp = handle_unified_api(&repo, &ctx, &req).unwrap();
+        assert_eq!(resp.status, 503);
+        let write_err =
+            enforce_write_rbac(&store, &HttpRequest::new("POST", "/issues", "", Vec::new()))
+                .unwrap_err();
+        assert_eq!(write_err.status, 503);
+    }
+
+    #[test]
+    fn logout_csrf_and_sec_fetch_site_cross_site_rejection() {
+        let mut store = ForgeStore::default();
+        store.users.push(UserAccount {
+            username: "admin".into(),
+            password_hash: hash_user_password("admin", "pw"),
+            role: "admin".into(),
+            ssh_keys: Vec::new(),
+            created_at: 1,
+            totp_secret_b32: None,
+            recovery_codes: Vec::new(),
+        });
+        store.sessions.push(SessionRecord {
+            token: "tok_logout".into(),
+            username: "admin".into(),
+            csrf_token: "csrf_logout".into(),
+            expires_at: now_unix() + 3600,
+        });
+
+        // Sec-Fetch-Site: cross-site with Cookie and no Origin must be rejected.
+        let mut cross_site = HttpRequest::new("POST", "/issues", "", b"_csrf=csrf_logout".to_vec());
+        cross_site.cookie = Some("arks_session=tok_logout".into());
+        assert_eq!(
+            verify_csrf_with_fetch_site(&store, &cross_site, Some("cross-site"))
+                .unwrap_err()
+                .status,
+            403
+        );
+
+        // Logout with cookie and neither _csrf nor matching Origin is rejected with 403.
+        let mut forged_logout = HttpRequest::new("POST", "/logout", "", Vec::new());
+        forged_logout.cookie = Some("arks_session=tok_logout".into());
+        assert_eq!(
+            verify_logout_csrf(&store, &forged_logout, None)
+                .unwrap_err()
+                .status,
+            403
+        );
+
+        // Logout with valid _csrf succeeds.
+        let mut csrf_logout =
+            HttpRequest::new("POST", "/logout", "", b"_csrf=csrf_logout".to_vec());
+        csrf_logout.cookie = Some("arks_session=tok_logout".into());
+        assert!(verify_logout_csrf(&store, &csrf_logout, None).is_ok());
+
+        // Logout with matching same-origin Origin succeeds, mismatched Origin is rejected.
+        let mut same_origin_logout = HttpRequest::new("POST", "/logout", "", Vec::new());
+        same_origin_logout.cookie = Some("arks_session=tok_logout".into());
+        same_origin_logout.host = Some("127.0.0.1:8080".into());
+        same_origin_logout.origin = Some("http://127.0.0.1:8080".into());
+        assert!(verify_logout_csrf(&store, &same_origin_logout, None).is_ok());
+
+        let mut evil_origin_logout = same_origin_logout.clone();
+        evil_origin_logout.origin = Some("https://evil.example.invalid".into());
+        assert_eq!(
+            verify_logout_csrf(&store, &evil_origin_logout, None)
+                .unwrap_err()
+                .status,
+            403
+        );
+    }
+
+    #[test]
+    fn bogus_authorization_header_does_not_fall_back_to_cookie_session() {
+        let mut store = ForgeStore::default();
+        store.users.push(UserAccount {
+            username: "admin".into(),
+            password_hash: hash_user_password("admin", "pw"),
+            role: "admin".into(),
+            ssh_keys: Vec::new(),
+            created_at: 1,
+            totp_secret_b32: None,
+            recovery_codes: Vec::new(),
+        });
+        store.sessions.push(SessionRecord {
+            token: "tok_cookie_valid".into(),
+            username: "admin".into(),
+            csrf_token: "csrf_cookie_valid".into(),
+            expires_at: now_unix() + 3600,
+        });
+
+        // Bogus Basic header + valid session cookie MUST NOT authenticate or bypass CSRF.
+        let mut req_basic_bogus =
+            HttpRequest::new("POST", "/issues", "", b"title=csrf_attempt".to_vec());
+        req_basic_bogus.authorization = Some("Basic bogus".into());
+        req_basic_bogus.cookie = Some("arks_session=tok_cookie_valid".into());
+        assert_eq!(resolve_actor(&store, &req_basic_bogus), None);
+        assert_eq!(
+            enforce_write_rbac(&store, &req_basic_bogus)
+                .unwrap_err()
+                .status,
+            401
+        );
+        assert_eq!(
+            enforce_admin_rbac(&store, &req_basic_bogus)
+                .unwrap_err()
+                .status,
+            401
+        );
+
+        // Bogus Bearer header + valid session cookie MUST ALSO return None and fail with 401.
+        let mut req_bearer_bogus =
+            HttpRequest::new("POST", "/issues", "", b"title=csrf_attempt".to_vec());
+        req_bearer_bogus.authorization = Some("Bearer invalid_pat_token".into());
+        req_bearer_bogus.cookie = Some("arks_session=tok_cookie_valid".into());
+        assert_eq!(resolve_actor(&store, &req_bearer_bogus), None);
+        assert_eq!(
+            enforce_write_rbac(&store, &req_bearer_bogus)
+                .unwrap_err()
+                .status,
+            401
+        );
+
+        // Without Authorization header, cookie session still resolves and enforces CSRF.
+        let mut req_cookie_only =
+            HttpRequest::new("POST", "/issues", "", b"title=no_csrf".to_vec());
+        req_cookie_only.cookie = Some("arks_session=tok_cookie_valid".into());
+        assert_eq!(
+            resolve_actor(&store, &req_cookie_only),
+            Some(("admin".into(), "admin".into()))
+        );
+        assert_eq!(
+            enforce_write_rbac(&store, &req_cookie_only)
+                .unwrap_err()
+                .status,
+            403
+        );
     }
 }

@@ -9,10 +9,14 @@
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §9.3.
 
 use super::RepoContext;
-use super::auth_api::json_response;
+use super::auth_api::{
+    corrupt_store_json_response, json_response, pusher_from_http, resolve_actor,
+};
 use super::stacks::StackSubmitRequest;
+use super::store::ForgeStore;
 use crate::http::{HttpRequest, HttpResponse};
-use crate::push_onto::{PushOntoRequest, execute_push_onto};
+use crate::push_onto::{PushOntoRequest, execute_push_onto_as};
+use crate::ref_gate::{GatedRefUpdate, apply_gated_ref_update};
 use arks_kinetic::{
     ActorKind, AttestationSpec, ChangeUid, ConflictExpr, InMemoryWorkspace, KineticCommitSpec,
     KineticStore, OverlayEdit, ProvenanceHeader, ResolverRegistry, SameChangePolicy, Visibility,
@@ -26,6 +30,28 @@ use arks_store::ObjectStore as _;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// Bind Kinetic actor identity to the authenticated principal (`SEC-08`).
+///
+/// When `store.users` is non-empty, the authenticated user is enforced as the actor;
+/// explicit `requested` delegation is allowed only for authenticated `admin` principals
+/// (or in open local dev mode when `store.users.is_empty()`).
+pub(crate) fn resolve_kinetic_actor(
+    store: &ForgeStore,
+    req: &HttpRequest,
+    requested: Option<&str>,
+    fallback: &str,
+) -> String {
+    let cleaned_req = requested.map(str::trim).filter(|s| !s.is_empty());
+    if store.users.is_empty() {
+        return cleaned_req.unwrap_or(fallback).to_string();
+    }
+    match resolve_actor(store, req) {
+        Some((user, role)) if role == "admin" => cleaned_req.unwrap_or(&user).to_string(),
+        Some((user, _)) => user,
+        None => fallback.to_string(),
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HeadlessFileEdit {
@@ -170,6 +196,24 @@ fn resolve_commit_oid(repo: &Repository, rev: Option<&str>) -> Option<Oid> {
         }
     }
     None
+}
+
+fn commit_tree_expr_readonly(
+    kstore: Option<&KineticStore>,
+    repo: &Repository,
+    commit_oid: &Oid,
+) -> Result<ConflictExpr<Option<Oid>>, String> {
+    if let Some(ks) = kstore {
+        return ks
+            .commit_tree_expr(repo, commit_oid)
+            .map_err(|e| e.to_string());
+    }
+    let raw = repo.get_object(commit_oid).map_err(|e| e.to_string())?;
+    if raw.kind != ObjectKind::Commit {
+        return Err("object is not a commit".into());
+    }
+    let commit = Commit::decode(&raw.payload).map_err(|e| e.to_string())?;
+    Ok(ConflictExpr::resolved(Some(commit.tree)))
 }
 
 fn build_overlay(files: &[HeadlessFileEdit]) -> Result<BTreeMap<String, OverlayEdit>, String> {
@@ -446,7 +490,7 @@ pub fn api_headless_merge_check(repo: &Repository, req: &HttpRequest) -> HttpRes
         );
     };
 
-    let kstore = match KineticStore::open(mut_repo.common_dir()) {
+    let kstore = match KineticStore::open_readonly(mut_repo.common_dir()) {
         Ok(k) => k,
         Err(e) => {
             return json_response(
@@ -456,9 +500,9 @@ pub fn api_headless_merge_check(repo: &Repository, req: &HttpRequest) -> HttpRes
         }
     };
     let (Ok(b_expr), Ok(o_expr), Ok(t_expr)) = (
-        kstore.commit_tree_expr(&mut_repo, &base_o),
-        kstore.commit_tree_expr(&mut_repo, &ours_o),
-        kstore.commit_tree_expr(&mut_repo, &theirs_o),
+        commit_tree_expr_readonly(kstore.as_ref(), &mut_repo, &base_o),
+        commit_tree_expr_readonly(kstore.as_ref(), &mut_repo, &ours_o),
+        commit_tree_expr_readonly(kstore.as_ref(), &mut_repo, &theirs_o),
     ) else {
         return json_response(
             400,
@@ -504,6 +548,10 @@ pub fn api_headless_merge_check(repo: &Repository, req: &HttpRequest) -> HttpRes
 
 /// Handle `POST .../kinetic/commit` — zero-checkout Headless Agent Commit API.
 pub fn api_headless_commit(repo: &Repository, req: &HttpRequest) -> HttpResponse {
+    let fstore = ForgeStore::load_shared(repo.common_dir());
+    if fstore.corrupt {
+        return corrupt_store_json_response();
+    }
     let parsed: HeadlessCommitRequest = match serde_json::from_slice(&req.body) {
         Ok(v) => v,
         Err(e) => {
@@ -583,13 +631,8 @@ pub fn api_headless_commit(repo: &Repository, req: &HttpRequest) -> HttpResponse
         }
     };
 
-    let actor = parsed
-        .actor
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("headless-agent")
-        .to_string();
+    let actor = resolve_kinetic_actor(&fstore, req, parsed.actor.as_deref(), "headless-agent");
+    let pusher = pusher_from_http(&fstore, req);
     let ts = (arks_kinetic::atomic::now_ms() / 1000) as i64;
     let sig = Signature {
         name: actor.clone(),
@@ -653,7 +696,7 @@ pub fn api_headless_commit(repo: &Repository, req: &HttpRequest) -> HttpResponse
                 actor: Some(actor),
                 allow_conflicts: false,
             };
-            let (status, res) = execute_push_onto(mut_repo.common_dir(), &push_req);
+            let (status, res) = execute_push_onto_as(mut_repo.common_dir(), &push_req, &pusher);
             if status != 200 {
                 return json_response(
                     status,
@@ -677,17 +720,39 @@ pub fn api_headless_commit(repo: &Repository, req: &HttpRequest) -> HttpResponse
                 }),
             );
         }
-        let full_ref = if target_ref.starts_with("refs/") {
-            target_ref.clone()
+        let trimmed = target_ref.trim();
+        let full_ref = if trimmed.starts_with("refs/") {
+            trimmed.to_string()
         } else {
-            format!("refs/heads/{target_ref}")
+            format!("refs/heads/{trimmed}")
         };
-        if let Err(e) = mut_repo.refs_mut().update(&full_ref, &commit_oid, None) {
+        let current_tip = mut_repo.refs().resolve(&full_ref).ok();
+        let upd = GatedRefUpdate {
+            refname: full_ref,
+            old_oid: current_tip,
+            new_oid: Some(commit_oid),
+            allow_non_ff: false,
+            pusher,
+            allow_internal_arks_ref: false,
+            trigger_ci: true,
+        };
+        if let Err(rej) = apply_gated_ref_update(&mut mut_repo, &upd) {
             return json_response(
-                409,
-                &serde_json::json!({"ok": false, "error": e.to_string()}),
+                rej.http_status(),
+                &serde_json::json!({"ok": false, "error": rej.message()}),
             );
         }
+        return json_response(
+            201,
+            &serde_json::json!({
+                "ok": true,
+                "commit_oid": commit_oid.to_hex(),
+                "tree_oid": new_tree_oid.to_hex(),
+                "change_uid": env.change_uid.to_base32(),
+                "target_ref": parsed.target_ref,
+                "rebased": false,
+            }),
+        );
     }
 
     let _ = kstore.reconcile_external_git(&mut_repo, "headless-api");
@@ -706,6 +771,10 @@ pub fn api_headless_commit(repo: &Repository, req: &HttpRequest) -> HttpResponse
 
 /// Handle `POST .../kinetic/attest` — attach an immutable SHA-256-chained `VerificationAttestation`.
 pub fn api_headless_post_attest(repo: &Repository, req: &HttpRequest) -> HttpResponse {
+    let fstore = ForgeStore::load_shared(repo.common_dir());
+    if fstore.corrupt {
+        return corrupt_store_json_response();
+    }
     let parsed: HeadlessAttestRequest = match serde_json::from_slice(&req.body) {
         Ok(v) => v,
         Err(e) => {
@@ -715,15 +784,55 @@ pub fn api_headless_post_attest(repo: &Repository, req: &HttpRequest) -> HttpRes
             );
         }
     };
+    let Ok(commit_oid) = Oid::from_hex(parsed.commit_oid.trim()) else {
+        return json_response(
+            400,
+            &serde_json::json!({"ok": false, "error": "invalid commit_oid hex"}),
+        );
+    };
+    let Ok(raw_commit) = repo.get_object(&commit_oid) else {
+        return json_response(
+            400,
+            &serde_json::json!({"ok": false, "error": "commit_oid does not exist in repository ODB"}),
+        );
+    };
+    if raw_commit.kind != ObjectKind::Commit {
+        return json_response(
+            400,
+            &serde_json::json!({"ok": false, "error": "commit_oid does not reference a Commit object"}),
+        );
+    }
+    let Ok(commit) = Commit::decode(&raw_commit.payload) else {
+        return json_response(
+            400,
+            &serde_json::json!({"ok": false, "error": "failed to decode commit object"}),
+        );
+    };
+    let verified_tree_oid = commit.tree.to_hex();
+    if let Some(supplied_tree) = parsed
+        .tree_oid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !supplied_tree.eq_ignore_ascii_case(&verified_tree_oid) {
+            return json_response(
+                400,
+                &serde_json::json!({
+                    "ok": false,
+                    "error": format!(
+                        "supplied tree_oid `{supplied_tree}` does not match commit tree `{verified_tree_oid}`"
+                    )
+                }),
+            );
+        }
+    }
+
     let stdout_digest = parsed
         .stdout_digest
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| sha256_hex(parsed.stdout.as_deref().unwrap_or("").as_bytes()));
-    let tree_oid = parsed.tree_oid.unwrap_or_else(|| parsed.commit_oid.clone());
-    let actor = parsed
-        .actor
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "headless-agent".to_string());
+    let actor = resolve_kinetic_actor(&fstore, req, parsed.actor.as_deref(), "headless-agent");
 
     // Chain automatically onto the latest attestation for this ChangeUid if `prev_attest_oid` unset.
     let prev = parsed.prev_attest_oid.or_else(|| {
@@ -739,8 +848,8 @@ pub fn api_headless_post_attest(repo: &Repository, req: &HttpRequest) -> HttpRes
         repo.common_dir(),
         AttestationSpec {
             change_uid: parsed.change_uid,
-            commit_oid: parsed.commit_oid,
-            tree_oid,
+            commit_oid: commit_oid.to_hex(),
+            tree_oid: verified_tree_oid,
             command: parsed.command,
             exit_code: parsed.exit_code,
             stdout_digest,
@@ -773,7 +882,27 @@ pub fn api_headless_post_attest(repo: &Repository, req: &HttpRequest) -> HttpRes
 }
 
 /// Handle `GET .../kinetic/attest` (optional `?change_uid=<uid>`).
+/// Read-only (`INT-S07`): never initializes `.git/arks/v2/` on classic repositories.
 pub fn api_headless_get_attest(repo: &Repository, query: &str) -> HttpResponse {
+    match KineticStore::open_readonly(repo.common_dir()) {
+        Ok(None) => {
+            return json_response(
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "kinetic_enabled": false,
+                    "attestations": [],
+                }),
+            );
+        }
+        Err(e) => {
+            return json_response(
+                500,
+                &serde_json::json!({"ok": false, "error": e.to_string()}),
+            );
+        }
+        Ok(Some(_)) => {}
+    }
     let filter_uid = query_param(query, "change_uid");
     let all = list_attestations(repo.common_dir()).unwrap_or_default();
     let filtered: Vec<_> = match filter_uid {
@@ -793,6 +922,7 @@ pub fn api_headless_get_attest(repo: &Repository, query: &str) -> HttpResponse {
         200,
         &serde_json::json!({
             "ok": true,
+            "kinetic_enabled": true,
             "attestations": filtered,
         }),
     )
@@ -814,4 +944,216 @@ pub fn api_headless_post_stack(
         }
     };
     super::stacks::upsert_stack(repo, ctx, req, parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web_ui::auth_api::hash_user_password;
+    use crate::web_ui::store::{SessionRecord, UserAccount, now_unix};
+    use arks_object::{TreeEntry, TreeMode};
+
+    fn init_repo_with_commit() -> (tempfile::TempDir, Repository, Oid, Oid) {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = super::super::init_bare_repo(dir.path(), "demo", "Demo").unwrap();
+        let mut repo = Repository::open(&bare).unwrap();
+        let fmt = repo.object_format();
+        let blob = repo
+            .store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Blob, b"hello\n".to_vec()))
+            .unwrap();
+        let tree = Tree::new(vec![TreeEntry {
+            mode: TreeMode::File,
+            name: "hello.txt".into(),
+            oid: blob,
+        }])
+        .unwrap();
+        let tree_oid = repo
+            .store_mut()
+            .put(
+                fmt,
+                &RawObject::new(ObjectKind::Tree, tree.encode().unwrap()),
+            )
+            .unwrap();
+        let sig = Signature {
+            name: "tester".into(),
+            email: "tester@example.invalid".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        };
+        let commit = Commit {
+            tree: tree_oid,
+            parents: Vec::new(),
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: "init\n".into(),
+        };
+        let commit_oid = repo
+            .store_mut()
+            .put(
+                fmt,
+                &RawObject::new(ObjectKind::Commit, commit.encode().unwrap()),
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &commit_oid, None)
+            .unwrap();
+        (dir, repo, commit_oid, tree_oid)
+    }
+
+    #[test]
+    fn get_attest_on_classic_repo_is_readonly_and_does_not_create_kinetic_sidecar() {
+        let (_dir, repo, _commit_oid, _tree_oid) = init_repo_with_commit();
+        let resp = api_headless_get_attest(&repo, "");
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["kinetic_enabled"], false);
+        assert_eq!(v["attestations"].as_array().unwrap().len(), 0);
+        assert!(!arks_kinetic::is_kinetic_enabled(repo.common_dir()));
+        assert!(!repo.common_dir().join("arks").join("v2").exists());
+    }
+
+    #[test]
+    fn post_attest_verifies_commit_oid_and_true_tree_oid() {
+        let (_dir, repo, commit_oid, tree_oid) = init_repo_with_commit();
+
+        // Missing commit OID rejected with 400.
+        let req_missing = HttpRequest::new(
+            "POST",
+            "/api/v1/kinetic/attest",
+            "",
+            serde_json::to_vec(&serde_json::json!({
+                "change_uid": "aaaabbbbccccdddd",
+                "commit_oid": "1111111111111111111111111111111111111111",
+                "exit_code": 0,
+                "policy_id": "ci"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(api_headless_post_attest(&repo, &req_missing).status, 400);
+
+        // Non-commit OID (tree OID) rejected with 400.
+        let req_tree_as_commit = HttpRequest::new(
+            "POST",
+            "/api/v1/kinetic/attest",
+            "",
+            serde_json::to_vec(&serde_json::json!({
+                "change_uid": "aaaabbbbccccdddd",
+                "commit_oid": tree_oid.to_hex(),
+                "exit_code": 0,
+                "policy_id": "ci"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            api_headless_post_attest(&repo, &req_tree_as_commit).status,
+            400
+        );
+
+        // Mismatching caller-supplied tree_oid rejected with 400.
+        let req_bad_tree = HttpRequest::new(
+            "POST",
+            "/api/v1/kinetic/attest",
+            "",
+            serde_json::to_vec(&serde_json::json!({
+                "change_uid": "aaaabbbbccccdddd",
+                "commit_oid": commit_oid.to_hex(),
+                "tree_oid": "2222222222222222222222222222222222222222",
+                "exit_code": 0,
+                "policy_id": "ci"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(api_headless_post_attest(&repo, &req_bad_tree).status, 400);
+
+        // Valid commit_oid without tree_oid records verified commit.tree.
+        let req_ok = HttpRequest::new(
+            "POST",
+            "/api/v1/kinetic/attest",
+            "",
+            serde_json::to_vec(&serde_json::json!({
+                "change_uid": "aaaabbbbccccdddd",
+                "commit_oid": commit_oid.to_hex(),
+                "exit_code": 0,
+                "policy_id": "ci"
+            }))
+            .unwrap(),
+        );
+        let resp = api_headless_post_attest(&repo, &req_ok);
+        assert_eq!(resp.status, 201);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["attestation"]["tree_oid"], tree_oid.to_hex());
+        assert_eq!(v["attestation"]["commit_oid"], commit_oid.to_hex());
+    }
+
+    #[test]
+    fn kinetic_actor_binding_blocks_non_admin_spoofing_and_allows_admin_delegation() {
+        let mut store = ForgeStore::default();
+        store.users.push(UserAccount {
+            username: "alice".into(),
+            password_hash: hash_user_password("alice", "pw"),
+            role: "maintainer".into(),
+            ssh_keys: Vec::new(),
+            created_at: 1,
+            totp_secret_b32: None,
+            recovery_codes: Vec::new(),
+        });
+        store.users.push(UserAccount {
+            username: "root".into(),
+            password_hash: hash_user_password("root", "pw"),
+            role: "admin".into(),
+            ssh_keys: Vec::new(),
+            created_at: 1,
+            totp_secret_b32: None,
+            recovery_codes: Vec::new(),
+        });
+        store.sessions.push(SessionRecord {
+            token: "tok_alice".into(),
+            username: "alice".into(),
+            csrf_token: "c1".into(),
+            expires_at: now_unix() + 3600,
+        });
+        store.sessions.push(SessionRecord {
+            token: "tok_root".into(),
+            username: "root".into(),
+            csrf_token: "c2".into(),
+            expires_at: now_unix() + 3600,
+        });
+
+        let mut alice_req = HttpRequest::new("POST", "/api/v1/kinetic/commit", "", Vec::new());
+        alice_req.cookie = Some("arks_session=tok_alice".into());
+        assert_eq!(
+            resolve_kinetic_actor(&store, &alice_req, Some("spoofed-bot"), "headless-agent"),
+            "alice"
+        );
+
+        let mut admin_req = HttpRequest::new("POST", "/api/v1/kinetic/commit", "", Vec::new());
+        admin_req.cookie = Some("arks_session=tok_root".into());
+        assert_eq!(
+            resolve_kinetic_actor(&store, &admin_req, Some("cloud-agent-01"), "headless-agent"),
+            "cloud-agent-01"
+        );
+    }
+
+    #[test]
+    fn headless_commit_auto_rebase_false_routes_through_ref_gate_and_blocks_internal_refs() {
+        let (_dir, repo, _commit_oid, _tree_oid) = init_repo_with_commit();
+        let req = HttpRequest::new(
+            "POST",
+            "/api/v1/kinetic/commit",
+            "",
+            serde_json::to_vec(&serde_json::json!({
+                "base_rev": "main",
+                "target_ref": "refs/arks/v2/pwned",
+                "message": "attempt internal ref write",
+                "files": [{"path": "x.txt", "content": "x"}],
+                "auto_rebase": false
+            }))
+            .unwrap(),
+        );
+        let resp = api_headless_commit(&repo, &req);
+        assert_eq!(resp.status, 403);
+        assert!(repo.refs().resolve("refs/arks/v2/pwned").is_err());
+    }
 }

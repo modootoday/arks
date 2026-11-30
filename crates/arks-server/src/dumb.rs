@@ -4,6 +4,7 @@
 //! <https://git-scm.com/docs/git-update-server-info>.
 //! Dumb-HTTP-only as the sole claimed server path remains forbidden ([[sot:root/arks-server]]).
 
+use crate::advertise::is_internal_arks_ref;
 use crate::error::ServerError;
 use arks_object::loose_rel_path;
 use arks_oid::Oid;
@@ -27,12 +28,13 @@ pub fn update_server_info(repo: &Repository) -> Result<(), ServerError> {
     Ok(())
 }
 
-/// Build dumb `info/refs` body (TAB-separated; no HEAD; C-locale sort).
+/// Build dumb `info/refs` body (TAB-separated; no HEAD; C-locale sort; `refs/arks/*` hidden).
 pub fn dumb_info_refs_body(repo: &Repository) -> Result<Vec<u8>, ServerError> {
     let mut refs = repo
         .refs()
         .list_refs("refs/")
         .map_err(|e| ServerError::Msg(e.to_string()))?;
+    refs.retain(|(name, _)| !is_internal_arks_ref(name));
     refs.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out = Vec::new();
     for (name, oid) in refs {
@@ -40,6 +42,21 @@ pub fn dumb_info_refs_body(repo: &Repository) -> Result<Vec<u8>, ServerError> {
         writeln!(out, "{}\t{name}", oid.to_hex()).map_err(|e| ServerError::Io(e.to_string()))?;
     }
     Ok(out)
+}
+
+fn filter_dumb_info_refs_bytes(raw: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(raw);
+    let mut out = Vec::with_capacity(raw.len());
+    for line in text.lines() {
+        let hide = line
+            .split_once('\t')
+            .is_some_and(|(_, name)| is_internal_arks_ref(name.trim()));
+        if !hide {
+            out.extend_from_slice(line.as_bytes());
+            out.push(b'\n');
+        }
+    }
+    out
 }
 
 fn dumb_packs_list(git_dir: &Path) -> Result<Vec<u8>, ServerError> {
@@ -83,7 +100,19 @@ pub fn serve_dumb_path(
         return Ok(None);
     }
     // Loose ref GETs (git-http-push / CAS-over-DAV re-read under LOCK).
-    if rel.starts_with("refs/") && !rel.contains("..") {
+    // Require strict Git refname validity (`//`, `/./`, `..`, `.lock` rejected) and
+    // ASCII case-insensitive `refs/` check so `GET /REFS/ARKS/...` cannot bypass
+    // internal `refs/arks/*` isolation on case-insensitive filesystems (`INT-S02`).
+    if rel
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("refs/"))
+    {
+        if !rel.starts_with("refs/")
+            || !arks_refs::is_valid_refname(rel)
+            || is_internal_arks_ref(rel)
+        {
+            return Ok(None);
+        }
         let path = git_dir.join(rel);
         if path.is_file() {
             return Ok(Some(("text/plain".into(), fs::read(path)?)));
@@ -94,7 +123,8 @@ pub fn serve_dumb_path(
         // Prefer on-disk file (after update-server-info); else generate.
         let path = git_dir.join("info/refs");
         let body = if path.is_file() {
-            fs::read(&path)?
+            let raw = fs::read(&path)?;
+            filter_dumb_info_refs_bytes(&raw)
         } else {
             dumb_info_refs_body(repo)?
         };
@@ -125,7 +155,7 @@ pub fn serve_dumb_path(
             }
             return Ok(None);
         }
-        // Loose object: XX/rest (40 hex total).
+        // Loose object: XX/rest (40 hex SHA-1 or 64 hex SHA-256).
         if let Some(oid) = parse_loose_rel(rest) {
             let path = git_dir.join("objects").join(loose_rel_path(&oid));
             if path.is_file() {
@@ -152,11 +182,11 @@ fn strip_objects_prefix(rel: &str) -> Option<&str> {
 
 fn parse_loose_rel(rest: &str) -> Option<Oid> {
     let parts: Vec<&str> = rest.split('/').collect();
-    if parts.len() != 2 {
+    if parts.len() != 2 || parts[0].len() != 2 {
         return None;
     }
     let hex = format!("{}{}", parts[0], parts[1]);
-    if hex.len() != 40 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+    if (hex.len() != 40 && hex.len() != 64) || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
     Oid::from_hex(&hex).ok()
@@ -175,4 +205,123 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), ServerError> {
     fs::write(&tmp, data)?;
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
+    use arks_store::{ObjectFormat, ObjectStore};
+    use tempfile::TempDir;
+
+    #[test]
+    fn dumb_info_refs_and_loose_ref_get_hide_internal_arks_refs() {
+        let dir = TempDir::new().unwrap();
+        let git = dir.path();
+        fs::create_dir_all(git.join("objects")).unwrap();
+        fs::create_dir_all(git.join("refs/heads")).unwrap();
+        fs::write(git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        let mut repo = Repository::open(git).unwrap();
+        let blob = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Blob, b"dumb\n".to_vec()),
+            )
+            .unwrap();
+        let tree = Tree::new(vec![TreeEntry {
+            mode: TreeMode::File,
+            name: "a.txt".into(),
+            oid: blob,
+        }])
+        .unwrap();
+        let tree_oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Tree, tree.encode().unwrap()),
+            )
+            .unwrap();
+        let sig = Signature {
+            name: "arks".into(),
+            email: "arks@example.invalid".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        };
+        let commit = Commit {
+            tree: tree_oid,
+            parents: Vec::new(),
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: "init\n".into(),
+        };
+        let oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Commit, commit.encode().unwrap()),
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &oid, None)
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/arks/v2/keep/pin1", &oid, None)
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/arks/fabric/alice/change1", &oid, None)
+            .unwrap();
+
+        let body = String::from_utf8_lossy(&dumb_info_refs_body(&repo).unwrap()).into_owned();
+        assert!(body.contains("refs/heads/main"), "{body}");
+        assert!(!body.contains("refs/arks/"), "{body}");
+
+        assert!(serve_dumb_path(&repo, "refs/heads/main").unwrap().is_some());
+        assert!(
+            serve_dumb_path(&repo, "refs/arks/v2/keep/pin1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            serve_dumb_path(&repo, "refs/arks/fabric/alice/change1")
+                .unwrap()
+                .is_none()
+        );
+
+        // Path normalization, case-folding, and `.lock` bypasses must all be rejected.
+        fs::write(
+            git.join("refs/heads/main.lock"),
+            format!("{}\n", oid.to_hex()),
+        )
+        .unwrap();
+        for blocked in [
+            "refs/./arks/v2/keep/pin1",
+            "refs//arks/v2/keep/pin1",
+            "refs/ARKS/v2/keep/pin1",
+            "REFS/ARKS/v2/keep/pin1",
+            "REFS/HEADS/main",
+            "refs/heads/../arks/v2/keep/pin1",
+            "refs/heads/main.lock",
+        ] {
+            assert!(
+                serve_dumb_path(&repo, blocked).unwrap().is_none(),
+                "dumb loose-ref read must reject '{blocked}'"
+            );
+        }
+
+        let raw_info = format!(
+            "{}\trefs/heads/main\n{}\trefs/ARKS/v2/keep/pin1\n{}\tREFS/ARKS/fabric/alice/change1\n",
+            oid.to_hex(),
+            oid.to_hex(),
+            oid.to_hex()
+        );
+        let filtered =
+            String::from_utf8_lossy(&filter_dumb_info_refs_bytes(raw_info.as_bytes())).into_owned();
+        assert!(filtered.contains("refs/heads/main"), "{filtered}");
+        assert!(
+            !filtered.to_ascii_lowercase().contains("refs/arks/"),
+            "{filtered}"
+        );
+    }
 }

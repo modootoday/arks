@@ -6,14 +6,19 @@
 //!
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §8.2, §8.3.
 
-use super::auth_api::{enforce_read_visibility, enforce_write_rbac, json_response};
+use super::auth_api::{
+    corrupt_store_json_response, enforce_read_visibility, enforce_write_rbac, json_response,
+    pusher_from_http,
+};
+use super::kinetic_api::resolve_kinetic_actor;
 use super::store::{ForgeStore, PullRequestRecord, StackItemRecord, StackRecord, now_unix};
 use super::{ActiveTab, RepoContext, html_escape, redirect_see_other, render_page};
 use crate::fabric::{
-    FabricSyncRequest, handle_fabric_recover, handle_fabric_sync, list_fabric_drafts,
+    FabricSyncRequest, handle_fabric_recover, handle_fabric_sync_as, list_fabric_drafts,
 };
 use crate::http::{HttpRequest, HttpResponse};
-use crate::push_onto::{PushOntoRequest, execute_push_onto};
+use crate::push_onto::{PushOntoRequest, execute_push_onto_as};
+use crate::push_policy::Pusher;
 use arks_repo::Repository;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -97,6 +102,9 @@ pub fn handle_kinetic_api(
 
     // Enforce visibility on every Kinetic API request.
     let vis_store = ForgeStore::load_shared(repo.common_dir());
+    if vis_store.corrupt {
+        return Some(corrupt_store_json_response());
+    }
     if let Err(denied) = enforce_read_visibility(&vis_store, req) {
         return Some(denied);
     }
@@ -113,10 +121,11 @@ pub fn handle_kinetic_api(
             ));
         }
     }
+    let pusher = pusher_from_http(&vis_store, req);
 
     match (method, sub) {
         ("POST", "push-onto") => {
-            let parsed: PushOntoRequest = match serde_json::from_slice(&req.body) {
+            let mut parsed: PushOntoRequest = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(e) => {
                     return Some(json_response(
@@ -125,14 +134,20 @@ pub fn handle_kinetic_api(
                     ));
                 }
             };
-            let (status, result) = execute_push_onto(repo.common_dir(), &parsed);
+            parsed.actor = Some(resolve_kinetic_actor(
+                &vis_store,
+                req,
+                parsed.actor.as_deref(),
+                "push-onto",
+            ));
+            let (status, result) = execute_push_onto_as(repo.common_dir(), &parsed, &pusher);
             Some(json_response(
                 status,
                 &serde_json::to_value(result).unwrap_or_default(),
             ))
         }
         ("POST", "fabric/sync") => {
-            let parsed: FabricSyncRequest = match serde_json::from_slice(&req.body) {
+            let mut parsed: FabricSyncRequest = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(e) => {
                     return Some(json_response(
@@ -141,7 +156,11 @@ pub fn handle_kinetic_api(
                     ));
                 }
             };
-            let (status, result) = handle_fabric_sync(repo.common_dir(), &parsed);
+            if !vis_store.users.is_empty() {
+                parsed.actor =
+                    resolve_kinetic_actor(&vis_store, req, Some(parsed.actor.as_str()), "agent");
+            }
+            let (status, result) = handle_fabric_sync_as(repo.common_dir(), &parsed, &pusher);
             Some(json_response(
                 status,
                 &serde_json::to_value(result).unwrap_or_default(),
@@ -193,7 +212,7 @@ pub fn handle_kinetic_api(
                     &serde_json::json!({"ok": false, "error": "invalid stack id"}),
                 ));
             };
-            let (status, payload) = land_stack_bottom(repo, stack_id);
+            let (status, payload) = land_stack_bottom_as(repo, stack_id, &pusher);
             Some(json_response(status, &payload))
         }
         ("GET", "badges") => {
@@ -240,6 +259,9 @@ pub(crate) fn upsert_stack(
     }
 
     let mut store = ForgeStore::lock_mut(repo.common_dir());
+    if store.corrupt {
+        return corrupt_store_json_response();
+    }
     let actor = super::auth_api::resolve_actor(&store, req)
         .map(|(u, _)| u)
         .or(submit.author)
@@ -352,69 +374,124 @@ pub(crate) fn upsert_stack(
     )
 }
 
-/// Atomically land the bottom-most open PR of a stack into `trunk_branch` and
-/// auto-retarget the next open PR's `base_branch` to `trunk_branch`.
-pub fn land_stack_bottom(repo: &Repository, stack_id: u64) -> (u16, serde_json::Value) {
-    let mut store = ForgeStore::lock_mut(repo.common_dir());
-    let Some(stack_pos) = store.stacks.iter().position(|s| s.id == stack_id) else {
+/// Atomically land the bottom-most open PR of a stack into `trunk_branch` with the given
+/// authenticated [`Pusher`], and auto-retarget the next open PR's `base_branch` to `trunk_branch`.
+pub fn land_stack_bottom_as(
+    repo: &Repository,
+    stack_id: u64,
+    pusher: &Pusher,
+) -> (u16, serde_json::Value) {
+    // Phase 1: read stack state lock-free so `ForgeStoreTx` is NEVER held across `RefGateGuard`
+    // (`execute_push_onto_as` triggers webhooks which update `ForgeStore`).
+    let snapshot = ForgeStore::load_shared(repo.common_dir());
+    if snapshot.corrupt {
+        return (
+            503,
+            serde_json::json!({"ok": false, "error": "Service Unavailable: forge metadata store is corrupted"}),
+        );
+    }
+    if snapshot.archived {
+        return (
+            403,
+            serde_json::json!({"ok": false, "error": "Repository is archived (read-only)"}),
+        );
+    }
+    let Some(stack) = snapshot.stacks.iter().find(|s| s.id == stack_id) else {
         return (
             404,
             serde_json::json!({"ok": false, "error": format!("stack #{stack_id} not found")}),
         );
     };
-
-    let trunk_branch = store.stacks[stack_pos].trunk_branch.clone();
-    let Some(open_idx) = store.stacks[stack_pos]
-        .items
-        .iter()
-        .position(|i| i.state == "open")
-    else {
+    let trunk_branch = stack.trunk_branch.clone();
+    let Some(bottom) = stack.items.iter().find(|i| i.state == "open").cloned() else {
         return (
             409,
             serde_json::json!({"ok": false, "error": "stack has no open items left to land"}),
         );
     };
+    drop(snapshot);
 
-    let bottom = store.stacks[stack_pos].items[open_idx].clone();
-
-    // Advance trunk ref in Git ODB if the stack item's branch or commit exists in the repo.
+    // Phase 2 (`INT-S08`): verify the stack bottom commit exists in ODB; fail closed with 409
+    // instead of silently marking the PR merged.
     let item_oid = repo
         .refs()
         .resolve(&format!("refs/heads/{}", bottom.branch))
         .ok()
         .or_else(|| arks_oid::Oid::from_hex(&bottom.commit_oid).ok());
 
-    let mut landed_tip: Option<String> = None;
-    if let Some(commit_oid) = item_oid {
-        if repo.get_object(&commit_oid).is_ok() {
-            let old_base = repo
-                .get_object(&commit_oid)
-                .ok()
-                .and_then(|raw| arks_object::Commit::decode(&raw.payload).ok())
-                .and_then(|c| c.parents.first().map(|p| p.to_hex()));
-            let push_req = PushOntoRequest {
-                target_ref: trunk_branch.clone(),
-                old_base_oid: old_base,
-                commit_oids: vec![commit_oid.to_hex()],
-                pack_b64: String::new(),
-                envelopes: Vec::new(),
-                actor: Some("stack-land".to_string()),
-                allow_conflicts: false,
-            };
-            let (code, res) = execute_push_onto(repo.common_dir(), &push_req);
-            if code != 200 {
-                return (
-                    code,
-                    serde_json::json!({
-                        "ok": false,
-                        "error": res.message.unwrap_or_else(|| "failed to land bottom commit onto trunk".into()),
-                        "conflicts": res.conflicts
-                    }),
-                );
-            }
-            landed_tip = res.new_tip;
-        }
+    let Some(commit_oid) = item_oid else {
+        return (
+            409,
+            serde_json::json!({"ok": false, "error": "stack bottom commit does not exist in repository ODB"}),
+        );
+    };
+    let Ok(raw_commit) = repo.get_object(&commit_oid) else {
+        return (
+            409,
+            serde_json::json!({"ok": false, "error": "stack bottom commit does not exist in repository ODB"}),
+        );
+    };
+
+    let old_base = arks_object::Commit::decode(&raw_commit.payload)
+        .ok()
+        .and_then(|c| c.parents.first().map(|p| p.to_hex()));
+    let push_req = PushOntoRequest {
+        target_ref: trunk_branch.clone(),
+        old_base_oid: old_base,
+        commit_oids: vec![commit_oid.to_hex()],
+        pack_b64: String::new(),
+        envelopes: Vec::new(),
+        actor: Some(
+            pusher
+                .verified_user
+                .clone()
+                .unwrap_or_else(|| "stack-land".to_string()),
+        ),
+        allow_conflicts: false,
+    };
+    let (code, res) = execute_push_onto_as(repo.common_dir(), &push_req, pusher);
+    if code != 200 {
+        return (
+            code,
+            serde_json::json!({
+                "ok": false,
+                "error": res.message.unwrap_or_else(|| "failed to land bottom commit onto trunk".into()),
+                "conflicts": res.conflicts
+            }),
+        );
     }
+    let landed_tip = res.new_tip;
+
+    // Phase 3: persist merged PR/stack state and auto-retarget the next open PR.
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
+    if store.corrupt {
+        return (
+            503,
+            serde_json::json!({"ok": false, "error": "Service Unavailable: forge metadata store is corrupted"}),
+        );
+    }
+    let Some(stack_pos) = store.stacks.iter().position(|s| s.id == stack_id) else {
+        return (
+            404,
+            serde_json::json!({"ok": false, "error": format!("stack #{stack_id} not found")}),
+        );
+    };
+    let Some(open_idx) = store.stacks[stack_pos]
+        .items
+        .iter()
+        .position(|i| i.pr_number == bottom.pr_number && i.state == "open")
+        .or_else(|| {
+            store.stacks[stack_pos]
+                .items
+                .iter()
+                .position(|i| i.state == "open")
+        })
+    else {
+        return (
+            409,
+            serde_json::json!({"ok": false, "error": "stack has no open items left to land"}),
+        );
+    };
 
     // Mark bottom item and its PR as merged.
     store.stacks[stack_pos].items[open_idx].state = "merged".to_string();
@@ -468,6 +545,13 @@ pub fn land_stack_bottom(repo: &Repository, stack_id: u64) -> (u16, serde_json::
     )
 }
 
+/// Atomically land the bottom-most open PR of a stack into `trunk_branch` and
+/// auto-retarget the next open PR's `base_branch` to `trunk_branch`.
+#[allow(dead_code)]
+pub fn land_stack_bottom(repo: &Repository, stack_id: u64) -> (u16, serde_json::Value) {
+    land_stack_bottom_as(repo, stack_id, &Pusher::local())
+}
+
 fn sync_pr_stack_tables(
     store: &mut ForgeStore,
     stack_id: u64,
@@ -485,7 +569,7 @@ fn sync_pr_stack_tables(
         ));
         for (j, row) in items.iter().enumerate() {
             let pointer = if j == idx { " <- **current**" } else { "" };
-            let short_uid = &row.change_uid[..8.min(row.change_uid.len())];
+            let short_uid: String = row.change_uid.chars().take(8).collect();
             table.push_str(&format!(
                 "- #{} [`k-{short_uid}`] `{}` -> `{}` ({}) — {}{pointer}\n",
                 row.pr_number, row.branch, row.base_branch, row.state, row.title
@@ -498,23 +582,27 @@ fn sync_pr_stack_tables(
             .iter_mut()
             .find(|p| p.number == item.pr_number)
         {
-            if let (Some(s), Some(e)) = (pr.body.find(MARKER_START), pr.body.find(MARKER_END)) {
-                let mut rebuilt = String::new();
-                rebuilt.push_str(pr.body[..s].trim_end());
-                if !rebuilt.is_empty() {
-                    rebuilt.push_str("\n\n");
+            match (pr.body.find(MARKER_START), pr.body.find(MARKER_END)) {
+                (Some(s), Some(e)) if s <= e => {
+                    let mut rebuilt = String::new();
+                    rebuilt.push_str(pr.body[..s].trim_end());
+                    if !rebuilt.is_empty() {
+                        rebuilt.push_str("\n\n");
+                    }
+                    rebuilt.push_str(&table);
+                    let tail = pr.body[e + MARKER_END.len()..].trim_start();
+                    if !tail.is_empty() {
+                        rebuilt.push_str("\n\n");
+                        rebuilt.push_str(tail);
+                    }
+                    pr.body = rebuilt;
                 }
-                rebuilt.push_str(&table);
-                let tail = pr.body[e + MARKER_END.len()..].trim_start();
-                if !tail.is_empty() {
-                    rebuilt.push_str("\n\n");
-                    rebuilt.push_str(tail);
+                _ if pr.body.trim().is_empty() => {
+                    pr.body = table;
                 }
-                pr.body = rebuilt;
-            } else if pr.body.trim().is_empty() {
-                pr.body = table;
-            } else {
-                pr.body = format!("{}\n\n{table}", pr.body.trim_end());
+                _ => {
+                    pr.body = format!("{}\n\n{table}", pr.body.trim_end());
+                }
             }
         }
     }
@@ -595,7 +683,7 @@ pub fn render_stacks(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
         for stack in &store.stacks {
             let mut rows = String::new();
             for item in &stack.items {
-                let short_uid = &item.change_uid[..8.min(item.change_uid.len())];
+                let short_uid: String = item.change_uid.chars().take(8).collect();
                 rows.push_str(&format!(
                     "<tr>\
                        <td class=\"mono\">#{}</td>\
@@ -605,7 +693,7 @@ pub fn render_stacks(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
                        <td><span class=\"badge\">{}</span></td>\
                      </tr>",
                     item.pr_number,
-                    html_escape(short_uid),
+                    html_escape(&short_uid),
                     html_escape(&item.title),
                     html_escape(&item.branch),
                     html_escape(&item.base_branch),
@@ -655,10 +743,159 @@ pub fn render_stacks(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
     )
 }
 
-/// Handle `POST /stacks/<id>/land-bottom` from SSR Web UI.
-pub fn handle_web_land_stack_bottom(repo: &Repository, id_str: &str) -> HttpResponse {
+/// Handle `POST /stacks/<id>/land-bottom` from SSR Web UI with authenticated request identity.
+pub fn handle_web_land_stack_bottom_with_req(
+    repo: &Repository,
+    id_str: &str,
+    req: Option<&HttpRequest>,
+) -> HttpResponse {
     if let Ok(id) = id_str.parse::<u64>() {
-        let _ = land_stack_bottom(repo, id);
+        let pusher = match req {
+            Some(r) => {
+                let store = ForgeStore::load_shared(repo.common_dir());
+                pusher_from_http(&store, r)
+            }
+            None => Pusher::local(),
+        };
+        let _ = land_stack_bottom_as(repo, id, &pusher);
     }
     redirect_see_other("/stacks")
+}
+
+/// Handle `POST /stacks/<id>/land-bottom` from SSR Web UI.
+#[allow(dead_code)]
+pub fn handle_web_land_stack_bottom(repo: &Repository, id_str: &str) -> HttpResponse {
+    handle_web_land_stack_bottom_with_req(repo, id_str, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn land_stack_bottom_fails_closed_with_409_when_commit_missing_from_odb() {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = super::super::init_bare_repo(dir.path(), "demo", "Demo").unwrap();
+        let repo = Repository::open(&bare).unwrap();
+        {
+            let mut st = ForgeStore::lock_mut(repo.common_dir());
+            st.pull_requests.push(PullRequestRecord {
+                number: 1,
+                title: "Phantom PR".into(),
+                body: String::new(),
+                head_branch: "arks/stack/phantom".into(),
+                base_branch: "main".into(),
+                draft: false,
+                state: "open".into(),
+                author: "alice".into(),
+                created_at: 1,
+                inline_comments: Vec::new(),
+                reviewers: Vec::new(),
+            });
+            st.stacks.push(StackRecord {
+                id: 1,
+                title: "Phantom Stack".into(),
+                trunk_branch: "main".into(),
+                author: "alice".into(),
+                items: vec![StackItemRecord {
+                    change_uid: "aaaabbbbccccdddd".into(),
+                    commit_oid: "1111111111111111111111111111111111111111".into(),
+                    branch: "arks/stack/phantom".into(),
+                    base_branch: "main".into(),
+                    pr_number: 1,
+                    title: "Phantom PR".into(),
+                    state: "open".into(),
+                }],
+                created_at: 1,
+                updated_at: 1,
+            });
+            st.commit().unwrap();
+        }
+
+        let (status, payload) = land_stack_bottom(&repo, 1);
+        assert_eq!(status, 409);
+        assert_eq!(payload["ok"], false);
+        assert!(
+            payload["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("does not exist in repository ODB")
+        );
+
+        let after = ForgeStore::load_shared(repo.common_dir());
+        assert_eq!(after.stacks[0].items[0].state, "open");
+        assert_eq!(after.pull_requests[0].state, "open");
+    }
+
+    #[test]
+    fn multibyte_change_uid_and_reversed_markers_do_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = super::super::init_bare_repo(dir.path(), "utf8demo", "Demo").unwrap();
+        let repo = Repository::open(&bare).unwrap();
+
+        // 3-byte UTF-8 euro symbols: byte offset 8 falls mid-character and would panic on byte slicing.
+        let multibyte_uid = "€€€€€€€€€€";
+        let expected_short = "€€€€€€€€";
+        let reversed_body =
+            "before <!-- arks-stack-table-end --> middle <!-- arks-stack-table-start --> after";
+
+        let item = StackItemRecord {
+            change_uid: multibyte_uid.into(),
+            commit_oid: "1111111111111111111111111111111111111111".into(),
+            branch: "arks/stack/utf8".into(),
+            base_branch: "main".into(),
+            pr_number: 1,
+            title: "Multi-byte UID PR".into(),
+            state: "open".into(),
+        };
+
+        {
+            let mut st = ForgeStore::lock_mut(repo.common_dir());
+            st.pull_requests.push(PullRequestRecord {
+                number: 1,
+                title: "Multi-byte UID PR".into(),
+                body: reversed_body.into(),
+                head_branch: "arks/stack/utf8".into(),
+                base_branch: "main".into(),
+                draft: false,
+                state: "open".into(),
+                author: "alice".into(),
+                created_at: 1,
+                inline_comments: Vec::new(),
+                reviewers: Vec::new(),
+            });
+            sync_pr_stack_tables(&mut st, 1, "main", std::slice::from_ref(&item));
+            assert!(st.pull_requests[0].body.starts_with(reversed_body));
+            assert!(
+                st.pull_requests[0]
+                    .body
+                    .contains(&format!("k-{expected_short}"))
+            );
+
+            st.stacks.push(StackRecord {
+                id: 1,
+                title: "UTF-8 Stack".into(),
+                trunk_branch: "main".into(),
+                author: "alice".into(),
+                items: vec![item],
+                created_at: 1,
+                updated_at: 1,
+            });
+            st.commit().unwrap();
+        }
+
+        let ctx = RepoContext {
+            name: "utf8demo".into(),
+            description: String::new(),
+            default_branch: "main".into(),
+            branches: Vec::new(),
+            tags: Vec::new(),
+            clone_url: "http://127.0.0.1/".into(),
+            has_lfs: false,
+        };
+        let resp = render_stacks(&repo, &ctx);
+        assert_eq!(resp.status, 200);
+        let html = String::from_utf8(resp.body).unwrap();
+        assert!(html.contains(&format!("k-{expected_short}")));
+    }
 }
