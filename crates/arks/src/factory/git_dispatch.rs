@@ -210,7 +210,7 @@ pub fn dispatch_git_leaf(cmd: &str, args: &[String]) -> CliResult<()> {
         "gui--askpass" => cmd::cmd_gui_askpass(args),
         "gui--askyesno" => cmd::cmd_gui_askyesno(args),
         "gitk" => Err(CliError::NotImplemented(format!(
-            "{cmd}: external Tk viewer is not embedded in arks; use `arks gui` for terminal git-gui or `arks ui` for the browser Kinetic Graph UI"
+            "{cmd}: external Tk viewer is not embedded in arks; use `arks gui` for terminal git-gui or `arks serve` for the embedded Web UI"
         ))),
         "scalar" => Err(CliError::NotImplemented(
             "scalar: external large-repo helper is not embedded; use `arks maintenance` and `arks sparse-checkout` (or `arks clone --profile <name>`)"
