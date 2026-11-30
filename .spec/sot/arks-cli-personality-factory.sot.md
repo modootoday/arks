@@ -3,7 +3,7 @@ id: sot:root/arks-cli-personality-factory
 title: arks CLI personality dispatch and CommandLayer factory
 status: active
 created: 2026-11-10T20:15:00Z
-updated: 2026-11-25T03:31:00Z
+updated: 2026-11-30T08:35:00Z
 tags: [cli, personality, factory, command-layer, registry, overlap, exit-code, arks, git, gh, serve, daemon, design, partial]
 verify: manual
 rel:
@@ -28,7 +28,7 @@ rel:
 
 # arks CLI personality dispatch and CommandLayer factory
 
-Document revision **0.1.5** (SoT edit counter only — **not** a product/crate release). Normative **design** for (1) **personality dispatch** on the single published binary `arks`, (2) lean **CommandLayer + Registry** factory in `crates/arks`, and (3) **overlap** input/output/**exit-code** rules for the native `arks` personality.
+Document revision **0.1.6** (SoT edit counter only — **not** a product/crate release). Normative **design** for (1) **personality dispatch** on the single published binary `arks`, (2) adaptive **CommandLayer + SSOT CommandRegistry** factory in `crates/arks`, and (3) **overlap** input/output/**exit-code** rules for the native `arks` personality.
 
 **Honesty:** This SoT is **design intent**. Deep forge/SSH bodies remain **Partial / not Claimed**. CLI **skeleton** (PersonalityResolver + Registry + OverlapFacade + ExitCodePolicy + stubs) MAY land without inventing Claimed feature depth. **IW-PERSONALITY** drop-in **sample Claimed** via [[evidence:root/20261111014608-personality-dropin]]; **IW-PERSONALITY-FULL expand Claimed** via [[evidence:root/20261111020515-personality-expand]] ([[sot:root/arks-remaining-incompletes-wave]]); **IW-PERSONALITY-EXIT** named peer exit-table rows Claimed via [[evidence:root/20261111025151-personality-exit-tables]] ([[sot:root/arks-honesty-leftovers-wave]]); **IW-PERSONALITY-SURVEY** expand + survey2/3/4 Claimed via [[evidence:root/20261111050617-personality-survey]] ([[sot:root/arks-in-scope-leftovers-wave]]); ExitCodePolicy OR-of-failure unit greens **MUST NOT** invent full per-cmd table Claimed; cli survey Missing=0; CLI survey Partial remainder stay Partial beyond named+survey+survey2/3/4 expand (`gh` exit-codes 0/1/2/4). Normative stdout/stderr/exit **classes**: [[sot:root/arks-cli-output-exit-contract]]. Document revision ≠ crates.io/`arks` version bump.
 
@@ -101,59 +101,71 @@ Applies to nouns that exist in **both** Git and `gh` inventories under the nativ
 | `gh` | exit-code column of the gh argv inventory (`verify/scripts/run-gh-argv-inventory.py`, Q3) | **Partial (host-advisory):** the clean-room image has no gh oracle; the hub e2e matrix receipts check named rows only |
 | `arks` (unified) | none | **Partial (design):** rule 19 OR-of-failure is the whole contract; no per-command numeric table is specified, so none is claimed |
 
-### CommandLayer + Registry factory (`crates/arks`)
+### Adaptive CommandLayer + SSOT CommandRegistry factory (`crates/arks`)
 
-23. Replace the long-term growth of a single giant `match` with a lean **Registry** of **CommandLayer** implementations. Design-only until landed; tip remains Partial.
+23. Replace monolithic hand-written `match` trees and duplicated help/completion/typo lists with an **Adaptive CLI Core Interface** (`Command`, `CommandMeta`, `FlagExtension`, `CommandLayer`, `CommandFactory`, `CommandRegistry`) in `crates/arks/src/factory/`.
 
-#### Interfaces (design sketch — not Claimed)
+#### Core Interfaces (`v1.0` 7-layer domain)
 
 ```text
 Personality: git | gh | arks
+LayerId:     HubAlias | Agent | Ops | Overlap | Forge | Serve | Git
+HelpMode:    CatalogSummary | Delegated   (+ preserve_short_h: bool)
 
-trait CommandLayer {
+trait Command: Send + Sync {
+  fn meta(&self) -> &CommandMeta;
+  fn execute(&self, ctx: &CommandContext, args: &[String]) -> ExitCode;
+}
+
+trait FlagExtension: Send + Sync {
+  fn meta(&self) -> &FlagExtensionMeta;
+  fn matches(&self, personality: Personality, cmd: &str, args: &[String]) -> bool;
+  fn execute(&self, ctx: &CommandContext, cmd: &str, args: &[String]) -> ExitCode;
+}
+
+trait CommandLayer: Send + Sync {
   fn id(&self) -> LayerId;
-  fn owns(&self, personality: Personality, argv: &ArgvView) -> OwnOffer;
-  // OwnOffer: Exclusive | OverlapCandidate { rank } | Decline
-  fn parse(&self, personality: Personality, argv: &ArgvView) -> ParseResult;
-  fn run(&self, ctx: &ExecCtx, plan: Plan) -> LayerOutcome; // status + payload
+  fn register(&self, builder: &mut CommandRegistryBuilder);
+  fn fallback_dispatch(&self, _ctx: &CommandContext, _cmd: &str, _args: &[String]) -> Option<ExitCode>;
 }
 
-trait OverlapFacade {
-  // For Registry-marked overlap leaves under personality=arks:
-  // parse(git rank0 → gh rank1) + render(unified) + ExitCodePolicy
-  fn dispatch(&self, argv: &ArgvView) -> FacadeOutcome;
-}
-
-trait ExitCodePolicy {
-  fn map(&self, personality: Personality, outcome: &FacadeOutcome) -> i32;
-  // git → git mapper; gh → gh mapper; arks → unified fail-closed OR (default)
-}
-
-struct Registry { layers: Vec<Box<dyn CommandLayer>>; facades: … }
+struct CommandFactory { layers: Vec<Box<dyn CommandLayer>> } // builds O(1) CommandRegistry
 ```
 
-24. **Layers (registration set):**
+24. **Layers (`v1.0` registration set — strictly 7 layers):**
 
 | Layer | Role |
 |-------|------|
-| `GitPorcelainLayer` | Git porcelain / plumbing / credential / lease / lock / … |
-| `GhClientLayer` | Flat forge client leaves (`pr`, `issue`, `auth`, …) |
+| `HubAliasLayer` | Transitional `hub …` namespace delegating to `arks-hub` |
+| `AgentLayer` | `agent …` OpenAI-compatible / Ollama review & CEV bot (`arks-agent`) |
+| `OpsLayer` | `help` (incl. `arks help --json`), `version`, `completion`, `shim`, `doctor`, `migrate` |
+| `OverlapLayer` | Shared `git`/`gh` nouns (`status`, `config`, `repo`) routed via `OverlapFacade` |
+| `ForgeClientLayer` | Flat `gh`-compatible forge leaves (`pr`, `issue`, `auth`, `release`, `api`, `search`, …) |
 | `ServeLayer` | `serve` / transitional `serve-http` / nested `serve config` |
-| `DaemonLayer` | `daemon` (`git://` peer) |
-| `AgentLayer` | optional `agent …` |
-| `HubAliasLayer` | transitional `hub …` → flat / serve forge module |
+| `GitPorcelainLayer` | Core Git porcelain, full 185-command Git plumbing fallback, `daemon`, and `v1.x` durable resource `lease` (`grant|inspect|expire`) |
 
-25. **Registration order (normative design):**
-    1. Resolve **Personality**.
-    2. If argv is transitional `hub` → `HubAliasLayer` rewrite, then continue.
-    3. Registry lookup by leaf name.
-    4. If leaf is **Overlap** and personality is `arks` → **OverlapFacade** (git0 → gh1 parse; unified render; unified ExitCodePolicy).
-    5. Else exclusive leaf → owning layer only; ExitCodePolicy for current personality.
+25. **Dispatch pipeline (normative):**
+    1. Resolve **Personality** (`ARKS_PERSONALITY` or `argv[0]`).
+    2. Parse leading global options (`git(1) §OPTIONS`: `-C`, `-c`, `--git-dir`, `--work-tree`, `--bare`, `--namespace`, `--config-env`, `--exec-path`, `--html-path`, `--man-path`, `--info-path`, `--no-pager`, `-p`/`--paginate`, pathspec flags) via `global_opts::parse_global_options`.
+    3. Check registered **`FlagExtension`** interceptors matching `(personality, cmd, args)`.
+    4. Lookup `(cmd, personality)` in **`CommandRegistry`** O(1) index:
+       - If `HelpMode::CatalogSummary` and a help flag is requested (respecting `preserve_short_h`), render catalog summary help.
+       - Otherwise invoke `Command::execute(&ctx, &args)` (`HelpMode::Delegated` commands own their `--help` and nested subcommand `--help` directly).
+    5. If not directly indexed, consult layer `fallback_dispatch` (full 185-command Git inventory or `gh` peer rejection) and emit personality-filtered typo suggestions from `CommandRegistry::suggest_similar`.
     6. Unknown leaf → fail-closed refuse (non-zero).
 
-26. **Registry marks** each top-level leaf as **`Overlap`** or **`Exclusive`** (git-only, forge-only, serve, daemon, agent, …). Collision ownership for overlap leaves is **Facade + rank**, not “rename the noun.”
+26. **Single Source of Truth (SSOT) invariant:**
+    - `CommandRegistry` is the sole authority for O(1) command dispatch, `--help`, `arks help --json`, `arks completion`, and personality-filtered fuzzy typo suggestions. New commands MUST be added by registering a `Command` / `FlagExtension` in their owning `CommandLayer` rather than adding parallel `if`/`match` branches or hardcoded command lists across separate files.
 
-27. **Crate placement:** factory lives in outer CLI crate `arks`; layers call inward libs (`arks-*`, `arks-hub`, `arks-daemon`, `arks-agent`, …). Libs MUST NOT depend on the CLI bin ([[sot:root/crate-architecture]]).
+27. **Crate placement:** factory lives in outer CLI crate `arks` (`crates/arks/src/factory/`); layers call inward libs (`arks-*`, `arks-hub`, `arks-agent`, …). Libs MUST NOT depend on the CLI bin ([[sot:root/crate-architecture]]).
+
+28. **Subcommand `--help` ownership & machine introspection (`arks help --json`):**
+    - Top-level `--help` reflects the active personality: `arks` prints the unified `v1.0` domain catalog (Classic Git & Concurrency Lease, Forge Client, Self-Host Server / Daemon / Agent & Ops); `git` and `gh` personalities print peer-clean help.
+    - Subcommand `--help` / `-h` MUST delegate to owning `HelpMode::Delegated` commands (`lease`, `serve`, `daemon`, `hub`, `agent`, `doctor`, `shim`, `migrate`, `completion`) whenever a handler defines detailed or nested subcommand help, never overwriting them with generic fallback prose. Commands whose stock Git short `-h` carries non-help semantics set `preserve_short_h: true`.
+    - `arks help --json` dynamically serializes the live `CommandRegistry` (`arks-cli-help/v1`: commands, layers, domains, tiers, aliases, subcommands, personalities, flag extensions, and `--json` support) for automated tooling and AI agents.
+
+29. **User-facing CLI vocabulary cleanliness ([[sot:root/public-surface]]):**
+    - End-user CLI `--help`, stdout, and stderr MUST use plain human/operator language — never internal Specfold tokens (`[[sot:...]]`, `[[adr:...]]`, milestone/gate IDs such as `M13 Cd-1`, `AGENT-003`, `FS6`, `FS7`, `B4 Docker receipt`, or stale `Partial; not Claimed` / `design ≠ Claimed` banners on shipped commands).
 
 ### Relationship diagram
 
@@ -161,14 +173,19 @@ struct Registry { layers: Vec<Box<dyn CommandLayer>>; facades: … }
 argv0 / ARKS_PERSONALITY
         │
         ▼
-┌───────────────────┐
+┌────────────────────┐
 │ PersonalityResolver│  → git | gh | arks
-└─────────┬─────────┘
+└─────────┬──────────┘
           ▼
-┌───────────────────┐
-│ Registry            │  Exclusive vs Overlap marks
-└─────────┬─────────┘
-          ├─ Exclusive → CommandLayer::parse/run → ExitCodePolicy(personality)
+┌────────────────────┐
+│ global_opts parser │  → -C / -c / --git-dir / --work-tree / --bare / ...
+└─────────┬──────────┘
+          ▼
+┌────────────────────┐
+│ CommandRegistry    │  7 CommandLayers (O(1) SSOT index + FlagExtensions)
+│  (CommandFactory)  │  → dispatch | --help | help --json | completion | typos
+└─────────┬──────────┘
+          ├─ Exclusive → Command::execute(&ctx, &args) → ExitCodePolicy
           └─ Overlap + arks → OverlapFacade
                     ├─ parse Git (0) → else gh (1)
                     ├─ render unified (unless --git-only/--forge-only/…)
