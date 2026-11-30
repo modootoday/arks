@@ -258,6 +258,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         )
         self.assertEqual(gaps_resolved, [])
 
+    def test_analyze_pr_parity_excludes_git_ancestors(self) -> None:
+        merged = [
+            {
+                "number": 240,
+                "baseRefName": "main",
+                "title": "fix(server): pre-fork fix inherited by all lines",
+                "body": "Inherited before branching.",
+                "labels": [],
+                "mergedAt": "2026-11-28T10:00:00Z",
+                "mergeCommit": {"oid": "ddddddd444444444444444444444444444444444"},
+                "commits": [],
+                "files": [{"path": "crates/arks-server/src/lib.rs"}],
+                "url": "https://github.com/modootoday/arks/pull/240",
+            }
+        ]
+        gaps = parity_audit.analyze_pr_parity(
+            active_branches=["main", "v1.0", "v2.0"],
+            merged_prs=merged,
+            open_prs=[],
+            conflict_issues=[],
+            cherry_picks_by_branch={"main": set(), "v1.0": set(), "v2.0": set()},
+            req_types={"fix", "security", "revert"},
+            req_prefixes=("crates/", "Cargo.toml", "Cargo.lock", "SECURITY.md"),
+            ancestor_checker=lambda oid, branch: oid.startswith("ddddddd") and branch in ("v1.0", "v2.0"),
+        )
+        self.assertEqual(gaps, [])
+
 
 class TestAgyMultiLineGovernance(unittest.TestCase):
     def test_four_concurrent_sessions_across_bases_have_zero_conflicts(self) -> None:

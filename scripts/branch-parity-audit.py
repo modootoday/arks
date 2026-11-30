@@ -133,6 +133,18 @@ def pr_requires_parity(
     return False
 
 
+def is_ancestor(commit_oid: str, branch: str) -> bool:
+    if not commit_oid:
+        return False
+    proc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", commit_oid, f"origin/{branch}"],
+        cwd=str(REPO_ROOT),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return proc.returncode == 0
+
+
 def analyze_pr_parity(
     *,
     active_branches: list[str],
@@ -142,6 +154,7 @@ def analyze_pr_parity(
     cherry_picks_by_branch: dict[str, set[str]],
     req_types: set[str],
     req_prefixes: tuple[str, ...],
+    ancestor_checker: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Return unported/untracked parity gap entries across active branches."""
     # Map (source_pr_num, target_branch) -> status ("merged", "open", "conflict")
@@ -187,6 +200,8 @@ def analyze_pr_parity(
             if target == base:
                 continue
             if (num, target) in tracked:
+                continue
+            if ancestor_checker and merge_oid and ancestor_checker(merge_oid, target):
                 continue
             cp_set = cherry_picks_by_branch.get(target, set())
             if (commit_oids & cp_set) or (short_oids & cp_set):
@@ -301,7 +316,7 @@ def main() -> int:
             "--limit",
             "100",
             "--json",
-            "number,baseRefName,title,body,labels,mergedAt,mergeCommit,files,commits,url",
+            "number,baseRefName,title,body,labels,mergedAt,mergeCommit,files,url",
         ]
     )
     merged_prs = []
@@ -311,6 +326,16 @@ def main() -> int:
             dt_val = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
             if dt_val < cutoff:
                 continue
+        merge_oid = (pr.get("mergeCommit") or {}).get("oid", "")
+        local_commits: list[dict[str, str]] = []
+        if merge_oid:
+            out = run_cmd(
+                ["git", "rev-list", f"{merge_oid}^1..{merge_oid}^2"], check=False
+            ).strip()
+            for sha in out.splitlines():
+                if sha.strip():
+                    local_commits.append({"oid": sha.strip()})
+        pr["commits"] = local_commits
         merged_prs.append(pr)
 
     open_prs = gh_json(
@@ -351,6 +376,7 @@ def main() -> int:
         cherry_picks_by_branch=cherry_picks,
         req_types=req_types,
         req_prefixes=req_prefixes,
+        ancestor_checker=is_ancestor,
     )
     lock_audit = analyze_lockfile_parity(active_branches, skip_network=args.skip_network)
 
