@@ -6,10 +6,10 @@
 //! string replacement), and switches cleanly to fragment responses on HTMX partial requests.
 
 use crate::http::HttpResponse;
-use crate::web::core::ctx::RequestCtx;
+use crate::web::core::ctx::UiCtx;
 use crate::web::core::html::{Attr, HtmlBuf, Render, TrustedHtml};
 use crate::web::core::route::AppRoute;
-use crate::web::ui::components::{Badge, BadgeTone, Form};
+use crate::web::ui::components::{Badge, BadgeTone, Form, TextInput};
 
 /// Strict CSP header enforced on every Web UI HTML response (zero inline style/script).
 pub const STRICT_WEB_UI_CSP: &str = "default-src 'self'; script-src 'self'";
@@ -29,6 +29,22 @@ pub enum RepoTab {
     Custom(&'static str),
 }
 
+impl RepoTab {
+    pub(crate) fn from_legacy(tab: crate::web_ui::ActiveTab) -> Self {
+        match tab {
+            crate::web_ui::ActiveTab::Code => Self::Code,
+            crate::web_ui::ActiveTab::Issues => Self::Issues,
+            crate::web_ui::ActiveTab::Pulls => Self::Pulls,
+            crate::web_ui::ActiveTab::Actions => Self::Actions,
+            crate::web_ui::ActiveTab::Projects => Self::Projects,
+            crate::web_ui::ActiveTab::Wiki => Self::Wiki,
+            crate::web_ui::ActiveTab::Security => Self::Security,
+            crate::web_ui::ActiveTab::Insights => Self::Insights,
+            crate::web_ui::ActiveTab::Settings => Self::Settings,
+        }
+    }
+}
+
 /// View-model projection for the repository chrome header (decoupled from legacy `web_ui`).
 #[derive(Debug, Clone)]
 pub struct RepoHeaderView<'a> {
@@ -42,7 +58,6 @@ pub struct RepoHeaderView<'a> {
 }
 
 impl<'a> RepoHeaderView<'a> {
-    #[allow(dead_code)]
     pub(crate) fn from_legacy(ctx: &'a crate::web_ui::RepoContext) -> Self {
         let open_pr_count = ctx
             .branches
@@ -79,7 +94,7 @@ pub enum ShellKind<'a> {
         extra_tabs: &'a [NavTab<'a>],
     },
     /// Multi-repo server dashboard chrome (`arks serve --root`).
-    MultiRepoRoot,
+    MultiRepoRoot { repo_count: Option<usize> },
     /// Minimal centered authentication shell (`/login`, `/register`).
     MinimalAuth,
 }
@@ -128,8 +143,8 @@ pub fn respond_partial(status: u16, fragment: impl Render) -> HttpResponse {
 }
 
 /// Render [`Page`] as either an HTMX main-content partial or a full strict-CSP HTML5 document.
-pub fn respond_page<M: Render>(ctx: &RequestCtx<'_>, page: Page<'_, M>) -> HttpResponse {
-    if ctx.htmx.wants_main_partial() {
+pub fn respond_page<C: UiCtx + ?Sized, M: Render>(ctx: &C, page: Page<'_, M>) -> HttpResponse {
+    if ctx.htmx().wants_main_partial() {
         return respond_partial(page.status, |b: &mut HtmlBuf| {
             b.el("div", &[Attr::Id("main-content")], |m: &mut HtmlBuf| {
                 page.main.render_to(m);
@@ -150,7 +165,7 @@ pub fn respond_page<M: Render>(ctx: &RequestCtx<'_>, page: Page<'_, M>) -> HttpR
     respond_html(page.status, out.finish())
 }
 
-fn render_head<M: Render>(ctx: &RequestCtx<'_>, page: &Page<'_, M>, out: &mut HtmlBuf) {
+fn render_head<C: UiCtx + ?Sized, M: Render>(ctx: &C, page: &Page<'_, M>, out: &mut HtmlBuf) {
     out.el("head", &[], |h: &mut HtmlBuf| {
         h.void_el("meta", &[Attr::Charset("utf-8")]);
         h.void_el(
@@ -177,7 +192,10 @@ fn render_head<M: Render>(ctx: &RequestCtx<'_>, page: &Page<'_, M>, out: &mut Ht
         // Client-side progressive enhancement reads mount prefix and CSRF token from meta tags.
         h.void_el(
             "meta",
-            &[Attr::Name("arks-mount"), Attr::Content(ctx.mount.as_str())],
+            &[
+                Attr::Name("arks-mount"),
+                Attr::Content(ctx.mount().as_str()),
+            ],
         );
         if let Some(tok) = ctx.csrf_token() {
             h.void_el("meta", &[Attr::Name("arks-csrf"), Attr::Content(tok)]);
@@ -230,7 +248,7 @@ fn render_head<M: Render>(ctx: &RequestCtx<'_>, page: &Page<'_, M>, out: &mut Ht
     });
 }
 
-fn render_body<M: Render>(ctx: &RequestCtx<'_>, page: &Page<'_, M>, out: &mut HtmlBuf) {
+fn render_body<C: UiCtx + ?Sized, M: Render>(ctx: &C, page: &Page<'_, M>, out: &mut HtmlBuf) {
     out.el(
         "body",
         &[Attr::Hx("boost", "true")],
@@ -246,8 +264,8 @@ fn render_body<M: Render>(ctx: &RequestCtx<'_>, page: &Page<'_, M>, out: &mut Ht
                 });
                 render_cmd_modal(ctx, header, b);
             }
-            ShellKind::MultiRepoRoot => {
-                render_root_header(ctx, b);
+            ShellKind::MultiRepoRoot { repo_count } => {
+                render_root_header(ctx, *repo_count, b);
                 b.el(
                     "main",
                     &[Attr::Id("main-content"), Attr::Class("mr-main")],
@@ -265,8 +283,8 @@ fn render_body<M: Render>(ctx: &RequestCtx<'_>, page: &Page<'_, M>, out: &mut Ht
     );
 }
 
-fn render_auth_controls(ctx: &RequestCtx<'_>, out: &mut HtmlBuf) {
-    if let Some(ref session) = ctx.session {
+fn render_auth_controls<C: UiCtx + ?Sized>(ctx: &C, out: &mut HtmlBuf) {
+    if let Some(session) = ctx.session() {
         let handle = format!("@{}", session.username);
         Badge::new(&handle, BadgeTone::Green).render_to(out);
         let logout_action = ctx.url(AppRoute::Logout);
@@ -288,8 +306,8 @@ fn render_auth_controls(ctx: &RequestCtx<'_>, out: &mut HtmlBuf) {
     }
 }
 
-fn render_repo_header(
-    ctx: &RequestCtx<'_>,
+fn render_repo_header<C: UiCtx + ?Sized>(
+    ctx: &C,
     header: &RepoHeaderView<'_>,
     active_tab: RepoTab,
     extra_tabs: &[NavTab<'_>],
@@ -517,7 +535,7 @@ fn render_repo_header(
     });
 }
 
-fn render_root_header(ctx: &RequestCtx<'_>, out: &mut HtmlBuf) {
+fn render_root_header<C: UiCtx + ?Sized>(ctx: &C, repo_count: Option<usize>, out: &mut HtmlBuf) {
     let search_href = ctx.url(AppRoute::Search);
     let reg_href = ctx.url(AppRoute::Register);
     out.el("header", &[Attr::Class("mr-header")], |h: &mut HtmlBuf| {
@@ -538,6 +556,10 @@ fn render_root_header(ctx: &RequestCtx<'_>, out: &mut HtmlBuf) {
                     brand.el("a", &[Attr::Href("/")], |a: &mut HtmlBuf| {
                         a.el("strong", &[], "arks Multi-Repo Forge");
                     });
+                    if let Some(count) = repo_count {
+                        let label = format!("{count} repos");
+                        Badge::new(&label, BadgeTone::Green).render_to(brand);
+                    }
                     brand.el(
                         "a",
                         &[Attr::Class("muted"), Attr::Href(&search_href)],
@@ -549,18 +571,36 @@ fn render_root_header(ctx: &RequestCtx<'_>, out: &mut HtmlBuf) {
                         "Health",
                     );
                 });
+                Form::get(&search_href, "mr-search-form", |f: &mut HtmlBuf| {
+                    TextInput::search("q", "", "Search across repos...").render_to(f);
+                    f.el(
+                        "button",
+                        &[Attr::Class("btn"), Attr::Type("submit")],
+                        "Search",
+                    );
+                })
+                .render_to(inner);
                 inner.el(
                     "div",
                     &[Attr::Class("mr-auth-actions")],
                     |auth: &mut HtmlBuf| {
                         render_auth_controls(ctx, auth);
-                        if ctx.session.is_none() {
+                        if ctx.session().is_none() {
                             auth.el(
                                 "a",
                                 &[Attr::Class("btn"), Attr::Href(&reg_href)],
                                 "Register",
                             );
                         }
+                        auth.el(
+                            "button",
+                            &[
+                                Attr::Type("button"),
+                                Attr::Class("btn"),
+                                Attr::Data("action", "toggle-theme"),
+                            ],
+                            "Theme",
+                        );
                     },
                 );
             },
@@ -568,7 +608,7 @@ fn render_root_header(ctx: &RequestCtx<'_>, out: &mut HtmlBuf) {
     });
 }
 
-fn render_cmd_modal(ctx: &RequestCtx<'_>, header: &RepoHeaderView<'_>, out: &mut HtmlBuf) {
+fn render_cmd_modal<C: UiCtx + ?Sized>(ctx: &C, header: &RepoHeaderView<'_>, out: &mut HtmlBuf) {
     let commits_href = ctx.url(AppRoute::Commits {
         rev: Some(header.default_branch),
     });
@@ -625,6 +665,34 @@ fn render_cmd_modal(ctx: &RequestCtx<'_>, header: &RepoHeaderView<'_>, out: &mut
             ctx.url(AppRoute::Settings { section: None }),
             "/settings".into(),
         ),
+        (
+            "Webhooks (HMAC-SHA256)",
+            ctx.url(AppRoute::Settings {
+                section: Some("webhooks"),
+            }),
+            "/settings/webhooks".into(),
+        ),
+        (
+            "Branch Protection Rules",
+            ctx.url(AppRoute::Settings {
+                section: Some("branches"),
+            }),
+            "/settings/branches".into(),
+        ),
+        (
+            "SSH Keys",
+            ctx.url(AppRoute::Settings {
+                section: Some("keys"),
+            }),
+            "/settings/keys".into(),
+        ),
+        (
+            "Personal Access Tokens",
+            ctx.url(AppRoute::Settings {
+                section: Some("tokens"),
+            }),
+            "/settings/tokens".into(),
+        ),
     ];
 
     out.el(
@@ -667,7 +735,7 @@ fn render_cmd_modal(ctx: &RequestCtx<'_>, header: &RepoHeaderView<'_>, out: &mut
 mod tests {
     use super::*;
     use crate::http::HttpRequest;
-    use crate::web::core::ctx::{MountPrefix, SessionCtx, UserRole};
+    use crate::web::core::ctx::{MountPrefix, RequestCtx, SessionCtx, UserRole};
 
     fn sample_header() -> RepoHeaderView<'static> {
         RepoHeaderView {

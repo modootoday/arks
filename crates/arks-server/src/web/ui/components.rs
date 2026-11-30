@@ -1,7 +1,6 @@
 //! Strict-CSP typed UI primitives (`Card`, `Badge`, `Toolbar`, `Form` with automatic CSRF,
 //! `EmptyState`, `StatCard`, `Alert`) emitting zero inline `style="..."` or `on*=` attributes.
 
-use crate::web::core::ctx::RequestCtx;
 use crate::web::core::html::{Attr, HtmlBuf, Render};
 
 /// Semantic visual tone for [`Badge`] and [`Alert`].
@@ -67,6 +66,16 @@ impl<'a, A: Render, B: Render> Card<'a, A, B> {
             body,
             padded_body: false,
         }
+    }
+}
+
+impl<'a, B: Render> Card<'a, (), B> {
+    pub fn simple(title: &'a str, body: B) -> Self {
+        Self::new(title, (), body)
+    }
+
+    pub fn flush_simple(title: &'a str, body: B) -> Self {
+        Self::flush(title, (), body)
     }
 }
 
@@ -184,7 +193,12 @@ pub struct Form<'a, B: Render> {
 }
 
 impl<'a, B: Render> Form<'a, B> {
-    pub fn post(ctx: &'a RequestCtx<'_>, action: &'a str, class: &'a str, body: B) -> Self {
+    pub fn post<C: crate::web::core::ctx::UiCtx + ?Sized>(
+        ctx: &'a C,
+        action: &'a str,
+        class: &'a str,
+        body: B,
+    ) -> Self {
         Self {
             method: FormMethod::Post,
             action,
@@ -250,6 +264,28 @@ impl<'a> TextInput<'a> {
         }
     }
 
+    pub fn password(name: &'a str, placeholder: &'a str) -> Self {
+        Self {
+            name,
+            input_type: "password",
+            value: "",
+            placeholder,
+            extra_class: "",
+            required: false,
+        }
+    }
+
+    pub fn search(name: &'a str, value: &'a str, placeholder: &'a str) -> Self {
+        Self {
+            name,
+            input_type: "search",
+            value,
+            placeholder,
+            extra_class: "",
+            required: false,
+        }
+    }
+
     pub fn required(mut self) -> Self {
         self.required = true;
         self
@@ -290,7 +326,7 @@ impl Render for TextInput<'_> {
 mod tests {
     use super::*;
     use crate::http::HttpRequest;
-    use crate::web::core::ctx::{MountPrefix, SessionCtx, UserRole};
+    use crate::web::core::ctx::{MountPrefix, RequestCtx, SessionCtx, UserRole};
 
     #[test]
     fn post_form_injects_csrf_automatically_and_get_omits_it() {

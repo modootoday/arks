@@ -251,6 +251,39 @@ impl<'a> RequestCtx<'a> {
     }
 }
 
+/// Shared read-only UI rendering context implemented by [`RequestCtx`] and legacy [`crate::web_ui::RepoContext`].
+pub trait UiCtx {
+    fn mount(&self) -> &MountPrefix;
+    fn htmx(&self) -> &HtmxInfo;
+    fn session(&self) -> Option<&SessionCtx>;
+
+    fn csrf_token(&self) -> Option<&str> {
+        self.session().map(|s| s.csrf_token.as_str())
+    }
+
+    fn path(&self, rel: &str) -> String {
+        self.mount().path(rel)
+    }
+
+    fn url(&self, route: super::route::AppRoute<'_>) -> String {
+        route.to_url(self.mount())
+    }
+}
+
+impl UiCtx for RequestCtx<'_> {
+    fn mount(&self) -> &MountPrefix {
+        &self.mount
+    }
+
+    fn htmx(&self) -> &HtmxInfo {
+        &self.htmx
+    }
+
+    fn session(&self) -> Option<&SessionCtx> {
+        self.session.as_ref()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
