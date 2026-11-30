@@ -1,7 +1,9 @@
 version: 2
 updates:
+  # --- main (control plane + live public surface; stays OSV CVE-0) ---
   - package-ecosystem: "cargo"
     directory: "/"
+    target-branch: "main"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -10,6 +12,7 @@ updates:
     open-pull-requests-limit: 2
     labels:
       - "dependencies"
+      - "port/all-active"
     commit-message:
       prefix: "chore(deps)"
     groups:
@@ -26,6 +29,7 @@ updates:
 
   - package-ecosystem: "github-actions"
     directory: "/"
+    target-branch: "main"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -34,9 +38,66 @@ updates:
     open-pull-requests-limit: 2
     labels:
       - "dependencies"
+      - "port/none"
     commit-message:
       prefix: "ci(deps)"
     groups:
       github-actions-all:
         patterns:
           - "*"
+
+  # --- v1.0 (GA 1.x maintenance line; patch/security focused) ---
+  - package-ecosystem: "cargo"
+    directory: "/"
+    target-branch: "v1.0"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "04:30"
+      timezone: "UTC"
+    open-pull-requests-limit: 2
+    labels:
+      - "dependencies"
+      - "port/none"
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      cargo-patch-v1:
+        patterns:
+          - "*"
+        update-types:
+          - "patch"
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-minor"
+
+  # --- v2.0 (next-major active development line; minor + patch) ---
+  - package-ecosystem: "cargo"
+    directory: "/"
+    target-branch: "v2.0"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "05:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 2
+    labels:
+      - "dependencies"
+      - "port/none"
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      cargo-minor-patch-v2:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"

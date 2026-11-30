@@ -3,8 +3,8 @@ id: sot:root/post-ga-maintenance-and-tech-radar
 title: Post-GA maintainability, test determinism, and upstream tech radar
 status: active
 created: 2026-11-29T12:30:00Z
-updated: 2026-11-29T12:30:00Z
-tags: [maintenance, ops, security, osv, msrv, git-pin, tech-radar, determinism]
+updated: 2026-11-30T11:35:00Z
+tags: [maintenance, ops, security, osv, msrv, git-pin, tech-radar, determinism, multi-branch]
 verify: manual
 rel:
   depends_on:
@@ -13,6 +13,8 @@ rel:
     - sot:root/release-symmetry-precheck
     - sot:root/product-verification-clean-room
     - sot:root/public-surface
+    - sot:root/multi-line-maintenance-and-session-topology
+    - adr:root/20261130113500
   governs:
     - .spec/plan/20261129123000-post-ga-maintenance-and-tech-radar.plan.md
     - .spec/research/20261129123000-git-pin-advance-2-39-5-to-2-56-gap-baseline.research.md
@@ -23,17 +25,21 @@ rel:
 
 # Post-GA maintainability, test determinism, and upstream tech radar
 
-Version **0.1.1**. Normative specification for post-GA maintenance operations after `v1.0.0` GA
+Version **0.2.0**. Normative specification for post-GA maintenance operations after `v1.0.0` GA
 (maintenance mode per [[sot:root/autonomous-operation]] §11). Maximizes long-term maintainability,
-eliminates flaky loopback test races, and provides automated weekly visibility into upstream Git,
-GitHub CLI (`gh`), Rust/MSRV, OSV vulnerability, and crates.io dependency drift without violating
-clean-room verification honesty.
+eliminates flaky loopback test races, and provides automated weekly multi-branch visibility
+across every active release line declared in `.github/release-lines.json` ([[sot:root/multi-line-maintenance-and-session-topology]])
+for upstream Git, GitHub CLI (`gh`), Rust/MSRV, OSV vulnerability, and crates.io dependency drift
+without violating clean-room verification honesty.
 
-## 1. Upstream Tech Radar (weekly automated observability)
+## 1. Upstream Tech Radar (weekly multi-branch automated observability)
 
-Workflow `.github/workflows/upstream-radar.yml` (weekly schedule + `workflow_dispatch`) invokes
+Workflow `.github/workflows/upstream-radar.yml` (weekly schedule + `workflow_dispatch` on `main`)
+resolves every active `cve_scan: true` branch from `.github/release-lines.json` via
+`scripts/port-control.py matrix`, checks out each line independently, and invokes
 `scripts/upstream-tech-radar.py` (stdlib-only Python 3, zero external secrets) to publish a
-structured Markdown Job Summary and 30-day JSON/Markdown artifact covering five signals:
+consolidated central Markdown Job Summary, per-line 30-day JSON/Markdown artifacts, and (on
+scheduled CVE findings) a central `security-tracking` GitHub issue covering five signals:
 
 1. **Upstream Git & `gh` surface continuity:** records current runner `git --version`,
    `gh --version`, and clean-room pinned `verify/images.lock.json` versions, then runs

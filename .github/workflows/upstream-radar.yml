@@ -1,22 +1,30 @@
-# Weekly Upstream Tech Radar & Post-GA Health Audit for arks.
+# Weekly Multi-Branch Upstream Tech Radar & Post-GA Health Audit for arks.
 #
-# Tracks upstream Git / gh surface continuity (vs verify/images.lock.json pin),
-# workspace MSRV (1.88) compilation, live OSV.dev zero-CVE security posture
-# across Cargo.lock (fail-closed), and direct workspace dependency freshness.
+# Resolves every active cve_scan=true release line from .github/release-lines.json
+# on main and runs OSV.dev zero-CVE security posture (fail-closed), locked MSRV
+# compilation, upstream Git/gh inventory continuity, and direct crates.io freshness
+# across ALL active branches in one central matrix, aggregating results into a
+# unified summary and central security-tracking issue on CVE findings.
 #
 # Telemetry only: NEVER claims Docker clean-room verification and NEVER edits
 # verify/images.lock.json silently.
 #
 # Cite: .spec/sot/post-ga-maintenance-and-tech-radar.sot.md
+#       .spec/sot/multi-line-maintenance-and-session-topology.sot.md
 #       .spec/sot/clean-room-git-pin-advance.sot.md
 
 name: Upstream Tech Radar
 
 on:
   schedule:
-    # Weekly Monday 05:00 UTC
+    # Weekly Monday 05:00 UTC (runs on default branch, scans all active lines)
     - cron: "0 5 * * 1"
   workflow_dispatch:
+    inputs:
+      manage_issue:
+        description: "Create/update/close central security-tracking issue based on OSV CVE findings"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,41 +37,114 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  radar:
-    name: Upstream Tech Radar (Git/gh + Effective MSRV + OSV CVE-0 + crates.io)
+  plan:
+    name: resolve active release lines
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.emit.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            .github/release-lines.json
+            scripts/port-control.py
+
+      - name: Emit active cve_scan matrix from .github/release-lines.json
+        id: emit
+        run: |
+          set -euo pipefail
+          python3 -I scripts/port-control.py matrix \
+            --filter cve_scan \
+            --github-output "$GITHUB_OUTPUT"
+
+  radar:
+    name: Upstream Tech Radar (${{ matrix.branch }})
+    needs: [plan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.branch }}
 
       - name: Install stable Rust (for cargo metadata & locked MSRV verification)
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run Upstream Tech Radar (OSV fail-closed + git/gh inventory + MSRV drift + crates.io)
+        id: scan
         run: |
           set -euo pipefail
           mkdir -p out/radar
           python3 scripts/upstream-tech-radar.py \
             --out-json out/radar/upstream-tech-radar.json \
             --out-md out/radar/upstream-tech-radar.md
-          cat out/radar/upstream-tech-radar.md >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "## Line \`${{ matrix.branch }}\` (\`${{ matrix.role }}\`)"
+            echo ""
+            cat out/radar/upstream-tech-radar.md
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify workspace compiles at effective locked MSRV (--locked)
+        if: matrix.msrv_check && (success() || failure())
         run: |
           set -euo pipefail
+          if [ ! -f out/radar/upstream-tech-radar.json ]; then
+            echo "Radar JSON missing; skipping MSRV check."
+            exit 0
+          fi
           LOCKED_MSRV="$(python3 -c 'import json; print(json.load(open("out/radar/upstream-tech-radar.json"))["msrv_drift"]["locked_effective_msrv"])')"
-          echo "Testing locked workspace compilation with rustc ${LOCKED_MSRV}..."
+          echo "Testing locked workspace compilation on ${{ matrix.branch }} with rustc ${LOCKED_MSRV}..."
           rustup toolchain install "${LOCKED_MSRV}" --profile minimal --no-self-update
           RUSTUP_TOOLCHAIN="${LOCKED_MSRV}" rustc --version
           RUSTUP_TOOLCHAIN="${LOCKED_MSRV}" cargo check --locked --workspace
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Locked MSRV compile check (\`rustc ${LOCKED_MSRV}\`):** **PASS**" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Locked MSRV compile check (\`${{ matrix.branch }}\`, \`rustc ${LOCKED_MSRV}\`):** **PASS**" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Upstream Tech Radar report (30 days)
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: upstream-tech-radar
+          name: upstream-tech-radar-${{ matrix.id }}
           path: out/radar/
           retention-days: 30
           if-no-files-found: warn
+
+  triage:
+    name: central multi-branch radar summary
+    needs: [radar]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            .github/release-lines.json
+            scripts/port-control.py
+
+      - name: Download per-line radar reports
+        uses: actions/download-artifact@v8
+        with:
+          pattern: upstream-tech-radar-*
+          path: out/all-lines
+
+      - name: Aggregate multi-branch OSV CVE status and manage security-tracking issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MANAGE_ISSUE: ${{ github.event_name == 'schedule' || inputs.manage_issue == true }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "$MANAGE_ISSUE" = "true" ]; then
+            EXTRA_ARGS+=(--manage-issue)
+          fi
+          python3 -I scripts/port-control.py triage-radar \
+            --artifacts-dir out/all-lines \
+            "${EXTRA_ARGS[@]}"

@@ -1,6 +1,11 @@
-# Advisory agy parallel-governance hygiene check (.spec/sot/agy-automated-development.sot.md).
-# Non-required check: verifies Parallel Lease headers, lane/hot-file isolation, open PR cap,
-# and surfaces orphaned remote branches without altering main-protected required checks.
+# Advisory agy multi-line parallel-governance hygiene check.
+# Non-required check: verifies Parallel Lease headers, per-base lane/hot-file
+# isolation, multi-line open PR caps (3/base, 6 total), open port-conflict /
+# security-tracking queues, and orphaned remote branches without altering
+# protected-branch required checks.
+#
+# Cite: .spec/sot/agy-automated-development.sot.md
+#       .spec/sot/multi-line-maintenance-and-session-topology.sot.md
 name: agy-hygiene
 
 on:
@@ -13,6 +18,7 @@ on:
 permissions:
   contents: read
   pull-requests: read
+  issues: read
   actions: read
 
 concurrency:
@@ -29,19 +35,21 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check agy PR Parallel Lease and lane/hot-file isolation
+      - name: Check agy PR Parallel Lease and per-base lane/hot-file isolation
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
         run: >-
           python3 -I verify/scripts/agy-governance-check.py pr-check
           --pr-number "$PR_NUMBER"
+          --base-ref "$BASE_REF"
           --head-ref "$HEAD_REF"
           --check-open-prs
 
-      - name: Run Step 0 orphan-branch and open-PR sweep
+      - name: Run Step 0 multi-line sweep
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: >-

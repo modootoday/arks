@@ -1,0 +1,61 @@
+# Reusable centralized PR port-policy check (called by main, v1.0, v2.0, ...).
+# Checks out ONLY the control-plane manifest and script from main (never untrusted
+# PR code) and validates that fix/security/revert or crate-touching PRs declare a
+# port/* label (or port/none + Port-Waiver reason).
+#
+# Cite: .spec/sot/multi-line-maintenance-and-session-topology.sot.md
+
+name: _reusable-port-policy
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: "Pull request number to validate"
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  port-policy:
+    name: Port policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout control plane from main
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          sparse-checkout: |
+            .github/release-lines.json
+            scripts/port-control.py
+
+      - name: Bootstrap fallback for initial control-plane PR on same repo
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: .bootstrap-cp
+          sparse-checkout: |
+            .github/release-lines.json
+            scripts/port-control.py
+
+      - name: Evaluate multi-line port policy
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          if [ -f scripts/port-control.py ] && [ -f .github/release-lines.json ]; then
+            SCRIPT="scripts/port-control.py"
+            MANIFEST=".github/release-lines.json"
+          else
+            SCRIPT=".bootstrap-cp/scripts/port-control.py"
+            MANIFEST=".bootstrap-cp/.github/release-lines.json"
+          fi
+          python3 -I "$SCRIPT" --manifest "$MANIFEST" policy-check --pr-number "$PR_NUMBER"

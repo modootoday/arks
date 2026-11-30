@@ -1,0 +1,51 @@
+# Automated cross-branch cherry-pick caller workflow.
+# Runs on merged PRs carrying port/* labels or on manual workflow_dispatch.
+#
+# Cite: .spec/sot/multi-line-maintenance-and-session-topology.sot.md
+
+name: auto-port
+
+on:
+  pull_request:
+    types: [closed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Merged PR number to port"
+        required: true
+        type: number
+      targets:
+        description: "Optional comma-separated target branches (empty = resolve from PR labels)"
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: "Dry-run cherry-pick only (do not push or open PR)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  on_merge:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      !contains(github.event.pull_request.labels.*.name, 'auto-port')
+    uses: ./.github/workflows/_reusable-auto-port.yml
+    with:
+      pr_number: ${{ github.event.pull_request.number }}
+    secrets: inherit
+
+  on_dispatch:
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/_reusable-auto-port.yml
+    with:
+      pr_number: ${{ inputs.pr_number }}
+      targets: ${{ inputs.targets }}
+      dry_run: ${{ inputs.dry_run }}
+    secrets: inherit

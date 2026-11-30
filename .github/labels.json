@@ -5,5 +5,13 @@
   {"name": "needs-human", "color": "d93f0b", "description": "Automation must not build on or merge without measured checks"},
   {"name": "needs-owner", "color": "fbca04", "description": "Owner decision pending"},
   {"name": "bug", "color": "d73a4a", "description": "Something does not work as documented"},
-  {"name": "dependencies", "color": "0366d6", "description": "Dependency update"}
+  {"name": "dependencies", "color": "0366d6", "description": "Dependency update"},
+  {"name": "port/all-active", "color": "0052cc", "description": "Auto-port merged commits to all other active release lines"},
+  {"name": "port/main", "color": "1d76db", "description": "Auto-port merged commits to main"},
+  {"name": "port/v1.0", "color": "0e8a16", "description": "Auto-port merged commits to v1.0 GA maintenance line"},
+  {"name": "port/v2.0", "color": "5319e7", "description": "Auto-port merged commits to v2.0 next-major line"},
+  {"name": "port/none", "color": "cfd3d7", "description": "Single-branch change only (requires Port-Waiver reason in PR body)"},
+  {"name": "auto-port", "color": "c2e0c6", "description": "Automated cross-branch cherry-pick port PR"},
+  {"name": "port-conflict", "color": "b60205", "description": "Automated cherry-pick conflicted; manual resolution required"},
+  {"name": "security-tracking", "color": "d93f0b", "description": "Central cross-branch CVE / OSV remediation tracker"}
 ]

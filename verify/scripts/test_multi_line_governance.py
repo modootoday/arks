@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""Unit tests for the centralized multi-line maintenance control plane.
+
+Covers:
+  - scripts/port-control.py (manifest, matrix, port-policy gate, branch naming, radar triage)
+  - scripts/branch-parity-audit.py (Cargo.lock parsing, cross-branch PR parity matching)
+  - verify/scripts/agy-governance-check.py (4-session lanes, per-base lock scoping, multi-line caps)
+
+Run:
+  python3 -m unittest verify/scripts/test_multi_line_governance.py -v
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import pathlib
+import tempfile
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+def load_module(name: str, rel_path: str):
+    path = REPO_ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+port_control = load_module("port_control", "scripts/port-control.py")
+parity_audit = load_module("branch_parity_audit", "scripts/branch-parity-audit.py")
+agy_gov = load_module("agy_governance_check", "verify/scripts/agy-governance-check.py")
+
+
+class TestPortControl(unittest.TestCase):
+    def setUp(self) -> None:
+        self.manifest = port_control.load_manifest(REPO_ROOT / ".github" / "release-lines.json")
+
+    def test_manifest_has_expected_active_lines(self) -> None:
+        branches = [line["branch"] for line in port_control.active_lines(self.manifest)]
+        self.assertEqual(branches, ["main", "v1.0", "v2.0"])
+
+    def test_port_branch_name_matches_agy_taxonomy(self) -> None:
+        for line in port_control.active_lines(self.manifest):
+            br = port_control.build_port_branch(295, line["id"])
+            self.assertRegex(br, agy_gov.BRANCH_RE)
+
+    def test_fix_pr_without_port_label_fails(self) -> None:
+        ok, req, targets, msgs = port_control.evaluate_port_policy(
+            self.manifest,
+            base_branch="v2.0",
+            title="fix(server): reject invalid header framing",
+            body="## Summary\nFixes framing bug.",
+            labels=["bug"],
+            files=["crates/arks-server/src/http.rs"],
+            commit_subjects=["fix(server): reject invalid header framing"],
+        )
+        self.assertFalse(ok)
+        self.assertTrue(req)
+        self.assertEqual(targets, [])
+        self.assertTrue(any("Missing required port-intent label" in m for m in msgs))
+
+    def test_fix_pr_with_port_all_active_resolves_other_lines(self) -> None:
+        ok, req, targets, _ = port_control.evaluate_port_policy(
+            self.manifest,
+            base_branch="v1.0",
+            title="fix(security): bump curve25519-dalek",
+            body="## Summary\nCVE fix.",
+            labels=["port/all-active"],
+            files=["Cargo.lock"],
+            commit_subjects=["fix(security): bump curve25519-dalek"],
+        )
+        self.assertTrue(ok)
+        self.assertTrue(req)
+        self.assertEqual(targets, ["main", "v2.0"])
+
+    def test_port_none_requires_non_placeholder_waiver(self) -> None:
+        ok_missing, _, _, _ = port_control.evaluate_port_policy(
+            self.manifest,
+            base_branch="v2.0",
+            title="fix(kinetic): guard empty snapshot",
+            body="- **Port-Waiver:** N/A",
+            labels=["port/none"],
+            files=["crates/arks-kinetic/src/lib.rs"],
+            commit_subjects=["fix(kinetic): guard empty snapshot"],
+        )
+        self.assertFalse(ok_missing)
+
+        ok_valid, _, targets, _ = port_control.evaluate_port_policy(
+            self.manifest,
+            base_branch="v2.0",
+            title="fix(kinetic): guard empty snapshot",
+            body="- **Port-Waiver:** Kinetic exists only on v2.0; not applicable to v1.0/main.",
+            labels=["port/none"],
+            files=["crates/arks-kinetic/src/lib.rs"],
+            commit_subjects=["fix(kinetic): guard empty snapshot"],
+        )
+        self.assertTrue(ok_valid)
+        self.assertEqual(targets, [])
+
+    def test_contradictory_port_labels_rejected(self) -> None:
+        ok, _, _, _ = port_control.evaluate_port_policy(
+            self.manifest,
+            base_branch="v2.0",
+            title="fix(core): patch parser",
+            body="- **Port-Waiver:** only v2.0",
+            labels=["port/none", "port/v1.0"],
+            files=["crates/arks-pack/src/lib.rs"],
+            commit_subjects=["fix(core): patch parser"],
+        )
+        self.assertFalse(ok)
+
+    def test_auto_port_label_skips_recursion(self) -> None:
+        ok, req, _, _ = port_control.evaluate_port_policy(
+            self.manifest,
+            base_branch="v1.0",
+            title="fix(port): [v1.0] port #300",
+            body="Ports #300",
+            labels=["auto-port", "port/none"],
+            files=["crates/arks-server/src/lib.rs"],
+            commit_subjects=["fix(server): harden auth"],
+        )
+        self.assertTrue(ok)
+        self.assertFalse(req)
+
+    def test_docs_only_pr_does_not_require_port_label(self) -> None:
+        ok, req, targets, _ = port_control.evaluate_port_policy(
+            self.manifest,
+            base_branch="main",
+            title="docs(public): refresh landing copy",
+            body="## Summary\nLive site copy tweak.",
+            labels=[],
+            files=["docs/index.md", "README.md"],
+            commit_subjects=["docs(public): refresh landing copy"],
+        )
+        self.assertTrue(ok)
+        self.assertFalse(req)
+        self.assertEqual(targets, [])
+
+    def test_self_target_port_label_rejected(self) -> None:
+        ok, _, _, _ = port_control.evaluate_port_policy(
+            self.manifest,
+            base_branch="v1.0",
+            title="fix(core): patch refs",
+            body="## Summary\nFix refs.",
+            labels=["port/v1.0"],
+            files=["crates/arks-refs/src/lib.rs"],
+            commit_subjects=["fix(core): patch refs"],
+        )
+        self.assertFalse(ok)
+
+    def test_triage_radar_detects_cross_line_cve(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for name, cve_count in (("main", 1), ("v1.0", 0), ("v2.0", 0)):
+                d = root / f"upstream-tech-radar-{name}"
+                d.mkdir()
+                payload = {
+                    "osv": {
+                        "cve_count": cve_count,
+                        "vulnerabilities": [{"id": "RUSTSEC-2026-0620"}] if cve_count else [],
+                    },
+                    "msrv_drift": {"locked_effective_msrv": "1.88", "declared_msrv": "1.88"},
+                    "inventory": {"untracked_total": 0},
+                }
+                (d / "upstream-tech-radar.json").write_text(json.dumps(payload), encoding="utf-8")
+
+            summary = root / "summary.md"
+            ns = type(
+                "Args",
+                (),
+                {
+                    "artifacts_dir": str(root),
+                    "repo": None,
+                    "summary_file": str(summary),
+                    "manage_issue": False,
+                },
+            )()
+            rc = port_control.cmd_triage_radar(ns)
+            self.assertEqual(rc, 1)
+            text = summary.read_text(encoding="utf-8")
+            self.assertIn("RUSTSEC-2026-0620", text)
+            self.assertIn("| `v1.0` | **0** |", text)
+
+
+class TestBranchParityAudit(unittest.TestCase):
+    def test_parse_cargo_lock_crates(self) -> None:
+        sample = '''
+[[package]]
+name = "arks"
+version = "1.3.0"
+
+[[package]]
+name = "curve25519-dalek"
+version = "5.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+'''
+        parsed = parity_audit.parse_cargo_lock_crates(sample)
+        self.assertNotIn("arks", parsed)
+        self.assertEqual(parsed["curve25519-dalek"], {"5.1.0"})
+
+    def test_analyze_pr_parity_tracks_ports_and_cherry_picks(self) -> None:
+        active = ["main", "v1.0", "v2.0"]
+        merged = [
+            {
+                "number": 301,
+                "baseRefName": "v2.0",
+                "title": "fix(server): guard auth header",
+                "body": "Fixes auth.",
+                "labels": [{"name": "port/all-active"}],
+                "mergedAt": "2026-11-30T10:00:00Z",
+                "mergeCommit": {"oid": "aaaaaaa111111111111111111111111111111111"},
+                "commits": [{"oid": "bbbbbbb222222222222222222222222222222222"}],
+                "files": [{"path": "crates/arks-server/src/auth.rs"}],
+                "url": "https://github.com/modootoday/arks/pull/301",
+            },
+            {
+                "number": 302,
+                "baseRefName": "v1.0",
+                "title": "fix(port): [v1.0] port #301",
+                "body": "Ports #301",
+                "labels": [{"name": "auto-port"}, {"name": "port/none"}],
+                "mergedAt": "2026-11-30T10:05:00Z",
+                "mergeCommit": {"oid": "ccccccc333333333333333333333333333333333"},
+                "commits": [],
+                "files": [{"path": "crates/arks-server/src/auth.rs"}],
+                "url": "https://github.com/modootoday/arks/pull/302",
+            },
+        ]
+        # v1.0 has Ports #301, main has neither PR nor cherry-pick -> main flagged
+        gaps = parity_audit.analyze_pr_parity(
+            active_branches=active,
+            merged_prs=merged,
+            open_prs=[],
+            conflict_issues=[],
+            cherry_picks_by_branch={"main": set(), "v1.0": set(), "v2.0": set()},
+            req_types={"fix", "security", "revert"},
+            req_prefixes=("crates/", "Cargo.toml", "Cargo.lock", "SECURITY.md"),
+        )
+        self.assertEqual(len(gaps), 1)
+        self.assertEqual(gaps[0]["pr_number"], 301)
+        self.assertEqual(gaps[0]["missing_targets"], ["main"])
+
+        # Once main has cherry-picked commit or open conflict issue -> 0 gaps
+        gaps_resolved = parity_audit.analyze_pr_parity(
+            active_branches=active,
+            merged_prs=merged,
+            open_prs=[],
+            conflict_issues=[
+                {"number": 400, "body": "<!-- arks:port-conflict:pr-301:to-main -->"}
+            ],
+            cherry_picks_by_branch={"main": set(), "v1.0": set(), "v2.0": set()},
+            req_types={"fix", "security", "revert"},
+            req_prefixes=("crates/", "Cargo.toml", "Cargo.lock", "SECURITY.md"),
+        )
+        self.assertEqual(gaps_resolved, [])
+
+    def test_analyze_pr_parity_excludes_git_ancestors(self) -> None:
+        merged = [
+            {
+                "number": 240,
+                "baseRefName": "main",
+                "title": "fix(server): pre-fork fix inherited by all lines",
+                "body": "Inherited before branching.",
+                "labels": [],
+                "mergedAt": "2026-11-28T10:00:00Z",
+                "mergeCommit": {"oid": "ddddddd444444444444444444444444444444444"},
+                "commits": [],
+                "files": [{"path": "crates/arks-server/src/lib.rs"}],
+                "url": "https://github.com/modootoday/arks/pull/240",
+            }
+        ]
+        gaps = parity_audit.analyze_pr_parity(
+            active_branches=["main", "v1.0", "v2.0"],
+            merged_prs=merged,
+            open_prs=[],
+            conflict_issues=[],
+            cherry_picks_by_branch={"main": set(), "v1.0": set(), "v2.0": set()},
+            req_types={"fix", "security", "revert"},
+            req_prefixes=("crates/", "Cargo.toml", "Cargo.lock", "SECURITY.md"),
+            ancestor_checker=lambda oid, branch: oid.startswith("ddddddd") and branch in ("v1.0", "v2.0"),
+        )
+        self.assertEqual(gaps, [])
+
+
+class TestAgyMultiLineGovernance(unittest.TestCase):
+    def test_four_concurrent_sessions_across_bases_have_zero_conflicts(self) -> None:
+        open_prs = [
+            {
+                "number": 401,
+                "baseRefName": "v1.0",
+                "headRefName": "agy/fix/v1-server-bug",
+                "body": "- **Lane:** L-core",
+                "files": [{"path": "Cargo.lock"}],
+            },
+            {
+                "number": 402,
+                "baseRefName": "v2.0",
+                "headRefName": "agy/feat/v2-kinetic-op",
+                "body": "- **Lane:** L-core",
+                "files": [{"path": "Cargo.lock"}],
+            },
+            {
+                "number": 403,
+                "baseRefName": "main",
+                "headRefName": "agy/docs/main-site-copy",
+                "body": "- **Lane:** L-docs",
+                "files": [{"path": "docs/index.md"}],
+            },
+            {
+                "number": 404,
+                "baseRefName": "main",
+                "headRefName": "agy/fix/main-cve-bump",
+                "body": "- **Lane:** L-security",
+                "files": [{"path": "Cargo.lock"}],
+            },
+        ]
+        result = agy_gov.analyze_open_prs_by_base(open_prs, max_per_base=3, max_total=6)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(len(result["agent_prs"]), 4)
+
+    def test_same_base_hot_file_and_lane_collision_caught(self) -> None:
+        open_prs = [
+            {
+                "number": 410,
+                "baseRefName": "v1.0",
+                "headRefName": "agy/fix/v1-a",
+                "body": "- **Lane:** L-security",
+                "files": [{"path": "Cargo.lock"}],
+            },
+            {
+                "number": 411,
+                "baseRefName": "v1.0",
+                "headRefName": "agy/fix/v1-b",
+                "body": "- **Lane:** L-security",
+                "files": [{"path": "Cargo.lock"}],
+            },
+        ]
+        result = agy_gov.analyze_open_prs_by_base(open_prs, max_per_base=3, max_total=6)
+        self.assertTrue(any("hot-file edit on v1.0:Cargo.lock" in e for e in result["errors"]))
+        self.assertTrue(any("ownership lane v1.0:L-security" in e for e in result["errors"]))
+
+    def test_per_base_cap_enforced(self) -> None:
+        open_prs = [
+            {
+                "number": 500 + i,
+                "baseRefName": "v2.0",
+                "headRefName": f"agy/feat/v2-item-{i}",
+                "body": f"- **Lane:** {lane}",
+                "files": [{"path": f"crates/mod_{i}.rs"}],
+            }
+            for i, lane in enumerate(["L-core", "L-cli", "L-hub", "L-serve"])
+        ]
+        result = agy_gov.analyze_open_prs_by_base(open_prs, max_per_base=3, max_total=6)
+        self.assertTrue(any("exceeds per-base cap (3)" in e for e in result["errors"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

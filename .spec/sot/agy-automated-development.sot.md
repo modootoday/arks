@@ -3,7 +3,7 @@ id: sot:root/agy-automated-development
 title: agy automated development — parallel orchestration, branch lifecycle and GitHub-native governance
 status: active
 created: 2026-11-28T03:50:00Z
-updated: 2026-11-28T03:50:00Z
+updated: 2026-11-30T11:35:00Z
 tags: [agents, governance, agy, parallelism, branches, pull-requests, orchestration, hygiene, autonomy]
 verify: manual
 rel:
@@ -13,9 +13,11 @@ rel:
     - sot:root/language-english-only
     - sot:root/public-surface
     - sot:root/product-verification-clean-room
+    - sot:root/multi-line-maintenance-and-session-topology
     - adr:root/20261119220000
     - adr:root/20261124000000
     - adr:root/20261128035000
+    - adr:root/20261130113500
     - research:root/20261128034500
   governs:
     - .agents/rules/96-agy-parallel-governance.md
@@ -27,14 +29,17 @@ rel:
 
 # `agy` automated development governance
 
-Version **0.1.0**. Normative process canon for **Antigravity (`agy`)** automated and parallel
+Version **0.2.0**. Normative process canon for **Antigravity (`agy`)** automated and parallel
 development in `modootoday/arks`. This SoT specializes [[sot:root/autonomous-operation]] for the
-`agy` runtime and solves multi-session PR/branch contention identified in
-[[research:root/20261128034500]]. Product semantics remain owned by domain SoTs; commit-history
-law remains owned by [[adr:root/20261119220000]] (H1–H7).
+`agy` runtime, solves multi-session PR/branch contention identified in
+[[research:root/20261128034500]], and pairs with
+[[sot:root/multi-line-maintenance-and-session-topology]] for concurrent multi-branch (`main`,
+`v1.0`, `v2.0`) and 4-session operations. Product semantics remain owned by domain SoTs;
+commit-history law remains owned by [[adr:root/20261119220000]] (H1–H7).
 
-Decision: [[adr:root/20261128035000]]. Always-on rule: `.agents/rules/96-agy-parallel-governance.md`.
-Operational runbook: `.agents/skills/agy-parallel-orchestration/SKILL.md`.
+Decisions: [[adr:root/20261128035000]], [[adr:root/20261130113500]]. Always-on rule:
+`.agents/rules/96-agy-parallel-governance.md`. Operational runbook:
+`.agents/skills/agy-parallel-orchestration/SKILL.md`.
 
 ## 1. Architecture: Control Plane vs Runtime Adapter
 
@@ -119,37 +124,45 @@ One `agy` session acts as the **Integrator** for a wave branch (`agy/int/<wave-s
    portable fast gate (§6) **once** on the integrated tree, pushes the single wave branch, and
    opens **one cohesive PR**.
 
-### 3.2 Tier B — Inter-session concurrent lanes (bounded)
+### 3.2 Tier B — Inter-session concurrent lanes (bounded, per-base-branch)
 
-Multiple independent `agy` sessions (separate conversations or VMs) MAY hold concurrent open PRs
-only when **all** of the following hold:
+Multiple independent `agy` sessions (separate conversations or VMs, including the canonical
+4-session topology `S-v1` / `S-v2` / `S-docs` / `S-sec` defined in
+[[sot:root/multi-line-maintenance-and-session-topology]]) MAY hold concurrent open PRs only when
+**all** of the following hold:
 
-1. **Repository cap:** At most **3 open agent PRs** exist in `modootoday/arks` at any time
-   (aligned with canon G4). If 3 agent PRs are already open, new sessions MUST help close, fix, or
-   rebase existing PRs before opening another.
-2. **Disjoint Ownership Lanes:** Each open PR declares exactly one primary lane in its PR Lease
-   Header (§7.2). Two concurrent open PRs MUST NOT claim the same ownership lane:
+1. **Multi-line PR caps:** At most **3 open agent PRs per target base branch** and **6 open
+   agent PRs repository-wide** (configured in `.github/release-lines.json` `governance`). If
+   either cap is reached, new sessions MUST help close, fix, or rebase existing PRs before
+   opening another.
+2. **Disjoint Ownership Lanes (per base branch):** Each open PR declares exactly one primary
+   lane in its PR Lease Header (§7.2). Two concurrent open PRs targeting the **same base branch**
+   MUST NOT claim the same ownership lane:
 
 | Lane ID | Owned path scope |
 |---------|------------------|
-| `L-core` | `crates/arks-oid/`, `arks-hash/`, `arks-object/`, `arks-pack/`, `arks-refs/`, `arks-index/`, `arks-store/`, `arks-repo/`, `arks-lease/`, `arks-protocol/` |
+| `L-core` | `crates/arks-oid/`, `arks-hash/`, `arks-object/`, `arks-pack/`, `arks-refs/`, `arks-index/`, `arks-store/`, `arks-repo/`, `arks-lease/`, `arks-protocol/`, `arks-kinetic/` |
 | `L-cli` | `crates/arks/src/cmd/**`, `crates/arks/tests/**` (excluding server/hub/daemon/agent-specific modules) |
 | `L-remote` | `crates/arks-remote/**`, `crates/arks-net/**` |
 | `L-hub` | `crates/arks-hub/**` |
 | `L-serve` | `crates/arks-server/**`, `crates/arks-daemon/**` |
 | `L-agent` | `crates/arks-agent/**` |
 | `L-verify` | `verify/**`, `.spec/evidence/**` |
-| `L-gov` | `.spec/sot|plan|adr|research/**`, `.agents/**`, `AGENTS.md`, `docs/**`, `.github/**` |
+| `L-docs` | `docs/**`, `README.md`, `CONTRIBUTING.md`, public-surface/brand assets (owned by `S-docs` on `main`) |
+| `L-security` | CVE remediation, `Cargo.lock` security bumps, `SECURITY.md`, cross-branch porting & `port-conflict` resolution (owned by `S-sec`) |
+| `L-gov` | `.spec/sot|plan|adr|research/**`, `.agents/**`, `AGENTS.md`, `.github/**`, `scripts/**` |
 
-3. **Zero hot-file contention:** Before editing any Hot File (§3.3), the session MUST inspect all
-   open PRs (`gh pr list --state open --json number,files,headRefName`). If another open PR touches
-   the same hot file, the session MUST NOT edit it concurrently; either wait for that PR to merge
-   or fold the work into a Tier A Integrator wave.
+3. **Zero hot-file contention (per base branch):** Before editing any Hot File (§3.3), the
+   session MUST inspect all open PRs (`gh pr list --state open --json number,baseRefName,files,headRefName`).
+   If another open PR targeting the **same base branch** touches the same hot file, the session
+   MUST NOT edit it concurrently; either wait for that PR to merge or fold the work into a
+   Tier A Integrator wave.
 
 ### 3.3 Shared Hot-File Lock List
 
-The following high-contention files are **Integrator-serialized** (at most one open PR may modify
-any of them at a time; changes MUST be minimal and additive where possible):
+The following high-contention files are **Integrator-serialized per target base branch** (at
+most one open PR targeting a given base branch may modify any of them at a time; changes MUST be
+minimal and additive where possible):
 
 - `Cargo.toml`, `Cargo.lock`
 - `crates/arks/src/cmd/mod.rs`, `crates/arks/src/cmd/git_dispatch.rs`, `crates/arks/src/cmd/porcelain_opts.rs`
@@ -161,21 +174,24 @@ any of them at a time; changes MUST be minimal and additive where possible):
 ## 4. Mandatory Step 0 pre-flight sweep
 
 Before creating a new branch or starting implementation, every `agy` session MUST run a read-only
-**Step 0 Sweep**:
+**Step 0 Sweep** (`python3 -I verify/scripts/agy-governance-check.py sweep`):
 
-1. **Fetch `main`:** `git fetch origin main` (never build on a stale base).
+1. **Fetch active lines:** fetch all active branches declared in `.github/release-lines.json`
+   (`main`, `v1.0`, `v2.0`; never build on a stale base).
 2. **Enumerate remote branches:** `git ls-remote --heads origin` (or `gh api repos/modootoday/arks/branches --paginate`).
-3. **Enumerate open PRs and CI status:** `gh pr list --state open --json number,headRefName,isDraft,mergeable,mergeStateStatus,labels,statusCheckRollup,files`.
-4. **Check `main` health:** `gh run list --branch main --limit 5`.
+3. **Enumerate open PRs and CI status:** `gh pr list --state open --json number,baseRefName,headRefName,isDraft,mergeable,mergeStateStatus,labels,statusCheckRollup,files`.
+4. **Check active-line health & cross-line queues:** inspect recent workflow runs on every active
+   line plus open `port-conflict` and `security-tracking` issues.
 5. **Triage anomalies before new work:**
 
 | Finding | Required action |
 |---------|-----------------|
-| Red required check on `main` | Preempts all other work; open one A0 fix PR |
-| Remote `agy/*` branch with no PR (**orphan**) | Inspect diff against `main`; if own/active, open Draft PR or rebase+PR immediately; if foreign/stale, report in Korean and/or open a `needs-owner` summary (do not delete foreign branches) |
+| Red required check on `main` or own target release line | Preempts new feature work; open one A0 fix PR |
+| Open `security-tracking` or `port-conflict` issue | Triaged by `S-sec` (or target-line session) before opening lower-priority work |
+| Remote `agy/*` branch with no PR (**orphan**) | Inspect diff against base; if own/active, open Draft PR or rebase+PR immediately; if foreign/stale, report in Korean and/or open a `needs-owner` summary (do not delete foreign branches) |
 | Legacy `claude/*` branch with no PR | Report in audit/briefing; salvage into a new `agy/*` PR only on owner direction; deletion is A2 |
 | Open PR with `CONFLICTING` or red CI | Fix/rebase own PR first (at most 2 attempts per failing step); do not stack new work on a `needs-human` PR |
-| Open agent PRs ≥ 3 | Do not open a 4th PR; triage/unblock existing PRs or stop and report |
+| Open agent PRs ≥ 3 on target base (or ≥ 6 repo-wide) | Do not open another PR; triage/unblock existing PRs or stop and report |
 
 ## 5. `agy` operating loop
 
@@ -263,9 +279,9 @@ Every `agy` PR MUST include the following sections (English only):
 ## Parallel Lease
 - **Runtime:** agy
 - **Tier:** Tier A (Integrator wave) | Tier B (Disjoint lane)
-- **Lane:** L-core | L-cli | L-remote | L-hub | L-serve | L-agent | L-verify | L-gov
+- **Lane:** L-core | L-cli | L-remote | L-hub | L-serve | L-agent | L-verify | L-docs | L-security | L-gov
 - **Hot files touched:** none | <explicit comma-separated list>
-- **Base tip:** <short SHA of origin/main>
+- **Base tip:** <short SHA of target base branch>
 
 ## Verification
 - <exact commands run and numeric outcomes; mark host runs advisory; cite Docker receipts when applicable>
@@ -301,9 +317,11 @@ Prepared with agy (Antigravity).
 Manual / CI audit:
 
 1. `git ls-remote --heads origin` contains zero `agy/*` branches without a linked open PR.
-2. Open agent PR count ≤ 3; no two open PRs declare the same Ownership Lane or modify the same
-   Hot File concurrently.
+2. Open agent PR count ≤ 3 per target base branch and ≤ 6 repository-wide; no two open PRs
+   targeting the same base branch declare the same Ownership Lane or modify the same Hot File
+   concurrently.
 3. Every `agy` PR passes all 7 required checks on `main-protected` (`History`, `Public surface`,
    `lint`, 3-OS `test`, `msrv`) on the first run without post-merge history repair.
-4. `AGENTS.md`, `.agents/rules/90|91|92|95|96`, and `.spec/sot/autonomous-operation.sot.md` agree on
-   branch scope, autonomy levels, and Step 0 sweep with zero contradicting `claude/*`-only clauses.
+4. `AGENTS.md`, `.agents/rules/90|91|92|95|96`, `.spec/sot/autonomous-operation.sot.md`, and
+   `.spec/sot/multi-line-maintenance-and-session-topology.sot.md` agree on branch scope, autonomy
+   levels, per-base lock scoping, and Step 0 sweep with zero contradicting clauses.
