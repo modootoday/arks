@@ -21,6 +21,8 @@ pub enum LeaseError {
     Io(String),
     #[error("durable lease corrupt: {0}")]
     Corrupt(String),
+    #[error("invalid lease path: {0}")]
+    InvalidPath(String),
     #[error("L3 pipeline: {0}")]
     Pipeline(String),
 }

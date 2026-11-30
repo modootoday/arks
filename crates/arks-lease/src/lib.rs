@@ -32,6 +32,7 @@ pub use error::LeaseError;
 pub use intent::{
     INTENT_LEASES_REL, IntentLeaseRecord, IntentLeaseStore, PREFIX_INTENT_CHANGE,
     PREFIX_INTENT_PATH, intent_change, intent_path, normalize_rel_prefix, path_prefixes_overlap,
+    validate_rel_prefix,
 };
 pub use manager::LeaseManager;
 pub use mode::WriterSession;
