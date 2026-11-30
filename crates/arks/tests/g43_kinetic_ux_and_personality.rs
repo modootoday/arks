@@ -85,10 +85,10 @@ fn g43_guarded_auto_snapshot_safety_gates_and_head_stabilization() {
     .unwrap();
     fs::write(root.join("huge.bin"), vec![b'X'; 2048]).unwrap();
 
-    // Trigger guarded snapshot via `arks sl --json` with 1024-byte size fence.
+    // Trigger guarded snapshot via `arks sl --snapshot --json` with 1024-byte size fence.
     let sl_out = run_arks(
         root,
-        &["sl", "--json"],
+        &["sl", "--snapshot", "--json"],
         &[("ARKS_KINETIC_MAX_FILE_BYTES", "1024")],
     );
     let sl_stdout = assert_ok(&sl_out, "arks sl");
@@ -169,7 +169,10 @@ fn g43_full_kflow_journey_absorb_amend_split_fold_compose_undo_at_op_and_leases(
     fs::write(root.join("core.txt"), "ALPHA\nbeta\ngamma\n").unwrap();
     fs::write(root.join("a.txt"), "a1\n").unwrap();
     fs::write(root.join("b.txt"), "b1\n").unwrap();
-    assert_ok(&run_arks(root, &["sl"], &[]), "snapshot draft 1");
+    assert_ok(
+        &run_arks(root, &["sl", "--snapshot"], &[]),
+        "snapshot draft 1",
+    );
 
     // 2. Draft commit 2 atop commit 1: edit `core.txt` line 3 -> "GAMMA".
     assert_ok(
@@ -177,7 +180,10 @@ fn g43_full_kflow_journey_absorb_amend_split_fold_compose_undo_at_op_and_leases(
         "draft 2",
     );
     fs::write(root.join("core.txt"), "ALPHA\nbeta\nGAMMA\n").unwrap();
-    assert_ok(&run_arks(root, &["sl"], &[]), "snapshot draft 2");
+    assert_ok(
+        &run_arks(root, &["sl", "--snapshot"], &[]),
+        "snapshot draft 2",
+    );
 
     // 3. Draft commit 3 atop commit 2: tweak line 1 (owned by commit 1!) AND line 3 (owned by commit 2!) -> `absorb`!
     assert_ok(&run_arks(root, &["draft", "-m", "fixups"], &[]), "draft 3");
@@ -227,7 +233,7 @@ fn g43_full_kflow_journey_absorb_amend_split_fold_compose_undo_at_op_and_leases(
         "draft stream X",
     );
     fs::write(root.join("x.txt"), "from X\n").unwrap();
-    assert_ok(&run_arks(root, &["sl"], &[]), "snap X");
+    assert_ok(&run_arks(root, &["sl", "--snapshot"], &[]), "snap X");
     let x_rows: serde_json::Value = serde_json::from_str(&assert_ok(
         &run_arks(root, &["revset", "@", "--json"], &[]),
         "rev X",
@@ -240,7 +246,7 @@ fn g43_full_kflow_journey_absorb_amend_split_fold_compose_undo_at_op_and_leases(
         "draft stream Y",
     );
     fs::write(root.join("y.txt"), "from Y\n").unwrap();
-    assert_ok(&run_arks(root, &["sl"], &[]), "snap Y");
+    assert_ok(&run_arks(root, &["sl", "--snapshot"], &[]), "snap Y");
     let y_rows: serde_json::Value = serde_json::from_str(&assert_ok(
         &run_arks(root, &["revset", "@", "--json"], &[]),
         "rev Y",
