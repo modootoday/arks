@@ -2339,7 +2339,7 @@ mod tests {
     ) -> Oid {
         let sig = Signature {
             name: "arks-test".to_string(),
-            email: "test@arks.build".to_string(),
+            email: "test@example.invalid".to_string(),
             timestamp: ts,
             timezone: "+0000".to_string(),
         };
