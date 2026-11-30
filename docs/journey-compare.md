@@ -6,5 +6,6 @@ permalink: /journey-compare/
 redirect_to: /performance/
 nav: false
 sitemap: false
+search: false
 twin: false
 ---

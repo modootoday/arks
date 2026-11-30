@@ -4,7 +4,7 @@ description: Multi-agent revision contention — why arks exists and what is ver
 nav_order: 20
 interactive_widget: contention-sim
 sections:
-  - pain
+  - {name: pain, visual: contention-sim}
   - {c: timeline, name: response}
   - {c: chart, name: multi-agent, type: bar, data: multi-agent-forge}
   - {c: accordion, name: honesty}
@@ -18,8 +18,6 @@ Why **arks** exists: many concurrent sessions hitting one Git revision system at
 ## What hurts
 
 Multi-agent orchestration routinely opens **tens to hundreds of sessions** against shared repositories. Those sessions commit, merge, check out, rebase, and add or move worktrees simultaneously. Stock Git serializes heavily under that load, making revision contention the throughput bottleneck regardless of how fast the orchestrator is.
-
-<div id="arks-contention-sim" class="arks-widget"></div>
 
 ```text
 Session 1 ─┐                                ┌─ Product leases & batch-apply

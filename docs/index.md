@@ -6,6 +6,17 @@ toc: false
 title: arks for Git
 short_title: arks
 description: Agent Revision Kinetic System — Git-compatible revision CLI for multi-session contention.
+schema:
+  type: SoftwareApplication
+  applicationCategory: DeveloperApplication
+  operatingSystem: Linux, macOS, Windows
+  softwareVersion: "1.3.0"
+  license: https://github.com/modootoday/arks/blob/main/LICENSE
+  downloadUrl: https://github.com/modootoday/arks/releases
+  offers:
+    type: Offer
+    price: 0
+    priceCurrency: USD
 
 sections:
   - {c: features, name: why, cols: 3}

@@ -1,10 +1,10 @@
 title: arks
-description: arks for Git — Agent Revision Kinetic System; Git-compatible revision CLI for multi-session contention.
+description: arks for Git — Agent Revision Kinetic System; Git-compatible revision CLI and single-binary self-hosted forge for multi-session contention.
 lang: en
 url: https://arks.build
 baseurl: ""
 repository: modootoday/arks
-remote_theme: modootoday/jekyll-theme-modootoday@v1.6.0
+remote_theme: modootoday/jekyll-theme-modootoday@v1.8.0
 plugins: [jekyll-remote-theme, jekyll-optional-front-matter, jekyll-titles-from-headings, jekyll-sitemap]
 markdown: kramdown
 kramdown: {input: GFM, syntax_highlighter: rouge}
@@ -13,26 +13,51 @@ permalink: pretty
 exclude: [Gemfile, Gemfile.lock, README.md, vendor]
 modootoday:
   nav: main
-  twins: source
+  twins: true
+  llms:
+    group_by: nav
+    optional:
+      - title: Full site Markdown (llms-full.txt)
+        url: /llms-full.txt
+        description: Every documentation page concatenated in navigation order with chart data tables.
+      - title: CLI command router catalog (JSON)
+        url: /assets/data/cli-router.json
+        description: Machine-readable arks CLI command and personality dispatch matrix.
+      - title: Repository agent instructions (AGENTS.md)
+        url: https://github.com/modootoday/arks/blob/main/AGENTS.md
+        description: Normative constraints and progressive disclosure map for coding agents.
+      - title: Specification index (.spec/README.md)
+        url: https://github.com/modootoday/arks/blob/main/.spec/README.md
+        description: Maintainer architecture specs, ADRs, and clean-room verification evidence index.
   languages: [en]
   logo: /assets/icons/arks-icon.svg
   favicon: /favicon.svg
   og_image: /assets/icons/arks-icon-1024.png
+  site_css: [/assets/css/site.css]
   color_scheme: auto
   code_theme: github
   sidebar: true
   page_actions: true
+  heading_anchors: true
+  print: true
   back_to_top: true
   csp: strict
   asset_version: theme
   lists: {link_chips: true, titled_items: true}
   external_links: {new_window: true, icon: true}
-  edit_url: https://github.com/modootoday/arks/edit/main/docs/
+  edit_url: auto
   search:
-    words: 400
+    words: 0
     fields: [title, description]
     results: 10
   schema:
+    publisher:
+      type: Organization
+      name: modootoday
+      url: https://github.com/modootoday
+      logo: /assets/icons/arks-icon-1024.png
+      same_as: [https://github.com/modootoday/arks]
+    search_url: /search/?q={search_term_string}
     faq: auto
   theme_color: {light: "#fafafa", dark: "#0a0a0a"}
   chart:

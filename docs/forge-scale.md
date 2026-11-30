@@ -6,6 +6,8 @@ sections:
   - model
   - dry-run
   - live
+  - secrets
+  - local-forge
   - honesty
   - {c: cta, name: next}
 ---
