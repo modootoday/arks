@@ -24,6 +24,7 @@ mod tls;
 mod upload;
 mod v2;
 mod walk;
+pub mod web;
 pub mod web_ui;
 pub use auth::{
     BASIC_REALM, BasicAuthConfig, BasicCredential, base64_encode, basic_authorization_header,

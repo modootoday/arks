@@ -116,15 +116,68 @@
     }
   });
 
+  function readMeta(name) {
+    var el = document.querySelector('meta[name="' + name + '"]');
+    return el ? (el.getAttribute('content') || '') : '';
+  }
+
+  function mountPath(rel) {
+    var prefix = readMeta('arks-mount').replace(/\/+$/, '');
+    return prefix + rel;
+  }
+
+  var gPressed = false;
   document.addEventListener('keydown', function (e) {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       toggleCmdModal(true);
-    } else if (e.key === '/' && document.activeElement && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA') {
-      e.preventDefault();
-      toggleCmdModal(true);
-    } else if (e.key === 'Escape') {
+      return;
+    }
+    if (e.key === 'Escape') {
       toggleCmdModal(false);
+      return;
+    }
+    var tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.metaKey || e.ctrlKey || e.altKey) {
+      return;
+    }
+    if (e.key === '/') {
+      var search = document.querySelector('input[type="search"]');
+      if (search) {
+        e.preventDefault();
+        search.focus();
+      } else {
+        e.preventDefault();
+        toggleCmdModal(true);
+      }
+      return;
+    }
+    if (e.key === '?') {
+      var modal = document.getElementById('cmd-modal');
+      if (modal) {
+        e.preventDefault();
+        modal.classList.toggle('open');
+      }
+      return;
+    }
+    if (e.key === 'g') {
+      gPressed = true;
+      setTimeout(function () { gPressed = false; }, 1000);
+      return;
+    }
+    if (gPressed && e.key === 'i') {
+      gPressed = false;
+      window.location.href = mountPath('/issues');
+    } else if (gPressed && e.key === 'p') {
+      gPressed = false;
+      window.location.href = mountPath('/pulls');
+    }
+  });
+
+  document.addEventListener('htmx:configRequest', function (e) {
+    var csrf = readMeta('arks-csrf');
+    if (csrf && e.detail && e.detail.headers) {
+      e.detail.headers['X-CSRF-Token'] = csrf;
     }
   });
 
@@ -135,33 +188,5 @@
 
   document.addEventListener('htmx:afterSwap', function () {
     hydrateDiffs();
-  });
-})();
-
-// Keyboard shortcuts (v0.5.0 #29): `/` focus search, `g i` issues, `g p` pulls, `?` command modal
-(function () {
-  var gPressed = false;
-  document.addEventListener("keydown", function (e) {
-    var tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
-    if (tag === "input" || tag === "textarea" || tag === "select" || e.metaKey || e.ctrlKey || e.altKey) {
-      return;
-    }
-    if (e.key === "/") {
-      var search = document.querySelector('input[type="search"]');
-      if (search) { e.preventDefault(); search.focus(); }
-      return;
-    }
-    if (e.key === "?") {
-      var modal = document.getElementById("cmd-modal");
-      if (modal) { e.preventDefault(); modal.classList.toggle("open"); }
-      return;
-    }
-    if (e.key === "g") {
-      gPressed = true;
-      setTimeout(function () { gPressed = false; }, 1000);
-      return;
-    }
-    if (gPressed && e.key === "i") { gPressed = false; window.location.href = "/issues"; }
-    if (gPressed && e.key === "p") { gPressed = false; window.location.href = "/pulls"; }
   });
 })();

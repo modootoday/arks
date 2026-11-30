@@ -47,6 +47,9 @@ pub struct HttpRequest {
     pub forwarded_proto: Option<String>,
     /// Raw `Sec-Fetch-Site` header (for cross-site mutation CSRF defense when `Origin` is absent).
     pub sec_fetch_site: Option<String>,
+    /// Case-insensitive HTTP request headers (`HX-Request`, `HX-Boosted`, `HX-Target`,
+    /// `If-None-Match`, `Accept`, `X-CSRF-Token`, etc.).
+    pub headers: Vec<(String, String)>,
 }
 
 impl HttpRequest {
@@ -70,6 +73,43 @@ impl HttpRequest {
             origin: None,
             forwarded_proto: None,
             sec_fetch_site: None,
+            headers: Vec::new(),
+        }
+    }
+
+    /// Builder helper to attach an HTTP header (name normalized to ASCII lowercase).
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers
+            .push((name.into().to_ascii_lowercase(), value.into()));
+        self
+    }
+
+    /// Case-insensitive lookup for any HTTP request header (checks `headers` first,
+    /// then falls back to dedicated parsed header fields).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        if let Some((_, v)) = self
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        {
+            return Some(v.as_str());
+        }
+        if name.eq_ignore_ascii_case("host") {
+            self.host.as_deref()
+        } else if name.eq_ignore_ascii_case("cookie") {
+            self.cookie.as_deref()
+        } else if name.eq_ignore_ascii_case("origin") {
+            self.origin.as_deref()
+        } else if name.eq_ignore_ascii_case("authorization") {
+            self.authorization.as_deref()
+        } else if name.eq_ignore_ascii_case("git-protocol") {
+            self.git_protocol.as_deref()
+        } else if name.eq_ignore_ascii_case("x-forwarded-proto") {
+            self.forwarded_proto.as_deref()
+        } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+            self.sec_fetch_site.as_deref()
+        } else {
+            None
         }
     }
 

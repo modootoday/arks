@@ -193,6 +193,7 @@ pub(crate) fn render_page(
          <title>{title_esc}</title>\n\
          <meta property=\"og:title\" content=\"{title_esc}\">\n\
          <meta property=\"og:description\" content=\"{desc_esc}\">\n\
+         <meta name=\"arks-mount\" content=\"\">\n\
          <link rel=\"alternate\" type=\"application/atom+xml\" title=\"Commits\" href=\"/commits.atom\">\n\
          <link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n\
          <link rel=\"stylesheet\" href=\"/assets/diff2html.min.css\">\n\
@@ -215,13 +216,13 @@ pub(crate) fn render_page(
                <summary class=\"btn btn-primary\">&lt;&gt; Code ▾</summary>\n\
                <div class=\"popover-panel right\">\n\
                  <div class=\"popover-head\">Clone repository</div>\n\
-                 <div style=\"padding:10px 12px;display:flex;flex-direction:column;gap:8px\">\n\
+                 <div class=\"u-stack u-gap-2 u-pad-sm\">\n\
                    <div class=\"btn-group\">\n\
                      <button type=\"button\" class=\"btn active\" data-clone-cmd=\"{}\">arks</button>\n\
                      <button type=\"button\" class=\"btn\" data-clone-cmd=\"{}\">git</button>\n\
                    </div>\n\
-                   <div style=\"display:flex;gap:6px;align-items:center\">\n\
-                     <code id=\"clone-cmd-text\" class=\"input\" style=\"flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap\">{}</code>\n\
+                   <div class=\"u-flex u-gap-1 u-items-center\">\n\
+                     <code id=\"clone-cmd-text\" class=\"input u-grow u-truncate\">{}</code>\n\
                      <button type=\"button\" class=\"btn\" data-copy-target=\"clone-cmd-text\">Copy</button>\n\
                    </div>\n\
                  </div>\n\
@@ -245,7 +246,7 @@ pub(crate) fn render_page(
          <main>\n{main_html}\n</main>\n\
          <div id=\"cmd-modal\" class=\"cmd-backdrop\">\n\
            <div class=\"cmd-dialog\">\n\
-             <div class=\"popover-head\" style=\"display:flex;justify-content:space-between\">\n\
+             <div class=\"popover-head u-flex u-between u-items-center\">\n\
                <span>Quick Jump (⌘K)</span>\n\
                <button type=\"button\" class=\"btn\" data-action=\"close-cmd\">ESC</button>\n\
              </div>\n\
@@ -389,7 +390,7 @@ pub(crate) fn decorate_html_for_session(
     if html.contains(sign_in_btn) {
         let signed_in = format!(
             "<span class=\"badge badge-green\">@{}</span>\
-             <form method=\"post\" action=\"/logout\" style=\"display:inline\">\
+             <form method=\"post\" action=\"/logout\" class=\"u-inline-form\">\
              <button class=\"btn\" type=\"submit\">Sign out</button></form>",
             html_escape(username)
         );

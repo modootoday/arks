@@ -694,7 +694,14 @@ fn handle_connection_io<S: HttpStream>(
         let mut origin = None;
         let mut forwarded_proto = None;
         let mut sec_fetch_site = None;
+        let mut headers: Vec<(String, String)> = Vec::new();
         for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                if !key.is_empty() && headers.len() < 128 {
+                    headers.push((key.to_ascii_lowercase(), v.trim().to_string()));
+                }
+            }
             let lower = line.to_ascii_lowercase();
             if let Some(v) = lower.strip_prefix("content-length:") {
                 match v.trim().parse::<usize>() {
@@ -953,6 +960,7 @@ fn handle_connection_io<S: HttpStream>(
                 }
             }),
             sec_fetch_site,
+            headers,
         };
         // Enforce operator `--basic-auth` BEFORE `opts.pages` on BOTH single-repo and
         // multi-repo modes so Web UI, REST API, and Git RPC are uniformly gated
