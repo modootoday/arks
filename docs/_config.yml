@@ -20,6 +20,9 @@ modootoday:
       - title: Full site Markdown (llms-full.txt)
         url: /llms-full.txt
         description: Every documentation page concatenated in navigation order with chart data tables.
+      - title: OpenAPI 3.1 specification (JSON)
+        url: /assets/data/openapi.json
+        description: Machine-readable OpenAPI 3.1.0 schema for arks serve GitHub-compatible and native REST endpoints.
       - title: CLI command router catalog (JSON)
         url: /assets/data/cli-router.json
         description: Machine-readable arks CLI command and personality dispatch matrix.

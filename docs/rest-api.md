@@ -14,6 +14,8 @@ sections:
 
 `arks serve` exposes both a **GitHub-compatible REST surface** (`/repos/{owner}/{repo}/*`) for seamless `arks pr` / `arks issue` / `arks api` integration and **arks-native endpoints** (`/api/v1/*`) for leases and self-hosted forge automation.
 
+Machine-readable schema: [OpenAPI 3.1 specification (`/assets/data/openapi.json`)](../assets/data/openapi.json).
+
 ## Authentication
 
 Pass a Personal Access Token (PAT) via `Authorization: Bearer <token>` or HTTP Basic auth, or invoke through the built-in `arks api` client:

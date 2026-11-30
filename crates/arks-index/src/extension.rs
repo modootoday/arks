@@ -26,7 +26,10 @@ pub(crate) fn read_extensions(
         let mut sig = [0u8; 4];
         sig.copy_from_slice(&data[offset..offset + 4]);
         offset += 4;
-        let size = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
+        let size_bytes: [u8; 4] = data[offset..offset + 4]
+            .try_into()
+            .map_err(|_| IndexError::Truncated)?;
+        let size = u32::from_be_bytes(size_bytes) as usize;
         offset += 4;
         if offset + size > end {
             return Err(IndexError::Truncated);
@@ -67,7 +70,10 @@ pub(crate) fn validate_extensions(
         let mut sig = [0u8; 4];
         sig.copy_from_slice(&data[offset..offset + 4]);
         offset += 4;
-        let size = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
+        let size_bytes: [u8; 4] = data[offset..offset + 4]
+            .try_into()
+            .map_err(|_| IndexError::Truncated)?;
+        let size = u32::from_be_bytes(size_bytes) as usize;
         offset += 4;
         if offset + size > end {
             return Err(IndexError::Truncated);

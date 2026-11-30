@@ -152,7 +152,7 @@ impl PackReader {
             return Err(PackError::Truncated);
         }
         let _ = slot.set(buf);
-        Ok(slot.get().expect("chunk just set").as_slice())
+        slot.get().map(Vec::as_slice).ok_or(PackError::Truncated)
     }
 
     /// Read up to `out.len()` bytes starting at `offset` across chunk boundaries.

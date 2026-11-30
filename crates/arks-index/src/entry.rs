@@ -61,21 +61,24 @@ pub(crate) fn read_entry_v2_v3(
         return Err(IndexError::Truncated);
     }
     let mut r = offset;
-    let read_u32 = |d: &[u8], o: &mut usize| -> u32 {
-        let v = u32::from_be_bytes(d[*o..*o + 4].try_into().unwrap());
+    let read_u32 = |d: &[u8], o: &mut usize| -> Result<u32, IndexError> {
+        let arr: [u8; 4] = d
+            .get(*o..o.saturating_add(4))
+            .and_then(|s| s.try_into().ok())
+            .ok_or(IndexError::Truncated)?;
         *o += 4;
-        v
+        Ok(u32::from_be_bytes(arr))
     };
-    let ctime_sec = read_u32(data, &mut r);
-    let ctime_nsec = read_u32(data, &mut r);
-    let mtime_sec = read_u32(data, &mut r);
-    let mtime_nsec = read_u32(data, &mut r);
-    let dev = read_u32(data, &mut r);
-    let ino = read_u32(data, &mut r);
-    let mode = read_u32(data, &mut r);
-    let uid = read_u32(data, &mut r);
-    let gid = read_u32(data, &mut r);
-    let size = read_u32(data, &mut r);
+    let ctime_sec = read_u32(data, &mut r)?;
+    let ctime_nsec = read_u32(data, &mut r)?;
+    let mtime_sec = read_u32(data, &mut r)?;
+    let mtime_nsec = read_u32(data, &mut r)?;
+    let dev = read_u32(data, &mut r)?;
+    let ino = read_u32(data, &mut r)?;
+    let mode = read_u32(data, &mut r)?;
+    let uid = read_u32(data, &mut r)?;
+    let gid = read_u32(data, &mut r)?;
+    let size = read_u32(data, &mut r)?;
     let oid = Oid::from_bytes(hash_kind, &data[r..r + oid_len])
         .map_err(|e| IndexError::Corrupt(format!("oid: {e}")))?;
     r += oid_len;
@@ -179,21 +182,24 @@ pub(crate) fn read_entry_v4(
         return Err(IndexError::Truncated);
     }
     let mut r = offset;
-    let read_u32 = |d: &[u8], o: &mut usize| -> u32 {
-        let v = u32::from_be_bytes(d[*o..*o + 4].try_into().unwrap());
+    let read_u32 = |d: &[u8], o: &mut usize| -> Result<u32, IndexError> {
+        let arr: [u8; 4] = d
+            .get(*o..o.saturating_add(4))
+            .and_then(|s| s.try_into().ok())
+            .ok_or(IndexError::Truncated)?;
         *o += 4;
-        v
+        Ok(u32::from_be_bytes(arr))
     };
-    let ctime_sec = read_u32(data, &mut r);
-    let ctime_nsec = read_u32(data, &mut r);
-    let mtime_sec = read_u32(data, &mut r);
-    let mtime_nsec = read_u32(data, &mut r);
-    let dev = read_u32(data, &mut r);
-    let ino = read_u32(data, &mut r);
-    let mode = read_u32(data, &mut r);
-    let uid = read_u32(data, &mut r);
-    let gid = read_u32(data, &mut r);
-    let size = read_u32(data, &mut r);
+    let ctime_sec = read_u32(data, &mut r)?;
+    let ctime_nsec = read_u32(data, &mut r)?;
+    let mtime_sec = read_u32(data, &mut r)?;
+    let mtime_nsec = read_u32(data, &mut r)?;
+    let dev = read_u32(data, &mut r)?;
+    let ino = read_u32(data, &mut r)?;
+    let mode = read_u32(data, &mut r)?;
+    let uid = read_u32(data, &mut r)?;
+    let gid = read_u32(data, &mut r)?;
+    let size = read_u32(data, &mut r)?;
     let oid = Oid::from_bytes(hash_kind, &data[r..r + oid_len])
         .map_err(|e| IndexError::Corrupt(format!("oid: {e}")))?;
     r += oid_len;

@@ -567,7 +567,10 @@ pub fn decode_log_block(block: &[u8], oid_kind: OidKind) -> Result<Vec<LogRecord
         }
         let refname = String::from_utf8(key[..key.len() - 9].to_vec())
             .map_err(|_| RefsError::Corrupt("reftable: non-utf8 log refname".into()))?;
-        let inv_idx = u64::from_be_bytes(key[key.len() - 8..].try_into().unwrap());
+        let inv_bytes: [u8; 8] = key[key.len() - 8..]
+            .try_into()
+            .map_err(|_| RefsError::Corrupt("reftable: short log key index".into()))?;
+        let inv_idx = u64::from_be_bytes(inv_bytes);
         let update_index = !inv_idx;
 
         let update = match vtype {

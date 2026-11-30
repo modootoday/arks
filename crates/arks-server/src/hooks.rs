@@ -360,8 +360,10 @@ fn bash_style_path(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
     if let Some((drive, rest)) = s.split_once(':') {
         if drive.len() == 1 {
-            let d = drive.chars().next().unwrap().to_ascii_lowercase();
-            return format!("/{d}{rest}");
+            if let Some(ch) = drive.chars().next() {
+                let d = ch.to_ascii_lowercase();
+                return format!("/{d}{rest}");
+            }
         }
     }
     s

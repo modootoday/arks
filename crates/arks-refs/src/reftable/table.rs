@@ -64,8 +64,14 @@ impl TableHeader {
             )));
         }
         let block_size = ((buf[5] as u32) << 16) | ((buf[6] as u32) << 8) | (buf[7] as u32);
-        let min_update_index = u64::from_be_bytes(buf[8..16].try_into().unwrap());
-        let max_update_index = u64::from_be_bytes(buf[16..24].try_into().unwrap());
+        let read_be_u64 = |slice: &[u8]| -> Result<u64, RefsError> {
+            let arr: [u8; 8] = slice
+                .try_into()
+                .map_err(|_| RefsError::Corrupt("reftable: truncated u64 header field".into()))?;
+            Ok(u64::from_be_bytes(arr))
+        };
+        let min_update_index = read_be_u64(&buf[8..16])?;
+        let max_update_index = read_be_u64(&buf[16..24])?;
         let oid_kind = if version == 2 {
             if buf.len() < 28 {
                 return Err(RefsError::Corrupt("reftable: truncated v2 header".into()));
@@ -216,7 +222,11 @@ impl TableReader {
         }
         let footer_start = data.len() - fsize;
         let fbytes = &data[footer_start..];
-        let expected_crc = u32::from_be_bytes(fbytes[fsize - 4..].try_into().unwrap());
+        let crc_bytes: [u8; 4] = fbytes
+            .get(fsize - 4..)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| RefsError::Corrupt("reftable: truncated footer CRC".into()))?;
+        let expected_crc = u32::from_be_bytes(crc_bytes);
         let actual_crc = crc32fast::hash(&fbytes[..fsize - 4]);
         if expected_crc != actual_crc {
             return Err(RefsError::Corrupt(format!(
@@ -229,14 +239,21 @@ impl TableReader {
                 "reftable: header and footer metadata mismatch".into(),
             ));
         }
+        let read_footer_u64 = |start: usize| -> Result<u64, RefsError> {
+            let arr: [u8; 8] = fbytes
+                .get(start..start.saturating_add(8))
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| RefsError::Corrupt("reftable: truncated footer offset".into()))?;
+            Ok(u64::from_be_bytes(arr))
+        };
         let off = header.header_size();
-        let ref_index_position = u64::from_be_bytes(fbytes[off..off + 8].try_into().unwrap());
-        let obj_pos_and_len = u64::from_be_bytes(fbytes[off + 8..off + 16].try_into().unwrap());
+        let ref_index_position = read_footer_u64(off)?;
+        let obj_pos_and_len = read_footer_u64(off + 8)?;
         let obj_position = obj_pos_and_len >> 5;
         let obj_id_len = (obj_pos_and_len & 0x1f) as u8;
-        let obj_index_position = u64::from_be_bytes(fbytes[off + 16..off + 24].try_into().unwrap());
-        let log_position = u64::from_be_bytes(fbytes[off + 24..off + 32].try_into().unwrap());
-        let log_index_position = u64::from_be_bytes(fbytes[off + 32..off + 40].try_into().unwrap());
+        let obj_index_position = read_footer_u64(off + 16)?;
+        let log_position = read_footer_u64(off + 24)?;
+        let log_index_position = read_footer_u64(off + 32)?;
 
         Ok(Self {
             data,

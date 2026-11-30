@@ -65,8 +65,8 @@ fn is_url(s: &str) -> bool {
     s.starts_with("https://") || s.starts_with("http://")
 }
 
-fn current(a: &Artifact) -> &ArtifactVersion {
-    a.versions.last().expect("artifact has a version")
+fn current(a: &Artifact) -> Option<&ArtifactVersion> {
+    a.versions.last()
 }
 
 fn att_dir(st: &HubStore) -> std::path::PathBuf {
@@ -76,7 +76,7 @@ fn att_dir(st: &HubStore) -> std::path::PathBuf {
 pub(crate) fn artifact_json(st: &HubStore, a: &Artifact, version: Option<u64>) -> Option<Value> {
     let v = match version {
         Some(n) if n > 0 => a.versions.iter().find(|x| x.version == n)?,
-        _ => current(a),
+        _ => current(a)?,
     };
     let full = format!("{}/{}", a.owner, a.repo);
     let url = format!(
@@ -277,7 +277,9 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
                 }
                 ("PATCH", []) => {
                     let mut a = st.db.artifacts[idx].clone();
-                    let cur = current(&a).clone();
+                    let Some(cur) = current(&a).cloned() else {
+                        return Ok(Some(invalid("artifact has no versions")));
+                    };
                     let (mut name, mut body) = (cur.name.clone(), cur.body.clone());
                     if let Some(rv) = v
                         .get("restore_version")
@@ -347,5 +349,57 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
             }
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{HubStore, Issue};
+
+    #[test]
+    fn empty_versions_artifact_fails_closed_without_panic() {
+        let dir = std::env::temp_dir().join(format!(
+            "arks-hub-artifact-empty-ver-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut st = HubStore::open(&dir).unwrap();
+        let issue: Issue = serde_json::from_value(json!({
+            "number": 1,
+            "owner": "local",
+            "repo": "playground",
+            "title": "t",
+            "body": "",
+            "state": "open",
+            "user": "tester"
+        }))
+        .unwrap();
+        st.db.issues.push(issue);
+        let corrupt = Artifact {
+            id: 1,
+            owner: "local".into(),
+            repo: "playground".into(),
+            issue: 1,
+            number: 1,
+            kind: "generic".into(),
+            creator: "tester".into(),
+            created_at: 1,
+            versions: Vec::new(),
+            attachments: Vec::new(),
+        };
+        assert!(artifact_json(&st, &corrupt, None).is_none());
+        st.db.artifacts.push(corrupt);
+        let req = Req {
+            method: "PATCH",
+            path: "/repos/local/playground/issues/1/artifacts/1",
+            query: "",
+            body: b"{\"name\":\"renamed\"}",
+            accept: "",
+            content_type: "application/json",
+        };
+        let (status, _) = route(&mut st, &req).unwrap().unwrap();
+        assert_eq!(status, 422);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
