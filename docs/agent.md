@@ -1,6 +1,6 @@
 ---
 title: arks agent
-description: Optional LLM review and CEV bots on the same arks binary — clean-room fixture verified
+description: Optional LLM code review and automated check extension on the same arks binary — clean-room fixture verified
 nav_order: 46
 sections:
   - what
@@ -10,12 +10,12 @@ sections:
 
 # arks agent
 
-`arks agent …` is an **explicit extension** for LLM-powered code review and automated consistency/verification checks. It ships on the **same** `arks` binary — there is **no** separate `arks-agent` product release.
+`arks agent …` is an **explicit extension** for LLM code review and automated verification checks. It ships inside the **same** `arks` binary, with no separate `arks-agent` release.
 
-Agent features are **not** required for `git`→`arks` alias compatibility, daemon parity, forge-client workflows, or deterministic multi-agent workspaces.
+Agent commands are **not** required for `git`→`arks` alias use, daemon parity, forge-client work, or multi-agent workspaces.
 
 > [!NOTE]
-> **Deterministic swarm substrate vs LLM extension:** For deterministic multi-agent primitives — speculative in-memory/CoW sandboxes (`arks sandbox`), SHA-256 verification attestation chains, atomic multi-agent fan-in (`arks swarm integrate`), and the zero-checkout Headless Cloud Commit API (`/api/v1/.../kinetic/*`) — see [Agent swarms & headless API](../kinetic-swarm/). `arks agent …` stays strictly isolated in Ring 7 as an optional LLM review layer.
+> **Swarm primitives vs LLM extension:** For deterministic multi-agent tools — sandboxes (`arks sandbox`), SHA-256 attestations, swarm fan-in (`arks swarm integrate`), and the Headless Cloud Commit API — see [Agent swarms & headless API](../kinetic-swarm/). `arks agent …` stays isolated as an optional LLM review layer.
 
 ## What it is (design)
 

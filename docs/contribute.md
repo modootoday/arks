@@ -43,4 +43,4 @@ For the full feature matrix and honest readiness boundaries, see [Git vs arks](.
 
 ## Next
 
-[Getting started](../getting-started/) [Git vs arks](../git-vs-arks/) [Release channels](../release/) [Forge scale harness](../forge-scale/) [Limits](../limits/) [Source on GitHub](https://github.com/modootoday/arks)
+[Getting started](../getting-started/) [Git vs arks](../git-vs-arks/) [Release channels](../release/) [Source on GitHub](https://github.com/modootoday/arks)

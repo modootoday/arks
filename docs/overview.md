@@ -84,4 +84,4 @@ arks addresses that revision layer with **one engine and two modes**:
 
 ## Next
 
-[Kinetic Mode](../kinetic/) [Getting started](../getting-started/) [Quickstart & migration](../quickstart-migration/) [Completeness](../completion/) [CLI personality](../cli-personality/) [Self-host](../self-host/) [Concurrent sessions](../concurrent-sessions/)
+[Kinetic Mode](../kinetic/) [Getting started](../getting-started/) [Quickstart & migration](../quickstart-migration/) [Completeness](../completion/)

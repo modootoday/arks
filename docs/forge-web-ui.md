@@ -69,4 +69,4 @@ The embedded SSR Web UI, multi-repo `base_path` rewriting, collaboration forms, 
 
 ## Next
 
-[Stacks, push --onto & UI](../kinetic-forge-ui/) [Forge security & auth](../forge-security/) [REST API reference](../rest-api/) [Actions & local CI](../actions-ci/) [Self-host](../self-host/) [Operations & deploy](../operations/)
+[Stacks, push --onto & UI](../kinetic-forge-ui/) [Forge security & auth](../forge-security/) [REST API reference](../rest-api/) [Self-host](../self-host/)

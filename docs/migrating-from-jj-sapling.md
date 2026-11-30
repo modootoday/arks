@@ -39,26 +39,27 @@ sections:
 
 ## Key behavioral differences
 
-1. **Zero `.git` pollution:** Unlike colocated conflict-tree schemes, `arks` projects conflicted revisions as valid standard Git trees and stores algebraic conflict manifests strictly under `.git/arks/v2/`. Stock `git fsck --full --strict`, GitHub/GitLab pushes, and IDE Git plugins always observe a pure Git repository.
-2. **Classic `git` & `gh` drop-in preserved:** Invoking `arks` as `git` (`alias git=arks` or `arks shim install`) or `gh` keeps strict classic compatibility so automated scripts, build tools, and CI pipelines never see unexpected Kinetic verbs or stdout changes.
-3. **Guarded auto-snapshot safety:** Automatic working-copy snapshotting enforces size fences, high-entropy secret quarantine, and `.git/HEAD` stabilization so multi-gigabyte build artifacts or API keys are never silently committed into `.git/objects/`.
-4. **Zero-Node single binary:** CLI, `arks serve`, and interactive `arks ui` ship inside one native Rust binary with strict CSP (`default-src 'self'`) and zero Python or Node.js runtime dependencies.
+1. **Zero `.git` pollution:** `arks` writes conflicted revisions as valid Git trees. Algebraic conflict manifests live strictly inside `.git/arks/v2/`. Stock `git fsck`, GitHub/GitLab pushes, and IDE plugins always see a standard Git repo.
+2. **Classic `git` & `gh` drop-in preserved:** Invoking `arks` as `git` (`alias git=arks` or `arks shim install`) or `gh` keeps strict classic behavior. Scripts, build tools, and CI never see unexpected Kinetic verbs or stdout changes.
+3. **Guarded auto-snapshot safety:** Auto-snapshots enforce size fences, secret quarantine, and `.git/HEAD` stabilization. Large build artifacts and API keys are never committed silently into `.git/objects/`.
+4. **Zero-Node single binary:** CLI, `arks serve`, and `arks ui` ship in one native Rust binary. They run with strict CSP (`default-src 'self'`) and need no Python or Node.js runtime.
 
 ## Adoption recipes
 
 ### Coming from Stock Git (zero-risk team rollout)
-1. Start with classic drop-in (`alias git=arks` or `arks shim install`) — teammates and CI keep existing Git workflows unchanged.
-2. Opt in per repository with `arks kinetic enable` when you want `arks sl`, `arks absorb`, `arks undo`, and `arks ui`.
-3. Roll back anytime: because `.git/objects` and `.git/refs` stay 100% stock Git, you can continue using `git` immediately without exporting or converting repositories.
+1. Start with classic drop-in (`alias git=arks` or `arks shim install`). Teammates and CI keep their normal Git workflows.
+2. Opt in per repo with `arks kinetic enable` when you want `arks sl`, `arks absorb`, `arks undo`, and `arks ui`.
+3. Roll back anytime. Because `.git/objects` and `.git/refs` stay standard Git, you can run `git` again without converting anything.
 
 ### Coming from Jujutsu (`jj`)
-- Replace `jj git init --colocate` with `arks kinetic enable` inside any existing `.git` repository.
-- Use `arks sl`, `arks draft`, `arks amend --to`, `arks absorb`, `arks revset`, and `arks undo --preview` with stable Crockford Base32 `ChangeUid` identifiers (`k-...`) — without worrying about `.jjconflict-*` entries leaking into Git tools or remotes.
-- When resolving a non-blocking conflict, inspect paths via `arks conflict list` / `arks conflict inspect`, edit the conflicted file, and run `arks amend` to propagate the resolution cleanly across descendant commits.
+- Replace `jj git init --colocate` with `arks kinetic enable` inside any `.git` repo.
+- Use `arks sl`, `arks draft`, `arks amend --to`, `arks absorb`, `arks revset`, and `arks undo --preview` with stable `ChangeUid` IDs (`k-...`). No `.jjconflict-*` files ever leak into Git tools or remotes.
+- To resolve a conflict, run `arks conflict list` or `arks conflict inspect`, edit the file, and run `arks amend`. The fix propagates cleanly to descendant commits.
 
 ### Coming from Sapling (`sl`)
-- Keep your familiar `sl`, `next`, `prev`, `amend`, `absorb`, `split`, `fold`, and stacked-PR rhythm (`arks sl --live`, `arks stack submit`), while dropping Node.js requirements for the interactive web UI (`arks ui`) and running directly on standard `.git` with GitHub, GitLab, or self-hosted `arks serve`.
+- Keep your `sl`, `next`, `prev`, `amend`, `absorb`, `split`, `fold`, and stacked-PR rhythm (`arks sl --live`, `arks stack submit`).
+- Drop Node.js for the web UI (`arks ui`) and run directly on standard `.git` with GitHub, GitLab, or self-hosted `arks serve`.
 
 ## Next
 
-[Kinetic Mode overview](../kinetic/) [Workspaces & monorepo scale](../kinetic-workspaces/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [Agent swarms & headless API](../kinetic-swarm/) [Quickstart & migration](../quickstart-migration/)
+[Kinetic Mode overview](../kinetic/) [Workspaces & monorepo scale](../kinetic-workspaces/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [Agent swarms & headless API](../kinetic-swarm/)

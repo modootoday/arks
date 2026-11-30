@@ -88,4 +88,4 @@ arks shim install
 
 ## Next
 
-[Kinetic Mode](../kinetic/) [Getting started](../getting-started/) [Quickstart & migration](../quickstart-migration/) [CLI personality](../cli-personality/) [Alias `git` → `arks`](../alias-git-arks/) [Workflows](../workflows/)
+[Kinetic Mode](../kinetic/) [Getting started](../getting-started/) [Quickstart & migration](../quickstart-migration/) [CLI personality](../cli-personality/)

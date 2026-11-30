@@ -96,4 +96,4 @@ Hosting umbrella and ports: [Self-host](../self-host/) · [Ports](../ports/). Fl
 
 ## Next
 
-[Getting started](../getting-started/) [CLI personality](../cli-personality/) [Alias `git` → `arks`](../alias-git-arks/) [Self-host](../self-host/) [Git vs arks](../git-vs-arks/) [Concurrent sessions](../concurrent-sessions/)
+[Getting started](../getting-started/) [CLI personality](../cli-personality/) [Alias `git` → `arks`](../alias-git-arks/) [Self-host](../self-host/)
