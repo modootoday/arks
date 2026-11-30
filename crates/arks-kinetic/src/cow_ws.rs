@@ -355,7 +355,7 @@ fn load_profile_rec_dir(
 }
 
 /// Durable metadata record for a Kinetic workspace stored in
-/// `.git/arks/v2/workspaces/<workspace_id>.json`.
+/// `.git/arks/kinetic/workspaces/<workspace_id>.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceRecord {
     pub workspace_id: String,
@@ -371,7 +371,7 @@ pub struct WorkspaceRecord {
     pub in_memory: Option<InMemoryWorkspace>,
 }
 
-/// Save a `WorkspaceRecord` atomically under `.git/arks/v2/workspaces/<id>.json`.
+/// Save a `WorkspaceRecord` atomically under `.git/arks/kinetic/workspaces/<id>.json`.
 pub fn save_workspace_record(common_dir: &Path, rec: &WorkspaceRecord) -> Result<(), KineticError> {
     validate_workspace_id(&rec.workspace_id)?;
     let dir = workspaces_dir(common_dir);
@@ -627,7 +627,7 @@ fn source_matches_blob_and_mode(
         .is_ok_and(|actual| actual == *expected_oid)
 }
 
-/// Spawn a Tier 1A in-memory workspace and register it durably under `.git/arks/v2/workspaces/`.
+/// Spawn a Tier 1A in-memory workspace and register it durably under `.git/arks/kinetic/workspaces/`.
 pub fn spawn_in_memory_workspace(
     repo: &Repository,
     workspace_id: &str,

@@ -336,7 +336,7 @@ struct OperationBody {
     is_checkpoint: bool,
 }
 
-/// Immutable Operation node inside `.git/arks/v2/journal/ops/<op_id>.json`.
+/// Immutable Operation node inside `.git/arks/kinetic/journal/ops/<op_id>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Operation {
     pub op_id: String,
@@ -371,7 +371,7 @@ pub struct GcJournalReport {
     pub checkpoint_op_id: Option<String>,
 }
 
-/// Lock-free MVCC Operation Journal rooted at `$GIT_COMMON_DIR/arks/v2/journal/`.
+/// Lock-free MVCC Operation Journal rooted at `$GIT_COMMON_DIR/arks/kinetic/journal/`.
 #[derive(Debug, Clone)]
 pub struct OperationJournal {
     common_dir: PathBuf,

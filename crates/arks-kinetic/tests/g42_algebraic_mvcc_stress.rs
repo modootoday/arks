@@ -441,7 +441,7 @@ fn g42_lock_free_64_worker_kjournal_crdt_convergence_undo_and_gc() {
 
     // Zero leftover `.tmp` files anywhere in journal.
     for sub in ["ops", "views", "heads"] {
-        let p = repo.common_dir().join("arks/v2/journal").join(sub);
+        let p = repo.common_dir().join("arks/kinetic/journal").join(sub);
         let tmps: Vec<_> = std::fs::read_dir(&p)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -765,7 +765,7 @@ fn adversarial_conflict_types_gc_survival_and_corrupt_json_fail_closed() {
     let fake_oid = Oid::from_hex("1111111111111111111111111111111111111111").unwrap();
     let corrupt_path = repo
         .common_dir()
-        .join("arks/v2/kmeta")
+        .join("arks/kinetic/meta")
         .join(format!("{}.json", fake_oid.to_hex()));
     std::fs::write(&corrupt_path, b"{corrupt json").unwrap();
     assert!(kstore.get_envelope(&fake_oid).is_err());
@@ -856,7 +856,7 @@ fn g42_true_64_os_process_kjournal_storm_zero_loss() {
 
     // Zero leftover `.tmp` files across all journal subdirectories.
     for sub in ["ops", "views", "heads"] {
-        let p = repo.common_dir().join("arks/v2/journal").join(sub);
+        let p = repo.common_dir().join("arks/kinetic/journal").join(sub);
         let tmps: Vec<_> = std::fs::read_dir(&p)
             .unwrap()
             .filter_map(|e| e.ok())

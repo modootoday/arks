@@ -1,9 +1,10 @@
 //! `arks-kinetic` — Ring 4-5 Clean-Room Kinetic Engine for `arks v2.0`.
 //!
 //! Pillars implemented in Wave 1:
-//! - **Pillar 1 (`K-Store`):** Dual-Plane `.git` + `.git/arks/v2/` sidecar storage,
+//! - **Pillar 1 (`K-Store`):** Dual-Plane `.git` + `.git/arks/kinetic/` sidecar storage,
 //!   stable 128-bit `ChangeUid` (Crockford Base32), `KineticEnvelope`, portable
-//!   `Arks-Change-Id` trailers, GC keep-refs, and external stock-`git` reconciliation.
+//!   `refs/notes/arks/meta` history notes, `Arks-Change-Id` trailers, GC keep-refs,
+//!   and external stock-`git` reconciliation.
 //! - **Pillar 2 (`K-Merge`):** Algebraic Signed-Multiset Conflict Lattice with exact
 //!   cancellation, revert identity, lazy subtree traversal, Myers hunk lattice,
 //!   deterministic `.arks/resolvers.toml` resolvers, and Clean Git Materialization
@@ -13,7 +14,9 @@
 //!   and bounded `gc_journal` compaction.
 //!
 //! Clean-room IP lock: `Apache-2.0 OR MIT`, zero `gix`, zero CELIR, zero `git`/`gh` spawns.
-//! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md`, `.spec/adr/20261129153000-*.adr.md`.
+//! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md`,
+//! `.spec/sot/arks-repository-layout-and-history-preservation.sot.md`,
+//! `.spec/adr/20261129153000-*.adr.md`.
 
 #![forbid(unsafe_code)]
 
@@ -29,6 +32,7 @@ pub mod error;
 pub mod format;
 pub mod journal;
 pub mod mem_ws;
+pub mod notes_history;
 pub mod resolvers;
 pub mod snapshot;
 pub mod store;
@@ -62,13 +66,20 @@ pub use format::{
     KINETIC_FORMAT_DISABLED_MARKER, KINETIC_FORMAT_MARKER, attestations_dir, conflicts_dir,
     dag_dir, disable_kinetic_marker, ensure_kinetic_layout, format_path, is_kinetic_enabled,
     journal_dir, journal_heads_dir, journal_ops_dir, journal_views_dir, kinetic_root, kmeta_dir,
-    purge_kinetic_sidecar, workspaces_dir,
+    meta_dir, purge_kinetic_sidecar, workspaces_dir,
 };
 pub use journal::{
     GcJournalReport, Operation, OperationJournal, RefState, RepoView, UndoPreview, WorkspaceView,
 };
 pub use mem_ws::{
     InMemoryWorkspace, OverlayDiffEntry, OverlayEdit, apply_overlay_to_tree, lookup_tree_path,
+};
+pub use notes_history::{
+    HISTORY_NOTES_REF, HISTORY_NOTES_SCHEMA, HistoryExportReport, HistoryImportReport,
+    HistoryMergeReport, PortableAttestationSummary, PortableCommitHistoryNote, count_history_notes,
+    export_kinetic_history_to_notes, import_kinetic_history_from_notes, is_commit_ancestor,
+    merge_history_notes_refs, mirror_envelope_to_notes, read_commit_history_note,
+    write_commit_history_note,
 };
 pub use resolvers::{ResolverKind, ResolverRegistry, ResolverRule, glob_match};
 pub use snapshot::{

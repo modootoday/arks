@@ -152,7 +152,7 @@ fn unique_tmp_path(target: &Path) -> PathBuf {
     let name = target
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("leases.json");
+        .unwrap_or("durable.json");
     target.with_file_name(format!(".{name}.{pid}.{seq}.tmp"))
 }
 
@@ -187,13 +187,35 @@ pub(crate) fn read_file_with_retry(path: &Path) -> std::io::Result<Option<Vec<u8
     Err(last_err.unwrap_or_else(|| std::io::Error::other("read failed")))
 }
 
-/// Relative durable path (stock Git ignores unknown `.git` subtrees).
-pub const LEASES_REL: &str = "arks/leases/leases.json";
+/// Canonical relative durable lease path (stock Git ignores unknown `.git` subtrees).
+pub const LEASES_REL: &str = "arks/leases/durable.json";
+
+/// Legacy GA `v1.x` durable lease path retained strictly for read-fallback compatibility.
+pub const LEGACY_V1_LEASES_REL: &str = "arks/leases/leases.json";
+
+/// Canonical leases directory under `git_dir` (`<git_dir>/arks/leases`).
+///
+/// Uses chained `.join(...)` segments instead of a slash-delimited string so
+/// Win32 `\\?\` verbatim paths resolve cleanly on Windows.
+pub fn leases_dir(git_dir: &Path) -> PathBuf {
+    git_dir.join("arks").join("leases")
+}
+
+/// Canonical durable lease file path (`<git_dir>/arks/leases/durable.json`).
+pub fn durable_leases_path(git_dir: &Path) -> PathBuf {
+    leases_dir(git_dir).join("durable.json")
+}
+
+/// Legacy GA `v1.x` durable lease file path (`<git_dir>/arks/leases/leases.json`).
+pub fn legacy_v1_leases_path(git_dir: &Path) -> PathBuf {
+    leases_dir(git_dir).join("leases.json")
+}
 
 /// On-disk lease table for L2 (durable across arks processes).
 #[derive(Debug)]
 pub struct DurableLeaseStore {
     path: PathBuf,
+    legacy_path: PathBuf,
     manager: LeaseManager,
     baseline: Mutex<BTreeMap<ResourceId, LeaseRecord>>,
 }
@@ -201,9 +223,12 @@ pub struct DurableLeaseStore {
 impl DurableLeaseStore {
     /// Open or create the durable store under `git_dir`.
     pub fn open(git_dir: impl AsRef<Path>) -> Result<Self, LeaseError> {
-        let path = git_dir.as_ref().join(LEASES_REL);
+        let git_dir = git_dir.as_ref();
+        let path = durable_leases_path(git_dir);
+        let legacy_path = legacy_v1_leases_path(git_dir);
         let mut store = Self {
             path,
+            legacy_path,
             manager: LeaseManager::new(),
             baseline: Mutex::new(BTreeMap::new()),
         };
@@ -224,9 +249,15 @@ impl DurableLeaseStore {
     }
 
     fn read_records_unlocked(&self) -> Result<Vec<LeaseRecord>, LeaseError> {
-        let Some(bytes) =
-            read_file_with_retry(&self.path).map_err(|e| LeaseError::Io(e.to_string()))?
-        else {
+        // Prefer canonical `arks/leases/durable.json`; fall back to GA `v1.x`
+        // `arks/leases/leases.json` strictly when the canonical file does not exist.
+        let bytes_opt =
+            match read_file_with_retry(&self.path).map_err(|e| LeaseError::Io(e.to_string()))? {
+                Some(bytes) => Some(bytes),
+                None => read_file_with_retry(&self.legacy_path)
+                    .map_err(|e| LeaseError::Io(e.to_string()))?,
+            };
+        let Some(bytes) = bytes_opt else {
             return Ok(Vec::new());
         };
         if bytes.is_empty() {
@@ -280,7 +311,7 @@ impl DurableLeaseStore {
     }
 
     /// Execute an atomic read-modify-write transaction under the exclusive
-    /// `<leases.json>.lock` file, persisting the result before releasing the lock.
+    /// `<durable.json>.lock` file, persisting the result before releasing the lock.
     pub fn update_locked<T, F>(&mut self, f: F) -> Result<T, LeaseError>
     where
         F: FnOnce(&mut LeaseManager) -> Result<T, LeaseError>,
@@ -335,7 +366,7 @@ impl DurableLeaseStore {
         self.update_locked(|m| Ok(m.expire_due_at(now)))
     }
 
-    /// Persist current manager changes atomically under `<leases.json>.lock`.
+    /// Persist current manager changes atomically under `<durable.json>.lock`.
     ///
     /// Re-reads the on-disk table under lock and applies only this handle's
     /// delta relative to its last loaded/saved baseline, enforcing mutual
@@ -439,8 +470,8 @@ mod tests {
             32 * 8,
             "zero lost updates across 32 concurrent writers"
         );
-        let leases_dir = root.join("arks/leases");
-        let leftovers: Vec<_> = fs::read_dir(&leases_dir)
+        let leases_root = leases_dir(root.as_path());
+        let leftovers: Vec<_> = fs::read_dir(&leases_root)
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| {
@@ -530,13 +561,13 @@ mod tests {
         }
         assert_eq!(legacy_wins, 1, "exactly 1 legacy writer must win");
         assert_eq!(legacy_rejected, threads - 1);
-        assert!(!lock_path_for(&root.join(LEASES_REL)).exists());
+        assert!(!lock_path_for(&durable_leases_path(root.as_path())).exists());
     }
 
     #[test]
     fn stale_lockfile_is_reclaimed_after_threshold() {
         let dir = TempDir::new().unwrap();
-        let target = dir.path().join("arks/leases/leases.json");
+        let target = durable_leases_path(dir.path());
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         let lock = lock_path_for(&target);
         fs::write(&lock, b"pid=999999\n").unwrap();
@@ -551,5 +582,93 @@ mod tests {
         assert!(lock.exists());
         drop(guard);
         assert!(!lock.exists());
+    }
+
+    #[test]
+    fn legacy_v1_leases_json_read_fallback_and_canonical_durable_write() {
+        let dir = TempDir::new().unwrap();
+        let legacy_path = legacy_v1_leases_path(dir.path());
+        let canonical_path = durable_leases_path(dir.path());
+        fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+
+        // Seed a GA v1.x `arks/leases/leases.json` without `durable.json`.
+        let v1_records = vec![LeaseRecord {
+            resource_id: "refns:refs/heads/main".into(),
+            holder: "v1-agent".into(),
+            expires_at_ms: u64::MAX,
+        }];
+        fs::write(
+            &legacy_path,
+            serde_json::to_vec_pretty(&v1_records).unwrap(),
+        )
+        .unwrap();
+        assert!(!canonical_path.exists());
+
+        // Opening must transparently load legacy v1.x records via read-fallback.
+        let mut store = DurableLeaseStore::open(dir.path()).unwrap();
+        assert_eq!(store.path(), canonical_path);
+        assert_eq!(
+            store
+                .manager()
+                .inspect("refns:refs/heads/main")
+                .map(|r| r.holder.as_str()),
+            Some("v1-agent")
+        );
+
+        // Mutating and persisting must write canonical `arks/leases/durable.json` preserving v1 lease.
+        store
+            .grant("maint:gc", "v2-agent", Duration::from_secs(60))
+            .unwrap();
+        assert!(canonical_path.is_file());
+
+        // Overwriting legacy `leases.json` afterward must NOT shadow canonical `durable.json`.
+        let stale_legacy = vec![LeaseRecord {
+            resource_id: "refns:refs/heads/stale".into(),
+            holder: "stale-agent".into(),
+            expires_at_ms: u64::MAX,
+        }];
+        fs::write(
+            &legacy_path,
+            serde_json::to_vec_pretty(&stale_legacy).unwrap(),
+        )
+        .unwrap();
+
+        let mut reopened = DurableLeaseStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.manager().snapshot().len(), 2);
+        assert!(
+            reopened
+                .manager()
+                .inspect("refns:refs/heads/main")
+                .is_some()
+        );
+        assert!(reopened.manager().inspect("maint:gc").is_some());
+        assert!(
+            reopened
+                .manager()
+                .inspect("refns:refs/heads/stale")
+                .is_none()
+        );
+
+        // Releasing all leases writes empty canonical `durable.json` (`[]`) and never resurrects legacy.
+        reopened
+            .release("refns:refs/heads/main", "v1-agent")
+            .unwrap();
+        reopened.release("maint:gc", "v2-agent").unwrap();
+        let after_clear = DurableLeaseStore::open(dir.path()).unwrap();
+        assert!(after_clear.manager().snapshot().is_empty());
+    }
+
+    #[test]
+    fn durable_lease_paths_use_chained_join_segments() {
+        let root = Path::new("repo-git");
+        assert_eq!(leases_dir(root), root.join("arks").join("leases"));
+        assert_eq!(
+            durable_leases_path(root),
+            root.join("arks").join("leases").join("durable.json")
+        );
+        assert_eq!(
+            legacy_v1_leases_path(root),
+            root.join("arks").join("leases").join("leases.json")
+        );
     }
 }

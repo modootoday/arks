@@ -322,7 +322,7 @@ impl KineticDag {
         dag
     }
 
-    /// Persist the `K-DAG` index atomically under `.git/arks/v2/dag/index.json`.
+    /// Persist the `K-DAG` index atomically under `.git/arks/kinetic/dag/index.json`.
     pub fn save(&self, common_dir: &Path) -> Result<(), KineticError> {
         ensure_kinetic_layout(common_dir)?;
         let path = dag_dir(common_dir).join("index.json");
