@@ -6,10 +6,7 @@ use super::store::{
     DeviceCodeRecord, ForgeStore, PatRecord, SessionRecord, SshKeyRecord, UserAccount, now_unix,
     parse_form_urlencoded, parse_labels_csv,
 };
-use super::{
-    ActiveTab, RepoContext, WEB_UI_CSP, format_timestamp, redirect_see_other, render_page,
-    render_view,
-};
+use super::{ActiveTab, RepoContext, WEB_UI_CSP, format_timestamp, render_page, render_view};
 use crate::http::{HttpRequest, HttpResponse};
 use crate::web::core::ctx::{SessionCtx, UiCtx, UserRole};
 use crate::web::core::html::{Attr, HtmlBuf, Render};
@@ -998,7 +995,7 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
 }
 
 /// Handle `POST /logout` (requires valid CSRF token or matching same-origin `Origin`).
-pub fn handle_logout(repo: &Repository, req: &HttpRequest) -> HttpResponse {
+pub fn handle_logout(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> HttpResponse {
     let mut store = ForgeStore::lock_mut(repo.common_dir());
     if let Err(denied) = verify_logout_csrf(&store, req, req.sec_fetch_site.as_deref()) {
         return denied;
@@ -1011,7 +1008,7 @@ pub fn handle_logout(repo: &Repository, req: &HttpRequest) -> HttpResponse {
         }
     }
     let _ = store.commit();
-    let mut resp = redirect_see_other("/login");
+    let mut resp = ctx.redirect("/login");
     resp.extra_headers
         .push(("Set-Cookie".into(), session_cookie_header("", req, true)));
     resp
@@ -1284,7 +1281,7 @@ pub fn handle_add_ssh_key(repo: &Repository, ctx: &RepoContext, req: &HttpReques
     }
     sync_authorized_keys(repo.common_dir(), &store);
     let _ = store.commit();
-    redirect_see_other("/settings/keys")
+    ctx.redirect("/settings/keys")
 }
 
 /// Handle `POST /settings/keys/{user}/{idx}/delete` removing an SSH public key and
@@ -1354,7 +1351,7 @@ pub fn handle_delete_ssh_key(
     acct.ssh_keys.remove(idx);
     sync_authorized_keys(repo.common_dir(), &store);
     let _ = store.commit();
-    redirect_see_other("/settings/keys")
+    ctx.redirect("/settings/keys")
 }
 
 /// Render `GET /settings/tokens` — Personal Access Token management.
@@ -1501,7 +1498,7 @@ pub fn handle_create_token(
 }
 
 /// Handle `POST /settings/tokens/<id>/revoke`.
-pub fn handle_revoke_token(repo: &Repository, id_str: &str) -> HttpResponse {
+pub fn handle_revoke_token(repo: &Repository, ctx: &RepoContext, id_str: &str) -> HttpResponse {
     if let Ok(id) = id_str.parse::<u64>() {
         let mut store = ForgeStore::lock_mut(repo.common_dir());
         if store.corrupt {
@@ -1510,7 +1507,7 @@ pub fn handle_revoke_token(repo: &Repository, id_str: &str) -> HttpResponse {
         store.pats.retain(|p| p.id != id);
         let _ = store.commit();
     }
-    redirect_see_other("/settings/tokens")
+    ctx.redirect("/settings/tokens")
 }
 
 /// Self-hosted RFC 8628 `POST /login/device/code`.
