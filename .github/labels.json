@@ -13,5 +13,7 @@
   {"name": "port/none", "color": "cfd3d7", "description": "Single-branch change only (requires Port-Waiver reason in PR body)"},
   {"name": "auto-port", "color": "c2e0c6", "description": "Automated cross-branch cherry-pick port PR"},
   {"name": "port-conflict", "color": "b60205", "description": "Automated cherry-pick conflicted; manual resolution required"},
-  {"name": "security-tracking", "color": "d93f0b", "description": "Central cross-branch CVE / OSV remediation tracker"}
+  {"name": "security-tracking", "color": "d93f0b", "description": "Central cross-branch CVE / OSV remediation tracker"},
+  {"name": "agy-approved", "color": "0e8a16", "description": "Owner/maintainer approved for autonomous S-sec agent remediation"},
+  {"name": "ci-regression", "color": "d93f0b", "description": "Persistent post-merge CI failure on a protected release line"}
 ]
