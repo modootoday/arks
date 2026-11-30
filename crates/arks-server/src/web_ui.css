@@ -41,7 +41,7 @@
   --accent: #0969da;
   --accent-emphasis: #0969da;
   --gold: #9a6700;
-  --green: #1a7f37;
+  --green: #116329;
   --green-bg: rgba(46, 160, 67, 0.13);
   --green-btn: #1f883d;
   --green-btn-hover: #1a7f37;
@@ -92,8 +92,8 @@ code, pre { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consola
   gap: 12px; padding-bottom: 10px;
 }
 .repo-title { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 600; min-width: 0; }
-.repo-title img { display: block; flex-shrink: 0; filter: brightness(0) invert(1); }
-[data-theme="light"] .repo-title img { filter: brightness(0); }
+.repo-title img, .mr-brand img { display: block; flex-shrink: 0; filter: brightness(0) invert(1); }
+[data-theme="light"] .repo-title img, [data-theme="light"] .mr-brand img { filter: brightness(0); }
 .repo-title a { color: var(--fg); }
 .head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
@@ -256,6 +256,10 @@ details.popover > summary::-webkit-details-marker { display: none; }
 [data-theme="dark"] .d2h-ins { background: var(--green-bg); border-color: rgba(63, 185, 80, 0.3); }
 [data-theme="dark"] .d2h-del { background: var(--red-bg); border-color: rgba(248, 81, 73, 0.3); }
 [data-theme="dark"] .d2h-file-list-wrapper { background: var(--surface); border-color: var(--border); color: var(--fg); }
+[data-theme="dark"] .d2h-file-name { color: var(--accent); }
+[data-theme="dark"] .d2h-code-linenumber { color: #b1bac4; }
+.htmx-indicator { opacity: 0; }
+.htmx-request .htmx-indicator, .htmx-request.htmx-indicator { opacity: 1; transition: opacity 200ms ease-in; }
 
 /* Responsive narrow viewport navigation & layout */
 @media (max-width: 768px) {
@@ -267,6 +271,7 @@ details.popover > summary::-webkit-details-marker { display: none; }
   .layout-side, .diff-split-grid { grid-template-columns: 1fr; }
   .diff-split-grid > div:first-child { border-right: 0; border-bottom: 1px solid var(--border); }
   .tree-table { display: block; overflow-x: auto; }
+  .tree-table tbody { display: table; width: 100%; }
   .toolbar { flex-wrap: wrap; gap: 8px; }
 }
 

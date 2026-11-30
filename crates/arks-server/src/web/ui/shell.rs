@@ -197,6 +197,13 @@ fn render_head<C: UiCtx + ?Sized, M: Render>(ctx: &C, page: &Page<'_, M>, out: &
                 Attr::Content(ctx.mount().as_str()),
             ],
         );
+        h.void_el(
+            "meta",
+            &[
+                Attr::Name("htmx-config"),
+                Attr::Content(r#"{"includeIndicatorStyles":false}"#),
+            ],
+        );
         if let Some(tok) = ctx.csrf_token() {
             h.void_el("meta", &[Attr::Name("arks-csrf"), Attr::Content(tok)]);
         }

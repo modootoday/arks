@@ -5,10 +5,7 @@
 //! and Git Smart HTTP (`/<repo>.git/info/refs`, `git-upload-pack`, `git-receive-pack`).
 
 use super::store::parse_form_urlencoded;
-use super::{
-    WEB_UI_CSP, handle_web_ui_with_actions, handle_web_ui_with_mount, html_escape,
-    redirect_see_other,
-};
+use super::{WEB_UI_CSP, handle_web_ui_with_actions, handle_web_ui_with_mount, redirect_see_other};
 use crate::http::{HttpRequest, HttpResponse, handle_smart_http_auth_opts};
 use crate::serve::PageHandler;
 use crate::web::core::ctx::{MountPrefix, RequestCtx};
@@ -658,8 +655,7 @@ pub fn handle_multi_repo_full(
         &sub_req,
         allow_local_actions,
         MountPrefix::new(&prefix),
-    )
-    .map(|resp| rewrite_response_for_repo_prefix(resp, &prefix));
+    );
     if is_ssh_key_mutation {
         if let Some(ref r) = resp {
             if r.status == 303 {
@@ -699,84 +695,6 @@ fn render_root_auth_message(
             extra_js: &[],
         },
     )
-}
-
-/// Rewrite root-relative links, forms, HTMX attributes, `data-api-prefix`, and `Location`
-/// redirects so every intra-repository navigation stays scoped under `/<repo>/...` while root
-/// static assets (`/style.css`, `/assets/*`, `/favicon.svg`) stay shared at `/`.
-pub(crate) fn rewrite_response_for_repo_prefix(
-    mut resp: HttpResponse,
-    prefix: &str,
-) -> HttpResponse {
-    for (k, v) in &mut resp.extra_headers {
-        if k.eq_ignore_ascii_case("location") {
-            *v = rewrite_repo_prefix_location(v, prefix);
-        }
-    }
-    if resp.content_type.starts_with("text/html") {
-        if let Ok(html) = String::from_utf8(resp.body.clone()) {
-            resp.body = rewrite_repo_prefix_html(&html, prefix).into_bytes();
-        }
-    }
-    resp
-}
-
-fn is_shared_root_asset(path: &str) -> bool {
-    path == "/style.css"
-        || path == "/favicon.svg"
-        || path.starts_with("/assets/")
-        || path.starts_with("//")
-}
-
-pub(crate) fn rewrite_repo_prefix_location(loc: &str, prefix: &str) -> String {
-    if !loc.starts_with('/')
-        || is_shared_root_asset(loc)
-        || loc.starts_with(&format!("{prefix}/"))
-        || loc == prefix
-    {
-        return loc.to_string();
-    }
-    format!("{prefix}{loc}")
-}
-
-pub(crate) fn rewrite_repo_prefix_html(html: &str, prefix: &str) -> String {
-    let mut out = html
-        .replace(
-            "data-api-prefix=\"\"",
-            &format!("data-api-prefix=\"{}\"", html_escape(prefix)),
-        )
-        .replace(
-            "<meta name=\"arks-mount\" content=\"\">",
-            &format!(
-                "<meta name=\"arks-mount\" content=\"{}\">",
-                html_escape(prefix)
-            ),
-        );
-    for attr in ["href=\"/", "action=\"/", "hx-get=\"/", "hx-post=\"/"] {
-        let mut rebuilt = String::with_capacity(out.len() + 256);
-        let mut rest = out.as_str();
-        while let Some(pos) = rest.find(attr) {
-            rebuilt.push_str(&rest[..pos]);
-            let after_quote = &rest[pos + attr.len() - 1..]; // starts with '/'
-            let end_quote = after_quote.find('"').unwrap_or(after_quote.len());
-            let target = &after_quote[..end_quote];
-            let attr_prefix = &attr[..attr.len() - 1]; // e.g. `href="`
-            rebuilt.push_str(attr_prefix);
-            if is_shared_root_asset(target)
-                || target == prefix
-                || target.starts_with(&format!("{prefix}/"))
-            {
-                rebuilt.push_str(target);
-            } else {
-                rebuilt.push_str(prefix);
-                rebuilt.push_str(target);
-            }
-            rest = &after_quote[end_quote..];
-        }
-        rebuilt.push_str(rest);
-        out = rebuilt;
-    }
-    out
 }
 
 fn render_dashboard(
@@ -1176,11 +1094,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rewrite_repo_prefix_html_rewrites_data_api_prefix() {
-        let html = "<div id=\"repo-root\" data-api-prefix=\"\"><a href=\"/pulls\">Pulls</a></div>";
-        let out = rewrite_repo_prefix_html(html, "/alpha");
-        assert!(out.contains("data-api-prefix=\"/alpha\""));
-        assert!(out.contains("href=\"/alpha/pulls\""));
+    fn multi_repo_first_pass_ssr_emits_mount_prefix_and_native_csrf() {
+        let root = tempfile::tempdir().unwrap();
+        let _bare = init_bare_repo(root.path(), "alpha", "Alpha Repo").unwrap();
+        let global_dir = root.path().join(".arks-global-auth");
+        {
+            let mut gstore = super::super::store::ForgeStore::lock_mut(&global_dir);
+            gstore.users.push(super::super::store::UserAccount {
+                username: "alice".into(),
+                password_hash: super::super::auth_api::hash_user_password("alice", "pw"),
+                role: "admin".into(),
+                ssh_keys: Vec::new(),
+                created_at: 1,
+                totp_secret_b32: None,
+                recovery_codes: Vec::new(),
+            });
+            gstore.sessions.push(super::super::store::SessionRecord {
+                token: "arks_sess_fp".into(),
+                username: "alice".into(),
+                csrf_token: "csrf_fp_token".into(),
+                expires_at: super::super::store::now_unix() + 3600,
+            });
+            gstore.commit().unwrap();
+        }
+
+        let mut req = HttpRequest::new("GET", "/alpha/issues", "", Vec::new());
+        req.cookie = Some("arks_session=arks_sess_fp".into());
+        let resp = handle_multi_repo_opts(root.path(), &req, false, false, false).unwrap();
+        assert_eq!(resp.status, 200);
+        let html = String::from_utf8(resp.body).unwrap();
+        assert!(html.contains("<meta name=\"arks-mount\" content=\"/alpha\">"));
+        assert!(html.contains("<meta name=\"arks-csrf\" content=\"csrf_fp_token\">"));
+        assert!(html.contains("action=\"/alpha/issues\""));
+        assert!(html.contains("name=\"_csrf\" value=\"csrf_fp_token\""));
+        assert!(html.contains("href=\"/alpha/pulls\""));
+        assert!(html.contains("@alice"));
+
+        let mut post_req = HttpRequest::new(
+            "POST",
+            "/alpha/issues",
+            "",
+            b"_csrf=csrf_fp_token&title=First+Pass+Issue".to_vec(),
+        );
+        post_req.cookie = Some("arks_session=arks_sess_fp".into());
+        let post_resp =
+            handle_multi_repo_opts(root.path(), &post_req, false, false, false).unwrap();
+        assert_eq!(post_resp.status, 303);
+        assert!(
+            post_resp
+                .extra_headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("location") && v == "/alpha/issues/1"),
+            "POST /alpha/issues must redirect to /alpha/issues/1 natively"
+        );
+
+        let mut htmx_req = HttpRequest::new("GET", "/alpha/issues", "", Vec::new());
+        htmx_req.cookie = Some("arks_session=arks_sess_fp".into());
+        htmx_req.headers.push(("HX-Request".into(), "true".into()));
+        htmx_req
+            .headers
+            .push(("HX-Target".into(), "main-content".into()));
+        let partial = handle_multi_repo_opts(root.path(), &htmx_req, false, false, false).unwrap();
+        assert_eq!(partial.status, 200);
+        let frag = String::from_utf8(partial.body).unwrap();
+        assert!(!frag.contains("<!doctype html>"));
+        assert!(frag.contains("First Pass Issue"));
     }
 
     #[test]
@@ -1428,16 +1406,28 @@ mod tests {
     }
 
     #[test]
-    fn empty_multi_repo_root_serves_core_assets_and_rewrites_mount_meta() {
+    fn empty_multi_repo_root_serves_core_assets_and_native_mount_meta() {
         let root = tempfile::tempdir().unwrap();
         let js_req = HttpRequest::new("GET", "/assets/app.js", "", Vec::new());
         let js_resp = handle_multi_repo(root.path(), &js_req, false)
             .expect("empty multi-repo root must serve /assets/app.js");
         assert_eq!(js_resp.status, 200);
-        assert!(js_resp.extra_headers.iter().any(|(k, _)| k == "ETag"));
+        let etag = js_resp
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k == "ETag")
+            .map(|(_, v)| v.clone())
+            .expect("ETag header on /assets/app.js");
 
-        let html = "<head><meta name=\"arks-mount\" content=\"\"></head>";
-        let rewritten = rewrite_repo_prefix_html(html, "/alpha");
-        assert!(rewritten.contains("<meta name=\"arks-mount\" content=\"/alpha\">"));
+        let mut cached_req = HttpRequest::new("GET", "/assets/app.js", "", Vec::new());
+        cached_req.headers.push(("If-None-Match".into(), etag));
+        let cached_resp = handle_multi_repo(root.path(), &cached_req, false).unwrap();
+        assert_eq!(cached_resp.status, 304);
+
+        let root_req = HttpRequest::new("GET", "/", "", Vec::new());
+        let root_resp = handle_multi_repo(root.path(), &root_req, false).unwrap();
+        assert_eq!(root_resp.status, 200);
+        let html = String::from_utf8(root_resp.body).unwrap();
+        assert!(html.contains("<meta name=\"arks-mount\" content=\"\">"));
     }
 }
