@@ -90,3 +90,94 @@ pub fn is_typed(id: &str) -> bool {
         || id.starts_with(PREFIX_HOOK)
         || id.starts_with(PREFIX_MAINT)
 }
+
+/// Validate a lease resource identifier against path-traversal and control-byte
+/// injection (`NUL`, leading `/` or `\`, Windows drive prefixes `C:`, UNC paths,
+/// and `..` traversal segments).
+pub fn validate_resource_id(resource_id: &str) -> Result<(), crate::error::LeaseError> {
+    if resource_id.is_empty() {
+        return Err(crate::error::LeaseError::InvalidPath(
+            "resource id must not be empty".into(),
+        ));
+    }
+    if resource_id.contains('\0') {
+        return Err(crate::error::LeaseError::InvalidPath(
+            "resource id must not contain NUL bytes".into(),
+        ));
+    }
+    let payload = [
+        PREFIX_DOMAIN_WORKTREE,
+        PREFIX_DOMAIN_SUBMODULE,
+        PREFIX_REFNS,
+        PREFIX_INDEX,
+        PREFIX_HOOK,
+        PREFIX_MAINT,
+    ]
+    .iter()
+    .find_map(|p| resource_id.strip_prefix(p))
+    .unwrap_or(resource_id);
+    let trimmed = payload.trim();
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+    {
+        return Err(crate::error::LeaseError::InvalidPath(format!(
+            "lease resource must not use absolute, UNC, or drive-prefixed paths: {resource_id:?}"
+        )));
+    }
+    let normalized = trimmed.replace('\\', "/");
+    for seg in normalized.split('/') {
+        if seg.trim() == ".." {
+            return Err(crate::error::LeaseError::InvalidPath(format!(
+                "path traversal '..' is not allowed in lease resource: {resource_id:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::LeaseError;
+
+    #[test]
+    fn accepts_valid_typed_and_opaque_resources() {
+        for ok in [
+            "refns:refs/heads/main",
+            "index:default",
+            "domain:worktree:wt-1",
+            "domain:submodule:vendor/lib",
+            "hook:pre-commit",
+            "maint:gc",
+            "custom-resource-42",
+        ] {
+            assert!(validate_resource_id(ok).is_ok(), "should accept {ok}");
+        }
+    }
+
+    #[test]
+    fn rejects_traversal_absolute_drive_unc_and_nul() {
+        for bad in [
+            "",
+            "bad\0id",
+            "../escape",
+            "a/../../escape",
+            "domain:submodule:../../etc/passwd",
+            "domain:worktree:/etc/passwd",
+            "index:\\\\server\\share\\idx",
+            "domain:submodule:C:\\Windows\\System32",
+            "refns:refs/heads/../../HEAD",
+            "/abs/path",
+            "\\abs\\path",
+            "C:/drive/path",
+        ] {
+            assert!(
+                matches!(validate_resource_id(bad), Err(LeaseError::InvalidPath(_))),
+                "must reject {bad:?}"
+            );
+        }
+    }
+}

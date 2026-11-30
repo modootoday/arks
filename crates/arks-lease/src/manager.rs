@@ -42,6 +42,7 @@ impl LeaseManager {
         now: u64,
     ) -> Result<LeaseRecord, LeaseError> {
         let resource_id = resource_id.into();
+        crate::resource::validate_resource_id(&resource_id)?;
         let holder = holder.into();
         self.expire_due_at(now);
         if let Some(existing) = self.leases.get(&resource_id) {

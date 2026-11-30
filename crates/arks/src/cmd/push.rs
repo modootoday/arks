@@ -173,11 +173,20 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
         specs = specs.iter().map(|s| format!(":{s}")).collect();
     }
     if mirror {
-        for (n, oid) in local_refs.iter().filter(|(n, _)| n != "refs/stash") {
+        for (n, oid) in local_refs
+            .iter()
+            .filter(|(n, _)| n != "refs/stash" && !n.starts_with("refs/arks/"))
+        {
             add(lp(n, n, Some(*oid), true), &mut updates);
         }
         for (n, _) in &remote_refs {
-            if !local_refs.iter().any(|(l, _)| l == n && l != "refs/stash") {
+            if n.starts_with("refs/arks/") {
+                continue;
+            }
+            if !local_refs
+                .iter()
+                .any(|(l, _)| l == n && l != "refs/stash" && !l.starts_with("refs/arks/"))
+            {
                 add(lp("", n, None, true), &mut updates);
             }
         }
@@ -584,7 +593,7 @@ fn run_pre_push(
     updates: &[LocalPush],
     remote_refs: &[(String, Oid)],
 ) -> CliResult<()> {
-    let hook = repo.git_dir().join("hooks/pre-push");
+    let hook = crate::cmd::hooks::resolve_hooks_dir(repo).join("pre-push");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
