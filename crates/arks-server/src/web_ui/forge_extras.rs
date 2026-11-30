@@ -4,14 +4,12 @@
 //! - Webhooks with Pure-Rust HMAC-SHA256 Signing (`X-Arks-Signature-256`) & Delivery Logs
 //! - Branch Protection Rules UI & Live Delete Protection Enforcement
 
-use super::code::render_safe_markdown;
+use super::code::render_safe_markdown_with_mount;
 use super::store::{
     BranchRule, ForgeStore, InlineComment, PullRequestRecord, ReleaseAsset, ReleaseRecord,
     WebhookDelivery, WebhookRecord, now_unix, parse_form_urlencoded,
 };
-use super::{
-    ActiveTab, RepoContext, format_timestamp, html_escape, redirect_see_other, render_page,
-};
+use super::{ActiveTab, RepoContext, format_timestamp, html_escape, render_page};
 use crate::http::{HttpRequest, HttpResponse};
 use arks_repo::Repository;
 use sha2::{Digest, Sha256};
@@ -61,6 +59,8 @@ pub fn hmac_sha256_hex(secret: &[u8], message: &[u8]) -> String {
 
 /// Render `GET /pulls/new` form to open a Pull Request with title, body, head/base, and draft toggle.
 pub fn render_new_pr(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
+    let m = ctx.mount_prefix();
+    let csrf = ctx.csrf_hidden();
     let mut branch_opts = String::new();
     for (b, _) in &ctx.branches {
         branch_opts.push_str(&format!(
@@ -80,9 +80,10 @@ pub fn render_new_pr(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
     )
     .unwrap_or_default();
     let body = format!(
-        "<div class=\"toolbar\"><a href=\"/pulls\">← Pull Requests</a> <strong>New Pull Request</strong></div>\
+        "<div class=\"toolbar\"><a href=\"{m}/pulls\">← Pull Requests</a> <strong>New Pull Request</strong></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Open Pull Request</strong></div>\
-         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/pulls/new\">\
+         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"{m}/pulls/new\">\
+           {csrf}\
            <div class=\"u-flex u-gap-2 u-wrap\">\
              <label>Base: <select class=\"input\" name=\"base_branch\">{branch_opts}</select></label>\
              <label>Compare: <select class=\"input\" name=\"head_branch\">{branch_opts}</select></label>\
@@ -168,7 +169,7 @@ pub fn handle_create_pr(repo: &Repository, ctx: &RepoContext, req: &HttpRequest)
         reviewers: Vec::new(),
     });
     let _ = store.commit();
-    redirect_see_other(&format!("/pulls/{head}"))
+    ctx.redirect(&format!("/pulls/{head}"))
 }
 
 /// Handle `POST /pulls/<branch>/inline-comment` attaching a line-specific review comment.
@@ -236,11 +237,16 @@ pub fn handle_inline_comment(
         });
     }
     let _ = store.commit();
-    redirect_see_other(&format!("/pulls/{branch}"))
+    ctx.redirect(&format!("/pulls/{branch}"))
 }
 
 /// Handle `POST /pulls/<branch>/inline-comment/<id>/resolve`.
-pub fn handle_resolve_inline(repo: &Repository, branch: &str, id_str: &str) -> HttpResponse {
+pub fn handle_resolve_inline(
+    repo: &Repository,
+    ctx: &RepoContext,
+    branch: &str,
+    id_str: &str,
+) -> HttpResponse {
     if let Ok(id) = id_str.parse::<u64>() {
         let mut store = ForgeStore::lock_mut(repo.common_dir());
         if let Some(pr) = store
@@ -254,12 +260,14 @@ pub fn handle_resolve_inline(repo: &Repository, branch: &str, id_str: &str) -> H
         }
         let _ = store.commit();
     }
-    redirect_see_other(&format!("/pulls/{branch}"))
+    ctx.redirect(&format!("/pulls/{branch}"))
 }
 
 /// Render `GET /releases` with release notes, downloadable binary assets (SHA-256), and creation form.
 pub fn render_releases(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load_shared(repo.common_dir());
+    let m = ctx.mount_prefix();
+    let csrf = ctx.csrf_hidden();
+    let store = ctx.forge_store(repo.common_dir());
     let mut cards = String::new();
     for rel in store.releases.iter().rev() {
         let badges = format!(
@@ -278,7 +286,7 @@ pub fn render_releases(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
         let mut asset_rows = String::new();
         for a in &rel.assets {
             asset_rows.push_str(&format!(
-                "<tr><td><a href=\"/releases/{}/assets/{}\"><strong>{}</strong></a></td>\
+                "<tr><td><a href=\"{m}/releases/{}/assets/{}\"><strong>{}</strong></a></td>\
                  <td class=\"muted\">{} B</td>\
                  <td class=\"muted mono u-text-xs\">sha256:{}</td></tr>",
                 rel.id,
@@ -293,14 +301,15 @@ pub fn render_releases(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
                 "<tr><td colspan=\"3\" class=\"muted\">No binary assets uploaded yet.</td></tr>",
             );
         }
-        let notes_html = render_safe_markdown(&rel.notes);
+        let notes_html = render_safe_markdown_with_mount(&rel.notes, m);
         cards.push_str(&format!(
             "<div class=\"card\"><div class=\"card-header\">\
                <span><span class=\"badge badge-green\">{}</span> <strong>{}</strong>{badges}</span>\
                <span class=\"muted\">by {} · {}</span></div>\
              <div class=\"card-body readme-body\">{notes_html}</div>\
              <table class=\"tree-table\">{asset_rows}</table>\
-             <form class=\"card-body u-flex u-gap-2 u-wrap\" method=\"post\" action=\"/releases/{}/assets\">\
+             <form class=\"card-body u-flex u-gap-2 u-wrap\" method=\"post\" action=\"{m}/releases/{}/assets\">\
+               {csrf}\
                <input class=\"input\" type=\"text\" name=\"name\" placeholder=\"Asset filename (e.g. arks.tar.gz)\" required />\
                <input class=\"input u-grow-2\" type=\"text\" name=\"content\" placeholder=\"Asset payload\" required />\
                <button class=\"btn\" type=\"submit\">Upload Asset</button>\
@@ -321,7 +330,8 @@ pub fn render_releases(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
          <span class=\"badge badge-green\">{} releases</span></div>\
          {cards}\
          <div class=\"card\"><div class=\"card-header\"><strong>Draft a New Release</strong></div>\
-         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/releases\">\
+         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"{m}/releases\">\
+           {csrf}\
            <div class=\"u-flex u-gap-2 u-wrap\">\
              <input class=\"input\" type=\"text\" name=\"tag\" placeholder=\"Tag (e.g. v0.3.0)\" required />\
              <input class=\"input u-grow-2\" type=\"text\" name=\"title\" placeholder=\"Release title\" required />\
@@ -384,7 +394,7 @@ pub fn handle_create_release(
         assets: Vec::new(),
     });
     let _ = store.commit();
-    redirect_see_other("/releases")
+    ctx.redirect("/releases")
 }
 
 /// Handle `POST /releases/<id>/assets` uploading a release asset with SHA-256 checksum.
@@ -435,7 +445,7 @@ pub fn handle_upload_asset(
         });
         let _ = store.commit();
     }
-    redirect_see_other("/releases")
+    ctx.redirect("/releases")
 }
 
 /// Handle `GET /releases/<id>/assets/<filename>` serving the stored binary asset.
@@ -475,15 +485,19 @@ pub fn handle_download_asset(repo: &Repository, id_str: &str, filename: &str) ->
 
 /// Render `GET /settings/webhooks`.
 pub fn render_webhooks(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load_shared(repo.common_dir());
+    let m = ctx.mount_prefix();
+    let csrf = ctx.csrf_hidden();
+    let store = ctx.forge_store(repo.common_dir());
     let mut rows = String::new();
     for wh in &store.webhooks {
         rows.push_str(&format!(
             "<tr><td><strong>{}</strong> <span class=\"badge\">{}</span></td>\
              <td class=\"u-right u-flex u-gap-1 u-end\">\
-               <form method=\"post\" action=\"/settings/webhooks/{}/test\">\
+               <form method=\"post\" action=\"{m}/settings/webhooks/{}/test\">\
+                 {csrf}\
                  <button class=\"btn\" type=\"submit\">Send Ping</button></form>\
-               <form method=\"post\" action=\"/settings/webhooks/{}/delete\">\
+               <form method=\"post\" action=\"{m}/settings/webhooks/{}/delete\">\
+                 {csrf}\
                  <button class=\"btn\" type=\"submit\">Delete</button></form></td></tr>",
             html_escape(&wh.url),
             html_escape(&wh.events.join(",")),
@@ -513,7 +527,8 @@ pub fn render_webhooks(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
          <div class=\"card\"><div class=\"card-header\"><strong>Configured Webhooks</strong></div>\
          <table class=\"tree-table\">{rows}</table></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Add Webhook</strong></div>\
-         <form class=\"card-body u-flex u-gap-2 u-wrap\" method=\"post\" action=\"/settings/webhooks\">\
+         <form class=\"card-body u-flex u-gap-2 u-wrap\" method=\"post\" action=\"{m}/settings/webhooks\">\
+           {csrf}\
            <input class=\"input u-grow-2\" type=\"url\" name=\"url\" placeholder=\"http://127.0.0.1:9000/hook\" required />\
            <input class=\"input\" type=\"text\" name=\"secret\" placeholder=\"HMAC secret\" />\
            <input class=\"input\" type=\"text\" name=\"events\" value=\"push,issues,pull_request,release\" />\
@@ -571,30 +586,30 @@ pub fn handle_create_webhook(
         created_at: now_unix(),
     });
     let _ = store.commit();
-    redirect_see_other("/settings/webhooks")
+    ctx.redirect("/settings/webhooks")
 }
 
 /// Handle `POST /settings/webhooks/<id>/delete`.
-pub fn handle_delete_webhook(repo: &Repository, id_str: &str) -> HttpResponse {
+pub fn handle_delete_webhook(repo: &Repository, ctx: &RepoContext, id_str: &str) -> HttpResponse {
     if let Ok(id) = id_str.parse::<u64>() {
         let mut store = ForgeStore::lock_mut(repo.common_dir());
         store.webhooks.retain(|w| w.id != id);
         let _ = store.commit();
     }
-    redirect_see_other("/settings/webhooks")
+    ctx.redirect("/settings/webhooks")
 }
 
 /// Handle `POST /settings/webhooks/<id>/test` delivering an HMAC-SHA256 signed ping.
 pub fn handle_test_webhook(repo: &Repository, ctx: &RepoContext, id_str: &str) -> HttpResponse {
     let Ok(id) = id_str.parse::<u64>() else {
-        return redirect_see_other("/settings/webhooks");
+        return ctx.redirect("/settings/webhooks");
     };
     let wh = {
-        let store = ForgeStore::load_shared(repo.common_dir());
+        let store = ctx.forge_store(repo.common_dir());
         store.webhooks.iter().find(|w| w.id == id).cloned()
     };
     let Some(wh) = wh else {
-        return redirect_see_other("/settings/webhooks");
+        return ctx.redirect("/settings/webhooks");
     };
     let payload = serde_json::json!({
         "event": "ping",
@@ -624,18 +639,21 @@ pub fn handle_test_webhook(repo: &Repository, ctx: &RepoContext, id_str: &str) -
             created_at: now_unix(),
         });
     });
-    redirect_see_other("/settings/webhooks")
+    ctx.redirect("/settings/webhooks")
 }
 
 /// Render `GET /settings/branches` — Branch Protection Rules UI.
 pub fn render_branch_rules(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load_shared(repo.common_dir());
+    let m = ctx.mount_prefix();
+    let csrf = ctx.csrf_hidden();
+    let store = ctx.forge_store(repo.common_dir());
     let mut rows = String::new();
     for r in &store.branch_rules {
         rows.push_str(&format!(
             "<tr><td><code>{}</code></td>\
              <td>require_pr={} · required_reviews={} · block_force_push={} · block_delete={}</td>\
-             <td class=\"u-right\"><form method=\"post\" action=\"/settings/branches/{}/delete\">\
+             <td class=\"u-right\"><form method=\"post\" action=\"{m}/settings/branches/{}/delete\">\
+             {csrf}\
              <button class=\"btn\" type=\"submit\">Delete</button></form></td></tr>",
             html_escape(&r.pattern),
             r.require_pr,
@@ -653,7 +671,8 @@ pub fn render_branch_rules(repo: &Repository, ctx: &RepoContext) -> HttpResponse
          <div class=\"card\"><div class=\"card-header\"><strong>Active Rules</strong></div>\
          <table class=\"tree-table\">{rows}</table></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Add Branch Protection Rule</strong></div>\
-         <form class=\"card-body u-flex u-gap-25 u-wrap u-items-center\" method=\"post\" action=\"/settings/branches\">\
+         <form class=\"card-body u-flex u-gap-25 u-wrap u-items-center\" method=\"post\" action=\"{m}/settings/branches\">\
+           {csrf}\
            <input class=\"input\" type=\"text\" name=\"pattern\" placeholder=\"Branch name (e.g. main)\" required />\
            <label>Required reviews <input class=\"input u-w-xs\" type=\"number\" name=\"required_reviews\" value=\"0\" min=\"0\" max=\"10\" /></label>\
            <label><input type=\"checkbox\" name=\"require_pr\" value=\"1\" checked /> Require PR</label>\
@@ -702,15 +721,19 @@ pub fn handle_create_branch_rule(
         required_reviews,
     });
     let _ = store.commit();
-    redirect_see_other("/settings/branches")
+    ctx.redirect("/settings/branches")
 }
 
 /// Handle `POST /settings/branches/<pattern>/delete`.
-pub fn handle_delete_branch_rule(repo: &Repository, pattern: &str) -> HttpResponse {
+pub fn handle_delete_branch_rule(
+    repo: &Repository,
+    ctx: &RepoContext,
+    pattern: &str,
+) -> HttpResponse {
     let mut store = ForgeStore::lock_mut(repo.common_dir());
     store.branch_rules.retain(|r| r.pattern != pattern);
     let _ = store.commit();
-    redirect_see_other("/settings/branches")
+    ctx.redirect("/settings/branches")
 }
 
 /// Check if a branch is protected against deletion by a configured `BranchRule`.
@@ -745,6 +768,7 @@ pub fn is_force_push_blocked(common_dir: &std::path::Path, branch: &str) -> bool
 /// Handle `POST /pulls/<branch>/review` recording an `approved`, `changes_requested`, or `commented` verdict.
 pub fn handle_pr_review_verdict(
     repo: &Repository,
+    ctx: &RepoContext,
     branch: &str,
     req: &HttpRequest,
 ) -> HttpResponse {
@@ -788,7 +812,7 @@ pub fn handle_pr_review_verdict(
             state
         ),
     );
-    redirect_see_other(&format!("/pulls/{branch}"))
+    ctx.redirect(&format!("/pulls/{branch}"))
 }
 
 /// Compute `(approved_count, changes_requested_count)` from the latest verdict per distinct reviewer.

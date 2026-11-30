@@ -843,12 +843,7 @@ fn url_decode_basic(input: &str) -> String {
 }
 
 /// Safe, XSS-proof server-side GFM Markdown renderer
-/// (headings, fenced code, tables, task lists, lists, `#123` issue auto-links, paragraphs).
-pub fn render_safe_markdown(input: &str) -> String {
-    render_safe_markdown_with_mount(input, "")
-}
-
-/// Mount-aware variant of [`render_safe_markdown`] so `#123` links resolve under `mount`.
+/// (headings, fenced code, tables, task lists, lists, `#123` issue auto-links under `mount`, paragraphs).
 pub fn render_safe_markdown_with_mount(input: &str, mount: &str) -> String {
     let mut out = String::new();
     let mut in_code = false;
