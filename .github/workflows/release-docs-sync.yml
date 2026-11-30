@@ -1,0 +1,187 @@
+# Release-Driven Public-Surface Sync (S-docs Two-Layer Pipeline).
+#
+# Layer 1 (deterministic, zero Gemini API cost):
+#   - Extracts ONLY committed verification receipts (.spec/evidence/**/receipt.json),
+#     verify/matrices/*.{md,csv}, Cargo.toml workspace version, official GitHub Release
+#     metadata, and public-surface-drift-check.py results from the target release tag
+#     or source_ref into out/release-docs/receipt-bundle.json.
+#   - Compares against main's live public surface (docs/, docs/_data/charts/, README.md).
+#   - Sets needs_agent=false when already aligned (0 Gemini API calls).
+#
+# Layer 2 (conditional, skipped when idle):
+#   - Invokes Google Gemini Interactions API (`antigravity-preview-09-2026`, default
+#     model `gemini-4-neon`) ONLY when Layer 1 detects factual sync needs or a
+#     maintainer runs a read-only smoke test (`force_smoke=true`).
+#   - Reuses GEMINI_API_KEY and ARKS_PORT_BOT_TOKEN via Egress Proxy
+#     `environment.network.allowlist[].transform` headers (never inside sandbox env).
+#   - Always targets `main` exclusively (`Lane: L-docs`, `port/none`); unattended
+#     release triggers default to Level A1 (`needs-human`) PR without auto-merge.
+#
+# Cite: .spec/sot/public-surface.sot.md (Rule 35)
+#       .spec/sot/multi-line-maintenance-and-session-topology.sot.md (§5)
+
+name: Release Docs Sync
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional v* release tag (defaults to latest published v* release)"
+        type: string
+        default: ""
+      source_ref:
+        description: "Optional git ref/tag/branch to extract committed receipts from (defaults to release_tag or main)"
+        type: string
+        default: ""
+      force_smoke:
+        description: "Force a READ-ONLY Layer 2 smoke test even when no docs diff is detected"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Dry-run Layer 1 extraction and print redacted Layer 2 payload without calling Gemini API"
+        type: boolean
+        default: false
+      auto_merge:
+        description: "Allow enabling native GitHub auto-merge on workflow_dispatch PRs (release events always open Level A1 needs-human PRs)"
+        type: boolean
+        default: true
+      model:
+        description: "Gemini model for Layer 2 Antigravity Managed Agent"
+        type: choice
+        default: "gemini-4-neon"
+        options:
+          - gemini-4-neon
+          - gemini-4-argon
+          - gemini-4-hydrogen
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-docs-sync
+  cancel-in-progress: false
+
+jobs:
+  extract:
+    name: Layer 1 — Committed receipt & drift extraction
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      needs_agent: ${{ steps.run_extract.outputs.needs_agent }}
+      release_tag: ${{ steps.run_extract.outputs.release_tag }}
+      source_ref: ${{ steps.run_extract.outputs.source_ref }}
+      target_branch: ${{ steps.run_extract.outputs.target_branch }}
+      sync_branch: ${{ steps.run_extract.outputs.sync_branch }}
+      sync_reason_count: ${{ steps.run_extract.outputs.sync_reason_count }}
+      receipt_count: ${{ steps.run_extract.outputs.receipt_count }}
+      drift_error_count: ${{ steps.run_extract.outputs.drift_error_count }}
+      drift_warning_count: ${{ steps.run_extract.outputs.drift_warning_count }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Fetch release tags and active line refs
+        run: |
+          set -euo pipefail
+          git fetch --tags origin
+          for br in v1.0 v2.0; do
+            git fetch origin "+refs/heads/${br}:refs/remotes/origin/${br}" 2>/dev/null || true
+          done
+
+      - name: Run Layer 1 deterministic receipt & drift extraction
+        id: run_extract
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p out/release-docs
+          ARGS=(
+            extract
+            --out-json out/release-docs/receipt-bundle.json
+            --out-md out/release-docs/sync-summary.md
+            --github-output "$GITHUB_OUTPUT"
+          )
+          if [ -n "$RELEASE_TAG" ]; then
+            ARGS+=(--release-tag "$RELEASE_TAG")
+          fi
+          if [ -n "$SOURCE_REF" ]; then
+            ARGS+=(--source-ref "$SOURCE_REF")
+          fi
+          python3 -I scripts/release-docs-sync.py "${ARGS[@]}"
+
+      - name: Upload Layer 1 receipt bundle (30 days)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-docs-sync-bundle
+          path: out/release-docs/
+          retention-days: 30
+          if-no-files-found: warn
+
+  sync:
+    name: Layer 2 — Conditional Antigravity public-surface sync
+    needs: [extract]
+    if: needs.extract.outputs.needs_agent == 'true' || inputs.force_smoke == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          sparse-checkout: |
+            scripts/release-docs-sync.py
+            scripts/invoke-antigravity-agent.py
+
+      - name: Download Layer 1 receipt bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: release-docs-sync-bundle
+          path: out/release-docs
+
+      - name: Invoke Antigravity Managed Agent (Egress Proxy scoped)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ARKS_PORT_BOT_TOKEN: ${{ secrets.ARKS_PORT_BOT_TOKEN }}
+          MODEL: ${{ inputs.model || 'gemini-4-neon' }}
+          FORCE_SMOKE: ${{ inputs.force_smoke == true }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+          AUTO_MERGE: ${{ github.event_name == 'workflow_dispatch' && inputs.auto_merge == true && inputs.force_smoke != true }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            invoke
+            --bundle-json out/release-docs/receipt-bundle.json
+            --model "$MODEL"
+            --out-json out/release-docs/agent-result.json
+          )
+          if [ "$FORCE_SMOKE" = "true" ]; then
+            ARGS+=(--force-smoke)
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          if [ "$AUTO_MERGE" = "true" ]; then
+            ARGS+=(--auto-merge)
+          fi
+          python3 -I scripts/release-docs-sync.py "${ARGS[@]}"
+
+      - name: Upload redacted Layer 2 result (30 days)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-docs-sync-agent-result
+          path: out/release-docs/agent-result.json
+          retention-days: 30
+          if-no-files-found: ignore
