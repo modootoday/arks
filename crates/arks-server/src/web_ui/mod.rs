@@ -93,6 +93,7 @@ pub(crate) struct RepoContext {
     pub has_lfs: bool,
     pub mount: MountPrefix,
     pub session: Option<SessionCtx>,
+    pub csrf_override: Option<String>,
     pub htmx: HtmxInfo,
     pub store: Option<Arc<store::ForgeStore>>,
 }
@@ -109,6 +110,12 @@ impl UiCtx for RepoContext {
     fn session(&self) -> Option<&SessionCtx> {
         self.session.as_ref()
     }
+
+    fn csrf_token(&self) -> Option<&str> {
+        self.csrf_override
+            .as_deref()
+            .or_else(|| self.session.as_ref().map(|s| s.csrf_token.as_str()))
+    }
 }
 
 impl RepoContext {
@@ -124,6 +131,7 @@ impl RepoContext {
             is_https,
             MountPrefix::root(),
             None,
+            None,
             HtmxInfo::default(),
             None,
         )
@@ -134,6 +142,7 @@ impl RepoContext {
         req: &HttpRequest,
         mount: MountPrefix,
         store: Arc<store::ForgeStore>,
+        csrf_override: Option<String>,
     ) -> Self {
         let session = auth_api::resolve_session_ctx(&store, req);
         let htmx = HtmxInfo::from_request(req);
@@ -143,17 +152,20 @@ impl RepoContext {
             req.is_https(),
             mount,
             session,
+            csrf_override,
             htmx,
             Some(store),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         repo: &Repository,
         host: Option<&str>,
         is_https: bool,
         mount: MountPrefix,
         session: Option<SessionCtx>,
+        csrf_override: Option<String>,
         htmx: HtmxInfo,
         store: Option<Arc<store::ForgeStore>>,
     ) -> Self {
@@ -210,6 +222,7 @@ impl RepoContext {
             has_lfs,
             mount,
             session,
+            csrf_override,
             htmx,
             store,
         }
@@ -425,57 +438,26 @@ pub fn handle_web_ui_with_actions(
 }
 
 /// Route browser `GET`/`POST` requests with an explicit URL [`MountPrefix`]
-/// (used by multi-repo hosting so views render mount-aware URLs at 1st pass).
+/// (used by multi-repo hosting so views render mount-aware URLs and native CSRF at 1st pass).
 pub(crate) fn handle_web_ui_with_mount(
     git_dir: &std::path::Path,
     req: &HttpRequest,
     allow_local_actions: bool,
     mount: MountPrefix,
 ) -> Option<HttpResponse> {
-    let resp = handle_web_ui_inner(git_dir, req, allow_local_actions, mount)?;
-    if resp.content_type.starts_with("text/html") {
-        let store = store::ForgeStore::load_shared(git_dir);
-        if let Some((user, csrf)) = auth_api::resolve_session_with_csrf(&store, req) {
-            return Some(decorate_html_for_session(resp, &user, &csrf));
-        }
-    }
-    Some(resp)
+    handle_web_ui_with_mount_and_csrf(git_dir, req, allow_local_actions, mount, None)
 }
 
-pub(crate) fn decorate_html_for_session(
-    mut resp: HttpResponse,
-    username: &str,
-    csrf_token: &str,
-) -> HttpResponse {
-    let Ok(mut html) = String::from_utf8(resp.body.clone()) else {
-        return resp;
-    };
-    let sign_in_btn = "<a class=\"btn\" href=\"/login\">Sign in</a>";
-    if html.contains(sign_in_btn) {
-        let signed_in = format!(
-            "<span class=\"badge badge-green\">@{}</span>\
-             <form method=\"post\" action=\"/logout\" class=\"u-inline-form\">\
-             <button class=\"btn\" type=\"submit\">Sign out</button></form>",
-            html_escape(username)
-        );
-        html = html.replacen(sign_in_btn, &signed_in, 1);
-    }
-    if !html.contains("name=\"arks-csrf\"") {
-        if let Some(head_end) = html.find("</head>") {
-            let meta = format!(
-                "<meta name=\"arks-csrf\" content=\"{}\">",
-                html_escape(csrf_token)
-            );
-            let mut with_meta = String::with_capacity(html.len() + meta.len());
-            with_meta.push_str(&html[..head_end]);
-            with_meta.push_str(&meta);
-            with_meta.push_str(&html[head_end..]);
-            html = with_meta;
-        }
-    }
-    let out = kinetic_ui::inject_csrf_into_post_forms(&html, csrf_token);
-    resp.body = out.into_bytes();
-    resp
+/// Route browser `GET`/`POST` requests with an explicit URL [`MountPrefix`] and optional
+/// per-process CSRF override (used by loopback `arks ui` to emit native 1st-pass CSRF).
+pub(crate) fn handle_web_ui_with_mount_and_csrf(
+    git_dir: &std::path::Path,
+    req: &HttpRequest,
+    allow_local_actions: bool,
+    mount: MountPrefix,
+    csrf_override: Option<&str>,
+) -> Option<HttpResponse> {
+    handle_web_ui_inner(git_dir, req, allow_local_actions, mount, csrf_override)
 }
 
 fn handle_web_ui_inner(
@@ -483,6 +465,7 @@ fn handle_web_ui_inner(
     req: &HttpRequest,
     allow_local_actions: bool,
     mount: MountPrefix,
+    csrf_override: Option<&str>,
 ) -> Option<HttpResponse> {
     if !matches!(req.method.as_str(), "GET" | "POST" | "PATCH" | "DELETE") {
         return None;
@@ -506,7 +489,13 @@ fn handle_web_ui_inner(
         return Some(render_partial(500, "Repository unavailable\n"));
     };
     let shared_store = store::ForgeStore::load_shared(repo.common_dir());
-    let ctx = RepoContext::from_request(&repo, req, mount, shared_store);
+    let ctx = RepoContext::from_request(
+        &repo,
+        req,
+        mount,
+        shared_store,
+        csrf_override.map(String::from),
+    );
     let query = req.query.as_str();
 
     // Kinetic v2.0 K-Forge JSON API (`/api/v1/kinetic/*`, `/api/v1/repos/{o}/{r}/kinetic/*`).
