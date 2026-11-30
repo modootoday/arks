@@ -5,9 +5,14 @@
     - {title: Install & setup, url: /install/}
     - {title: Getting started, url: /getting-started/}
     - {title: Quickstart & migration, url: /quickstart-migration/}
-    - {title: Kinetic Mode (v2.0), url: /kinetic/}
-    - {title: From Git / jj / Sapling, url: /migrating-from-jj-sapling/}
     - {title: Workflows, url: /workflows/}
+- title: Kinetic Mode
+  items:
+    - {title: Kinetic Mode overview, url: /kinetic/}
+    - {title: Workspaces & monorepo scale, url: /kinetic-workspaces/}
+    - {title: Stacks, push --onto & UI, url: /kinetic-forge-ui/}
+    - {title: Agent swarms & headless API, url: /kinetic-swarm/}
+    - {title: From Git / jj / Sapling, url: /migrating-from-jj-sapling/}
 - title: Guides
   items:
     - {title: Concurrent sessions, url: /concurrent-sessions/}
