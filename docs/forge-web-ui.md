@@ -54,7 +54,7 @@ By default, `arks serve` coexists cleanly with Smart HTTP Git (`clone`/`fetch`/`
 
 ![arks serve Agents & Leases Dashboard](../assets/images/forge-ui/agents-leases.png)
 
-When running multi-session and Kinetic Mode workflows against a shared repository, `arks serve` (and the local `arks ui` launcher) expose four zero-Node, strict-CSP (`default-src 'self'`) operational views:
+When running multi-session and Arks Kinetic workflows against a shared repository, `arks serve` (and the local `arks ui` launcher) expose four zero-Node, strict-CSP (`default-src 'self'`) operational views:
 
 - **`/agents`:** Live view of active revision leases with an RBAC-protected **Force Unlock** action for recovering wedged sessions.
 - **`/graph` (`arks ui`):** Interactive SVG/Canvas commit graph with drag-and-drop non-blocking rebase, `ChangeUid` evolution inter-diffs, and a visual `K-Journal` undo scrubber.

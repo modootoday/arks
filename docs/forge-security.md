@@ -55,7 +55,7 @@ sections:
 - Audit entries form a SHA-256 hash chain verified live via `GET /admin/audit/verify`.
 - **Atomic writes & zero prod unwraps:** All 68 Web UI write paths use per-repo `ForgeStoreTx` locks with zero prod `.unwrap()` calls. Leases, loose objects, LFS uploads, credentials, and migrations use unique sibling `.tmp` atomic renames ([Round 2 receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129064500-v1-6-0-perf-round2/receipt.json)).
 - **CVE-zero supply chain & provenance:** Clean-room scans show **`0/140` OSV advisories** on `v2.0` (`dalek 3.0`, `rustls-pki-types`, `url >= 2.5.9`, zero GPL/`gix`/CELIR crates) and `0/135` on `v1.x`. Release archives and GHCR images ship with CycloneDX 1.5 SBOMs and build provenance.
-- **Kinetic Mode parity:** All 21 Kinetic API routes and embedded `/graph`, `/stacks`, and `/agents/topology` views inherit RBAC, CSRF/Origin, private `401`, and archived `403` guards with `0` DAST findings ([UI security receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129175500-v200-g47-stacked-pr-and-ui-security/receipt.json) · [CVE-zero receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129034500-v1-3-0-cve-security-durability/receipt.json)).
+- **Arks Kinetic parity:** All 21 Kinetic API routes and embedded `/graph`, `/stacks`, and `/agents/topology` views inherit RBAC, CSRF/Origin, private `401`, and archived `403` guards with `0` DAST findings ([UI security receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129175500-v200-g47-stacked-pr-and-ui-security/receipt.json) · [CVE-zero receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129034500-v1-3-0-cve-security-durability/receipt.json)).
 
 ## Next
 

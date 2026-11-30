@@ -14,7 +14,7 @@ sections:
 
 # Stacks, `push --onto` & Kinetic UI
 
-When a trunk branch moves every few seconds, classic `git pull --rebase && git push` traps teams in retry loops. Kinetic Mode (`K-Forge`) solves this on the server. It runs atomic push-rebase, mirrors draft commits for crash recovery, syncs stacked PRs, and embeds a Zero-Node graph UI inside the single `arks` binary.
+When a trunk branch moves every few seconds, classic `git pull --rebase && git push` traps teams in retry loops. Arks Kinetic (`K-Forge`) solves this on the server. It runs atomic push-rebase, mirrors draft commits for crash recovery, syncs stacked PRs, and embeds a Zero-Node graph UI inside the single `arks` binary.
 
 ## Server-side atomic `push --onto`
 
@@ -100,4 +100,4 @@ Every mutating route enforces RBAC, CSRF checks, private `401` hiding, and archi
 
 ## Next
 
-[Agent swarms & headless API](../kinetic-swarm/) [Kinetic Mode overview](../kinetic/) [Forge Web UI](../forge-web-ui/) [REST API reference](../rest-api/)
+[Agent swarms & headless API](../kinetic-swarm/) [Arks Kinetic overview](../kinetic/) [Forge Web UI](../forge-web-ui/) [REST API reference](../rest-api/)

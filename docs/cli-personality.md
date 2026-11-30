@@ -36,7 +36,7 @@ Resolution order (first wins): explicit `ARKS_PERSONALITY` → argv0 / shim base
   - **Machine discovery:** `arks help --json` prints a structured, personality-filtered command and flag catalog directly from the live registry.
   - **Clear binary roles:** `arks serve` hosts HTTP/SSH/LFS/forge, `arks daemon` runs `git://`, `arks ui` opens the Zero-Node browser graph (distinct from `arks gui`), and `arks agent` runs optional LLM review.
 
-Scripts and CI calling `git` or `gh` should keep peer personalities for strict stdout and exit codes. Use bare `arks` for merged output or opt-in Kinetic Mode ([Kinetic Mode](../kinetic/)).
+Scripts and CI calling `git` or `gh` should keep peer personalities for strict stdout and exit codes. Use bare `arks` for merged output or opt-in Arks Kinetic ([Arks Kinetic](../kinetic/)).
 
 ## Overlap leaves (`status`, `config`, `repo`, …)
 
@@ -56,4 +56,4 @@ Maintainer specifications: [personality factory](https://github.com/modootoday/a
 
 ## Next
 
-[Kinetic Mode](../kinetic/) [Alias git → arks](../alias-git-arks/) [Completeness](../completion/) [Forge client](../arks-hub/)
+[Arks Kinetic](../kinetic/) [Alias git → arks](../alias-git-arks/) [Completeness](../completion/) [Forge client](../arks-hub/)

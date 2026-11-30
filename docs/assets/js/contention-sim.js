@@ -22,14 +22,14 @@
 
   var MODE_META = {
     classic: {
-      btn: "arks v1 (leases)",
-      title: "arks v1 — leases + batch-apply + ref-shard",
+      btn: "Arks Core (leases)",
+      title: "Arks Core — scoped leases + batch-apply + ref-shard",
       sub: "Same filesystem .git · coordinated worktrees",
       legend: "■ Coordinated lease + batch commit"
     },
     kinetic: {
-      btn: "arks v2 Kinetic",
-      title: "arks v2 Kinetic — in-memory WS + push --onto",
+      btn: "Arks Kinetic",
+      title: "Arks Kinetic — in-memory WS + push --onto",
       sub: "0 B disk checkout · lock-free K-Journal · 0 rejects",
       legend: "■ In-memory sandbox + atomic push --onto"
     }
@@ -162,7 +162,7 @@
       state.sessions +
       " sessions · " +
       meta.label +
-      ") — not a synthetic benchmark. See Performance, Stress & resilience, and Kinetic Mode for measured Docker clean-room receipts.";
+      ") — not a synthetic benchmark. See Performance, Stress & resilience, and Arks Kinetic for measured Docker clean-room receipts.";
   }
 
   function updateButtons(group, key, val) {

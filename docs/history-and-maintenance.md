@@ -52,7 +52,7 @@ It honors `maintenance.lock` guards and runs safe `incremental-repack` so active
 
 **Scale traversal & verification (`v1.3.0`):** History commands read `commit-graph` with early-stop and equal-subtree pruning (`log --oneline` over 1,000 commits in `13.1ms`, `0.71×` Git). Multi-threaded `repack -ad` writes `OBJ_OFS_DELTA` packs (`0.29×` wall-clock on 10k files), and `fsck --full` checks OIDs in parallel (`0.82×` Git). See [Performance](../performance/).
 
-**Kinetic change graph & journal compaction (`v2.0`):** Kinetic Mode repos add an interval graph index (`K-DAG`) for `O(1)` ancestry lookups across 100k+ commits. Compact old journal entries anytime with `arks kinetic gc-journal --retain <n>`. See [Kinetic Mode](../kinetic/) and [Workspaces & monorepo scale](../kinetic-workspaces/).
+**Arks Kinetic change graph & journal compaction:** Arks Kinetic repos add an interval graph index (`K-DAG`) for `O(1)` ancestry lookups across 100k+ commits. Compact old journal entries anytime with `arks kinetic gc-journal --retain <n>`. See [Arks Kinetic](../kinetic/) and [Workspaces & monorepo scale](../kinetic-workspaces/).
 
 ## Native subtree management (`arks subtree`)
 

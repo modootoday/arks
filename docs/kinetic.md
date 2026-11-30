@@ -1,6 +1,6 @@
 ---
-title: Kinetic Mode
-description: Opt-in dual-plane Git-pure workflow in arks v2.0 with stable Change IDs, non-blocking algebraic conflicts, lock-free undo, Smartlog, Revsets, and multi-agent primitives
+title: Arks Kinetic
+description: Opt-in dual-plane Git-pure workflow in arks with stable Change IDs, non-blocking algebraic conflicts, lock-free undo, Smartlog, Revsets, and multi-agent primitives
 nav_order: 51
 sections:
   - {c: features, name: pillars, cols: 3}
@@ -14,12 +14,12 @@ sections:
   - {c: cta, name: next}
 ---
 
-# Kinetic Mode (`arks v2.0`)
+# Arks Kinetic
 
-**Kinetic Mode** adds stacked commits, non-blocking conflicts, full undo, sub-millisecond agent workspaces, atomic server-side `push --onto`, and an embedded Zero-Node Graph UI to `arks`. Your repo stays **100% standard `.git` on disk** (`git fsck --full --strict` clean with zero extra tree files).
+**Arks Kinetic** adds stacked commits, non-blocking conflicts, full undo, sub-millisecond agent workspaces, atomic server-side `push --onto`, and an embedded Zero-Node Graph UI to `arks`. Your repo stays **100% standard `.git` on disk** (`git fsck --full --strict` clean with zero extra tree files).
 
-- **Classic Git / `gh` drop-in stays untouched:** Running `arks` via `alias git=arks`, `alias gh=arks`, or `arks shim install` keeps strict `git` and `gh` behavior with **0 regressions** across all 185 verified commands.
-- **Opt-in by default:** `arks init` stays classic Git-compatible. Turn Kinetic Mode on per repo with `arks init --kinetic` or `arks kinetic enable`. Multi-agent commands (`arks workspace spawn`, `arks sandbox fork`) enable it automatically.
+- **Arks Core & Arks Hub stay untouched:** Running `arks` via `alias git=arks`, `alias gh=arks`, or `arks shim install` keeps strict `git` and `gh` behavior with **0 regressions** across all 185 verified commands.
+- **Opt-in by default:** `arks init` stays classic Git-compatible. Turn **Arks Kinetic** on per repo with `arks init --kinetic` or `arks kinetic enable`. Multi-agent commands (`arks workspace spawn`, `arks sandbox fork`) enable it automatically.
 
 ## At a glance
 
@@ -29,7 +29,7 @@ sections:
 
 ## 30-second quickstart
 
-Enable Kinetic Mode on a new or existing Git repository without changing `.git/objects` or breaking `git status`:
+Enable **Arks Kinetic** on a new or existing Git repository without changing `.git/objects` or breaking `git status`:
 
 ```bash
 # New repository or existing Git clone:
@@ -50,9 +50,9 @@ arks undo                              # Atomically roll back the previous opera
 
 ## Dual-plane `.git` architecture
 
-![arks v2.0 Dual-Plane .git Storage Architecture](../assets/diagrams/dual-plane-storage.svg)
+![Arks Kinetic Dual-Plane .git Storage Architecture](../assets/diagrams/dual-plane-storage.svg)
 
-Kinetic Mode splits repository state into two separate planes so external Git tools never see non-standard tree entries:
+**Arks Kinetic** splits repository state into two separate planes so external Git tools never see non-standard tree entries:
 
 | Plane | On-disk path | Responsibility | Interop guarantee |
 |-------|--------------|----------------|-------------------|
@@ -60,11 +60,11 @@ Kinetic Mode splits repository state into two separate planes so external Git to
 | **Kinetic sidecar plane** | `.git/arks/v2/` (`kmeta`, `conflicts`, `journal`, `attestations`) | `ChangeUid` lineage, conflict manifests, lock-free operation journal, SHA-256 attestations | Content-addressed atomic files ignored by stock Git; zero `.jjconflict-*` tree leaks |
 
 - **Portable identity across hosts:** Optional Git commit trailers (`Arks-Change-Id: <crockford-base32>`) preserve change identity when pushing to GitHub, GitLab, or any plain Git server.
-- **External `git` reconciliation:** If an IDE, hook, or teammate runs stock `git commit` or `git rebase`, Kinetic Mode imports those external changes cleanly on the next command.
+- **External `git` reconciliation:** If an IDE, hook, or teammate runs stock `git commit` or `git rebase`, Arks Kinetic imports those external changes cleanly on the next command.
 
 ## Everyday `K-Flow` commands (Two-Tier Hybrid CLI)
 
-Every Kinetic v2.0 command works both under **`arks kinetic <subcmd>`** (`arks kinetic --help` prints the full map) and as a flat shortcut under the native **`arks`** personality. Classic `git` and `gh` personalities stay 100% isolated. Run `arks help --json` for machine discovery ([CLI personality](../cli-personality/)).
+Every **Arks Kinetic** command works both under **`arks kinetic <subcmd>`** (`arks kinetic --help` prints the full map) and as a flat shortcut under the native **`arks`** personality. Classic `git` and `gh` personalities stay 100% isolated. Run `arks help --json` for machine discovery ([CLI personality](../cli-personality/)).
 
 | Goal | Command (flat shortcut or `arks kinetic <cmd>`) | Notes |
 |------|------------------------------------------------|-------|
@@ -80,7 +80,7 @@ Every Kinetic v2.0 command works both under **`arks kinetic <subcmd>`** (`arks k
 
 ## Guarded auto-snapshot safety gates
 
-Working-copy snapshotting in Kinetic Mode checks three built-in guards before touching `.git/objects/`:
+Working-copy snapshotting in **Arks Kinetic** checks three built-in guards before touching `.git/objects/`:
 
 1. **Size fence:** Large binaries above the byte limit are skipped with a warning (`arks lfs track <path>` or `.gitignore`) so they never bloat `.git/objects/`.
 2. **Secret quarantine:** High-entropy secrets (cloud keys, API tokens, private key headers) are blocked before entering `.git/objects/`.
@@ -99,7 +99,7 @@ arks revset 'agent("*") & verified()'
 arks revset 'mutable()' --json
 ```
 
-Coordinate parallel sessions with **`arks lease`** (unified resource leases + v2 path/`ChangeUid` intent leases; also reachable via `arks kinetic lease`):
+Coordinate parallel sessions with **`arks lease`** (unified resource leases + Kinetic path/`ChangeUid` intent leases; also reachable via `arks kinetic lease`):
 
 ```bash
 arks lease acquire --path crates/arks-core --holder agent-01 --ttl 300 --intent "refactor parser" --json
@@ -110,7 +110,7 @@ arks lease release --holder agent-01 --path crates/arks-core --json
 
 ## Clean-room verification summary
 
-All Kinetic Mode pillars pass Docker clean-room checks (`git version 2.39.5`) with zero `v1.x` regressions and `0/140` OSV.dev advisories:
+All **Arks Kinetic** pillars pass Docker clean-room checks (`git version 2.39.5`) with zero `v1.x` regressions and `0/140` OSV.dev advisories:
 
 | Verified area | Clean-room result | Receipt |
 |---------------|-------------------|---------|
@@ -120,7 +120,7 @@ All Kinetic Mode pillars pass Docker clean-room checks (`git version 2.39.5`) wi
 | **`K-Flow` UX, Revsets & isolation** | Secret quarantine `0` bypasses, `v1.x` CLI oracle `0` regressions, strict `git`/`gh` personality isolation | [UX receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129164000-v200-g43-kinetic-ux-and-personality/receipt.json) |
 | **Two-Tier Hybrid CLI & adaptive factory** | `65/65` help cases, `arks help --json` (`127` commands), unified `arks lease`, read-only opt-in safety, `6/6` governance suites PASS | [CLI UX receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130034205-v200-cli-ux-governance/receipt.json) |
 
-Dive deeper into each Kinetic subsystem:
+Dive deeper into each **Arks Kinetic** subsystem:
 - [Workspaces & monorepo scale](../kinetic-workspaces/) — 100-agent `arks workspace`, 100k-commit graph (`K-DAG`), `dirstate-v2`, optional `--features vfs`
 - [Stacks, `push --onto` & Kinetic UI](../kinetic-forge-ui/) — 32-agent zero-reject `push --onto`, Commit Fabric, Stacked PRs, embedded Zero-Node `arks ui`
 - [Agent swarms & headless API](../kinetic-swarm/) — 24-agent `arks sandbox`, SHA-256 attestations, `arks swarm integrate`, zero-checkout cloud API

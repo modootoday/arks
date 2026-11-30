@@ -135,4 +135,4 @@ Receipts, telemetry CSVs, and Markdown summaries are written to `verify/out/stre
 
 ## Next
 
-[Kinetic Mode](../kinetic/) [Performance](../performance/) [Operations & deploy](../operations/) [Completeness](../completion/)
+[Arks Kinetic](../kinetic/) [Performance](../performance/) [Operations & deploy](../operations/) [Completeness](../completion/)

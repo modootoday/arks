@@ -17,7 +17,7 @@
 
   var header = el("div", "arks-widget-header");
   header.appendChild(el("h3", "arks-widget-title", "Interactive CLI Personality Router"));
-  header.appendChild(el("span", "arks-widget-badge", "Single binary: arks · 185/185 Git + 22 Kinetic"));
+  header.appendChild(el("span", "arks-widget-badge", "Single binary: arks · 185/185 Core + 22 Kinetic"));
   mount.appendChild(header);
 
   var controls = el("div", "arks-widget-controls");
@@ -44,11 +44,11 @@
   cGroup.setAttribute("aria-label", "Command category");
   [
     ["all", "All"],
-    ["git", "Git"],
-    ["kinetic", "Kinetic (v2.0)"],
+    ["git", "Arks Core"],
+    ["kinetic", "Arks Kinetic"],
     ["storage", "Storage/LFS"],
-    ["forge", "Forge"],
-    ["ops", "Serve/Ops"],
+    ["forge", "Arks Hub"],
+    ["ops", "Arks Serve"],
     ["refuse", "Fail-closed"]
   ].forEach(function (pair) {
     var active = pair[0] === state.cat;

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 330" role="img" aria-labelledby="sw-title sw-desc">
-  <title id="sw-title">arks v2.0 Autonomous Multi-Agent Swarm Pipeline</title>
+  <title id="sw-title">Arks Kinetic Autonomous Multi-Agent Swarm Pipeline</title>
   <desc id="sw-desc">End-to-end flow from 12 local speculative sandboxes and 12 headless cloud API agents through SHA-256 verification attestations, algebraic swarm fan-in, atomic push --onto main, and one-command undo rollback.</desc>
   <style>
     :root {

@@ -14,11 +14,11 @@ sections:
 
 # Agent swarms & headless API
 
-Kinetic Mode gives multi-agent coding swarms safe, auditable Git primitives (`K-Agent`). LLM orchestration stays outside the core engine. See [arks agent](../agent/) for the optional review tool.
+Arks Kinetic gives multi-agent coding swarms safe, auditable Git primitives (`K-Agent`). LLM orchestration stays outside the core engine. See [arks agent](../agent/) for the optional review tool.
 
 ## Deterministic revision substrate vs agent frameworks
 
-![arks v2.0 Autonomous Multi-Agent Swarm Pipeline](../assets/diagrams/kinetic-swarm-pipeline.svg)
+![Arks Kinetic Autonomous Multi-Agent Swarm Pipeline](../assets/diagrams/kinetic-swarm-pipeline.svg)
 
 `arks` is **not** an LLM orchestrator or prompt framework. It gives any runner four atomic primitives on standard `.git` — available flat (`arks sandbox`, `arks swarm`, `arks workspace`, `arks lease`) or under `arks kinetic <cmd>`, with `arks help --json` for machine discovery:
 
@@ -116,4 +116,4 @@ Full 21-endpoint Kinetic REST table (including `patch`, `attest`, `stack`, `push
 
 ## Next
 
-[Kinetic Mode overview](../kinetic/) [Workspaces & monorepo scale](../kinetic-workspaces/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [REST API reference](../rest-api/)
+[Arks Kinetic overview](../kinetic/) [Workspaces & monorepo scale](../kinetic-workspaces/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [REST API reference](../rest-api/)

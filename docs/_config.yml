@@ -1,5 +1,5 @@
 title: arks
-description: arks for Git — Drop-in Git CLI, opt-in Kinetic Mode (v2.0), and single-binary self-hosted forge for multi-session contention.
+description: arks for Git — Arks Core drop-in Git CLI, opt-in Arks Kinetic dual-plane stacks, Arks Hub forge client, and Arks Serve single-binary forge.
 lang: en
 url: https://arks.build
 baseurl: ""
@@ -22,7 +22,7 @@ modootoday:
         description: Every documentation page concatenated in navigation order with chart data tables.
       - title: OpenAPI 3.1 specification (JSON)
         url: /assets/data/openapi.json
-        description: Machine-readable OpenAPI 3.1.0 schema for arks serve GitHub-compat, native, and Kinetic Mode REST endpoints.
+        description: Machine-readable OpenAPI 3.1.0 schema for Arks Serve GitHub-compat, native, and Arks Kinetic REST endpoints.
       - title: CLI command router catalog (JSON)
         url: /assets/data/cli-router.json
         description: Machine-readable arks CLI command and personality dispatch matrix.
@@ -33,7 +33,7 @@ modootoday:
         url: https://github.com/modootoday/arks/blob/v2.0/.spec/README.md
         description: Maintainer architecture specs, ADRs, and clean-room verification evidence index.
   languages: [en]
-  logo: /assets/icons/arks-icon.svg
+  logo: /assets/icons/arks-icon-128.png
   favicon: /favicon.svg
   og_image: /assets/icons/arks-icon-1024.png
   site_css: [/assets/css/site.css]

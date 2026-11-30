@@ -1,6 +1,6 @@
 ---
-title: arks daemon
-description: git-daemon symmetry peer — not the self-hosted forge story
+title: Arks Daemon
+description: git-daemon symmetry peer on the single arks binary — distinct from Arks Serve
 nav_order: 44
 sections:
   - what
@@ -9,18 +9,18 @@ sections:
   - {c: cta, name: next}
 ---
 
-# arks daemon
+# Arks Daemon (`arks daemon`)
 
-`arks daemon` is the **`git-daemon` peer** on the **same** published `arks` binary. It serves the native **`git://`** transport (default listen **9418** on loopback-friendly binds).
+**Arks Daemon** (`arks daemon`) is the **`git-daemon` peer** on the **same** published `arks` binary. It serves the native **`git://`** transport (default listen **9418** on loopback-friendly binds).
 
-It is **not** the product forge host. For HTTP/SSH/forge API hosting, use [`arks serve`](../self-host/).
+It is **not** the self-hosted forge. For HTTP/SSH/TLS/forge API hosting, use [**Arks Serve**](../self-host/).
 
 ## What it is
 
 - Single release: still just **`arks`** (internal library may exist; no separate `arks-daemon` product binary)
 - Flag and behavior symmetry vs stock `git-daemon` is a verified clean-room pillar (pillar 2)
 - Must not spawn `git` or `gh` on product paths
-- Typically weak or no auth / no SSL — prefer `arks serve` when auth matters
+- Typically weak or no auth / no SSL — prefer **Arks Serve** when auth matters
 
 ```bash
 arks daemon --help
@@ -34,12 +34,12 @@ non-option word starts the directory list). One deliberate difference: without
 `--listen`, `arks daemon` binds `127.0.0.1` instead of every interface; pass
 `--listen=0.0.0.0` to expose it like `git daemon` does.
 
-## Versus `arks serve`
+## Versus Arks Serve
 
-| | `arks daemon` | `arks serve` |
-|--|---------------|--------------|
+| | **Arks Daemon** (`arks daemon`) | **Arks Serve** (`arks serve`) |
+|--|---------------------------------|-------------------------------|
 | Peer | `git-daemon` | Self-hosted arks forge |
-| Transports | `git://` | HTTP (+ SSH + forge API modules) |
+| Transports | `git://` | HTTP (+ SSH + TLS + forge API modules) |
 | Auth story | Weak / usually none | HTTP Basic + ops/in-process TLS; SSH keys (clean-room verified where evidenced) |
 | Required for `git` alias? | No | No |
 
