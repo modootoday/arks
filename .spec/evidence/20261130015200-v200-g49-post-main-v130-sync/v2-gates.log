@@ -1,0 +1,219 @@
+   Compiling arks-oid v1.3.0 (/workspace/crates/arks-oid)
+   Compiling arks-hash v1.3.0 (/workspace/crates/arks-hash)
+   Compiling arks-object v1.3.0 (/workspace/crates/arks-object)
+   Compiling arks-refs v1.3.0 (/workspace/crates/arks-refs)
+   Compiling arks-pack v1.3.0 (/workspace/crates/arks-pack)
+   Compiling arks-store v1.3.0 (/workspace/crates/arks-store)
+   Compiling arks-repo v1.3.0 (/workspace/crates/arks-repo)
+   Compiling arks-index v1.3.0 (/workspace/crates/arks-index)
+   Compiling arks-kinetic v1.3.0 (/workspace/crates/arks-kinetic)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 13.89s
+     Running unittests src/lib.rs (/cargo-target/debug/deps/arks_kinetic-1ac14f7e5db7ec15)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/g41_dual_plane_fsck.rs (/cargo-target/debug/deps/g41_dual_plane_fsck-ff934ee63dc582fa)
+
+running 3 tests
+test change_uid_roundtrip_prefix_and_trailer_idempotency ... ok
+test clean_git_projection_and_push_conflict_fence_pass_git_fsck ... ok
+test g41_randomized_1000_interleaved_kinetic_and_git_ops_fsck_clean ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 32.76s
+
+     Running tests/g42_algebraic_mvcc_stress.rs (/cargo-target/debug/deps/g42_algebraic_mvcc_stress-f0adef33b87e0d8e)
+
+running 7 tests
+test algebraic_conflict_cancellation_and_revert_identity_256_seeds ... ok
+test deterministic_resolvers_merge_json_and_sorted_lines ... ok
+test adversarial_conflict_types_gc_survival_and_corrupt_json_fail_closed ... ok
+test g42_true_64_os_process_kjournal_storm_zero_loss ... ok
+test lazy_subtree_traversal_skips_unmodified_directories ... ok
+test g42_lock_free_64_worker_kjournal_crdt_convergence_undo_and_gc ... ok
+test resolve_and_propagate_clears_conflicts_across_4_commit_stack ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.15s
+
+     Running tests/g44_100agent_workspace_scale.rs (/cargo-target/debug/deps/g44_100agent_workspace_scale-b28d09ec8b7c7750)
+
+running 1 test
+test g44_100_concurrent_isolated_agent_workspaces_over_50k_file_repo ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.81s
+
+     Running tests/g45_monorepo_kdag_scale.rs (/cargo-target/debug/deps/g45_monorepo_kdag_scale-9554c3d06c4286c6)
+
+running 2 tests
+test g45_dirstate_v2_merkle_o_changed_incremental_scan ... ok
+test g45_100k_commit_kdag_o1_ancestry_and_segment_compression ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.83s
+
+   Compiling arks-revset v1.3.0 (/workspace/crates/arks-revset)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.69s
+     Running unittests src/lib.rs (/cargo-target/debug/deps/arks_revset-25e2fd9f96a7594c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/revset_and_fileset.rs (/cargo-target/debug/deps/revset_and_fileset-5ba848ebfc751dca)
+
+running 3 tests
+test fileset_globs_doublestar_and_boolean_ops ... ok
+test optimizer_simplifies_identities_and_reorders_cost ... ok
+test revset_evaluates_all_operators_and_predicates_end_to_end ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+   Compiling arks-hash v1.3.0 (/workspace/crates/arks-hash)
+   Compiling arks-object v1.3.0 (/workspace/crates/arks-object)
+   Compiling arks-index v1.3.0 (/workspace/crates/arks-index)
+   Compiling arks-pack v1.3.0 (/workspace/crates/arks-pack)
+   Compiling arks-store v1.3.0 (/workspace/crates/arks-store)
+   Compiling arks-repo v1.3.0 (/workspace/crates/arks-repo)
+   Compiling arks-kinetic v1.3.0 (/workspace/crates/arks-kinetic)
+   Compiling arks-vfs v1.3.0 (/workspace/crates/arks-vfs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 12.39s
+     Running unittests src/lib.rs (/cargo-target/debug/deps/arks_vfs-aee309faa56d640b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/vfs_projection_and_watcher.rs (/cargo-target/debug/deps/vfs_projection_and_watcher-b8e37e32e55b933a)
+
+running 2 tests
+test cow_clone_and_dirty_dir_watcher_feed_dirstate_v2 ... ok
+test virtual_tree_fs_lazy_projection_and_fuse_v7_frame_dispatch ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+   Compiling arks-lease v1.3.0 (/workspace/crates/arks-lease)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.55s
+     Running unittests src/lib.rs (/cargo-target/debug/deps/arks_lease-68fcec138ee0e314)
+
+running 11 tests
+test pipeline::tests::competing_git_lock_still_fails_under_lease ... ok
+test pipeline::tests::prep_parallel_and_batch_apply_distinct_shards ... ok
+test pipeline::tests::prep_parallel_and_batch_apply_hundreds ... ok
+test tests::cd1_resource_prefix_helpers ... ok
+test tests::dual_path_gitcompat_default_high_concurrency_opt_in ... ok
+test tests::l1_conflict_and_renew_same_holder ... ok
+test tests::l1_expire_due ... ok
+test tests::l1_grant_release_inspect_list ... ok
+test tests::l2_durable_roundtrip ... ok
+test tests::lease_held_still_honors_git_ref_lock ... ok
+test durable::tests::durable_lease_32_threads_concurrent_save_no_corruption_or_tmp_leak ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+
+     Running tests/g26_branch_pr_sim.rs (/cargo-target/debug/deps/g26_branch_pr_sim-8a62226a809c7eac)
+
+running 5 tests
+test g026_local_branch_pr_sim_c01_branch_scale_n2048 ... ok
+test g026_local_branch_pr_sim_c03_leased_concurrent_tip_workers_n32 ... ok
+test g026_local_branch_pr_sim_c04_contended_lease_fail_closed ... ok
+test g026_local_branch_pr_sim_c05_planted_lock_induce_compare ... ok
+test g026_local_branch_pr_sim_c02_synthetic_pr_refs_n2048 ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s
+
+     Running tests/g34_shared_index_contention.rs (/cargo-target/debug/deps/g34_shared_index_contention-d4813abe26e46aed)
+
+running 3 tests
+test g034_shared_index_contention_c02_second_holder_already_held ... ok
+test g034_shared_index_contention_c03_live_index_lock_refuses_write ... ok
+test g034_shared_index_contention_c01_two_writer_shared_index ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Compiling arks-protocol v1.3.0 (/workspace/crates/arks-protocol)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.25s
+     Running unittests src/lib.rs (/cargo-target/debug/deps/arks_protocol-6b8e62cd19671b1e)
+
+running 11 tests
+test capabilities::tests::empty_and_duplicate_tokens ... ok
+test kinetic_v1::tests::capability_negotiation_parses_all_and_partial_flags ... ok
+test kinetic_v1::tests::request_and_response_roundtrip_all_variants ... ok
+test pkt_line::tests::binary_roundtrip_is_8bit_clean ... ok
+test pkt_line::tests::common_doc_examples ... ok
+test pkt_line::tests::empty_data_0004_parse_only ... ok
+test capabilities::tests::advertise_parse_roundtrip_preserves_order_and_unknowns ... ok
+test pkt_line::tests::refuse_bad_lengths ... ok
+test pkt_line::tests::max_payload_encodes ... ok
+test pkt_line::tests::specials_are_length_fields_not_payloads ... ok
+test pkt_line::tests::text_helper_lf_rules ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/g5_offline.rs (/cargo-target/debug/deps/g5_offline-c331c54bca535119)
+
+running 4 tests
+test capability_parse_advertise_roundtrip ... ok
+test flush_data_delim_response_end_sequence ... ok
+test v2_style_capability_advertisement_with_delim_and_response_end ... ok
+test v1_style_advertisement_fragment ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Compiling arks-oid v1.3.0 (/workspace/crates/arks-oid)
+   Compiling arks-hash v1.3.0 (/workspace/crates/arks-hash)
+   Compiling arks-object v1.3.0 (/workspace/crates/arks-object)
+   Compiling arks-refs v1.3.0 (/workspace/crates/arks-refs)
+   Compiling arks-pack v1.3.0 (/workspace/crates/arks-pack)
+   Compiling arks-store v1.3.0 (/workspace/crates/arks-store)
+   Compiling arks-repo v1.3.0 (/workspace/crates/arks-repo)
+   Compiling arks-index v1.3.0 (/workspace/crates/arks-index)
+   Compiling arks-config v1.3.0 (/workspace/crates/arks-config)
+   Compiling arks-net v1.3.0 (/workspace/crates/arks-net)
+   Compiling arks-kinetic v1.3.0 (/workspace/crates/arks-kinetic)
+   Compiling arks-protocol v1.3.0 (/workspace/crates/arks-protocol)
+   Compiling arks-hub v1.3.0 (/workspace/crates/arks-hub)
+   Compiling arks-server v1.3.0 (/workspace/crates/arks-server)
+   Compiling arks-remote v1.3.0 (/workspace/crates/arks-remote)
+   Compiling arks-revset v1.3.0 (/workspace/crates/arks-revset)
+   Compiling arks-agent v1.3.0 (/workspace/crates/arks-agent)
+   Compiling arks-lease v1.3.0 (/workspace/crates/arks-lease)
+   Compiling arks v1.3.0 (/workspace/crates/arks)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 22s
+     Running tests/g43_kinetic_ux_and_personality.rs (/cargo-target/debug/deps/g43_kinetic_ux_and_personality-23ffe3ebaa6141f9)
+
+running 3 tests
+test g43_guarded_auto_snapshot_safety_gates_and_head_stabilization ... ok
+test g43_strict_personality_isolation_git_and_gh_unaffected ... ok
+test g43_full_kflow_journey_absorb_amend_split_fold_compose_undo_at_op_and_leases ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.16s
+
+     Running tests/g44_ws_cli.rs (/cargo-target/debug/deps/g44_ws_cli-ebda98f53aa59e53)
+
+running 1 test
+test g44_cli_ws_in_memory_cow_profile_and_clone_profile ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+     Running tests/g46_fabric_and_push_onto.rs (/cargo-target/debug/deps/g46_fabric_and_push_onto-eee3b51d89b7d5ab)
+
+running 2 tests
+test g46_commit_fabric_crash_recovery_protocol_v2_and_stacked_pr_live_sl ... ok
+test g46_32_concurrent_agents_push_onto_zero_rejects_and_conflict_fence ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.26s
+
+     Running tests/g47_stacked_pr_and_ui_security.rs (/cargo-target/debug/deps/g47_stacked_pr_and_ui_security-7454188d0f196555)
+
+running 1 test
+test g47_zero_node_graph_rebase_evolution_undo_dast_and_keepalive_soak ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.52s
+
+     Running tests/g48_autonomous_swarm_e2e.rs (/cargo-target/debug/deps/g48_autonomous_swarm_e2e-021c668ff7822776)
+
+running 1 test
+test g48_24agent_autonomous_swarm_sandbox_attest_and_headless_api_e2e ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.39s
+
