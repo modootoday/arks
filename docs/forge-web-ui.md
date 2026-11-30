@@ -7,6 +7,7 @@ sections:
   - multirepo
   - collaboration
   - agents
+  - verification
   - {c: cta, name: next}
 ---
 

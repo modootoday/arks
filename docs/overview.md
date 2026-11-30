@@ -3,6 +3,7 @@ title: Overview
 description: What arks is — Agent Revision Kinetic System for Git-compatible multi-session work
 nav_order: 10
 sections:
+  - architecture
   - motive
   - what
   - priorities

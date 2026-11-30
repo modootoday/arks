@@ -7,6 +7,7 @@ sections:
   - {c: tabs, name: first}
   - remotes
   - {c: steps, name: alias}
+  - self-host
   - {c: cta, name: next}
 ---
 
