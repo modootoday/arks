@@ -10,6 +10,7 @@ sections:
   - {c: chart, name: growth, type: bar, data: verified-growth}
   - partial
   - non-goals
+  - timings
   - verify
   - {c: cta, name: next}
 ---

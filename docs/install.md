@@ -4,7 +4,7 @@ description: Install the single arks binary via shell installer, crates.io, PyPI
 nav_order: 25
 interactive_widget: install-builder
 sections:
-  - matrix
+  - {name: matrix, visual: install-builder}
   - registries
   - source
   - ergonomics
@@ -16,8 +16,6 @@ sections:
 **arks** ships as a **single native binary** (`arks`) across 8 universal targets (`linux-x86_64` glibc & musl, `linux-arm64` glibc & musl, `macos-arm64`, `macos-x86_64`, `windows-x86_64`, `windows-arm64`). There are no separate `arks-daemon`, `arks-hub`, or `arks-agent` binaries to install, and end users never need Docker.
 
 ## Choose an installation method
-
-<div id="arks-install-builder" class="arks-widget"></div>
 
 | Method | Command | Best for |
 |--------|---------|----------|

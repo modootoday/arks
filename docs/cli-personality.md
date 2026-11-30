@@ -4,7 +4,7 @@ description: Single binary arks — git, gh, and arks personalities
 nav_order: 35
 interactive_widget: cli-explorer
 sections:
-  - what
+  - {name: what, visual: cli-explorer}
   - resolve
   - overlap
   - honesty
@@ -24,8 +24,6 @@ The published binary is **`arks` only**. Drop-in for stock tools is **personalit
 | **arks** (default) | Bare `arks` | **Git-first** merged surface: porcelain + flat forge leaves; unified overlap output/exit where designed |
 
 Resolution order (first wins): explicit `ARKS_PERSONALITY` → argv0 / shim basename → default `arks`.
-
-<div id="arks-cli-explorer" class="arks-widget" data-router-url="../assets/data/cli-router.json"></div>
 
 ## What each personality owns
 

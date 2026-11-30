@@ -5,11 +5,13 @@ nav_order: 42
 sections:
   - what
   - commands
+  - journey
   - bind
   - ports
   - auth
   - vs
   - honesty
+  - web-ui
   - {c: cta, name: next}
 ---
 

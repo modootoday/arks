@@ -3,6 +3,9 @@ title: Release channels
 description: Maintainer release-channel operations, OIDC environments, tag publish, and dry-run checks
 nav_order: 85
 sections:
+  - version
+  - precheck
+  - artifacts
   - model
   - dry-run
   - live
