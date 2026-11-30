@@ -113,6 +113,7 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))?;
     sync_git_refs_and_worktree(&mut repo, &restored_view, prev_wc.as_ref())?;
     colocated::record_colocated_head_in_view(&repo, &mut restored_view);
+    sync_unmanaged_refs_in_view(&repo, &mut restored_view)?;
     let op = kstore
         .journal()
         .commit_op(
@@ -189,6 +190,7 @@ pub fn cmd_redo(args: &[String]) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))?;
     sync_git_refs_and_worktree(&mut repo, &restored_view, prev_wc.as_ref())?;
     colocated::record_colocated_head_in_view(&repo, &mut restored_view);
+    sync_unmanaged_refs_in_view(&repo, &mut restored_view)?;
     let op = kstore
         .journal()
         .commit_op(
@@ -323,6 +325,7 @@ fn cmd_op_restore(args: &[String]) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))?;
     sync_git_refs_and_worktree(&mut repo, &restored_view, prev_wc.as_ref())?;
     colocated::record_colocated_head_in_view(&repo, &mut restored_view);
+    sync_unmanaged_refs_in_view(&repo, &mut restored_view)?;
     let op = kstore
         .journal()
         .commit_op(
@@ -402,6 +405,7 @@ fn cmd_op_revert(args: &[String]) -> CliResult<()> {
         arks_kinetic::RepoView::merge_three_way(&target_view, &cur_view, &parent_view);
     sync_git_refs_and_worktree(&mut repo, &reverted_view, prev_wc.as_ref())?;
     colocated::record_colocated_head_in_view(&repo, &mut reverted_view);
+    sync_unmanaged_refs_in_view(&repo, &mut reverted_view)?;
     let op = kstore
         .journal()
         .commit_op(
@@ -536,6 +540,30 @@ fn sync_git_refs_and_worktree(
     if let Some(oid) = mat_oid {
         materialize_commit_to_worktree(repo, &oid, prev_wc)?;
         colocated::sync_index_to_tree(repo, &oid)?;
+    }
+    Ok(())
+}
+
+/// Synchronize refs not rewritten by `sync_git_refs_and_worktree` (such as `refs/remotes/*`)
+/// with the live Git ref store so the next command's `reconcile_external_git` does not append
+/// a spurious reconcile op immediately after `undo`/`redo`/`op restore`/`op revert`.
+fn sync_unmanaged_refs_in_view(
+    repo: &arks_repo::Repository,
+    view: &mut arks_kinetic::RepoView,
+) -> CliResult<()> {
+    view.refs
+        .retain(|k, _| k.starts_with("refs/heads/") || k.starts_with("refs/tags/"));
+    for (name, oid) in repo.refs().list_refs("refs/")? {
+        if name.starts_with("refs/heads/")
+            || name.starts_with("refs/tags/")
+            || name.starts_with("refs/arks/")
+            || name.starts_with("refs/notes/arks/")
+            || name == "refs/stash"
+        {
+            continue;
+        }
+        view.refs
+            .insert(name, arks_kinetic::RefState::resolved(oid.to_hex()));
     }
     Ok(())
 }
