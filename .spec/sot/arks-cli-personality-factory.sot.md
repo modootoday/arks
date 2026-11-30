@@ -138,9 +138,10 @@ struct Registry { layers: Vec<Box<dyn CommandLayer>>; facades: … }
 |-------|------|
 | `GitPorcelainLayer` | Git porcelain / plumbing / credential / lease / lock / … |
 | `GhClientLayer` | Flat forge client leaves (`pr`, `issue`, `auth`, …) |
+| `KineticLayer` | Native `arks`-only `v2.0` Kinetic umbrella (`arks kinetic <subcmd>`), Tier 1 shortcuts (`sl`, `draft`, `next`, `prev`, `amend`, `absorb`, `split`, `fold`, `undo`, `redo`, `op`, `conflict`, `revset`, `stack`, `ui`, `workspace`/`ws`, `sandbox`, `swarm`), unified `lease`, and `arks` Git extension flags (`init --kinetic`, `push --onto`, `clone --profile`, `log --smart`/`-r`). Strictly inactive under `git` and `gh` personalities. |
 | `ServeLayer` | `serve` / transitional `serve-http` / nested `serve config` |
 | `DaemonLayer` | `daemon` (`git://` peer) |
-| `AgentLayer` | optional `agent …` |
+| `AgentLayer` | optional `agent …` (LLM review/chat bot; distinct from `sandbox`/`swarm`) |
 | `HubAliasLayer` | transitional `hub …` → flat / serve forge module |
 
 25. **Registration order (normative design):**
@@ -151,9 +152,20 @@ struct Registry { layers: Vec<Box<dyn CommandLayer>>; facades: … }
     5. Else exclusive leaf → owning layer only; ExitCodePolicy for current personality.
     6. Unknown leaf → fail-closed refuse (non-zero).
 
-26. **Registry marks** each top-level leaf as **`Overlap`** or **`Exclusive`** (git-only, forge-only, serve, daemon, agent, …). Collision ownership for overlap leaves is **Facade + rank**, not “rename the noun.”
+26. **Registry marks** each top-level leaf as **`Overlap`** or **`Exclusive`** (git-only, forge-only, kinetic-only, serve, daemon, agent, …). Collision ownership for overlap leaves is **Facade + rank**, not “rename the noun.”
 
 27. **Crate placement:** factory lives in outer CLI crate `arks`; layers call inward libs (`arks-*`, `arks-hub`, `arks-daemon`, `arks-agent`, …). Libs MUST NOT depend on the CLI bin ([[sot:root/crate-architecture]]).
+
+28. **Subcommand `--help` ownership & machine introspection (`arks help --json`):**
+    - Top-level `arks --help` MUST reflect the active personality: `arks` prints the 5-domain hybrid catalog (Classic Git, Kinetic Daily Flow, Multi-Agent & Workspaces, Kinetic Admin & Advanced, Forge / Server & Ops); `git` and `gh` personalities print peer-clean help without Kinetic leakage.
+    - Subcommand `--help` / `-h` MUST delegate to owning `KineticLayer` / `lease` / `serve` / `daemon` handlers whenever a handler defines detailed or nested subcommand help (e.g. `arks workspace spawn --help`), never overwriting them with generic `git-<cmd>(1)` fallback prose.
+    - `arks help --json` emits a machine-readable JSON catalog of commands, tiers, aliases, subcommands, personalities, and `--json` support for automated tooling and AI agents.
+
+29. **User-facing CLI vocabulary cleanliness ([[sot:root/public-surface]]):**
+    - End-user CLI `--help`, stdout, and stderr MUST use plain human/operator language — never internal Specfold tokens (`[[sot:...]]`, `[[adr:...]]`, milestone/gate IDs such as `M13 Cd-1`, `AGENT-003`, `FS6`, `FS7`, `B4 Docker receipt`, or stale `Partial; not Claimed` banners on verified commands).
+
+30. **Unified `lease` across personalities:**
+    - Under `arks` personality, `arks lease` unifies `v1.x` resource leases (`grant|inspect|expire`) and `v2.0` intent leases (`acquire|check|release|list`), and `arks kinetic lease` forwards transparently to it. Under `git` personality, `lease` retains `v1.x` durable resource semantics unchanged.
 
 ### Relationship diagram
 
