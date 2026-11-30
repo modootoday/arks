@@ -82,8 +82,13 @@ impl FileLockGuard {
                     drop(f);
                     return Ok(Self { lock_path });
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if is_lock_stale(&lock_path, stale_age) {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                        || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied) =>
+                {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                        && is_lock_stale(&lock_path, stale_age)
+                    {
                         if OpenOptions::new()
                             .write(true)
                             .create_new(true)

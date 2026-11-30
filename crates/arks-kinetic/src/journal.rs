@@ -1131,8 +1131,12 @@ impl GcLockGuard {
                         path: path.to_path_buf(),
                     });
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if is_file_stale(path) {
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AlreadyExists
+                        || (cfg!(windows)
+                            && err.kind() == std::io::ErrorKind::PermissionDenied) =>
+                {
+                    if err.kind() == std::io::ErrorKind::AlreadyExists && is_file_stale(path) {
                         let _ = fs::remove_file(path);
                         continue;
                     }

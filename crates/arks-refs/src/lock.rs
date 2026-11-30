@@ -70,7 +70,12 @@ impl RefLock {
                 file: Some(file),
                 committed: false,
             })),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                Ok(None)
+            }
             Err(e) => Err(RefsError::Io(e.to_string())),
         }
     }
@@ -96,7 +101,10 @@ impl RefLock {
                         committed: false,
                     });
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                        || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied) =>
+                {
                     let now = Instant::now();
                     if now >= deadline {
                         return Err(RefsError::LockFailed(format!(

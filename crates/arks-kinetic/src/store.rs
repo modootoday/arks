@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 pub const KEEP_REF_PREFIX: &str = "refs/arks/v2/keep/";
 
 const GC_PIN_AUTHOR_NAME: &str = "arks-gc-pin";
-const GC_PIN_AUTHOR_EMAIL: &str = "gc@arks.local";
+const GC_PIN_AUTHOR_EMAIL: &str = "gc@example.invalid";
 const GC_PIN_MESSAGE_PREFIX: &str = "arks-kinetic-gc-pin: tree ";
 
 /// Input options when writing a Kinetic commit onto the Dual-Plane repository.
@@ -1089,7 +1089,7 @@ mod tests {
         assert_eq!(commit.tree, tree_oid);
         assert!(commit.parents.is_empty());
         assert_eq!(commit.author.name, "arks-gc-pin");
-        assert_eq!(commit.author.email, "gc@arks.local");
+        assert_eq!(commit.author.email, "gc@example.invalid");
         assert_eq!(commit.author.timestamp, 0);
         assert_eq!(
             commit.message,
