@@ -17,7 +17,7 @@ sections:
 
 - **GitHub-compatible endpoints** (`/repos/{owner}/{repo}/*`) used by `arks pr`, `arks issue`, and `arks api`.
 - **Native ops endpoints** (`/api/v1/leases`, Git LFS, `/healthz`, and `/metrics`).
-- **21 Kinetic Mode endpoints** (`/api/v1/kinetic/*` or `/api/v1/repos/{owner}/{repo}/kinetic/*`) for atomic `push --onto`, Commit Fabric, Stacked PRs, Graph UI actions, and headless agent commits.
+- **21 Arks Kinetic endpoints** (`/api/v1/kinetic/*` or `/api/v1/repos/{owner}/{repo}/kinetic/*`) for atomic `push --onto`, Commit Fabric, Stacked PRs, Graph UI actions, and headless agent commits.
 
 Machine-readable schema: [OpenAPI 3.1 specification (`/assets/data/openapi.json`)](../assets/data/openapi.json).
 
@@ -60,7 +60,7 @@ arks api repos/acme/demo/issues --jq '.[].title'
 | `/healthz` | `GET` | Liveness / readiness probe |
 | `/metrics` | `GET` | Prometheus-format server metrics |
 
-## Kinetic Mode & Headless Agent API (`/api/v1/kinetic/*`)
+## Arks Kinetic & Headless Agent API (`/api/v1/kinetic/*`)
 
 These routes work in both single-repo mode (`/api/v1/kinetic/<subpath>`) and multi-repo mode (`/api/v1/repos/{owner}/{repo}/kinetic/<subpath>`). Every route hides private repos (`401`). Non-`GET` writes also check RBAC roles, browser CSRF tokens, and archived-repo locks (`403`).
 

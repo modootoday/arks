@@ -1,10 +1,10 @@
-# Kinetic Mode v2.0 Docker clean-room multi-agent concurrency receipts.
+# Arks Kinetic Docker clean-room multi-agent concurrency receipts.
 # Sources:
 # - .spec/evidence/20261129170000-v200-g44-100agent-workspace-scale/receipt.json (100 workspaces, 0 leaks)
 # - .spec/evidence/20261129162500-v200-g42-algebraic-mvcc-stress/receipt.json (64 OS processes, 0 lost ops)
 # - .spec/evidence/20261129172000-v200-g46-fabric-push-onto/receipt.json (32 agents push --onto, 0 rejects)
 # - .spec/evidence/20261129182000-v200-g48-autonomous-swarm-e2e/receipt.json (24 swarm agents, 0 rejects)
-label: Kinetic Mode clean-room concurrency suite
+label: Arks Kinetic clean-room concurrency suite
 labels:
   - Isolated agent workspaces (50k files)
   - Lock-free K-Journal MVCC storm (OS procs)

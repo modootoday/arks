@@ -1,6 +1,6 @@
 ---
 title: Migrating from Git, Jujutsu, or Sapling
-description: Command cheat-sheet, behavioral differences, and rollback-safe adoption recipes for teams moving to arks Kinetic Mode from Git, Jujutsu (jj), or Sapling (sl)
+description: Command cheat-sheet, behavioral differences, and rollback-safe adoption recipes for teams moving to Arks Kinetic from Git, Jujutsu (jj), or Sapling (sl)
 nav_order: 55
 sections:
   - commands
@@ -15,7 +15,7 @@ sections:
 
 ## Side-by-side command reference
 
-| Workflow | Stock Git | Jujutsu (`jj`) | Sapling (`sl`) | `arks` (Kinetic Mode) |
+| Workflow | Stock Git | Jujutsu (`jj`) | Sapling (`sl`) | `arks` (Arks Kinetic) |
 |----------|-----------|----------------|----------------|-----------------------|
 | Enable on existing repo | *(native)* | `jj git init --colocate` | `sl clone` | `arks kinetic enable` |
 | Compact stack graph | `git log --graph --oneline` | `jj log` | `sl` | `arks sl` (or `arks sl --live`) |
@@ -35,7 +35,7 @@ sections:
 | Parallel agent workspaces | `git worktree add` | `jj workspace add` | *(multiple clones)* | `arks workspace spawn <id> --in-memory\|--cow` (alias `arks ws`) |
 | Speculative agent sandboxes | *(manual)* | *(manual)* | *(manual)* | `arks sandbox fork` + `eval` + `arks swarm integrate` |
 | Unified resource/intent leases | *(none)* | *(none)* | *(none)* | `arks lease acquire\|grant\|check\|release\|list --json` |
-| Machine CLI catalog | *(none)* | *(none)* | *(none)* | `arks help --json` (`arks kinetic --help` for full v2.0 map) |
+| Machine CLI catalog | *(none)* | *(none)* | *(none)* | `arks help --json` (`arks kinetic --help` for full Arks Kinetic map) |
 
 ## Key behavioral differences
 
@@ -62,4 +62,4 @@ sections:
 
 ## Next
 
-[Kinetic Mode overview](../kinetic/) [Workspaces & monorepo scale](../kinetic-workspaces/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [Agent swarms & headless API](../kinetic-swarm/)
+[Arks Kinetic overview](../kinetic/) [Workspaces & monorepo scale](../kinetic-workspaces/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [Agent swarms & headless API](../kinetic-swarm/)

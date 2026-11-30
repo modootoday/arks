@@ -6,9 +6,9 @@
     - {title: Getting started, url: /getting-started/}
     - {title: Quickstart & migration, url: /quickstart-migration/}
     - {title: Workflows, url: /workflows/}
-- title: Kinetic Mode
+- title: Arks Kinetic
   items:
-    - {title: Kinetic Mode overview, url: /kinetic/}
+    - {title: Arks Kinetic overview, url: /kinetic/}
     - {title: Workspaces & monorepo scale, url: /kinetic-workspaces/}
     - {title: Stacks, push --onto & UI, url: /kinetic-forge-ui/}
     - {title: Agent swarms & headless API, url: /kinetic-swarm/}
@@ -19,10 +19,10 @@
     - {title: Alias git → arks, url: /alias-git-arks/}
     - {title: Reftable & native LFS, url: /storage-and-lfs/}
     - {title: History & maintenance, url: /history-and-maintenance/}
-    - {title: Self-host, url: /self-host/}
+    - {title: Arks Serve (self-host), url: /self-host/}
     - {title: Forge Web UI, url: /forge-web-ui/}
     - {title: Forge security & auth, url: /forge-security/}
-    - {title: Forge client, url: /arks-hub/}
+    - {title: Arks Hub (forge client), url: /arks-hub/}
     - {title: Actions & local CI, url: /actions-ci/}
     - {title: Agent, url: /agent/}
 - title: Reference
@@ -31,7 +31,7 @@
     - {title: REST API reference, url: /rest-api/}
     - {title: Operations & deploy, url: /operations/}
     - {title: Ports, url: /ports/}
-    - {title: Daemon, url: /daemon/}
+    - {title: Arks Daemon, url: /daemon/}
     - {title: Release channels, url: /release/}
     - {title: Forge scale, url: /forge-scale/}
 - title: Honesty

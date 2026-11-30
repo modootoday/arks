@@ -14,7 +14,7 @@ sections:
 
 # Workspaces & monorepo scale
 
-Full working-tree clones waste disk space and I/O when dozens of agents touch a 50,000-file repo at once. Kinetic Mode (`K-Scale`) gives each session an isolated workspace backed by **one shared `.git` object store**. Snapshot and graph costs scale with the files you actually edit.
+Full working-tree clones waste disk space and I/O when dozens of agents touch a 50,000-file repo at once. Arks Kinetic (`K-Scale`) gives each session an isolated workspace backed by **one shared `.git` object store**. Snapshot and graph costs scale with the files you actually edit.
 
 ## Four-tier workspace model
 
@@ -93,4 +93,4 @@ cargo build -p arks --release --features vfs
 
 ## Next
 
-[Kinetic Mode overview](../kinetic/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [Agent swarms & headless API](../kinetic-swarm/) [Performance](../performance/)
+[Arks Kinetic overview](../kinetic/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [Agent swarms & headless API](../kinetic-swarm/) [Performance](../performance/)

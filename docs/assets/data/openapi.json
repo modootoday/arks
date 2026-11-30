@@ -1,9 +1,9 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "arks serve REST & Kinetic Mode API",
+    "title": "Arks Serve REST & Arks Kinetic API",
     "version": "2.0.0",
-    "summary": "GitHub-compatible forge REST API, native ops/LFS/lease endpoints, and 21 Kinetic Mode & Headless Cloud Agent endpoints served by single-binary arks serve.",
+    "summary": "GitHub-compatible forge REST API, native ops/LFS/lease endpoints, and 21 Arks Kinetic & Headless Cloud Agent endpoints served by single-binary Arks Serve (`arks serve`).",
     "description": "Every /api/v1/kinetic/* endpoint is also mounted in multi-repo mode at /api/v1/repos/{owner}/{repo}/kinetic/*. All Kinetic routes enforce private-repository visibility (401) on reads, and write RBAC, CSRF (browser sessions), and archived-repository immutability (403) on mutations.",
     "license": {
       "name": "Apache-2.0 OR MIT",

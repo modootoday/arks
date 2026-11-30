@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 360" role="img" aria-labelledby="dp-title dp-desc">
-  <title id="dp-title">arks v2.0 Dual-Plane .git Storage Architecture</title>
+  <title id="dp-title">Arks Kinetic Dual-Plane .git Storage Architecture</title>
   <desc id="dp-desc">Comparison of the Standard Git Plane (.git/objects, refs, HEAD, index) and the isolated Kinetic Sidecar Plane (.git/arks/v2/) guaranteeing stock git fsck purity with zero conflict-tree pollution.</desc>
   <style>
     :root {

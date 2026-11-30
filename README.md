@@ -87,16 +87,16 @@ More onboarding steps and remote migration (`arks migrate --from-url`): [Quickst
 
 ## Architecture
 
-One binary (`arks`) serves three CLI personalities, shares standard filesystem `.git` repositories with stock Git, optionally enables **Kinetic Mode (`v2.0`)** on an isolated `.git/arks/v2/` sidecar plane, and hosts an independent self-hosted forge (`arks serve`, including Zero-Node `arks ui`) or `git://` daemon (`arks daemon`). Product paths **never** spawn `git` or `gh`.
+One binary (`arks`) groups five capabilities under the **arks** family: **Arks Core** (Git-symmetric CLI + scoped leases + shared-index on standard `.git`), **Arks Kinetic** (opt-in dual-plane stacks, undo, workspaces, and Zero-Node `arks ui` on `.git/arks/v2/`), **Arks Hub** (flat `gh`-parity forge client), **Arks Serve** (single-process self-hosted forge), and **Arks Daemon** (`git://` daemon parity). Product paths **never** spawn `git` or `gh`.
 
 ```mermaid
 flowchart LR
     U[Developer / Agent Swarm] --> B["Single binary: arks (20 default crates)"]
-    B -->|git personality| P1["Git-symmetric CLI<br/>add, commit, merge, rebase, clone..."]
-    B -->|gh personality| P2["Forge client<br/>pr, issue, auth, release, actions..."]
-    B -->|arks Kinetic Mode| P5["Kinetic workflows & agents<br/>sl, absorb, undo, ws, stack, ui, sandbox, swarm"]
-    B -->|arks serve| P3["Self-hosted forge<br/>HTTP + SSH + TLS + REST/Kinetic API + Web UI"]
-    B -->|arks daemon| P4["git:// protocol server<br/>git-daemon parity"]
+    B -->|Arks Core · git personality| P1["Arks Core<br/>add, commit, merge, rebase, leases..."]
+    B -->|Arks Hub · gh personality| P2["Arks Hub<br/>pr, issue, auth, release, actions..."]
+    B -->|Arks Kinetic · opt-in| P5["Arks Kinetic<br/>sl, absorb, undo, ws, stack, ui, sandbox, swarm"]
+    B -->|Arks Serve| P3["Arks Serve<br/>HTTP + SSH + TLS + REST/Kinetic API + Web UI"]
+    B -->|Arks Daemon| P4["Arks Daemon<br/>git:// protocol server (git-daemon parity)"]
     P1 --> G[("Standard .git on disk<br/>+ leases / ref-shard / shared-index")]
     P3 --> G
     P4 --> G
@@ -109,10 +109,10 @@ flowchart LR
 
 | Challenge | How arks responds |
 |-----------|-------------------|
-| Multi-agent / multi-session orchestration contends on one repository | Native Rust engine with product leases, batch-apply, worktree/ref-shard, shared-index N-way, plus Kinetic Mode 100-agent in-memory/CoW workspaces (`arks ws`) and server-side atomic `push --onto` |
-| Switching VCS tools breaks muscle memory and CI scripts | Git-symmetric CLI (`git` / `gh` / `arks` personalities) adoptable via alias or PATH shim, with opt-in Kinetic Mode (`arks kinetic enable`) keeping `git`/`gh` personalities 100% isolated |
-| Proprietary object stores or `.jjconflict-*` trees break existing Git tooling | Dual-plane architecture keeps standard filesystem `.git` 100% stock `git fsck --full --strict` pure while isolating Kinetic metadata under `.git/arks/v2/` |
-| Self-hosting requires stitching together separate services and Node.js runtimes | Single-process `arks serve` umbrella with Smart HTTP, SSH, TLS, REST/Kinetic APIs, and strict-CSP Zero-Node SSR Web UI + interactive `arks ui` graph |
+| Multi-agent / multi-session orchestration contends on one repository | **Arks Core** scoped leases, batch-apply, ref-shard, shared-index N-way, plus **Arks Kinetic** 100-agent in-memory/CoW workspaces (`arks ws`) and server-side atomic `push --onto` |
+| Switching VCS tools breaks muscle memory and CI scripts | Git-symmetric CLI (`git` / `gh` / `arks` personalities) adoptable via alias or PATH shim, with opt-in **Arks Kinetic** (`arks kinetic enable`) keeping `git`/`gh` personalities 100% isolated |
+| Proprietary object stores or `.jjconflict-*` trees break existing Git tooling | Dual-plane architecture keeps standard filesystem `.git` 100% stock `git fsck --full --strict` pure while isolating **Arks Kinetic** metadata under `.git/arks/v2/` |
+| Self-hosting requires stitching together separate services and Node.js runtimes | Single-process **Arks Serve** (`arks serve`) ships Smart HTTP, SSH, TLS, REST/Kinetic APIs, and strict-CSP Zero-Node SSR Web UI + interactive `arks ui` graph |
 
 **arks is not an agent framework.** It is the deterministic revision layer that multi-session and autonomous agent environments share. Optional `arks agent …` is an explicit LLM review extension on the same binary, separate from core revision primitives.
 
@@ -120,15 +120,15 @@ flowchart LR
 
 | Surface | Role | Clean-Room Verification Status |
 |---------|------|--------------------------------|
-| **Git CLI & Personalities** (`git` / `gh` / `arks`) | Native Git engine + argv/exit-code symmetry | **185/185 commands verified**; **1,852/1,852** Git 2.39.5 options; 1:1 stock-Git oracle PASS; **19/19** journeys faster; **22/24** `v1.3.0` scale workloads `≤1.00×` (`0.697×` geomean; [scale report](.spec/evidence/20261129201620-v1-2-0-scale-bench-final/report.md)). |
-| **Kinetic Mode (`v2.0`, opt-in)** | Dual-plane `.git` stacks, undo, workspaces, `push --onto`, `arks ui`, swarms | **10/10** Docker suites PASS (**0** `v1.x` regressions, **0/140** CVEs): dual-plane `fsck`, 64-proc journal (`K-Journal`), 100 workspaces, 100k graph (`K-DAG`), 32-agent `push --onto`, `arks ui`, 24-agent swarm ([receipt](.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json)). |
-| **Self-Host (`arks serve`)** | Single-process Git HTTP + SSH + TLS + Forge & Kinetic API | Smart HTTP, in-process SSH & TLS, zero-downtime `SIGHUP`/mtime reload, `RwLock` cache, `TCP_NODELAY`, `503` overload cap, 256-req Keep-Alive soak (`fd_delta=0`), gzip `413` cap ([receipt](.spec/evidence/20261129064500-v1-6-0-perf-round2/receipt.json)). |
+| **Arks Core** (`git` / `arks` personalities) | Native Git engine, scoped leases, shared-index & argv symmetry | **185/185 commands verified**; **1,852/1,852** Git 2.39.5 options; 1:1 stock-Git oracle PASS; **19/19** journeys faster; **22/24** `v1.3.0` scale workloads `≤1.00×` (`0.697×` geomean; [scale report](.spec/evidence/20261129201620-v1-2-0-scale-bench-final/report.md)). |
+| **Arks Kinetic** (opt-in) | Dual-plane `.git` stacks, undo, workspaces, `push --onto`, `arks ui`, swarms | **10/10** Docker suites PASS (**0** `v1.x` regressions, **0/140** CVEs): dual-plane `fsck`, 64-proc journal (`K-Journal`), 100 workspaces, 100k graph (`K-DAG`), 32-agent `push --onto`, `arks ui`, 24-agent swarm ([receipt](.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json)). |
+| **Arks Serve** (`arks serve`) | Single-process Git HTTP + SSH + TLS + Forge & Kinetic API | Smart HTTP, in-process SSH & TLS, zero-downtime `SIGHUP`/mtime reload, `RwLock` cache, `TCP_NODELAY`, `503` overload cap, 256-req Keep-Alive soak (`fd_delta=0`), gzip `413` cap ([receipt](.spec/evidence/20261129064500-v1-6-0-perf-round2/receipt.json)). |
 | **Embedded Forge & Kinetic Web UI** | Multi-repo SSR Web UI, `/graph`, `/stacks`, `/agents/topology`, RBAC, 2FA, LFS | **0/140** OSV CVEs (`dalek 3.0`), atomic `ForgeStoreTx`, `0` prod `.unwrap()`, PBKDF2/CSRF/RBAC, 2FA, Device Flow auth, private `401`, archived `403`, SSRF-guarded webhooks ([receipt](.spec/evidence/20261129175500-v200-g47-stacked-pr-and-ui-security/receipt.json)). |
-| **Daemon (`arks daemon`)** | `git://` peer (`git-daemon` symmetry) | **37/37 options verified** (+ 2 arks-only, **0** missing) vs stock `git 2.39.5` in Docker and Windows CI; byte-identical ustar archive and POSIX syslog. |
-| **Forge Client (`arks pr` / `issue` / `auth` …)** | Flat `gh`-peer client (never spawns `gh`) | **171/171 v1 commands verified** (**0** missing, **0** deferred) + 12-agent concurrent local-forge receipt; HTTPS remote verified; unsupported groups exit 2. |
+| **Arks Daemon** (`arks daemon`) | `git://` peer (`git-daemon` symmetry) | **37/37 options verified** (+ 2 arks-only, **0** missing) vs stock `git 2.39.5` in Docker and Windows CI; byte-identical ustar archive and POSIX syslog. |
+| **Arks Hub** (`arks pr` / `issue` / `auth` …) | Flat `gh`-peer forge client (never spawns `gh`) | **171/171 v1 commands verified** (**0** missing, **0** deferred) + 12-agent concurrent local-forge receipt; HTTPS remote verified; unsupported groups exit 2. |
 | **Optional Agent (`arks agent …`)** | Automated LLM review extension | Docker OpenAI-compatible fixture E2E verified; plain-HTTP smokes are diagnostics; HTTPS TLS client + live vendor smoke (host-advisory). |
 
-### Self-host quick start
+### Arks Serve quick start
 
 ```bash
 # HTTP git wire only (opt out of SSH and forge modules):
@@ -141,7 +141,7 @@ arks serve /path/to/repos
 arks ui
 ```
 
-Prefer normative ports **22 / 80 / 443 / 9418** in production; **2222 / 8080** are demo/alternate defaults. See [Self-host](docs/self-host.md) and [Ports](docs/ports.md).
+Prefer normative ports **22 / 80 / 443 / 9418** in production; **2222 / 8080** are demo/alternate defaults. See [Arks Serve](docs/self-host.md) and [Ports](docs/ports.md).
 
 ## Common Workflows
 
@@ -149,33 +149,33 @@ Prefer normative ports **22 / 80 / 443 / 9418** in production; **2222 / 8080** a
 |------|---------|
 | Verify / repair environment | `arks doctor`, `arks doctor --fix`, `arks shim install` |
 | Migrate a remote repository | `arks migrate --from-url <url>` |
-| Stage, commit, inspect | `arks add`, `arks commit -m "…"`, `arks status`, `arks log`, `arks diff` |
-| Branch, merge, replay | `arks switch`, `arks branch`, `arks merge`, `arks replay` |
-| Remotes & shallow/partial clone | `arks clone --depth 1`, `arks fetch`, `arks pull`, `arks push` |
+| Arks Core: stage, commit, inspect | `arks add`, `arks commit -m "…"`, `arks status`, `arks log`, `arks diff` |
+| Arks Core: branch, merge, replay | `arks switch`, `arks branch`, `arks merge`, `arks replay` |
+| Arks Core: remotes & partial clone | `arks clone --depth 1`, `arks fetch`, `arks pull`, `arks push` |
 | Sign & verify (SSH / OpenPGP / X.509) | `arks commit -S`, `arks tag -s`, `arks verify-commit`, `arks verify-tag` |
-| Forge client | `arks pr list`, `arks issue list`, `arks auth status` |
-| Kinetic Mode stacks & undo (`v2.0`) | `arks kinetic enable`, `arks sl --live`, `arks draft -m "…"`, `arks absorb`, `arks undo --preview`, `arks revset 'draft()'` |
-| Multi-agent workspaces & swarms (`v2.0`) | `arks ws spawn a1 --in-memory`, `arks push origin --onto main`, `arks stack submit --trunk main`, `arks sandbox fork --count 4 --in-memory`, `arks swarm integrate … --onto main`, `arks ui` |
+| Arks Hub (forge client) | `arks pr list`, `arks issue list`, `arks auth status` |
+| Arks Kinetic: stacks & undo | `arks kinetic enable`, `arks sl --live`, `arks draft -m "…"`, `arks absorb`, `arks undo --preview`, `arks revset 'draft()'` |
+| Arks Kinetic: workspaces & swarms | `arks ws spawn a1 --in-memory`, `arks push origin --onto main`, `arks stack submit --trunk main`, `arks sandbox fork --count 4 --in-memory`, `arks swarm integrate … --onto main`, `arks ui` |
 
-Full reference: [Workflows](docs/workflows.md), [Kinetic Mode](docs/kinetic.md), or run `arks --help`.
+Full reference: [Workflows](docs/workflows.md), [Arks Kinetic](docs/kinetic.md), or run `arks --help`.
 
 ## Performance & Resilience (Evidence, Not Slogans)
 
-Clean-room Docker runs compared stock Git **2.39.5** to release `arks` on a 19-journey contention suite. We also run cgroup-capped overload, 10k-monorepo, endurance soak, chaos stress (`--cpus=1.5`, `--memory=512m`), and `v2.0` Kinetic scale suites. Read these results as scoped receipts, not blanket speed marketing:
+Clean-room Docker runs compared stock Git **2.39.5** to release `arks` on a 19-journey contention suite. We also run cgroup-capped overload, 10k-monorepo, endurance soak, chaos stress (`--cpus=1.5`, `--memory=512m`), and Arks Kinetic scale suites. Read these results as scoped receipts, not blanket speed marketing:
 
 | Target | Result | Clean-Room / Stress Receipts |
 |--------|--------|------------------------------|
 | ≤0.8× median wall-clock across all 19 journeys | **19/19** | [Measurement `c1b0b24`](.spec/evidence/20261110003836-g19-remeasure-c1b0b24/) · [Baseline](.spec/evidence/20261109090000-m17-exit-g19-measured-19/) |
 | Aggressive ≤0.5× median wall-clock | **19/19** (sole Docker hardlink run) | [19/19 receipt](.spec/evidence/20261111032000-eng-hard-alias-hardlink-g19/) · [Archival 8/8](.spec/evidence/20261110142500-g19-remeasure-pf5-8of8/) |
 | Overload, 10k monorepo, soak & chaos (Docker cgroup) | **6/6 suites PASS · 0 findings** (100-agent **100%** / `71.0 c/s`, 340-client Forge `0` lost updates, `<64 MiB` RSS, `SIGKILL`/`ENOSPC`/`EMFILE`, 5m soak `0.0 kB` RSS growth) | [Final 6/6 receipt](.spec/evidence/20261129164822-v1-2-0-final-s1-s6-zero-findings/) · [Stress & resilience](docs/resilience.md) |
-| Kinetic Mode multi-agent scale (`v2.0`, Docker) | **100/100** agent workspaces on 50k files, **64-proc** journal (`0` lost ops), **32/32** first-attempt `push --onto`, **24/24** swarm attested, **100k** change graph | [Integrated receipt](.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/) · [Kinetic Mode](docs/kinetic.md) |
+| Arks Kinetic multi-agent scale (Docker) | **100/100** agent workspaces on 50k files, **64-proc** journal (`0` lost ops), **32/32** first-attempt `push --onto`, **24/24** swarm attested, **100k** change graph | [Integrated receipt](.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/) · [Arks Kinetic](docs/kinetic.md) |
 
 Charts and methodology: [Performance](docs/performance.md) and [Stress & resilience](docs/resilience.md). Prefer ratios over raw milliseconds across receipts. Host-only timings are advisory.
 
 ## Limits & Out-of-Scope Boundaries
 
 - **No desktop Tk GUI embeds or unrelated tools:** `gitk` / `git-gui` hand off externally (`arks ui` is a separate zero-Node browser UI); `scalar` and `arks host-env` are out of scope.
-- **Standard `.git` object store only:** CELIR was not adopted and is withdrawn from the Cargo workspace. Kinetic Mode stores metadata under `.git/arks/v2/` while keeping `.git/objects` 100% stock Git.
+- **Standard `.git` object store only:** CELIR was not adopted and is withdrawn from the Cargo workspace. Arks Kinetic stores metadata under `.git/arks/v2/` while keeping `.git/objects` 100% stock Git.
 - **Opt-in kernel VFS mount (`--features vfs`):** Container clean-room runners lack `/dev/fuse` (`dev_fuse_kernel_mount_available: false`); FUSE v7 framing and `VirtualTreeFs` projection are clean-room verified while kernel VFS mounts stay host-gated.
 - **Platform-specific forge extensions fail closed:** GitHub-proprietary CLI groups (`codespace`, `copilot`, `extension`) exit 2 rather than pretending to work.
 - **Honest boundaries:** Absolute SHA-1 collision immunity is impossible (collision detect-and-refuse is verified); multi-device cloud-sync over `.git` is unsupported; live third-party forge latency SLOs without secrets remain unmeasured (honest SKIP).
@@ -189,9 +189,9 @@ Interactive documentation site: **[https://arks.build/](https://arks.build/)**
 | Section | Pages |
 |---------|-------|
 | **Get Started** | [Overview](docs/overview.md) · [Install & setup](docs/install.md) · [Getting started](docs/getting-started.md) · [Quickstart & Migration](docs/quickstart-migration.md) · [Workflows](docs/workflows.md) |
-| **Kinetic Mode (`v2.0`)** | [Kinetic Mode overview](docs/kinetic.md) · [Workspaces & monorepo scale](docs/kinetic-workspaces.md) · [Stacks, `push --onto` & UI](docs/kinetic-forge-ui.md) · [Agent swarms & headless API](docs/kinetic-swarm.md) · [From Git / `jj` / Sapling](docs/migrating-from-jj-sapling.md) |
-| **Guides** | [Concurrent sessions](docs/concurrent-sessions.md) · [Alias `git` → `arks`](docs/alias-git-arks.md) · [Reftable & native LFS](docs/storage-and-lfs.md) · [History & maintenance](docs/history-and-maintenance.md) · [Self-host](docs/self-host.md) · [Forge Web UI](docs/forge-web-ui.md) · [Forge security & auth](docs/forge-security.md) · [Forge client](docs/arks-hub.md) · [Actions & local CI](docs/actions-ci.md) · [Agent](docs/agent.md) |
-| **Reference** | [CLI personality](docs/cli-personality.md) · [REST API reference](docs/rest-api.md) · [Operations & deploy](docs/operations.md) · [Ports](docs/ports.md) · [Daemon](docs/daemon.md) · [Release channels](docs/release.md) · [Forge scale](docs/forge-scale.md) |
+| **Arks Kinetic** | [Arks Kinetic overview](docs/kinetic.md) · [Workspaces & monorepo scale](docs/kinetic-workspaces.md) · [Stacks, `push --onto` & UI](docs/kinetic-forge-ui.md) · [Agent swarms & headless API](docs/kinetic-swarm.md) · [From Git / `jj` / Sapling](docs/migrating-from-jj-sapling.md) |
+| **Guides** | [Concurrent sessions](docs/concurrent-sessions.md) · [Alias `git` → `arks`](docs/alias-git-arks.md) · [Reftable & native LFS](docs/storage-and-lfs.md) · [History & maintenance](docs/history-and-maintenance.md) · [Arks Serve (self-host)](docs/self-host.md) · [Forge Web UI](docs/forge-web-ui.md) · [Forge security & auth](docs/forge-security.md) · [Arks Hub (forge client)](docs/arks-hub.md) · [Actions & local CI](docs/actions-ci.md) · [Agent](docs/agent.md) |
+| **Reference** | [CLI personality](docs/cli-personality.md) · [REST API reference](docs/rest-api.md) · [Operations & deploy](docs/operations.md) · [Ports](docs/ports.md) · [Arks Daemon](docs/daemon.md) · [Release channels](docs/release.md) · [Forge scale](docs/forge-scale.md) |
 | **Honesty & Benchmarks** | [Completeness](docs/completion.md) · [Git vs arks](docs/git-vs-arks.md) · [Performance](docs/performance.md) · [Stress & resilience](docs/resilience.md) · [Limits](docs/limits.md) |
 
 Maintainer specifications, clean-room matrices, and agent routing live under [`.spec/`](.spec/), [`verify/`](verify/), and [`AGENTS.md`](AGENTS.md).

@@ -77,13 +77,13 @@ Side-by-side comparison of stock **Git** and **arks**. Every **Verified** row is
 | Aggressive ≤0.5× median wall-clock | Oracle (2.39.5) | **19/19** in sole Docker hardlink run ([receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261111032000-eng-hard-alias-hardlink-g19)); archival partial/8-of-8 receipts retained | **Verified** (sole run) |
 | Large-scale 24-workload benchmark (`v1.3.0`, 10k monorepo & 1k packed history) | Oracle (2.43.0) | **22/24** `≤ 1.00×` (`0/24 > 1.20×`, **`0.697×`** geomean, `0.98×` pack size, `21.9 MiB` RSS) | **Verified** |
 | Multi-session leases, batch-apply, worktree/ref-shard, shared-index N-way | N/A | Clean-room verified concurrency modes on standard `.git` (**100/100** commits under 100-agent storm) | **Verified** |
-| **Kinetic Mode (`v2.0`, opt-in):** stable `ChangeUid`, non-blocking conflicts, full `K-Journal` undo, `arks sl`/`absorb`/Revsets | N/A | Dual-plane `.git/arks/v2/` keeps `.git` 100% `git fsck --full --strict` pure across 1,000 interleaved ops; 64-process MVCC `0` lost ops ([Kinetic Mode](../kinetic/)) | **Verified** (`v2.0`) |
-| **Kinetic scale & swarms (`v2.0`):** `arks ws` (Tier 1A/1B), `push --onto`, Stacked PRs, Zero-Node `arks ui`, `arks sandbox`/`swarm`, Headless API | N/A | **100/100** workspaces on 50k files, **100k** graph, **32/32** `push --onto`, `0` UI DAST findings, **24/24** swarm, **`0/140`** CVEs; `/dev/fuse` host-gated. | **Verified** (`v2.0`) |
+| **Arks Kinetic (opt-in):** stable `ChangeUid`, non-blocking conflicts, full `K-Journal` undo, `arks sl`/`absorb`/Revsets | N/A | Dual-plane `.git/arks/v2/` keeps `.git` 100% `git fsck --full --strict` pure across 1,000 interleaved ops; 64-process MVCC `0` lost ops ([Arks Kinetic](../kinetic/)) | **Verified** (`v2.0`) |
+| **Arks Kinetic scale & swarms:** `arks ws` (Tier 1A/1B), `push --onto`, Stacked PRs, Zero-Node `arks ui`, `arks sandbox`/`swarm`, Headless API | N/A | **100/100** workspaces on 50k files, **100k** graph, **32/32** `push --onto`, `0` UI DAST findings, **24/24** swarm, **`0/140`** CVEs; `/dev/fuse` host-gated. | **Verified** (`v2.0`) |
 | Live third-party forge latency SLO | N/A | Secrets-gated operator harness ready; unmeasured without secrets (honest SKIP) | **Owner policy** |
 
 ## Explicit non-goals and boundaries
 
-- **Object store stays `.git`:** CELIR was not adopted and is withdrawn from the Cargo workspace. Kinetic Mode isolates sidecar metadata under `.git/arks/v2/` while keeping `.git/objects` 100% stock Git.
+- **Object store stays `.git`:** CELIR was not adopted and is withdrawn from the Cargo workspace. Arks Kinetic isolates sidecar metadata under `.git/arks/v2/` while keeping `.git/objects` 100% stock Git.
 - **No cryptographic immunity claims:** SHA-1 collision detect-and-refuse is verified, but absolute cryptographic immunity for SHA-1 is mathematically impossible.
 - **No desktop Tk GUI embeds:** `gitk`, `git-gui`, and `citool` remain external tools (`arks ui` is a separate zero-Node browser UI).
 - **Opt-in kernel VFS mount (`--features vfs`):** `VirtualTreeFs` projection and FUSE v7 framing are clean-room verified; live kernel `/dev/fuse` mounting is host-gated and excluded from default static musl builds.
@@ -93,4 +93,4 @@ Side-by-side comparison of stock **Git** and **arks**. Every **Verified** row is
 
 ## Next
 
-[Kinetic Mode](../kinetic/) [From Git / jj / Sapling](../migrating-from-jj-sapling/) [Completeness](../completion/) [Limits](../limits/)
+[Arks Kinetic](../kinetic/) [From Git / jj / Sapling](../migrating-from-jj-sapling/) [Completeness](../completion/) [Limits](../limits/)

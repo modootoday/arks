@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 510" role="img" aria-labelledby="crate-rings-title crate-rings-desc">
-  <title id="crate-rings-title">arks Layered Rust Workspace Architecture (v2.0)</title>
-  <desc id="crate-rings-desc">Layered bottom-up Rust architecture across 20 default workspace crates (including Kinetic Mode and opt-in arks-vfs) sharing standard filesystem .git with zero git or gh subprocesses.</desc>
+  <title id="crate-rings-title">arks Single-Binary Layered Workspace Architecture</title>
+  <desc id="crate-rings-desc">Layered bottom-up Rust architecture across 20 default workspace crates (Arks Core, Arks Kinetic, Arks Hub, Arks Serve, and opt-in arks-vfs) sharing standard filesystem .git with zero git or gh subprocesses.</desc>
   <style>
     :root {
       --bg: #ffffff; --panel: #f6f8fa; --stroke: #d0d7de; --text: #1f2328; --muted: #59636e;
@@ -27,7 +27,7 @@
     .store { fill: var(--ok-bg); stroke: var(--ok); stroke-width: 1.5; rx: 8; }
   </style>
   <rect width="860" height="510" fill="var(--bg)" rx="10"/>
-  <text x="24" y="34" class="title">arks Single-Binary Layered Workspace (20 Default Crates · v2.0)</text>
+  <text x="24" y="34" class="title">arks Single-Binary Layered Workspace (20 Default Crates)</text>
   <text x="24" y="54" class="muted">Bottom-up acyclic Rust architecture — zero gix, zero CELIR, zero Node.js, zero stock git/gh subprocesses</text>
 
   <rect x="24" y="72" width="812" height="54" class="top"/>
@@ -35,11 +35,11 @@
   <text x="38" y="112" class="crate-sm">arks (personalities: git | gh | arks · 22 Kinetic verbs · serve · ui · daemon · agent · shim / doctor)</text>
 
   <rect x="24" y="138" width="222" height="54" class="box"/>
-  <text x="36" y="158" class="ring-label">RING 6 — SELF-HOST &amp; UI</text>
+  <text x="36" y="158" class="ring-label">RING 6 — ARKS SERVE &amp; UI</text>
   <text x="36" y="177" class="crate-sm">arks-server (HTTP/SSH/TLS/UI)</text>
 
   <rect x="258" y="138" width="194" height="54" class="box"/>
-  <text x="270" y="158" class="ring-label">RING 6 — FORGE CLIENT</text>
+  <text x="270" y="158" class="ring-label">RING 6 — ARKS HUB</text>
   <text x="270" y="177" class="crate-sm">arks-hub (171 v1 + stacks)</text>
 
   <rect x="464" y="138" width="180" height="54" class="kbox"/>
@@ -55,19 +55,19 @@
   <text x="38" y="244" class="crate-sm">arks-remote · arks-pack (idx v2 / DeltaIndex) · arks-protocol (arks-kinetic-v1)</text>
 
   <rect x="482" y="204" width="354" height="54" class="kbox"/>
-  <text x="496" y="224" class="k-label">RING 5 — KINETIC QUERY ENGINE (v2.0)</text>
+  <text x="496" y="224" class="k-label">RING 5 — ARKS KINETIC QUERY ENGINE</text>
   <text x="496" y="244" class="crate-sm">arks-revset (Revset/Fileset AST + optimizer)</text>
 
   <rect x="24" y="270" width="396" height="54" class="box"/>
-  <text x="38" y="290" class="ring-label">RING 4 — REPOSITORY &amp; CONCURRENCY</text>
-  <text x="38" y="310" class="crate-sm">arks-repo · arks-lease (v1 leases + v2 intent leases)</text>
+  <text x="38" y="290" class="ring-label">RING 4 — ARKS CORE REPO &amp; LEASES</text>
+  <text x="38" y="310" class="crate-sm">arks-repo · arks-lease (scoped leases + intent leases)</text>
 
   <rect x="432" y="270" width="404" height="54" class="kbox"/>
-  <text x="446" y="290" class="k-label">RINGS 4–5 — KINETIC ENGINE CORE (v2.0)</text>
+  <text x="446" y="290" class="k-label">RINGS 4–5 — ARKS KINETIC ENGINE</text>
   <text x="446" y="310" class="crate-sm">arks-kinetic (K-Store · K-Merge · K-Journal · K-DAG · mem_ws)</text>
 
   <rect x="24" y="336" width="812" height="52" class="box"/>
-  <text x="38" y="356" class="ring-label">RINGS 1–3 — CORE GIT STORAGE &amp; FORMATS</text>
+  <text x="38" y="356" class="ring-label">RINGS 1–3 — ARKS CORE STORAGE &amp; FORMATS</text>
   <text x="38" y="376" class="crate-sm">arks-store · arks-refs (files + Reftable v1/v2) · arks-index (TREE + shared-index) · arks-object · arks-oid</text>
 
   <rect x="24" y="400" width="398" height="52" class="box"/>
@@ -78,5 +78,5 @@
   <text x="448" y="420" class="ring-label">DUAL-PLANE INTERCHANGE BOUNDARY</text>
   <text x="448" y="439" class="crate-sm">Standard .git (100% git fsck pure) + .git/arks/v2/ sidecar</text>
 
-  <text x="24" y="484" class="muted">Note: CELIR is withdrawn and excluded from Cargo.toml. Non-default arks-hostfs stays trimmed. Purple boxes denote opt-in v2.0 Kinetic crates.</text>
+  <text x="24" y="484" class="muted">Note: CELIR is withdrawn and excluded from Cargo.toml. Non-default arks-hostfs stays trimmed. Purple boxes denote opt-in Arks Kinetic crates.</text>
 </svg>

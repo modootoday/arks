@@ -7,15 +7,15 @@ columns:
       - {title: Getting started, url: /getting-started/}
       - {title: Quickstart & migration, url: /quickstart-migration/}
       - {title: Workflows, url: /workflows/}
-      - {title: Kinetic Mode overview, url: /kinetic/}
-      - {title: Kinetic workspaces & scale, url: /kinetic-workspaces/}
+      - {title: Arks Kinetic overview, url: /kinetic/}
+      - {title: Workspaces & monorepo scale, url: /kinetic-workspaces/}
       - {title: Stacks, push --onto & UI, url: /kinetic-forge-ui/}
       - {title: Agent swarms & headless API, url: /kinetic-swarm/}
       - {title: From Git / jj / Sapling, url: /migrating-from-jj-sapling/}
       - {title: Concurrent sessions, url: /concurrent-sessions/}
       - {title: Reftable & native LFS, url: /storage-and-lfs/}
       - {title: History & maintenance, url: /history-and-maintenance/}
-      - {title: Self-host, url: /self-host/}
+      - {title: Arks Serve (self-host), url: /self-host/}
       - {title: Forge Web UI, url: /forge-web-ui/}
       - {title: Forge security & auth, url: /forge-security/}
       - {title: Actions & local CI, url: /actions-ci/}
@@ -23,11 +23,11 @@ columns:
     items:
       - {title: CLI personality, url: /cli-personality/}
       - {title: Alias git → arks, url: /alias-git-arks/}
-      - {title: Forge client, url: /arks-hub/}
+      - {title: Arks Hub (forge client), url: /arks-hub/}
       - {title: REST API reference, url: /rest-api/}
       - {title: Operations & deploy, url: /operations/}
       - {title: Ports, url: /ports/}
-      - {title: Daemon, url: /daemon/}
+      - {title: Arks Daemon, url: /daemon/}
       - {title: Agent, url: /agent/}
       - {title: Completeness, url: /completion/}
       - {title: Git vs arks, url: /git-vs-arks/}

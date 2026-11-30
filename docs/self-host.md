@@ -1,6 +1,6 @@
 ---
-title: Self-host with arks
-description: Run a self-hosted arks forge with only arks — git remotes plus forge API in one serve process
+title: Arks Serve (self-host)
+description: Run a self-hosted forge with Arks Serve — git remotes plus forge API and Zero-Node UI in one arks process
 nav_order: 42
 sections:
   - what
@@ -15,11 +15,11 @@ sections:
   - {c: cta, name: next}
 ---
 
-# Self-host with arks
+# Arks Serve (self-host)
 
-You can host an **independent arks forge** with the **same** `arks` CLI — git remotes **and** a forge API for PRs/issues — no separate server product, and no need to run `git` or `gh` underneath.
+With **Arks Serve**, you host an **independent arks forge** from the **same** `arks` binary — git remotes, a forge API for PRs/issues, and a Zero-Node Web UI — with no separate server product and no `git` or `gh` subprocesses underneath.
 
-This is the **arks product self-host** story: localhost, intranet (LAN), and optionally the internet (WAN). Stock `git-daemon` flag parity is related but **not** the same story. Forge **client** ops are **flat** on the same binary (`arks pr`, `arks issue`, … — like `gh` without a second CLI).
+This is the **arks self-hosting** story for localhost, intranet (LAN), and optionally the internet (WAN). **Arks Daemon** (`git-daemon` flag parity) is related but separate. **Arks Hub** client ops are **flat** on the same binary (`arks pr`, `arks issue`, … — like `gh` without a second CLI).
 
 ## What arks does
 
