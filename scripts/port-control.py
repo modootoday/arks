@@ -513,7 +513,7 @@ def cmd_auto_port(args: argparse.Namespace) -> int:
         return 0
 
     merge_oid = pr["mergeCommit"]["oid"]
-    run_cmd(["git", "fetch", "origin", base_branch])
+    run_cmd(["git", "fetch", "origin", f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}"])
     run_cmd(["git", "fetch", "origin", merge_oid], check=False)
     commits = extract_topic_commits(merge_oid)
     print(
@@ -557,7 +557,7 @@ def cmd_auto_port(args: argparse.Namespace) -> int:
             summary_rows.append(f"| `{target_branch}` | Existing PR | {url} |")
             continue
 
-        run_cmd(["git", "fetch", "origin", target_branch])
+        run_cmd(["git", "fetch", "origin", f"+refs/heads/{target_branch}:refs/remotes/origin/{target_branch}"])
         base_tip = run_cmd(["git", "rev-parse", "--short", f"origin/{target_branch}"]).stdout.strip()
         run_cmd(["git", "checkout", "-B", port_branch, f"origin/{target_branch}"])
 

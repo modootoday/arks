@@ -88,11 +88,25 @@ def load_release_lines_config(
 ) -> tuple[list[str], int, int]:
     """Return (active_branches, max_per_base, max_total) from .github/release-lines.json."""
     path = manifest_path or pathlib.Path(".github/release-lines.json")
-    if not path.is_file():
+    raw_text: str | None = None
+    if path.is_file():
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except OSError:
+            raw_text = None
+    elif manifest_path is None:
+        proc = subprocess.run(
+            ["git", "show", "origin/main:.github/release-lines.json"],
+            text=True,
+            capture_output=True,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            raw_text = proc.stdout
+    if not raw_text:
         return ["main"], DEFAULT_MAX_OPEN_AGENT_PRS_PER_BASE, DEFAULT_MAX_OPEN_AGENT_PRS_TOTAL
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(raw_text)
+    except json.JSONDecodeError:
         return ["main"], DEFAULT_MAX_OPEN_AGENT_PRS_PER_BASE, DEFAULT_MAX_OPEN_AGENT_PRS_TOTAL
 
     branches = [
@@ -218,7 +232,10 @@ def cmd_sweep(args: argparse.Namespace) -> int:
 
     if not args.no_fetch:
         for branch in active_branches:
-            run(["git", "fetch", "origin", branch], check=False)
+            run(
+                ["git", "fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
+                check=False,
+            )
 
     remote_branches = list_remote_branches(repo)
 
@@ -472,7 +489,7 @@ def cmd_gate(args: argparse.Namespace) -> int:
         if not diff_tree:
             errors.append(f"{short}: empty commit is forbidden (H3)")
 
-    changed = run(["git", "diff", "--name-only", rev_range]).splitlines()
+    changed = run(["git", "diff", "--name-only", f"{base}...HEAD"]).splitlines()
     for fpath in changed:
         for prefix in DENY_EDIT_PREFIXES:
             if fpath.startswith(prefix):
