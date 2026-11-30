@@ -857,10 +857,9 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as B64;
-    use crypto_box::SecretKey;
-    use crypto_box::aead::OsRng;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
+    use x25519_dalek::{PublicKey, StaticSecret};
 
     fn make_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -909,8 +908,8 @@ mod tests {
 
     #[test]
     fn actions_rest_fixture_workflow_run_cache_variable_and_sealed_secret() {
-        let sk = SecretKey::generate(&mut OsRng);
-        let pk_b64 = B64.encode(sk.public_key().as_bytes());
+        let sk = StaticSecret::random();
+        let pk_b64 = B64.encode(PublicKey::from(&sk).as_bytes());
         let received_secret: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let received_srv = Arc::clone(&received_secret);
 
@@ -945,7 +944,10 @@ mod tests {
                         let v: Value = serde_json::from_slice(&req.body).unwrap();
                         assert_eq!(v["key_id"], "k1");
                         let raw = B64.decode(v["encrypted_value"].as_str().unwrap()).unwrap();
-                        let plain = String::from_utf8(sk.unseal(&raw).unwrap()).unwrap();
+                        let plain = String::from_utf8(
+                            crate::sealed_box::unseal_raw(&sk, &raw).unwrap(),
+                        )
+                        .unwrap();
                         *received_srv.lock().unwrap() = Some(plain);
                         (201, String::new())
                     }
