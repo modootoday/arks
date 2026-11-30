@@ -3,6 +3,7 @@
 *       @modootoday
 
 # Specfold / agent governance
+.github/        @modootoday
 .spec/          @modootoday
 .agents/        @modootoday
 AGENTS.md       @modootoday

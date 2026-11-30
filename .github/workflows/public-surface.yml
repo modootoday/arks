@@ -7,7 +7,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
   push:
-    branches: [main]
+    branches: [main, "v*", "release/*"]
 
 permissions:
   contents: read
