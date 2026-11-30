@@ -923,6 +923,21 @@ fn serve_wave4_prs_inline_review_releases_webhooks_and_branch_rules() {
     // 3. HMAC-SHA256 signed Webhook delivery to a real loopback receiver.
     let hook_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let hook_addr = hook_listener.local_addr().unwrap();
+    let (st_wh, _, _) = http_post(
+        addr,
+        "/settings/webhooks",
+        &format!("url=http%3A%2F%2F{hook_addr}%2Fhook&secret=topsecret&events=push%2Cping"),
+    );
+    assert_eq!(st_wh, 303);
+    // Default SSRF policy (SEC-04) blocks loopback webhook delivery until explicitly opted in.
+    let (st_blocked_ping, _, _) = http_post(addr, "/settings/webhooks/1/test", "");
+    assert_eq!(st_blocked_ping, 303);
+    let (_, _, wh_blocked_body) = http_get(addr, "/settings/webhooks");
+    assert!(
+        wh_blocked_body.contains("403"),
+        "loopback webhook ping must be blocked with 403 by default: {wh_blocked_body}"
+    );
+    let _loopback_guard = arks_server::web_ui::allow_loopback_webhooks_for_repo(&git_dir);
     let hook_thread = std::thread::spawn(move || {
         let (mut s, _) = hook_listener.accept().unwrap();
         let mut buf = [0u8; 2048];
@@ -930,12 +945,6 @@ fn serve_wave4_prs_inline_review_releases_webhooks_and_branch_rules() {
         let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         String::from_utf8_lossy(&buf[..n]).into_owned()
     });
-    let (st_wh, _, _) = http_post(
-        addr,
-        "/settings/webhooks",
-        &format!("url=http%3A%2F%2F{hook_addr}%2Fhook&secret=topsecret&events=push%2Cping"),
-    );
-    assert_eq!(st_wh, 303);
     let (st_ping, _, _) = http_post(addr, "/settings/webhooks/1/test", "");
     assert_eq!(st_ping, 303);
     let received_req = hook_thread.join().unwrap();
@@ -1647,8 +1656,16 @@ fn serve_v050_wave1_p0_security_hardening() {
     );
     assert_eq!(st_ok_repo, 303);
 
-    // Multi-repo POST /logout clears session; POST /login re-authenticates!
-    let (st_out, hdr_out, _) = http_post_headers(m_addr, "/logout", "", &[("Cookie", &reg_cookie)]);
+    // Multi-repo POST /logout without _csrf is rejected (403, SEC-10); with _csrf clears session!
+    let (st_out_no_csrf, _, _) =
+        http_post_headers(m_addr, "/logout", "", &[("Cookie", &reg_cookie)]);
+    assert_eq!(st_out_no_csrf, 403);
+    let (st_out, hdr_out, _) = http_post_headers(
+        m_addr,
+        "/logout",
+        &format!("_csrf={root_csrf}"),
+        &[("Cookie", &reg_cookie)],
+    );
     assert_eq!(st_out, 303);
     assert!(hdr_out.contains("Max-Age=0"));
 
@@ -1756,6 +1773,7 @@ fn serve_v050_wave2_p0_webhooks_unified_repos_api_and_async_actions() {
     assert!(body_web.contains("Unified CLI Issue"));
 
     // 2. Real HTTP webhook delivery to a live TCP receiver (verifies X-Arks-Signature-256 + honest 200)
+    let _loopback_guard = arks_server::web_ui::allow_loopback_webhooks_for_repo(&git_dir);
     let wh_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let wh_addr = wh_listener.local_addr().unwrap();
     let wh_rx = std::thread::spawn(move || {
