@@ -29,8 +29,8 @@
   border-radius: 999px;
   font-size: 0.75rem;
   font-weight: 600;
-  background: rgba(9, 105, 218, 0.12);
-  color: #0969da;
+  background: rgba(5, 80, 174, 0.10);
+  color: #0550ae;
 }
 
 .arks-widget-controls {
@@ -258,8 +258,8 @@ html[data-theme="dark"] .arks-copy-btn {
   background: #161b22;
 }
 html[data-theme="dark"] .arks-widget-badge {
-  background: rgba(88, 166, 255, 0.16);
-  color: #58a6ff;
+  background: rgba(88, 166, 255, 0.15);
+  color: #79c0ff;
 }
 html[data-theme="dark"] .arks-btn.is-active {
   background: #1f6feb;
@@ -292,8 +292,8 @@ html[data-theme="dark"] .arks-status-refuse { color: #f85149; }
     background: #161b22;
   }
   html:not([data-theme="light"]) .arks-widget-badge {
-    background: rgba(88, 166, 255, 0.16);
-    color: #58a6ff;
+    background: rgba(88, 166, 255, 0.15);
+    color: #79c0ff;
   }
   html:not([data-theme="light"]) .arks-btn.is-active {
     background: #1f6feb;
