@@ -554,7 +554,7 @@ class TestInvokeAntigravityAgent(unittest.TestCase):
         self.assertEqual(env_cfg["sources"][0]["source"], "https://github.com/modootoday/arks")
         self.assertEqual(env_cfg["sources"][0]["target"], "/workspace/arks")
 
-        by_domain = {r["domain"]: r for r in env_cfg["network"]}
+        by_domain = {r["domain"]: r for r in env_cfg["network"]["allowlist"]}
         self.assertEqual(by_domain["api.github.com"]["transform"]["Authorization"], f"Bearer {fake_pat}")
         expected_basic = agent_invoker.encode_git_basic_token(fake_pat)
         self.assertEqual(by_domain["github.com"]["transform"]["Authorization"], f"Basic {expected_basic}")
