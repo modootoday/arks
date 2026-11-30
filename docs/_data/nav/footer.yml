@@ -6,9 +6,12 @@ columns:
       - {title: Install & setup, url: /install/}
       - {title: Getting started, url: /getting-started/}
       - {title: Quickstart & migration, url: /quickstart-migration/}
-      - {title: Kinetic Mode (v2.0), url: /kinetic/}
-      - {title: From Git / jj / Sapling, url: /migrating-from-jj-sapling/}
       - {title: Workflows, url: /workflows/}
+      - {title: Kinetic Mode overview, url: /kinetic/}
+      - {title: Kinetic workspaces & scale, url: /kinetic-workspaces/}
+      - {title: Stacks, push --onto & UI, url: /kinetic-forge-ui/}
+      - {title: Agent swarms & headless API, url: /kinetic-swarm/}
+      - {title: From Git / jj / Sapling, url: /migrating-from-jj-sapling/}
       - {title: Concurrent sessions, url: /concurrent-sessions/}
       - {title: Reftable & native LFS, url: /storage-and-lfs/}
       - {title: History & maintenance, url: /history-and-maintenance/}
