@@ -62,11 +62,11 @@ pub fn render_edit_file(
            <strong>Edit {}</strong> <span class=\"badge\">{}</span></div>\
          </div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Web File Editor</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/edit/{}/{}\" style=\"display:flex;flex-direction:column;gap:10px\">\
-           <textarea class=\"input mono\" name=\"content\" rows=\"18\" style=\"font-family:monospace\">{}</textarea>\
-           <div style=\"display:flex;gap:8px;flex-wrap:wrap\">\
-             <input class=\"input\" type=\"text\" name=\"message\" placeholder=\"Commit message (default: Update file)\" style=\"flex:2\" />\
-             <input class=\"input\" type=\"text\" name=\"author\" placeholder=\"Author (default: operator)\" style=\"flex:1\" />\
+         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/edit/{}/{}\">\
+           <textarea class=\"input mono\" name=\"content\" rows=\"18\">{}</textarea>\
+           <div class=\"u-flex u-gap-2 u-wrap\">\
+             <input class=\"input u-grow-2\" type=\"text\" name=\"message\" placeholder=\"Commit message (default: Update file)\" />\
+             <input class=\"input u-grow\" type=\"text\" name=\"author\" placeholder=\"Author (default: operator)\" />\
              <button class=\"btn btn-primary\" type=\"submit\">Commit changes</button>\
            </div>\
          </form></div>",
@@ -95,12 +95,12 @@ pub fn render_new_file(_repo: &Repository, ctx: &RepoContext, rev: &str) -> Http
            <strong>New File on {}</strong></div>\
          </div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Create File</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/new/{}\" style=\"display:flex;flex-direction:column;gap:10px\">\
+         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/new/{}\">\
            <input class=\"input mono\" type=\"text\" name=\"path\" placeholder=\"Relative path (e.g. docs/notes.md)\" required />\
            <textarea class=\"input mono\" name=\"content\" rows=\"16\" placeholder=\"File contents...\"></textarea>\
-           <div style=\"display:flex;gap:8px;flex-wrap:wrap\">\
-             <input class=\"input\" type=\"text\" name=\"message\" placeholder=\"Commit message\" style=\"flex:2\" />\
-             <input class=\"input\" type=\"text\" name=\"author\" placeholder=\"Author (default: operator)\" style=\"flex:1\" />\
+           <div class=\"u-flex u-gap-2 u-wrap\">\
+             <input class=\"input u-grow-2\" type=\"text\" name=\"message\" placeholder=\"Commit message\" />\
+             <input class=\"input u-grow\" type=\"text\" name=\"author\" placeholder=\"Author (default: operator)\" />\
              <button class=\"btn btn-primary\" type=\"submit\">Create &amp; Commit</button>\
            </div>\
          </form></div>",
@@ -400,7 +400,7 @@ pub fn render_notifications(repo: &Repository, ctx: &RepoContext, query: &str) -
         "<div class=\"toolbar\">\
            <div class=\"toolbar-group\"><strong>Notifications &amp; Mentions</strong>\
            <span class=\"badge badge-green\">{}</span></div>\
-           <form method=\"get\" action=\"/notifications\" style=\"display:flex;gap:6px\">\
+           <form method=\"get\" action=\"/notifications\" class=\"u-flex u-gap-1\">\
              <input class=\"input\" type=\"text\" name=\"user\" value=\"{u_val}\" placeholder=\"Filter @user...\" />\
              <button class=\"btn\" type=\"submit\">Filter</button>\
            </form></div>\

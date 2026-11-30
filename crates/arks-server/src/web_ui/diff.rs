@@ -201,7 +201,7 @@ fn render_diff_section(diffs: &[FileDiff]) -> String {
         "<div class=\"toolbar\"><div class=\"toolbar-group\">\
          <strong>{} changed file(s)</strong>\
          <span class=\"badge badge-green\">+{}</span>\
-         <span class=\"badge\" style=\"color:var(--red)\">-{}</span></div>\
+         <span class=\"badge u-text-red\">-{}</span></div>\
          <div class=\"btn-group\">\
            <button type=\"button\" class=\"btn active\" data-diff-mode=\"line-by-line\">Unified</button>\
            <button type=\"button\" class=\"btn\" data-diff-mode=\"side-by-side\">Split</button>\
@@ -336,13 +336,13 @@ pub fn render_commit(repo: &Repository, ctx: &RepoContext, oid_str: &str) -> Htt
     let body = format!(
         "<div class=\"card\"><div class=\"card-header\">\
          <div><strong>{}</strong> {}</div>\
-         <div style=\"display:flex;gap:8px;align-items:center\">\
+         <div class=\"u-flex u-gap-2 u-items-center\">\
            <span class=\"mono muted\">{}</span>\
            <a class=\"btn\" href=\"/commit/{}.patch\">.patch</a>\
          </div></div>\
          <div class=\"card-body\">\
            <div class=\"muted\">Author: <strong>{}</strong> &lt;{}&gt; · {}</div>\
-           <pre style=\"margin:12px 0 0;white-space:pre-wrap\">{}</pre>\
+           <pre class=\"u-mt-3 u-pre-wrap\">{}</pre>\
          </div></div>\n{}",
         html_escape(subject),
         sig_badge,
