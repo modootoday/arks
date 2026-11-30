@@ -1,5 +1,5 @@
 title: arks
-description: arks for Git — Agent Revision Kinetic System; Git-compatible revision CLI and single-binary self-hosted forge for multi-session contention.
+description: arks for Git — Arks Core drop-in Git CLI, Arks Hub forge client, Arks Serve single-binary forge, and Arks Daemon for multi-session contention.
 lang: en
 url: https://arks.build
 baseurl: ""
@@ -30,7 +30,7 @@ modootoday:
         url: https://github.com/modootoday/arks/blob/main/.spec/README.md
         description: Maintainer architecture specs, ADRs, and clean-room verification evidence index.
   languages: [en]
-  logo: /assets/icons/arks-icon.svg
+  logo: /assets/icons/arks-icon-128.png
   favicon: /favicon.svg
   og_image: /assets/icons/arks-icon-1024.png
   site_css: [/assets/css/site.css]
