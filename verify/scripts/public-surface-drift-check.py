@@ -337,6 +337,27 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
                 if len(vis) > 260:
                     warnings.append(f"Oversized table cell ({len(vis)} visible chars > 260) in {rel_md}:{lineno}")
 
+    # 17. Reject retired versioned v2.0 layout paths and unreleased kinetic.* config keys on public surface
+    retired_layout_patterns = (
+        (r"\.git/arks/v2(?:/|\b)", "Retired versioned sidecar path '.git/arks/v2' (use '.git/arks/kinetic/')"),
+        (r"refs/arks/v2/", "Retired versioned keep-ref 'refs/arks/v2/' (use 'refs/arks/keep/')"),
+        (r"\bkmeta/", "Retired sidecar directory 'kmeta/' (use 'meta/')"),
+        (r"\bintent_v2\.json\b", "Retired lease filename 'intent_v2.json' (use 'intent.json')"),
+        (r"\bkinetic\.(?:commit\.change-id-trailer|hooks|snapshot\.|journal\.retain|fabric\.enabled)\b",
+         "Retired unreleased 'kinetic.*' config key (use canonical 'arks.*' namespace)"),
+    )
+    public_scan_paths = [ROOT / "README.md"]
+    for ext in ("*.md", "*.svg", "*.js", "*.html", "*.json"):
+        public_scan_paths.extend(sorted(DOCS.rglob(ext)))
+    for scan_path in public_scan_paths:
+        if not scan_path.exists():
+            continue
+        rel_p = scan_path.relative_to(ROOT).as_posix()
+        body = read_text(scan_path)
+        for pat, msg in retired_layout_patterns:
+            if re.search(pat, body):
+                errors.append(f"{msg} found in {rel_p}")
+
     return errors, warnings, stats
 
 
