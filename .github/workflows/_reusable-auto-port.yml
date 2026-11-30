@@ -28,6 +28,11 @@ on:
         required: false
         type: boolean
         default: false
+      auto_merge:
+        description: "Enable native auto-merge on clean port PRs when ARKS_PORT_BOT_TOKEN is provisioned"
+        required: false
+        type: boolean
+        default: true
     secrets:
       ARKS_PORT_BOT_TOKEN:
         required: false
@@ -57,6 +62,7 @@ jobs:
           PR_NUMBER: ${{ inputs.pr_number }}
           TARGETS: ${{ inputs.targets }}
           DRY_RUN: ${{ inputs.dry_run }}
+          AUTO_MERGE: ${{ inputs.auto_merge }}
         run: |
           set -euo pipefail
           ARGS=(auto-port --pr-number "$PR_NUMBER")
@@ -65,5 +71,8 @@ jobs:
           fi
           if [ "$DRY_RUN" = "true" ]; then
             ARGS+=(--dry-run)
+          fi
+          if [ "$AUTO_MERGE" = "false" ]; then
+            ARGS+=(--no-auto-merge)
           fi
           python3 -I scripts/port-control.py "${ARGS[@]}"

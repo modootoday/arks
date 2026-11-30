@@ -3,7 +3,7 @@ id: sot:root/multi-line-maintenance-and-session-topology
 title: Centralized multi-line maintenance control plane and 4-session agy topology
 status: active
 created: 2026-11-30T11:35:00Z
-updated: 2026-11-30T11:35:00Z
+updated: 2026-11-30T14:05:00Z
 tags: [governance, maintenance, multi-branch, security, cve, backport, agy, parallelism, sessions]
 verify: manual
 rel:
@@ -25,15 +25,20 @@ rel:
     - .github/workflows/auto-port.yml
     - .github/workflows/branch-parity-audit.yml
     - .github/workflows/upstream-radar.yml
+    - .github/workflows/daily-sec-patrol.yml
+    - .github/workflows/dependabot-auto-merge.yml
     - scripts/port-control.py
     - scripts/branch-parity-audit.py
+    - scripts/daily-sec-patrol.py
+    - scripts/invoke-antigravity-agent.py
     - verify/scripts/test_multi_line_governance.py
+    - .agents/skills/sec-autonomous-triage/SKILL.md
     - SECURITY.md
 ---
 
 # Centralized multi-line maintenance control plane and 4-session `agy` topology
 
-Version **0.1.0**. Normative specification for coordinating concurrent release lines
+Version **0.2.0**. Normative specification for coordinating concurrent release lines
 (`main`, `v1.0`, `v2.0`, and future `v*` lines) and multi-session `agy` operations in
 `modootoday/arks` without manual 3-way PR duplication, missed CVE backports, or false
 cross-branch lock collisions.
@@ -139,10 +144,13 @@ labels (or on manual `workflow_dispatch` with `pr_number` + `target_branches`),
    `auto-port` + `port/none` (preventing recursive porting), containing `Ports #<pr>`,
    `Port-Waiver: Automated port of #<pr>`, and a compliant `Parallel Lease` (`Lane: L-security`).
    - Honesty invariant: default `GITHUB_TOKEN` PR creation does not trigger `on: pull_request`
-     workflows in GitHub Actions. The workflow supports an optional `ARKS_PORT_BOT_TOKEN` secret
-     when provisioned, and otherwise annotates the PR body explicitly so a maintainer or `S-sec`
-     session triggers CI via close/reopen or branch update before merge. It MUST NEVER bypass
-     branch protection or merge directly.
+     workflows in GitHub Actions. When the dedicated repository-scoped `ARKS_PORT_BOT_TOKEN`
+     secret is provisioned, `auto-port` triggers all required CI workflows automatically and
+     enables GitHub native auto-merge (`gh pr merge --auto --merge`) so clean ports merge
+     automatically once all 7 required status checks pass. Without `ARKS_PORT_BOT_TOKEN`, the
+     workflow falls back to `GITHUB_TOKEN` and annotates the PR body explicitly so a maintainer
+     or `S-sec` session triggers CI before merge. It MUST NEVER bypass branch protection or
+     force-merge directly.
 5. **On merge conflict:** aborts the cherry-pick cleanly and opens (or updates) a GitHub issue
    labeled `port-conflict` + `needs-human` listing the source PR, target branch, failing commit
    SHA, and exact conflicting file paths so `S-sec` picks it up at Step 0 Sweep.
@@ -157,10 +165,15 @@ labels (or on manual `workflow_dispatch` with `pr_number` + `target_branches`),
    - Aggregates all line results into one central Job Summary table. If any active line reports
      OSV `cve_count > 0`, the workflow fails closed and opens/updates a single central
      `security-tracking` GitHub issue with per-branch remediation checkboxes.
-2. **Multi-Branch Dependabot (`.github/dependabot.yml`):**
+2. **Multi-Branch Dependabot & Auto-Merge (`.github/dependabot.yml`, `.github/workflows/dependabot-auto-merge.yml`):**
    - Declares explicit `target-branch` schedules on `main` for `main`, `v1.0`, and `v2.0`
      (`cargo` and `github-actions`). `v1.0` prioritizes security/patch stability; `v2.0` tracks
      minor+patch updates.
+   - `.github/workflows/dependabot-auto-merge.yml` listens on `pull_request_target` strictly for
+     `dependabot[bot]` PRs (zero checkout of untrusted PR code), verifies via
+     `dependabot/fetch-metadata` that the update is `semver-patch` (all lines) or `semver-minor`
+     (non-frozen lines only; never `semver-major`), and enables GitHub native `--auto --merge`
+     so Dependabot updates merge only after all required checks pass.
 3. **Cross-Branch Patch & CVE Parity Audit (`.github/workflows/branch-parity-audit.yml`):**
    - Daily schedule + `workflow_dispatch` running `scripts/branch-parity-audit.py`.
    - Audits recently merged `fix`/`security`/`revert` PRs across all active lines against
@@ -171,7 +184,51 @@ labels (or on manual `workflow_dispatch` with `pr_number` + `target_branches`),
      per-base lane/hot-file locks and multi-line PR caps, and surfaces open `port-conflict` and
      `security-tracking` issues before new work starts.
 
-## 5. Future `v2.0` GA Promotion Runbook
+## 5. Autonomous Daily `S-sec` Patrol & Trust-Gated Remediation
+
+To detect and remediate CVEs, port conflicts, persistent post-merge CI regressions, and
+owner-approved bugs without keeping an interactive local IDE open, `main` hosts a two-layer
+autonomous patrol pipeline (`.github/workflows/daily-sec-patrol.yml`):
+
+1. **Layer 1 — Deterministic Patrol (`scripts/daily-sec-patrol.py`, daily `07:00 UTC` / `16:00 KST`, `issues: [labeled]`, `workflow_dispatch`):**
+   - Scans `Cargo.lock` across every active `cve_scan: true` line against `api.osv.dev` and
+     creates/updates/closes the central `security-tracking` tracker.
+   - Checks the latest post-merge `ci` workflow run on every active branch (`main`, `v1.0`,
+     `v2.0`). Transient first-attempt failures (`attempt == 1`) are retried once via
+     `gh run rerun --failed`; persistent failures (`attempt >= 2`) open/update a `ci-regression`
+     tracker (auto-closed once the branch returns green).
+   - Evaluates open `security-tracking`, `port-conflict`, `ci-regression`, and `agy-approved`
+     issues through a strict **trust gate**:
+     - Internal tracker issues (`security-tracking`, `port-conflict`, `ci-regression`) MUST be
+       authored by GitHub Actions or a repository maintainer/owner (`admin`/`maintain`/`write`).
+     - `agy-approved` issues MUST have the `agy-approved` label applied by a repository
+       maintainer/owner (verified via GitHub issue events and collaborator permission APIs).
+     - Untrusted external issues are NEVER passed to the write-privileged remediation agent
+       (prompt-injection defense).
+   - Deduplicates issues that already have an open PR referencing `Fixes #<n>` / `Closes #<n>` /
+     `Resolves #<n>` and enforces the multi-line open agent PR cap before setting `needs_agent`.
+   - **Zero-cost idle guarantee:** When `needs_agent == false` (all lines clean, zero actionable
+     trusted items), Layer 2 is skipped completely (`0` Gemini API calls).
+2. **Layer 2 — Conditional Antigravity Managed Agent (`scripts/invoke-antigravity-agent.py`):**
+   - Runs ONLY when Layer 1 sets `needs_agent == true` (or a maintainer explicitly sets
+     `force_agent: true` on `workflow_dispatch`) and both `GEMINI_API_KEY` and
+     `ARKS_PORT_BOT_TOKEN` secrets are present.
+   - Invokes Google Gemini Interactions API (`POST /v1beta/interactions`) with
+     `agent: "antigravity-preview-09-2026"`, `background: true`, and an isolated remote Linux
+     sandbox (`environment.type: "remote"`).
+   - **Zero-secret-in-sandbox guarantee:** Passes `ARKS_PORT_BOT_TOKEN` strictly via Egress Proxy
+     `network[].transform` headers (`Bearer` for `api.github.com`, `Basic` `x-access-token` for
+     `github.com`) alongside a minimal domain allowlist (`api.github.com`, `github.com`,
+     `raw.githubusercontent.com`, `objects.githubusercontent.com`, `api.osv.dev`, `crates.io`,
+     `index.crates.io`, `static.crates.io`, `static.rust-lang.org`, `sh.rustup.rs`). The raw
+     PAT NEVER enters sandbox environment variables or files and is redacted from all logs.
+   - Follows `.agents/skills/sec-autonomous-triage/SKILL.md`: works strictly on task-scoped
+     `agy/fix/*` branches, runs `agy-governance-check.py gate`, opens compliant PRs with `port/*`
+     labels, enables native auto-merge, and deletes the ephemeral sandbox environment on finish.
+   - Preserves A2 boundaries: `ARKS_PORT_BOT_TOKEN` is scoped exclusively to `modootoday/arks`
+     without `workflows` scope and cannot bypass protected-branch required checks.
+
+## 6. Future `v2.0` GA Promotion Runbook
 
 When `v2.0.0` completes clean-room certification and ships GA (Level A2 owner action):
 
@@ -181,15 +238,17 @@ When `v2.0.0` completes clean-room certification and ships GA (Level A2 owner ac
    `.github/dependabot.yml`, reducing active maintained lines to two (`main` + `v1.0`).
 4. Update `SECURITY.md` supported-version table in the same governance wave.
 
-## 6. Verification
+## 7. Verification
 
 1. Unit test suite `python3 -m unittest verify/scripts/test_multi_line_governance.py -v` passes
    (covering manifest loading, matrix output, port-policy label/waiver enforcement, per-base
-   lane/hot-file lock scoping, multi-line PR caps, and cross-branch parity matching).
+   lane/hot-file lock scoping, multi-line PR caps, cross-branch parity matching, daily patrol
+   trust-gating/deduplication/idle-skip, and Antigravity invoker payload & secret redaction).
 2. `python3 -I scripts/port-control.py matrix` emits valid JSON for all active lines in
    `.github/release-lines.json`.
 3. `python3 -I verify/scripts/agy-governance-check.py sweep --no-fetch` and `gate` pass cleanly.
 4. `python3 -I verify/scripts/public-surface-drift-check.py --strict` passes with `0` errors and
    `0` warnings.
-5. Live `workflow_dispatch` runs of `upstream-radar.yml` and `branch-parity-audit.yml` on `main`
-   verify multi-branch coverage across `main`, `v1.0`, and `v2.0`.
+5. Live `workflow_dispatch` runs of `upstream-radar.yml`, `branch-parity-audit.yml`, and
+   `daily-sec-patrol.yml` on `main` verify multi-branch coverage across `main`, `v1.0`, and
+   `v2.0`.

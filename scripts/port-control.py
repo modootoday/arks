@@ -611,13 +611,20 @@ def cmd_auto_port(args: argparse.Namespace) -> int:
             short_title = short_title[:49].rstrip() + "..."
         pr_title = f"fix(port): [{target_branch}] port #{args.pr_number} ({short_title})"
 
+        auto_merge_enabled = has_custom_token and not getattr(args, "no_auto_merge", False)
         ci_note = (
-            "Opened with dedicated port token; CI workflows trigger automatically."
-            if has_custom_token
+            "Opened with dedicated port token; CI workflows trigger automatically and "
+            "native auto-merge is enabled once all required checks pass."
+            if auto_merge_enabled
             else (
-                "Opened with default `GITHUB_TOKEN`: GitHub Actions does not auto-trigger "
-                "`on: pull_request` workflows on token-created PRs. Close and reopen this PR "
-                "(or trigger a branch update from `S-sec`) so required CI checks run before merge."
+                "Opened with dedicated port token; CI workflows trigger automatically "
+                "(auto-merge disabled by workflow input)."
+                if has_custom_token
+                else (
+                    "Opened with default `GITHUB_TOKEN`: GitHub Actions does not auto-trigger "
+                    "`on: pull_request` workflows on token-created PRs. Close and reopen this PR "
+                    "(or trigger a branch update from `S-sec`) so required CI checks run before merge."
+                )
             )
         )
         pr_body = (
@@ -671,7 +678,22 @@ def cmd_auto_port(args: argparse.Namespace) -> int:
             ]
         ).stdout.strip()
         print(f"Opened port PR: {pr_url}")
-        summary_rows.append(f"| `{target_branch}` | Opened PR | {pr_url} |")
+        outcome_label = "Opened PR"
+        if auto_merge_enabled:
+            merge_proc = run_cmd(
+                ["gh", "pr", "merge", pr_url, *repo_flags, "--auto", "--merge"],
+                check=False,
+            )
+            if merge_proc.returncode == 0:
+                print(f"Enabled native auto-merge on {pr_url}")
+                outcome_label = "Opened PR (auto-merge)"
+            else:
+                print(
+                    f"Warning: could not enable auto-merge on {pr_url}: "
+                    f"{(merge_proc.stderr or merge_proc.stdout).strip()}",
+                    file=sys.stderr,
+                )
+        summary_rows.append(f"| `{target_branch}` | {outcome_label} | {pr_url} |")
 
     summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_file and summary_rows:
@@ -861,6 +883,7 @@ def main() -> int:
     p_port.add_argument("--pr-number", type=int, required=True)
     p_port.add_argument("--targets", default=None, help="Comma-separated target branch overrides")
     p_port.add_argument("--dry-run", action="store_true")
+    p_port.add_argument("--no-auto-merge", action="store_true")
     p_port.add_argument("--fail-on-conflict", action="store_true")
     p_port.set_defaults(func=cmd_auto_port)
 

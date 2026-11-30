@@ -1,0 +1,51 @@
+# Automated safe merge-enablement for Dependabot patch and minor updates.
+#
+# Uses pull_request_target strictly for dependabot[bot] with ZERO checkout of
+# untrusted PR code. Never bypasses branch protection: enables native GitHub
+# auto-merge so all 7 required checks must pass before merge. Major version
+# bumps and minor bumps on feature-frozen v1.0 are never auto-merged.
+#
+# Cite: .spec/sot/multi-line-maintenance-and-session-topology.sot.md
+
+name: dependabot-auto-merge
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  auto-merge:
+    name: Enable auto-merge for safe Dependabot PRs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    if: >-
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.draft == false
+    steps:
+      - name: Fetch Dependabot update metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Enable native auto-merge for patch updates (all lines) and minor updates (non-frozen lines)
+        if: >-
+          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+          (
+            steps.metadata.outputs.update-type == 'version-update:semver-minor' &&
+            github.event.pull_request.base.ref != 'v1.0'
+          )
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.ARKS_PORT_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          echo "Enabling native auto-merge for Dependabot ${UPDATE_TYPE} PR targeting ${BASE_REF}: ${PR_URL}"
+          gh pr merge --auto --merge "$PR_URL"

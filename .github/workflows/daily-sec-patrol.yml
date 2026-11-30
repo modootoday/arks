@@ -1,0 +1,169 @@
+# Daily Autonomous S-sec Multi-Line Patrol & Trust-Gated Remediation.
+#
+# Layer 1 (deterministic, zero Gemini API cost):
+#   - Scans Cargo.lock against api.osv.dev across every active line in
+#     .github/release-lines.json and manages the central security-tracking issue.
+#   - Inspects latest post-merge `ci` runs on every active branch, retries
+#     transient first-attempt failures once, and tracks persistent failures via
+#     `ci-regression` issues.
+#   - Applies strict collaborator-permission trust-gating to `security-tracking`,
+#     `port-conflict`, `ci-regression`, and `agy-approved` issues.
+#
+# Layer 2 (conditional, skipped when idle):
+#   - Invokes Google Gemini Interactions API (`antigravity-preview-09-2026`)
+#     ONLY when verified actionable work exists (or a maintainer forces a
+#     read-only smoke test) and GEMINI_API_KEY + ARKS_PORT_BOT_TOKEN are set.
+#   - Injects ARKS_PORT_BOT_TOKEN exclusively via Egress Proxy headers (never
+#     inside sandbox env/files). Never bypasses protected-branch checks.
+#
+# Cite: .spec/sot/multi-line-maintenance-and-session-topology.sot.md (§5)
+
+name: Daily S-sec Patrol
+
+on:
+  schedule:
+    # Daily 07:00 UTC (16:00 KST)
+    - cron: "0 7 * * *"
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      invoke_agent:
+        description: "Invoke Antigravity Managed Agent (Layer 2) if verified actionable items exist"
+        type: boolean
+        default: true
+      force_agent:
+        description: "Force a read-only smoke test invocation of Layer 2 even when 0 issues exist"
+        type: boolean
+        default: false
+      issue_number:
+        description: "Optional specific trusted issue number to inspect"
+        type: string
+        default: ""
+      model:
+        description: "Gemini model for Layer 2 Antigravity Managed Agent"
+        type: choice
+        default: "gemini-4-neon"
+        options:
+          - gemini-4-neon
+          - gemini-4-argon
+          - gemini-4-hydrogen
+      dry_run:
+        description: "Dry-run patrol and redact Layer 2 payload without modifying issues or calling Gemini API"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-sec-patrol
+  cancel-in-progress: false
+
+jobs:
+  patrol:
+    name: Layer 1 — Multi-line patrol & trust-gated queue
+    if: github.event_name != 'issues' || github.event.label.name == 'agy-approved'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+      actions: write
+      pull-requests: read
+    outputs:
+      needs_agent: ${{ steps.run_patrol.outputs.needs_agent }}
+      actionable_count: ${{ steps.run_patrol.outputs.actionable_count }}
+      cve_total: ${{ steps.run_patrol.outputs.cve_total }}
+      persistent_ci_failures: ${{ steps.run_patrol.outputs.persistent_ci_failures }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Run Layer 1 deterministic multi-line patrol
+        id: run_patrol
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+          ISSUE_NUM: ${{ github.event_name == 'issues' && github.event.issue.number || inputs.issue_number }}
+        run: |
+          set -euo pipefail
+          mkdir -p out/patrol
+          ARGS=(
+            --out-json out/patrol/patrol-report.json
+            --out-md out/patrol/patrol-summary.md
+            --github-output "$GITHUB_OUTPUT"
+          )
+          if [ -n "$ISSUE_NUM" ]; then
+            ARGS+=(--issue-number "$ISSUE_NUM")
+          fi
+          if [ "$DRY_RUN" != "true" ] && [ "$EVENT_NAME" != "issues" ]; then
+            ARGS+=(--manage-issues --auto-rerun)
+          fi
+          python3 -I scripts/daily-sec-patrol.py "${ARGS[@]}"
+
+      - name: Upload daily patrol report (30 days)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: daily-sec-patrol
+          path: out/patrol/
+          retention-days: 30
+          if-no-files-found: warn
+
+  remediate:
+    name: Layer 2 — Conditional Antigravity Agent remediation
+    needs: [patrol]
+    if: >-
+      (needs.patrol.outputs.needs_agent == 'true' || inputs.force_agent == true) &&
+      (github.event_name != 'workflow_dispatch' || inputs.invoke_agent == true)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          sparse-checkout: |
+            scripts/invoke-antigravity-agent.py
+
+      - name: Download Layer 1 patrol report
+        uses: actions/download-artifact@v8
+        with:
+          name: daily-sec-patrol
+          path: out/patrol
+
+      - name: Invoke Antigravity Managed Agent (Egress Proxy scoped)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ARKS_PORT_BOT_TOKEN: ${{ secrets.ARKS_PORT_BOT_TOKEN }}
+          MODEL: ${{ inputs.model || 'gemini-4-neon' }}
+          FORCE_SMOKE: ${{ inputs.force_agent == true }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            --patrol-json out/patrol/patrol-report.json
+            --model "$MODEL"
+            --out-json out/patrol/agent-result.json
+          )
+          if [ "$FORCE_SMOKE" = "true" ]; then
+            ARGS+=(--force-smoke)
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          python3 -I scripts/invoke-antigravity-agent.py "${ARGS[@]}"
+
+      - name: Upload redacted Layer 2 result (30 days)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: daily-sec-patrol-agent-result
+          path: out/patrol/agent-result.json
+          retention-days: 30
+          if-no-files-found: ignore
