@@ -563,27 +563,23 @@ pub fn handle_multi_repo_full(
         }
 
         // Shared static assets at root (`/style.css`, `/assets/*`, `/favicon.svg`),
-        // served independently of repository discovery (works on empty multi-repo roots).
-        if let Some(asset_resp) = crate::web::core::assets::serve_core_asset(req) {
+        // including v2.0 Kinetic Graph assets, served independently of repository discovery.
+        let mut assets = crate::web::core::assets::AssetRegistry::with_core();
+        assets
+            .register(crate::web::core::assets::EmbeddedAsset {
+                path: "/assets/kinetic_graph.js",
+                content_type: "application/javascript; charset=utf-8",
+                bytes: super::kinetic_ui::KINETIC_GRAPH_JS,
+                immutable: false,
+            })
+            .register(crate::web::core::assets::EmbeddedAsset {
+                path: "/assets/kinetic_graph.css",
+                content_type: "text/css; charset=utf-8",
+                bytes: super::kinetic_ui::KINETIC_GRAPH_CSS,
+                immutable: false,
+            });
+        if let Some(asset_resp) = assets.serve(req) {
             return Some(asset_resp);
-        }
-        if req.method == "GET" && path == "/assets/kinetic_graph.js" {
-            return Some(HttpResponse {
-                status: 200,
-                content_type: "application/javascript; charset=utf-8".into(),
-                body: super::kinetic_ui::KINETIC_GRAPH_JS.to_vec(),
-                www_authenticate: None,
-                extra_headers: vec![("X-Content-Type-Options".into(), "nosniff".into())],
-            });
-        }
-        if req.method == "GET" && path == "/assets/kinetic_graph.css" {
-            return Some(HttpResponse {
-                status: 200,
-                content_type: "text/css; charset=utf-8".into(),
-                body: super::kinetic_ui::KINETIC_GRAPH_CSS.to_vec(),
-                www_authenticate: None,
-                extra_headers: vec![("X-Content-Type-Options".into(), "nosniff".into())],
-            });
         }
         if req.method == "GET" && path.starts_with("/assets/") {
             if let Some((_, first_git, _)) = list_repos(root).into_iter().next() {
