@@ -24,22 +24,22 @@ sections:
   - {c: cta, name: next, bleed: true}
 ---
 
-**arks** — **Agent Revision Kinetic System** — is a Git-compatible revision CLI you build and run natively. It exists because **multi-agent and multi-session orchestration** put tens to hundreds of concurrent writers on the same repositories — and Git revision contention becomes the limiter.
+**arks** — **Agent Revision Kinetic System** — is a Git-compatible revision CLI and self-hosted forge you build and run natively in one Rust binary. It exists because **multi-agent and multi-session orchestration** put tens to hundreds of concurrent writers on the same repositories — and Git revision contention becomes the limiter.
 
 ```bash
 alias git=arks
 arks status
 ```
 
-arks keeps the **same `.git` on disk**, a **symmetric CLI**, and an adopt path of `alias git=arks` (optional `alias gh=arks`). Self-host via **`arks serve`**; forge client leaves are flat (`arks pr`, …). It is the revision layer for those environments — **not** an agent framework.
+**Arks Core** keeps the **same `.git` on disk**, a **symmetric CLI**, and an adopt path of `alias git=arks` (optional `alias gh=arks`). Self-host with **Arks Serve** (`arks serve`) and run **Arks Hub** forge commands flat (`arks pr`, …). It is the revision layer for concurrent sessions — **not** an agent framework.
 
-[Install & setup](install/) [Forge Web UI](forge-web-ui/) [Completeness](completion/) [Self-host](self-host/) [Concurrent sessions](concurrent-sessions/) [Source](https://github.com/modootoday/arks)
+[Install & setup](install/) [Arks Serve](self-host/) [Arks Hub](arks-hub/) [Forge Web UI](forge-web-ui/) [Completeness](completion/) [Concurrent sessions](concurrent-sessions/) [Source](https://github.com/modootoday/arks)
 
 ## Why try arks
 
-- **185/185 CLI Verified (0 Partial)** — Everyday Git porcelain, Reftable v1/v2, native Git LFS, `replay`, `maintenance`, `subtree`, and a 1:1 stock-Git exhaustive oracle verified in Docker against Git 2.39.5 with zero `git`/`gh` subprocesses. `status:available`
-- **Built for multi-session contention** — Product leases, batch-apply, worktree/ref-shard, shared-index N-way coordination, and 32-thread atomic `.tmp` durability on the same filesystem `.git` directory. `status:available`
-- **Single-binary self-hosted forge** — `arks serve --root` ships Smart HTTP (HTTP/1.1 Keep-Alive), in-process SSH & TLS, 171/171 verified forge client commands, and a `0/135` CVE-zero embedded SSR Web UI with RBAC, 2FA, and audit logs. `status:available`
+- **Arks Core — 185/185 CLI Verified (0 Partial)** — Everyday Git porcelain, Reftable v1/v2, native Git LFS, `replay`, `maintenance`, `subtree`, and a 1:1 stock-Git exhaustive oracle verified in Docker against Git 2.39.5 with zero `git`/`gh` subprocesses. `status:available`
+- **Built for multi-session contention** — Scoped leases, batch-apply, worktree/ref-shard, shared-index N-way coordination, and 32-thread atomic `.tmp` durability on the same filesystem `.git` directory. `status:available`
+- **Arks Serve & Arks Hub in one binary** — `arks serve --root` ships Smart HTTP (HTTP/1.1 Keep-Alive), in-process SSH & TLS, 171/171 verified Arks Hub forge client commands, and a `0/140` CVE-zero embedded SSR Web UI with RBAC, 2FA, and audit logs. `status:available`
 
 ## Clean-room timings (sample)
 

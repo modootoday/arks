@@ -1,6 +1,6 @@
 ---
-title: Forge client (flat on arks)
-description: gh-shaped forge client flattened onto arks — same binary; host via arks serve
+title: Arks Hub (forge client)
+description: gh-shaped forge client flattened onto arks — same binary; host via Arks Serve
 nav_order: 45
 sections:
   - what
@@ -11,11 +11,11 @@ sections:
   - {c: cta, name: next}
 ---
 
-# Forge client (flat on arks)
+# Arks Hub (forge client)
 
-Forge collaboration (pull requests, issues, reviews, labels, milestones, releases with assets, and forge auth) lives as **top-level** commands on the **same** `arks` CLI — a **`gh`-like client** beside git porcelain. There is **no** separate `arks-hub` release binary. Nested `arks hub …` is **transitional** only (forwards to flat leaves or serve).
+**Arks Hub** brings forge collaboration (pull requests, issues, reviews, labels, milestones, releases with assets, and forge auth) as **top-level** commands on the **same** `arks` CLI — a **`gh`-like client** beside **Arks Core**. There is **no** separate `arks-hub` release binary. Nested `arks hub …` is **transitional** only (forwards to flat leaves or serve).
 
-You do **not** need forge client features for everyday Git work (`git`→`arks`). To **host** the arks forge, use **`arks serve`** ([Self-host](../self-host/)) — **not** `arks hub serve` as the primary story.
+You do **not** need **Arks Hub** features for everyday Git work (`git`→`arks`). To **host** the arks forge, use **Arks Serve** (`arks serve`, see [Arks Serve](../self-host/)) — **not** `arks hub serve` as the primary story.
 
 ## What it is
 
@@ -23,15 +23,15 @@ You do **not** need forge client features for everyday Git work (`git`→`arks`)
 - Internal library crate may still be named `arks-hub`; users type **`arks pr …`**, **`arks issue …`**, **`arks auth …`**, …
 - Command names track common **`gh`** muscle memory (`arks pr merge` ↔ `gh pr merge` for mapped commands)
 - Talks to the host with a **native HTTPS API client** — it does **not** run `gh` or `git` underneath
-- **CLI client surface** (talks to `arks serve` or compatible forge APIs); the local forge server and embedded SSR Web UI live under `arks serve` ([Self-host](../self-host/))
+- **CLI client surface** (talks to **Arks Serve** or compatible forge APIs); the local forge server and embedded SSR Web UI live under `arks serve` ([Arks Serve](../self-host/))
 
 ## Alias sketch
 
 ```bash
-# Git porcelain (required product story):
+# Arks Core Git porcelain (required product story):
 alias git=arks
 
-# Forge peer personality (optional):
+# Arks Hub forge peer personality (optional):
 alias gh=arks
 # or flat on bare arks:
 arks pr list
@@ -43,21 +43,21 @@ Example: `gh pr merge 12` muscle memory maps to `arks pr merge 12` (host API). T
 
 Personality details: [CLI personality](../cli-personality/).
 
-## Versus core Git commands
+## Versus Arks Core
 
-| | **Git on `arks`** | **Forge client on `arks`** |
-|--|-------------------|----------------------------|
-| Job | Git CLI, remotes, leases | PRs, issues, releases, forge auth |
+| | **Arks Core** | **Arks Hub** |
+|--|---------------|--------------|
+| Job | Git CLI, remotes, scoped leases | PRs, issues, releases, forge auth |
 | Familiar peer | `git` | `gh` (mapped rows → flat `arks …`) |
-| Required for Git parity? | Yes | **No** |
+| Required for core Git workflows? | Yes | **No** |
 | Separate release binary? | — | **No** (same `arks`) |
-| Host process | — | **`arks serve`** (client is not the host) |
+| Host process | — | **Arks Serve** (`arks serve`; client is not the host) |
 
 **Overlap nouns (design):** under personality `arks`, `status` / `config` / `repo` use git-first parse + unified Git+Forge output/exit — not hard-renames as the primary story. Optional `inbox` / `forge-config` MAY exist as demoted aliases only. `arks auth` ≠ `arks credential*`.
 
 ## Command groups (design)
 
-Surveyed against `gh` help; tracked in architecture specs. **v1-shaped** flat groups include:
+Surveyed against `gh` help; implementation phases are tracked in maintainer specs. **v1-shaped** flat groups include:
 
 `auth` · `pr` · `issue` · `release` · `repo` · `label` · `search` · `api` · `org` · `alias` · `completion` · `config` · `status` · `browse` · `ruleset` / `rs`
 
@@ -67,9 +67,9 @@ Surveyed against `gh` help; tracked in architecture specs. **v1-shaped** flat gr
 
 | Feature | Commands |
 |---------|----------|
-| Repository content (each forge repository has a Git directory under `--forge-git-root`, default `<forge-data>/git`) | `repo create --add-readme/--gitignore/--license`, `repo read-dir` / `read-file`, `pr diff`, real `pr merge` (merge / squash / rebase), `pr update-branch`, `pr revert`, `repo fork`, `repo sync`, `release download --archive` |
-| Commit statuses | `pr checks` (post a status with `arks api -X POST repos/OWNER/REPO/statuses/SHA -f state=success -f context=ci`; exit 8 while pending, 1 on failure) |
-| Rulesets | `ruleset list` / `view` / `check`; create via `arks api -X POST repos/OWNER/REPO/rulesets`. Enforces required reviews/checks on `pr merge` and blocks non-compliant pushes on `arks serve` (`! [remote rejected]`) |
+| Repository content (`--forge-git-root`) | `repo create --add-readme/--gitignore/--license`, `repo read-dir`/`read-file`, `pr diff`, `pr merge`, `pr update-branch`, `pr revert`, `repo fork`/`sync`, `release download --archive` |
+| Commit statuses | `pr checks` (post via `arks api -X POST repos/OWNER/REPO/statuses/SHA`; exit 8 pending, 1 failure) |
+| Rulesets | `ruleset list` / `view` / `check` (create via `POST repos/OWNER/REPO/rulesets`). Active rulesets block `pr merge` and reject breaking pushes (`! [remote rejected]`). |
 | Template catalogs | `repo gitignore list|view`, `repo license list|view` (arks's own short templates; licenses point to the SPDX text) |
 | Search | `search issues|prs|repos|code|commits` with `gh`'s qualifiers |
 | Issue extras | `issue develop` (linked branches), `issue artifact create|list|view|edit|download|delete` |
@@ -98,4 +98,4 @@ All **171 v1 rows** in the forge-client command matrix are clean-room verified (
 
 ## Next
 
-[Self-host](../self-host/) [CLI personality](../cli-personality/) [Agent](../agent/) [Limits](../limits/) [Git vs arks](../git-vs-arks/) [Getting started](../getting-started/)
+[Self-host](../self-host/) [CLI personality](../cli-personality/) [Agent](../agent/) [Limits](../limits/)

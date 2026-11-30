@@ -44,10 +44,10 @@
   cGroup.setAttribute("aria-label", "Command category");
   [
     ["all", "All"],
-    ["git", "Git"],
+    ["git", "Arks Core"],
     ["storage", "Storage/LFS"],
-    ["forge", "Forge"],
-    ["ops", "Serve/Ops"],
+    ["forge", "Arks Hub"],
+    ["ops", "Arks Serve"],
     ["refuse", "Fail-closed"]
   ].forEach(function (pair) {
     var active = pair[0] === state.cat;

@@ -1,6 +1,6 @@
 ---
-title: Self-host with arks
-description: Run a self-hosted arks forge with only arks — git remotes plus forge API in one serve process
+title: Arks Serve (self-host)
+description: Run a self-hosted forge with Arks Serve — git remotes plus forge API and Zero-Node UI in one arks process
 nav_order: 42
 sections:
   - what
@@ -15,11 +15,11 @@ sections:
   - {c: cta, name: next}
 ---
 
-# Self-host with arks
+# Arks Serve (self-host)
 
-You can host an **independent arks forge** with the **same** `arks` CLI — git remotes **and** a forge API for PRs/issues — no separate server product, and no need to run `git` or `gh` underneath.
+With **Arks Serve**, you host an **independent arks forge** from the **same** `arks` binary — git remotes, a forge API for PRs/issues, and a Zero-Node Web UI — with no separate server product and no `git` or `gh` subprocesses underneath.
 
-This is the **arks product self-host** story: localhost, intranet (LAN), and optionally the internet (WAN). Stock `git-daemon` flag parity is related but **not** the same story. Forge **client** ops are **flat** on the same binary (`arks pr`, `arks issue`, … — like `gh` without a second CLI).
+This is the **arks self-hosting** story for localhost, intranet (LAN), and optionally the internet (WAN). **Arks Daemon** (`git-daemon` flag parity) is related but separate. **Arks Hub** client ops are **flat** on the same binary (`arks pr`, `arks issue`, … — like `gh` without a second CLI).
 
 ## What arks does
 
@@ -117,8 +117,8 @@ Wire transports (smart HTTP, dumb HTTP, SSH stdio, `git://`) and configured HTTP
 `arks serve` also includes an embedded forge Web UI and ready-to-adapt operator deployment templates under [`deploy/`](https://github.com/modootoday/arks/tree/main/deploy):
 
 - **Deployment templates:** `deploy/docker-compose.yml`, `deploy/Caddyfile`, `deploy/nginx.conf`, `deploy/systemd/arks-serve.service`, and `deploy/backup-restore.sh` (ops-owned reverse-proxy TLS and backup patterns).
-- **Embedded Web UI & API routes (Docker clean-room verified):** first-user `/register` RBAC bootstrap, login rate limiting, global logout session revocation across child repos, multi-repo dashboard (`--root`), private-repo visibility enforcement (`401` across Web/REST/dashboard/search), archived-repo write guard (`403` across HTTP/REST/SSH/LFS `PUT`), repo deletion, `/agents` session view & leases API/unlock, `/admin` audit log (retention cap & export), `/healthz`, `/metrics`, `/robots.txt`, HSTS & security headers, RFC 6238 TOTP 2FA (QR & recovery), secrets, `.tar.gz`/`.patch` & commit `.patch` downloads, web file edit/delete, draft PRs, Atom feeds, cross-repo code search, Actions runs API/live logs/rerun/artifacts, unified `/repos` REST writes, PR reviews/templates, and real webhooks — verified with stock `git 2.39.5` live interop ([enterprise receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261128180000-v0-4-0-enterprise-cleanroom), [production hardening receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261128190000-v0-5-0-hardening-cleanroom), [UI & enforcement receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261128193000-v0-6-0-cleanroom), [round-2 hardening receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261128200000-v0-7-0-cleanroom), [private-visibility receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261128201500-v0-8-0-cleanroom), [session-revocation receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261128203000-v0-9-0-cleanroom)). See [Quickstart & Migration](../quickstart-migration/) for launch examples.
+- **Embedded Web UI & API routes (Docker clean-room verified):** Multi-repo dashboard (`--root`), first-user `/register` RBAC, login rate limits, global logout revocation, private `401` hiding, archived `403` locks, `/agents` leases, `/admin` audit log, `/healthz`, `/metrics`, HSTS, TOTP 2FA, Actions runs, PR reviews, and HMAC webhooks ([enterprise receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261128180000-v0-4-0-enterprise-cleanroom) · [revocation receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261128203000-v0-9-0-cleanroom)). See [Quickstart & Migration](../quickstart-migration/) and [Forge Web UI](../forge-web-ui/).
 
 ## Next
 
-[Ports](../ports/) · [Daemon](../daemon/) · [Forge client](../arks-hub/) · [Completeness](../completion/) · [Getting started](../getting-started/) · [Quickstart & migration](../quickstart-migration/) · [Limits](../limits/) · [Git vs arks](../git-vs-arks/)
+[Ports](../ports/) [Forge Web UI](../forge-web-ui/) [Forge security & auth](../forge-security/) [Operations & deploy](../operations/)
