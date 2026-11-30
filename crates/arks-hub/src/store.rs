@@ -14,9 +14,11 @@ use crate::forge::rules::Ruleset;
 use crate::forge::status::CommitStatus;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn yes() -> bool {
     true
@@ -414,9 +416,11 @@ impl HubStore {
     pub fn open(dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let path = dir.join("db.json");
-        let db = if path.is_file() {
+        let existed = path.is_file();
+        let db = if existed {
             let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            serde_json::from_str(&raw).unwrap_or_default()
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("corrupt hub store {}: {e}", path.display()))?
         } else {
             let mut db = HubDb {
                 next_issue: 1,
@@ -477,7 +481,9 @@ impl HubStore {
             actor,
             public_base: "http://127.0.0.1:3920".into(),
         };
-        store.save()?;
+        if !existed {
+            store.save()?;
+        }
         Ok(store)
     }
 
@@ -489,7 +495,8 @@ impl HubStore {
             return Ok(None);
         }
         let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        let db: HubDb = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let db: HubDb = serde_json::from_str(&raw)
+            .map_err(|e| format!("corrupt hub store {}: {e}", path.display()))?;
         let actor = db.user_login.clone();
         Ok(Some(Self {
             path,
@@ -506,16 +513,60 @@ impl HubStore {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let raw = serde_json::to_string_pretty(&self.db).map_err(|e| e.to_string())?;
-        fs::write(&self.path, raw).map_err(|e| e.to_string())
+        let name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("db.json");
+        let lock_path = self.path.with_file_name(format!("{name}.lock"));
+        let _lock =
+            StoreLockGuard::acquire(&lock_path, Duration::from_secs(STORE_LOCK_STALE_SECS))?;
+
+        let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self
+            .path
+            .with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(raw.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = remove_file_retry(&tmp_path);
+            return Err(format!(
+                "write hub store temp {}: {err}",
+                tmp_path.display()
+            ));
+        }
+
+        if let Err(err) = rename_file_retry(&tmp_path, &self.path) {
+            let _ = remove_file_retry(&tmp_path);
+            return Err(format!(
+                "atomic rename hub store {} -> {}: {err}",
+                tmp_path.display(),
+                self.path.display()
+            ));
+        }
+        sync_parent_dir(&self.path);
+        Ok(())
     }
 
     pub fn auth_ok(&self, token: Option<&str>) -> bool {
-        match token {
-            Some(t) if !t.is_empty() => {
-                self.db.tokens.iter().any(|x| x == t) || t == "local-dev-token"
+        let Some(t) = token.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let mut matched = false;
+        for stored in &self.db.tokens {
+            if constant_time_eq(stored.as_bytes(), t.as_bytes()) {
+                matched = true;
             }
-            _ => false,
         }
+        matched
     }
 
     /// Account login for a token (falls back to the forge's default user).
@@ -574,9 +625,153 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const STORE_LOCK_STALE_SECS: u64 = 30;
+const STORE_LOCK_WAIT_SECS: u64 = 10;
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_windows_retryable(err: &std::io::Error) -> bool {
+    cfg!(windows)
+        && (err.kind() == ErrorKind::PermissionDenied
+            || matches!(err.raw_os_error(), Some(5) | Some(32)))
+}
+
+fn remove_file_retry(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(mut last_err) if is_windows_retryable(&last_err) => {
+            for attempt in 0..20u64 {
+                std::thread::sleep(Duration::from_millis(1 + (attempt % 5)));
+                match fs::remove_file(path) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                    Err(e) if is_windows_retryable(&e) => last_err = e,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(last_err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn rename_file_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(mut last_err) if is_windows_retryable(&last_err) => {
+            for attempt in 0..20u64 {
+                std::thread::sleep(Duration::from_millis(1 + (attempt % 5)));
+                match fs::rename(from, to) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if is_windows_retryable(&e) => last_err = e,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(last_err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) {}
+
+struct StoreLockGuard {
+    path: PathBuf,
+}
+
+impl StoreLockGuard {
+    fn acquire(lock_path: &Path, stale_after: Duration) -> Result<Self, String> {
+        let deadline = Instant::now() + Duration::from_secs(STORE_LOCK_WAIT_SECS);
+        let mut attempt = 0u64;
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "pid={} ts={}", std::process::id(), now_secs());
+                    let _ = f.flush();
+                    return Ok(Self {
+                        path: lock_path.to_path_buf(),
+                    });
+                }
+                Err(err)
+                    if err.kind() == ErrorKind::AlreadyExists || is_windows_retryable(&err) =>
+                {
+                    let is_stale = fs::metadata(lock_path)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age >= stale_after);
+                    if is_stale {
+                        let _ = remove_file_retry(lock_path);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out waiting for hub store lock {}: {err}",
+                            lock_path.display()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5 + (attempt % 15)));
+                    attempt = attempt.saturating_add(1);
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "acquire hub store lock {}: {err}",
+                        lock_path.display()
+                    ));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StoreLockGuard {
+    fn drop(&mut self) {
+        let _ = remove_file_retry(&self.path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_temp_dir(label: &str) -> PathBuf {
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "arks-hub-store-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test temp dir");
+        dir
+    }
 
     /// DB files written before ADR 20261119230000 carry Actions keys; they must still load.
     #[test]
@@ -656,5 +851,99 @@ mod tests {
         assert!(db.pulls[0].maintainer_can_modify);
         assert_eq!(db.comments[0].kind, "issue");
         assert!(db.statuses.is_empty() && db.rulesets.is_empty());
+    }
+
+    /// SEC-01: Removing/rotating `local-dev-token` from `db.tokens` MUST revoke it
+    /// (no hardcoded bypass in `auth_ok`).
+    #[test]
+    fn sec01_revoked_local_dev_token_is_rejected() {
+        let dir = test_temp_dir("sec01");
+        let mut store = HubStore::open(&dir).expect("fresh store opens");
+        assert!(
+            store.auth_ok(Some("local-dev-token")),
+            "fresh local store seeds local-dev-token in db.tokens"
+        );
+        assert!(!store.auth_ok(None));
+        assert!(!store.auth_ok(Some("")));
+        assert!(!store.auth_ok(Some("wrong-token")));
+
+        // Rotate token and revoke local-dev-token.
+        store.db.tokens = vec!["rotated-secret-token".into()];
+        store.save().expect("save rotated tokens");
+
+        let reopened = HubStore::open(&dir).expect("reopen store");
+        assert!(
+            !reopened.auth_ok(Some("local-dev-token")),
+            "revoked local-dev-token MUST be rejected"
+        );
+        assert!(reopened.auth_ok(Some("rotated-secret-token")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// SEC-05: A corrupt existing `db.json` MUST fail closed on `HubStore::open`
+    /// without wiping or overwriting the file on disk.
+    #[test]
+    fn sec05_corrupt_db_json_fails_closed_without_wiping() {
+        let dir = test_temp_dir("sec05");
+        let db_path = dir.join("db.json");
+        let corrupt = "{ not valid json !!!";
+        fs::write(&db_path, corrupt).expect("write corrupt db.json");
+
+        let err = match HubStore::open(&dir) {
+            Ok(_) => panic!("corrupt db.json must fail closed"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("corrupt hub store"),
+            "error must clearly report corrupt hub store: {err}"
+        );
+        let on_disk = fs::read_to_string(&db_path).expect("corrupt file preserved");
+        assert_eq!(
+            on_disk, corrupt,
+            "corrupt db.json must not be silently wiped or overwritten"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// INT-S09: Atomic locked `save()` writes clean JSON, leaves zero `.tmp`/`.lock`
+    /// files behind, and reclaims stale lockfiles.
+    #[test]
+    fn int_s09_atomic_locked_save_leaves_no_tmp_or_lock_files() {
+        let dir = test_temp_dir("ints09");
+        let mut store = HubStore::open(&dir).expect("open store");
+        store.db.user_login = "alice".into();
+        store.save().expect("atomic save");
+
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(entries.iter().any(|n| n == "db.json"));
+        assert!(
+            !entries.iter().any(|n| n.ends_with(".tmp")),
+            "no .tmp residue allowed: {entries:?}"
+        );
+        assert!(
+            !entries.iter().any(|n| n.ends_with(".lock")),
+            "no .lock residue allowed: {entries:?}"
+        );
+
+        let reloaded = HubStore::open(&dir).expect("reload store");
+        assert_eq!(reloaded.db.user_login, "alice");
+
+        // Verify stale lock reclaim via RAII guard (0s stale threshold in unit test).
+        let lock_path = dir.join("db.json.lock");
+        fs::write(&lock_path, "pid=999999 ts=1\n").expect("seed stale lock");
+        {
+            let _guard = StoreLockGuard::acquire(&lock_path, Duration::from_secs(0))
+                .expect("stale lock reclaimed");
+            assert!(lock_path.is_file());
+        }
+        assert!(
+            !lock_path.exists(),
+            "RAII drop must remove lockfile on scope exit"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
