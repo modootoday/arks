@@ -53,7 +53,7 @@ pub fn render_agents_dashboard(repo: &Repository, ctx: &RepoContext) -> HttpResp
     let mut wt_rows = String::new();
     for (name, head, locked) in &worktrees {
         let badge = if *locked {
-            "<span class=\"badge\" style=\"color:var(--red)\">locked</span>"
+            "<span class=\"badge u-text-red\">locked</span>"
         } else {
             "<span class=\"badge badge-green\">active</span>"
         };
@@ -77,7 +77,7 @@ pub fn render_agents_dashboard(repo: &Repository, ctx: &RepoContext) -> HttpResp
             .map(|l| {
                 if let Some(lease_name) = l.strip_prefix("lease:") {
                     format!(
-                        "<form method=\"post\" action=\"/agents/leases/unlock\" style=\"display:inline-flex;align-items:center;gap:6px;margin:2px 6px 2px 0\">\
+                        "<form method=\"post\" action=\"/agents/leases/unlock\" class=\"reaction-chip\">\
                          <input type=\"hidden\" name=\"lease\" value=\"{}\" />\
                          <span class=\"badge\">{}</span>\
                          <button class=\"btn\" type=\"submit\">Force Unlock</button></form>",
@@ -128,7 +128,7 @@ pub fn render_access_settings(repo: &Repository, ctx: &RepoContext) -> HttpRespo
             .map(|c| {
                 format!(
                     "<tr><td><strong>@{}</strong></td>\
-                     <td style=\"text-align:right\"><form method=\"post\" action=\"/settings/access\">\
+                     <td class=\"u-right\"><form method=\"post\" action=\"/settings/access\">\
                      <input type=\"hidden\" name=\"remove_collaborator\" value=\"{}\" />\
                      <button class=\"btn\" type=\"submit\">Remove</button></form></td></tr>",
                     html_escape(c),
@@ -144,7 +144,7 @@ pub fn render_access_settings(repo: &Repository, ctx: &RepoContext) -> HttpRespo
         "<div class=\"toolbar\"><a href=\"/settings\">← Settings</a> <strong>Organization, Visibility &amp; Access</strong>\
          <span class=\"badge\">{}</span></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Repository Visibility &amp; Organization</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/settings/access\" style=\"display:flex;gap:10px;flex-wrap:wrap;align-items:center\">\
+         <form class=\"card-body u-flex u-gap-25 u-wrap u-items-center\" method=\"post\" action=\"/settings/access\">\
            <label>Organization: <input class=\"input\" type=\"text\" name=\"org_name\" value=\"{}\" placeholder=\"e.g. acme-eng\" /></label>\
            <label>Visibility: <select class=\"input\" name=\"visibility\">\
              <option value=\"public\"{pub_sel}>Public</option>\
@@ -154,7 +154,7 @@ pub fn render_access_settings(repo: &Repository, ctx: &RepoContext) -> HttpRespo
          </form></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Collaborators</strong></div>\
          <table class=\"tree-table\">{collab_rows}</table>\
-         <form class=\"card-body\" method=\"post\" action=\"/settings/access\" style=\"display:flex;gap:8px\">\
+         <form class=\"card-body u-flex u-gap-2\" method=\"post\" action=\"/settings/access\">\
            <input class=\"input\" type=\"text\" name=\"add_collaborator\" placeholder=\"Username to add...\" required />\
            <button class=\"btn\" type=\"submit\">Add Collaborator</button>\
          </form></div>",

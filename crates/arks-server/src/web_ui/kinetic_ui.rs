@@ -1026,7 +1026,7 @@ pub fn render_kinetic_graph(repo: &Repository, ctx: &RepoContext) -> HttpRespons
             badges.push_str(&format!(" <span class=\"badge\">{}</span>", html_escape(b)));
         }
         if n.has_conflicts {
-            badges.push_str(" <span class=\"badge\" style=\"color:var(--red)\">CONFLICT</span>");
+            badges.push_str(" <span class=\"badge u-text-red\">CONFLICT</span>");
         }
         if n.is_verified {
             badges.push_str(" <span class=\"badge badge-green\">VERIFIED</span>");
@@ -1048,11 +1048,11 @@ pub fn render_kinetic_graph(repo: &Repository, ctx: &RepoContext) -> HttpRespons
         "<link rel=\"stylesheet\" href=\"/assets/kinetic_graph.css\">\
          <script src=\"/assets/kinetic_graph.js\" defer></script>\
          <div id=\"kinetic-graph-root\" data-api-prefix=\"\">\
-           <div class=\"toolbar\" style=\"display:flex;justify-content:space-between;align-items:center\">\
+           <div class=\"toolbar u-flex u-between u-items-center\">\
              <div><strong>Kinetic Smartlog Graph</strong> \
                <span class=\"muted\">{} revision(s) · {} op(s) · drag any draft onto a new base to rebase non-modally</span>\
              </div>\
-             <div style=\"display:flex;gap:8px\">\
+             <div class=\"u-flex u-gap-2\">\
                <a class=\"btn\" href=\"/stacks\">Stacks</a>\
                <a class=\"btn\" href=\"/agents/topology\">Swarm Topology</a>\
                <button type=\"button\" id=\"kinetic-undo-btn\" class=\"btn\">Undo Last Op</button>\
@@ -1072,7 +1072,7 @@ pub fn render_kinetic_graph(repo: &Repository, ctx: &RepoContext) -> HttpRespons
                  </table>\
                </div>\
              </div>\
-             <div style=\"display:flex;flex-direction:column;gap:16px\">\
+             <div class=\"u-stack u-gap-4\">\
                <div class=\"card\">\
                  <div class=\"card-header\"><strong>ChangeUid Evolution &amp; Inter-Diff</strong></div>\
                  <div class=\"card-body\" id=\"kinetic-evolution-panel\">\
@@ -1145,7 +1145,7 @@ pub fn render_agent_topology(repo: &Repository, ctx: &RepoContext) -> HttpRespon
         let badge = if a.exit_code == 0 {
             "<span class=\"badge badge-green\">PASS</span>"
         } else {
-            "<span class=\"badge\" style=\"color:var(--red)\">FAIL</span>"
+            "<span class=\"badge u-text-red\">FAIL</span>"
         };
         att_rows.push_str(&format!(
             "<tr><td class=\"mono\">k-{}</td><td class=\"mono\">{}</td><td>{}</td><td>{badge}</td></tr>",
@@ -1174,23 +1174,23 @@ pub fn render_agent_topology(repo: &Repository, ctx: &RepoContext) -> HttpRespon
     }
 
     let body = format!(
-        "<div class=\"toolbar\" style=\"display:flex;justify-content:space-between\">\
+        "<div class=\"toolbar u-flex u-between\">\
            <div><strong>Multi-Agent Swarm Topology</strong> \
              <span class=\"muted\">{} workspaces · {} leases · {} attestations · {} hotspots</span>\
            </div>\
            <a class=\"btn\" href=\"/graph\">Back to Kinetic Graph</a>\
          </div>\
-         <div class=\"card\" style=\"margin-bottom:14px\">\
+         <div class=\"card u-mb-35\">\
            <div class=\"card-header\"><strong>Active Workspaces (Tier 1A / 1B / 3)</strong></div>\
            <table class=\"tree-table\"><thead><tr><th>Workspace</th><th>Tier</th><th>Head</th><th>Profile</th></tr></thead>\
            <tbody>{ws_rows}</tbody></table>\
          </div>\
-         <div class=\"card\" style=\"margin-bottom:14px\">\
+         <div class=\"card u-mb-35\">\
            <div class=\"card-header\"><strong>Scoped Intent Leases</strong></div>\
            <table class=\"tree-table\"><thead><tr><th>Kind</th><th>Lease</th><th>Holder</th><th>Scope</th></tr></thead>\
            <tbody>{lease_rows}</tbody></table>\
          </div>\
-         <div class=\"card\" style=\"margin-bottom:14px\">\
+         <div class=\"card u-mb-35\">\
            <div class=\"card-header\"><strong>Verification Attestations</strong></div>\
            <table class=\"tree-table\"><thead><tr><th>ChangeUid</th><th>Policy</th><th>Actor</th><th>Verdict</th></tr></thead>\
            <tbody>{att_rows}</tbody></table>\

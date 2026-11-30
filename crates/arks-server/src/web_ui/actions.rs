@@ -187,7 +187,7 @@ pub fn render_secrets_settings(repo: &Repository, ctx: &RepoContext) -> HttpResp
         rows.push_str(&format!(
             "<tr><td class=\"mono\"><strong>{}</strong></td>\
              <td class=\"muted\">••••••••</td>\
-             <td style=\"text-align:right\"><form method=\"post\" action=\"/settings/secrets/{}/delete\">\
+             <td class=\"u-right\"><form method=\"post\" action=\"/settings/secrets/{}/delete\">\
                <button class=\"btn\" type=\"submit\">Delete</button></form></td></tr>",
             html_escape(name),
             html_escape(name),
@@ -203,7 +203,7 @@ pub fn render_secrets_settings(repo: &Repository, ctx: &RepoContext) -> HttpResp
          <div class=\"card\"><div class=\"card-header\"><strong>Configured Secrets</strong></div>\
          <table class=\"tree-table\">{rows}</table></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Add / Update Secret</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/settings/secrets\" style=\"display:flex;gap:8px;flex-wrap:wrap\">\
+         <form class=\"card-body u-flex u-gap-2 u-wrap\" method=\"post\" action=\"/settings/secrets\">\
            <input class=\"input mono\" type=\"text\" name=\"name\" placeholder=\"SECRET_NAME\" required />\
            <input class=\"input\" type=\"password\" name=\"value\" placeholder=\"Secret value\" required />\
            <button class=\"btn btn-primary\" type=\"submit\">Save Secret</button>\
@@ -362,7 +362,7 @@ pub fn render_actions(
         side.push_str(&format!("<a href=\"{href}\">{}</a>", html_escape(wf)));
         let run_action = if allow_local_actions {
             format!(
-                "<form method=\"post\" action=\"/actions/run\" style=\"display:inline\">\
+                "<form method=\"post\" action=\"/actions/run\" class=\"u-inline-form\">\
                  <input type=\"hidden\" name=\"workflow\" value=\"{}\" />\
                  <button class=\"btn btn-primary\" type=\"submit\">Run workflow</button></form>",
                 html_escape(wf)
@@ -373,15 +373,13 @@ pub fn render_actions(
         wf_rows.push_str(&format!(
             "<tr><td><a href=\"{href}\"><strong>{}</strong></a></td>\
              <td class=\"muted mono\">{}</td>\
-             <td style=\"text-align:right\">{run_action}</td></tr>",
+             <td class=\"u-right\">{run_action}</td></tr>",
             html_escape(wf),
             html_escape(&ctx.default_branch),
         ));
     }
     if wf_rows.is_empty() {
-        side.push_str(
-            "<div class=\"muted\" style=\"padding:8px\">No workflow files detected</div>",
-        );
+        side.push_str("<div class=\"muted u-pad-xs\">No workflow files detected</div>");
         wf_rows.push_str(
             "<tr><td colspan=\"3\" class=\"muted\">No <code>.arks/workflows/*.yml</code> or \
              <code>.github/workflows/*.yml</code> files in default branch.</td></tr>",
@@ -393,13 +391,13 @@ pub fn render_actions(
         let badge = if run.status == "success" {
             "<span class=\"badge badge-green\">success</span>"
         } else {
-            "<span class=\"badge\" style=\"color:var(--red)\">failed</span>"
+            "<span class=\"badge u-text-red\">failed</span>"
         };
         let dur = (run.finished_at - run.started_at).max(0);
         run_rows.push_str(&format!(
             "<tr><td>{badge} <a href=\"/actions/runs/{}\"><strong>#{} {}</strong></a>\
              <div class=\"muted\">exit {} · {}s · {}</div></td>\
-             <td style=\"text-align:right\"><a class=\"btn\" href=\"/actions/runs/{}\">Logs</a></td></tr>",
+             <td class=\"u-right\"><a class=\"btn\" href=\"/actions/runs/{}\">Logs</a></td></tr>",
             run.id,
             run.id,
             html_escape(&run.workflow),
@@ -422,7 +420,7 @@ pub fn render_actions(
          <div class=\"layout-side\">\
          <aside class=\"card\"><div class=\"card-header\"><strong>Workflows</strong></div>\
          <div class=\"tree-sidebar-list\">{side}</div></aside>\
-         <div style=\"display:flex;flex-direction:column;gap:12px\">\
+         <div class=\"u-stack u-gap-3\">\
            <div class=\"card\"><div class=\"card-header\"><strong>Discovered Workflows</strong></div>\
            <table class=\"tree-table\">{wf_rows}</table></div>\
            <div class=\"card\"><div class=\"card-header\"><strong>Workflow Runs</strong></div>\
@@ -457,12 +455,12 @@ pub fn render_action_run(repo: &Repository, ctx: &RepoContext, id_str: &str) -> 
         "success" => "<span class=\"badge badge-green\">success</span>",
         "running" => "<span class=\"badge\">running</span>",
         "cancelled" => "<span class=\"badge\">cancelled</span>",
-        _ => "<span class=\"badge\" style=\"color:var(--red)\">failed</span>",
+        _ => "<span class=\"badge u-text-red\">failed</span>",
     };
     let dur = (run.finished_at - run.started_at).max(0);
     let cancel_btn = if run.status == "running" {
         format!(
-            "<form method=\"post\" action=\"/actions/runs/{}/cancel\" style=\"display:inline\">\
+            "<form method=\"post\" action=\"/actions/runs/{}/cancel\" class=\"u-inline-form\">\
              <button class=\"btn\" type=\"submit\">Cancel Run</button></form>",
             run.id
         )
@@ -482,12 +480,12 @@ pub fn render_action_run(repo: &Repository, ctx: &RepoContext, id_str: &str) -> 
          <a href=\"/actions\">← Actions</a> {badge} <strong>#{} {}</strong>\
          <span class=\"muted\">exit {} · {}s</span></div>\
          <div class=\"toolbar-group\">{cancel_btn}\
-         <form method=\"post\" action=\"/actions/runs/{}/rerun\" style=\"display:inline\">\
+         <form method=\"post\" action=\"/actions/runs/{}/rerun\" class=\"u-inline-form\">\
            <button class=\"btn\" type=\"submit\">Re-run</button></form>\
          <a class=\"btn\" href=\"/actions/runs/{}/stream\">Live Log Stream</a></div></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Run Log</strong>\
          <span class=\"muted\">{}</span></div>\
-         <div id=\"run-log-box\" class=\"card-body\"{poll_attr}><pre class=\"mono\" style=\"margin:0;white-space:pre-wrap;overflow-x:auto\">{}</pre></div></div>",
+         <div id=\"run-log-box\" class=\"card-body\"{poll_attr}><pre class=\"mono u-m-0 u-pre-wrap u-overflow-x\">{}</pre></div></div>",
         run.id,
         html_escape(&run.workflow),
         run.exit_code,
@@ -868,7 +866,7 @@ pub fn latest_commit_check_badge(store: &ForgeStore) -> String {
         }
         Some(r) => {
             format!(
-                "<a class=\"badge\" style=\"color:var(--red)\" href=\"/actions/runs/{}\">Checks: {}</a>",
+                "<a class=\"badge u-text-red\" href=\"/actions/runs/{}\">Checks: {}</a>",
                 r.id,
                 html_escape(&r.status)
             )

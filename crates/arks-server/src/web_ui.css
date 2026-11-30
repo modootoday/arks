@@ -270,22 +270,94 @@ details.popover > summary::-webkit-details-marker { display: none; }
   .toolbar { flex-wrap: wrap; gap: 8px; }
 }
 
-/* Strict-CSP layout utilities (replaces inline style="..." across SSR views) */
+/* Strict-CSP layout, typography, and component utilities (zero inline style="...") */
 .u-flex { display: flex; }
+.u-inline-flex { display: inline-flex; }
 .u-stack { display: flex; flex-direction: column; }
 .u-inline-form { display: inline; }
 .u-wrap { flex-wrap: wrap; }
 .u-items-center { align-items: center; }
+.u-items-start { align-items: flex-start; }
 .u-between { justify-content: space-between; }
+.u-end { justify-content: flex-end; }
+.u-gap-xs { gap: 4px; }
 .u-gap-1 { gap: 6px; }
 .u-gap-2 { gap: 8px; }
+.u-gap-25 { gap: 10px; }
 .u-gap-3 { gap: 12px; }
+.u-gap-4 { gap: 16px; }
 .u-grow { flex: 1; min-width: 0; }
+.u-grow-2 { flex: 2; min-width: 0; }
+.u-grow-3 { flex: 3; min-width: 0; }
+.u-min-w-sm { min-width: 180px; }
+.u-min-w-md { min-width: 220px; }
+.u-min-w-lg { min-width: 240px; }
 .u-truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .u-right { text-align: right; }
+.u-center { text-align: center; }
+.u-m-0 { margin: 0; }
+.u-mt-1 { margin-top: 6px; }
+.u-mt-2 { margin-top: 8px; }
+.u-mt-25 { margin-top: 10px; }
+.u-mt-3 { margin-top: 12px; }
+.u-mt-35 { margin-top: 14px; }
+.u-mb-1 { margin-bottom: 6px; }
+.u-mb-2 { margin-bottom: 8px; }
+.u-mb-25 { margin-bottom: 10px; }
+.u-mb-35 { margin-bottom: 14px; }
+.u-mb-4 { margin-bottom: 16px; }
+.u-ml-2 { margin-left: 8px; }
+.u-my-2 { margin: 12px 0 6px; }
+.u-center-box { margin: 24px auto; }
+.u-pad-xs { padding: 8px; }
+.u-pad-25 { padding: 10px; }
 .u-pad-sm { padding: 10px 12px; }
+.u-pad-3 { padding: 12px; }
+.u-pad-6 { padding: 24px; }
+.u-pad-8 { padding: 32px; }
+.u-pill-sm { padding: 2px 8px; font-size: 12px; }
+.u-pill-xs { padding: 2px 6px; font-size: 12px; }
+.u-w-xs { width: 68px; }
+.u-w-num { width: 80px; }
 .u-w-sm { width: 110px; }
+.u-w-120 { width: 120px; }
+.u-w-130 { width: 130px; }
 .u-w-md { width: 220px; }
+.u-max-w-sm { max-width: 420px; }
+.u-max-w-md { max-width: 440px; }
+.u-text-xs { font-size: 11px; }
+.u-text-sm { font-size: 12px; }
+.u-text-md { font-size: 15px; }
+.u-bold { font-weight: 600; }
+.u-text-red { color: var(--red); }
+.u-text-green { color: var(--green); }
+.u-pre-wrap { white-space: pre-wrap; }
+.u-break-all { word-break: break-all; display: block; }
+.u-overflow-x { overflow-x: auto; }
+.u-pointer { cursor: pointer; }
+.qr-box { background: #fff; border: 6px solid #fff; border-radius: 6px; display: inline-block; }
+.media-preview { max-width: 100%; max-height: 520px; border-radius: 6px; }
+.reaction-chip { display: inline-flex; align-items: center; gap: 6px; margin: 2px 6px 2px 0; }
+.kanban-board { display: flex; gap: 12px; align-items: flex-start; overflow-x: auto; }
+
+/* Strict-CSP SVG language breakdown bar and legend dots */
+.lang-bar-svg { display: block; width: 100%; height: 8px; border-radius: 999px; overflow: hidden; margin: 8px 0; background: var(--surface-2); }
+.lang-rust { background: #dea584; fill: #dea584; }
+.lang-js { background: #f1e05a; fill: #f1e05a; }
+.lang-ts { background: #3178c6; fill: #3178c6; }
+.lang-py { background: #3572a5; fill: #3572a5; }
+.lang-rb { background: #701516; fill: #701516; }
+.lang-go { background: #00add8; fill: #00add8; }
+.lang-html { background: #e34c26; fill: #e34c26; }
+.lang-css { background: #563d7c; fill: #563d7c; }
+.lang-json { background: #8b949e; fill: #8b949e; }
+.lang-toml { background: #9c4221; fill: #9c4221; }
+.lang-yaml { background: #cb171e; fill: #cb171e; }
+.lang-sh { background: #89e051; fill: #89e051; }
+.lang-sql { background: #e38c00; fill: #e38c00; }
+.lang-cpp { background: #f34b7d; fill: #f34b7d; }
+.lang-md { background: #083fa1; fill: #083fa1; }
+.lang-other { background: var(--muted); fill: var(--muted); }
 
 /* Multi-repo root dashboard, auth, and cross-repo search (CSP-strict, zero inline style) */
 .mr-header { border-bottom: 1px solid var(--border); background: var(--surface); padding: 12px 16px; }

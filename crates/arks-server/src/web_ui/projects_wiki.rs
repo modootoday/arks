@@ -41,19 +41,19 @@ pub fn render_projects(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
             }
 
             cards_html.push_str(&format!(
-                "<div class=\"card\" style=\"margin-bottom:8px\">\
-                 <div class=\"card-body\" style=\"padding:10px\">\
-                   <div style=\"font-weight:600;margin-bottom:6px\">{issue_link}{}</div>\
-                   <div style=\"display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px\">{assignee_badge}\
-                     <span class=\"muted\" style=\"font-size:11px\">#{} · {}</span>\
+                "<div class=\"card u-mb-2\">\
+                 <div class=\"card-body u-pad-25\">\
+                   <div class=\"u-bold u-mb-1\">{issue_link}{}</div>\
+                   <div class=\"u-flex u-gap-1 u-wrap u-mb-2\">{assignee_badge}\
+                     <span class=\"muted u-text-xs\">#{} · {}</span>\
                    </div>\
-                   <div style=\"display:flex;gap:6px;align-items:center;flex-wrap:wrap\">\
-                     <form method=\"post\" action=\"/projects/cards/{}/move\" style=\"display:flex;gap:4px;flex:1\">\
-                       <select class=\"input\" name=\"column\" style=\"padding:2px 6px;font-size:12px\">{move_options}</select>\
-                       <button class=\"btn\" type=\"submit\" style=\"padding:2px 8px;font-size:12px\">Move</button>\
+                   <div class=\"u-flex u-gap-1 u-items-center u-wrap\">\
+                     <form method=\"post\" action=\"/projects/cards/{}/move\" class=\"u-flex u-gap-xs u-grow\">\
+                       <select class=\"input u-pill-xs\" name=\"column\">{move_options}</select>\
+                       <button class=\"btn u-pill-sm\" type=\"submit\">Move</button>\
                      </form>\
                      <form method=\"post\" action=\"/projects/cards/{}/delete\">\
-                       <button class=\"btn\" type=\"submit\" style=\"padding:2px 8px;font-size:12px\">×</button>\
+                       <button class=\"btn u-pill-sm\" type=\"submit\">×</button>\
                      </form>\
                    </div>\
                  </div></div>",
@@ -65,13 +65,12 @@ pub fn render_projects(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
             ));
         }
         if cards_html.is_empty() {
-            cards_html =
-                "<div class=\"muted\" style=\"padding:8px;font-size:12px\">No cards</div>".into();
+            cards_html = "<div class=\"muted u-pad-xs u-text-sm\">No cards</div>".into();
         }
         cols_html.push_str(&format!(
-            "<div class=\"card\" style=\"flex:1;min-width:220px\">\
+            "<div class=\"card u-grow u-min-w-md\">\
              <div class=\"card-header\"><strong>{col_label}</strong><span class=\"counter\">{}</span></div>\
-             <div class=\"card-body\" style=\"padding:8px\">{cards_html}</div></div>",
+             <div class=\"card-body u-pad-xs\">{cards_html}</div></div>",
             cards.len()
         ));
     }
@@ -82,19 +81,19 @@ pub fn render_projects(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
          <span class=\"badge badge-green\">{} cards</span>\
          </div></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Add Card</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/projects/cards\" style=\"display:flex;gap:8px;flex-wrap:wrap\">\
-           <input class=\"input\" type=\"text\" name=\"title\" placeholder=\"Card title\" required style=\"flex:2;min-width:180px\" />\
+         <form class=\"card-body u-flex u-gap-2 u-wrap\" method=\"post\" action=\"/projects/cards\">\
+           <input class=\"input u-grow-2 u-min-w-sm\" type=\"text\" name=\"title\" placeholder=\"Card title\" required />\
            <select class=\"input\" name=\"column\">\
              <option value=\"backlog\">Backlog</option>\
              <option value=\"in_progress\">In Progress</option>\
              <option value=\"review\">Review</option>\
              <option value=\"done\">Done</option>\
            </select>\
-           <input class=\"input\" type=\"number\" name=\"issue_id\" placeholder=\"Issue # (opt)\" style=\"width:120px\" />\
-           <input class=\"input\" type=\"text\" name=\"assignee\" placeholder=\"Assignee (opt)\" style=\"width:130px\" />\
+           <input class=\"input u-w-120\" type=\"number\" name=\"issue_id\" placeholder=\"Issue # (opt)\" />\
+           <input class=\"input u-w-130\" type=\"text\" name=\"assignee\" placeholder=\"Assignee (opt)\" />\
            <button class=\"btn btn-primary\" type=\"submit\">Add Card</button>\
          </form></div>\
-         <div style=\"display:flex;gap:12px;align-items:flex-start;overflow-x:auto\">{cols_html}</div>",
+         <div class=\"kanban-board\">{cols_html}</div>",
         store.project_cards.len()
     );
     render_page(
@@ -228,13 +227,13 @@ pub fn render_wiki(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
          </div></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Pages</strong></div>{pages_list}</div>\
          <div class=\"card\"><div class=\"card-header\"><strong>New Wiki Page</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/wiki\" style=\"display:flex;flex-direction:column;gap:10px\">\
-           <div style=\"display:flex;gap:8px\">\
-             <input class=\"input\" type=\"text\" name=\"title\" placeholder=\"Page title (e.g. Architecture)\" required style=\"flex:2\" />\
-             <input class=\"input\" type=\"text\" name=\"slug\" placeholder=\"Slug (optional)\" style=\"flex:1\" />\
+         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/wiki\">\
+           <div class=\"u-flex u-gap-2\">\
+             <input class=\"input u-grow-2\" type=\"text\" name=\"title\" placeholder=\"Page title (e.g. Architecture)\" required />\
+             <input class=\"input u-grow\" type=\"text\" name=\"slug\" placeholder=\"Slug (optional)\" />\
            </div>\
            <textarea class=\"input\" name=\"body\" rows=\"6\" placeholder=\"Write GitHub-Flavored Markdown...\" required></textarea>\
-           <div style=\"display:flex;gap:8px\">\
+           <div class=\"u-flex u-gap-2\">\
              <input class=\"input\" type=\"text\" name=\"author\" placeholder=\"Author (default: operator)\" />\
              <button class=\"btn btn-primary\" type=\"submit\">Create Page</button>\
            </div>\
@@ -272,10 +271,10 @@ pub fn render_wiki_page(repo: &Repository, ctx: &RepoContext, slug: &str) -> Htt
            </form></div>\
          <div class=\"card\"><div class=\"card-body readme-body\">{rendered_md}</div></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Edit Page</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/wiki/{}\" style=\"display:flex;flex-direction:column;gap:10px\">\
+         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/wiki/{}\">\
            <input class=\"input\" type=\"text\" name=\"title\" value=\"{}\" required />\
            <textarea class=\"input\" name=\"body\" rows=\"8\" required>{}</textarea>\
-           <div style=\"display:flex;gap:8px\">\
+           <div class=\"u-flex u-gap-2\">\
              <input class=\"input\" type=\"text\" name=\"author\" value=\"{}\" />\
              <button class=\"btn btn-primary\" type=\"submit\">Save Changes</button>\
            </div>\

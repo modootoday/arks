@@ -188,8 +188,8 @@ pub fn render_admin_dashboard(repo: &Repository, ctx: &RepoContext, query: &str)
         user_rows.push_str(&format!(
             "<tr><td><strong>@{}</strong> {twofa}</td>\
              <td class=\"mono\">{}</td>\
-             <td style=\"text-align:right\">\
-               <form method=\"post\" action=\"/admin/users/{}/role\" style=\"display:inline-flex;gap:6px\">\
+             <td class=\"u-right\">\
+               <form method=\"post\" action=\"/admin/users/{}/role\" class=\"u-inline-flex u-gap-1\">\
                  <select class=\"input\" name=\"role\">\
                    <option value=\"admin\">admin</option>\
                    <option value=\"maintainer\">maintainer</option>\
@@ -424,7 +424,7 @@ pub fn encode_base32(bytes: &[u8]) -> String {
 /// Generate a pure-Rust inline SVG visual matrix for the `otpauth://` provisioning URI (zero CDN).
 fn render_totp_qr_svg(uri: &str) -> String {
     let mut svg = String::from(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 21 21\" width=\"126\" height=\"126\" role=\"img\" aria-label=\"TOTP setup matrix\" style=\"background:#fff;border:6px solid #fff;border-radius:6px\">",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 21 21\" width=\"126\" height=\"126\" role=\"img\" aria-label=\"TOTP setup matrix\" class=\"qr-box\">",
     );
     let digest = Sha256::digest(uri.as_bytes());
     for y in 0..21usize {
@@ -491,7 +491,7 @@ pub fn render_2fa_settings(
         format!("otpauth://totp/arks:{account_label}?secret={generated_secret}&issuer=arks");
     let qr_svg = render_totp_qr_svg(&otpauth_uri);
     let disable_section = if enabled {
-        "<div class=\"card\" style=\"margin-top:12px\"><div class=\"card-header\"><strong>Disable 2FA</strong></div>\
+        "<div class=\"card u-mt-3\"><div class=\"card-header\"><strong>Disable 2FA</strong></div>\
          <form class=\"card-body\" method=\"post\" action=\"/settings/2fa/disable\">\
            <button class=\"btn\" type=\"submit\">Disable TOTP 2FA</button>\
          </form></div>"
@@ -502,12 +502,12 @@ pub fn render_2fa_settings(
         "<div class=\"toolbar\"><a href=\"/settings\">← Settings</a> \
          <strong>Two-Factor Authentication (RFC 6238 TOTP)</strong> {status_badge}</div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Enroll TOTP Authenticator</strong></div>\
-         <div class=\"card-body\" style=\"display:flex;gap:16px;flex-wrap:wrap;align-items:center\">\
+         <div class=\"card-body u-flex u-gap-4 u-wrap u-items-center\">\
            <div>{qr_svg}</div>\
-           <div style=\"flex:1;min-width:240px\">\
-             <div class=\"muted\" style=\"margin-bottom:6px\">Auto-generated provisioning URI:</div>\
-             <code class=\"mono\" style=\"word-break:break-all;display:block;margin-bottom:10px\">{}</code>\
-             <form method=\"post\" action=\"/settings/2fa\" style=\"display:flex;flex-direction:column;gap:10px\">\
+           <div class=\"u-grow u-min-w-lg\">\
+             <div class=\"muted u-mb-1\">Auto-generated provisioning URI:</div>\
+             <code class=\"mono u-break-all u-mb-25\">{}</code>\
+             <form method=\"post\" action=\"/settings/2fa\" class=\"u-stack u-gap-25\">\
                <input class=\"input mono\" type=\"text\" name=\"secret\" value=\"{}\" required />\
                <input class=\"input\" type=\"text\" name=\"code\" placeholder=\"Current 6-digit TOTP code\" required />\
                <button class=\"btn btn-primary\" type=\"submit\">Verify &amp; Enable 2FA</button>\

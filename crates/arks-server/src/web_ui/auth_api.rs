@@ -694,9 +694,9 @@ pub fn enforce_read_visibility(store: &ForgeStore, req: &HttpRequest) -> Result<
 /// Render `GET /login`.
 pub fn render_login(_repo: &Repository, ctx: &RepoContext) -> HttpResponse {
     let body = "\
-        <div class=\"card\" style=\"max-width:420px;margin:24px auto\">\
+        <div class=\"card u-max-w-sm u-center-box\">\
         <div class=\"card-header\"><strong>Sign in to arks Forge</strong></div>\
-        <form class=\"card-body\" method=\"post\" action=\"/login\" style=\"display:flex;flex-direction:column;gap:10px\">\
+        <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/login\">\
           <input class=\"input\" type=\"text\" name=\"username\" placeholder=\"Username\" required />\
           <input class=\"input\" type=\"password\" name=\"password\" placeholder=\"Password\" required />\
           <input class=\"input\" type=\"text\" name=\"totp\" placeholder=\"6-digit 2FA code (if enabled)\" />\
@@ -721,10 +721,10 @@ pub fn render_register(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
         "New accounts receive the <strong>maintainer</strong> role (or choose reader)."
     };
     let body = format!(
-        "<div class=\"card\" style=\"max-width:420px;margin:24px auto\">\
+        "<div class=\"card u-max-w-sm u-center-box\">\
          <div class=\"card-header\"><strong>Register Account</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/register\" style=\"display:flex;flex-direction:column;gap:10px\">\
-           <p class=\"muted\" style=\"margin:0\">{role_note}</p>\
+         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/register\">\
+           <p class=\"muted u-m-0\">{role_note}</p>\
            <input class=\"input\" type=\"text\" name=\"username\" placeholder=\"Username\" required />\
            <input class=\"input\" type=\"password\" name=\"password\" placeholder=\"Password\" required />\
            <select class=\"input\" name=\"role\">\
@@ -1042,8 +1042,8 @@ pub fn render_ssh_keys(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
         for (idx, k) in u.ssh_keys.iter().enumerate() {
             rows.push_str(&format!(
                 "<tr><td><strong>{}</strong> <span class=\"badge\">@{}</span>\
-                 <div class=\"muted mono\" style=\"font-size:12px\">{}</div></td>\
-                 <td style=\"text-align:right\"><form method=\"post\" action=\"/settings/keys/{}/{idx}/delete\">\
+                 <div class=\"muted mono u-text-sm\">{}</div></td>\
+                 <td class=\"u-right\"><form method=\"post\" action=\"/settings/keys/{}/{idx}/delete\">\
                  <button class=\"btn\" type=\"submit\">Delete</button></form></td></tr>",
                 html_escape(&k.title),
                 html_escape(&u.username),
@@ -1063,7 +1063,7 @@ pub fn render_ssh_keys(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
          <div class=\"card\"><div class=\"card-header\"><strong>Registered Keys</strong></div>\
          <table class=\"tree-table\">{rows}</table></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Add SSH Key</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/settings/keys\" style=\"display:flex;flex-direction:column;gap:10px\">\
+         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/settings/keys\">\
            <input class=\"input\" type=\"text\" name=\"username\" value=\"{}\" placeholder=\"Username\" required />\
            <input class=\"input\" type=\"text\" name=\"title\" placeholder=\"Key title (e.g. Laptop Ed25519)\" required />\
            <textarea class=\"input mono\" name=\"public_key\" rows=\"3\" placeholder=\"ssh-ed25519 AAAA...\" required></textarea>\
@@ -1238,7 +1238,7 @@ pub fn render_tokens(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) ->
         rows.push_str(&format!(
             "<tr><td><strong>{}</strong> <span class=\"badge\">@{}</span> \
              <code class=\"muted\">{}…</code> <span class=\"muted\">{}</span></td>\
-             <td style=\"text-align:right\"><form method=\"post\" action=\"/settings/tokens/{}/revoke\">\
+             <td class=\"u-right\"><form method=\"post\" action=\"/settings/tokens/{}/revoke\">\
              <button class=\"btn\" type=\"submit\">Revoke</button></form></td></tr>",
             html_escape(&p.name),
             html_escape(&p.username),
@@ -1257,9 +1257,9 @@ pub fn render_tokens(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) ->
          <div class=\"card\"><div class=\"card-header\"><strong>Active Tokens</strong></div>\
          <table class=\"tree-table\">{rows}</table></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Generate Token</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/settings/tokens\" style=\"display:flex;gap:8px;flex-wrap:wrap\">\
+         <form class=\"card-body u-flex u-gap-2 u-wrap\" method=\"post\" action=\"/settings/tokens\">\
            <input class=\"input\" type=\"text\" name=\"username\" value=\"{}\" placeholder=\"Username\" required />\
-           <input class=\"input\" type=\"text\" name=\"name\" placeholder=\"Token label (e.g. CI bot)\" required style=\"flex:2\" />\
+           <input class=\"input u-grow-2\" type=\"text\" name=\"name\" placeholder=\"Token label (e.g. CI bot)\" required />\
            <button class=\"btn btn-primary\" type=\"submit\">Generate PAT</button>\
          </form></div>",
         html_escape(&actor),
@@ -1359,9 +1359,9 @@ pub fn handle_device_code(repo: &Repository, ctx: &RepoContext) -> HttpResponse 
 /// Render `GET /login/device` browser approval form.
 pub fn render_device_approve(_repo: &Repository, ctx: &RepoContext) -> HttpResponse {
     let body = "\
-        <div class=\"card\" style=\"max-width:440px;margin:24px auto\">\
+        <div class=\"card u-max-w-md u-center-box\">\
         <div class=\"card-header\"><strong>Authorize CLI Device</strong></div>\
-        <form class=\"card-body\" method=\"post\" action=\"/login/device\" style=\"display:flex;flex-direction:column;gap:10px\">\
+        <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/login/device\">\
           <input class=\"input mono\" type=\"text\" name=\"user_code\" placeholder=\"XXXX-YYYY\" required />\
           <input class=\"input\" type=\"text\" name=\"username\" placeholder=\"Username (default: operator)\" />\
           <button class=\"btn btn-primary\" type=\"submit\">Approve Device</button>\

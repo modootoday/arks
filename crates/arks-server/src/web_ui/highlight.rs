@@ -9,30 +9,30 @@ use std::collections::BTreeMap;
 /// Language metadata for sidebar breakdown bar.
 pub struct LangStat {
     pub name: &'static str,
-    pub color: &'static str,
+    pub css_class: &'static str,
     pub bytes: usize,
     pub pct: f64,
 }
 
-/// Detect display language and badge color from a file path.
+/// Detect display language and Strict-CSP CSS class from a file path.
 pub fn detect_language(path: &str) -> Option<(&'static str, &'static str)> {
     let ext = path.rsplit('.').next()?.to_ascii_lowercase();
     match ext.as_str() {
-        "rs" => Some(("Rust", "#dea584")),
-        "js" | "mjs" | "cjs" => Some(("JavaScript", "#f1e05a")),
-        "ts" | "tsx" => Some(("TypeScript", "#3178c6")),
-        "py" => Some(("Python", "#3572A5")),
-        "rb" => Some(("Ruby", "#701516")),
-        "go" => Some(("Go", "#00ADD8")),
-        "html" | "htm" => Some(("HTML", "#e34c26")),
-        "css" | "scss" => Some(("CSS", "#563d7c")),
-        "json" => Some(("JSON", "#292929")),
-        "toml" => Some(("TOML", "#9c4221")),
-        "yaml" | "yml" => Some(("YAML", "#cb171e")),
-        "sh" | "bash" | "zsh" => Some(("Shell", "#89e051")),
-        "sql" => Some(("SQL", "#e38c00")),
-        "c" | "h" | "cpp" | "cc" | "hpp" => Some(("C/C++", "#f34b7d")),
-        "md" | "markdown" => Some(("Markdown", "#083fa1")),
+        "rs" => Some(("Rust", "lang-rust")),
+        "js" | "mjs" | "cjs" => Some(("JavaScript", "lang-js")),
+        "ts" | "tsx" => Some(("TypeScript", "lang-ts")),
+        "py" => Some(("Python", "lang-py")),
+        "rb" => Some(("Ruby", "lang-rb")),
+        "go" => Some(("Go", "lang-go")),
+        "html" | "htm" => Some(("HTML", "lang-html")),
+        "css" | "scss" => Some(("CSS", "lang-css")),
+        "json" => Some(("JSON", "lang-json")),
+        "toml" => Some(("TOML", "lang-toml")),
+        "yaml" | "yml" => Some(("YAML", "lang-yaml")),
+        "sh" | "bash" | "zsh" => Some(("Shell", "lang-sh")),
+        "sql" => Some(("SQL", "lang-sql")),
+        "c" | "h" | "cpp" | "cc" | "hpp" => Some(("C/C++", "lang-cpp")),
+        "md" | "markdown" => Some(("Markdown", "lang-md")),
         _ => None,
     }
 }
@@ -48,9 +48,9 @@ pub fn compute_language_stats(repo: &Repository, tree_oid: Oid, max_files: usize
     }
     let mut stats: Vec<LangStat> = totals
         .into_iter()
-        .map(|((name, color), bytes)| LangStat {
+        .map(|((name, css_class), bytes)| LangStat {
             name,
-            color,
+            css_class,
             bytes,
             pct: (bytes as f64 / grand as f64) * 100.0,
         })

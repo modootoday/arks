@@ -703,7 +703,7 @@ pub fn render_stacks(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
             let has_open = stack.items.iter().any(|i| i.state == "open");
             let land_btn = if has_open {
                 format!(
-                    "<form method=\"post\" action=\"/stacks/{}/land-bottom\" style=\"display:inline\">\
+                    "<form method=\"post\" action=\"/stacks/{}/land-bottom\" class=\"u-inline-form\">\
                      <button class=\"btn btn-primary\" type=\"submit\">Land Bottom &amp; Retarget</button>\
                      </form>",
                     stack.id
@@ -712,8 +712,8 @@ pub fn render_stacks(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
                 "<span class=\"badge badge-green\">All Landed</span>".to_string()
             };
             cards.push_str(&format!(
-                "<div class=\"card\" style=\"margin-bottom:16px\">\
-                 <div class=\"card-header\" style=\"display:flex;justify-content:space-between;align-items:center\">\
+                "<div class=\"card u-mb-4\">\
+                 <div class=\"card-header u-flex u-between u-items-center\">\
                    <div><strong>Stack #{}: {}</strong> <span class=\"muted\">by @{} &rarr; {}</span></div>\
                    <div>{land_btn}</div>\
                  </div>\
