@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="docs/assets/icons/arks-icon.svg" alt="arks logo" width="88" height="88" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/icons/arks-icon-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/icons/arks-icon-mono.svg" />
+    <img src="docs/assets/icons/arks-icon.svg" alt="arks logo" width="88" height="88" />
+  </picture>
 </p>
 
 <h1 align="center">arks for Git</h1>

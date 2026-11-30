@@ -30,7 +30,7 @@ modootoday:
         url: https://github.com/modootoday/arks/blob/main/.spec/README.md
         description: Maintainer architecture specs, ADRs, and clean-room verification evidence index.
   languages: [en]
-  logo: /assets/icons/arks-icon-128.png
+  logo: /assets/icons/arks-icon-mono.svg
   favicon: /favicon.svg
   og_image: /assets/icons/arks-icon-1024.png
   site_css: [/assets/css/site.css]
