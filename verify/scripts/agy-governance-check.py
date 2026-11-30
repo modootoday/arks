@@ -51,6 +51,8 @@ ALLOWED_LANES = {
     "L-serve",
     "L-agent",
     "L-verify",
+    "L-docs",
+    "L-security",
     "L-gov",
 }
 
@@ -76,7 +78,97 @@ DENY_EDIT_PREFIXES = (
     ".env",
 )
 
-MAX_OPEN_AGENT_PRS = 3
+DEFAULT_MAX_OPEN_AGENT_PRS_PER_BASE = 3
+DEFAULT_MAX_OPEN_AGENT_PRS_TOTAL = 6
+MAX_OPEN_AGENT_PRS = DEFAULT_MAX_OPEN_AGENT_PRS_PER_BASE
+
+
+def load_release_lines_config(
+    manifest_path: pathlib.Path | None = None,
+) -> tuple[list[str], int, int]:
+    """Return (active_branches, max_per_base, max_total) from .github/release-lines.json."""
+    path = manifest_path or pathlib.Path(".github/release-lines.json")
+    if not path.is_file():
+        return ["main"], DEFAULT_MAX_OPEN_AGENT_PRS_PER_BASE, DEFAULT_MAX_OPEN_AGENT_PRS_TOTAL
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ["main"], DEFAULT_MAX_OPEN_AGENT_PRS_PER_BASE, DEFAULT_MAX_OPEN_AGENT_PRS_TOTAL
+
+    branches = [
+        str(line["branch"])
+        for line in data.get("lines", [])
+        if isinstance(line, dict) and line.get("branch") and line.get("status") != "eol"
+    ]
+    if not branches:
+        branches = ["main"]
+    gov = data.get("governance", {})
+    max_per_base = int(
+        gov.get("max_open_agent_prs_per_base", DEFAULT_MAX_OPEN_AGENT_PRS_PER_BASE)
+    )
+    max_total = int(
+        gov.get("max_open_agent_prs_total", DEFAULT_MAX_OPEN_AGENT_PRS_TOTAL)
+    )
+    return branches, max_per_base, max_total
+
+
+def analyze_open_prs_by_base(
+    open_prs: list[dict[str, Any]],
+    *,
+    max_per_base: int = DEFAULT_MAX_OPEN_AGENT_PRS_PER_BASE,
+    max_total: int = DEFAULT_MAX_OPEN_AGENT_PRS_TOTAL,
+) -> dict[str, Any]:
+    """Compute per-base-branch agent PR counts, lane locks, hot-file locks, and violations."""
+    agent_prs = [
+        pr for pr in open_prs if pr.get("headRefName", "").startswith(("agy/", "claude/"))
+    ]
+    agent_prs_by_base: dict[str, list[int]] = {}
+    lanes_in_use: dict[str, list[int]] = {}
+    hot_files_in_use: dict[str, list[int]] = {}
+    conflicting: list[int] = []
+
+    for pr in open_prs:
+        num = int(pr["number"])
+        base = pr.get("baseRefName") or "main"
+        if pr.get("headRefName", "").startswith(("agy/", "claude/")):
+            agent_prs_by_base.setdefault(base, []).append(num)
+        if pr.get("mergeable") == "CONFLICTING":
+            conflicting.append(num)
+        lane = parse_lease_field(pr.get("body", ""), "Lane")
+        if lane:
+            lanes_in_use.setdefault(f"{base}:{lane}", []).append(num)
+        for fobj in pr.get("files", []):
+            path = fobj.get("path", "") if isinstance(fobj, dict) else str(fobj)
+            if path in HOT_FILES:
+                hot_files_in_use.setdefault(f"{base}:{path}", []).append(num)
+
+    errors: list[str] = []
+    if conflicting:
+        errors.append(f"conflicting open PR(s): {conflicting}")
+    if len(agent_prs) > max_total:
+        errors.append(
+            f"open agent PR count ({len(agent_prs)}) exceeds repo-wide cap ({max_total})"
+        )
+    for base, nums in sorted(agent_prs_by_base.items()):
+        if len(nums) > max_per_base:
+            errors.append(
+                f"open agent PR count on '{base}' ({len(nums)}) exceeds per-base cap ({max_per_base}): {nums}"
+            )
+    for scoped_hf, nums in sorted(hot_files_in_use.items()):
+        if len(nums) > 1:
+            errors.append(f"concurrent hot-file edit on {scoped_hf} across PRs {nums}")
+    for scoped_lane, nums in sorted(lanes_in_use.items()):
+        if len(nums) > 1:
+            errors.append(f"concurrent ownership lane {scoped_lane} across PRs {nums}")
+
+    return {
+        "agent_prs": agent_prs,
+        "agent_prs_by_base": agent_prs_by_base,
+        "lanes_in_use": lanes_in_use,
+        "hot_files_in_use": hot_files_in_use,
+        "conflicting": conflicting,
+        "errors": errors,
+    }
 
 
 def run(cmd: list[str], *, check: bool = True) -> str:
@@ -122,9 +214,11 @@ def list_remote_branches(repo: str | None) -> list[str]:
 def cmd_sweep(args: argparse.Namespace) -> int:
     repo = args.repo
     repo_flags = ["-R", repo] if repo else []
+    active_branches, max_per_base, max_total = load_release_lines_config()
 
     if not args.no_fetch:
-        run(["git", "fetch", "origin", "main"])
+        for branch in active_branches:
+            run(["git", "fetch", "origin", branch], check=False)
 
     remote_branches = list_remote_branches(repo)
 
@@ -138,21 +232,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             "--limit",
             "100",
             "--json",
-            "number,title,headRefName,isDraft,mergeable,mergeStateStatus,labels,body,files",
-        ]
-    )
-
-    main_runs = gh_json(
-        [
-            "run",
-            "list",
-            *repo_flags,
-            "--branch",
-            "main",
-            "--limit",
-            "15",
-            "--json",
-            "workflowName,headSha,status,conclusion,createdAt",
+            "number,title,baseRefName,headRefName,isDraft,mergeable,mergeStateStatus,labels,body,files",
         ]
     )
 
@@ -162,89 +242,127 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         for b in sorted(remote_branches)
         if not LONG_LIVED_BRANCH_RE.match(b) and b not in open_heads
     ]
-    agent_prs = [
-        pr
-        for pr in open_prs
-        if pr["headRefName"].startswith(("agy/", "claude/"))
-    ]
 
-    lanes_in_use: dict[str, list[int]] = {}
-    hot_files_in_use: dict[str, list[int]] = {}
-    conflicting: list[int] = []
+    analysis = analyze_open_prs_by_base(
+        open_prs, max_per_base=max_per_base, max_total=max_total
+    )
+    agent_prs = analysis["agent_prs"]
+    agent_prs_by_base = analysis["agent_prs_by_base"]
+    lanes_in_use = analysis["lanes_in_use"]
+    hot_files_in_use = analysis["hot_files_in_use"]
+    conflicting = analysis["conflicting"]
 
-    for pr in open_prs:
-        num = pr["number"]
-        if pr.get("mergeable") == "CONFLICTING":
-            conflicting.append(num)
-        lane = parse_lease_field(pr.get("body", ""), "Lane")
-        if lane:
-            lanes_in_use.setdefault(lane, []).append(num)
-        for fobj in pr.get("files", []):
-            path = fobj.get("path", "")
-            if path in HOT_FILES:
-                hot_files_in_use.setdefault(path, []).append(num)
+    red_by_branch: dict[str, list[dict[str, Any]]] = {}
+    for branch in active_branches:
+        runs = gh_json(
+            [
+                "run",
+                "list",
+                *repo_flags,
+                "--branch",
+                branch,
+                "--limit",
+                "15",
+                "--json",
+                "workflowName,headSha,status,conclusion,createdAt",
+            ]
+        )
+        # Check only the latest non-cancelled run per workflow per branch so a
+        # superseded run cancelled by back-to-back merges does not trigger a false red.
+        latest_by_workflow: dict[str, dict[str, Any]] = {}
+        for r in runs:
+            wf = r.get("workflowName", "")
+            if wf in latest_by_workflow:
+                continue
+            if r.get("conclusion") == "cancelled":
+                continue
+            latest_by_workflow[wf] = r
 
-    # Check only the latest non-cancelled run per workflow on main so a
-    # superseded run cancelled by back-to-back merges does not trigger a false red.
-    latest_by_workflow: dict[str, dict[str, Any]] = {}
-    for r in main_runs:
-        wf = r.get("workflowName", "")
-        if wf in latest_by_workflow:
-            continue
-        if r.get("conclusion") == "cancelled":
-            continue
-        latest_by_workflow[wf] = r
+        reds = [
+            r
+            for r in latest_by_workflow.values()
+            if r.get("conclusion") not in (None, "", "success", "skipped", "neutral")
+        ]
+        if reds:
+            red_by_branch[branch] = reds
 
-    red_main = [
-        r
-        for r in latest_by_workflow.values()
-        if r.get("conclusion") not in (None, "", "success", "skipped", "neutral")
-    ]
+    port_conflicts = gh_json(
+        [
+            "issue",
+            "list",
+            *repo_flags,
+            "--state",
+            "open",
+            "--label",
+            "port-conflict",
+            "--limit",
+            "50",
+            "--json",
+            "number,title,url",
+        ]
+    )
+    security_trackers = gh_json(
+        [
+            "issue",
+            "list",
+            *repo_flags,
+            "--state",
+            "open",
+            "--label",
+            "security-tracking",
+            "--limit",
+            "50",
+            "--json",
+            "number,title,url",
+        ]
+    )
 
+    red_main = red_by_branch.get("main", [])
     report = {
+        "active_lines": active_branches,
         "remote_branches": sorted(remote_branches),
         "orphan_branches": orphans,
         "open_prs_total": len(open_prs),
         "open_agent_prs": len(agent_prs),
-        "max_open_agent_prs": MAX_OPEN_AGENT_PRS,
+        "open_agent_prs_by_base": agent_prs_by_base,
+        "max_open_agent_prs_per_base": max_per_base,
+        "max_open_agent_prs_total": max_total,
         "conflicting_prs": conflicting,
         "lanes_in_use": lanes_in_use,
         "hot_files_in_use": hot_files_in_use,
         "red_main_runs": red_main,
+        "red_runs_by_branch": red_by_branch,
+        "open_port_conflicts": port_conflicts,
+        "open_security_trackers": security_trackers,
     }
 
     if args.json:
         print(json.dumps(report, indent=2))
     else:
-        print("== agy Step 0 Pre-Flight Sweep ==")
+        print("== agy Step 0 Multi-Line Pre-Flight Sweep ==")
+        print(f"Active lines ({len(active_branches)}): {', '.join(active_branches)}")
         print(f"Remote branches ({len(remote_branches)}): {', '.join(sorted(remote_branches))}")
         print(f"Orphan branches ({len(orphans)}): {', '.join(orphans) if orphans else 'none'}")
         print(
             f"Open PRs: {len(open_prs)} total / {len(agent_prs)} agent "
-            f"(cap: {MAX_OPEN_AGENT_PRS})"
+            f"(cap: {max_per_base}/base, {max_total} total; by base: {agent_prs_by_base if agent_prs_by_base else 'none'})"
         )
         print(f"Conflicting PRs: {conflicting if conflicting else 'none'}")
-        print(f"Lanes in use: {lanes_in_use if lanes_in_use else 'none'}")
-        print(f"Hot files in use: {hot_files_in_use if hot_files_in_use else 'none'}")
-        print(f"Red main runs (last 5): {len(red_main)}")
+        print(f"Lanes in use (base:lane): {lanes_in_use if lanes_in_use else 'none'}")
+        print(f"Hot files in use (base:path): {hot_files_in_use if hot_files_in_use else 'none'}")
+        red_summary = {b: len(rs) for b, rs in red_by_branch.items()}
+        print(f"Red runs by active line: {red_summary if red_summary else 'none'}")
+        print(
+            f"Open cross-line issues: {len(security_trackers)} security-tracking, "
+            f"{len(port_conflicts)} port-conflict"
+        )
 
     errors: list[str] = []
-    if red_main:
-        errors.append(f"main has {len(red_main)} failing recent workflow run(s)")
+    for branch, reds in sorted(red_by_branch.items()):
+        errors.append(f"{branch} has {len(reds)} failing recent workflow run(s)")
     if orphans:
         errors.append(f"orphan remote branch(es) without open PR: {', '.join(orphans)}")
-    if conflicting:
-        errors.append(f"conflicting open PR(s): {conflicting}")
-    if len(agent_prs) > MAX_OPEN_AGENT_PRS:
-        errors.append(
-            f"open agent PR count ({len(agent_prs)}) exceeds cap ({MAX_OPEN_AGENT_PRS})"
-        )
-    for hf, nums in hot_files_in_use.items():
-        if len(nums) > 1:
-            errors.append(f"concurrent hot-file edit on {hf} across PRs {nums}")
-    for lane, nums in lanes_in_use.items():
-        if len(nums) > 1:
-            errors.append(f"concurrent ownership lane {lane} across PRs {nums}")
+    errors.extend(analysis["errors"])
 
     if errors and args.strict:
         for err in errors:
@@ -254,7 +372,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         for err in errors:
             print(f"WARN: {err}", file=sys.stderr)
     else:
-        print("OK: clean pre-flight state")
+        print("OK: clean multi-line pre-flight state")
     return 0
 
 
@@ -410,12 +528,14 @@ def cmd_gate(args: argparse.Namespace) -> int:
 def cmd_pr_check(args: argparse.Namespace) -> int:
     errors: list[str] = []
     repo_flags = ["-R", args.repo] if args.repo else []
+    _, max_per_base, max_total = load_release_lines_config()
 
     body = args.body
     head_ref = args.head_ref
+    base_ref = args.base_ref
     pr_number = args.pr_number
 
-    if pr_number is not None and (body is None or head_ref is None):
+    if pr_number is not None and (body is None or head_ref is None or base_ref is None):
         pr_data = gh_json(
             [
                 "pr",
@@ -423,13 +543,15 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
                 str(pr_number),
                 *repo_flags,
                 "--json",
-                "headRefName,body,files",
+                "baseRefName,headRefName,body,files",
             ]
         )
+        base_ref = base_ref or pr_data.get("baseRefName", "main")
         head_ref = head_ref or pr_data.get("headRefName", "")
         body = body if body is not None else pr_data.get("body", "")
         pr_files = [f.get("path", "") for f in pr_data.get("files", [])]
     else:
+        base_ref = base_ref or "main"
         pr_files = args.files or []
 
     if head_ref and head_ref.startswith("agy/"):
@@ -464,15 +586,23 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
                 "--limit",
                 "100",
                 "--json",
-                "number,headRefName,body,files",
+                "number,baseRefName,headRefName,body,files",
             ]
         )
         agent_prs = [
             p for p in open_prs if p["headRefName"].startswith(("agy/", "claude/"))
         ]
-        if len(agent_prs) > MAX_OPEN_AGENT_PRS:
+        if len(agent_prs) > max_total:
             errors.append(
-                f"open agent PR count ({len(agent_prs)}) exceeds cap ({MAX_OPEN_AGENT_PRS})"
+                f"open agent PR count ({len(agent_prs)}) exceeds repo-wide cap ({max_total})"
+            )
+        same_base_agent_prs = [
+            p for p in agent_prs if (p.get("baseRefName") or "main") == base_ref
+        ]
+        if len(same_base_agent_prs) > max_per_base:
+            errors.append(
+                f"open agent PR count on '{base_ref}' ({len(same_base_agent_prs)}) "
+                f"exceeds per-base cap ({max_per_base})"
             )
 
         my_lane = parse_lease_field(body or "", "Lane")
@@ -480,10 +610,14 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
         for other in open_prs:
             if pr_number is not None and other["number"] == pr_number:
                 continue
+            other_base = other.get("baseRefName") or "main"
+            if other_base != base_ref:
+                # Per-base lock scoping: PRs targeting distinct release lines do not collide.
+                continue
             other_lane = parse_lease_field(other.get("body", ""), "Lane")
             if my_lane and other_lane and my_lane == other_lane:
                 errors.append(
-                    f"lane collision: {my_lane} is also claimed by open PR #{other['number']}"
+                    f"lane collision on '{base_ref}': {my_lane} is also claimed by open PR #{other['number']}"
                 )
             other_hot = {
                 f.get("path", "")
@@ -493,7 +627,7 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
             overlap = sorted(my_hot & other_hot)
             if overlap:
                 errors.append(
-                    f"hot-file collision with open PR #{other['number']}: {', '.join(overlap)}"
+                    f"hot-file collision on '{base_ref}' with open PR #{other['number']}: {', '.join(overlap)}"
                 )
 
     if errors:
@@ -502,7 +636,7 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print(f"PASS: agy PR hygiene check green (head={head_ref or 'n/a'})")
+    print(f"PASS: agy PR hygiene check green (base={base_ref}, head={head_ref or 'n/a'})")
     return 0
 
 
@@ -510,9 +644,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="agy automated-development governance checker")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_sweep = sub.add_parser("sweep", help="Step 0 pre-flight sweep")
+    p_sweep = sub.add_parser("sweep", help="Step 0 multi-line pre-flight sweep")
     p_sweep.add_argument("--repo", default=None, help="GitHub owner/repo override")
-    p_sweep.add_argument("--no-fetch", action="store_true", help="Skip git fetch origin main")
+    p_sweep.add_argument("--no-fetch", action="store_true", help="Skip git fetch of active lines")
     p_sweep.add_argument("--json", action="store_true", help="Emit JSON output")
     p_sweep.add_argument("--strict", action="store_true", help="Exit 1 on any sweep finding")
     p_sweep.set_defaults(func=cmd_sweep)
@@ -525,16 +659,17 @@ def main() -> int:
     p_gate.add_argument("--allow-any-branch", action="store_true", help="Skip agy/* branch check")
     p_gate.set_defaults(func=cmd_gate)
 
-    p_pr = sub.add_parser("pr-check", help="Validate agy PR lease and overlap")
+    p_pr = sub.add_parser("pr-check", help="Validate agy PR lease and per-base overlap")
     p_pr.add_argument("--repo", default=None, help="GitHub owner/repo override")
     p_pr.add_argument("--pr-number", type=int, default=None, help="Pull request number")
+    p_pr.add_argument("--base-ref", default=None, help="Target base branch name")
     p_pr.add_argument("--head-ref", default=None, help="Head branch name")
     p_pr.add_argument("--body", default=None, help="Pull request body text")
     p_pr.add_argument("--files", nargs="*", default=None, help="Changed file paths")
     p_pr.add_argument(
         "--check-open-prs",
         action="store_true",
-        help="Check open PR cap, lane collisions, and hot-file collisions via gh",
+        help="Check per-base open PR cap, lane collisions, and hot-file collisions via gh",
     )
     p_pr.set_defaults(func=cmd_pr_check)
 

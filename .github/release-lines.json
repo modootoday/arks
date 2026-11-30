@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "control_plane_branch": "main",
+  "public_docs_branch": "main",
+  "governance": {
+    "max_open_agent_prs_per_base": 3,
+    "max_open_agent_prs_total": 6,
+    "port_required_commit_types": [
+      "fix",
+      "security",
+      "revert"
+    ],
+    "port_required_path_prefixes": [
+      "crates/",
+      "Cargo.toml",
+      "Cargo.lock",
+      "SECURITY.md"
+    ]
+  },
+  "lines": [
+    {
+      "id": "main",
+      "branch": "main",
+      "series": "control-plane",
+      "role": "control-plane-and-public-surface",
+      "status": "active",
+      "cve_scan": true,
+      "msrv_check": true,
+      "port_label": "port/main",
+      "auto_port_on_all_active": true,
+      "docs_source": true,
+      "feature_freeze": false,
+      "eol": null,
+      "notes": "Default branch hosting GitHub Pages (arks.build), scheduled control-plane workflows, Dependabot, and shared governance. Must remain OSV CVE-0."
+    },
+    {
+      "id": "v1.0",
+      "branch": "v1.0",
+      "series": "1.x",
+      "role": "ga-lts",
+      "status": "maintenance",
+      "cve_scan": true,
+      "msrv_check": true,
+      "port_label": "port/v1.0",
+      "auto_port_on_all_active": true,
+      "docs_source": false,
+      "feature_freeze": true,
+      "eol": "2027-11-30",
+      "notes": "Active 1.x GA maintenance line (pure 1.x, zero Kinetic). Feature-frozen: accepts security fixes, bug fixes, and 1.x stability hardening."
+    },
+    {
+      "id": "v2.0",
+      "branch": "v2.0",
+      "series": "2.x",
+      "role": "next-major",
+      "status": "active",
+      "cve_scan": true,
+      "msrv_check": true,
+      "port_label": "port/v2.0",
+      "auto_port_on_all_active": true,
+      "docs_source": false,
+      "feature_freeze": false,
+      "eol": null,
+      "notes": "Next-generation 2.0 development line (Kinetic + canonical .git/arks layout). Will be promoted to primary GA line upon v2.0.0 release."
+    }
+  ]
+}
