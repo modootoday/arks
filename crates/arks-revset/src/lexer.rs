@@ -125,14 +125,17 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, RevsetError> {
                     let ch = bytes[i];
                     if ch == b'\\' && i + 1 < bytes.len() {
                         i += 1;
-                        let esc = match bytes[i] {
-                            b'n' => '\n',
-                            b't' => '\t',
-                            b'r' => '\r',
-                            other => other as char,
+                        let Some(next_ch) = input[i..].chars().next() else {
+                            break;
+                        };
+                        let esc = match next_ch {
+                            'n' => '\n',
+                            't' => '\t',
+                            'r' => '\r',
+                            other => other,
                         };
                         val.push(esc);
-                        i += 1;
+                        i += next_ch.len_utf8();
                         continue;
                     }
                     if ch == quote {
@@ -195,9 +198,10 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, RevsetError> {
                     i += 1;
                 }
                 if i == start {
+                    let bad = input[i..].chars().next().unwrap_or('\0');
                     return Err(RevsetError::Syntax {
                         pos,
-                        message: format!("unexpected character `{}`", bytes[i] as char),
+                        message: format!("unexpected character `{bad}`"),
                     });
                 }
                 out.push(Token {
