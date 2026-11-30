@@ -231,6 +231,23 @@ pub fn snapshot_working_copy(
         &mut secret_findings,
     )?;
 
+    // Preserve out-of-cone sparse-checkout entries (`CE_SKIP_WORKTREE = 0x4000`) from the base
+    // tree so Kinetic snapshots in sparse clones/worktrees never silently delete excluded files.
+    const CE_SKIP_WORKTREE: u16 = 0x4000;
+    if let Ok(index) = arks_index::Index::read_path(&repo.index_path(), oid_kind) {
+        for entry in &index.entries {
+            if entry
+                .flags_extended
+                .is_some_and(|f| (f & CE_SKIP_WORKTREE) != 0)
+                && !new_flat.contains_key(&entry.path)
+            {
+                if let Some((mode, oid)) = prev_files.get(&entry.path) {
+                    new_flat.insert(entry.path.clone(), (*mode, *oid));
+                }
+            }
+        }
+    }
+
     let new_tree_oid = write_flat_tree(repo, format, &new_flat)?;
 
     // Check whether working tree actually differs from current `@`.

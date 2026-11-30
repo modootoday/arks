@@ -56,6 +56,23 @@ pub fn sync_index_to_tree_at(
     let oid_kind = repo.oid_kind();
     let flat = flatten_tree_local(repo, oid_kind, commit.tree)?;
 
+    let existing_skip_worktree: std::collections::HashSet<String> = if profile.is_none() {
+        Index::read_path(index_path, oid_kind)
+            .map(|idx| {
+                idx.entries
+                    .into_iter()
+                    .filter(|e| {
+                        e.flags_extended
+                            .is_some_and(|f| (f & CE_SKIP_WORKTREE) != 0)
+                    })
+                    .map(|e| e.path)
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        std::collections::HashSet::new()
+    };
+
     let mut entries = Vec::with_capacity(flat.len());
     let mut needs_v3 = false;
 
@@ -67,7 +84,10 @@ pub fn sync_index_to_tree_at(
             TreeMode::File | TreeMode::Tree => 0o100644,
         };
 
-        let skip_worktree = profile.is_some_and(|p| !p.matches_path(&rel));
+        let skip_worktree = profile.is_some_and(|p| !p.matches_path(&rel))
+            || (profile.is_none()
+                && existing_skip_worktree.contains(&rel)
+                && wt.is_some_and(|r| !r.join(&rel).exists()));
 
         let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec, dev, ino, uid, gid, size) =
             if mode == TreeMode::Gitlink || skip_worktree {
