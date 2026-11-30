@@ -254,6 +254,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     kstore
         .pin_gc_keep_ref(&mut repo, &integrated_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &integrated_oid);
 
     let mut tickets = Vec::new();
     if let Some(ref manifest) = outcome.conflict_manifest {

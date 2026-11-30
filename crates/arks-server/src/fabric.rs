@@ -340,7 +340,7 @@ pub fn handle_fabric_sync_as(
 /// List Commit Fabric drafts stored on the server (optionally filtered by `actor`).
 ///
 /// Strictly read-only (OD-1): uses `KineticStore::open_readonly` if present and never
-/// initializes `.git/arks/v2/` on classic repositories.
+/// initializes `.git/arks/kinetic/` on classic repositories.
 pub fn list_fabric_drafts(
     repo: &Repository,
     actor_filter: Option<&str>,
@@ -457,7 +457,7 @@ pub fn handle_fabric_recover(
     };
     let pack_b64 = base64::engine::general_purpose::STANDARD.encode(&pack.pack);
 
-    // OD-1 read-only safety: never initialize `.git/arks/v2/` on read-only recover queries.
+    // OD-1 read-only safety: never initialize `.git/arks/kinetic/` on read-only recover queries.
     let envelope = KineticStore::open_readonly(repo.common_dir())
         .ok()
         .flatten()

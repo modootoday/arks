@@ -100,7 +100,7 @@ impl DirstateV2 {
         Ok((ds, report))
     }
 
-    /// Persist atomically to `.git/arks/v2/workspaces/<ws_id>.dirstate.json`.
+    /// Persist atomically to `.git/arks/kinetic/workspaces/<ws_id>.dirstate.json`.
     pub fn save(&self, common_dir: &Path, workspace_id: &str) -> Result<(), KineticError> {
         ensure_kinetic_layout(common_dir)?;
         let path = workspaces_dir(common_dir).join(format!("{workspace_id}.dirstate.json"));

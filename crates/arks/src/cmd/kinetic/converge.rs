@@ -145,6 +145,7 @@ pub fn cmd_converge(args: &[String]) -> CliResult<()> {
     kstore
         .pin_gc_keep_ref(&mut repo, &merged_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &merged_oid);
 
     let rewrites: Vec<(Oid, Oid)> = oids.iter().map(|&o| (o, merged_oid)).collect();
     colocated::update_local_branches_pointing_at(&mut repo, &mut view, &rewrites)?;

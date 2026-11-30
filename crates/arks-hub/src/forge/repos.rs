@@ -363,25 +363,29 @@ fn delete(st: &mut HubStore, owner: &str, name: &str) -> bool {
     true
 }
 
-/// Exclude private forge metadata, Kinetic v2/lease/lock sidecars, `refs/arks/*`,
-/// server hooks, and cached `info/refs` when copying a bare Git directory for a fork.
+/// Exclude the entire single-root `arks/` sidecar tree (`arks/forge`, `arks/kinetic`,
+/// `arks/leases`, `arks/locks`, `arks/sync`, `arks/state`), legacy v1.x sidecars
+/// (`arks-forge`, `arks-leases`, `arks-dav-locks`, `arks-ref-gate.lock`,
+/// `arks-bundle-uris`, `arks-bisect`, `.arks-fsm-transition`), `refs/arks/*`,
+/// `logs/refs/arks/*`, server hooks, and cached `info/refs` when copying a bare Git
+/// directory for a fork. Standard Git notes such as `refs/notes/arks/meta` are preserved.
 fn is_fork_excluded_rel(rel: &str) -> bool {
     let norm = rel.trim_matches('/');
     let first = norm.split('/').next().unwrap_or("");
-    if first.eq_ignore_ascii_case("arks-forge")
+    if first.eq_ignore_ascii_case("arks")
+        || first.eq_ignore_ascii_case("arks-forge")
         || first.eq_ignore_ascii_case("arks-leases")
         || first.eq_ignore_ascii_case("arks-dav-locks")
         || first.eq_ignore_ascii_case("arks-ref-gate.lock")
+        || first.eq_ignore_ascii_case("arks-bundle-uris")
+        || first.eq_ignore_ascii_case("arks-bisect")
+        || first.eq_ignore_ascii_case(".arks-fsm-transition")
         || first.eq_ignore_ascii_case("hooks")
     {
         return true;
     }
     let lower = norm.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "arks/v2" | "arks/leases" | "refs/arks" | "logs/refs/arks" | "info/refs"
-    ) || lower.starts_with("arks/v2/")
-        || lower.starts_with("arks/leases/")
+    matches!(lower.as_str(), "refs/arks" | "logs/refs/arks" | "info/refs")
         || lower.starts_with("refs/arks/")
         || lower.starts_with("logs/refs/arks/")
 }
@@ -444,19 +448,6 @@ fn copy_fork_git_dir_rec(
         let ft = entry.file_type().map_err(|e| e.to_string())?;
         let to = dst.join(&name);
         if ft.is_dir() {
-            if rel.eq_ignore_ascii_case("arks") {
-                // Only create `arks/` in the fork if non-excluded children exist inside it.
-                let has_allowed = std::fs::read_dir(entry.path())
-                    .map_err(|e| e.to_string())?
-                    .filter_map(|child| child.ok())
-                    .any(|child| {
-                        let child_rel = format!("{rel}/{}", child.file_name().to_string_lossy());
-                        !is_fork_excluded_rel(&child_rel)
-                    });
-                if !has_allowed {
-                    continue;
-                }
-            }
             std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
             copy_fork_git_dir_rec(&entry.path(), &to, &rel)?;
         } else if ft.is_file() {
@@ -1074,21 +1065,45 @@ mod tests {
             )
             .expect("commit feature branch");
 
-        // Plant private forge state, Kinetic v2/lease/lock sidecars, hooks, info/refs,
-        // loose `refs/arks/*` (including mixed-case), and `packed-refs` containing both
-        // standard and mixed-case `refs/arks/*` refs.
+        // Plant canonical single-root `arks/` sidecars (`forge`, `kinetic`, `leases`, `locks`,
+        // `sync`, `state`), legacy v1.x sidecars (`arks-forge`, `arks-leases`, `arks-dav-locks`,
+        // `arks-ref-gate.lock`), hooks, info/refs, loose `refs/arks/*` (including mixed-case),
+        // and `packed-refs` containing both standard and mixed-case `refs/arks/*` refs.
+        fs::create_dir_all(src_dir.join("arks/forge")).expect("mkdir arks/forge");
+        fs::write(
+            src_dir.join("arks/forge/store.json"),
+            r#"{"secret":"canonical-do-not-leak"}"#,
+        )
+        .expect("write canonical store.json");
+        fs::create_dir_all(src_dir.join("arks/kinetic")).expect("mkdir arks/kinetic");
+        fs::write(
+            src_dir.join("arks/kinetic/format"),
+            "arks-kinetic\nschema=2\nstate=enabled\n",
+        )
+        .expect("write kinetic format");
+        fs::create_dir_all(src_dir.join("arks/leases/server")).expect("mkdir arks/leases/server");
+        fs::write(src_dir.join("arks/leases/intent.json"), "[]\n").expect("write intent lease");
+        fs::write(src_dir.join("arks/leases/durable.json"), "{}\n").expect("write durable lease");
+        fs::write(src_dir.join("arks/leases/server/agent.lease"), "tok\n")
+            .expect("write server lease");
+        fs::create_dir_all(src_dir.join("arks/locks")).expect("mkdir arks/locks");
+        fs::write(src_dir.join("arks/locks/ref-gate.lock"), "pid=1\n").expect("write lock");
+        fs::create_dir_all(src_dir.join("arks/sync")).expect("mkdir arks/sync");
+        fs::write(src_dir.join("arks/sync/watermarks.json"), "{}\n").expect("write sync");
+        fs::create_dir_all(src_dir.join("arks/state")).expect("mkdir arks/state");
+        fs::write(
+            src_dir.join("arks/state/bundle-uris"),
+            "https://example.invalid/a.bundle\n",
+        )
+        .expect("write state");
+
+        // Legacy v1.x GA sidecar paths must also remain excluded on fork.
         fs::create_dir_all(src_dir.join("arks-forge")).expect("mkdir arks-forge");
         fs::write(
             src_dir.join("arks-forge/store.json"),
-            r#"{"secret":"do-not-leak"}"#,
+            r#"{"secret":"legacy-do-not-leak"}"#,
         )
-        .expect("write store.json");
-
-        fs::create_dir_all(src_dir.join("arks/v2")).expect("mkdir arks/v2");
-        fs::write(src_dir.join("arks/v2/format"), "kinetic-v2\n").expect("write format");
-        fs::create_dir_all(src_dir.join("arks/leases")).expect("mkdir arks/leases");
-        fs::write(src_dir.join("arks/leases/active.json"), "{}\n").expect("write lease");
-
+        .expect("write legacy store.json");
         fs::create_dir_all(src_dir.join("arks-leases")).expect("mkdir arks-leases");
         fs::write(src_dir.join("arks-leases/agent.lease"), "lease-token\n")
             .expect("write arks-leases file");
@@ -1096,22 +1111,37 @@ mod tests {
         fs::write(src_dir.join("arks-dav-locks/lock-1"), "dav-lock\n")
             .expect("write arks-dav-locks file");
         fs::write(src_dir.join("arks-ref-gate.lock"), "gate\n").expect("write arks-ref-gate.lock");
-
-        fs::create_dir_all(src_dir.join("refs/arks/v2/keep")).expect("mkdir refs/arks");
         fs::write(
-            src_dir.join("refs/arks/v2/keep/abc"),
+            src_dir.join("arks-bundle-uris"),
+            "https://example.invalid/legacy.bundle\n",
+        )
+        .expect("write arks-bundle-uris");
+        fs::write(src_dir.join("arks-bisect"), "bad=main\n").expect("write arks-bisect");
+        fs::write(src_dir.join(".arks-fsm-transition"), "rebase\n")
+            .expect("write .arks-fsm-transition");
+
+        // Standard Git notes under `refs/notes/arks/meta` MUST be preserved on fork.
+        fs::create_dir_all(src_dir.join("refs/notes/arks")).expect("mkdir refs/notes/arks");
+        fs::write(
+            src_dir.join("refs/notes/arks/meta"),
+            format!("{}\n", main_oid.to_hex()),
+        )
+        .expect("write refs/notes/arks/meta");
+
+        fs::create_dir_all(src_dir.join("refs/arks/keep")).expect("mkdir refs/arks");
+        fs::write(
+            src_dir.join("refs/arks/keep/abc"),
             format!("{}\n", main_oid.to_hex()),
         )
         .expect("write keep ref");
-        fs::create_dir_all(src_dir.join("refs/ARKS/v2/keep")).expect("mkdir refs/ARKS");
+        fs::create_dir_all(src_dir.join("refs/ARKS/keep")).expect("mkdir refs/ARKS");
         fs::write(
-            src_dir.join("refs/ARKS/v2/keep/mixed"),
+            src_dir.join("refs/ARKS/keep/mixed"),
             format!("{}\n", main_oid.to_hex()),
         )
         .expect("write mixed-case keep ref");
-        fs::create_dir_all(src_dir.join("logs/refs/ARKS/v2")).expect("mkdir logs/refs/ARKS");
-        fs::write(src_dir.join("logs/refs/ARKS/v2/keep"), "log\n")
-            .expect("write mixed-case reflog");
+        fs::create_dir_all(src_dir.join("logs/refs/ARKS")).expect("mkdir logs/refs/ARKS");
+        fs::write(src_dir.join("logs/refs/ARKS/keep"), "log\n").expect("write mixed-case reflog");
 
         fs::create_dir_all(src_dir.join("hooks")).expect("mkdir hooks");
         fs::write(src_dir.join("hooks/post-receive"), "#!/bin/sh\necho leak\n")
@@ -1121,7 +1151,7 @@ mod tests {
         fs::write(
             src_dir.join("info/refs"),
             format!(
-                "{}\trefs/heads/main\n{}\trefs/arks/v2/keep/abc\n",
+                "{}\trefs/heads/main\n{}\trefs/arks/keep/abc\n",
                 main_oid.to_hex(),
                 main_oid.to_hex()
             ),
@@ -1131,9 +1161,9 @@ mod tests {
         let packed_refs = format!(
             "# pack-refs with: peeled fully-peeled sorted\n\
              {} refs/heads/packed-branch\n\
-             {} refs/arks/v2/keep/def\n\
+             {} refs/arks/keep/def\n\
              ^{}\n\
-             {} refs/ARKS/v2/keep/x\n\
+             {} refs/ARKS/keep/x\n\
              ^{}\n\
              {} REFS/ARKS\n\
              ^{}\n\
@@ -1164,12 +1194,17 @@ mod tests {
             .git_dir("bob", "forked-repo")
             .expect("fork git dir exists");
 
-        // Normal branches and objects are preserved cleanly.
+        // Normal branches, objects, and standard notes (`refs/notes/arks/meta`) are preserved cleanly.
         let fg = GitRepo::open(&fork_dir).expect("open forked git repo");
         assert_eq!(fg.resolve("main"), Some(main_oid));
         assert_eq!(fg.resolve("feature"), Some(feat_oid));
         assert_eq!(fg.resolve("packed-branch"), Some(feat_oid));
         assert_eq!(fg.resolve("refs/tags/v1.0"), Some(main_oid));
+        assert!(
+            fork_dir.join("refs/notes/arks/meta").is_file(),
+            "refs/notes/arks/meta must be preserved in fork"
+        );
+        assert_eq!(fg.resolve("refs/notes/arks/meta"), Some(main_oid));
         let feat_blob = fg
             .lookup(&feat_oid, "feature.txt")
             .expect("lookup feature.txt")
@@ -1180,6 +1215,25 @@ mod tests {
         );
 
         // Zero private/sidecar/lock/hook/refs-arks leakage into the fork.
+        assert!(!fork_dir.join("arks").exists(), "arks/ root leaked");
+        assert!(
+            !fork_dir.join("arks/forge/store.json").exists(),
+            "arks/forge/store.json leaked"
+        );
+        assert!(
+            !fork_dir.join("arks/kinetic/format").exists(),
+            "arks/kinetic/format leaked"
+        );
+        assert!(
+            !fork_dir.join("arks/leases/intent.json").exists(),
+            "arks/leases/intent.json leaked"
+        );
+        assert!(
+            !fork_dir.join("arks/locks/ref-gate.lock").exists(),
+            "arks/locks/ref-gate.lock leaked"
+        );
+        assert!(!fork_dir.join("arks/sync").exists(), "arks/sync leaked");
+        assert!(!fork_dir.join("arks/state").exists(), "arks/state leaked");
         assert!(!fork_dir.join("arks-forge").exists(), "arks-forge leaked");
         assert!(!fork_dir.join("arks-leases").exists(), "arks-leases leaked");
         assert!(
@@ -1190,9 +1244,15 @@ mod tests {
             !fork_dir.join("arks-ref-gate.lock").exists(),
             "arks-ref-gate.lock leaked"
         );
-        assert!(!fork_dir.join("arks/v2").exists(), "arks/v2 leaked");
-        assert!(!fork_dir.join("arks/leases").exists(), "arks/leases leaked");
-        assert!(!fork_dir.join("arks").exists(), "empty arks dir leaked");
+        assert!(
+            !fork_dir.join("arks-bundle-uris").exists(),
+            "arks-bundle-uris leaked"
+        );
+        assert!(!fork_dir.join("arks-bisect").exists(), "arks-bisect leaked");
+        assert!(
+            !fork_dir.join(".arks-fsm-transition").exists(),
+            ".arks-fsm-transition leaked"
+        );
         assert!(!fork_dir.join("refs/arks").exists(), "refs/arks leaked");
         assert!(!fork_dir.join("refs/ARKS").exists(), "refs/ARKS leaked");
         assert!(
@@ -1203,16 +1263,30 @@ mod tests {
         assert!(!fork_dir.join("info/refs").exists(), "info/refs leaked");
 
         // Case-insensitive exclusion helper invariants.
+        assert!(is_fork_excluded_rel("arks"));
+        assert!(is_fork_excluded_rel("ARKS/forge/store.json"));
+        assert!(is_fork_excluded_rel("arks/kinetic/format"));
+        assert!(is_fork_excluded_rel("arks/leases/intent.json"));
+        assert!(is_fork_excluded_rel("arks/locks/ref-gate.lock"));
+        assert!(is_fork_excluded_rel("arks/sync/watermarks.json"));
+        assert!(is_fork_excluded_rel("arks/state/bundle-uris"));
         assert!(is_fork_excluded_rel("ARKS-LEASES"));
         assert!(is_fork_excluded_rel("Arks-Leases/agent.lease"));
         assert!(is_fork_excluded_rel("ARKS-DAV-LOCKS"));
         assert!(is_fork_excluded_rel("Arks-Dav-Locks/lock-1"));
         assert!(is_fork_excluded_rel("ARKS-REF-GATE.LOCK"));
+        assert!(is_fork_excluded_rel("arks-bundle-uris"));
+        assert!(is_fork_excluded_rel("ARKS-BUNDLE-URIS"));
+        assert!(is_fork_excluded_rel("arks-bisect"));
+        assert!(is_fork_excluded_rel("ARKS-BISECT"));
+        assert!(is_fork_excluded_rel(".arks-fsm-transition"));
+        assert!(is_fork_excluded_rel(".ARKS-FSM-TRANSITION"));
         assert!(is_fork_excluded_rel("refs/ARKS"));
-        assert!(is_fork_excluded_rel("refs/ARKS/v2/keep/x"));
+        assert!(is_fork_excluded_rel("refs/ARKS/keep/x"));
         assert!(is_fork_excluded_rel("logs/refs/ARKS"));
-        assert!(is_fork_excluded_rel("LOGS/REFS/ARKS/v2"));
+        assert!(is_fork_excluded_rel("LOGS/REFS/ARKS/keep"));
         assert!(!is_fork_excluded_rel("refs/heads/main"));
+        assert!(!is_fork_excluded_rel("refs/notes/arks/meta"));
         assert!(!is_fork_excluded_rel("refs/arks-other/x"));
 
         let fork_packed =

@@ -27,12 +27,15 @@ mod resource;
 pub mod shared_index;
 mod types;
 
-pub use durable::{DurableLeaseStore, LEASES_REL};
+pub use durable::{
+    DurableLeaseStore, LEASES_REL, LEGACY_V1_LEASES_REL, durable_leases_path, leases_dir,
+    legacy_v1_leases_path,
+};
 pub use error::LeaseError;
 pub use intent::{
     INTENT_LEASES_REL, IntentLeaseRecord, IntentLeaseStore, PREFIX_INTENT_CHANGE,
-    PREFIX_INTENT_PATH, intent_change, intent_path, normalize_rel_prefix, path_prefixes_overlap,
-    validate_rel_prefix,
+    PREFIX_INTENT_PATH, intent_change, intent_leases_path, intent_path, normalize_rel_prefix,
+    path_prefixes_overlap, validate_rel_prefix,
 };
 pub use manager::LeaseManager;
 pub use mode::WriterSession;

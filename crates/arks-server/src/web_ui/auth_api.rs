@@ -1005,9 +1005,10 @@ fn sanitize_single_line_label(raw: &str) -> String {
         .to_string()
 }
 
-/// Sync all registered user SSH public keys atomically to `<git_dir>/arks-forge/authorized_keys`.
+/// Sync all registered user SSH public keys atomically to `<git_dir>/arks/forge/authorized_keys`
+/// (or active legacy `<git_dir>/arks-forge/authorized_keys` on unmigrated v1.x repos).
 pub(crate) fn sync_authorized_keys(git_dir: &Path, store: &ForgeStore) {
-    let path = git_dir.join("arks-forge").join("authorized_keys");
+    let path = super::store::active_forge_dir(git_dir).join("authorized_keys");
     let mut lines = Vec::new();
     for u in &store.users {
         let safe_user = sanitize_single_line_label(&u.username);
@@ -1058,7 +1059,7 @@ pub fn render_ssh_keys(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
     }
     let body = format!(
         "<div class=\"toolbar\"><strong>SSH Public Keys</strong>\
-         <span class=\"muted\">Synced to <code>arks-forge/authorized_keys</code></span></div>\
+         <span class=\"muted\">Synced to <code>arks/forge/authorized_keys</code></span></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Registered Keys</strong></div>\
          <table class=\"tree-table\">{rows}</table></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Add SSH Key</strong></div>\
@@ -1790,9 +1791,18 @@ pub fn handle_unified_api(
                     &serde_json::json!({"error": "invalid lease name"}),
                 ));
             }
-            let lease_path = repo.common_dir().join("arks-leases").join(name);
-            if lease_path.is_file() {
-                let _ = fs::remove_file(&lease_path);
+            let mut removed = false;
+            for dir in [
+                super::store::server_leases_dir(repo.common_dir()),
+                super::store::legacy_server_leases_dir(repo.common_dir()),
+            ] {
+                let lease_path = dir.join(name);
+                if lease_path.is_file() {
+                    let _ = fs::remove_file(&lease_path);
+                    removed = true;
+                }
+            }
+            if removed {
                 let who = actor.unwrap_or_else(|| "api".into());
                 drop(store);
                 super::admin_2fa::record_audit(
@@ -2020,14 +2030,21 @@ fn handle_unified_api_get(
             }),
         )),
         "/api/v1/leases" => {
-            let lease_dir = repo.common_dir().join("arks-leases");
             let mut leases = Vec::new();
-            if let Ok(entries) = fs::read_dir(&lease_dir) {
-                for entry in entries.flatten() {
-                    if entry.path().is_file() {
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                        leases.push(serde_json::json!({ "name": name, "bytes": size }));
+            let mut seen = std::collections::BTreeSet::new();
+            for lease_dir in [
+                super::store::server_leases_dir(repo.common_dir()),
+                super::store::legacy_server_leases_dir(repo.common_dir()),
+            ] {
+                if let Ok(entries) = fs::read_dir(&lease_dir) {
+                    for entry in entries.flatten() {
+                        if entry.path().is_file() {
+                            let name = entry.file_name().to_string_lossy().to_string();
+                            if seen.insert(name.clone()) {
+                                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                                leases.push(serde_json::json!({ "name": name, "bytes": size }));
+                            }
+                        }
                     }
                 }
             }
@@ -2234,7 +2251,8 @@ mod tests {
         );
         add_req.cookie = Some("arks_session=tok_alice".into());
         assert_eq!(handle_add_ssh_key(&repo, &ctx, &add_req).status, 303);
-        let auth_keys_path = repo.common_dir().join("arks-forge").join("authorized_keys");
+        let auth_keys_path =
+            super::super::store::forge_dir(repo.common_dir()).join("authorized_keys");
         let auth_keys = fs::read_to_string(&auth_keys_path).unwrap();
         assert!(auth_keys.contains("AAAAC3NzaC1lZDI1NTE5AAAAITestKey"));
 
@@ -2272,7 +2290,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bare = super::super::init_bare_repo(dir.path(), "demo", "Demo").unwrap();
         let repo = Repository::open(&bare).unwrap();
-        let forge_dir = repo.common_dir().join("arks-forge");
+        let forge_dir = super::super::store::forge_dir(repo.common_dir());
         fs::create_dir_all(&forge_dir).unwrap();
         fs::write(forge_dir.join("store.json"), b"{invalid json").unwrap();
 
@@ -2428,5 +2446,66 @@ mod tests {
                 .status,
             403
         );
+    }
+
+    #[test]
+    fn server_leases_api_reads_and_deletes_both_canonical_and_legacy_v1_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = super::super::init_bare_repo(dir.path(), "leases-demo", "Demo").unwrap();
+        let repo = Repository::open(&bare).unwrap();
+        let ctx = super::super::RepoContext {
+            name: "leases-demo".into(),
+            description: String::new(),
+            default_branch: "main".into(),
+            clone_url: "http://127.0.0.1/".into(),
+            branches: Vec::new(),
+            tags: Vec::new(),
+            has_lfs: false,
+        };
+
+        let canon_dir = super::super::store::server_leases_dir(repo.common_dir());
+        let legacy_dir = super::super::store::legacy_server_leases_dir(repo.common_dir());
+        fs::create_dir_all(&canon_dir).unwrap();
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(canon_dir.join("canonical.lease"), b"canon").unwrap();
+        fs::write(legacy_dir.join("legacy.lease"), b"old").unwrap();
+        // Shared name present in both dirs must not be duplicated in listing.
+        fs::write(canon_dir.join("shared.lease"), b"new-body").unwrap();
+        fs::write(legacy_dir.join("shared.lease"), b"old-body").unwrap();
+
+        let list_req = HttpRequest::new("GET", "/api/v1/leases", "", Vec::new());
+        let list_resp = handle_unified_api(&repo, &ctx, &list_req).unwrap();
+        assert_eq!(list_resp.status, 200);
+        let list: Vec<serde_json::Value> = serde_json::from_slice(&list_resp.body).unwrap();
+        let mut names: Vec<String> = list
+            .iter()
+            .filter_map(|v| v.get("name").and_then(|s| s.as_str()).map(String::from))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "canonical.lease".to_string(),
+                "legacy.lease".to_string(),
+                "shared.lease".to_string(),
+            ]
+        );
+
+        // DELETE removes legacy lease cleanly.
+        let del_legacy = HttpRequest::new("DELETE", "/api/v1/leases/legacy.lease", "", Vec::new());
+        assert_eq!(
+            handle_unified_api(&repo, &ctx, &del_legacy).unwrap().status,
+            200
+        );
+        assert!(!legacy_dir.join("legacy.lease").exists());
+
+        // DELETE removes canonical lease cleanly.
+        let del_canon =
+            HttpRequest::new("DELETE", "/api/v1/leases/canonical.lease", "", Vec::new());
+        assert_eq!(
+            handle_unified_api(&repo, &ctx, &del_canon).unwrap().status,
+            200
+        );
+        assert!(!canon_dir.join("canonical.lease").exists());
     }
 }

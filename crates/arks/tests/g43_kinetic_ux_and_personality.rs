@@ -367,7 +367,7 @@ fn g43_strict_personality_isolation_git_and_gh_unaffected() {
         "git personality init",
     );
 
-    // Kinetic verbs MUST NOT exist under `git` or `gh` personalities!
+    // Pure Kinetic verbs MUST NOT exist under `git` or `gh` personalities!
     for verb in [
         "sl", "draft", "absorb", "compose", "undo", "op", "revset", "kinetic",
     ] {
@@ -382,6 +382,21 @@ fn g43_strict_personality_isolation_git_and_gh_unaffected() {
             "gh personality MUST reject Kinetic verb `{verb}`"
         );
     }
+
+    // `history` under `git` personality owns only v1.x host-skew `reword` and MUST reject
+    // Kinetic `status|export` subcommands; `gh` personality MUST reject `history` completely.
+    for sub in ["status", "export"] {
+        let out_git_hist = run_arks(root, &["history", sub], &[("ARKS_PERSONALITY", "git")]);
+        assert!(
+            !out_git_hist.status.success(),
+            "git personality MUST reject Kinetic `history {sub}`"
+        );
+    }
+    let out_gh_hist = run_arks(root, &["history"], &[("ARKS_PERSONALITY", "gh")]);
+    assert!(
+        !out_gh_hist.status.success(),
+        "gh personality MUST reject `history`"
+    );
 
     // Global `--at-op` MUST NOT be accepted under `git` personality!
     let at_op_git = run_arks(

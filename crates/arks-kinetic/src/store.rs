@@ -1,8 +1,9 @@
 //! `K-Store`: Dual-Plane Repository Controller unifying the Canonical Git Plane
 //! (`.git/objects`, `.git/refs`, `.git/index`) with the Kinetic Sidecar Plane
-//! (`.git/arks/v2/`).
+//! (`.git/arks/kinetic/`).
 //!
-//! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §3–§5.
+//! Spec: `.spec/sot/arks-repository-layout-and-history-preservation.sot.md` §1 & §3,
+//! `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §3–§5.
 
 use crate::atomic::{now_ms, remove_file_if_exists, sha256_hex, write_content_addressed};
 use crate::conflict::{
@@ -13,7 +14,7 @@ use crate::envelope::{
     extract_change_id_trailer, upsert_change_id_trailer,
 };
 use crate::error::KineticError;
-use crate::format::{conflicts_dir, ensure_kinetic_layout, is_kinetic_enabled, kmeta_dir};
+use crate::format::{conflicts_dir, ensure_kinetic_layout, is_kinetic_enabled, meta_dir};
 use crate::journal::{GcJournalReport, Operation, OperationJournal, RefState, WorkspaceView};
 use crate::resolvers::ResolverRegistry;
 use arks_object::{Commit, ObjectKind, RawObject, Signature};
@@ -26,7 +27,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Prefix for hidden GC keep-refs protecting conflict-input trees/commits.
-pub const KEEP_REF_PREFIX: &str = "refs/arks/v2/keep/";
+pub const KEEP_REF_PREFIX: &str = "refs/arks/keep/";
 
 const GC_PIN_AUTHOR_NAME: &str = "arks-gc-pin";
 const GC_PIN_AUTHOR_EMAIL: &str = "gc@example.invalid";
@@ -57,7 +58,7 @@ pub struct ExternalReconcileReport {
     pub operation: Option<Operation>,
 }
 
-/// Dual-plane controller rooted at `$GIT_COMMON_DIR/arks/v2/`.
+/// Dual-plane controller rooted at `$GIT_COMMON_DIR/arks/kinetic/`.
 #[derive(Debug, Clone)]
 pub struct KineticStore {
     common_dir: PathBuf,
@@ -104,16 +105,16 @@ impl KineticStore {
     pub fn put_envelope(&self, envelope: &KineticEnvelope) -> Result<(), KineticError> {
         let bytes = serde_json::to_vec(envelope)?;
         write_content_addressed(
-            &kmeta_dir(&self.common_dir),
+            &meta_dir(&self.common_dir),
             &envelope.commit_oid,
             "json",
             &bytes,
         )
     }
 
-    /// Load an explicit `KineticEnvelope` if present in `kmeta/`.
+    /// Load an explicit `KineticEnvelope` if present in `meta/`.
     pub fn get_envelope(&self, commit_oid: &Oid) -> Result<Option<KineticEnvelope>, KineticError> {
-        let path = kmeta_dir(&self.common_dir).join(format!("{}.json", commit_oid.to_hex()));
+        let path = meta_dir(&self.common_dir).join(format!("{}.json", commit_oid.to_hex()));
         if !path.is_file() {
             return Ok(None);
         }
@@ -121,7 +122,7 @@ impl KineticStore {
         Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
-    /// Return `true` only when `oid` has an explicit persisted `kmeta` envelope
+    /// Return `true` only when `oid` has an explicit persisted `meta/` envelope
     /// marked `Visibility::Draft`.
     pub fn is_explicit_draft(&self, oid: &Oid) -> bool {
         self.get_envelope(oid)
@@ -130,8 +131,9 @@ impl KineticStore {
             .is_some_and(|e| e.visibility == Visibility::Draft)
     }
 
-    /// Load `KineticEnvelope` from `kmeta/`, or deterministically synthesize one
-    /// for commits created externally by stock `git` (honoring `Arks-Change-Id` trailer).
+    /// Load `KineticEnvelope` from `meta/`, or reconstruct from portable
+    /// `refs/notes/arks/meta` notes before falling back to an `Arks-Change-Id`
+    /// commit trailer or a deterministic synthetic `ChangeUid`.
     pub fn get_or_synth_envelope(
         &self,
         repo: &Repository,
@@ -139,6 +141,21 @@ impl KineticStore {
     ) -> Result<KineticEnvelope, KineticError> {
         if let Some(env) = self.get_envelope(commit_oid)? {
             return Ok(env);
+        }
+        if let Some(note) = crate::notes_history::read_commit_history_note(repo, commit_oid) {
+            let fallback_uid = || {
+                repo.get_object(commit_oid)
+                    .ok()
+                    .filter(|raw| raw.kind == ObjectKind::Commit)
+                    .and_then(|raw| Commit::decode(&raw.payload).ok())
+                    .and_then(|commit| extract_change_id_trailer(&commit.message))
+                    .unwrap_or_else(|| ChangeUid::synthetic_for_commit(commit_oid))
+            };
+            return Ok(crate::notes_history::envelope_from_history_note(
+                commit_oid,
+                &note,
+                fallback_uid,
+            ));
         }
         let raw = repo.get_object(commit_oid)?;
         let uid = if raw.kind == ObjectKind::Commit {
@@ -149,6 +166,16 @@ impl KineticStore {
             ChangeUid::synthetic_for_commit(commit_oid)
         };
         Ok(KineticEnvelope::new_draft(commit_oid, uid))
+    }
+
+    /// Alias for [`Self::get_or_synth_envelope`]: load from `meta/`, then
+    /// `refs/notes/arks/meta`, then commit trailer, then synthetic hash.
+    pub fn load_or_synthesize_envelope(
+        &self,
+        repo: &Repository,
+        commit_oid: &Oid,
+    ) -> Result<KineticEnvelope, KineticError> {
+        self.get_or_synth_envelope(repo, commit_oid)
     }
 
     /// Persist a `ConflictManifest` by content-addressed SHA-256 ID.
@@ -204,7 +231,7 @@ impl KineticStore {
         Ok(ConflictExpr::resolved(Some(commit.tree)))
     }
 
-    /// Write a hidden GC keep-ref (`refs/arks/v2/keep/<oid>`) so `git gc` never
+    /// Write a hidden GC keep-ref (`refs/arks/keep/<oid>`) so `git gc` never
     /// prunes commits referenced by Kinetic conflict manifests or op-logs.
     pub fn pin_gc_keep_ref(&self, repo: &mut Repository, oid: &Oid) -> Result<(), KineticError> {
         let refname = format!("{KEEP_REF_PREFIX}{}", oid.to_hex());
@@ -213,7 +240,7 @@ impl KineticStore {
     }
 
     /// Wrap a raw `tree_oid` in a deterministic synthetic commit object and pin that commit
-    /// at `refs/arks/v2/keep/<pin_commit_oid>` so no Git ref ever points directly to a raw tree.
+    /// at `refs/arks/keep/<pin_commit_oid>` so no Git ref ever points directly to a raw tree.
     pub fn pin_gc_tree(&self, repo: &mut Repository, tree_oid: &Oid) -> Result<Oid, KineticError> {
         let sig = Signature {
             name: GC_PIN_AUTHOR_NAME.to_string(),
@@ -238,7 +265,7 @@ impl KineticStore {
         Ok(pin_commit_oid)
     }
 
-    /// Delete all `refs/arks/v2/keep/*` GC keep-refs and return the count deleted.
+    /// Delete all `refs/arks/keep/*` GC keep-refs and return the count deleted.
     pub fn unpin_all_keep_refs(&self, repo: &mut Repository) -> Result<usize, KineticError> {
         let keep_refs = repo.refs().list_refs(KEEP_REF_PREFIX)?;
         let mut deleted = 0usize;
@@ -249,22 +276,22 @@ impl KineticStore {
         Ok(deleted)
     }
 
-    /// Prune unreachable `kmeta/*.json`, `conflicts/*.json` (not referenced by any surviving
-    /// `kmeta`), and obsolete `refs/arks/v2/keep/*` (keeping refs targeting live commits OR
+    /// Prune unreachable `meta/*.json`, `conflicts/*.json` (not referenced by any surviving
+    /// `meta/` envelope), and obsolete `refs/arks/keep/*` (keeping refs targeting live commits OR
     /// synthetic gc-pin commits whose tree is referenced by a surviving conflict manifest).
     ///
-    /// Returns `(pruned_kmeta, pruned_conflicts, pruned_keep_refs)`.
+    /// Returns `(pruned_meta, pruned_conflicts, pruned_keep_refs)`.
     pub fn prune_unreferenced_sidecars(
         &self,
         repo: &mut Repository,
         live_commit_oids: &BTreeSet<String>,
     ) -> Result<(usize, usize, usize), KineticError> {
-        let mut pruned_kmeta = 0usize;
+        let mut pruned_meta = 0usize;
         let mut live_conflicts: BTreeSet<String> = BTreeSet::new();
 
-        let kdir = kmeta_dir(&self.common_dir);
-        if kdir.is_dir() {
-            for entry in fs::read_dir(&kdir)? {
+        let mdir = meta_dir(&self.common_dir);
+        if mdir.is_dir() {
+            for entry in fs::read_dir(&mdir)? {
                 let entry = entry?;
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name.starts_with('.') || name.ends_with(".tmp") {
@@ -275,7 +302,7 @@ impl KineticStore {
                 };
                 if !live_commit_oids.contains(stem) {
                     remove_file_if_exists(&entry.path())?;
-                    pruned_kmeta += 1;
+                    pruned_meta += 1;
                 } else if let Ok(bytes) = fs::read(entry.path()) {
                     if let Ok(env) = serde_json::from_slice::<KineticEnvelope>(&bytes) {
                         if let Some(cid) = env.conflict_ref {
@@ -344,11 +371,11 @@ impl KineticStore {
             }
         }
 
-        Ok((pruned_kmeta, pruned_conflicts, pruned_keep_refs))
+        Ok((pruned_meta, pruned_conflicts, pruned_keep_refs))
     }
 
     /// Run bounded journal compaction and prune all unreferenced Kinetic sidecars
-    /// (`kmeta/*.json`, `conflicts/*.json`, and obsolete `refs/arks/v2/keep/*`).
+    /// (`meta/*.json`, `conflicts/*.json`, and obsolete `refs/arks/keep/*`).
     pub fn gc_and_prune_all(
         &self,
         repo: &mut Repository,
@@ -372,7 +399,7 @@ impl KineticStore {
             }
         }
 
-        // Expand active commit parent ancestry so live branch history keeps its kmeta/conflicts
+        // Expand active commit parent ancestry so live branch history keeps its meta/conflicts
         // while abandoned predecessors/deleted branches are pruned.
         let mut queue: VecDeque<Oid> = live
             .iter()
@@ -393,9 +420,9 @@ impl KineticStore {
             }
         }
 
-        let (pruned_kmeta, pruned_conflicts, pruned_keep_refs) =
+        let (pruned_meta, pruned_conflicts, pruned_keep_refs) =
             self.prune_unreferenced_sidecars(repo, &live)?;
-        Ok((gc_report, pruned_kmeta, pruned_conflicts, pruned_keep_refs))
+        Ok((gc_report, pruned_meta, pruned_conflicts, pruned_keep_refs))
     }
 
     /// Create a Canonical Git commit + matching `KineticEnvelope` (+ optional conflict manifest).
@@ -913,7 +940,7 @@ pub fn list_remote_head_refs(repo: &Repository) -> Vec<String> {
 }
 
 fn is_ignored_reconcile_ref(name: &str) -> bool {
-    name.starts_with("refs/arks/") || name == "refs/stash"
+    name.starts_with("refs/arks/") || name.starts_with("refs/notes/arks/") || name == "refs/stash"
 }
 
 fn peel_hex_to_commit_hex(repo: &Repository, oid_hex: &str) -> Option<String> {
@@ -1408,5 +1435,74 @@ mod tests {
         assert!(kstore.get_envelope(&c_dead).unwrap().is_none());
         assert!(kstore.get_conflict_manifest(&dead_cid).is_err());
         assert!(kstore.get_envelope(&c_live).unwrap().is_some());
+    }
+
+    #[test]
+    fn reconcile_external_git_skips_arks_notes_refs_without_appending_op() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_temp_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+        let t1 = put_single_file_tree(&mut repo, "a.txt", b"hello\n");
+        let c1 = put_raw_commit(&mut repo, t1, vec![], "initial\n", 100);
+        repo.refs_mut()
+            .update("refs/heads/main", &c1, None)
+            .unwrap();
+
+        let initial = kstore.reconcile_external_git(&repo, "default").unwrap();
+        assert!(initial.imported);
+        let (heads_before, view_before) = kstore.journal().current_view().unwrap();
+        let ops_before = kstore.journal().op_log(100).unwrap().len();
+        assert_eq!(ops_before, 1);
+
+        // Mirror a portable history note to `refs/notes/arks/meta` and also touch a sibling ref
+        // under `refs/notes/arks/`. Neither may trigger a spurious ExternalGitImport op.
+        let note = crate::notes_history::PortableCommitHistoryNote {
+            schema: crate::notes_history::HISTORY_NOTES_SCHEMA,
+            change_uid: ChangeUid::generate().to_base32(),
+            predecessors: vec![],
+            cause: Some("create".into()),
+            actor: Some("tester".into()),
+            provenance: None,
+            attestations: vec![],
+        };
+        let note_tip =
+            crate::notes_history::write_commit_history_note(&mut repo, &c1, &note, sig(101))
+                .unwrap();
+        repo.refs_mut()
+            .update("refs/notes/arks/incoming", &note_tip, None)
+            .unwrap();
+
+        let after_create = kstore.reconcile_external_git(&repo, "default").unwrap();
+        assert!(
+            !after_create.imported,
+            "writing refs/notes/arks/meta must not append a K-Journal operation"
+        );
+        assert!(after_create.changed_refs.is_empty());
+        assert!(after_create.operation.is_none());
+
+        // Mutating `refs/notes/arks/meta` again must also leave K-Journal completely untouched.
+        let updated_note = crate::notes_history::PortableCommitHistoryNote {
+            cause: Some("amend".into()),
+            ..note
+        };
+        crate::notes_history::write_commit_history_note(&mut repo, &c1, &updated_note, sig(102))
+            .unwrap();
+        let after_update = kstore.reconcile_external_git(&repo, "default").unwrap();
+        assert!(!after_update.imported);
+        assert!(after_update.changed_refs.is_empty());
+        assert!(after_update.operation.is_none());
+
+        let (heads_after, view_after) = kstore.journal().current_view().unwrap();
+        let ops_after = kstore.journal().op_log(100).unwrap().len();
+        assert_eq!(heads_after, heads_before);
+        assert_eq!(ops_after, ops_before);
+        assert_eq!(view_after, view_before);
+        assert!(
+            !view_after
+                .refs
+                .contains_key(crate::notes_history::HISTORY_NOTES_REF)
+        );
+        assert!(!view_after.refs.contains_key("refs/notes/arks/incoming"));
     }
 }

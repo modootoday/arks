@@ -13,6 +13,7 @@ pub mod conflict;
 pub mod converge;
 pub mod draft;
 pub mod fabric;
+pub mod history;
 pub mod mode;
 pub mod push_onto;
 pub mod revset_cmd;
@@ -97,6 +98,20 @@ pub fn cmd_init_kinetic(args: &[String]) -> CliResult<()> {
         .reconcile_external_git(&repo, &ws)
         .map_err(|e| CliError::Msg(e.to_string()))?;
     let _ = colocated::configure_kinetic_hide_refs(&repo, true);
+    let _ = colocated::configure_notes_rewrite_in_config(repo.common_dir());
+    if repo
+        .refs()
+        .resolve(arks_kinetic::notes_history::HISTORY_NOTES_REF)
+        .is_ok()
+    {
+        if let Ok(imp) =
+            arks_kinetic::notes_history::import_kinetic_history_from_notes(&repo, &kstore)
+        {
+            if imp.imported > 0 {
+                let _ = history::sync_imported_envelopes_into_view(&repo, &kstore);
+            }
+        }
+    }
     println!("Kinetic mode enabled in {}", repo.common_dir().display());
     Ok(())
 }
@@ -176,12 +191,12 @@ pub fn default_signature(repo: &Repository) -> Signature {
 pub fn load_snapshot_policy(repo: &Repository) -> SnapshotPolicy {
     let mut policy = SnapshotPolicy::default();
     let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
-    if let Some(raw) = cfg.get("kinetic.snapshot.max-file-bytes") {
+    if let Some(raw) = cfg.get("arks.snapshot.max-file-bytes") {
         if let Ok(v) = raw.trim().parse::<u64>() {
             policy.max_file_bytes = v;
         }
     }
-    if let Some(raw) = cfg.get("kinetic.snapshot.secret-guard") {
+    if let Some(raw) = cfg.get("arks.snapshot.secret-guard") {
         if raw.trim().eq_ignore_ascii_case("warn") {
             policy.secret_guard = arks_kinetic::SecretGuardMode::Warn;
         }
@@ -207,7 +222,7 @@ pub fn load_snapshot_policy(repo: &Repository) -> SnapshotPolicy {
 }
 
 /// Open repo + KineticStore ONLY if Kinetic Mode is already enabled (OD-1 read-only safety).
-/// Never creates `.git/arks/v2/` on classic repositories.
+/// Never creates `.git/arks/kinetic/` on classic repositories.
 pub fn open_kinetic_if_enabled(
     auto_snapshot: bool,
 ) -> CliResult<Option<(Repository, KineticStore, Option<SnapshotReport>)>> {
@@ -300,6 +315,11 @@ pub fn open_kinetic_and_sync(
                 // a parent of `post_wc`), immediately restack its mutable descendants so sibling
                 // branches and downstream commits stay parented on the updated working copy.
                 if report.changed {
+                    if let Ok(post_wc) = Oid::from_hex(&report.commit_oid) {
+                        colocated::mirror_commit_history_note_best_effort(
+                            &mut repo, &kstore, &post_wc,
+                        );
+                    }
                     if let (Some(pre_wc), Ok(post_wc)) =
                         (pre_snap_wc, Oid::from_hex(&report.commit_oid))
                     {
@@ -768,6 +788,7 @@ pub(crate) fn restack_mutable_descendants(
         kstore
             .pin_gc_keep_ref(repo, &rebased)
             .map_err(|e| CliError::Msg(e.to_string()))?;
+        colocated::mirror_commit_history_note_best_effort(repo, kstore, &rebased);
         view.record_change_commit(
             &renv.change_uid.to_base32(),
             &rebased.to_hex(),

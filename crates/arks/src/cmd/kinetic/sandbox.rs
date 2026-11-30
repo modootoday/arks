@@ -561,6 +561,7 @@ fn cmd_sandbox_commit(args: &[String]) -> CliResult<()> {
     rec.current_commit_oid = new_oid.to_hex();
     save_workspace_record(kstore.common_dir(), &rec).map_err(|e| CliError::Msg(e.to_string()))?;
     let _ = kstore.pin_gc_keep_ref(&mut repo, &new_oid);
+    colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &new_oid);
 
     let (heads, mut view) = kstore
         .journal()
@@ -650,7 +651,7 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
         ));
     }
 
-    let (repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
     let rec = load_workspace_record(kstore.common_dir(), id)
         .map_err(|_| CliError::Msg(format!("sandbox `{id}` not found")))?;
     let commit_oid = Oid::from_hex(&rec.current_commit_oid)
@@ -727,6 +728,7 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
         },
     )
     .map_err(|e| CliError::Msg(e.to_string()))?;
+    colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &commit_oid);
 
     let chain_len = verify_attestation_chain(kstore.common_dir(), &att.attest_oid)
         .map(|c| c.len())
@@ -804,6 +806,7 @@ fn cmd_sandbox_promote(args: &[String]) -> CliResult<()> {
     kstore
         .pin_gc_keep_ref(&mut repo, &commit_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &commit_oid);
 
     let (heads, mut view) = kstore
         .journal()

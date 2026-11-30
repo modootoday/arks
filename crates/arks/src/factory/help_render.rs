@@ -260,7 +260,7 @@ pub fn render_kinetic_help(registry: &CommandRegistry) -> String {
            arks kinetic --help\n\
          \n\
          Lifecycle & Admin:\n\
-           enable        Initialize `.git/arks/v2/` Kinetic mode in this repository (`--json`)\n\
+           enable        Initialize `.git/arks/kinetic/` Kinetic mode in this repository (`--json`)\n\
            disable       Materialize stack & return cleanly to pure Git (`--branch`, `--detach`, `--purge`, `--json`)\n\
            status        Show Kinetic mode status, `@`, journal heads, K-DAG, leases (`--json`)\n\
            gc-journal    Compact K-Journal & prune unreachable metadata/keep-refs (`--retain <N>`, `--json`)\n",

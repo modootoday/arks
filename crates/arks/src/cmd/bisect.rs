@@ -130,8 +130,24 @@ fn bisect_terms(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-fn bisect_dir(repo: &Repository) -> PathBuf {
+fn canonical_bisect_dir(repo: &Repository) -> PathBuf {
+    repo.git_dir().join("arks").join("state").join("bisect")
+}
+
+fn legacy_bisect_dir(repo: &Repository) -> PathBuf {
     repo.git_dir().join("arks-bisect")
+}
+
+fn bisect_dir(repo: &Repository) -> PathBuf {
+    let canonical = canonical_bisect_dir(repo);
+    if canonical.exists() {
+        return canonical;
+    }
+    let legacy = legacy_bisect_dir(repo);
+    if legacy.exists() {
+        return legacy;
+    }
+    canonical
 }
 
 fn bisect_start_with(
@@ -140,10 +156,11 @@ fn bisect_start_with(
     pathspecs: &[String],
 ) -> CliResult<()> {
     let mut repo = open_repo()?;
-    let dir = bisect_dir(&repo);
+    let dir = canonical_bisect_dir(&repo);
     // BISECT-001: exclusive bisect session — refuse concurrent start (stock Git
-    // BISECT_* state / arks-bisect admin dir). Catalog M19 Cx-2.
+    // BISECT_* state / arks bisect admin dir). Catalog M19 Cx-2.
     if dir.exists()
+        || legacy_bisect_dir(&repo).exists()
         || repo.git_dir().join("BISECT_LOG").is_file()
         || repo.git_dir().join("BISECT_START").is_file()
     {

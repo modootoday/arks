@@ -175,6 +175,7 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
         kstore
             .pin_gc_keep_ref(&mut repo, &amended_target_oid)
             .map_err(|e| CliError::Msg(e.to_string()))?;
+        colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &amended_target_oid);
 
         let uid_str = amended_env.change_uid.to_base32();
         view.record_change_commit(
@@ -340,6 +341,7 @@ fn amend_in_place(
     kstore
         .pin_gc_keep_ref(repo, &new_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    colocated::mirror_commit_history_note_best_effort(repo, kstore, &new_oid);
 
     let uid_str = new_env.change_uid.to_base32();
     set_workspace_head(view, ws_id, &new_oid, Some(uid_str.clone()));

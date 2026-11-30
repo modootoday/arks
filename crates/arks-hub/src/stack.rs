@@ -373,7 +373,7 @@ pub fn derive_forge_endpoint_from_remote(
 /// path diffs between a parent tree and a commit tree (ignoring untouched paths).
 ///
 /// Used by `arks stack sync` to detect squash-merged commits on trunk even when
-/// `kinetic.commit.change-id-trailer = never` or the forge rewrote commit messages.
+/// `arks.history.trailer = never` or the forge rewrote commit messages.
 pub fn compute_tree_patch_fingerprint(
     parent_tree_entries: &[(String, String)],
     commit_tree_entries: &[(String, String)],
@@ -449,6 +449,105 @@ pub fn render_stack_table(trunk: &str, items: &[SubmittedStackItem], current_idx
     }
     out.push_str(STACK_TABLE_END);
     out
+}
+
+const PR_ARKS_META_PREFIX: &str = "<!-- arks:meta ";
+const PR_ARKS_META_MARKER_HEAD: &str = "<!-- arks:meta";
+const PR_ARKS_META_SUFFIX: &str = " -->";
+
+/// Machine-readable arks lineage metadata embedded in GitHub/GitLab PR/MR bodies
+/// as `<!-- arks:meta {"schema":1,"change_uid":...} -->` for Squash & Merge survival.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrArksMeta {
+    pub schema: u32,
+    pub change_uid: String,
+    pub commit_oid: String,
+    #[serde(default)]
+    pub stack: Vec<String>,
+}
+
+/// Embed or idempotently update an `<!-- arks:meta {...} -->` HTML comment in a PR/MR body,
+/// preserving surrounding human-edited prose and stack navigation tables.
+pub fn inject_pr_arks_meta(
+    body: &str,
+    change_uid: &str,
+    stack_change_uids: &[String],
+    commit_oid: &str,
+) -> String {
+    let meta = PrArksMeta {
+        schema: 1,
+        change_uid: change_uid.to_string(),
+        commit_oid: commit_oid.to_string(),
+        stack: stack_change_uids.to_vec(),
+    };
+    let raw_json = serde_json::to_string(&meta).unwrap_or_default();
+    let safe_json = raw_json.replace("-->", "--\\u003e");
+    let marker = format!("{PR_ARKS_META_PREFIX}{safe_json}{PR_ARKS_META_SUFFIX}");
+
+    // Pass 1: prefer replacing an existing valid `PrArksMeta` JSON marker in place.
+    // Pass 2: only fall back to replacing a malformed `<!-- arks:meta {... -->` marker
+    // when no valid marker exists anywhere in the body.
+    let mut valid_span: Option<(usize, usize)> = None;
+    let mut malformed_span: Option<(usize, usize)> = None;
+
+    let mut search_from = 0usize;
+    while search_from < body.len() {
+        let Some(rel_start) = body[search_from..].find(PR_ARKS_META_MARKER_HEAD) else {
+            break;
+        };
+        let start = search_from + rel_start;
+        let after_head = start + PR_ARKS_META_MARKER_HEAD.len();
+        if let Some(rel_end) = body[after_head..].find("-->") {
+            let candidate = body[after_head..after_head + rel_end].trim();
+            let end = after_head + rel_end + 3;
+            if let Ok(existing) = serde_json::from_str::<PrArksMeta>(candidate) {
+                if existing.schema >= 1 {
+                    valid_span = Some((start, end));
+                    break;
+                }
+            }
+            if malformed_span.is_none() && candidate.starts_with('{') && !candidate.contains("<!--")
+            {
+                malformed_span = Some((start, end));
+            }
+        }
+        search_from = after_head;
+    }
+
+    if let Some((start, end)) = valid_span.or(malformed_span) {
+        let mut rebuilt = String::with_capacity(body.len() + marker.len());
+        rebuilt.push_str(&body[..start]);
+        rebuilt.push_str(&marker);
+        rebuilt.push_str(&body[end..]);
+        return rebuilt;
+    }
+
+    if body.trim().is_empty() {
+        marker
+    } else {
+        format!("{}\n\n{marker}", body.trim_end())
+    }
+}
+
+/// Extract the first valid `<!-- arks:meta {...} -->` payload from a PR/MR body or
+/// Squash & Merge commit message, tolerating UTF-8 prose and malformed markers safely.
+pub fn extract_pr_arks_meta(body: &str) -> Option<PrArksMeta> {
+    let mut search_from = 0usize;
+    while search_from < body.len() {
+        let rel_start = body[search_from..].find(PR_ARKS_META_MARKER_HEAD)?;
+        let start = search_from + rel_start;
+        let after_head = start + PR_ARKS_META_MARKER_HEAD.len();
+        if let Some(rel_end) = body[after_head..].find("-->") {
+            let candidate = body[after_head..after_head + rel_end].trim();
+            if let Ok(meta) = serde_json::from_str::<PrArksMeta>(candidate) {
+                if meta.schema >= 1 {
+                    return Some(meta);
+                }
+            }
+        }
+        search_from = after_head;
+    }
+    None
 }
 
 /// Upsert the stack navigation table block into an existing PR/MR body cleanly.
@@ -928,7 +1027,8 @@ fn arks_serve_kinetic_exchange(
     Ok(resp)
 }
 
-/// Submit or update a stack of commits as cascading Pull Requests / Merge Requests.
+/// Submit or update a stack of commits as cascading Pull Requests / Merge Requests
+/// (embedding `<!-- arks:meta {...} -->` lineage comments by default).
 pub fn submit_stack(
     provider: StackForgeProvider,
     api_base: &str,
@@ -936,6 +1036,20 @@ pub fn submit_stack(
     trunk: &str,
     token: Option<&str>,
     items: &[StackCommitSpec],
+) -> Result<StackSubmitOutcome, String> {
+    submit_stack_opts(provider, api_base, repo_slug, trunk, token, items, true)
+}
+
+/// Submit or update a stack of commits with explicit control over embedding
+/// `<!-- arks:meta {...} -->` metadata in GitHub/GitLab PR/MR bodies.
+pub fn submit_stack_opts(
+    provider: StackForgeProvider,
+    api_base: &str,
+    repo_slug: &str,
+    trunk: &str,
+    token: Option<&str>,
+    items: &[StackCommitSpec],
+    embed_pr_meta: bool,
 ) -> Result<StackSubmitOutcome, String> {
     if items.is_empty() {
         return Err("stack has no commits to submit".into());
@@ -945,8 +1059,12 @@ pub fn submit_stack(
         StackForgeProvider::ArksServe => {
             submit_stack_arks_serve(&base, repo_slug, trunk, token, items)
         }
-        StackForgeProvider::GitHub => submit_stack_github(&base, repo_slug, trunk, token, items),
-        StackForgeProvider::GitLab => submit_stack_gitlab(&base, repo_slug, trunk, token, items),
+        StackForgeProvider::GitHub => {
+            submit_stack_github(&base, repo_slug, trunk, token, items, embed_pr_meta)
+        }
+        StackForgeProvider::GitLab => {
+            submit_stack_gitlab(&base, repo_slug, trunk, token, items, embed_pr_meta)
+        }
     }
 }
 
@@ -1052,6 +1170,7 @@ fn submit_stack_github(
     trunk: &str,
     token: Option<&str>,
     items: &[StackCommitSpec],
+    embed_pr_meta: bool,
 ) -> Result<StackSubmitOutcome, String> {
     let slug = repo_slug.trim().trim_matches('/');
     if slug.is_empty() || !slug.contains('/') {
@@ -1059,6 +1178,7 @@ fn submit_stack_github(
     }
 
     let existing = list_github_pulls(base, slug, token)?;
+    let stack_change_uids: Vec<String> = items.iter().map(|i| i.change_uid.clone()).collect();
 
     let mut submitted = Vec::with_capacity(items.len());
     let mut remote_bodies = Vec::with_capacity(items.len());
@@ -1131,9 +1251,19 @@ fn submit_stack_github(
                 .unwrap_or_else(|| format!("{base}/{slug}/pull/{num}"));
             (num, eff_state, html_url, final_remote_body)
         } else {
+            let initial_body = if embed_pr_meta {
+                inject_pr_arks_meta(
+                    &spec.body,
+                    &spec.change_uid,
+                    &stack_change_uids,
+                    &spec.commit_oid,
+                )
+            } else {
+                spec.body.clone()
+            };
             let create = serde_json::json!({
                 "title": spec.title,
-                "body": spec.body,
+                "body": initial_body,
                 "head": spec.branch,
                 "base": base_branch,
             });
@@ -1165,7 +1295,7 @@ fn submit_stack_github(
                 .get("body")
                 .and_then(|v| v.as_str())
                 .map(String::from)
-                .unwrap_or_else(|| spec.body.clone());
+                .unwrap_or(initial_body);
             (num, "open".to_string(), html_url, created_body)
         };
 
@@ -1187,15 +1317,23 @@ fn submit_stack_github(
         }
     }
 
-    // Second pass: inject synchronized stack navigation table into OPEN PR bodies only,
-    // preserving existing remote PR prose outside the stack table markers.
+    // Second pass: inject synchronized stack navigation table (and optional `<!-- arks:meta -->`)
+    // into OPEN PR bodies only, preserving existing remote PR prose outside the markers.
     for (idx, (sub, existing_remote_body)) in submitted.iter().zip(remote_bodies.iter()).enumerate()
     {
         if sub.state != "open" || sub.pr_number == 0 {
             continue;
         }
         let table = render_stack_table(trunk, &submitted, idx);
-        let merged_body = upsert_stack_table_in_body(existing_remote_body, &table);
+        let mut merged_body = upsert_stack_table_in_body(existing_remote_body, &table);
+        if embed_pr_meta {
+            merged_body = inject_pr_arks_meta(
+                &merged_body,
+                &sub.change_uid,
+                &stack_change_uids,
+                &sub.commit_oid,
+            );
+        }
         let patch = serde_json::json!({ "body": merged_body });
         let patch_str = serde_json::to_string(&patch).map_err(|e| e.to_string())?;
         let patch_path = format!("/repos/{slug}/pulls/{}", sub.pr_number);
@@ -1236,6 +1374,7 @@ fn submit_stack_gitlab(
     trunk: &str,
     token: Option<&str>,
     items: &[StackCommitSpec],
+    embed_pr_meta: bool,
 ) -> Result<StackSubmitOutcome, String> {
     let encoded_project = url_encode_project_path(repo_slug);
     if encoded_project.is_empty() {
@@ -1243,6 +1382,7 @@ fn submit_stack_gitlab(
     }
 
     let existing = list_gitlab_mrs(base, &encoded_project, token)?;
+    let stack_change_uids: Vec<String> = items.iter().map(|i| i.change_uid.clone()).collect();
 
     let mut submitted = Vec::with_capacity(items.len());
     let mut remote_descriptions = Vec::with_capacity(items.len());
@@ -1313,9 +1453,19 @@ fn submit_stack_gitlab(
                 .unwrap_or_else(|| format!("{base}/{repo_slug}/-/merge_requests/{iid}"));
             (iid, norm_state, url, final_desc)
         } else {
+            let initial_desc = if embed_pr_meta {
+                inject_pr_arks_meta(
+                    &spec.body,
+                    &spec.change_uid,
+                    &stack_change_uids,
+                    &spec.commit_oid,
+                )
+            } else {
+                spec.body.clone()
+            };
             let create = serde_json::json!({
                 "title": spec.title,
-                "description": spec.body,
+                "description": initial_desc,
                 "source_branch": spec.branch,
                 "target_branch": target_branch,
             });
@@ -1347,7 +1497,7 @@ fn submit_stack_gitlab(
                 .get("description")
                 .and_then(|v| v.as_str())
                 .map(String::from)
-                .unwrap_or_else(|| spec.body.clone());
+                .unwrap_or(initial_desc);
             (iid, "open".to_string(), url, created_desc)
         };
 
@@ -1369,8 +1519,8 @@ fn submit_stack_gitlab(
         }
     }
 
-    // Second pass: inject synchronized stack table into OPEN MR descriptions only,
-    // preserving remote MR prose outside the stack table markers.
+    // Second pass: inject synchronized stack table (and optional `<!-- arks:meta -->`)
+    // into OPEN MR descriptions only, preserving remote MR prose outside the markers.
     for (idx, (sub, existing_remote_desc)) in
         submitted.iter().zip(remote_descriptions.iter()).enumerate()
     {
@@ -1378,7 +1528,15 @@ fn submit_stack_gitlab(
             continue;
         }
         let table = render_stack_table(trunk, &submitted, idx);
-        let merged_desc = upsert_stack_table_in_body(existing_remote_desc, &table);
+        let mut merged_desc = upsert_stack_table_in_body(existing_remote_desc, &table);
+        if embed_pr_meta {
+            merged_desc = inject_pr_arks_meta(
+                &merged_desc,
+                &sub.change_uid,
+                &stack_change_uids,
+                &sub.commit_oid,
+            );
+        }
         let upd = serde_json::json!({ "description": merged_desc });
         let upd_str = serde_json::to_string(&upd).map_err(|e| e.to_string())?;
         let put_path = format!(
@@ -3068,5 +3226,284 @@ mod tests {
         let deleted_commit = vec![("README.md".to_string(), "100644:aaa".to_string())];
         let fp_deleted = compute_tree_patch_fingerprint(&local_parent, &deleted_commit);
         assert_ne!(fp_local, fp_deleted);
+    }
+
+    #[test]
+    fn pr_arks_meta_inject_extract_idempotent_survives_edits_and_utf8_malformed_safety() {
+        let stack = vec![
+            "aaaa1111bbbb2222".to_string(),
+            "cccc3333dddd4444".to_string(),
+        ];
+        let oid_v1 = "1111111111111111111111111111111111111111";
+        let oid_v2 = "2222222222222222222222222222222222222222";
+
+        // 1. Fresh injection on empty body and extraction round-trip.
+        let bare = inject_pr_arks_meta("", "aaaa1111bbbb2222", &stack, oid_v1);
+        assert!(bare.starts_with("<!-- arks:meta "));
+        assert!(bare.ends_with(" -->"));
+        let extracted = extract_pr_arks_meta(&bare).expect("extract bare meta");
+        assert_eq!(
+            extracted,
+            PrArksMeta {
+                schema: 1,
+                change_uid: "aaaa1111bbbb2222".into(),
+                commit_oid: oid_v1.into(),
+                stack: stack.clone(),
+            }
+        );
+
+        // 2. Idempotent re-injection produces identical output.
+        let prose = "Summary: fix caf\u{00e9} parser \u{2713}\n\n- [x] Unit tests";
+        let once = inject_pr_arks_meta(prose, "aaaa1111bbbb2222", &stack, oid_v1);
+        let twice = inject_pr_arks_meta(&once, "aaaa1111bbbb2222", &stack, oid_v1);
+        assert_eq!(once, twice, "inject_pr_arks_meta must be idempotent");
+        assert_eq!(once.matches("<!-- arks:meta").count(), 1);
+
+        // 3. Survives human edits before and after the marker, and updates commit_oid in place.
+        let human_edited =
+            format!("Prefix note\n\n{once}\n\nReviewer checklist: approved \u{1f680}");
+        let updated = inject_pr_arks_meta(&human_edited, "aaaa1111bbbb2222", &stack, oid_v2);
+        assert!(updated.contains("Prefix note"));
+        assert!(updated.contains("Summary: fix caf\u{00e9} parser \u{2713}"));
+        assert!(updated.contains("Reviewer checklist: approved \u{1f680}"));
+        assert_eq!(updated.matches("<!-- arks:meta").count(), 1);
+        let extracted_v2 = extract_pr_arks_meta(&updated).expect("extract updated meta");
+        assert_eq!(extracted_v2.commit_oid, oid_v2);
+        assert_eq!(extracted_v2.stack, stack);
+
+        // 4. Malformed / unclosed / UTF-8 markers never panic and skip broken markers cleanly.
+        assert_eq!(
+            extract_pr_arks_meta("no marker here \u{00e9}\u{2603}"),
+            None
+        );
+        assert_eq!(extract_pr_arks_meta("<!-- arks:meta {not json -->"), None);
+        assert_eq!(extract_pr_arks_meta("<!-- arks:meta {\"schema\":1"), None);
+        assert_eq!(
+            extract_pr_arks_meta(
+                "<!-- arks:meta {\"schema\":0,\"change_uid\":\"x\",\"commit_oid\":\"y\"} -->"
+            ),
+            None
+        );
+
+        // Broken earlier marker followed by valid marker extracts the valid marker safely.
+        let mixed = format!("bad <!-- arks:meta {{broken -->\n\n{once}");
+        assert_eq!(extract_pr_arks_meta(&mixed), Some(extracted.clone()));
+
+        // Unclosed earlier marker followed by inject appends cleanly and extracts validly.
+        let unclosed = "note <!-- arks:meta {unclosed \u{00e9}";
+        let recovered = inject_pr_arks_meta(unclosed, "aaaa1111bbbb2222", &stack, oid_v1);
+        assert_eq!(extract_pr_arks_meta(&recovered), Some(extracted));
+
+        // 5. Payload containing `-->` cannot break out of HTML comment wrapper.
+        let tricky = inject_pr_arks_meta("prose", "uid-->evil", &[], oid_v1);
+        assert_eq!(tricky.matches("-->").count(), 1);
+        let tricky_meta = extract_pr_arks_meta(&tricky).expect("extract escaped marker");
+        assert_eq!(tricky_meta.change_uid, "uid-->evil");
+    }
+
+    #[test]
+    fn inject_pr_arks_meta_prefers_valid_marker_over_malformed_prefix() {
+        let stack = vec!["aaaa1111bbbb2222".to_string()];
+        let oid_v1 = "1111111111111111111111111111111111111111";
+        let oid_v2 = "2222222222222222222222222222222222222222";
+
+        // 1. Malformed prefix followed by a valid later marker:
+        //    Pass 1 must update the valid later marker in place and preserve the malformed prefix.
+        let valid_v1 = inject_pr_arks_meta("", "aaaa1111bbbb2222", &stack, oid_v1);
+        let body_with_malformed_prefix =
+            format!("Example broken tag: <!-- arks:meta {{broken -->\n\n{valid_v1}");
+        let updated = inject_pr_arks_meta(
+            &body_with_malformed_prefix,
+            "aaaa1111bbbb2222",
+            &stack,
+            oid_v2,
+        );
+        assert!(
+            updated.starts_with("Example broken tag: <!-- arks:meta {broken -->\n\n"),
+            "malformed prose prefix must be preserved verbatim: {updated}"
+        );
+        assert_eq!(
+            updated.matches("<!-- arks:meta").count(),
+            2,
+            "must replace valid marker in place without duplicating: {updated}"
+        );
+        let extracted = extract_pr_arks_meta(&updated).expect("extract updated valid meta");
+        assert_eq!(extracted.commit_oid, oid_v2);
+        assert_eq!(extracted.change_uid, "aaaa1111bbbb2222");
+
+        // 2. Unclosed prefix followed by a valid later marker:
+        //    Pass 1 must still replace only the valid later marker.
+        let body_with_unclosed_prefix = format!("Unclosed <!-- arks:meta {{oops\n\n{valid_v1}");
+        let updated_unclosed = inject_pr_arks_meta(
+            &body_with_unclosed_prefix,
+            "aaaa1111bbbb2222",
+            &stack,
+            oid_v2,
+        );
+        assert!(
+            updated_unclosed.starts_with("Unclosed <!-- arks:meta {oops\n\n"),
+            "unclosed prefix must stay intact: {updated_unclosed}"
+        );
+        assert_eq!(
+            extract_pr_arks_meta(&updated_unclosed)
+                .expect("extract after unclosed")
+                .commit_oid,
+            oid_v2
+        );
+
+        // 3. Malformed closed marker alone (no valid marker anywhere):
+        //    Pass 2 falls back to replacing the malformed marker in place.
+        let malformed_only = "Header\n\n<!-- arks:meta {broken -->\n\nFooter";
+        let repaired = inject_pr_arks_meta(malformed_only, "aaaa1111bbbb2222", &stack, oid_v2);
+        assert!(repaired.starts_with("Header\n\n<!-- arks:meta "));
+        assert!(repaired.ends_with("\n\nFooter"));
+        assert_eq!(repaired.matches("<!-- arks:meta").count(), 1);
+        assert_eq!(
+            extract_pr_arks_meta(&repaired)
+                .expect("extract repaired")
+                .commit_oid,
+            oid_v2
+        );
+    }
+
+    #[test]
+    fn submit_stack_opts_embeds_or_omits_pr_arks_meta_on_github_and_gitlab() {
+        let gh_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let gl_descs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let gh_bodies_bg = Arc::clone(&gh_bodies);
+        let gl_descs_bg = Arc::clone(&gl_descs);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind meta mock");
+        let addr = listener.local_addr().expect("local addr");
+        let base = format!("http://{addr}");
+
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let Ok(req) = read_http_request(&mut stream) else {
+                    continue;
+                };
+                let p = req.path.split('?').next().unwrap_or(&req.path);
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(&req.body).unwrap_or_default();
+                let (status, reason, body) = if p == "/repos/acme/meta/pulls" && req.method == "GET"
+                {
+                    (200, "OK", "[]".to_string())
+                } else if p == "/repos/acme/meta/pulls" && req.method == "POST" {
+                    let body = parsed["body"].as_str().unwrap_or("").to_string();
+                    gh_bodies_bg.lock().unwrap().push(body.clone());
+                    (
+                        201,
+                        "Created",
+                        serde_json::json!({
+                            "number": 7,
+                            "state": "open",
+                            "body": body,
+                            "html_url": "https://example.invalid/acme/meta/pull/7"
+                        })
+                        .to_string(),
+                    )
+                } else if p == "/repos/acme/meta/pulls/7" && req.method == "PATCH" {
+                    if let Some(body) = parsed.get("body").and_then(|v| v.as_str()) {
+                        gh_bodies_bg.lock().unwrap().push(body.to_string());
+                    }
+                    (
+                        200,
+                        "OK",
+                        serde_json::json!({"number": 7, "state": "open"}).to_string(),
+                    )
+                } else if p == "/api/v4/projects/acme%2Fmeta/merge_requests" && req.method == "GET"
+                {
+                    (200, "OK", "[]".to_string())
+                } else if p == "/api/v4/projects/acme%2Fmeta/merge_requests" && req.method == "POST"
+                {
+                    let desc = parsed["description"].as_str().unwrap_or("").to_string();
+                    gl_descs_bg.lock().unwrap().push(desc.clone());
+                    (
+                        201,
+                        "Created",
+                        serde_json::json!({
+                            "iid": 9,
+                            "state": "opened",
+                            "description": desc,
+                            "web_url": "https://example.invalid/acme/meta/-/merge_requests/9"
+                        })
+                        .to_string(),
+                    )
+                } else if p == "/api/v4/projects/acme%2Fmeta/merge_requests/9"
+                    && req.method == "PUT"
+                {
+                    if let Some(desc) = parsed.get("description").and_then(|v| v.as_str()) {
+                        gl_descs_bg.lock().unwrap().push(desc.to_string());
+                    }
+                    (
+                        200,
+                        "OK",
+                        serde_json::json!({"iid": 9, "state": "opened"}).to_string(),
+                    )
+                } else {
+                    (404, "Not Found", "{}".to_string())
+                };
+                write_http_response_with_headers(&mut stream, status, reason, &[], body.as_bytes());
+            }
+        });
+
+        let specs = vec![StackCommitSpec {
+            change_uid: "9999aaaa8888bbbb".into(),
+            commit_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            branch: "arks/stack/9999aaaa".into(),
+            title: "feat: embed meta".into(),
+            body: "Human PR description".into(),
+        }];
+
+        // Default `submit_stack` embeds `<!-- arks:meta {...} -->` on GitHub and GitLab.
+        submit_stack(
+            StackForgeProvider::GitHub,
+            &base,
+            "acme/meta",
+            "main",
+            Some("tok"),
+            &specs,
+        )
+        .expect("github submit");
+        submit_stack(
+            StackForgeProvider::GitLab,
+            &base,
+            "acme/meta",
+            "main",
+            Some("tok"),
+            &specs,
+        )
+        .expect("gitlab submit");
+
+        let gh_final = gh_bodies.lock().unwrap().last().cloned().expect("gh body");
+        let gh_meta = extract_pr_arks_meta(&gh_final).expect("gh pr meta");
+        assert_eq!(gh_meta.change_uid, "9999aaaa8888bbbb");
+        assert_eq!(
+            gh_meta.commit_oid,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(gh_meta.stack, vec!["9999aaaa8888bbbb".to_string()]);
+        assert_eq!(gh_final.matches("<!-- arks:meta").count(), 1);
+
+        let gl_final = gl_descs.lock().unwrap().last().cloned().expect("gl desc");
+        let gl_meta = extract_pr_arks_meta(&gl_final).expect("gl mr meta");
+        assert_eq!(gl_meta, gh_meta);
+        assert_eq!(gl_final.matches("<!-- arks:meta").count(), 1);
+
+        // `embed_pr_meta = false` omits `<!-- arks:meta ... -->`.
+        gh_bodies.lock().unwrap().clear();
+        submit_stack_opts(
+            StackForgeProvider::GitHub,
+            &base,
+            "acme/meta",
+            "main",
+            Some("tok"),
+            &specs,
+            false,
+        )
+        .expect("github submit without meta");
+        let gh_no_meta = gh_bodies.lock().unwrap().last().cloned().expect("gh body");
+        assert_eq!(extract_pr_arks_meta(&gh_no_meta), None);
     }
 }

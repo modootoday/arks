@@ -69,16 +69,9 @@ pub fn render_new_pr(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
             html_escape(b)
         ));
     }
-    let pr_tpl = load_repo_template(
-        repo,
-        &ctx.default_branch,
-        &[
-            ".arks/PULL_REQUEST_TEMPLATE.md",
-            ".github/PULL_REQUEST_TEMPLATE.md",
-            "PULL_REQUEST_TEMPLATE.md",
-        ],
-    )
-    .unwrap_or_default();
+    let pr_tpl = resolve_pull_request_template(repo, &ctx.default_branch)
+        .map(|(_, content)| content)
+        .unwrap_or_default();
     let body = format!(
         "<div class=\"toolbar\"><a href=\"/pulls\">← Pull Requests</a> <strong>New Pull Request</strong></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Open Pull Request</strong></div>\
@@ -106,21 +99,205 @@ pub fn render_new_pr(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
     )
 }
 
-pub(crate) fn load_repo_template(
+fn normalize_symmetric_rel(raw: &str) -> Option<String> {
+    let trimmed_ws = raw.trim();
+    if trimmed_ws.starts_with('/') {
+        return None;
+    }
+    let trimmed = trimmed_ws.trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Resolve a declarative repository file at `rev` in strict precedence order:
+/// 1. `.arks/<rel>`
+/// 2. `.github/<rel>`
+/// 3. `<rel>` (repository root)
+///
+/// Returns `(matched_path, utf8_content)`.
+pub fn resolve_symmetric_repo_file_at_rev(
     repo: &Repository,
     rev: &str,
-    candidates: &[&str],
-) -> Option<String> {
+    rel: &str,
+) -> Option<(String, String)> {
+    let clean = normalize_symmetric_rel(rel)?;
     let oid = super::resolve_rev_oid(repo, rev)?;
     let tree_map = arks_repo::commit_tree_map(repo, &oid).ok()?;
+    let candidates = [format!(".arks/{clean}"), format!(".github/{clean}"), clean];
     for path in candidates {
-        if let Some(blob_oid) = tree_map.get(*path) {
+        if let Some(blob_oid) = tree_map.get(&path) {
             if let Some(bytes) = super::load_blob(repo, blob_oid) {
-                return Some(String::from_utf8_lossy(&bytes).into_owned());
+                return Some((path, String::from_utf8_lossy(&bytes).into_owned()));
             }
         }
     }
     None
+}
+
+/// Resolve a declarative repository file from the repository `HEAD` commit tree
+/// in strict precedence order: `.arks/<rel>` -> `.github/<rel>` -> `<rel>`.
+///
+/// Returns `(matched_path, utf8_content)`.
+pub fn resolve_symmetric_repo_file(repo: &Repository, rel: &str) -> Option<(String, String)> {
+    resolve_symmetric_repo_file_at_rev(repo, "HEAD", rel)
+}
+
+/// List entries under `.arks/<dir_rel>` merged with `.github/<dir_rel>` (and root
+/// `<dir_rel>` if present) at `rev`, with `.arks/` winning on filename collision.
+///
+/// Returns `(matched_repo_path, utf8_content)` sorted deterministically by relative child path.
+pub fn list_symmetric_repo_dir_at_rev(
+    repo: &Repository,
+    rev: &str,
+    dir_rel: &str,
+) -> Vec<(String, String)> {
+    let Some(clean_dir) = normalize_symmetric_rel(dir_rel) else {
+        return Vec::new();
+    };
+    let Some(oid) = super::resolve_rev_oid(repo, rev) else {
+        return Vec::new();
+    };
+    let Ok(tree_map) = arks_repo::commit_tree_map(repo, &oid) else {
+        return Vec::new();
+    };
+    let mut merged: std::collections::BTreeMap<String, (String, String)> =
+        std::collections::BTreeMap::new();
+    let prefixes = [
+        format!(".arks/{clean_dir}/"),
+        format!(".github/{clean_dir}/"),
+        format!("{clean_dir}/"),
+    ];
+    for prefix in prefixes {
+        for (repo_path, blob_oid) in &tree_map {
+            let Some(child_rel) = repo_path.strip_prefix(&prefix) else {
+                continue;
+            };
+            if child_rel.is_empty() || merged.contains_key(child_rel) {
+                continue;
+            }
+            if let Some(bytes) = super::load_blob(repo, blob_oid) {
+                merged.insert(
+                    child_rel.to_string(),
+                    (
+                        repo_path.clone(),
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                    ),
+                );
+            }
+        }
+    }
+    merged.into_values().collect()
+}
+
+/// List entries under `.arks/<dir_rel>` merged with `.github/<dir_rel>` (and root
+/// `<dir_rel>` if present) from the repository `HEAD` commit tree, with `.arks/`
+/// winning on filename collision.
+pub fn list_symmetric_repo_dir(repo: &Repository, dir_rel: &str) -> Vec<(String, String)> {
+    list_symmetric_repo_dir_at_rev(repo, "HEAD", dir_rel)
+}
+
+/// Resolve the default Pull Request template at `rev`, checking single-file
+/// `PULL_REQUEST_TEMPLATE.md` first (`.arks/` -> `.github/` -> root) and then
+/// directory entries `PULL_REQUEST_TEMPLATE/*.md` (`.arks/` -> `.github/` -> root).
+pub fn resolve_pull_request_template(repo: &Repository, rev: &str) -> Option<(String, String)> {
+    if let Some(found) = resolve_symmetric_repo_file_at_rev(repo, rev, "PULL_REQUEST_TEMPLATE.md") {
+        return Some(found);
+    }
+    list_symmetric_repo_dir_at_rev(repo, rev, "PULL_REQUEST_TEMPLATE")
+        .into_iter()
+        .find(|(path, _)| path.ends_with(".md"))
+}
+
+/// List all Pull Request templates (`PULL_REQUEST_TEMPLATE.md` and `PULL_REQUEST_TEMPLATE/*.md`)
+/// at `rev` with strict `.arks/` -> `.github/` -> root precedence.
+pub fn list_pull_request_templates(repo: &Repository, rev: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(single) = resolve_symmetric_repo_file_at_rev(repo, rev, "PULL_REQUEST_TEMPLATE.md")
+    {
+        out.push(single);
+    }
+    for (path, body) in list_symmetric_repo_dir_at_rev(repo, rev, "PULL_REQUEST_TEMPLATE") {
+        if path.ends_with(".md") {
+            out.push((path, body));
+        }
+    }
+    out
+}
+
+/// List all Issue templates under `ISSUE_TEMPLATE/{*.md,*.yml,*.yaml,config.yml}` at `rev`,
+/// merging `.arks/ISSUE_TEMPLATE/` and `.github/ISSUE_TEMPLATE/` with `.arks/` winning on collision.
+pub fn list_issue_templates(repo: &Repository, rev: &str) -> Vec<(String, String)> {
+    list_symmetric_repo_dir_at_rev(repo, rev, "ISSUE_TEMPLATE")
+        .into_iter()
+        .filter(|(path, _)| {
+            path.ends_with(".md") || path.ends_with(".yml") || path.ends_with(".yaml")
+        })
+        .collect()
+}
+
+/// Resolve repository `CODEOWNERS` in strict `.arks/` -> `.github/` -> root precedence.
+pub fn resolve_codeowners(repo: &Repository) -> Option<(String, String)> {
+    resolve_symmetric_repo_file(repo, "CODEOWNERS")
+}
+
+/// Resolve repository `SECURITY.md` in strict `.arks/` -> `.github/` -> root precedence.
+pub fn resolve_security_policy(repo: &Repository) -> Option<(String, String)> {
+    resolve_symmetric_repo_file(repo, "SECURITY.md")
+}
+
+/// Resolve repository `CONTRIBUTING.md` in strict `.arks/` -> `.github/` -> root precedence.
+pub fn resolve_contributing_guide(repo: &Repository) -> Option<(String, String)> {
+    resolve_symmetric_repo_file(repo, "CONTRIBUTING.md")
+}
+
+/// Resolve repository `FUNDING.yml` in strict `.arks/` -> `.github/` -> root precedence.
+pub fn resolve_funding_config(repo: &Repository) -> Option<(String, String)> {
+    resolve_symmetric_repo_file(repo, "FUNDING.yml")
+}
+
+/// Resolve a local reusable composite action (`actions/<name>/action.{yml,yaml}`) at `rev`
+/// in strict `.arks/` -> `.github/` -> root precedence.
+pub fn resolve_local_composite_action_at_rev(
+    repo: &Repository,
+    rev: &str,
+    action_name: &str,
+) -> Option<(String, String)> {
+    let clean = normalize_symmetric_rel(action_name)?;
+    let oid = super::resolve_rev_oid(repo, rev)?;
+    let tree_map = arks_repo::commit_tree_map(repo, &oid).ok()?;
+    let candidates = [
+        format!(".arks/actions/{clean}/action.yml"),
+        format!(".arks/actions/{clean}/action.yaml"),
+        format!(".github/actions/{clean}/action.yml"),
+        format!(".github/actions/{clean}/action.yaml"),
+        format!("actions/{clean}/action.yml"),
+        format!("actions/{clean}/action.yaml"),
+    ];
+    for path in candidates {
+        if let Some(blob_oid) = tree_map.get(&path) {
+            if let Some(bytes) = super::load_blob(repo, blob_oid) {
+                return Some((path, String::from_utf8_lossy(&bytes).into_owned()));
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a local reusable composite action (`actions/<name>/action.{yml,yaml}`) from `HEAD`
+/// in strict `.arks/` -> `.github/` -> root precedence.
+pub fn resolve_local_composite_action(
+    repo: &Repository,
+    action_name: &str,
+) -> Option<(String, String)> {
+    resolve_local_composite_action_at_rev(repo, "HEAD", action_name)
 }
 
 /// Handle `POST /pulls/new`.
@@ -415,9 +592,7 @@ pub fn handle_upload_asset(
         );
     }
     let content = form.get("content").map(|s| s.as_bytes()).unwrap_or(&[]);
-    let dir = repo
-        .common_dir()
-        .join("arks-forge")
+    let dir = super::store::forge_dir(repo.common_dir())
         .join("releases")
         .join(id.to_string());
     let _ = fs::create_dir_all(&dir);
@@ -440,7 +615,15 @@ pub fn handle_upload_asset(
 
 /// Handle `GET /releases/<id>/assets/<filename>` serving the stored binary asset.
 pub fn handle_download_asset(repo: &Repository, id_str: &str, filename: &str) -> HttpResponse {
-    if filename.contains('/') || filename.contains('\\') || filename.contains("..") {
+    if id_str.is_empty()
+        || id_str.contains('/')
+        || id_str.contains('\\')
+        || id_str.contains("..")
+        || filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+    {
         return HttpResponse {
             status: 400,
             content_type: "text/plain".into(),
@@ -449,12 +632,8 @@ pub fn handle_download_asset(repo: &Repository, id_str: &str, filename: &str) ->
             extra_headers: Vec::new(),
         };
     }
-    let path = repo
-        .common_dir()
-        .join("arks-forge")
-        .join("releases")
-        .join(id_str)
-        .join(filename);
+    let rel = std::path::Path::new("releases").join(id_str).join(filename);
+    let path = super::store::resolve_forge_file_for_read(repo.common_dir(), &rel);
     match fs::read(&path) {
         Ok(bytes) => HttpResponse {
             status: 200,
@@ -1459,5 +1638,364 @@ mod tests {
         let st = ForgeStore::load_shared(repo.common_dir());
         assert_eq!(st.webhook_deliveries.len(), 1);
         assert_eq!(st.webhook_deliveries[0].status, 403);
+    }
+
+    fn seed_repo_with_files(files: &[(&str, &str)]) -> (tempfile::TempDir, Repository) {
+        use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
+        use arks_store::{ObjectFormat, ObjectStore as _};
+        use std::collections::BTreeMap;
+
+        #[derive(Default)]
+        struct DirNode {
+            files: BTreeMap<String, Vec<u8>>,
+            dirs: BTreeMap<String, DirNode>,
+        }
+
+        fn insert_path(node: &mut DirNode, parts: &[&str], bytes: Vec<u8>) {
+            if parts.len() == 1 {
+                node.files.insert(parts[0].to_string(), bytes);
+            } else {
+                let child = node.dirs.entry(parts[0].to_string()).or_default();
+                insert_path(child, &parts[1..], bytes);
+            }
+        }
+
+        fn write_tree(repo: &mut Repository, node: &DirNode) -> arks_oid::Oid {
+            let mut entries = Vec::new();
+            for (name, bytes) in &node.files {
+                let oid = repo
+                    .store_mut()
+                    .put(
+                        ObjectFormat::Sha1,
+                        &RawObject::new(ObjectKind::Blob, bytes.clone()),
+                    )
+                    .unwrap();
+                entries.push(TreeEntry {
+                    mode: TreeMode::File,
+                    name: name.clone(),
+                    oid,
+                });
+            }
+            for (name, sub) in &node.dirs {
+                let sub_oid = write_tree(repo, sub);
+                entries.push(TreeEntry {
+                    mode: TreeMode::Tree,
+                    name: name.clone(),
+                    oid: sub_oid,
+                });
+            }
+            let tree = Tree::new(entries).unwrap();
+            repo.store_mut()
+                .put(
+                    ObjectFormat::Sha1,
+                    &RawObject::new(ObjectKind::Tree, tree.encode().unwrap()),
+                )
+                .unwrap()
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let git = tmp.path();
+        fs::create_dir_all(git.join("objects")).unwrap();
+        fs::create_dir_all(git.join("refs/heads")).unwrap();
+        fs::write(git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(
+            git.join("config"),
+            b"[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+        )
+        .unwrap();
+        let mut repo = Repository::open(git).unwrap();
+        let mut root = DirNode::default();
+        for (path, content) in files {
+            let parts: Vec<&str> = path.split('/').collect();
+            insert_path(&mut root, &parts, content.as_bytes().to_vec());
+        }
+        let tree_oid = write_tree(&mut repo, &root);
+        let sig = Signature {
+            name: "arks".into(),
+            email: "arks@example.invalid".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        };
+        let commit = Commit {
+            tree: tree_oid,
+            parents: Vec::new(),
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: "seed symmetric repo\n".into(),
+        };
+        let commit_oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Commit, commit.encode().unwrap()),
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &commit_oid, None)
+            .unwrap();
+        (tmp, repo)
+    }
+
+    #[test]
+    fn symmetric_repo_files_enforce_arks_over_github_over_root_precedence() {
+        // 1. All three tiers present: `.arks/` strictly wins over `.github/` and root.
+        let (_t1, repo_all) = seed_repo_with_files(&[
+            (".arks/PULL_REQUEST_TEMPLATE.md", "arks pr tpl"),
+            (".github/PULL_REQUEST_TEMPLATE.md", "github pr tpl"),
+            ("PULL_REQUEST_TEMPLATE.md", "root pr tpl"),
+            (".arks/PULL_REQUEST_TEMPLATE/release.md", "arks release pr"),
+            (
+                ".github/PULL_REQUEST_TEMPLATE/release.md",
+                "github release pr",
+            ),
+            (
+                ".github/PULL_REQUEST_TEMPLATE/hotfix.md",
+                "github hotfix pr",
+            ),
+            (".arks/ISSUE_TEMPLATE/bug.md", "arks bug"),
+            (".github/ISSUE_TEMPLATE/bug.md", "github bug"),
+            (".github/ISSUE_TEMPLATE/feature.yml", "github feature yml"),
+            (".arks/ISSUE_TEMPLATE/config.yml", "arks issue config"),
+            (".github/ISSUE_TEMPLATE/config.yml", "github issue config"),
+            (".arks/CODEOWNERS", "* @arks-team"),
+            (".github/CODEOWNERS", "* @github-team"),
+            ("CODEOWNERS", "* @root-team"),
+            (".arks/SECURITY.md", "arks security"),
+            (".github/SECURITY.md", "github security"),
+            ("SECURITY.md", "root security"),
+            (".arks/CONTRIBUTING.md", "arks contributing"),
+            (".github/CONTRIBUTING.md", "github contributing"),
+            ("CONTRIBUTING.md", "root contributing"),
+            (
+                ".arks/FUNDING.yml",
+                "custom: [https://arks.example.invalid]",
+            ),
+            (".github/FUNDING.yml", "github: [octocat]"),
+            ("FUNDING.yml", "custom: [https://root.example.invalid]"),
+            (".arks/actions/setup/action.yaml", "name: arks-setup"),
+            (".github/actions/setup/action.yml", "name: github-setup"),
+            (".github/actions/lint/action.yml", "name: github-lint"),
+        ]);
+
+        assert_eq!(
+            resolve_symmetric_repo_file(&repo_all, "PULL_REQUEST_TEMPLATE.md"),
+            Some((
+                ".arks/PULL_REQUEST_TEMPLATE.md".into(),
+                "arks pr tpl".into()
+            ))
+        );
+        assert_eq!(
+            resolve_pull_request_template(&repo_all, "main"),
+            Some((
+                ".arks/PULL_REQUEST_TEMPLATE.md".into(),
+                "arks pr tpl".into()
+            ))
+        );
+        let pr_templates = list_pull_request_templates(&repo_all, "main");
+        assert_eq!(
+            pr_templates,
+            vec![
+                (
+                    ".arks/PULL_REQUEST_TEMPLATE.md".into(),
+                    "arks pr tpl".into()
+                ),
+                (
+                    ".github/PULL_REQUEST_TEMPLATE/hotfix.md".into(),
+                    "github hotfix pr".into()
+                ),
+                (
+                    ".arks/PULL_REQUEST_TEMPLATE/release.md".into(),
+                    "arks release pr".into()
+                ),
+            ]
+        );
+
+        let issue_templates = list_issue_templates(&repo_all, "main");
+        assert_eq!(
+            issue_templates,
+            vec![
+                (".arks/ISSUE_TEMPLATE/bug.md".into(), "arks bug".into()),
+                (
+                    ".arks/ISSUE_TEMPLATE/config.yml".into(),
+                    "arks issue config".into()
+                ),
+                (
+                    ".github/ISSUE_TEMPLATE/feature.yml".into(),
+                    "github feature yml".into()
+                ),
+            ]
+        );
+        assert_eq!(
+            list_symmetric_repo_dir(&repo_all, "ISSUE_TEMPLATE"),
+            issue_templates
+        );
+
+        assert_eq!(
+            resolve_codeowners(&repo_all),
+            Some((".arks/CODEOWNERS".into(), "* @arks-team".into()))
+        );
+        assert_eq!(
+            resolve_security_policy(&repo_all),
+            Some((".arks/SECURITY.md".into(), "arks security".into()))
+        );
+        assert_eq!(
+            resolve_contributing_guide(&repo_all),
+            Some((".arks/CONTRIBUTING.md".into(), "arks contributing".into()))
+        );
+        assert_eq!(
+            resolve_funding_config(&repo_all),
+            Some((
+                ".arks/FUNDING.yml".into(),
+                "custom: [https://arks.example.invalid]".into()
+            ))
+        );
+        assert_eq!(
+            resolve_local_composite_action(&repo_all, "setup"),
+            Some((
+                ".arks/actions/setup/action.yaml".into(),
+                "name: arks-setup".into()
+            ))
+        );
+        assert_eq!(
+            resolve_local_composite_action(&repo_all, "lint"),
+            Some((
+                ".github/actions/lint/action.yml".into(),
+                "name: github-lint".into()
+            ))
+        );
+        assert_eq!(
+            super::super::actions::resolve_local_action(
+                &repo_all,
+                "main",
+                "./.github/actions/setup"
+            ),
+            Some((
+                ".arks/actions/setup/action.yaml".into(),
+                "name: arks-setup".into()
+            ))
+        );
+
+        // 2. `.github/` strictly wins over root when `.arks/` is absent.
+        let (_t2, repo_gh) = seed_repo_with_files(&[
+            (".github/PULL_REQUEST_TEMPLATE/default.md", "gh dir pr tpl"),
+            (".github/CODEOWNERS", "* @gh-owners"),
+            ("CODEOWNERS", "* @root-owners"),
+            (".github/SECURITY.md", "gh security"),
+            ("SECURITY.md", "root security"),
+            (".github/CONTRIBUTING.md", "gh contributing"),
+            ("CONTRIBUTING.md", "root contributing"),
+            (".github/FUNDING.yml", "github: [ghuser]"),
+            ("FUNDING.yml", "custom: [https://root.example.invalid]"),
+            (".github/actions/build/action.yml", "name: gh-build"),
+            ("actions/build/action.yml", "name: root-build"),
+        ]);
+        assert_eq!(
+            resolve_pull_request_template(&repo_gh, "main"),
+            Some((
+                ".github/PULL_REQUEST_TEMPLATE/default.md".into(),
+                "gh dir pr tpl".into()
+            ))
+        );
+        assert_eq!(
+            resolve_codeowners(&repo_gh),
+            Some((".github/CODEOWNERS".into(), "* @gh-owners".into()))
+        );
+        assert_eq!(
+            resolve_security_policy(&repo_gh),
+            Some((".github/SECURITY.md".into(), "gh security".into()))
+        );
+        assert_eq!(
+            resolve_contributing_guide(&repo_gh),
+            Some((".github/CONTRIBUTING.md".into(), "gh contributing".into()))
+        );
+        assert_eq!(
+            resolve_funding_config(&repo_gh),
+            Some((".github/FUNDING.yml".into(), "github: [ghuser]".into()))
+        );
+        assert_eq!(
+            resolve_local_composite_action(&repo_gh, "build"),
+            Some((
+                ".github/actions/build/action.yml".into(),
+                "name: gh-build".into()
+            ))
+        );
+
+        // 3. Repository root fallback when both `.arks/` and `.github/` are absent.
+        let (_t3, repo_root) = seed_repo_with_files(&[
+            ("PULL_REQUEST_TEMPLATE.md", "root pr"),
+            ("CODEOWNERS", "* @root"),
+            ("SECURITY.md", "root sec"),
+            ("CONTRIBUTING.md", "root contrib"),
+            ("FUNDING.yml", "custom: [https://root.example.invalid]"),
+            ("actions/deploy/action.yml", "name: root-deploy"),
+        ]);
+        assert_eq!(
+            resolve_pull_request_template(&repo_root, "main"),
+            Some(("PULL_REQUEST_TEMPLATE.md".into(), "root pr".into()))
+        );
+        assert_eq!(
+            resolve_codeowners(&repo_root),
+            Some(("CODEOWNERS".into(), "* @root".into()))
+        );
+        assert_eq!(
+            resolve_security_policy(&repo_root),
+            Some(("SECURITY.md".into(), "root sec".into()))
+        );
+        assert_eq!(
+            resolve_contributing_guide(&repo_root),
+            Some(("CONTRIBUTING.md".into(), "root contrib".into()))
+        );
+        assert_eq!(
+            resolve_funding_config(&repo_root),
+            Some((
+                "FUNDING.yml".into(),
+                "custom: [https://root.example.invalid]".into()
+            ))
+        );
+        assert_eq!(
+            resolve_local_composite_action(&repo_root, "deploy"),
+            Some((
+                "actions/deploy/action.yml".into(),
+                "name: root-deploy".into()
+            ))
+        );
+
+        // Path traversal and leading-slash absolute inputs are rejected cleanly.
+        assert_eq!(normalize_symmetric_rel("/CODEOWNERS"), None);
+        assert_eq!(normalize_symmetric_rel(" /CODEOWNERS"), None);
+        assert_eq!(resolve_symmetric_repo_file(&repo_all, "/CODEOWNERS"), None);
+        assert_eq!(resolve_symmetric_repo_file(&repo_all, "../secret"), None);
+        assert!(list_symmetric_repo_dir(&repo_all, "/ISSUE_TEMPLATE").is_empty());
+        assert!(list_symmetric_repo_dir(&repo_all, "../escape").is_empty());
+    }
+
+    #[test]
+    fn download_release_asset_resolves_canonical_and_legacy_paths() {
+        let (_tmp, repo) = seed_repo_with_files(&[("README.md", "hi\n")]);
+        let common = repo.common_dir();
+
+        // 1. Legacy v1.x `arks-forge/releases/4/pkg.tar.gz` fallback when canonical absent.
+        let legacy_path = common
+            .join("arks-forge")
+            .join("releases")
+            .join("4")
+            .join("pkg.tar.gz");
+        fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        fs::write(&legacy_path, b"legacy-tarball").unwrap();
+        let resp_legacy = handle_download_asset(&repo, "4", "pkg.tar.gz");
+        assert_eq!(resp_legacy.status, 200);
+        assert_eq!(resp_legacy.body, b"legacy-tarball");
+
+        // 2. Canonical `arks/forge/releases/4/pkg.tar.gz` takes precedence once present.
+        let canonical_path = crate::web_ui::store::forge_dir(common)
+            .join("releases")
+            .join("4")
+            .join("pkg.tar.gz");
+        fs::create_dir_all(canonical_path.parent().unwrap()).unwrap();
+        fs::write(&canonical_path, b"canonical-tarball").unwrap();
+        let resp_canon = handle_download_asset(&repo, "4", "pkg.tar.gz");
+        assert_eq!(resp_canon.status, 200);
+        assert_eq!(resp_canon.body, b"canonical-tarball");
     }
 }

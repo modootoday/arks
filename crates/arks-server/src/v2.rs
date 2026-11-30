@@ -200,8 +200,9 @@ fn bundle_uri_command(repo: &Repository) -> Result<Vec<u8>, ServerError> {
             out.extend(encode_text_line(&line).map_err(|e| ServerError::Protocol(e.to_string()))?);
         }
     }
-    // Optional file: one URI per line under $GIT_DIR/arks-bundle-uris (ops/config).
-    let list = repo.git_dir().join("arks-bundle-uris");
+    // Optional file: one URI per line under $GIT_COMMON_DIR/arks/state/bundle-uris
+    // (with GA v1.x read-fallback to $GIT_COMMON_DIR/arks-bundle-uris).
+    let list = resolve_bundle_uris_path(repo.common_dir());
     if list.is_file() {
         let text = std::fs::read_to_string(&list).map_err(|e| ServerError::Msg(e.to_string()))?;
         for uri in text
@@ -216,6 +217,16 @@ fn bundle_uri_command(repo: &Repository) -> Result<Vec<u8>, ServerError> {
     }
     out.extend(encode_packet(&Packet::Flush).map_err(|e| ServerError::Protocol(e.to_string()))?);
     Ok(out)
+}
+
+fn resolve_bundle_uris_path(common_dir: &std::path::Path) -> std::path::PathBuf {
+    let canonical = common_dir.join("arks").join("state").join("bundle-uris");
+    if canonical.is_file() {
+        canonical
+    } else {
+        let legacy = common_dir.join("arks-bundle-uris");
+        if legacy.is_file() { legacy } else { canonical }
+    }
 }
 
 fn fetch_v2(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> {
@@ -288,7 +299,7 @@ fn fetch_v2(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> 
 /// - `op=fabric-lookup` -> Commit Fabric mirrored draft locations
 /// - `op=push-onto-info` -> live target ref tip & HTTP endpoint metadata
 ///
-/// Strictly read-only (`OD-1` / `INT-S10`): never creates `.git/arks/v2/` on classic repos.
+/// Strictly read-only (`OD-1` / `INT-S10`): never creates `.git/arks/kinetic/` on classic repos.
 fn kinetic_v1_command(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> {
     let req = decode_kinetic_v1_args(args).map_err(|e| ServerError::Protocol(e.to_string()))?;
     let mut lines = Vec::new();
@@ -462,7 +473,7 @@ mod tests {
     fn v2_ls_refs_filters_internal_arks_refs() {
         let (_dir, mut repo, oid) = seed_bare_with_format(ObjectFormat::Sha1);
         repo.refs_mut()
-            .update("refs/arks/v2/keep/pin1", &oid, None)
+            .update("refs/arks/keep/pin1", &oid, None)
             .unwrap();
         repo.refs_mut()
             .update("refs/arks/fabric/alice/change1", &oid, None)
@@ -531,12 +542,12 @@ mod tests {
     }
 
     #[test]
-    fn v2_kinetic_readonly_commands_never_create_arks_v2_sidecar_od1() {
+    fn v2_kinetic_readonly_commands_never_create_arks_kinetic_sidecar_od1() {
         let (_dir, repo, oid) = seed_bare_with_format(ObjectFormat::Sha1);
         let sidecar = repo.common_dir().join("arks");
         assert!(!sidecar.exists());
 
-        // 1. Envelopes on a classic repo returns disabled/empty cleanly without creating .git/arks/v2.
+        // 1. Envelopes on a classic repo returns disabled/empty cleanly without creating .git/arks/kinetic.
         let env_req = encode_kinetic_v1_request(&KineticV1Request::Envelopes {
             commit_oids: vec![oid.to_hex()],
         })
@@ -578,5 +589,32 @@ mod tests {
             !sidecar.exists(),
             "dag-segments v2 query must not create arks sidecar dir (OD-1)"
         );
+    }
+
+    #[test]
+    fn v2_bundle_uris_prefers_canonical_path_and_supports_v1_fallback() {
+        let (_dir, repo, _) = seed_bare_with_format(ObjectFormat::Sha1);
+        let common = repo.common_dir();
+        let mut req = encode_text_line("command=bundle-uri").unwrap();
+        req.extend(encode_packet(&Packet::Flush).unwrap());
+
+        // Legacy v1.x fallback when canonical file is absent.
+        std::fs::write(
+            common.join("arks-bundle-uris"),
+            "https://example.invalid/legacy.bundle\n",
+        )
+        .unwrap();
+        let legacy_out =
+            String::from_utf8_lossy(&handle_v2_request(&repo, &req, true).unwrap()).into_owned();
+        assert!(legacy_out.contains("bundle.seed1.uri=https://example.invalid/legacy.bundle"));
+
+        // Canonical arks/state/bundle-uris takes precedence once present.
+        let canonical = common.join("arks/state/bundle-uris");
+        std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+        std::fs::write(&canonical, "https://example.invalid/canonical.bundle\n").unwrap();
+        let canon_out =
+            String::from_utf8_lossy(&handle_v2_request(&repo, &req, true).unwrap()).into_owned();
+        assert!(canon_out.contains("bundle.seed1.uri=https://example.invalid/canonical.bundle"));
+        assert!(!canon_out.contains("legacy.bundle"));
     }
 }

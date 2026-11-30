@@ -8,7 +8,10 @@
 //! - Atom feeds (`/commits.atom`, `/releases.atom`)
 //! - Audit Log CSV & JSONL exports (`/admin/audit.csv`, `/admin/audit.jsonl`)
 
-use super::store::{ForgeStore, parse_form_urlencoded, parse_labels_csv};
+use super::store::{
+    ForgeStore, legacy_server_leases_dir, parse_form_urlencoded, parse_labels_csv,
+    resolve_forge_file_for_read, server_leases_dir,
+};
 use super::{
     ActiveTab, RepoContext, WEB_UI_CSP, collect_recent_commits, format_timestamp, html_escape,
     redirect_see_other, render_page, resolve_rev_oid,
@@ -249,9 +252,18 @@ pub fn handle_force_unlock_lease(repo: &Repository, req: &HttpRequest) -> HttpRe
     let form = parse_form_urlencoded(&req.body);
     let name = form.get("lease").map(|s| s.trim()).unwrap_or("");
     if !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains("..") {
-        let lease_path = repo.common_dir().join("arks-leases").join(name);
-        if lease_path.is_file() {
-            let _ = fs::remove_file(&lease_path);
+        let mut removed = false;
+        for dir in [
+            server_leases_dir(repo.common_dir()),
+            legacy_server_leases_dir(repo.common_dir()),
+        ] {
+            let lease_path = dir.join(name);
+            if lease_path.is_file() {
+                let _ = fs::remove_file(&lease_path);
+                removed = true;
+            }
+        }
+        if removed {
             let store = ForgeStore::load_shared(repo.common_dir());
             let actor = super::auth_api::resolve_actor(&store, req)
                 .map(|(u, _)| u)
@@ -283,13 +295,8 @@ pub fn render_action_log_partial(repo: &Repository, id_str: &str) -> HttpRespons
             extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
         };
     };
-    let disk_log = fs::read_to_string(
-        repo.common_dir()
-            .join("arks-forge")
-            .join("logs")
-            .join(format!("run-{id}.log")),
-    )
-    .ok();
+    let rel = std::path::Path::new("logs").join(format!("run-{id}.log"));
+    let disk_log = fs::read_to_string(resolve_forge_file_for_read(repo.common_dir(), &rel)).ok();
     let log_text = disk_log.as_deref().unwrap_or(&run.log);
     let poll_attr = if run.status == "running" {
         format!(
@@ -505,5 +512,51 @@ pub fn export_audit_log(repo: &Repository, as_jsonl: bool) -> HttpResponse {
                 ("X-Content-Type-Options".into(), "nosniff".into()),
             ],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web_ui::store::{WorkflowRun, forge_dir};
+
+    #[test]
+    fn action_log_partial_resolves_canonical_and_legacy_log_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let git = tmp.path();
+        fs::create_dir_all(git.join("objects")).unwrap();
+        fs::create_dir_all(git.join("refs").join("heads")).unwrap();
+        fs::write(git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(git.join("config"), b"[core]\n\tbare = true\n").unwrap();
+        let repo = Repository::open(git).unwrap();
+
+        ForgeStore::update(repo.common_dir(), |s| {
+            s.workflow_runs.push(WorkflowRun {
+                id: 3,
+                workflow: "ci.yml".into(),
+                status: "completed".into(),
+                exit_code: 0,
+                log: "inline-fallback".into(),
+                started_at: 1,
+                finished_at: 2,
+            });
+        })
+        .unwrap();
+
+        // 1. Legacy `arks-forge/logs/run-3.log` fallback when canonical absent.
+        let legacy_log = git.join("arks-forge").join("logs").join("run-3.log");
+        fs::create_dir_all(legacy_log.parent().unwrap()).unwrap();
+        fs::write(&legacy_log, "legacy-log-line").unwrap();
+        let resp_legacy = render_action_log_partial(&repo, "3");
+        assert_eq!(resp_legacy.status, 200);
+        assert!(String::from_utf8_lossy(&resp_legacy.body).contains("legacy-log-line"));
+
+        // 2. Canonical `arks/forge/logs/run-3.log` takes precedence once present.
+        let canonical_log = forge_dir(git).join("logs").join("run-3.log");
+        fs::create_dir_all(canonical_log.parent().unwrap()).unwrap();
+        fs::write(&canonical_log, "canonical-log-line").unwrap();
+        let resp_canon = render_action_log_partial(&repo, "3");
+        assert_eq!(resp_canon.status, 200);
+        assert!(String::from_utf8_lossy(&resp_canon.body).contains("canonical-log-line"));
     }
 }

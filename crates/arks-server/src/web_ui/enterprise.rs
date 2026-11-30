@@ -3,10 +3,13 @@
 //! - Organization / Visibility (Public/Private) / Collaborators (`GET/POST /settings/access`)
 //! - Notifications Mark-Read (`POST /notifications/mark-read`) & Watch/Unwatch (`POST /watch`)
 
-use super::store::{ForgeStore, parse_form_urlencoded};
+use super::store::{
+    ForgeStore, legacy_server_leases_dir, parse_form_urlencoded, server_leases_dir,
+};
 use super::{ActiveTab, RepoContext, html_escape, redirect_see_other, render_page};
 use crate::http::{HttpRequest, HttpResponse};
 use arks_repo::Repository;
+use std::collections::BTreeSet;
 use std::fs;
 
 /// Render `GET /agents` showing active linked worktrees, lock/lease files, and active branches.
@@ -35,9 +38,15 @@ pub fn render_agents_dashboard(repo: &Repository, ctx: &RepoContext) -> HttpResp
             locks.push(candidate.to_string());
         }
     }
-    if let Ok(rd) = fs::read_dir(common.join("arks-leases")) {
-        for ent in rd.flatten() {
-            locks.push(format!("lease:{}", ent.file_name().to_string_lossy()));
+    let mut seen_leases = BTreeSet::new();
+    for lease_dir in [server_leases_dir(common), legacy_server_leases_dir(common)] {
+        if let Ok(rd) = fs::read_dir(&lease_dir) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if seen_leases.insert(name.clone()) {
+                    locks.push(format!("lease:{name}"));
+                }
+            }
         }
     }
 

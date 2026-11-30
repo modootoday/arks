@@ -163,6 +163,7 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
     kstore
         .pin_gc_keep_ref(&mut repo, &c1_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &c1_oid);
 
     let uid2 = ChangeUid::generate();
     let (c2_oid, c2_env) = colocated::create_kinetic_commit_honoring_gpgsign(
@@ -191,6 +192,7 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
     kstore
         .pin_gc_keep_ref(&mut repo, &c2_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &c2_oid);
 
     let u1 = c1_env.change_uid.to_base32();
     let u2 = c2_env.change_uid.to_base32();
@@ -435,6 +437,7 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
     kstore
         .pin_gc_keep_ref(&mut repo, &folded_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &folded_oid);
 
     let folded_uid = folded_env.change_uid.to_base32();
     view.record_change_commit(&folded_uid, &folded_oid.to_hex(), Some(&into_oid.to_hex()));
@@ -513,6 +516,7 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
         kstore
             .pin_gc_keep_ref(&mut repo, &rebased)
             .map_err(|e| CliError::Msg(e.to_string()))?;
+        colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &rebased);
         view.record_change_commit(
             &renv.change_uid.to_base32(),
             &rebased.to_hex(),

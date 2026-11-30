@@ -143,9 +143,14 @@ fn fuzzy_typo_and_migrate_cli() {
     );
     let out = String::from_utf8_lossy(&mig.stdout);
     assert!(out.contains("issues=1, releases=1, wiki_pages=1"));
-    let store_raw =
-        std::fs::read_to_string(repo_dir.join(".git").join("arks-forge").join("store.json"))
-            .unwrap();
+    let store_raw = std::fs::read_to_string(
+        repo_dir
+            .join(".git")
+            .join("arks")
+            .join("forge")
+            .join("store.json"),
+    )
+    .unwrap();
     assert!(store_raw.contains("Migrated Bug"));
 }
 
@@ -350,9 +355,76 @@ fn completion_install_is_idempotent_and_doctor_fix_and_migrate_from_url_work() {
         "migrate --from-url failed: {}",
         String::from_utf8_lossy(&mig.stderr)
     );
-    let store_raw =
-        std::fs::read_to_string(repo_dir.join(".git").join("arks-forge").join("store.json"))
-            .unwrap();
+    let store_raw = std::fs::read_to_string(
+        repo_dir
+            .join(".git")
+            .join("arks")
+            .join("forge")
+            .join("store.json"),
+    )
+    .unwrap();
     assert!(store_raw.contains("Remote URL Issue"));
     let _ = srv.join();
+}
+
+#[test]
+fn migrate_preserves_legacy_v1_arks_forge_store_without_shadowing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("legacy-v1");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let init = Command::new(arks_bin())
+        .current_dir(&repo_dir)
+        .args(["init", "-b", "main"])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    // Seed GA v1.x `arks-forge/store.json` AND an empty canonical `arks/forge/` dir
+    // (simulating audit/artifact dir creation without `store.json`).
+    let legacy_dir = repo_dir.join(".git").join("arks-forge");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_store = legacy_dir.join("store.json");
+    std::fs::write(
+        &legacy_store,
+        r#"{"next_id":2,"issues":[{"id":1,"title":"Legacy V1 Issue","body":"keep me","state":"open","author":"v1","created_at":1700000000,"labels":[],"assignee":null,"comments":[]}],"custom_marker":"preserve-me"}"#,
+    )
+    .unwrap();
+    let canonical_dir = repo_dir.join(".git").join("arks").join("forge");
+    std::fs::create_dir_all(&canonical_dir).unwrap();
+
+    let export_path = tmp.path().join("export.json");
+    std::fs::write(
+        &export_path,
+        r#"{"issues":[{"title":"Migrated V2 Issue","body":"imported","labels":["v2"]}]}"#,
+    )
+    .unwrap();
+
+    let mig = Command::new(arks_bin())
+        .env("ARKS_PERSONALITY", "arks")
+        .args([
+            "migrate",
+            "--from",
+            export_path.to_str().unwrap(),
+            "--to",
+            repo_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        mig.status.success(),
+        "migrate on legacy v1 repo failed: {}",
+        String::from_utf8_lossy(&mig.stderr)
+    );
+
+    assert!(
+        !canonical_dir.join("store.json").exists(),
+        "arks migrate MUST NOT shadow GA v1.x arks-forge/store.json with a new arks/forge/store.json"
+    );
+    let updated_raw = std::fs::read_to_string(&legacy_store).unwrap();
+    let updated: serde_json::Value = serde_json::from_str(&updated_raw).unwrap();
+    assert_eq!(updated["custom_marker"], "preserve-me");
+    let issues = updated["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 2);
+    assert_eq!(issues[0]["title"], "Legacy V1 Issue");
+    assert_eq!(issues[1]["title"], "Migrated V2 Issue");
 }

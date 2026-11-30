@@ -68,8 +68,8 @@ pub(crate) fn handle_dav_as(
         ));
     }
     match method.as_str() {
-        "LOCK" => lock_path(repo.git_dir(), &rel),
-        "UNLOCK" => unlock_path(repo.git_dir(), &rel, req.lock_token.as_deref()),
+        "LOCK" => lock_path(repo.common_dir(), &rel),
+        "UNLOCK" => unlock_path(repo.common_dir(), &rel, req.lock_token.as_deref()),
         "MKCOL" => mkcol(repo.git_dir(), &rel),
         "PUT" => put_resource(repo, &rel, &req.body, req.lock_token.as_deref(), pusher),
         "MOVE" => move_resource(repo.git_dir(), &rel, req.destination.as_deref()),
@@ -108,17 +108,21 @@ fn propfind_supported_lock() -> HttpResponse {
     }
 }
 
-fn lock_path(git_dir: &Path, rel: &str) -> Result<HttpResponse, ServerError> {
+fn lock_path(common_dir: &Path, rel: &str) -> Result<HttpResponse, ServerError> {
     ensure_writable_rel(rel)?;
     if rel.is_empty() {
         return Ok(text(403, b"lock path not claimed"));
     }
     let token = new_lock_token();
-    let lock_file = lock_file_path(git_dir, rel)?;
+    let lock_file = canonical_lock_file_path(common_dir, rel);
     if let Some(parent) = lock_file.parent() {
         fs::create_dir_all(parent)?;
     }
     fs::write(&lock_file, format!("{token}\n"))?;
+    let legacy = legacy_lock_file_path(common_dir, rel);
+    if legacy.is_file() {
+        let _ = fs::remove_file(&legacy);
+    }
     let body = format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
          <D:prop xmlns:D=\"DAV:\">\n\
@@ -143,7 +147,7 @@ fn lock_path(git_dir: &Path, rel: &str) -> Result<HttpResponse, ServerError> {
 }
 
 fn unlock_path(
-    git_dir: &Path,
+    common_dir: &Path,
     rel: &str,
     token: Option<&str>,
 ) -> Result<HttpResponse, ServerError> {
@@ -151,7 +155,7 @@ fn unlock_path(
     if rel.is_empty() {
         return Ok(text(403, b"unlock path not claimed"));
     }
-    let lock_file = lock_file_path(git_dir, rel)?;
+    let lock_file = resolve_lock_file_for_read(common_dir, rel);
     if !lock_file.is_file() {
         return Ok(text(409, b"not locked"));
     }
@@ -161,7 +165,8 @@ fn unlock_path(
     if given.is_empty() || given != stored {
         return Ok(text(409, b"lock token mismatch"));
     }
-    let _ = fs::remove_file(&lock_file);
+    let _ = fs::remove_file(canonical_lock_file_path(common_dir, rel));
+    let _ = fs::remove_file(legacy_lock_file_path(common_dir, rel));
     Ok(text(204, b""))
 }
 
@@ -187,7 +192,7 @@ fn put_resource(
     pusher: &Pusher,
 ) -> Result<HttpResponse, ServerError> {
     ensure_writable_rel(rel)?;
-    if let Some(resp) = lock_conflict(repo.git_dir(), rel, token)? {
+    if let Some(resp) = lock_conflict(repo.common_dir(), rel, token)? {
         return Ok(resp);
     }
     if let Some(rest) = rel.strip_prefix("objects/") {
@@ -197,7 +202,7 @@ fn put_resource(
         return put_ref(repo, rel, body, pusher);
     }
     if rel == "info/refs" {
-        let path = repo.git_dir().join("info/refs");
+        let path = repo.git_dir().join("info").join("refs");
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -270,7 +275,7 @@ fn delete_resource(
     if !rel.starts_with("refs/") || !arks_refs::is_valid_refname(rel) {
         return Ok(text(403, b"delete path not claimed"));
     }
-    if let Some(resp) = lock_conflict(repo.git_dir(), rel, token)? {
+    if let Some(resp) = lock_conflict(repo.common_dir(), rel, token)? {
         return Ok(resp);
     }
     // git-http-push refuses deleting the remote HEAD target.
@@ -368,11 +373,11 @@ fn move_resource(
 }
 
 fn lock_conflict(
-    git_dir: &Path,
+    common_dir: &Path,
     rel: &str,
     token: Option<&str>,
 ) -> Result<Option<HttpResponse>, ServerError> {
-    let lock_file = lock_file_path(git_dir, rel)?;
+    let lock_file = resolve_lock_file_for_read(common_dir, rel);
     if !lock_file.is_file() {
         return Ok(None);
     }
@@ -452,9 +457,8 @@ fn ensure_writable_rel(rel: &str) -> Result<(), ServerError> {
     Ok(())
 }
 
-fn lock_file_path(git_dir: &Path, rel: &str) -> Result<PathBuf, ServerError> {
-    let safe: String = rel
-        .chars()
+fn sanitize_dav_lock_name(rel: &str) -> String {
+    rel.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' {
                 c
@@ -462,8 +466,29 @@ fn lock_file_path(git_dir: &Path, rel: &str) -> Result<PathBuf, ServerError> {
                 '_'
             }
         })
-        .collect();
-    Ok(git_dir.join("arks-dav-locks").join(safe))
+        .collect()
+}
+
+fn canonical_lock_file_path(common_dir: &Path, rel: &str) -> PathBuf {
+    crate::web_ui::store::forge_dir(common_dir)
+        .join("dav-locks")
+        .join(sanitize_dav_lock_name(rel))
+}
+
+fn legacy_lock_file_path(common_dir: &Path, rel: &str) -> PathBuf {
+    common_dir
+        .join("arks-dav-locks")
+        .join(sanitize_dav_lock_name(rel))
+}
+
+fn resolve_lock_file_for_read(common_dir: &Path, rel: &str) -> PathBuf {
+    let canonical = canonical_lock_file_path(common_dir, rel);
+    if canonical.is_file() {
+        canonical
+    } else {
+        let legacy = legacy_lock_file_path(common_dir, rel);
+        if legacy.is_file() { legacy } else { canonical }
+    }
 }
 
 fn new_lock_token() -> String {
@@ -570,10 +595,10 @@ mod tests {
         let (_dir, mut repo, c1) = seed_bare_repo();
         let body = format!("{}\n", c1.to_hex()).into_bytes();
         for bad in [
-            "/refs/./arks/v2/keep/x",
-            "/refs//arks/v2/keep/x",
-            "/refs/ARKS/v2/keep/x",
-            "/refs\\arks\\v2\\keep\\x",
+            "/refs/./arks/keep/x",
+            "/refs//arks/keep/x",
+            "/refs/ARKS/keep/x",
+            "/refs\\arks\\keep\\x",
             "/objects/./ab/cd",
             "/objects//ab/cd",
         ] {
@@ -624,7 +649,7 @@ mod tests {
         }
 
         // Corrupt `store.json` must fail closed with 503 on every mutating WebDAV verb.
-        let store_file = dir.path().join("arks-forge").join("store.json");
+        let store_file = crate::web_ui::store::forge_dir(dir.path()).join("store.json");
         fs::write(&store_file, b"{corrupt json!").unwrap();
         for req in &requests {
             let resp = handle_dav(&mut repo, req).unwrap();
@@ -708,5 +733,153 @@ mod tests {
         let mut move_obj = HttpRequest::new("MOVE", "/objects/ab/final_tmp", "", Vec::new());
         move_obj.destination = Some(final_dest);
         assert_eq!(handle_dav(&mut repo, &move_obj).unwrap().status, 201);
+    }
+
+    #[test]
+    fn dav_locks_write_canonical_and_read_legacy_v1_fallback() {
+        let (dir, mut repo, c1) = seed_bare_repo();
+        let c2 = make_commit(&mut repo, vec![c1], b"v2\n", "v2\n");
+
+        // 1. LOCK writes to canonical `arks/forge/dav-locks/<safe>` (never `arks-dav-locks`).
+        let lock_req = HttpRequest::new("LOCK", "/refs/heads/main", "", Vec::new());
+        let lock_resp = handle_dav(&mut repo, &lock_req).unwrap();
+        assert_eq!(lock_resp.status, 200);
+        let tok = lock_resp
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Lock-Token"))
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        assert!(
+            dir.path()
+                .join("arks/forge/dav-locks/refs_heads_main")
+                .is_file()
+        );
+        assert!(!dir.path().join("arks-dav-locks").exists());
+
+        let mut unlock_req = HttpRequest::new("UNLOCK", "/refs/heads/main", "", Vec::new());
+        unlock_req.lock_token = Some(tok);
+        assert_eq!(handle_dav(&mut repo, &unlock_req).unwrap().status, 204);
+
+        // 2. Pre-seeded legacy v1.x `arks-dav-locks/<safe>` blocks unlocked PUT and can be unlocked.
+        let legacy_lock = dir.path().join("arks-dav-locks/refs_heads_main");
+        fs::create_dir_all(legacy_lock.parent().unwrap()).unwrap();
+        fs::write(&legacy_lock, "opaquelocktoken:legacy-1\n").unwrap();
+
+        let put_blocked = HttpRequest::new(
+            "PUT",
+            "/refs/heads/main",
+            "",
+            format!("{}\n", c2.to_hex()).into_bytes(),
+        );
+        assert_eq!(handle_dav(&mut repo, &put_blocked).unwrap().status, 423);
+
+        let mut unlock_legacy = HttpRequest::new("UNLOCK", "/refs/heads/main", "", Vec::new());
+        unlock_legacy.lock_token = Some("<opaquelocktoken:legacy-1>".into());
+        assert_eq!(handle_dav(&mut repo, &unlock_legacy).unwrap().status, 204);
+        assert!(!legacy_lock.exists());
+    }
+
+    #[test]
+    fn dav_lock_cleans_stale_legacy_and_unlock_cleans_both_and_uses_common_dir() {
+        let (dir, mut repo, c1) = seed_bare_repo();
+        let c2 = make_commit(&mut repo, vec![c1], b"v2\n", "v2\n");
+        let c3 = make_commit(&mut repo, vec![c2], b"v3\n", "v3\n");
+
+        // 1. Pre-seed stale legacy `arks-dav-locks/refs_heads_main`; LOCK writes canonical
+        //    AND removes stale legacy so no leftover lockfile remains.
+        let legacy_lock = legacy_lock_file_path(dir.path(), "refs/heads/main");
+        let canonical_lock = canonical_lock_file_path(dir.path(), "refs/heads/main");
+        fs::create_dir_all(legacy_lock.parent().unwrap()).unwrap();
+        fs::write(&legacy_lock, "opaquelocktoken:stale-legacy\n").unwrap();
+
+        let lock_req = HttpRequest::new("LOCK", "/refs/heads/main", "", Vec::new());
+        let lock_resp = handle_dav(&mut repo, &lock_req).unwrap();
+        assert_eq!(lock_resp.status, 200);
+        let tok = lock_resp
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Lock-Token"))
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        assert!(canonical_lock.is_file(), "canonical lock must exist");
+        assert!(
+            !legacy_lock.exists(),
+            "LOCK must remove stale legacy arks-dav-locks entry"
+        );
+
+        // 2. Even if a legacy lockfile reappears externally alongside canonical, matching UNLOCK
+        //    removes BOTH canonical and legacy so a subsequent unlocked PUT succeeds cleanly.
+        fs::create_dir_all(legacy_lock.parent().unwrap()).unwrap();
+        fs::write(&legacy_lock, "opaquelocktoken:leftover-legacy\n").unwrap();
+
+        let mut wrong_unlock = HttpRequest::new("UNLOCK", "/refs/heads/main", "", Vec::new());
+        wrong_unlock.lock_token = Some("<opaquelocktoken:leftover-legacy>".into());
+        assert_eq!(handle_dav(&mut repo, &wrong_unlock).unwrap().status, 409);
+
+        let mut unlock_req = HttpRequest::new("UNLOCK", "/refs/heads/main", "", Vec::new());
+        unlock_req.lock_token = Some(tok);
+        assert_eq!(handle_dav(&mut repo, &unlock_req).unwrap().status, 204);
+        assert!(!canonical_lock.exists(), "canonical lock must be removed");
+        assert!(
+            !legacy_lock.exists(),
+            "matching UNLOCK must also remove any leftover legacy lockfile"
+        );
+
+        let put_after_unlock = HttpRequest::new(
+            "PUT",
+            "/refs/heads/main",
+            "",
+            format!("{}\n", c2.to_hex()).into_bytes(),
+        );
+        assert_eq!(
+            handle_dav(&mut repo, &put_after_unlock).unwrap().status,
+            201
+        );
+
+        // 3. Linked worktree (`repo.git_dir() != repo.common_dir()`): WebDAV locks MUST live
+        //    under `$GIT_COMMON_DIR/arks/forge/dav-locks/`, never under the per-worktree git_dir.
+        let wt_admin = dir.path().join("worktrees").join("wt1");
+        fs::create_dir_all(&wt_admin).unwrap();
+        fs::write(wt_admin.join("HEAD"), b"ref: refs/heads/topic\n").unwrap();
+        fs::write(wt_admin.join("commondir"), b"../..\n").unwrap();
+        let mut wt_repo = Repository::open(&wt_admin).unwrap();
+        assert_ne!(wt_repo.git_dir(), wt_repo.common_dir());
+
+        let wt_lock_resp = handle_dav(
+            &mut wt_repo,
+            &HttpRequest::new("LOCK", "/refs/heads/main", "", Vec::new()),
+        )
+        .unwrap();
+        assert_eq!(wt_lock_resp.status, 200);
+        let wt_tok = wt_lock_resp
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Lock-Token"))
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        assert!(
+            canonical_lock_file_path(wt_repo.common_dir(), "refs/heads/main").is_file(),
+            "linked worktree LOCK must write under common_dir"
+        );
+        assert!(
+            !wt_repo.git_dir().join("arks").exists(),
+            "linked worktree LOCK must NOT write under per-worktree git_dir"
+        );
+
+        // Unlocked PUT via linked worktree must observe the lock in common_dir (423).
+        let blocked_put = HttpRequest::new(
+            "PUT",
+            "/refs/heads/main",
+            "",
+            format!("{}\n", c3.to_hex()).into_bytes(),
+        );
+        assert_eq!(handle_dav(&mut wt_repo, &blocked_put).unwrap().status, 423);
+
+        // UNLOCK via linked worktree clears common_dir lock.
+        let mut wt_unlock = HttpRequest::new("UNLOCK", "/refs/heads/main", "", Vec::new());
+        wt_unlock.lock_token = Some(wt_tok);
+        assert_eq!(handle_dav(&mut wt_repo, &wt_unlock).unwrap().status, 204);
+        assert!(!canonical_lock_file_path(wt_repo.common_dir(), "refs/heads/main").exists());
     }
 }

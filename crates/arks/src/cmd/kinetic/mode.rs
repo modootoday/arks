@@ -42,6 +42,7 @@ fn dispatch_umbrella(ctx: &CommandContext<'_>, sub: &str, rest: &[String]) -> Ex
         "disable" => cli_result_to_exit(cmd_disable(rest)),
         "status" => cli_result_to_exit(cmd_status(rest)),
         "gc-journal" => cli_result_to_exit(cmd_gc_journal(rest)),
+        "history" => cli_result_to_exit(crate::cmd::kinetic::history::cmd_history(rest)),
         other => {
             if let Some(cmd) = ctx.registry.resolve_umbrella(other) {
                 let child = ctx.child(other, true);
@@ -58,7 +59,7 @@ fn cmd_enable(args: &[String]) -> CliResult<()> {
     if wants_help_flag(args) {
         println!(
             "Usage: arks kinetic enable [--json]\n\n\
-             Initialize `.git/arks/v2/` Kinetic mode in the current Git repository without altering `.git/objects`."
+             Initialize `.git/arks/kinetic/` Kinetic mode in the current Git repository without altering `.git/objects`."
         );
         return Ok(());
     }
@@ -74,6 +75,25 @@ fn cmd_enable(args: &[String]) -> CliResult<()> {
     if let Err(e) = colocated::configure_kinetic_hide_refs(&repo, true) {
         eprintln!("warning: could not configure repository hideRefs for refs/arks/: {e}");
     }
+    if let Err(e) = colocated::configure_notes_rewrite_in_config(repo.common_dir()) {
+        eprintln!("warning: could not configure notes.rewriteRef for refs/notes/arks/*: {e}");
+    }
+    let mut imported_notes = 0usize;
+    if repo
+        .refs()
+        .resolve(arks_kinetic::notes_history::HISTORY_NOTES_REF)
+        .is_ok()
+    {
+        if let Ok(imp) =
+            arks_kinetic::notes_history::import_kinetic_history_from_notes(&repo, &kstore)
+        {
+            imported_notes = imp.imported;
+            if imported_notes > 0 {
+                let _ =
+                    crate::cmd::kinetic::history::sync_imported_envelopes_into_view(&repo, &kstore);
+            }
+        }
+    }
     if json_out {
         println!(
             "{}",
@@ -81,15 +101,17 @@ fn cmd_enable(args: &[String]) -> CliResult<()> {
                 "ok": true,
                 "enabled": true,
                 "common_dir": repo.common_dir().display().to_string(),
-                "imported_refs": report.changed_refs.len()
+                "imported_refs": report.changed_refs.len(),
+                "imported_notes": imported_notes
             }))
             .map_err(|e| CliError::Msg(e.to_string()))?
         );
     } else {
         println!(
-            "Kinetic mode enabled (common_dir={}, imported_refs={})",
+            "Kinetic mode enabled (common_dir={}, imported_refs={}, imported_notes={})",
             repo.common_dir().display(),
-            report.changed_refs.len()
+            report.changed_refs.len(),
+            imported_notes
         );
     }
     Ok(())
@@ -100,7 +122,7 @@ fn cmd_disable(args: &[String]) -> CliResult<()> {
         println!(
             "Usage: arks kinetic disable [--branch <name> | --detach] [--purge] [--allow-conflicts] [--json]\n\n\
              Cleanly exit Kinetic mode back to pure classic Git (materializes active `@`, syncs HEAD and `.git/index`,\n\
-             unpins internal keep-refs, and disables or purges `.git/arks/v2/`)."
+             unpins internal keep-refs, and disables or purges `.git/arks/kinetic/`)."
         );
         return Ok(());
     }
@@ -434,7 +456,7 @@ fn cmd_gc_journal(args: &[String]) -> CliResult<()> {
         println!(
             "Usage: arks kinetic gc-journal [--retain <N>] [--force] [--json]\n\n\
              Compact old K-Journal operations, views, metadata, conflict manifests, and obsolete keep-refs\n\
-             while retaining the most recent N operations (default: `kinetic.journal.retain` or 64)."
+             while retaining the most recent N operations (default: `arks.journal.retain` or 64)."
         );
         return Ok(());
     }
@@ -505,7 +527,7 @@ fn cmd_gc_journal(args: &[String]) -> CliResult<()> {
 
     let retain = retain_opt.unwrap_or_else(|| {
         let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
-        cfg.get("kinetic.journal.retain")
+        cfg.get("arks.journal.retain")
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(64)
     });

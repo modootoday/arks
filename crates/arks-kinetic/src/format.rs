@@ -1,6 +1,7 @@
-//! On-disk `.git/arks/v2/` Kinetic Sidecar Plane layout helpers.
+//! On-disk `.git/arks/kinetic/` Kinetic Sidecar Plane layout helpers.
 //!
-//! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §3.1.
+//! Spec: `.spec/sot/arks-repository-layout-and-history-preservation.sot.md` §1,
+//! `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §3.1.
 //! Standard `.git/` layout remains 100% untouched and `git fsck --full --strict` pure.
 
 use crate::atomic::write_atomic;
@@ -8,25 +9,69 @@ use crate::error::KineticError;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Current Kinetic Sidecar Plane format header.
-pub const KINETIC_FORMAT_MARKER: &str = "arks-kinetic-v2\n";
+/// Current Kinetic Sidecar Plane format header (enabled state).
+pub const KINETIC_FORMAT_MARKER: &str = "arks-kinetic\nschema=2\nstate=enabled\n";
 
 /// Marker written when Kinetic Mode is explicitly disabled while preserving sidecar data.
-pub const KINETIC_FORMAT_DISABLED_MARKER: &str = "arks-kinetic-v2-disabled\n";
+pub const KINETIC_FORMAT_DISABLED_MARKER: &str = "arks-kinetic\nschema=2\nstate=disabled\n";
 
-/// Root directory for Kinetic sidecar state under `$GIT_COMMON_DIR`.
-pub fn kinetic_root(common_dir: &Path) -> PathBuf {
-    common_dir.join("arks").join("v2")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormatMarkerState {
+    Enabled,
+    Disabled,
 }
 
-/// Format marker file path (`.git/arks/v2/format`).
+fn parse_format_marker(content: &str) -> Option<FormatMarkerState> {
+    let mut lines = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    if lines.next() != Some("arks-kinetic") {
+        return None;
+    }
+    let mut schema_seen = false;
+    let mut state: Option<FormatMarkerState> = None;
+    for line in lines {
+        if line == "schema=2" {
+            if schema_seen {
+                return None;
+            }
+            schema_seen = true;
+        } else if line == "state=enabled" {
+            if state.is_some() {
+                return None;
+            }
+            state = Some(FormatMarkerState::Enabled);
+        } else if line == "state=disabled" {
+            if state.is_some() {
+                return None;
+            }
+            state = Some(FormatMarkerState::Disabled);
+        } else {
+            return None;
+        }
+    }
+    if schema_seen { state } else { None }
+}
+
+/// Root directory for Kinetic sidecar state under `$GIT_COMMON_DIR` (`.git/arks/kinetic/`).
+pub fn kinetic_root(common_dir: &Path) -> PathBuf {
+    common_dir.join("arks").join("kinetic")
+}
+
+/// Format marker file path (`.git/arks/kinetic/format`).
 pub fn format_path(common_dir: &Path) -> PathBuf {
     kinetic_root(common_dir).join("format")
 }
 
-/// Content-addressed Kinetic Commit Envelopes directory.
+/// Content-addressed Kinetic Commit Envelopes directory (`.git/arks/kinetic/meta/`).
+pub fn meta_dir(common_dir: &Path) -> PathBuf {
+    kinetic_root(common_dir).join("meta")
+}
+
+/// Alias for [`meta_dir`] (`.git/arks/kinetic/meta/`).
 pub fn kmeta_dir(common_dir: &Path) -> PathBuf {
-    kinetic_root(common_dir).join("kmeta")
+    meta_dir(common_dir)
 }
 
 /// Content-addressed Algebraic Conflict Manifests directory.
@@ -69,24 +114,25 @@ pub fn attestations_dir(common_dir: &Path) -> PathBuf {
     kinetic_root(common_dir).join("attestations")
 }
 
-/// Returns `true` only when `format_path(common_dir)` exists and its first trimmed
-/// line equals `KINETIC_FORMAT_MARKER.trim()` (returns `false` when disabled or absent).
+/// Returns `true` only when `format_path(common_dir)` exists and parses as
+/// `arks-kinetic` with `schema=2` and `state=enabled` (returns `false` when
+/// disabled, absent, or unknown).
 pub fn is_kinetic_enabled(common_dir: &Path) -> bool {
     let marker = format_path(common_dir);
     let Ok(existing) = fs::read_to_string(&marker) else {
         return false;
     };
-    existing.lines().next().map(str::trim) == Some(KINETIC_FORMAT_MARKER.trim())
+    parse_format_marker(&existing) == Some(FormatMarkerState::Enabled)
 }
 
-/// Ensure all `.git/arks/v2/` subdirectories and format marker exist.
+/// Ensure all `.git/arks/kinetic/` subdirectories and format marker exist.
 ///
 /// If the marker currently contains `KINETIC_FORMAT_DISABLED_MARKER`, re-writes
 /// `KINETIC_FORMAT_MARKER` cleanly to re-enable Kinetic Mode.
 pub fn ensure_kinetic_layout(common_dir: &Path) -> Result<PathBuf, KineticError> {
     let root = kinetic_root(common_dir);
     for dir in [
-        kmeta_dir(common_dir),
+        meta_dir(common_dir),
         conflicts_dir(common_dir),
         journal_ops_dir(common_dir),
         journal_views_dir(common_dir),
@@ -102,14 +148,18 @@ pub fn ensure_kinetic_layout(common_dir: &Path) -> Result<PathBuf, KineticError>
     let marker = format_path(common_dir);
     if marker.is_file() {
         let existing = fs::read_to_string(&marker)?;
-        let first_line = existing.lines().next().unwrap_or("").trim();
-        if first_line == KINETIC_FORMAT_DISABLED_MARKER.trim() {
-            write_atomic(&marker, KINETIC_FORMAT_MARKER.as_bytes())?;
-        } else if first_line != KINETIC_FORMAT_MARKER.trim() {
-            return Err(KineticError::InvalidFormat(format!(
-                "unsupported kinetic format header `{first_line}` in {}",
-                marker.display()
-            )));
+        match parse_format_marker(&existing) {
+            Some(FormatMarkerState::Enabled) => {}
+            Some(FormatMarkerState::Disabled) => {
+                write_atomic(&marker, KINETIC_FORMAT_MARKER.as_bytes())?;
+            }
+            None => {
+                let first_line = existing.lines().next().unwrap_or("").trim();
+                return Err(KineticError::InvalidFormat(format!(
+                    "unsupported kinetic format header `{first_line}` in {}",
+                    marker.display()
+                )));
+            }
         }
     } else {
         write_atomic(&marker, KINETIC_FORMAT_MARKER.as_bytes())?;
@@ -119,8 +169,8 @@ pub fn ensure_kinetic_layout(common_dir: &Path) -> Result<PathBuf, KineticError>
 
 /// Disable Kinetic Mode cleanly without deleting sidecar history.
 ///
-/// If `.git/arks/v2` exists, atomically writes `KINETIC_FORMAT_DISABLED_MARKER`
-/// to `.git/arks/v2/format`. Never creates any directory when Kinetic was not initialized.
+/// If `.git/arks/kinetic` exists, atomically writes `KINETIC_FORMAT_DISABLED_MARKER`
+/// to `.git/arks/kinetic/format`. Never creates any directory when Kinetic was not initialized.
 pub fn disable_kinetic_marker(common_dir: &Path) -> Result<(), KineticError> {
     if kinetic_root(common_dir).exists() {
         write_atomic(
@@ -131,29 +181,21 @@ pub fn disable_kinetic_marker(common_dir: &Path) -> Result<(), KineticError> {
     Ok(())
 }
 
-/// Completely remove the Kinetic v2 sidecar directory (`.git/arks/v2`) and
-/// semantic intent leases (`.git/arks/leases/intent_v2.json` + lockfile) if they exist.
+/// Completely remove the Kinetic sidecar directory (`.git/arks/kinetic`) and
+/// semantic intent leases (`.git/arks/leases/intent.json` + lockfile) if they exist.
 pub fn purge_kinetic_sidecar(common_dir: &Path) -> Result<(), KineticError> {
     let root = kinetic_root(common_dir);
     if root.exists() {
         fs::remove_dir_all(&root)?;
     }
     let leases_dir = common_dir.join("arks").join("leases");
-    for file_name in ["intent_v2.json", "intent_v2.json.lock"] {
+    for file_name in ["intent.json", "intent.json.lock"] {
         let candidate = leases_dir.join(file_name);
         if candidate.is_file() {
             let _ = fs::remove_file(&candidate);
         }
     }
-    let legacy_intents = leases_dir.join("intents");
-    if legacy_intents.exists() {
-        if legacy_intents.is_dir() {
-            fs::remove_dir_all(&legacy_intents)?;
-        } else {
-            fs::remove_file(&legacy_intents)?;
-        }
-    }
-    // Remove empty parent directories without disturbing durable v1 leases if present.
+    // Remove empty parent directories without disturbing durable leases if present.
     let _ = fs::remove_dir(&leases_dir);
     let _ = fs::remove_dir(common_dir.join("arks"));
     Ok(())
@@ -169,6 +211,13 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let common = dir.path();
 
+        assert_eq!(kinetic_root(common), common.join("arks").join("kinetic"));
+        assert_eq!(
+            meta_dir(common),
+            common.join("arks").join("kinetic").join("meta")
+        );
+        assert_eq!(kmeta_dir(common), meta_dir(common));
+
         assert!(!is_kinetic_enabled(common));
         // Disabling an uninitialized repo must not create any directory.
         disable_kinetic_marker(common).unwrap();
@@ -177,6 +226,12 @@ mod tests {
 
         ensure_kinetic_layout(common).unwrap();
         assert!(is_kinetic_enabled(common));
+        assert!(meta_dir(common).is_dir());
+        assert!(!common.join("arks").join("v2").exists());
+        assert_eq!(
+            fs::read_to_string(format_path(common)).unwrap(),
+            KINETIC_FORMAT_MARKER
+        );
 
         disable_kinetic_marker(common).unwrap();
         assert!(!is_kinetic_enabled(common));
@@ -189,30 +244,49 @@ mod tests {
         ensure_kinetic_layout(common).unwrap();
         assert!(is_kinetic_enabled(common));
 
-        // Seed intents dir and unrelated v1 lease file, then purge.
-        let intents = common.join("arks").join("leases").join("intents");
-        fs::create_dir_all(&intents).unwrap();
-        fs::write(intents.join("intent1.json"), b"{}").unwrap();
-        let v1_lease = common.join("arks").join("leases").join("v1.json");
-        fs::write(&v1_lease, b"{}").unwrap();
+        // Seed intent lease + lockfile + unrelated durable lease, then purge.
+        let leases_dir = common.join("arks").join("leases");
+        fs::create_dir_all(&leases_dir).unwrap();
+        let intent_file = leases_dir.join("intent.json");
+        let intent_lock = leases_dir.join("intent.json.lock");
+        fs::write(&intent_file, b"[]").unwrap();
+        fs::write(&intent_lock, b"pid=1\n").unwrap();
+        let durable_lease = leases_dir.join("durable.json");
+        fs::write(&durable_lease, b"[]").unwrap();
 
         purge_kinetic_sidecar(common).unwrap();
         assert!(!kinetic_root(common).exists());
-        assert!(!intents.exists());
-        assert!(v1_lease.is_file());
+        assert!(!intent_file.exists());
+        assert!(!intent_lock.exists());
+        assert!(durable_lease.is_file());
         assert!(!is_kinetic_enabled(common));
     }
 
     #[test]
-    fn ensure_kinetic_layout_rejects_unknown_format_header() {
+    fn ensure_kinetic_layout_rejects_unknown_and_legacy_format_headers() {
         let dir = TempDir::new().unwrap();
         let common = dir.path();
         ensure_kinetic_layout(common).unwrap();
-        fs::write(format_path(common), b"arks-kinetic-v99\n").unwrap();
-        assert!(!is_kinetic_enabled(common));
-        assert!(matches!(
-            ensure_kinetic_layout(common),
-            Err(KineticError::InvalidFormat(_))
-        ));
+
+        for bad in [
+            "arks-kinetic-v2\n",
+            "arks-kinetic-v99\n",
+            "arks-kinetic\nschema=99\nstate=enabled\n",
+            "arks-kinetic\nschema=2\n",
+            "arks-kinetic\nschema=2\nstate=unknown\n",
+        ] {
+            fs::write(format_path(common), bad.as_bytes()).unwrap();
+            assert!(
+                !is_kinetic_enabled(common),
+                "bad marker must not report enabled: {bad:?}"
+            );
+            assert!(
+                matches!(
+                    ensure_kinetic_layout(common),
+                    Err(KineticError::InvalidFormat(_))
+                ),
+                "bad marker must fail closed: {bad:?}"
+            );
+        }
     }
 }

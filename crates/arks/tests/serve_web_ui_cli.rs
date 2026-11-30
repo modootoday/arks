@@ -345,8 +345,14 @@ fn serve_interactive_forge_issues_comments_and_pr_fast_forward_merge() {
         "refs/heads/main should have fast-forwarded to feat/demo"
     );
 
-    // 8. Verify ForgeStore persisted atomically under `<git_dir>/arks-forge/store.json`.
-    assert!(git_dir.join("arks-forge").join("store.json").is_file());
+    // 8. Verify ForgeStore persisted atomically under `<git_dir>/arks/forge/store.json`.
+    assert!(
+        git_dir
+            .join("arks")
+            .join("forge")
+            .join("store.json")
+            .is_file()
+    );
 
     // 9. Verify POST /git-upload-pack is NOT swallowed by the Web UI (returns protocol status, not 405).
     let (st_rpc, _, _) = http_post(addr, "/git-upload-pack", "");
@@ -802,7 +808,8 @@ fn serve_wave3_auth_rbac_ssh_keys_oauth_device_and_unified_api() {
         &[("Cookie", &alice_cookie)],
     );
     assert_eq!(st_key, 303);
-    let auth_keys = fs::read_to_string(git_dir.join("arks-forge").join("authorized_keys")).unwrap();
+    let auth_keys =
+        fs::read_to_string(git_dir.join("arks").join("forge").join("authorized_keys")).unwrap();
     assert!(auth_keys.contains("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey"));
 
     // 5. Self-hosted RFC 8628 OAuth Device Flow -> poll pending -> approve -> receive PAT.
@@ -1995,12 +2002,9 @@ fn serve_v050_wave5_p2_p3_enterprise_polish() {
 
     let git_dir = repo_dir.join(".git");
     // Seed a stale agent lease file
-    fs::create_dir_all(git_dir.join("arks-leases")).unwrap();
-    fs::write(
-        git_dir.join("arks-leases").join("stale-agent.lease"),
-        "holder=bot1\n",
-    )
-    .unwrap();
+    let server_leases_dir = git_dir.join("arks").join("leases").join("server");
+    fs::create_dir_all(&server_leases_dir).unwrap();
+    fs::write(server_leases_dir.join("stale-agent.lease"), "holder=bot1\n").unwrap();
 
     let (addr, stop, handle) = spawn_loopback_with_opts(
         git_dir.clone(),
@@ -2042,7 +2046,7 @@ fn serve_v050_wave5_p2_p3_enterprise_polish() {
     let (_, _, b_repo) = http_get(addr, "/settings/repo");
     assert!(b_repo.contains("Archived (read-only)"));
     let audit_jsonl_disk =
-        fs::read_to_string(git_dir.join("arks-forge").join("audit.jsonl")).unwrap();
+        fs::read_to_string(git_dir.join("arks").join("forge").join("audit.jsonl")).unwrap();
     assert!(audit_jsonl_disk.contains("repo.settings_updated"));
     let (st_csv, _, b_csv) = http_get(addr, "/admin/audit.csv");
     assert_eq!(st_csv, 200);
@@ -2085,12 +2089,7 @@ fn serve_v050_wave5_p2_p3_enterprise_polish() {
         http_post(addr, "/agents/leases/unlock", "lease=stale-agent.lease").0,
         303
     );
-    assert!(
-        !git_dir
-            .join("arks-leases")
-            .join("stale-agent.lease")
-            .exists()
-    );
+    assert!(!server_leases_dir.join("stale-agent.lease").exists());
 
     // 5. Emoji reactions + Markdown preview
     assert_eq!(http_post(addr, "/issues", "title=React+Me&body=hi").0, 303);
@@ -2107,7 +2106,8 @@ fn serve_v050_wave5_p2_p3_enterprise_polish() {
     let mut saw_disk_log = false;
     for _ in 0..40 {
         if git_dir
-            .join("arks-forge")
+            .join("arks")
+            .join("forge")
             .join("logs")
             .join("run-1.log")
             .is_file()
@@ -2160,12 +2160,9 @@ fn serve_v060_round1_archived_enforcement_ui_wiring_rest_writes_and_headers() {
     ok(&repo_dir, &["checkout", "main"]);
 
     let git_dir = repo_dir.join(".git");
-    fs::create_dir_all(git_dir.join("arks-leases")).unwrap();
-    fs::write(
-        git_dir.join("arks-leases").join("bot.lease"),
-        "holder=bot\n",
-    )
-    .unwrap();
+    let v060_leases = git_dir.join("arks").join("leases").join("server");
+    fs::create_dir_all(&v060_leases).unwrap();
+    fs::write(v060_leases.join("bot.lease"), "holder=bot\n").unwrap();
 
     let (addr, stop, handle) = spawn_loopback_with_opts(
         git_dir.clone(),
@@ -2339,7 +2336,7 @@ fn serve_v070_round2_archived_rest_ssh_hsts_ui_wiring_and_apis() {
     ok(&repo_dir, &["checkout", "main"]);
 
     let git_dir = repo_dir.join(".git");
-    let leases_dir = git_dir.join("arks-leases");
+    let leases_dir = git_dir.join("arks").join("leases").join("server");
     fs::create_dir_all(&leases_dir).unwrap();
     fs::write(leases_dir.join("agent-r2.lease"), "holder=bot\n").unwrap();
 
@@ -2757,7 +2754,7 @@ fn serve_v100_verified_dast_ssrf_audit_chain_stress_and_backup_restore() {
     );
 
     // 6. Audit chain tamper detection: mutate audit.jsonl -> /admin/audit/verify returns 409
-    let audit_path = git_dir.join("arks-forge").join("audit.jsonl");
+    let audit_path = git_dir.join("arks").join("forge").join("audit.jsonl");
     let orig_audit = fs::read_to_string(&audit_path).unwrap();
     fs::write(
         &audit_path,

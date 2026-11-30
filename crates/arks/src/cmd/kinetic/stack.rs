@@ -19,7 +19,7 @@ use crate::cmd::kinetic::{
 use crate::error::{CliError, CliResult};
 use arks_hub::stack::{
     StackCommitSpec, StackForgeProvider, StackSyncOutcome, compute_tree_patch_fingerprint,
-    derive_forge_endpoint_from_remote, fetch_live_pr_badges, submit_stack, sync_stack_with_forge,
+    derive_forge_endpoint_from_remote, fetch_live_pr_badges, sync_stack_with_forge,
 };
 use arks_kinetic::{
     KineticStore, MutationCause, RepoView, ResolverRegistry, SameChangePolicy, WorkspaceView,
@@ -420,6 +420,12 @@ fn detect_trunk_merged_specs(
         if let Some(cid) = extract_change_id_trailer(&commit.message) {
             trunk_change_uids.insert(cid.to_base32());
         }
+        if let Some(meta) = arks_hub::stack::extract_pr_arks_meta(&commit.message) {
+            trunk_change_uids.insert(meta.change_uid);
+        }
+        if let Some(note) = arks_kinetic::notes_history::read_commit_history_note(repo, &oid) {
+            trunk_change_uids.insert(note.change_uid);
+        }
         if let Some(fp) = commit_patch_fingerprint(repo, &commit) {
             trunk_fingerprints.insert(fp);
         }
@@ -487,6 +493,7 @@ fn cmd_stack_submit(args: &[String]) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
     let (provider, api_base, repo_slug, token) = resolve_forge_endpoint(&repo, &opts)?;
+    let embed_pr_meta = crate::cmd::kinetic::colocated::history_github_pr_meta_enabled(&repo);
 
     // Push tracking branches `refs/heads/arks/stack/<short-uid>` with `--force-with-lease`
     // over HTTP(S), SSH, or `git://`, strictly propagating errors.
@@ -496,13 +503,14 @@ fn cmd_stack_submit(args: &[String]) -> CliResult<()> {
         }
     }
 
-    let outcome = submit_stack(
+    let outcome = arks_hub::stack::submit_stack_opts(
         provider,
         &api_base,
         &repo_slug,
         &opts.trunk,
         token.as_deref(),
         &specs,
+        embed_pr_meta,
     )
     .map_err(CliError::Msg)?;
 
@@ -766,6 +774,9 @@ fn restack_open_commits(
                 &resolvers,
                 true,
             ) {
+                crate::cmd::kinetic::colocated::mirror_commit_history_note_best_effort(
+                    repo, kstore, &new_oid,
+                );
                 view.visible_heads.remove(&spec.commit_oid);
                 view.visible_heads.insert(new_oid.to_hex());
                 view.change_index

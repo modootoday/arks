@@ -12,7 +12,7 @@ use crate::http::{HttpRequest, HttpResponse};
 use arks_repo::Repository;
 use std::collections::BTreeMap;
 
-/// Render `/issues` backed by persistent `<git_dir>/arks-forge/store.json` with filter bar and New Issue form.
+/// Render `/issues` backed by persistent `<git_dir>/arks/forge/store.json` with filter bar and New Issue form.
 pub fn render_issues(repo: &Repository, ctx: &RepoContext, query: &str) -> HttpResponse {
     let store = ForgeStore::load_shared(repo.common_dir());
     let params = parse_form_urlencoded(query.as_bytes());
@@ -93,6 +93,20 @@ pub fn render_issues(repo: &Repository, ctx: &RepoContext, query: &str) -> HttpR
 
     let q_val = params.get("q").map(|s| html_escape(s)).unwrap_or_default();
     let l_val = label_filter.as_deref().map(html_escape).unwrap_or_default();
+    let tpl_body = params
+        .get("template")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .and_then(|wanted| {
+            super::forge_extras::list_issue_templates(repo, &ctx.default_branch)
+                .into_iter()
+                .find(|(path, _)| {
+                    let fname = path.rsplit_once('/').map(|(_, f)| f).unwrap_or(path);
+                    fname.eq_ignore_ascii_case(wanted) || path.eq_ignore_ascii_case(wanted)
+                })
+                .map(|(_, content)| content)
+        })
+        .unwrap_or_default();
     let body = format!(
         "<div class=\"toolbar\"><div class=\"toolbar-group\">\
          <a class=\"badge badge-green\" href=\"/issues?state=open\">{open_count} Open</a>\
@@ -108,14 +122,15 @@ pub fn render_issues(repo: &Repository, ctx: &RepoContext, query: &str) -> HttpR
          <div class=\"card\"><div class=\"card-header\"><strong>New Issue</strong></div>\
          <form class=\"card-body\" method=\"post\" action=\"/issues\" style=\"display:flex;flex-direction:column;gap:10px\">\
            <input class=\"input\" type=\"text\" name=\"title\" placeholder=\"Issue title\" required />\
-           <textarea class=\"input\" name=\"body\" rows=\"4\" placeholder=\"Describe the issue...\"></textarea>\
+           <textarea class=\"input\" name=\"body\" rows=\"4\" placeholder=\"Describe the issue...\">{}</textarea>\
            <div style=\"display:flex;gap:8px;flex-wrap:wrap;align-items:center\">\
              <input class=\"input\" type=\"text\" name=\"author\" placeholder=\"Author (default: operator)\" />\
              <input class=\"input\" type=\"text\" name=\"labels\" placeholder=\"Labels (e.g. bug, ui)\" />\
              <input class=\"input\" type=\"text\" name=\"assignee\" placeholder=\"Assignee (optional)\" />\
              <button class=\"btn btn-primary\" type=\"submit\">Create Issue</button>\
            </div>\
-         </form></div>"
+         </form></div>",
+        html_escape(&tpl_body),
     );
     render_page(
         200,
@@ -964,6 +979,22 @@ pub fn render_security(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
         (signed as f64 / total as f64) * 100.0
     };
 
+    let policy_card = super::forge_extras::resolve_symmetric_repo_file_at_rev(
+        repo,
+        &ctx.default_branch,
+        "SECURITY.md",
+    )
+    .map(|(matched_path, content)| {
+        format!(
+            "<div class=\"card\"><div class=\"card-header\"><strong>Security Policy</strong> \
+             <span class=\"muted mono\">{}</span></div>\
+             <div class=\"card-body readme-body\">{}</div></div>",
+            html_escape(&matched_path),
+            super::code::render_safe_markdown(&content),
+        )
+    })
+    .unwrap_or_default();
+
     let body = format!(
         "<div class=\"stat-grid\">\
            <div class=\"stat-card\"><div class=\"muted\">Signed Commits (recent {total})</div>\
@@ -978,7 +1009,8 @@ pub fn render_security(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
          </div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Security Posture</strong></div>\
          <div class=\"card-body muted\">Verify commit signatures locally with <code>arks log --show-signature</code> \
-         or <code>arks verify-commit HEAD</code>. Configure TLS and HTTP Basic/SSH auth via <code>arks serve config</code>.</div></div>",
+         or <code>arks verify-commit HEAD</code>. Configure TLS and HTTP Basic/SSH auth via <code>arks serve config</code>.</div></div>\
+         {policy_card}",
         if ctx.has_lfs { "Active" } else { "Standby" }
     );
     render_page(

@@ -26,8 +26,8 @@ pub const PREFIX_INTENT_PATH: &str = "path:";
 /// Prefix for `ChangeUid` scoped intent leases.
 pub const PREFIX_INTENT_CHANGE: &str = "change:";
 
-/// Relative durable path for v2 intent leases under `$GIT_COMMON_DIR`.
-pub const INTENT_LEASES_REL: &str = "arks/leases/intent_v2.json";
+/// Relative durable path for scoped intent leases under `$GIT_COMMON_DIR`.
+pub const INTENT_LEASES_REL: &str = "arks/leases/intent.json";
 
 static INTENT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -139,6 +139,14 @@ impl IntentLeaseRecord {
     }
 }
 
+/// Canonical scoped intent lease file path (`<common_dir>/arks/leases/intent.json`).
+///
+/// Uses chained `.join(...)` segments instead of a slash-delimited string so
+/// Win32 `\\?\` verbatim paths resolve cleanly on Windows.
+pub fn intent_leases_path(common_dir: &Path) -> PathBuf {
+    common_dir.join("arks").join("leases").join("intent.json")
+}
+
 /// Durable store for `arks-lease v2` Scoped Intent Leases.
 #[derive(Debug)]
 pub struct IntentLeaseStore {
@@ -150,7 +158,7 @@ pub struct IntentLeaseStore {
 
 impl IntentLeaseStore {
     pub fn open(common_dir: impl AsRef<Path>) -> Result<Self, LeaseError> {
-        let path = common_dir.as_ref().join(INTENT_LEASES_REL);
+        let path = intent_leases_path(common_dir.as_ref());
         let mut store = Self {
             path,
             records: Vec::new(),
@@ -187,7 +195,7 @@ impl IntentLeaseStore {
         let seq = INTENT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .path
-            .with_file_name(format!(".intent_v2.json.{pid}.{seq}.tmp"));
+            .with_file_name(format!(".intent.json.{pid}.{seq}.tmp"));
         let res = (|| -> std::io::Result<()> {
             let mut f = File::create(&tmp)?;
             f.write_all(&bytes)?;
@@ -212,7 +220,7 @@ impl IntentLeaseStore {
         Ok(())
     }
 
-    /// Persist pending local changes atomically under `<intent_v2.json>.lock`.
+    /// Persist pending local changes atomically under `<intent.json>.lock`.
     ///
     /// Mutating operations (`acquire_*`, `release`) already reload, validate,
     /// and persist atomically under the lockfile, so a follow-up `save()` is a
@@ -543,7 +551,7 @@ mod tests {
             1 + threads,
             "1 winner from phase 1 + all {threads} disjoint leases from phase 2 must survive"
         );
-        assert!(!lock_path_for(&root.join(INTENT_LEASES_REL)).exists());
+        assert!(!lock_path_for(&intent_leases_path(root.as_path())).exists());
     }
 
     #[test]
@@ -621,5 +629,49 @@ mod tests {
             store.check_conflicts_at("agent-b", &["src/auth/sub/jwt.rs".into()], None, now_ms()),
             Err(LeaseError::AlreadyHeld { .. })
         ));
+    }
+
+    #[test]
+    fn intent_lease_clean_cutover_ignores_legacy_intent_v2_file() {
+        let dir = TempDir::new().unwrap();
+        let leases_dir = crate::durable::leases_dir(dir.path());
+        fs::create_dir_all(&leases_dir).unwrap();
+
+        let legacy_path = leases_dir.join("intent_v2.json");
+        let legacy_records = vec![IntentLeaseRecord {
+            resource_id: "path:src/legacy".into(),
+            holder: "old-agent".into(),
+            workspace_id: "ws-old".into(),
+            journal_epoch: 1,
+            expires_at_ms: u64::MAX,
+            intent_summary: "legacy".into(),
+        }];
+        fs::write(&legacy_path, serde_json::to_vec(&legacy_records).unwrap()).unwrap();
+
+        // Clean cutover: must open canonical `arks/leases/intent.json` and NOT read `intent_v2.json`.
+        let mut store = IntentLeaseStore::open(dir.path()).unwrap();
+        assert_eq!(store.path(), intent_leases_path(dir.path()));
+        assert!(store.list_active().is_empty());
+
+        store
+            .acquire_path(
+                "src/canonical",
+                "new-agent",
+                "ws-new",
+                2,
+                Duration::from_secs(60),
+                "canonical",
+            )
+            .unwrap();
+        assert!(intent_leases_path(dir.path()).is_file());
+    }
+
+    #[test]
+    fn intent_leases_path_uses_chained_join_segments() {
+        let root = Path::new("repo-git");
+        assert_eq!(
+            intent_leases_path(root),
+            root.join("arks").join("leases").join("intent.json")
+        );
     }
 }

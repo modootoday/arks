@@ -59,7 +59,7 @@ impl ChangeUid {
     }
 
     /// Deterministically synthesize a `ChangeUid` for a stock-Git commit that
-    /// carries neither a `kmeta` envelope nor an `Arks-Change-Id` trailer.
+    /// carries neither a `meta` envelope nor an `Arks-Change-Id` trailer.
     pub fn synthetic_for_commit(oid: &Oid) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(b"arks-synth-change-v2\0");
@@ -139,11 +139,61 @@ impl ChangeUid {
         Ok(Self(bytes))
     }
 
+    /// Parse a 32-character hexadecimal 16-byte `ChangeUid` (optional `k-` prefix).
+    pub fn parse_hex(input: &str) -> Result<Self, KineticError> {
+        let trimmed = input.trim();
+        let stripped = trimmed
+            .strip_prefix("k-")
+            .or_else(|| trimmed.strip_prefix("K-"))
+            .unwrap_or(trimmed);
+        if stripped.len() != 32 {
+            return Err(KineticError::InvalidFormat(format!(
+                "hex ChangeUid must be 32 hex chars, got {} (`{input}`)",
+                stripped.len()
+            )));
+        }
+        let raw = stripped.as_bytes();
+        let mut bytes = [0u8; 16];
+        for i in 0..16 {
+            let hi = decode_hex_nibble(raw[2 * i]).ok_or_else(|| {
+                KineticError::InvalidFormat(format!("invalid hex char in `{input}`"))
+            })?;
+            let lo = decode_hex_nibble(raw[2 * i + 1]).ok_or_else(|| {
+                KineticError::InvalidFormat(format!("invalid hex char in `{input}`"))
+            })?;
+            bytes[i] = (hi << 4) | lo;
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Parse either canonical 26-char Crockford Base32 or 32-char 16-byte hex `ChangeUid`.
+    pub fn parse_flexible(input: &str) -> Result<Self, KineticError> {
+        let trimmed = input.trim();
+        let stripped = trimmed
+            .strip_prefix("k-")
+            .or_else(|| trimmed.strip_prefix("K-"))
+            .unwrap_or(trimmed);
+        if stripped.len() == 32 {
+            Self::parse_hex(trimmed)
+        } else {
+            Self::parse_base32(trimmed)
+        }
+    }
+
     /// True if this `ChangeUid`'s canonical Base32 form starts with `prefix`
     /// (case-insensitive, ignoring optional `k-` prefix).
     pub fn matches_prefix(&self, prefix: &str) -> bool {
         let norm = normalize_prefix(prefix);
         !norm.is_empty() && self.to_base32().starts_with(&norm)
+    }
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -240,6 +290,45 @@ pub enum MutationCause {
     AgentRefine,
     Land,
     ExternalImport,
+}
+
+impl MutationCause {
+    /// Canonical kebab-case string representation matching serde serialization.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Amend => "amend",
+            Self::Rebase => "rebase",
+            Self::Split => "split",
+            Self::Fold => "fold",
+            Self::Absorb => "absorb",
+            Self::Restack => "restack",
+            Self::Converge => "converge",
+            Self::Resolve => "resolve",
+            Self::AgentRefine => "agent-refine",
+            Self::Land => "land",
+            Self::ExternalImport => "external-import",
+        }
+    }
+
+    /// Parse a canonical kebab-case (or common alias) cause string.
+    pub fn parse_str(input: &str) -> Option<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "create" => Some(Self::Create),
+            "amend" | "user-amend" => Some(Self::Amend),
+            "rebase" | "user-rebase" => Some(Self::Rebase),
+            "split" => Some(Self::Split),
+            "fold" => Some(Self::Fold),
+            "absorb" => Some(Self::Absorb),
+            "restack" => Some(Self::Restack),
+            "converge" => Some(Self::Converge),
+            "resolve" => Some(Self::Resolve),
+            "agent-refine" => Some(Self::AgentRefine),
+            "land" => Some(Self::Land),
+            "external-import" | "notes-import" => Some(Self::ExternalImport),
+            _ => None,
+        }
+    }
 }
 
 /// Immutable evolution lineage edge pointing from a revision to its predecessor.

@@ -75,6 +75,7 @@ fn p1_bisect_skip_reset_commit_multi_good_and_pathspec() {
     ok_stdout(dir, &["bisect", "reset", &c2]);
     let head_after = ok_stdout(dir, &["rev-parse", "HEAD"]).trim().to_string();
     assert_eq!(head_after, c2);
+    assert!(!dir.join(".git/arks/state/bisect").exists());
     assert!(!dir.join(".git/arks-bisect").exists());
 }
 

@@ -2,7 +2,7 @@
 //!
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §3.1, §9.1.
 //!
-//! Stored content-addressed under `.git/arks/v2/attestations/<attest_oid>.json`.
+//! Stored content-addressed under `.git/arks/kinetic/attestations/<attest_oid>.json`.
 //! Powers both `verified()`/`unverified()` revset predicates (Wave 2) and
 //! `arks sandbox eval` / Headless Agent Commit API attestations (Wave 6).
 
@@ -28,7 +28,7 @@ pub struct AttestationSpec {
     pub prev_attest_oid: Option<String>,
 }
 
-/// Content-addressed immutable verification receipt stored in `.git/arks/v2/attestations/`.
+/// Content-addressed immutable verification receipt stored in `.git/arks/kinetic/attestations/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationAttestation {
     pub attest_oid: String,

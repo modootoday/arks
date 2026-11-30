@@ -38,7 +38,7 @@ Current program honesty (pointers only — owning SoTs win): **`v1.3.0` GA live*
 
 | If you are working on… | Read next |
 |------------------------|-----------|
-| **Kinetic Mode (`v2.0` architecture, Dual-Plane `.git/arks/v2/`, `arks-kinetic` / `arks-revset` / `arks-vfs`, 22 verbs, 21 REST endpoints, G40–G49 receipts)** | `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` + `.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json` + `.spec/evidence/20261129*-v200-g4[0-9]-*/` |
+| **Kinetic Mode (`v2.0` architecture, Dual-Plane `.git/arks/kinetic/`, `arks-kinetic` / `arks-revset` / `arks-vfs`, 23 verbs incl. `history`, 21 REST endpoints, G40–G49 receipts)** | `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` + `.spec/sot/arks-repository-layout-and-history-preservation.sot.md` + `.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json` + `.spec/evidence/20261129*-v200-g4[0-9]-*/` |
 | Product / crate / bin name | `.spec/sot/product-naming.sot.md` |
 | Product intent | `.spec/sot/product-intent.sot.md` |
 | Program roadmap / production exits (M9 CLI-parity; M11 server; M16 active alias; M17 journeys; M21 Deferred=0; M23 L3 Claimed; M24 CELIR Withdrawn; M25 server transports; M26 shared-index) / milestones | `.spec/sot/program-roadmap.sot.md` + `.spec/plan/*-program-milestones*.plan.md` + `.spec/plan/*-m[0-9]-*.plan.md` + `.spec/plan/*-m1[0-7]-*.plan.md` + `.spec/plan/*-m2[0-6]-*.plan.md` |

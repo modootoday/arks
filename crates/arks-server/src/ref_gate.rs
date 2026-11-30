@@ -1,6 +1,6 @@
 //! Unified `RefUpdateGate` for all server-side Git and Kinetic ref mutations.
 //!
-//! Enforces per-repository in-process + cross-process serialization (`arks-ref-gate.lock`),
+//! Enforces per-repository in-process + cross-process serialization (`arks/locks/ref-gate.lock`),
 //! internal `refs/arks/*` confidentiality, archived repository immutability, branch
 //! protection rules (`block_delete`, `block_force_push`, `require_attestation`),
 //! [`PushPolicy`](crate::push_policy::PushPolicy), non-bare checkout safety
@@ -28,9 +28,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-const REF_GATE_LOCK_FILE: &str = "arks-ref-gate.lock";
 const REF_GATE_STALE_SECS: u64 = 30;
 const REF_GATE_TIMEOUT_SECS: u64 = 30;
+
+/// Canonical `$GIT_COMMON_DIR/arks/locks/ref-gate.lock` path built with chained `.join(...)`
+/// for Windows `\\?\` verbatim path safety.
+pub(crate) fn ref_gate_lock_path(common_dir: &Path) -> PathBuf {
+    common_dir.join("arks").join("locks").join("ref-gate.lock")
+}
 
 #[derive(Default)]
 struct RepoSlot {
@@ -74,7 +79,7 @@ impl Drop for FileLockGuard {
 
 /// RAII lock guard serializing ref updates per repository across both threads
 /// (via an `Arc`-backed slot map with zero `Box::leak`) and OS processes
-/// (via sibling lockfile `<common_dir>/arks-ref-gate.lock`).
+/// (via sibling lockfile `<common_dir>/arks/locks/ref-gate.lock`).
 pub struct RefGateGuard {
     common_dir_key: PathBuf,
     // Drop order is declaration order: remove the lockfile BEFORE releasing the in-process guard.
@@ -221,11 +226,11 @@ fn acquire_file_lock_with(
 }
 
 /// Acquire the per-repository serialization lock (both in-process and cross-process
-/// `<common_dir>/arks-ref-gate.lock`).
+/// `<common_dir>/arks/locks/ref-gate.lock`).
 pub fn acquire_repo_ref_lock(common_dir: &Path) -> Result<RefGateGuard, String> {
     let key = canonical_repo_key(common_dir);
     let in_proc = acquire_in_process_repo_lock(&key);
-    let lock_path = common_dir.join(REF_GATE_LOCK_FILE);
+    let lock_path = ref_gate_lock_path(common_dir);
     let file_lock = acquire_file_lock_with(
         &lock_path,
         Duration::from_secs(REF_GATE_STALE_SECS),
@@ -263,7 +268,7 @@ fn is_valid_refname(refname: &str) -> bool {
 }
 
 fn is_internal_arks_ref(refname: &str) -> bool {
-    refname == "refs/arks" || refname.starts_with("refs/arks/")
+    crate::advertise::is_internal_arks_ref(refname)
 }
 
 fn is_commit_ancestor(repo: &Repository, ancestor: Oid, descendant: Oid) -> bool {
@@ -1159,7 +1164,7 @@ mod tests {
 
         // Internal refs/arks/* rejected unless allow_internal_arks_ref is true.
         let bad_internal = GatedRefUpdate {
-            refname: "refs/arks/v2/keep/fake".into(),
+            refname: "refs/arks/keep/fake".into(),
             old_oid: None,
             new_oid: Some(c2),
             allow_non_ff: true,
@@ -1172,7 +1177,7 @@ mod tests {
             Err(GateReject::Forbidden(_))
         ));
 
-        // Normal update succeeds AND preserves OD-1 (does not create `.git/arks/v2/`).
+        // Normal update succeeds AND preserves OD-1 (does not create `.git/arks/kinetic/`).
         let good = GatedRefUpdate {
             refname: "refs/heads/main".into(),
             old_oid: Some(c1),
@@ -1186,7 +1191,11 @@ mod tests {
         assert_eq!(repo.refs().resolve("refs/heads/main").unwrap(), c2);
         assert!(
             !arks_kinetic::kinetic_root(repo.common_dir()).exists(),
-            "OD-1 violated: RefUpdateGate created arks/v2/ on a classic repository"
+            "OD-1 violated: RefUpdateGate created arks/kinetic/ on a classic repository"
+        );
+        assert!(
+            !repo.common_dir().join("arks-ref-gate.lock").exists(),
+            "legacy arks-ref-gate.lock must never be created"
         );
         assert!(
             repo.common_dir().join("info/refs").is_file(),
@@ -1209,6 +1218,55 @@ mod tests {
             apply_gated_ref_update(&mut repo, &archived_upd),
             Err(GateReject::Forbidden(_))
         ));
+    }
+
+    #[test]
+    fn ref_gate_permits_refs_notes_arks_meta_while_blocking_internal_refs_arks() {
+        assert!(!is_internal_arks_ref("refs/notes/arks/meta"));
+        assert!(!is_internal_arks_ref("refs/notes/arks/ops"));
+        assert!(!crate::advertise::is_internal_arks_ref(
+            "refs/notes/arks/meta"
+        ));
+        assert!(is_internal_arks_ref("refs/arks/keep/abc123"));
+        assert!(is_internal_arks_ref("refs/arks/fabric/alice/change1"));
+        assert!(is_internal_arks_ref("REFS/ARKS/keep/mixed"));
+
+        let tmp = TempDir::new().unwrap();
+        let (mut repo, c1) = init_bare_classic(tmp.path());
+
+        // Standard git-notes ref `refs/notes/arks/meta` MUST pass through RefUpdateGate.
+        let notes_upd = GatedRefUpdate {
+            refname: "refs/notes/arks/meta".into(),
+            old_oid: None,
+            new_oid: Some(c1),
+            allow_non_ff: true,
+            pusher: Pusher::local(),
+            allow_internal_arks_ref: false,
+            trigger_ci: false,
+        };
+        apply_gated_ref_update(&mut repo, &notes_upd)
+            .expect("refs/notes/arks/meta must be allowed through RefUpdateGate");
+        assert_eq!(repo.refs().resolve("refs/notes/arks/meta").unwrap(), c1);
+
+        // Internal `refs/arks/keep/*` and `refs/arks/fabric/*` remain strictly forbidden.
+        for blocked in ["refs/arks/keep/pin1", "refs/arks/fabric/alice/uid1"] {
+            let upd = GatedRefUpdate {
+                refname: blocked.into(),
+                old_oid: None,
+                new_oid: Some(c1),
+                allow_non_ff: true,
+                pusher: Pusher::local(),
+                allow_internal_arks_ref: false,
+                trigger_ci: false,
+            };
+            assert!(
+                matches!(
+                    apply_gated_ref_update(&mut repo, &upd),
+                    Err(GateReject::Forbidden(_))
+                ),
+                "internal ref {blocked} must be rejected by RefUpdateGate"
+            );
+        }
     }
 
     #[test]
@@ -1363,7 +1421,12 @@ mod tests {
     #[test]
     fn ref_gate_reclaims_stale_lockfile() {
         let tmp = TempDir::new().unwrap();
-        let lock_path = tmp.path().join(REF_GATE_LOCK_FILE);
+        let lock_path = ref_gate_lock_path(tmp.path());
+        assert_eq!(
+            lock_path,
+            tmp.path().join("arks").join("locks").join("ref-gate.lock")
+        );
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
         fs::write(&lock_path, b"pid=999999\n").unwrap();
         std::thread::sleep(Duration::from_millis(15));
         let guard =
@@ -1388,7 +1451,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let common_dir_bg = repo.common_dir().to_path_buf();
-        let lock_path_bg = common_dir_bg.join(REF_GATE_LOCK_FILE);
+        let lock_path_bg = ref_gate_lock_path(&common_dir_bg);
 
         let srv = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -1462,7 +1525,7 @@ mod tests {
         let (lock_file_absent, acquired_while_in_webhook) = srv.join().unwrap();
         assert!(
             lock_file_absent,
-            "arks-ref-gate.lock must be removed before synchronous webhook dispatch"
+            "arks/locks/ref-gate.lock must be removed before synchronous webhook dispatch"
         );
         assert!(
             acquired_while_in_webhook,

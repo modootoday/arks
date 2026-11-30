@@ -25,12 +25,15 @@ mod multi_repo;
 mod polish;
 mod projects_wiki;
 pub(crate) mod stacks;
-pub(crate) mod store;
+pub mod store;
 
 pub(crate) use actions::trigger_event_workflows;
 pub(crate) use auth_api::check_git_http_auth;
 pub use forge_extras::{
     LoopbackWebhookGuard, allow_loopback_webhooks_for_repo, is_ssrf_blocked_url,
+    list_issue_templates, list_pull_request_templates, list_symmetric_repo_dir, resolve_codeowners,
+    resolve_contributing_guide, resolve_funding_config, resolve_local_composite_action,
+    resolve_pull_request_template, resolve_security_policy, resolve_symmetric_repo_file,
 };
 pub(crate) use forge_extras::{
     dispatch_webhook_event, is_branch_delete_protected, is_force_push_blocked,
@@ -38,8 +41,12 @@ pub(crate) use forge_extras::{
 pub use kinetic_ui::{generate_local_ui_csrf_token, local_kinetic_ui_page_handler};
 pub(crate) use multi_repo::sync_global_auth_into_repo;
 pub use multi_repo::{
-    init_bare_repo, multi_repo_page_handler, multi_repo_page_handler_full,
+    init_bare_repo, multi_repo_auth_dir, multi_repo_page_handler, multi_repo_page_handler_full,
     multi_repo_page_handler_opts,
+};
+pub use store::{
+    active_forge_dir, forge_dir, legacy_server_leases_dir, resolve_forge_dir_for_read,
+    resolve_forge_file_for_read, server_leases_dir,
 };
 
 use crate::http::{HttpRequest, HttpResponse};

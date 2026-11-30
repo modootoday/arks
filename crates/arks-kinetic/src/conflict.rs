@@ -189,7 +189,7 @@ pub struct PathConflict {
     pub kind: String,
 }
 
-/// Persisted manifest in `.git/arks/v2/conflicts/<sha256>.json`.
+/// Persisted manifest in `.git/arks/kinetic/conflicts/<sha256>.json`.
 ///
 /// Retains the exact root tree expression PLUS per-path lossless algebraic
 /// conflict expressions while the Canonical Git Plane holds a clean, `git fsck`-pure

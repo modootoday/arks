@@ -13,6 +13,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Resolve the shared multi-repo authentication directory under `root`.
+///
+/// Canonical path is `<root>/.arks-server/auth`. Falls back to GA v1.x
+/// `<root>/.arks-global-auth` ONLY when `<root>/.arks-server/auth` does not
+/// exist and `<root>/.arks-global-auth` already exists.
+pub fn multi_repo_auth_dir(root: &Path) -> PathBuf {
+    let canonical = root.join(".arks-server").join("auth");
+    if !canonical.exists() && root.join(".arks-global-auth").exists() {
+        root.join(".arks-global-auth")
+    } else {
+        canonical
+    }
+}
+
 fn is_valid_repo_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 80
@@ -259,7 +273,7 @@ pub fn handle_multi_repo_full(
     if !disable_web_ui {
         if req.method == "GET" && (path == "/" || path.is_empty()) {
             let resp = render_dashboard(root, host, scheme, req);
-            let global_dir = root.join(".arks-global-auth");
+            let global_dir = multi_repo_auth_dir(root);
             let gstore = super::store::ForgeStore::load_shared(&global_dir);
             if let Some((user, csrf)) = super::auth_api::resolve_session_with_csrf(&gstore, req) {
                 return Some(super::decorate_html_for_session(resp, &user, &csrf));
@@ -281,7 +295,7 @@ pub fn handle_multi_repo_full(
         }
         // Global multi-repo auth (`/register`, `/login`, `/logout`) shared across all child repos.
         if matches!(path, "/register" | "/login" | "/logout") {
-            let global_dir = root.join(".arks-global-auth");
+            let global_dir = multi_repo_auth_dir(root);
             let _ = fs::create_dir_all(&global_dir);
             let ctx = super::RepoContext {
                 name: "arks Multi-Repo Forge".into(),
@@ -522,7 +536,7 @@ pub fn handle_multi_repo_full(
         }
         if req.method == "POST" && path == "/new-repo" {
             // Enforce RBAC when global user accounts exist so anonymous users cannot create repos.
-            let global_dir = root.join(".arks-global-auth");
+            let global_dir = multi_repo_auth_dir(root);
             let gstore = super::store::ForgeStore::load_shared(&global_dir);
             if gstore.corrupt {
                 return Some(super::auth_api::corrupt_store_response());
@@ -683,7 +697,7 @@ pub fn handle_multi_repo_full(
     }
 
     if req.method == "POST" && rest == "/settings/repo/delete" {
-        let gstore = super::store::ForgeStore::load_shared(&root.join(".arks-global-auth"));
+        let gstore = super::store::ForgeStore::load_shared(&multi_repo_auth_dir(root));
         if gstore.corrupt {
             return Some(super::auth_api::corrupt_store_response());
         }
@@ -885,14 +899,14 @@ fn ssh_keys_equal(a: &[super::store::SshKeyRecord], b: &[super::store::SshKeyRec
             .all(|(x, y)| x.title == y.title && x.public_key == y.public_key)
 }
 
-/// Propagate per-repo SSH key additions/deletions back to `<root>/.arks-global-auth` and
-/// atomically regenerate `<root>/.arks-global-auth/arks-forge/authorized_keys`.
+/// Propagate per-repo SSH key additions/deletions back to `<root>/.arks-server/auth`
+/// (or legacy `<root>/.arks-global-auth`) and atomically regenerate `authorized_keys`.
 fn sync_repo_ssh_keys_to_global(root: &Path, git_dir: &Path) {
     let rstore = super::store::ForgeStore::load_shared(git_dir);
     if rstore.corrupt {
         return;
     }
-    let global_dir = root.join(".arks-global-auth");
+    let global_dir = multi_repo_auth_dir(root);
     let _ = fs::create_dir_all(&global_dir);
     let mut gstore = super::store::ForgeStore::lock_mut(&global_dir);
     if gstore.corrupt {
@@ -915,8 +929,8 @@ pub(crate) fn sync_global_auth_into_repo(root: &Path, git_dir: &Path) {
     type Stamp = (u64, Option<std::time::SystemTime>);
     static SYNCED: OnceLock<RwLock<HashMap<(PathBuf, PathBuf), Stamp>>> = OnceLock::new();
 
-    let global_dir = root.join(".arks-global-auth");
-    let global_store_file = global_dir.join("arks-forge").join("store.json");
+    let global_dir = multi_repo_auth_dir(root);
+    let global_store_file = super::store::active_forge_dir(&global_dir).join("store.json");
     let Ok(meta) = fs::metadata(&global_store_file) else {
         return;
     };
@@ -1181,18 +1195,24 @@ mod tests {
         let add_resp = handle_multi_repo_opts(root.path(), &add_req, false, false, false).unwrap();
         assert_eq!(add_resp.status, 303);
 
-        let global_ak = root
-            .path()
-            .join(".arks-global-auth")
-            .join("arks-forge")
+        let global_ak = super::super::store::forge_dir(&multi_repo_auth_dir(root.path()))
             .join("authorized_keys");
+        assert!(
+            root.path()
+                .join(".arks-server")
+                .join("auth")
+                .join("arks")
+                .join("forge")
+                .join("authorized_keys")
+                .is_file()
+        );
         let ak_added = fs::read_to_string(&global_ak).unwrap();
         assert!(ak_added.contains("AAAAC3NzaC1lZDI1NTE5AAAAITestKey"));
 
         // Register alice in global auth? No users with passwords yet; add session or verify open dev mode delete:
         // Wait: handle_add_ssh_key added user `alice` to beta's store, which now has 1 user, so authenticate as alice via session in global store!
         {
-            let global_dir = root.path().join(".arks-global-auth");
+            let global_dir = multi_repo_auth_dir(root.path());
             let mut gstore = super::super::store::ForgeStore::lock_mut(&global_dir);
             gstore.sessions.push(super::super::store::SessionRecord {
                 token: "arks_gsess_alice".into(),
@@ -1217,6 +1237,49 @@ mod tests {
     }
 
     #[test]
+    fn multi_repo_auth_dir_prefers_canonical_and_supports_v1_legacy_global_auth() {
+        let root = tempfile::tempdir().unwrap();
+        let canonical = root.path().join(".arks-server").join("auth");
+        let legacy = root.path().join(".arks-global-auth");
+        assert_eq!(multi_repo_auth_dir(root.path()), canonical);
+
+        // Pre-seed GA v1.x `.arks-global-auth/arks-forge/store.json`.
+        let legacy_forge = legacy.join("arks-forge");
+        fs::create_dir_all(&legacy_forge).unwrap();
+        let mut seed = super::super::store::ForgeStore::default();
+        seed.users.push(super::super::store::UserAccount {
+            username: "legacy_admin".into(),
+            password_hash: super::super::auth_api::hash_user_password("legacy_admin", "pw"),
+            role: "admin".into(),
+            ssh_keys: Vec::new(),
+            created_at: 1,
+            totp_secret_b32: None,
+            recovery_codes: Vec::new(),
+        });
+        fs::write(
+            legacy_forge.join("store.json"),
+            serde_json::to_vec_pretty(&seed).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(multi_repo_auth_dir(root.path()), legacy);
+        let child = init_bare_repo(root.path(), "app", "App").unwrap();
+        sync_global_auth_into_repo(root.path(), &child);
+        let child_store = super::super::store::ForgeStore::load_shared(&child);
+        assert!(
+            child_store
+                .users
+                .iter()
+                .any(|u| u.username == "legacy_admin"),
+            "legacy .arks-global-auth/arks-forge/store.json must sync cleanly into child repos"
+        );
+
+        // Once canonical `.arks-server/auth` exists, canonical takes precedence.
+        fs::create_dir_all(&canonical).unwrap();
+        assert_eq!(multi_repo_auth_dir(root.path()), canonical);
+    }
+
+    #[test]
     fn list_repos_discovers_nested_owner_repo_and_logout_revokes_nested_sessions() {
         let root = tempfile::tempdir().unwrap();
         let _alpha = init_bare_repo(root.path(), "alpha", "Alpha Repo").unwrap();
@@ -1228,7 +1291,7 @@ mod tests {
         let hidden_dir = root.path().join(".hidden");
         fs::create_dir_all(&hidden_dir).unwrap();
         let _hidden_repo = init_bare_repo(&hidden_dir, "secret", "Hidden").unwrap();
-        fs::create_dir_all(root.path().join(".arks-global-auth")).unwrap();
+        fs::create_dir_all(root.path().join(".arks-server").join("auth")).unwrap();
         fs::create_dir_all(root.path().join(".git")).unwrap();
         fs::write(
             root.path().join(".git").join("HEAD"),
@@ -1249,7 +1312,7 @@ mod tests {
         assert_eq!(names, vec!["acme/service".to_string(), "alpha".to_string()]);
 
         // Global POST /logout must revoke sessions synced into nested `<owner>/<repo>.git` stores too.
-        let global_dir = root.path().join(".arks-global-auth");
+        let global_dir = multi_repo_auth_dir(root.path());
         {
             let mut gstore = super::super::store::ForgeStore::lock_mut(&global_dir);
             gstore.users.push(super::super::store::UserAccount {

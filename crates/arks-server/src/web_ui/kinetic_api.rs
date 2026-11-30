@@ -882,7 +882,7 @@ pub fn api_headless_post_attest(repo: &Repository, req: &HttpRequest) -> HttpRes
 }
 
 /// Handle `GET .../kinetic/attest` (optional `?change_uid=<uid>`).
-/// Read-only (`INT-S07`): never initializes `.git/arks/v2/` on classic repositories.
+/// Read-only (`INT-S07`): never initializes `.git/arks/kinetic/` on classic repositories.
 pub fn api_headless_get_attest(repo: &Repository, query: &str) -> HttpResponse {
     match KineticStore::open_readonly(repo.common_dir()) {
         Ok(None) => {
@@ -1145,7 +1145,7 @@ mod tests {
             "",
             serde_json::to_vec(&serde_json::json!({
                 "base_rev": "main",
-                "target_ref": "refs/arks/v2/pwned",
+                "target_ref": "refs/arks/keep/pwned",
                 "message": "attempt internal ref write",
                 "files": [{"path": "x.txt", "content": "x"}],
                 "auto_rebase": false
@@ -1154,6 +1154,6 @@ mod tests {
         );
         let resp = api_headless_commit(&repo, &req);
         assert_eq!(resp.status, 403);
-        assert!(repo.refs().resolve("refs/arks/v2/pwned").is_err());
+        assert!(repo.refs().resolve("refs/arks/keep/pwned").is_err());
     }
 }

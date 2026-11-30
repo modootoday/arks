@@ -128,6 +128,7 @@ Body line `Version **0.x.y**` on a SoT is a **document revision** (design-iterat
 | CLI personality / factory | [[sot:root/arks-cli-personality-factory]] (git\|gh\|arks; OverlapFacade; ExitCodePolicy — design/Partial) |
 | CLI output + exit contract | [[sot:root/arks-cli-output-exit-contract]] (stdout/stderr; porcelain flags; triple exit classes — design/Partial) |
 | Agent (`arks agent`) | [[sot:root/arks-agent-product-intent]] · [[sot:root/arks-agent-cli-surface]] · [[sot:root/arks-agent-llm-providers]] · [[sot:root/arks-agent-cev-review]] |
+| Canonical layout, `.arks/`↔`.github/` symmetry & portable history | [[sot:root/arks-repository-layout-and-history-preservation]] |
 | Residual | [[sot:root/production-residual-register]] |
 | Tip currency | [[sot:root/program-roadmap]] tip table |
 

@@ -666,6 +666,30 @@ impl CommandLayer for GitPorcelainLayer {
             },
             |ctx, args| run_git_leaf_with_suggestions(ctx, "lease", args),
         ));
+
+        // Under `git` personality, preserve v1.x Git 2.54+ host-skew `history` (`reword`)
+        // semantics unchanged and never expose Kinetic `status|export|import|sync`.
+        // (`KineticLayer` registers unified v1+v2 `history` for `arks` personality.)
+        builder.register_command(FnCommand::new(
+            CommandMeta {
+                name: "history",
+                aliases: &[],
+                layer: LayerId::Git,
+                domain: CommandDomain::ClassicGit,
+                tier: CommandTier::Core,
+                personalities: GIT_ONLY,
+                umbrella_subcommand: false,
+                canonical_path: "git history",
+                json_support: false,
+                help_mode: HelpMode::Delegated,
+                preserve_short_h: false,
+                subcommands: &["reword"],
+                summary: "Rewrite commit history helpers (`reword`)",
+                arks_summary: None,
+                show_in_top_help: false,
+            },
+            |_ctx, args| cli_result_to_exit(crate::cmd::cmd_history(args)),
+        ));
     }
 
     fn fallback_dispatch(

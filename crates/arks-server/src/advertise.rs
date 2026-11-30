@@ -87,10 +87,12 @@ mod tests {
         assert!(is_internal_arks_ref("refs/arks"));
         assert!(is_internal_arks_ref("REFS/ARKS"));
         assert!(is_internal_arks_ref("Refs/Arks"));
-        assert!(is_internal_arks_ref("refs/arks/v2/keep/abc"));
-        assert!(is_internal_arks_ref("refs/ARKS/v2/keep/abc"));
+        assert!(is_internal_arks_ref("refs/arks/keep/abc"));
+        assert!(is_internal_arks_ref("refs/ARKS/keep/abc"));
         assert!(is_internal_arks_ref("REFS/ARKS/fabric/alice/change1"));
         assert!(is_internal_arks_ref("refs/arks/fabric/alice/change1"));
+        assert!(!is_internal_arks_ref("refs/notes/arks/meta"));
+        assert!(!is_internal_arks_ref("refs/notes/arks/ops"));
         assert!(!is_internal_arks_ref("refs/heads/main"));
         assert!(!is_internal_arks_ref("refs/heads/arks"));
         assert!(!is_internal_arks_ref("refs/arks-other/foo"));
@@ -102,14 +104,16 @@ mod tests {
     fn encode_ref_list_hides_internal_arks_refs() {
         let oid = Oid::from_hex("1111111111111111111111111111111111111111").unwrap();
         let refs = vec![
-            ("refs/arks/v2/keep/pin1".to_string(), oid),
-            ("refs/ARKS/v2/keep/pin2".to_string(), oid),
+            ("refs/arks/keep/pin1".to_string(), oid),
+            ("refs/ARKS/keep/pin2".to_string(), oid),
             ("REFS/ARKS/fabric/alice/c1".to_string(), oid),
+            ("refs/notes/arks/meta".to_string(), oid),
             ("refs/heads/main".to_string(), oid),
         ];
         let body = encode_pack_advertisement(&["ofs-delta".into()], &refs).unwrap();
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("refs/heads/main"), "{text}");
+        assert!(text.contains("refs/notes/arks/meta"), "{text}");
         assert!(!text.to_ascii_lowercase().contains("refs/arks"), "{text}");
     }
 }

@@ -2,7 +2,7 @@
 //! 1. Size Fence (`10 MiB` default): refuses auto-tracking oversized untracked files.
 //! 2. Secret Quarantine: blocks/quarantines untracked `.env*`, private keys, and token files
 //!    before they ever touch `.git/objects/`.
-//! 3. Build-System HEAD Stabilization: records working-copy snapshots in `.git/arks/v2/journal`
+//! 3. Build-System HEAD Stabilization: records working-copy snapshots in `.git/arks/kinetic/journal`
 //!    without churning `.git/HEAD` or `.git/index`.
 //!
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §7.1.

@@ -1,4 +1,4 @@
-//! Gate G41: Dual-Plane `.git` + `.git/arks/v2/` purity, Clean Git Materialization
+//! Gate G41: Dual-Plane `.git` + `.git/arks/kinetic/` purity, Clean Git Materialization
 //! Projection (zero `.jjconflict-*` dirs), push conflict fence, external `git`
 //! reconciliation, and 1,000-op randomized interleave verified by `git fsck --full --strict`.
 
