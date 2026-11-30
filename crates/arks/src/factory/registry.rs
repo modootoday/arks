@@ -536,6 +536,7 @@ mod tests {
             "conflict",
             "revset",
             "stack",
+            "history",
             "ui",
             "workspace",
             "ws",
@@ -556,7 +557,7 @@ mod tests {
                 reg.resolve(Personality::Gh, verb).is_none(),
                 "gh leaked {verb}"
             );
-            if verb != "lease" {
+            if !matches!(verb, "lease" | "history") {
                 assert!(
                     reg.resolve(Personality::Git, verb).is_none(),
                     "git leaked {verb}"
@@ -570,6 +571,19 @@ mod tests {
             Some(LayerId::Kinetic)
         );
         assert_eq!(reg.layer_of("lease", Personality::Git), Some(LayerId::Git));
+        assert_eq!(reg.layer_of("lease", Personality::Gh), None);
+
+        // `history` maps to KineticLayer (unified) under `arks`, GitPorcelainLayer (v1) under `git`,
+        // and is hidden under `gh`.
+        assert_eq!(
+            reg.layer_of("history", Personality::Arks),
+            Some(LayerId::Kinetic)
+        );
+        assert_eq!(
+            reg.layer_of("history", Personality::Git),
+            Some(LayerId::Git)
+        );
+        assert_eq!(reg.layer_of("history", Personality::Gh), None);
 
         // `completion` maps to OpsLayer under `arks` and ForgeClientLayer under `gh`.
         assert_eq!(

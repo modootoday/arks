@@ -446,6 +446,27 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
     if statuses.iter().any(|s| !ok(s)) {
         return Err(CliError::silent(1));
     }
+    if !opts.dry_run
+        && !updates
+            .iter()
+            .any(|u| u.dst == arks_kinetic::notes_history::HISTORY_NOTES_REF)
+    {
+        let sync_mode = crate::cmd::kinetic::colocated::history_sync_mode(&repo_mut);
+        if matches!(sync_mode.as_str(), "push" | "both")
+            && repo_mut
+                .refs()
+                .resolve(arks_kinetic::notes_history::HISTORY_NOTES_REF)
+                .is_ok()
+        {
+            let outcome =
+                crate::cmd::kinetic::history::push_history_notes_best_effort(&repo_mut, &url);
+            if let Some(warn) = outcome.push_warning {
+                if !opts.quiet && !opts.porcelain {
+                    eprintln!("warning: {warn}");
+                }
+            }
+        }
+    }
     Ok(())
 }
 

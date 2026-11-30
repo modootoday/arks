@@ -5,8 +5,8 @@
 //! - External stock `git` mutations reconciled without phantom commits or false divergence
 //! - Plain `arks push` conflict fence, `arks conflict resolve`, and `--mirror` `refs/arks/*` isolation
 //! - Fail-closed guard on modal Git states (`MERGE_HEAD`, unmerged index stages 1-3)
-//! - Submodule `160000` preservation, nested `.gitignore` + `!` negation, `kinetic.hooks`,
-//!   `kinetic.commit.change-id-trailer = never`, and universal read-only `--at-op`
+//! - Submodule `160000` preservation, nested `.gitignore` + `!` negation, `arks.hooks`,
+//!   `arks.history.trailer = never`, and universal read-only `--at-op`
 //! - Bidirectional `arks ws`/`sandbox` <-> `git worktree` native interop
 //! - `git gc --prune=now` + `arks undo` + `packed-refs` delete (zero resurrection) + `git fsck --full --strict`
 //! - Full lossless round-trip `Git -> Kinetic -> Git (disable --branch --purge) -> Git -> Kinetic`
@@ -352,10 +352,7 @@ fn g50_submodules_hooks_trailer_optout_at_op_worktrees_and_gc() {
 
     // Configure regulated-repo trailer opt-out (`never`) + nested `.gitignore` with `!` negation.
     ok(
-        run_git(
-            &root,
-            &["config", "kinetic.commit.change-id-trailer", "never"],
-        ),
+        run_git(&root, &["config", "arks.history.trailer", "never"]),
         "disable trailer",
     );
     fs::create_dir_all(root.join("nested")).unwrap();
@@ -376,7 +373,7 @@ fn g50_submodules_hooks_trailer_optout_at_op_worktrees_and_gc() {
     let head_msg = ok(run_git(&root, &["log", "-1", "--format=%B"]), "head msg");
     assert!(
         !head_msg.contains("Arks-Change-Id:"),
-        "change-id-trailer=never must omit Arks-Change-Id trailer:\n{head_msg}"
+        "arks.history.trailer=never must omit Arks-Change-Id trailer:\n{head_msg}"
     );
     let tree_ls = ok(run_git(&root, &["ls-tree", "-r", "HEAD"]), "ls-tree");
     assert!(
@@ -388,7 +385,7 @@ fn g50_submodules_hooks_trailer_optout_at_op_worktrees_and_gc() {
         "nested .gitignore + !negation must be honored:\n{tree_ls}"
     );
 
-    // Git hook enforcement (`kinetic.hooks = auto` blocks on exit-1 pre-commit; `off` allows).
+    // Git hook enforcement (`arks.hooks = auto` blocks on exit-1 pre-commit; `off` allows).
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -399,10 +396,10 @@ fn g50_submodules_hooks_trailer_optout_at_op_worktrees_and_gc() {
         let blocked = run_arks(&root, &["amend", "-m", "should-fail"]);
         assert!(
             !blocked.status.success(),
-            "failing pre-commit hook must block arks amend when kinetic.hooks=auto"
+            "failing pre-commit hook must block arks amend when arks.hooks=auto"
         );
         ok(
-            run_git(&root, &["config", "kinetic.hooks", "off"]),
+            run_git(&root, &["config", "arks.hooks", "off"]),
             "hooks off",
         );
         ok(
@@ -579,8 +576,8 @@ fn g54_lossless_roundtrip_git_kinetic_disable_purge_and_reenable() {
     assert_eq!(dis_v["ok"], true);
     assert_eq!(dis_v["purged"], true);
     assert!(
-        !root.join(".git/arks/v2").exists(),
-        ".git/arks/v2 must be purged"
+        !root.join(".git/arks/kinetic").exists() && !root.join(".git/arks/v2").exists(),
+        ".git/arks/kinetic must be purged"
     );
 
     let refs = ok(run_git(root, &["show-ref"]), "show-ref after disable");
@@ -714,7 +711,7 @@ fn g50_adversarial_branching_restack_dirty_disable_and_at_op_isolation() {
     );
 
     // 2. `--at-op` read-only commands (`log -n 1`, `log --smart`, `sl`) MUST NOT mutate journal ops!
-    let ops_before: usize = fs::read_dir(root.join(".git/arks/v2/journal/ops"))
+    let ops_before: usize = fs::read_dir(root.join(".git/arks/kinetic/journal/ops"))
         .unwrap()
         .count();
     let op_log = ok(run_arks(root, &["op", "log", "--json"]), "op log");
@@ -742,7 +739,7 @@ fn g50_adversarial_branching_restack_dirty_disable_and_at_op_isolation() {
         run_arks(root, &["--at-op", &first_op[..12], "sl"]),
         "--at-op sl",
     );
-    let ops_after: usize = fs::read_dir(root.join(".git/arks/v2/journal/ops"))
+    let ops_after: usize = fs::read_dir(root.join(".git/arks/kinetic/journal/ops"))
         .unwrap()
         .count();
     assert_eq!(
@@ -777,7 +774,7 @@ fn g50_adversarial_branching_restack_dirty_disable_and_at_op_isolation() {
         "remove sec-ws",
     );
 
-    // 4. `arks kinetic disable --purge` MUST preserve uncommitted worktree edits AND remove intent_v2.json!
+    // 4. `arks kinetic disable --purge` MUST preserve uncommitted worktree edits AND remove intent.json!
     ok(
         run_arks(
             root,
@@ -786,8 +783,8 @@ fn g50_adversarial_branching_restack_dirty_disable_and_at_op_isolation() {
         "acquire v2 intent lease",
     );
     assert!(
-        root.join(".git/arks/leases/intent_v2.json").is_file(),
-        "intent_v2.json must exist before purge"
+        root.join(".git/arks/leases/intent.json").is_file(),
+        "intent.json must exist before purge"
     );
     fs::write(root.join("root.txt"), "root-v2-dirty-unsaved\n").unwrap();
     ok(
@@ -803,12 +800,640 @@ fn g50_adversarial_branching_restack_dirty_disable_and_at_op_isolation() {
         "arks kinetic disable MUST NOT overwrite uncommitted working-tree edits"
     );
     assert!(
-        !root.join(".git/arks/leases/intent_v2.json").exists(),
-        "arks kinetic disable --purge MUST remove intent_v2.json"
+        !root.join(".git/arks/leases/intent.json").exists(),
+        "arks kinetic disable --purge MUST remove intent.json"
     );
     let diff = ok(run_git(root, &["diff"]), "git diff after dirty disable");
     assert!(
         diff.contains("root-v2-dirty-unsaved"),
         "stock git diff must cleanly show preserved uncommitted edit:\n{diff}"
+    );
+}
+
+#[test]
+fn g54_portable_git_notes_history_and_remote_roundtrip() {
+    if !has_stock_git() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let bare = tmp.path().join("remote.git");
+    let repo1 = tmp.path().join("repo1");
+    let repo2 = tmp.path().join("repo2");
+    fs::create_dir_all(&bare).unwrap();
+    fs::create_dir_all(&repo1).unwrap();
+
+    ok(
+        run_git(&bare, &["init", "--bare", "-b", "main"]),
+        "init bare remote",
+    );
+    init_stock_git_repo(&repo1);
+    ok(
+        run_git(&repo1, &["remote", "add", "origin", bare.to_str().unwrap()]),
+        "add origin",
+    );
+    ok(
+        run_git(&repo1, &["push", "-u", "origin", "main"]),
+        "initial push main",
+    );
+
+    // (a) `arks kinetic enable` creates `.git/arks/kinetic/` (NOT `arks/v2/`) and wires
+    //     Git's native `notes.rewriteRef` and `notes.rewrite.{amend,rebase}` settings.
+    ok(run_arks(&repo1, &["kinetic", "enable"]), "kinetic enable");
+    assert!(
+        repo1.join(".git/arks/kinetic").is_dir(),
+        ".git/arks/kinetic/ must exist after kinetic enable"
+    );
+    assert!(
+        !repo1.join(".git/arks/v2").exists(),
+        "legacy .git/arks/v2/ must NEVER be created"
+    );
+    let rewrite_refs = ok(
+        run_git(&repo1, &["config", "--get-all", "notes.rewriteRef"]),
+        "git config notes.rewriteRef",
+    );
+    assert!(
+        rewrite_refs
+            .lines()
+            .any(|l| l.trim() == "refs/notes/arks/*"),
+        "notes.rewriteRef must include refs/notes/arks/*, got:\n{rewrite_refs}"
+    );
+    assert_eq!(
+        ok(
+            run_git(
+                &repo1,
+                &["config", "--bool", "--get", "notes.rewrite.amend"]
+            ),
+            "notes.rewrite.amend",
+        )
+        .trim(),
+        "true"
+    );
+    assert_eq!(
+        ok(
+            run_git(
+                &repo1,
+                &["config", "--bool", "--get", "notes.rewrite.rebase"]
+            ),
+            "notes.rewrite.rebase",
+        )
+        .trim(),
+        "true"
+    );
+
+    // Disable commit-message trailers (`arks.history.trailer = never`) so the test proves
+    // ChangeUid + evolution metadata travel purely via `refs/notes/arks/meta` without mutating commits.
+    ok(
+        run_git(&repo1, &["config", "arks.history.trailer", "never"]),
+        "set arks.history.trailer=never",
+    );
+
+    // (b) Kinetic draft + amend + sandbox attestation auto-mirror to `refs/notes/arks/meta`
+    //     and are directly readable by real stock `git notes` and `git log --notes=arks/meta`.
+    let draft_json = ok(
+        run_arks(&repo1, &["draft", "-m", "feat: portable change", "--json"]),
+        "arks draft",
+    );
+    let draft_v: serde_json::Value = serde_json::from_str(&draft_json).unwrap();
+    let draft_uid = draft_v["change_uid"].as_str().unwrap().to_string();
+    let draft_oid = draft_v["commit_oid"].as_str().unwrap().to_string();
+
+    fs::write(repo1.join("portable.txt"), "hello portable notes\n").unwrap();
+    let amend_json = ok(
+        run_arks(
+            &repo1,
+            &["amend", "-m", "feat: portable change v2", "--json"],
+        ),
+        "arks amend",
+    );
+    let amend_v: serde_json::Value = serde_json::from_str(&amend_json).unwrap();
+    let amended_oid = amend_v["commit_oid"].as_str().unwrap().to_string();
+    assert_eq!(amend_v["change_uid"].as_str().unwrap(), draft_uid);
+    assert_ne!(amended_oid, draft_oid);
+
+    let head_msg = ok(run_git(&repo1, &["log", "-1", "--format=%B"]), "head msg");
+    assert!(
+        !head_msg.contains("Arks-Change-Id:"),
+        "arks.history.trailer=never must omit commit message trailer:\n{head_msg}"
+    );
+
+    let stock_note_raw = ok(
+        run_git(&repo1, &["notes", "--ref=arks/meta", "show", "HEAD"]),
+        "stock git notes show HEAD",
+    );
+    let stock_note: serde_json::Value = serde_json::from_str(&stock_note_raw).unwrap();
+    assert_eq!(stock_note["schema"], 1);
+    assert_eq!(stock_note["change_uid"].as_str().unwrap(), draft_uid);
+    let preds = stock_note["predecessors"].as_array().unwrap();
+    assert!(
+        preds.iter().any(|p| p.as_str() == Some(draft_oid.as_str())),
+        "note predecessors must record pre-amend commit oid:\n{stock_note_raw}"
+    );
+
+    let stock_log = ok(
+        run_git(&repo1, &["log", "-1", "--notes=arks/meta"]),
+        "stock git log --notes=arks/meta",
+    );
+    assert!(
+        stock_log.contains("Notes (arks/meta):") && stock_log.contains(&draft_uid),
+        "stock git log --notes=arks/meta must render note:\n{stock_log}"
+    );
+
+    // Verify sandbox commit + eval attestation mirrors attestation summary into `refs/notes/arks/meta`.
+    ok(
+        run_arks(
+            &repo1,
+            &["sandbox", "fork", "--count", "1", "--prefix", "sbx"],
+        ),
+        "sandbox fork",
+    );
+    ok(
+        run_arks(
+            &repo1,
+            &[
+                "sandbox",
+                "write",
+                "sbx-00",
+                "attest.txt",
+                "--content",
+                "verified\n",
+            ],
+        ),
+        "sandbox write",
+    );
+    let sbx_commit_json = ok(
+        run_arks(
+            &repo1,
+            &[
+                "sandbox",
+                "commit",
+                "sbx-00",
+                "-m",
+                "sbx attested",
+                "--json",
+            ],
+        ),
+        "sandbox commit",
+    );
+    let sbx_v: serde_json::Value = serde_json::from_str(&sbx_commit_json).unwrap();
+    let sbx_oid = sbx_v["commit_oid"].as_str().unwrap().to_string();
+    let sbx_uid = sbx_v["change_uid"].as_str().unwrap().to_string();
+    ok(
+        run_arks(
+            &repo1,
+            &[
+                "sandbox",
+                "eval",
+                "sbx-00",
+                "--policy",
+                "ci-smoke",
+                "--",
+                arks_bin(),
+                "--version",
+            ],
+        ),
+        "sandbox eval",
+    );
+    let sbx_note_raw = ok(
+        run_git(&repo1, &["notes", "--ref=arks/meta", "show", &sbx_oid]),
+        "stock git notes show sandbox commit",
+    );
+    let sbx_note: serde_json::Value = serde_json::from_str(&sbx_note_raw).unwrap();
+    assert_eq!(sbx_note["change_uid"].as_str().unwrap(), sbx_uid);
+    assert!(
+        sbx_note["attestations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["policy_id"] == "ci-smoke" && a["exit_code"] == 0),
+        "sandbox eval attestation must be mirrored into refs/notes/arks/meta:\n{sbx_note_raw}"
+    );
+    ok(
+        run_arks(&repo1, &["sandbox", "discard", "sbx-00"]),
+        "sandbox discard",
+    );
+
+    // (c) Pure stock `git commit --amend -m "stock amended"` carries the arks Change-ID note
+    //     forward automatically via `notes.rewriteRef`!
+    ok(
+        run_git(&repo1, &["checkout", "-B", "main"]),
+        "attach main to amended draft",
+    );
+    ok(
+        run_git(&repo1, &["commit", "--amend", "-m", "stock amended"]),
+        "stock git commit --amend",
+    );
+    let stock_amended_oid = ok(run_git(&repo1, &["rev-parse", "HEAD"]), "stock amended oid")
+        .trim()
+        .to_string();
+    assert_ne!(stock_amended_oid, amended_oid);
+    let carried_note_raw = ok(
+        run_git(&repo1, &["notes", "--ref=arks/meta", "show", "HEAD"]),
+        "note carried across stock git commit --amend",
+    );
+    let carried_note: serde_json::Value = serde_json::from_str(&carried_note_raw).unwrap();
+    assert_eq!(
+        carried_note["change_uid"].as_str().unwrap(),
+        draft_uid,
+        "notes.rewriteRef must preserve exact ChangeUid across stock git commit --amend"
+    );
+
+    // (d) Push branch + `arks history sync origin` to plain bare Git remote -> fresh `git clone`
+    //     -> `arks kinetic enable` + `arks history sync origin` reconstructs exact original
+    //     ChangeUid and evolution metadata on the fresh clone!
+    ok(
+        run_arks(&repo1, &["push", "origin", "main"]),
+        "push main to bare remote",
+    );
+    let push_sync_raw = ok(
+        run_arks(&repo1, &["history", "sync", "origin", "--json"]),
+        "arks history sync origin (push)",
+    );
+    let push_sync: serde_json::Value = serde_json::from_str(&push_sync_raw).unwrap();
+    assert_eq!(push_sync["ok"], true);
+    assert_eq!(push_sync["pushed"], true);
+
+    let bare_refs = ok(run_git(&bare, &["show-ref"]), "bare show-ref");
+    assert!(
+        bare_refs.contains("refs/notes/arks/meta"),
+        "bare remote must store refs/notes/arks/meta:\n{bare_refs}"
+    );
+
+    ok(
+        run_git(
+            tmp.path(),
+            &["clone", bare.to_str().unwrap(), repo2.to_str().unwrap()],
+        ),
+        "fresh stock git clone",
+    );
+    ok(
+        run_git(&repo2, &["config", "user.name", "Clone User"]),
+        "clone user.name",
+    );
+    ok(
+        run_git(&repo2, &["config", "user.email", "clone@example.com"]),
+        "clone user.email",
+    );
+    let clone_msg = ok(run_git(&repo2, &["log", "-1", "--format=%B"]), "clone msg");
+    assert!(
+        !clone_msg.contains("Arks-Change-Id:"),
+        "cloned commit must have zero trailers so recovery comes strictly from notes"
+    );
+
+    ok(
+        run_arks(&repo2, &["kinetic", "enable"]),
+        "repo2 kinetic enable",
+    );
+    let fetch_sync_raw = ok(
+        run_arks(&repo2, &["history", "sync", "origin", "--json"]),
+        "repo2 history sync origin",
+    );
+    let fetch_sync: serde_json::Value = serde_json::from_str(&fetch_sync_raw).unwrap();
+    assert_eq!(fetch_sync["ok"], true);
+    assert_eq!(fetch_sync["fetched"], true);
+    assert!(
+        fetch_sync["imported"].as_u64().unwrap() >= 1,
+        "fresh clone must import >=1 envelope from refs/notes/arks/meta:\n{fetch_sync_raw}"
+    );
+
+    let sl_clone_raw = ok(run_arks(&repo2, &["sl", "--json"]), "repo2 sl --json");
+    let sl_clone: serde_json::Value = serde_json::from_str(&sl_clone_raw).unwrap();
+    let head_row = sl_clone
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["commit_oid"].as_str() == Some(stock_amended_oid.as_str()))
+        .expect("cloned HEAD row present in sl --json");
+    assert_eq!(
+        head_row["change_uid"].as_str().unwrap(),
+        draft_uid,
+        "fresh clone MUST reconstruct exact original ChangeUid from refs/notes/arks/meta"
+    );
+
+    let meta_file = repo2
+        .join(".git/arks/kinetic/meta")
+        .join(format!("{stock_amended_oid}.json"));
+    assert!(
+        meta_file.is_file(),
+        "reconstructed envelope must exist at {}",
+        meta_file.display()
+    );
+    let env_raw = fs::read_to_string(&meta_file).unwrap();
+    let env_v: serde_json::Value = serde_json::from_str(&env_raw).unwrap();
+    assert!(
+        !env_v["predecessors"].as_array().unwrap().is_empty(),
+        "reconstructed envelope must preserve evolution predecessors:\n{env_raw}"
+    );
+
+    ok(
+        run_git(&repo1, &["fsck", "--full", "--strict"]),
+        "repo1 fsck",
+    );
+    ok(run_git(&bare, &["fsck", "--full", "--strict"]), "bare fsck");
+    ok(
+        run_git(&repo2, &["fsck", "--full", "--strict"]),
+        "repo2 fsck",
+    );
+
+    // (e) `arks history --help` / `arks history status --json` pass under `arks` personality
+    //     and are strictly isolated from `ARKS_PERSONALITY=git` and `ARKS_PERSONALITY=gh`.
+    let hist_help = ok(
+        run_arks(&repo2, &["history", "--help"]),
+        "arks history --help",
+    );
+    assert!(hist_help.contains("Usage:"));
+
+    let hist_status_raw = ok(
+        run_arks(&repo2, &["history", "status", "--json"]),
+        "arks history status --json",
+    );
+    let hist_status: serde_json::Value = serde_json::from_str(&hist_status_raw).unwrap();
+    assert_eq!(hist_status["ok"], true);
+    assert_eq!(hist_status["kinetic_enabled"], true);
+    assert_eq!(hist_status["notes_ref"], "refs/notes/arks/meta");
+    assert_eq!(hist_status["notes_rewrite_configured"], true);
+    assert!(hist_status["notes_count"].as_u64().unwrap() >= 1);
+    assert!(hist_status["local_envelopes_count"].as_u64().unwrap() >= 1);
+
+    for sub in ["status", "export"] {
+        let git_hist = run_bin(
+            arks_bin(),
+            &repo2,
+            &["history", sub],
+            &[("ARKS_PERSONALITY", "git")],
+        );
+        assert!(
+            !git_hist.status.success(),
+            "ARKS_PERSONALITY=git MUST reject Kinetic `history {sub}`"
+        );
+    }
+    let gh_hist = run_bin(
+        arks_bin(),
+        &repo2,
+        &["history"],
+        &[("ARKS_PERSONALITY", "gh")],
+    );
+    assert!(
+        !gh_hist.status.success(),
+        "ARKS_PERSONALITY=gh MUST reject `history`"
+    );
+}
+
+#[test]
+fn g54_history_reword_non_ff_prefetch_auto_guard_and_kinetic_mirroring() {
+    if !has_stock_git() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let bare = tmp.path().join("origin.git");
+    ok(
+        run_git(tmp.path(), &["init", "--bare", bare.to_str().unwrap()]),
+        "init bare origin",
+    );
+
+    let seed = tmp.path().join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    ok(run_git(&seed, &["init", "-b", "main"]), "init seed");
+    ok(run_git(&seed, &["config", "user.name", "Seed"]), "name");
+    ok(
+        run_git(&seed, &["config", "user.email", "seed@example.invalid"]),
+        "email",
+    );
+    fs::write(seed.join("base.txt"), "base\n").unwrap();
+    ok(run_git(&seed, &["add", "base.txt"]), "add base");
+    ok(run_git(&seed, &["commit", "-m", "initial base"]), "commit");
+
+    // 1. `history reword` works cleanly under BOTH `arks` and `git` personalities.
+    ok(
+        run_arks(&seed, &["history", "reword", "HEAD", "-m", "reworded arks"]),
+        "arks history reword",
+    );
+    let subject_arks = ok(run_git(&seed, &["log", "-1", "--format=%s"]), "log arks");
+    assert_eq!(subject_arks.trim(), "reworded arks");
+
+    ok(
+        run_bin(
+            arks_bin(),
+            &seed,
+            &["history", "reword", "HEAD", "-m", "reworded git"],
+            &[("ARKS_PERSONALITY", "git")],
+        ),
+        "git personality history reword",
+    );
+    let subject_git = ok(run_git(&seed, &["log", "-1", "--format=%s"]), "log git");
+    assert_eq!(subject_git.trim(), "reworded git");
+
+    ok(
+        run_git(&seed, &["remote", "add", "origin", bare.to_str().unwrap()]),
+        "add origin",
+    );
+    ok(
+        run_git(&seed, &["push", "-u", "origin", "main"]),
+        "push main",
+    );
+    ok(
+        run_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]),
+        "bare HEAD",
+    );
+
+    // 2. `--enable-auto` rejects raw path/URL target cleanly without mutating `.git/config`.
+    let bad_auto = run_arks(
+        &seed,
+        &["history", "sync", bare.to_str().unwrap(), "--enable-auto"],
+    );
+    assert!(
+        !bad_auto.status.success(),
+        "`arks history sync <raw-path> --enable-auto` MUST be rejected"
+    );
+    let seed_cfg = fs::read_to_string(seed.join(".git/config")).unwrap();
+    assert!(
+        !seed_cfg.contains("arks/history") && !seed_cfg.contains("refs/notes/arks/*"),
+        "rejected --enable-auto must not mutate .git/config:\n{seed_cfg}"
+    );
+
+    // 3. Local-remote non-FF notes push guard + `fetch --prefetch` guard.
+    let clone_a = tmp.path().join("clone_a");
+    let clone_b = tmp.path().join("clone_b");
+    for (dir, label) in [(&clone_a, "clone_a"), (&clone_b, "clone_b")] {
+        ok(
+            run_git(
+                tmp.path(),
+                &["clone", bare.to_str().unwrap(), dir.to_str().unwrap()],
+            ),
+            label,
+        );
+        ok(run_git(dir, &["config", "user.name", label]), "name");
+        ok(
+            run_git(dir, &["config", "user.email", "dev@example.invalid"]),
+            "email",
+        );
+        ok(run_arks(dir, &["kinetic", "enable"]), "kinetic enable");
+    }
+
+    ok(run_arks(&clone_a, &["draft", "-m", "draft A"]), "draft A");
+    fs::write(clone_a.join("a.txt"), "a\n").unwrap();
+    ok(run_arks(&clone_a, &["amend", "-m", "draft A"]), "amend A");
+    let push_a_raw = ok(
+        run_arks(
+            &clone_a,
+            &["history", "sync", "origin", "--push-only", "--json"],
+        ),
+        "clone_a push-only notes",
+    );
+    let push_a: serde_json::Value = serde_json::from_str(&push_a_raw).unwrap();
+    assert_eq!(push_a["pushed"], true);
+    let bare_notes_after_a = ok(
+        run_git(&bare, &["rev-parse", "refs/notes/arks/meta"]),
+        "bare notes after a",
+    )
+    .trim()
+    .to_string();
+
+    // clone_b creates an independent note history without fetching clone_a's notes first.
+    ok(run_arks(&clone_b, &["draft", "-m", "draft B"]), "draft B");
+    fs::write(clone_b.join("b.txt"), "b\n").unwrap();
+    ok(run_arks(&clone_b, &["amend", "-m", "draft B"]), "amend B");
+    let push_b_raw = ok(
+        run_arks(
+            &clone_b,
+            &["history", "sync", "origin", "--push-only", "--json"],
+        ),
+        "clone_b push-only notes (non-FF)",
+    );
+    let push_b: serde_json::Value = serde_json::from_str(&push_b_raw).unwrap();
+    assert_eq!(
+        push_b["pushed"], false,
+        "divergent local-remote notes push MUST NOT overwrite remote: {push_b_raw}"
+    );
+    assert!(
+        push_b["push_warning"]
+            .as_str()
+            .unwrap_or("")
+            .contains("non-fast-forward"),
+        "expected non-fast-forward push_warning: {push_b_raw}"
+    );
+    let bare_notes_still_a = ok(
+        run_git(&bare, &["rev-parse", "refs/notes/arks/meta"]),
+        "bare notes unchanged",
+    )
+    .trim()
+    .to_string();
+    assert_eq!(
+        bare_notes_still_a, bare_notes_after_a,
+        "non-FF local notes push MUST leave bare remote ref untouched"
+    );
+
+    // `arks fetch --prefetch` MUST NOT mutate `refs/notes/arks/meta` even when `arks.history.sync = both`.
+    ok(
+        run_git(&clone_b, &["config", "arks.history.sync", "both"]),
+        "set sync=both",
+    );
+    let notes_before_prefetch = ok(
+        run_git(&clone_b, &["rev-parse", "refs/notes/arks/meta"]),
+        "notes before prefetch",
+    )
+    .trim()
+    .to_string();
+    ok(
+        run_arks(&clone_b, &["fetch", "--prefetch", "origin"]),
+        "arks fetch --prefetch",
+    );
+    let notes_after_prefetch = ok(
+        run_git(&clone_b, &["rev-parse", "refs/notes/arks/meta"]),
+        "notes after prefetch",
+    )
+    .trim()
+    .to_string();
+    assert_eq!(
+        notes_after_prefetch, notes_before_prefetch,
+        "arks fetch --prefetch MUST NOT mutate refs/notes/arks/meta"
+    );
+
+    // Full `arks history sync origin` merges cleanly and then fast-forward pushes!
+    let sync_b_raw = ok(
+        run_arks(&clone_b, &["history", "sync", "origin", "--json"]),
+        "clone_b full history sync",
+    );
+    let sync_b: serde_json::Value = serde_json::from_str(&sync_b_raw).unwrap();
+    assert_eq!(
+        sync_b["pushed"], true,
+        "merged sync must push: {sync_b_raw}"
+    );
+
+    // 4. Auto-mirroring in `split`, `fold`, and `compose`.
+    let kin = tmp.path().join("kin_mirror");
+    fs::create_dir_all(&kin).unwrap();
+    ok(
+        run_arks(&kin, &["init", "--kinetic", "-b", "main"]),
+        "init kinetic",
+    );
+    ok(run_git(&kin, &["config", "user.name", "Kin"]), "name");
+    ok(
+        run_git(&kin, &["config", "user.email", "kin@example.invalid"]),
+        "email",
+    );
+    fs::write(kin.join("init.txt"), "init\n").unwrap();
+    ok(run_git(&kin, &["add", "init.txt"]), "add");
+    ok(run_git(&kin, &["commit", "-m", "root"]), "commit");
+
+    ok(run_arks(&kin, &["draft", "-m", "two files"]), "draft");
+    fs::write(kin.join("p1.txt"), "part 1\n").unwrap();
+    fs::write(kin.join("p2.txt"), "part 2\n").unwrap();
+    ok(run_arks(&kin, &["amend", "-m", "two files"]), "amend");
+
+    let split_raw = ok(
+        run_arks(&kin, &["split", "--paths", "p1.txt", "--json"]),
+        "arks split",
+    );
+    let split_v: serde_json::Value = serde_json::from_str(&split_raw).unwrap();
+    let c1 = split_v["first_commit_oid"].as_str().unwrap();
+    let c2 = split_v["second_commit_oid"].as_str().unwrap();
+    for oid in [c1, c2] {
+        let note = ok(
+            run_git(&kin, &["notes", "--ref=arks/meta", "show", oid]),
+            &format!("split note for {oid}"),
+        );
+        assert!(note.contains("change_uid"), "missing split note: {note}");
+    }
+
+    let fold_raw = ok(run_arks(&kin, &["fold", "--json"]), "arks fold");
+    let fold_v: serde_json::Value = serde_json::from_str(&fold_raw).unwrap();
+    let folded = fold_v["commit_oid"].as_str().unwrap();
+    let fold_note = ok(
+        run_git(&kin, &["notes", "--ref=arks/meta", "show", folded]),
+        "fold note",
+    );
+    assert!(
+        fold_note.contains("change_uid"),
+        "missing fold note: {fold_note}"
+    );
+
+    // Create two sibling drafts and compose them.
+    ok(run_arks(&kin, &["draft", "-m", "stream 1"]), "draft s1");
+    fs::write(kin.join("s1.txt"), "s1\n").unwrap();
+    ok(run_arks(&kin, &["amend", "-m", "stream 1"]), "amend s1");
+    let s1_oid = ok(run_git(&kin, &["rev-parse", "HEAD"]), "s1 oid")
+        .trim()
+        .to_string();
+    ok(run_arks(&kin, &["prev"]), "prev");
+    ok(run_arks(&kin, &["draft", "-m", "stream 2"]), "draft s2");
+    fs::write(kin.join("s2.txt"), "s2\n").unwrap();
+    ok(run_arks(&kin, &["amend", "-m", "stream 2"]), "amend s2");
+    let s2_oid = ok(run_git(&kin, &["rev-parse", "HEAD"]), "s2 oid")
+        .trim()
+        .to_string();
+
+    let comp_raw = ok(
+        run_arks(&kin, &["compose", &s1_oid, &s2_oid, "--json"]),
+        "arks compose",
+    );
+    let comp_v: serde_json::Value = serde_json::from_str(&comp_raw).unwrap();
+    let comp_oid = comp_v["commit_oid"].as_str().unwrap();
+    let comp_note = ok(
+        run_git(&kin, &["notes", "--ref=arks/meta", "show", comp_oid]),
+        "compose note",
+    );
+    assert!(
+        comp_note.contains("change_uid"),
+        "missing compose note: {comp_note}"
     );
 }

@@ -46,8 +46,8 @@ impl CommandLayer for KineticLayer {
                 json_support: true,
                 help_mode: HelpMode::Delegated,
                 preserve_short_h: false,
-                subcommands: &["enable", "disable", "status", "gc-journal", "compose", "converge", "fabric", "lease"],
-                summary: "Umbrella entry (`enable`, `disable`, `status`, `gc-journal`, `compose`, `converge`, `fabric`, or any v2.0 verb)",
+                subcommands: &["enable", "disable", "status", "gc-journal", "history", "compose", "converge", "fabric", "lease"],
+                summary: "Umbrella entry (`enable`, `disable`, `status`, `gc-journal`, `history`, `compose`, `converge`, `fabric`, or any v2.0 verb)",
                 arks_summary: None,
                 show_in_top_help: true,
             },
@@ -352,6 +352,27 @@ impl CommandLayer for KineticLayer {
         reg_kinetic(
             builder,
             CommandMeta {
+                name: "history",
+                aliases: &[],
+                layer: LayerId::Kinetic,
+                domain: CommandDomain::KineticDaily,
+                tier: CommandTier::Tier1Shortcut,
+                personalities: ARKS_ONLY,
+                umbrella_subcommand: true,
+                canonical_path: "arks kinetic history",
+                json_support: true,
+                help_mode: HelpMode::Delegated,
+                preserve_short_h: false,
+                subcommands: &["export", "import", "sync", "status", "reword"],
+                summary: "Export, import, or sync portable Git-notes Kinetic history (`export`, `import`, `sync`, `status`, `reword`)",
+                arks_summary: None,
+                show_in_top_help: true,
+            },
+            kinetic::history::cmd_history,
+        );
+        reg_kinetic(
+            builder,
+            CommandMeta {
                 name: "ui",
                 aliases: &[],
                 layer: LayerId::Kinetic,
@@ -538,7 +559,7 @@ impl CommandLayer for KineticLayer {
                 if wants_help_flag(args, false) {
                     println!(
                         "Usage: arks init --kinetic [<directory>] [-b <branch>]\n\n\
-                         Initialize a new Git repository and enable Kinetic v2.0 mode in `.git/arks/v2/`."
+                         Initialize a new Git repository and enable Kinetic v2.0 mode in `.git/arks/kinetic/`."
                     );
                     return ExitCode::SUCCESS;
                 }

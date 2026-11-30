@@ -38,6 +38,7 @@ BOGUS_GIT_MANPAGES = (
     "git-swarm(1)",
     "git-fabric(1)",
     "git-stack(1)",
+    "git-history(1)",
     "git-ui(1)",
     "git-kinetic(1)",
     "git-lease(1)",
@@ -143,6 +144,7 @@ def main() -> int:
             ["kinetic", "enable", "--help"],
             ["kinetic", "status", "--help"],
             ["kinetic", "gc-journal", "--help"],
+            ["kinetic", "history", "--help"],
             ["sl", "--help"],
             ["draft", "--help"],
             ["next", "--help"],
@@ -167,6 +169,11 @@ def main() -> int:
             ["stack", "submit", "--help"],
             ["stack", "sync", "--help"],
             ["stack", "status", "--help"],
+            ["history", "--help"],
+            ["history", "status", "--help"],
+            ["history", "export", "--help"],
+            ["history", "import", "--help"],
+            ["history", "sync", "--help"],
             ["ui", "--help"],
             ["workspace", "--help"],
             ["workspace", "spawn", "--help"],
@@ -203,6 +210,7 @@ def main() -> int:
             ["log", "--smart", "--help"],
             ["help", "workspace"],
             ["help", "lease"],
+            ["help", "history"],
             ["kinetic", "help", "workspace"],
         ]
         for hc in help_cases:
@@ -241,10 +249,12 @@ def main() -> int:
         (classic / "a.txt").write_text("classic\n", encoding="utf-8")
         require_ok(run_cmd(args.arks_bin, ["add", "a.txt"], classic), "classic add")
         require_ok(run_cmd(args.arks_bin, ["commit", "-m", "init"], classic), "classic commit")
-        sidecar = classic / ".git" / "arks" / "v2"
+        sidecar = classic / ".git" / "arks" / "kinetic"
         assert not sidecar.exists()
+        assert not (classic / ".git" / "arks" / "v2").exists()
         for ro in (
             ["kinetic", "status", "--json"],
+            ["history", "status", "--json"],
             ["sl", "--json"],
             ["revset", "all()", "--json"],
             ["conflict", "list", "--json"],
@@ -253,7 +263,8 @@ def main() -> int:
             ["doctor", "--json"],
         ):
             require_ok(run_cmd(args.arks_bin, ro, classic), f"readonly {' '.join(ro)}")
-            assert not sidecar.exists(), f"OD-1 violation: {' '.join(ro)} created .git/arks/v2"
+            assert not sidecar.exists(), f"OD-1 violation: {' '.join(ro)} created .git/arks/kinetic"
+            assert not (classic / ".git" / "arks" / "v2").exists()
         checks["u4_od1_readonly_safety"] = "PASS"
 
         # 4. U2+U3: Full Option C umbrella forwarding + 100% --json symmetry + unified lease + git fsck
@@ -370,7 +381,7 @@ def main() -> int:
         # 5. U4 ergonomics: completion, typo suggestions, shim remove, doctor --json
         for shell in ("bash", "zsh", "fish", "powershell"):
             comp = require_ok(run_cmd(args.arks_bin, ["completion", shell], repo), f"completion {shell}")
-            for verb in ("kinetic", "workspace", "ws", "sandbox", "swarm", "undo", "revset", "lease"):
+            for verb in ("kinetic", "history", "workspace", "ws", "sandbox", "swarm", "undo", "revset", "lease"):
                 assert verb in comp, f"completion {shell} missing {verb}"
         typo_a = run_cmd(args.arks_bin, ["kinetik"], repo, personality="arks")
         assert typo_a.returncode != 0 and "kinetic" in (typo_a.stdout + typo_a.stderr)
@@ -405,6 +416,9 @@ def main() -> int:
         for verb in ("kinetic", "sl", "draft", "amend", "absorb", "undo", "revset", "workspace", "ws", "sandbox", "swarm"):
             assert run_cmd(args.arks_bin, [verb], repo, personality="git").returncode != 0
             assert run_cmd(args.arks_bin, [verb], repo, personality="gh").returncode != 0
+        assert run_cmd(args.arks_bin, ["history", "status"], repo, personality="git").returncode != 0
+        assert run_cmd(args.arks_bin, ["history", "export"], repo, personality="git").returncode != 0
+        assert run_cmd(args.arks_bin, ["history"], repo, personality="gh").returncode != 0
         fsck = subprocess.run(
             [args.git_bin, "fsck", "--full", "--strict"],
             cwd=str(repo),

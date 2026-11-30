@@ -394,15 +394,144 @@ fn load_repo_config(repo: &Repository) -> ConfigSet {
     cfg
 }
 
-/// Return whether Kinetic commits should emit the `Arks-Change-Id` trailer.
-///
-/// Honors `kinetic.commit.change-id-trailer` (`never` => `false`; `auto`/`always`/unset => `true`).
-pub fn should_emit_change_id_trailer(repo: &Repository) -> bool {
+/// Return the configured `arks.history.trailer` mode (`auto`, `always`, `never`; default `"auto"`).
+pub fn history_trailer_mode(repo: &Repository) -> String {
     let cfg = load_repo_config(repo);
-    !matches!(cfg.get("kinetic.commit.change-id-trailer"), Some(val) if val.trim().eq_ignore_ascii_case("never"))
+    cfg.get("arks.history.trailer")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "auto".to_string())
 }
 
-/// Execute a configured Git hook on a Kinetic boundary unless `kinetic.hooks = off`.
+/// Return whether Kinetic commits should emit the `Arks-Change-Id` trailer.
+///
+/// Honors `arks.history.trailer` (`never` => `false`; `auto`/`always`/unset => `true`).
+pub fn should_emit_change_id_trailer(repo: &Repository) -> bool {
+    !history_trailer_mode(repo).eq_ignore_ascii_case("never")
+}
+
+/// Return the configured `arks.history.notes` mode (`auto`, `always`, `off`; default `"auto"`).
+pub fn history_notes_mode(repo: &Repository) -> String {
+    let cfg = load_repo_config(repo);
+    cfg.get("arks.history.notes")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "auto".to_string())
+}
+
+/// Return whether Kinetic writes should mirror metadata to `refs/notes/arks/meta`.
+///
+/// Honors `arks.history.notes` (`off`/`false`/`none` => `false`; default `true`).
+pub fn history_notes_enabled(repo: &Repository) -> bool {
+    let mode = history_notes_mode(repo);
+    !matches!(mode.as_str(), "off" | "false" | "none" | "0")
+}
+
+/// Return the configured `arks.history.sync` mode (`manual`, `push`, `both`, `off`; default `"manual"`).
+pub fn history_sync_mode(repo: &Repository) -> String {
+    let cfg = load_repo_config(repo);
+    cfg.get("arks.history.sync")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "manual".to_string())
+}
+
+/// Return whether GitHub/GitLab PR bodies should embed `<!-- arks:meta {...} -->` lineage comments.
+///
+/// Honors `arks.history.githubPrMeta` (`off`/`false`/`none` => `false`; default `true`).
+pub fn history_github_pr_meta_enabled(repo: &Repository) -> bool {
+    let cfg = load_repo_config(repo);
+    match cfg.get("arks.history.githubPrMeta") {
+        Some(raw) => {
+            let m = raw.trim().to_ascii_lowercase();
+            !matches!(m.as_str(), "off" | "false" | "none" | "0")
+        }
+        None => true,
+    }
+}
+
+/// Return `true` when repo-local Git config wires `notes.rewriteRef = refs/notes/arks/*`
+/// together with `notes.rewrite.amend = true` and `notes.rewrite.rebase = true`.
+pub fn is_notes_rewrite_configured(repo: &Repository) -> bool {
+    let cfg = load_repo_config(repo);
+    let has_ref = cfg.get_all("notes.rewriteRef").iter().any(|v| {
+        let t = v.trim();
+        t == "refs/notes/arks/*" || t == arks_kinetic::notes_history::HISTORY_NOTES_REF
+    });
+    let amend = cfg.get_bool("notes.rewrite.amend").unwrap_or(false);
+    let rebase = cfg.get_bool("notes.rewrite.rebase").unwrap_or(false);
+    has_ref && amend && rebase
+}
+
+/// Idempotently configure Git's native `notes.rewriteRef` and `notes.rewrite.{amend,rebase}`
+/// settings in `$GIT_COMMON_DIR/config` per `git-notes(1)` so stock `git commit --amend`
+/// and `git rebase` automatically carry `refs/notes/arks/*` onto rewritten commits.
+pub fn configure_notes_rewrite_in_config(common_dir: &Path) -> CliResult<()> {
+    let cfg_path = common_dir.join("config");
+    let orig = if cfg_path.is_file() {
+        fs::read_to_string(&cfg_path)?
+    } else {
+        String::new()
+    };
+
+    let step1 = ensure_config_kv(&orig, "notes", "rewriteRef", "refs/notes/arks/*");
+    let step2 = replace_or_append_subsection_config_kv(&step1, "notes", "rewrite", "amend", "true");
+    let updated =
+        replace_or_append_subsection_config_kv(&step2, "notes", "rewrite", "rebase", "true");
+
+    if updated == orig && cfg_path.is_file() {
+        return Ok(());
+    }
+    arks_kinetic::atomic::write_atomic(&cfg_path, updated.as_bytes())
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    Ok(())
+}
+
+/// Idempotently enable automatic bidirectional notes sync (`arks.history.sync = both`)
+/// and append `fetch = +refs/notes/arks/*:refs/notes/arks/*` under `[remote "<remote>"]`
+/// in `$GIT_COMMON_DIR/config` without duplicating existing entries.
+pub fn configure_notes_remote_fetch_spec(common_dir: &Path, remote: &str) -> CliResult<()> {
+    let cfg_path = common_dir.join("config");
+    let orig = if cfg_path.is_file() {
+        fs::read_to_string(&cfg_path)?
+    } else {
+        String::new()
+    };
+
+    let step1 = replace_or_append_subsection_config_kv(&orig, "arks", "history", "sync", "both");
+    let updated = ensure_subsection_config_kv(
+        &step1,
+        "remote",
+        remote,
+        "fetch",
+        "+refs/notes/arks/*:refs/notes/arks/*",
+    );
+
+    if updated == orig && cfg_path.is_file() {
+        return Ok(());
+    }
+    arks_kinetic::atomic::write_atomic(&cfg_path, updated.as_bytes())
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    Ok(())
+}
+
+/// Best-effort mirror of a commit's Kinetic envelope (and linked attestations) into
+/// `refs/notes/arks/meta` whenever `arks.history.notes != off` and an envelope exists.
+pub fn mirror_commit_history_note_best_effort(
+    repo: &mut Repository,
+    kstore: &arks_kinetic::KineticStore,
+    commit_oid: &Oid,
+) {
+    if !history_notes_enabled(repo) {
+        return;
+    }
+    if let Ok(Some(env)) = kstore.get_envelope(commit_oid) {
+        let sig = crate::cmd::kinetic::default_signature(repo);
+        let _ = arks_kinetic::notes_history::mirror_envelope_to_notes(repo, kstore, &env, sig);
+    }
+}
+
+/// Execute a configured Git hook on a Kinetic boundary unless `arks.hooks = off`.
 pub fn run_kinetic_hook(
     repo: &Repository,
     hook_name: &str,
@@ -410,7 +539,7 @@ pub fn run_kinetic_hook(
     stdin_data: Option<&[u8]>,
 ) -> CliResult<()> {
     let cfg = load_repo_config(repo);
-    if let Some(mode) = cfg.get("kinetic.hooks") {
+    if let Some(mode) = cfg.get("arks.hooks") {
         let m = mode.trim();
         if m.eq_ignore_ascii_case("off")
             || m.eq_ignore_ascii_case("false")
@@ -423,10 +552,10 @@ pub fn run_kinetic_hook(
 }
 
 /// Run the `commit-msg` hook (if configured and executable) on a proposed commit message,
-/// returning the potentially hook-edited message.
+/// returning the potentially hook-edited message. Honors `arks.hooks`.
 pub fn run_commit_msg_hook(repo: &Repository, message: &str) -> CliResult<String> {
     let cfg = load_repo_config(repo);
-    if let Some(mode) = cfg.get("kinetic.hooks") {
+    if let Some(mode) = cfg.get("arks.hooks") {
         let m = mode.trim();
         if m.eq_ignore_ascii_case("off")
             || m.eq_ignore_ascii_case("false")
@@ -507,16 +636,48 @@ pub fn set_repo_config_kv(
 }
 
 fn parse_plain_section_header(line: &str) -> Option<String> {
+    match parse_section_header(line) {
+        Some((sec, None)) => Some(sec),
+        _ => None,
+    }
+}
+
+fn parse_section_header(line: &str) -> Option<(String, Option<String>)> {
     let t = line.trim();
     if !t.starts_with('[') || !t.ends_with(']') {
         return None;
     }
     let inner = t[1..t.len() - 1].trim();
-    // Skip subsection headers like `[remote "origin"]`.
-    if inner.contains('"') || inner.contains(char::is_whitespace) {
-        return None;
+    if let Some(q_start) = inner.find('"') {
+        let sec = inner[..q_start].trim();
+        let rest = &inner[q_start + 1..];
+        let q_end = rest.rfind('"')?;
+        let sub = &rest[..q_end];
+        if sec.is_empty() {
+            return None;
+        }
+        let mut unescaped = String::with_capacity(sub.len());
+        let mut chars = sub.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    unescaped.push(next);
+                }
+            } else {
+                unescaped.push(c);
+            }
+        }
+        Some((sec.to_ascii_lowercase(), Some(unescaped)))
+    } else if inner.contains(char::is_whitespace) || inner.is_empty() {
+        None
+    } else {
+        Some((inner.to_ascii_lowercase(), None))
     }
-    Some(inner.to_ascii_lowercase())
+}
+
+fn format_subsection_header(section: &str, subsection: &str) -> String {
+    let escaped = subsection.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("[{section} \"{escaped}\"]")
 }
 
 fn line_matches_key(line: &str, key_lower: &str) -> bool {
@@ -579,6 +740,102 @@ fn ensure_config_kv(text: &str, section: &str, key: &str, value: &str) -> String
         lines.insert(insert_at, entry_line);
     } else {
         lines.push(format!("[{section}]"));
+        lines.push(entry_line);
+    }
+
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+fn ensure_subsection_config_kv(
+    text: &str,
+    section: &str,
+    subsection: &str,
+    key: &str,
+    value: &str,
+) -> String {
+    let sec_lower = section.to_ascii_lowercase();
+    let key_lower = key.to_ascii_lowercase();
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let mut in_target = false;
+    let mut section_header_idx: Option<usize> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        if line.trim().starts_with('[') {
+            in_target = matches!(
+                parse_section_header(line),
+                Some((ref s, Some(ref sub))) if s == &sec_lower && sub == subsection
+            );
+            if in_target {
+                section_header_idx = Some(idx);
+            }
+            continue;
+        }
+        if in_target && line_matches_kv(line, &key_lower, value) {
+            return text.to_string();
+        }
+    }
+
+    let entry_line = format!("\t{key} = {value}");
+    if let Some(h_idx) = section_header_idx {
+        let insert_at = section_end_index(&lines, h_idx);
+        lines.insert(insert_at, entry_line);
+    } else {
+        lines.push(format_subsection_header(section, subsection));
+        lines.push(entry_line);
+    }
+
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+fn replace_or_append_subsection_config_kv(
+    text: &str,
+    section: &str,
+    subsection: &str,
+    key: &str,
+    value: &str,
+) -> String {
+    let sec_lower = section.to_ascii_lowercase();
+    let key_lower = key.to_ascii_lowercase();
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let mut in_target = false;
+    let mut section_header_idx: Option<usize> = None;
+    let mut last_key_idx: Option<usize> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        if line.trim().starts_with('[') {
+            in_target = matches!(
+                parse_section_header(line),
+                Some((ref s, Some(ref sub))) if s == &sec_lower && sub == subsection
+            );
+            if in_target {
+                section_header_idx = Some(idx);
+            }
+            continue;
+        }
+        if in_target && line_matches_key(line, &key_lower) {
+            last_key_idx = Some(idx);
+        }
+    }
+
+    let entry_line = format!("\t{key} = {value}");
+    if let Some(k_idx) = last_key_idx {
+        if line_matches_kv(&lines[k_idx], &key_lower, value) {
+            return text.to_string();
+        }
+        lines[k_idx] = entry_line;
+    } else if let Some(h_idx) = section_header_idx {
+        let insert_at = section_end_index(&lines, h_idx);
+        lines.insert(insert_at, entry_line);
+    } else {
+        lines.push(format_subsection_header(section, subsection));
         lines.push(entry_line);
     }
 

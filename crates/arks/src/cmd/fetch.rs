@@ -285,6 +285,11 @@ pub(crate) fn fetch_parsed(p: &Parsed) -> CliResult<()> {
             println!("Fetching {target}");
         }
         first = false;
+        let pre_fetch_notes = if !opts.dry_run && !opts.prefetch {
+            crate::cmd::kinetic::history::snapshot_pre_fetch_notes_oid(&repo)
+        } else {
+            None
+        };
         let res = if arks_remote::is_local_remote(&source.url) {
             if p.on("unshallow") {
                 unshallow_local(&source.url)?;
@@ -294,7 +299,19 @@ pub(crate) fn fetch_parsed(p: &Parsed) -> CliResult<()> {
             fetch_network(&source, &refspecs, depth, filter.clone(), &opts)
         };
         match res {
-            Ok(()) => {}
+            Ok(()) => {
+                if !opts.dry_run && !opts.prefetch {
+                    if let Ok(mut repo_mut) = open_repo() {
+                        let remote_label = source.name.as_deref().unwrap_or(target.as_str());
+                        crate::cmd::kinetic::history::auto_sync_notes_after_fetch(
+                            &mut repo_mut,
+                            remote_label,
+                            &source.url,
+                            pre_fetch_notes,
+                        );
+                    }
+                }
+            }
             Err(CliError::Exit(1, m)) if m.is_empty() => failed = true,
             Err(e) => return Err(e),
         }

@@ -172,6 +172,7 @@ fn u1_top_help_kinetic_help_and_all_subcommand_help_never_fallback_to_git_manpag
         &["kinetic", "disable", "--help"],
         &["kinetic", "status", "--help"],
         &["kinetic", "gc-journal", "--help"],
+        &["kinetic", "history", "--help"],
         &["maintenance", "gc-journal", "--help"],
         &["sl", "--help"],
         &["draft", "--help"],
@@ -198,6 +199,11 @@ fn u1_top_help_kinetic_help_and_all_subcommand_help_never_fallback_to_git_manpag
         &["stack", "submit", "--help"],
         &["stack", "sync", "--help"],
         &["stack", "status", "--help"],
+        &["history", "--help"],
+        &["history", "status", "--help"],
+        &["history", "export", "--help"],
+        &["history", "import", "--help"],
+        &["history", "sync", "--help"],
         &["ui", "--help"],
         &["workspace", "--help"],
         &["workspace", "spawn", "--help"],
@@ -236,6 +242,7 @@ fn u1_top_help_kinetic_help_and_all_subcommand_help_never_fallback_to_git_manpag
         &["help", "workspace"],
         &["help", "lease"],
         &["help", "sandbox"],
+        &["help", "history"],
         &["kinetic", "help", "workspace"],
         &["kinetic", "help", "lease"],
     ];
@@ -252,6 +259,7 @@ fn u1_top_help_kinetic_help_and_all_subcommand_help_never_fallback_to_git_manpag
                 && !text.contains("git-swarm(1)")
                 && !text.contains("git-fabric(1)")
                 && !text.contains("git-stack(1)")
+                && !text.contains("git-history(1)")
                 && !text.contains("git-ui(1)")
                 && !text.contains("git-kinetic(1)")
                 && !text.contains("git-lease(1)")
@@ -771,16 +779,18 @@ fn u4_od1_readonly_kinetic_queries_never_mutate_classic_repo() {
         "commit",
     );
 
-    let sidecar = root.join(".git/arks/v2");
+    let sidecar = root.join(".git/arks/kinetic");
+    let legacy_v2 = root.join(".git/arks/v2");
     assert!(
-        !sidecar.exists(),
-        "classic init must not create .git/arks/v2"
+        !sidecar.exists() && !legacy_v2.exists(),
+        "classic init must not create .git/arks/kinetic or .git/arks/v2"
     );
 
     // Execute every read-only Kinetic query + doctor on a classic repo.
     let queries: &[&[&str]] = &[
         &["kinetic", "status"],
         &["kinetic", "status", "--json"],
+        &["history", "status", "--json"],
         &["sl"],
         &["sl", "--json"],
         &["revset", "all()", "--json"],
@@ -794,8 +804,8 @@ fn u4_od1_readonly_kinetic_queries_never_mutate_classic_repo() {
         let out = run_arks(root, q, &[]);
         assert_ok(&out, &format!("readonly arks {}", q.join(" ")));
         assert!(
-            !sidecar.exists(),
-            "read-only command `arks {}` MUST NOT create `.git/arks/v2/` on classic repo (OD-1)",
+            !sidecar.exists() && !legacy_v2.exists(),
+            "read-only command `arks {}` MUST NOT create `.git/arks/kinetic/` on classic repo (OD-1)",
             q.join(" ")
         );
     }

@@ -214,7 +214,7 @@ fn g51_wire_refs_isolation_and_external_arks_ref_rejection() {
         .unwrap();
     // Seed internal refs that MUST NEVER leak over Git wire protocols.
     repo.refs_mut()
-        .update("refs/arks/v2/keep/internal1", &c1, None)
+        .update("refs/arks/keep/internal1", &c1, None)
         .unwrap();
     repo.refs_mut()
         .update("refs/arks/leases/session1", &c1, None)
@@ -276,13 +276,13 @@ fn g51_wire_refs_isolation_and_external_arks_ref_rejection() {
         "dumb info/refs leaked refs/arks/: {body_dumb}"
     );
 
-    let (st_loose, _, _) = http_raw(addr, "GET", "/refs/arks/v2/keep/internal1", &[], &[]);
+    let (st_loose, _, _) = http_raw(addr, "GET", "/refs/arks/keep/internal1", &[], &[]);
     assert_eq!(st_loose, 404, "dumb loose ref GET must hide refs/arks/*");
 
     let (st_dav, _, _) = http_raw(
         addr,
         "PUT",
-        "/refs/arks/v2/keep/injected",
+        "/refs/arks/keep/injected",
         &[],
         format!("{}\n", c1.to_hex()).as_bytes(),
     );
@@ -307,16 +307,13 @@ fn g51_wire_refs_isolation_and_external_arks_ref_rejection() {
     );
     let push_create = run_git(
         &cli_dir,
-        &["push", "origin", "HEAD:refs/arks/v2/keep/injected"],
+        &["push", "origin", "HEAD:refs/arks/keep/injected"],
     );
     assert!(
         !push_create.status.success(),
         "external git push creating refs/arks/* must be rejected"
     );
-    let push_delete = run_git(
-        &cli_dir,
-        &["push", "origin", ":refs/arks/v2/keep/internal1"],
-    );
+    let push_delete = run_git(&cli_dir, &["push", "origin", ":refs/arks/keep/internal1"]);
     assert!(
         !push_delete.status.success(),
         "external git push deleting refs/arks/* must be rejected"
@@ -326,14 +323,11 @@ fn g51_wire_refs_isolation_and_external_arks_ref_rejection() {
     assert!(
         verify_repo
             .refs()
-            .resolve("refs/arks/v2/keep/injected")
+            .resolve("refs/arks/keep/injected")
             .is_err()
     );
     assert_eq!(
-        verify_repo
-            .refs()
-            .resolve("refs/arks/v2/keep/internal1")
-            .ok(),
+        verify_repo.refs().resolve("refs/arks/keep/internal1").ok(),
         Some(c1)
     );
 
@@ -691,8 +685,8 @@ fn g51_classic_repo_od1_zero_sidecar_multirepo_and_non_bare_ui_safety() {
         assert_eq!(st, 200, "classic repo GET {path} returned {st}");
     }
     assert!(
-        !classic.join("arks").join("v2").exists(),
-        "OD-1 violation: read-only Kinetic UI/API GET created .git/arks/v2/ on classic repo"
+        !classic.join("arks").join("kinetic").exists() && !classic.join("arks").join("v2").exists(),
+        "OD-1 violation: read-only Kinetic UI/API GET created .git/arks/kinetic/ on classic repo"
     );
 
     // Cross-origin mutating Smart HTTP write must be rejected with 403 (`INT-S03`).
@@ -1179,6 +1173,63 @@ fn g52_plain_external_git_remote_interop_and_mock_github_stack() {
         saw_gh_headers.load(Ordering::SeqCst),
         "GitHub REST v3 Accept + Bearer headers must be sent"
     );
+    {
+        let recorded = prs.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        for pr in recorded.iter() {
+            let body = pr["body"].as_str().unwrap_or("");
+            assert!(
+                body.contains("<!-- arks:meta"),
+                "default arks.history.githubPrMeta must embed <!-- arks:meta: {body}"
+            );
+        }
+    }
+
+    // 5. Setting `arks.history.githubPrMeta = off` MUST omit `<!-- arks:meta` from submitted PR bodies.
+    prs.lock().unwrap().clear();
+    ok(
+        run_git(
+            &agent_clone,
+            &["config", "arks.history.githubPrMeta", "off"],
+        ),
+        "set arks.history.githubPrMeta=off",
+    );
+    let sub_off_out = ok(
+        run_arks(
+            &agent_clone,
+            &[
+                "stack",
+                "submit",
+                "--no-push",
+                "--provider",
+                "github",
+                "--api-base",
+                &api_base,
+                "--repo",
+                "acme/demo",
+                "--trunk",
+                "main",
+                "--token",
+                "gh_test_tok",
+                "--json",
+            ],
+        ),
+        "arks stack submit with githubPrMeta=off",
+    );
+    let sub_off_json: serde_json::Value =
+        serde_json::from_str(&sub_off_out).expect("submit off json");
+    assert_eq!(sub_off_json["items"].as_array().map(Vec::len), Some(2));
+    {
+        let recorded = prs.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        for pr in recorded.iter() {
+            let body = pr["body"].as_str().unwrap_or("");
+            assert!(
+                !body.contains("<!-- arks:meta"),
+                "arks.history.githubPrMeta=off MUST omit <!-- arks:meta from PR body: {body}"
+            );
+        }
+    }
 
     stop_mock.store(true, Ordering::SeqCst);
     let _ = mock_thread.join();
@@ -1231,7 +1282,7 @@ fn g53_mixed_team_kinetic_dev_and_stock_git_teammate_squash_sync() {
         "set bare HEAD",
     );
 
-    // Developer A (Kinetic user with `kinetic.commit.change-id-trailer = never`!)
+    // Developer A (Kinetic user with `arks.history.trailer = never`!)
     let dev_a = tmp.path().join("dev_a");
     ok(
         run_git(
@@ -1249,10 +1300,7 @@ fn g53_mixed_team_kinetic_dev_and_stock_git_teammate_squash_sync() {
         "cfg email",
     );
     ok(
-        run_git(
-            &dev_a,
-            &["config", "kinetic.commit.change-id-trailer", "never"],
-        ),
+        run_git(&dev_a, &["config", "arks.history.trailer", "never"]),
         "set trailer=never",
     );
     ok(
@@ -1279,7 +1327,7 @@ fn g53_mixed_team_kinetic_dev_and_stock_git_teammate_squash_sync() {
     );
     assert!(
         !alpha_msg.contains("Arks-Change-Id:"),
-        "change-id-trailer=never must omit trailer: {alpha_msg}"
+        "arks.history.trailer=never must omit trailer: {alpha_msg}"
     );
     // Push alpha commit as a normal Git branch for pure-git teammate review.
     ok(

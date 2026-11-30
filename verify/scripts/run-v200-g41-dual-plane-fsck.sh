@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Authoritative Docker Clean-Room verification for arks v2.0 Gate G41:
-# - Dual-Plane `.git` + `.git/arks/v2/` purity
+# - Dual-Plane `.git` + `.git/arks/kinetic/` purity
 # - Clean Git Materialization Projection (zero `.jjconflict-*` dummy trees)
 # - Push conflict safety fence + portable Arks-Change-Id trailers
 # - 1,000 randomized interleaved arks-kinetic + stock git 2.39.5 ops passing `git fsck --full --strict`

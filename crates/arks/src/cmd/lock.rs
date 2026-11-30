@@ -430,15 +430,22 @@ fn print_lock_honesty_notes(repo: &arks_repo::Repository, reports: &[LockReport]
             "note: REF-022 — packed-refs.lock held; readers (for-each-ref) stay safe; writers (pack-refs) must fail-closed"
         );
     }
+    let common = repo.common_dir();
     let hooks = repo.git_dir().join("hooks");
-    if hooks.join(".arks-hooks-swap").is_file()
+    let common_hooks = common.join("hooks");
+    if common
+        .join("arks")
+        .join("state")
+        .join("hooks-swap")
+        .is_file()
+        || common_hooks.join(".arks-hooks-swap").is_file()
+        || hooks.join(".arks-hooks-swap").is_file()
         || hooks.join(".githooks-swap-in-progress").is_file()
     {
         println!(
             "note: MISC-011 — hooks swap-in-progress marker detected; mid-flight hook deploy vs writers"
         );
     }
-    let common = repo.common_dir();
     let has_wt = common.join("worktrees").is_dir();
     let has_modules = common.join("modules").is_dir();
     if has_wt && has_modules {

@@ -1486,8 +1486,13 @@ pub fn cmd_status(args: &[String]) -> CliResult<()> {
     let args = &p.args();
     let repo = open_repo()?;
     // FSM-002 (M20 Cx-7): concurrent FSM transition refuse.
-    let fsm_transition = repo.git_dir().join(".arks-fsm-transition");
-    if fsm_transition.is_file() {
+    let canonical_fsm = repo
+        .git_dir()
+        .join("arks")
+        .join("state")
+        .join("fsm-transition");
+    let legacy_fsm = repo.git_dir().join(".arks-fsm-transition");
+    if canonical_fsm.is_file() || legacy_fsm.is_file() {
         return Err(CliError::Msg(
             "status refused (FSM-002 — concurrent fsmonitor/state-machine transition in progress; serialize clients)".into(),
         ));

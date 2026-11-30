@@ -125,6 +125,7 @@ pub fn cmd_draft(args: &[String]) -> CliResult<()> {
     kstore
         .pin_gc_keep_ref(&mut repo, &new_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &new_oid);
 
     let uid_str = env.change_uid.to_base32();
     materialize_commit_to_worktree(&repo, &new_oid, prev_wc.as_ref())?;

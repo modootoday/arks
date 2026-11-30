@@ -32,7 +32,7 @@ struct ConflictListItem {
 const CONFLICT_HELP: &str = "\
 Usage: arks conflict <list|inspect|resolve> [<rev>] [options]
 
-Inspect or resolve non-blocking algebraic conflict manifests stored under `.git/arks/v2/conflicts/`
+Inspect or resolve non-blocking algebraic conflict manifests stored under `.git/arks/kinetic/conflicts/`
 and inspect classic Git unmerged index entries (also `arks kinetic conflict`).
 
 Subcommands:
@@ -476,6 +476,7 @@ fn cmd_conflict_resolve(args: &[String]) -> CliResult<()> {
     kstore
         .pin_gc_keep_ref(&mut repo, &resolved_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &resolved_oid);
     view.record_change_commit(
         &resolved_env.change_uid.to_base32(),
         &resolved_oid.to_hex(),

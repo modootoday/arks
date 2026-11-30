@@ -501,14 +501,13 @@ pub fn cmd_serve(args: &[String]) -> CliResult<()> {
                         .find_map(|a| a.strip_prefix("--root=").map(PathBuf::from))
                 });
             if let Some(root_dir) = root_flag {
-                root_dir
-                    .join(".arks-global-auth")
-                    .join("arks-forge")
-                    .join("authorized_keys")
+                let auth_root = arks_server::web_ui::multi_repo_auth_dir(&root_dir);
+                arks_server::web_ui::store::active_forge_dir(&auth_root).join("authorized_keys")
             } else if dir.join(".git").is_dir() {
-                dir.join(".git").join("arks-forge").join("authorized_keys")
+                arks_server::web_ui::store::active_forge_dir(&dir.join(".git"))
+                    .join("authorized_keys")
             } else {
-                dir.join("arks-forge").join("authorized_keys")
+                arks_server::web_ui::store::active_forge_dir(&dir).join("authorized_keys")
             }
         };
         let spawned = spawn_ssh_listener(ServeSshOptions {

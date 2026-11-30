@@ -302,6 +302,11 @@ fn cmd_fabric_recover(args: &[String]) -> CliResult<()> {
             .map_err(|e| CliError::Msg(e.to_string()))?;
     }
     let _ = kstore.pin_gc_keep_ref(&mut repo, &commit_oid);
+    crate::cmd::kinetic::colocated::mirror_commit_history_note_best_effort(
+        &mut repo,
+        &kstore,
+        &commit_oid,
+    );
 
     // Register recovered commit inside local K-Journal so `arks sl`, `arks log`, and `arks undo` see it.
     let (heads, mut view) = kstore
