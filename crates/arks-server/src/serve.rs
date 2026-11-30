@@ -46,6 +46,15 @@ fn max_http_header_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
+fn max_http_body_timeout() -> Duration {
+    let secs = std::env::var("ARKS_HTTP_BODY_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(60);
+    Duration::from_secs(secs)
+}
+
 /// Returns true for transient `accept()` errors (FD exhaustion `EMFILE`/`ENFILE`,
 /// aborted handshake, or interrupt) where the listener must back off rather than exit.
 pub(crate) fn is_transient_accept_error(err: &std::io::Error) -> bool {
@@ -346,16 +355,137 @@ fn send_fast_503(stream: &mut TcpStream) {
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
-fn send_fast_408<S: HttpStream>(stream: &mut S) {
+fn send_fast_408_with_reason<S: HttpStream>(stream: &mut S, reason: &'static [u8]) {
     let resp = HttpResponse {
         status: 408,
         content_type: "text/plain; charset=utf-8".into(),
-        body: b"Request Timeout: HTTP header deadline exceeded\n".to_vec(),
+        body: reason.to_vec(),
         www_authenticate: None,
         extra_headers: Vec::new(),
     };
     let _ = write_http_response(stream, &resp);
     stream.shutdown_write();
+}
+
+fn send_fast_408<S: HttpStream>(stream: &mut S) {
+    send_fast_408_with_reason(stream, b"Request Timeout: HTTP header deadline exceeded\n");
+}
+
+/// Read HTTP body bytes until `buf.len() >= total_needed` under a cumulative `body_timeout`
+/// deadline so Slow-POST dribbles cannot hold worker threads indefinitely (`SEC-11`).
+/// Returns `Ok(true)` when body reading finished (or peer closed), or `Ok(false)` on timeout.
+fn read_http_body_with_deadline<S: HttpStream>(
+    stream: &mut S,
+    buf: &mut Vec<u8>,
+    tmp: &mut [u8],
+    total_needed: usize,
+    body_timeout: Duration,
+) -> Result<bool, ServerError> {
+    if buf.len() >= total_needed {
+        return Ok(true);
+    }
+    let body_deadline = Instant::now() + body_timeout;
+    while buf.len() < total_needed {
+        let now = Instant::now();
+        if now >= body_deadline {
+            return Ok(false);
+        }
+        let rem = body_deadline
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(1));
+        stream.set_stream_read_timeout(rem);
+        match stream.read(tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.len() < total_needed && Instant::now() >= body_deadline {
+                    return Ok(false);
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(true)
+}
+
+fn is_mutating_git_lfs_dav_request(req: &HttpRequest) -> bool {
+    let method = req.method.to_ascii_uppercase();
+    let is_receive_pack =
+        req.path.ends_with("/git-receive-pack") || req.path.contains("/git-receive-pack");
+    if is_receive_pack && !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+        return true;
+    }
+    if crate::lfs::is_lfs_path(&req.path) && method == "PUT" {
+        return true;
+    }
+    matches!(
+        method.as_str(),
+        "PUT" | "MOVE" | "DELETE" | "LOCK" | "UNLOCK" | "MKCOL"
+    )
+}
+
+/// Reject cross-origin mutating Git/LFS/WebDAV writes when browser pages are co-hosted (`INT-S03`).
+pub(crate) fn check_cross_origin_write(
+    opts: &ServeHttpOptions,
+    req: &HttpRequest,
+) -> Option<HttpResponse> {
+    if opts.pages.is_none() || !is_mutating_git_lfs_dav_request(req) {
+        return None;
+    }
+    let Some(origin) = req
+        .origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+    else {
+        if req
+            .sec_fetch_site
+            .as_deref()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+        {
+            return Some(HttpResponse {
+                status: 403,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: b"403 Forbidden: cross-origin write rejected\n".to_vec(),
+                www_authenticate: None,
+                extra_headers: Vec::new(),
+            });
+        }
+        return None;
+    };
+    let origin_host = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .unwrap_or(origin)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let matches_host = req
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .is_some_and(|h| origin_host.eq_ignore_ascii_case(h));
+    if matches_host {
+        None
+    } else {
+        Some(HttpResponse {
+            status: 403,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: b"403 Forbidden: cross-origin write rejected\n".to_vec(),
+            www_authenticate: None,
+            extra_headers: Vec::new(),
+        })
+    }
 }
 
 /// Atomically reserve a concurrency slot and dispatch a worker thread (fail-closed on saturation
@@ -563,6 +693,7 @@ fn handle_connection_io<S: HttpStream>(
         let mut cookie = None;
         let mut origin = None;
         let mut forwarded_proto = None;
+        let mut sec_fetch_site = None;
         for line in lines {
             let lower = line.to_ascii_lowercase();
             if let Some(v) = lower.strip_prefix("content-length:") {
@@ -610,6 +741,11 @@ fn handle_connection_io<S: HttpStream>(
             if lower.starts_with("x-forwarded-proto:") {
                 if let Some((_, v)) = line.split_once(':') {
                     forwarded_proto = Some(v.trim().to_string());
+                }
+            }
+            if lower.starts_with("sec-fetch-site:") {
+                if let Some((_, v)) = line.split_once(':') {
+                    sec_fetch_site = Some(v.trim().to_string());
                 }
             }
             if lower.starts_with("expect:") && lower.contains("100-continue") {
@@ -738,16 +874,31 @@ fn handle_connection_io<S: HttpStream>(
             return write_http_response(stream, &resp);
         }
         if expect_continue && content_length > 0 {
+            if let Some(cfg) = &opts.basic_auth
+                && !cfg.check_authorization(authorization.as_deref())
+            {
+                let resp = HttpResponse {
+                    status: 401,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    body: b"unauthorized\n".to_vec(),
+                    www_authenticate: Some(cfg.challenge_header()),
+                    extra_headers: Vec::new(),
+                };
+                return write_http_response(stream, &resp);
+            }
             stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
             stream.flush()?;
         }
         let total_needed = body_start.saturating_add(content_length);
-        while buf.len() < total_needed {
-            let n = stream.read(&mut tmp)?;
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&tmp[..n]);
+        if !read_http_body_with_deadline(
+            stream,
+            &mut buf,
+            &mut tmp,
+            total_needed,
+            max_http_body_timeout(),
+        )? {
+            send_fast_408_with_reason(stream, b"Request Timeout: HTTP body deadline exceeded\n");
+            return Ok(());
         }
         let avail_end = total_needed.min(buf.len());
         let mut body = buf[body_start..avail_end].to_vec();
@@ -801,8 +952,24 @@ fn handle_connection_io<S: HttpStream>(
                     None
                 }
             }),
+            sec_fetch_site,
         };
-        let resp = if opts.multi_repo_root {
+        // Enforce operator `--basic-auth` BEFORE `opts.pages` on BOTH single-repo and
+        // multi-repo modes so Web UI, REST API, and Git RPC are uniformly gated
+        // (`/healthz`, `/readyz`, `/metrics` were already served above).
+        let resp = if let Some(cfg) = &opts.basic_auth
+            && !cfg.check_authorization(req.authorization.as_deref())
+        {
+            HttpResponse {
+                status: 401,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: b"unauthorized\n".to_vec(),
+                www_authenticate: Some(cfg.challenge_header()),
+                extra_headers: Vec::new(),
+            }
+        } else if let Some(forbidden) = check_cross_origin_write(opts, &req) {
+            forbidden
+        } else if opts.multi_repo_root {
             match opts.pages.as_ref().and_then(|p| p(&req)) {
                 Some(r) => r,
                 None => HttpResponse {
@@ -835,10 +1002,17 @@ fn handle_connection_io<S: HttpStream>(
                 }
                 _ => None,
             };
-            let scheme = serve_http_scheme(opts);
+            let scheme = if req.is_https() || opts.tls.is_some() {
+                "https"
+            } else {
+                "http"
+            };
+            let is_dav_write = crate::dav::is_dav_method(&req.method)
+                && !req.method.eq_ignore_ascii_case("PROPFIND");
             let is_git_write = req.path.contains("/git-receive-pack")
                 || (req.path.contains("/info/refs") && req.query.contains("git-receive-pack"))
-                || (req.path.contains("/info/lfs/") && req.method == "PUT");
+                || (req.path.contains("/info/lfs/") && req.method.eq_ignore_ascii_case("PUT"))
+                || is_dav_write;
             let auth_denied = if page.is_none() && opts.basic_auth.is_none() {
                 crate::web_ui::check_git_http_auth(git_dir, &req, is_git_write).err()
             } else {
@@ -856,16 +1030,10 @@ fn handle_connection_io<S: HttpStream>(
                 Ok(r) => r,
                 Err(e) => {
                     // Fail closed with an HTTP error body (never silent empty close).
+                    // Never log raw request body bytes or hex dumps (`SEC-12`).
                     let msg = e.to_string();
-                    let hex: String = req
-                        .body
-                        .iter()
-                        .take(32)
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
                     eprintln!(
-                        "arks serve-http error path={path} query={query} body_len={} hex32=[{hex}] : {msg}",
+                        "arks serve-http error path={path} body_len={} : {msg}",
                         req.body.len()
                     );
                     HttpResponse {
@@ -915,6 +1083,7 @@ fn write_http_response_with_options<S: Write>(
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         409 => "Conflict",
+        412 => "Precondition Failed",
         413 => "Payload Too Large",
         422 => "Unprocessable Entity",
         423 => "Locked",
@@ -977,4 +1146,307 @@ fn write_http_response_with_options<S: Write>(
     }
     stream.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::basic_authorization_header;
+    use sha2::{Digest, Sha256};
+    use tempfile::TempDir;
+
+    fn raw_http_exchange(addr: SocketAddr, request: &str) -> String {
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        sock.write_all(request.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let _ = sock.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn seed_empty_bare(dir: &Path) {
+        std::fs::create_dir_all(dir.join("objects")).unwrap();
+        std::fs::create_dir_all(dir.join("refs/heads")).unwrap();
+        std::fs::write(dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+    }
+
+    #[test]
+    fn basic_auth_gates_pages_on_single_and_multi_repo_while_exempting_health_and_metrics() {
+        let dir = TempDir::new().unwrap();
+        seed_empty_bare(dir.path());
+        let auth_hdr = basic_authorization_header("alice", "s3cret");
+
+        for multi_repo_root in [false, true] {
+            let page_hits = Arc::new(AtomicUsize::new(0));
+            let hits_cb = Arc::clone(&page_hits);
+            let pages: PageHandler = Arc::new(move |req: &HttpRequest| {
+                hits_cb.fetch_add(1, Ordering::SeqCst);
+                Some(HttpResponse {
+                    status: 200,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    body: format!("page:{}\n", req.path).into_bytes(),
+                    www_authenticate: None,
+                    extra_headers: Vec::new(),
+                })
+            });
+            let opts = ServeHttpOptions {
+                basic_auth: Some(BasicAuthConfig::single("alice", "s3cret")),
+                pages: Some(pages),
+                multi_repo_root,
+                ..ServeHttpOptions::default()
+            };
+            let (addr, stop, handle) =
+                spawn_loopback_with_opts(dir.path().to_path_buf(), opts).unwrap();
+
+            // Unauthenticated Web UI and REST API routes MUST return 401 before invoking pages.
+            for path in ["/", "/api/v1/issues"] {
+                let req =
+                    format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                let resp = raw_http_exchange(addr, &req);
+                assert!(
+                    resp.starts_with("HTTP/1.1 401 Unauthorized"),
+                    "multi_repo={multi_repo_root} path={path} must require Basic Auth: {resp}"
+                );
+                assert!(resp.contains("WWW-Authenticate: Basic realm=\"arks\""));
+            }
+            assert_eq!(
+                page_hits.load(Ordering::SeqCst),
+                0,
+                "pages handler must never run before Basic Auth succeeds (multi_repo={multi_repo_root})"
+            );
+
+            // Health and metrics endpoints remain exempt.
+            for exempt in ["/healthz", "/readyz", "/metrics"] {
+                let req =
+                    format!("GET {exempt} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                let resp = raw_http_exchange(addr, &req);
+                assert!(
+                    resp.starts_with("HTTP/1.1 200 OK"),
+                    "exempt endpoint {exempt} must succeed without auth: {resp}"
+                );
+            }
+
+            // Authenticated request reaches pages cleanly.
+            let authed_req = format!(
+                "GET / HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n"
+            );
+            let authed_resp = raw_http_exchange(addr, &authed_req);
+            assert!(
+                authed_resp.starts_with("HTTP/1.1 200 OK") && authed_resp.contains("page:/"),
+                "authenticated request must reach pages: {authed_resp}"
+            );
+            assert_eq!(page_hits.load(Ordering::SeqCst), 1);
+
+            stop.store(true, Ordering::SeqCst);
+            handle.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn cross_origin_write_rejected_when_pages_enabled() {
+        let dir = TempDir::new().unwrap();
+        seed_empty_bare(dir.path());
+        let pages: PageHandler = Arc::new(|_req: &HttpRequest| None);
+        let opts = ServeHttpOptions {
+            pages: Some(pages.clone()),
+            ..ServeHttpOptions::default()
+        };
+
+        // Unit-level checks across all mutating Git / LFS / WebDAV verbs.
+        for (method, path) in [
+            ("POST", "/git-receive-pack"),
+            ("POST", "/demo.git/git-receive-pack"),
+            ("PUT", "/info/lfs/objects/deadbeef"),
+            ("PUT", "/refs/heads/main"),
+            ("MOVE", "/objects/ab/cdef"),
+            ("DELETE", "/refs/heads/topic"),
+            ("LOCK", "/refs/heads/main"),
+            ("UNLOCK", "/refs/heads/main"),
+        ] {
+            let mut cross = HttpRequest::new(method, path, "", Vec::new());
+            cross.host = Some("127.0.0.1:8080".into());
+            cross.origin = Some("https://evil.example".into());
+            let resp = check_cross_origin_write(&opts, &cross)
+                .expect("cross-origin mutating write must be rejected");
+            assert_eq!(resp.status, 403, "{method} {path} must return 403");
+            assert!(
+                String::from_utf8_lossy(&resp.body).contains("cross-origin write rejected"),
+                "{}",
+                String::from_utf8_lossy(&resp.body)
+            );
+
+            let mut same = cross.clone();
+            same.origin = Some("http://127.0.0.1:8080".into());
+            assert!(
+                check_cross_origin_write(&opts, &same).is_none(),
+                "same-origin {method} {path} must be allowed"
+            );
+
+            let mut no_origin = cross.clone();
+            no_origin.origin = None;
+            assert!(
+                check_cross_origin_write(&opts, &no_origin).is_none(),
+                "missing Origin without Sec-Fetch-Site on {method} {path} must be allowed"
+            );
+
+            let mut cross_fetch_site = no_origin.clone();
+            cross_fetch_site.sec_fetch_site = Some("cross-site".into());
+            let resp = check_cross_origin_write(&opts, &cross_fetch_site)
+                .expect("Sec-Fetch-Site: cross-site without Origin must be rejected");
+            assert_eq!(resp.status, 403, "{method} {path} must return 403");
+
+            let mut same_fetch_site = no_origin;
+            same_fetch_site.sec_fetch_site = Some("same-origin".into());
+            assert!(
+                check_cross_origin_write(&opts, &same_fetch_site).is_none(),
+                "Sec-Fetch-Site: same-origin without Origin on {method} {path} must be allowed"
+            );
+        }
+
+        // Live loopback enforcement when pages is enabled.
+        let (addr, stop, handle) =
+            spawn_loopback_with_opts(dir.path().to_path_buf(), opts).unwrap();
+        let req = format!(
+            "POST /git-receive-pack HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0000"
+        );
+        let resp = raw_http_exchange(addr, &req);
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden")
+                && resp.contains("cross-origin write rejected"),
+            "live loopback must reject cross-origin receive-pack with 403: {resp}"
+        );
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn webdav_writes_require_forge_auth_and_lfs_honors_forwarded_proto_https() {
+        let dir = TempDir::new().unwrap();
+        seed_empty_bare(dir.path());
+
+        let reader_pat = "arks_pat_reader_test_token";
+        let reader_hash = {
+            let digest = Sha256::digest(reader_pat.as_bytes());
+            let mut s = String::with_capacity(64);
+            for b in digest {
+                s.push_str(&format!("{b:02x}"));
+            }
+            s
+        };
+
+        let mut store = crate::web_ui::store::ForgeStore::load(dir.path());
+        store.users.push(crate::web_ui::store::UserAccount {
+            username: "reader1".into(),
+            password_hash: "x".into(),
+            role: "reader".into(),
+            ssh_keys: Vec::new(),
+            created_at: 1,
+            totp_secret_b32: None,
+            recovery_codes: Vec::new(),
+        });
+        store.pats.push(crate::web_ui::store::PatRecord {
+            id: 1,
+            username: "reader1".into(),
+            name: "read".into(),
+            token_hash: reader_hash,
+            prefix: "arks_pat_r".into(),
+            created_at: 1,
+        });
+        store.save(dir.path()).unwrap();
+
+        let (addr, stop, handle) =
+            spawn_loopback_with_opts(dir.path().to_path_buf(), ServeHttpOptions::default())
+                .unwrap();
+
+        // Unauthenticated mutating WebDAV verbs must receive 401 when ForgeStore has users.
+        for (method, path) in [
+            ("PUT", "/refs/heads/main"),
+            ("MKCOL", "/objects/ab"),
+            ("LOCK", "/refs/heads/main"),
+            ("DELETE", "/refs/heads/main"),
+        ] {
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let resp = raw_http_exchange(addr, &req);
+            assert!(
+                resp.starts_with("HTTP/1.1 401 Unauthorized"),
+                "unauthenticated WebDAV {method} {path} must return 401: {resp}"
+            );
+        }
+
+        // Reader PAT must receive 403 Forbidden on mutating WebDAV writes.
+        let reader_put = format!(
+            "PUT /refs/heads/main HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {reader_pat}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let reader_resp = raw_http_exchange(addr, &reader_put);
+        assert!(
+            reader_resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "reader role must be denied WebDAV PUT with 403: {reader_resp}"
+        );
+
+        // PROPFIND remains read-only discovery on public repos (207 Multi-Status).
+        let propfind = format!(
+            "PROPFIND / HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let prop_resp = raw_http_exchange(addr, &propfind);
+        assert!(
+            prop_resp.starts_with("HTTP/1.1 207 Multi-Status"),
+            "PROPFIND discovery on public repo must return 207: {prop_resp}"
+        );
+
+        // Reverse-proxy `X-Forwarded-Proto: https` must produce `https://` LFS batch hrefs.
+        let batch_body = format!(
+            r#"{{"operation":"upload","objects":[{{"oid":"{}","size":4}}]}}"#,
+            "a".repeat(64)
+        );
+        let lfs_req = format!(
+            "POST /info/lfs/objects/batch HTTP/1.1\r\nHost: proxy.example.invalid\r\nX-Forwarded-Proto: https\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            batch_body.len(),
+            batch_body
+        );
+        let lfs_resp = raw_http_exchange(addr, &lfs_req);
+        assert!(
+            lfs_resp.starts_with("HTTP/1.1 200 OK")
+                && lfs_resp.contains("https://proxy.example.invalid/info/lfs/objects/"),
+            "LFS batch must honor X-Forwarded-Proto: https: {lfs_resp}"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn slow_post_body_dribble_hits_cumulative_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = thread::spawn(move || {
+            let mut sock = TcpStream::connect(addr).unwrap();
+            for _ in 0..8 {
+                if sock.write_all(b"x").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(60));
+            }
+        });
+
+        let (mut srv, _) = listener.accept().unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 64];
+        let completed = read_http_body_with_deadline(
+            &mut srv,
+            &mut buf,
+            &mut tmp,
+            1024,
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert!(
+            !completed,
+            "Slow-POST dribble must time out against cumulative body deadline"
+        );
+        drop(srv);
+        client.join().unwrap();
+    }
 }

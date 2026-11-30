@@ -15,6 +15,7 @@ mod http;
 pub mod lfs;
 mod push_policy;
 mod receive;
+pub mod ref_gate;
 mod serve;
 mod ssh_openssh_chacha;
 mod ssh_serve;
@@ -57,7 +58,10 @@ pub use tls::load_server_config;
 /// Operator-supplied in-process TLS server config (B9); avoids naming `rustls` in CLI crates.
 pub type ProductTlsServerConfig = std::sync::Arc<rustls::ServerConfig>;
 pub use upload::{upload_advertisement, upload_pack_advertisement, upload_pack_result};
-pub use v2::{handle_v2_request, v2_capability_advertisement, v2_capability_lines};
+pub use v2::{
+    handle_v2_request, v2_capability_advertisement, v2_capability_advertisement_for,
+    v2_capability_lines, v2_capability_lines_for,
+};
 pub use web_ui::{
     WEB_UI_CSP, handle_web_ui, html_escape, init_bare_repo, multi_repo_page_handler,
     web_ui_page_handler, web_ui_page_handler_with_actions,

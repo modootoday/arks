@@ -3,9 +3,10 @@
 //! Primary: <https://git-scm.com/docs/gitprotocol-v2>
 //! Claimed commands only — never invent capabilities ([[sot:root/arks-server]]).
 
+use crate::advertise::is_internal_arks_ref;
 use crate::error::ServerError;
 use crate::walk::collect_closure;
-use arks_oid::Oid;
+use arks_oid::{Oid, OidKind};
 use arks_pack::EncodedPack;
 use arks_protocol::{
     Packet, decode_packet, decode_text_line, encode_packet, encode_text_line,
@@ -13,20 +14,40 @@ use arks_protocol::{
 };
 use arks_refs::RefTarget;
 use arks_repo::Repository;
-use arks_store::ObjectStore;
+use arks_store::{ObjectFormat, ObjectStore};
 
-/// Capability lines advertised for v2 (commands + agent).
-pub fn v2_capability_lines() -> Vec<String> {
+fn v2_capability_lines_for_format(format: ObjectFormat) -> Vec<String> {
     // gitprotocol-v2: command features as `fetch=<feature>…` (SP-separated values).
     // G3 / NET-006 server: advertise `bundle-uri` (command handled below).
+    // INT-S10: advertise the repository's actual object format (`sha1` or `sha256`).
     // Cite: https://git-scm.com/docs/gitprotocol-v2#_bundle_uri
+    let object_format = match format {
+        ObjectFormat::Sha1 => "object-format=sha1",
+        ObjectFormat::Sha256 => "object-format=sha256",
+    };
     vec![
         "ls-refs".into(),
         "fetch=ofs-delta".into(),
         "bundle-uri".into(),
-        "agent=arks/0.0.0".into(),
-        "object-format=sha1".into(),
+        "agent=arks/1.3.0".into(),
+        object_format.into(),
     ]
+}
+
+/// Capability lines advertised for Protocol v2 matching `repo.object_format()` (`INT-S10`).
+pub fn v2_capability_lines_for(repo: &Repository) -> Vec<String> {
+    v2_capability_lines_for_format(repo.object_format())
+}
+
+/// Capability lines advertised for v2 (default SHA-1 compatibility wrapper).
+pub fn v2_capability_lines() -> Vec<String> {
+    v2_capability_lines_for_format(ObjectFormat::Sha1)
+}
+
+/// Encode Protocol v2 capability advertisement for `repo` (SHA-1 or SHA-256).
+pub fn v2_capability_advertisement_for(repo: &Repository) -> Result<Vec<u8>, ServerError> {
+    encode_v2_capability_advertisement(&v2_capability_lines_for(repo))
+        .map_err(|e| ServerError::Protocol(e.to_string()))
 }
 
 pub fn v2_capability_advertisement() -> Result<Vec<u8>, ServerError> {
@@ -115,11 +136,12 @@ fn ls_refs(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> {
         .refs()
         .list_refs("refs/")
         .map_err(|e| ServerError::Msg(e.to_string()))?;
+    refs.retain(|(name, _)| !is_internal_arks_ref(name));
     refs.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut out = Vec::new();
     match repo.head_target() {
-        Ok(RefTarget::Symbolic(target)) => {
+        Ok(RefTarget::Symbolic(target)) if !is_internal_arks_ref(&target) => {
             if let Ok(oid) = repo.refs().resolve("HEAD") {
                 let mut line = format!("{} HEAD", oid.to_hex());
                 if want_symrefs {
@@ -130,6 +152,7 @@ fn ls_refs(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> {
                 );
             }
         }
+        Ok(RefTarget::Symbolic(_)) => {}
         Ok(RefTarget::Direct(oid)) => {
             out.extend(
                 encode_text_line(&format!("{} HEAD", oid.to_hex()))
@@ -189,12 +212,23 @@ fn bundle_uri_command(repo: &Repository) -> Result<Vec<u8>, ServerError> {
 }
 
 fn fetch_v2(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> {
+    let expected_kind = match repo.object_format() {
+        ObjectFormat::Sha1 => OidKind::Sha1,
+        ObjectFormat::Sha256 => OidKind::Sha256,
+    };
     let mut wants = Vec::new();
     let mut done = false;
     for a in args {
         if let Some(hex) = a.strip_prefix("want ") {
             let oid = Oid::from_hex(hex.trim())
                 .map_err(|e| ServerError::Protocol(format!("want oid: {e}")))?;
+            if oid.kind() != expected_kind {
+                return Err(ServerError::Protocol(format!(
+                    "want oid format mismatch: got {:?}, repository uses {:?}",
+                    oid.kind(),
+                    expected_kind
+                )));
+            }
             if !wants.contains(&oid) {
                 wants.push(oid);
             }
@@ -239,4 +273,104 @@ fn fetch_v2(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> 
     }
     out.extend(encode_packet(&Packet::Flush).map_err(|e| ServerError::Protocol(e.to_string()))?);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
+    use tempfile::TempDir;
+
+    fn seed_bare_with_format(format: ObjectFormat) -> (TempDir, Repository, Oid) {
+        let dir = TempDir::new().unwrap();
+        let git = dir.path().to_path_buf();
+        std::fs::create_dir_all(git.join("objects")).unwrap();
+        std::fs::create_dir_all(git.join("refs/heads")).unwrap();
+        std::fs::write(git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        if format == ObjectFormat::Sha256 {
+            std::fs::write(
+                git.join("config"),
+                "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n",
+            )
+            .unwrap();
+        }
+        let mut repo = Repository::open(&git).unwrap();
+        let blob = RawObject::new(ObjectKind::Blob, b"hello v2\n".to_vec());
+        let blob_oid = repo.store_mut().put(format, &blob).unwrap();
+        let tree = Tree::new(vec![TreeEntry {
+            mode: TreeMode::File,
+            name: "hello.txt".into(),
+            oid: blob_oid,
+        }])
+        .unwrap();
+        let tree_oid = repo
+            .store_mut()
+            .put(
+                format,
+                &RawObject::new(ObjectKind::Tree, tree.encode().unwrap()),
+            )
+            .unwrap();
+        let sig = Signature {
+            name: "arks".into(),
+            email: "arks@example.com".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        };
+        let commit = Commit {
+            tree: tree_oid,
+            parents: Vec::new(),
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: "init\n".into(),
+        };
+        let commit_oid = repo
+            .store_mut()
+            .put(
+                format,
+                &RawObject::new(ObjectKind::Commit, commit.encode().unwrap()),
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &commit_oid, None)
+            .unwrap();
+        (dir, repo, commit_oid)
+    }
+
+    #[test]
+    fn v2_ls_refs_filters_internal_arks_refs() {
+        let (_dir, mut repo, oid) = seed_bare_with_format(ObjectFormat::Sha1);
+        repo.refs_mut()
+            .update("refs/arks/internal/pin1", &oid, None)
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/ARKS/internal/pin2", &oid, None)
+            .unwrap();
+
+        let mut req = encode_text_line("command=ls-refs").unwrap();
+        req.extend(encode_packet(&Packet::Delim).unwrap());
+        req.extend(encode_text_line("symrefs").unwrap());
+        req.extend(encode_packet(&Packet::Flush).unwrap());
+
+        let resp =
+            String::from_utf8_lossy(&handle_v2_request(&repo, &req, true).unwrap()).into_owned();
+        assert!(resp.contains("refs/heads/main"), "{resp}");
+        assert!(!resp.to_ascii_lowercase().contains("refs/arks"), "{resp}");
+    }
+
+    #[test]
+    fn v2_capability_advertisement_reflects_sha256_and_fetches_sha256_pack() {
+        let (_dir, repo, oid) = seed_bare_with_format(ObjectFormat::Sha256);
+        let caps = v2_capability_lines_for(&repo);
+        assert!(caps.iter().any(|c| c == "object-format=sha256"), "{caps:?}");
+        assert!(!caps.iter().any(|c| c == "object-format=sha1"), "{caps:?}");
+
+        let mut req = encode_text_line("command=fetch").unwrap();
+        req.extend(encode_packet(&Packet::Delim).unwrap());
+        req.extend(encode_text_line(&format!("want {}", oid.to_hex())).unwrap());
+        req.extend(encode_text_line("done").unwrap());
+        req.extend(encode_packet(&Packet::Flush).unwrap());
+        let resp = handle_v2_request(&repo, &req, true).unwrap();
+        assert!(String::from_utf8_lossy(&resp).contains("packfile"));
+    }
 }

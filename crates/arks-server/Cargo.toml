@@ -19,6 +19,7 @@ arks-oid = { workspace = true }
 arks-object = { workspace = true }
 arks-store = { workspace = true }
 arks-refs = { workspace = true }
+arks-index = { workspace = true }
 arks-repo = { workspace = true }
 flate2 = { workspace = true }
 sha2 = { workspace = true }

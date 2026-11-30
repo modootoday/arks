@@ -26,10 +26,17 @@ pub(crate) mod store;
 
 pub(crate) use actions::trigger_event_workflows;
 pub(crate) use auth_api::check_git_http_auth;
+pub use forge_extras::{
+    LoopbackWebhookGuard, allow_loopback_webhooks_for_repo, is_ssrf_blocked_url,
+};
 pub(crate) use forge_extras::{
     dispatch_webhook_event, is_branch_delete_protected, is_force_push_blocked,
 };
-pub use multi_repo::{init_bare_repo, multi_repo_page_handler};
+pub(crate) use multi_repo::sync_global_auth_into_repo;
+pub use multi_repo::{
+    init_bare_repo, multi_repo_page_handler, multi_repo_page_handler_full,
+    multi_repo_page_handler_opts,
+};
 
 use crate::http::{HttpRequest, HttpResponse};
 use crate::serve::PageHandler;
@@ -78,6 +85,10 @@ pub(crate) struct RepoContext {
 
 impl RepoContext {
     fn from_repo(repo: &Repository, host: Option<&str>) -> Self {
+        Self::from_repo_with_scheme(repo, host, false)
+    }
+
+    fn from_repo_with_scheme(repo: &Repository, host: Option<&str>, is_https: bool) -> Self {
         let common = repo.common_dir();
         let name = common
             .file_name()
@@ -113,7 +124,8 @@ impl RepoContext {
                 tags.push((t.to_string(), oid));
             }
         }
-        let clone_url = format!("http://{}/", host.unwrap_or("127.0.0.1:8080"));
+        let scheme = if is_https { "https" } else { "http" };
+        let clone_url = format!("{scheme}://{}/", host.unwrap_or("127.0.0.1:8080"));
         let has_lfs = common.join("lfs").join("objects").is_dir();
 
         Self {
@@ -383,32 +395,74 @@ pub(crate) fn decorate_html_for_session(
         );
         html = html.replacen(sign_in_btn, &signed_in, 1);
     }
-    // Inject hidden `_csrf` field into every POST `<form ...>` tag.
-    let csrf_input = format!(
+    if let Some(head_end) = html.find("</head>") {
+        let meta = format!(
+            "<meta name=\"arks-csrf\" content=\"{}\">",
+            html_escape(csrf_token)
+        );
+        let mut with_meta = String::with_capacity(html.len() + meta.len());
+        with_meta.push_str(&html[..head_end]);
+        with_meta.push_str(&meta);
+        with_meta.push_str(&html[head_end..]);
+        html = with_meta;
+    }
+    let out = inject_csrf_into_post_forms(&html, csrf_token);
+    resp.body = out.into_bytes();
+    resp
+}
+
+pub(crate) fn inject_csrf_into_post_forms(html: &str, csrf_token: &str) -> String {
+    let hidden = format!(
         "<input type=\"hidden\" name=\"_csrf\" value=\"{}\" />",
         html_escape(csrf_token)
     );
+    let bytes = html.as_bytes();
+    let lower = html.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
     let mut out = String::with_capacity(html.len() + 256);
-    let mut rest = html.as_str();
-    while let Some(pos) = rest.find("<form") {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos..];
-        if let Some(gt) = after.find('>') {
-            let tag = &after[..=gt];
-            out.push_str(tag);
-            let lower_tag = tag.to_ascii_lowercase();
-            if lower_tag.contains("method=\"post\"") {
-                out.push_str(&csrf_input);
-            }
-            rest = &after[gt + 1..];
-        } else {
-            out.push_str(after);
-            rest = "";
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        let Some(rel_start) = lower[cursor..].find("<form") else {
+            out.push_str(&html[cursor..]);
+            break;
+        };
+        let form_start = cursor + rel_start;
+        let after_tag_name = form_start + 5;
+        let valid_form_tag = lower_bytes
+            .get(after_tag_name)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>');
+        if !valid_form_tag {
+            out.push_str(&html[cursor..after_tag_name]);
+            cursor = after_tag_name;
+            continue;
         }
+        let Some(rel_gt) = html[form_start..].find('>') else {
+            out.push_str(&html[cursor..]);
+            break;
+        };
+        let tag_end = form_start + rel_gt + 1;
+        out.push_str(&html[cursor..tag_end]);
+
+        let tag_lower = &lower[form_start..tag_end];
+        let is_post = tag_lower.contains("method=\"post\"")
+            || tag_lower.contains("method='post'")
+            || tag_lower.contains("method=post ")
+            || tag_lower.contains("method=post>");
+
+        if is_post {
+            let form_close = lower[tag_end..]
+                .find("</form>")
+                .map(|r| tag_end + r)
+                .unwrap_or(html.len());
+            let body_lower = &lower[tag_end..form_close];
+            if !body_lower.contains("name=\"_csrf\"") && !body_lower.contains("name='_csrf'") {
+                out.push_str(&hidden);
+            }
+        }
+        cursor = tag_end;
     }
-    out.push_str(rest);
-    resp.body = out.into_bytes();
-    resp
+    out
 }
 
 fn handle_web_ui_inner(
@@ -477,7 +531,7 @@ fn handle_web_ui_inner(
     let Ok(mut repo) = Repository::open(git_dir) else {
         return Some(render_partial(500, "Repository unavailable\n"));
     };
-    let ctx = RepoContext::from_repo(&repo, req.host.as_deref());
+    let ctx = RepoContext::from_repo_with_scheme(&repo, req.host.as_deref(), req.is_https());
     let query = req.query.as_str();
 
     // Unified JSON REST API (`/api/v1/*`) sharing the single atomic ForgeStore.
@@ -524,6 +578,15 @@ fn handle_web_ui_inner(
 
         if path == "/settings/keys" {
             return Some(auth_api::handle_add_ssh_key(&repo, &ctx, req));
+        }
+        if let Some(rest) = path.strip_prefix("/settings/keys/") {
+            if let Some(user_and_idx) = rest.strip_suffix("/delete") {
+                if let Some((user, idx_str)) = user_and_idx.rsplit_once('/') {
+                    return Some(auth_api::handle_delete_ssh_key(
+                        &repo, &ctx, req, user, idx_str,
+                    ));
+                }
+            }
         }
         if path == "/settings/tokens" {
             return Some(auth_api::handle_create_token(&repo, &ctx, req));
@@ -642,7 +705,12 @@ fn handle_web_ui_inner(
                 return Some(forge::handle_pr_merge(&mut repo, &ctx, branch, req));
             }
             if let Some(branch) = rest.strip_suffix("/delete-branch") {
-                return Some(forge::handle_pr_delete_branch(&mut repo, &ctx, branch));
+                return Some(forge::handle_pr_delete_branch_with_req(
+                    &mut repo,
+                    &ctx,
+                    branch,
+                    Some(req),
+                ));
             }
         }
         if path == "/actions/run" {
@@ -713,11 +781,11 @@ fn handle_web_ui_inner(
             }
         }
         if let Some(rest) = path.strip_prefix("/edit/") {
-            let (rev, subpath) = split_rev_and_path(rest);
+            let (rev, subpath) = split_rev_and_path(&repo, rest);
             return Some(editor::handle_save_file(&mut repo, &ctx, rev, subpath, req));
         }
         if let Some(rest) = path.strip_prefix("/delete/") {
-            let (rev, subpath) = split_rev_and_path(rest);
+            let (rev, subpath) = split_rev_and_path(&repo, rest);
             return Some(editor::handle_delete_file(
                 &mut repo, &ctx, rev, subpath, req,
             ));
@@ -910,7 +978,7 @@ fn handle_web_ui_inner(
         return Some(editor::render_notifications(&repo, &ctx, query));
     }
     if let Some(rest) = path.strip_prefix("/edit/") {
-        let (rev, subpath) = split_rev_and_path(rest);
+        let (rev, subpath) = split_rev_and_path(&repo, rest);
         return Some(editor::render_edit_file(&repo, &ctx, rev, subpath));
     }
     if let Some(rev) = path.strip_prefix("/new/") {
@@ -945,19 +1013,19 @@ fn handle_web_ui_inner(
         return Some(diff::render_compare(&repo, &ctx, spec));
     }
     if let Some(rest) = path.strip_prefix("/tree/") {
-        let (rev, subpath) = split_rev_and_path(rest);
+        let (rev, subpath) = split_rev_and_path(&repo, rest);
         return Some(code::render_tree(&repo, &ctx, rev, subpath));
     }
     if let Some(rest) = path.strip_prefix("/blob/") {
-        let (rev, subpath) = split_rev_and_path(rest);
+        let (rev, subpath) = split_rev_and_path(&repo, rest);
         return Some(code::render_blob(&repo, &ctx, rev, subpath));
     }
     if let Some(rest) = path.strip_prefix("/blame/") {
-        let (rev, subpath) = split_rev_and_path(rest);
+        let (rev, subpath) = split_rev_and_path(&repo, rest);
         return Some(code::render_blame(&repo, &ctx, rev, subpath));
     }
     if let Some(rest) = path.strip_prefix("/raw/") {
-        let (rev, subpath) = split_rev_and_path(rest);
+        let (rev, subpath) = split_rev_and_path(&repo, rest);
         return Some(code::render_raw(&repo, rev, subpath));
     }
     if path == "/issues" {
@@ -1020,7 +1088,29 @@ fn handle_web_ui_inner(
     ))
 }
 
-fn split_rev_and_path(rest: &str) -> (&str, &str) {
+fn is_safe_rev_candidate(cand: &str) -> bool {
+    !cand.is_empty()
+        && !cand.starts_with('/')
+        && !cand.ends_with('/')
+        && !cand.contains("..")
+        && !cand.contains('\\')
+}
+
+/// Split `<rev>/<subpath>` by resolving the longest matching branch/tag/OID prefix
+/// so slash-containing branches (`feature/foo/src/lib.rs`, `arks/stack/abcd1234/README.md`)
+/// resolve cleanly across `/tree/`, `/blob/`, `/blame/`, `/raw/`, `/edit/`, `/delete/`.
+fn split_rev_and_path<'a>(repo: &Repository, rest: &'a str) -> (&'a str, &'a str) {
+    if is_safe_rev_candidate(rest) && resolve_rev_oid(repo, rest).is_some() {
+        return (rest, "");
+    }
+    for (idx, b) in rest.bytes().enumerate().rev() {
+        if b == b'/' {
+            let cand = &rest[..idx];
+            if is_safe_rev_candidate(cand) && resolve_rev_oid(repo, cand).is_some() {
+                return (cand, &rest[idx + 1..]);
+            }
+        }
+    }
     match rest.split_once('/') {
         Some((r, p)) => (r, p),
         None => (rest, ""),
@@ -1142,4 +1232,86 @@ pub(crate) fn format_timestamp(ts: i64) -> String {
         "upcoming".into()
     };
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02} UTC ({rel})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arks_object::{RawObject, Signature, Tree, TreeEntry, TreeMode};
+    use arks_store::ObjectStore as _;
+
+    #[test]
+    fn split_rev_and_path_resolves_longest_matching_slash_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = init_bare_repo(dir.path(), "demo", "Demo").unwrap();
+        let mut repo = Repository::open(&bare).unwrap();
+        let fmt = repo.object_format();
+        let blob = repo
+            .store_mut()
+            .put(
+                fmt,
+                &RawObject::new(ObjectKind::Blob, b"fn main() {}\n".to_vec()),
+            )
+            .unwrap();
+        let tree = Tree::new(vec![TreeEntry {
+            mode: TreeMode::File,
+            name: "README.md".into(),
+            oid: blob,
+        }])
+        .unwrap();
+        let tree_oid = repo
+            .store_mut()
+            .put(
+                fmt,
+                &RawObject::new(ObjectKind::Tree, tree.encode().unwrap()),
+            )
+            .unwrap();
+        let sig = Signature {
+            name: "dev".into(),
+            email: "dev@example.invalid".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        };
+        let commit = Commit {
+            tree: tree_oid,
+            parents: Vec::new(),
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: "init\n".into(),
+        };
+        let oid = repo
+            .store_mut()
+            .put(
+                fmt,
+                &RawObject::new(ObjectKind::Commit, commit.encode().unwrap()),
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &oid, None)
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/feature/foo", &oid, None)
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/arks/stack/abcd1234", &oid, None)
+            .unwrap();
+
+        assert_eq!(
+            split_rev_and_path(&repo, "feature/foo/src/lib.rs"),
+            ("feature/foo", "src/lib.rs")
+        );
+        assert_eq!(
+            split_rev_and_path(&repo, "arks/stack/abcd1234/README.md"),
+            ("arks/stack/abcd1234", "README.md")
+        );
+        assert_eq!(
+            split_rev_and_path(&repo, "feature/foo"),
+            ("feature/foo", "")
+        );
+        assert_eq!(
+            split_rev_and_path(&repo, "main/src/lib.rs"),
+            ("main", "src/lib.rs")
+        );
+    }
 }
