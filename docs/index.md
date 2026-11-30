@@ -40,7 +40,7 @@ arks kinetic enable && arks sl
 ## Why try arks
 
 - **Arks Core — 185/185 CLI Verified & monorepo scale** — Everyday Git porcelain, Reftable v1/v2, native Git LFS, `replay`, `maintenance`, `subtree`, 1:1 stock-Git exhaustive oracle, and **22/24** 10k-monorepo & deep-history workloads at **`0.697×`** geomean vs Git 2.43.0 with zero `git`/`gh` subprocesses. `status:available`
-- **Arks Kinetic — opt-in dual-plane `.git`, zero pollution** — Stable 128-bit `ChangeUid`s, non-blocking algebraic conflicts isolated under `.git/arks/v2/` (`git fsck --full --strict` clean across 1,000 interleaved ops), lock-free 64-process `K-Journal` undo, Guarded Auto-Snapshot, `arks absorb`, and Revsets. `status:available`
+- **Arks Kinetic — opt-in dual-plane `.git`, zero pollution** — Stable 128-bit `ChangeUid`s, non-blocking algebraic conflicts isolated under `.git/arks/kinetic/` (`git fsck --full --strict` clean across 1,000 interleaved ops), lock-free 64-process `K-Journal` undo, portable `refs/notes/arks/meta` history, Guarded Auto-Snapshot, `arks absorb`, and Revsets. `status:available`
 - **Built for 100-agent concurrency & autonomous swarms** — Scoped leases, shared-index N-way, **100/100** concurrent in-memory/CoW workspaces (`arks ws`) on 50k files, **32/32** first-attempt server-side `push --onto` (`0` rejects), and **24/24** attested swarm fan-in (`arks sandbox` + Headless Cloud Commit API). `status:available`
 - **Arks Serve, Arks Hub & Zero-Node `arks ui`** — Single-binary `arks serve --root` ships Smart HTTP (Keep-Alive), in-process SSH & TLS, 171/171 verified Arks Hub forge commands, embedded strict-CSP `/graph`·`/stacks`·`/agents/topology` views, RBAC/2FA/audit logs, and **`0/140`** OSV CVEs. `status:available`
 

@@ -9,6 +9,7 @@ sections:
   - kflow
   - safety
   - revsets
+  - portable-history
   - verification
   - benchmarks
   - {c: cta, name: next}
@@ -23,7 +24,7 @@ sections:
 
 ## At a glance
 
-- **Zero `.git` pollution** — Conflicted revisions stay valid Git trees while conflict manifests live under `.git/arks/v2/`. Stock `git`, IDEs, and GitHub or GitLab always see a pure Git repo. `status:available`
+- **Zero `.git` pollution** — Conflicted revisions stay valid Git trees while conflict manifests live under `.git/arks/kinetic/`. Stock `git`, IDEs, and GitHub or GitLab always see a pure Git repo. `status:available`
 - **Non-blocking stacks & instant undo** — Stable 128-bit `ChangeUid` IDs (`k-...`) survive `amend`, `absorb`, `split`, `fold`, and restacks. Every write logs into a lock-free operation journal (`K-Journal`) with `arks undo --preview` and `--at-op <id>`. `status:available`
 - **Agent-native scale & Zero-Node UI** — Spawn 100 in-memory or CoW workspaces (`arks workspace`), land 32 concurrent agents with `arks push --onto main` (`0` rejects), inspect stacks in `arks ui`, and combine 24-agent attested swarms (`arks sandbox` + `arks swarm integrate`). `status:available`
 
@@ -57,9 +58,9 @@ arks undo                              # Atomically roll back the previous opera
 | Plane | On-disk path | Responsibility | Interop guarantee |
 |-------|--------------|----------------|-------------------|
 | **Standard Git plane** | `.git/objects/`, `.git/refs/`, `.git/HEAD`, `.git/index` | Pure commits, trees, blobs, packs, and refs | 100% readable/writable by stock `git`, IDEs, and remotes (`git fsck --full --strict` clean) |
-| **Kinetic sidecar plane** | `.git/arks/v2/` (`kmeta`, `conflicts`, `journal`, `attestations`) | `ChangeUid` lineage, conflict manifests, lock-free operation journal, SHA-256 attestations | Content-addressed atomic files ignored by stock Git; zero `.jjconflict-*` tree leaks |
+| **Kinetic sidecar plane** | `.git/arks/kinetic/` (`meta`, `conflicts`, `journal`, `attestations`) | `ChangeUid` lineage, conflict manifests, lock-free operation journal, SHA-256 attestations | Content-addressed atomic files ignored by stock Git; zero `.jjconflict-*` tree leaks |
 
-- **Portable identity across hosts:** Optional Git commit trailers (`Arks-Change-Id: <crockford-base32>`) preserve change identity when pushing to GitHub, GitLab, or any plain Git server.
+- **Portable identity across hosts:** Standard Git notes (`refs/notes/arks/meta`) and optional commit trailers (`Arks-Change-Id: <crockford-base32>`) preserve change identity across GitHub, GitLab, and plain Git servers without mutating commit hashes.
 - **External `git` reconciliation:** If an IDE, hook, or teammate runs stock `git commit` or `git rebase`, Arks Kinetic imports those external changes cleanly on the next command.
 
 ## Everyday `K-Flow` commands (Two-Tier Hybrid CLI)
@@ -76,6 +77,7 @@ Every **Arks Kinetic** command works both under **`arks kinetic <subcmd>`** (`ar
 | Resolve divergent changes | `arks kinetic converge [<change-uid>]` | Merges divergent rewrites sharing one `ChangeUid` (alias `arks converge`) |
 | Inspect non-blocking conflicts | `arks conflict list [--json]`, `arks conflict inspect [<rev>] [--json]` | Read-only safe on classic repos; edit files and run `arks amend` to propagate |
 | Full undo & time-travel | `arks undo [--preview\|-i]`, `arks redo`, `arks op log\|restore\|revert` | Full `--json`; query past states via `--at-op <id>`; compact with `gc-journal` |
+| Portable history notes | `arks history status\|export\|import\|sync [<remote>] [--json]` | Mirrors & recovers `ChangeUid`, lineage, provenance & attestations via `refs/notes/arks/meta` |
 | Parallel workspaces & swarms | `arks workspace` (alias `ws`), `arks sandbox`, `arks swarm integrate` | Isolated Tier 1A/1B workspaces, attested sandboxes, and atomic fan-in |
 
 ## Guarded auto-snapshot safety gates
@@ -86,7 +88,7 @@ Working-copy snapshotting in **Arks Kinetic** checks three built-in guards befor
 2. **Secret quarantine:** High-entropy secrets (cloud keys, API tokens, private key headers) are blocked before entering `.git/objects/`.
 3. **`.git/HEAD` stabilization:** External tools (`cargo`, `rustc`, IDE Git plugins, `git status`) always see a valid `.git/HEAD` and index — never a broken state mid-edit.
 
-Read-only queries (`arks sl`, `arks revset`, `arks conflict list|inspect`, `arks op log`, `arks doctor`) never mutate a classic repo or create `.git/arks/v2/` before you opt in.
+Read-only queries (`arks sl`, `arks revset`, `arks conflict list|inspect`, `arks op log`, `arks doctor`) never mutate a classic repo or create `.git/arks/kinetic/` before you opt in.
 
 ## Revset queries & unified leases (`arks lease`)
 
@@ -107,6 +109,39 @@ arks lease list --json
 arks lease check --holder agent-01 --path crates/arks-core --json
 arks lease release --holder agent-01 --path crates/arks-core --json
 ```
+
+## Portable history (`refs/notes/arks/meta`) & `arks.*` config
+
+When working with teammates on stock `git`, GitHub, GitLab, or regulated repositories with strict `commit-msg` hooks, **Arks Kinetic** preserves commit identity, evolution predecessors, provenance, and attestation summaries without altering commit hashes or requiring teammates to install `arks` *(implemented and host-tested on `v2.0`; Docker clean-room `G50–G54` receipt pending)*:
+
+```bash
+# Inspect portable notes wiring and local envelope coverage:
+arks history status --json
+
+# Mirror local .git/arks/kinetic/meta/ + attestations into standard git-notes(1):
+arks history export
+
+# Recover Kinetic lineage on a fresh plain git clone (opt-in remote sync):
+arks history sync origin --enable-auto
+
+# Stock git users can inspect the same notes natively without arks:
+git log --notes=arks/meta -n 5
+```
+
+- **Stock `git` rewrite survival:** `arks kinetic enable` sets standard Git keys `notes.rewriteRef = refs/notes/arks/*`, `notes.rewrite.amend = true`, and `notes.rewrite.rebase = true`, so plain `git commit --amend` and `git rebase` automatically copy metadata notes to rewritten commits.
+- **GitHub / GitLab Squash & Merge survival:** `arks stack submit` embeds `<!-- arks:meta ... -->` in PR descriptions so `arks stack sync` recovers lineage even after a web Squash & Merge rewrites commit OIDs.
+
+All settings live in standard Git config files (`.git/config`, `config.worktree`, `~/.gitconfig`) so `git config` and `arks config` interoperate 1:1:
+
+| Config key (`git config` / `arks config`) | Default | Behavior |
+|---|---|---|
+| `arks.history.notes` | `auto` | Mirror envelopes & attestations to `refs/notes/arks/meta` (`auto` \| `always` \| `off`) |
+| `arks.history.sync` | `manual` | Remote `refs/notes/arks/*` sync policy (`manual` \| `push` \| `both` \| `off`) |
+| `arks.history.trailer` | `auto` | Emit `Arks-Change-Id:` commit trailer (`auto` \| `always` \| `never` for strict hook repos) |
+| `arks.history.githubPrMeta` | `auto` | Embed `<!-- arks:meta ... -->` in GitHub/GitLab PR bodies (`auto` \| `off`) |
+| `arks.hooks` | `auto` | Honor Git hooks at commit/push boundaries (`auto` \| `enforce` \| `off`) |
+| `arks.snapshot.max-file-bytes` / `secret-guard` | `10485760` / `block` | Guarded auto-snapshot size fence & secret quarantine (`block` \| `warn`) |
+| `arks.journal.retain` / `arks.fabric.enabled` | `30d` / `false` | Journal GC retention window & opt-in Commit Fabric mirroring |
 
 ## Clean-room verification summary
 

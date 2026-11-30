@@ -31,7 +31,7 @@ arks aims for Git-compatible CLI use with the same `.git` on disk, aimed at mult
 ## Storage
 
 - In both Arks Core and Arks Kinetic, the **Git object store is standard filesystem `.git`** (`git fsck --full --strict` pure).
-- Arks Kinetic isolates all sidecar metadata (`ChangeUid`, algebraic conflict manifests, `K-Journal`, attestations) under `.git/arks/v2/` and never writes `.jjconflict-*` entries into Git trees.
+- Arks Kinetic isolates all sidecar metadata (`ChangeUid`, algebraic conflict manifests, `K-Journal`, attestations) under `.git/arks/kinetic/` and never writes `.jjconflict-*` entries into Git trees.
 - arks never silently replaces Git objects with a proprietary object store.
 - **Optional `arks-vfs` (`--features vfs`):** Container clean-room runners lack `/dev/fuse` (`dev_fuse_kernel_mount_available: false`); `VirtualTreeFs` projection, FUSE v7 wire framing, and CoW/reflink helpers are clean-room verified, while live OS kernel VFS mounts stay host-gated and excluded from default static musl binaries.
 

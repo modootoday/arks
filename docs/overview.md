@@ -30,7 +30,7 @@ Developer / Agent Swarms
   ├─────────────────────────────────────────┤
   │ Arks Core   (git drop-in + leases)      │───┐
   │ Arks Kinetic (sl/undo/ws/sandbox/ui)    │───┼──▶ Standard .git on disk
-  │ Arks Hub    (gh-parity forge client)    │   │    (+ .git/arks/v2/ sidecar)
+  │ Arks Hub    (gh-parity forge client)    │   │    (+ .git/arks/kinetic/ sidecar)
   │ Arks Serve  (HTTP/SSH/TLS/Forge/UI)     │   │            ▲
   │ Arks Daemon (git:// daemon parity)      │───┘            │ 100% git fsck pure
   └─────────────────────────────────────────┘                ▼
@@ -53,7 +53,7 @@ In multi-agent orchestration, **tens to hundreds of concurrent sessions** share 
 
 **arks** addresses that revision layer with **one native binary** spanning five clear capabilities:
 - **Arks Core (default):** A native Rust Git engine inside a standards-first envelope with scoped leases, ref-sharding, shared-index N-way coordination, and a **symmetric CLI** adoptable via shell alias (`alias git=arks`) or PATH shim.
-- **Arks Kinetic (opt-in):** Dual-plane `.git/arks/v2/` sidecar storage adding stable `ChangeUid`s, non-blocking algebraic conflicts, lock-free `K-Journal` undo, 100-agent in-memory/CoW workspaces (`arks ws`), atomic server-side `push --onto`, embedded Zero-Node `arks ui`, and attested swarm primitives (`arks sandbox` + `arks swarm integrate`). See [Arks Kinetic](../kinetic/).
+- **Arks Kinetic (opt-in):** Dual-plane `.git/arks/kinetic/` sidecar storage adding stable `ChangeUid`s, non-blocking algebraic conflicts, lock-free `K-Journal` undo, portable `refs/notes/arks/meta` history (`arks history`), 100-agent in-memory/CoW workspaces (`arks ws`), atomic server-side `push --onto`, embedded Zero-Node `arks ui`, and attested swarm primitives (`arks sandbox` + `arks swarm integrate`). See [Arks Kinetic](../kinetic/).
 - **Arks Hub, Arks Serve & Arks Daemon:** Flat `gh`-parity forge client commands (`arks pr`, `arks issue`, `arks auth`), a single-binary self-hosted forge (`arks serve`), and native `git://` daemon parity (`arks daemon`).
 
 ## What it is (and is not)

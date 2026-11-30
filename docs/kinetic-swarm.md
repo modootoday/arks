@@ -23,7 +23,7 @@ Arks Kinetic gives multi-agent coding swarms safe, auditable Git primitives (`K-
 `arks` is **not** an LLM orchestrator or prompt framework. It gives any runner four atomic primitives on standard `.git` — available flat (`arks sandbox`, `arks swarm`, `arks workspace`, `arks lease`) or under `arks kinetic <cmd>`, with `arks help --json` for machine discovery:
 
 1. **Ephemeral sandboxes (`arks sandbox`)** — Fork isolated test sandboxes in milliseconds (`--in-memory` or `--cow`). Run checks independently and promote only verified winners.
-2. **SHA-256 verification attestations** — Link each test run (`exit_code`, `stdout_digest`, `tree_oid`, `change_uid`, `policy_id`) to its commit under `.git/arks/v2/attestations/`.
+2. **SHA-256 verification attestations** — Link each test run (`exit_code`, `stdout_digest`, `tree_oid`, `change_uid`, `policy_id`) to its commit under `.git/arks/kinetic/attestations/` (and mirror summaries to `refs/notes/arks/meta` when `arks.history.notes` is enabled).
 3. **Atomic swarm fan-in (`arks swarm integrate`)** — Combine parallel agent commits onto a target branch using non-blocking merges. True overlaps become conflict tickets, and `arks undo` rolls back the full wave in one command.
 4. **Zero-checkout Headless Commit API & unified leases (`arks lease`)** — Cloud agents read trees, check merges, coordinate path leases (`arks lease acquire|check|release --json`), attach proofs, and commit over HTTPS with **no local clone**.
 

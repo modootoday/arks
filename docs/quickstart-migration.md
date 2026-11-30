@@ -60,4 +60,6 @@ arks serve --root /srv/git-repos --listen 127.0.0.1:8080
 - First user to visit `/register` receives the `admin` role and enables RBAC (`admin` / `maintainer` / `reader`) across Web UI and `/api/v1/*`.
 - Add `--no-ssh --no-forge` only when you want bare Smart HTTP Git transport without SSH or the embedded forge.
 - Authorize CLI clients against your own self-hosted server via RFC 8628 OAuth Device Flow (`/login/device/code` and `/login/device`).
-- Enable opt-in local `.arks/workflows/*.yml` execution with `--allow-local-actions`.
+- Enable opt-in local `.arks/workflows/*.yml` (or `.github/workflows/*.yml`) execution with `--allow-local-actions`.
+- **`.arks/` ↔ `.github/` zero-config compatibility:** `arks serve` and `arks` resolve `.arks/<path>` → `.github/<path>` → repository root automatically for workflows, actions, issue/PR templates, `CODEOWNERS`, and community health files.
+- **Upgrading from `v1.x` (`v1.3.0`):** All repository internal state now lives under `.git/arks/` (`forge/`, `leases/`, `kinetic/`, `locks/`, `state/`), while existing `v1.x` GA paths (`arks-forge/`, `arks-leases/`, `arks-dav-locks/`, `leases.json`, `arks-bundle-uris`, `.arks-global-auth/`) remain transparently readable with zero manual migration.

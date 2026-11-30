@@ -76,7 +76,7 @@
 
   <rect x="434" y="400" width="402" height="52" class="store"/>
   <text x="448" y="420" class="ring-label">DUAL-PLANE INTERCHANGE BOUNDARY</text>
-  <text x="448" y="439" class="crate-sm">Standard .git (100% git fsck pure) + .git/arks/v2/ sidecar</text>
+  <text x="448" y="439" class="crate-sm">Standard .git (100% git fsck pure) + .git/arks/kinetic/ sidecar</text>
 
   <text x="24" y="484" class="muted">Note: CELIR is withdrawn and excluded from Cargo.toml. Non-default arks-hostfs stays trimmed. Purple boxes denote opt-in Arks Kinetic crates.</text>
 </svg>

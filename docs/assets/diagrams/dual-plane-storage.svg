@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 360" role="img" aria-labelledby="dp-title dp-desc">
   <title id="dp-title">Arks Kinetic Dual-Plane .git Storage Architecture</title>
-  <desc id="dp-desc">Comparison of the Standard Git Plane (.git/objects, refs, HEAD, index) and the isolated Kinetic Sidecar Plane (.git/arks/v2/) guaranteeing stock git fsck purity with zero conflict-tree pollution.</desc>
+  <desc id="dp-desc">Comparison of the Standard Git Plane (.git/objects, refs, HEAD, index) and the isolated Kinetic Sidecar Plane (.git/arks/kinetic/) guaranteeing stock git fsck purity with zero conflict-tree pollution.</desc>
   <style>
     :root {
       --bg: #ffffff; --panel: #f6f8fa; --stroke: #d0d7de; --text: #1f2328; --muted: #59636e;
@@ -29,7 +29,7 @@
   </style>
   <rect width="860" height="360" fill="var(--bg)" rx="10"/>
   <text x="24" y="34" class="title">Dual-Plane .git Architecture — Zero Tree Pollution</text>
-  <text x="24" y="54" class="muted">Kinetic metadata stays strictly isolated under .git/arks/v2/ so stock git, IDEs, and GitHub/GitLab always see pure Git</text>
+  <text x="24" y="54" class="muted">Kinetic metadata stays strictly isolated under .git/arks/kinetic/ so stock git, IDEs, and GitHub/GitLab always see pure Git</text>
 
   <rect x="24" y="74" width="396" height="214" class="card-ok"/>
   <text x="40" y="98" class="hd-ok">PLANE 1 — STANDARD .git OBJECT STORE</text>
@@ -40,21 +40,21 @@
   <text x="248" y="151" class="muted">Pure blobs, trees, commits</text>
 
   <rect x="40" y="172" width="364" height="34" class="item"/>
-  <text x="52" y="193" class="mono">.git/refs/ (files | reftable)</text>
-  <text x="248" y="193" class="muted">Branches, tags, keep-refs</text>
+  <text x="52" y="193" class="mono">.git/refs/ &amp; notes/arks/meta</text>
+  <text x="252" y="193" class="muted">Branches, tags, opt-in notes</text>
 
   <rect x="40" y="214" width="364" height="34" class="item"/>
   <text x="52" y="235" class="mono">.git/HEAD &amp; .git/index</text>
   <text x="248" y="235" class="muted">Stabilized for IDEs &amp; builds</text>
 
-  <text x="40" y="274" class="body">✓ Zero .jjconflict-* dirs · Works with stock git, VS Code, CI</text>
+  <text x="40" y="274" class="body">✓ Zero .jjconflict-* · Standard gitrepository-layout(5)</text>
 
   <rect x="440" y="74" width="396" height="214" class="card-k"/>
-  <text x="456" y="98" class="hd-k">PLANE 2 — KINETIC SIDECAR (.git/arks/v2/)</text>
+  <text x="456" y="98" class="hd-k">PLANE 2 — KINETIC SIDECAR (.git/arks/kinetic/)</text>
   <text x="456" y="116" class="muted">Atomic content-addressed files ignored by stock Git</text>
 
   <rect x="456" y="130" width="364" height="34" class="item"/>
-  <text x="468" y="151" class="mono">kmeta/</text>
+  <text x="468" y="151" class="mono">meta/</text>
   <text x="576" y="151" class="muted">128-bit ChangeUid &amp; lineage</text>
 
   <rect x="456" y="172" width="364" height="34" class="item"/>
@@ -65,7 +65,7 @@
   <text x="468" y="235" class="mono">journal/ &amp; attestations/</text>
   <text x="646" y="235" class="muted">MVCC Undo &amp; SHA-256</text>
 
-  <text x="456" y="274" class="body">✓ Lock-free 64-proc MVCC · Optional Arks-Change-Id trailer</text>
+  <text x="456" y="274" class="body">✓ 64-proc MVCC · refs/notes/arks/meta + optional trailer</text>
 
   <rect x="24" y="302" width="812" height="38" class="badge"/>
   <text x="40" y="325" class="badge-txt">Verified in Docker Clean-Room: 1,000 randomized interleaved Kinetic + stock Git 2.39.5 ops → 0 git fsck errors · 0 tree leaks</text>
