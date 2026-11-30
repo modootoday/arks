@@ -541,11 +541,11 @@ class TestInvokeAntigravityAgent(unittest.TestCase):
         payload = agent_invoker.build_interaction_payload(
             prompt="Run smoke test",
             repo="modootoday/arks",
-            model="gemini-4-carbon",
+            model="gemini-4-neon",
             github_pat=fake_pat,
         )
         self.assertEqual(payload["agent"], "antigravity-preview-09-2026")
-        self.assertEqual(payload["agent_config"], {"type": "antigravity", "model": "gemini-4-carbon"})
+        self.assertEqual(payload["agent_config"], {"type": "antigravity", "model": "gemini-4-neon"})
         self.assertTrue(payload["background"])
         env_cfg = payload["environment"]
         self.assertEqual(env_cfg["type"], "remote")

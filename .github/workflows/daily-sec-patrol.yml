@@ -43,10 +43,10 @@ on:
       model:
         description: "Gemini model for Layer 2 Antigravity Managed Agent"
         type: choice
-        default: "gemini-4-carbon"
+        default: "gemini-4-neon"
         options:
-          - gemini-4-carbon
           - gemini-4-neon
+          - gemini-4-argon
           - gemini-4-hydrogen
       dry_run:
         description: "Dry-run patrol and redact Layer 2 payload without modifying issues or calling Gemini API"
@@ -141,7 +141,7 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ARKS_PORT_BOT_TOKEN: ${{ secrets.ARKS_PORT_BOT_TOKEN }}
-          MODEL: ${{ inputs.model || 'gemini-4-carbon' }}
+          MODEL: ${{ inputs.model || 'gemini-4-neon' }}
           FORCE_SMOKE: ${{ inputs.force_agent == true }}
           DRY_RUN: ${{ inputs.dry_run == true }}
         run: |

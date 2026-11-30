@@ -33,7 +33,7 @@ from typing import Any
 
 API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_AGENT = "antigravity-preview-09-2026"
-DEFAULT_MODEL = "gemini-4-carbon"
+DEFAULT_MODEL = "gemini-4-neon"
 TERMINAL_STATUSES = {"completed", "failed", "cancelled", "incomplete", "budget_exceeded"}
 
 ALLOWLIST_READONLY_DOMAINS = (
