@@ -5,7 +5,8 @@
 
 use crate::atomic::now_ms;
 use crate::conflict::{
-    SameChangePolicy, compute_line_edits, merge_text_three_way, split_lines_keep_eol,
+    ConflictExpr, SameChangePolicy, compute_line_edits, merge_text_three_way,
+    merge_trees_algebraic, split_lines_keep_eol,
 };
 use crate::envelope::{KineticEnvelope, MutationCause, MutationEdge};
 use crate::error::KineticError;
@@ -16,7 +17,7 @@ use arks_oid::{Oid, OidKind};
 use arks_repo::Repository;
 use arks_store::ObjectStore;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A single attributed hunk routed from working draft `@` into a mutable ancestor commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,7 +237,50 @@ pub fn apply_absorb(
                 }
             }
 
-            let new_tree = write_flat_tree(repo, format, &flat)?;
+            let patched_tree = write_flat_tree(repo, format, &flat)?;
+            // Preserve pre-existing unresolved algebraic conflicts on non-absorbed paths
+            // via `commit_tree_expr` instead of wiping `conflict_manifest` to `None`.
+            let (final_tree, final_conflict_manifest) = if current_env.conflict_ref.is_some() {
+                let current_expr = kstore.commit_tree_expr(repo, &current_oid)?;
+                let merged_expr = ConflictExpr::merge(
+                    &ConflictExpr::resolved(Some(commit.tree)),
+                    &current_expr,
+                    &ConflictExpr::resolved(Some(patched_tree)),
+                );
+                let outcome = merge_trees_algebraic(
+                    repo.store_mut(),
+                    format,
+                    &merged_expr,
+                    policy,
+                    resolvers,
+                )?;
+                (outcome.git_tree_oid, outcome.conflict_manifest)
+            } else {
+                (patched_tree, None)
+            };
+
+            // Preserve secondary parents whenever `orig_commit` is a multi-parent merge commit.
+            let new_parents = if commit.parents.len() > 1 {
+                commit.parents
+            } else if orig_commit.parents.len() > 1 {
+                let mut parents = Vec::with_capacity(orig_commit.parents.len());
+                if let Some(&first) = commit
+                    .parents
+                    .first()
+                    .or_else(|| orig_commit.parents.first())
+                {
+                    parents.push(first);
+                }
+                for &secondary in &orig_commit.parents[1..] {
+                    if !parents.contains(&secondary) {
+                        parents.push(secondary);
+                    }
+                }
+                parents
+            } else {
+                commit.parents
+            };
+
             let mut preds = current_env.predecessors.clone();
             preds.push(MutationEdge {
                 old_commit_oid: current_oid.to_hex(),
@@ -248,14 +292,14 @@ pub fn apply_absorb(
             let (amended_oid, amended_env) = kstore.create_kinetic_commit(
                 repo,
                 KineticCommitSpec {
-                    tree_oid: new_tree,
-                    parents: commit.parents,
+                    tree_oid: final_tree,
+                    parents: new_parents,
                     author: commit.author,
                     committer: commit.committer,
                     message: commit.message,
                     change_uid: current_env.change_uid,
                     predecessors: preds,
-                    conflict_manifest: None,
+                    conflict_manifest: final_conflict_manifest,
                     provenance: current_env.provenance,
                     visibility: current_env.visibility,
                     emit_change_id_trailer: emit_trailer,
@@ -331,10 +375,28 @@ fn compute_absorb_internal(
     let mut stack_trees: Vec<BTreeMap<String, (TreeMode, Oid)>> =
         Vec::with_capacity(mutable_stack.len());
     let mut stack_uids: Vec<String> = Vec::with_capacity(mutable_stack.len());
+    let mut stack_is_merge: Vec<bool> = Vec::with_capacity(mutable_stack.len());
+    let mut stack_conflicted_paths: Vec<HashSet<String>> = Vec::with_capacity(mutable_stack.len());
     for &oid in mutable_stack {
         let c = Commit::decode(&repo.get_object(&oid)?.payload)?;
+        stack_is_merge.push(c.parents.len() > 1);
         stack_trees.push(flatten_tree_with_mode(repo, oid_kind, c.tree)?);
-        let env = kstore.get_or_synth_envelope(repo, &oid)?;
+        let explicit_env = kstore.get_envelope(&oid)?;
+        let mut conflicted_paths = HashSet::new();
+        if let Some(cid) = explicit_env
+            .as_ref()
+            .and_then(|e| e.conflict_ref.as_deref())
+        {
+            let manifest = kstore.get_conflict_manifest(cid)?;
+            for pc in manifest.paths {
+                conflicted_paths.insert(pc.path);
+            }
+        }
+        stack_conflicted_paths.push(conflicted_paths);
+        let env = match explicit_env {
+            Some(e) => e,
+            None => kstore.get_or_synth_envelope(repo, &oid)?,
+        };
         stack_uids.push(env.change_uid.to_base32());
     }
     let base_files = match immutable_base {
@@ -365,6 +427,20 @@ fn compute_absorb_internal(
         let touchers = entry_touching_commits(path, &base_files, &stack_trees);
         if touchers.len() == 1 {
             let target_idx = touchers[0];
+            if let Some(reason) = check_target_blocked_reason(
+                target_idx,
+                &[path.as_str()],
+                &stack_is_merge,
+                &stack_conflicted_paths,
+            ) {
+                plan.unattributed.push(UnattributedHunk {
+                    path: path.clone(),
+                    base_start_line: 0,
+                    base_end_line: 0,
+                    reason: reason.into(),
+                });
+                continue;
+            }
             let line_count = if matches!(top_mode, TreeMode::File | TreeMode::Executable) {
                 repo.get_object(&top_blob_oid)
                     .ok()
@@ -434,6 +510,20 @@ fn compute_absorb_internal(
                 });
                 continue;
             };
+            if let Some(reason) = check_target_blocked_reason(
+                target_idx,
+                &[path.as_str()],
+                &stack_is_merge,
+                &stack_conflicted_paths,
+            ) {
+                plan.unattributed.push(UnattributedHunk {
+                    path: path.clone(),
+                    base_start_line: 0,
+                    base_end_line: 1,
+                    reason: reason.into(),
+                });
+                continue;
+            }
             let draft_bytes = repo.get_object(&draft_blob_oid)?.payload;
             plan.absorbed.push(AbsorbedHunk {
                 path: path.clone(),
@@ -460,21 +550,35 @@ fn compute_absorb_internal(
         if top_mode != draft_mode {
             match mode_owning_commit(path, &base_files, &stack_trees) {
                 Some(target_idx) => {
-                    plan.absorbed.push(AbsorbedHunk {
-                        path: path.clone(),
-                        target_commit_oid: mutable_stack[target_idx].to_hex(),
-                        target_change_uid: stack_uids[target_idx].clone(),
-                        base_start_line: 0,
-                        base_end_line: 0,
-                        added_lines: 0,
-                    });
-                    planned.push((
-                        path.clone(),
-                        PlannedFileEdit {
-                            target_idx,
-                            kind: PlannedEditKind::SetMode(draft_mode),
-                        },
-                    ));
+                    if let Some(reason) = check_target_blocked_reason(
+                        target_idx,
+                        &[path.as_str()],
+                        &stack_is_merge,
+                        &stack_conflicted_paths,
+                    ) {
+                        plan.unattributed.push(UnattributedHunk {
+                            path: path.clone(),
+                            base_start_line: 0,
+                            base_end_line: 0,
+                            reason: reason.into(),
+                        });
+                    } else {
+                        plan.absorbed.push(AbsorbedHunk {
+                            path: path.clone(),
+                            target_commit_oid: mutable_stack[target_idx].to_hex(),
+                            target_change_uid: stack_uids[target_idx].clone(),
+                            base_start_line: 0,
+                            base_end_line: 0,
+                            added_lines: 0,
+                        });
+                        planned.push((
+                            path.clone(),
+                            PlannedFileEdit {
+                                target_idx,
+                                kind: PlannedEditKind::SetMode(draft_mode),
+                            },
+                        ));
+                    }
                 }
                 None => {
                     plan.unattributed.push(UnattributedHunk {
@@ -503,9 +607,10 @@ fn compute_absorb_internal(
             continue;
         }
 
-        // Build per-line provenance through the mutable stack:
+        // Trace path lineage across renames in `mutable_stack` and build per-line provenance:
         // Each line at the top commit maps to `Option<(stack_idx, line_idx_in_stack_commit)>`.
-        let provenance = build_line_provenance(repo, path, &base_files, &stack_trees)?;
+        let lineage = resolve_path_lineage(repo, path, &base_files, &stack_trees)?;
+        let provenance = build_line_provenance(repo, &lineage, &base_files, &stack_trees)?;
 
         let top_lines = split_lines_keep_eol(&top_bytes);
         let draft_lines = split_lines_keep_eol(&draft_bytes);
@@ -570,11 +675,35 @@ fn compute_absorb_internal(
             let Some(&target_idx) = owners.iter().next() else {
                 continue;
             };
+            let target_path = lineage
+                .stack_paths
+                .get(target_idx)
+                .and_then(Option::as_deref)
+                .unwrap_or(path.as_str());
+            if let Some(reason) = check_target_blocked_reason(
+                target_idx,
+                &[path.as_str(), target_path],
+                &stack_is_merge,
+                &stack_conflicted_paths,
+            ) {
+                plan.unattributed.push(UnattributedHunk {
+                    path: path.clone(),
+                    base_start_line: edit.base_start,
+                    base_end_line: edit.base_end,
+                    reason: reason.into(),
+                });
+                continue;
+            }
+
             let (target_start, target_end) = if edit.base_start < edit.base_end {
                 let min_l = target_lines.iter().copied().min().unwrap_or(0);
                 let max_l = target_lines.iter().copied().max().unwrap_or(0);
-                // Ensure contiguous mapping in target commit (no interleaved lines from later commits).
-                if max_l + 1 - min_l != edit.base_end - edit.base_start {
+                // Ensure contiguous, strictly ordered mapping in target commit
+                // (no interleaved or deleted lines from later commits).
+                if target_lines.is_empty()
+                    || max_l.saturating_sub(min_l) + 1 != edit.base_end - edit.base_start
+                    || !target_lines.windows(2).all(|w| w[1] == w[0] + 1)
+                {
                     plan.unattributed.push(UnattributedHunk {
                         path: path.clone(),
                         base_start_line: edit.base_start,
@@ -603,7 +732,7 @@ fn compute_absorb_internal(
             };
             plan.absorbed.push(hunk_meta);
             planned.push((
-                path.clone(),
+                target_path.to_string(),
                 PlannedFileEdit {
                     target_idx,
                     kind: PlannedEditKind::Line(LineReplacement {
@@ -617,6 +746,267 @@ fn compute_absorb_internal(
     }
 
     Ok((planned, plan))
+}
+
+fn is_path_conflicted(conflicted: &HashSet<String>, path: &str) -> bool {
+    if conflicted.contains(path) {
+        return true;
+    }
+    for cpath in conflicted {
+        if path.starts_with(cpath.as_str()) && path.as_bytes().get(cpath.len()) == Some(&b'/') {
+            return true;
+        }
+        if cpath.starts_with(path) && cpath.as_bytes().get(path.len()) == Some(&b'/') {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_target_blocked_reason(
+    target_idx: usize,
+    paths: &[&str],
+    stack_is_merge: &[bool],
+    stack_conflicted_paths: &[HashSet<String>],
+) -> Option<&'static str> {
+    if let Some(conflicted) = stack_conflicted_paths.get(target_idx)
+        && paths.iter().any(|p| is_path_conflicted(conflicted, p))
+    {
+        return Some("target commit has unresolved conflict on this path");
+    }
+    if stack_is_merge.get(target_idx).copied().unwrap_or(false) {
+        return Some("target commit is a multi-parent merge commit");
+    }
+    None
+}
+
+fn is_regular_file(mode: TreeMode) -> bool {
+    matches!(mode, TreeMode::File | TreeMode::Executable)
+}
+
+#[derive(Debug, Clone)]
+struct PathLineage {
+    base_path: Option<String>,
+    /// Path of the tracked file at each commit in `stack_trees`, or `None` before creation.
+    stack_paths: Vec<Option<String>>,
+}
+
+/// Trace `top_path` backward through `stack_trees` (and into `base_files`), following
+/// deterministic renames (exact blob OID match or `>= 50%` line overlap on deleted/added files).
+fn resolve_path_lineage(
+    repo: &Repository,
+    top_path: &str,
+    base_files: &BTreeMap<String, (TreeMode, Oid)>,
+    stack_trees: &[BTreeMap<String, (TreeMode, Oid)>],
+) -> Result<PathLineage, KineticError> {
+    let n = stack_trees.len();
+    let mut stack_paths: Vec<Option<String>> = vec![None; n];
+    if n == 0 {
+        return Ok(PathLineage {
+            base_path: base_files
+                .contains_key(top_path)
+                .then(|| top_path.to_string()),
+            stack_paths,
+        });
+    }
+
+    let mut cur_path: Option<String> = stack_trees[n - 1]
+        .contains_key(top_path)
+        .then(|| top_path.to_string());
+    stack_paths[n - 1] = cur_path.clone();
+
+    for sidx in (0..n).rev() {
+        let Some(ref active_path) = cur_path else {
+            break;
+        };
+        let prev_tree = if sidx == 0 {
+            base_files
+        } else {
+            &stack_trees[sidx - 1]
+        };
+        let cur_tree = &stack_trees[sidx];
+
+        let prev_path = if prev_tree.contains_key(active_path) {
+            Some(active_path.clone())
+        } else {
+            detect_rename_source(repo, prev_tree, cur_tree, active_path)?
+        };
+
+        if sidx > 0 {
+            stack_paths[sidx - 1] = prev_path.clone();
+            cur_path = prev_path;
+        } else {
+            return Ok(PathLineage {
+                base_path: prev_path,
+                stack_paths,
+            });
+        }
+    }
+
+    Ok(PathLineage {
+        base_path: None,
+        stack_paths,
+    })
+}
+
+/// Detect whether `added_path` (present in `cur_tree`, absent in `prev_tree`) was renamed
+/// from a deleted regular file in `prev_tree`:
+/// 1. Deterministic 1:1 exact blob OID pairing (lexicographic order).
+/// 2. Deterministic `>= 50%` normalized line-overlap pairing on remaining non-binary files.
+fn detect_rename_source(
+    repo: &Repository,
+    prev_tree: &BTreeMap<String, (TreeMode, Oid)>,
+    cur_tree: &BTreeMap<String, (TreeMode, Oid)>,
+    added_path: &str,
+) -> Result<Option<String>, KineticError> {
+    let Some(&(added_mode, _)) = cur_tree.get(added_path) else {
+        return Ok(None);
+    };
+    if !is_regular_file(added_mode) {
+        return Ok(None);
+    }
+
+    let deleted: Vec<(&str, Oid)> = prev_tree
+        .iter()
+        .filter(|(p, (m, _))| is_regular_file(*m) && !cur_tree.contains_key(*p))
+        .map(|(p, (_, oid))| (p.as_str(), *oid))
+        .collect();
+    if deleted.is_empty() {
+        return Ok(None);
+    }
+
+    let added: Vec<(&str, Oid)> = cur_tree
+        .iter()
+        .filter(|(p, (m, _))| is_regular_file(*m) && !prev_tree.contains_key(*p))
+        .map(|(p, (_, oid))| (p.as_str(), *oid))
+        .collect();
+
+    // Phase 1: deterministic 1:1 exact blob OID matching in lexicographic order.
+    let mut used_deleted = vec![false; deleted.len()];
+    let mut used_added = vec![false; added.len()];
+    for (ai, &(a_path, a_oid)) in added.iter().enumerate() {
+        if let Some(di) = deleted
+            .iter()
+            .enumerate()
+            .position(|(di, &(_, d_oid))| !used_deleted[di] && d_oid == a_oid)
+        {
+            used_deleted[di] = true;
+            used_added[ai] = true;
+            if a_path == added_path {
+                return Ok(Some(deleted[di].0.to_string()));
+            }
+        }
+    }
+
+    let rem_deleted: Vec<(&str, Oid)> = deleted
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, item)| (!used_deleted[i]).then_some(item))
+        .collect();
+    let rem_added: Vec<(&str, Oid)> = added
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, item)| (!used_added[i]).then_some(item))
+        .collect();
+
+    if rem_deleted.is_empty() || !rem_added.iter().any(|(p, _)| *p == added_path) {
+        return Ok(None);
+    }
+
+    // Phase 2: deterministic >= 50% normalized line-overlap scoring on non-binary files.
+    const MAX_SIMILARITY_CANDIDATES: usize = 128;
+    if rem_deleted.len() > MAX_SIMILARITY_CANDIDATES || rem_added.len() > MAX_SIMILARITY_CANDIDATES
+    {
+        return Ok(None);
+    }
+
+    let mut del_blobs: Vec<Option<Vec<u8>>> = Vec::with_capacity(rem_deleted.len());
+    for &(_, oid) in &rem_deleted {
+        let bytes = repo.get_object(&oid)?.payload;
+        if bytes.contains(&0) {
+            del_blobs.push(None);
+        } else {
+            del_blobs.push(Some(bytes));
+        }
+    }
+    let mut add_blobs: Vec<Option<Vec<u8>>> = Vec::with_capacity(rem_added.len());
+    for &(_, oid) in &rem_added {
+        let bytes = repo.get_object(&oid)?.payload;
+        if bytes.contains(&0) {
+            add_blobs.push(None);
+        } else {
+            add_blobs.push(Some(bytes));
+        }
+    }
+
+    let mut scored_pairs: Vec<(usize, usize, usize)> = Vec::new();
+    for (di, d_opt) in del_blobs.iter().enumerate() {
+        let Some(d_bytes) = d_opt.as_deref() else {
+            continue;
+        };
+        for (ai, a_opt) in add_blobs.iter().enumerate() {
+            let Some(a_bytes) = a_opt.as_deref() else {
+                continue;
+            };
+            if let Some(score_bps) = line_overlap_score_bps(d_bytes, a_bytes) {
+                scored_pairs.push((score_bps, di, ai));
+            }
+        }
+    }
+    scored_pairs.sort_by(|&(s1, d1, a1), &(s2, d2, a2)| {
+        s2.cmp(&s1)
+            .then_with(|| rem_deleted[d1].0.cmp(rem_deleted[d2].0))
+            .then_with(|| rem_added[a1].0.cmp(rem_added[a2].0))
+    });
+
+    let mut paired_del = vec![false; rem_deleted.len()];
+    let mut paired_add = vec![false; rem_added.len()];
+    for (_, di, ai) in scored_pairs {
+        if paired_del[di] || paired_add[ai] {
+            continue;
+        }
+        paired_del[di] = true;
+        paired_add[ai] = true;
+        if rem_added[ai].0 == added_path {
+            return Ok(Some(rem_deleted[di].0.to_string()));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Deterministic line-overlap similarity in basis points (`0..=10_000`), returning
+/// `Some(score)` iff `shared * 2 >= max(lines_a, lines_b)` (`>= 50%` overlap).
+fn line_overlap_score_bps(a_bytes: &[u8], b_bytes: &[u8]) -> Option<usize> {
+    let a_lines = split_lines_keep_eol(a_bytes);
+    let b_lines = split_lines_keep_eol(b_bytes);
+    let denom = a_lines.len().max(b_lines.len());
+    if denom == 0 {
+        return None;
+    }
+    let mut counts: HashMap<&[u8], usize> = HashMap::with_capacity(a_lines.len());
+    for line in a_lines {
+        *counts.entry(strip_line_eol(line)).or_insert(0) += 1;
+    }
+    let mut shared = 0usize;
+    for line in b_lines {
+        if let Some(count) = counts.get_mut(strip_line_eol(line))
+            && *count > 0
+        {
+            *count -= 1;
+            shared += 1;
+        }
+    }
+    if shared.saturating_mul(2) >= denom {
+        Some(shared.saturating_mul(10_000) / denom)
+    } else {
+        None
+    }
+}
+
+fn strip_line_eol(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
 }
 
 /// Return all mutable stack indices that introduced or altered `(mode, oid)` for `path`.
@@ -656,22 +1046,28 @@ fn mode_owning_commit(
     owner
 }
 
-/// Walk forward from `immutable_base` through `stack_trees` computing for each line
-/// in the top commit which `(stack_idx, line_idx_in_that_commit)` introduced/modified it.
+/// Walk forward from `immutable_base` through `stack_trees` (following `lineage` across
+/// renames) computing for each line in the top commit which `(stack_idx, line_idx_in_that_commit)`
+/// introduced/modified it.
 fn build_line_provenance(
     repo: &Repository,
-    path: &str,
+    lineage: &PathLineage,
     base_files: &BTreeMap<String, (TreeMode, Oid)>,
     stack_trees: &[BTreeMap<String, (TreeMode, Oid)>],
 ) -> Result<Vec<Option<(usize, usize)>>, KineticError> {
-    let mut prev_bytes = match base_files.get(path) {
+    let mut prev_bytes = match lineage.base_path.as_deref().and_then(|p| base_files.get(p)) {
         Some(&(mode, oid)) if mode != TreeMode::Gitlink => repo.get_object(&oid)?.payload,
         _ => Vec::new(),
     };
     let mut prov: Vec<Option<(usize, usize)>> = vec![None; split_lines_keep_eol(&prev_bytes).len()];
 
     for (sidx, tree) in stack_trees.iter().enumerate() {
-        let cur_bytes = match tree.get(path) {
+        let cur_bytes = match lineage
+            .stack_paths
+            .get(sidx)
+            .and_then(Option::as_deref)
+            .and_then(|p| tree.get(p))
+        {
             Some(&(mode, oid)) if mode != TreeMode::Gitlink => repo.get_object(&oid)?.payload,
             _ => Vec::new(),
         };
@@ -718,7 +1114,7 @@ fn apply_line_replacements_rebased(
     if !merged.has_conflicts {
         return merged.bytes;
     }
-    // Fallback: remap pre-rebase line coordinates through `compute_line_edits(orig, current)`.
+    // Fallback: remap pre-rebase half-open line coordinates through `compute_line_edits(orig, current)`.
     let orig_lines = split_lines_keep_eol(orig_bytes);
     let cur_lines = split_lines_keep_eol(current_bytes);
     let rebase_edits = compute_line_edits(&orig_lines, &cur_lines);
@@ -726,11 +1122,21 @@ fn apply_line_replacements_rebased(
     let map_pos = |pos: usize, is_end: bool| -> usize {
         let mut delta: isize = 0;
         for re in &rebase_edits {
-            if pos >= re.base_end {
+            if re.base_start == re.base_end {
+                // Zero-length insertion in rebase:
+                // - A half-open end right at `re.base_start` stops before inserted rebase lines.
+                // - Any start at `re.base_start` or position strictly after shifts past them.
+                if pos > re.base_start || (pos == re.base_start && !is_end) {
+                    let added = re.side_end - re.side_start;
+                    delta += added as isize;
+                } else {
+                    break;
+                }
+            } else if pos >= re.base_end {
                 let removed = re.base_end - re.base_start;
                 let added = re.side_end - re.side_start;
                 delta += added as isize - removed as isize;
-            } else if pos > re.base_start || (pos == re.base_start && is_end) {
+            } else if pos > re.base_start {
                 return if is_end { re.side_end } else { re.side_start };
             } else {
                 break;
@@ -758,8 +1164,21 @@ fn apply_line_replacements_rebased(
     apply_line_replacements(current_bytes, &remapped)
 }
 
+fn detect_eol(orig_bytes: &[u8], edits: &[LineReplacement]) -> &'static [u8] {
+    if orig_bytes.windows(2).any(|w| w == b"\r\n") {
+        return b"\r\n";
+    }
+    for e in edits {
+        if e.replacement.iter().any(|l| l.ends_with(b"\r\n")) {
+            return b"\r\n";
+        }
+    }
+    b"\n"
+}
+
 fn apply_line_replacements(orig_bytes: &[u8], edits: &[LineReplacement]) -> Vec<u8> {
     let lines = split_lines_keep_eol(orig_bytes);
+    let eol = detect_eol(orig_bytes, edits);
     let mut sorted = edits.to_vec();
     sorted.sort_by_key(|e| (e.target_start, e.target_end));
 
@@ -767,20 +1186,35 @@ fn apply_line_replacements(orig_bytes: &[u8], edits: &[LineReplacement]) -> Vec<
     let mut cursor = 0usize;
     for e in sorted {
         let start = e.target_start.min(lines.len());
-        let end = e.target_end.min(lines.len());
+        let end = e.target_end.min(lines.len()).max(start);
         if start < cursor {
             continue;
         }
-        for line in &lines[cursor..start] {
-            out.extend_from_slice(line);
+        if cursor < start {
+            if !out.is_empty() && !out.ends_with(b"\n") {
+                out.extend_from_slice(eol);
+            }
+            for line in &lines[cursor..start] {
+                out.extend_from_slice(line);
+            }
         }
-        for line in &e.replacement {
-            out.extend_from_slice(line);
+        if !e.replacement.is_empty() {
+            if !out.is_empty() && !out.ends_with(b"\n") {
+                out.extend_from_slice(eol);
+            }
+            for line in &e.replacement {
+                out.extend_from_slice(line);
+            }
         }
         cursor = end;
     }
-    for line in &lines[cursor..] {
-        out.extend_from_slice(line);
+    if cursor < lines.len() {
+        if !out.is_empty() && !out.ends_with(b"\n") {
+            out.extend_from_slice(eol);
+        }
+        for line in &lines[cursor..] {
+            out.extend_from_slice(line);
+        }
     }
     out
 }
@@ -1166,5 +1600,580 @@ mod tests {
             read_commit_file(&repo, new_c1, "keep.txt").unwrap().1,
             b"c1 file\n"
         );
+    }
+
+    #[test]
+    fn absorb_preserves_crlf_and_handles_adjacent_multi_hunks() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+        let base = mk_commit(
+            &mut repo,
+            &kstore,
+            vec![],
+            &[("win.txt", TreeMode::File, b"hdr\r\nsep1\r\nsep2\r\nftr")],
+            "base\n",
+            1,
+        );
+        let c0 = mk_commit(
+            &mut repo,
+            &kstore,
+            vec![base],
+            &[(
+                "win.txt",
+                TreeMode::File,
+                b"hdr\r\nc0_a\r\nc0_b\r\nsep1\r\nc0_c\r\nsep2\r\nftr",
+            )],
+            "c0\n",
+            2,
+        );
+        let c1 = mk_commit(
+            &mut repo,
+            &kstore,
+            vec![c0],
+            &[(
+                "win.txt",
+                TreeMode::File,
+                b"hdr\r\nc0_a\r\nc0_b\r\nsep1\r\nc0_c\r\nsep2\r\nc1_x\r\nftr_c1",
+            )],
+            "c1\n",
+            3,
+        );
+        // Draft performs a pure insertion inside c0, expands c0's second hunk, and edits c1's
+        // lines including the trailing no-EOF-newline line while preserving CRLF everywhere.
+        let draft = mk_commit(
+            &mut repo,
+            &kstore,
+            vec![c1],
+            &[(
+                "win.txt",
+                TreeMode::File,
+                b"hdr\r\nc0_a\r\nc0_ins\r\nc0_b\r\nsep1\r\nc0_c1\r\nc0_c2\r\nsep2\r\nc1_X\r\nftr_c1_fixed",
+            )],
+            "draft\n",
+            4,
+        );
+
+        let outcome = apply_absorb(
+            &mut repo,
+            &kstore,
+            Some(base),
+            &[c0, c1],
+            draft,
+            "dev",
+            SameChangePolicy::Accept,
+            &ResolverRegistry::default(),
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.plan.absorbed.len(), 3);
+        assert!(outcome.plan.unattributed.is_empty());
+
+        let new_c0 = outcome
+            .rewritten
+            .iter()
+            .find(|(old, _, _)| *old == c0)
+            .unwrap()
+            .1;
+        let new_c1 = outcome
+            .rewritten
+            .iter()
+            .find(|(old, _, _)| *old == c1)
+            .unwrap()
+            .1;
+
+        let c0_bytes = read_commit_file(&repo, new_c0, "win.txt").unwrap().1;
+        let c1_bytes = read_commit_file(&repo, new_c1, "win.txt").unwrap().1;
+        let tip_bytes = read_commit_file(&repo, outcome.new_tip_oid, "win.txt")
+            .unwrap()
+            .1;
+
+        assert_eq!(
+            c0_bytes,
+            b"hdr\r\nc0_a\r\nc0_ins\r\nc0_b\r\nsep1\r\nc0_c1\r\nc0_c2\r\nsep2\r\nftr"
+        );
+        assert_eq!(
+            c1_bytes,
+            b"hdr\r\nc0_a\r\nc0_ins\r\nc0_b\r\nsep1\r\nc0_c1\r\nc0_c2\r\nsep2\r\nc1_X\r\nftr_c1_fixed"
+        );
+        assert_eq!(tip_bytes, c1_bytes);
+
+        // Direct boundary checks: adjacent insertion + replacements on CRLF.
+        let adj = apply_line_replacements(
+            b"a\r\nb\r\nc\r\nd\r\n",
+            &[
+                LineReplacement {
+                    target_start: 2,
+                    target_end: 3,
+                    replacement: vec![b"C\r\n".to_vec()],
+                },
+                LineReplacement {
+                    target_start: 1,
+                    target_end: 1,
+                    replacement: vec![b"ins\r\n".to_vec()],
+                },
+                LineReplacement {
+                    target_start: 1,
+                    target_end: 2,
+                    replacement: vec![b"B\r\n".to_vec()],
+                },
+            ],
+        );
+        assert_eq!(adj, b"a\r\nins\r\nB\r\nC\r\nd\r\n");
+
+        // Appending after a trailing line with no EOF newline preserves CRLF separator.
+        let eof_append = apply_line_replacements(
+            b"a\r\nb",
+            &[LineReplacement {
+                target_start: 2,
+                target_end: 2,
+                replacement: vec![b"c".to_vec()],
+            }],
+        );
+        assert_eq!(eof_append, b"a\r\nb\r\nc");
+
+        // Rebased fallback: rebase inserts lines right at `target_end` boundary without losing them.
+        let rebased = apply_line_replacements_rebased(
+            b"a\r\nb\r\nc\r\n",
+            b"a\r\nins1\r\nins2\r\nb\r\nc\r\n",
+            &[LineReplacement {
+                target_start: 0,
+                target_end: 1,
+                replacement: vec![b"A\r\n".to_vec()],
+            }],
+        );
+        assert_eq!(rebased, b"A\r\nins1\r\nins2\r\nb\r\nc\r\n");
+    }
+
+    #[test]
+    fn absorb_skips_multi_parent_merge_and_conflicted_stack_commits_fail_closed() {
+        // Part 1: multi-parent merge commit in stack must never be mutated, yet preserves
+        // its secondary parent when restacked atop an earlier absorbed commit.
+        {
+            let dir = TempDir::new().unwrap();
+            let mut repo = init_repo(dir.path());
+            let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+            let base = mk_commit(
+                &mut repo,
+                &kstore,
+                vec![],
+                &[("base.txt", TreeMode::File, b"base\n")],
+                "base\n",
+                1,
+            );
+            let side = mk_commit(
+                &mut repo,
+                &kstore,
+                vec![base],
+                &[
+                    ("base.txt", TreeMode::File, b"base\n"),
+                    ("side.txt", TreeMode::File, b"from_side\n"),
+                ],
+                "side\n",
+                2,
+            );
+            let c0 = mk_commit(
+                &mut repo,
+                &kstore,
+                vec![base],
+                &[
+                    ("base.txt", TreeMode::File, b"base\n"),
+                    ("c0.txt", TreeMode::File, b"c0_orig\n"),
+                ],
+                "c0\n",
+                3,
+            );
+            let merge_c1 = mk_commit(
+                &mut repo,
+                &kstore,
+                vec![c0, side],
+                &[
+                    ("base.txt", TreeMode::File, b"base\n"),
+                    ("side.txt", TreeMode::File, b"from_side\n"),
+                    ("c0.txt", TreeMode::File, b"c0_orig\n"),
+                    ("merge_only.txt", TreeMode::File, b"merge_orig\n"),
+                ],
+                "merge c0 + side\n",
+                4,
+            );
+            let draft = mk_commit(
+                &mut repo,
+                &kstore,
+                vec![merge_c1],
+                &[
+                    ("base.txt", TreeMode::File, b"base\n"),
+                    ("side.txt", TreeMode::File, b"from_side\n"),
+                    ("c0.txt", TreeMode::File, b"c0_fixed\n"),
+                    ("merge_only.txt", TreeMode::File, b"merge_edited\n"),
+                ],
+                "draft\n",
+                5,
+            );
+
+            let outcome = apply_absorb(
+                &mut repo,
+                &kstore,
+                Some(base),
+                &[c0, merge_c1],
+                draft,
+                "dev",
+                SameChangePolicy::Accept,
+                &ResolverRegistry::default(),
+                true,
+            )
+            .unwrap();
+
+            assert_eq!(outcome.plan.absorbed.len(), 1);
+            assert_eq!(outcome.plan.absorbed[0].path, "c0.txt");
+            assert_eq!(outcome.plan.absorbed[0].target_commit_oid, c0.to_hex());
+            assert_eq!(outcome.plan.unattributed.len(), 1);
+            assert_eq!(outcome.plan.unattributed[0].path, "merge_only.txt");
+            assert_eq!(
+                outcome.plan.unattributed[0].reason,
+                "target commit is a multi-parent merge commit"
+            );
+
+            let new_c0 = outcome
+                .rewritten
+                .iter()
+                .find(|(old, _, _)| *old == c0)
+                .unwrap()
+                .1;
+            let new_merge = outcome
+                .rewritten
+                .iter()
+                .find(|(old, _, _)| *old == merge_c1)
+                .unwrap()
+                .1;
+            let decoded_merge =
+                Commit::decode(&repo.get_object(&new_merge).unwrap().payload).unwrap();
+            assert_eq!(decoded_merge.parents, vec![new_c0, side]);
+            assert_eq!(
+                read_commit_file(&repo, new_merge, "c0.txt").unwrap().1,
+                b"c0_fixed\n"
+            );
+            assert_eq!(
+                read_commit_file(&repo, new_merge, "merge_only.txt")
+                    .unwrap()
+                    .1,
+                b"merge_orig\n"
+            );
+            assert_eq!(
+                read_commit_file(&repo, outcome.new_tip_oid, "merge_only.txt")
+                    .unwrap()
+                    .1,
+                b"merge_edited\n"
+            );
+        }
+
+        // Part 2: stack commit with unresolved algebraic conflict refuses absorption on
+        // conflicted paths while preserving its `conflict_ref` when clean paths absorb.
+        {
+            let dir = TempDir::new().unwrap();
+            let mut repo = init_repo(dir.path());
+            let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+            let base = mk_commit(
+                &mut repo,
+                &kstore,
+                vec![],
+                &[
+                    ("conflict.txt", TreeMode::File, b"orig\n"),
+                    ("clean.txt", TreeMode::File, b"base_clean\n"),
+                ],
+                "base\n",
+                1,
+            );
+            let ours = mk_commit(
+                &mut repo,
+                &kstore,
+                vec![base],
+                &[
+                    ("conflict.txt", TreeMode::File, b"ours_line\n"),
+                    ("clean.txt", TreeMode::File, b"base_clean\n"),
+                ],
+                "ours\n",
+                2,
+            );
+            let theirs = mk_commit(
+                &mut repo,
+                &kstore,
+                vec![base],
+                &[
+                    ("conflict.txt", TreeMode::File, b"theirs_line\n"),
+                    ("clean.txt", TreeMode::File, b"base_clean\ntarget_clean\n"),
+                ],
+                "theirs\n",
+                3,
+            );
+            let (conflicted_c, conflicted_env, _) = kstore
+                .rebase_commit_algebraic(
+                    &mut repo,
+                    &theirs,
+                    &base,
+                    &ours,
+                    "dev",
+                    MutationCause::Rebase,
+                    SameChangePolicy::Accept,
+                    &ResolverRegistry::default(),
+                    true,
+                )
+                .unwrap();
+            assert!(conflicted_env.conflict_ref.is_some());
+
+            let orig_conflict_bytes = read_commit_file(&repo, conflicted_c, "conflict.txt")
+                .unwrap()
+                .1;
+            let edited_conflict_str = String::from_utf8(orig_conflict_bytes.clone())
+                .unwrap()
+                .replace("theirs_line\n", "theirs_edited\n");
+            let draft = mk_commit(
+                &mut repo,
+                &kstore,
+                vec![conflicted_c],
+                &[
+                    (
+                        "conflict.txt",
+                        TreeMode::File,
+                        edited_conflict_str.as_bytes(),
+                    ),
+                    (
+                        "clean.txt",
+                        TreeMode::File,
+                        b"base_clean\ntarget_clean_fixed\n",
+                    ),
+                ],
+                "draft\n",
+                4,
+            );
+
+            let outcome = apply_absorb(
+                &mut repo,
+                &kstore,
+                Some(ours),
+                &[conflicted_c],
+                draft,
+                "dev",
+                SameChangePolicy::Accept,
+                &ResolverRegistry::default(),
+                true,
+            )
+            .unwrap();
+
+            assert_eq!(outcome.plan.absorbed.len(), 1);
+            assert_eq!(outcome.plan.absorbed[0].path, "clean.txt");
+            assert_eq!(outcome.plan.unattributed.len(), 1);
+            assert_eq!(outcome.plan.unattributed[0].path, "conflict.txt");
+            assert_eq!(
+                outcome.plan.unattributed[0].reason,
+                "target commit has unresolved conflict on this path"
+            );
+
+            let (_, new_conflicted_oid, new_conflicted_env) = outcome
+                .rewritten
+                .iter()
+                .find(|(old, _, _)| *old == conflicted_c)
+                .unwrap();
+            let preserved_cid = new_conflicted_env
+                .conflict_ref
+                .as_deref()
+                .expect("conflict_ref must be preserved");
+            let preserved_manifest = kstore.get_conflict_manifest(preserved_cid).unwrap();
+            assert!(
+                preserved_manifest
+                    .paths
+                    .iter()
+                    .any(|p| p.path == "conflict.txt")
+            );
+            assert_eq!(
+                read_commit_file(&repo, *new_conflicted_oid, "clean.txt")
+                    .unwrap()
+                    .1,
+                b"base_clean\ntarget_clean_fixed\n"
+            );
+            assert_eq!(
+                read_commit_file(&repo, *new_conflicted_oid, "conflict.txt")
+                    .unwrap()
+                    .1,
+                orig_conflict_bytes
+            );
+        }
+    }
+
+    #[test]
+    fn absorb_tracks_lines_through_renamed_file_in_stack() {
+        // Part 1: commit k renames `old.txt -> new.txt` with >= 50% line overlap and modifies
+        // one line; `@` edits both the line introduced by commit k and an immutable base line.
+        {
+            let dir = TempDir::new().unwrap();
+            let mut repo = init_repo(dir.path());
+            let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+            let base = mk_commit(
+                &mut repo,
+                &kstore,
+                vec![],
+                &[("old.txt", TreeMode::File, b"l1\nl2\nl3\nl4\nl5\nl6\n")],
+                "base\n",
+                1,
+            );
+            let c0 = mk_commit(
+                &mut repo,
+                &kstore,
+                vec![base],
+                &[("new.txt", TreeMode::File, b"l1\nl2\nl3\nl4_c0\nl5\nl6\n")],
+                "c0 renames old -> new and edits l4\n",
+                2,
+            );
+            let draft = mk_commit(
+                &mut repo,
+                &kstore,
+                vec![c0],
+                &[(
+                    "new.txt",
+                    TreeMode::File,
+                    b"l1_base_change\nl2\nl3\nl4_fixed\nl5\nl6\n",
+                )],
+                "draft\n",
+                3,
+            );
+
+            let outcome = apply_absorb(
+                &mut repo,
+                &kstore,
+                Some(base),
+                &[c0],
+                draft,
+                "dev",
+                SameChangePolicy::Accept,
+                &ResolverRegistry::default(),
+                true,
+            )
+            .unwrap();
+
+            assert_eq!(outcome.plan.absorbed.len(), 1);
+            assert_eq!(outcome.plan.absorbed[0].path, "new.txt");
+            assert_eq!(outcome.plan.absorbed[0].target_commit_oid, c0.to_hex());
+            assert_eq!(outcome.plan.unattributed.len(), 1);
+            assert_eq!(
+                outcome.plan.unattributed[0].reason,
+                "touched line originates in immutable trunk/base"
+            );
+
+            let new_c0 = outcome
+                .rewritten
+                .iter()
+                .find(|(old, _, _)| *old == c0)
+                .unwrap()
+                .1;
+            assert!(read_commit_file(&repo, new_c0, "old.txt").is_none());
+            assert_eq!(
+                read_commit_file(&repo, new_c0, "new.txt").unwrap().1,
+                b"l1\nl2\nl3\nl4_fixed\nl5\nl6\n"
+            );
+            assert_eq!(
+                read_commit_file(&repo, outcome.new_tip_oid, "new.txt")
+                    .unwrap()
+                    .1,
+                b"l1_base_change\nl2\nl3\nl4_fixed\nl5\nl6\n"
+            );
+        }
+
+        // Part 2: `c0` edits `alpha.txt`, `c1` renames `alpha.txt -> beta.txt` (exact OID match),
+        // and `@` fixes `c0`'s line inside `beta.txt` -> attributes cleanly back to `c0` (`alpha.txt`).
+        {
+            let dir = TempDir::new().unwrap();
+            let mut repo = init_repo(dir.path());
+            let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+            let base = mk_commit(
+                &mut repo,
+                &kstore,
+                vec![],
+                &[("alpha.txt", TreeMode::File, b"a1\na2\na3\na4\na5\na6\n")],
+                "base\n",
+                1,
+            );
+            let c0 = mk_commit(
+                &mut repo,
+                &kstore,
+                vec![base],
+                &[("alpha.txt", TreeMode::File, b"a1\na2\na3\na4_c0\na5\na6\n")],
+                "c0 edits alpha\n",
+                2,
+            );
+            let c1 = mk_commit(
+                &mut repo,
+                &kstore,
+                vec![c0],
+                &[("beta.txt", TreeMode::File, b"a1\na2\na3\na4_c0\na5\na6\n")],
+                "c1 renames alpha -> beta\n",
+                3,
+            );
+            let draft = mk_commit(
+                &mut repo,
+                &kstore,
+                vec![c1],
+                &[(
+                    "beta.txt",
+                    TreeMode::File,
+                    b"a1\na2\na3\na4_fixed\na5\na6\n",
+                )],
+                "draft\n",
+                4,
+            );
+
+            let draft_tree = Commit::decode(&repo.get_object(&draft).unwrap().payload)
+                .unwrap()
+                .tree;
+            let dry_plan = plan_absorb(&repo, &kstore, Some(base), &[c0, c1], draft_tree).unwrap();
+            assert_eq!(dry_plan.absorbed.len(), 1);
+            assert_eq!(dry_plan.absorbed[0].path, "beta.txt");
+            assert_eq!(dry_plan.absorbed[0].target_commit_oid, c0.to_hex());
+            assert!(dry_plan.unattributed.is_empty());
+
+            let outcome = apply_absorb(
+                &mut repo,
+                &kstore,
+                Some(base),
+                &[c0, c1],
+                draft,
+                "dev",
+                SameChangePolicy::Accept,
+                &ResolverRegistry::default(),
+                true,
+            )
+            .unwrap();
+            let new_c0 = outcome
+                .rewritten
+                .iter()
+                .find(|(old, _, _)| *old == c0)
+                .unwrap()
+                .1;
+            let new_c1 = outcome
+                .rewritten
+                .iter()
+                .find(|(old, _, _)| *old == c1)
+                .unwrap()
+                .1;
+            assert_eq!(
+                read_commit_file(&repo, new_c0, "alpha.txt").unwrap().1,
+                b"a1\na2\na3\na4_fixed\na5\na6\n"
+            );
+            assert_eq!(
+                read_commit_file(&repo, new_c1, "beta.txt").unwrap().1,
+                b"a1\na2\na3\na4_fixed\na5\na6\n"
+            );
+            assert!(read_commit_file(&repo, new_c1, "alpha.txt").is_none());
+            assert_eq!(
+                read_commit_file(&repo, outcome.new_tip_oid, "beta.txt")
+                    .unwrap()
+                    .1,
+                b"a1\na2\na3\na4_fixed\na5\na6\n"
+            );
+        }
     }
 }
