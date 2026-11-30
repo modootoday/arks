@@ -1,16 +1,16 @@
 //! Interactive Projects Kanban board and Wiki CRUD pages for `arks serve` Web UI.
 
-use super::code::render_safe_markdown;
+use super::code::render_safe_markdown_with_mount;
 use super::store::{ForgeStore, PROJECT_COLUMNS, parse_form_urlencoded};
-use super::{
-    ActiveTab, RepoContext, format_timestamp, html_escape, redirect_see_other, render_page,
-};
+use super::{ActiveTab, RepoContext, format_timestamp, html_escape, render_page};
 use crate::http::{HttpRequest, HttpResponse};
 use arks_repo::Repository;
 
 /// Render `/projects` — 4-column interactive Kanban board backed by `ForgeStore`.
 pub fn render_projects(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load_shared(repo.common_dir());
+    let m = ctx.mount_prefix();
+    let csrf = ctx.csrf_hidden();
+    let store = ctx.forge_store(repo.common_dir());
 
     let mut cols_html = String::new();
     for (col_key, col_label) in PROJECT_COLUMNS {
@@ -23,7 +23,7 @@ pub fn render_projects(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
         for card in &cards {
             let issue_link = card
                 .issue_id
-                .map(|id| format!("<a class=\"badge\" href=\"/issues/{id}\">#{id}</a> "))
+                .map(|id| format!("<a class=\"badge\" href=\"{m}/issues/{id}\">#{id}</a> "))
                 .unwrap_or_default();
             let assignee_badge = card
                 .assignee
@@ -48,11 +48,13 @@ pub fn render_projects(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
                      <span class=\"muted u-text-xs\">#{} · {}</span>\
                    </div>\
                    <div class=\"u-flex u-gap-1 u-items-center u-wrap\">\
-                     <form method=\"post\" action=\"/projects/cards/{}/move\" class=\"u-flex u-gap-xs u-grow\">\
+                     <form method=\"post\" action=\"{m}/projects/cards/{}/move\" class=\"u-flex u-gap-xs u-grow\">\
+                       {csrf}\
                        <select class=\"input u-pill-xs\" name=\"column\">{move_options}</select>\
                        <button class=\"btn u-pill-sm\" type=\"submit\">Move</button>\
                      </form>\
-                     <form method=\"post\" action=\"/projects/cards/{}/delete\">\
+                     <form method=\"post\" action=\"{m}/projects/cards/{}/delete\">\
+                       {csrf}\
                        <button class=\"btn u-pill-sm\" type=\"submit\">×</button>\
                      </form>\
                    </div>\
@@ -81,7 +83,8 @@ pub fn render_projects(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
          <span class=\"badge badge-green\">{} cards</span>\
          </div></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Add Card</strong></div>\
-         <form class=\"card-body u-flex u-gap-2 u-wrap\" method=\"post\" action=\"/projects/cards\">\
+         <form class=\"card-body u-flex u-gap-2 u-wrap\" method=\"post\" action=\"{m}/projects/cards\">\
+           {csrf}\
            <input class=\"input u-grow-2 u-min-w-sm\" type=\"text\" name=\"title\" placeholder=\"Card title\" required />\
            <select class=\"input\" name=\"column\">\
              <option value=\"backlog\">Backlog</option>\
@@ -145,7 +148,7 @@ pub fn handle_create_card(repo: &Repository, ctx: &RepoContext, req: &HttpReques
             ),
         );
     }
-    redirect_see_other("/projects")
+    ctx.redirect("/projects")
 }
 
 /// Handle `POST /projects/cards/<id>/move`.
@@ -177,7 +180,7 @@ pub fn handle_move_card(
         );
     }
     let _ = store.commit();
-    redirect_see_other("/projects")
+    ctx.redirect("/projects")
 }
 
 /// Handle `POST /projects/cards/<id>/delete`.
@@ -194,18 +197,20 @@ pub fn handle_delete_card(repo: &Repository, ctx: &RepoContext, id_str: &str) ->
     let mut store = ForgeStore::lock_mut(repo.common_dir());
     store.delete_card(id);
     let _ = store.commit();
-    redirect_see_other("/projects")
+    ctx.redirect("/projects")
 }
 
 /// Render `/wiki` index with saved Wiki pages + New Page form.
 pub fn render_wiki(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load_shared(repo.common_dir());
+    let m = ctx.mount_prefix();
+    let csrf = ctx.csrf_hidden();
+    let store = ctx.forge_store(repo.common_dir());
     let mut pages_list = String::new();
     for page in &store.wiki_pages {
         pages_list.push_str(&format!(
-            "<div class=\"list-row\"><div><a href=\"/wiki/{}\"><strong>{}</strong></a>\
+            "<div class=\"list-row\"><div><a href=\"{m}/wiki/{}\"><strong>{}</strong></a>\
              <div class=\"muted\">/{} · updated by {} · {}</div></div>\
-             <a class=\"btn\" href=\"/wiki/{}\">Open</a></div>",
+             <a class=\"btn\" href=\"{m}/wiki/{}\">Open</a></div>",
             html_escape(&page.slug),
             html_escape(&page.title),
             html_escape(&page.slug),
@@ -227,7 +232,8 @@ pub fn render_wiki(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
          </div></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Pages</strong></div>{pages_list}</div>\
          <div class=\"card\"><div class=\"card-header\"><strong>New Wiki Page</strong></div>\
-         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/wiki\">\
+         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"{m}/wiki\">\
+           {csrf}\
            <div class=\"u-flex u-gap-2\">\
              <input class=\"input u-grow-2\" type=\"text\" name=\"title\" placeholder=\"Page title (e.g. Architecture)\" required />\
              <input class=\"input u-grow\" type=\"text\" name=\"slug\" placeholder=\"Slug (optional)\" />\
@@ -251,27 +257,33 @@ pub fn render_wiki(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
 
 /// Render `/wiki/<slug>` with safe GFM markdown preview and inline Edit / Delete forms.
 pub fn render_wiki_page(repo: &Repository, ctx: &RepoContext, slug: &str) -> HttpResponse {
-    let store = ForgeStore::load_shared(repo.common_dir());
+    let m = ctx.mount_prefix();
+    let csrf = ctx.csrf_hidden();
+    let store = ctx.forge_store(repo.common_dir());
     let Some(page) = store.wiki_pages.iter().find(|p| p.slug == slug) else {
         return render_page(
             404,
             ctx,
             ActiveTab::Wiki,
             "Wiki page not found",
-            "<div class=\"card\"><div class=\"card-body\">Wiki page not found. <a href=\"/wiki\">Back to Wiki</a></div></div>",
+            &format!(
+                "<div class=\"card\"><div class=\"card-body\">Wiki page not found. <a href=\"{m}/wiki\">Back to Wiki</a></div></div>"
+            ),
         );
     };
-    let rendered_md = render_safe_markdown(&page.body);
+    let rendered_md = render_safe_markdown_with_mount(&page.body, m);
     let body = format!(
         "<div class=\"toolbar\">\
-           <div class=\"toolbar-group\"><a href=\"/wiki\">← Wiki</a> <strong>{}</strong>\
+           <div class=\"toolbar-group\"><a href=\"{m}/wiki\">← Wiki</a> <strong>{}</strong>\
            <span class=\"muted\">updated by {} · {}</span></div>\
-           <form method=\"post\" action=\"/wiki/{}/delete\">\
+           <form method=\"post\" action=\"{m}/wiki/{}/delete\">\
+             {csrf}\
              <button class=\"btn\" type=\"submit\">Delete page</button>\
            </form></div>\
          <div class=\"card\"><div class=\"card-body readme-body\">{rendered_md}</div></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Edit Page</strong></div>\
-         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/wiki/{}\">\
+         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"{m}/wiki/{}\">\
+           {csrf}\
            <input class=\"input\" type=\"text\" name=\"title\" value=\"{}\" required />\
            <textarea class=\"input\" name=\"body\" rows=\"8\" required>{}</textarea>\
            <div class=\"u-flex u-gap-2\">\
@@ -340,13 +352,13 @@ pub fn handle_upsert_wiki(
             ),
         );
     }
-    redirect_see_other(&format!("/wiki/{final_slug}"))
+    ctx.redirect(&format!("/wiki/{final_slug}"))
 }
 
 /// Handle `POST /wiki/<slug>/delete`.
-pub fn handle_delete_wiki(repo: &Repository, _ctx: &RepoContext, slug: &str) -> HttpResponse {
+pub fn handle_delete_wiki(repo: &Repository, ctx: &RepoContext, slug: &str) -> HttpResponse {
     let mut store = ForgeStore::lock_mut(repo.common_dir());
     store.delete_wiki_page(slug);
     let _ = store.commit();
-    redirect_see_other("/wiki")
+    ctx.redirect("/wiki")
 }
