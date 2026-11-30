@@ -1017,6 +1017,7 @@ fn collect_conflict_hotspots(repo: &Repository) -> Vec<ConflictHotspotDto> {
 
 /// Render strict-CSP SSR page `GET /graph` (Interactive Kinetic Smartlog DAG + Undo Scrubber).
 pub fn render_kinetic_graph(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
+    let m = ctx.mount_prefix();
     let state = collect_graph_state(repo, 50).unwrap_or_default();
     let (nodes, op_log) = (state.nodes, state.op_log);
     let mut ssr_rows = String::new();
@@ -1045,16 +1046,14 @@ pub fn render_kinetic_graph(repo: &Repository, ctx: &RepoContext) -> HttpRespons
     }
 
     let body = format!(
-        "<link rel=\"stylesheet\" href=\"/assets/kinetic_graph.css\">\
-         <script src=\"/assets/kinetic_graph.js\" defer></script>\
-         <div id=\"kinetic-graph-root\" data-api-prefix=\"\">\
+        "<div id=\"kinetic-graph-root\" data-api-prefix=\"{m}\">\
            <div class=\"toolbar u-flex u-between u-items-center\">\
              <div><strong>Kinetic Smartlog Graph</strong> \
                <span class=\"muted\">{} revision(s) · {} op(s) · drag any draft onto a new base to rebase non-modally</span>\
              </div>\
              <div class=\"u-flex u-gap-2\">\
-               <a class=\"btn\" href=\"/stacks\">Stacks</a>\
-               <a class=\"btn\" href=\"/agents/topology\">Swarm Topology</a>\
+               <a class=\"btn\" href=\"{m}/stacks\">Stacks</a>\
+               <a class=\"btn\" href=\"{m}/agents/topology\">Swarm Topology</a>\
                <button type=\"button\" id=\"kinetic-undo-btn\" class=\"btn\">Undo Last Op</button>\
                <button type=\"button\" id=\"kinetic-refresh-btn\" class=\"btn btn-primary\">Refresh</button>\
              </div>\
@@ -1093,17 +1092,20 @@ pub fn render_kinetic_graph(repo: &Repository, ctx: &RepoContext) -> HttpRespons
         op_log.len(),
     );
 
-    render_page(
+    super::render_page_ext(
         200,
         ctx,
-        ActiveTab::Code,
+        crate::web::ui::shell::RepoTab::Custom("Graph"),
         &format!("Kinetic Graph — {}", ctx.name),
         &body,
+        &["/assets/kinetic_graph.css"],
+        &["/assets/kinetic_graph.js"],
     )
 }
 
 /// Render strict-CSP SSR page `GET /agents/topology` (Multi-Agent Swarm Topology).
 pub fn render_agent_topology(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
+    let m = ctx.mount_prefix();
     let common = repo.common_dir();
     let workspaces = list_workspace_records(common).unwrap_or_default();
     let leases = collect_topology_leases(common);
@@ -1178,7 +1180,7 @@ pub fn render_agent_topology(repo: &Repository, ctx: &RepoContext) -> HttpRespon
            <div><strong>Multi-Agent Swarm Topology</strong> \
              <span class=\"muted\">{} workspaces · {} leases · {} attestations · {} hotspots</span>\
            </div>\
-           <a class=\"btn\" href=\"/graph\">Back to Kinetic Graph</a>\
+           <a class=\"btn\" href=\"{m}/graph\">Back to Kinetic Graph</a>\
          </div>\
          <div class=\"card u-mb-35\">\
            <div class=\"card-header\"><strong>Active Workspaces (Tier 1A / 1B / 3)</strong></div>\
