@@ -94,7 +94,24 @@ fn http_raw(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> (u16, String, String) {
-    let mut s = TcpStream::connect(addr).expect("connect loopback");
+    let mut s = {
+        let mut last_err = None;
+        let mut conn = None;
+        for _ in 0..40 {
+            match TcpStream::connect(addr) {
+                Ok(stream) => {
+                    conn = Some(stream);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    last_err = Some(e);
+                    thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(e) => panic!("connect loopback: {e:?}"),
+            }
+        }
+        conn.unwrap_or_else(|| panic!("connect loopback after retries: {last_err:?}"))
+    };
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n");
     let mut has_len = false;
     for (k, v) in headers {
