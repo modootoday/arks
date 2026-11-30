@@ -202,6 +202,26 @@ impl RepoContext {
         }
     }
 
+    pub(crate) fn mount_prefix(&self) -> &str {
+        self.mount.as_str()
+    }
+
+    pub(crate) fn csrf_hidden(&self) -> String {
+        let Some(tok) = self.csrf_token() else {
+            return String::new();
+        };
+        let mut buf = crate::web::core::html::HtmlBuf::with_capacity(96);
+        buf.void_el(
+            "input",
+            &[
+                crate::web::core::html::Attr::Type("hidden"),
+                crate::web::core::html::Attr::Name("_csrf"),
+                crate::web::core::html::Attr::Value(tok),
+            ],
+        );
+        buf.finish()
+    }
+
     pub(crate) fn redirect(&self, rel: &str) -> HttpResponse {
         redirect_see_other(&self.mount.path(rel))
     }
@@ -486,7 +506,7 @@ fn handle_web_ui_inner(
             return Some(auth_api::handle_login(&repo, &ctx, req));
         }
         if path == "/logout" {
-            return Some(auth_api::handle_logout(&repo, req));
+            return Some(auth_api::handle_logout(&repo, &ctx, req));
         }
         if path == "/login/device/code" {
             return Some(auth_api::handle_device_code(&repo, &ctx));
@@ -499,7 +519,7 @@ fn handle_web_ui_inner(
         }
 
         // Enforce RBAC on all state-mutating Web UI routes when user accounts exist.
-        let store_check = store::ForgeStore::load_shared(repo.common_dir());
+        let store_check = ctx.forge_store(repo.common_dir());
         if let Err(denied) = auth_api::enforce_write_rbac(&store_check, req) {
             return Some(denied);
         }
@@ -531,7 +551,7 @@ fn handle_web_ui_inner(
         }
         if let Some(rest) = path.strip_prefix("/settings/tokens/") {
             if let Some(id_str) = rest.strip_suffix("/revoke") {
-                return Some(auth_api::handle_revoke_token(&repo, id_str));
+                return Some(auth_api::handle_revoke_token(&repo, &ctx, id_str));
             }
         }
         if path == "/settings/webhooks" {
@@ -549,13 +569,13 @@ fn handle_web_ui_inner(
             return Some(forge_extras::handle_create_branch_rule(&repo, &ctx, req));
         }
         if path == "/settings/access" {
-            return Some(enterprise::handle_access_settings(&repo, req));
+            return Some(enterprise::handle_access_settings(&repo, &ctx, req));
         }
         if path == "/notifications/mark-read" {
-            return Some(enterprise::handle_mark_notifications_read(&repo, req));
+            return Some(enterprise::handle_mark_notifications_read(&repo, &ctx, req));
         }
         if path == "/watch" {
-            return Some(enterprise::handle_toggle_watch(&repo, req));
+            return Some(enterprise::handle_toggle_watch(&repo, &ctx, req));
         }
         if let Some(rest) = path.strip_prefix("/settings/branches/") {
             if let Some(pat) = rest.strip_suffix("/delete") {
@@ -597,7 +617,7 @@ fn handle_web_ui_inner(
                 return Some(forge::handle_delete_issue(&repo, id_str));
             }
             if let Some(id_str) = rest.strip_suffix("/react") {
-                return Some(polish::handle_issue_react(&repo, id_str, req));
+                return Some(polish::handle_issue_react(&repo, &ctx, id_str, req));
             }
             if let Some(id_str) = rest.strip_suffix("/state") {
                 return Some(forge::handle_issue_state(&repo, &ctx, id_str));
@@ -611,13 +631,13 @@ fn handle_web_ui_inner(
                 return Some(forge::handle_edit_pr(&repo, branch, req));
             }
             if let Some(branch) = rest.strip_suffix("/draft") {
-                return Some(polish::handle_toggle_pr_draft(&repo, branch));
+                return Some(polish::handle_toggle_pr_draft(&repo, &ctx, branch));
             }
             if let Some(branch) = rest.strip_suffix("/reviewers") {
-                return Some(polish::handle_assign_pr_reviewers(&repo, branch, req));
+                return Some(polish::handle_assign_pr_reviewers(&repo, &ctx, branch, req));
             }
             if let Some(branch) = rest.strip_suffix("/state") {
-                return Some(polish::handle_toggle_pr_state(&repo, branch));
+                return Some(polish::handle_toggle_pr_state(&repo, &ctx, branch));
             }
             if let Some(branch) = rest.strip_suffix("/inline-comment") {
                 return Some(forge_extras::handle_inline_comment(
@@ -682,19 +702,19 @@ fn handle_web_ui_inner(
             }
         }
         if path == "/settings/repo" {
-            return Some(polish::handle_repo_settings(&repo, req));
+            return Some(polish::handle_repo_settings(&repo, &ctx, req));
         }
         if path == "/settings/profile/password" {
             return Some(polish::handle_change_password(&repo, &ctx, req));
         }
         if path == "/settings/profile/sessions/revoke" {
-            return Some(polish::handle_revoke_other_sessions(&repo, req));
+            return Some(polish::handle_revoke_other_sessions(&repo, &ctx, req));
         }
         if path == "/agents/leases/unlock" {
-            return Some(polish::handle_force_unlock_lease(&repo, req));
+            return Some(polish::handle_force_unlock_lease(&repo, &ctx, req));
         }
         if path == "/markdown/preview" {
-            return Some(polish::handle_markdown_preview(req));
+            return Some(polish::handle_markdown_preview(&ctx, req));
         }
         if path == "/settings/2fa" {
             return Some(admin_2fa::handle_enable_2fa(&repo, &ctx, req));
@@ -715,7 +735,9 @@ fn handle_web_ui_inner(
                 if let Err(denied) = auth_api::enforce_admin_rbac(&store_check, req) {
                     return Some(denied);
                 }
-                return Some(admin_2fa::handle_admin_update_role(&repo, username, req));
+                return Some(admin_2fa::handle_admin_update_role(
+                    &repo, &ctx, username, req,
+                ));
             }
         }
         if let Some(rest) = path.strip_prefix("/edit/") {
@@ -798,7 +820,7 @@ fn handle_web_ui_inner(
     if path == "/login/device" {
         return Some(auth_api::render_device_approve(&repo, &ctx));
     }
-    let vis_store = store::ForgeStore::load_shared(repo.common_dir());
+    let vis_store = ctx.forge_store(repo.common_dir());
     if let Err(denied) = auth_api::enforce_read_visibility(&vis_store, req) {
         return Some(denied);
     }
@@ -868,26 +890,27 @@ fn handle_web_ui_inner(
     }
     if let Some(rest) = path.strip_prefix("/actions/runs/") {
         if let Some(id_str) = rest.strip_suffix("/log-partial") {
-            return Some(polish::render_action_log_partial(&repo, id_str));
+            return Some(polish::render_action_log_partial(&repo, &ctx, id_str));
         }
     }
     if path == "/admin/audit/verify" {
-        let store_check = store::ForgeStore::load_shared(repo.common_dir());
-        if let Err(denied) = auth_api::enforce_admin_rbac(&store_check, req) {
+        if let Err(denied) = auth_api::enforce_admin_rbac(&vis_store, req) {
             return Some(denied);
         }
         return Some(admin_2fa::handle_verify_audit_chain(&repo));
     }
     if path == "/admin/audit.csv" || path == "/admin/audit.jsonl" {
-        let store_check = store::ForgeStore::load_shared(repo.common_dir());
-        if let Err(denied) = auth_api::enforce_admin_rbac(&store_check, req) {
+        if let Err(denied) = auth_api::enforce_admin_rbac(&vis_store, req) {
             return Some(denied);
         }
-        return Some(polish::export_audit_log(&repo, path.ends_with(".jsonl")));
+        return Some(polish::export_audit_log(
+            &repo,
+            &ctx,
+            path.ends_with(".jsonl"),
+        ));
     }
     if path == "/admin" {
-        let store_check = store::ForgeStore::load_shared(repo.common_dir());
-        if let Err(denied) = auth_api::enforce_admin_rbac(&store_check, req) {
+        if let Err(denied) = auth_api::enforce_admin_rbac(&vis_store, req) {
             return Some(denied);
         }
         return Some(admin_2fa::render_admin_dashboard(&repo, &ctx, query));

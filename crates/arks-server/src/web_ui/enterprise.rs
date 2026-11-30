@@ -4,13 +4,15 @@
 //! - Notifications Mark-Read (`POST /notifications/mark-read`) & Watch/Unwatch (`POST /watch`)
 
 use super::store::{ForgeStore, parse_form_urlencoded};
-use super::{ActiveTab, RepoContext, html_escape, redirect_see_other, render_page};
+use super::{ActiveTab, RepoContext, html_escape, render_page};
 use crate::http::{HttpRequest, HttpResponse};
 use arks_repo::Repository;
 use std::fs;
 
 /// Render `GET /agents` showing active linked worktrees, lock/lease files, and active branches.
 pub fn render_agents_dashboard(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
+    let m = ctx.mount_prefix();
+    let csrf = ctx.csrf_hidden();
     let common = repo.common_dir();
     let mut worktrees = Vec::new();
     let wt_dir = common.join("worktrees");
@@ -68,7 +70,8 @@ pub fn render_agents_dashboard(repo: &Repository, ctx: &RepoContext) -> HttpResp
             .map(|l| {
                 if let Some(lease_name) = l.strip_prefix("lease:") {
                     format!(
-                        "<form method=\"post\" action=\"/agents/leases/unlock\" class=\"reaction-chip\">\
+                        "<form method=\"post\" action=\"{m}/agents/leases/unlock\" class=\"reaction-chip\">\
+                         {csrf}\
                          <input type=\"hidden\" name=\"lease\" value=\"{}\" />\
                          <span class=\"badge\">{}</span>\
                          <button class=\"btn\" type=\"submit\">Force Unlock</button></form>",
@@ -103,7 +106,9 @@ pub fn render_agents_dashboard(repo: &Repository, ctx: &RepoContext) -> HttpResp
 
 /// Render `GET /settings/access` for Organization namespace, Public/Private visibility, and Collaborators.
 pub fn render_access_settings(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load_shared(repo.common_dir());
+    let m = ctx.mount_prefix();
+    let csrf = ctx.csrf_hidden();
+    let store = ctx.forge_store(repo.common_dir());
     let vis = if store.visibility == "private" {
         "private"
     } else {
@@ -119,7 +124,8 @@ pub fn render_access_settings(repo: &Repository, ctx: &RepoContext) -> HttpRespo
             .map(|c| {
                 format!(
                     "<tr><td><strong>@{}</strong></td>\
-                     <td class=\"u-right\"><form method=\"post\" action=\"/settings/access\">\
+                     <td class=\"u-right\"><form method=\"post\" action=\"{m}/settings/access\">\
+                     {csrf}\
                      <input type=\"hidden\" name=\"remove_collaborator\" value=\"{}\" />\
                      <button class=\"btn\" type=\"submit\">Remove</button></form></td></tr>",
                     html_escape(c),
@@ -132,10 +138,11 @@ pub fn render_access_settings(repo: &Repository, ctx: &RepoContext) -> HttpRespo
     let priv_sel = if vis == "private" { " selected" } else { "" };
 
     let body = format!(
-        "<div class=\"toolbar\"><a href=\"/settings\">← Settings</a> <strong>Organization, Visibility &amp; Access</strong>\
+        "<div class=\"toolbar\"><a href=\"{m}/settings\">← Settings</a> <strong>Organization, Visibility &amp; Access</strong>\
          <span class=\"badge\">{}</span></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Repository Visibility &amp; Organization</strong></div>\
-         <form class=\"card-body u-flex u-gap-25 u-wrap u-items-center\" method=\"post\" action=\"/settings/access\">\
+         <form class=\"card-body u-flex u-gap-25 u-wrap u-items-center\" method=\"post\" action=\"{m}/settings/access\">\
+           {csrf}\
            <label>Organization: <input class=\"input\" type=\"text\" name=\"org_name\" value=\"{}\" placeholder=\"e.g. acme-eng\" /></label>\
            <label>Visibility: <select class=\"input\" name=\"visibility\">\
              <option value=\"public\"{pub_sel}>Public</option>\
@@ -145,7 +152,8 @@ pub fn render_access_settings(repo: &Repository, ctx: &RepoContext) -> HttpRespo
          </form></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Collaborators</strong></div>\
          <table class=\"tree-table\">{collab_rows}</table>\
-         <form class=\"card-body u-flex u-gap-2\" method=\"post\" action=\"/settings/access\">\
+         <form class=\"card-body u-flex u-gap-2\" method=\"post\" action=\"{m}/settings/access\">\
+           {csrf}\
            <input class=\"input\" type=\"text\" name=\"add_collaborator\" placeholder=\"Username to add...\" required />\
            <button class=\"btn\" type=\"submit\">Add Collaborator</button>\
          </form></div>",
@@ -162,7 +170,11 @@ pub fn render_access_settings(repo: &Repository, ctx: &RepoContext) -> HttpRespo
 }
 
 /// Handle `POST /settings/access`.
-pub fn handle_access_settings(repo: &Repository, req: &HttpRequest) -> HttpResponse {
+pub fn handle_access_settings(
+    repo: &Repository,
+    ctx: &RepoContext,
+    req: &HttpRequest,
+) -> HttpResponse {
     let form = parse_form_urlencoded(&req.body);
     let mut store = ForgeStore::lock_mut(repo.common_dir());
     if let Some(vis) = form.get("visibility") {
@@ -191,11 +203,15 @@ pub fn handle_access_settings(repo: &Repository, req: &HttpRequest) -> HttpRespo
         store.collaborators.retain(|c| c != u);
     }
     let _ = store.commit();
-    redirect_see_other("/settings/access")
+    ctx.redirect("/settings/access")
 }
 
 /// Handle `POST /notifications/mark-read` marking a notification key (or `"all"`) as read.
-pub fn handle_mark_notifications_read(repo: &Repository, req: &HttpRequest) -> HttpResponse {
+pub fn handle_mark_notifications_read(
+    repo: &Repository,
+    ctx: &RepoContext,
+    req: &HttpRequest,
+) -> HttpResponse {
     let form = parse_form_urlencoded(&req.body);
     let key = form
         .get("key")
@@ -207,11 +223,15 @@ pub fn handle_mark_notifications_read(repo: &Repository, req: &HttpRequest) -> H
         store.read_notifications.push(key.to_string());
         let _ = store.commit();
     }
-    redirect_see_other("/notifications")
+    ctx.redirect("/notifications")
 }
 
 /// Handle `POST /watch` toggling Watch/Unwatch for the current user.
-pub fn handle_toggle_watch(repo: &Repository, req: &HttpRequest) -> HttpResponse {
+pub fn handle_toggle_watch(
+    repo: &Repository,
+    ctx: &RepoContext,
+    req: &HttpRequest,
+) -> HttpResponse {
     let form = parse_form_urlencoded(&req.body);
     let mut store = ForgeStore::lock_mut(repo.common_dir());
     let actor = super::auth_api::resolve_actor(&store, req)
@@ -228,5 +248,5 @@ pub fn handle_toggle_watch(repo: &Repository, req: &HttpRequest) -> HttpResponse
         store.watchers.push(actor);
     }
     let _ = store.commit();
-    redirect_see_other("/notifications")
+    ctx.redirect("/notifications")
 }
