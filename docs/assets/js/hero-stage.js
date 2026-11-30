@@ -89,7 +89,7 @@
       summary: 'Opt into Arks Kinetic (<code class="arks-inline-code">arks kinetic enable</code>): hundreds of agents write live into a dual-plane graph.',
       spoken: 'Ready for more? Opt in with arks kinetic enable, and the engine splits cleanly into two isolated planes.' },
     { idx: 11, ch: 5, dur:  8.472, gap: 0.55,
-      summary: 'Colliding edits fork automatically into <code class="arks-inline-code">.git/arks/v2/</code> while clean <code class="arks-inline-code">push --onto</code> commits stream into pure <code class="arks-inline-code">.git</code>.',
+      summary: 'Colliding edits fork automatically into <code class="arks-inline-code">.git/arks/kinetic/</code> while clean <code class="arks-inline-code">push --onto</code> commits stream into pure <code class="arks-inline-code">.git</code>.',
       spoken: 'Conflicting edits fork safely into the upper sidecar as amber diamonds — zero sessions stall, while clean Git commits project straight down below.' },
     { idx: 12, ch: 5, dur:  6.984, gap: 0.95,
       summary: 'Lock-free 64-proc <code class="arks-inline-code">K-Journal</code> records every write — <code class="arks-inline-code">arks undo</code> rewinds stacks cleanly in milliseconds.',
@@ -449,7 +449,7 @@
       playFxCallout('arks');
     } else {
       setScene('kinetic');
-      setSlideCopy('COMPARE · ARKS KINETIC', 'Dual-plane Kinetic. Instant undo.', '100+ agents build live stacks in <code class="arks-inline-code">.git/arks/v2/</code> while clean <code class="arks-inline-code">push --onto</code> feeds pure <code class="arks-inline-code">.git</code>.', 'LIVE');
+      setSlideCopy('COMPARE · ARKS KINETIC', 'Dual-plane Kinetic. Instant undo.', '100+ agents build live stacks in <code class="arks-inline-code">.git/arks/kinetic/</code> while clean <code class="arks-inline-code">push --onto</code> feeds pure <code class="arks-inline-code">.git</code>.', 'LIVE');
       playFxCallout('kinetic');
     }
     if (state.reducedMotion) draw();
@@ -471,7 +471,7 @@
       } else if (state.engine === 'arks') {
         setSlideCopy('COMPARE · CONFLICT IN ARKS CORE', 'One lease waits. Five stay live.', 'Scoped leases isolate the conflicting lane while other agent lanes keep shipping.', 'LIVE');
       } else {
-        setSlideCopy('COMPARE · CONFLICT IN ARKS KINETIC', 'Conflict forked. Zero agents stall.', 'Amber diamond recorded in <code class="arks-inline-code">.git/arks/v2/</code> while pure <code class="arks-inline-code">.git</code> keeps streaming <code class="arks-inline-code">fsck ✓</code>.', 'LIVE');
+        setSlideCopy('COMPARE · CONFLICT IN ARKS KINETIC', 'Conflict forked. Zero agents stall.', 'Amber diamond recorded in <code class="arks-inline-code">.git/arks/kinetic/</code> while pure <code class="arks-inline-code">.git</code> keeps streaming <code class="arks-inline-code">fsck ✓</code>.', 'LIVE');
       }
     }
     if (state.reducedMotion) draw();

@@ -87,7 +87,7 @@ All **19/19** measured clean-room journeys meet the ≤0.8× median wall-clock t
 
 ### Sidecar & `.git` boundary
 
-Optional index sidecars and Arks Kinetic's `.git/arks/v2/` metadata sit **beside** standard Git objects; the Git object store remains 100% standard filesystem `.git` (`git fsck --full --strict` clean).
+Optional index sidecars and Arks Kinetic's `.git/arks/kinetic/` metadata sit **beside** standard Git objects; the Git object store remains 100% standard filesystem `.git` (`git fsck --full --strict` clean).
 
 ### Maintainer ledgers
 

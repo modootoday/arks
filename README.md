@@ -91,21 +91,21 @@ More onboarding steps and remote migration (`arks migrate --from-url`): [Quickst
 
 ## Architecture
 
-One binary (`arks`) groups five capabilities under the **arks** family: **Arks Core** (Git-symmetric CLI + scoped leases + shared-index on standard `.git`), **Arks Kinetic** (opt-in dual-plane stacks, undo, workspaces, and Zero-Node `arks ui` on `.git/arks/v2/`), **Arks Hub** (flat `gh`-parity forge client), **Arks Serve** (single-process self-hosted forge), and **Arks Daemon** (`git://` daemon parity). Product paths **never** spawn `git` or `gh`.
+One binary (`arks`) groups five capabilities under the **arks** family: **Arks Core** (Git-symmetric CLI + scoped leases + shared-index on standard `.git`), **Arks Kinetic** (opt-in dual-plane stacks, undo, workspaces, portable `refs/notes/arks/meta` history, and Zero-Node `arks ui` on `.git/arks/kinetic/`), **Arks Hub** (flat `gh`-parity forge client), **Arks Serve** (single-process self-hosted forge), and **Arks Daemon** (`git://` daemon parity). Product paths **never** spawn `git` or `gh`.
 
 ```mermaid
 flowchart LR
     U[Developer / Agent Swarm] --> B["Single binary: arks (20 default crates)"]
     B -->|Arks Core · git personality| P1["Arks Core<br/>add, commit, merge, rebase, leases..."]
     B -->|Arks Hub · gh personality| P2["Arks Hub<br/>pr, issue, auth, release, actions..."]
-    B -->|Arks Kinetic · opt-in| P5["Arks Kinetic<br/>sl, absorb, undo, ws, stack, ui, sandbox, swarm"]
+    B -->|Arks Kinetic · opt-in| P5["Arks Kinetic<br/>sl, absorb, undo, history, ws, stack, ui, swarm"]
     B -->|Arks Serve| P3["Arks Serve<br/>HTTP + SSH + TLS + REST/Kinetic API + Web UI"]
     B -->|Arks Daemon| P4["Arks Daemon<br/>git:// protocol server (git-daemon parity)"]
     P1 --> G[("Standard .git on disk<br/>+ leases / ref-shard / shared-index")]
     P3 --> G
     P4 --> G
     P5 --> G
-    P5 -.->|isolated sidecar| K[(".git/arks/v2/<br/>kmeta · conflicts · K-Journal · attestations")]
+    P5 -.->|isolated sidecar| K[(".git/arks/kinetic/<br/>meta · conflicts · K-Journal · attestations")]
     G <-->|100% git fsck pure| SG["Stock Git"]
 ```
 
@@ -115,8 +115,8 @@ flowchart LR
 |-----------|-------------------|
 | Multi-agent / multi-session orchestration contends on one repository | **Arks Core** scoped leases, batch-apply, ref-shard, shared-index N-way, plus **Arks Kinetic** 100-agent in-memory/CoW workspaces (`arks ws`) and server-side atomic `push --onto` |
 | Switching VCS tools breaks muscle memory and CI scripts | Git-symmetric CLI (`git` / `gh` / `arks` personalities) adoptable via alias or PATH shim, with opt-in **Arks Kinetic** (`arks kinetic enable`) keeping `git`/`gh` personalities 100% isolated |
-| Proprietary object stores or `.jjconflict-*` trees break existing Git tooling | Dual-plane architecture keeps standard filesystem `.git` 100% stock `git fsck --full --strict` pure while isolating **Arks Kinetic** metadata under `.git/arks/v2/` |
-| Self-hosting requires stitching together separate services and Node.js runtimes | Single-process **Arks Serve** (`arks serve`) ships Smart HTTP, SSH, TLS, REST/Kinetic APIs, and strict-CSP Zero-Node SSR Web UI + interactive `arks ui` graph |
+| Proprietary object stores or `.jjconflict-*` trees break existing Git tooling | Dual-plane architecture keeps standard filesystem `.git` 100% stock `git fsck --full --strict` pure while isolating all arks internal state under `.git/arks/` (`kinetic/`, `leases/`, `forge/`) and mirroring portable metadata via `refs/notes/arks/meta` |
+| Self-hosting requires stitching together separate services and Node.js runtimes | Single-process **Arks Serve** (`arks serve`) ships Smart HTTP, SSH, TLS, REST/Kinetic APIs, `.arks/`↔`.github/` symmetry, and strict-CSP Zero-Node SSR Web UI + interactive `arks ui` graph |
 
 **arks is not an agent framework.** It is the deterministic revision layer that multi-session and autonomous agent environments share. Optional `arks agent …` is an explicit LLM review extension on the same binary, separate from core revision primitives.
 
@@ -179,7 +179,7 @@ Charts and methodology: [Performance](docs/performance.md) and [Stress & resilie
 ## Limits & Out-of-Scope Boundaries
 
 - **No desktop Tk GUI embeds or unrelated tools:** `gitk` / `git-gui` hand off externally (`arks ui` is a separate zero-Node browser UI); `scalar` and `arks host-env` are out of scope.
-- **Standard `.git` object store only:** CELIR was not adopted and is withdrawn from the Cargo workspace. Arks Kinetic stores metadata under `.git/arks/v2/` while keeping `.git/objects` 100% stock Git.
+- **Standard `.git` object store only:** CELIR was not adopted and is withdrawn from the Cargo workspace. Arks Kinetic stores metadata under `.git/arks/kinetic/` while keeping `.git/objects` 100% stock Git.
 - **Opt-in kernel VFS mount (`--features vfs`):** Container clean-room runners lack `/dev/fuse` (`dev_fuse_kernel_mount_available: false`); FUSE v7 framing and `VirtualTreeFs` projection are clean-room verified while kernel VFS mounts stay host-gated.
 - **Platform-specific forge extensions fail closed:** GitHub-proprietary CLI groups (`codespace`, `copilot`, `extension`) exit 2 rather than pretending to work.
 - **Honest boundaries:** Absolute SHA-1 collision immunity is impossible (collision detect-and-refuse is verified); multi-device cloud-sync over `.git` is unsupported; live third-party forge latency SLOs without secrets remain unmeasured (honest SKIP).

@@ -79,7 +79,7 @@ Short public answer to "is arks ready?" without overstating coverage or inventin
 | **1:1 stock-Git exhaustive oracle** | Symlink `120000` staging, `porcelain=v2` unmerged records, global `--git-dir`/`--work-tree`, unborn `HEAD`, plumbing stdin. | [CLI oracle receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129075000-v1-7-0-cli-exhaustive-oracle/receipt.json) |
 | **Overload, 10k monorepo & chaos** | 6/6 cgroup-capped suites PASS (**0** findings): 100-agent `71.0 c/s`, 340-client Forge storm, `SIGKILL`/`ENOSPC`/`EMFILE`, 5m soak. | [stress receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129164822-v1-2-0-final-s1-s6-zero-findings/receipt.json) |
 | **Large-scale Git engine (`v1.3.0`)** | Paged `.idx` v2 reader, `OBJ_OFS_DELTA` repack, `commit-graph`, `TREE` cache-tree, parallel `grep`/`add`/`fsck` (`0.697×` geomean). | [scale receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129201620-v1-2-0-scale-bench-final/receipt.json) |
-| **Arks Kinetic (opt-in)** | Dual-plane `.git/arks/v2/`, 22 verbs, 100 workspaces, 100k graph, 32-agent `push --onto`, Zero-Node UI, 24-agent swarm; `/dev/fuse` host-gated. | [v2.0 integrated receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json) |
+| **Arks Kinetic (opt-in)** | Dual-plane `.git/arks/kinetic/`, 22+ verbs, 100 workspaces, 100k graph, 32-agent `push --onto`, Zero-Node UI, 24-agent swarm; `/dev/fuse` host-gated. | [v2.0 integrated receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json) |
 
 ### Documented non-goals
 

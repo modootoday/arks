@@ -4,6 +4,7 @@ description: Pure-Rust Git Reftable v1/v2 ref backend and native Git LFS v1 clie
 nav_order: 46
 sections:
   - reftable
+  - canonical-layout
   - lfs-client
   - lfs-server
   - honesty
@@ -39,7 +40,19 @@ arks refs migrate --ref-format=files
 
 **Packfile & index engine (`v1.3.0`):** Alongside Reftable, `arks` uses a safe-Rust (`#![forbid(unsafe_code)]`) random-access `.idx` v2 `PackReader` with 64 KiB demand-paged chunks, reusable flat-table `DeltaIndex` + `OBJ_OFS_DELTA` multi-threaded `repack` (`0.98×` stock Git pack size on 1,000 commits), and Git-standard `TREE` cache-tree index extensions with parallel `preload-index` — while preserving `sha1collisiondetection` on all Git object OIDs. See [Performance](../performance/).
 
-**Arks Kinetic dual-plane sidecar:** When Arks Kinetic is enabled (`arks kinetic enable`), `ChangeUid` lineage, algebraic conflict manifests, the lock-free `K-Journal`, Merkle `dirstate-v2`, and SHA-256 attestations are stored strictly under `.git/arks/v2/`, keeping `.git/objects` and `.git/refs` 100% stock `git fsck --full --strict` pure. See [Arks Kinetic](../kinetic/) and [Workspaces & monorepo scale](../kinetic-workspaces/).
+## Canonical `.git/arks/` layout & Zero-Coercion invariant
+
+Following `gitrepository-layout(5)`, `arks` isolates all internal state under a single version-free vendor root (`.git/arks/`) instead of scattering dotfiles across `.git/`, and **never** bumps `core.repositoryformatversion` or injects custom `extensions.*` into `.git/config`. Stock `git` always reads, writes, `fsck`s, and pushes the repo natively.
+
+| Scope | Canonical path | Responsibility | Compatibility |
+|-------|----------------|----------------|---------------|
+| Shared (`$GIT_COMMON_DIR`) | `arks/kinetic/` | `format`, `meta/` (`ChangeUid`), `journal/`, `conflicts/`, `dag/`, `workspaces/`, `attestations/` | Clean cutover (`v2.0`) |
+| Shared (`$GIT_COMMON_DIR`) | `arks/leases/` | `durable.json` (`v1.x` resource leases), `intent.json` (Kinetic path/change leases), `server/` | Reads `v1.x` `leases.json` & `arks-leases/` |
+| Shared (`$GIT_COMMON_DIR`) | `arks/forge/` | `arks serve` `store.json`, `audit.jsonl`, `authorized_keys`, `dav-locks/`, `artifacts/`, `backups/` | Reads `v1.x` `arks-forge/` & `arks-dav-locks/` |
+| Shared (`$GIT_COMMON_DIR`) | `arks/locks/`, `arks/sync/`, `arks/state/` | `ref-gate.lock`, portable `refs/notes/arks/*` sync state, `bundle-uris`, `hooks-swap` | Reads `v1.x` `arks-bundle-uris` & `hooks/.arks-hooks-swap` |
+| Worktree (`$GIT_DIR`) | `arks/state/` | Per-worktree `bisect/` and `fsm-transition` markers (isolated across linked worktrees) | Reads `v1.x` `arks-bisect/` & `.arks-fsm-transition` |
+
+- **Single-root security & off-ramp boundary:** `arks-hub` forks exclude `.git/arks/` (plus legacy `v1.x` paths) in one boundary so credentials, sessions, locks, and Kinetic state never leak across forks. `arks kinetic disable --purge` removes `.git/arks/kinetic/` and local `refs/arks/keep/*` while leaving `.git/objects/` and `.git/refs/heads/` untouched. See [Arks Kinetic](../kinetic/) and [Workspaces & monorepo scale](../kinetic-workspaces/).
 
 ## Native Git LFS v1 client (`arks lfs`)
 

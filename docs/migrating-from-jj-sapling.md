@@ -35,14 +35,16 @@ sections:
 | Parallel agent workspaces | `git worktree add` | `jj workspace add` | *(multiple clones)* | `arks workspace spawn <id> --in-memory\|--cow` (alias `arks ws`) |
 | Speculative agent sandboxes | *(manual)* | *(manual)* | *(manual)* | `arks sandbox fork` + `eval` + `arks swarm integrate` |
 | Unified resource/intent leases | *(none)* | *(none)* | *(none)* | `arks lease acquire\|grant\|check\|release\|list --json` |
+| Portable history sync | `git notes` (manual) | *(local op-log)* | *(local metalog)* | `arks history status\|export\|import\|sync [--json]` |
 | Machine CLI catalog | *(none)* | *(none)* | *(none)* | `arks help --json` (`arks kinetic --help` for full Arks Kinetic map) |
 
 ## Key behavioral differences
 
-1. **Zero `.git` pollution:** `arks` writes conflicted revisions as valid Git trees. Algebraic conflict manifests live strictly inside `.git/arks/v2/`. Stock `git fsck`, GitHub/GitLab pushes, and IDE plugins always see a standard Git repo.
-2. **Classic `git` & `gh` drop-in preserved:** Invoking `arks` as `git` (`alias git=arks` or `arks shim install`) or `gh` keeps strict classic behavior. Scripts, build tools, and CI never see unexpected Kinetic verbs or stdout changes.
-3. **Guarded auto-snapshot safety:** Auto-snapshots enforce size fences, secret quarantine, and `.git/HEAD` stabilization. Large build artifacts and API keys are never committed silently into `.git/objects/`.
-4. **Zero-Node single binary:** CLI, `arks serve`, and `arks ui` ship in one native Rust binary. They run with strict CSP (`default-src 'self'`) and need no Python or Node.js runtime.
+1. **Zero `.git` pollution:** `arks` writes conflicted revisions as valid Git trees. Algebraic conflict manifests live strictly inside `.git/arks/kinetic/`. Stock `git fsck`, GitHub/GitLab pushes, and IDE plugins always see a standard Git repo.
+2. **Portable history over stock Git & GitHub (`refs/notes/arks/meta`):** Kinetic mirrors `ChangeUid`, evolution predecessors, provenance, and attestation summaries into standard `git-notes(1)` without altering commit hashes or messages (working even under strict `arks.history.trailer = never` hook policies). Because `arks kinetic enable` sets `notes.rewriteRef = refs/notes/arks/*`, stock `git commit --amend` and `git rebase` carry metadata automatically; GitHub Squash & Merge lineage survives via `<!-- arks:meta ... -->` PR comments and recovers on new clones with `arks history sync`.
+3. **Classic `git` & `gh` drop-in preserved:** Invoking `arks` as `git` (`alias git=arks` or `arks shim install`) or `gh` keeps strict classic behavior. Scripts, build tools, and CI never see unexpected Kinetic verbs or stdout changes.
+4. **Guarded auto-snapshot safety:** Auto-snapshots enforce size fences, secret quarantine, and `.git/HEAD` stabilization. Large build artifacts and API keys are never committed silently into `.git/objects/`.
+5. **Zero-Node single binary:** CLI, `arks serve`, and `arks ui` ship in one native Rust binary. They run with strict CSP (`default-src 'self'`) and need no Python or Node.js runtime.
 
 ## Adoption recipes
 

@@ -5,6 +5,7 @@ nav_order: 48
 sections:
   - cli
   - local-runner
+  - arks-symmetry
   - honesty
   - {c: cta, name: next}
 ---
@@ -45,6 +46,21 @@ arks serve --root /srv/arks/repos --allow-local-actions
 - **Auto-trigger & lifecycle:** Triggers on push or manual dispatch with configurable timeouts, cancel, and rerun actions.
 - **Live logs & artifacts:** Streams live run logs via HTMX in the Web UI, stores build artifacts, and exposes `GET /repos/{owner}/{repo}/actions/runs`.
 - **Secrets redaction:** Repository secrets managed under `/settings/secrets` are automatically redacted from run logs.
+
+## Tracked `.arks/` ↔ `.github/` symmetry
+
+Repository-tracked declarative files under `<worktree>/.arks/` mirror `<worktree>/.github/` 1:1. Every lookup in `arks serve`, `arks hub`, and the CLI resolves in deterministic priority order: **`.arks/<path>` → `.github/<path>` → repository root**, so existing GitHub repositories work with zero changes.
+
+| Standard `.github/` path | Symmetric `.arks/` path | Purpose |
+|---|---|---|
+| `.github/workflows/*.{yml,yaml}` | `.arks/workflows/*.{yml,yaml}` | CI/CD workflow definitions |
+| `.github/actions/<name>/action.{yml,yaml}` | `.arks/actions/<name>/action.{yml,yaml}` | Reusable composite actions |
+| `.github/ISSUE_TEMPLATE/{*.md,*.yml,config.yml}` | `.arks/ISSUE_TEMPLATE/{*.md,*.yml,config.yml}` | Issue templates (`arks serve` & `arks issue`) |
+| `.github/PULL_REQUEST_TEMPLATE.md` (+ `PULL_REQUEST_TEMPLATE/*.md`) | `.arks/PULL_REQUEST_TEMPLATE.md` (+ `PULL_REQUEST_TEMPLATE/*.md`) | Pull request templates |
+| `.github/CODEOWNERS`, `SECURITY.md`, `CONTRIBUTING.md`, `FUNDING.yml` | `.arks/CODEOWNERS`, `SECURITY.md`, `CONTRIBUTING.md`, `FUNDING.yml` | Ownership & community health files |
+| *(arks-native extension)* | `.arks/profiles/<name>.toml`, `.arks/resolvers.toml` | Sparse checkout profiles & deterministic conflict resolvers |
+
+**Strict tracked vs untracked boundary:** `<worktree>/.arks/` holds Git-tracked declarative files only (never locks, tokens, caches, or secrets). All untracked runtime state lives under `.git/arks/` ([Storage & LFS](../storage-and-lfs/)).
 
 ## Honesty
 
