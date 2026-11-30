@@ -29,14 +29,14 @@ pub fn render_repo_settings(repo: &Repository, ctx: &RepoContext) -> HttpRespons
     let body = format!(
         "<div class=\"toolbar\"><a href=\"/settings\">← Settings</a> <strong>Repository Settings</strong> {badge}</div>\
          <div class=\"card\"><div class=\"card-header\"><strong>General</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/settings/repo\" style=\"display:flex;flex-direction:column;gap:10px\">\
+         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/settings/repo\">\
            <label>Description</label>\
            <input class=\"input\" type=\"text\" name=\"description\" value=\"{}\" />\
            <label><input type=\"checkbox\" name=\"archived\" value=\"1\"{checked} /> Archive repository (read-only: blocks git push and Web UI writes)</label>\
            <button class=\"btn btn-primary\" type=\"submit\">Save Repository Settings</button>\
          </form></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Danger Zone — Delete Repository</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/settings/repo/delete\" style=\"display:flex;gap:8px;flex-wrap:wrap\">\
+         <form class=\"card-body u-flex u-gap-2 u-wrap\" method=\"post\" action=\"/settings/repo/delete\">\
            <input class=\"input\" type=\"text\" name=\"confirm\" placeholder=\"Type repository name to confirm\" required />\
            <button class=\"btn\" type=\"submit\">Delete Repository</button>\
          </form></div>",
@@ -98,7 +98,7 @@ pub fn render_profile_settings(
     let body = format!(
         "<div class=\"toolbar\"><a href=\"/settings\">← Settings</a> <strong>Profile (@{})</strong></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Change Password</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/settings/profile/password\" style=\"display:flex;flex-direction:column;gap:10px;max-width:420px\">\
+         <form class=\"card-body u-stack u-gap-25 u-max-w-sm\" method=\"post\" action=\"/settings/profile/password\">\
            <input class=\"input\" type=\"password\" name=\"current_password\" placeholder=\"Current password\" required />\
            <input class=\"input\" type=\"password\" name=\"new_password\" placeholder=\"New password (min 4 chars)\" required />\
            <button class=\"btn btn-primary\" type=\"submit\">Update Password</button>\
@@ -300,7 +300,7 @@ pub fn render_action_log_partial(repo: &Repository, id_str: &str) -> HttpRespons
     };
     let html = format!(
         "<div id=\"run-log-box\"{poll_attr}><span class=\"badge\">{}</span>\
-         <pre class=\"mono\" style=\"white-space:pre-wrap\">{}</pre></div>",
+         <pre class=\"mono u-pre-wrap\">{}</pre></div>",
         html_escape(&run.status),
         html_escape(log_text),
     );

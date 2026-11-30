@@ -396,4 +396,77 @@ mod tests {
         );
         assert_eq!(url_encode_component("safe_name-1.0~rc"), "safe_name-1.0~rc");
     }
+
+    #[test]
+    fn strict_csp_zero_inline_styles_and_handlers_in_renderers() {
+        use std::path::{Path, PathBuf};
+
+        fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    collect_rs(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs(&src_dir.join("web_ui"), &mut files);
+        collect_rs(&src_dir.join("web"), &mut files);
+        let multi_repo = src_dir.join("multi_repo.rs");
+        if multi_repo.exists() {
+            files.push(multi_repo);
+        }
+        files.sort();
+        assert!(!files.is_empty(), "expected web_ui/web renderer files");
+
+        let forbidden = [
+            "style=\\\"",
+            "style='",
+            "onclick=\\\"",
+            "onclick='",
+            "onsubmit=\\\"",
+            "onsubmit='",
+            "onchange=\\\"",
+            "onchange='",
+            "oninput=\\\"",
+            "oninput='",
+        ];
+
+        let mut violations = Vec::new();
+        for path in &files {
+            let content = std::fs::read_to_string(path).expect("read renderer file");
+            let mut in_cfg_test = false;
+            for (idx, line) in content.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed == "#[cfg(test)]" {
+                    in_cfg_test = true;
+                }
+                if in_cfg_test || trimmed.starts_with("//") {
+                    continue;
+                }
+                for pat in forbidden {
+                    if line.contains(pat) {
+                        violations.push(format!(
+                            "{}:{}: forbidden Strict-CSP pattern `{pat}` in `{trimmed}`",
+                            path.display(),
+                            idx + 1
+                        ));
+                    }
+                }
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "Strict-CSP regression detected:\n{}",
+            violations.join("\n")
+        );
+    }
 }

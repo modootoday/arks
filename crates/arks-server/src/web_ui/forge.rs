@@ -75,7 +75,7 @@ pub fn render_issues(repo: &Repository, ctx: &RepoContext, query: &str) -> HttpR
         rows.push_str(&format!(
             "<tr><td>{badge} <a href=\"/issues/{}\"><strong>#{} {}</strong></a>{meta_badges}\
              <div class=\"muted\">opened by {} · {} · {} comment(s)</div></td>\
-             <td style=\"text-align:right\"><a class=\"btn\" href=\"/issues/{}\">Open</a></td></tr>",
+             <td class=\"u-right\"><a class=\"btn\" href=\"/issues/{}\">Open</a></td></tr>",
             issue.id,
             issue.id,
             html_escape(&issue.title),
@@ -98,18 +98,18 @@ pub fn render_issues(repo: &Repository, ctx: &RepoContext, query: &str) -> HttpR
          <a class=\"badge badge-green\" href=\"/issues?state=open\">{open_count} Open</a>\
          <a class=\"badge badge-purple\" href=\"/issues?state=closed\">{closed_count} Closed</a>\
          <a class=\"badge\" href=\"/issues\">All</a></div>\
-         <form method=\"get\" action=\"/issues\" style=\"display:flex;gap:6px\">\
+         <form method=\"get\" action=\"/issues\" class=\"u-flex u-gap-1\">\
            <input class=\"input\" type=\"text\" name=\"q\" value=\"{q_val}\" placeholder=\"Filter text...\" />\
-           <input class=\"input\" type=\"text\" name=\"label\" value=\"{l_val}\" placeholder=\"Label...\" style=\"width:110px\" />\
+           <input class=\"input u-w-sm\" type=\"text\" name=\"label\" value=\"{l_val}\" placeholder=\"Label...\" />\
            <button class=\"btn\" type=\"submit\">Filter</button>\
          </form></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Issues</strong></div>\
          <table class=\"tree-table\">{rows}</table></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>New Issue</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/issues\" style=\"display:flex;flex-direction:column;gap:10px\">\
+         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/issues\">\
            <input class=\"input\" type=\"text\" name=\"title\" placeholder=\"Issue title\" required />\
            <textarea class=\"input\" name=\"body\" rows=\"4\" placeholder=\"Describe the issue...\"></textarea>\
-           <div style=\"display:flex;gap:8px;flex-wrap:wrap;align-items:center\">\
+           <div class=\"u-flex u-gap-2 u-wrap u-items-center\">\
              <input class=\"input\" type=\"text\" name=\"author\" placeholder=\"Author (default: operator)\" />\
              <input class=\"input\" type=\"text\" name=\"labels\" placeholder=\"Labels (e.g. bug, ui)\" />\
              <input class=\"input\" type=\"text\" name=\"assignee\" placeholder=\"Assignee (optional)\" />\
@@ -234,12 +234,12 @@ pub fn render_issue_detail(repo: &Repository, ctx: &RepoContext, id_str: &str) -
         comments_html.push_str(&format!(
             "<div class=\"card\"><div class=\"card-header\">\
              <span><strong>{}</strong> <span class=\"muted\">commented · {}</span></span>\
-             <form method=\"post\" action=\"/issues/{}/comments/{idx}/delete\" style=\"display:inline\">\
+             <form method=\"post\" action=\"/issues/{}/comments/{idx}/delete\" class=\"u-inline-form\">\
                <button class=\"btn\" type=\"submit\">Delete</button></form></div>\
-             <div class=\"card-body\"><pre style=\"margin:0;white-space:pre-wrap\">{}</pre>\
-             <details style=\"margin-top:8px\"><summary class=\"muted\">Edit comment</summary>\
-               <form method=\"post\" action=\"/issues/{}/comments/{idx}/edit\" style=\"display:flex;gap:6px;margin-top:6px\">\
-                 <input class=\"input\" type=\"text\" name=\"body\" value=\"{}\" required style=\"flex:1\" />\
+             <div class=\"card-body\"><pre class=\"u-m-0 u-pre-wrap\">{}</pre>\
+             <details class=\"u-mt-2\"><summary class=\"muted\">Edit comment</summary>\
+               <form method=\"post\" action=\"/issues/{}/comments/{idx}/edit\" class=\"u-flex u-gap-1 u-mt-1\">\
+                 <input class=\"input u-grow\" type=\"text\" name=\"body\" value=\"{}\" required />\
                  <button class=\"btn\" type=\"submit\">Save</button>\
                </form></details></div></div>",
             html_escape(&c.author),
@@ -260,7 +260,7 @@ pub fn render_issue_detail(repo: &Repository, ctx: &RepoContext, id_str: &str) -
     ] {
         let count = issue.reactions.get(code).map(|v| v.len()).unwrap_or(0);
         reactions_bar.push_str(&format!(
-            "<form method=\"post\" action=\"/issues/{}/react\" style=\"display:inline\">\
+            "<form method=\"post\" action=\"/issues/{}/react\" class=\"u-inline-form\">\
              <input type=\"hidden\" name=\"emoji\" value=\"{code}\" />\
              <button class=\"btn\" type=\"submit\">{label} {count}</button></form> ",
             issue.id
@@ -279,35 +279,35 @@ pub fn render_issue_detail(repo: &Repository, ctx: &RepoContext, id_str: &str) -
            <div class=\"toolbar-group\"><a href=\"/issues\">← Issues</a> {badge} \
            <strong>#{} {}</strong>{meta_badges}</div>\
            <div class=\"toolbar-group\">\
-             <form method=\"post\" action=\"/issues/{}/state\" style=\"display:inline\">\
+             <form method=\"post\" action=\"/issues/{}/state\" class=\"u-inline-form\">\
                <button class=\"btn\" type=\"submit\">{toggle_label}</button>\
              </form>\
-             <form method=\"post\" action=\"/issues/{}/delete\" style=\"display:inline\">\
+             <form method=\"post\" action=\"/issues/{}/delete\" class=\"u-inline-form\">\
                <button class=\"btn\" type=\"submit\">Delete Issue</button>\
              </form>\
            </div></div>\
          <div class=\"card\"><div class=\"card-header\">\
            <span><strong>{}</strong> <span class=\"muted\">opened · {}</span></span></div>\
-           <div class=\"card-body\"><pre style=\"margin:0;white-space:pre-wrap\">{}</pre>\
-           <div style=\"margin-top:10px\">{reactions_bar}</div></div></div>\
-         <details class=\"card\"><summary class=\"card-header\" style=\"cursor:pointer\"><strong>Edit Issue</strong></summary>\
-         <form class=\"card-body\" method=\"post\" action=\"/issues/{}/edit\" style=\"display:flex;flex-direction:column;gap:8px\">\
+           <div class=\"card-body\"><pre class=\"u-m-0 u-pre-wrap\">{}</pre>\
+           <div class=\"u-mt-25\">{reactions_bar}</div></div></div>\
+         <details class=\"card\"><summary class=\"card-header u-pointer\"><strong>Edit Issue</strong></summary>\
+         <form class=\"card-body u-stack u-gap-2\" method=\"post\" action=\"/issues/{}/edit\">\
            <input class=\"input\" type=\"text\" name=\"title\" value=\"{}\" required />\
            <textarea class=\"input\" name=\"body\" rows=\"3\">{}</textarea>\
            <button class=\"btn\" type=\"submit\">Save Changes</button>\
          </form></details>\
          <div class=\"card\"><div class=\"card-header\"><strong>Labels &amp; Assignee</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/issues/{}/meta\" style=\"display:flex;gap:8px;flex-wrap:wrap\">\
-           <input class=\"input\" type=\"text\" name=\"labels\" value=\"{labels_csv}\" placeholder=\"Labels (comma-separated)\" style=\"flex:2\" />\
-           <input class=\"input\" type=\"text\" name=\"assignee\" value=\"{assignee_val}\" placeholder=\"Assignee\" style=\"flex:1\" />\
+         <form class=\"card-body u-flex u-gap-2 u-wrap\" method=\"post\" action=\"/issues/{}/meta\">\
+           <input class=\"input u-grow-2\" type=\"text\" name=\"labels\" value=\"{labels_csv}\" placeholder=\"Labels (comma-separated)\" />\
+           <input class=\"input u-grow\" type=\"text\" name=\"assignee\" value=\"{assignee_val}\" placeholder=\"Assignee\" />\
            <button class=\"btn\" type=\"submit\">Update Metadata</button>\
          </form></div>\
          {comments_html}\
          <div class=\"card\"><div class=\"card-header\"><strong>Add Comment</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/issues/{}/comment\" style=\"display:flex;flex-direction:column;gap:10px\">\
+         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/issues/{}/comment\">\
            <textarea id=\"comment-body\" class=\"input\" name=\"body\" rows=\"3\" placeholder=\"Write a comment...\" required></textarea>\
            <div id=\"comment-preview\" class=\"muted\"></div>\
-           <div style=\"display:flex;gap:8px\">\
+           <div class=\"u-flex u-gap-2\">\
              <input class=\"input\" type=\"text\" name=\"author\" placeholder=\"Author (default: operator)\" />\
              <button class=\"btn\" type=\"button\" hx-post=\"/markdown/preview\" hx-include=\"#comment-body\" hx-target=\"#comment-preview\">Preview</button>\
              <button class=\"btn btn-primary\" type=\"submit\">Comment</button>\
@@ -437,7 +437,7 @@ pub fn render_pulls(_repo: &Repository, ctx: &RepoContext) -> HttpResponse {
             "<tr><td><span class=\"badge badge-green\">open</span> \
              <a href=\"{pr_href}\"><strong>{} ← {}</strong></a>\
              <div class=\"muted mono\">tip {}</div></td>\
-             <td style=\"text-align:right\"><a class=\"btn btn-primary\" href=\"{pr_href}\">Review &amp; Merge</a></td></tr>",
+             <td class=\"u-right\"><a class=\"btn btn-primary\" href=\"{pr_href}\">Review &amp; Merge</a></td></tr>",
             html_escape(&ctx.default_branch),
             html_escape(branch),
             html_escape(&oid.to_hex()[..7])
@@ -488,7 +488,7 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
 
     let merge_widget = if already_merged {
         format!(
-            "<div style=\"display:flex;gap:8px;align-items:center\">\
+            "<div class=\"u-flex u-gap-2 u-items-center\">\
              <span class=\"badge badge-purple\">Merged · Up to date</span>\
              <form method=\"post\" action=\"/pulls/{escaped_branch}/delete-branch\">\
                <button class=\"btn\" type=\"submit\">Delete branch</button>\
@@ -501,8 +501,8 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
             ""
         };
         format!(
-            "<div style=\"display:flex;gap:8px;align-items:center;flex-wrap:wrap\">\
-             <form method=\"post\" action=\"/pulls/{escaped_branch}/merge\" style=\"display:flex;gap:6px;align-items:center;flex-wrap:wrap\">\
+            "<div class=\"u-flex u-gap-2 u-items-center u-wrap\">\
+             <form method=\"post\" action=\"/pulls/{escaped_branch}/merge\" class=\"u-flex u-gap-1 u-items-center u-wrap\">\
                <select class=\"input\" name=\"strategy\">\
                  {ff_opt}\
                  <option value=\"squash\">Squash and merge</option>\
@@ -532,7 +532,7 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
                  <form method=\"post\" action=\"/pulls/{escaped_branch}/inline-comment/{}/resolve\">\
                    <button class=\"btn\" type=\"submit\">Toggle Resolve</button>\
                  </form></div>\
-                 <div class=\"card-body\"><pre style=\"margin:0;white-space:pre-wrap\">{}</pre></div></div>",
+                 <div class=\"card-body\"><pre class=\"u-m-0 u-pre-wrap\">{}</pre></div></div>",
                 html_escape(&ic.path),
                 ic.line,
                 html_escape(&ic.author),
@@ -546,7 +546,7 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
         comments_html.push_str(&format!(
             "<div class=\"card\"><div class=\"card-header\">\
              <span><strong>{}</strong> <span class=\"muted\">reviewed · {}</span></span></div>\
-             <div class=\"card-body\"><pre style=\"margin:0;white-space:pre-wrap\">{}</pre></div></div>",
+             <div class=\"card-body\"><pre class=\"u-m-0 u-pre-wrap\">{}</pre></div></div>",
             html_escape(&c.author),
             html_escape(&format_timestamp(c.created_at)),
             html_escape(&c.body)
@@ -557,9 +557,7 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
     let required_cnt =
         super::forge_extras::required_reviews_for_branch(&store, &ctx.default_branch);
     let review_badge = if changes_cnt > 0 {
-        format!(
-            "<span class=\"badge\" style=\"color:var(--red)\">{changes_cnt} Changes Requested</span>"
-        )
+        format!("<span class=\"badge u-text-red\">{changes_cnt} Changes Requested</span>")
     } else if approved_cnt > 0 {
         format!("<span class=\"badge badge-green\">{approved_cnt} Approved</span>")
     } else {
@@ -574,9 +572,7 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
     for rv in store.pr_reviews.iter().filter(|r| r.branch == branch) {
         let v_badge = match rv.state.as_str() {
             "approved" => "<span class=\"badge badge-green\">Approved</span>",
-            "changes_requested" => {
-                "<span class=\"badge\" style=\"color:var(--red)\">Changes Requested</span>"
-            }
+            "changes_requested" => "<span class=\"badge u-text-red\">Changes Requested</span>",
             _ => "<span class=\"badge\">Commented</span>",
         };
         verdicts_html.push_str(&format!(
@@ -598,19 +594,19 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
            <a class=\"btn\" href=\"/pulls/{escaped_branch}.patch\">.patch</a> \
            <a class=\"btn\" href=\"/pulls/{escaped_branch}.diff\">.diff</a></div>\
            {merge_widget}</div>\
-         <div class=\"toolbar\" style=\"margin-top:6px\">\
+         <div class=\"toolbar u-mt-1\">\
            <div class=\"toolbar-group\">\
-             <form method=\"post\" action=\"/pulls/{escaped_branch}/draft\" style=\"display:inline\">\
+             <form method=\"post\" action=\"/pulls/{escaped_branch}/draft\" class=\"u-inline-form\">\
                <button class=\"btn\" type=\"submit\">Toggle Draft</button></form>\
-             <form method=\"post\" action=\"/pulls/{escaped_branch}/state\" style=\"display:inline\">\
+             <form method=\"post\" action=\"/pulls/{escaped_branch}/state\" class=\"u-inline-form\">\
                <button class=\"btn\" type=\"submit\">Close / Reopen PR</button></form>\
            </div>\
-           <form method=\"post\" action=\"/pulls/{escaped_branch}/reviewers\" style=\"display:inline-flex;gap:6px\">\
+           <form method=\"post\" action=\"/pulls/{escaped_branch}/reviewers\" class=\"u-inline-flex u-gap-1\">\
              <input class=\"input\" type=\"text\" name=\"reviewers\" placeholder=\"Assign reviewers (csv)\" />\
              <button class=\"btn\" type=\"submit\">Assign Reviewers</button></form>\
          </div>\
-         <details class=\"card\" style=\"margin-top:8px\"><summary class=\"card-header\"><strong>Edit Pull Request</strong></summary>\
-           <form class=\"card-body\" method=\"post\" action=\"/pulls/{escaped_branch}/edit\" style=\"display:flex;flex-direction:column;gap:8px\">\
+         <details class=\"card u-mt-2\"><summary class=\"card-header\"><strong>Edit Pull Request</strong></summary>\
+           <form class=\"card-body u-stack u-gap-2\" method=\"post\" action=\"/pulls/{escaped_branch}/edit\">\
              <input class=\"input\" type=\"text\" name=\"title\" placeholder=\"New PR title\" />\
              <textarea class=\"input\" name=\"body\" rows=\"3\" placeholder=\"New PR description\"></textarea>\
              <button class=\"btn\" type=\"submit\">Save PR</button>\
@@ -618,9 +614,9 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
          {diff_html}\
          {inline_html}\
          <div class=\"card\"><div class=\"card-header\"><strong>Submit Review Verdict</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/pulls/{escaped_branch}/review\" style=\"display:flex;flex-direction:column;gap:8px\">\
+         <form class=\"card-body u-stack u-gap-2\" method=\"post\" action=\"/pulls/{escaped_branch}/review\">\
            <textarea class=\"input\" name=\"body\" rows=\"2\" placeholder=\"Review summary (optional)...\"></textarea>\
-           <div style=\"display:flex;gap:8px;flex-wrap:wrap\">\
+           <div class=\"u-flex u-gap-2 u-wrap\">\
              <input class=\"input\" type=\"text\" name=\"author\" placeholder=\"Reviewer (default: signed-in user)\" />\
              <button class=\"btn btn-primary\" type=\"submit\" name=\"state\" value=\"approved\">Approve</button>\
              <button class=\"btn\" type=\"submit\" name=\"state\" value=\"changes_requested\">Request Changes</button>\
@@ -629,17 +625,17 @@ pub fn render_pr_detail(repo: &Repository, ctx: &RepoContext, branch: &str) -> H
          </form></div>\
          {verdicts_html}\
          <div class=\"card\"><div class=\"card-header\"><strong>Add Inline Line Review Comment</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/pulls/{escaped_branch}/inline-comment\" style=\"display:flex;gap:8px;flex-wrap:wrap\">\
-           <input class=\"input\" type=\"text\" name=\"path\" placeholder=\"File path (e.g. src/lib.rs)\" required style=\"flex:2\" />\
-           <input class=\"input\" type=\"number\" name=\"line\" value=\"1\" min=\"1\" style=\"width:80px\" />\
-           <input class=\"input\" type=\"text\" name=\"body\" placeholder=\"Line review comment...\" required style=\"flex:3\" />\
+         <form class=\"card-body u-flex u-gap-2 u-wrap\" method=\"post\" action=\"/pulls/{escaped_branch}/inline-comment\">\
+           <input class=\"input u-grow-2\" type=\"text\" name=\"path\" placeholder=\"File path (e.g. src/lib.rs)\" required />\
+           <input class=\"input u-w-num\" type=\"number\" name=\"line\" value=\"1\" min=\"1\" />\
+           <input class=\"input u-grow-3\" type=\"text\" name=\"body\" placeholder=\"Line review comment...\" required />\
            <button class=\"btn\" type=\"submit\">Add Inline Comment</button>\
          </form></div>\
          {comments_html}\
          <div class=\"card\"><div class=\"card-header\"><strong>Add Review Comment</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/pulls/{escaped_branch}/comment\" style=\"display:flex;flex-direction:column;gap:10px\">\
+         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"/pulls/{escaped_branch}/comment\">\
            <textarea class=\"input\" name=\"body\" rows=\"3\" placeholder=\"Leave a review comment...\" required></textarea>\
-           <div style=\"display:flex;gap:8px\">\
+           <div class=\"u-flex u-gap-2\">\
              <input class=\"input\" type=\"text\" name=\"author\" placeholder=\"Reviewer (default: operator)\" />\
              <button class=\"btn btn-primary\" type=\"submit\">Submit Comment</button>\
            </div>\
@@ -938,10 +934,10 @@ pub fn render_security(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
     let body = format!(
         "<div class=\"stat-grid\">\
            <div class=\"stat-card\"><div class=\"muted\">Signed Commits (recent {total})</div>\
-             <div class=\"stat-val\" style=\"color:var(--green)\">{signed} / {total} ({pct:.0}%)</div>\
+             <div class=\"stat-val u-text-green\">{signed} / {total} ({pct:.0}%)</div>\
              <div class=\"muted\">SSH · OpenPGP · X.509 (G37/G38)</div></div>\
            <div class=\"stat-card\"><div class=\"muted\">Web UI CSP Policy</div>\
-             <div class=\"stat-val\" style=\"font-size:15px;margin-top:8px\" class=\"mono\">default-src 'self'</div>\
+             <div class=\"stat-val u-text-md u-mt-2\" class=\"mono\">default-src 'self'</div>\
              <div class=\"muted\">Zero external CDN · strict HTML escaping</div></div>\
            <div class=\"stat-card\"><div class=\"muted\">Native Git LFS Store</div>\
              <div class=\"stat-val\">{}</div>\
@@ -975,7 +971,7 @@ pub fn render_insights(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
     sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
     for (name, count) in sorted.into_iter().take(15) {
         contrib_rows.push_str(&format!(
-            "<tr><td><strong>{}</strong></td><td class=\"mono\" style=\"text-align:right\">{} commit(s)</td></tr>",
+            "<tr><td><strong>{}</strong></td><td class=\"mono u-right\">{} commit(s)</td></tr>",
             html_escape(&name),
             count
         ));
@@ -994,7 +990,7 @@ pub fn render_insights(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
            <div class=\"stat-card\"><div class=\"muted\">Sampled Commits</div><div class=\"stat-val\">{}</div></div>\
            <div class=\"stat-card\"><div class=\"muted\">Branches</div><div class=\"stat-val\">{}</div></div>\
            <div class=\"stat-card\"><div class=\"muted\">Tags</div><div class=\"stat-val\">{}</div></div>\
-           <div class=\"stat-card\"><div class=\"muted\">Latest Activity</div><div class=\"stat-val\" style=\"font-size:15px;margin-top:8px\">{}</div></div>\
+           <div class=\"stat-card\"><div class=\"muted\">Latest Activity</div><div class=\"stat-val u-text-md u-mt-2\">{}</div></div>\
          </div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Contributors (recent 100 commits)</strong></div>\
          <table class=\"tree-table\">{contrib_rows}</table></div>",
