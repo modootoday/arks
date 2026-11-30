@@ -2104,59 +2104,164 @@ fn drain_inflight_commits(jdir: &Path) -> Result<(), KineticError> {
     Ok(())
 }
 
+static GC_RECLAIM_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GC_LOCK_TOKEN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn format_lock_payload(token: u64) -> String {
+    format!("pid={}\ntoken={token}\n", std::process::id())
+}
+
+/// Atomically create a lock file at `path` pre-populated with `payload` so concurrent
+/// observers never see an empty 0-byte lock file. Uses `hard_link` (atomic `O_EXCL` on
+/// POSIX and NTFS) with a safe `create_new` fallback on filesystems lacking hard links.
+fn try_create_lock_file_atomic(path: &Path, payload: &str) -> std::io::Result<()> {
+    let seq = GC_LOCK_TOKEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("gc.lock");
+    let tmp = path.with_file_name(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(payload.as_bytes())?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = remove_file_if_exists(&tmp);
+        return Err(err);
+    }
+    let link_res = fs::hard_link(&tmp, path);
+    let _ = remove_file_if_exists(&tmp);
+    match link_res {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
+            f.write_all(payload.as_bytes())?;
+            f.flush()?;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Quarantine-verify-unlink a stale lock file: renames `path` to a unique sibling `.tmp`,
+/// verifies the renamed file's payload is genuinely dead/stale, and restores it if live.
+fn quarantine_and_remove_if_reclaimable(path: &Path) -> bool {
+    let seq = GC_LOCK_TOKEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("gc.lock");
+    let quarantine = path.with_file_name(format!(".{fname}.dead.{}.{seq}.tmp", std::process::id()));
+    if fs::rename(path, &quarantine).is_err() {
+        return false;
+    }
+    if is_lock_file_reclaimable(&quarantine) {
+        let _ = remove_file_if_exists(&quarantine);
+        true
+    } else {
+        // Restoring a live lock that raced with our rename preserves mutual exclusion.
+        if fs::rename(&quarantine, path).is_err() {
+            let _ = remove_file_if_exists(&quarantine);
+        }
+        false
+    }
+}
+
 struct ReclaimLockGuard {
     path: PathBuf,
+    payload: String,
 }
 
 impl Drop for ReclaimLockGuard {
     fn drop(&mut self) {
-        let _ = remove_file_if_exists(&self.path);
+        if read_file_if_exists_retrying(&self.path)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(self.payload.as_bytes())
+        {
+            let _ = remove_file_if_exists(&self.path);
+        }
     }
 }
 
-/// Serialize stale-lock reclamation via a sibling `*.reclaim.lock` (`O_CREAT | O_EXCL`)
-/// so concurrent callers inspecting a dead `gc.lock` can never unlink a live replacement lock.
-fn try_reclaim_stale_lock(path: &Path) -> bool {
-    let reclaim_path = path.with_extension("reclaim.lock");
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&reclaim_path)
-    {
-        Ok(mut f) => {
-            let _reclaim_guard = ReclaimLockGuard { path: reclaim_path };
-            let _ = writeln!(f, "pid={}", std::process::id());
-            let _ = f.flush();
-            drop(f);
-            if is_lock_file_reclaimable(path) {
-                return remove_file_if_exists(path).is_ok();
-            }
-            false
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            if is_lock_file_reclaimable(&reclaim_path) {
-                let _ = remove_file_if_exists(&reclaim_path);
-            }
-            false
-        }
-        Err(_) => false,
+/// Serialize stale-lock reclamation both in-process (`GC_RECLAIM_MUTEX`) and across
+/// OS processes (`*.reclaim.lock`), holding the reclaim lock across BOTH dead-lock
+/// removal AND atomic replacement creation of `gc.lock` so concurrent reclaimers can
+/// never steal or delete a live replacement lock.
+fn try_reclaim_and_acquire_gc_lock(path: &Path) -> Option<GcLockGuard> {
+    let _in_proc = GC_RECLAIM_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !is_lock_file_reclaimable(path) {
+        return None;
     }
+
+    let reclaim_path = path.with_extension("reclaim.lock");
+    let reclaim_token = GC_LOCK_TOKEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let reclaim_payload = format_lock_payload(reclaim_token);
+
+    let reclaim_guard = match try_create_lock_file_atomic(&reclaim_path, &reclaim_payload) {
+        Ok(()) => ReclaimLockGuard {
+            path: reclaim_path,
+            payload: reclaim_payload,
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            if is_lock_file_reclaimable(&reclaim_path)
+                && quarantine_and_remove_if_reclaimable(&reclaim_path)
+                && try_create_lock_file_atomic(&reclaim_path, &reclaim_payload).is_ok()
+            {
+                ReclaimLockGuard {
+                    path: reclaim_path,
+                    payload: reclaim_payload,
+                }
+            } else {
+                return None;
+            }
+        }
+        Err(_) => return None,
+    };
+
+    if !is_lock_file_reclaimable(path) {
+        drop(reclaim_guard);
+        return None;
+    }
+    if !quarantine_and_remove_if_reclaimable(path) {
+        drop(reclaim_guard);
+        return None;
+    }
+
+    let lock_token = GC_LOCK_TOKEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let lock_payload = format_lock_payload(lock_token);
+    let acquired = if try_create_lock_file_atomic(path, &lock_payload).is_ok() {
+        Some(GcLockGuard {
+            path: path.to_path_buf(),
+            payload: lock_payload,
+        })
+    } else {
+        None
+    };
+    drop(reclaim_guard);
+    acquired
 }
 
 struct GcLockGuard {
     path: PathBuf,
+    payload: String,
 }
 
 impl GcLockGuard {
     fn acquire(path: &Path) -> Result<Self, KineticError> {
         for attempt in 0..GC_LOCK_MAX_ATTEMPTS {
-            match OpenOptions::new().write(true).create_new(true).open(path) {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "pid={}", std::process::id());
-                    let _ = f.flush();
-                    drop(f);
+            let token = GC_LOCK_TOKEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let payload = format_lock_payload(token);
+            match try_create_lock_file_atomic(path, &payload) {
+                Ok(()) => {
                     return Ok(Self {
                         path: path.to_path_buf(),
+                        payload,
                     });
                 }
                 Err(err)
@@ -2167,9 +2272,10 @@ impl GcLockGuard {
                 {
                     if err.kind() == std::io::ErrorKind::AlreadyExists
                         && is_lock_file_reclaimable(path)
-                        && try_reclaim_stale_lock(path)
                     {
-                        continue;
+                        if let Some(guard) = try_reclaim_and_acquire_gc_lock(path) {
+                            return Ok(guard);
+                        }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(4 + (attempt % 9)));
                 }
@@ -2190,7 +2296,14 @@ impl GcLockGuard {
 
 impl Drop for GcLockGuard {
     fn drop(&mut self) {
-        let _ = remove_file_if_exists(&self.path);
+        if read_file_if_exists_retrying(&self.path)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(self.payload.as_bytes())
+        {
+            let _ = remove_file_if_exists(&self.path);
+        }
     }
 }
 
