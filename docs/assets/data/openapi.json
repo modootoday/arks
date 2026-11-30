@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "arks serve REST API",
-    "version": "1.3.0",
+    "version": "1.3.1",
     "summary": "GitHub-compatible forge REST API and native ops, Git LFS, and lease endpoints served by single-binary arks serve.",
     "description": "All routes enforce private-repository visibility (401) on unauthenticated reads, and write RBAC, CSRF (browser cookie sessions), and archived-repository immutability (403) on mutations.",
     "license": {
