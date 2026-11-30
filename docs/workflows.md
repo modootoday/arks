@@ -7,6 +7,8 @@ sections:
   - branches
   - remotes
   - signing
+  - modern
+  - forge
   - {c: cta, name: next}
 ---
 

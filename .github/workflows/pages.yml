@@ -30,6 +30,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Setup Ruby for theme stub writer & checker
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+
+      - name: Generate Markdown twin stubs (jekyll-theme-modootoday v1.8.0)
+        run: |
+          gem install --no-document nokogiri
+          git clone --depth 1 --branch v1.8.0 https://github.com/modootoday/jekyll-theme-modootoday.git /tmp/mt-theme
+          ruby /tmp/mt-theme/exe/modootoday-stubs docs --twins --write
+
       - name: Setup Pages
         uses: actions/configure-pages@v6
 
@@ -39,6 +50,9 @@ jobs:
           source: ./docs
           destination: ./docs/_site
           token: ${{ github.token }}
+
+      - name: Verify built docs (twins + links)
+        run: ruby /tmp/mt-theme/exe/modootoday-check docs docs/_site --twins --links
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v5

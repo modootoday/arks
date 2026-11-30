@@ -2,14 +2,13 @@
 title: Git vs arks
 description: Honest feature comparison between stock Git and arks, backed by clean-room receipts
 nav_order: 65
-schema: {faq: auto}
 sections:
   - how
   - core
   - remotes
   - signing
-  - out
-  - {c: faq, name: reading}
+  - perf
+  - non-goals
   - {c: cta, name: next}
 ---
 

@@ -4,7 +4,6 @@ description: Forge Actions CLI (workflow, run, cache, variable, secret with pure
 nav_order: 48
 sections:
   - cli
-  - secrets
   - local-runner
   - honesty
   - {c: cta, name: next}
