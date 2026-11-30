@@ -8,7 +8,7 @@ when Layer 1 (`scripts/daily-sec-patrol.py`) reports verified actionable work
 or a maintainer explicitly runs a forced smoke test.
 
 Security guarantees:
-  - Passes ARKS_PORT_BOT_TOKEN strictly via Egress Proxy `network[].transform`
+  - Passes ARKS_PORT_BOT_TOKEN strictly via Egress Proxy `network.allowlist[].transform`
     headers (never inside sandbox `env` variables or files).
   - Restricts sandbox outbound traffic to an explicit minimal domain allowlist.
   - Redacts raw and base64-encoded secrets from all stdout, stderr, and artifacts.
@@ -156,7 +156,9 @@ def build_interaction_payload(
                     "target": "/workspace/arks",
                 }
             ],
-            "network": network_rules,
+            "network": {
+                "allowlist": network_rules,
+            },
         },
     }
 
