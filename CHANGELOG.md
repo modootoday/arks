@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+Target release: **`2.0.0`** (prepared on `v2.0`; promotion to `main` and tagging remain owner-gated).
+
+### Added
+
+- **Opt-In Kinetic Mode (`crates/arks-kinetic`, `crates/arks-revset`, opt-in `--features vfs` `crates/arks-vfs`):**
+  - Dual-plane `K-Store` isolating immutable commit envelopes (`ChangeUid`), algebraic conflict manifests (`K-Merge`), lock-free MVCC operation journal (`K-Journal`), segmented interval DAG index (`K-DAG`), Merkle `dirstate-v2`, and SHA-256 verification attestations under `$GIT_COMMON_DIR/arks/kinetic/` while keeping `.git/objects/` and `.git/refs/` 100% stock `git fsck --full --strict` pure (`0` `.jjconflict-*` trees).
+  - Adaptive `CommandFactory` + `CommandRegistry` Two-Tier Hybrid CLI (`arks kinetic <subcmd>` umbrella + Tier 1 shortcuts `sl`, `draft`, `next`, `prev`, `amend`, `absorb`, `split`, `fold`, `undo`, `redo`, `op`, `conflict`, `revset`, `stack`, `history`, `ui`, `workspace`/`ws`, `sandbox`, `swarm`, unified `lease`, `arks help --json`) strictly isolated from `ARKS_PERSONALITY=git` and `ARKS_PERSONALITY=gh`.
+  - Tiered multi-agent workspaces (Tier 1A in-memory overlay, Tier 1B CoW/reflink + `.arks/profiles/*.toml` sparse cones, opt-in Tier 2 `--features vfs` FUSE v7 dispatch, Tier 3 classic checkout), speculative `arks sandbox` evaluation + `arks swarm integrate`, and `arks push --onto` server-side atomic push-rebase.
+  - Embedded Zero-Node interactive Kinetic Graph UI (`arks ui` & `arks serve` `/graph`, `/stacks`, `/agents/topology`) with strict CSP (`default-src 'self'`) and 21 `/api/v1/kinetic/*` endpoints.
+- **Zero-Coercion Bidirectional Interoperability (`Git <-> Kinetic <-> Git`):**
+  - Lossless off-ramp and re-entry via `arks kinetic disable [--branch <name> | --detach] [--purge] [--json]`, colocated `.git/HEAD` + `.git/index` atomic sync, read-only `arks sl` default, fail-closed modal Git state guards (`MERGE_HEAD`/unmerged stages), `core.autocrlf` / submodule `160000` / `.gitignore` / hook (`arks.hooks`) / `commit.gpgsign` / trailer opt-out (`arks.history.trailer = never`) compliance, and plain external Git remote / GitHub / GitLab stacked PR compatibility.
+- **Canonical Semantic `.git/arks/` Layout, `.arks/`↔`.github/` 100% Symmetry & Portable History Preservation:**
+  - Version-free semantic layout under `$GIT_COMMON_DIR/arks/` (`kinetic/`, `leases/`, `forge/`, `locks/ref-gate.lock`, `sync/`, `state/`) and worktree-local `$GIT_DIR/arks/state/` with GA `v1.x` read-fallback for shipped `v1.3.0` paths and single-root `arks/` fork isolation in `arks-hub`.
+  - 100% `<worktree>/.arks/` → `<worktree>/.github/` → root lookup precedence across `workflows/`, `actions/`, `ISSUE_TEMPLATE/`, `PULL_REQUEST_TEMPLATE`, `CODEOWNERS`, `SECURITY.md`, `CONTRIBUTING.md`, and `FUNDING.yml`.
+  - Pure-Rust `git-notes(1)` portable history under `refs/notes/arks/meta` (flat and >256 fan-out trees, ancestry/FF-aware 3-way merge, commit-bound attestations), automatic `notes.rewriteRef = refs/notes/arks/*` registration on `arks kinetic enable` (surviving pure stock `git commit --amend` / `git rebase`), `arks history <export|import|sync|status|reword>`, and GitHub/GitLab PR `<!-- arks:meta {...} -->` survival across Squash & Merge (`arks.history.githubPrMeta`).
+
+### Security & Integrity
+
+- Unified `RefUpdateGate` (`$GIT_COMMON_DIR/arks/locks/ref-gate.lock`) across Smart HTTP, SSH, `arks daemon`, WebDAV, Web UI, `push --onto`, and Headless Kinetic API enforcing rulesets, server hooks, non-bare `receive.denyCurrentBranch` worktree+index safety, and strict read-only safety on classic bare repositories.
+- Atomic `arks-refs` `.lock`-first CAS and `packed-refs.lock` deletion (eliminating `git gc` branch resurrection), complete `refs/arks/*` wire confidentiality (`ls-remote` / `receive-pack` / dumb HTTP / WebDAV / `push --mirror`), DNS-rebinding-safe Webhook SSRF resolver, SSH principal binding + >2 MiB window flow control, strict CSRF/Origin checks, fail-closed `ForgeStore`/`HubStore`, and `0/140` OSV.dev CVEs.
+
+### Verification (Docker Clean-Room `v2.0`)
+
+- **15/15** Kinetic & Zero-Coercion clean-room verification suites PASS against stock `git 2.39.5` (`396/396` Cargo tests, `72/72` CLI UX help checks, direct `git 2.39.5` shell interop oracle, `0` IP/license audit violations), **6/6** cgroup-isolated Kinetic stress/latency benchmarks PASS (`--cpus=2 --memory=768m`), and `0` `v1.x` regressions.
+
 ## [1.3.0] - 2026-11-29
 
 Large-scale Git engine performance overhaul (22/24 monorepo and deep-history workloads faster than
