@@ -5,16 +5,27 @@
 //! Spec: `.spec/sot/arks-repository-layout-and-history-preservation.sot.md` §1 & §3,
 //! `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §3–§5.
 
-use crate::atomic::{now_ms, remove_file_if_exists, sha256_hex, write_content_addressed};
+use crate::atomic::{
+    clean_orphan_tmp_files, now_ms, read_file_if_exists_retrying, remove_file_if_exists,
+    sha256_hex, write_content_addressed,
+};
+use crate::attest::VerificationAttestation;
 use crate::conflict::{
     AlgebraicMergeOutcome, ConflictExpr, ConflictManifest, SameChangePolicy, merge_trees_algebraic,
 };
+use crate::cow_ws::WorkspaceRecord;
+use crate::dag::KineticDag;
+use crate::dirstate_v2::DirstateV2;
 use crate::envelope::{
     ChangeUid, KineticEnvelope, MutationCause, MutationEdge, ProvenanceHeader, Visibility,
     extract_change_id_trailer, upsert_change_id_trailer,
 };
 use crate::error::KineticError;
-use crate::format::{conflicts_dir, ensure_kinetic_layout, is_kinetic_enabled, meta_dir};
+use crate::format::{
+    KINETIC_FORMAT_DISABLED_MARKER, KINETIC_FORMAT_MARKER, attestations_dir, conflicts_dir,
+    dag_dir, ensure_kinetic_layout, format_path, is_kinetic_enabled, kinetic_root, meta_dir,
+    workspaces_dir,
+};
 use crate::journal::{GcJournalReport, Operation, OperationJournal, RefState, WorkspaceView};
 use crate::resolvers::ResolverRegistry;
 use arks_object::{Commit, ObjectKind, RawObject, Signature};
@@ -22,6 +33,7 @@ use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -56,6 +68,29 @@ pub struct ExternalReconcileReport {
     pub imported: bool,
     pub changed_refs: Vec<String>,
     pub operation: Option<Operation>,
+}
+
+/// Single corruption or structural integrity finding reported by [`KineticStore::verify_integrity`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrityFinding {
+    pub subsystem: String,
+    pub path: String,
+    pub message: String,
+}
+
+/// Full sidecar integrity audit report returned by [`KineticStore::verify_integrity`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreIntegrityReport {
+    pub ok: bool,
+    pub findings: Vec<IntegrityFinding>,
+    pub orphan_tmp_files: Vec<String>,
+    pub checked_meta: usize,
+    pub checked_conflicts: usize,
+    pub checked_attestations: usize,
+    pub checked_workspaces: usize,
+    pub checked_ops: usize,
+    pub checked_views: usize,
+    pub checked_heads: usize,
 }
 
 /// Dual-plane controller rooted at `$GIT_COMMON_DIR/arks/kinetic/`.
@@ -112,14 +147,22 @@ impl KineticStore {
         )
     }
 
-    /// Load an explicit `KineticEnvelope` if present in `meta/`.
+    /// Load an explicit `KineticEnvelope` if present in `meta/`, verifying its `commit_oid` fail-closed.
     pub fn get_envelope(&self, commit_oid: &Oid) -> Result<Option<KineticEnvelope>, KineticError> {
-        let path = meta_dir(&self.common_dir).join(format!("{}.json", commit_oid.to_hex()));
-        if !path.is_file() {
+        let expected_hex = commit_oid.to_hex();
+        let path = meta_dir(&self.common_dir).join(format!("{expected_hex}.json"));
+        let Some(bytes) = read_file_if_exists_retrying(&path)? else {
             return Ok(None);
+        };
+        let env: KineticEnvelope = serde_json::from_slice(&bytes)?;
+        if env.commit_oid != expected_hex {
+            return Err(KineticError::InvalidFormat(format!(
+                "corrupt kinetic envelope {}: commit_oid mismatch (expected `{expected_hex}`, found `{}`)",
+                path.display(),
+                env.commit_oid
+            )));
         }
-        let bytes = fs::read(&path)?;
-        Ok(Some(serde_json::from_slice(&bytes)?))
+        Ok(Some(env))
     }
 
     /// Return `true` only when `oid` has an explicit persisted `meta/` envelope
@@ -189,13 +232,22 @@ impl KineticStore {
         Ok(id)
     }
 
-    /// Load a `ConflictManifest` by SHA-256 ID.
+    /// Load a `ConflictManifest` by SHA-256 ID, verifying its content digest fail-closed.
     pub fn get_conflict_manifest(&self, id: &str) -> Result<ConflictManifest, KineticError> {
-        let path = conflicts_dir(&self.common_dir).join(format!("{id}.json"));
-        if !path.is_file() {
-            return Err(KineticError::NotFound(format!("conflict manifest `{id}`")));
+        let safe_id = validate_safe_id(id, "conflict manifest")?;
+        let path = conflicts_dir(&self.common_dir).join(format!("{safe_id}.json"));
+        let Some(bytes) = read_file_if_exists_retrying(&path)? else {
+            return Err(KineticError::NotFound(format!(
+                "conflict manifest `{safe_id}`"
+            )));
+        };
+        let actual = sha256_hex(&bytes);
+        if actual != safe_id {
+            return Err(KineticError::InvalidFormat(format!(
+                "corrupt conflict manifest {}: sha256 digest mismatch (expected `{safe_id}`, got `{actual}`)",
+                path.display()
+            )));
         }
-        let bytes = fs::read(&path)?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
@@ -879,6 +931,56 @@ impl KineticStore {
             operation: Some(op),
         })
     }
+
+    /// Audit all Kinetic Sidecar Plane directories (`format`, `meta/`, `conflicts/`,
+    /// `attestations/`, `workspaces/`, `dag/`, and `journal/`) for corruption, broken
+    /// cross-references, digest mismatches, and orphaned `.tmp` files.
+    pub fn verify_integrity(&self) -> Result<StoreIntegrityReport, KineticError> {
+        let mut report = StoreIntegrityReport::default();
+
+        verify_format_and_root(&self.common_dir, &mut report)?;
+        verify_meta_dir(&self.common_dir, &mut report)?;
+        verify_conflicts_dir(&self.common_dir, &mut report)?;
+        verify_attestations_dir(&self.common_dir, &mut report)?;
+        verify_workspaces_dir(&self.common_dir, &mut report)?;
+        verify_dag_dir(&self.common_dir, &mut report)?;
+
+        let jrep = self.journal.verify_integrity()?;
+        for (path, message) in jrep.findings {
+            report.findings.push(IntegrityFinding {
+                subsystem: "journal".to_string(),
+                path,
+                message,
+            });
+        }
+        report.orphan_tmp_files.extend(jrep.orphan_tmp_files);
+        report.checked_ops = jrep.checked_ops;
+        report.checked_views = jrep.checked_views;
+        report.checked_heads = jrep.checked_heads;
+
+        report.orphan_tmp_files.sort();
+        report.ok = report.findings.is_empty();
+        Ok(report)
+    }
+
+    /// Remove orphaned `.tmp` files across all Kinetic sidecar directories without
+    /// mutating any committed metadata, conflicts, attestations, workspaces, DAG index,
+    /// or journal state.
+    pub fn clean_orphan_temps(&self) -> Result<usize, KineticError> {
+        let mut removed = 0usize;
+        for dir in [
+            kinetic_root(&self.common_dir),
+            meta_dir(&self.common_dir),
+            conflicts_dir(&self.common_dir),
+            attestations_dir(&self.common_dir),
+            workspaces_dir(&self.common_dir),
+            dag_dir(&self.common_dir),
+        ] {
+            removed += clean_orphan_tmp_files(&dir)?;
+        }
+        removed += self.journal.clean_orphan_temps()?;
+        Ok(removed)
+    }
 }
 
 /// Follow a symbolic ref (up to 8 hops) and return its resolved refname target, or `None`
@@ -995,10 +1097,464 @@ fn snapshot_git_refs(repo: &Repository) -> Result<BTreeMap<String, String>, Kine
     Ok(out)
 }
 
+fn is_valid_format_marker(content: &str) -> bool {
+    if content == KINETIC_FORMAT_MARKER || content == KINETIC_FORMAT_DISABLED_MARKER {
+        return true;
+    }
+    let mut lines = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    if lines.next() != Some("arks-kinetic") {
+        return false;
+    }
+    let mut schema_seen = false;
+    let mut state_seen = false;
+    for line in lines {
+        if line == "schema=2" {
+            if schema_seen {
+                return false;
+            }
+            schema_seen = true;
+        } else if line == "state=enabled" || line == "state=disabled" {
+            if state_seen {
+                return false;
+            }
+            state_seen = true;
+        } else {
+            return false;
+        }
+    }
+    schema_seen && state_seen
+}
+
+pub(crate) fn validate_safe_id(id: &str, label: &str) -> Result<String, KineticError> {
+    let norm = id.trim().to_ascii_lowercase();
+    if norm.is_empty()
+        || norm == "."
+        || norm.contains('/')
+        || norm.contains('\\')
+        || norm.contains("..")
+        || norm.contains('\0')
+        || norm.contains(':')
+    {
+        return Err(KineticError::InvalidFormat(format!(
+            "invalid {label} id `{id}`"
+        )));
+    }
+    Ok(norm)
+}
+
+fn is_orphan_tmp_entry(entry: &fs::DirEntry, name: &str) -> bool {
+    name.ends_with(".tmp") && entry.file_type().map(|ft| ft.is_file()).unwrap_or(false)
+}
+
+fn read_sorted_entries(dir: &Path) -> Result<Vec<fs::DirEntry>, KineticError> {
+    let iter = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut entries = Vec::new();
+    for entry in iter {
+        match entry {
+            Ok(e) => entries.push(e),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    entries.sort_by_key(|e| e.file_name());
+    Ok(entries)
+}
+
+fn verify_format_and_root(
+    common_dir: &Path,
+    report: &mut StoreIntegrityReport,
+) -> Result<(), KineticError> {
+    let fmt = format_path(common_dir);
+    if !fmt.is_file() {
+        report.findings.push(IntegrityFinding {
+            subsystem: "format".to_string(),
+            path: fmt.display().to_string(),
+            message: "missing kinetic format marker".to_string(),
+        });
+    } else {
+        match fs::read_to_string(&fmt) {
+            Ok(content) => {
+                if !is_valid_format_marker(&content) {
+                    report.findings.push(IntegrityFinding {
+                        subsystem: "format".to_string(),
+                        path: fmt.display().to_string(),
+                        message: "invalid or corrupt kinetic format marker".to_string(),
+                    });
+                }
+            }
+            Err(err) => {
+                report.findings.push(IntegrityFinding {
+                    subsystem: "format".to_string(),
+                    path: fmt.display().to_string(),
+                    message: format!("failed to read kinetic format marker: {err}"),
+                });
+            }
+        }
+    }
+
+    let root = kinetic_root(common_dir);
+    if root.is_dir() {
+        for entry in read_sorted_entries(&root)? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_orphan_tmp_entry(&entry, &name) {
+                report
+                    .orphan_tmp_files
+                    .push(entry.path().display().to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_meta_dir(
+    common_dir: &Path,
+    report: &mut StoreIntegrityReport,
+) -> Result<(), KineticError> {
+    let mdir = meta_dir(common_dir);
+    if !mdir.is_dir() {
+        return Ok(());
+    }
+    let cdir = conflicts_dir(common_dir);
+    for entry in read_sorted_entries(&mdir)? {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if is_orphan_tmp_entry(&entry, &name) {
+            report.orphan_tmp_files.push(path.display().to_string());
+            continue;
+        }
+        if name.starts_with('.') {
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        report.checked_meta += 1;
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(err) => {
+                report.findings.push(IntegrityFinding {
+                    subsystem: "meta".to_string(),
+                    path: path.display().to_string(),
+                    message: format!("failed to read kinetic envelope: {err}"),
+                });
+                continue;
+            }
+        };
+        let env = match serde_json::from_slice::<KineticEnvelope>(&bytes) {
+            Ok(e) => e,
+            Err(err) => {
+                report.findings.push(IntegrityFinding {
+                    subsystem: "meta".to_string(),
+                    path: path.display().to_string(),
+                    message: format!("corrupt kinetic envelope JSON: {err}"),
+                });
+                continue;
+            }
+        };
+        if env.commit_oid != stem {
+            report.findings.push(IntegrityFinding {
+                subsystem: "meta".to_string(),
+                path: path.display().to_string(),
+                message: format!(
+                    "envelope commit_oid mismatch: filename `{stem}` != payload `{}`",
+                    env.commit_oid
+                ),
+            });
+        }
+        if let Some(ref cid) = env.conflict_ref {
+            match validate_safe_id(cid, "conflict_ref") {
+                Ok(safe_cid) => {
+                    let manifest_path = cdir.join(format!("{safe_cid}.json"));
+                    if !manifest_path.is_file() {
+                        report.findings.push(IntegrityFinding {
+                            subsystem: "meta".to_string(),
+                            path: path.display().to_string(),
+                            message: format!(
+                                "dangling conflict_ref `{cid}` (missing {})",
+                                manifest_path.display()
+                            ),
+                        });
+                    }
+                }
+                Err(err) => {
+                    report.findings.push(IntegrityFinding {
+                        subsystem: "meta".to_string(),
+                        path: path.display().to_string(),
+                        message: format!("invalid conflict_ref `{cid}`: {err}"),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_conflicts_dir(
+    common_dir: &Path,
+    report: &mut StoreIntegrityReport,
+) -> Result<(), KineticError> {
+    let cdir = conflicts_dir(common_dir);
+    if !cdir.is_dir() {
+        return Ok(());
+    }
+    for entry in read_sorted_entries(&cdir)? {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if is_orphan_tmp_entry(&entry, &name) {
+            report.orphan_tmp_files.push(path.display().to_string());
+            continue;
+        }
+        if name.starts_with('.') {
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        report.checked_conflicts += 1;
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(err) => {
+                report.findings.push(IntegrityFinding {
+                    subsystem: "conflicts".to_string(),
+                    path: path.display().to_string(),
+                    message: format!("failed to read conflict manifest: {err}"),
+                });
+                continue;
+            }
+        };
+        let actual = sha256_hex(&bytes);
+        if actual != stem {
+            report.findings.push(IntegrityFinding {
+                subsystem: "conflicts".to_string(),
+                path: path.display().to_string(),
+                message: format!(
+                    "conflict manifest sha256 mismatch: expected `{stem}`, got `{actual}`"
+                ),
+            });
+        }
+        if let Err(err) = serde_json::from_slice::<ConflictManifest>(&bytes) {
+            report.findings.push(IntegrityFinding {
+                subsystem: "conflicts".to_string(),
+                path: path.display().to_string(),
+                message: format!("corrupt conflict manifest JSON: {err}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn verify_attestations_dir(
+    common_dir: &Path,
+    report: &mut StoreIntegrityReport,
+) -> Result<(), KineticError> {
+    let adir = attestations_dir(common_dir);
+    if !adir.is_dir() {
+        return Ok(());
+    }
+    for entry in read_sorted_entries(&adir)? {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if is_orphan_tmp_entry(&entry, &name) {
+            report.orphan_tmp_files.push(path.display().to_string());
+            continue;
+        }
+        if name.starts_with('.') {
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        report.checked_attestations += 1;
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(err) => {
+                report.findings.push(IntegrityFinding {
+                    subsystem: "attestations".to_string(),
+                    path: path.display().to_string(),
+                    message: format!("failed to read attestation: {err}"),
+                });
+                continue;
+            }
+        };
+        let att = match serde_json::from_slice::<VerificationAttestation>(&bytes) {
+            Ok(a) => a,
+            Err(err) => {
+                report.findings.push(IntegrityFinding {
+                    subsystem: "attestations".to_string(),
+                    path: path.display().to_string(),
+                    message: format!("corrupt attestation JSON: {err}"),
+                });
+                continue;
+            }
+        };
+        if att.attest_oid != stem {
+            report.findings.push(IntegrityFinding {
+                subsystem: "attestations".to_string(),
+                path: path.display().to_string(),
+                message: format!(
+                    "attestation attest_oid mismatch: filename `{stem}` != payload `{}`",
+                    att.attest_oid
+                ),
+            });
+        } else {
+            match att.verify_integrity() {
+                Ok(true) => {}
+                Ok(false) => {
+                    report.findings.push(IntegrityFinding {
+                        subsystem: "attestations".to_string(),
+                        path: path.display().to_string(),
+                        message: format!(
+                            "tampered attestation `{stem}`: content digest does not match attest_oid"
+                        ),
+                    });
+                }
+                Err(err) => {
+                    report.findings.push(IntegrityFinding {
+                        subsystem: "attestations".to_string(),
+                        path: path.display().to_string(),
+                        message: format!("failed to verify attestation `{stem}`: {err}"),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_workspaces_dir(
+    common_dir: &Path,
+    report: &mut StoreIntegrityReport,
+) -> Result<(), KineticError> {
+    let wdir = workspaces_dir(common_dir);
+    if !wdir.is_dir() {
+        return Ok(());
+    }
+    for entry in read_sorted_entries(&wdir)? {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if is_orphan_tmp_entry(&entry, &name) {
+            report.orphan_tmp_files.push(path.display().to_string());
+            continue;
+        }
+        if name.starts_with('.') {
+            continue;
+        }
+        if name.ends_with(".dirstate.json") {
+            report.checked_workspaces += 1;
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    if let Err(err) = serde_json::from_slice::<DirstateV2>(&bytes) {
+                        report.findings.push(IntegrityFinding {
+                            subsystem: "dirstate".to_string(),
+                            path: path.display().to_string(),
+                            message: format!("corrupt dirstate-v2 JSON: {err}"),
+                        });
+                    }
+                }
+                Err(err) => {
+                    report.findings.push(IntegrityFinding {
+                        subsystem: "dirstate".to_string(),
+                        path: path.display().to_string(),
+                        message: format!("failed to read dirstate-v2: {err}"),
+                    });
+                }
+            }
+        } else if let Some(stem) = name.strip_suffix(".json") {
+            report.checked_workspaces += 1;
+            match fs::read(&path) {
+                Ok(bytes) => match serde_json::from_slice::<WorkspaceRecord>(&bytes) {
+                    Ok(rec) => {
+                        if rec.workspace_id != stem {
+                            report.findings.push(IntegrityFinding {
+                                subsystem: "workspaces".to_string(),
+                                path: path.display().to_string(),
+                                message: format!(
+                                    "workspace_id mismatch: filename `{stem}` != payload `{}`",
+                                    rec.workspace_id
+                                ),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        report.findings.push(IntegrityFinding {
+                            subsystem: "workspaces".to_string(),
+                            path: path.display().to_string(),
+                            message: format!("corrupt workspace record JSON: {err}"),
+                        });
+                    }
+                },
+                Err(err) => {
+                    report.findings.push(IntegrityFinding {
+                        subsystem: "workspaces".to_string(),
+                        path: path.display().to_string(),
+                        message: format!("failed to read workspace record: {err}"),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_dag_dir(
+    common_dir: &Path,
+    report: &mut StoreIntegrityReport,
+) -> Result<(), KineticError> {
+    let ddir = dag_dir(common_dir);
+    if !ddir.is_dir() {
+        return Ok(());
+    }
+    for entry in read_sorted_entries(&ddir)? {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if is_orphan_tmp_entry(&entry, &name) {
+            report.orphan_tmp_files.push(path.display().to_string());
+            continue;
+        }
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        match fs::read(&path) {
+            Ok(bytes) => {
+                if name == "index.json" {
+                    if let Err(err) = serde_json::from_slice::<KineticDag>(&bytes) {
+                        report.findings.push(IntegrityFinding {
+                            subsystem: "dag".to_string(),
+                            path: path.display().to_string(),
+                            message: format!("corrupt K-DAG index JSON: {err}"),
+                        });
+                    }
+                } else if let Err(err) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    report.findings.push(IntegrityFinding {
+                        subsystem: "dag".to_string(),
+                        path: path.display().to_string(),
+                        message: format!("corrupt DAG JSON: {err}"),
+                    });
+                }
+            }
+            Err(err) => {
+                report.findings.push(IntegrityFinding {
+                    subsystem: "dag".to_string(),
+                    path: path.display().to_string(),
+                    message: format!("failed to read DAG index: {err}"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::{disable_kinetic_marker, kinetic_root};
+    use crate::format::disable_kinetic_marker;
     use arks_hash::ObjectFormat;
     use arks_object::{Tree, TreeEntry, TreeMode};
     use tempfile::TempDir;
@@ -1504,5 +2060,316 @@ mod tests {
                 .contains_key(crate::notes_history::HISTORY_NOTES_REF)
         );
         assert!(!view_after.refs.contains_key("refs/notes/arks/incoming"));
+    }
+
+    #[test]
+    fn get_envelope_rejects_commit_oid_mismatch() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_temp_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+        let t1 = put_single_file_tree(&mut repo, "a.txt", b"v1\n");
+        let c1 = put_raw_commit(&mut repo, t1, vec![], "c1\n", 10);
+        let t2 = put_single_file_tree(&mut repo, "a.txt", b"v2\n");
+        let c2 = put_raw_commit(&mut repo, t2, vec![c1], "c2\n", 20);
+
+        let wrong_env = KineticEnvelope::new_draft(&c1, ChangeUid::generate());
+        let bad_path = meta_dir(repo.common_dir()).join(format!("{}.json", c2.to_hex()));
+        fs::write(&bad_path, serde_json::to_vec(&wrong_env).unwrap()).unwrap();
+
+        assert!(matches!(
+            kstore.get_envelope(&c2),
+            Err(KineticError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn get_conflict_manifest_rejects_bitflip_corruption() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_temp_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+        let t_base = put_single_file_tree(&mut repo, "f.txt", b"base\n");
+        let t_ours = put_single_file_tree(&mut repo, "f.txt", b"ours\n");
+        let t_theirs = put_single_file_tree(&mut repo, "f.txt", b"theirs\n");
+        let outcome = merge_trees_algebraic(
+            repo.store_mut(),
+            ObjectFormat::Sha1,
+            &ConflictExpr::three_way(Some(t_base), Some(t_ours), Some(t_theirs)),
+            SameChangePolicy::Accept,
+            &ResolverRegistry::default(),
+        )
+        .unwrap();
+        let manifest = outcome.conflict_manifest.unwrap();
+        let cid = kstore.put_conflict_manifest(&manifest).unwrap();
+        assert_eq!(kstore.get_conflict_manifest(&cid).unwrap(), manifest);
+
+        // Append trailing whitespace so JSON stays valid but SHA-256 digest changes.
+        let path = conflicts_dir(repo.common_dir()).join(format!("{cid}.json"));
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.push(b' ');
+        fs::write(&path, &bytes).unwrap();
+
+        assert!(matches!(
+            kstore.get_conflict_manifest(&cid),
+            Err(KineticError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn verify_integrity_detects_sidecar_corruption_and_cleans_orphan_temps() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_temp_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+        let t_base = put_single_file_tree(&mut repo, "f.txt", b"base\n");
+        let t_ours = put_single_file_tree(&mut repo, "f.txt", b"ours\n");
+        let t_theirs = put_single_file_tree(&mut repo, "f.txt", b"theirs\n");
+        let outcome = merge_trees_algebraic(
+            repo.store_mut(),
+            ObjectFormat::Sha1,
+            &ConflictExpr::three_way(Some(t_base), Some(t_ours), Some(t_theirs)),
+            SameChangePolicy::Accept,
+            &ResolverRegistry::default(),
+        )
+        .unwrap();
+        let (c1, env1) = kstore
+            .create_kinetic_commit(
+                &mut repo,
+                KineticCommitSpec {
+                    tree_oid: outcome.git_tree_oid,
+                    parents: vec![],
+                    author: sig(100),
+                    committer: sig(100),
+                    message: "conflicted\n".into(),
+                    change_uid: ChangeUid::generate(),
+                    predecessors: vec![],
+                    conflict_manifest: outcome.conflict_manifest.clone(),
+                    provenance: None,
+                    visibility: Visibility::Draft,
+                    emit_change_id_trailer: true,
+                },
+            )
+            .unwrap();
+        let cid = env1.conflict_ref.clone().unwrap();
+
+        let att = crate::attest::record_attestation(
+            repo.common_dir(),
+            crate::attest::AttestationSpec {
+                change_uid: env1.change_uid.to_base32(),
+                commit_oid: c1.to_hex(),
+                tree_oid: outcome.git_tree_oid.to_hex(),
+                command: vec!["cargo".into(), "test".into()],
+                exit_code: 0,
+                stdout_digest: sha256_hex(b"ok"),
+                policy_id: "default".into(),
+                actor: "tester".into(),
+                prev_attest_oid: None,
+            },
+        )
+        .unwrap();
+        let ws_rec = WorkspaceRecord {
+            workspace_id: "ws-alpha".into(),
+            tier: crate::cow_ws::WorkspaceTier::Physical,
+            base_commit_oid: c1.to_hex(),
+            current_commit_oid: c1.to_hex(),
+            profile: None,
+            root_path: None,
+            created_at_ms: 1,
+            in_memory: None,
+        };
+        crate::cow_ws::save_workspace_record(repo.common_dir(), &ws_rec).unwrap();
+        DirstateV2::default()
+            .save(repo.common_dir(), "ws-alpha")
+            .unwrap();
+        KineticDag::default().save(repo.common_dir()).unwrap();
+
+        let clean = kstore.verify_integrity().unwrap();
+        assert!(clean.ok, "unexpected findings: {:?}", clean.findings);
+        assert!(clean.orphan_tmp_files.is_empty());
+        assert_eq!(clean.checked_meta, 1);
+        assert_eq!(clean.checked_conflicts, 1);
+        assert_eq!(clean.checked_attestations, 1);
+        assert_eq!(clean.checked_workspaces, 2);
+
+        // Disabled marker is also a valid format state.
+        disable_kinetic_marker(repo.common_dir()).unwrap();
+        assert!(kstore.verify_integrity().unwrap().ok);
+        ensure_kinetic_layout(repo.common_dir()).unwrap();
+
+        // Inject both dot-prefixed and non-dot orphan `.tmp` files across store directories.
+        for d in [
+            kinetic_root(repo.common_dir()),
+            meta_dir(repo.common_dir()),
+            conflicts_dir(repo.common_dir()),
+            attestations_dir(repo.common_dir()),
+            workspaces_dir(repo.common_dir()),
+            dag_dir(repo.common_dir()),
+        ] {
+            fs::write(d.join(".orphan.1.0.tmp"), b"torn").unwrap();
+        }
+        fs::write(meta_dir(repo.common_dir()).join("regular.tmp"), b"orphan").unwrap();
+        let with_tmps = kstore.verify_integrity().unwrap();
+        assert!(with_tmps.ok);
+        assert_eq!(with_tmps.orphan_tmp_files.len(), 7);
+        assert_eq!(kstore.clean_orphan_temps().unwrap(), 7);
+        assert!(
+            kstore
+                .verify_integrity()
+                .unwrap()
+                .orphan_tmp_files
+                .is_empty()
+        );
+
+        // Corrupt each subsystem and confirm all findings are reported fail-closed.
+        fs::write(format_path(repo.common_dir()), b"corrupt-format\n").unwrap();
+        let mut dangling_env = env1.clone();
+        dangling_env.conflict_ref = Some("0".repeat(64));
+        fs::write(
+            meta_dir(repo.common_dir()).join(format!("{}.json", c1.to_hex())),
+            serde_json::to_vec(&dangling_env).unwrap(),
+        )
+        .unwrap();
+        let cpath = conflicts_dir(repo.common_dir()).join(format!("{cid}.json"));
+        let mut cbytes = fs::read(&cpath).unwrap();
+        cbytes.push(b' ');
+        fs::write(&cpath, &cbytes).unwrap();
+        let mut tampered_att = att.clone();
+        tampered_att.exit_code = 1;
+        fs::write(
+            attestations_dir(repo.common_dir()).join(format!("{}.json", att.attest_oid)),
+            serde_json::to_vec(&tampered_att).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            workspaces_dir(repo.common_dir()).join("ws-alpha.dirstate.json"),
+            b"{truncated",
+        )
+        .unwrap();
+        let mut bad_ws = ws_rec;
+        bad_ws.workspace_id = "ws-wrong".into();
+        fs::write(
+            workspaces_dir(repo.common_dir()).join("ws-alpha.json"),
+            serde_json::to_vec(&bad_ws).unwrap(),
+        )
+        .unwrap();
+        fs::write(dag_dir(repo.common_dir()).join("index.json"), b"{bad").unwrap();
+
+        let corrupt = kstore.verify_integrity().unwrap();
+        assert!(!corrupt.ok);
+        let subsystems: BTreeSet<&str> = corrupt
+            .findings
+            .iter()
+            .map(|f| f.subsystem.as_str())
+            .collect();
+        for expected in [
+            "format",
+            "meta",
+            "conflicts",
+            "attestations",
+            "dirstate",
+            "workspaces",
+            "dag",
+        ] {
+            assert!(
+                subsystems.contains(expected),
+                "missing expected finding for subsystem `{expected}`; got {subsystems:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn conflict_manifest_and_verify_integrity_reject_path_traversal_ids() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_temp_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+        let t_base = put_single_file_tree(&mut repo, "f.txt", b"base\n");
+        let t_ours = put_single_file_tree(&mut repo, "f.txt", b"ours\n");
+        let t_theirs = put_single_file_tree(&mut repo, "f.txt", b"theirs\n");
+        let outcome = merge_trees_algebraic(
+            repo.store_mut(),
+            ObjectFormat::Sha1,
+            &ConflictExpr::three_way(Some(t_base), Some(t_ours), Some(t_theirs)),
+            SameChangePolicy::Accept,
+            &ResolverRegistry::default(),
+        )
+        .unwrap();
+        let (c1, env1) = kstore
+            .create_kinetic_commit(
+                &mut repo,
+                KineticCommitSpec {
+                    tree_oid: outcome.git_tree_oid,
+                    parents: vec![],
+                    author: sig(100),
+                    committer: sig(100),
+                    message: "conflicted\n".into(),
+                    change_uid: ChangeUid::generate(),
+                    predecessors: vec![],
+                    conflict_manifest: outcome.conflict_manifest.clone(),
+                    provenance: None,
+                    visibility: Visibility::Draft,
+                    emit_change_id_trailer: true,
+                },
+            )
+            .unwrap();
+        let cid = env1.conflict_ref.clone().unwrap();
+
+        // Trimmed and uppercase hex IDs normalize safely.
+        assert!(
+            kstore
+                .get_conflict_manifest(&format!("  {}  ", cid.to_ascii_uppercase()))
+                .is_ok()
+        );
+
+        // Missing valid IDs return NotFound / Ok(None) cleanly.
+        assert!(matches!(
+            kstore.get_conflict_manifest(&"a".repeat(64)),
+            Err(KineticError::NotFound(_))
+        ));
+        let absent_oid = Oid::from_hex(&"b".repeat(40)).unwrap();
+        assert_eq!(kstore.get_envelope(&absent_oid).unwrap(), None);
+
+        // Traversal, empty, separator, and NUL IDs fail closed with InvalidFormat.
+        let traversal = format!("../meta/{}", c1.to_hex());
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "abc\0def",
+            "c:drive",
+            traversal.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    kstore.get_conflict_manifest(bad),
+                    Err(KineticError::InvalidFormat(_))
+                ),
+                "expected InvalidFormat for bad conflict manifest id `{bad:?}`"
+            );
+        }
+
+        // Poison envelope conflict_ref with a traversal pointing at an existing file in meta/.
+        let mut poisoned_env = env1;
+        poisoned_env.conflict_ref = Some(traversal);
+        fs::write(
+            meta_dir(repo.common_dir()).join(format!("{}.json", c1.to_hex())),
+            serde_json::to_vec(&poisoned_env).unwrap(),
+        )
+        .unwrap();
+
+        let report = kstore.verify_integrity().unwrap();
+        assert!(!report.ok);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.subsystem == "meta" && f.message.contains("invalid conflict_ref")),
+            "expected invalid conflict_ref finding, got: {:?}",
+            report.findings
+        );
     }
 }

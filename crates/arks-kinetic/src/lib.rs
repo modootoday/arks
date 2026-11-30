@@ -41,6 +41,7 @@ pub use absorb::{
     AbsorbOutcome, AbsorbPlan, AbsorbedHunk, UnattributedHunk, apply_absorb, plan_absorb,
     write_flat_tree,
 };
+pub use atomic::{clean_orphan_tmp_files, sync_parent_dir};
 pub use attest::{
     AttestationSpec, VerificationAttestation, list_attestations, load_attestation,
     record_attestation, verified_commit_and_change_sets, verify_attestation_chain,
@@ -69,7 +70,8 @@ pub use format::{
     meta_dir, purge_kinetic_sidecar, workspaces_dir,
 };
 pub use journal::{
-    GcJournalReport, Operation, OperationJournal, RefState, RepoView, UndoPreview, WorkspaceView,
+    GcJournalReport, JournalIntegrityReport, Operation, OperationJournal, RefState, RepoView,
+    UndoPreview, WorkspaceView, WriterPinGuard,
 };
 pub use mem_ws::{
     InMemoryWorkspace, OverlayDiffEntry, OverlayEdit, apply_overlay_to_tree, lookup_tree_path,
@@ -87,6 +89,6 @@ pub use snapshot::{
     SnapshotReport, detect_secret, snapshot_working_copy,
 };
 pub use store::{
-    ExternalReconcileReport, KEEP_REF_PREFIX, KineticCommitSpec, KineticStore,
-    list_remote_head_refs, resolve_symbolic_ref_target,
+    ExternalReconcileReport, IntegrityFinding, KEEP_REF_PREFIX, KineticCommitSpec, KineticStore,
+    StoreIntegrityReport, list_remote_head_refs, resolve_symbolic_ref_target,
 };
