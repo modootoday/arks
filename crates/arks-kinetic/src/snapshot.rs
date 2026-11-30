@@ -2473,8 +2473,13 @@ mod tests {
         assert_eq!(parsed.as_deref(), Some("~/my ignore"));
         let wt = Path::new("/repo");
         assert_eq!(
-            resolve_excludes_file_value(Some("~/my ignore"), wt, None, Some(Path::new("/home/u"))),
-            Some(PathBuf::from("/home/u/my ignore"))
+            resolve_excludes_file_value(
+                Some("~/my ignore"),
+                wt,
+                None,
+                Some(Path::new("/srv/test-home"))
+            ),
+            Some(PathBuf::from("/srv/test-home/my ignore"))
         );
         assert_eq!(
             resolve_excludes_file_value(Some("~/my ignore"), wt, None, None),
@@ -2485,7 +2490,7 @@ mod tests {
                 Some("~other/ignore"),
                 wt,
                 None,
-                Some(Path::new("/home/u"))
+                Some(Path::new("/srv/test-home"))
             ),
             None
         );
@@ -2494,7 +2499,7 @@ mod tests {
                 Some(""),
                 wt,
                 Some(Path::new("/xdg")),
-                Some(Path::new("/home/u"))
+                Some(Path::new("/srv/test-home"))
             ),
             None
         );
@@ -2507,23 +2512,23 @@ mod tests {
                 None,
                 wt,
                 Some(Path::new("/xdg")),
-                Some(Path::new("/home/u"))
+                Some(Path::new("/srv/test-home"))
             ),
             Some(PathBuf::from("/xdg/git/ignore"))
         );
         assert_eq!(
-            resolve_excludes_file_value(None, wt, None, Some(Path::new("/home/u"))),
-            Some(PathBuf::from("/home/u/.config/git/ignore"))
+            resolve_excludes_file_value(None, wt, None, Some(Path::new("/srv/test-home"))),
+            Some(PathBuf::from("/srv/test-home/.config/git/ignore"))
         );
         assert_eq!(
             resolve_excludes_file_value(
                 Some("~/.config/./git/../git\\ignore"),
                 wt,
                 None,
-                Some(Path::new("/home/u"))
+                Some(Path::new("/srv/test-home"))
             ),
             Some(
-                Path::new("/home/u")
+                Path::new("/srv/test-home")
                     .join(".config")
                     .join("git")
                     .join("ignore")
