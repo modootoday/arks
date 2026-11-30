@@ -498,17 +498,15 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
             let _ = out;
             Ok(())
         }
-        "setup-git" => usage(
-            "auth setup-git is out of scope: arks is its own credential surface ([[adr:root/20261119230000]])",
-        ),
+        "setup-git" => usage("auth setup-git is not needed: arks manages credentials natively"),
         "" | "help" => Err(Fail::Help),
         other => usage(format!("unknown command {other:?} for \"arks auth\"")),
     }
 }
 
 pub(crate) const STATUS_HELP: &str = "\
-arks status — your work across the arks forge: assigned issues and pull requests,
-review requests and mentions (gh-symmetric argv; host-tested Partial)
+arks status — your work across the forge: assigned issues and pull requests,
+review requests and mentions
 
 USAGE:
   arks status [-o <org>] [-e <owner/repo>,...]";
@@ -650,7 +648,7 @@ pub(crate) fn browse(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
     match chosen.first().copied() {
         Some("--actions") => {
             return usage(
-                "Actions are GitHub-platform-only; the arks forge has no actions page ([[adr:root/20261119230000]])",
+                "GitHub Actions are platform-specific; the local arks forge has no actions page",
             );
         }
         Some("--projects") => path.push_str("/projects"),

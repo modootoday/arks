@@ -256,22 +256,19 @@ fn http_exchange_https(
         match http_exchange_https_once(url, method, token, body) {
             Ok(v) => {
                 if attempt > 1 {
-                    eprintln!(
-                        "note: https Partial retry succeeded on attempt {attempt}/{MAX_ATTEMPTS} \
-                         (transport backoff; design ≠ Claimed forge remote e2e)"
-                    );
+                    eprintln!("note: HTTPS retry succeeded on attempt {attempt}/{MAX_ATTEMPTS}");
                 }
                 return Ok(v);
             }
             Err(e) if is_https_transport_retryable(&e) && attempt < MAX_ATTEMPTS => {
-                eprintln!("note: https Partial transport retry {attempt}/{MAX_ATTEMPTS}: {e}");
+                eprintln!("note: HTTPS transport retry {attempt}/{MAX_ATTEMPTS}: {e}");
                 last_err = Some(e);
                 std::thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
             }
             Err(e) => return Err(e),
         }
     }
-    Err(last_err.unwrap_or_else(|| "https Partial retry exhausted".into()))
+    Err(last_err.unwrap_or_else(|| "HTTPS retry attempts exhausted".into()))
 }
 
 fn is_https_transport_retryable(err: &str) -> bool {
@@ -285,8 +282,7 @@ fn is_https_transport_retryable(err: &str) -> bool {
 }
 
 /// HTTPS policy for the hub client: shared CA + proxy resolution
-/// ([[sot:root/cloud-agent-dropin]] §T) plus the operator anchor
-/// `ARKS_HUB_CA_FILE` (B3 clean-room; PEM file path).
+/// plus the operator anchor `ARKS_HUB_CA_FILE` (PEM file path).
 fn hub_https_policy() -> arks_net::HttpsPolicy {
     let mut policy = arks_net::HttpsPolicy::from_environment();
     if let Ok(p) = env::var("ARKS_HUB_CA_FILE") {
@@ -303,29 +299,25 @@ fn http_exchange_https_once(
     token: Option<&str>,
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
-    // Redirect cap keeps Partial client fail-closed on redirect loops (not Claimed cookie jar).
     let mut agent_builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(30))
         .timeout_write(Duration::from_secs(30))
         .redirects(4)
-        .user_agent("arks-hub/0.0.0 (+Partial HTTPS client; design≠Claimed)");
+        .user_agent(concat!("arks-hub/", env!("CARGO_PKG_VERSION")));
     agent_builder = hub_https_policy().apply(agent_builder, arks_net::url_host(url))?;
     let agent = agent_builder.build();
     let mut req = agent
         .request(method, url)
         .set("Accept", "application/json")
         .set("Accept-Encoding", "identity")
-        .set("X-Arks-Hub-Client", "partial-https");
+        .set("X-Arks-Hub-Client", "native-https");
     if let Some(t) = token {
         req = req.set("Authorization", &format!("Bearer {t}"));
     }
     let resp = if let Some(b) = body {
         if b.len() > 1024 * 1024 {
-            return Err(format!(
-                "https Partial refuse: request body {} > 1MiB (Partial size cap)",
-                b.len()
-            ));
+            return Err(format!("HTTPS request body {} exceeds 1MiB cap", b.len()));
         }
         req.set("Content-Type", "application/json")
             .send_string(b)
@@ -334,21 +326,17 @@ fn http_exchange_https_once(
         req.call().map_err(|e| format_https_err("request", e))?
     };
     let status = resp.status();
-    // Prefer charset-safe into_string; size-cap after read (Partial; not Claimed streaming).
     let text = resp
         .into_string()
-        .map_err(|e| format!("https Partial body read: {e}"))?;
+        .map_err(|e| format!("HTTPS body read failed: {e}"))?;
     if text.len() > 4 * 1024 * 1024 {
         return Err(format!(
-            "https Partial refuse: response body {} > 4MiB (Partial size cap; not Claimed streaming)",
+            "HTTPS response body {} exceeds 4MiB cap",
             text.len()
         ));
     }
     if (500..600).contains(&status) {
-        // Surface server errors clearly; caller decides exit — not auto-retry (non-idempotent POST).
-        eprintln!(
-            "note: https Partial upstream HTTP {status} (no auto-retry on 5xx; design ≠ Claimed)"
-        );
+        eprintln!("note: upstream HTTPS returned HTTP {status} (5xx responses are not retried)");
     }
     Ok((status, text))
 }
@@ -357,12 +345,10 @@ fn format_https_err(kind: &str, err: ureq::Error) -> String {
     match &err {
         ureq::Error::Status(code, resp) => {
             let url = resp.get_url().to_string();
-            format!(
-                "https Partial {kind} HTTP {code} for {url} (design ≠ Claimed forge remote e2e)"
-            )
+            format!("HTTPS {kind} HTTP {code} for {url}")
         }
         ureq::Error::Transport(t) => {
-            format!("https Partial {kind} transport: {t} (TLS/DNS/connect; never spawns gh)")
+            format!("HTTPS {kind} transport error: {t}")
         }
     }
 }

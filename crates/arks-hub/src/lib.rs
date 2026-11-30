@@ -86,19 +86,19 @@ pub const GROUPS: &[&str] = &[
 pub const HUB_OUT_GROUPS: &[&str] = &["extension", "copilot", "attestation", "codespace", "event"];
 
 /// Refuse reason for GitHub-platform-only groups and leaves.
-const PLATFORM_ONLY_WHY: &str = "GitHub-platform-only (attestations/Codespaces/Event Streams) — \
-     out of scope for the arks forge ([[adr:root/20261119230000]])";
+const PLATFORM_ONLY_WHY: &str = "GitHub-platform-only services (attestations/Codespaces/Event Streams) are \
+     out of scope for the arks forge";
 
 pub fn print_help() {
     eprintln!(
         "\
-arks hub — forge collaboration (Partial local API; not Claimed)
+arks hub — forge collaboration client (prefer flat `arks pr`, `arks issue`, …)
 
 USAGE:
     arks hub [OPTIONS] <COMMAND>
-    arks <COMMAND> …   (flat forge leaves under arks / gh personality)
+    arks <COMMAND> …   (flat forge commands under `arks` / `gh` personality)
 
-COMMANDS (gh-symmetric argv; host-tested Partial, not Claimed):
+COMMANDS (gh-compatible CLI):
     auth          login|logout|status|switch|token|refresh (multi-account hosts file)
     pr            create|list|status|view|diff|edit|close|reopen|comment|merge|ready|
                   review|checks|lock|unlock|update-branch|revert|checkout (alias: co)
@@ -108,24 +108,20 @@ COMMANDS (gh-symmetric argv; host-tested Partial, not Claimed):
                   clone|sync|read-dir|read-file|gitignore|license|autolink|deploy-key
     release       create|list|view|upload|download|edit|delete|delete-asset
     label         list|create|edit|delete|clone
-    ruleset, rs   list|view|check (rulesets stored by the arks forge)
+    ruleset, rs   list|view|check (repository rulesets)
     search        issues|prs|repos|code|commits
     status        Assigned issues / pull requests, review requests, mentions
     browse        Print the forge URL (never launches a browser)
-    api           Authenticated request to the arks forge API
+    api           Authenticated request to the forge REST API
     org           list
-    config        get|set|list|clear-cache (arks client settings; not git config)
+    config        get|set|list|clear-cache (forge client settings; not git config)
     alias         set|list|delete|import
     completion    Shell completion script
     gist, project, discussion, ssh-key, gpg-key
-                  arks-owned forge groups
-    milestone     list|create|edit|close|delete (hub-native; arks-defined argv)
-    serve         Local forge API listen (transitional — prefer arks serve)
-    review        Refused: use `arks pr review` (exit 2)
-    licenses, skill, preview, agent-task, inbox, forge-config, smoke
-                  hub-native helpers (local Partial)
-    extension, copilot and the GitHub-platform-only groups (Actions, attestations,
-    Codespaces) are out of scope and refuse with exit 2.
+                  Forge collaboration resources
+    milestone     list|create|edit|close|delete
+    serve         Local forge API listen (transitional — prefer `arks serve`)
+    review        Use `arks pr review`
 
 ENV:
     ARKS_HUB_API         default http://127.0.0.1:3920 for local mode
@@ -134,7 +130,7 @@ ENV:
     ARKS_HUB_DATA        serve data dir
     ARKS_HUB_HOSTS_FILE  accounts file (default ~/.config/arks/hub-hosts.json)
 
-Never spawns git/gh. Design ≠ Claimed.
+Native client — never spawns git or gh.
 "
     );
 }
@@ -352,15 +348,10 @@ pub fn run_from_args(args: &[String]) -> ExitCode {
                 || args.get(1).map(String::as_str) == Some("-h")
                 || args.get(1).map(String::as_str) == Some("help")
             {
-                eprintln!(
-                    "arks hub {cmd}: Partial stub help (not Claimed); refuse depth until evidenced"
-                );
+                eprintln!("arks hub {cmd}: command group is not supported against local forge");
                 return ExitCode::SUCCESS;
             }
-            eprintln!(
-                "arks hub: `{cmd}` recognized (Partial/Missing stub); refuse exit 2 — \
-                 design ≠ Claimed ([[sot:root/arks-hub-cli-surface]])"
-            );
+            eprintln!("arks hub: `{cmd}` is not supported by the local forge API");
             ExitCode::from(2)
         }
         other => {
@@ -452,26 +443,21 @@ fn require_api() -> Result<(String, String), String> {
         ));
     }
     if base.starts_with("https://") {
-        eprintln!(
-            "note: HTTPS remote hub client Partial via ureq TLS — design ≠ Claimed forge remote e2e; never spawns gh"
-        );
+        eprintln!("note: using native HTTPS client (no external `gh` subprocess)");
     }
     let tok = read_token().ok_or_else(|| "not logged in — arks hub auth login".to_string())?;
     Ok((base, tok))
 }
 
-/// Remote HTTPS forge e2e harness Partial: smoke against `https://` ARKS_HUB_API
-/// (or `--url`), else document Missing and optionally probe local `http://`.
-/// Never spawns `gh`. Design ≠ Claimed forge remote e2e.
+/// Remote HTTPS forge diagnostic smoke against `https://` ARKS_HUB_API (or `--url`).
 fn cmd_https_smoke(args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         eprintln!(
             "arks hub smoke [--url URL] [--path /user] [--out-refuse] [--local-tls]\n  \
-             HTTPS forge e2e harness Partial (ureq TLS). Prefer https:// ARKS_HUB_API.\n  \
-             Without a reachable https endpoint: documents Missing (not Claimed).\n  \
-             --local-tls: ephemeral self-signed HTTPS stub + insecure ureq client path Partial.\n  \
-             --out-refuse: residual OUT harness Partial (OUT groups exit 2; never gh).\n  \
-             Optional local http:// fallback probe — never spawns gh. Claimed forge e2e Missing."
+             Diagnostic HTTPS smoke check for the native hub client.\n  \
+             Set ARKS_HUB_API=https://... or pass --url.\n  \
+             --local-tls: run against an ephemeral local self-signed HTTPS listener.\n  \
+             --out-refuse: verify platform-only command groups return exit 2."
         );
         return ExitCode::SUCCESS;
     }
@@ -491,7 +477,7 @@ fn cmd_https_smoke(args: &[String]) -> ExitCode {
     let base = url_override.unwrap_or_else(api_base);
     let tok = read_token().unwrap_or_else(|| "local-dev-token".into());
 
-    println!("hub_smoke=partial");
+    println!("hub_smoke=diagnostic");
     println!("base_url={base}");
     println!("path={path}");
     println!("spawns_gh=never");
@@ -505,9 +491,6 @@ fn cmd_https_smoke(args: &[String]) -> ExitCode {
                     let preview: String = body.chars().take(240).collect();
                     println!("body_preview={preview}");
                 }
-                eprintln!(
-                    "note: HTTPS forge smoke Partial succeeded — design ≠ Claimed forge remote e2e"
-                );
                 if code >= 400 {
                     ExitCode::from(1)
                 } else {
@@ -517,44 +500,33 @@ fn cmd_https_smoke(args: &[String]) -> ExitCode {
             Err(e) => {
                 println!("https_smoke=fail");
                 println!("error={e}");
-                eprintln!(
-                    "note: HTTPS forge e2e harness Partial — transport/TLS fail; \
-                     Claimed forge remote e2e still Missing; never spawns gh"
-                );
+                eprintln!("note: HTTPS forge smoke failed due to transport/TLS error");
                 ExitCode::from(1)
             }
         }
     } else if is_local_http(&base) {
-        println!("https_smoke=Missing");
+        println!("https_smoke=skipped");
         println!(
-            "missing_reason=ARKS_HUB_API is http local ({base}); set https:// URL for HTTPS harness Partial"
+            "skip_reason=ARKS_HUB_API is local http ({base}); pass an https:// URL for HTTPS smoke"
         );
         match http_exchange(&base, "GET", &path, Some(&tok), None) {
             Ok((code, _)) => {
                 println!("local_http_fallback=ok");
                 println!("http_status={code}");
-                eprintln!(
-                    "note: documented HTTPS Missing; local http probe Partial only — \
-                     Claimed forge remote e2e Missing"
-                );
                 ExitCode::SUCCESS
             }
             Err(e) => {
                 println!("local_http_fallback=fail");
                 println!("error={e}");
                 eprintln!(
-                    "note: HTTPS Missing (no local https forge); local http also unreachable — \
-                     start `arks serve --no-ssh` / hub serve, or point ARKS_HUB_API at https://"
+                    "note: local HTTP forge unreachable — start `arks serve` or set ARKS_HUB_API=https://..."
                 );
                 ExitCode::from(1)
             }
         }
     } else if base.starts_with("http://") {
-        println!("https_smoke=Missing");
-        println!(
-            "missing_reason=non-https ARKS_HUB_API ({base}); use https:// for harness Partial"
-        );
-        eprintln!("note: Claimed forge remote e2e Missing; never spawns gh");
+        println!("https_smoke=skipped");
+        println!("skip_reason=non-https ARKS_HUB_API ({base}); use https:// for HTTPS smoke");
         ExitCode::from(2)
     } else {
         eprintln!("arks hub smoke: expected http:// or https:// base (got {base})");
@@ -562,14 +534,12 @@ fn cmd_https_smoke(args: &[String]) -> ExitCode {
     }
 }
 
-/// Local self-signed HTTPS + remote-client path smoke Partial (not Claimed TLS / forge e2e).
+/// Local self-signed HTTPS client path smoke check.
 fn cmd_hub_local_tls_smoke(args: &[String]) -> ExitCode {
     let path = flag_value(args, &["--path"]).unwrap_or("/user");
-    println!("hub_smoke=partial");
-    println!("local_tls_smoke=partial");
+    println!("hub_smoke=diagnostic");
+    println!("local_tls_smoke=running");
     println!("spawns_gh=never");
-    println!("claimed_forge_remote_e2e=Missing");
-    println!("claimed_in_process_tls=Missing");
     match local_tls_smoke::run_local_https_smoke(path) {
         Ok((addr, status, body)) => {
             println!("listen=https://{addr}");
@@ -580,26 +550,15 @@ fn cmd_hub_local_tls_smoke(args: &[String]) -> ExitCode {
             }
             if (200..300).contains(&status) {
                 println!("local_tls_smoke=ok");
-                eprintln!(
-                    "note: local HTTPS self-signed smoke Partial (ureq insecure client path) ok — \
-                     design ≠ Claimed forge remote e2e / in-process TLS product; never spawns gh"
-                );
                 ExitCode::SUCCESS
             } else {
-                println!("local_tls_smoke=partial_http_{status}");
-                eprintln!(
-                    "note: local TLS stub reachable but HTTP {status}; Claimed forge e2e Missing"
-                );
+                println!("local_tls_smoke=http_{status}");
                 ExitCode::from(1)
             }
         }
         Err(e) => {
             println!("local_tls_smoke=fail");
             println!("error={e}");
-            eprintln!(
-                "note: local HTTPS smoke Partial failed; Claimed forge remote e2e Missing; \
-                 never spawns gh"
-            );
             ExitCode::from(1)
         }
     }
@@ -608,13 +567,11 @@ fn cmd_hub_local_tls_smoke(args: &[String]) -> ExitCode {
 /// Residual OUT refuse smoke Partial: prove every `HUB_OUT_GROUPS` leaf stays OUT exit 2.
 /// Never spawns `gh`. Does **not** invent Claimed forge remote e2e.
 fn cmd_hub_out_refuse_smoke() -> ExitCode {
-    println!("hub_smoke=partial");
-    println!("out_refuse_smoke=partial");
+    println!("hub_smoke=diagnostic");
+    println!("out_refuse_smoke=running");
     println!("spawns_gh=never");
-    println!("claimed_forge_remote_e2e=Missing");
     let mut failed = false;
     for name in HUB_OUT_GROUPS {
-        // Invoke the same OUT refuse path operators hit (`arks hub extension|run|…`).
         let code = cmd_out_explicit_refuse(name, &[]);
         let ok = code == ExitCode::from(2);
         println!("out_group={name}");
@@ -627,83 +584,57 @@ fn cmd_hub_out_refuse_smoke() -> ExitCode {
         }
     }
     if failed {
-        eprintln!(
-            "note: residual OUT refuse smoke Partial failed expectation — \
-             Claimed forge remote e2e still Missing; never spawns gh"
-        );
         ExitCode::from(1)
     } else {
-        eprintln!(
-            "note: residual OUT refuse smoke Partial ok (all OUT groups refuse); \
-             Claimed forge remote HTTPS e2e still Missing; never spawns gh"
-        );
         ExitCode::SUCCESS
     }
 }
 
-/// Explicit OUT refuse for marketplace/vendor leaves (`extension` / `copilot`).
-/// Not graduated to local forge list — product boundary is refuse, not empty invent.
+/// Explicit refusal for platform-only marketplace/vendor command groups.
 fn cmd_out_explicit_refuse(name: &str, args: &[String]) -> ExitCode {
     if args.first().map(String::as_str) == Some("--help")
         || args.first().map(String::as_str) == Some("-h")
         || args.first().map(String::as_str) == Some("help")
     {
         eprintln!(
-            "arks hub {name}: OUT matrix leaf — explicit refuse (not local-forge Partial list). \
-             Marketplace/vendor depth and GitHub-platform-only services are out of \
-             self-host forge scope ([[sot:root/arks-hub-cli-surface]], \
-             [[adr:root/20261119230000]]). Design ≠ Claimed."
+            "arks hub {name}: not supported by the local arks forge (platform-specific vendor service)."
         );
         return ExitCode::SUCCESS;
     }
     let why = match name {
-        "extension" => {
-            "GitHub Marketplace / IDE extensions are OUT — no local forge inventory invent"
-        }
-        "copilot" => "GitHub Copilot / vendor assistant APIs are OUT — not a local forge leaf",
+        "extension" => "GitHub Marketplace / IDE extensions are platform-specific",
+        "copilot" => "GitHub Copilot / vendor assistant APIs are platform-specific",
         _ => PLATFORM_ONLY_WHY,
     };
-    eprintln!(
-        "arks hub: `{name}` OUT explicit refuse exit 2 — {why} \
-         ([[sot:root/arks-hub-cli-surface]]); never spawns gh; design ≠ Claimed"
-    );
+    eprintln!("arks hub: `{name}` is not supported by the local forge — {why}");
     ExitCode::from(2)
 }
 
-/// `arks hub review`: refused duplicate of `pr review`
-/// ([[sot:root/arks-hub-gh-command-matrix]] rule 12c). No forge call.
+/// `arks hub review`: refused duplicate of `pr review`. No forge call.
 fn cmd_review_refuse(args: &[String]) -> ExitCode {
-    let why = "a top-level review group would duplicate `arks pr review` (gh-identical argv); \
-               refused, out of scope ([[sot:root/arks-hub-gh-command-matrix]] rule 12c, \
-               [[adr:root/20261119230000]])";
+    let why = "top-level `review` duplicates `pr review`; use `arks hub pr review`";
     if matches!(
         args.first().map(String::as_str),
         Some("-h" | "--help" | "help")
     ) {
         eprintln!(
-            "arks review: {why}\nUse: arks pr review [<number>] --approve|--comment|--request-changes -b <body>"
+            "arks review: {why}\nUse: arks hub pr review [<number>] --approve|--comment|--request-changes -b <body>"
         );
         return ExitCode::SUCCESS;
     }
-    eprintln!("arks review: refused — {why}; use `arks pr review`");
+    eprintln!("arks review: {why}");
     usage_exit()
 }
 
-/// Cheap OUT→local graduation: list against local forge path or empty JSON array.
-/// `needs_repo` selects whether `--repo` / ARKS_HUB_REPO is required for path fill.
+/// List items from a local forge endpoint or fall back to an empty JSON array.
 fn cmd_out_local_list(name: &str, args: &[String], path_tmpl: &str, needs_repo: bool) -> ExitCode {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     if matches!(sub, "-h" | "--help" | "help") {
-        eprintln!(
-            "arks hub {name} [list] — local forge Partial list (OUT graduation; no gh spawn; \
-             design ≠ Claimed)"
-        );
+        eprintln!("arks hub {name} [list] — list {name} from the configured forge API");
         return ExitCode::SUCCESS;
     }
     if !matches!(sub, "" | "list") {
-        eprintln!(
-            "arks hub {name} {sub}: Partial — only `list` wired; depth beyond inventory refused"
-        );
+        eprintln!("arks hub {name} {sub}: only `list` is supported");
         return ExitCode::from(2);
     }
     let path = if needs_repo {
@@ -723,50 +654,38 @@ fn cmd_out_local_list(name: &str, args: &[String], path_tmpl: &str, needs_repo: 
     let (base, tok) = match require_api() {
         Ok(v) => v,
         Err(e) => {
-            // Empty local inventory when forge is down — still Partial discoverability.
             eprintln!("arks hub {name} list: {e}");
             println!("[]");
-            eprintln!(
-                "note: {name} Partial empty list (API unavailable) — design ≠ Claimed; never spawns gh"
-            );
             return ExitCode::SUCCESS;
         }
     };
     match http_exchange(&base, "GET", &path, Some(&tok), None) {
         Ok((code, body)) => {
             if code >= 400 {
-                // Forge may not implement the leaf yet — empty array + honesty.
                 println!("[]");
-                eprintln!(
-                    "note: {name} Partial empty list (HTTP {code} from {path}) — design ≠ Claimed leaf API"
-                );
                 ExitCode::SUCCESS
             } else {
                 println!("{body}");
-                eprintln!("note: {name} Partial local list — design ≠ Claimed");
                 ExitCode::SUCCESS
             }
         }
         Err(e) => {
             println!("[]");
-            eprintln!("note: {name} Partial empty list ({e}) — design ≠ Claimed; never spawns gh");
+            eprintln!("arks hub {name} list: forge request failed ({e})");
             ExitCode::SUCCESS
         }
     }
 }
 
-/// Cheap OUT graduation: static SPDX-ish inventory (Partial; not Claimed license API).
+/// Common SPDX license identifiers.
 fn cmd_licenses(args: &[String]) -> ExitCode {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     match sub {
         "" | "list" | "-h" | "--help" | "help" => {
             if matches!(sub, "-h" | "--help" | "help") {
-                eprintln!(
-                    "arks hub licenses [list] — common SPDX license ids (Partial local; no gh spawn)"
-                );
+                eprintln!("arks hub licenses [list] — print common SPDX license identifiers");
                 return ExitCode::SUCCESS;
             }
-            // Small static set — Partial discoverability only (not full SPDX Claimed).
             const IDS: &[&str] = &[
                 "MIT",
                 "Apache-2.0",
@@ -782,15 +701,10 @@ fn cmd_licenses(args: &[String]) -> ExitCode {
             for id in IDS {
                 println!("{id}");
             }
-            eprintln!(
-                "note: licenses Partial static inventory — design ≠ Claimed SPDX/forge license API"
-            );
             ExitCode::SUCCESS
         }
         other => {
-            eprintln!(
-                "arks hub licenses {other}: Partial — only `list` wired; depth beyond inventory refused"
-            );
+            eprintln!("arks hub licenses {other}: only `list` is supported");
             ExitCode::from(2)
         }
     }
@@ -799,14 +713,13 @@ fn cmd_licenses(args: &[String]) -> ExitCode {
 fn cmd_forge_config(args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         eprintln!(
-            "arks hub forge-config — show hub client paths (Partial; ≠ arks config / serve config)"
+            "arks hub forge-config — show hub client API, token, and data paths (distinct from `arks config` and `arks serve config`)"
         );
         return ExitCode::SUCCESS;
     }
     println!("api={}", api_base());
     println!("token_file={}", token_path().display());
     println!("data_dir={}", store::HubStore::data_dir().display());
-    eprintln!("note: forge-config Partial client facet — design ≠ Claimed");
     ExitCode::SUCCESS
 }
 

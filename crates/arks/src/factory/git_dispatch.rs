@@ -210,10 +210,11 @@ pub fn dispatch_git_leaf(cmd: &str, args: &[String]) -> CliResult<()> {
         "gui--askpass" => cmd::cmd_gui_askpass(args),
         "gui--askyesno" => cmd::cmd_gui_askyesno(args),
         "gitk" => Err(CliError::NotImplemented(format!(
-            "{cmd}: use external gitk (FS7 handoff; not embedded in arks CLI; arks gui is the terminal git-gui)"
+            "{cmd}: external Tk viewer is not embedded in arks; use `arks gui` for terminal git-gui or `arks ui` for the browser Kinetic Graph UI"
         ))),
         "scalar" => Err(CliError::NotImplemented(
-            "scalar: separate large-repo helper (FS6); not claimed as arks porcelain".into(),
+            "scalar: external large-repo helper is not embedded; use `arks maintenance` and `arks sparse-checkout` (or `arks clone --profile <name>`)"
+                .into(),
         )),
         "lfs" => cmd::cmd_lfs(args),
         "forge" | "host-env" => Err(CliError::NotImplemented(format!(
@@ -223,56 +224,4 @@ pub fn dispatch_git_leaf(cmd: &str, args: &[String]) -> CliResult<()> {
             "command not implemented: {other}"
         ))),
     }
-}
-
-/// Flat forge client leaves (gh-shaped) — exclusive under Registry (not overlap).
-/// Bodies are Partial stubs until a later forge-leaf commit wires `arks-hub`.
-pub fn is_exclusive_forge_leaf(cmd: &str) -> bool {
-    matches!(
-        cmd,
-        "auth"
-            | "pr"
-            | "issue"
-            | "release"
-            | "label"
-            | "run"
-            | "workflow"
-            | "search"
-            | "api"
-            | "org"
-            | "alias"
-            | "completion"
-            | "co"
-            | "browse"
-            | "gist"
-            | "discussion"
-            | "project"
-            | "milestone"
-            | "secret"
-            | "variable"
-            | "cache"
-            | "ruleset"
-            | "rs"
-            | "skill"
-            | "agent-task"
-            | "preview"
-            | "licenses"
-            | "attestation"
-            | "codespace"
-            | "ssh-key"
-            | "gpg-key"
-            | "extension"
-            | "copilot"
-            | "event"
-            | "inbox"
-            | "forge-config"
-    )
-}
-
-pub fn is_overlap_leaf(cmd: &str) -> bool {
-    matches!(cmd, "status" | "config" | "repo")
-}
-
-pub fn is_serve_leaf(cmd: &str) -> bool {
-    matches!(cmd, "serve" | "serve-http")
 }

@@ -7,77 +7,6 @@ use crate::error::{CliError, CliResult};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const KNOWN_COMMANDS: &[&str] = &[
-    "add",
-    "am",
-    "apply",
-    "archive",
-    "auth",
-    "bisect",
-    "blame",
-    "branch",
-    "bundle",
-    "checkout",
-    "cherry-pick",
-    "clean",
-    "clone",
-    "commit",
-    "completion",
-    "config",
-    "daemon",
-    "describe",
-    "diff",
-    "doctor",
-    "fetch",
-    "format-patch",
-    "gc",
-    "grep",
-    "help",
-    "init",
-    "issue",
-    "lfs",
-    "log",
-    "ls-files",
-    "ls-remote",
-    "maintenance",
-    "merge",
-    "migrate",
-    "mv",
-    "notes",
-    "pr",
-    "pull",
-    "push",
-    "rebase",
-    "reflog",
-    "refs",
-    "release",
-    "remote",
-    "repack",
-    "replay",
-    "repo",
-    "reset",
-    "restore",
-    "rev-list",
-    "rev-parse",
-    "revert",
-    "rm",
-    "run",
-    "serve",
-    "shim",
-    "shortlog",
-    "show",
-    "sparse-checkout",
-    "stash",
-    "status",
-    "submodule",
-    "subtree",
-    "switch",
-    "tag",
-    "version",
-    "workflow",
-    "worktree",
-];
-
 /// Compute Levenshtein edit distance between two ASCII command strings.
 pub fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
@@ -101,26 +30,16 @@ pub fn levenshtein(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// Suggest up to 3 closest commands within edit distance `<= 2` (or prefix match).
-pub fn suggest_similar_commands(unknown: &str) -> Vec<&'static str> {
-    let q = unknown.trim().to_ascii_lowercase();
-    if q.is_empty() || q.len() > 40 {
-        return Vec::new();
-    }
-    let mut scored: Vec<(usize, &'static str)> = KNOWN_COMMANDS
-        .iter()
-        .filter_map(|&cand| {
-            let d = levenshtein(&q, cand);
-            let max_dist = if q.len() <= 3 { 1 } else { 2 };
-            if d <= max_dist || (q.len() >= 3 && cand.starts_with(&q)) {
-                Some((d, cand))
-            } else {
-                None
-            }
-        })
-        .collect();
-    scored.sort_by_key(|&(d, c)| (d, c));
-    scored.into_iter().take(3).map(|(_, c)| c).collect()
+/// Suggest up to 3 closest commands from the live [`crate::factory::CommandRegistry`].
+/// Includes `arks`-specific ops/forge verbs only when `arks_personality` is true (`Personality::Arks`).
+#[cfg(test)]
+pub fn suggest_similar_commands(unknown: &str, arks_personality: bool) -> Vec<&'static str> {
+    let personality = if arks_personality {
+        crate::factory::Personality::Arks
+    } else {
+        crate::factory::Personality::Git
+    };
+    crate::factory::default_registry().suggest_similar(personality, unknown)
 }
 
 /// Determine whether ANSI color output should be enabled for `status`/`diff`/`log`.
@@ -432,10 +351,13 @@ mod tests {
 
     #[test]
     fn fuzzy_suggests_common_git_and_arks_typos() {
-        assert!(suggest_similar_commands("comit").contains(&"commit"));
-        assert!(suggest_similar_commands("statsu").contains(&"status"));
-        assert!(suggest_similar_commands("brnach").contains(&"branch"));
-        assert!(suggest_similar_commands("doctr").contains(&"doctor"));
+        assert!(suggest_similar_commands("comit", true).contains(&"commit"));
+        assert!(suggest_similar_commands("statsu", true).contains(&"status"));
+        assert!(suggest_similar_commands("brnach", true).contains(&"branch"));
+        assert!(suggest_similar_commands("doctr", true).contains(&"doctor"));
+        assert!(suggest_similar_commands("leas", true).contains(&"lease"));
+        assert!(!suggest_similar_commands("doctr", false).contains(&"doctor"));
+        assert!(!suggest_similar_commands("kinetik", true).contains(&"kinetic"));
     }
 
     #[test]
