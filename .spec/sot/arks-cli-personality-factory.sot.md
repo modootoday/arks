@@ -3,7 +3,7 @@ id: sot:root/arks-cli-personality-factory
 title: arks CLI personality dispatch and CommandLayer factory
 status: active
 created: 2026-11-10T20:15:00Z
-updated: 2026-11-25T03:31:00Z
+updated: 2026-11-30T04:40:00Z
 tags: [cli, personality, factory, command-layer, registry, overlap, exit-code, arks, git, gh, serve, daemon, design, partial]
 verify: manual
 rel:
@@ -28,7 +28,7 @@ rel:
 
 # arks CLI personality dispatch and CommandLayer factory
 
-Document revision **0.1.5** (SoT edit counter only — **not** a product/crate release). Normative **design** for (1) **personality dispatch** on the single published binary `arks`, (2) lean **CommandLayer + Registry** factory in `crates/arks`, and (3) **overlap** input/output/**exit-code** rules for the native `arks` personality.
+Document revision **0.1.6** (SoT edit counter only — **not** a product/crate release). Normative **design** for (1) **personality dispatch** on the single published binary `arks`, (2) lean **CommandLayer + Registry** factory in `crates/arks`, and (3) **overlap** input/output/**exit-code** rules for the native `arks` personality.
 
 **Honesty:** This SoT is **design intent**. Deep forge/SSH bodies remain **Partial / not Claimed**. CLI **skeleton** (PersonalityResolver + Registry + OverlapFacade + ExitCodePolicy + stubs) MAY land without inventing Claimed feature depth. **IW-PERSONALITY** drop-in **sample Claimed** via [[evidence:root/20261111014608-personality-dropin]]; **IW-PERSONALITY-FULL expand Claimed** via [[evidence:root/20261111020515-personality-expand]] ([[sot:root/arks-remaining-incompletes-wave]]); **IW-PERSONALITY-EXIT** named peer exit-table rows Claimed via [[evidence:root/20261111025151-personality-exit-tables]] ([[sot:root/arks-honesty-leftovers-wave]]); **IW-PERSONALITY-SURVEY** expand + survey2/3/4 Claimed via [[evidence:root/20261111050617-personality-survey]] ([[sot:root/arks-in-scope-leftovers-wave]]); ExitCodePolicy OR-of-failure unit greens **MUST NOT** invent full per-cmd table Claimed; cli survey Missing=0; CLI survey Partial remainder stay Partial beyond named+survey+survey2/3/4 expand (`gh` exit-codes 0/1/2/4). Normative stdout/stderr/exit **classes**: [[sot:root/arks-cli-output-exit-contract]]. Document revision ≠ crates.io/`arks` version bump.
 
@@ -166,7 +166,7 @@ struct CommandRegistry {     // O(1) lookup by (name|alias, personality) + umbre
 | `GitPorcelainLayer` | Git porcelain / plumbing / credential / classic `v1` `lease` / `lock` / fallback matrix dispatch for all 185 Git commands |
 | `OverlapLayer` | Overlap leaves (`status`, `config`, `repo`) via `OverlapFacade` (git rank-0 → gh rank-1 parse; unified render under `arks`; peer-pure under `git`/`gh`) |
 | `ForgeClientLayer` | Flat forge client leaves (`pr`, `issue`, `auth`, `release`, `run`, `workflow`, `cache`, `secret`, `variable`, `label`, `milestone`, `search`, `api`, `org`, `ruleset`, `ssh-key`, `gpg-key`, …) |
-| `KineticLayer` | Native `arks`-only `v2.0` Kinetic umbrella (`arks kinetic <subcmd>`), Tier 1 shortcuts (`sl`, `draft`, `next`, `prev`, `amend`, `absorb`, `split`, `fold`, `undo`, `redo`, `op`, `conflict`, `revset`, `stack`, `ui`, `workspace`/`ws`, `sandbox`, `swarm`), unified `lease`, and `FlagExtension` interceptors (`init --kinetic`, `push --onto`, `clone --profile`, `log --smart`/`-r`). Strictly inactive under `git` and `gh` personalities. |
+| `KineticLayer` | Native `arks`-only `v2.0` Kinetic umbrella (`arks kinetic <subcmd>`, including `enable`, `disable`, `status`, `gc-journal`), Tier 1 shortcuts (`sl`, `draft`, `next`, `prev`, `amend`, `absorb`, `split`, `fold`, `undo`, `redo`, `op`, `conflict` `list|inspect|resolve`, `revset`, `stack`, `ui`, `workspace`/`ws`, `sandbox`, `swarm`), unified `lease`, and `FlagExtension` interceptors (`init --kinetic`, `push --onto`, `clone --profile`, `log --smart`/`-r`). Strictly inactive under `git` and `gh` personalities. |
 | `ServeLayer` | `serve` / transitional `serve-http` / nested `serve config` / `daemon` (`git://` peer) |
 | `OpsLayer` | `help` (including `--json`), `version`, `completion`, `shim`, `doctor`, `migrate` |
 | `AgentLayer` | Optional `agent …` (LLM review/chat bot; distinct from `sandbox`/`swarm`) |
@@ -189,7 +189,7 @@ struct CommandRegistry {     // O(1) lookup by (name|alias, personality) + umbre
 
 28. **Subcommand `--help` ownership & machine introspection (`arks help --json`):**
     - Top-level `arks --help` MUST reflect the active personality: `arks` prints the 5-domain hybrid catalog (Classic Git, Kinetic Daily Flow, Multi-Agent & Workspaces, Kinetic Admin & Advanced, Forge / Server & Ops); `git` and `gh` personalities print peer-clean help without Kinetic leakage.
-    - Subcommand `--help` / `-h` MUST delegate to owning `HelpMode::Delegated` commands (`KineticLayer`, `lease`, `serve`, `daemon`, `hub`, `agent`) whenever a handler defines detailed or nested subcommand help (e.g. `arks workspace spawn --help`), never overwriting them with generic `git-<cmd>(1)` fallback prose.
+    - Subcommand `--help` / `-h` MUST delegate to owning `HelpMode::Delegated` commands (`KineticLayer`, `lease`, `serve`, `daemon`, `hub`, `agent`) whenever a handler defines detailed or nested subcommand help (e.g. `arks workspace spawn --help`, `arks kinetic disable --help`), never overwriting them with generic `git-<cmd>(1)` fallback prose.
     - `arks help --json` dynamically serializes the live `CommandRegistry` (`arks-cli-help/v1`: commands, tiers, aliases, subcommands, personalities, umbrella paths, flag extensions, and `--json` support) for automated tooling and AI agents.
 
 29. **User-facing CLI vocabulary cleanliness ([[sot:root/public-surface]]):**
@@ -197,6 +197,11 @@ struct CommandRegistry {     // O(1) lookup by (name|alias, personality) + umbre
 
 30. **Unified `lease` across personalities:**
     - Under `arks` personality, `KineticLayer` registers unified `lease` combining `v1.x` resource leases (`grant|inspect|expire`) and `v2.0` intent leases (`acquire|check|release|list`), and exposes it via `arks kinetic lease` (`umbrella_subcommand: true`). Under `git` personality, `GitPorcelainLayer` registers `v1.x` durable `lease` semantics unchanged.
+
+31. **Zero-Coercion CLI safety (`--at-op`, read-only `sl`, `kinetic disable`, `maintenance gc-journal`):**
+    - Global `--at-op <op>` (native `arks` personality only) MUST fail closed on any mutating command and MUST be honored on read-only queries (`log`, `diff`, `status`, `show`, `revset`, `sl`, `conflict list|inspect`) without mutating working trees or `K-Journal`.
+    - `arks sl` defaults to read-only inspection (no implicit working-copy mutation after external stock-`git` commands; `--snapshot` explicitly opts into snapshotting).
+    - `arks kinetic disable` provides a first-class lossless off-ramp back to pure stock `git`; `arks maintenance gc-journal` exposes journal compaction alongside classic Git maintenance tasks under `arks` personality.
 
 ### Relationship diagram
 
