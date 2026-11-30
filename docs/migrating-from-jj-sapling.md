@@ -24,16 +24,18 @@ sections:
 | Amend & auto-restack | `git commit --amend` + `rebase` | `jj squash` / `jj describe` | `sl amend` | `arks amend` / `arks amend --to <id>` |
 | Route hunks into stack | *(manual fixup + autosquash)* | `jj absorb` | `sl absorb` | `arks absorb [-n]` |
 | Split / fold commits | `git rebase -i` | `jj split` / `jj squash` | `sl split` / `sl fold` | `arks split --paths ...` / `arks fold --from ... --into ...` |
-| Multi-parent megamerge | `git merge --no-ff` | `jj new <rev1> <rev2>` | *(manual merge)* | `arks compose <rev1> <rev2>` |
-| Reconcile divergent change | *(manual cherry-pick)* | *(manual abandon/squash)* | *(manual)* | `arks converge [<change-uid>]` |
+| Multi-parent megamerge | `git merge --no-ff` | `jj new <rev1> <rev2>` | *(manual merge)* | `arks kinetic compose <rev1> <rev2>` (or `arks compose`) |
+| Reconcile divergent change | *(manual cherry-pick)* | *(manual abandon/squash)* | *(manual)* | `arks kinetic converge [<change-uid>]` (or `arks converge`) |
 | Inspect / resolve conflicts | `git status` (blocks checkout) | `jj resolve` | `sl resolve` | `arks conflict list` / `inspect` + edit & `arks amend` |
 | Full undo / op history | `git reflog` (partial) | `jj undo` / `jj op log` | `sl undo` / `sl journal` | `arks undo [--preview]` / `arks op log` / `arks op restore <op>` |
 | Query revisions | `git rev-list` | `jj log -r <revset>` | `sl log -r <revset>` | `arks revset '<expr>'` |
 | Stacked PR submission | *(third-party CLI)* | *(bookmark push)* | `sl pr submit` | `arks stack submit --trunk main` / `arks stack sync` |
 | Push without race retries | `git pull --rebase && git push` | `jj git push` | `sl push --to` | `arks push origin --onto main` |
-| Interactive graph Web UI | `gitk` / external GUI | *(external)* | `sl web` (Node.js) | `arks ui` (single binary, zero Node.js) |
-| Parallel agent workspaces | `git worktree add` | `jj workspace add` | *(multiple clones)* | `arks ws spawn <id> --in-memory\|--cow` |
+| Interactive graph Web UI | `gitk` / external GUI | *(external)* | `sl web` (Node.js) | `arks ui` (single binary, zero Node.js; distinct from terminal `arks gui`) |
+| Parallel agent workspaces | `git worktree add` | `jj workspace add` | *(multiple clones)* | `arks workspace spawn <id> --in-memory\|--cow` (alias `arks ws`) |
 | Speculative agent sandboxes | *(manual)* | *(manual)* | *(manual)* | `arks sandbox fork` + `eval` + `arks swarm integrate` |
+| Unified resource/intent leases | *(none)* | *(none)* | *(none)* | `arks lease acquire\|grant\|check\|release\|list --json` |
+| Machine CLI catalog | *(none)* | *(none)* | *(none)* | `arks help --json` (`arks kinetic --help` for full v2.0 map) |
 
 ## Key behavioral differences
 
