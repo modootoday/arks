@@ -6,6 +6,7 @@ sections:
   - read
   - scale-bench
   - {c: chart, name: scale-bench-ratios, type: bar, horizontal: true, data: scale-bench-24-ratios}
+  - {c: chart, name: kinetic-concurrency, type: bar, horizontal: true, data: v2-kinetic-concurrency}
   - hotpath-rounds
   - {c: chart, name: hotpath-ratios, type: bar, horizontal: true, data: perf-hotpath-ratios}
   - bars
@@ -65,6 +66,10 @@ Evidence: [final 24-workload report](https://github.com/modootoday/arks/blob/mai
 ## Scale benchmark ratios (arks / Git 2.43.0)
 
 *Lower ratio = less wall-clock time for `arks` (`1.0×` = parity). Selected 12 of 24 Docker cgroup workloads from the `v1.3.0` [scale benchmark receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129201620-v1-2-0-scale-bench-final/report.md).*
+
+## Kinetic Mode multi-agent concurrency (`v2.0`, Docker clean-room)
+
+*Concurrent agents / OS processes succeeding on the first attempt with zero lost operations, zero push-race rejects, and zero workspace leaks across Docker clean-room receipts ([100-agent WS](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129170000-v200-g44-100agent-workspace-scale/receipt.json) · [64-proc MVCC](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129162500-v200-g42-algebraic-mvcc-stress/receipt.json) · [32-agent push --onto](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129172000-v200-g46-fabric-push-onto/receipt.json) · [24-agent swarm](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129182000-v200-g48-autonomous-swarm-e2e/receipt.json)).*
 
 ## Recent hot-path & server optimization rounds
 

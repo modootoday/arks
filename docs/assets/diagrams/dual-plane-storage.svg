@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 360" role="img" aria-labelledby="dp-title dp-desc">
+  <title id="dp-title">arks v2.0 Dual-Plane .git Storage Architecture</title>
+  <desc id="dp-desc">Comparison of the Standard Git Plane (.git/objects, refs, HEAD, index) and the isolated Kinetic Sidecar Plane (.git/arks/v2/) guaranteeing stock git fsck purity with zero conflict-tree pollution.</desc>
+  <style>
+    :root {
+      --bg: #ffffff; --panel: #f6f8fa; --stroke: #d0d7de; --text: #1f2328; --muted: #59636e;
+      --ok: #1a7f37; --ok-bg: #dafbe1; --kinetic: #8250df; --kinetic-bg: #fbefff;
+      --accent: #0969da; --accent-bg: #ddf4ff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117; --panel: #161b22; --stroke: #30363d; --text: #e6edf3; --muted: #8b949e;
+        --ok: #3fb950; --ok-bg: #112a1c; --kinetic: #d2a8ff; --kinetic-bg: #231936;
+        --accent: #58a6ff; --accent-bg: #12263a;
+      }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--text); }
+    .title { font-size: 16px; font-weight: 700; }
+    .muted { fill: var(--muted); font-size: 12px; }
+    .hd-ok { font-size: 12px; font-weight: 700; fill: var(--ok); letter-spacing: 0.4px; }
+    .hd-k { font-size: 12px; font-weight: 700; fill: var(--kinetic); letter-spacing: 0.4px; }
+    .mono { font-size: 11.5px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 600; }
+    .body { font-size: 12px; fill: var(--text); }
+    .card-ok { fill: var(--ok-bg); stroke: var(--ok); stroke-width: 1.5; rx: 10; }
+    .card-k { fill: var(--kinetic-bg); stroke: var(--kinetic); stroke-width: 1.5; rx: 10; }
+    .item { fill: var(--bg); stroke: var(--stroke); stroke-width: 1; rx: 6; }
+    .badge { fill: var(--accent-bg); stroke: var(--accent); stroke-width: 1.2; rx: 8; }
+    .badge-txt { font-size: 11.5px; font-weight: 700; fill: var(--accent); }
+  </style>
+  <rect width="860" height="360" fill="var(--bg)" rx="10"/>
+  <text x="24" y="34" class="title">Dual-Plane .git Architecture — Zero Tree Pollution</text>
+  <text x="24" y="54" class="muted">Kinetic metadata stays strictly isolated under .git/arks/v2/ so stock git, IDEs, and GitHub/GitLab always see pure Git</text>
+
+  <rect x="24" y="74" width="396" height="214" class="card-ok"/>
+  <text x="40" y="98" class="hd-ok">PLANE 1 — STANDARD .git OBJECT STORE</text>
+  <text x="40" y="116" class="muted">100% stock git fsck --full --strict compatible</text>
+
+  <rect x="40" y="130" width="364" height="34" class="item"/>
+  <text x="52" y="151" class="mono">.git/objects/ &amp; .git/pack/</text>
+  <text x="248" y="151" class="muted">Pure blobs, trees, commits</text>
+
+  <rect x="40" y="172" width="364" height="34" class="item"/>
+  <text x="52" y="193" class="mono">.git/refs/ (files | reftable)</text>
+  <text x="248" y="193" class="muted">Branches, tags, keep-refs</text>
+
+  <rect x="40" y="214" width="364" height="34" class="item"/>
+  <text x="52" y="235" class="mono">.git/HEAD &amp; .git/index</text>
+  <text x="248" y="235" class="muted">Stabilized for IDEs &amp; builds</text>
+
+  <text x="40" y="274" class="body">✓ Zero .jjconflict-* dirs · Works with stock git, VS Code, CI</text>
+
+  <rect x="440" y="74" width="396" height="214" class="card-k"/>
+  <text x="456" y="98" class="hd-k">PLANE 2 — KINETIC SIDECAR (.git/arks/v2/)</text>
+  <text x="456" y="116" class="muted">Atomic content-addressed files ignored by stock Git</text>
+
+  <rect x="456" y="130" width="364" height="34" class="item"/>
+  <text x="468" y="151" class="mono">kmeta/</text>
+  <text x="576" y="151" class="muted">128-bit ChangeUid &amp; lineage</text>
+
+  <rect x="456" y="172" width="364" height="34" class="item"/>
+  <text x="468" y="193" class="mono">conflicts/</text>
+  <text x="576" y="193" class="muted">Algebraic K-Merge manifests</text>
+
+  <rect x="456" y="214" width="364" height="34" class="item"/>
+  <text x="468" y="235" class="mono">journal/ &amp; attestations/</text>
+  <text x="646" y="235" class="muted">MVCC Undo &amp; SHA-256</text>
+
+  <text x="456" y="274" class="body">✓ Lock-free 64-proc MVCC · Optional Arks-Change-Id trailer</text>
+
+  <rect x="24" y="302" width="812" height="38" class="badge"/>
+  <text x="40" y="325" class="badge-txt">Verified in Docker Clean-Room: 1,000 randomized interleaved Kinetic + stock Git 2.39.5 ops → 0 git fsck errors · 0 tree leaks</text>
+</svg>

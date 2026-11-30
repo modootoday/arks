@@ -49,6 +49,8 @@ arks undo                              # Atomically roll back the previous opera
 
 ## Dual-plane `.git` architecture
 
+![arks v2.0 Dual-Plane .git Storage Architecture](../assets/diagrams/dual-plane-storage.svg)
+
 Kinetic Mode splits repository state into two strictly separated planes so external Git tools never encounter non-standard tree entries:
 
 | Plane | On-disk path | Responsibility | Interop guarantee |
