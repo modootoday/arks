@@ -347,7 +347,9 @@ pub fn cmd_serve(args: &[String]) -> CliResult<()> {
                     .ok_or_else(|| CliError::Usage(format!("serve {a} needs a value")))?;
                 forwarded.push(v.clone());
             }
-            "--dumb-only" => forwarded.push(args[i].clone()),
+            "--dumb-only" | "--no-web-ui" | "--no-lfs" | "--allow-local-actions" | "--gitweb" => {
+                forwarded.push(args[i].clone())
+            }
             other if other.starts_with("--listen=") => {
                 forwarded.retain(|x| {
                     x != "--listen" && !listen_from_cfg.as_ref().is_some_and(|b| b == x)
@@ -1311,9 +1313,12 @@ fn run_serve_http_listener(args: &[String], label: &str) -> CliResult<()> {
         }
     };
     let pages = if is_multi_repo {
-        Some(arks_server::multi_repo_page_handler(
+        Some(arks_server::web_ui::multi_repo_page_handler_full(
             &git_dir,
             allow_local_actions,
+            disable_lfs,
+            disable_web_ui,
+            basic_auth.is_some(),
         ))
     } else if gitweb {
         Some(crate::cmd::bridge::instaweb::gitweb::page_handler(&git_dir))
@@ -1787,20 +1792,15 @@ pub fn cmd_http_backend(args: &[String]) -> CliResult<()> {
     let mut body = Vec::new();
     io::stdin().read_to_end(&mut body)?;
     let host = std::env::var("HTTP_HOST").ok();
-    let req = HttpRequest {
-        method,
-        path,
-        query,
-        body,
-        git_protocol,
-        authorization,
-        destination,
-        lock_token,
-        host,
-        cookie: std::env::var("HTTP_COOKIE").ok(),
-        origin: std::env::var("HTTP_ORIGIN").ok(),
-        forwarded_proto: std::env::var("HTTP_X_FORWARDED_PROTO").ok(),
-    };
+    let mut req = HttpRequest::new(method, path, query, body);
+    req.git_protocol = git_protocol;
+    req.authorization = authorization;
+    req.destination = destination;
+    req.lock_token = lock_token;
+    req.host = host;
+    req.cookie = std::env::var("HTTP_COOKIE").ok();
+    req.origin = std::env::var("HTTP_ORIGIN").ok();
+    req.forwarded_proto = std::env::var("HTTP_X_FORWARDED_PROTO").ok();
     let basic_auth = resolve_basic_auth(None, None)?;
     let resp = handle_smart_http_auth(&mut repo, &req, basic_auth.as_ref())
         .map_err(|e| CliError::Msg(e.to_string()))?;

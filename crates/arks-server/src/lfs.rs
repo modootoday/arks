@@ -329,6 +329,7 @@ mod tests {
                     cookie: None,
                     origin: None,
                     forwarded_proto: None,
+                    sec_fetch_site: None,
                 };
                 let resp = handle_put_object(&repo, &req, &o).unwrap();
                 assert_eq!(resp.status, 200);
