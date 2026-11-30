@@ -227,6 +227,12 @@ autonomous patrol pipeline (`.github/workflows/daily-sec-patrol.yml`):
      labels, enables native auto-merge, and deletes the ephemeral sandbox environment on finish.
    - Preserves A2 boundaries: `ARKS_PORT_BOT_TOKEN` is scoped exclusively to `modootoday/arks`
      without `workflows` scope and cannot bypass protected-branch required checks.
+3. **Release-Driven `S-docs` Public-Surface Sync (`.github/workflows/release-docs-sync.yml`):**
+   - Mirrors this two-layer, zero-cost-idle, Egress-Proxy `network.allowlist` (`gemini-4-neon`)
+     architecture for `S-docs` on `release: [published]` and `workflow_dispatch`, reading committed
+     receipts from `v*` release tags and targeting **`main` exclusively** (`Lane: L-docs`,
+     `port/none`, default Level A1 `needs-human`). Normative contract: [[sot:root/public-surface]]
+     Rule 35 and `.agents/skills/docs-release-sync/SKILL.md`.
 
 ## 6. Future `v2.0` GA Promotion Runbook
 
