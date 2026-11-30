@@ -1,0 +1,13 @@
+   Compiling arks-kinetic v1.3.0 (/work/crates/arks-kinetic)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.43s
+     Running tests/g57_kmerge_algebraic_laws_and_renames.rs (/tmp/arks-g60-target/debug/deps/g57_kmerge_algebraic_laws_and_renames-2b32e6c5735138d7)
+
+running 5 tests
+test g57_absorb_edge_cases_renames_crlf_conflicts_and_merges ... ok
+test g57_crisscross_multi_lca_and_rich_conflict_matrix ... ok
+test g57_rename_and_copy_matrix_zero_jjconflict ... ok
+test g57_algebraic_laws_10000_seeds ... ok
+test g57_stock_git_merge_tree_differential_oracle ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.94s
+
