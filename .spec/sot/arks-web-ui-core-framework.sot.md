@@ -3,7 +3,7 @@ id: sot:root/arks-web-ui-core-framework
 title: arks embedded Rust SSR Web UI core framework interface and dual-line rollout
 status: active
 created: 2026-11-30T10:25:00Z
-updated: 2026-11-30T10:25:00Z
+updated: 2026-11-30T21:15:00Z
 tags: [web-ui, ssr, framework, csp, security, serve, multi-repo, htmx, maintainability, dual-line]
 verify: manual
 rel:
@@ -22,13 +22,16 @@ rel:
 
 # arks embedded Rust SSR Web UI core framework interface and dual-line rollout
 
-Version **0.1.0**. Normative architecture and core interface contract for the embedded Rust
+Version **0.2.0**. Normative architecture and core interface contract for the embedded Rust
 server-side rendered (SSR) Web UI inside `arks-server` (`arks serve`), shared across both
 the `v1.0` (`1.x` GA maintenance) and `v2.0` (`2.x` next-major) release lines.
 
-Honesty status: **design / Partial** until Phase 1–4 migration completes and Docker
-clean-room + real-browser strict-CSP verification receipts are recorded per
-[[sot:root/product-verification-clean-room]]. Host unit tests are advisory evidence only.
+Honesty status: **Implemented (host + headless-browser verified; Docker clean-room receipt
+pending)**. Phases 1–4 are implemented across both `v1.0` and `v2.0` with workspace Rust
+tests and Playwright Chromium strict-CSP verification (`0` inline `style="..."` attributes,
+`0` post-render HTML string rewriters, `0` CSP violations). Per
+[[sot:root/product-verification-clean-room]], host and headless-browser checks are advisory
+evidence until a Docker clean-room verification receipt is recorded.
 
 ## 1. Problem statement & audit baseline
 
@@ -135,15 +138,18 @@ and `X-CSRF-Token`.
 ### 3.6 Unified shell & strict-CSP UI primitives (`web::ui`)
 
 - `PageShell` (`RepoShell`, `MultiRepoRoot`, `MinimalAuth`): Single canonical `<!doctype html>`
-  shell emitting `<meta name="arks-mount" content="...">`, optional
+  shell emitting `<meta name="arks-mount" content="...">`,
+  `<meta name="htmx-config" content='{"includeIndicatorStyles":false}'>` (preventing HTMX
+  runtime inline `<style>` injection under Strict CSP), optional
   `<meta name="arks-csrf" content="...">`, per-page `extra_css` / `extra_js`, and automatic
   full-document vs HTMX partial fragment rendering (`HX-Request` + `HX-Target: main-content`).
 - `ui::components`: `Card`, `Toolbar`, `DataTable`, `Badge`, `Button`, `Form` (automatic
   `_csrf` hidden field on `POST` from `RequestCtx::session`), `EmptyState`, `StatCard`,
   `Alert`.
-- `web_ui.css`: Deduplicated responsive media queries and strict-CSP layout utility classes
-  (`.u-flex`, `.u-stack`, `.u-gap-1/2/3`, `.u-between`, `.u-wrap`, `.u-grow`, `.u-truncate`,
-  `.u-right`, `.u-inline-form`, `.u-w-sm`, `.u-pad-sm`) replacing all inline `style="..."`.
+- `web_ui.css`: Deduplicated responsive media queries, static `.htmx-indicator` rules, and
+  strict-CSP layout utility classes (`.u-flex`, `.u-stack`, `.u-gap-1/2/3`, `.u-between`,
+  `.u-wrap`, `.u-grow`, `.u-truncate`, `.u-right`, `.u-inline-form`, `.u-w-sm`, `.u-pad-sm`)
+  replacing all inline `style="..."`.
 - `assets/app.js`: Single unified `/` shortcut handler, mount-aware `g i` / `g p`
   navigation via `<meta name="arks-mount">`, and automatic `X-CSRF-Token` attachment on
   HTMX requests via `htmx:configRequest`.
@@ -153,12 +159,12 @@ and `X-CSRF-Token`.
 To evolve `v1.0` (pure `1.x`, zero Kinetic) and `v2.0` (Kinetic + Stacks) simultaneously
 without merge-conflict thrash:
 
-| Phase | Target Line & Porting | Scope | Exit Bar |
+| Phase | Target Line & Porting | Scope | Status & Exit Evidence |
 |---|---|---|---|
-| **Phase 1 (Core Foundation)** | Author on `v1.0` (`L-serve`), propagate to `v2.0` via `port/v2.0` | `HttpRequest::headers`, `web::core::{html, ctx, route, router, assets}`, `web::ui::{shell, components}`, full unit suite | Additive only; 100% existing `arks-server` & `serve_web_ui_cli` tests green on both `v1.0` and `v2.0` |
-| **Phase 2 (Strict CSP & Shared Shell/Assets)** | Author on `v1.0`, port to `v2.0` via `port/v2.0` | Deduplicated `web_ui.css` + utility classes, mount-aware `app.js`, standalone root `/assets/*` serving, inline `style="..."` removal across shared renderers | Zero inline `style=` in migrated modules; multi-repo shortcuts & empty-root assets verified |
-| **Phase 3 (View-by-View Migration)** | Shared `1.x` views on `v1.0` (`port/v2.0`); Kinetic/Stacks views on `v2.0` (`port/none`) | Migrate `multi_repo`/`auth` -> `code`/`diff`/`editor` -> `forge`/`actions`/`projects_wiki` -> `v2.0` `kinetic_ui`/`stacks` onto `web::core` + `web::ui` | Zero raw `format!()` HTML in migrated views; `HX-Request` partial swaps active |
-| **Phase 4 (Legacy Removal & Browser CSP Gate)** | Both `v1.0` and `v2.0` | Delete `decorate_html_for_session()` and `rewrite_repo_prefix_html()`; add headless-browser Strict-CSP (0 violations) and accessibility gate | 0 inline `style=`, 0 post-render HTML rewrites, Docker clean-room receipt recorded |
+| **Phase 1 (Core Foundation)** | `v1.0` + `v2.0` (`L-serve` paired PRs) | `HttpRequest::headers`, `web::core::{html, ctx, route, router, assets}`, `web::ui::{shell, components}`, full unit suite | **Implemented** (`v1.0` PR #320, `v2.0` PR #321); CI green on Ubuntu/macOS/Windows/MSRV 1.88 |
+| **Phase 2 (Strict CSP & Shared Shell/Assets)** | `v1.0` + `v2.0` (`L-serve` paired PRs) | Deduplicated `web_ui.css` + utility classes, mount-aware `app.js`, standalone root `/assets/*` serving, full inline `style="..."` removal (160/172 -> 0) | **Implemented** (`v1.0` PR #323, `v2.0` PR #324); static regression test enforces 0 inline `style=` |
+| **Phase 3 (View-by-View Migration)** | Shared `1.x` views on `v1.0` + `v2.0`; Kinetic/Stacks views on `v2.0` | Wave 3A (`multi_repo`/`auth`), Wave 3B (`code`/`diff`/`editor`/`enterprise`/`projects_wiki`/`admin_2fa`/`polish`), Wave 3C (`forge`/`forge_extras`/`actions`/declarative `Router` + `v2.0` `kinetic_ui`/`stacks`) | **Implemented** (PR #325/#326, #328/#329, #330/#332); 1st-pass mount-aware SSR + centralized RBAC |
+| **Phase 4 (Legacy Removal & Browser CSP Gate)** | Both `v1.0` and `v2.0` | Permanently delete `decorate_html_for_session()`, `inject_csrf_into_post_forms()`, `rewrite_response_for_repo_prefix()`, `rewrite_repo_prefix_html()`, `rewrite_repo_prefix_location()`; enforce zero-rewriter static regression guard; real-browser Playwright Strict-CSP & interactive audit | **Implemented (host + Playwright verified; Docker clean-room receipt pending)**: 0 CSP violations, 0 inline styles, 0 legacy rewriters, 0 horizontal overflows |
 
 ## 5. Out of scope
 
