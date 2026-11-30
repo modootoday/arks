@@ -22,9 +22,9 @@ Maintainer notes for shipping **arks** binaries and language-registry packages. 
 
 | Layer | Rule |
 |-------|------|
-| Workspace / crate `version` | **`1.3.0`** on `main` (first public binary release [`v0.1.0`](https://github.com/modootoday/arks/releases/tag/v0.1.0), first GA [`v1.0.0`](https://github.com/modootoday/arks/releases/tag/v1.0.0), latest live tag [`v1.3.0`](https://github.com/modootoday/arks/releases/tag/v1.3.0); all 18 workspace crates packaged and verified for crates.io, with only `crates/arks` declaring `[[bin]]`) |
+| Workspace / crate `version` | **`1.3.0`** on `main` (first public binary release [`v0.1.0`](https://github.com/modootoday/arks/releases/tag/v0.1.0), first GA [`v1.0.0`](https://github.com/modootoday/arks/releases/tag/v1.0.0), latest live tag [`v1.3.1`](https://github.com/modootoday/arks/releases/tag/v1.3.1) on the `v1.0` `1.x` maintenance line; all 18 workspace crates packaged and verified for crates.io, with only `crates/arks` declaring `[[bin]]`) |
 | Specification document versions | Internal spec revisions only; never a crates.io or git-tag product release |
-| Git tag | Push an annotated tag matching `v*` (for example `v1.3.1`) when cutting a public release |
+| Git tag | Push an annotated tag matching `v*` (for example `v1.3.2`) when cutting a public release |
 | Published artifact | **Single binary `arks` only** (no separate `arks-daemon`, `arks-hub`, or `arks-agent` release binaries) |
 
 Do **not** bump crate version or cut a `v*` tag from specification revisions alone. See [arks-dod-behavioral](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-dod-behavioral.sot.md), [release-symmetry-precheck](https://github.com/modootoday/arks/blob/main/.spec/sot/release-symmetry-precheck.sot.md), and [external-distribution-and-registry-publishing](https://github.com/modootoday/arks/blob/main/.spec/sot/external-distribution-and-registry-publishing.sot.md).
@@ -36,7 +36,7 @@ Release-line lifecycle, automated backporting, and multi-branch security scans a
 | Release line | Branch | Status | Scope & automation |
 |--------------|--------|--------|--------------------|
 | **Control plane & docs** | `main` | Active default branch | Sole source for [`arks.build`](https://arks.build/) (`pages.yml`), shared control-plane workflows, and OSV CVE-0 baseline |
-| **`1.x` GA LTS** | `v1.0` | Maintenance (feature-frozen) | Security fixes, bug fixes, and `1.x` stability hardening (`v1.0.0`–`v1.3.0`, planned EOL `2027-11-30`) |
+| **`1.x` GA LTS** | `v1.0` | Maintenance (feature-frozen) | Security fixes, bug fixes, and `1.x` stability hardening (`v1.0.0`–`v1.3.1`, planned EOL `2027-11-30`) |
 | **`2.x` next-major** | `v2.0` | Active development (pre-GA) | Next-major features (opt-in Kinetic engine and canonical `.git/arks/` layout); promoted to primary GA on `v2.0.0` |
 
 - **Cross-line backport policy:** Bug and security fixes declare propagation intent via labels (`port/all-active`, `port/<line>`, or `port/none` with a documented `Port-Waiver:`); merged fixes cherry-pick automatically through `.github/workflows/auto-port.yml`.
@@ -61,7 +61,7 @@ All external registry channels use **GitHub Actions OIDC** (no long-lived regist
 
 | Channel / Environment | Job / Workflow | Packaging status | Live registry status |
 |-----------------------|----------------|------------------|----------------------|
-| **GitHub Releases** | `github-release` in `release.yml` | Verified (8-target dist + `SHA256SUMS` + CycloneDX SBOM + `arks.rb` + `arks.json` + `PKGBUILD`/`.SRCINFO` + attestations) | **Live (`v1.3.0` — 22 assets published)** |
+| **GitHub Releases** | `github-release` in `release.yml` | Verified (8-target dist + `SHA256SUMS` + CycloneDX SBOM + `arks.rb` + `arks.json` + `PKGBUILD`/`.SRCINFO` + attestations) | **Live ([`v1.3.1`](https://github.com/modootoday/arks/releases/tag/v1.3.1) — 22 assets published)** |
 | **GitHub Pages** | `.github/workflows/pages.yml` (`github-pages`) | Verified (`docs/` Jekyll build + `docs/CNAME`) | **Live** ([arks.build](https://arks.build/)) |
 | **Homebrew Tap** | `packaging/homebrew/render_formula.py` → [`modootoday/homebrew-tap`](https://github.com/modootoday/homebrew-tap) | Verified (brand-wide tap; checksummed unsigned release tarballs; macOS arm64/x64 + Linux x64/arm64) | **Live (`1.3.0`)** (`brew install modootoday/tap/arks`) |
 | **Scoop Bucket** | `packaging/scoop/render_manifest.py` → [`modootoday/scoop-bucket`](https://github.com/modootoday/scoop-bucket) | Verified (brand-wide Windows bucket; checksummed unsigned release zips; 64bit + arm64) | **Live (`1.3.0`)** (`scoop bucket add modootoday https://github.com/modootoday/scoop-bucket && scoop install modootoday/arks`) |
@@ -95,7 +95,7 @@ bash scripts/release-channel-readiness.sh
 
 ## Live tag publish
 
-1. Push an annotated or lightweight tag matching `v*` (for example `v1.3.1`).
+1. Push an annotated or lightweight tag matching `v*` (for example `v1.3.2`).
 2. Wait for cross-OS dist builds and draft Release assets.
 3. Approve each Environment job you intend to publish (`crates`, `npm`, `pypi`, `rubygems`).
 4. Confirm the matching trusted publisher on the registry is bound to workflow `release.yml` and that Environment name before approving.
