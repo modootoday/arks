@@ -135,13 +135,16 @@ pub fn receive_pack_with(
             quarantine.discard();
             return encode_report_status("unpack unpacker error", &[]);
         }
-        let decoded = match DecodedPack::decode(&pack, repo.object_format()) {
-            Ok(d) => d,
-            Err(e) => {
-                quarantine.discard();
-                return encode_report_status(&format!("unpack {e}"), &[]);
-            }
-        };
+        let decoded =
+            match DecodedPack::decode_with_external_base(&pack, repo.object_format(), |base_oid| {
+                repo.get_object(base_oid).ok()
+            }) {
+                Ok(d) => d,
+                Err(e) => {
+                    quarantine.discard();
+                    return encode_report_status(&format!("unpack {e}"), &[]);
+                }
+            };
         let mut qstore = FilesystemGitStore::new(&quarantine.path)
             .map_err(|e| ServerError::Msg(e.to_string()))?;
         for object in decoded.objects {
@@ -1165,5 +1168,149 @@ mod tests {
             "proc-receive worktree sync error must be propagated: {rep_nb_sync}"
         );
         assert_eq!(nb_repo.refs().resolve("refs/heads/main").unwrap(), nb_c1);
+    }
+
+    #[test]
+    fn receive_pack_unpacks_thin_pack_against_existing_repo_objects() {
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+        let bare_path = crate::init_bare_repo(tmp.path(), "thin", "").unwrap();
+        let mut repo = Repository::open(&bare_path).unwrap();
+        let fmt = repo.object_format();
+
+        let base_bytes = b"hello thin pack base content line 1\nline 2\n".to_vec();
+        let base_blob_oid = repo
+            .store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Blob, base_bytes.clone()))
+            .unwrap();
+        let c1_tree = repo
+            .store_mut()
+            .put(
+                fmt,
+                &RawObject::new(
+                    ObjectKind::Tree,
+                    Tree {
+                        entries: vec![TreeEntry {
+                            mode: TreeMode::File,
+                            name: "a.txt".into(),
+                            oid: base_blob_oid,
+                        }],
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+        let sig = Signature {
+            name: "Thin Tester".into(),
+            email: "test@example.invalid".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        };
+        let c1 = repo
+            .store_mut()
+            .put(
+                fmt,
+                &RawObject::new(
+                    ObjectKind::Commit,
+                    Commit {
+                        tree: c1_tree,
+                        parents: vec![],
+                        author: sig.clone(),
+                        committer: sig.clone(),
+                        gpgsig: None,
+                        message: "base\n".into(),
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &c1, None)
+            .unwrap();
+
+        // Build c2 whose blob is sent ONLY as a thin OBJ_REF_DELTA against `base_blob_oid`!
+        let new_bytes = b"hello thin pack base content line 1\nline 2 updated!\n".to_vec();
+        let new_blob_raw = RawObject::new(ObjectKind::Blob, new_bytes.clone());
+        let new_blob_oid = new_blob_raw.oid(fmt).unwrap();
+        let c2_tree_raw = RawObject::new(
+            ObjectKind::Tree,
+            Tree {
+                entries: vec![TreeEntry {
+                    mode: TreeMode::File,
+                    name: "a.txt".into(),
+                    oid: new_blob_oid,
+                }],
+            }
+            .encode()
+            .unwrap(),
+        );
+        let c2_tree_oid = c2_tree_raw.oid(fmt).unwrap();
+        let c2_raw = RawObject::new(
+            ObjectKind::Commit,
+            Commit {
+                tree: c2_tree_oid,
+                parents: vec![c1],
+                author: sig.clone(),
+                committer: sig,
+                gpgsig: None,
+                message: "thin delta update\n".into(),
+            }
+            .encode()
+            .unwrap(),
+        );
+        let c2 = c2_raw.oid(fmt).unwrap();
+
+        let delta = arks_pack::create_delta(&base_bytes, &new_bytes, 4096).unwrap();
+
+        let push_hdr = |buf: &mut Vec<u8>, ty: u8, mut sz: usize| {
+            let mut b = ((ty & 0x07) << 4) | ((sz & 0x0f) as u8);
+            sz >>= 4;
+            while sz > 0 {
+                buf.push(b | 0x80);
+                b = (sz & 0x7f) as u8;
+                sz >>= 7;
+            }
+            buf.push(b);
+        };
+        let zlib_of = |data: &[u8]| -> Vec<u8> {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let mut pack = Vec::new();
+        pack.extend_from_slice(b"PACK");
+        pack.extend_from_slice(&2u32.to_be_bytes());
+        pack.extend_from_slice(&3u32.to_be_bytes());
+        // 1) OBJ_REF_DELTA (type 7) referencing `base_blob_oid` already in repo ODB
+        push_hdr(&mut pack, 7, delta.len());
+        pack.extend_from_slice(base_blob_oid.as_bytes());
+        pack.extend_from_slice(&zlib_of(&delta));
+        // 2) OBJ_TREE (type 2)
+        push_hdr(&mut pack, 2, c2_tree_raw.payload.len());
+        pack.extend_from_slice(&zlib_of(&c2_tree_raw.payload));
+        // 3) OBJ_COMMIT (type 1)
+        push_hdr(&mut pack, 1, c2_raw.payload.len());
+        pack.extend_from_slice(&zlib_of(&c2_raw.payload));
+        arks_pack::trailer(&mut pack, fmt);
+
+        let mut body = make_receive_body(c1, c2, "refs/heads/main");
+        body.extend_from_slice(&pack);
+
+        let reply = String::from_utf8_lossy(&receive_pack(&mut repo, &body).unwrap()).into_owned();
+        assert!(
+            reply.contains("unpack ok"),
+            "thin pack unpack must succeed against existing repo objects: {reply}"
+        );
+        assert!(
+            reply.contains("ok refs/heads/main"),
+            "ref update after thin pack unpack must succeed: {reply}"
+        );
+        assert_eq!(repo.refs().resolve("refs/heads/main").unwrap(), c2);
+        assert_eq!(repo.get_object(&new_blob_oid).unwrap().payload, new_bytes);
     }
 }
