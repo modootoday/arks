@@ -101,71 +101,102 @@ Applies to nouns that exist in **both** Git and `gh` inventories under the nativ
 | `gh` | exit-code column of the gh argv inventory (`verify/scripts/run-gh-argv-inventory.py`, Q3) | **Partial (host-advisory):** the clean-room image has no gh oracle; the hub e2e matrix receipts check named rows only |
 | `arks` (unified) | none | **Partial (design):** rule 19 OR-of-failure is the whole contract; no per-command numeric table is specified, so none is claimed |
 
-### CommandLayer + Registry factory (`crates/arks`)
+### Command Core Interface + CommandLayer Factory (`crates/arks`)
 
-23. Replace the long-term growth of a single giant `match` with a lean **Registry** of **CommandLayer** implementations. Design-only until landed; tip remains Partial.
+23. Replace ad-hoc `if` / `match` branching with a central, adaptive **Command Core Interface + CommandLayer Factory + CommandRegistry** in `crates/arks/src/factory/`. Every registered command has a single declarative source of truth (`CommandMeta` + `Command` trait) so adding or modifying a command automatically updates routing, umbrella forwarding (`arks kinetic <cmd>`), `--help`, `arks help --json`, shell completions, and fuzzy typo suggestions with zero duplicated lists.
 
-#### Interfaces (design sketch — not Claimed)
+#### Core Interfaces
 
 ```text
 Personality: git | gh | arks
+LayerId: HubAlias | Agent | Ops | Kinetic | Overlap | Forge | Serve | Git
+HelpMode: Delegated | CatalogSummary
 
-trait CommandLayer {
+struct CommandMeta {
+  name: &'static str,
+  aliases: &'static [&'static str],
+  layer: LayerId,
+  domain: CommandDomain,
+  tier: CommandTier,
+  personalities: &'static [Personality],
+  umbrella_subcommand: bool, // auto-exposed under `arks kinetic <name|alias>`
+  umbrella_path: Option<&'static str>,
+  json_support: bool,
+  help_mode: HelpMode,       // Delegated vs CatalogSummary
+  preserve_short_h: bool,    // e.g. `grep -h`, `show-ref -h`
+  subcommands: &'static [SubcommandMeta],
+  summary: &'static str,
+  arks_summary: Option<&'static str>,
+}
+
+trait Command: Sync {
+  fn meta(&self) -> &CommandMeta;
+  fn execute(&self, ctx: &CommandContext<'_>, args: &[String]) -> ExitCode;
+}
+
+trait FlagExtension: Sync {
+  // Adaptive interceptor for personality-scoped flag extensions
+  // (e.g., `init --kinetic`, `push --onto`, `clone --profile`, `log --smart|-r`)
+  fn target_command(&self) -> &'static str;
+  fn personalities(&self) -> &'static [Personality];
+  fn matches(&self, args: &[String]) -> bool;
+  fn execute(&self, ctx: &CommandContext<'_>, args: &[String]) -> ExitCode;
+}
+
+trait CommandLayer: Sync {
   fn id(&self) -> LayerId;
-  fn owns(&self, personality: Personality, argv: &ArgvView) -> OwnOffer;
-  // OwnOffer: Exclusive | OverlapCandidate { rank } | Decline
-  fn parse(&self, personality: Personality, argv: &ArgvView) -> ParseResult;
-  fn run(&self, ctx: &ExecCtx, plan: Plan) -> LayerOutcome; // status + payload
+  fn register(&self, builder: &mut CommandRegistryBuilder);
+  fn fallback_dispatch(&self, ctx: &CommandContext<'_>, cmd: &str, args: &[String]) -> Option<ExitCode>;
 }
 
-trait OverlapFacade {
-  // For Registry-marked overlap leaves under personality=arks:
-  // parse(git rank0 → gh rank1) + render(unified) + ExitCodePolicy
-  fn dispatch(&self, argv: &ArgvView) -> FacadeOutcome;
+struct CommandFactory;       // composes layers into an immutable CommandRegistry
+struct CommandRegistry {     // O(1) lookup by (name|alias, personality) + umbrella index + live introspection
+  commands: Vec<Box<dyn Command>>,
+  extensions: Vec<Box<dyn FlagExtension>>,
+  layers: Vec<Box<dyn CommandLayer>>,
+  index: HashMap<(&'static str, Personality), usize>,
+  umbrella_index: HashMap<&'static str, usize>,
 }
-
-trait ExitCodePolicy {
-  fn map(&self, personality: Personality, outcome: &FacadeOutcome) -> i32;
-  // git → git mapper; gh → gh mapper; arks → unified fail-closed OR (default)
-}
-
-struct Registry { layers: Vec<Box<dyn CommandLayer>>; facades: … }
 ```
 
 24. **Layers (registration set):**
 
 | Layer | Role |
 |-------|------|
-| `GitPorcelainLayer` | Git porcelain / plumbing / credential / lease / lock / … |
-| `GhClientLayer` | Flat forge client leaves (`pr`, `issue`, `auth`, …) |
-| `KineticLayer` | Native `arks`-only `v2.0` Kinetic umbrella (`arks kinetic <subcmd>`), Tier 1 shortcuts (`sl`, `draft`, `next`, `prev`, `amend`, `absorb`, `split`, `fold`, `undo`, `redo`, `op`, `conflict`, `revset`, `stack`, `ui`, `workspace`/`ws`, `sandbox`, `swarm`), unified `lease`, and `arks` Git extension flags (`init --kinetic`, `push --onto`, `clone --profile`, `log --smart`/`-r`). Strictly inactive under `git` and `gh` personalities. |
-| `ServeLayer` | `serve` / transitional `serve-http` / nested `serve config` |
-| `DaemonLayer` | `daemon` (`git://` peer) |
-| `AgentLayer` | optional `agent …` (LLM review/chat bot; distinct from `sandbox`/`swarm`) |
-| `HubAliasLayer` | transitional `hub …` → flat / serve forge module |
+| `GitPorcelainLayer` | Git porcelain / plumbing / credential / classic `v1` `lease` / `lock` / fallback matrix dispatch for all 185 Git commands |
+| `OverlapLayer` | Overlap leaves (`status`, `config`, `repo`) via `OverlapFacade` (git rank-0 → gh rank-1 parse; unified render under `arks`; peer-pure under `git`/`gh`) |
+| `ForgeClientLayer` | Flat forge client leaves (`pr`, `issue`, `auth`, `release`, `run`, `workflow`, `cache`, `secret`, `variable`, `label`, `milestone`, `search`, `api`, `org`, `ruleset`, `ssh-key`, `gpg-key`, …) |
+| `KineticLayer` | Native `arks`-only `v2.0` Kinetic umbrella (`arks kinetic <subcmd>`), Tier 1 shortcuts (`sl`, `draft`, `next`, `prev`, `amend`, `absorb`, `split`, `fold`, `undo`, `redo`, `op`, `conflict`, `revset`, `stack`, `ui`, `workspace`/`ws`, `sandbox`, `swarm`), unified `lease`, and `FlagExtension` interceptors (`init --kinetic`, `push --onto`, `clone --profile`, `log --smart`/`-r`). Strictly inactive under `git` and `gh` personalities. |
+| `ServeLayer` | `serve` / transitional `serve-http` / nested `serve config` / `daemon` (`git://` peer) |
+| `OpsLayer` | `help` (including `--json`), `version`, `completion`, `shim`, `doctor`, `migrate` |
+| `AgentLayer` | Optional `agent …` (LLM review/chat bot; distinct from `sandbox`/`swarm`) |
+| `HubAliasLayer` | Transitional `hub …` → `arks-hub` |
 
-25. **Registration order (normative design):**
-    1. Resolve **Personality**.
-    2. If argv is transitional `hub` → `HubAliasLayer` rewrite, then continue.
-    3. Registry lookup by leaf name.
-    4. If leaf is **Overlap** and personality is `arks` → **OverlapFacade** (git0 → gh1 parse; unified render; unified ExitCodePolicy).
-    5. Else exclusive leaf → owning layer only; ExitCodePolicy for current personality.
+25. **Adaptive registration & dispatch order:**
+    1. Resolve **Personality** (`ARKS_PERSONALITY` → `argv0` basename → default `arks`).
+    2. Parse global options (`GlobalOptionsParser`: `-C`, `-c`, `--git-dir`, `--work-tree`, `--bare`, `--at-op`, `--help`, `--version`, …).
+    3. Check registered **`FlagExtension`** interceptors matching `(personality, cmd, args)`.
+    4. Lookup `(cmd, personality)` in **`CommandRegistry`** O(1) index:
+       - If `HelpMode::CatalogSummary` and help flag requested (respecting `preserve_short_h`), render catalog summary help.
+       - Otherwise invoke `Command::execute(&ctx, &args)` (`HelpMode::Delegated` commands own their `--help` and nested subcommand `--help` directly).
+    5. If not directly indexed, consult layer `fallback_dispatch` (full 185-command Git inventory or `gh` peer rejection) and emit personality-filtered typo suggestions from `CommandRegistry::suggest_similar`.
     6. Unknown leaf → fail-closed refuse (non-zero).
 
-26. **Registry marks** each top-level leaf as **`Overlap`** or **`Exclusive`** (git-only, forge-only, kinetic-only, serve, daemon, agent, …). Collision ownership for overlap leaves is **Facade + rank**, not “rename the noun.”
+26. **Single Source of Truth (SSOT) invariant:**
+    - `CommandRegistry` is the sole authority for command dispatch, `arks kinetic <subcmd>` umbrella forwarding (`umbrella_subcommand: true`), `--help`, `arks help --json`, `arks completion`, and fuzzy typo suggestions. New commands MUST be added by registering a `Command` / `FlagExtension` in their owning `CommandLayer` rather than adding parallel `if`/`match` branches across separate files.
 
-27. **Crate placement:** factory lives in outer CLI crate `arks`; layers call inward libs (`arks-*`, `arks-hub`, `arks-daemon`, `arks-agent`, …). Libs MUST NOT depend on the CLI bin ([[sot:root/crate-architecture]]).
+27. **Crate placement:** factory lives in outer CLI crate `arks` (`crates/arks/src/factory/`); layers call inward libs (`arks-*`, `arks-hub`, `arks-daemon`, `arks-agent`, …). Libs MUST NOT depend on the CLI bin ([[sot:root/crate-architecture]]).
 
 28. **Subcommand `--help` ownership & machine introspection (`arks help --json`):**
     - Top-level `arks --help` MUST reflect the active personality: `arks` prints the 5-domain hybrid catalog (Classic Git, Kinetic Daily Flow, Multi-Agent & Workspaces, Kinetic Admin & Advanced, Forge / Server & Ops); `git` and `gh` personalities print peer-clean help without Kinetic leakage.
-    - Subcommand `--help` / `-h` MUST delegate to owning `KineticLayer` / `lease` / `serve` / `daemon` handlers whenever a handler defines detailed or nested subcommand help (e.g. `arks workspace spawn --help`), never overwriting them with generic `git-<cmd>(1)` fallback prose.
-    - `arks help --json` emits a machine-readable JSON catalog of commands, tiers, aliases, subcommands, personalities, and `--json` support for automated tooling and AI agents.
+    - Subcommand `--help` / `-h` MUST delegate to owning `HelpMode::Delegated` commands (`KineticLayer`, `lease`, `serve`, `daemon`, `hub`, `agent`) whenever a handler defines detailed or nested subcommand help (e.g. `arks workspace spawn --help`), never overwriting them with generic `git-<cmd>(1)` fallback prose.
+    - `arks help --json` dynamically serializes the live `CommandRegistry` (`arks-cli-help/v1`: commands, tiers, aliases, subcommands, personalities, umbrella paths, flag extensions, and `--json` support) for automated tooling and AI agents.
 
 29. **User-facing CLI vocabulary cleanliness ([[sot:root/public-surface]]):**
     - End-user CLI `--help`, stdout, and stderr MUST use plain human/operator language — never internal Specfold tokens (`[[sot:...]]`, `[[adr:...]]`, milestone/gate IDs such as `M13 Cd-1`, `AGENT-003`, `FS6`, `FS7`, `B4 Docker receipt`, or stale `Partial; not Claimed` banners on verified commands).
 
 30. **Unified `lease` across personalities:**
-    - Under `arks` personality, `arks lease` unifies `v1.x` resource leases (`grant|inspect|expire`) and `v2.0` intent leases (`acquire|check|release|list`), and `arks kinetic lease` forwards transparently to it. Under `git` personality, `lease` retains `v1.x` durable resource semantics unchanged.
+    - Under `arks` personality, `KineticLayer` registers unified `lease` combining `v1.x` resource leases (`grant|inspect|expire`) and `v2.0` intent leases (`acquire|check|release|list`), and exposes it via `arks kinetic lease` (`umbrella_subcommand: true`). Under `git` personality, `GitPorcelainLayer` registers `v1.x` durable `lease` semantics unchanged.
 
 ### Relationship diagram
 
