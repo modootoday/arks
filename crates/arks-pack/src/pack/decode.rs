@@ -43,6 +43,19 @@ const PARALLEL_HASH_MIN_ENTRIES: usize = 256;
 
 impl DecodedPack {
     pub fn decode(bytes: &[u8], format: ObjectFormat) -> Result<Self, PackError> {
+        Self::decode_with_external_base(bytes, format, |_| None)
+    }
+
+    /// Decode a packfile, resolving thin-pack `OBJ_REF_DELTA` bases missing from
+    /// the pack via `resolve_external` (per `git-receive-pack` / `gitformat-pack`).
+    pub fn decode_with_external_base<F>(
+        bytes: &[u8],
+        format: ObjectFormat,
+        resolve_external: F,
+    ) -> Result<Self, PackError>
+    where
+        F: FnMut(&Oid) -> Option<RawObject>,
+    {
         let (_version, count) = header::parse_header(bytes)?;
         let hash_len = format.digest_len();
         if bytes.len() < HEADER_LEN + hash_len {
@@ -121,7 +134,7 @@ impl DecodedPack {
             res
         };
 
-        let objects = resolve_slots(slots, &meta, format, has_ref_delta)?;
+        let objects = resolve_slots(slots, &meta, format, has_ref_delta, resolve_external)?;
         Ok(Self {
             format,
             objects,
@@ -261,12 +274,16 @@ fn hash_ready_slots(slots: &[Slot], format: ObjectFormat) -> Result<Vec<Oid>, Pa
     Ok(oids)
 }
 
-fn resolve_slots(
+fn resolve_slots<F>(
     mut slots: Vec<Slot>,
     meta: &[EntryMeta],
     format: ObjectFormat,
     has_ref_delta: bool,
-) -> Result<Vec<ResolvedObject>, PackError> {
+    mut resolve_external: F,
+) -> Result<Vec<ResolvedObject>, PackError>
+where
+    F: FnMut(&Oid) -> Option<RawObject>,
+{
     let n = slots.len();
     if !has_ref_delta {
         // Non-ref-delta packs (standard ofs-delta packs): resolve all deltas in one
@@ -305,6 +322,7 @@ fn resolve_slots(
 
     let mut oids: Vec<Option<Oid>> = vec![None; n];
     let mut by_oid: HashMap<Oid, usize> = HashMap::with_capacity(n);
+    let mut external_bases: HashMap<Oid, Option<RawObject>> = HashMap::new();
 
     for (i, slot) in slots.iter().enumerate() {
         if let Slot::Ready(obj) = slot {
@@ -313,63 +331,71 @@ fn resolve_slots(
         }
     }
 
-    // Ofs-delta bases always precede in pack order → one forward pass.
-    for i in 0..n {
-        if oids[i].is_some() {
-            continue;
-        }
-        let Slot::Ofs { base_idx, .. } = &slots[i] else {
-            continue;
-        };
-        let base_idx = *base_idx;
-        if oids[base_idx].is_none() {
-            return Err(PackError::DeltaBaseMissing);
-        }
-        let delta = take_delta(&mut slots[i])?;
-        let (kind, base_payload) = match &slots[base_idx] {
-            Slot::Ready(obj) => (obj.kind, obj.payload.as_slice()),
-            _ => {
-                restore_delta(&mut slots[i], delta);
-                return Err(PackError::DeltaBaseMissing);
-            }
-        };
-        let payload = apply_delta(base_payload, &delta)?;
-        let obj = RawObject::new(kind, payload);
-        let oid = obj.oid(format)?;
-        slots[i] = Slot::Ready(obj);
-        record_oid(&mut oids, &mut by_oid, i, oid);
-    }
-
-    // Ref-delta is uncommon on non-thin packs; keep a short multi-pass.
+    // Unified multi-pass resolution handles both in-pack REF_DELTA/OFS_DELTA chains
+    // and thin packs where an OFS_DELTA chains off an externally-resolved REF_DELTA.
     for _ in 0..n {
         let mut progress = false;
         for i in 0..n {
             if oids[i].is_some() {
                 continue;
             }
-            let Slot::Ref { base, .. } = &slots[i] else {
-                continue;
-            };
-            let Some(&base_idx) = by_oid.get(base) else {
-                continue;
-            };
-            if oids[base_idx].is_none() {
-                continue;
-            }
-            let delta = take_delta(&mut slots[i])?;
-            let (kind, base_payload) = match &slots[base_idx] {
-                Slot::Ready(obj) => (obj.kind, obj.payload.as_slice()),
-                _ => {
-                    restore_delta(&mut slots[i], delta);
-                    continue;
+            match &slots[i] {
+                Slot::Ofs { base_idx, .. } => {
+                    let base_idx = *base_idx;
+                    if oids[base_idx].is_none() {
+                        continue;
+                    }
+                    let delta = take_delta(&mut slots[i])?;
+                    let (kind, base_payload) = match &slots[base_idx] {
+                        Slot::Ready(obj) => (obj.kind, obj.payload.as_slice()),
+                        _ => {
+                            restore_delta(&mut slots[i], delta);
+                            continue;
+                        }
+                    };
+                    let payload = apply_delta(base_payload, &delta)?;
+                    let obj = RawObject::new(kind, payload);
+                    let oid = obj.oid(format)?;
+                    slots[i] = Slot::Ready(obj);
+                    record_oid(&mut oids, &mut by_oid, i, oid);
+                    progress = true;
                 }
-            };
-            let payload = apply_delta(base_payload, &delta)?;
-            let obj = RawObject::new(kind, payload);
-            let oid = obj.oid(format)?;
-            slots[i] = Slot::Ready(obj);
-            record_oid(&mut oids, &mut by_oid, i, oid);
-            progress = true;
+                Slot::Ref { base, .. } => {
+                    let base_oid = *base;
+                    if let Some(&base_idx) = by_oid.get(&base_oid) {
+                        if oids[base_idx].is_none() {
+                            continue;
+                        }
+                        let delta = take_delta(&mut slots[i])?;
+                        let (kind, base_payload) = match &slots[base_idx] {
+                            Slot::Ready(obj) => (obj.kind, obj.payload.as_slice()),
+                            _ => {
+                                restore_delta(&mut slots[i], delta);
+                                continue;
+                            }
+                        };
+                        let payload = apply_delta(base_payload, &delta)?;
+                        let obj = RawObject::new(kind, payload);
+                        let oid = obj.oid(format)?;
+                        slots[i] = Slot::Ready(obj);
+                        record_oid(&mut oids, &mut by_oid, i, oid);
+                        progress = true;
+                    } else if let Some(ext_obj) = external_bases
+                        .entry(base_oid)
+                        .or_insert_with(|| resolve_external(&base_oid))
+                    {
+                        let kind = ext_obj.kind;
+                        let delta = take_delta(&mut slots[i])?;
+                        let payload = apply_delta(&ext_obj.payload, &delta)?;
+                        let obj = RawObject::new(kind, payload);
+                        let oid = obj.oid(format)?;
+                        slots[i] = Slot::Ready(obj);
+                        record_oid(&mut oids, &mut by_oid, i, oid);
+                        progress = true;
+                    }
+                }
+                Slot::Ready(_) => {}
+            }
         }
         if !progress {
             break;
