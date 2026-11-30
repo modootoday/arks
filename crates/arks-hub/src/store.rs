@@ -14,7 +14,7 @@ use crate::forge::rules::Ruleset;
 use crate::forge::status::CommitStatus;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -688,7 +688,7 @@ fn rename_file_retry(from: &Path, to: &Path) -> std::io::Result<()> {
 fn sync_parent_dir(path: &Path) {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            if let Ok(dir) = File::open(parent) {
+            if let Ok(dir) = fs::File::open(parent) {
                 let _ = dir.sync_all();
             }
         }
