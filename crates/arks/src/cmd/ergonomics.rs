@@ -173,20 +173,22 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
         )));
     };
     let raw = if let Some(ref url) = from_url {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(15))
-            .build();
+        let agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(std::time::Duration::from_secs(5)))
+            .timeout_global(Some(std::time::Duration::from_secs(15)))
+            .build()
+            .new_agent();
         let mut req = agent
             .get(url)
-            .set("Accept", "application/json")
-            .set("User-Agent", "arks-migrate/0.5");
+            .header("Accept", "application/json")
+            .header("User-Agent", "arks-migrate/0.5");
         if let Some(ref tok) = token {
-            req = req.set("Authorization", &format!("Bearer {tok}"));
+            req = req.header("Authorization", &format!("Bearer {tok}"));
         }
         req.call()
             .map_err(|e| CliError::Msg(format!("fetch {url}: {e}")))?
-            .into_string()
+            .body_mut()
+            .read_to_string()
             .map_err(|e| CliError::Msg(format!("read response from {url}: {e}")))?
     } else if let Some(ref p) = from {
         fs::read_to_string(p).map_err(|e| CliError::Msg(format!("read {}: {e}", p.display())))?

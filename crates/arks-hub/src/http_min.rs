@@ -136,36 +136,35 @@ pub fn http_exchange(
 /// and `slow_down` arrive with HTTP 400).
 pub fn http_post_form_json(url: &str, form_body: &str) -> Result<(u16, String), String> {
     if url.starts_with("https://") {
-        let mut agent_builder = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(30))
-            .timeout_write(Duration::from_secs(30))
-            .redirects(4)
-            .user_agent("arks-hub/0.1 (+RFC8628 Device Flow)");
-        agent_builder = hub_https_policy().apply(agent_builder, arks_net::url_host(url))?;
-        let agent = agent_builder.build();
+        let agent = hub_https_policy()
+            .agent_config_builder(arks_net::url_host(url))?
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_per_read(Some(Duration::from_secs(30)))
+            .timeout_per_write(Some(Duration::from_secs(30)))
+            .max_redirects(4)
+            .user_agent("arks-hub/0.1 (+RFC8628 Device Flow)")
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
         let req = agent
-            .request("POST", url)
-            .set("Accept", "application/json")
-            .set("Accept-Encoding", "identity")
-            .set("Content-Type", "application/x-www-form-urlencoded");
-        return match req.send_string(form_body) {
-            Ok(resp) => {
-                let status = resp.status();
+            .post(url)
+            .header("Accept", "application/json")
+            .header("Accept-Encoding", "identity")
+            .header("Content-Type", "application/x-www-form-urlencoded");
+        return match req.send(form_body) {
+            Ok(mut resp) => {
+                let status = resp.status().as_u16();
                 let text = resp
-                    .into_string()
+                    .body_mut()
+                    .read_to_string()
                     .map_err(|e| format!("oauth response read: {e}"))?;
                 Ok((status, text))
             }
-            Err(ureq::Error::Status(code, resp)) => {
-                let text = resp.into_string().unwrap_or_default();
-                Ok((code, text))
-            }
-            Err(ureq::Error::Transport(t)) => Err(format!("oauth transport error: {t}")),
+            Err(e) => Err(format!("oauth transport error: {e}")),
         };
     }
     let (host, port, req_path) = parse_http_url(url)?;
-    let base = format!("http://{host}:{port}");
+    let base = format!("http://{}", arks_net::ipv6::format_host_port(&host, port));
     let (status, bytes) = http_exchange_bytes(
         &base,
         "POST",
@@ -201,11 +200,12 @@ pub fn http_exchange_bytes(
         return Ok((st, s.into_bytes()));
     }
     let (host, port, req_path) = parse_http_url(&url)?;
+    let host_port = arks_net::ipv6::format_host_port(&host, port);
     let mut stream = TcpStream::connect((host.as_str(), port))
-        .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+        .map_err(|e| format!("connect {host_port}: {e}"))?;
     let body_bytes = body.unwrap_or(&[]);
     let mut req = format!(
-        "{method} {req_path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: {accept}\r\nConnection: close\r\n"
+        "{method} {req_path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: {accept}\r\nConnection: close\r\n"
     );
     if let Some(t) = token {
         req.push_str(&format!("Authorization: Bearer {t}\r\n"));
@@ -299,58 +299,62 @@ fn http_exchange_https_once(
     token: Option<&str>,
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
-    let mut agent_builder = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(30))
-        .timeout_write(Duration::from_secs(30))
-        .redirects(4)
-        .user_agent(concat!("arks-hub/", env!("CARGO_PKG_VERSION")));
-    agent_builder = hub_https_policy().apply(agent_builder, arks_net::url_host(url))?;
-    let agent = agent_builder.build();
-    let mut req = agent
-        .request(method, url)
-        .set("Accept", "application/json")
-        .set("Accept-Encoding", "identity")
-        .set("X-Arks-Hub-Client", "native-https");
+    let agent = hub_https_policy()
+        .agent_config_builder(arks_net::url_host(url))?
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_per_read(Some(Duration::from_secs(30)))
+        .timeout_per_write(Some(Duration::from_secs(30)))
+        .max_redirects(4)
+        .user_agent(concat!("arks-hub/", env!("CARGO_PKG_VERSION")))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let mut req_builder = ureq::http::Request::builder()
+        .method(method)
+        .uri(url)
+        .header("Accept", "application/json")
+        .header("Accept-Encoding", "identity")
+        .header("X-Arks-Hub-Client", "native-https");
     if let Some(t) = token {
-        req = req.set("Authorization", &format!("Bearer {t}"));
+        req_builder = req_builder.header("Authorization", &format!("Bearer {t}"));
     }
     let resp = if let Some(b) = body {
         if b.len() > 1024 * 1024 {
             return Err(format!("HTTPS request body {} exceeds 1MiB cap", b.len()));
         }
-        req.set("Content-Type", "application/json")
-            .send_string(b)
-            .map_err(|e| format_https_err("request", e))?
+        let req = req_builder
+            .header("Content-Type", "application/json")
+            .body(b)
+            .map_err(|e| format!("HTTPS request build error: {e}"))?;
+        agent
+            .run(req)
+            .map_err(|e| format!("HTTPS request transport error: {e}"))?
     } else {
-        req.call().map_err(|e| format_https_err("request", e))?
+        let req = req_builder
+            .body(())
+            .map_err(|e| format!("HTTPS request build error: {e}"))?;
+        agent
+            .run(req)
+            .map_err(|e| format!("HTTPS request transport error: {e}"))?
     };
-    let status = resp.status();
-    let text = resp
-        .into_string()
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        return Err(format!("HTTPS request HTTP {status} for {url}"));
+    }
+    let mut bytes = Vec::new();
+    resp.into_body()
+        .into_reader()
+        .take((4 * 1024 * 1024) + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("HTTPS body read failed: {e}"))?;
-    if text.len() > 4 * 1024 * 1024 {
+    if bytes.len() > 4 * 1024 * 1024 {
         return Err(format!(
             "HTTPS response body {} exceeds 4MiB cap",
-            text.len()
+            bytes.len()
         ));
     }
-    if (500..600).contains(&status) {
-        eprintln!("note: upstream HTTPS returned HTTP {status} (5xx responses are not retried)");
-    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     Ok((status, text))
-}
-
-fn format_https_err(kind: &str, err: ureq::Error) -> String {
-    match &err {
-        ureq::Error::Status(code, resp) => {
-            let url = resp.get_url().to_string();
-            format!("HTTPS {kind} HTTP {code} for {url}")
-        }
-        ureq::Error::Transport(t) => {
-            format!("HTTPS {kind} transport error: {t}")
-        }
-    }
 }
 
 fn parse_http_url(url: &str) -> Result<(String, u16, String), String> {
@@ -361,12 +365,8 @@ fn parse_http_url(url: &str) -> Result<(String, u16, String), String> {
         .split_once('/')
         .map(|(h, p)| (h, format!("/{p}")))
         .unwrap_or((rest, "/".into()));
-    if let Some((h, p)) = hostport.rsplit_once(':') {
-        let port: u16 = p.parse().map_err(|_| "bad port".to_string())?;
-        Ok((h.to_string(), port, path))
-    } else {
-        Ok((hostport.to_string(), 80, path))
-    }
+    let (host, port) = arks_net::ipv6::parse_authority_host_port(hostport)?;
+    Ok((host, port.unwrap_or(80), path))
 }
 
 /// Full HTTP response with lowercase header lookup for rate-limit handling.
@@ -398,48 +398,56 @@ pub fn http_exchange_full(
     let base = base.trim_end_matches('/');
     let url = format!("{base}{path}");
     if url.starts_with("https://") {
-        let mut agent_builder = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(30))
-            .timeout_write(Duration::from_secs(30))
-            .redirects(4)
-            .user_agent(concat!("arks-hub/", env!("CARGO_PKG_VERSION")));
-        agent_builder = hub_https_policy().apply(agent_builder, arks_net::url_host(&url))?;
-        let agent = agent_builder.build();
-        let mut req = agent
-            .request(method, &url)
-            .set("Accept", "application/vnd.github+json")
-            .set("Accept-Encoding", "identity");
+        let agent = hub_https_policy()
+            .agent_config_builder(arks_net::url_host(&url))?
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_per_read(Some(Duration::from_secs(30)))
+            .timeout_per_write(Some(Duration::from_secs(30)))
+            .max_redirects(4)
+            .user_agent(concat!("arks-hub/", env!("CARGO_PKG_VERSION")))
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+        let mut req_builder = ureq::http::Request::builder()
+            .method(method)
+            .uri(&url)
+            .header("Accept", "application/vnd.github+json")
+            .header("Accept-Encoding", "identity");
         if let Some(t) = token {
-            req = req.set("Authorization", &format!("Bearer {t}"));
+            req_builder = req_builder.header("Authorization", &format!("Bearer {t}"));
         }
         for (k, v) in extra_headers {
-            req = req.set(k, v);
+            req_builder = req_builder.header(*k, *v);
         }
-        let result = if let Some(b) = body {
+        let mut resp = if let Some(b) = body {
             if b.len() > 1024 * 1024 {
                 return Err(format!("HTTPS request body {} exceeds 1MiB cap", b.len()));
             }
-            req.set("Content-Type", "application/json").send_string(b)
+            let req = req_builder
+                .header("Content-Type", "application/json")
+                .body(b)
+                .map_err(|e| format!("HTTPS request build error: {e}"))?;
+            agent
+                .run(req)
+                .map_err(|e| format!("HTTPS transport error: {e}"))?
         } else {
-            req.call()
+            let req = req_builder
+                .body(())
+                .map_err(|e| format!("HTTPS request build error: {e}"))?;
+            agent
+                .run(req)
+                .map_err(|e| format!("HTTPS transport error: {e}"))?
         };
-        let resp = match result {
-            Ok(r) => r,
-            Err(ureq::Error::Status(_, r)) => r,
-            Err(ureq::Error::Transport(t)) => {
-                return Err(format!("HTTPS transport error: {t}"));
-            }
-        };
-        let status = resp.status();
+        let status = resp.status().as_u16();
         let mut headers = Vec::new();
-        for name in resp.headers_names() {
-            if let Some(val) = resp.header(&name) {
-                headers.push((name, val.to_string()));
+        for (name, val) in resp.headers() {
+            if let Ok(s) = val.to_str() {
+                headers.push((name.as_str().to_string(), s.to_string()));
             }
         }
         let text = resp
-            .into_string()
+            .body_mut()
+            .read_to_string()
             .map_err(|e| format!("HTTPS body read failed: {e}"))?;
         return Ok(HttpResponse {
             status,
@@ -449,11 +457,12 @@ pub fn http_exchange_full(
     }
 
     let (host, port, req_path) = parse_http_url(&url)?;
+    let host_port = arks_net::ipv6::format_host_port(&host, port);
     let mut stream = TcpStream::connect((host.as_str(), port))
-        .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+        .map_err(|e| format!("connect {host_port}: {e}"))?;
     let body_bytes = body.map(str::as_bytes).unwrap_or(&[]);
     let mut req = format!(
-        "{method} {req_path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: application/vnd.github+json\r\nConnection: close\r\n"
+        "{method} {req_path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/vnd.github+json\r\nConnection: close\r\n"
     );
     if let Some(t) = token {
         req.push_str(&format!("Authorization: Bearer {t}\r\n"));

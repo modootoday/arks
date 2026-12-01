@@ -205,6 +205,120 @@ pub(crate) fn encode_pack_streaming(
     Ok(streamed.writer)
 }
 
+/// Encode `objects` into a packfile with sliding-window `OBJ_OFS_DELTA` compression.
+///
+/// Deduplicates objects by OID, sorts by `(ObjectKind, payload.len() desc)` so larger
+/// bases precede smaller targets of the same type, and tries up to `WINDOW = 10` recent
+/// bases (max chain depth `50`). Falls back to a full object entry unless a delta saves
+/// at least half of the target's raw payload bytes.
+pub(crate) fn encode_pack_with_deltas(
+    format: ObjectFormat,
+    objects: &[arks_object::RawObject],
+) -> Result<Vec<u8>, ServerError> {
+    const WINDOW: usize = 10;
+    const MAX_DEPTH: usize = 50;
+    const MIN_DELTA_LEN: usize = 32;
+
+    if objects.is_empty() {
+        let writer = arks_pack::PackWriter::new(format, 0, None);
+        return Ok(writer.finish().pack);
+    }
+
+    let mut seen = std::collections::HashSet::with_capacity(objects.len());
+    let mut items: Vec<(Oid, usize)> = Vec::with_capacity(objects.len());
+    for (idx, obj) in objects.iter().enumerate() {
+        let oid = obj
+            .oid(format)
+            .map_err(|e| ServerError::Protocol(format!("object oid: {e}")))?;
+        if seen.insert(oid) {
+            items.push((oid, idx));
+        }
+    }
+
+    let kind_rank = |k: arks_object::ObjectKind| -> u8 {
+        match k {
+            arks_object::ObjectKind::Commit => 0,
+            arks_object::ObjectKind::Tree => 1,
+            arks_object::ObjectKind::Blob => 2,
+            arks_object::ObjectKind::Tag => 3,
+        }
+    };
+    items.sort_by(|a, b| {
+        let oa = &objects[a.1];
+        let ob = &objects[b.1];
+        kind_rank(oa.kind)
+            .cmp(&kind_rank(ob.kind))
+            .then_with(|| ob.payload.len().cmp(&oa.payload.len()))
+            .then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))
+    });
+
+    let byte_hint: usize = items
+        .iter()
+        .map(|&(_, idx)| (objects[idx].payload.len() / 2).saturating_add(16))
+        .fold(64usize, usize::saturating_add);
+    let count = u32::try_from(items.len())
+        .map_err(|_| ServerError::Protocol("pack object count exceeds u32".into()))?;
+    let mut writer = arks_pack::PackWriter::with_capacity(format, count, None, byte_hint);
+
+    struct WindowBase<'a> {
+        oid: Oid,
+        depth: usize,
+        index: arks_pack::DeltaIndex<'a>,
+    }
+
+    let mut cur_kind: Option<arks_object::ObjectKind> = None;
+    let mut window: std::collections::VecDeque<WindowBase<'_>> =
+        std::collections::VecDeque::with_capacity(WINDOW);
+
+    for (oid, idx) in items {
+        let obj = &objects[idx];
+        if cur_kind != Some(obj.kind) {
+            cur_kind = Some(obj.kind);
+            window.clear();
+        }
+        let mut chosen_depth = 0usize;
+        let mut best: Option<(Oid, usize, Vec<u8>)> = None;
+        if obj.payload.len() >= MIN_DELTA_LEN {
+            let mut best_limit = obj.payload.len() / 2;
+            for base in &window {
+                if base.depth >= MAX_DEPTH {
+                    continue;
+                }
+                if let Some(delta) = base.index.create_delta(&obj.payload, best_limit) {
+                    if delta.len() < best_limit {
+                        best_limit = delta.len();
+                        best = Some((base.oid, base.depth + 1, delta));
+                    }
+                }
+            }
+        }
+        if let Some((base_oid, depth, delta)) = best {
+            writer
+                .add_ofs_delta(oid, &base_oid, &delta)
+                .map_err(|e| ServerError::Protocol(format!("pack delta encode: {e}")))?;
+            chosen_depth = depth;
+        } else {
+            writer
+                .add_full(oid, obj.kind, &obj.payload)
+                .map_err(|e| ServerError::Protocol(format!("pack full encode: {e}")))?;
+        }
+        if chosen_depth < MAX_DEPTH && obj.payload.len() >= MIN_DELTA_LEN {
+            if let Some(index) = arks_pack::DeltaIndex::build(&obj.payload) {
+                if window.len() == WINDOW {
+                    window.pop_front();
+                }
+                window.push_back(WindowBase {
+                    oid,
+                    depth: chosen_depth,
+                    index,
+                });
+            }
+        }
+    }
+
+    Ok(writer.finish().pack)
+}
+
 /// When every `want` is present in a single on-disk pack+idx, return that pack's
 /// bytes. Extra objects in the pack are fine (client did not request thin-pack).
 fn try_reuse_on_disk_pack(
@@ -849,5 +963,36 @@ mod tests {
         }
         let fb_decoded = arks_pack::DecodedPack::decode(&fb_pack, ObjectFormat::Sha1).unwrap();
         assert_eq!(fb_decoded.objects.len(), 6);
+    }
+
+    #[test]
+    fn encode_pack_with_deltas_shrinks_similar_blobs_and_decodes_losslessly() {
+        let mut base = Vec::with_capacity(8192);
+        for i in 0..512u32 {
+            base.extend_from_slice(&format!("line-{i:04}: arks delta pack payload\n").into_bytes());
+        }
+        let mut modified = base.clone();
+        modified.extend_from_slice(b"tail-extra-bytes-delta-target\n");
+        let objs = vec![
+            arks_object::RawObject::new(arks_object::ObjectKind::Blob, base.clone()),
+            arks_object::RawObject::new(arks_object::ObjectKind::Blob, modified.clone()),
+        ];
+        let raw_pack = encode_pack_streaming(ObjectFormat::Sha1, &objs).unwrap();
+        let delta_pack = encode_pack_with_deltas(ObjectFormat::Sha1, &objs).unwrap();
+        assert!(
+            delta_pack.len() < raw_pack.len(),
+            "expected delta pack ({}) < undeltified pack ({})",
+            delta_pack.len(),
+            raw_pack.len()
+        );
+        let decoded = arks_pack::DecodedPack::decode(&delta_pack, ObjectFormat::Sha1).unwrap();
+        assert_eq!(decoded.objects.len(), 2);
+        let payloads: Vec<Vec<u8>> = decoded
+            .objects
+            .into_iter()
+            .map(|o| o.object.payload)
+            .collect();
+        assert!(payloads.contains(&base));
+        assert!(payloads.contains(&modified));
     }
 }

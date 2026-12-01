@@ -42,13 +42,27 @@ pub struct SshSession {
 impl SshSession {
     /// Connect and start `git-upload-pack` / `git-receive-pack` on the peer.
     pub fn connect(url: &SshRemoteUrl, service: SshService) -> Result<Self, RemoteError> {
+        Self::connect_with_protocol(url, service, false)
+    }
+
+    /// Connect and advertise Git Wire Protocol v2 via `GIT_PROTOCOL=version=2`
+    /// and `-o SendEnv=GIT_PROTOCOL`.
+    pub fn connect_v2(url: &SshRemoteUrl, service: SshService) -> Result<Self, RemoteError> {
+        Self::connect_with_protocol(url, service, true)
+    }
+
+    fn connect_with_protocol(
+        url: &SshRemoteUrl,
+        service: SshService,
+        protocol_v2: bool,
+    ) -> Result<Self, RemoteError> {
         let (host, port, identity) = resolve_effective_ssh_target_from_env(url);
         let remote_cmd = format!(
             "{} {}",
             service.remote_program(),
             shell_single_quote(&url.path)
         );
-        let mut child = spawn_ssh(port, &host, identity.as_deref(), &remote_cmd)?;
+        let mut child = spawn_ssh(port, &host, identity.as_deref(), &remote_cmd, protocol_v2)?;
         let stdin = child
             .stdin
             .take()
@@ -62,6 +76,11 @@ impl SshSession {
             stdin: Some(stdin),
             stdout,
         })
+    }
+
+    /// Read the raw initial advertisement (v1 refs or v2 capability lines) through flush-pkt.
+    pub fn read_advertisement_raw(&mut self) -> Result<Vec<u8>, RemoteError> {
+        read_until_flush(&mut self.stdout)
     }
 
     /// Read the v1 pack-protocol ref advertisement (through flush-pkt).
@@ -98,7 +117,7 @@ impl SshSession {
         Ok(buf)
     }
 
-    /// Read pkt-lines until a flush-pkt (report-status).
+    /// Read pkt-lines until a flush-pkt (report-status / v2 command response).
     pub fn read_until_flush(&mut self) -> Result<Vec<u8>, RemoteError> {
         read_until_flush(&mut self.stdout)
     }
@@ -159,6 +178,7 @@ fn spawn_ssh(
     host: &str,
     identity_file: Option<&std::path::Path>,
     remote_cmd: &str,
+    protocol_v2: bool,
 ) -> Result<Child, RemoteError> {
     // Prefer GIT_SSH_COMMAND (Git-compatible), then ARKS_SSH_COMMAND, else `ssh`.
     // Port from `ssh://host:port/...` is passed as `-p` in `"$@"` even under
@@ -178,6 +198,9 @@ fn spawn_ssh(
     } else {
         let mut c = Command::new("ssh");
         c.arg("-o").arg("BatchMode=yes");
+        if protocol_v2 {
+            c.arg("-o").arg("SendEnv=GIT_PROTOCOL");
+        }
         if let Some(id) = identity_file {
             c.arg("-i").arg(id).arg("-o").arg("IdentitiesOnly=yes");
         }
@@ -187,6 +210,9 @@ fn spawn_ssh(
         c.arg(host).arg(remote_cmd);
         c
     };
+    if protocol_v2 {
+        cmd.env("GIT_PROTOCOL", "version=2");
+    }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -216,8 +242,11 @@ fn read_until_flush(reader: &mut impl Read) -> Result<Vec<u8>, RemoteError> {
             .map_err(|e| RemoteError::Protocol(format!("ssh pkt-len: {e}")))?;
         out.extend_from_slice(&len_bytes);
         let len = parse_hex4(&len_bytes)?;
-        if len == 0 {
+        if len == 0 || len == 2 {
             break;
+        }
+        if len == 1 {
+            continue;
         }
         if len < 4 {
             return Err(RemoteError::Protocol(format!(

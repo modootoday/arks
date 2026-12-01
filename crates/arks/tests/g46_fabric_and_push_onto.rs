@@ -486,27 +486,31 @@ fn g46_commit_fabric_crash_recovery_protocol_v2_and_stacked_pr_live_sl() {
     );
 
     // Verify `GET /stacks` renders strict-CSP HTML cleanly.
-    let stacks_resp = ureq::get(&format!("{remote_url}/stacks"))
+    let mut stacks_resp = ureq::get(&format!("{remote_url}/stacks"))
         .call()
         .expect("GET /stacks");
-    assert_eq!(stacks_resp.status(), 200);
+    assert_eq!(stacks_resp.status().as_u16(), 200);
     assert_eq!(
-        stacks_resp.header("Content-Security-Policy"),
+        stacks_resp
+            .headers()
+            .get("Content-Security-Policy")
+            .and_then(|v| v.to_str().ok()),
         Some(arks_server::web::core::headers::WEB_UI_CSP)
     );
-    let stacks_html = stacks_resp.into_string().expect("html");
+    let stacks_html = stacks_resp.body_mut().read_to_string().expect("html");
     assert!(stacks_html.contains("Kinetic Stacked Pull Requests"));
     assert!(stacks_html.contains("Land Bottom"));
 
     // Land bottom PR via API and verify PR #2 automatically retargets to `main`!
-    let land_resp = ureq::post(&format!(
+    let mut land_resp = ureq::post(&format!(
         "{remote_url}/api/v1/kinetic/stacks/{stack_id}/land-bottom"
     ))
-    .send_string("{}")
+    .send("{}")
     .expect("land-bottom");
-    assert_eq!(land_resp.status(), 200);
+    assert_eq!(land_resp.status().as_u16(), 200);
     let land_json: serde_json::Value =
-        serde_json::from_str(&land_resp.into_string().expect("land str")).expect("land json");
+        serde_json::from_str(&land_resp.body_mut().read_to_string().expect("land str"))
+            .expect("land json");
     assert_eq!(land_json["ok"], true);
     assert_eq!(land_json["landed_pr"], 1);
     assert_eq!(land_json["retargeted_pr"], 2);

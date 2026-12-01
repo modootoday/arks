@@ -9,51 +9,40 @@
 //! Cite: [[sot:root/arks-agent-llm-providers]] 3c, [[sot:root/cloud-agent-dropin]] §T.
 
 use std::io::Read;
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Hint appended to TLS failures so the operator knows which anchors apply.
 pub(crate) const TLS_HINT: &str = "certificate not trusted by the built-in roots or GIT_SSL_CAINFO / http.sslCAInfo / SSL_CERT_FILE";
 
 fn agent_for(url: &str, read_timeout: Duration) -> Result<ureq::Agent, String> {
-    let base = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(read_timeout)
-        .timeout_write(Duration::from_secs(30))
-        .user_agent("arks-agent/0.0.0");
     arks_net::HttpsPolicy::from_environment()
-        .apply(base, arks_net::url_host(url))
-        .map(ureq::AgentBuilder::build)
+        .agent_config_builder(arks_net::url_host(url))
+        .map(|b| {
+            b.max_redirects(0)
+                .timeout_connect(Some(Duration::from_secs(15)))
+                .timeout_per_read(Some(read_timeout))
+                .timeout_per_write(Some(Duration::from_secs(30)))
+                .user_agent("arks-agent/0.0.0")
+                .http_status_as_error(false)
+                .build()
+                .new_agent()
+        })
         .map_err(|e| format!("https policy: {e}"))
 }
 
-fn request(
+fn settle(
     url: &str,
-    method: &str,
-    accept: &str,
-    api_key: Option<&str>,
-    read_timeout: Duration,
-) -> Result<ureq::Request, String> {
-    let agent = agent_for(url, read_timeout)?;
-    let mut req = agent
-        .request(method, url)
-        .set("Accept", accept)
-        .set("Accept-Encoding", "identity");
-    if let Some(key) = api_key {
-        req = req.set("Authorization", &format!("Bearer {key}"));
-    }
-    Ok(req)
-}
-
-/// Turn a ureq result into a response for any HTTP status, or a transport error.
-fn settle(result: Result<ureq::Response, ureq::Error>) -> Result<ureq::Response, String> {
+    result: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
     match result {
         Ok(resp) => Ok(resp),
-        Err(ureq::Error::Status(_, resp)) => Ok(resp),
-        Err(ureq::Error::Transport(t)) => {
-            // ureq's transport error text already names the URL.
-            let msg = format!("https: {t}");
-            if is_tls_message(&msg) {
+        Err(err) => {
+            let err_text = err.to_string();
+            let msg = format!("https: {url}: {err_text}");
+            let is_tls =
+                matches!(err, ureq::Error::Rustls(_) | ureq::Error::Tls(_)) || is_tls_message(&msg);
+            if is_tls {
                 Err(format!("{msg} (TLS: {TLS_HINT})"))
             } else {
                 Err(msg)
@@ -62,12 +51,28 @@ fn settle(result: Result<ureq::Response, ureq::Error>) -> Result<ureq::Response,
     }
 }
 
-fn read_body(resp: ureq::Response, max_chars: usize) -> Result<(u16, String), String> {
-    let status = resp.status();
+fn read_body(
+    mut resp: ureq::http::Response<ureq::Body>,
+    max_chars: usize,
+) -> Result<(u16, String), String> {
+    let status = resp.status().as_u16();
     let text = resp
-        .into_string()
+        .body_mut()
+        .read_to_string()
         .map_err(|e| format!("https body read: {e}"))?;
     Ok((status, text.chars().take(max_chars).collect()))
+}
+
+struct SyncBodyReader(Mutex<ureq::BodyReader<'static>>);
+
+impl Read for SyncBodyReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut guard = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("body reader mutex poisoned"))?;
+        guard.read(buf)
+    }
 }
 
 /// `GET url` with `Accept: application/json`.
@@ -76,14 +81,15 @@ pub(crate) fn get_json(
     api_key: Option<&str>,
     max_chars: usize,
 ) -> Result<(u16, String), String> {
-    let req = request(
-        url,
-        "GET",
-        "application/json",
-        api_key,
-        Duration::from_secs(15),
-    )?;
-    read_body(settle(req.call())?, max_chars)
+    let agent = agent_for(url, Duration::from_secs(15))?;
+    let mut req = agent
+        .get(url)
+        .header("Accept", "application/json")
+        .header("Accept-Encoding", "identity");
+    if let Some(key) = api_key {
+        req = req.header("Authorization", &format!("Bearer {key}"));
+    }
+    read_body(settle(url, req.call())?, max_chars)
 }
 
 /// `POST url` with a JSON body; returns status and (capped) body text.
@@ -93,15 +99,16 @@ pub(crate) fn post_json(
     api_key: Option<&str>,
     max_chars: usize,
 ) -> Result<(u16, String), String> {
-    let req = request(
-        url,
-        "POST",
-        "application/json",
-        api_key,
-        Duration::from_secs(60),
-    )?
-    .set("Content-Type", "application/json");
-    read_body(settle(req.send_string(body))?, max_chars)
+    let agent = agent_for(url, Duration::from_secs(60))?;
+    let mut req = agent
+        .post(url)
+        .header("Accept", "application/json")
+        .header("Accept-Encoding", "identity")
+        .header("Content-Type", "application/json");
+    if let Some(key) = api_key {
+        req = req.header("Authorization", &format!("Bearer {key}"));
+    }
+    read_body(settle(url, req.send(body))?, max_chars)
 }
 
 /// `POST url` asking for `text/event-stream`; returns status and a body reader.
@@ -110,16 +117,21 @@ pub(crate) fn post_stream(
     body: &str,
     api_key: Option<&str>,
 ) -> Result<(u16, Box<dyn Read + Send + Sync>), String> {
-    let req = request(
-        url,
-        "POST",
-        "text/event-stream",
-        api_key,
-        Duration::from_secs(60),
-    )?
-    .set("Content-Type", "application/json");
-    let resp = settle(req.send_string(body))?;
-    Ok((resp.status(), resp.into_reader()))
+    let agent = agent_for(url, Duration::from_secs(60))?;
+    let mut req = agent
+        .post(url)
+        .header("Accept", "text/event-stream")
+        .header("Accept-Encoding", "identity")
+        .header("Content-Type", "application/json");
+    if let Some(key) = api_key {
+        req = req.header("Authorization", &format!("Bearer {key}"));
+    }
+    let resp = settle(url, req.send(body))?;
+    let status = resp.status().as_u16();
+    Ok((
+        status,
+        Box::new(SyncBodyReader(Mutex::new(resp.into_body().into_reader()))),
+    ))
 }
 
 /// Host and port the reachability probe should dial for `https_url`: the proxy

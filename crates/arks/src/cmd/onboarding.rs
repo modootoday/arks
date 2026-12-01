@@ -655,14 +655,16 @@ pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
     if let Some(ref url) = self_host {
         let trimmed = url.trim_end_matches('/');
         let probe = format!("{trimmed}/healthz");
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(std::time::Duration::from_secs(2))
-            .timeout(std::time::Duration::from_secs(2))
-            .build();
+        let agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(std::time::Duration::from_secs(2)))
+            .timeout_global(Some(std::time::Duration::from_secs(2)))
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
         match agent.get(&probe).call() {
             Ok(resp) => println!(
                 "  self-host:       reachable ({probe} -> HTTP {})",
-                resp.status()
+                resp.status().as_u16()
             ),
             Err(e) => println!("  self-host:       unreachable ({probe}: {e})"),
         }

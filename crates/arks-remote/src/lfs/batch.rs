@@ -66,28 +66,21 @@ pub struct BatchResponse {
 }
 
 fn build_agent(endpoint: &str, policy: &HttpsPolicy) -> Result<ureq::Agent, LfsError> {
-    let host = extract_host(endpoint);
+    let host = arks_net::url_host(endpoint);
     let builder = policy
-        .apply(ureq::AgentBuilder::new(), &host)
-        .map_err(LfsError::Http)?;
-    Ok(builder.build())
-}
-
-fn extract_host(url: &str) -> String {
-    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
-    let authority = rest.split('/').next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    host_port.split(':').next().unwrap_or("").to_string()
+        .agent_config_builder(host)
+        .map_err(LfsError::Http)?
+        .http_status_as_error(false);
+    Ok(builder.build().new_agent())
 }
 
 fn map_ureq_response(
-    res: Result<ureq::Response, ureq::Error>,
+    res: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     label: &str,
-) -> Result<(u16, ureq::Response), LfsError> {
+) -> Result<(u16, ureq::http::Response<ureq::Body>), LfsError> {
     match res {
-        Ok(r) => Ok((r.status(), r)),
-        Err(ureq::Error::Status(code, r)) => Ok((code, r)),
-        Err(ureq::Error::Transport(t)) => Err(LfsError::Http(format!("{label}: {t}"))),
+        Ok(r) => Ok((r.status().as_u16(), r)),
+        Err(e) => Err(LfsError::Http(format!("{label}: {e}"))),
     }
 }
 
@@ -115,17 +108,18 @@ pub fn batch_request(
 
     let mut req = agent
         .post(&url)
-        .set("Accept", LFS_MEDIA_TYPE)
-        .set("Content-Type", LFS_MEDIA_TYPE);
+        .header("Accept", LFS_MEDIA_TYPE)
+        .header("Content-Type", LFS_MEDIA_TYPE);
     if let Some(auth) = auth_header {
-        req = req.set("Authorization", auth);
+        req = req.header("Authorization", auth);
     }
-    let (status, resp) = map_ureq_response(
-        req.send_bytes(payload.as_bytes()),
+    let (status, mut resp) = map_ureq_response(
+        req.send(payload.as_bytes()),
         &format!("LFS batch POST {url}"),
     )?;
     let body = resp
-        .into_string()
+        .body_mut()
+        .read_to_string()
         .map_err(|e| LfsError::Http(format!("LFS batch read body: {e}")))?;
     if !(200..300).contains(&status) {
         return Err(LfsError::Http(format!(
@@ -232,21 +226,21 @@ pub fn upload_objects(
             let bytes = store.read_verified(&obj.oid, Some(obj.size))?;
             let mut req = agent
                 .put(&act.href)
-                .set("Content-Type", "application/octet-stream");
+                .header("Content-Type", "application/octet-stream");
             let mut has_auth = false;
             for (k, v) in &act.headers {
                 if k.eq_ignore_ascii_case("authorization") {
                     has_auth = true;
                 }
-                req = req.set(k.as_str(), v.as_str());
+                req = req.header(k.as_str(), v.as_str());
             }
             if !has_auth {
                 if let Some(auth) = auth_header {
-                    req = req.set("Authorization", auth);
+                    req = req.header("Authorization", auth);
                 }
             }
             let (status, _) =
-                map_ureq_response(req.send_bytes(&bytes), &format!("LFS PUT {}", act.href))?;
+                map_ureq_response(req.send(&bytes), &format!("LFS PUT {}", act.href))?;
             if !(200..300).contains(&status) {
                 return Err(LfsError::Http(format!(
                     "LFS PUT {} failed with HTTP {status}",
@@ -259,13 +253,13 @@ pub fn upload_objects(
             let body = json!({ "oid": obj.oid, "size": obj.size }).to_string();
             let mut req = agent
                 .post(&ver.href)
-                .set("Content-Type", LFS_MEDIA_TYPE)
-                .set("Accept", LFS_MEDIA_TYPE);
+                .header("Content-Type", LFS_MEDIA_TYPE)
+                .header("Accept", LFS_MEDIA_TYPE);
             for (k, v) in &ver.headers {
-                req = req.set(k.as_str(), v.as_str());
+                req = req.header(k.as_str(), v.as_str());
             }
             let (status, _) = map_ureq_response(
-                req.send_bytes(body.as_bytes()),
+                req.send(body.as_bytes()),
                 &format!("LFS verify {}", ver.href),
             )?;
             if !(200..300).contains(&status) {
@@ -322,11 +316,11 @@ pub fn download_objects(
             if k.eq_ignore_ascii_case("authorization") {
                 has_auth = true;
             }
-            req = req.set(k.as_str(), v.as_str());
+            req = req.header(k.as_str(), v.as_str());
         }
         if !has_auth {
             if let Some(auth) = auth_header {
-                req = req.set("Authorization", auth);
+                req = req.header("Authorization", auth);
             }
         }
         let (status, resp) = map_ureq_response(req.call(), &format!("LFS GET {}", act.href))?;
@@ -337,7 +331,8 @@ pub fn download_objects(
             )));
         }
         let mut bytes = Vec::new();
-        resp.into_reader()
+        resp.into_body()
+            .into_reader()
             .read_to_end(&mut bytes)
             .map_err(|e| LfsError::Http(format!("LFS GET read body: {e}")))?;
         store.store_verified_reader(&obj.oid, Some(obj.size), Cursor::new(bytes))?;

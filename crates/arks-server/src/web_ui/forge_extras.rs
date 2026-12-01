@@ -1073,28 +1073,8 @@ fn parse_http_host_and_port(url: &str) -> Option<(String, u16)> {
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or(authority).trim();
-    if host_port.is_empty() {
-        return None;
-    }
-    if let Some(bracketed) = host_port.strip_prefix('[') {
-        let (host, tail) = bracketed.split_once(']')?;
-        let port = match tail.strip_prefix(':') {
-            Some(p) => p.parse::<u16>().ok()?,
-            None if tail.is_empty() => default_port,
-            None => return None,
-        };
-        if host.is_empty() {
-            return None;
-        }
-        return Some((host.to_ascii_lowercase(), port));
-    }
-    match host_port.rsplit_once(':') {
-        Some((h, p)) if !h.is_empty() => {
-            let port = p.parse::<u16>().ok()?;
-            Some((h.to_ascii_lowercase(), port))
-        }
-        _ => Some((host_port.to_ascii_lowercase(), default_port)),
-    }
+    let (host, port_opt) = arks_net::ipv6::parse_authority_host_port(host_port).ok()?;
+    Some((host.to_ascii_lowercase(), port_opt.unwrap_or(default_port)))
 }
 
 /// Returns `true` when `url` targets a forbidden scheme or private/metadata IP range (SSRF guard).
@@ -1103,6 +1083,7 @@ pub fn is_ssrf_blocked_url_strict(url: &str, allow_loopback: bool) -> bool {
         return true;
     };
     if host.is_empty()
+        || host.contains('%')
         || host == "metadata.google.internal"
         || host == "metadata"
         || host.ends_with(".internal")
@@ -1119,36 +1100,7 @@ pub fn is_ssrf_blocked_url_strict(url: &str, allow_loopback: bool) -> bool {
 }
 
 fn is_forbidden_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            if v4.is_loopback() {
-                return !allow_loopback;
-            }
-            v4.octets()[0] == 0
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
-        }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_forbidden_ip(std::net::IpAddr::V4(v4), allow_loopback);
-            }
-            if v6.is_loopback() {
-                return !allow_loopback;
-            }
-            if v6.is_unspecified() {
-                return true;
-            }
-            if let Some(v4) = v6.to_ipv4() {
-                return is_forbidden_ip(std::net::IpAddr::V4(v4), allow_loopback);
-            }
-            let seg0 = v6.segments()[0];
-            v6.is_multicast() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
-        }
-    }
+    arks_net::ipv6::is_forbidden_ssrf_ip(ip, false, allow_loopback)
 }
 
 /// Default SSRF check (fail-closed for loopback & private ranges unless explicitly allowed via
@@ -1265,46 +1217,54 @@ struct SsrfGuardedResolver<F> {
     lookup: F,
 }
 
-impl<F> ureq::Resolver for SsrfGuardedResolver<F>
-where
-    F: Fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>> + Send + Sync,
-{
-    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
-        let addrs = (self.lookup)(netloc)?;
-        if addrs.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AddrNotAvailable,
-                "webhook target resolved to no addresses",
-            ));
-        }
-        if !self.allow_private
-            && addrs
-                .iter()
-                .any(|addr| is_forbidden_ip(addr.ip(), self.allow_loopback))
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "webhook target blocked by SSRF guard",
-            ));
-        }
-        Ok(addrs)
+impl<F> std::fmt::Debug for SsrfGuardedResolver<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SsrfGuardedResolver")
+            .field("allow_private", &self.allow_private)
+            .field("allow_loopback", &self.allow_loopback)
+            .finish()
     }
 }
 
-fn is_ssrf_permission_denied(transport: &ureq::Transport) -> bool {
-    if transport.kind() != ureq::ErrorKind::Dns {
-        return false;
-    }
-    let mut cur = std::error::Error::source(transport);
-    while let Some(err) = cur {
-        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
-            if io_err.kind() == std::io::ErrorKind::PermissionDenied {
-                return true;
-            }
+impl<F> ureq::unversioned::resolver::Resolver for SsrfGuardedResolver<F>
+where
+    F: Fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>> + Send + Sync + 'static,
+{
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        _config: &ureq::config::Config,
+        _timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let Some(scheme) = uri.scheme() else {
+            return Err(ureq::Error::HostNotFound);
+        };
+        let Some(authority) = uri.authority() else {
+            return Err(ureq::Error::HostNotFound);
+        };
+        let Some(netloc) =
+            ureq::unversioned::resolver::DefaultResolver::host_and_port(scheme, authority)
+        else {
+            return Err(ureq::Error::HostNotFound);
+        };
+        let addrs = (self.lookup)(&netloc).map_err(ureq::Error::Io)?;
+        if addrs.is_empty() {
+            return Err(ureq::Error::HostNotFound);
         }
-        cur = std::error::Error::source(err);
+        if addrs.iter().any(|addr| {
+            arks_net::ipv6::is_forbidden_ssrf_ip(addr.ip(), self.allow_private, self.allow_loopback)
+        }) {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "webhook target blocked by SSRF guard",
+            )));
+        }
+        let mut resolved = self.empty();
+        for addr in addrs.into_iter().take(16) {
+            resolved.push(addr);
+        }
+        Ok(resolved)
     }
-    false
 }
 
 fn deliver_webhook_ureq_with_policy(
@@ -1344,14 +1304,19 @@ fn deliver_webhook_ureq_with_resolver(
     event: &str,
     sig: &str,
     body: &str,
-    resolver: impl ureq::Resolver + 'static,
+    resolver: impl ureq::unversioned::resolver::Resolver + 'static,
 ) -> u16 {
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .resolver(resolver)
-        .timeout_connect(std::time::Duration::from_secs(3))
-        .timeout(std::time::Duration::from_secs(5))
+    let config = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_connect(Some(std::time::Duration::from_secs(3)))
+        .timeout_global(Some(std::time::Duration::from_secs(5)))
         .build();
+    let agent = ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        resolver,
+    );
     let ts = now_unix();
     let msg_id = format!("msg_{ts}_{}", body.len());
     let std_sig = standard_webhook_signature(sig, &msg_id, ts, body);
@@ -1363,29 +1328,31 @@ fn deliver_webhook_ureq_with_resolver(
         }
         match agent
             .post(url)
-            .set("Content-Type", "application/json")
-            .set("User-Agent", "arks-webhook/1.0")
-            .set("X-Arks-Event", event)
-            .set("X-Arks-Signature-256", sig)
-            .set("X-GitHub-Event", event)
-            .set("X-GitHub-Delivery", &msg_id)
-            .set("X-Hub-Signature-256", sig)
-            .set("webhook-id", &msg_id)
-            .set("webhook-timestamp", &ts.to_string())
-            .set("webhook-signature", &std_sig)
-            .send_string(body)
+            .header("Content-Type", "application/json")
+            .header("User-Agent", "arks-webhook/1.0")
+            .header("X-Arks-Event", event)
+            .header("X-Arks-Signature-256", sig)
+            .header("X-GitHub-Event", event)
+            .header("X-GitHub-Delivery", &msg_id)
+            .header("X-Hub-Signature-256", sig)
+            .header("webhook-id", &msg_id)
+            .header("webhook-timestamp", &ts.to_string())
+            .header("webhook-signature", &std_sig)
+            .send(body)
         {
-            Ok(resp) => return resp.status(),
-            Err(ureq::Error::Status(code, _)) => {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
                 last_status = code;
                 if code < 500 {
                     return code;
                 }
             }
-            Err(ureq::Error::Transport(transport)) => {
-                if is_ssrf_permission_denied(&transport) {
-                    return 403;
-                }
+            Err(ureq::Error::Io(ref io_err))
+                if io_err.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                return 403;
+            }
+            Err(_) => {
                 last_status = 0;
             }
         }
@@ -1439,6 +1406,30 @@ mod tests {
             "http://[::127.0.0.1]/hook",
             false
         ));
+        assert!(is_ssrf_blocked_url_strict(
+            "http://[fe80::1%eth0]/hook",
+            true
+        ));
+        assert!(is_ssrf_blocked_url_strict("http://[::1%lo]/hook", false));
+        assert!(is_ssrf_blocked_url_strict("http://[::1%lo]/hook", true));
+        assert!(is_ssrf_blocked_url_strict(
+            "http://[::ffff:169.254.169.254%25eth0]/latest",
+            true
+        ));
+        assert!(is_ssrf_blocked_url_strict(
+            "http://[64:ff9b:1::1]/hook",
+            true
+        ));
+        assert!(is_ssrf_blocked_url_strict(
+            "http://[2002:a9fe:a9fe::1]/latest",
+            true
+        ));
+        assert!(is_ssrf_blocked_url_strict(
+            "http://[::ffff:0:169.254.169.254]/latest",
+            true
+        ));
+        assert!(is_ssrf_blocked_url_strict("http://[2001::1]/hook", true));
+        assert!(is_ssrf_blocked_url_strict("http://198.18.0.1/hook", true));
         assert!(!is_ssrf_blocked_url_strict("http://[::1]:8080/hook", true));
         assert!(is_ssrf_blocked_url_strict("http://[::1]:8080/hook", false));
         assert!(is_ssrf_blocked_url_strict("file:///etc/passwd", true));
