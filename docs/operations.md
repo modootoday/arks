@@ -38,8 +38,8 @@ The repository includes ready-to-adapt operational templates under [`deploy/`](h
 | `deploy/docker-compose.yml` | Containerized `arks serve --root` stack with persistent volume |
 | `deploy/Caddyfile` | Automatic HTTPS reverse proxy with HSTS and `base_path` support |
 | `deploy/nginx.conf` | nginx reverse proxy with streaming Git/LFS body handling |
-| `deploy/systemd/arks-serve.service` | Hardened Linux systemd unit with graceful shutdown |
-| `deploy/backup-restore.sh` | Consistent repository and forge metadata backup/restore script |
+| `deploy/systemd/arks-serve.service` | Hardened Linux systemd unit |
+| `deploy/backup-restore.sh` | Offline repository and forge metadata backup/restore script (stop `arks serve` first for a consistent snapshot) |
 
 Prebuilt multi-arch server images (`linux/amd64`, `linux/arm64`, non-root `arks` user, build-provenance attested) publish directly to GHCR on `v*` releases:
 
@@ -73,9 +73,9 @@ kill -HUP "$(pidof arks)"
 
 On Windows (where `SIGHUP` is unavailable), `arks serve` monitors the config file modification time and rebinds automatically (verified in Windows CI).
 
-## Graceful shutdown, soak verification, and SBOM
+## Shutdown, soak verification, and SBOM
 
-- **Clean shutdown:** `arks serve` drains active connections cleanly on `SIGTERM` and `SIGINT`.
+- **Shutdown:** On `SIGTERM` or `SIGINT` the process exits without draining in-flight connections; connection draining is not implemented yet. Stop traffic at the reverse proxy before restarting.
 - **Traffic and memory caps:** The server enforces pre-spawn connection limits (`503` with `Retry-After: 1`), bounded HTTP/1.1 Keep-Alive (64 requests per connection, 5s idle timeout), body and gzip caps (`413`), and login rate limits (`429`).
 - **Lock-free read cache:** An `(mtime, len)`-validated `RwLock` cache serves shared `Arc<ForgeStore>` snapshots without deep copies. It uses `TCP_NODELAY` and single-buffer HTTP writes. Under a 5-minute mixed soak, it held **`0.0 kB` RSS growth** and `1.18ms` p95 latency ([Round 1 receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129060000-v1-5-0-perf-round1/receipt.json) · [stress receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129164822-v1-2-0-final-s1-s6-zero-findings/receipt.json)).
 - **Access controls:** Set `ARKS_DISABLE_REGISTRATION=1`, `ARKS_DEFAULT_REGISTER_ROLE`, and `ARKS_AUDIT_MAX_ENTRIES` to control signups and audit retention.
