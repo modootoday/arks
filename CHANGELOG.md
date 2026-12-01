@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **`v1.0` Dogfooding Routine Pack A (`verify/scripts/run-v1-dogfood-routine.py`, `scripts/arks-maint.sh`, `.agents/skills/v1-arks-dogfooding/SKILL.md`):**
+  - Added Pack A advanced Git porcelain, patch-exchange, and history suites (`R8`: `switch`, 3-way conflict markers, `merge --abort`/`--continue`, `rerere`, `format-patch`/`am`/`apply --3way`, `cherry-pick -x`/`--no-commit`, `restore`; `R9`: `bisect run`, `bundle create`/`verify`/`unbundle`, `archive`, `notes`, `mv` + `log --follow`/`--graph`, `diff --numstat`/`--word-diff`, `clean`) with `--pack core|pack-a|all` selection.
+
+### Fixed
+
+- **Shallow-Clone Bundle Creation (`crates/arks/src/cmd/bundle.rs`):**
+  - Stopped `bundle create` reachability walks and prerequisite scans at `.git/shallow` boundary commits so both range (`A..B`) and full (`HEAD`) bundles succeed on shallow clones and pass stock `git bundle verify` and `git fsck --full --strict`.
+- **Single-File Rename Following in `log --follow` (`crates/arks/src/cmd/log_cmd.rs`):**
+  - Implemented `follow_select()` to track a single file across exact and similarity-based renames (per `git-log`), preserving rename propagation across `--author`/`--grep`/`--since` filters, rewriting simplified parents for `--graph`/`--parents`, and supplying per-commit pathspecs to `-p`/`--stat`/`--name-status`/`--diff-filter` output.
+- **Racy-Git Working-Tree Stat Cache Guard (`crates/arks/src/cmd/shared.rs`, `core.rs`, `status_report.rs`, `diffcore/sources.rs`, `diff_cmd.rs`):**
+  - Added `index_file_mtime()` and `index_stat_matches_clean()` per `git-scm.com/docs/racy-git` so index entries with `mtime >= index_mtime` are content-verified rather than falsely short-circuited as clean on rapid same-size overwrites.
+- **Windows NTFS Lease Lock Contention Hardening (`crates/arks-lease/src/durable.rs`):**
+  - Raised bounded `LOCK_TIMEOUT` from `5s` to `30s`, added initial `thread::yield_now()` before backoff sleeps, and added `remove_file_with_retry()` on `FileLockGuard::drop` and stale-lock cleanup to eliminate 32-thread NTFS contention timeouts on Windows CI.
+
 ## [1.3.2] - 2026-12-01
 
 Feature-frozen `1.x` GA maintenance release (`18` workspace crates, zero `v2.0` Kinetic
