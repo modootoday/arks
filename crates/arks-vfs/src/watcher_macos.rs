@@ -132,7 +132,7 @@ impl FsEventsState {
             return Some(String::new());
         }
         let candidate = Path::new(trimmed);
-        let rel_path = if candidate.is_absolute() {
+        let rel_path = if candidate.is_absolute() || trimmed.starts_with('/') {
             candidate
                 .strip_prefix(&self.canonical_root)
                 .or_else(|_| candidate.strip_prefix(&self.root))

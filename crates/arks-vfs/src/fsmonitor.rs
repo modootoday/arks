@@ -1999,9 +1999,10 @@ mod tests {
         let hashed_str = hashed.to_string_lossy();
         assert!(hashed_str.len() < UNIX_SUN_PATH_SAFE_LIMIT);
         let expected_user_dir = format!("arks-{}", unix_euid());
+        let hashed_norm = hashed_str.replace('\\', "/");
         assert!(
-            hashed_str.contains(&format!("{expected_user_dir}/arks-fsm-")),
-            "expected per-user runtime dir `{expected_user_dir}/arks-fsm-` in `{hashed_str}`"
+            hashed_norm.contains(&format!("{expected_user_dir}/arks-fsm-")),
+            "expected per-user runtime dir `{expected_user_dir}/arks-fsm-` in `{hashed_norm}`"
         );
         assert!(hashed_str.ends_with(".ipc"));
 
