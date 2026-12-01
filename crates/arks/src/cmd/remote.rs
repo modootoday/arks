@@ -50,17 +50,31 @@ pub(crate) fn write_fetch_head(
         }
     } else {
         for w in wanted {
-            if w.contains(':') {
-                return Err(CliError::NotImplemented(format!(
-                    "fetch <src>:<dst> refspec not claimed: {w}"
-                )));
-            }
-            let b = w.trim_start_matches("refs/heads/");
-            let oid = repo
-                .refs()
-                .resolve(&format!("{prefix}{b}"))
-                .map_err(|_| CliError::Msg(format!("couldn't find remote ref {w}")))?;
-            lines.push_str(&format!("{}\t\tbranch '{b}' of {url}\n", oid.to_hex()));
+            let trimmed = w.strip_prefix('+').unwrap_or(w);
+            let (src, dst) = match trimmed.split_once(':') {
+                Some((s, d)) => (s, Some(d)),
+                None => (trimmed, None),
+            };
+            let (kind, short, fallback_ref) = if let Some(t) = src.strip_prefix("refs/tags/") {
+                ("tag", t, format!("refs/tags/{t}"))
+            } else {
+                let b = src.strip_prefix("refs/heads/").unwrap_or(src);
+                ("branch", b, format!("{prefix}{b}"))
+            };
+            let oid = dst
+                .filter(|d| !d.is_empty())
+                .and_then(|d| {
+                    let full = if d.starts_with("refs/") {
+                        d.to_string()
+                    } else {
+                        format!("refs/heads/{d}")
+                    };
+                    repo.refs().resolve(&full).ok()
+                })
+                .or_else(|| repo.refs().resolve(&fallback_ref).ok())
+                .or_else(|| repo.refs().resolve(src).ok())
+                .ok_or_else(|| CliError::Msg(format!("couldn't find remote ref {w}")))?;
+            lines.push_str(&format!("{}\t\t{kind} '{short}' of {url}\n", oid.to_hex()));
         }
     }
     fs::write(repo.git_dir().join("FETCH_HEAD"), lines)?;

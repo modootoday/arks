@@ -139,8 +139,13 @@ impl UreqTransport {
         url: &str,
         authorization: Option<&str>,
     ) -> Result<HttpResponse, RemoteError> {
+        let extra_headers = arks_net::extra_headers_for_url(url);
+        let extra_has_auth = extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+        let effective_auth = if extra_has_auth { None } else { authorization };
         if url.starts_with("http://") {
-            return exchange_cleartext(request, url, authorization);
+            return exchange_cleartext(request, url, effective_auth, &extra_headers);
         }
         let agent = self.https_agent(url)?;
         let mut call = match request.method.as_str() {
@@ -156,7 +161,10 @@ impl UreqTransport {
         for (name, value) in &request.headers {
             call = call.set(name, value);
         }
-        if let Some(auth) = authorization {
+        for (name, value) in &extra_headers {
+            call = call.set(name, value);
+        }
+        if let Some(auth) = effective_auth {
             call = call.set("Authorization", auth);
         }
         let result = if request.method == "POST" || request.method == "PUT" {
@@ -184,6 +192,7 @@ fn exchange_cleartext(
     request: &HttpRequest,
     url: &str,
     authorization: Option<&str>,
+    extra_headers: &[(String, String)],
 ) -> Result<HttpResponse, RemoteError> {
     let (host, port, path_query) = split_http_url(url)?;
     let mut stream = TcpStream::connect((host.as_str(), port))
@@ -201,6 +210,7 @@ fn exchange_cleartext(
         &host,
         port,
         authorization,
+        extra_headers,
     )?;
     read_http_response(&mut stream)
 }
@@ -259,7 +269,7 @@ fn split_http_url(url: &str) -> Result<(String, u16, String), RemoteError> {
         }
         let port: u16 = p
             .parse()
-            .map_err(|_| RemoteError::Http(format!("bad port in {url}")))?;
+            .map_err(|_| RemoteError::Http(format!("invalid port in {url}")))?;
         (h.to_string(), port)
     } else {
         (authority.to_string(), 80)
@@ -279,6 +289,7 @@ fn write_http_request(
     host: &str,
     port: u16,
     authorization: Option<&str>,
+    extra_headers: &[(String, String)],
 ) -> Result<(), RemoteError> {
     // Headers only — do not copy the POST body into the header buffer.
     let mut hdr = Vec::with_capacity(256);
@@ -295,6 +306,12 @@ fn write_http_request(
     // Explicit close: matches git http-backend CGI; avoids half-closed reuse.
     hdr.extend_from_slice(b"\r\nUser-Agent: arks/0.0.0\r\nConnection: close\r\n");
     for (name, value) in &request.headers {
+        hdr.extend_from_slice(name.as_bytes());
+        hdr.extend_from_slice(b": ");
+        hdr.extend_from_slice(value.as_bytes());
+        hdr.extend_from_slice(b"\r\n");
+    }
+    for (name, value) in extra_headers {
         hdr.extend_from_slice(name.as_bytes());
         hdr.extend_from_slice(b": ");
         hdr.extend_from_slice(value.as_bytes());
