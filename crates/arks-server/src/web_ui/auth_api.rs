@@ -295,7 +295,13 @@ pub fn resolve_actor(store: &ForgeStore, req: &HttpRequest) -> Option<(String, S
                         return Some((pat.username.clone(), role));
                     }
                     // 2. Check salted user password (PBKDF2-HMAC-SHA256 or legacy).
-                    if let Some(acct) = store.users.iter().find(|u| u.username == user) {
+                    //    Accounts with two-factor authentication enabled must use a PAT:
+                    //    a bare password over Basic auth would bypass the TOTP factor.
+                    if let Some(acct) = store
+                        .users
+                        .iter()
+                        .find(|u| u.username == user && u.totp_secret_b32.is_none())
+                    {
                         if verify_user_password(&acct.username, secret, &acct.password_hash) {
                             return Some((acct.username.clone(), acct.role.clone()));
                         }
@@ -412,7 +418,9 @@ pub fn check_git_http_auth(
         None => Err(HttpResponse {
             status: 401,
             content_type: "text/plain; charset=utf-8".into(),
-            body: b"Authentication required for git-receive-pack.\n".to_vec(),
+            body: b"Authentication required. Use a personal access token as the password \
+                    (required when two-factor authentication is enabled).\n"
+                .to_vec(),
             www_authenticate: Some("Basic realm=\"arks\"".into()),
             extra_headers: Vec::new(),
         }),
