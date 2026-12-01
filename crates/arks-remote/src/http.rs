@@ -195,8 +195,14 @@ fn exchange_cleartext(
     extra_headers: &[(String, String)],
 ) -> Result<HttpResponse, RemoteError> {
     let (host, port, path_query) = split_http_url(url)?;
-    let mut stream = TcpStream::connect((host.as_str(), port))
-        .map_err(|e| RemoteError::Http(format!("connect {host}:{port}: {e}")))?;
+    let mut stream = loop {
+        match TcpStream::connect((host.as_str(), port)) {
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            res => {
+                break res.map_err(|e| RemoteError::Http(format!("connect {host}:{port}: {e}")))?;
+            }
+        }
+    };
     stream
         .set_nodelay(true)
         .map_err(|e| RemoteError::Http(e.to_string()))?;
@@ -337,7 +343,7 @@ fn write_http_request(
     }
     // One syscall for headers+POST body when the kernel accepts both (loopback).
     let bufs = [IoSlice::new(&hdr), IoSlice::new(&request.body)];
-    match stream.write_vectored(&bufs) {
+    match write_vectored_retry_eintr(stream, &bufs) {
         Ok(n) if n == hdr.len() + request.body.len() => Ok(()),
         Ok(n) if n >= hdr.len() => stream
             .write_all(&request.body[n - hdr.len()..])
@@ -351,6 +357,27 @@ fn write_http_request(
                 .map_err(|e| RemoteError::Http(e.to_string()))
         }
         Err(e) => Err(RemoteError::Http(e.to_string())),
+    }
+}
+
+fn read_retry_eintr<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+fn write_vectored_retry_eintr<W: Write>(
+    writer: &mut W,
+    bufs: &[IoSlice<'_>],
+) -> std::io::Result<usize> {
+    loop {
+        match writer.write_vectored(bufs) {
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
     }
 }
 
@@ -382,7 +409,7 @@ fn write_decimal_usize(mut n: usize, buf: &mut [u8; 20]) -> &[u8] {
     &buf[i..]
 }
 
-fn read_http_response(stream: &mut TcpStream) -> Result<HttpResponse, RemoteError> {
+fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, RemoteError> {
     // Headers: 8KiB stack (info/refs stays cheap). Large Content-Length bodies
     // (upload-pack PACK) switch to one 64KiB heap scratch — fewer syscalls
     // without zero-taxing the small advertisement round-trip.
@@ -390,9 +417,7 @@ fn read_http_response(stream: &mut TcpStream) -> Result<HttpResponse, RemoteErro
     let mut buf = Vec::with_capacity(8192);
     let header_end;
     loop {
-        let n = stream
-            .read(&mut tmp)
-            .map_err(|e| RemoteError::Http(e.to_string()))?;
+        let n = read_retry_eintr(stream, &mut tmp).map_err(|e| RemoteError::Http(e.to_string()))?;
         if n == 0 {
             return Err(RemoteError::Http("cleartext EOF before headers".into()));
         }
@@ -417,8 +442,7 @@ fn read_http_response(stream: &mut TcpStream) -> Result<HttpResponse, RemoteErro
         if len > 16 * 1024 {
             let mut big = vec![0u8; 64 * 1024];
             while body.len() < len {
-                let n = stream
-                    .read(&mut big)
+                let n = read_retry_eintr(stream, &mut big)
                     .map_err(|e| RemoteError::Http(e.to_string()))?;
                 if n == 0 {
                     break;
@@ -428,8 +452,7 @@ fn read_http_response(stream: &mut TcpStream) -> Result<HttpResponse, RemoteErro
             }
         } else {
             while body.len() < len {
-                let n = stream
-                    .read(&mut tmp)
+                let n = read_retry_eintr(stream, &mut tmp)
                     .map_err(|e| RemoteError::Http(e.to_string()))?;
                 if n == 0 {
                     break;
@@ -443,9 +466,8 @@ fn read_http_response(stream: &mut TcpStream) -> Result<HttpResponse, RemoteErro
     } else {
         let mut body = buf.split_off(header_end);
         loop {
-            let n = stream
-                .read(&mut tmp)
-                .map_err(|e| RemoteError::Http(e.to_string()))?;
+            let n =
+                read_retry_eintr(stream, &mut tmp).map_err(|e| RemoteError::Http(e.to_string()))?;
             if n == 0 {
                 break;
             }
@@ -544,4 +566,89 @@ fn read_ureq_response(response: ureq::Response) -> Result<HttpResponse, RemoteEr
         headers,
         body,
     })
+}
+
+#[cfg(test)]
+mod eintr_tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    struct FlakyReader<'a> {
+        chunks: Vec<&'a [u8]>,
+        idx: usize,
+        interrupt_next: bool,
+    }
+
+    impl Read for FlakyReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.interrupt_next {
+                self.interrupt_next = false;
+                return Err(Error::new(ErrorKind::Interrupted, "EINTR"));
+            }
+            if self.idx >= self.chunks.len() {
+                return Ok(0);
+            }
+            self.interrupt_next = true;
+            let src = self.chunks[self.idx];
+            self.idx += 1;
+            let n = src.len().min(buf.len());
+            buf[..n].copy_from_slice(&src[..n]);
+            Ok(n)
+        }
+    }
+
+    struct FlakyWriter {
+        interrupts_left: usize,
+        written: Vec<u8>,
+    }
+
+    impl Write for FlakyWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+            if self.interrupts_left > 0 {
+                self.interrupts_left -= 1;
+                return Err(Error::new(ErrorKind::Interrupted, "EINTR"));
+            }
+            let mut total = 0;
+            for b in bufs {
+                self.written.extend_from_slice(b);
+                total += b.len();
+            }
+            Ok(total)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cleartext_http_read_and_write_vectored_retry_on_eintr() {
+        let mut reader = FlakyReader {
+            chunks: vec![
+                b"HTTP/1.1 200 OK\r\nContent-Length: ",
+                b"5\r\nContent-Type: text/plain\r\n\r\n",
+                b"he",
+                b"llo",
+            ],
+            idx: 0,
+            interrupt_next: true,
+        };
+        let resp = read_http_response(&mut reader).expect("must recover from EINTR");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello");
+
+        let mut writer = FlakyWriter {
+            interrupts_left: 2,
+            written: Vec::new(),
+        };
+        let bufs = [IoSlice::new(b"HDR\r\n\r\n"), IoSlice::new(b"BODY")];
+        let n = write_vectored_retry_eintr(&mut writer, &bufs).expect("retry write_vectored");
+        assert_eq!(n, 11);
+        assert_eq!(writer.written, b"HDR\r\n\r\nBODY");
+    }
 }
