@@ -38,8 +38,8 @@ The repository includes ready-to-adapt operational templates under [`deploy/`](h
 | `deploy/docker-compose.yml` | Containerized `arks serve --root` stack with persistent volume |
 | `deploy/Caddyfile` | Automatic HTTPS reverse proxy with HSTS and `base_path` support |
 | `deploy/nginx.conf` | nginx reverse proxy with streaming Git/LFS body handling |
-| `deploy/systemd/arks-serve.service` | Hardened Linux systemd unit with graceful shutdown |
-| `deploy/backup-restore.sh` | Consistent repository and forge metadata backup/restore script |
+| `deploy/systemd/arks-serve.service` | Hardened Linux systemd unit |
+| `deploy/backup-restore.sh` | Offline repository and forge metadata backup/restore script (stop `arks serve` first for a consistent snapshot) |
 
 Prebuilt multi-arch server images (`linux/amd64`, `linux/arm64`, non-root `arks` user, build-provenance attested) publish directly to GHCR on `v*` releases:
 
@@ -73,9 +73,9 @@ kill -HUP "$(pidof arks)"
 
 On Windows (where `SIGHUP` is unavailable), `arks serve` monitors the config file modification time and rebinds automatically (verified in Windows CI).
 
-## Graceful shutdown, soak verification, and SBOM
+## Shutdown, soak verification, and SBOM
 
-- Sends clean shutdown draining active connections on `SIGTERM` / `SIGINT`.
+- On `SIGTERM` / `SIGINT` the process exits without draining in-flight connections; connection draining is not implemented yet. Stop traffic at the reverse proxy before restarting.
 - Protects memory and concurrency with pre-spawn connection capping (`503 Service Unavailable` + `Retry-After: 1`), bounded HTTP/1.1 Keep-Alive (up to 64 requests/connection, 5s idle read timeout), request & gzip decompression body caps (`413 Payload Too Large`), and login rate limits (`429`).
 - Accelerates concurrent reads with an `(mtime, len)`-validated in-memory `RwLock` cache holding shared `Arc<ForgeStore>` snapshots (zero deep-clone on reads, lock-free `GET` REST/Web UI dispatch, direct JSON streaming, `TCP_NODELAY`, and single-buffer HTTP response writes; verified under 256 concurrent reads + 16 interleaved writes and 5-minute mixed endurance soak with **`0.0 kB` RSS growth** and `p95: 1.52ms → 1.18ms`; [Round 1 receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129060000-v1-5-0-perf-round1/receipt.json) · [final stress receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129164822-v1-2-0-final-s1-s6-zero-findings/receipt.json)).
 - Control self-hosted registration and audit retention via `ARKS_DISABLE_REGISTRATION=1`, `ARKS_DEFAULT_REGISTER_ROLE`, and `ARKS_AUDIT_MAX_ENTRIES`.

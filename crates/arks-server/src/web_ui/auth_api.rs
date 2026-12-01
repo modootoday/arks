@@ -295,7 +295,13 @@ pub fn resolve_actor(store: &ForgeStore, req: &HttpRequest) -> Option<(String, S
                         return Some((pat.username.clone(), role));
                     }
                     // 2. Check salted user password (PBKDF2-HMAC-SHA256 or legacy).
-                    if let Some(acct) = store.users.iter().find(|u| u.username == user) {
+                    //    Accounts with two-factor authentication enabled must use a PAT:
+                    //    a bare password over Basic auth would bypass the TOTP factor.
+                    if let Some(acct) = store
+                        .users
+                        .iter()
+                        .find(|u| u.username == user && u.totp_secret_b32.is_none())
+                    {
                         if verify_user_password(&acct.username, secret, &acct.password_hash) {
                             return Some((acct.username.clone(), acct.role.clone()));
                         }
@@ -412,7 +418,9 @@ pub fn check_git_http_auth(
         None => Err(HttpResponse {
             status: 401,
             content_type: "text/plain; charset=utf-8".into(),
-            body: b"Authentication required for git-receive-pack.\n".to_vec(),
+            body: b"Authentication required. Use a personal access token as the password \
+                    (required when two-factor authentication is enabled).\n"
+                .to_vec(),
             www_authenticate: Some("Basic realm=\"arks\"".into()),
             extra_headers: Vec::new(),
         }),
@@ -1359,9 +1367,17 @@ pub fn render_tokens(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) ->
     if store.corrupt {
         return corrupt_store_response();
     }
-    let actor = resolve_actor(&store, req)
-        .map(|(u, _)| u)
+    let actor_ctx = resolve_actor(&store, req);
+    let bootstrap = store.users.is_empty();
+    let actor = actor_ctx
+        .as_ref()
+        .map(|(u, _)| u.clone())
         .unwrap_or_else(|| "operator".into());
+    let visible: Vec<&PatRecord> = store
+        .pats
+        .iter()
+        .filter(|p| pat_access_allowed(&store, actor_ctx.as_ref(), &p.username))
+        .collect();
     let create_action = ctx.path("/settings/tokens");
     render_view(
         200,
@@ -1374,7 +1390,7 @@ pub fn render_tokens(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) ->
             });
             Card::flush_simple("Active Tokens", |c: &mut HtmlBuf| {
                 c.el("table", &[Attr::Class("tree-table")], |t: &mut HtmlBuf| {
-                    if store.pats.is_empty() {
+                    if visible.is_empty() {
                         t.el("tr", &[], |tr: &mut HtmlBuf| {
                             tr.el(
                                 "td",
@@ -1383,7 +1399,7 @@ pub fn render_tokens(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) ->
                             );
                         });
                     } else {
-                        for p in &store.pats {
+                        for p in &visible {
                             let user_badge = format!("@{}", p.username);
                             let prefix_lbl = format!("{}…", p.prefix);
                             let created = format_timestamp(p.created_at);
@@ -1421,9 +1437,11 @@ pub fn render_tokens(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) ->
                     &create_action,
                     "card-body u-flex u-gap-2 u-wrap",
                     |f: &mut HtmlBuf| {
-                        TextInput::text("username", &actor, "Username")
-                            .required()
-                            .render_to(f);
+                        if bootstrap {
+                            TextInput::text("username", &actor, "Username")
+                                .required()
+                                .render_to(f);
+                        }
                         TextInput::text("name", "", "Token label (e.g. CI bot)")
                             .with_class("u-grow-2")
                             .required()
@@ -1457,22 +1475,35 @@ pub fn handle_create_token(
     if store.corrupt {
         return corrupt_store_response();
     }
-    let username = resolve_actor(&store, req)
-        .map(|(u, _)| u)
-        .or_else(|| form.get("username").map(|s| s.trim().to_string()))
-        .unwrap_or_else(|| "operator".into());
+    // Once any user exists, a PAT is always minted for the authenticated actor;
+    // the form `username` field is honored only in zero-user bootstrap mode.
+    let username = match resolve_actor(&store, req) {
+        Some((u, _)) => u,
+        None if store.users.is_empty() => form
+            .get("username")
+            .map(|s| sanitize_single_line_label(s))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "operator".into()),
+        None => return auth_required_response(),
+    };
     let raw_tok = generate_token("arks_pat_");
     let id = store.next_pat_id.max(1);
     store.next_pat_id = id + 1;
     store.pats.push(PatRecord {
         id,
-        username,
+        username: username.clone(),
         name: name.to_string(),
         token_hash: sha256_hex(raw_tok.as_bytes()),
         prefix: raw_tok.chars().take(14).collect(),
         created_at: now_unix(),
     });
     let _ = store.commit();
+    super::admin_2fa::record_audit(
+        repo.common_dir(),
+        &username,
+        "pat.created",
+        &format!("{username}#{id}"),
+    );
     let back_href = ctx.path("/settings/tokens");
     render_view(
         200,
@@ -1497,16 +1528,80 @@ pub fn handle_create_token(
 }
 
 /// Handle `POST /settings/tokens/<id>/revoke`.
-pub fn handle_revoke_token(repo: &Repository, ctx: &RepoContext, id_str: &str) -> HttpResponse {
-    if let Ok(id) = id_str.parse::<u64>() {
-        let mut store = ForgeStore::lock_mut(repo.common_dir());
-        if store.corrupt {
-            return corrupt_store_response();
-        }
-        store.pats.retain(|p| p.id != id);
-        let _ = store.commit();
+/// Only the token owner or an admin may revoke a PAT (zero-user bootstrap mode excepted).
+pub fn handle_revoke_token(
+    repo: &Repository,
+    ctx: &RepoContext,
+    req: &HttpRequest,
+    id_str: &str,
+) -> HttpResponse {
+    let Ok(id) = id_str.parse::<u64>() else {
+        return ctx.redirect("/settings/tokens");
+    };
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
+    if store.corrupt {
+        return corrupt_store_response();
     }
+    let actor = resolve_actor(&store, req);
+    let Some(owner) = store
+        .pats
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| p.username.clone())
+    else {
+        return ctx.redirect("/settings/tokens");
+    };
+    if !pat_access_allowed(&store, actor.as_ref(), &owner) {
+        return if actor.is_none() {
+            auth_required_response()
+        } else {
+            forbidden_text_response(
+                "Forbidden: you may only revoke your own tokens unless admin.\n",
+            )
+        };
+    }
+    store.pats.retain(|p| p.id != id);
+    let _ = store.commit();
+    let who = actor.map(|(u, _)| u).unwrap_or_else(|| "operator".into());
+    super::admin_2fa::record_audit(
+        repo.common_dir(),
+        &who,
+        "pat.revoked",
+        &format!("{owner}#{id}"),
+    );
     ctx.redirect("/settings/tokens")
+}
+
+/// PAT visibility / revocation rule: zero-user bootstrap mode, the token owner, or an admin.
+pub(crate) fn pat_access_allowed(
+    store: &ForgeStore,
+    actor: Option<&(String, String)>,
+    pat_owner: &str,
+) -> bool {
+    if store.users.is_empty() {
+        return true;
+    }
+    matches!(actor, Some((u, role)) if role == "admin" || u == pat_owner)
+}
+
+fn auth_required_response() -> HttpResponse {
+    HttpResponse {
+        status: 401,
+        content_type: "text/plain; charset=utf-8".into(),
+        body: b"Authentication required.\n".to_vec(),
+        www_authenticate: None,
+        extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+    }
+}
+
+fn forbidden_text_response(msg: &str) -> HttpResponse {
+    HttpResponse {
+        status: 403,
+        content_type: "text/plain; charset=utf-8".into(),
+        body: msg.as_bytes().to_vec(),
+        www_authenticate: None,
+        extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+    }
 }
 
 /// Self-hosted RFC 8628 `POST /login/device/code`.
@@ -2251,6 +2346,87 @@ fn handle_unified_api_get(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn acct(name: &str, role: &str, pw: &str, totp: Option<&str>) -> UserAccount {
+        UserAccount {
+            username: name.into(),
+            password_hash: hash_user_password(name, pw),
+            role: role.into(),
+            ssh_keys: Vec::new(),
+            created_at: 0,
+            totp_secret_b32: totp.map(str::to_string),
+            recovery_codes: Vec::new(),
+        }
+    }
+
+    fn basic(user: &str, secret: &str) -> HttpRequest {
+        use base64::Engine as _;
+        let mut r = HttpRequest::new("GET", "/info/refs", "", Vec::new());
+        let b64 = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{secret}"));
+        r.authorization = Some(format!("Basic {b64}"));
+        r
+    }
+
+    #[test]
+    fn basic_password_is_rejected_when_totp_is_enabled() {
+        let mut store = ForgeStore::default();
+        store.users.push(acct(
+            "alice",
+            "maintainer",
+            "pw-alice",
+            Some("JBSWY3DPEHPK3PXP"),
+        ));
+        store.users.push(acct("bob", "maintainer", "pw-bob", None));
+        assert!(resolve_actor(&store, &basic("alice", "pw-alice")).is_none());
+        assert_eq!(
+            resolve_actor(&store, &basic("bob", "pw-bob")).map(|(u, _)| u),
+            Some("bob".to_string())
+        );
+        // A PAT still authenticates a 2FA-enabled account over Basic auth.
+        store.pats.push(PatRecord {
+            id: 1,
+            username: "alice".into(),
+            name: "ci".into(),
+            token_hash: sha256_hex(b"arks_pat_secret"),
+            prefix: "arks_pat_secr".into(),
+            created_at: 0,
+        });
+        assert_eq!(
+            resolve_actor(&store, &basic("alice", "arks_pat_secret")).map(|(u, _)| u),
+            Some("alice".to_string())
+        );
+    }
+
+    #[test]
+    fn pat_access_is_owner_or_admin_once_users_exist() {
+        let mut store = ForgeStore::default();
+        assert!(
+            pat_access_allowed(&store, None, "anyone"),
+            "bootstrap mode stays open"
+        );
+        store.users.push(acct("root", "admin", "x", None));
+        store.users.push(acct("bob", "maintainer", "x", None));
+        let bob = ("bob".to_string(), "maintainer".to_string());
+        let root = ("root".to_string(), "admin".to_string());
+        assert!(pat_access_allowed(&store, Some(&bob), "bob"));
+        assert!(!pat_access_allowed(&store, Some(&bob), "root"));
+        assert!(pat_access_allowed(&store, Some(&root), "bob"));
+        assert!(!pat_access_allowed(&store, None, "bob"));
+    }
+
+    #[test]
+    fn last_admin_cannot_be_demoted() {
+        use super::super::admin_2fa::would_remove_last_admin;
+        let users = vec![
+            acct("root", "admin", "x", None),
+            acct("bob", "maintainer", "x", None),
+        ];
+        assert!(would_remove_last_admin(&users, "root", "maintainer"));
+        assert!(!would_remove_last_admin(&users, "root", "admin"));
+        assert!(!would_remove_last_admin(&users, "bob", "reader"));
+        let two = vec![acct("a", "admin", "x", None), acct("b", "admin", "x", None)];
+        assert!(!would_remove_last_admin(&two, "a", "reader"));
+    }
 
     #[test]
     fn pbkdf2_hmac_sha256_known_answer_vectors() {
