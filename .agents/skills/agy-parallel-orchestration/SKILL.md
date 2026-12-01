@@ -21,11 +21,11 @@ python3 -I verify/scripts/agy-governance-check.py sweep
 ```
 
 Check and triage in order:
-1. **Red active line (`main`, `v1.0`, `v2.0`)?** Fix your target line (or `main`) first.
-2. **Open `security-tracking` or `port-conflict` issues?** Triaged by `S-sec` (CVE & Bugs session) before lower-priority work.
+1. **Red active line (`main`, `v1.0`, `v2.0`)?** Fix your target line (or `main`) first (`P1`).
+2. **Open `security-tracking` (`P0`), `CONFLICTING`/`DIRTY` open PR (`P2`), or `port-conflict` (`P3`, oldest-first FIFO)?** Triaged by `S-sec` (serialized 1 active `L-security` PR per target base branch) before lower-priority work.
 3. **Orphan remote branches** (any non-protected remote branch with no open PR)? Record in Korean report; open Draft/Ready PR for own active `agy/*` branch; never delete foreign/legacy `claude/*` branches without owner authorization (A2).
 4. **Open agent PR cap?** Max **3 per target base branch** and **6 repo-wide** (configured in `.github/release-lines.json`).
-5. **Per-base hot-file & lane overlap?** Locks are scoped per `baseRefName`. Never claim a lane or edit a hot file (`Cargo.toml`, `Cargo.lock`, `crates/arks/src/cmd/mod.rs`, `git_dispatch.rs`, `porcelain_opts.rs`, `build-fixture.sh`, roadmap, residual register, queue plan, `docs/completion.md`, `AGENTS.md`, `.spec/README.md`) concurrently with another open PR **targeting the same base branch**.
+5. **Per-base hot-file, file-level overlap & lane exclusivity?** Locks are scoped per `baseRefName`. Never claim a lane, edit a hot file, or overlap any modified file (including append-heavy test files like `crates/arks/tests/dogfood_core_remote_cli.rs`) concurrently with another open PR **targeting the same base branch**.
 
 ## Step 1 — Create task-scoped branch from target release line
 
