@@ -968,8 +968,15 @@ fn serve_wave4_prs_inline_review_releases_webhooks_and_branch_rules() {
     let (st_ping, _, _) = http_post(addr, "/settings/webhooks/1/test", "");
     assert_eq!(st_ping, 303);
     let received_req = hook_thread.join().unwrap();
-    assert!(received_req.contains("X-Arks-Event: ping"));
-    assert!(received_req.contains("X-Arks-Signature-256: sha256="));
+    let received_lower = received_req.to_ascii_lowercase();
+    assert!(
+        received_lower.contains("x-arks-event: ping"),
+        "got: {received_req}"
+    );
+    assert!(
+        received_lower.contains("x-arks-signature-256: sha256="),
+        "got: {received_req}"
+    );
 
     // 4. Branch Protection Rule blocks branch deletion (409), then allows once rule removed.
     let (st_br, _, _) = http_post(
@@ -1819,9 +1826,13 @@ fn serve_v050_wave2_p0_webhooks_unified_repos_api_and_async_actions() {
     let (st_i2, _, _) = http_post(addr, "/issues", "title=TriggerLiveWebhook&body=hi");
     assert_eq!(st_i2, 303);
     let received = wh_rx.join().unwrap();
-    assert!(received.contains("X-Arks-Event: issues"), "got: {received}");
+    let received_lower = received.to_ascii_lowercase();
     assert!(
-        received.contains("X-Arks-Signature-256: sha256="),
+        received_lower.contains("x-arks-event: issues"),
+        "got: {received}"
+    );
+    assert!(
+        received_lower.contains("x-arks-signature-256: sha256="),
         "got: {received}"
     );
 

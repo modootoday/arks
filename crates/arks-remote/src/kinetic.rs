@@ -209,40 +209,53 @@ fn json_http_exchange(
     body: Option<Vec<u8>>,
     auth_header: Option<&str>,
 ) -> Result<(u16, Vec<u8>), RemoteError> {
-    let base = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(std::time::Duration::from_secs(15))
-        .timeout_read(std::time::Duration::from_secs(120))
-        .timeout_write(std::time::Duration::from_secs(120))
-        .user_agent("arks/2.0.0");
-    let builder = arks_net::HttpsPolicy::from_environment()
-        .apply(base, arks_net::url_host(url))
-        .map_err(RemoteError::Http)?;
-    let agent = builder.build();
+    let agent = arks_net::HttpsPolicy::from_environment()
+        .agent_config_builder(arks_net::url_host(url))
+        .map_err(RemoteError::Http)?
+        .max_redirects(0)
+        .timeout_connect(std::time::Duration::from_secs(15).into())
+        .timeout_per_read(std::time::Duration::from_secs(120).into())
+        .timeout_per_write(std::time::Duration::from_secs(120).into())
+        .user_agent("arks/2.0.0")
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
 
-    let mut req = agent
-        .request(method, url)
-        .set("Accept", "application/json")
-        .set("Connection", "close");
+    let mut req_builder = ureq::http::Request::builder()
+        .method(method)
+        .uri(url)
+        .header("Accept", "application/json")
+        .header("Connection", "close");
     if body.is_some() {
-        req = req.set("Content-Type", "application/json");
+        req_builder = req_builder.header("Content-Type", "application/json");
     }
     if let Some(auth) = auth_header {
-        req = req.set("Authorization", auth);
+        req_builder = req_builder.header("Authorization", auth);
     }
 
-    let result = match body {
-        Some(bytes) => req.send_bytes(&bytes),
-        None => req.call(),
+    let resp = match body {
+        Some(bytes) => {
+            let req = req_builder
+                .body(bytes)
+                .map_err(|e| RemoteError::Http(e.to_string()))?;
+            agent
+                .run(req)
+                .map_err(|e| RemoteError::Http(e.to_string()))?
+        }
+        None => {
+            let req = req_builder
+                .body(())
+                .map_err(|e| RemoteError::Http(e.to_string()))?;
+            agent
+                .run(req)
+                .map_err(|e| RemoteError::Http(e.to_string()))?
+        }
     };
-    let (status, resp) = match result {
-        Ok(r) => (r.status(), r),
-        Err(ureq::Error::Status(code, r)) => (code, r),
-        Err(ureq::Error::Transport(t)) => return Err(RemoteError::Http(t.to_string())),
-    };
+    let status = resp.status().as_u16();
     let mut out = Vec::new();
     use std::io::Read as _;
-    resp.into_reader()
+    resp.into_body()
+        .into_reader()
         .read_to_end(&mut out)
         .map_err(|e| RemoteError::Http(format!("read HTTP {status} body: {e}")))?;
     Ok((status, out))

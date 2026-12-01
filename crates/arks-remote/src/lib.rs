@@ -48,6 +48,7 @@ mod os_store;
 mod push;
 mod shallow;
 mod ssh;
+pub mod ssh_agent;
 pub mod ssh_config;
 mod transport;
 mod url;
@@ -75,7 +76,8 @@ pub use credential::{
 pub use error::RemoteError;
 pub use fetch::{
     FetchOptions, FetchOutcome, fetch_git, fetch_git_with, fetch_http, fetch_http_with,
-    fetch_remote, fetch_remote_with, fetch_ssh, fetch_ssh_with, validate_claimed_filter,
+    fetch_object_info_v2_http, fetch_remote, fetch_remote_with, fetch_ssh, fetch_ssh_with,
+    validate_claimed_filter,
 };
 pub use http::{UreqTransport, http_get};
 pub use kinetic::{

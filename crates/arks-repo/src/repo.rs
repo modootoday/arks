@@ -20,11 +20,13 @@ const KNOWN_EXTENSIONS: &[&str] = &[
     "preciousobjects",
     "refstorage",
     "objectformat",
+    "compatobjectformat",
     "relativeworktrees",
 ];
 
 struct RepoConfigMeta {
     object_format: ObjectFormat,
+    compat_object_format: Option<ObjectFormat>,
     format_version: u32,
     unknown_extensions: Vec<String>,
     config_text: Option<String>,
@@ -39,6 +41,7 @@ pub struct Repository {
     work_tree: Option<PathBuf>,
     kind: GitDirKind,
     object_format: ObjectFormat,
+    compat_object_format: Option<ObjectFormat>,
     repository_format_version: u32,
     unknown_extensions: Vec<String>,
     config_text: Option<String>,
@@ -100,13 +103,14 @@ impl Repository {
         } else {
             FilesystemRefStore::open_with_common(&git_dir, Some(&common_dir))?
         };
-        let meta = read_repo_config_meta(&common_dir.join("config"));
+        let meta = read_repo_config_meta(&common_dir.join("config"))?;
         Ok(Self {
             git_dir,
             common_dir,
             work_tree,
             kind,
             object_format: meta.object_format,
+            compat_object_format: meta.compat_object_format,
             repository_format_version: meta.format_version,
             unknown_extensions: meta.unknown_extensions,
             config_text: meta.config_text,
@@ -137,6 +141,23 @@ impl Repository {
     /// Repository object hash format (`extensions.objectFormat`, default sha1).
     pub fn object_format(&self) -> ObjectFormat {
         self.object_format
+    }
+
+    /// Optional compatibility object hash format (`extensions.compatObjectFormat`),
+    /// honored only when `core.repositoryformatversion >= 1`.
+    ///
+    /// Primary: <https://git-scm.com/docs/gitrepository-layout>
+    pub fn compat_object_format(&self) -> Option<ObjectFormat> {
+        self.compat_object_format
+    }
+
+    /// Open (or create an empty in-memory handle for) the repository's
+    /// `$GIT_COMMON_DIR/objects/info/compat-object-map.tsv` SHA-1 <-> SHA-256
+    /// loose-object mapping table.
+    pub fn compat_object_map(&self) -> Result<arks_store::CompatObjectMap, RepoError> {
+        Ok(arks_store::CompatObjectMap::open_or_empty(
+            self.store.objects_dir(),
+        )?)
     }
 
     /// Parsed `core.repositoryformatversion` from `$GIT_COMMON_DIR/config` (default 0).
@@ -243,23 +264,51 @@ fn read_shallow_commits(path: &Path) -> HashSet<Oid> {
     set
 }
 
-fn read_repo_config_meta(config_path: &Path) -> RepoConfigMeta {
+/// Strip an unquoted inline `#` or `;` comment from a Git config line
+/// (`git-config(1)` §SYNTAX).
+fn strip_config_inline_comment(input: &str) -> &str {
+    let bytes = input.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes && (b == b'#' || b == b';') {
+            return &input[..i];
+        }
+    }
+    input
+}
+
+fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError> {
     let Ok(text) = fs::read_to_string(config_path) else {
-        return RepoConfigMeta {
+        return Ok(RepoConfigMeta {
             object_format: ObjectFormat::Sha1,
+            compat_object_format: None,
             format_version: 0,
             unknown_extensions: Vec::new(),
             config_text: None,
-        };
+        });
     };
     let mut object_format = ObjectFormat::Sha1;
+    let mut raw_compat_object_format: Option<String> = None;
     let mut format_version: u32 = 0;
     let mut unknown_extensions = Vec::new();
     let mut in_core = false;
     let mut in_extensions = false;
     for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+        let line = strip_config_inline_comment(raw).trim();
+        if line.is_empty() {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
@@ -282,7 +331,11 @@ fn read_repo_config_meta(config_path: &Path) -> RepoConfigMeta {
                 if key.eq_ignore_ascii_case("objectformat") {
                     if val.eq_ignore_ascii_case("sha256") {
                         object_format = ObjectFormat::Sha256;
+                    } else if val.eq_ignore_ascii_case("sha1") {
+                        object_format = ObjectFormat::Sha1;
                     }
+                } else if key.eq_ignore_ascii_case("compatobjectformat") {
+                    raw_compat_object_format = Some(val.to_string());
                 } else if !KNOWN_EXTENSIONS
                     .iter()
                     .any(|known| key.eq_ignore_ascii_case(known))
@@ -290,14 +343,26 @@ fn read_repo_config_meta(config_path: &Path) -> RepoConfigMeta {
                     unknown_extensions.push(key.to_ascii_lowercase());
                 }
             }
+        } else if in_extensions && line.eq_ignore_ascii_case("compatobjectformat") {
+            // Bare key without a hash-algorithm value is invalid under v1+.
+            raw_compat_object_format = Some(String::new());
         }
     }
-    RepoConfigMeta {
+    let compat_object_format = if format_version >= 1 {
+        arks_store::validate_compat_object_format(
+            object_format,
+            raw_compat_object_format.as_deref(),
+        )?
+    } else {
+        None
+    };
+    Ok(RepoConfigMeta {
         object_format,
+        compat_object_format,
         format_version,
         unknown_extensions,
         config_text: Some(text),
-    }
+    })
 }
 
 fn infer_work_tree(git_dir: &Path, kind: GitDirKind) -> Result<Option<PathBuf>, RepoError> {
@@ -494,5 +559,158 @@ mod tests {
         let repo_v0 = Repository::discover(tmp.path()).unwrap();
         assert_eq!(repo_v0.repository_format_version(), 0);
         assert!(repo_v0.validate_extensions().is_ok());
+    }
+
+    #[test]
+    fn config_meta_recognizes_compat_object_format_in_both_directions() {
+        let tmp = TempDir::new().unwrap();
+        let git_dir = seed_worktree(tmp.path());
+
+        // SHA-1 primary + compatObjectFormat = sha256 (even if [extensions] precedes [core]).
+        fs::write(
+            git_dir.join("config"),
+            "[extensions]\n\tcompatObjectFormat = sha256\n[core]\n\trepositoryformatversion = 1\n",
+        )
+        .unwrap();
+        let repo_sha1 = Repository::open(&git_dir).unwrap();
+        assert_eq!(repo_sha1.object_format(), ObjectFormat::Sha1);
+        assert_eq!(repo_sha1.compat_object_format(), Some(ObjectFormat::Sha256));
+        assert!(repo_sha1.unknown_extensions().is_empty());
+        assert!(repo_sha1.validate_extensions().is_ok());
+
+        // SHA-256 primary + compatObjectFormat = sha1.
+        fs::write(
+            git_dir.join("config"),
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectFormat = sha256\n\tcompatObjectFormat = sha1\n",
+        )
+        .unwrap();
+        let repo_sha256 = Repository::open(&git_dir).unwrap();
+        assert_eq!(repo_sha256.object_format(), ObjectFormat::Sha256);
+        assert_eq!(repo_sha256.compat_object_format(), Some(ObjectFormat::Sha1));
+        assert!(repo_sha256.unknown_extensions().is_empty());
+        assert!(repo_sha256.validate_extensions().is_ok());
+    }
+
+    #[test]
+    fn config_meta_refuses_invalid_or_duplicate_compat_object_format_fail_closed() {
+        let tmp = TempDir::new().unwrap();
+        let git_dir = seed_worktree(tmp.path());
+
+        let bad_configs = [
+            // Identical to default sha1 primary.
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tcompatObjectFormat = sha1\n",
+            // Identical to explicit sha256 primary.
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectFormat = sha256\n\tcompatObjectFormat = sha256\n",
+            // Unknown hash algorithm.
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tcompatObjectFormat = sha512\n",
+            // Empty value.
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tcompatObjectFormat = \n",
+            // Bare key without value.
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tcompatObjectFormat\n",
+        ];
+
+        for cfg in bad_configs {
+            fs::write(git_dir.join("config"), cfg).unwrap();
+            let err = Repository::open(&git_dir)
+                .expect_err(&format!("expected open to fail closed for:\n{cfg}"));
+            assert!(
+                matches!(
+                    err,
+                    RepoError::Store(arks_store::StoreError::CompatFormat(_))
+                ),
+                "unexpected error for {cfg:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_meta_ignores_compat_object_format_under_format_v0() {
+        let tmp = TempDir::new().unwrap();
+        let git_dir = seed_worktree(tmp.path());
+        fs::write(
+            git_dir.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n[extensions]\n\tcompatObjectFormat = sha256\n",
+        )
+        .unwrap();
+        let repo = Repository::open(&git_dir).unwrap();
+        assert_eq!(repo.repository_format_version(), 0);
+        assert_eq!(repo.compat_object_format(), None);
+        assert!(repo.validate_extensions().is_ok());
+    }
+
+    #[test]
+    fn repository_compat_object_map_persists_under_common_objects_dir() {
+        let tmp = TempDir::new().unwrap();
+        let git_dir = seed_worktree(tmp.path());
+        fs::write(
+            git_dir.join("config"),
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tcompatObjectFormat = sha256\n",
+        )
+        .unwrap();
+        let repo = Repository::open(&git_dir).unwrap();
+        let mut map = repo.compat_object_map().unwrap();
+        assert!(map.is_empty());
+        let (s1, s2) = map.index_blob_compat_pair(b"compat-repo-blob").unwrap();
+        map.save_atomic().unwrap();
+
+        assert!(
+            git_dir
+                .join("objects")
+                .join(arks_store::COMPAT_OBJECT_MAP_REL_PATH)
+                .is_file()
+        );
+        let reloaded = repo.compat_object_map().unwrap();
+        assert_eq!(reloaded.lookup_sha256(&s1), Some(s2));
+        assert_eq!(reloaded.lookup_sha1(&s2), Some(s1));
+    }
+
+    #[test]
+    fn config_meta_strips_inline_comments_on_compat_object_format() {
+        let tmp = TempDir::new().unwrap();
+        let git_dir = seed_worktree(tmp.path());
+
+        // Unquoted value with `#` inline comment and section inline `;` comment.
+        fs::write(
+            git_dir.join("config"),
+            "[core] ; format v1\n\trepositoryformatversion = 1 # enable extensions\n\
+             [extensions] # hash transition\n\tobjectFormat = sha256 ; primary\n\
+             \tcompatObjectFormat = sha1 # secondary compat\n",
+        )
+        .unwrap();
+        let repo = Repository::open(&git_dir).unwrap();
+        assert_eq!(repo.repository_format_version(), 1);
+        assert_eq!(repo.object_format(), ObjectFormat::Sha256);
+        assert_eq!(repo.compat_object_format(), Some(ObjectFormat::Sha1));
+        assert!(repo.validate_extensions().is_ok());
+
+        // Quoted value with trailing `;` comment.
+        fs::write(
+            git_dir.join("config"),
+            "[core]\n\trepositoryformatversion = 1\n\
+             [extensions]\n\tcompatObjectFormat = \"sha256\" ; quoted compat\n",
+        )
+        .unwrap();
+        let repo_quoted = Repository::open(&git_dir).unwrap();
+        assert_eq!(repo_quoted.object_format(), ObjectFormat::Sha1);
+        assert_eq!(
+            repo_quoted.compat_object_format(),
+            Some(ObjectFormat::Sha256)
+        );
+
+        // Empty value with inline comment, bare key with inline comment, and quoted `#` fail closed.
+        for bad in [
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tcompatObjectFormat = # empty\n",
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tcompatObjectFormat ; bare\n",
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tcompatObjectFormat = \"sha256#bad\"\n",
+        ] {
+            fs::write(git_dir.join("config"), bad).unwrap();
+            assert!(
+                matches!(
+                    Repository::open(&git_dir),
+                    Err(RepoError::Store(arks_store::StoreError::CompatFormat(_)))
+                ),
+                "must fail closed for {bad:?}"
+            );
+        }
     }
 }

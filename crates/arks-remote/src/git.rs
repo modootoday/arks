@@ -39,7 +39,7 @@ impl GitDaemonSession {
     /// Connect, send `git-upload-pack|git-receive-pack /path\0host=…\0`, return session.
     pub fn connect(url: &GitDaemonUrl, service: GitDaemonService) -> Result<Self, RemoteError> {
         let port = url.port.unwrap_or(9418);
-        let dest = format!("{}:{}", url.host, port);
+        let dest = arks_net::ipv6::format_host_port(&url.host, port);
         let mut last_err = None;
         let mut stream = None;
         let addrs = dest
@@ -191,7 +191,10 @@ fn body_starts_with_err(body: &[u8]) -> bool {
     if body.len() < 8 {
         return false;
     }
-    let len = match parse_hex4(body[..4].try_into().unwrap()) {
+    let Ok(hdr) = <[u8; 4]>::try_from(&body[..4]) else {
+        return false;
+    };
+    let len = match parse_hex4(&hdr) {
         Ok(n) => n as usize,
         Err(_) => return false,
     };

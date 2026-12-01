@@ -22,6 +22,7 @@ mod capabilities;
 mod error;
 pub mod kinetic_v1;
 mod pkt_line;
+pub mod v2;
 
 pub use capabilities::{
     advertise_capabilities, encode_v2_capability_advertisement, parse_capabilities,
@@ -36,4 +37,9 @@ pub use kinetic_v1::{
 pub use pkt_line::{
     MAX_DATA_LEN, MAX_PKT_LEN, Packet, decode_packet, decode_packets, decode_text_line,
     encode_packet, encode_packets, encode_text_line,
+};
+pub use v2::{
+    V2FetchRequest, V2FetchResponse, V2LsRefsRequest, V2ObjectInfoEntry, V2RefEntry,
+    encode_v2_fetch, encode_v2_ls_refs, encode_v2_object_info, parse_v2_fetch_sections,
+    parse_v2_ls_refs_response, parse_v2_object_info_response,
 };

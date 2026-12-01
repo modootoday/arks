@@ -695,47 +695,57 @@ fn forge_http_exchange(
     let auth = format_auth_header(token);
 
     if url.starts_with("https://") {
-        let mut agent_builder = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(30))
-            .timeout_write(Duration::from_secs(30))
-            .redirects(4)
-            .user_agent(ARKS_USER_AGENT);
-        agent_builder = stack_https_policy().apply(agent_builder, arks_net::url_host(&url))?;
-        let agent = agent_builder.build();
-        let mut req = agent
-            .request(method, &url)
-            .set("Accept", accept)
-            .set("Accept-Encoding", "identity")
-            .set("User-Agent", ARKS_USER_AGENT);
+        let agent = stack_https_policy()
+            .agent_config_builder(arks_net::url_host(&url))?
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_per_read(Some(Duration::from_secs(30)))
+            .timeout_per_write(Some(Duration::from_secs(30)))
+            .max_redirects(4)
+            .user_agent(ARKS_USER_AGENT)
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+        let mut req_builder = ureq::http::Request::builder()
+            .method(method)
+            .uri(&url)
+            .header("Accept", accept)
+            .header("Accept-Encoding", "identity")
+            .header("User-Agent", ARKS_USER_AGENT);
         if provider == StackForgeProvider::GitHub {
-            req = req.set("X-GitHub-Api-Version", GITHUB_API_VERSION);
+            req_builder = req_builder.header("X-GitHub-Api-Version", GITHUB_API_VERSION);
         }
         if let Some(ref a) = auth {
-            req = req.set("Authorization", a);
+            req_builder = req_builder.header("Authorization", a.as_str());
         }
-        let result = if let Some(b) = body {
+        let resp = if let Some(b) = body {
             if b.len() > 1024 * 1024 {
                 return Err(format!("HTTPS request body {} exceeds 1MiB cap", b.len()));
             }
-            req.set("Content-Type", "application/json").send_string(b)
+            let req = req_builder
+                .header("Content-Type", "application/json")
+                .body(b)
+                .map_err(|e| format!("HTTPS request build error: {e}"))?;
+            agent
+                .run(req)
+                .map_err(|e| format!("HTTPS transport error: {e}"))?
         } else {
-            req.call()
+            let req = req_builder
+                .body(())
+                .map_err(|e| format!("HTTPS request build error: {e}"))?;
+            agent
+                .run(req)
+                .map_err(|e| format!("HTTPS transport error: {e}"))?
         };
-        let resp = match result {
-            Ok(r) => r,
-            Err(ureq::Error::Status(_, r)) => r,
-            Err(ureq::Error::Transport(t)) => return Err(format!("HTTPS transport error: {t}")),
-        };
-        let status = resp.status();
+        let status = resp.status().as_u16();
         let mut headers = Vec::new();
-        for name in resp.headers_names() {
-            for val in resp.all(&name) {
-                headers.push((name.clone(), val.to_string()));
+        for (name, val) in resp.headers() {
+            if let Ok(s) = val.to_str() {
+                headers.push((name.as_str().to_string(), s.to_string()));
             }
         }
         let mut bytes = Vec::new();
-        resp.into_reader()
+        resp.into_body()
+            .into_reader()
             .take((MAX_HTTP_BODY_BYTES as u64) + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("HTTPS body read failed: {e}"))?;

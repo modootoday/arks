@@ -166,32 +166,7 @@ fn parse_scp_ssh(raw: &str) -> Result<SshRemoteUrl, RemoteError> {
 }
 
 fn split_host_port(hostport: &str) -> Option<(String, Option<u16>)> {
-    if hostport.is_empty() {
-        return None;
-    }
-    // IPv6 in brackets: [2001:db8::1]:22
-    if let Some(rest) = hostport.strip_prefix('[') {
-        let (host, after) = rest.split_once(']')?;
-        if host.is_empty() {
-            return None;
-        }
-        if after.is_empty() {
-            return Some((host.to_string(), None));
-        }
-        let port = after.strip_prefix(':')?.parse().ok()?;
-        return Some((host.to_string(), Some(port)));
-    }
-    if let Some((host, port_s)) = hostport.rsplit_once(':') {
-        // Distinguish host:port from bare IPv6 (has multiple ':').
-        if !host.contains(':') && !port_s.is_empty() {
-            let port = port_s.parse().ok()?;
-            if host.is_empty() {
-                return None;
-            }
-            return Some((host.to_string(), Some(port)));
-        }
-    }
-    Some((hostport.to_string(), None))
+    arks_net::ipv6::parse_authority_host_port(hostport).ok()
 }
 
 /// Same-host local clone source: filesystem path or `file://` with empty/`localhost` host.
@@ -339,7 +314,7 @@ pub(crate) fn split_url(raw: &str) -> Result<(String, Option<String>), RemoteErr
         Some((user, host)) if !host.is_empty() => (Some(user.to_string()), host),
         _ => (None, authority),
     };
-    if hostport.is_empty() || hostport.starts_with(':') {
+    if arks_net::ipv6::parse_authority_host_port(hostport).is_err() {
         return Err(RemoteError::UnsupportedUrl(raw.to_string()));
     }
     let url = if path.is_empty() {
@@ -411,6 +386,26 @@ mod tests {
             HttpRemoteUrl::parse("git://example.com/a.git"),
             Err(RemoteError::UnsupportedUrl(_))
         ));
+    }
+
+    #[test]
+    fn ipv6_bracketed_urls_parse_across_all_schemes() {
+        let h = HttpRemoteUrl::parse("http://[::1]:8080/r.git").unwrap();
+        assert_eq!(h.url, "http://[::1]:8080/r.git");
+        let hs = HttpRemoteUrl::parse("https://[::1]:8443/r.git").unwrap();
+        assert_eq!(hs.url, "https://[::1]:8443/r.git");
+        assert!(HttpRemoteUrl::parse("http://[::1/r.git").is_err());
+
+        let s = SshRemoteUrl::parse("ssh://u@[::1]:2222/r.git").unwrap();
+        assert_eq!(s.user.as_deref(), Some("u"));
+        assert_eq!(s.host, "::1");
+        assert_eq!(s.port, Some(2222));
+        assert_eq!(s.path, "/r.git");
+
+        let g = GitDaemonUrl::parse("git://[::1]:9418/r.git").unwrap();
+        assert_eq!(g.host, "::1");
+        assert_eq!(g.port, Some(9418));
+        assert_eq!(g.path, "/r.git");
     }
 
     #[test]

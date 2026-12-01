@@ -4,7 +4,7 @@
 //! Design ≠ Claimed in-process TLS product / Claimed forge remote e2e.
 //! Never spawns `gh` / `openssl` / reverse-proxy CLIs.
 
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -64,46 +64,6 @@ MXxntXPBUH1bxQ7N1CZueXO967rchyoDgLQ3Co04jx0yj8vX4znzJgPo34dW1/s7
 AIpvLZDqaUMUpOcnRVa+Kw==
 -----END PRIVATE KEY-----
 "#;
-
-#[derive(Debug)]
-struct InsecureServerVerifier;
-
-impl rustls::client::danger::ServerCertVerifier for InsecureServerVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
 
 fn load_smoke_certs() -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
     use rustls::pki_types::pem::PemObject;
@@ -179,29 +139,30 @@ fn handle_tls_client(stream: TcpStream, config: Arc<rustls::ServerConfig>) {
 /// ureq HTTPS GET that accepts the smoke self-signed cert (Partial only).
 pub fn https_get_insecure(url: &str, token: Option<&str>) -> Result<(u16, String), String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(InsecureServerVerifier))
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(10))
-        .timeout_write(Duration::from_secs(10))
-        .redirects(0)
-        .user_agent("arks-hub/0.0.0 (+Partial local-tls smoke; design≠Claimed)")
-        .tls_config(Arc::new(config))
+    let tls_cfg = ureq::tls::TlsConfig::builder()
+        .disable_verification(true)
         .build();
-    let mut req = agent.get(url).set("Accept", "application/json");
+    let agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_per_read(Some(Duration::from_secs(10)))
+        .timeout_per_write(Some(Duration::from_secs(10)))
+        .max_redirects(0)
+        .user_agent("arks-hub/0.0.0 (+Partial local-tls smoke; design≠Claimed)")
+        .tls_config(tls_cfg)
+        .proxy(None)
+        .build()
+        .new_agent();
+    let mut req = agent.get(url).header("Accept", "application/json");
     if let Some(t) = token {
-        req = req.set("Authorization", &format!("Bearer {t}"));
+        req = req.header("Authorization", &format!("Bearer {t}"));
     }
-    let resp = req
+    let mut resp = req
         .call()
         .map_err(|e| format!("local-tls https Partial: {e}"))?;
-    let status = resp.status();
+    let status = resp.status().as_u16();
     let body = resp
-        .into_string()
+        .body_mut()
+        .read_to_string()
         .map_err(|e| format!("local-tls body: {e}"))?;
     Ok((status, body))
 }

@@ -64,11 +64,13 @@ impl DeviceAuthConfig {
             format!("https://{trimmed}")
         };
         let url = format!("{origin}/healthz");
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(2))
-            .timeout(Duration::from_secs(2))
-            .build();
-        matches!(agent.get(&url).call(), Ok(r) if r.status() == 200)
+        let agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(2)))
+            .timeout_global(Some(Duration::from_secs(2)))
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+        matches!(agent.get(&url).call(), Ok(r) if r.status().as_u16() == 200)
     }
 }
 

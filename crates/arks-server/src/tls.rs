@@ -23,8 +23,9 @@ pub fn load_server_config(
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("tls ServerConfig: {e}"))?;
-    // Prefer HTTP/1.1 ALPN so stock curl/git/ureq negotiate cleanly.
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // Advertise HTTP/2 (h2) with HTTP/1.1 fallback so RFC 9113 clients negotiate h2
+    // while HTTP/1.1 peers continue negotiating http/1.1 cleanly.
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Arc::new(config))
 }
 
@@ -76,6 +77,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (crt, key) = temp_pems(dir.path());
         let cfg = load_server_config(&crt, &key).expect("load generated PEMs");
-        assert_eq!(cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        assert_eq!(
+            cfg.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
     }
 }
