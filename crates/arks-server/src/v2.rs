@@ -7,10 +7,10 @@ use crate::advertise::is_internal_arks_ref;
 use crate::error::ServerError;
 use crate::fabric::list_fabric_drafts;
 use crate::push_onto::normalize_target_ref;
+use crate::upload::{collect_objects_with_bitmap, encode_pack_streaming};
 use crate::walk::collect_closure;
 use arks_kinetic::{KineticDag, KineticStore};
 use arks_oid::{Oid, OidKind};
-use arks_pack::EncodedPack;
 use arks_protocol::{
     KINETIC_V1_CAPABILITY, KINETIC_V1_COMMAND, KineticV1Request, Packet, decode_kinetic_v1_args,
     decode_packet, decode_text_line, encode_kinetic_v1_response, encode_packet, encode_text_line,
@@ -235,6 +235,8 @@ fn fetch_v2(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> 
         ObjectFormat::Sha256 => OidKind::Sha256,
     };
     let mut wants = Vec::new();
+    let mut haves = Vec::new();
+    let mut has_shallow_or_filter = false;
     let mut done = false;
     for a in args {
         if let Some(hex) = a.strip_prefix("want ") {
@@ -250,6 +252,14 @@ fn fetch_v2(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> 
             if !wants.contains(&oid) {
                 wants.push(oid);
             }
+        } else if let Some(hex) = a.strip_prefix("have ") {
+            if let Ok(oid) = Oid::from_hex(hex.trim()) {
+                if oid.kind() == expected_kind && !haves.contains(&oid) {
+                    haves.push(oid);
+                }
+            }
+        } else if a.starts_with("shallow ") || a.starts_with("deepen") || a.starts_with("filter ") {
+            has_shallow_or_filter = true;
         } else if a == "done" {
             done = true;
         }
@@ -268,19 +278,23 @@ fn fetch_v2(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> 
         return Ok(out);
     }
 
-    let get = |oid: &Oid| match repo.store().get(oid) {
-        Ok(obj) => Ok(Some(obj)),
-        Err(arks_store::StoreError::NotFound(_)) => Ok(None),
-        Err(e) => Err(ServerError::Msg(e.to_string())),
+    let objects = match collect_objects_with_bitmap(repo, &wants, &haves, has_shallow_or_filter)? {
+        Some(objs) => objs,
+        None => {
+            let get = |oid: &Oid| match repo.store().get(oid) {
+                Ok(obj) => Ok(Some(obj)),
+                Err(arks_store::StoreError::NotFound(_)) => Ok(None),
+                Err(e) => Err(ServerError::Msg(e.to_string())),
+            };
+            collect_closure(&wants, get)?
+        }
     };
-    let objects = collect_closure(&wants, get)?;
-    let pack = EncodedPack::from_undeltified(repo.object_format(), &objects)
-        .map_err(|e| ServerError::Protocol(format!("pack encode: {e}")))?;
+    let pack = encode_pack_streaming(repo.object_format(), &objects)?;
 
-    // done was sent → omit acknowledgments; send packfile section only.
+    // done was sent -> omit acknowledgments; send packfile section only.
     let mut out = encode_text_line("packfile").map_err(|e| ServerError::Protocol(e.to_string()))?;
     const CHUNK: usize = 65_515;
-    for chunk in pack.pack.chunks(CHUNK) {
+    for chunk in pack.chunks(CHUNK) {
         let mut payload = Vec::with_capacity(1 + chunk.len());
         payload.push(1);
         payload.extend_from_slice(chunk);
