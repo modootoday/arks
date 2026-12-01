@@ -3,11 +3,12 @@ id: sot:root/arks-web-ui-core-framework
 title: arks embedded Rust SSR Web UI core framework interface and dual-line rollout
 status: active
 created: 2026-11-30T10:25:00Z
-updated: 2026-11-30T21:15:00Z
+updated: 2026-12-01T05:55:00Z
 tags: [web-ui, ssr, framework, csp, security, serve, multi-repo, htmx, maintainability, dual-line]
 verify: manual
 rel:
   depends_on:
+    - sot:root/web-platform-baseline
     - sot:root/arks-self-host-server
     - sot:root/arks-server
     - sot:root/crate-architecture
@@ -22,7 +23,7 @@ rel:
 
 # arks embedded Rust SSR Web UI core framework interface and dual-line rollout
 
-Version **0.2.0**. Normative architecture and core interface contract for the embedded Rust
+Version **0.3.0**. Normative architecture and core interface contract for the embedded Rust
 server-side rendered (SSR) Web UI inside `arks-server` (`arks serve`), shared across both
 the `v1.0` (`1.x` GA maintenance) and `v2.0` (`2.x` next-major) release lines.
 
@@ -172,3 +173,20 @@ without merge-conflict thrash:
   or proc-macro template crates (`askama`, `maud`) inside `arks-server`.
 - Introducing Node.js build pipelines, bundlers, or external CDNs.
 - Altering Git Smart/Dumb HTTP, WebDAV, or Git LFS wire semantics.
+
+## 6. Platform baseline and visual system (cross-reference)
+
+Browser-platform behavior around this framework is owned by
+[[sot:root/web-platform-baseline]] and is not restated here. The framework provides the hooks:
+
+| Hook | Owner rows |
+|---|---|
+| `web::core::headers` single header constant (CSP, Permissions-Policy, COOP, CORP) | WP-HDR-1…4 |
+| Fingerprinted asset registry in `web::core::assets` | WP-CACHE-2, WP-PWA-2 |
+| Router `MethodNotAllowed { allow }` reused for HEAD / OPTIONS / 405 | WP-HTTP-1, WP-HTTP-2 |
+| Shell landmarks, skip link, `aria-current`, `<dialog>` command palette | WP-A11Y-1…7 |
+| `web::ui::icon(Icon::…)` over the vendored Lucide sprite (ISC) and the A2-R2 product mark | WP-ICON-1…3 |
+| Theme init script and color-scheme metas | WP-THEME-1 |
+
+Visual design tokens are realigned to the public arks.build site tokens; the icon library is
+Lucide (owner decision). Neither changes Git wire behavior.
