@@ -74,7 +74,7 @@ arks-protocol = { version = "1.3.0", path = "crates/arks-protocol" }
 arks-pack = { version = "1.3.0", path = "crates/arks-pack" }
 arks-remote = { version = "1.3.0", path = "crates/arks-remote" }
 arks-lease = { version = "1.3.0", path = "crates/arks-lease" }
-arks-vfs = { version = "1.3.0", path = "crates/arks-vfs" }
+arks-vfs = { version = "1.3.0", path = "crates/arks-vfs", default-features = false }
 arks-server = { version = "1.3.0", path = "crates/arks-server" }
 arks-hub = { version = "1.3.0", path = "crates/arks-hub" }
 arks-agent = { version = "1.3.0", path = "crates/arks-agent" }

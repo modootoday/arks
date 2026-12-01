@@ -1653,8 +1653,8 @@ mod tests {
         assert!(hashed_str.ends_with(".ipc"));
 
         // Windows pipe name is deterministic and case/slash-normalized.
-        let p1 = windows_pipe_name_for_key(r"\\?\C:\Users\Dev\Repo\.git");
-        let p2 = windows_pipe_name_for_key("c:/users/dev/repo/.git");
+        let p1 = windows_pipe_name_for_key(r"\\?\C:\Workspaces\Repo\.git");
+        let p2 = windows_pipe_name_for_key("c:/workspaces/repo/.git");
         assert_eq!(p1, p2);
         assert!(p1.starts_with(r"\\.\pipe\arks-fsmonitor-"));
         assert_eq!(p1.len(), r"\\.\pipe\arks-fsmonitor-".len() + 32);
