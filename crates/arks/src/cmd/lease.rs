@@ -332,14 +332,14 @@ fn lease_inspect(args: &[String]) -> CliResult<()> {
             Some(rec) => print_record(rec),
             None => println!("no lease for {id}"),
         }
+        return Ok(());
+    }
+    let list = store.manager().list();
+    if list.is_empty() {
+        println!("no active leases");
     } else {
-        let list = store.manager().list();
-        if list.is_empty() {
-            println!("no active leases");
-        } else {
-            for rec in list {
-                print_record(rec);
-            }
+        for rec in list {
+            print_record(rec);
         }
     }
     Ok(())
@@ -355,10 +355,20 @@ fn lease_list_durable(args: &[String]) -> CliResult<()> {
         return Err(CliError::Usage("usage: git lease list [--json]".into()));
     }
     if json {
-        lease_inspect(&["--json".to_string()])
-    } else {
-        lease_inspect(&[])
+        return lease_inspect(&["--json".to_string()]);
     }
+    let mut store = open_store()?;
+    store.manager_mut().expire_due();
+    store.save().map_err(lease_err)?;
+    let list = store.manager().list();
+    if list.is_empty() {
+        println!("no active leases");
+    } else {
+        for rec in list {
+            print_record(rec);
+        }
+    }
+    Ok(())
 }
 
 fn lease_expire(args: &[String]) -> CliResult<()> {
