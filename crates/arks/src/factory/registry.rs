@@ -12,10 +12,12 @@ use super::core::{
     LayerId, print_version, wants_help_flag,
 };
 use super::exit_code::{ExitClass, ExitCodePolicy};
+use super::git_dispatch;
 use super::global_opts::{GlobalOptions, GlobalParseAction, parse_global_options};
 use super::help_render;
 use super::layers::default_layers;
 use super::personality::{Personality, resolve_personality};
+use crate::error::CliError;
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::process::ExitCode;
@@ -221,6 +223,7 @@ impl CommandRegistry {
     }
 
     /// Dispatch a parsed command invocation through the registry.
+    #[allow(dead_code)]
     pub fn dispatch(&self, personality: Personality, raw_args: Vec<String>) -> ExitCode {
         match parse_global_options(personality, raw_args) {
             GlobalParseAction::PrintHelp => {
@@ -338,9 +341,101 @@ pub fn default_registry() -> &'static CommandRegistry {
     DEFAULT_REGISTRY.get_or_init(CommandFactory::build_default)
 }
 
+/// Verified pure classic Git leaves with no `FlagExtension`, no `OverlapLayer`,
+/// no `KineticLayer` split, and no `OpsLayer`/`ForgeClientLayer` override.
+/// Direct dispatch skips initializing the full `DEFAULT_REGISTRY`.
+#[inline]
+fn is_fast_path_git_leaf(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "show"
+            | "blame"
+            | "repack"
+            | "rev-list"
+            | "diff"
+            | "diff-tree"
+            | "cat-file"
+            | "ls-files"
+            | "ls-tree"
+            | "grep"
+            | "fsck"
+            | "pack-objects"
+            | "rev-parse"
+            | "multi-pack-index"
+            | "sparse-checkout"
+            | "diff-files"
+            | "diff-index"
+            | "write-tree"
+            | "read-tree"
+            | "update-index"
+            | "hash-object"
+    )
+}
+
+fn run_fast_git_leaf(personality: Personality, cmd: &str, args: &[String]) -> ExitCode {
+    match git_dispatch::dispatch_git_leaf(cmd, args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(CliError::Exit(code, m)) => {
+            if !m.is_empty() {
+                eprintln!("{m}");
+            }
+            if (m.contains("not a git command") || m.contains("unknown command"))
+                && !m.contains("most similar")
+            {
+                let suggestions = default_registry().suggest_similar(personality, cmd);
+                if !suggestions.is_empty() {
+                    eprintln!("\nThe most similar command is");
+                    for s in suggestions {
+                        eprintln!("\t{s}");
+                    }
+                }
+            }
+            ExitCode::from(code)
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            eprintln!("error: {msg}");
+            if (msg.contains("not a git command")
+                || msg.contains("unknown command")
+                || msg.contains("command not implemented"))
+                && !msg.contains("most similar")
+            {
+                let suggestions = default_registry().suggest_similar(personality, cmd);
+                if !suggestions.is_empty() {
+                    eprintln!("\nThe most similar command is");
+                    for s in suggestions {
+                        eprintln!("\t{s}");
+                    }
+                }
+            }
+            ExitCode::from(ExitClass::GenericFailure as u8)
+        }
+    }
+}
+
+fn can_fast_path_git_invocation(personality: Personality, cmd: &str, args: &[String]) -> bool {
+    if !matches!(personality, Personality::Git | Personality::Arks) {
+        return false;
+    }
+    if wants_help_flag(args, matches!(cmd, "grep" | "show-ref")) {
+        return false;
+    }
+    if is_fast_path_git_leaf(cmd) {
+        return true;
+    }
+    if cmd == "log" {
+        return personality == Personality::Git
+            || !args
+                .iter()
+                .any(|a| matches!(a.as_str(), "--smart" | "-r" | "--revset"));
+    }
+    false
+}
+
 /// Top-level CLI entry point invoked by `main.rs`.
 pub fn dispatch_argv() -> ExitCode {
-    let argv0 = env::args().next();
+    let mut args_iter = env::args();
+    let argv0 = args_iter.next();
     let personality = match resolve_personality(argv0.as_deref()) {
         Ok(p) => p,
         Err(e) => {
@@ -350,8 +445,24 @@ pub fn dispatch_argv() -> ExitCode {
     };
     arks_hub::set_gh_faithful_exit(personality == Personality::Gh);
 
-    let raw_args: Vec<String> = env::args().skip(1).collect();
-    default_registry().dispatch(personality, raw_args)
+    let raw_args: Vec<String> = args_iter.collect();
+    match parse_global_options(personality, raw_args) {
+        GlobalParseAction::PrintHelp => {
+            help_render::print_top_help(default_registry(), personality);
+            ExitCode::SUCCESS
+        }
+        GlobalParseAction::PrintVersion => {
+            print_version(personality);
+            ExitCode::SUCCESS
+        }
+        GlobalParseAction::Exit(code) => code,
+        GlobalParseAction::Dispatch { cmd, args, opts } => {
+            if opts.at_op.is_none() && can_fast_path_git_invocation(personality, &cmd, &args) {
+                return run_fast_git_leaf(personality, &cmd, &args);
+            }
+            default_registry().dispatch_command(personality, &cmd, &args, &opts)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -594,5 +705,137 @@ mod tests {
             reg.layer_of("completion", Personality::Gh),
             Some(LayerId::Forge)
         );
+    }
+
+    #[test]
+    fn fast_path_git_leaves_match_registry_isolation_and_no_overrides() {
+        let reg = CommandFactory::build_default();
+        let fast_leaves = [
+            "show",
+            "blame",
+            "repack",
+            "rev-list",
+            "diff",
+            "diff-tree",
+            "cat-file",
+            "ls-files",
+            "ls-tree",
+            "grep",
+            "fsck",
+            "pack-objects",
+            "rev-parse",
+            "multi-pack-index",
+            "sparse-checkout",
+            "diff-files",
+            "diff-index",
+            "write-tree",
+            "read-tree",
+            "update-index",
+            "hash-object",
+        ];
+
+        for leaf in fast_leaves {
+            assert!(is_fast_path_git_leaf(leaf), "expected fast path for {leaf}");
+            for p in [Personality::Arks, Personality::Git] {
+                if let Some(cmd) = reg.resolve(p, leaf) {
+                    assert_eq!(
+                        cmd.meta().layer,
+                        LayerId::Git,
+                        "{leaf} under {p:?} must be owned exclusively by LayerId::Git"
+                    );
+                    assert_eq!(
+                        cmd.meta().help_mode,
+                        HelpMode::CatalogSummary,
+                        "{leaf} under {p:?} must use CatalogSummary help mode"
+                    );
+                    assert_eq!(
+                        cmd.meta().preserve_short_h,
+                        matches!(leaf, "grep" | "show-ref"),
+                        "{leaf} preserve_short_h mismatch"
+                    );
+                }
+                assert!(
+                    !reg.extensions_for(p).any(|e| e.target_command == leaf),
+                    "{leaf} under {p:?} must not have any registered FlagExtension"
+                );
+            }
+            assert!(
+                reg.resolve(Personality::Gh, leaf).is_none(),
+                "{leaf} must remain hidden under gh personality"
+            );
+        }
+
+        // Commands with FlagExtensions, OverlapLayer, KineticLayer, OpsLayer, or ServeLayer
+        // must never bypass the registry.
+        for non_fast in [
+            "init",
+            "clone",
+            "push",
+            "log",
+            "status",
+            "config",
+            "repo",
+            "lease",
+            "history",
+            "sl",
+            "draft",
+            "serve",
+            "daemon",
+            "help",
+            "version",
+            "completion",
+            "pr",
+            "issue",
+            "hub",
+            "agent",
+        ] {
+            assert!(
+                !is_fast_path_git_leaf(non_fast),
+                "{non_fast} must NOT be on the zero-registry fast path"
+            );
+        }
+
+        // `log` uses a conditional fast path that MUST match its exact FlagExtensions.
+        let log_exts: Vec<&str> = reg
+            .extensions_for(Personality::Arks)
+            .filter(|e| e.target_command == "log")
+            .map(|e| e.flag_syntax)
+            .collect();
+        assert_eq!(log_exts, vec!["arks log --smart", "arks log -r <revset>"]);
+        assert!(
+            !reg.extensions_for(Personality::Git)
+                .any(|e| e.target_command == "log"),
+            "log under git personality must have no FlagExtensions"
+        );
+        assert!(can_fast_path_git_invocation(
+            Personality::Arks,
+            "log",
+            &["--oneline".into()]
+        ));
+        assert!(!can_fast_path_git_invocation(
+            Personality::Arks,
+            "log",
+            &["--smart".into()]
+        ));
+        assert!(!can_fast_path_git_invocation(
+            Personality::Arks,
+            "log",
+            &["-r".into(), "all()".into()]
+        ));
+        assert!(!can_fast_path_git_invocation(
+            Personality::Arks,
+            "log",
+            &["--revset".into(), "all()".into()]
+        ));
+        assert!(!can_fast_path_git_invocation(
+            Personality::Arks,
+            "log",
+            &["--help".into()]
+        ));
+        assert!(can_fast_path_git_invocation(
+            Personality::Git,
+            "log",
+            &["--smart".into()]
+        ));
     }
 }
