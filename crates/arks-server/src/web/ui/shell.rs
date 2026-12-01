@@ -174,7 +174,24 @@ fn render_head<C: UiCtx + ?Sized, M: Render>(ctx: &C, page: &Page<'_, M>, out: &
                 Attr::Content("width=device-width,initial-scale=1"),
             ],
         );
+        h.void_el(
+            "meta",
+            &[Attr::Name("color-scheme"), Attr::Content("light dark")],
+        );
+        h.void_el(
+            "meta",
+            &[Attr::Name("theme-color"), Attr::Content("#0a0a0a")],
+        );
+        // Synchronous external FOUC-free theme initializer (CSP script-src 'self', W-5).
+        let theme_init_src = crate::web::core::assets::core_asset_url("/assets/theme-init.js");
+        h.el("script", &[Attr::Src(theme_init_src)], ());
         h.el("title", &[], page.title);
+        if !page.description.is_empty() {
+            h.void_el(
+                "meta",
+                &[Attr::Name("description"), Attr::Content(page.description)],
+            );
+        }
         h.void_el(
             "meta",
             &[Attr::Property("og:title"), Attr::Content(page.title)],
@@ -205,6 +222,12 @@ fn render_head<C: UiCtx + ?Sized, M: Render>(ctx: &C, page: &Page<'_, M>, out: &
         );
         if let Some(tok) = ctx.csrf_token() {
             h.void_el("meta", &[Attr::Name("arks-csrf"), Attr::Content(tok)]);
+        }
+        if crate::web::core::pwa::pwa_enabled() {
+            h.void_el(
+                "link",
+                &[Attr::Rel("manifest"), Attr::Href("/manifest.webmanifest")],
+            );
         }
         if matches!(page.shell, ShellKind::Repo { .. }) {
             let atom_href = ctx.path("/commits.atom");

@@ -16,6 +16,7 @@ const HTMX_JS: &[u8] = include_bytes!("../../assets/htmx.min.js");
 const DIFF2HTML_JS: &[u8] = include_bytes!("../../assets/diff2html.min.js");
 const DIFF2HTML_CSS: &[u8] = include_bytes!("../../assets/diff2html.min.css");
 const APP_JS: &[u8] = include_bytes!("../../assets/app.js");
+const THEME_INIT_JS: &[u8] = include_bytes!("../../assets/theme-init.js");
 const FAVICON_SVG: &[u8] = include_bytes!("../../assets/favicon.svg");
 const ICONS_SVG: &[u8] = include_bytes!("../../assets/icons.svg");
 
@@ -88,6 +89,12 @@ pub const CORE_ASSETS: &[EmbeddedAsset] = &[
         path: "/assets/app.js",
         content_type: "application/javascript; charset=utf-8",
         bytes: APP_JS,
+        immutable: true,
+    },
+    EmbeddedAsset {
+        path: "/assets/theme-init.js",
+        content_type: "application/javascript; charset=utf-8",
+        bytes: THEME_INIT_JS,
         immutable: true,
     },
     EmbeddedAsset {
