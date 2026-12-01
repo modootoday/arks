@@ -2347,6 +2347,87 @@ fn handle_unified_api_get(
 mod tests {
     use super::*;
 
+    fn acct(name: &str, role: &str, pw: &str, totp: Option<&str>) -> UserAccount {
+        UserAccount {
+            username: name.into(),
+            password_hash: hash_user_password(name, pw),
+            role: role.into(),
+            ssh_keys: Vec::new(),
+            created_at: 0,
+            totp_secret_b32: totp.map(str::to_string),
+            recovery_codes: Vec::new(),
+        }
+    }
+
+    fn basic(user: &str, secret: &str) -> HttpRequest {
+        use base64::Engine as _;
+        let mut r = HttpRequest::new("GET", "/info/refs", "", Vec::new());
+        let b64 = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{secret}"));
+        r.authorization = Some(format!("Basic {b64}"));
+        r
+    }
+
+    #[test]
+    fn basic_password_is_rejected_when_totp_is_enabled() {
+        let mut store = ForgeStore::default();
+        store.users.push(acct(
+            "alice",
+            "maintainer",
+            "pw-alice",
+            Some("JBSWY3DPEHPK3PXP"),
+        ));
+        store.users.push(acct("bob", "maintainer", "pw-bob", None));
+        assert!(resolve_actor(&store, &basic("alice", "pw-alice")).is_none());
+        assert_eq!(
+            resolve_actor(&store, &basic("bob", "pw-bob")).map(|(u, _)| u),
+            Some("bob".to_string())
+        );
+        // A PAT still authenticates a 2FA-enabled account over Basic auth.
+        store.pats.push(PatRecord {
+            id: 1,
+            username: "alice".into(),
+            name: "ci".into(),
+            token_hash: sha256_hex(b"arks_pat_secret"),
+            prefix: "arks_pat_secr".into(),
+            created_at: 0,
+        });
+        assert_eq!(
+            resolve_actor(&store, &basic("alice", "arks_pat_secret")).map(|(u, _)| u),
+            Some("alice".to_string())
+        );
+    }
+
+    #[test]
+    fn pat_access_is_owner_or_admin_once_users_exist() {
+        let mut store = ForgeStore::default();
+        assert!(
+            pat_access_allowed(&store, None, "anyone"),
+            "bootstrap mode stays open"
+        );
+        store.users.push(acct("root", "admin", "x", None));
+        store.users.push(acct("bob", "maintainer", "x", None));
+        let bob = ("bob".to_string(), "maintainer".to_string());
+        let root = ("root".to_string(), "admin".to_string());
+        assert!(pat_access_allowed(&store, Some(&bob), "bob"));
+        assert!(!pat_access_allowed(&store, Some(&bob), "root"));
+        assert!(pat_access_allowed(&store, Some(&root), "bob"));
+        assert!(!pat_access_allowed(&store, None, "bob"));
+    }
+
+    #[test]
+    fn last_admin_cannot_be_demoted() {
+        use super::super::admin_2fa::would_remove_last_admin;
+        let users = vec![
+            acct("root", "admin", "x", None),
+            acct("bob", "maintainer", "x", None),
+        ];
+        assert!(would_remove_last_admin(&users, "root", "maintainer"));
+        assert!(!would_remove_last_admin(&users, "root", "admin"));
+        assert!(!would_remove_last_admin(&users, "bob", "reader"));
+        let two = vec![acct("a", "admin", "x", None), acct("b", "admin", "x", None)];
+        assert!(!would_remove_last_admin(&two, "a", "reader"));
+    }
+
     #[test]
     fn pbkdf2_hmac_sha256_known_answer_vectors() {
         // Standard PBKDF2-HMAC-SHA256 KAT (password="password", salt="salt", c=1, dkLen=32)
