@@ -79,6 +79,37 @@ class TestPortControl(unittest.TestCase):
         self.assertTrue(req)
         self.assertEqual(targets, ["main", "v2.0"])
 
+    def test_feat_and_perf_port_all_active_skip_feature_frozen_v1(self) -> None:
+        for title in (
+            "feat(core): streaming PackWriter and MIDX (G62)",
+            "perf(core): PackSession linear log oneline (G62)",
+        ):
+            ok, req, targets, _ = port_control.evaluate_port_policy(
+                self.manifest,
+                base_branch="v2.0",
+                title=title,
+                body="## Summary\nShared scale perf.",
+                labels=["port/all-active"],
+                files=["crates/arks-pack/src/writer.rs"],
+                commit_subjects=[title],
+            )
+            self.assertTrue(ok)
+            self.assertTrue(req)
+            self.assertEqual(targets, ["main"])
+
+    def test_explicit_port_v1_overrides_feature_freeze(self) -> None:
+        ok, _, targets, _ = port_control.evaluate_port_policy(
+            self.manifest,
+            base_branch="v2.0",
+            title="perf(core): explicit backport requested",
+            body="## Summary\nExplicitly requested on v1.0.",
+            labels=["port/v1.0"],
+            files=["crates/arks-pack/src/writer.rs"],
+            commit_subjects=["perf(core): explicit backport requested"],
+        )
+        self.assertTrue(ok)
+        self.assertEqual(targets, ["v1.0"])
+
     def test_port_none_requires_non_placeholder_waiver(self) -> None:
         ok_missing, _, _, _ = port_control.evaluate_port_policy(
             self.manifest,
@@ -356,6 +387,46 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             port_label_to_branch=label_map,
         )
         self.assertEqual(gaps_with_open, [])
+
+    def test_analyze_pr_parity_skips_feature_frozen_for_non_maintenance(self) -> None:
+        active = ["main", "v1.0", "v2.0"]
+        merged = [
+            {
+                "number": 388,
+                "baseRefName": "v2.0",
+                "title": "perf(core): PackSession linear log oneline (G62)",
+                "body": "G62 perf wave.",
+                "labels": [{"name": "port/all-active"}],
+                "mergedAt": "2026-12-01T12:33:00Z",
+                "mergeCommit": {"oid": "4444444ddddddddddddddddddddddddddddddddd"},
+                "commits": [],
+                "files": [{"path": "crates/arks/src/cmd/log_cmd.rs"}],
+                "url": "https://github.com/modootoday/arks/pull/388",
+            },
+            {
+                "number": 392,
+                "baseRefName": "main",
+                "title": "fix(port): [main] port #388",
+                "body": "Ports #388",
+                "labels": [{"name": "auto-port"}, {"name": "port/none"}],
+                "mergedAt": "2026-12-01T12:40:00Z",
+                "mergeCommit": {"oid": "5555555eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"},
+                "commits": [],
+                "files": [{"path": "crates/arks/src/cmd/log_cmd.rs"}],
+                "url": "https://github.com/modootoday/arks/pull/392",
+            },
+        ]
+        gaps = parity_audit.analyze_pr_parity(
+            active_branches=active,
+            merged_prs=merged,
+            open_prs=[],
+            conflict_issues=[],
+            cherry_picks_by_branch={"main": set(), "v1.0": set(), "v2.0": set()},
+            req_types={"fix", "security", "revert"},
+            req_prefixes=("crates/", "Cargo.toml", "Cargo.lock", "SECURITY.md"),
+            feature_frozen_branches={"v1.0"},
+        )
+        self.assertEqual(gaps, [])
 
 
 class TestAgyMultiLineGovernance(unittest.TestCase):
