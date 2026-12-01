@@ -23,6 +23,7 @@ Rules: `05-english-only`, `28-evidence-honesty`, `29-stub-vs-claimed`, `80-publi
    - `docs/_data/**`
    - `README.md`
    NEVER modify `crates/**`, `Cargo.toml`, `Cargo.lock`, `.github/workflows/**`, `.spec/**`, `scripts/**`, or `verify/**`.
+   (Note: `CHANGELOG.md` and `SECURITY.md` release ledger propagation to `main` is handled deterministically by `scripts/sync-release-to-main.py` / `.github/workflows/release-main-sync.yml` per `public-surface.sot.md` Rule 36.)
 2. **Single public-surface target (`main` only):** Even when receipts originate from a `v1.0` or `v2.0` release tag, ALWAYS branch from `origin/main` and open the PR against **`--base main`**. NEVER push or duplicate marketing/docs changes onto `v1.0` or `v2.0`.
 3. **English-only & human vocabulary (Rules 05 & 80):**
    - Zero Hangul characters anywhere in edited files, commit messages, or PR titles/bodies.

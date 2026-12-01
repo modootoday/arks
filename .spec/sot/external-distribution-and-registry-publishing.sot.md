@@ -3,8 +3,8 @@ id: sot:root/external-distribution-and-registry-publishing
 title: External distribution and multi-registry OIDC publishing (D1–D6)
 status: active
 created: 2026-11-28T07:00:00Z
-updated: 2026-11-29T12:35:00Z
-tags: [release, distribution, oidc, trusted-publishing, github-pages, crates-io, pypi, npm, rubygems, ghcr, homebrew, scoop, nix, aur, sbom, attestation]
+updated: 2026-12-01T18:50:00Z
+tags: [release, distribution, oidc, trusted-publishing, github-pages, crates-io, pypi, npm, rubygems, ghcr, homebrew, scoop, nix, aur, sbom, attestation, cadence, changelog]
 verify: manual
 rel:
   depends_on:
@@ -15,20 +15,26 @@ rel:
     - sot:root/product-finalization-and-release-readiness
     - sot:root/autonomous-operation
     - sot:root/agy-automated-development
+    - sot:root/multi-line-maintenance-and-session-topology
     - research:root/20261110085731
   governs:
     - .spec/plan/20261128070000-external-distribution-d1-d6.plan.md
+    - .github/release-lines.json
     - .github/workflows/pages.yml
     - .github/workflows/release.yml
+    - .github/workflows/release-main-sync.yml
     - packaging/
     - flake.nix
     - deploy/Dockerfile.release
     - scripts/release-channel-readiness.sh
+    - scripts/extract-release-notes.py
+    - scripts/release-cadence-check.py
+    - scripts/sync-release-to-main.py
 ---
 
 # External distribution and multi-registry OIDC publishing (D1–D6 + Zero-Cost Universal Expansion)
 
-Version **0.3.0**. Normative specification for shipping **`arks`** across every zero-cost external
+Version **0.4.0**. Normative specification for shipping **`arks`** across every zero-cost external
 distribution surface: **GitHub Releases** (8 universal targets + CycloneDX 1.5 SBOM + build
 provenance attestations), **GitHub Pages**, **`crates.io`**, **`PyPI`**, **`npm`**, **`RubyGems`**,
 **GHCR** multi-arch server container (`ghcr.io/modootoday/arks`), official brand-wide
@@ -182,3 +188,69 @@ Live registry checks confirmed package naming across every KEEP channel:
    PyPI 8-wheel, npm 4-package, RubyGems 7-gem, Homebrew 4-arch `arks.rb`, Scoop 2-arch
    `arks.json`, AUR `PKGBUILD`/`.SRCINFO`, CycloneDX SBOM, dual static musl, and GHCR container
    smokes, authorizing `v1.2.0` live tag release.
+
+## 5. Release cadence, batching, automated release notes, and `main` ledger sync (normative)
+
+Machine-readable policy defaults live in `.github/release-lines.json` (`release_policy`) and are
+enforced by `scripts/extract-release-notes.py`, `scripts/release-cadence-check.py`,
+`scripts/sync-release-to-main.py`, and `.github/workflows/release-main-sync.yml`.
+
+### 5.1 Release cadence and batching discipline
+
+1. **Decouple maintenance cycles from public releases:** Routine bug-fix PRs and dogfooding
+   improvement cycles accumulate verified changes under the release line's `## [Unreleased]`
+   section (`default_dogfood_release_mode = BATCH_UNRELEASED`). Completing a single non-critical
+   fix PR or dogfooding scenario pack MUST NOT automatically cut a public `v*` release tag.
+2. **Regular maintenance patch train (`Release-Class: scheduled`):**
+   - **Minimum cooldown:** At least **7 calendar days** (`regular_patch_min_cooldown_days: 7`)
+     since the immediately preceding public release on the same release line (at most 1 scheduled
+     patch release per week).
+   - **Minimum product-value gate:** At least one user-visible product change under
+     `crates/`, `packaging/`, or `deploy/` MUST exist since the previous tag. Spec-only,
+     docs-only, CI-only, or dogfooding-harness-only changes MUST NEVER cut a binary or registry
+     release.
+3. **Expedited out-of-band releases (`Release-Class: expedited` / `owner-override`):**
+   Waiving the 7-day cooldown is permitted **ONLY** when the release PR body explicitly records
+   one of the canonical expedited classes from `.github/release-lines.json`:
+   - `cve-security`: Critical/High CVE or live OSV advisory fix, auth/CSRF/SSRF/sandbox boundary
+     bypass, or privilege escalation.
+   - `p0-integrity-data-loss`: Repository corruption (`git fsck` failure), unhandled crash/panic
+     on core paths, cross-worktree lock/lease isolation bypass, or data loss.
+   - `severe-regression`: Confirmed regression introduced by the immediately preceding release.
+   - `owner-override`: Explicit owner instruction authorizing an immediate release cut.
+4. **Pre-tag gate:** Before pushing any `v*` tag, `python3 -I scripts/release-cadence-check.py`
+   MUST pass (validating `Cargo.toml`, `CHANGELOG.md` entry, product-change presence, and
+   cooldown or explicit expedited/owner-override rationale).
+
+### 5.2 Fail-closed automated GitHub Release notes
+
+1. **Zero hardcoded boilerplate:** `.github/workflows/release.yml` job `github-release` MUST
+   NEVER pass a hardcoded generic `--notes "..."` stub.
+2. **Deterministic extraction (`scripts/extract-release-notes.py`):** `github-release` MUST run
+   `python3 -I scripts/extract-release-notes.py --tag "$TAG" --changelog CHANGELOG.md --out artifacts/RELEASE_NOTES.md`
+   and pass `--notes-file artifacts/RELEASE_NOTES.md` to both `gh release create --draft` and
+   draft-reuse `gh release edit`.
+3. **Fail-closed contract:** `extract-release-notes.py` MUST exit non-zero if `## [<version>]` is
+   absent, empty, or contains placeholder markers (`TBD`, `TODO`), and MUST append a standardized
+   `### Supply Chain & Distribution` block (8 targets, `SHA256SUMS`, CycloneDX SBOM, Homebrew /
+   Scoop / AUR recipes, `gh attestation verify`, GHCR tag, and Full Changelog compare link).
+4. **Dry-run verification:** `dry-run-smoke` in `.github/workflows/release.yml` MUST execute
+   `scripts/extract-release-notes.py` against `CHANGELOG.md` so extractor regressions fail before
+   tagging.
+
+### 5.3 Multi-line `CHANGELOG.md` ledger and mandatory post-release `main` sync
+
+1. **Unified repository ledger on `main`:** `main:CHANGELOG.md` is the canonical public release
+   ledger recording **every** shipped public release across all release lines (`1.x` GA LTS and
+   future `2.x` releases) in descending SemVer order.
+2. **Per-line `[Unreleased]` separation:** Each active release branch (`v1.0`, `v2.0`) maintains
+   its own `## [Unreleased]` batch buffer and its own shipped sections. When `v2.0` promotes into
+   `main`, all shipped `1.x` sections on `main:CHANGELOG.md` MUST be preserved chronologically so
+   no release history is ever lost.
+3. **Mandatory post-release `main` sync DoD:** Every public release cut on a non-`main` branch
+   (`v1.0` or `v2.0`) MUST synchronize its shipped `CHANGELOG.md` section, `SECURITY.md` active
+   version row, `docs/index.md` `softwareVersion`, and `docs/release.md` live channel status onto
+   `main` via deterministic `scripts/sync-release-to-main.py` and
+   `.github/workflows/release-main-sync.yml` (`agy/gov/sync-release-<tag>-to-main`, `Lane: L-gov`,
+   `port/none`).
+

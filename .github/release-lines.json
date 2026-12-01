@@ -17,6 +17,25 @@
       "SECURITY.md"
     ]
   },
+  "release_policy": {
+    "canonical_changelog_branch": "main",
+    "regular_patch_min_cooldown_days": 7,
+    "require_product_code_changes": true,
+    "product_code_prefixes": [
+      "crates/",
+      "packaging/",
+      "deploy/"
+    ],
+    "expedited_classes": [
+      "cve-security",
+      "p0-integrity-data-loss",
+      "severe-regression",
+      "owner-override"
+    ],
+    "require_changelog_entry": true,
+    "require_main_ledger_sync": true,
+    "default_dogfood_release_mode": "BATCH_UNRELEASED"
+  },
   "lines": [
     {
       "id": "main",

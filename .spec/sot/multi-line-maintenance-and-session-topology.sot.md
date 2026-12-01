@@ -3,8 +3,8 @@ id: sot:root/multi-line-maintenance-and-session-topology
 title: Centralized multi-line maintenance control plane and 4-session agy topology
 status: active
 created: 2026-11-30T11:35:00Z
-updated: 2026-11-30T14:05:00Z
-tags: [governance, maintenance, multi-branch, security, cve, backport, agy, parallelism, sessions]
+updated: 2026-12-01T18:50:00Z
+tags: [governance, maintenance, multi-branch, security, cve, backport, agy, parallelism, sessions, changelog, release-cadence]
 verify: manual
 rel:
   depends_on:
@@ -12,6 +12,7 @@ rel:
     - sot:root/agy-automated-development
     - sot:root/autonomous-operation
     - sot:root/public-surface
+    - sot:root/external-distribution-and-registry-publishing
     - adr:root/20261119220000
     - adr:root/20261128035000
     - adr:root/20261130113500
@@ -28,18 +29,24 @@ rel:
     - .github/workflows/upstream-radar.yml
     - .github/workflows/daily-sec-patrol.yml
     - .github/workflows/dependabot-auto-merge.yml
+    - .github/workflows/release-main-sync.yml
     - scripts/port-control.py
     - scripts/branch-parity-audit.py
     - scripts/daily-sec-patrol.py
     - scripts/invoke-antigravity-agent.py
+    - scripts/extract-release-notes.py
+    - scripts/release-cadence-check.py
+    - scripts/sync-release-to-main.py
     - verify/scripts/test_multi_line_governance.py
+    - verify/scripts/test_release_governance.py
     - .agents/skills/sec-autonomous-triage/SKILL.md
     - SECURITY.md
+    - CHANGELOG.md
 ---
 
 # Centralized multi-line maintenance control plane and 4-session `agy` topology
 
-Version **0.2.0**. Normative specification for coordinating concurrent release lines
+Version **0.3.0**. Normative specification for coordinating concurrent release lines
 (`main`, `v1.0`, `v2.0`, and future `v*` lines) and multi-session `agy` operations in
 `modootoday/arks` without manual 3-way PR duplication, missed CVE backports, or false
 cross-branch lock collisions.
@@ -165,6 +172,45 @@ labels (or on manual `workflow_dispatch` with `pr_number` + `target_branches`),
    in the merged PR body or by matching `Ports #<src>` against the issue's
    `<!-- arks:port-conflict:pr-<src>:to-<base_branch> -->` marker.
 
+### 3.3 Unified `CHANGELOG.md` Ledger & Post-Release `main` Sync
+
+Code fixes flow across lines via `auto-port.yml`, whereas release-cut PRs (`chore(release): prepare vX.Y.Z`)
+carry `port/none` so line-specific `Cargo.toml` bumps do not collide across `main`, `v1.0`, and `v2.0`.
+To prevent `main` (default branch and GitHub Pages source) from lagging behind shipped `v1.0` or `v2.0`
+releases:
+
+1. **`main:CHANGELOG.md` is the canonical unified release ledger:** Every shipped `v*` release across
+   every active release line (`1.x` GA LTS and future `2.x` releases) MUST be recorded verbatim in
+   `main:CHANGELOG.md` in descending SemVer order.
+2. **Line-scoped `[Unreleased]` buffers:** `v1.0:CHANGELOG.md` and `v2.0:CHANGELOG.md` each maintain
+   their own `## [Unreleased]` batch section for upcoming changes on that line. `v2.0` does not
+   duplicate every `1.x` patch section while pre-GA; upon `v2.0` GA promotion into `main` (§6),
+   all shipped `1.x` release sections in `main:CHANGELOG.md` MUST be preserved chronologically below
+   `2.0.0`.
+3. **Deterministic post-release sync (`.github/workflows/release-main-sync.yml` + `scripts/sync-release-to-main.py`):**
+   Whenever a `v*` release completes on a non-`main` branch (or via manual `workflow_dispatch`),
+   `main` runs `scripts/sync-release-to-main.py` to idempotently insert/update the shipped
+   `CHANGELOG.md` section from `<tag>:CHANGELOG.md`, align `SECURITY.md` supported versions,
+   update `docs/index.md` `softwareVersion`, and update `docs/release.md` live channel versions,
+   opening `agy/gov/sync-release-<tag>-to-main` (`--base main`, `Lane: L-gov`, `port/none`,
+   auto-merge via `ARKS_PORT_BOT_TOKEN`).
+4. **Fail-closed GitHub Release notes:** `.github/workflows/release.yml` MUST extract GitHub
+   Release notes directly from `CHANGELOG.md` via `scripts/extract-release-notes.py` (never
+   hardcoded generic stubs; [[sot:root/external-distribution-and-registry-publishing]] §5.2).
+
+### 3.4 Release Cadence & Batching Policy
+
+Normative release cadence parameters are declared in `.github/release-lines.json` (`release_policy`)
+and specified in [[sot:root/external-distribution-and-registry-publishing]] §5.1:
+
+- **Scheduled patch cooldown:** Minimum **7 calendar days** between regular `1.x` patch releases,
+  requiring at least one user-visible product code change (`crates/`, `packaging/`, or `deploy/`).
+- **Batching by default:** Routine maintenance PRs and dogfooding cycles accumulate under
+  `## [Unreleased]` (`default_dogfood_release_mode = BATCH_UNRELEASED`).
+- **Expedited out-of-band release:** Waives the 7-day cooldown ONLY for `cve-security`,
+  `p0-integrity-data-loss`, `severe-regression`, or explicit `owner-override`, enforced pre-tag by
+  `scripts/release-cadence-check.py`.
+
 ## 4. Centralized Multi-Branch Security Radar, Dependabot & Parity Audit
 
 1. **Matrix Upstream Tech Radar (`.github/workflows/upstream-radar.yml`):**
@@ -184,11 +230,13 @@ labels (or on manual `workflow_dispatch` with `pr_number` + `target_branches`),
      `dependabot/fetch-metadata` that the update is `semver-patch` (all lines) or `semver-minor`
      (non-frozen lines only; never `semver-major`), and enables GitHub native `--auto --merge`
      so Dependabot updates merge only after all required checks pass.
-3. **Cross-Branch Patch & CVE Parity Audit (`.github/workflows/branch-parity-audit.yml`):**
+3. **Cross-Branch Patch, CVE & Release-Ledger Parity Audit (`.github/workflows/branch-parity-audit.yml`):**
    - Daily schedule + `workflow_dispatch` running `scripts/branch-parity-audit.py`.
    - Audits recently merged `fix`/`security`/`revert` PRs across all active lines against
      `Ports #<pr>` references, `(cherry picked from commit <sha>)` trailers, and `port/none`
      waivers, flagging unported fixes and cross-branch `Cargo.lock` dependency/CVE skew.
+   - Audits that every published `v*` GitHub Release is present in `origin/main:CHANGELOG.md` and
+     does not carry the legacy generic boilerplate release note stub.
 4. **Multi-Line Step 0 Sweep (`verify/scripts/agy-governance-check.py`):**
    - Checks workflow health across **every** active line in `.github/release-lines.json`, enforces
      per-base lane/hot-file locks and multi-line PR caps, and surfaces open `port-conflict` and
@@ -248,7 +296,8 @@ autonomous patrol pipeline (`.github/workflows/daily-sec-patrol.yml`):
 
 When `v2.0.0` completes clean-room certification and ships GA (Level A2 owner action):
 
-1. Promote `v2.0` into `main` so `main` becomes the active `2.x` GA trunk + control plane.
+1. Promote `v2.0` into `main` so `main` becomes the active `2.x` GA trunk + control plane,
+   preserving every shipped `1.x` section in `main:CHANGELOG.md` chronologically below `2.0.0`.
 2. Keep `v1.0` as the `ga-lts` maintenance line until its `eol` date.
 3. Remove the separate `v2.0` branch entry from `.github/release-lines.json` and
    `.github/dependabot.yml`, reducing active maintained lines to two (`main` + `v1.0`).
@@ -256,15 +305,18 @@ When `v2.0.0` completes clean-room certification and ships GA (Level A2 owner ac
 
 ## 7. Verification
 
-1. Unit test suite `python3 -m unittest verify/scripts/test_multi_line_governance.py -v` passes
-   (covering manifest loading, matrix output, port-policy label/waiver enforcement, per-base
-   lane/hot-file lock scoping, multi-line PR caps, cross-branch parity matching, daily patrol
-   trust-gating/deduplication/idle-skip, and Antigravity invoker payload & secret redaction).
+1. Unit test suites `python3 -m unittest verify/scripts/test_multi_line_governance.py verify/scripts/test_release_governance.py verify/scripts/test_release_docs_sync.py -v`
+   pass (covering manifest loading, `release_policy`, matrix output, port-policy label/waiver
+   enforcement, per-base lane/hot-file lock scoping, multi-line PR caps, cross-branch &
+   release-ledger parity matching, fail-closed `extract-release-notes.py`, 7-day cadence &
+   expedited-class gating in `release-cadence-check.py`, idempotent `sync-release-to-main.py`,
+   daily patrol trust-gating/deduplication/idle-skip, and Antigravity invoker payload & secret
+   redaction).
 2. `python3 -I scripts/port-control.py matrix` emits valid JSON for all active lines in
    `.github/release-lines.json`.
 3. `python3 -I verify/scripts/agy-governance-check.py sweep --no-fetch` and `gate` pass cleanly.
 4. `python3 -I verify/scripts/public-surface-drift-check.py --strict` passes with `0` errors and
    `0` warnings.
-5. Live `workflow_dispatch` runs of `upstream-radar.yml`, `branch-parity-audit.yml`, and
-   `daily-sec-patrol.yml` on `main` verify multi-branch coverage across `main`, `v1.0`, and
-   `v2.0`.
+5. Live `workflow_dispatch` runs of `upstream-radar.yml`, `branch-parity-audit.yml`,
+   `release-main-sync.yml`, and `daily-sec-patrol.yml` on `main` verify multi-branch coverage
+   across `main`, `v1.0`, and `v2.0`.
