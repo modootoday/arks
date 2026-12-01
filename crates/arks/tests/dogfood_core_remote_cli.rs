@@ -762,3 +762,69 @@ fn racy_git_same_size_rapid_overwrite_detected_by_status_diff_and_commit_a() {
     );
     assert_eq!(count.trim(), "13");
 }
+
+#[test]
+fn sparse_checkout_init_cone_applies_immediately_and_preserves_dirty() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("sparse-init-repo");
+    fs::create_dir_all(repo_dir.join("apps/web")).unwrap();
+    fs::create_dir_all(repo_dir.join("libs/core")).unwrap();
+    assert_ok(&run_arks(&repo_dir, &["init", "-b", "main"], &[]), "init");
+
+    fs::write(repo_dir.join("README.md"), "# monorepo\n").unwrap();
+    fs::write(repo_dir.join("apps/web/index.txt"), "web v1\n").unwrap();
+    fs::write(repo_dir.join("libs/core/core.txt"), "core v1\n").unwrap();
+    assert_ok(&run_arks(&repo_dir, &["add", "."], &[]), "add");
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "init"], &[]),
+        "commit",
+    );
+
+    // Local dirty edit in libs/core must not be clobbered on init --cone.
+    fs::write(repo_dir.join("libs/core/core.txt"), "core dirty\n").unwrap();
+
+    assert_ok(
+        &run_arks(&repo_dir, &["sparse-checkout", "init", "--cone"], &[]),
+        "sparse-checkout init --cone",
+    );
+    assert!(repo_dir.join("README.md").is_file(), "root file kept");
+    assert!(
+        !repo_dir.join("apps/web/index.txt").exists(),
+        "clean subdir file must be pruned immediately by init --cone"
+    );
+    assert!(
+        !repo_dir.join("apps").exists(),
+        "empty parent dir must be pruned immediately by init --cone"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("libs/core/core.txt")).unwrap(),
+        "core dirty\n",
+        "dirty subdir file must be preserved"
+    );
+
+    // Clean the dirty file, select apps/web, then re-run init --cone and ensure
+    // existing cone patterns are preserved rather than wiped.
+    fs::write(repo_dir.join("libs/core/core.txt"), "core v1\n").unwrap();
+    assert_ok(
+        &run_arks(&repo_dir, &["sparse-checkout", "set", "apps/web"], &[]),
+        "sparse-checkout set apps/web",
+    );
+    assert!(repo_dir.join("apps/web/index.txt").is_file());
+    assert!(!repo_dir.join("libs/core/core.txt").exists());
+
+    assert_ok(
+        &run_arks(&repo_dir, &["sparse-checkout", "init", "--cone"], &[]),
+        "re-run sparse-checkout init --cone",
+    );
+    assert!(
+        repo_dir.join("apps/web/index.txt").is_file(),
+        "re-running init --cone must preserve existing cone patterns"
+    );
+    assert!(!repo_dir.join("libs/core/core.txt").exists());
+
+    assert_ok(
+        &run_arks(&repo_dir, &["sparse-checkout", "disable"], &[]),
+        "sparse-checkout disable",
+    );
+    assert!(repo_dir.join("libs/core/core.txt").is_file());
+}
