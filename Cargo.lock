@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "arks"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "arks-agent",
  "arks-config",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "arks-agent"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "arks-net",
  "ureq",
@@ -52,14 +52,14 @@ dependencies = [
 
 [[package]]
 name = "arks-config"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "arks-hash"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "ring",
  "sha1collisiondetection",
@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "arks-hostfs"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "thiserror",
  "windows",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "arks-hub"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "arks-net",
  "arks-object",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "arks-index"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "arks-hash",
  "arks-oid",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "arks-lease"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "arks-hash",
  "arks-index",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "arks-net"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "arks-config",
  "rustls",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "arks-object"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "arks-hash",
  "arks-oid",
@@ -148,14 +148,14 @@ dependencies = [
 
 [[package]]
 name = "arks-oid"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "arks-pack"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "arks-hash",
  "arks-object",
@@ -167,14 +167,14 @@ dependencies = [
 
 [[package]]
 name = "arks-protocol"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "arks-refs"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "arks-oid",
  "crc32fast",
@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "arks-remote"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "arks-index",
  "arks-net",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "arks-repo"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "arks-object",
  "arks-oid",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "arks-server"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "arks-config",
  "arks-index",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "arks-store"
-version = "1.3.1"
+version = "1.3.2"
 dependencies = [
  "arks-hash",
  "arks-object",
@@ -504,7 +504,7 @@ dependencies = [
  "curve25519-dalek",
  "ed25519",
  "serde",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "signature",
  "subtle",
  "zeroize",
@@ -1012,9 +1012,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
