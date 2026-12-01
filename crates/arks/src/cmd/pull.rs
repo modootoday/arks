@@ -560,7 +560,9 @@ fn shortlog_block(
             let obj = repo.get_object(&c)?;
             let commit = arks_object::Commit::decode(&obj.payload)?;
             commits.push((commit.committer.timestamp, commit.message.clone()));
-            stack.extend(commit.parents.iter().copied());
+            if !repo.is_shallow_commit(&c) {
+                stack.extend(commit.parents.iter().copied());
+            }
         }
         commits.sort_by_key(|c| std::cmp::Reverse(c.0));
         for (_, m) in commits.iter().take(n) {

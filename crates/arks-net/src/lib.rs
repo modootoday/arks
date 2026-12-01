@@ -178,9 +178,196 @@ pub fn url_host(url: &str) -> &str {
     hostport.split(':').next().unwrap_or(hostport)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedUrlScope {
+    scheme: Option<String>,
+    user: Option<String>,
+    host: String,
+    port: Option<u16>,
+    path: String,
+}
+
+fn parse_url_scope(raw: &str) -> Option<ParsedUrlScope> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (scheme, rest) = if let Some((s, r)) = trimmed.split_once("://") {
+        (Some(s.to_ascii_lowercase()), r)
+    } else {
+        (None, trimmed)
+    };
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let (user, hostport) = match authority.rsplit_once('@') {
+        Some((u, hp)) if !hp.is_empty() => (Some(u.split(':').next().unwrap_or(u).to_string()), hp),
+        _ => (None, authority),
+    };
+    let (host, port) = if let Some(inner) = hostport.strip_prefix('[') {
+        let (h, after) = inner.split_once(']')?;
+        let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        (h.to_ascii_lowercase(), port)
+    } else if let Some((h, p)) = hostport.rsplit_once(':') {
+        if let Ok(port_num) = p.parse::<u16>() {
+            (h.to_ascii_lowercase(), Some(port_num))
+        } else {
+            (hostport.to_ascii_lowercase(), None)
+        }
+    } else {
+        (hostport.to_ascii_lowercase(), None)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(ParsedUrlScope {
+        scheme,
+        user,
+        host,
+        port,
+        path: path.to_string(),
+    })
+}
+
+fn effective_port(scheme: Option<&str>, port: Option<u16>) -> Option<u16> {
+    port.or(match scheme {
+        Some("http") => Some(80),
+        Some("https") => Some(443),
+        Some("ssh") => Some(22),
+        Some("git") => Some(9418),
+        _ => None,
+    })
+}
+
+/// Match a Git config URL subsection (`[http "<pattern>"]` or `[credential "<pattern>"]`)
+/// against `target_url` per `git-config(1)` and `gitcredentials(7)`.
+pub fn url_scope_matches(pattern: &str, target_url: &str) -> bool {
+    let Some(pat) = parse_url_scope(pattern) else {
+        return false;
+    };
+    let Some(tgt) = parse_url_scope(target_url) else {
+        return false;
+    };
+    if let Some(ref ps) = pat.scheme {
+        if tgt.scheme.as_deref() != Some(ps.as_str()) {
+            return false;
+        }
+    }
+    if let Some(ref pu) = pat.user {
+        if tgt.user.as_deref() != Some(pu.as_str()) {
+            return false;
+        }
+    }
+    let host_ok = if let Some(suffix) = pat.host.strip_prefix("*.") {
+        tgt.host.len() > suffix.len()
+            && tgt.host.ends_with(suffix)
+            && tgt.host.as_bytes()[tgt.host.len() - suffix.len() - 1] == b'.'
+    } else {
+        tgt.host == pat.host
+    };
+    if !host_ok {
+        return false;
+    }
+    if pat.port.is_some() {
+        let p_eff = effective_port(pat.scheme.as_deref(), pat.port);
+        let t_eff = effective_port(tgt.scheme.as_deref(), tgt.port);
+        if p_eff != t_eff {
+            return false;
+        }
+    }
+    let pat_path = pat.path.trim_end_matches('/');
+    if pat_path.is_empty() {
+        return true;
+    }
+    let tgt_path = tgt.path.trim_end_matches('/');
+    tgt_path == pat_path
+        || (tgt_path.len() > pat_path.len()
+            && tgt_path.starts_with(pat_path)
+            && tgt_path.as_bytes()[pat_path.len()] == b'/')
+}
+
+/// Resolve `http.extraHeader` and matching `http.<url>.extraHeader` entries from `cfg`
+/// in precedence order per `git-config(1)` (`""` resets previously accumulated headers).
+pub fn extra_headers_for_url_from_config(cfg: &ConfigSet, url: &str) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for entry in cfg.entries() {
+        let matches = if entry.key == "http.extraheader" {
+            true
+        } else if let Some(rest) = entry.key.strip_prefix("http.") {
+            rest.strip_suffix(".extraheader")
+                .is_some_and(|pat| url_scope_matches(pat, url))
+        } else {
+            false
+        };
+        if !matches {
+            continue;
+        }
+        let val = entry.value.as_deref().unwrap_or("").trim();
+        if val.is_empty() {
+            headers.clear();
+            continue;
+        }
+        if val.contains('\r') || val.contains('\n') {
+            continue;
+        }
+        if let Some((name, value)) = val.split_once(':') {
+            let name = name.trim();
+            if !name.is_empty() {
+                headers.push((name.to_string(), value.trim().to_string()));
+            }
+        }
+    }
+    headers
+}
+
+/// Resolve `http.extraHeader` / `http.<url>.extraHeader` from the current environment config.
+pub fn extra_headers_for_url(url: &str) -> Vec<(String, String)> {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    extra_headers_for_url_from_config(&ConfigSet::load_discovered(&cwd), url)
+}
+
+/// Rewrite `url` using longest-prefix `url.<base>.insteadOf` (and `url.<base>.pushInsteadOf`
+/// when `for_push` is true) per `git-config(1)`.
+pub fn rewrite_url_instead_of_from_config(cfg: &ConfigSet, url: &str, for_push: bool) -> String {
+    let find_best = |key_name: &str| -> Option<(String, String)> {
+        let mut best: Option<(String, String)> = None;
+        for (base, prefix) in cfg.subsections("url", key_name) {
+            if prefix.is_empty() || !url.starts_with(&prefix) {
+                continue;
+            }
+            let replace = match &best {
+                None => true,
+                Some((_, prev_prefix)) => prefix.len() >= prev_prefix.len(),
+            };
+            if replace {
+                best = Some((base, prefix));
+            }
+        }
+        best
+    };
+    if for_push {
+        if let Some((base, prefix)) = find_best("pushinsteadof") {
+            return format!("{base}{}", &url[prefix.len()..]);
+        }
+    }
+    if let Some((base, prefix)) = find_best("insteadof") {
+        return format!("{base}{}", &url[prefix.len()..]);
+    }
+    url.to_string()
+}
+
+/// Rewrite `url` via `url.<base>.insteadOf` / `pushInsteadOf` discovered from current config.
+pub fn rewrite_url_instead_of(url: &str, for_push: bool) -> String {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    rewrite_url_instead_of_from_config(&ConfigSet::load_discovered(&cwd), url, for_push)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arks_config::ConfigScope;
 
     #[test]
     fn no_proxy_suffix_and_star() {
@@ -220,5 +407,100 @@ mod tests {
         };
         assert!(p.apply(ureq::AgentBuilder::new(), "x").is_err());
         let _ = std::fs::remove_file(dir);
+    }
+
+    #[test]
+    fn url_scope_matches_scheme_host_port_and_path() {
+        assert!(url_scope_matches(
+            "https://github.com",
+            "https://github.com/modootoday/arks.git"
+        ));
+        assert!(!url_scope_matches(
+            "https://github.com",
+            "http://127.0.0.1:8080/repo.git"
+        ));
+        assert!(!url_scope_matches(
+            "https://github.com/org",
+            "https://github.com/org2/repo.git"
+        ));
+        assert!(url_scope_matches(
+            "https://github.com/org/",
+            "https://github.com/org/repo.git"
+        ));
+        assert!(url_scope_matches(
+            "*.example.com",
+            "https://git.example.com/a.git"
+        ));
+        assert!(!url_scope_matches(
+            "*.example.com",
+            "https://example.com/a.git"
+        ));
+    }
+
+    #[test]
+    fn extra_headers_honors_scope_and_empty_reset() {
+        let mut cfg = ConfigSet::new();
+        cfg.push(
+            "http.extraHeader".into(),
+            Some("X-Old: 1".into()),
+            ConfigScope::Global,
+        );
+        cfg.push(
+            "http.extraHeader".into(),
+            Some(String::new()),
+            ConfigScope::Local,
+        );
+        cfg.push(
+            "http.https://github.com/.extraHeader".into(),
+            Some("Authorization: Basic abc".into()),
+            ConfigScope::Command,
+        );
+        cfg.push(
+            "http.extraHeader".into(),
+            Some("X-Global: yes".into()),
+            ConfigScope::Command,
+        );
+        let gh = extra_headers_for_url_from_config(&cfg, "https://github.com/modootoday/arks.git");
+        assert_eq!(
+            gh,
+            vec![
+                ("Authorization".into(), "Basic abc".into()),
+                ("X-Global".into(), "yes".into()),
+            ]
+        );
+        let local = extra_headers_for_url_from_config(&cfg, "http://127.0.0.1:9000/r.git");
+        assert_eq!(local, vec![("X-Global".into(), "yes".into())]);
+    }
+
+    #[test]
+    fn instead_of_longest_prefix_and_push_override() {
+        let mut cfg = ConfigSet::new();
+        cfg.push(
+            "url.https://github.com/.insteadOf".into(),
+            Some("gh:".into()),
+            ConfigScope::Global,
+        );
+        cfg.push(
+            "url.https://mirror.local/org/.insteadOf".into(),
+            Some("gh:org/".into()),
+            ConfigScope::Local,
+        );
+        cfg.push(
+            "url.ssh://git@github.com/.pushInsteadOf".into(),
+            Some("gh:".into()),
+            ConfigScope::Local,
+        );
+        assert_eq!(
+            rewrite_url_instead_of_from_config(&cfg, "gh:other/repo.git", false),
+            "https://github.com/other/repo.git"
+        );
+        assert_eq!(
+            rewrite_url_instead_of_from_config(&cfg, "gh:org/repo.git", false),
+            "https://mirror.local/org/repo.git"
+        );
+        assert_eq!(
+            rewrite_url_instead_of_from_config(&cfg, "gh:org/repo.git", true),
+            "ssh://git@github.com/org/repo.git"
+        );
     }
 }
