@@ -139,6 +139,7 @@ pub(crate) fn write_ofs_offset(buf: &mut Vec<u8>, mut offset: u64) -> Result<(),
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn zlib_compress(data: &[u8]) -> Result<Vec<u8>, PackError> {
     // OID / pack SHA cover uncompressed bytes; any valid zlib level is legal.
     // Prefer fast — matches loose-object store (arks-object) for bundle/repack.

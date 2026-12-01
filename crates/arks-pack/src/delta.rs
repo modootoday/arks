@@ -92,33 +92,49 @@ pub(crate) fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, PackErro
     Ok(out)
 }
 
+#[inline]
 fn read_copy(data: &[u8], i: &mut usize, cmd: u8) -> Result<(u64, u64), PackError> {
+    let mut pos = *i;
+    let need = (cmd & 0x7f).count_ones() as usize;
+    if data.len().saturating_sub(pos) < need {
+        return Err(PackError::BadDelta("truncated instruction"));
+    }
     let mut off = 0u64;
     let mut size = 0u64;
-    for bit in 0..4 {
-        if cmd & (1u8 << bit) != 0 {
-            off |= u64::from(take(data, i)?) << (8 * bit);
-        }
+    if cmd & 0x01 != 0 {
+        off |= u64::from(data[pos]);
+        pos += 1;
     }
-    for bit in 0..3 {
-        if cmd & (1u8 << (4 + bit)) != 0 {
-            size |= u64::from(take(data, i)?) << (8 * bit);
-        }
+    if cmd & 0x02 != 0 {
+        off |= u64::from(data[pos]) << 8;
+        pos += 1;
     }
+    if cmd & 0x04 != 0 {
+        off |= u64::from(data[pos]) << 16;
+        pos += 1;
+    }
+    if cmd & 0x08 != 0 {
+        off |= u64::from(data[pos]) << 24;
+        pos += 1;
+    }
+    if cmd & 0x10 != 0 {
+        size |= u64::from(data[pos]);
+        pos += 1;
+    }
+    if cmd & 0x20 != 0 {
+        size |= u64::from(data[pos]) << 8;
+        pos += 1;
+    }
+    if cmd & 0x40 != 0 {
+        size |= u64::from(data[pos]) << 16;
+        pos += 1;
+    }
+    *i = pos;
     // gitformat-pack: omitted size bytes default to zero, and size zero means 0x10000.
     if size == 0 {
         size = 0x10000;
     }
     Ok((off, size))
-}
-
-fn take(data: &[u8], i: &mut usize) -> Result<u8, PackError> {
-    if *i >= data.len() {
-        return Err(PackError::BadDelta("truncated instruction"));
-    }
-    let b = data[*i];
-    *i += 1;
-    Ok(b)
 }
 
 fn push_within(out: &mut Vec<u8>, result_len: usize, bytes: &[u8]) -> Result<(), PackError> {
@@ -203,6 +219,43 @@ mod tests {
             apply_delta(b"x", &delta),
             Err(PackError::BadDelta("result size mismatch"))
         );
+    }
+
+    #[test]
+    fn read_copy_all_bit_positions_and_truncation_guards() {
+        // All 7 operand bits set: 4 offset bytes + 3 size bytes.
+        let args = [0x78u8, 0x56, 0x34, 0x12, 0xef, 0xcd, 0xab];
+        let mut i = 0;
+        let (off, size) = read_copy(&args, &mut i, 0xff).unwrap();
+        assert_eq!(off, 0x1234_5678);
+        assert_eq!(size, 0x00ab_cdef);
+        assert_eq!(i, 7);
+
+        // Truncated by 1..=7 bytes must return BadDelta("truncated instruction").
+        for len in 0..7 {
+            let mut pos = 0;
+            assert_eq!(
+                read_copy(&args[..len], &mut pos, 0xff),
+                Err(PackError::BadDelta("truncated instruction"))
+            );
+            assert_eq!(pos, 0);
+        }
+
+        // Each individual offset and size bit maps to the exact byte shift.
+        for bit in 0..4u8 {
+            let mut pos = 0;
+            let (off, size) = read_copy(&[0x5a], &mut pos, 0x80 | (1u8 << bit)).unwrap();
+            assert_eq!(off, 0x5au64 << (8 * bit));
+            assert_eq!(size, 0x10000);
+            assert_eq!(pos, 1);
+        }
+        for bit in 0..3u8 {
+            let mut pos = 0;
+            let (off, size) = read_copy(&[0x3c], &mut pos, 0x80 | (1u8 << (4 + bit))).unwrap();
+            assert_eq!(off, 0);
+            assert_eq!(size, 0x3cu64 << (8 * bit));
+            assert_eq!(pos, 1);
+        }
     }
 }
 

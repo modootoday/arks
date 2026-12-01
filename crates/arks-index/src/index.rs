@@ -6,10 +6,11 @@ use crate::checksum::{
     verify_checksum_precomputed,
 };
 use crate::entry::{
-    IndexEntry, cmp_entries, entries_sorted, read_entry_v2_v3, read_entry_v4, write_entry_v2,
+    IndexEntry, MODE_SPARSE_DIR, cmp_entries, entries_sorted, read_entry_v2_v3, read_entry_v4,
+    validate_sparse_dir_entry, write_entry_v2,
 };
 use crate::error::IndexError;
-use crate::extension::{IndexExtension, read_extensions, write_extensions};
+use crate::extension::{IndexExtension, SDIR_SIGNATURE, read_extensions, write_extensions};
 use crate::header::{parse_header, validate_version, write_header};
 use crate::lock::write_index_locked;
 use arks_oid::OidKind;
@@ -48,31 +49,43 @@ impl Index {
                     } else {
                         read_entry_v2_v3(bytes, offset, version, hash_kind)?
                     };
+                    if entry.mode == MODE_SPARSE_DIR {
+                        validate_sparse_dir_entry(&entry)?;
+                    }
                     if version == 4 {
                         prev_path = entry.path.clone();
                     }
                     offset = next;
                     entries.push(entry);
                 }
-                let (extensions, ext_end) =
-                    if offset < csum_start && bytes[offset].is_ascii_uppercase() {
-                        read_extensions(bytes, offset, csum_len)?
-                    } else {
-                        (Vec::new(), offset)
-                    };
+                let (extensions, ext_end) = if offset < csum_start {
+                    read_extensions(bytes, offset, csum_len)?
+                } else {
+                    (Vec::new(), offset)
+                };
+                if entries.iter().any(IndexEntry::is_sparse_dir)
+                    && !extensions.iter().any(|e| e.signature == SDIR_SIGNATURE)
+                {
+                    return Err(IndexError::Corrupt(
+                        "sparse directory entry present without sdir extension".into(),
+                    ));
+                }
                 Ok((entries, extensions, ext_end))
             };
 
         let (entries, extensions) = if bytes.len() >= PARALLEL_CHECKSUM_MIN_BYTES {
             let fmt = object_format(hash_kind);
-            let (parsed, digest) = std::thread::scope(|s| {
+            let (parsed, digest_res) = std::thread::scope(|s| {
                 let hash_handle =
                     s.spawn(move || arks_hash::hash_container_bytes(fmt, &bytes[..csum_start]));
                 let parsed = parse_body();
-                let digest = hash_handle.join().expect("index checksum thread");
-                (parsed, digest)
+                let digest_res = hash_handle
+                    .join()
+                    .map_err(|_| IndexError::Corrupt("index checksum thread panicked".into()));
+                (parsed, digest_res)
             });
             let (entries, extensions, ext_end) = parsed?;
+            let digest = digest_res?;
             verify_checksum_precomputed(bytes, ext_end, hash_kind, digest)?;
             (entries, extensions)
         } else {
@@ -111,12 +124,12 @@ impl Index {
         Ok(count)
     }
 
-    /// Zero-allocation streaming scan of all entry paths for v2/v3 index files.
+    /// Zero-allocation streaming scan of all entry paths for non-sparse v2/v3 index files.
     ///
-    /// Verifies the trailing container checksum in parallel on large indices and
-    /// returns `Ok(None)` for v4 indices so callers fall back to [`Self::read_path`].
+    /// Returns `Ok(None)` for v4 indices or sparse indices (any `MODE_SPARSE_DIR`
+    /// entry or `SDIR` extension marker) so callers cleanly fall back to [`Self::read_path`].
     /// Callers MUST buffer output and only flush after this function returns `Ok(Some(()))`
-    /// so corrupt checksums never leak unverified paths.
+    /// so corrupt checksums or sparse-index fallbacks never leak partial paths.
     pub fn visit_paths_v2_v3<E>(
         path: &Path,
         hash_kind: OidKind,
@@ -136,13 +149,27 @@ impl Index {
         let oid_len = hash_kind.digest_len();
         let fixed_after_header = 40 + oid_len + 2;
 
-        let mut scan_all = || -> Result<(usize, Result<(), E>), IndexError> {
+        enum ScanOutcome<E> {
+            Sparse,
+            Done(usize, Result<(), E>),
+        }
+
+        let mut scan_all = || -> Result<ScanOutcome<E>, IndexError> {
             let mut cb_res: Result<(), E> = Ok(());
             for _ in 0..count {
                 let entry_start = offset;
                 let flags_at = entry_start + 40 + oid_len;
                 if bytes.len() < flags_at + 2 {
                     return Err(IndexError::Truncated);
+                }
+                let mode = u32::from_be_bytes([
+                    bytes[entry_start + 24],
+                    bytes[entry_start + 25],
+                    bytes[entry_start + 26],
+                    bytes[entry_start + 27],
+                ]);
+                if mode == MODE_SPARSE_DIR {
+                    return Ok(ScanOutcome::Sparse);
                 }
                 let flags = u16::from_be_bytes([bytes[flags_at], bytes[flags_at + 1]]);
                 let mut r = entry_start + fixed_after_header;
@@ -158,23 +185,26 @@ impl Index {
                     r += 2;
                 }
                 let name_len = (flags & crate::entry::CE_NAMEMASK) as usize;
-                let path_slice = if flags & crate::entry::CE_EXTENDED != 0 {
-                    let rest = &bytes[r..];
-                    let nul = rest
-                        .iter()
-                        .position(|&b| b == 0)
-                        .ok_or(IndexError::Truncated)?;
-                    &rest[..nul]
-                } else if name_len < crate::entry::CE_NAMEMASK as usize {
+                let path_slice = if name_len < crate::entry::CE_NAMEMASK as usize {
                     if bytes.len() < r + name_len + 1 {
                         return Err(IndexError::Truncated);
                     }
                     if bytes[r + name_len] != 0 {
                         return Err(IndexError::Corrupt("missing path NUL".into()));
                     }
-                    &bytes[r..r + name_len]
+                    let slice = &bytes[r..r + name_len];
+                    if slice.contains(&0) {
+                        return Err(IndexError::PathNul);
+                    }
+                    slice
                 } else {
-                    return Err(IndexError::Corrupt("invalid name length in flags".into()));
+                    // gitformat-index: name_len == 0x0fff signals path >= 4095 bytes; scan to NUL.
+                    let rest = &bytes[r..];
+                    let nul = rest
+                        .iter()
+                        .position(|&b| b == 0)
+                        .ok_or(IndexError::Truncated)?;
+                    &rest[..nul]
                 };
                 if cb_res.is_ok() {
                     cb_res = on_path(path_slice);
@@ -187,12 +217,15 @@ impl Index {
                 }
                 offset = next;
             }
-            let ext_end = if offset < csum_start && bytes[offset].is_ascii_uppercase() {
+            let (ext_end, has_sdir) = if offset < csum_start {
                 crate::extension::validate_extensions(&bytes, offset, csum_len)?
             } else {
-                offset
+                (offset, false)
             };
-            Ok((ext_end, cb_res))
+            if has_sdir {
+                return Ok(ScanOutcome::Sparse);
+            }
+            Ok(ScanOutcome::Done(ext_end, cb_res))
         };
 
         // Read-only path visitors (`ls-files`, `grep`) validate header, entry
@@ -200,7 +233,9 @@ impl Index {
         // trailing checksum length without re-hashing the full index file,
         // matching stock Git's read-only index path (`read-cache.c`).
         // Full `Index::read` / `Index::read_path` retain full trailer verification.
-        let (ext_end, cb_res) = scan_all()?;
+        let ScanOutcome::Done(ext_end, cb_res) = scan_all()? else {
+            return Ok(None);
+        };
         if ext_end + csum_len != bytes.len() {
             return Err(IndexError::Truncated);
         }
@@ -231,11 +266,27 @@ impl Index {
         if !entries_sorted(&self.entries) {
             return Err(IndexError::UnsortedEntries);
         }
-        // gitformat-index: CE_EXTENDED / long names require version >= 3.
-        // Upgrade a v2 index automatically when entries need extended flags.
-        let needs_extended = self.entries.iter().any(|e| {
-            e.flags_extended.is_some() || e.path.len() >= crate::entry::CE_NAMEMASK as usize
-        });
+        for entry in &self.entries {
+            if entry.mode == MODE_SPARSE_DIR {
+                validate_sparse_dir_entry(entry)?;
+            }
+        }
+        if self
+            .extensions
+            .iter()
+            .any(|e| e.signature == SDIR_SIGNATURE && !e.data.is_empty())
+        {
+            return Err(IndexError::Corrupt(
+                "SDIR sparse-directory extension must have zero payload bytes".into(),
+            ));
+        }
+        let is_sparse = self.is_sparse();
+        // gitformat-index: CE_EXTENDED / long names / sparse indices require version >= 3.
+        // Upgrade a v2 index automatically when entries need extended flags or SDIR.
+        let needs_extended = is_sparse
+            || self.entries.iter().any(|e| {
+                e.flags_extended.is_some() || e.path.len() >= crate::entry::CE_NAMEMASK as usize
+            });
         let write_version = if self.version >= 4 {
             self.version
         } else if needs_extended || self.version >= 3 {
@@ -258,6 +309,12 @@ impl Index {
             .collect();
         if let Some(ct) = cache_tree {
             safe.push(ct.to_extension(hash_kind)?);
+        }
+        if is_sparse {
+            safe.push(IndexExtension {
+                signature: SDIR_SIGNATURE,
+                data: Vec::new(),
+            });
         }
         write_extensions(&mut buf, &safe);
         append_checksum(&mut buf, hash_kind);

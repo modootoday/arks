@@ -118,6 +118,66 @@ pub enum OidError {
     HexCharset,
 }
 
+/// Fast non-cryptographic hasher for already-cryptographic [`Oid`] keys.
+///
+/// Since Git object IDs are SHA-1 or SHA-256 digests, their leading 8 bytes
+/// already exhibit uniform bit distribution for internal pack/revwalk/ODB
+/// tables without paying SipHash-1-3 per probe.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OidPrefixHasher {
+    state: u64,
+}
+
+impl core::hash::Hasher for OidPrefixHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 8 {
+            let chunk = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            self.state = self.state.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ chunk;
+        } else {
+            for &b in bytes {
+                self.state = self.state.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+            }
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.state = self.state.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.state = self.state.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (i as u64);
+    }
+}
+
+/// [`core::hash::BuildHasher`] producing [`OidPrefixHasher`] instances.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OidPrefixBuildHasher;
+
+impl core::hash::BuildHasher for OidPrefixBuildHasher {
+    type Hasher = OidPrefixHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        OidPrefixHasher::default()
+    }
+}
+
+/// Fast `HashMap` keyed by [`Oid`] using [`OidPrefixBuildHasher`].
+pub type OidHashMap<V> = std::collections::HashMap<Oid, V, OidPrefixBuildHasher>;
+
+/// Fast `HashSet` of [`Oid`] using [`OidPrefixBuildHasher`].
+pub type OidHashSet = std::collections::HashSet<Oid, OidPrefixBuildHasher>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
