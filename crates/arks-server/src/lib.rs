@@ -25,6 +25,7 @@ pub mod ref_gate;
 mod serve;
 mod ssh_openssh_chacha;
 mod ssh_serve;
+pub mod sshsig;
 mod stdio;
 mod tls;
 mod upload;

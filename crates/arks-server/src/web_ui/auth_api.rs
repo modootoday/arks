@@ -1035,6 +1035,7 @@ pub fn handle_register(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
         created_at: now,
         totp_secret_b32: None,
         recovery_codes: Vec::new(),
+        external_ids: Vec::new(),
     });
     let tok = generate_token("arks_sess_");
     let csrf = generate_token("csrf_");
@@ -1532,6 +1533,7 @@ pub fn handle_add_ssh_key(repo: &Repository, ctx: &RepoContext, req: &HttpReques
             created_at: now_unix(),
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
     }
     sync_authorized_keys(repo.common_dir(), &store);
@@ -2044,8 +2046,11 @@ pub fn handle_device_approve(
     )
 }
 
-/// Self-hosted RFC 8628 `POST /login/oauth/access_token`.
+/// Self-hosted RFC 8628 + OAuth 2.1 `POST /login/oauth/access_token`.
 pub fn handle_device_token(repo: &Repository, req: &HttpRequest) -> HttpResponse {
+    if let Some(resp) = super::oauth_oidc::try_handle_oauth_token_grant(repo, req) {
+        return resp;
+    }
     let form = parse_form_urlencoded(&req.body);
     let device_code = form.get("device_code").map(|s| s.trim()).unwrap_or("");
     let mut store = ForgeStore::lock_mut(repo.common_dir());
@@ -3002,6 +3007,7 @@ mod tests {
             created_at: 0,
             totp_secret_b32: totp.map(str::to_string),
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         }
     }
 
@@ -3129,6 +3135,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         store.sessions.push(SessionRecord {
             token: "tok_abc".into(),
@@ -3212,6 +3219,7 @@ mod tests {
                 created_at: 1,
                 totp_secret_b32: None,
                 recovery_codes: Vec::new(),
+                external_ids: Vec::new(),
             });
             st.users.push(UserAccount {
                 username: "bob".into(),
@@ -3221,6 +3229,7 @@ mod tests {
                 created_at: 1,
                 totp_secret_b32: None,
                 recovery_codes: Vec::new(),
+                external_ids: Vec::new(),
             });
             st.sessions.push(SessionRecord {
                 token: "tok_alice".into(),
@@ -3358,6 +3367,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         store.sessions.push(SessionRecord {
             token: "tok_logout".into(),
@@ -3421,6 +3431,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         store.sessions.push(SessionRecord {
             token: "tok_cookie_valid".into(),
@@ -3635,6 +3646,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         let now = now_unix();
         store.pats.push(PatRecord {
@@ -3701,6 +3713,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         store.sessions.push(SessionRecord {
             token: hash_session_token("raw_active"),
