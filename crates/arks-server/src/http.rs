@@ -77,6 +77,11 @@ impl HttpRequest {
         }
     }
 
+    /// Effective client IP resolved by `arks serve` after trusted-proxy CIDR checks (O-5).
+    pub fn client_ip(&self) -> Option<&str> {
+        self.header("x-arks-client-ip")
+    }
+
     /// Builder helper to attach an HTTP header (name normalized to ASCII lowercase).
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers

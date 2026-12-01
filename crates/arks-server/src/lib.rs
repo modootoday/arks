@@ -14,6 +14,7 @@ pub mod fabric;
 mod hooks;
 mod http;
 pub mod lfs;
+pub mod proxy;
 pub mod push_onto;
 mod push_policy;
 mod receive;
