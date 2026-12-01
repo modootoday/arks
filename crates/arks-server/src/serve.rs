@@ -1219,6 +1219,10 @@ fn handle_connection_io<S: HttpStream>(
                 }
             }
         };
+        let mut resp = resp;
+        if !is_head {
+            maybe_gzip_response(&mut resp, &req);
+        }
         let keep_alive = if matches!(resp.status, 408 | 413 | 503) {
             None
         } else {
@@ -1230,6 +1234,68 @@ fn handle_connection_io<S: HttpStream>(
         }
     }
     Ok(())
+}
+
+fn is_compressible_content_type(ct: &str) -> bool {
+    let mime = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    mime.starts_with("text/")
+        || mime == "application/json"
+        || mime == "application/problem+json"
+        || mime == "application/javascript"
+        || mime == "application/manifest+json"
+        || mime == "application/linkset+json"
+        || mime == "application/atom+xml"
+        || mime == "image/svg+xml"
+}
+
+fn maybe_gzip_response(resp: &mut HttpResponse, req: &HttpRequest) {
+    if resp.body.len() < 1024
+        || matches!(resp.status, 204 | 304)
+        || crate::web::core::headers::is_git_wire_path(&req.path)
+        || crate::dav::is_dav_method(&req.method)
+        || !is_compressible_content_type(&resp.content_type)
+    {
+        return;
+    }
+    let accepts_gzip = req
+        .header("accept-encoding")
+        .is_some_and(|ae| ae.to_ascii_lowercase().contains("gzip"));
+    if !accepts_gzip {
+        return;
+    }
+    if resp
+        .extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+    {
+        return;
+    }
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    if enc.write_all(&resp.body).is_ok()
+        && let Ok(compressed) = enc.finish()
+        && compressed.len() < resp.body.len()
+    {
+        resp.body = compressed;
+        resp.extra_headers
+            .push(("Content-Encoding".into(), "gzip".into()));
+        if let Some((_, v)) = resp
+            .extra_headers
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case("vary"))
+        {
+            if !v.to_ascii_lowercase().contains("accept-encoding") {
+                v.push_str(", Accept-Encoding");
+            }
+        } else {
+            resp.extra_headers
+                .push(("Vary".into(), "Accept-Encoding".into()));
+        }
+    }
 }
 
 fn write_http_response<S: Write>(stream: &mut S, resp: &HttpResponse) -> Result<(), ServerError> {
@@ -1882,5 +1948,48 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn gzip_compression_applies_to_html_and_excludes_git_wire() {
+        let html_body = "<div>".to_string() + &"hello arks ".repeat(300) + "</div>";
+        let mut html_resp = HttpResponse {
+            status: 200,
+            content_type: "text/html; charset=utf-8".into(),
+            body: html_body.as_bytes().to_vec(),
+            www_authenticate: None,
+            extra_headers: vec![("Vary".into(), "HX-Request, Cookie".into())],
+        };
+        let req = HttpRequest::new("GET", "/issues", "", Vec::new())
+            .with_header("Accept-Encoding", "gzip, deflate");
+        maybe_gzip_response(&mut html_resp, &req);
+        assert!(
+            html_resp
+                .extra_headers
+                .contains(&("Content-Encoding".into(), "gzip".into()))
+        );
+        assert!(html_resp.body.len() < html_body.len());
+        let mut dec = flate2::read::GzDecoder::new(html_resp.body.as_slice());
+        let mut roundtrip = String::new();
+        dec.read_to_string(&mut roundtrip).unwrap();
+        assert_eq!(roundtrip, html_body);
+
+        // Git wire path must NEVER be gzipped.
+        let mut git_resp = HttpResponse {
+            status: 200,
+            content_type: "text/plain".into(),
+            body: vec![b'a'; 4096],
+            www_authenticate: None,
+            extra_headers: Vec::new(),
+        };
+        let git_req = HttpRequest::new("GET", "/repo.git/info/refs", "", Vec::new())
+            .with_header("Accept-Encoding", "gzip");
+        maybe_gzip_response(&mut git_resp, &git_req);
+        assert!(
+            !git_resp
+                .extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        );
     }
 }
