@@ -1068,10 +1068,43 @@ fn g52_plain_external_git_remote_interop_and_mock_github_stack() {
         while !stop_mock_c.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut s, _)) => {
-                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                    let mut buf = vec![0u8; 32768];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let mut raw = Vec::new();
+                    let mut tmp_buf = [0u8; 4096];
+                    let mut header_end: Option<usize> = None;
+                    let mut content_len: usize = 0;
+                    while raw.len() < 128 * 1024 {
+                        match s.read(&mut tmp_buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&tmp_buf[..n]);
+                                if header_end.is_none() {
+                                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        let end = pos + 4;
+                                        header_end = Some(end);
+                                        let hdr_str = String::from_utf8_lossy(&raw[..pos]);
+                                        for line in hdr_str.lines() {
+                                            if let Some((k, v)) = line.split_once(':') {
+                                                if k.eq_ignore_ascii_case("content-length") {
+                                                    content_len = v.trim().parse().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(end) = header_end {
+                                    if raw.len() >= end + content_len {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw).into_owned();
                     let (hdrs, body) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
                     let first_line = hdrs.lines().next().unwrap_or("");
                     let mut parts = first_line.split_whitespace();
@@ -1132,6 +1165,8 @@ fn g52_plain_external_git_remote_interop_and_mock_github_stack() {
                         resp_json.len()
                     );
                     let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                    let _ = s.shutdown(std::net::Shutdown::Write);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(std::time::Duration::from_millis(10));
