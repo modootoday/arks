@@ -906,6 +906,118 @@ def cmd_triage_radar(args: argparse.Namespace) -> int:
     return 1 if vulnerable_lines else 0
 
 
+FIXES_ISSUE_RE = re.compile(r"\b(?:fixes|closes|resolves)\s+#(\d+)\b", re.IGNORECASE)
+PORTS_SRC_RE = re.compile(r"\bports\s+#(\d+)\b", re.IGNORECASE)
+
+
+def find_resolved_port_conflict_issues(
+    *,
+    base_branch: str,
+    pr_title: str,
+    pr_body: str,
+    open_conflict_issues: list[dict[str, Any]],
+) -> list[tuple[int, str]]:
+    """Return sorted [(issue_number, reason)] of open port-conflict issues resolved by a merged PR."""
+    text = f"{pr_title or ''}\n{pr_body or ''}"
+    referenced_issues = {int(n) for n in FIXES_ISSUE_RE.findall(text)}
+    ported_prs = {int(n) for n in PORTS_SRC_RE.findall(text)}
+
+    matched: dict[int, str] = {}
+    for issue in open_conflict_issues:
+        labels = {
+            (lbl.get("name", "") if isinstance(lbl, dict) else str(lbl))
+            for lbl in issue.get("labels", [])
+        }
+        if labels and "port-conflict" not in labels:
+            continue
+        num = int(issue["number"])
+        body = issue.get("body") or ""
+        if num in referenced_issues:
+            matched[num] = f"referenced via Fixes/Closes/Resolves #{num}"
+            continue
+        for src_pr in ported_prs:
+            marker = f"<!-- arks:port-conflict:pr-{src_pr}:to-{base_branch} -->"
+            if marker in body:
+                matched[num] = f"matched port-conflict marker for PR #{src_pr} -> {base_branch}"
+                break
+
+    return sorted(matched.items(), key=lambda item: item[0])
+
+
+def cmd_close_resolved_conflicts(args: argparse.Namespace) -> int:
+    manifest = load_manifest(args.manifest)
+    active_branches = {line["branch"] for line in active_lines(manifest)}
+    repo_flags = ["-R", args.repo] if args.repo else []
+
+    pr = gh_json(
+        [
+            "pr",
+            "view",
+            str(args.pr_number),
+            *repo_flags,
+            "--json",
+            "number,baseRefName,title,body,mergedAt,mergeCommit,url",
+        ]
+    )
+    if not pr.get("mergedAt"):
+        print(f"PR #{args.pr_number} is not merged; skipping conflict auto-close.")
+        return 0
+
+    base_branch = pr.get("baseRefName", "")
+    if base_branch not in active_branches:
+        print(f"PR #{args.pr_number} merged into non-managed branch '{base_branch}'; skipping.")
+        return 0
+
+    open_conflicts = gh_json(
+        [
+            "issue",
+            "list",
+            *repo_flags,
+            "--state",
+            "open",
+            "--label",
+            "port-conflict",
+            "--limit",
+            "100",
+            "--json",
+            "number,body,labels,url",
+        ]
+    )
+    matches = find_resolved_port_conflict_issues(
+        base_branch=base_branch,
+        pr_title=pr.get("title", ""),
+        pr_body=pr.get("body", ""),
+        open_conflict_issues=open_conflicts,
+    )
+    if not matches:
+        print(f"No open port-conflict issues matched merged PR #{args.pr_number} ({base_branch}).")
+        return 0
+
+    merge_sha = ((pr.get("mergeCommit") or {}).get("oid") or "")[:8]
+    sha_note = f" (`{merge_sha}`)" if merge_sha else ""
+    for issue_num, reason in matches:
+        comment = (
+            f"Resolved on `{base_branch}` by merged PR #{args.pr_number} "
+            f"({pr.get('url', '')}){sha_note} — {reason}. Closing port-conflict tracker automatically."
+        )
+        if args.dry_run:
+            print(f"[DRY-RUN] Would close issue #{issue_num}: {comment}")
+            continue
+        run_cmd(
+            [
+                "gh",
+                "issue",
+                "close",
+                str(issue_num),
+                *repo_flags,
+                "--comment",
+                comment,
+            ]
+        )
+        print(f"Closed port-conflict issue #{issue_num} ({reason}).")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="arks multi-line maintenance control plane")
     parser.add_argument(
@@ -947,6 +1059,15 @@ def main() -> int:
     p_tri.add_argument("--summary-file", default=None)
     p_tri.add_argument("--manage-issue", action="store_true")
     p_tri.set_defaults(func=cmd_triage_radar)
+
+    p_close = sub.add_parser(
+        "close-resolved-conflicts",
+        help="Close open port-conflict issues resolved by a merged PR on any active line",
+    )
+    p_close.add_argument("--repo", default=None)
+    p_close.add_argument("--pr-number", type=int, required=True)
+    p_close.add_argument("--dry-run", action="store_true")
+    p_close.set_defaults(func=cmd_close_resolved_conflicts)
 
     args = parser.parse_args()
     return args.func(args)

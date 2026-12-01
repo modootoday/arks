@@ -1,0 +1,43 @@
+# Centralized auto-close hook for port-conflict issues resolved on any active
+# release line (including non-default branches v1.0 and v2.0 where GitHub does
+# not auto-close `Fixes #N`).
+#
+# Uses pull_request_target: [closed] strictly when merged == true and checks out
+# ONLY trusted control-plane files from main (zero checkout of PR code). Closes
+# ONLY open issues carrying the `port-conflict` label.
+#
+# Cite: .spec/sot/multi-line-maintenance-and-session-topology.sot.md (§3.2)
+
+name: close-port-conflicts
+
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  close-conflicts:
+    name: Auto-close resolved port-conflict issues
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout trusted control-plane files from main
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          sparse-checkout: |
+            .github/release-lines.json
+            scripts/port-control.py
+
+      - name: Close open port-conflict issues resolved by merged PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/port-control.py close-resolved-conflicts --pr-number "$PR_NUMBER"
