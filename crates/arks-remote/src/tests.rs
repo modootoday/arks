@@ -411,9 +411,18 @@ fn stock_git_http_backend_partial_clone_blob_none() {
         b"hello-filter\n"
     );
     let cfg = std::fs::read_to_string(dest.join(".git/config")).unwrap();
+    let cfg_l = cfg.to_ascii_lowercase();
     assert!(
-        cfg.to_ascii_lowercase().contains("partialclone"),
+        cfg_l.contains("partialclone = origin"),
         "expected extensions.partialClone in config: {cfg}"
+    );
+    assert!(
+        cfg_l.contains("promisor = true"),
+        "expected remote.origin.promisor = true in config: {cfg}"
+    );
+    assert!(
+        cfg_l.contains("partialclonefilter = blob:none"),
+        "expected remote.origin.partialclonefilter = blob:none in config: {cfg}"
     );
     let pack_dir = dest.join(".git/objects/pack");
     let promisor = std::fs::read_dir(&pack_dir)
@@ -474,9 +483,18 @@ fn stock_git_http_backend_partial_clone_tree_0() {
         b"nested-blob\n"
     );
     let cfg = std::fs::read_to_string(dest.join(".git/config")).unwrap();
+    let cfg_l = cfg.to_ascii_lowercase();
     assert!(
-        cfg.to_ascii_lowercase().contains("partialclone"),
+        cfg_l.contains("partialclone = origin"),
         "expected extensions.partialClone in config: {cfg}"
+    );
+    assert!(
+        cfg_l.contains("promisor = true"),
+        "expected remote.origin.promisor = true in config: {cfg}"
+    );
+    assert!(
+        cfg_l.contains("partialclonefilter = tree:0"),
+        "expected remote.origin.partialclonefilter = tree:0 in config: {cfg}"
     );
 }
 

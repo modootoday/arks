@@ -397,8 +397,8 @@ where
         write_shallow(repo.git_dir(), &next)?;
     }
 
-    if opts.filter.is_some() {
-        crate::config::enable_partial_clone(repo.git_dir(), remote_name)?;
+    if let Some(filter_spec) = opts.filter.as_deref() {
+        crate::config::enable_partial_clone(repo.git_dir(), remote_name, Some(filter_spec))?;
     }
 
     // Tips must resolve before refs move. After a successful pack ingest the
