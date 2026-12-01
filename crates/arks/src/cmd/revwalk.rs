@@ -846,6 +846,9 @@ pub fn count_commits_fast(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliRes
     let graph = crate::cmd::commit_graph::CommitGraphIndex::open(repo);
     let get_parents_into = |oid: &Oid, first_only: bool, out: &mut Vec<Oid>| -> CliResult<()> {
         out.clear();
+        if repo.is_shallow_commit(oid) {
+            return Ok(());
+        }
         if let Some(g) = &graph {
             if first_only {
                 if let Some(p1) = g.first_parent(oid) {
@@ -1064,7 +1067,11 @@ fn raw_walk(
         let is_hidden = hidden.contains(&oid);
         let visible = show && !is_hidden;
         let decoded_commit = if visible {
-            Some(Commit::decode(&raw.payload)?)
+            let mut c = Commit::decode(&raw.payload)?;
+            if repo.is_shallow_commit(&oid) {
+                c.parents.clear();
+            }
+            Some(c)
         } else {
             None
         };

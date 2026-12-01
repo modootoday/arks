@@ -59,10 +59,11 @@ pub(crate) const FETCH_OPTS: &[OptDef] = &[
 
 /// Configured remote `name` (url, fetch refspecs, tagOpt) from the config set.
 pub(crate) fn configured_source(cfg: &arks_config::ConfigSet, name: &str) -> Option<FetchSource> {
-    let url = cfg
+    let raw_url = cfg
         .get_all(&format!("remote.{name}.url"))
         .into_iter()
         .next()?;
+    let url = arks_net::rewrite_url_instead_of_from_config(cfg, &raw_url, false);
     Some(FetchSource {
         name: Some(name.to_string()),
         url,
@@ -231,22 +232,24 @@ pub(crate) fn fetch_parsed(p: &Parsed) -> CliResult<()> {
                     "no such remote or remote group: {target}"
                 )));
             }
-            None if arks_remote::is_local_remote(target)
-                || arks_remote::HttpRemoteUrl::parse(target).is_ok()
-                || arks_remote::SshRemoteUrl::parse(target).is_ok()
-                || arks_remote::GitDaemonUrl::parse(target).is_ok() =>
-            {
-                FetchSource {
-                    name: None,
-                    url: target.clone(),
-                    config_specs: Vec::new(),
-                    tag_opt: None,
-                }
-            }
             None => {
-                return Err(CliError::fatal(format!(
-                    "'{target}' does not appear to be a git repository"
-                )));
+                let rewritten = arks_net::rewrite_url_instead_of_from_config(&cfg, target, false);
+                if arks_remote::is_local_remote(&rewritten)
+                    || arks_remote::HttpRemoteUrl::parse(&rewritten).is_ok()
+                    || arks_remote::SshRemoteUrl::parse(&rewritten).is_ok()
+                    || arks_remote::GitDaemonUrl::parse(&rewritten).is_ok()
+                {
+                    FetchSource {
+                        name: None,
+                        url: rewritten,
+                        config_specs: Vec::new(),
+                        tag_opt: None,
+                    }
+                } else {
+                    return Err(CliError::fatal(format!(
+                        "'{target}' does not appear to be a git repository"
+                    )));
+                }
             }
         };
         let rname = source.name.clone().unwrap_or_default();
@@ -483,7 +486,64 @@ fn fetch_network(
         ..Default::default()
     };
     let result = arks_remote::fetch_remote_with(&mut repo, &source.url, &name, &opts)?;
-    for (n, oid) in result.updated {
+    let mut updated = result.updated;
+    if !refspecs.is_empty() {
+        let head_ref = match repo.head_target() {
+            Ok(arks_refs::RefTarget::Symbolic(s)) => Some(s),
+            _ => None,
+        };
+        for raw_spec in refspecs {
+            let (forced, rest) = match raw_spec.strip_prefix('+') {
+                Some(r) => (true, r),
+                None => (false, raw_spec.as_str()),
+            };
+            let Some((src, dst)) = rest.split_once(':') else {
+                continue;
+            };
+            if src.is_empty() || dst.is_empty() || src.contains('*') || dst.contains('*') {
+                continue;
+            }
+            let src_oid = if let Some(t) = src.strip_prefix("refs/tags/") {
+                repo.refs().resolve(&format!("refs/tags/{t}")).ok()
+            } else {
+                let short = src.strip_prefix("refs/heads/").unwrap_or(src);
+                repo.refs()
+                    .resolve(&format!("refs/remotes/{name}/{short}"))
+                    .ok()
+                    .or_else(|| repo.refs().resolve(&format!("refs/tags/{short}")).ok())
+                    .or_else(|| repo.refs().resolve(src).ok())
+            }
+            .ok_or_else(|| CliError::fatal(format!("couldn't find remote ref {src}")))?;
+
+            let dst_ref = if dst.starts_with("refs/") {
+                dst.to_string()
+            } else {
+                format!("refs/heads/{dst}")
+            };
+            if !o.update_head_ok && head_ref.as_deref() == Some(dst_ref.as_str()) {
+                return Err(CliError::fatal(format!(
+                    "Refusing to fetch into current branch {dst_ref} of non-bare repository"
+                )));
+            }
+            if let Ok(old_oid) = repo.refs().resolve(&dst_ref) {
+                if old_oid != src_oid && !forced && !o.force {
+                    let is_ff = arks_repo::ancestor_set(&repo, src_oid)
+                        .map(|s| s.contains(&old_oid))
+                        .unwrap_or(false);
+                    if !is_ff {
+                        return Err(CliError::fatal(format!(
+                            "rejected non-fast-forward update for ref '{dst_ref}' (use '+' or --force)"
+                        )));
+                    }
+                }
+            }
+            repo.refs_mut().update(&dst_ref, &src_oid, None)?;
+            if !updated.iter().any(|(n, _)| n == &dst_ref) {
+                updated.push((dst_ref, src_oid));
+            }
+        }
+    }
+    for (n, oid) in updated {
         if o.porcelain {
             println!("* {} {} {n}", "0".repeat(oid.to_hex().len()), oid.to_hex());
         } else if !o.quiet {
