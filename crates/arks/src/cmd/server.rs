@@ -195,6 +195,12 @@ pub fn cmd_serve(args: &[String]) -> CliResult<()> {
     if args.first().map(String::as_str) == Some("ssh-smoke") {
         return cmd_serve_ssh_smoke(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("backup") {
+        return cmd_serve_backup(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("restore") {
+        return cmd_serve_restore(&args[1..]);
+    }
 
     // Partial: file store seeds defaults; clap flags still win when present.
     let file_cfg = load_serve_config_map().unwrap_or_default();
@@ -1600,6 +1606,103 @@ fn install_graceful_shutdown_signals(stop: Arc<AtomicBool>, label: &str) {
     {
         let _ = (stop, label);
     }
+}
+
+fn cmd_serve_backup(args: &[String]) -> CliResult<()> {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut root_dir: Option<PathBuf> = None;
+    let mut repo_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" | "-o" => {
+                i += 1;
+                out_dir = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                    CliError::Usage("serve backup --out needs DIR".into())
+                })?));
+            }
+            "--root" => {
+                i += 1;
+                root_dir = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                    CliError::Usage("serve backup --root needs DIR".into())
+                })?));
+            }
+            "--help" | "-h" => {
+                println!(
+                    "usage: arks serve backup --out <dir> [--root <multi-repo-dir> | <repo-dir>]"
+                );
+                return Ok(());
+            }
+            other if !other.starts_with('-') => repo_dir = Some(PathBuf::from(other)),
+            other => {
+                return Err(CliError::Usage(format!(
+                    "serve backup: unknown flag {other}"
+                )));
+            }
+        }
+        i += 1;
+    }
+    let out = out_dir.ok_or_else(|| CliError::Usage("serve backup requires --out <dir>".into()))?;
+    let (src, multi_repo) = match root_dir {
+        Some(r) => (r, true),
+        None => (repo_dir.unwrap_or_else(|| PathBuf::from(".")), false),
+    };
+    let manifest = arks_server::backup::backup_server_data(&src, &out, multi_repo)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    println!(
+        "backup complete: {} files across {} repos -> {}",
+        manifest.files.len(),
+        manifest.repos.len(),
+        out.display()
+    );
+    Ok(())
+}
+
+fn cmd_serve_restore(args: &[String]) -> CliResult<()> {
+    let mut verify_only = false;
+    let mut target: Option<PathBuf> = None;
+    let mut backup_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--verify" => verify_only = true,
+            "--to" => {
+                i += 1;
+                target = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                    CliError::Usage("serve restore --to needs DIR".into())
+                })?));
+            }
+            "--help" | "-h" => {
+                println!("usage: arks serve restore [--verify] <backup-dir> [--to <dir>]");
+                return Ok(());
+            }
+            other if !other.starts_with('-') => backup_dir = Some(PathBuf::from(other)),
+            other => {
+                return Err(CliError::Usage(format!(
+                    "serve restore: unknown flag {other}"
+                )));
+            }
+        }
+        i += 1;
+    }
+    let bak =
+        backup_dir.ok_or_else(|| CliError::Usage("serve restore requires <backup-dir>".into()))?;
+    let report = arks_server::backup::restore_server_data(&bak, target.as_deref(), verify_only)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    if verify_only {
+        println!(
+            "backup verified: {} files across {} repos (OK)",
+            report.files_verified, report.repos_verified
+        );
+    } else if let Some(to) = report.restored_to {
+        println!(
+            "restore complete: {} files across {} repos -> {}",
+            report.files_verified,
+            report.repos_verified,
+            to.display()
+        );
+    }
+    Ok(())
 }
 
 /// Modification time of the serve-config file, if it exists.

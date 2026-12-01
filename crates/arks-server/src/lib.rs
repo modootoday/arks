@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 mod advertise;
 mod auth;
+pub mod backup;
 mod daemon;
 mod dav;
 mod dumb;
