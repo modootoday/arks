@@ -15,6 +15,7 @@ fn arks_bin() -> &'static str {
 fn run_arks(dir: &Path, args: &[&str]) -> Output {
     Command::new(arks_bin())
         .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "Tester")
         .env("GIT_AUTHOR_EMAIL", "tester@example.com")
         .env("GIT_COMMITTER_NAME", "Tester")
