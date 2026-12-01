@@ -23,18 +23,21 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const WORKSPACE_HELP: &str = "\
-Usage: arks workspace <spawn|exec|list|remove|scan> [<args>]
-       arks ws <spawn|exec|list|remove|scan> [<args>]
+Usage: arks workspace <spawn|exec|list|remove|scan|mount|unmount|vfs-probe> [<args>]
+       arks ws <spawn|exec|list|remove|scan|mount|unmount|vfs-probe> [<args>]
 
 Manage isolated parallel workspaces sharing one `.git` object store
 (also `arks kinetic workspace` / `arks kinetic ws`).
 
 Subcommands:
-  spawn  <id> [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--json]
-  exec   <id> [--read <p> | --write <p> --content <s> | --delete <p> | --diff | --commit -m <msg>] [--json]
-  list   [--json]
-  remove <id> [--keep-files] [--json]       (alias: rm)
-  scan   <id> [--dirty <dir1,dir2>] [--json]";
+  spawn     <id> [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--json]
+  exec      <id> [--read <p> | --write <p> --content <s> | --delete <p> | --diff | --commit -m <msg>] [--json]
+  list      [--json]
+  remove    <id> [--keep-files] [--json]       (alias: rm)
+  scan      <id> [--dirty <dir1,dir2>] [--json]
+  mount     <id> <mountpoint> [--backend auto|fuse|nfs] [--probe-only] [--json]
+  unmount   <mountpoint> [--json]              (alias: umount)
+  vfs-probe [--json]";
 
 pub fn cmd_ws(args: &[String]) -> CliResult<()> {
     let Some(sub) = args.first().map(String::as_str) else {
@@ -88,8 +91,38 @@ pub fn cmd_ws(args: &[String]) -> CliResult<()> {
             }
             cmd_ws_scan(rest)
         }
+        "mount" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks workspace mount <id> <mountpoint> [--backend auto|fuse|nfs] [--probe-only] [--json]\n\n\
+                     Mount a Tier 2 virtual workspace projection via Linux /dev/fuse or zero-install loopback NFSv3 (requires `--features vfs`)."
+                );
+                return Ok(());
+            }
+            cmd_ws_mount(rest)
+        }
+        "unmount" | "umount" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks workspace unmount <mountpoint> [--json]\n\n\
+                     Unmount a Tier 2 virtual workspace mountpoint (requires `--features vfs`)."
+                );
+                return Ok(());
+            }
+            cmd_ws_unmount(rest)
+        }
+        "vfs-probe" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks workspace vfs-probe [--json]\n\n\
+                     Report honest host OS CoW, VFS mount, and native FS-watcher capabilities."
+                );
+                return Ok(());
+            }
+            cmd_ws_vfs_probe(rest)
+        }
         other => Err(CliError::Usage(format!(
-            "unknown `arks workspace` subcommand `{other}` (expected spawn|exec|list|remove|scan)"
+            "unknown `arks workspace` subcommand `{other}` (expected spawn|exec|list|remove|scan|mount|unmount|vfs-probe)"
         ))),
     }
 }
@@ -768,13 +801,301 @@ pub fn cmd_clone_with_profile(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-fn clone_cow_helper(src: &Path, dst: &Path) -> std::io::Result<()> {
-    #[cfg(feature = "vfs")]
-    {
-        arks_vfs::clone_file_cow(src, dst).map(|_| ())
+fn cmd_ws_vfs_probe(args: &[String]) -> CliResult<()> {
+    let json_out = args.iter().any(|a| a == "--json");
+    let mut caps = arks_vfs::probe_platform_vfs_capabilities();
+    if !cfg!(feature = "vfs") {
+        // Cargo workspace feature unification can activate `arks-vfs/vfs` when testing
+        // the entire workspace even though the `arks` binary itself omits `--features vfs`.
+        caps.vfs_feature_enabled = false;
+        caps.loopback_nfsv3_available = false;
+        caps.kernel_mount_ready = false;
+        caps.host_mount_status =
+            "feature-gated: rebuild with --features vfs for Tier 2 mounts".to_string();
     }
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&caps).map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!("OS: {}", caps.os);
+        println!("Primary VFS backend: {}", caps.primary_backend);
+        println!("Host mount status: {}", caps.host_mount_status);
+        println!("CoW reflink supported: {}", caps.cow_reflink_supported);
+        println!("FS watcher backend: {}", caps.fs_watcher_backend);
+        println!("vfs feature enabled: {}", caps.vfs_feature_enabled);
+        println!(
+            "/dev/fuse kernel mount available: {}",
+            caps.dev_fuse_kernel_mount_available
+        );
+        println!("fanotify available: {}", caps.fanotify_available);
+        println!(
+            "loopback NFSv3 available: {}",
+            caps.loopback_nfsv3_available
+        );
+        println!(
+            "FSKit signed extension available: {}",
+            caps.fskit_signed_extension_available
+        );
+        println!("ProjFS driver available: {}", caps.projfs_driver_available);
+        println!("NTFS USN journal available: {}", caps.usn_journal_available);
+    }
+    Ok(())
+}
+
+fn cmd_ws_mount(args: &[String]) -> CliResult<()> {
+    let mut ws_id: Option<String> = None;
+    let mut mountpoint: Option<PathBuf> = None;
+    let mut backend = String::from("auto");
+    let mut probe_only = false;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--backend" if i + 1 < args.len() => {
+                backend = args[i + 1].clone();
+                i += 2;
+            }
+            "--probe-only" => {
+                probe_only = true;
+                i += 1;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            other if other.starts_with("--backend=") => {
+                backend = other.trim_start_matches("--backend=").to_string();
+                i += 1;
+            }
+            other if !other.starts_with('-') => {
+                if ws_id.is_none() {
+                    ws_id = Some(other.to_string());
+                } else if mountpoint.is_none() {
+                    mountpoint = Some(PathBuf::from(other));
+                } else {
+                    return Err(CliError::Usage(format!(
+                        "unexpected extra argument `{other}` for `arks workspace mount`"
+                    )));
+                }
+                i += 1;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unknown option `{other}` for `arks workspace mount`"
+                )));
+            }
+        }
+    }
+
+    let ws_id = ws_id.ok_or_else(|| {
+        CliError::Usage("missing workspace id: `arks workspace mount <id> <mountpoint>`".into())
+    })?;
+    let mountpoint = mountpoint.ok_or_else(|| {
+        CliError::Usage("missing mountpoint: `arks workspace mount <id> <mountpoint>`".into())
+    })?;
+    let resolved_backend = match backend.as_str() {
+        "auto" => {
+            if cfg!(target_os = "linux") {
+                "fuse"
+            } else {
+                "nfs"
+            }
+        }
+        "fuse" | "nfs" => backend.as_str(),
+        other => {
+            return Err(CliError::Usage(format!(
+                "unsupported VFS mount backend `{other}` (expected auto|fuse|nfs)"
+            )));
+        }
+    };
+
     #[cfg(not(feature = "vfs"))]
     {
-        fs::copy(src, dst).map(|_| ())
+        let _ = (&ws_id, &mountpoint, resolved_backend, probe_only, json_out);
+        Err(CliError::Msg(
+            "Tier 2 VFS mount requires compiling `arks` with `--features vfs`; default builds include Tier 1A in-memory, Tier 1B CoW reflink, and native `arks fsmonitor--daemon` IPC"
+                .into(),
+        ))
     }
+
+    #[cfg(feature = "vfs")]
+    {
+        let repo = open_repo()?;
+        let rec = load_workspace_record(repo.common_dir(), &ws_id)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        let commit_oid = Oid::from_hex(&rec.current_commit_oid)
+            .map_err(|e| CliError::Msg(format!("invalid workspace commit oid: {e}")))?;
+        let caps = arks_vfs::probe_platform_vfs_capabilities();
+
+        if resolved_backend == "nfs" {
+            let mut server = arks_vfs::LoopbackNfsV3Server::spawn(
+                repo.common_dir().to_path_buf(),
+                ws_id.clone(),
+                commit_oid,
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+            let addr = server.addr();
+            let mount_args = arks_vfs::macos_mount_nfs_args(addr, &mountpoint);
+            if probe_only {
+                server.stop();
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "probe_only": true,
+                            "workspace_id": ws_id,
+                            "backend": "nfs",
+                            "loopback_addr": addr.to_string(),
+                            "mountpoint": mountpoint.display().to_string(),
+                            "mount_nfs_args": mount_args,
+                            "capabilities": caps,
+                        }))
+                        .map_err(|e| CliError::Msg(e.to_string()))?
+                    );
+                } else {
+                    println!(
+                        "Loopback NFSv3 ready for workspace `{ws_id}` on {addr} (mount_nfs {})",
+                        mount_args.join(" ")
+                    );
+                }
+                return Ok(());
+            }
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "workspace_id": ws_id,
+                        "backend": "nfs",
+                        "loopback_addr": addr.to_string(),
+                        "mountpoint": mountpoint.display().to_string(),
+                        "mount_nfs_args": mount_args,
+                    }))
+                    .map_err(|e| CliError::Msg(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "Serving loopback NFSv3 for workspace `{ws_id}` on {addr}\nMount with: mount_nfs {}",
+                    mount_args.join(" ")
+                );
+            }
+            // Wait until process termination; dropping `server` stops cleanly.
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        }
+
+        if probe_only {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": caps.dev_fuse_kernel_mount_available,
+                        "probe_only": true,
+                        "workspace_id": ws_id,
+                        "backend": "fuse",
+                        "mountpoint": mountpoint.display().to_string(),
+                        "capabilities": caps,
+                    }))
+                    .map_err(|e| CliError::Msg(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "FUSE mount probe for workspace `{ws_id}` at {}: {}",
+                    mountpoint.display(),
+                    caps.host_mount_status
+                );
+            }
+            return Ok(());
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (&ws_id, &mountpoint, commit_oid);
+            Err(CliError::Msg(
+                "host-gated: Linux /dev/fuse mount is only supported on Linux; use `--backend nfs` for zero-install loopback NFSv3 mounts"
+                    .into(),
+            ))
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let cfg = arks_vfs::LinuxMountConfig {
+                mountpoint: mountpoint.clone(),
+                fsname: format!("arks-{ws_id}"),
+                allow_other: false,
+                read_only: false,
+            };
+            let mounted = arks_vfs::mount_dev_fuse_linux(&cfg)
+                .map_err(|e| CliError::Msg(format!("host-gated VFS mount failed: {e}")))?;
+            let mut vfs = match arks_vfs::VirtualTreeFs::open(&repo, &ws_id, commit_oid) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = arks_vfs::unmount_fuse_path(&mountpoint);
+                    return Err(CliError::Msg(e.to_string()));
+                }
+            };
+            let dev_file = mounted.into_dev_fuse_file();
+            arks_vfs::serve_dev_fuse_file(&mut vfs, &repo, dev_file, None)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            Ok(())
+        }
+    }
+}
+
+fn cmd_ws_unmount(args: &[String]) -> CliResult<()> {
+    let mut mountpoint: Option<PathBuf> = None;
+    let mut json_out = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_out = true,
+            other if !other.starts_with('-') && mountpoint.is_none() => {
+                mountpoint = Some(PathBuf::from(other));
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks workspace unmount`"
+                )));
+            }
+        }
+    }
+    let mountpoint = mountpoint.ok_or_else(|| {
+        CliError::Usage("missing mountpoint: `arks workspace unmount <mountpoint>`".into())
+    })?;
+
+    #[cfg(not(feature = "vfs"))]
+    {
+        let _ = (&mountpoint, json_out);
+        Err(CliError::Msg(
+            "Tier 2 VFS unmount requires compiling `arks` with `--features vfs`".into(),
+        ))
+    }
+
+    #[cfg(feature = "vfs")]
+    {
+        arks_vfs::unmount_fuse_path(&mountpoint).map_err(|e| {
+            CliError::Msg(format!("unmount `{}` failed: {e}", mountpoint.display()))
+        })?;
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "unmounted": mountpoint.display().to_string(),
+                }))
+                .map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else {
+            println!("Unmounted {}", mountpoint.display());
+        }
+        Ok(())
+    }
+}
+
+fn clone_cow_helper(src: &Path, dst: &Path) -> std::io::Result<()> {
+    arks_vfs::clone_file_cow(src, dst).map(|_| ())
 }

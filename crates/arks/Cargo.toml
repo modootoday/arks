@@ -17,8 +17,9 @@ path = "src/main.rs"
 
 [features]
 default = []
-# OD-3: Tier 2 OS-API VFS projection is optional so minimal static musl builds keep zero extra deps.
-vfs = ["dep:arks-vfs"]
+# OD-3: Tier 2 OS-API VFS mount engines (FUSE v7, Loopback NFSv3, FSKit, ProjFS) stay opt-in;
+# Tier 1B CoW reflink, native OS watchers, and cross-OS fsmonitor--daemon IPC compile by default.
+vfs = ["arks-vfs/vfs"]
 
 [dependencies]
 arks-config = { workspace = true }
@@ -38,7 +39,7 @@ arks-hub = { workspace = true }
 arks-agent = { workspace = true }
 arks-pack = { workspace = true }
 arks-lease = { workspace = true }
-arks-vfs = { workspace = true, optional = true }
+arks-vfs = { workspace = true, default-features = false }
 thiserror = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
