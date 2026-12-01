@@ -11,18 +11,99 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use std::time::Instant;
+
 use serde::{Deserialize, Serialize};
 
 use crate::provider::config_path;
 
-/// Stable schema identifier for serialized [`CevReport`] JSON payloads.
+/// Stable schema identifier for serialized [`CevReport`] payloads.
 pub const CEV_SCHEMA_VERSION: &str = "arks-agent-cev/v1";
+
+/// Stable CEV v1 wire schema version for [`CevV1Report`] payloads.
+pub const CEV_V1_VERSION: &str = "1";
 
 /// Default per-file byte limit before skipping full content scans to bound memory.
 pub const DEFAULT_MAX_FILE_BYTES: usize = 512 * 1024;
 
 /// Maximum annotations emitted per rule per file to keep reports bounded.
 const MAX_ANNOTATIONS_PER_RULE: usize = 64;
+
+/// Top-level CEV v1 evaluation conclusion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CevV1Conclusion {
+    Success,
+    Neutral,
+    ActionRequired,
+    Failure,
+}
+
+/// Per-claim CEV v1 verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CevV1Verdict {
+    Verified,
+    Unverified,
+    Contradicted,
+}
+
+/// Optional per-claim CEV v1 annotation severity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CevV1Severity {
+    Notice,
+    Warning,
+    Failure,
+}
+
+/// Single claim-and-evidence item in a CEV v1 JSON payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CevV1Claim {
+    pub id: String,
+    pub claim: String,
+    pub verdict: CevV1Verdict,
+    pub evidence: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severity: Option<CevV1Severity>,
+}
+
+/// Pure `serde` CEV v1 JSON output contract decoupled from CLI stdout formatting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CevV1Report {
+    pub cev_version: String,
+    pub conclusion: CevV1Conclusion,
+    pub summary: String,
+    pub claims: Vec<CevV1Claim>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+/// Pure JSON request payload accepted by [`evaluate_cev_v1_json`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CevV1JsonRequest {
+    pub target_path: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub claims: Vec<CevClaim>,
+    #[serde(default = "default_max_file_bytes")]
+    pub max_file_bytes: usize,
+    #[serde(default = "default_true")]
+    pub check_hangul: bool,
+    #[serde(default = "default_true")]
+    pub check_evidence_honesty: bool,
+    #[serde(default)]
+    pub engine: Option<String>,
+}
 
 /// Severity level for a structured file/line CEV annotation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -519,10 +600,166 @@ pub fn inspect_path(path: &Path) -> CevReport {
     evaluate_cev(&CevInput::for_path(path.display().to_string()))
 }
 
+impl CevReport {
+    /// Convert this inspection report into the standardized CEV v1 JSON contract
+    /// (`cev_version: "1"`, `conclusion`, `summary`, `claims[]`, `engine?`, `duration_ms?`).
+    pub fn to_v1(&self, engine: Option<String>, duration_ms: Option<u64>) -> CevV1Report {
+        let conclusion = match self.verdict {
+            CevVerdict::Pass => {
+                if self.claims.is_empty() && self.annotations.is_empty() {
+                    CevV1Conclusion::Neutral
+                } else {
+                    CevV1Conclusion::Success
+                }
+            }
+            CevVerdict::NeedsReview => CevV1Conclusion::ActionRequired,
+            CevVerdict::Fail => CevV1Conclusion::Failure,
+        };
+
+        let mut v1_claims = Vec::new();
+        for claim in &self.claims {
+            let matching_ev: Vec<&CevEvidence> = self
+                .evidence
+                .iter()
+                .filter(|e| e.claim_id == claim.id)
+                .collect();
+            let matching_anns: Vec<&CevAnnotation> = self
+                .annotations
+                .iter()
+                .filter(|a| a.rule_id == claim.id)
+                .collect();
+
+            if !matching_anns.is_empty() {
+                for (idx, ann) in matching_anns.iter().enumerate() {
+                    let (verdict, severity) = match ann.severity {
+                        CevSeverity::Error => (CevV1Verdict::Contradicted, CevV1Severity::Failure),
+                        CevSeverity::Warning => (CevV1Verdict::Unverified, CevV1Severity::Warning),
+                        CevSeverity::Info => (CevV1Verdict::Verified, CevV1Severity::Notice),
+                    };
+                    let id = if matching_anns.len() == 1 {
+                        claim.id.clone()
+                    } else {
+                        format!("{}#{}", claim.id, idx + 1)
+                    };
+                    v1_claims.push(CevV1Claim {
+                        id,
+                        claim: claim.statement.clone(),
+                        verdict,
+                        evidence: ann.message.clone(),
+                        path: Some(ann.path.clone()),
+                        start_line: Some(ann.line),
+                        end_line: Some(ann.end_line.unwrap_or(ann.line)),
+                        severity: Some(severity),
+                    });
+                }
+            } else if let Some(ev) = matching_ev.first() {
+                let (verdict, severity) = if ev.verified {
+                    (CevV1Verdict::Verified, CevV1Severity::Notice)
+                } else if claim.category == "structure" {
+                    (CevV1Verdict::Unverified, CevV1Severity::Notice)
+                } else {
+                    (CevV1Verdict::Contradicted, CevV1Severity::Failure)
+                };
+                v1_claims.push(CevV1Claim {
+                    id: claim.id.clone(),
+                    claim: claim.statement.clone(),
+                    verdict,
+                    evidence: ev.summary.clone(),
+                    path: ev.source_path.clone(),
+                    start_line: ev.line,
+                    end_line: ev.line,
+                    severity: Some(severity),
+                });
+            } else {
+                v1_claims.push(CevV1Claim {
+                    id: claim.id.clone(),
+                    claim: claim.statement.clone(),
+                    verdict: CevV1Verdict::Unverified,
+                    evidence: "No automated evidence item recorded for caller-supplied claim"
+                        .into(),
+                    path: claim.scope_paths.first().cloned(),
+                    start_line: None,
+                    end_line: None,
+                    severity: Some(CevV1Severity::Notice),
+                });
+            }
+        }
+
+        let summary = if self.findings.is_empty() {
+            format!(
+                "CEV v1 passed for `{}` ({} claim(s) evaluated, 0 findings).",
+                self.target_path,
+                v1_claims.len()
+            )
+        } else {
+            format!(
+                "CEV v1 reported {} finding(s) for `{}`: {}",
+                self.findings.len(),
+                self.target_path,
+                self.findings.join("; ")
+            )
+        };
+
+        CevV1Report {
+            cev_version: CEV_V1_VERSION.to_string(),
+            conclusion,
+            summary,
+            claims: v1_claims,
+            engine,
+            duration_ms,
+        }
+    }
+}
+
+/// Pure, Zero-FS CEV v1 evaluation over an in-memory text payload.
+pub fn evaluate_cev_v1_text(
+    path: &str,
+    raw: &str,
+    input: &CevInput,
+    engine: Option<String>,
+) -> CevV1Report {
+    let report = evaluate_cev_text(path, raw, input);
+    report.to_v1(engine.or_else(|| Some("arks-agent-cev".into())), None)
+}
+
+/// Evaluate a filesystem path into a pure [`CevV1Report`] without stdout/stderr side effects.
+pub fn evaluate_cev_v1(input: &CevInput, engine: Option<String>) -> CevV1Report {
+    let started = Instant::now();
+    let report = evaluate_cev(input);
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    report.to_v1(
+        engine.or_else(|| Some("arks-agent-cev".into())),
+        Some(elapsed_ms),
+    )
+}
+
+/// Deterministic JSON-in / JSON-out CEV v1 entrypoint for BYO servers and embedded runtimes.
+///
+/// When `text` is supplied in the JSON request, evaluation is 100% Zero-FS in memory;
+/// otherwise `target_path` is inspected from disk.
+pub fn evaluate_cev_v1_json(input_json: &str) -> Result<String, String> {
+    let req: CevV1JsonRequest =
+        serde_json::from_str(input_json).map_err(|e| format!("invalid CEV v1 JSON input: {e}"))?;
+    let input = CevInput {
+        target_path: req.target_path.clone(),
+        claims: req.claims,
+        max_file_bytes: req.max_file_bytes,
+        check_hangul: req.check_hangul,
+        check_evidence_honesty: req.check_evidence_honesty,
+    };
+    let report = match req.text.as_deref() {
+        Some(raw) => evaluate_cev_v1_text(&req.target_path, raw, &input, req.engine),
+        None => evaluate_cev_v1(&input, req.engine),
+    };
+    serde_json::to_string(&report).map_err(|e| format!("serialize CEV v1 JSON output: {e}"))
+}
+
 /// CLI handler for `arks agent cev-check [PATH] [--json]`.
 pub(crate) fn cmd_cev_check(args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        eprintln!("arks agent cev-check [PATH] [--json] — structural repository/config inspection");
+        eprintln!(
+            "arks agent cev-check [PATH] [--json] — structural repository/config inspection (CEV v1 JSON with --json)"
+        );
         return ExitCode::SUCCESS;
     }
     let want_json = args.iter().any(|a| a == "--json");
@@ -532,17 +769,23 @@ pub(crate) fn cmd_cev_check(args: &[String]) -> ExitCode {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
 
+    let started = Instant::now();
     let report = inspect_path(&target);
 
     if want_json {
-        match serde_json::to_string_pretty(&report) {
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let v1 = report.to_v1(Some("arks-agent-cev".into()), Some(elapsed_ms));
+        match serde_json::to_string_pretty(&v1) {
             Ok(rendered) => println!("{rendered}"),
             Err(e) => {
                 eprintln!("arks agent cev-check: json serialize failed: {e}");
                 return ExitCode::from(1);
             }
         }
-        return if report.findings.is_empty() && report.verdict == CevVerdict::Pass {
+        return if matches!(
+            v1.conclusion,
+            CevV1Conclusion::Success | CevV1Conclusion::Neutral
+        ) {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(1)
