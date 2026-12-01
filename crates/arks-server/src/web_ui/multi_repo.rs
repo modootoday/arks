@@ -592,6 +592,9 @@ pub fn handle_multi_repo_full(
         if let Some(asset_resp) = assets.serve(req) {
             return Some(asset_resp);
         }
+        if let Some(pwa_resp) = crate::web::core::pwa::serve_pwa_route(req) {
+            return Some(pwa_resp);
+        }
         if req.method == "GET" && path.starts_with("/assets/") {
             if let Some((_, first_git, _)) = list_repos(root).into_iter().next() {
                 return handle_web_ui_with_actions(&first_git, req, allow_local_actions);
