@@ -19,6 +19,7 @@
 
 mod durable;
 mod error;
+pub mod github_app_rules;
 pub mod intent;
 mod manager;
 mod mode;
