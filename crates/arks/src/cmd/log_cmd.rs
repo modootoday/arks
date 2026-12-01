@@ -110,9 +110,9 @@ fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts> {
         Some(r) => arks_config::ConfigSet::load(Some(r.common_dir())),
         None => arks_config::ConfigSet::load(None),
     };
-    let default_abbrev = repo
-        .as_ref()
-        .map_or(7, crate::cmd::shared::default_abbrev_len);
+    let default_abbrev = repo.as_ref().map_or(7, |r| {
+        crate::cmd::shared::default_abbrev_len_with_cfg(r, &cfg)
+    });
     let mut diff = DiffOptions::default();
     crate::cmd::diff_cmd::porcelain_defaults_from_config(&cfg, &mut diff);
     let mut o = LogOpts {
