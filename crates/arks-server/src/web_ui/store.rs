@@ -87,6 +87,16 @@ pub struct ForgeStore {
     pub next_deploy_key_id: u64,
     #[serde(default)]
     pub deploy_keys: Vec<DeployKeyRecord>,
+    #[serde(default)]
+    pub oauth_clients: Vec<OAuthClientRecord>,
+    #[serde(default)]
+    pub oauth_codes: Vec<OAuthCodeRecord>,
+    #[serde(default)]
+    pub oauth_tokens: Vec<OAuthTokenRecord>,
+    #[serde(default)]
+    pub repo_members: BTreeMap<String, String>,
+    #[serde(default)]
+    pub teams: Vec<TeamRecord>,
     /// Set when an existing `store.json` fails read or JSON parse (SEC-05 fail-closed).
     #[serde(skip)]
     pub corrupt: bool,
@@ -198,6 +208,56 @@ pub struct UserAccount {
     pub totp_secret_b32: Option<String>,
     #[serde(default)]
     pub recovery_codes: Vec<String>,
+    #[serde(default)]
+    pub external_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OAuthClientRecord {
+    pub client_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub redirect_uris: Vec<String>,
+    #[serde(default = "default_true")]
+    pub public: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OAuthCodeRecord {
+    pub code_hash: String,
+    pub client_id: String,
+    pub username: String,
+    pub redirect_uri: String,
+    pub scope: String,
+    #[serde(default)]
+    pub code_challenge: String,
+    #[serde(default)]
+    pub nonce: Option<String>,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OAuthTokenRecord {
+    pub access_hash: String,
+    pub refresh_hash: String,
+    pub family_id: String,
+    pub client_id: String,
+    pub username: String,
+    pub scope: String,
+    pub expires_at: i64,
+    #[serde(default)]
+    pub refresh_used: bool,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TeamRecord {
+    pub name: String,
+    #[serde(default)]
+    pub members: Vec<String>,
+    pub permission: String,
 }
 
 fn default_device_interval() -> u64 {
