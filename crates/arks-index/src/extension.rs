@@ -10,7 +10,11 @@ pub struct IndexExtension {
 }
 
 const LINK: &[u8; 4] = b"LINK";
-const SDIR: &[u8; 4] = b"SDIR";
+/// Mandatory extension signature for the sparse-directory index marker (`gitformat-index`).
+///
+/// Per `gitformat-index(5)`, mandatory extensions begin with a lowercase ASCII byte
+/// (`sdir`, `0x73646972`) so readers that do not understand sparse directories fail closed.
+pub const SDIR_SIGNATURE: [u8; 4] = *b"sdir";
 
 pub(crate) fn read_extensions(
     data: &[u8],
@@ -23,21 +27,33 @@ pub(crate) fn read_extensions(
         if offset + 8 > end {
             return Err(IndexError::Truncated);
         }
-        let mut sig = [0u8; 4];
-        sig.copy_from_slice(&data[offset..offset + 4]);
+        let sig = [
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ];
         offset += 4;
-        let size = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
+        let size = u32::from_be_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ]) as usize;
         offset += 4;
-        if offset + size > end {
+        if size > end - offset {
             return Err(IndexError::Truncated);
         }
         if &sig == LINK {
             return Err(IndexError::RefusedExtension("LINK split-index".into()));
         }
-        if &sig == SDIR {
-            return Err(IndexError::RefusedExtension("SDIR sparse directory".into()));
-        }
-        if !sig[0].is_ascii_uppercase() {
+        if sig == SDIR_SIGNATURE {
+            if size != 0 {
+                return Err(IndexError::Corrupt(format!(
+                    "SDIR sparse-directory extension must have zero payload bytes, got {size}"
+                )));
+            }
+        } else if !sig[0].is_ascii_uppercase() {
             return Err(IndexError::Corrupt(format!(
                 "invalid extension signature {:?}",
                 std::str::from_utf8(&sig)
@@ -54,31 +70,48 @@ pub(crate) fn read_extensions(
 }
 
 /// Validate extension headers and bounds without cloning extension payloads.
+///
+/// Returns `(end_offset, has_sdir)` so fast path scanners can detect the `sdir`
+/// sparse-index marker and fall back to full [`crate::Index::read`].
 pub(crate) fn validate_extensions(
     data: &[u8],
     mut offset: usize,
     checksum_len: usize,
-) -> Result<usize, IndexError> {
+) -> Result<(usize, bool), IndexError> {
     let end = data.len().saturating_sub(checksum_len);
+    let mut has_sdir = false;
     while offset < end {
         if offset + 8 > end {
             return Err(IndexError::Truncated);
         }
-        let mut sig = [0u8; 4];
-        sig.copy_from_slice(&data[offset..offset + 4]);
+        let sig = [
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ];
         offset += 4;
-        let size = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
+        let size = u32::from_be_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ]) as usize;
         offset += 4;
-        if offset + size > end {
+        if size > end - offset {
             return Err(IndexError::Truncated);
         }
         if &sig == LINK {
             return Err(IndexError::RefusedExtension("LINK split-index".into()));
         }
-        if &sig == SDIR {
-            return Err(IndexError::RefusedExtension("SDIR sparse directory".into()));
-        }
-        if !sig[0].is_ascii_uppercase() {
+        if sig == SDIR_SIGNATURE {
+            if size != 0 {
+                return Err(IndexError::Corrupt(format!(
+                    "SDIR sparse-directory extension must have zero payload bytes, got {size}"
+                )));
+            }
+            has_sdir = true;
+        } else if !sig[0].is_ascii_uppercase() {
             return Err(IndexError::Corrupt(format!(
                 "invalid extension signature {:?}",
                 std::str::from_utf8(&sig)
@@ -86,7 +119,7 @@ pub(crate) fn validate_extensions(
         }
         offset += size;
     }
-    Ok(offset)
+    Ok((offset, has_sdir))
 }
 
 pub(crate) fn write_extensions(buf: &mut Vec<u8>, extensions: &[IndexExtension]) {
@@ -103,9 +136,10 @@ pub(crate) fn write_extensions(buf: &mut Vec<u8>, extensions: &[IndexExtension])
 const ENTRY_DEPENDENT: [&[u8; 4]; 5] = [b"TREE", b"UNTR", b"FSMN", b"EOIE", b"IEOT"];
 
 /// Extensions safe to preserve on rewrite (optional, non-split, entry-independent).
+/// `sdir` is managed explicitly by `Index::write_with_cache_tree` rather than blind passthrough.
 /// Cite: `.spec/sot/arks-index.sot.md` rule 4.
 pub fn is_passthrough_safe(signature: &[u8; 4]) -> bool {
-    signature != LINK && signature != SDIR && !ENTRY_DEPENDENT.contains(&signature)
+    signature != LINK && signature != &SDIR_SIGNATURE && !ENTRY_DEPENDENT.contains(&signature)
 }
 
 #[cfg(test)]
@@ -114,7 +148,9 @@ mod tests {
 
     #[test]
     fn entry_dependent_extensions_are_dropped() {
-        for sig in [b"TREE", b"UNTR", b"FSMN", b"EOIE", b"IEOT"] {
+        for sig in [
+            b"TREE", b"UNTR", b"FSMN", b"EOIE", b"IEOT", b"LINK", b"sdir",
+        ] {
             assert!(!is_passthrough_safe(sig));
         }
         assert!(is_passthrough_safe(b"REUC"));

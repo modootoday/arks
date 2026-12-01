@@ -57,6 +57,12 @@ pub enum PackError {
     DuplicateOid,
     #[error("object count does not fit the pack format")]
     CountOverflow,
+    #[error("pack entry count {actual} != declared header count {declared}")]
+    CountMismatch { declared: u32, actual: u32 },
+    #[error("corrupt multi-pack-index: {0}")]
+    CorruptMidx(&'static str),
+    #[error("corrupt pack bitmap or rev index: {0}")]
+    CorruptBitmap(&'static str),
     #[error(transparent)]
     Object(#[from] ObjectError),
     #[error(transparent)]

@@ -49,6 +49,8 @@ thread_local! {
     static PACK_INFLATE: RefCell<Decompress> = RefCell::new(Decompress::new(true));
     /// Reusable scratch buffer for zero-allocation `visit_at_offset` scans.
     static PACK_SCRATCH: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(8192));
+    /// Reusable scratch buffer for depth-1 cached-base `OBJ_OFS_DELTA` inflates.
+    static PACK_DELTA_SCRATCH: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(4096));
 }
 
 /// Random-access reader for one `.pack` + `.idx` pair.
@@ -364,6 +366,31 @@ impl PackReader {
                     return Err(PackError::BadOfsOffset);
                 }
                 let data_off = cur_off + (hdr_len + ofs_len) as u64;
+                if chain.is_empty() {
+                    let base_off = cur_off - rel;
+                    if let Some(base_hit) = self.cache_get(base_off) {
+                        let payload = PACK_DELTA_SCRATCH.with(|cell| {
+                            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                                let res = self
+                                    .inflate_from_chunks_into(data_off, declared, &mut scratch)
+                                    .and_then(|()| apply_delta(&base_hit.payload, &scratch));
+                                if scratch.capacity() > MAX_CACHED_PAYLOAD_BYTES {
+                                    *scratch = Vec::new();
+                                }
+                                res
+                            } else {
+                                let mut local = Vec::new();
+                                self.inflate_from_chunks_into(data_off, declared, &mut local)?;
+                                apply_delta(&base_hit.payload, &local)
+                            }
+                        })?;
+                        let resolved = Arc::new(RawObject::new(base_hit.kind, payload));
+                        if resolved.kind == ObjectKind::Tree {
+                            self.cache_put(cur_off, Arc::clone(&resolved));
+                        }
+                        return Ok(resolved);
+                    }
+                }
                 let mut delta = Vec::new();
                 self.inflate_from_chunks_into(data_off, declared, &mut delta)?;
                 chain.push((cur_off, delta));
@@ -697,5 +724,87 @@ fn read_exact_at_file(file: &File, offset: u64, buf: &mut [u8]) -> Result<(), Pa
         f.seek(SeekFrom::Start(offset))
             .map_err(|e| PackError::Io(e.to_string()))?;
         f.read_exact(buf).map_err(|e| PackError::Io(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::idx::PackIndex;
+    use crate::writer::{PackWriter, create_delta};
+
+    fn make_obj(kind: ObjectKind, payload: &[u8]) -> (Oid, RawObject) {
+        let obj = RawObject::new(kind, payload.to_vec());
+        let oid = obj.oid(ObjectFormat::Sha1).unwrap();
+        (oid, obj)
+    }
+
+    #[test]
+    fn depth1_cached_base_ofs_delta_fast_path_and_reentrant_fallback() {
+        let tree_base: Vec<u8> = (0..1024u32).map(|i| ((i * 11 + 5) % 251) as u8).collect();
+        let mut tree_child1 = tree_base.clone();
+        tree_child1[100] ^= 0xff;
+        let mut tree_child2 = tree_base.clone();
+        tree_child2[200] ^= 0xaa;
+
+        let d1 = create_delta(&tree_base, &tree_child1, usize::MAX).unwrap();
+        let d2 = create_delta(&tree_base, &tree_child2, usize::MAX).unwrap();
+        // Craft an invalid delta (wrong base size) to verify error parity on fast path.
+        let bad_delta = vec![0x01u8, 0x01, 0x01, b'x'];
+
+        let (base_oid, base_obj) = make_obj(ObjectKind::Tree, &tree_base);
+        let (c1_oid, c1_obj) = make_obj(ObjectKind::Tree, &tree_child1);
+        let (c2_oid, c2_obj) = make_obj(ObjectKind::Tree, &tree_child2);
+        let (bad_oid, _) = make_obj(ObjectKind::Tree, b"corrupt-placeholder");
+
+        let mut pw = PackWriter::new(ObjectFormat::Sha1, 4, Some(1));
+        pw.add_full(base_oid, ObjectKind::Tree, &tree_base).unwrap();
+        pw.add_ofs_delta(c1_oid, &base_oid, &d1).unwrap();
+        pw.add_ofs_delta(c2_oid, &base_oid, &d2).unwrap();
+        pw.add_ofs_delta(bad_oid, &base_oid, &bad_delta).unwrap();
+        let written = pw.finish();
+
+        let idx_bytes =
+            PackIndex::from_entries(ObjectFormat::Sha1, written.entries, written.checksum)
+                .unwrap()
+                .encode()
+                .unwrap();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "arks-reader-depth1-fastpath-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let pack_path = tmp.join("fast.pack");
+        let idx_path = tmp.join("fast.idx");
+        fs::write(&pack_path, &written.pack).unwrap();
+        fs::write(&idx_path, &idx_bytes).unwrap();
+
+        let reader = PackReader::open(&pack_path, &idx_path, ObjectFormat::Sha1).unwrap();
+
+        // Populate cache with the Tree base first.
+        let got_base = reader.read_object(&base_oid, &|_| None).unwrap().unwrap();
+        assert_eq!(*got_base, base_obj);
+        let base_off = reader.index().find_offset(&base_oid).unwrap();
+        assert!(reader.cache_get(base_off).is_some());
+
+        // Depth-1 OFS_DELTA hits the PACK_DELTA_SCRATCH fast path and caches the resolved Tree.
+        let got_c1 = reader.read_object(&c1_oid, &|_| None).unwrap().unwrap();
+        assert_eq!(*got_c1, c1_obj);
+        let c1_off = reader.index().find_offset(&c1_oid).unwrap();
+        assert!(reader.cache_get(c1_off).is_some());
+
+        // Hold a mutable borrow of PACK_DELTA_SCRATCH to exercise the re-entrant fallback safely.
+        PACK_DELTA_SCRATCH.with(|cell| {
+            let _held = cell.borrow_mut();
+            let got_c2 = reader.read_object(&c2_oid, &|_| None).unwrap().unwrap();
+            assert_eq!(*got_c2, c2_obj);
+        });
+
+        // Invalid delta on the depth-1 fast path returns identical BadDelta error.
+        let err = reader.read_object(&bad_oid, &|_| None).unwrap_err();
+        assert_eq!(err, PackError::BadDelta("base size mismatch"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

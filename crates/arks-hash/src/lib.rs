@@ -174,6 +174,56 @@ pub fn hash_container_bytes(format: ObjectFormat, data: &[u8]) -> Digest {
     }
 }
 
+/// Incremental hardware-accelerated container-trailer hasher for non-object
+/// Git container files (`.git/index`, `.pack`, `.idx`, `commit-graph`,
+/// `multi-pack-index`).
+///
+/// Wraps `ring::digest::Context` so streaming writers can compute container
+/// trailers incrementally without buffering whole container files in memory.
+///
+/// **OBJ-004 invariant:** NEVER use this type to compute or verify Git object
+/// OIDs (`blob`, `tree`, `commit`, `tag`). All Git object identity MUST use
+/// [`hash_object`] or [`Hasher`] (`sha1collisiondetection`).
+#[derive(Clone)]
+pub struct ContainerHasher {
+    format: ObjectFormat,
+    ctx: ring::digest::Context,
+}
+
+impl ContainerHasher {
+    /// Create a new incremental container hasher for `format`.
+    pub fn new(format: ObjectFormat) -> Self {
+        let alg = match format {
+            ObjectFormat::Sha1 => &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+            ObjectFormat::Sha256 => &ring::digest::SHA256,
+        };
+        Self {
+            format,
+            ctx: ring::digest::Context::new(alg),
+        }
+    }
+
+    /// Feed `bytes` into the container checksum stream.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.ctx.update(bytes);
+    }
+
+    /// Finalize and return the container trailer [`Digest`].
+    pub fn finalize(self) -> Digest {
+        let out = self.ctx.finish();
+        let src = out.as_ref();
+        let need = self.format.digest_len();
+        let mut bytes = [0u8; 32];
+        let copy_len = src.len().min(need).min(bytes.len());
+        bytes[..copy_len].copy_from_slice(&src[..copy_len]);
+        Digest {
+            format: self.format,
+            bytes,
+            len: need as u8,
+        }
+    }
+}
+
 /// Hash uncompressed Git object bytes: `type SP size NUL` + `payload`.
 ///
 /// `type_name` is the ASCII type token (`blob`, `tree`, `commit`, `tag`).
@@ -420,6 +470,33 @@ mod tests {
                 hash_bytes(ObjectFormat::Sha256, &data).unwrap(),
                 "sha256 mismatch at len={len}"
             );
+        }
+    }
+
+    #[test]
+    fn container_hasher_chunked_matches_hash_bytes_sha1_and_sha256() {
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            for len in [0usize, 1, 3, 55, 56, 57, 63, 64, 65, 127, 128, 129, 70_000] {
+                let data: Vec<u8> = (0..len).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+                let expected = hash_bytes(format, &data).unwrap();
+                for chunk_size in [1usize, 7, 64, 4096] {
+                    let mut h = ContainerHasher::new(format);
+                    if data.is_empty() {
+                        h.update(&[]);
+                    } else {
+                        for chunk in data.chunks(chunk_size) {
+                            h.update(chunk);
+                        }
+                    }
+                    let got = h.finalize();
+                    assert_eq!(got.format(), format);
+                    assert_eq!(got.as_bytes().len(), format.digest_len());
+                    assert_eq!(
+                        got, expected,
+                        "mismatch for format={format:?} len={len} chunk={chunk_size}"
+                    );
+                }
+            }
         }
     }
 }
