@@ -698,11 +698,19 @@ pub(crate) fn auto_abbrev_for_count(count: u64, hex_len: usize) -> usize {
 /// Default object-ID abbreviation length honoring `core.abbrev` (`auto` | `no` | `<n>`)
 /// and Git's `repo_approximate_object_count` auto-scaling (git-config `core.abbrev`).
 pub(crate) fn default_abbrev_len(repo: &Repository) -> usize {
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    default_abbrev_len_with_cfg(repo, &cfg)
+}
+
+/// Same as [`default_abbrev_len`], reusing an already-loaded [`arks_config::ConfigSet`].
+pub(crate) fn default_abbrev_len_with_cfg(
+    repo: &Repository,
+    cfg: &arks_config::ConfigSet,
+) -> usize {
     let hex_len = match repo.object_format() {
         arks_store::ObjectFormat::Sha256 => 64,
         _ => 40,
     };
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
     if let Some(raw) = cfg.get("core.abbrev") {
         let v = raw.trim().to_ascii_lowercase();
         if v == "no" || v == "false" {
@@ -714,7 +722,11 @@ pub(crate) fn default_abbrev_len(repo: &Repository) -> usize {
             }
         }
     }
-    auto_abbrev_for_count(approximate_packed_object_count(repo), hex_len)
+    let approx = repo
+        .store()
+        .loaded_packed_object_count()
+        .unwrap_or_else(|| approximate_packed_object_count(repo));
+    auto_abbrev_for_count(approx, hex_len)
 }
 
 /// Shortest unambiguous hex prefix of `oid`, at least `min` digits

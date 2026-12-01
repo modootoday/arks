@@ -172,12 +172,10 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
     if xdiff::is_binary(&a) || xdiff::is_binary(&b) {
         return Ok(Stat::Binary(a.len(), b.len()));
     }
-    let (al, bl) = (xdiff::split_lines(&a), xdiff::split_lines(&b));
     if o.irreversible_delete && p.new.is_none() {
-        return Ok(Stat::Lines(0, al.len()));
+        return Ok(Stat::Lines(0, xdiff::count_lines_bytes(&a)));
     }
-    let ops = xdiff::diff_lines(&al, &bl, &o.line);
-    let (i, d) = xdiff::count(&ops);
+    let (i, d) = xdiff::stat_counts(&a, &b, &o.line);
     Ok(Stat::Lines(i, d))
 }
 

@@ -584,13 +584,65 @@ impl<W: Write> Out<'_, W> {
     }
 }
 
+/// Zero-dependency Boyer-Moore-Horspool byte searcher for literal needles.
+struct BmhSearcher<'a> {
+    needle: &'a [u8],
+    skip: [usize; 256],
+}
+
+impl<'a> BmhSearcher<'a> {
+    fn new(needle: &'a [u8]) -> Self {
+        let n = needle.len();
+        let mut skip = [n.max(1); 256];
+        if n > 1 {
+            let last = n - 1;
+            for (i, &b) in needle[..last].iter().enumerate() {
+                skip[b as usize] = last - i;
+            }
+        }
+        Self { needle, skip }
+    }
+
+    #[inline]
+    fn find(&self, haystack: &[u8]) -> Option<usize> {
+        let n = self.needle.len();
+        if n == 0 {
+            return Some(0);
+        }
+        if haystack.len() < n {
+            return None;
+        }
+        if n == 1 {
+            let b0 = self.needle[0];
+            return haystack.iter().position(|&b| b == b0);
+        }
+        let last = n - 1;
+        let last_b = self.needle[last];
+        let limit = haystack.len() - n;
+        let mut i = 0usize;
+        while i <= limit {
+            let c = haystack[i + last];
+            if c == last_b && &haystack[i..i + n] == self.needle {
+                return Some(i);
+            }
+            i += self.skip[c as usize];
+        }
+        None
+    }
+
+    #[inline]
+    fn contains(&self, haystack: &[u8]) -> bool {
+        self.find(haystack).is_some()
+    }
+}
+
 /// Whole-buffer byte prefilter for single positive literal patterns.
 ///
 /// When present, any file whose raw bytes do not contain the literal needle
 /// cannot possibly match any line, letting workers skip line splitting and
 /// `Bre` matching in sub-microsecond time without relaxing any grep flag.
 enum LiteralPrefilter<'a> {
-    Exact(&'a [u8]),
+    Exact(Box<BmhSearcher<'a>>),
     AsciiIcase(Vec<u8>),
 }
 
@@ -631,7 +683,7 @@ impl<'a> LiteralPrefilter<'a> {
             return None;
         }
         if !o.icase {
-            Some(Self::Exact(pat.as_bytes()))
+            Some(Self::Exact(Box::new(BmhSearcher::new(pat.as_bytes()))))
         } else if pat.is_ascii() {
             Some(Self::AsciiIcase(
                 pat.as_bytes().iter().map(u8::to_ascii_lowercase).collect(),
@@ -644,37 +696,18 @@ impl<'a> LiteralPrefilter<'a> {
     #[inline]
     fn may_match(&self, bytes: &[u8]) -> bool {
         match self {
-            Self::Exact(needle) => contains_subslice(bytes, needle),
+            Self::Exact(bmh) => bmh.contains(bytes),
             Self::AsciiIcase(lower) => contains_ascii_icase(bytes, lower),
         }
     }
-}
 
-#[inline]
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    let n = needle.len();
-    if n == 0 {
-        return true;
-    }
-    if haystack.len() < n {
-        return false;
-    }
-    let first = needle[0];
-    if n == 1 {
-        return haystack.contains(&first);
-    }
-    let last_idx = n - 1;
-    let last = needle[last_idx];
-    let end = haystack.len() - last_idx;
-    let mut pos = 0;
-    while let Some(rel) = haystack[pos..end].iter().position(|&b| b == first) {
-        let i = pos + rel;
-        if haystack[i + last_idx] == last && &haystack[i..i + n] == needle {
-            return true;
+    #[inline]
+    fn exact_bmh(&self) -> Option<&BmhSearcher<'a>> {
+        match self {
+            Self::Exact(bmh) => Some(bmh.as_ref()),
+            Self::AsciiIcase(_) => None,
         }
-        pos = i + 1;
     }
-    false
 }
 
 #[inline]
@@ -1061,16 +1094,17 @@ fn search_worktree_streaming(
     let alternatives = expr.alternatives();
     let need_per_file_framing = o.brk || ctx_on;
 
-    let workers = if files.len() >= 128 {
+    let workers = if files.len() >= 64 {
         std::thread::available_parallelism()
             .map(|p| p.get())
             .unwrap_or(1)
-            .clamp(1, 4)
+            .clamp(1, 8)
     } else {
         1
     };
 
-    struct ChunkRes {
+    struct BatchRes {
+        start: usize,
         any: bool,
         listed_without: bool,
         pager_files: Vec<String>,
@@ -1078,126 +1112,160 @@ fn search_worktree_streaming(
         framed_out: Vec<(bool, Vec<u8>)>,
     }
 
+    const BATCH_FILES: usize = 16;
     let quiet_hit = std::sync::atomic::AtomicBool::new(false);
-    let chunk_size = files.len().div_ceil(workers).max(1);
-    let mut results: Vec<CliResult<ChunkRes>> = Vec::with_capacity(workers);
+    let next_file = std::sync::atomic::AtomicUsize::new(0);
+    let exact_bmh = prefilter.and_then(LiteralPrefilter::exact_bmh);
+    let mut batches: Vec<BatchRes> = Vec::new();
 
-    std::thread::scope(|scope| {
+    let worker_results: Vec<CliResult<Vec<BatchRes>>> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
-        for slice in files.chunks(chunk_size) {
+        for _ in 0..workers {
             let quiet_ref = &quiet_hit;
+            let next_ref = &next_file;
             let alt_ref = &alternatives;
-            handles.push(scope.spawn(move || -> CliResult<ChunkRes> {
+            handles.push(scope.spawn(move || -> CliResult<Vec<BatchRes>> {
                 use std::io::Read as _;
-                let mut buf: Vec<u8> = Vec::with_capacity(8192);
-                let mut any = false;
-                let mut listed_without = false;
-                let mut pager_files: Vec<String> = Vec::new();
-                let mut flat_out = Out {
-                    o,
-                    w: Vec::<u8>::new(),
-                };
-                let mut framed_out: Vec<(bool, Vec<u8>)> = Vec::new();
+                let mut buf: Vec<u8> = Vec::with_capacity(16384);
+                let mut local_batches: Vec<BatchRes> = Vec::new();
 
-                for rel in slice {
+                loop {
                     if o.quiet && quiet_ref.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
-                    let mut file = if use_rel_paths {
-                        match fs::File::open(std::path::Path::new(rel)) {
-                            Ok(f) => f,
-                            Err(_) => continue,
-                        }
-                    } else {
-                        match fs::File::open(base_dir.join(rel)) {
-                            Ok(f) => f,
-                            Err(_) => continue,
-                        }
-                    };
-                    buf.clear();
-                    if file.read_to_end(&mut buf).is_err() {
-                        continue;
-                    }
-                    if let Some(pf) = prefilter {
-                        if !pf.may_match(&buf) {
-                            continue;
-                        }
-                    }
-                    let shown_owned;
-                    let name: &str = if prefix.is_empty() || o.full_name {
-                        rel.as_str()
-                    } else {
-                        shown_owned = format_display_path(rel, prefix, o.full_name);
-                        shown_owned.as_str()
-                    };
-                    if need_per_file_framing {
-                        let mut one = Out {
-                            o,
-                            w: Vec::<u8>::new(),
-                        };
-                        let mut first_local = true;
-                        let mut group_local = false;
-                        let res = process_file(
-                            o,
-                            expr,
-                            pats,
-                            positive,
-                            alt_ref,
-                            None,
-                            pager_on,
-                            ctx_on,
-                            name,
-                            &buf,
-                            &mut one,
-                            &mut first_local,
-                            &mut group_local,
-                            &mut pager_files,
-                        )?;
-                        any |= res.any;
-                        listed_without |= res.listed_without;
-                        if !one.w.is_empty() {
-                            framed_out.push((!first_local, one.w));
-                        }
-                    } else {
-                        let mut first_local = true;
-                        let mut group_local = false;
-                        let res = process_file(
-                            o,
-                            expr,
-                            pats,
-                            positive,
-                            alt_ref,
-                            None,
-                            pager_on,
-                            ctx_on,
-                            name,
-                            &buf,
-                            &mut flat_out,
-                            &mut first_local,
-                            &mut group_local,
-                            &mut pager_files,
-                        )?;
-                        any |= res.any;
-                        listed_without |= res.listed_without;
-                    }
-                    if o.quiet && any {
-                        quiet_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let start =
+                        next_ref.fetch_add(BATCH_FILES, std::sync::atomic::Ordering::Relaxed);
+                    if start >= files.len() {
                         break;
                     }
+                    let end = (start + BATCH_FILES).min(files.len());
+                    let mut any = false;
+                    let mut listed_without = false;
+                    let mut pager_files: Vec<String> = Vec::new();
+                    let mut flat_out = Out {
+                        o,
+                        w: Vec::<u8>::new(),
+                    };
+                    let mut framed_out: Vec<(bool, Vec<u8>)> = Vec::new();
+
+                    for rel in &files[start..end] {
+                        if o.quiet && quiet_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let mut file = if use_rel_paths {
+                            match fs::File::open(std::path::Path::new(rel)) {
+                                Ok(f) => f,
+                                Err(_) => continue,
+                            }
+                        } else {
+                            match fs::File::open(base_dir.join(rel)) {
+                                Ok(f) => f,
+                                Err(_) => continue,
+                            }
+                        };
+                        buf.clear();
+                        if file.read_to_end(&mut buf).is_err() {
+                            continue;
+                        }
+                        if let Some(pf) = prefilter {
+                            if !pf.may_match(&buf) {
+                                continue;
+                            }
+                        }
+                        let shown_owned;
+                        let name: &str = if prefix.is_empty() || o.full_name {
+                            rel.as_str()
+                        } else {
+                            shown_owned = format_display_path(rel, prefix, o.full_name);
+                            shown_owned.as_str()
+                        };
+                        if need_per_file_framing {
+                            let mut one = Out {
+                                o,
+                                w: Vec::<u8>::new(),
+                            };
+                            let mut first_local = true;
+                            let mut group_local = false;
+                            let res = process_file(
+                                o,
+                                expr,
+                                pats,
+                                positive,
+                                alt_ref,
+                                None,
+                                exact_bmh,
+                                pager_on,
+                                ctx_on,
+                                name,
+                                &buf,
+                                &mut one,
+                                &mut first_local,
+                                &mut group_local,
+                                &mut pager_files,
+                            )?;
+                            any |= res.any;
+                            listed_without |= res.listed_without;
+                            if !one.w.is_empty() {
+                                framed_out.push((!first_local, one.w));
+                            }
+                        } else {
+                            let mut first_local = true;
+                            let mut group_local = false;
+                            let res = process_file(
+                                o,
+                                expr,
+                                pats,
+                                positive,
+                                alt_ref,
+                                None,
+                                exact_bmh,
+                                pager_on,
+                                ctx_on,
+                                name,
+                                &buf,
+                                &mut flat_out,
+                                &mut first_local,
+                                &mut group_local,
+                                &mut pager_files,
+                            )?;
+                            any |= res.any;
+                            listed_without |= res.listed_without;
+                        }
+                        if o.quiet && any {
+                            quiet_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
+                    }
+
+                    if any
+                        || listed_without
+                        || !pager_files.is_empty()
+                        || !flat_out.w.is_empty()
+                        || !framed_out.is_empty()
+                    {
+                        local_batches.push(BatchRes {
+                            start,
+                            any,
+                            listed_without,
+                            pager_files,
+                            flat_out: flat_out.w,
+                            framed_out,
+                        });
+                    }
                 }
-                Ok(ChunkRes {
-                    any,
-                    listed_without,
-                    pager_files,
-                    flat_out: flat_out.w,
-                    framed_out,
-                })
+                Ok(local_batches)
             }));
         }
-        for h in handles {
-            results.push(h.join().expect("grep worker thread"));
-        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("grep worker thread"))
+            .collect()
     });
+
+    for res in worker_results {
+        batches.extend(res?);
+    }
+    batches.sort_unstable_by_key(|b| b.start);
 
     let mut any = false;
     let mut listed_without = false;
@@ -1210,8 +1278,7 @@ fn search_worktree_streaming(
     let mut first_file = true;
     let mut printed_any_group = false;
 
-    for chunk_res in results {
-        let chunk = chunk_res?;
+    for chunk in batches {
         any |= chunk.any;
         listed_without |= chunk.listed_without;
         pager_files.extend(chunk.pager_files);
@@ -1243,6 +1310,129 @@ struct FileResult {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn process_file_literal_fast<W: Write>(
+    o: &Opts,
+    bmh: &BmhSearcher<'_>,
+    pager_on: bool,
+    name: &str,
+    bytes: &[u8],
+    binary: bool,
+    out: &mut Out<'_, W>,
+    first_file: &mut bool,
+    printed_any_group: &mut bool,
+    pager_files: &mut Vec<String>,
+) -> CliResult<FileResult> {
+    if o.max_count == Some(0) {
+        return Ok(FileResult {
+            any: false,
+            listed_without: false,
+        });
+    }
+    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let Some(first_hit) = bmh.find(body) else {
+        return Ok(FileResult {
+            any: false,
+            listed_without: false,
+        });
+    };
+    if o.quiet {
+        return Ok(FileResult {
+            any: true,
+            listed_without: false,
+        });
+    }
+    if pager_on {
+        pager_files.push(name.to_string());
+        return Ok(FileResult {
+            any: true,
+            listed_without: false,
+        });
+    }
+    if o.files_with {
+        out.paint(C_FILE, name.as_bytes())?;
+        out.w.write_all(if o.null { b"\0" } else { b"\n" })?;
+        return Ok(FileResult {
+            any: true,
+            listed_without: false,
+        });
+    }
+    if binary && !o.count {
+        writeln!(out.w, "Binary file {name} matches")?;
+        return Ok(FileResult {
+            any: true,
+            listed_without: false,
+        });
+    }
+
+    let nlen = bmh.needle.len();
+    let mut scan = first_hit;
+    let mut counted_up_to = 0usize;
+    let mut line_idx = 0usize;
+    let mut count = 0usize;
+    let mut header_emitted = false;
+
+    loop {
+        let hit = if count == 0 {
+            first_hit
+        } else {
+            let Some(rel) = bmh.find(&body[scan..]) else {
+                break;
+            };
+            scan + rel
+        };
+        let line_start = body[..hit]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |k| k + 1);
+        let after_hit = hit + nlen;
+        let line_end = body[after_hit..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(body.len(), |k| after_hit + k);
+        count += 1;
+        if !o.count {
+            if !header_emitted {
+                if o.brk && !*first_file {
+                    writeln!(out.w)?;
+                }
+                *first_file = false;
+                if o.heading && !o.no_filename {
+                    out.paint(C_FILE, name.as_bytes())?;
+                    writeln!(out.w)?;
+                }
+                header_emitted = true;
+            }
+            if o.line_numbers {
+                line_idx += body[counted_up_to..line_start]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count();
+                counted_up_to = line_start;
+            }
+            *printed_any_group = true;
+            write_lead(out, o, name, line_idx, None, b':')?;
+            out.w.write_all(&body[line_start..line_end])?;
+            out.w.write_all(b"\n")?;
+        }
+        if o.max_count.is_some_and(|m| count >= m) || line_end >= body.len() {
+            break;
+        }
+        scan = line_end + 1;
+    }
+
+    if o.count && count > 0 {
+        if !o.no_filename {
+            out.name(name, b':')?;
+        }
+        writeln!(out.w, "{count}")?;
+    }
+    Ok(FileResult {
+        any: count > 0,
+        listed_without: false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_file<W: Write>(
     o: &Opts,
     expr: &Expr,
@@ -1250,6 +1440,7 @@ fn process_file<W: Write>(
     positive: &[usize],
     alternatives: &[&Expr],
     prefilter: Option<&LiteralPrefilter<'_>>,
+    exact_bmh: Option<&BmhSearcher<'_>>,
     pager_on: bool,
     ctx_on: bool,
     name: &str,
@@ -1273,6 +1464,32 @@ fn process_file<W: Write>(
             any: false,
             listed_without: false,
         });
+    }
+    if let Some(bmh) = exact_bmh {
+        if !o.word
+            && !o.invert
+            && !o.only
+            && !o.column
+            && !o.color
+            && !o.show_function
+            && !o.function_context
+            && !ctx_on
+            && !o.files_without
+            && !o.all_match
+        {
+            return process_file_literal_fast(
+                o,
+                bmh,
+                pager_on,
+                name,
+                bytes,
+                binary,
+                out,
+                first_file,
+                printed_any_group,
+                pager_files,
+            );
+        }
     }
     let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     let lines: Vec<&[u8]> = if bytes.is_empty() {
@@ -1518,6 +1735,7 @@ fn search(
     let ctx_on = o.before > 0 || o.after > 0 || o.function_context;
     let mut printed_any_group = false;
     let alternatives = expr.alternatives();
+    let exact_bmh = prefilter.and_then(LiteralPrefilter::exact_bmh);
     for src in sources {
         let res = process_file(
             o,
@@ -1526,6 +1744,7 @@ fn search(
             positive,
             &alternatives,
             prefilter,
+            exact_bmh,
             pager_on,
             ctx_on,
             &src.name,
