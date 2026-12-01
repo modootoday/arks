@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v1.0 Dogfooding Maintenance Routine Harness (R1-R15 / D1-D4; Core + Packs A-D).
+"""v1.0 Dogfooding Maintenance Routine Harness (R1-R17 / D1-D4; Core + Packs A-E).
 
 Executes real-world v1.0 repository maintenance workflows directly through `arks`
 (`git`, `gh`, and `arks` personalities plus `arks lease`, `arks shim`, `arks doctor`)
@@ -18,6 +18,8 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime
+import hashlib
+import hmac
 import json
 import os
 import pathlib
@@ -5229,6 +5231,969 @@ class DogfoodRunner:
         checks.append(self.run_fsck_oracle("R15", repo, "R15 IDE -z, Unicode, symlinks, exec bits & CRLF"))
         return {"passed": sum(checks), "total": len(checks)}
 
+    # ------------------------------------------------------------------
+    # Pack E (Cycle 6): R16 (Config includeIf, .gitignore, Rebase -i/--autosquash,
+    # range-diff, .mailmap, worktree/submodule ops) & R17 (Hooks, Stash, Webhook E2E,
+    # migrate, maintenance)
+    # ------------------------------------------------------------------
+    def suite_r16(self) -> dict[str, Any]:
+        checks: list[bool] = []
+        base_env = self._owner_env()
+        r16_home = self.tmp_root / "r16-home"
+        r16_home.mkdir(parents=True, exist_ok=True)
+        work_root = self.tmp_root / "r16-work"
+        other_root = self.tmp_root / "r16-other"
+        work_repo = work_root / "repo"
+        other_repo = other_root / "repo"
+        work_repo.mkdir(parents=True, exist_ok=True)
+        other_repo.mkdir(parents=True, exist_ok=True)
+
+        # Write isolated global config with [include] + [includeIf gitdir / gitdir/i / onbranch]
+        inc_base = r16_home / "inc-base.gitconfig"
+        inc_work = r16_home / "inc-work.gitconfig"
+        inc_icase = r16_home / "inc-icase.gitconfig"
+        inc_branch = r16_home / "inc-branch.gitconfig"
+        inc_base.write_text("[custom]\n\tincval = from-base-include\n", encoding="utf-8")
+        inc_work.write_text(
+            "[user]\n\temail = work-include@example.invalid\n[custom]\n\torg = acme-work\n",
+            encoding="utf-8",
+        )
+        inc_icase.write_text("[custom]\n\ticase = matched-upper\n", encoding="utf-8")
+        inc_branch.write_text("[custom]\n\tbranchtag = feat-active\n", encoding="utf-8")
+
+        work_dir_posix = work_root.resolve().as_posix().rstrip("/") + "/"
+        work_dir_upper = work_dir_posix.upper()
+        global_cfg = r16_home / ".gitconfig"
+        global_cfg.write_text(
+            "\n".join(
+                [
+                    "[user]",
+                    "\tname = R16 Base",
+                    "\temail = base@example.invalid",
+                    "[include]",
+                    f"\tpath = {inc_base.resolve().as_posix()}",
+                    f'[includeIf "gitdir:{work_dir_posix}"]',
+                    f"\tpath = {inc_work.resolve().as_posix()}",
+                    f'[includeIf "gitdir/i:{work_dir_upper}"]',
+                    f"\tpath = {inc_icase.resolve().as_posix()}",
+                    '[includeIf "onbranch:feature/"]',
+                    f"\tpath = {inc_branch.resolve().as_posix()}",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        cfg_env = {
+            **base_env,
+            "HOME": str(r16_home),
+            "GIT_CONFIG_GLOBAL": str(global_cfg),
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+
+        for rdir, lbl in ((work_repo, "work"), (other_repo, "other")):
+            self.run_arks(
+                suite="R16",
+                level="D2",
+                personality="git",
+                argv=["init", "-q", "-b", "main"],
+                cwd=rdir,
+                env=cfg_env,
+                label=f"R16 init {lbl} repo",
+            )
+
+        # 1. Unconditional [include]
+        r_inc = self.run_arks(
+            suite="R16",
+            level="D1",
+            personality="git",
+            argv=["config", "--get", "custom.incval"],
+            cwd=work_repo,
+            env=cfg_env,
+            oracle_argv=["config", "--get", "custom.incval"],
+            compare_stdout=True,
+            label="R16 config [include] unconditional path",
+        )
+        checks.append(r_inc["ok"] and r_inc["stdout"].strip() == "from-base-include")
+
+        # 2. [includeIf "gitdir:..."] match inside work_repo & non-match inside other_repo
+        r_gd_email = self.run_arks(
+            suite="R16",
+            level="D1",
+            personality="git",
+            argv=["config", "--get", "user.email"],
+            cwd=work_repo,
+            env=cfg_env,
+            oracle_argv=["config", "--get", "user.email"],
+            compare_stdout=True,
+            label="R16 config [includeIf gitdir:] match user.email",
+        )
+        r_gd_other = self.run_arks(
+            suite="R16",
+            level="D1",
+            personality="git",
+            argv=["config", "--get", "user.email"],
+            cwd=other_repo,
+            env=cfg_env,
+            oracle_argv=["config", "--get", "user.email"],
+            compare_stdout=True,
+            label="R16 config [includeIf gitdir:] non-match isolation",
+        )
+        checks.append(
+            r_gd_email["ok"]
+            and r_gd_email["stdout"].strip() == "work-include@example.invalid"
+            and r_gd_other["ok"]
+            and r_gd_other["stdout"].strip() == "base@example.invalid"
+        )
+
+        # 3. [includeIf "gitdir/i:..."] case-insensitive match
+        r_gdi = self.run_arks(
+            suite="R16",
+            level="D1",
+            personality="git",
+            argv=["config", "--get", "custom.icase"],
+            cwd=work_repo,
+            env=cfg_env,
+            oracle_argv=["config", "--get", "custom.icase"],
+            compare_stdout=True,
+            label="R16 config [includeIf gitdir/i:] case-insensitive match",
+        )
+        checks.append(r_gdi["ok"] and r_gdi["stdout"].strip() == "matched-upper")
+
+        # 4. [includeIf "onbranch:feature/"] match on feature/demo and unset on main
+        (work_repo / "seed.txt").write_text("seed\n", encoding="utf-8")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["add", "seed.txt"], cwd=work_repo, env=cfg_env, label="R16 add seed")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["commit", "-q", "-m", "init"], cwd=work_repo, env=cfg_env, label="R16 init commit")
+        r_ob_main = self.run_arks(
+            suite="R16",
+            level="D1",
+            personality="git",
+            argv=["config", "--get", "custom.branchtag"],
+            cwd=work_repo,
+            env=cfg_env,
+            expect_rc=1,
+            oracle_argv=["config", "--get", "custom.branchtag"],
+            label="R16 config [includeIf onbranch:] unset on main",
+        )
+        self.run_arks(
+            suite="R16",
+            level="D2",
+            personality="git",
+            argv=["checkout", "-q", "-b", "feature/demo"],
+            cwd=work_repo,
+            env=cfg_env,
+            label="R16 checkout feature/demo",
+        )
+        r_ob_feat = self.run_arks(
+            suite="R16",
+            level="D1",
+            personality="git",
+            argv=["config", "--get", "custom.branchtag"],
+            cwd=work_repo,
+            env=cfg_env,
+            oracle_argv=["config", "--get", "custom.branchtag"],
+            compare_stdout=True,
+            label="R16 config [includeIf onbranch:feature/] active",
+        )
+        self.run_arks(
+            suite="R16",
+            level="D2",
+            personality="git",
+            argv=["checkout", "-q", "main"],
+            cwd=work_repo,
+            env=cfg_env,
+            label="R16 return to main",
+        )
+        checks.append(r_ob_main["ok"] and r_ob_feat["ok"] and r_ob_feat["stdout"].strip() == "feat-active")
+
+        # 5. config --show-origin --show-scope --get custom.org
+        r_origin = self.run_arks(
+            suite="R16",
+            level="D1",
+            personality="git",
+            argv=["config", "--show-origin", "--show-scope", "--get", "custom.org"],
+            cwd=work_repo,
+            env=cfg_env,
+            oracle_argv=["config", "--show-origin", "--show-scope", "--get", "custom.org"],
+            label="R16 config --show-origin --show-scope on includeIf key",
+        )
+        origin_ok = (
+            r_origin["ok"]
+            and "global" in r_origin["stdout"]
+            and "inc-work.gitconfig" in r_origin["stdout"]
+            and "acme-work" in r_origin["stdout"]
+        )
+        if r_origin["ok"] and not origin_ok:
+            self.record_friction(
+                suite="R16",
+                level="D1",
+                severity="P1",
+                title="R16 config --show-origin --show-scope output missing included file or scope",
+                argv=["config", "--show-origin", "--show-scope", "--get", "custom.org"],
+                detail=f"stdout={r_origin['stdout']!r}",
+            )
+        checks.append(origin_ok)
+
+        # 6. Complex .gitignore precedence (negation, root anchor, dir-only, nested, info/exclude, core.excludesFile)
+        ign_repo = self.tmp_root / "r16-ignore"
+        ign_repo.mkdir(parents=True, exist_ok=True)
+        global_ign = r16_home / "global.ignore"
+        global_ign.write_text("*.globign\n", encoding="utf-8")
+        ign_env = {**base_env, "HOME": str(r16_home), "GIT_CONFIG_NOSYSTEM": "1"}
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["init", "-q", "-b", "main"], cwd=ign_repo, env=ign_env, label="R16 init ignore repo")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["config", "core.excludesFile", str(global_ign)], cwd=ign_repo, env=ign_env, label="R16 set core.excludesFile")
+        (ign_repo / ".gitignore").write_text("*.log\n!important.log\n/rootonly.txt\nbuild/\n", encoding="utf-8")
+        (ign_repo / ".git" / "info" / "exclude").write_text("*.localtmp\n", encoding="utf-8")
+        (ign_repo / "sub").mkdir(parents=True, exist_ok=True)
+        (ign_repo / "sub" / ".gitignore").write_text("!keep.log\n", encoding="utf-8")
+        (ign_repo / "build").mkdir(parents=True, exist_ok=True)
+        for rel in (
+            "debug.log",
+            "important.log",
+            "rootonly.txt",
+            "sub/rootonly.txt",
+            "sub/drop.log",
+            "sub/keep.log",
+            "build/out.o",
+            "scratch.localtmp",
+            "user.globign",
+            "tracked.txt",
+        ):
+            p = ign_repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x\n", encoding="utf-8")
+        r_ign_st = self.run_arks(
+            suite="R16",
+            level="D1",
+            personality="git",
+            argv=["status", "--porcelain", "-uall"],
+            cwd=ign_repo,
+            env=ign_env,
+            oracle_argv=["status", "--porcelain", "-uall"],
+            compare_stdout=True,
+            label="R16 complex .gitignore status oracle",
+        )
+        r_chk_ign = self.run_arks(
+            suite="R16",
+            level="D1",
+            personality="git",
+            argv=["check-ignore", "-v", "debug.log", "important.log", "rootonly.txt", "sub/rootonly.txt", "sub/keep.log", "build/out.o", "scratch.localtmp", "user.globign"],
+            cwd=ign_repo,
+            env=ign_env,
+            oracle_argv=["check-ignore", "-v", "debug.log", "important.log", "rootonly.txt", "sub/rootonly.txt", "sub/keep.log", "build/out.o", "scratch.localtmp", "user.globign"],
+            compare_stdout=True,
+            label="R16 check-ignore -v precedence",
+        )
+        r_chk_plain = self.run_arks(
+            suite="R16",
+            level="D1",
+            personality="git",
+            argv=["check-ignore", "debug.log", "important.log", "rootonly.txt", "sub/rootonly.txt", "sub/keep.log", "build/out.o", "scratch.localtmp", "user.globign"],
+            cwd=ign_repo,
+            env=ign_env,
+            oracle_argv=["check-ignore", "debug.log", "important.log", "rootonly.txt", "sub/rootonly.txt", "sub/keep.log", "build/out.o", "scratch.localtmp", "user.globign"],
+            compare_stdout=True,
+            label="R16 check-ignore negated exclusion oracle",
+        )
+        checks.append(r_ign_st["ok"] and r_chk_ign["ok"] and r_chk_plain["ok"])
+
+        # 7. Interactive rebase -i (reword + squash + drop + exec) via deterministic GIT_SEQUENCE_EDITOR
+        reb_repo = self.tmp_root / "r16-rebase"
+        reb_repo.mkdir(parents=True, exist_ok=True)
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["init", "-q", "-b", "main"], cwd=reb_repo, env=ign_env, label="R16 init rebase repo")
+        (reb_repo / "base.txt").write_text("base\n", encoding="utf-8")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["add", "base.txt"], cwd=reb_repo, env=ign_env, label="R16 rebase add base")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["commit", "-q", "-m", "base"], cwd=reb_repo, env=ign_env, label="R16 rebase base commit")
+        base_oid = self._exec_measured(["git", "rev-parse", "HEAD"], cwd=reb_repo, env=ign_env)[1].strip()
+
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["checkout", "-q", "-b", "topic-i"], cwd=reb_repo, env=ign_env, label="R16 checkout topic-i")
+        for fname, content, msg in (
+            ("a.txt", "a1\n", "feat: one"),
+            ("b.txt", "b1\n", "feat: two-squash"),
+            ("drop.txt", "dropme\n", "chore: drop-me"),
+        ):
+            (reb_repo / fname).write_text(content, encoding="utf-8")
+            self.run_arks(suite="R16", level="D2", personality="git", argv=["add", fname], cwd=reb_repo, env=ign_env, label=f"R16 add {fname}")
+            self.run_arks(suite="R16", level="D2", personality="git", argv=["commit", "-q", "-m", msg], cwd=reb_repo, env=ign_env, label=f"R16 commit {msg}")
+        orig_tip_oid = self._exec_measured(["git", "rev-parse", "HEAD"], cwd=reb_repo, env=ign_env)[1].strip()
+
+        seq_ed = self.tmp_root / "r16-seq-editor.py"
+        msg_ed = self.tmp_root / "r16-msg-editor.py"
+        exec_marker = self.tmp_root / "r16-exec-ran.txt"
+        seq_ed.write_text(
+            "\n".join(
+                [
+                    "#!/usr/bin/env python3",
+                    "import pathlib, sys",
+                    "p = pathlib.Path(sys.argv[1])",
+                    "out = []",
+                    "for ln in p.read_text(encoding='utf-8').splitlines():",
+                    "    if 'feat: one' in ln:",
+                    "        out.append(ln.replace('pick ', 'reword ', 1))",
+                    f"        out.append('exec touch {exec_marker.as_posix()}')",
+                    "    elif 'feat: two-squash' in ln:",
+                    "        out.append(ln.replace('pick ', 'squash ', 1))",
+                    "    elif 'chore: drop-me' in ln:",
+                    "        out.append(ln.replace('pick ', 'drop ', 1))",
+                    "    else:",
+                    "        out.append(ln)",
+                    "p.write_text('\\n'.join(out) + '\\n', encoding='utf-8')",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        msg_ed.write_text(
+            "\n".join(
+                [
+                    "#!/usr/bin/env python3",
+                    "import pathlib, sys",
+                    "p = pathlib.Path(sys.argv[1])",
+                    "txt = p.read_text(encoding='utf-8')",
+                    "if 'feat: one' in txt and 'feat: two-squash' not in txt:",
+                    "    p.write_text('feat: one-reworded\\n', encoding='utf-8')",
+                    "elif 'feat: two-squash' in txt:",
+                    "    p.write_text('feat: combined-one-and-two\\n', encoding='utf-8')",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        seq_ed.chmod(0o755)
+        msg_ed.chmod(0o755)
+        rebi_env = {
+            **ign_env,
+            "GIT_SEQUENCE_EDITOR": str(seq_ed),
+            "GIT_EDITOR": str(msg_ed),
+        }
+        r_rebi = self.run_arks(
+            suite="R16",
+            level="D2",
+            personality="git",
+            argv=["rebase", "-i", base_oid],
+            cwd=reb_repo,
+            env=rebi_env,
+            label="R16 rebase -i reword+squash+drop+exec",
+        )
+        rebi_subj = self._exec_measured(["git", "log", "--format=%s", f"{base_oid}..HEAD"], cwd=reb_repo, env=ign_env)[1].strip().splitlines()
+        rebi_ok = (
+            r_rebi["ok"]
+            and rebi_subj == ["feat: combined-one-and-two"]
+            and (reb_repo / "a.txt").is_file()
+            and (reb_repo / "b.txt").is_file()
+            and not (reb_repo / "drop.txt").exists()
+            and exec_marker.is_file()
+        )
+        if r_rebi["ok"] and not rebi_ok:
+            self.record_friction(
+                suite="R16",
+                level="D2",
+                severity="P1",
+                title="R16 rebase -i (reword/squash/drop/exec) produced unexpected result",
+                argv=["rebase", "-i", base_oid],
+                detail=f"subjects={rebi_subj} exec={exec_marker.is_file()} drop_exists={(reb_repo / 'drop.txt').exists()}",
+            )
+        checks.append(rebi_ok)
+
+        # 8. rebase -i --autosquash (fixup! + squash! auto-reordering with GIT_SEQUENCE_EDITOR=true)
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["checkout", "-q", "-b", "topic-as", "main"], cwd=reb_repo, env=ign_env, label="R16 checkout topic-as")
+        for fname, content, msg in (
+            ("alpha.txt", "alpha-v1\n", "feat: alpha"),
+            ("beta.txt", "beta-v1\n", "feat: beta"),
+            ("alpha.txt", "alpha-v2\n", "fixup! feat: alpha"),
+            ("beta.txt", "beta-v2\n", "squash! feat: beta"),
+        ):
+            (reb_repo / fname).write_text(content, encoding="utf-8")
+            self.run_arks(suite="R16", level="D2", personality="git", argv=["add", fname], cwd=reb_repo, env=ign_env, label=f"R16 autosquash add {fname}")
+            self.run_arks(suite="R16", level="D2", personality="git", argv=["commit", "-q", "-m", msg], cwd=reb_repo, env=ign_env, label=f"R16 autosquash commit {msg}")
+        as_env = {**ign_env, "GIT_SEQUENCE_EDITOR": "true", "GIT_EDITOR": "true"}
+        r_as = self.run_arks(
+            suite="R16",
+            level="D2",
+            personality="git",
+            argv=["rebase", "-i", "--autosquash", "main"],
+            cwd=reb_repo,
+            env=as_env,
+            label="R16 rebase -i --autosquash fixup! and squash!",
+        )
+        as_subjs = self._exec_measured(["git", "log", "--reverse", "--format=%s", "main..HEAD"], cwd=reb_repo, env=ign_env)[1].strip().splitlines()
+        as_alpha = (reb_repo / "alpha.txt").read_text(encoding="utf-8") if (reb_repo / "alpha.txt").is_file() else ""
+        as_beta = (reb_repo / "beta.txt").read_text(encoding="utf-8") if (reb_repo / "beta.txt").is_file() else ""
+        as_ok = (
+            r_as["ok"]
+            and len(as_subjs) == 2
+            and as_subjs[0] == "feat: alpha"
+            and as_subjs[1] == "feat: beta"
+            and as_alpha == "alpha-v2\n"
+            and as_beta == "beta-v2\n"
+        )
+        if r_as["ok"] and not as_ok:
+            self.record_friction(
+                suite="R16",
+                level="D2",
+                severity="P1",
+                title="R16 rebase -i --autosquash did not reorder/fold fixup! and squash! commits",
+                argv=["rebase", "-i", "--autosquash", "main"],
+                detail=f"subjects={as_subjs} alpha={as_alpha!r} beta={as_beta!r}",
+            )
+        checks.append(as_ok)
+
+        # 9. rebase --onto <newbase> <oldbase> <branch>
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["checkout", "-q", "-b", "newbase", "main"], cwd=reb_repo, env=ign_env, label="R16 checkout newbase")
+        (reb_repo / "nb.txt").write_text("nb\n", encoding="utf-8")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["add", "nb.txt"], cwd=reb_repo, env=ign_env, label="R16 add nb.txt")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["commit", "-q", "-m", "newbase commit"], cwd=reb_repo, env=ign_env, label="R16 commit newbase")
+
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["checkout", "-q", "-b", "oldparent", "main"], cwd=reb_repo, env=ign_env, label="R16 checkout oldparent")
+        (reb_repo / "oldp.txt").write_text("oldp\n", encoding="utf-8")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["add", "oldp.txt"], cwd=reb_repo, env=ign_env, label="R16 add oldp.txt")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["commit", "-q", "-m", "oldparent commit"], cwd=reb_repo, env=ign_env, label="R16 commit oldparent")
+
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["checkout", "-q", "-b", "child-onto"], cwd=reb_repo, env=ign_env, label="R16 checkout child-onto")
+        (reb_repo / "child.txt").write_text("child\n", encoding="utf-8")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["add", "child.txt"], cwd=reb_repo, env=ign_env, label="R16 add child.txt")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["commit", "-q", "-m", "child commit"], cwd=reb_repo, env=ign_env, label="R16 commit child")
+
+        r_onto = self.run_arks(
+            suite="R16",
+            level="D2",
+            personality="git",
+            argv=["rebase", "--onto", "newbase", "oldparent", "child-onto"],
+            cwd=reb_repo,
+            env=ign_env,
+            label="R16 rebase --onto transplant",
+        )
+        onto_ok = (
+            r_onto["ok"]
+            and (reb_repo / "nb.txt").is_file()
+            and (reb_repo / "child.txt").is_file()
+            and not (reb_repo / "oldp.txt").exists()
+        )
+        if r_onto["ok"] and not onto_ok:
+            self.record_friction(
+                suite="R16",
+                level="D2",
+                severity="P1",
+                title="R16 rebase --onto tree mismatch",
+                argv=["rebase", "--onto", "newbase", "oldparent", "child-onto"],
+                detail=f"nb={(reb_repo / 'nb.txt').is_file()} child={(reb_repo / 'child.txt').is_file()} oldp={(reb_repo / 'oldp.txt').exists()}",
+            )
+        checks.append(onto_ok)
+
+        # 10. rebase --update-refs on stacked branches
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["checkout", "-q", "-b", "stack-a", "main"], cwd=reb_repo, env=ign_env, label="R16 checkout stack-a")
+        (reb_repo / "sa.txt").write_text("sa\n", encoding="utf-8")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["add", "sa.txt"], cwd=reb_repo, env=ign_env, label="R16 add sa.txt")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["commit", "-q", "-m", "stack a"], cwd=reb_repo, env=ign_env, label="R16 commit stack-a")
+        old_sa_oid = self._exec_measured(["git", "rev-parse", "stack-a"], cwd=reb_repo, env=ign_env)[1].strip()
+
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["checkout", "-q", "-b", "stack-b"], cwd=reb_repo, env=ign_env, label="R16 checkout stack-b")
+        (reb_repo / "sb.txt").write_text("sb\n", encoding="utf-8")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["add", "sb.txt"], cwd=reb_repo, env=ign_env, label="R16 add sb.txt")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["commit", "-q", "-m", "stack b"], cwd=reb_repo, env=ign_env, label="R16 commit stack-b")
+
+        r_uprefs = self.run_arks(
+            suite="R16",
+            level="D2",
+            personality="git",
+            argv=["rebase", "--update-refs", "newbase"],
+            cwd=reb_repo,
+            env=ign_env,
+            label="R16 rebase --update-refs",
+        )
+        new_sa_oid = self._exec_measured(["git", "rev-parse", "stack-a"], cwd=reb_repo, env=ign_env)[1].strip()
+        sb_parent = self._exec_measured(["git", "rev-parse", "stack-b^"], cwd=reb_repo, env=ign_env)[1].strip()
+        uprefs_ok = r_uprefs["ok"] and new_sa_oid != old_sa_oid and new_sa_oid == sb_parent
+        if r_uprefs["ok"] and not uprefs_ok:
+            self.record_friction(
+                suite="R16",
+                level="D2",
+                severity="P1",
+                title="R16 rebase --update-refs did not advance intermediate branch ref",
+                argv=["rebase", "--update-refs", "newbase"],
+                detail=f"old_sa={old_sa_oid[:8]} new_sa={new_sa_oid[:8]} sb_parent={sb_parent[:8]}",
+            )
+        checks.append(uprefs_ok)
+
+        # 11. range-diff comparing original topic-i series vs rebased topic-i
+        r_rd = self.run_arks(
+            suite="R16",
+            level="D1",
+            personality="git",
+            argv=["range-diff", f"{base_oid}..{orig_tip_oid}", f"{base_oid}..topic-i"],
+            cwd=reb_repo,
+            env=ign_env,
+            oracle_argv=["range-diff", f"{base_oid}..{orig_tip_oid}", f"{base_oid}..topic-i"],
+            label="R16 range-diff original vs rebased series",
+        )
+        rd_ok = r_rd["ok"] and bool(r_rd["stdout"].strip()) and ("combined-one-and-two" in r_rd["stdout"] or "feat: one" in r_rd["stdout"])
+        checks.append(rd_ok)
+
+        # 12. .mailmap canonical author mapping (check-mailmap, shortlog -sne, log --use-mailmap)
+        mm_repo = self.tmp_root / "r16-mailmap"
+        mm_repo.mkdir(parents=True, exist_ok=True)
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["init", "-q", "-b", "main"], cwd=mm_repo, env=ign_env, label="R16 init mailmap repo")
+        alias_env = {
+            **ign_env,
+            "GIT_AUTHOR_NAME": "Old Alias",
+            "GIT_AUTHOR_EMAIL": "old@example.invalid",
+            "GIT_COMMITTER_NAME": "Old Alias",
+            "GIT_COMMITTER_EMAIL": "old@example.invalid",
+        }
+        (mm_repo / "m.txt").write_text("hi\n", encoding="utf-8")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["add", "m.txt"], cwd=mm_repo, env=alias_env, label="R16 add m.txt")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["commit", "-q", "-m", "alias commit"], cwd=mm_repo, env=alias_env, label="R16 alias commit")
+        (mm_repo / ".mailmap").write_text("Canonical Dev <canon@example.invalid> Old Alias <old@example.invalid>\n", encoding="utf-8")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["add", ".mailmap"], cwd=mm_repo, env=ign_env, label="R16 add .mailmap")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["commit", "-q", "-m", "add mailmap"], cwd=mm_repo, env=ign_env, label="R16 commit .mailmap")
+
+        r_cmm = self.run_arks(
+            suite="R16",
+            level="D1",
+            personality="git",
+            argv=["check-mailmap", "Old Alias <old@example.invalid>"],
+            cwd=mm_repo,
+            env=ign_env,
+            oracle_argv=["check-mailmap", "Old Alias <old@example.invalid>"],
+            compare_stdout=True,
+            label="R16 check-mailmap canonical mapping",
+        )
+        r_lmm = self.run_arks(
+            suite="R16",
+            level="D1",
+            personality="git",
+            argv=["log", "--use-mailmap", "--format=%aN <%aE>", "-n", "1", "HEAD~1"],
+            cwd=mm_repo,
+            env=ign_env,
+            oracle_argv=["log", "--use-mailmap", "--format=%aN <%aE>", "-n", "1", "HEAD~1"],
+            compare_stdout=True,
+            label="R16 log --use-mailmap canonical author",
+        )
+        checks.append(
+            r_cmm["ok"]
+            and r_lmm["ok"]
+            and "Canonical Dev <canon@example.invalid>" in r_cmm["stdout"]
+            and "Canonical Dev <canon@example.invalid>" in r_lmm["stdout"]
+        )
+
+        # 13. worktree lock / unlock / move / repair
+        wt_a = self.tmp_root / "r16-wt-a"
+        wt_b = self.tmp_root / "r16-wt-b"
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["worktree", "add", "-q", "-b", "wt-ops", str(wt_a)], cwd=mm_repo, env=ign_env, label="R16 worktree add")
+        r_wt_lock = self.run_arks(suite="R16", level="D2", personality="git", argv=["worktree", "lock", "--reason", "r16-hold", str(wt_a)], cwd=mm_repo, env=ign_env, label="R16 worktree lock")
+        r_wt_rm_locked = self.run_arks(suite="R16", level="D2", personality="git", argv=["worktree", "remove", str(wt_a)], cwd=mm_repo, env=ign_env, expect_rc=128, label="R16 worktree remove refused when locked")
+        r_wt_unlock = self.run_arks(suite="R16", level="D2", personality="git", argv=["worktree", "unlock", str(wt_a)], cwd=mm_repo, env=ign_env, label="R16 worktree unlock")
+        r_wt_move = self.run_arks(suite="R16", level="D2", personality="git", argv=["worktree", "move", str(wt_a), str(wt_b)], cwd=mm_repo, env=ign_env, label="R16 worktree move")
+        r_wt_repair = self.run_arks(suite="R16", level="D2", personality="git", argv=["worktree", "repair", str(wt_b)], cwd=mm_repo, env=ign_env, label="R16 worktree repair")
+        r_wt_rm = self.run_arks(suite="R16", level="D2", personality="git", argv=["worktree", "remove", str(wt_b)], cwd=mm_repo, env=ign_env, label="R16 worktree remove after move")
+        wt_ops_ok = (
+            r_wt_lock["ok"]
+            and r_wt_rm_locked["rc"] != 0
+            and r_wt_unlock["ok"]
+            and r_wt_move["ok"]
+            and r_wt_repair["ok"]
+            and r_wt_rm["ok"]
+            and not wt_b.exists()
+        )
+        checks.append(wt_ops_ok)
+
+        # 14. submodule sync & deinit
+        sub_up1 = self.tmp_root / "r16-sub-up1"
+        sub_up2 = self.tmp_root / "r16-sub-up2"
+        sub_super = self.tmp_root / "r16-sub-super"
+        for d in (sub_up1, sub_super):
+            d.mkdir(parents=True, exist_ok=True)
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["init", "-q", "-b", "main"], cwd=sub_up1, env=ign_env, label="R16 init submodule upstream")
+        (sub_up1 / "lib.txt").write_text("v1\n", encoding="utf-8")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["add", "lib.txt"], cwd=sub_up1, env=ign_env, label="R16 sub add")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["commit", "-q", "-m", "sub v1"], cwd=sub_up1, env=ign_env, label="R16 sub commit")
+        shutil.copytree(sub_up1, sub_up2)
+
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["init", "-q", "-b", "main"], cwd=sub_super, env=ign_env, label="R16 init superproject")
+        (sub_super / "root.txt").write_text("root\n", encoding="utf-8")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["add", "root.txt"], cwd=sub_super, env=ign_env, label="R16 super add")
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["commit", "-q", "-m", "super init"], cwd=sub_super, env=ign_env, label="R16 super commit")
+        r_sm_add = self.run_arks(
+            suite="R16",
+            level="D2",
+            personality="git",
+            argv=["-c", "protocol.file.allow=always", "submodule", "add", str(sub_up1), "deps/lib"],
+            cwd=sub_super,
+            env=ign_env,
+            label="R16 submodule add",
+        )
+        self.run_arks(suite="R16", level="D2", personality="git", argv=["commit", "-q", "-m", "add submodule"], cwd=sub_super, env=ign_env, label="R16 commit submodule")
+        gm = sub_super / ".gitmodules"
+        gm.write_text(gm.read_text(encoding="utf-8").replace(str(sub_up1), str(sub_up2)), encoding="utf-8")
+        r_sm_sync = self.run_arks(suite="R16", level="D2", personality="git", argv=["submodule", "sync"], cwd=sub_super, env=ign_env, label="R16 submodule sync")
+        cfg_url = self._exec_measured(["git", "config", "--get", "submodule.deps/lib.url"], cwd=sub_super, env=ign_env)[1].strip()
+        r_sm_deinit = self.run_arks(suite="R16", level="D2", personality="git", argv=["submodule", "deinit", "-f", "deps/lib"], cwd=sub_super, env=ign_env, label="R16 submodule deinit")
+        rc_url_after, _, _, _, _ = self._exec_measured(["git", "config", "--get", "submodule.deps/lib.url"], cwd=sub_super, env=ign_env)
+        sm_ok = r_sm_add["ok"] and r_sm_sync["ok"] and cfg_url == str(sub_up2) and r_sm_deinit["ok"] and rc_url_after != 0
+        if (r_sm_sync["ok"] and r_sm_deinit["ok"]) and not sm_ok:
+            self.record_friction(
+                suite="R16",
+                level="D2",
+                severity="P1",
+                title="R16 submodule sync/deinit did not update or clear submodule config",
+                argv=["submodule", "sync / deinit"],
+                detail=f"cfg_url={cfg_url!r} expected={str(sub_up2)!r} rc_after={rc_url_after}",
+            )
+        checks.append(sm_ok)
+
+        # 15. External stock-git integrity oracle across R16 repos
+        checks.append(
+            self.run_fsck_oracle("R16", reb_repo, "R16 rebase/range-diff repo")
+            and self.run_fsck_oracle("R16", mm_repo, "R16 mailmap/worktree repo")
+            and self.run_fsck_oracle("R16", sub_super, "R16 submodule superproject")
+        )
+        return {"passed": sum(checks), "total": len(checks)}
+
+    def suite_r17(self) -> dict[str, Any]:
+        checks: list[bool] = []
+        base_env = self._owner_env()
+        r17_home = self.tmp_root / "r17-home"
+        r17_home.mkdir(parents=True, exist_ok=True)
+        env = {**base_env, "HOME": str(r17_home), "GIT_CONFIG_NOSYSTEM": "1"}
+
+        repo = self.tmp_root / "r17-hooks"
+        bare = self.tmp_root / "r17-bare.git"
+        hooks_dir = self.tmp_root / "r17-hooks-bin"
+        repo.mkdir(parents=True, exist_ok=True)
+        bare.mkdir(parents=True, exist_ok=True)
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+
+        self.run_arks(suite="R17", level="D2", personality="git", argv=["init", "-q", "-b", "main"], cwd=repo, env=env, label="R17 init hooks repo")
+        self.run_arks(suite="R17", level="D2", personality="git", argv=["init", "-q", "--bare", "-b", "main"], cwd=bare, env=env, label="R17 init bare remote")
+        self.run_arks(suite="R17", level="D2", personality="git", argv=["remote", "add", "origin", str(bare)], cwd=repo, env=env, label="R17 add origin")
+        self.run_arks(suite="R17", level="D2", personality="git", argv=["config", "core.hooksPath", str(hooks_dir)], cwd=repo, env=env, label="R17 set core.hooksPath")
+
+        # 1. pre-commit hook reject then allow
+        pc_hook = hooks_dir / "pre-commit"
+        pc_marker = self.tmp_root / "r17-precommit-ok.txt"
+        pc_hook.write_text("#!/bin/sh\necho 'blocked by pre-commit' >&2\nexit 1\n", encoding="utf-8")
+        pc_hook.chmod(0o755)
+        (repo / "h1.txt").write_text("one\n", encoding="utf-8")
+        self.run_arks(suite="R17", level="D2", personality="git", argv=["add", "h1.txt"], cwd=repo, env=env, label="R17 stage h1.txt")
+        r_pc_rej = self.run_arks(suite="R17", level="D2", personality="git", argv=["commit", "-m", "[R17] first"], cwd=repo, env=env, expect_rc=1, label="R17 pre-commit reject")
+        pc_hook.write_text(f"#!/bin/sh\ntouch '{pc_marker.as_posix()}'\nexit 0\n", encoding="utf-8")
+        pc_hook.chmod(0o755)
+        r_pc_ok = self.run_arks(suite="R17", level="D2", personality="git", argv=["commit", "-m", "[R17] first"], cwd=repo, env=env, label="R17 pre-commit pass")
+        checks.append(r_pc_rej["rc"] != 0 and r_pc_ok["ok"] and pc_marker.is_file())
+
+        # 2. commit-msg hook reject missing [R17] prefix then pass
+        cm_hook = hooks_dir / "commit-msg"
+        cm_hook.write_text(
+            "#!/bin/sh\ngrep -q '\\[R17\\]' \"$1\" || { echo 'missing [R17]' >&2; exit 1; }\n",
+            encoding="utf-8",
+        )
+        cm_hook.chmod(0o755)
+        (repo / "h2.txt").write_text("two\n", encoding="utf-8")
+        self.run_arks(suite="R17", level="D2", personality="git", argv=["add", "h2.txt"], cwd=repo, env=env, label="R17 stage h2.txt")
+        r_cm_rej = self.run_arks(suite="R17", level="D2", personality="git", argv=["commit", "-m", "bad subject"], cwd=repo, env=env, expect_rc=1, label="R17 commit-msg reject")
+        r_cm_ok = self.run_arks(suite="R17", level="D2", personality="git", argv=["commit", "-m", "[R17] second"], cwd=repo, env=env, label="R17 commit-msg pass")
+        checks.append(r_cm_rej["rc"] != 0 and r_cm_ok["ok"])
+
+        # 3. pre-push hook reject then pass (capturing stdin)
+        pp_hook = hooks_dir / "pre-push"
+        pp_log = self.tmp_root / "r17-prepush-stdin.txt"
+        pp_hook.write_text("#!/bin/sh\necho 'blocked by pre-push' >&2\nexit 1\n", encoding="utf-8")
+        pp_hook.chmod(0o755)
+        r_pp_rej = self.run_arks(suite="R17", level="D2", personality="git", argv=["push", "-u", "origin", "main"], cwd=repo, env=env, expect_rc=1, label="R17 pre-push reject")
+        pp_hook.write_text(f"#!/bin/sh\ncat > '{pp_log.as_posix()}'\nexit 0\n", encoding="utf-8")
+        pp_hook.chmod(0o755)
+        r_pp_ok = self.run_arks(suite="R17", level="D2", personality="git", argv=["push", "-u", "origin", "main"], cwd=repo, env=env, label="R17 pre-push pass")
+        pp_stdin = pp_log.read_text(encoding="utf-8") if pp_log.is_file() else ""
+        pp_ok = r_pp_rej["rc"] != 0 and r_pp_ok["ok"] and "refs/heads/main" in pp_stdin
+        if r_pp_ok["ok"] and not pp_ok:
+            self.record_friction(
+                suite="R17",
+                level="D2",
+                severity="P1",
+                title="R17 pre-push hook did not enforce reject/pass with ref stdin",
+                argv=["push", "-u", "origin", "main"],
+                detail=f"rej_rc={r_pp_rej['rc']} stdin={pp_stdin!r}",
+            )
+        checks.append(pp_ok)
+
+        # 4. stash push --include-untracked (-u) & stash pop
+        (repo / "untracked.txt").write_text("ephemeral-untracked\n", encoding="utf-8")
+        r_su = self.run_arks(suite="R17", level="D2", personality="git", argv=["stash", "push", "-u", "-m", "with-untracked"], cwd=repo, env=env, label="R17 stash push -u")
+        gone_after_push = not (repo / "untracked.txt").exists()
+        r_su_pop = self.run_arks(suite="R17", level="D2", personality="git", argv=["stash", "pop"], cwd=repo, env=env, label="R17 stash pop untracked")
+        restored_untracked = (repo / "untracked.txt").is_file() and (repo / "untracked.txt").read_text(encoding="utf-8") == "ephemeral-untracked\n"
+        su_ok = r_su["ok"] and gone_after_push and r_su_pop["ok"] and restored_untracked
+        if (r_su["ok"] and r_su_pop["ok"]) and not su_ok:
+            self.record_friction(
+                suite="R17",
+                level="D2",
+                severity="P1",
+                title="R17 stash push -u / pop did not round-trip untracked file",
+                argv=["stash", "push", "-u"],
+                detail=f"gone={gone_after_push} restored={restored_untracked}",
+            )
+        if (repo / "untracked.txt").exists():
+            (repo / "untracked.txt").unlink()
+        checks.append(su_ok)
+
+        # 5. stash push --keep-index
+        (repo / "h1.txt").write_text("staged-change\n", encoding="utf-8")
+        self.run_arks(suite="R17", level="D2", personality="git", argv=["add", "h1.txt"], cwd=repo, env=env, label="R17 stage h1.txt for keep-index")
+        (repo / "h2.txt").write_text("unstaged-change\n", encoding="utf-8")
+        r_ski = self.run_arks(suite="R17", level="D2", personality="git", argv=["stash", "push", "--keep-index", "-m", "keep-idx"], cwd=repo, env=env, label="R17 stash push --keep-index")
+        ki_h1 = (repo / "h1.txt").read_text(encoding="utf-8")
+        ki_h2 = (repo / "h2.txt").read_text(encoding="utf-8")
+        r_ki_st = self.run_arks(suite="R17", level="D1", personality="git", argv=["status", "--porcelain"], cwd=repo, env=env, label="R17 status after --keep-index")
+        ski_ok = r_ski["ok"] and ki_h1 == "staged-change\n" and ki_h2 == "two\n" and "M  h1.txt" in r_ki_st["stdout"]
+        if r_ski["ok"] and not ski_ok:
+            self.record_friction(
+                suite="R17",
+                level="D2",
+                severity="P1",
+                title="R17 stash push --keep-index did not preserve staged h1.txt while reverting unstaged h2.txt",
+                argv=["stash", "push", "--keep-index"],
+                detail=f"h1={ki_h1!r} h2={ki_h2!r} status={r_ki_st['stdout']!r}",
+            )
+        # Reset staged h1.txt cleanly before stash branch test
+        self.run_arks(suite="R17", level="D2", personality="git", argv=["reset", "--hard", "HEAD"], cwd=repo, env=env, label="R17 reset before stash branch")
+        checks.append(ski_ok)
+
+        # 6. stash branch <name> stash@{0}
+        r_sb = self.run_arks(suite="R17", level="D2", personality="git", argv=["stash", "branch", "from-stash", "stash@{0}"], cwd=repo, env=env, label="R17 stash branch")
+        cur_br = self._exec_measured(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo, env=env)[1].strip()
+        sb_h2 = (repo / "h2.txt").read_text(encoding="utf-8")
+        sb_ok = r_sb["ok"] and cur_br == "from-stash" and sb_h2 == "unstaged-change\n"
+        if r_sb["ok"] and not sb_ok:
+            self.record_friction(
+                suite="R17",
+                level="D2",
+                severity="P1",
+                title="R17 stash branch did not create branch and apply stash cleanly",
+                argv=["stash", "branch", "from-stash", "stash@{0}"],
+                detail=f"branch={cur_br!r} h2={sb_h2!r}",
+            )
+        self.run_arks(suite="R17", level="D2", personality="git", argv=["reset", "--hard", "HEAD"], cwd=repo, env=env, label="R17 reset after stash branch")
+        self.run_arks(suite="R17", level="D2", personality="git", argv=["checkout", "-q", "main"], cwd=repo, env=env, label="R17 checkout main")
+        checks.append(sb_ok)
+
+        # 7. arks serve --github-app-config fail-closed on missing secret/key
+        bad_cfg = self.tmp_root / "r17-ghapp-bad.json"
+        bad_cfg.write_text(
+            json.dumps({"app_id": "12345", "private_key_file": str(self.tmp_root / "nonexistent.pem")}),
+            encoding="utf-8",
+        )
+        r_wh_bad = self.run_arks(
+            suite="R17",
+            level="D3",
+            personality="arks",
+            argv=["serve", "--no-ssh", "--no-forge", "--listen", f"127.0.0.1:{free_port()}", "--github-app-config", str(bad_cfg), str(bare)],
+            cwd=self.tmp_root,
+            env=env,
+            expect_rc=1,
+            label="R17 serve --github-app-config fail-closed on missing secret/key",
+        )
+        checks.append(r_wh_bad["rc"] != 0)
+
+        # 8-10. Live arks serve --github-app-config HMAC-SHA256 pass / 401 tampered / 400 missing hdr / duplicate dedup
+        wh_key = self.tmp_root / "r17-ghapp-dummy.pem"
+        wh_key.write_text("-----BEGIN PRIVATE KEY-----\ndummy-test-key\n-----END PRIVATE KEY-----\n", encoding="utf-8")
+        wh_secret = "r17-dogfood-webhook-secret"
+        wh_cfg = self.tmp_root / "r17-ghapp-ok.json"
+        wh_cfg.write_text(
+            json.dumps(
+                {
+                    "app_id": "99999",
+                    "webhook_secret": wh_secret,
+                    "private_key_file": str(wh_key),
+                }
+            ),
+            encoding="utf-8",
+        )
+        wh_port = free_port()
+        wh_err = self.tmp_root / "r17-serve.err"
+        wh_proc = subprocess.Popen(
+            [
+                str(self.arks_bin),
+                "serve",
+                "--no-ssh",
+                "--no-forge",
+                "--listen",
+                f"127.0.0.1:{wh_port}",
+                "--github-app-config",
+                str(wh_cfg),
+                str(bare),
+            ],
+            cwd=str(self.tmp_root),
+            env={**os.environ, **env, "ARKS_SERVE_CONFIG": str(self.tmp_root / "r17-serve.conf")},
+            stdout=subprocess.DEVNULL,
+            stderr=open(wh_err, "w", encoding="utf-8"),
+            text=True,
+        )
+        self._bg_procs.append(wh_proc)
+
+        def post_wh(body: bytes, hdrs: dict[str, str]) -> tuple[int, str]:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{wh_port}/github-app/webhook",
+                data=body,
+                headers={"Host": f"127.0.0.1:{wh_port}", "Content-Type": "application/json", "Connection": "close", **hdrs},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return resp.status, resp.read().decode("utf-8", errors="replace")
+            except urllib.error.HTTPError as e:
+                return e.code, e.read().decode("utf-8", errors="replace")
+
+        wh_up = wait_port(wh_port, timeout_s=10.0)
+        if not wh_up:
+            self.record_friction(
+                suite="R17",
+                level="D3",
+                severity="P1",
+                title="R17 arks serve --github-app-config failed to listen",
+                argv=["serve", "--github-app-config", str(wh_cfg)],
+                detail=wh_err.read_text(encoding="utf-8", errors="ignore")[:300],
+                personality="arks",
+            )
+            checks.extend([False, False, False])
+        else:
+            payload = json.dumps({"action": "opened", "pull_request": {"number": 17}}).encode("utf-8")
+            good_sig = "sha256=" + hmac.new(wh_secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+            # 8. Valid signed webhook -> 202 accepted
+            st_ok, body_ok = post_wh(
+                payload,
+                {"X-GitHub-Delivery": "r17-deliv-1", "X-GitHub-Event": "pull_request", "X-Hub-Signature-256": good_sig},
+            )
+            wh_accept_ok = st_ok == 202 and '"accepted"' in body_ok
+            if not wh_accept_ok:
+                self.record_friction(
+                    suite="R17",
+                    level="D3",
+                    severity="P1",
+                    title="R17 valid HMAC-SHA256 webhook did not return 202 accepted",
+                    argv=["POST", "/github-app/webhook"],
+                    detail=f"status={st_ok} body={body_ok!r}",
+                    personality="arks",
+                )
+            checks.append(wh_accept_ok)
+
+            # 9. Tampered signature -> 401, missing signature -> 401, missing delivery header -> 400
+            bad_sig = "sha256=" + ("0" * 64)
+            st_tamp, _ = post_wh(
+                payload,
+                {"X-GitHub-Delivery": "r17-deliv-2", "X-GitHub-Event": "pull_request", "X-Hub-Signature-256": bad_sig},
+            )
+            st_miss, _ = post_wh(
+                payload,
+                {"X-GitHub-Delivery": "r17-deliv-3", "X-GitHub-Event": "pull_request"},
+            )
+            st_hdr, _ = post_wh(payload, {"X-Hub-Signature-256": good_sig})
+            wh_sec_ok = st_tamp == 401 and st_miss == 401 and st_hdr == 400
+            if not wh_sec_ok:
+                self.record_friction(
+                    suite="R17",
+                    level="D3",
+                    severity="P0",
+                    title="R17 webhook signature/header fail-closed enforcement failed",
+                    argv=["POST", "/github-app/webhook"],
+                    detail=f"tampered={st_tamp} missing_sig={st_miss} missing_hdr={st_hdr}",
+                    personality="arks",
+                )
+            checks.append(wh_sec_ok)
+
+            # 10. Duplicate X-GitHub-Delivery -> 202 duplicate
+            st_dup, body_dup = post_wh(
+                payload,
+                {"X-GitHub-Delivery": "r17-deliv-1", "X-GitHub-Event": "pull_request", "X-Hub-Signature-256": good_sig},
+            )
+            wh_dup_ok = st_dup == 202 and '"duplicate"' in body_dup
+            if not wh_dup_ok:
+                self.record_friction(
+                    suite="R17",
+                    level="D3",
+                    severity="P1",
+                    title="R17 duplicate X-GitHub-Delivery was not deduplicated",
+                    argv=["POST", "/github-app/webhook"],
+                    detail=f"status={st_dup} body={body_dup!r}",
+                    personality="arks",
+                )
+            checks.append(wh_dup_ok)
+
+            wh_proc.terminate()
+            try:
+                wh_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                wh_proc.kill()
+
+        # 11. arks migrate --from <export.json> --to <repo_dir> round-trip + fail-closed on corrupt JSON
+        export_ok = self.tmp_root / "r17-export.json"
+        export_ok.write_text(
+            json.dumps(
+                {
+                    "issues": [{"number": 1, "title": "Imported issue", "body": "body", "state": "open"}],
+                    "pull_requests": [{"number": 2, "title": "Imported PR", "state": "open", "head": "feat", "base": "main"}],
+                    "releases": [{"tag_name": "v1.0.0", "name": "Release 1.0.0", "body": "notes"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        export_bad = self.tmp_root / "r17-export-bad.json"
+        export_bad.write_text("{not-valid-json", encoding="utf-8")
+        r_mig = self.run_arks(
+            suite="R17",
+            level="D2",
+            personality="arks",
+            argv=["migrate", "--from", str(export_ok), "--to", str(repo)],
+            cwd=self.tmp_root,
+            env=env,
+            label="R17 arks migrate valid JSON export",
+        )
+        r_mig_bad = self.run_arks(
+            suite="R17",
+            level="D2",
+            personality="arks",
+            argv=["migrate", "--from", str(export_bad), "--to", str(repo)],
+            cwd=self.tmp_root,
+            env=env,
+            expect_rc=1,
+            label="R17 arks migrate fail-closed on corrupt JSON",
+        )
+        store_json = repo / ".git" / "arks-forge" / "store.json"
+        store_data = json.loads(store_json.read_text(encoding="utf-8")) if store_json.is_file() else {}
+        mig_ok = (
+            r_mig["ok"]
+            and r_mig_bad["rc"] != 0
+            and store_json.is_file()
+            and len(store_data.get("issues", [])) >= 1
+            and len(store_data.get("pull_requests", [])) >= 1
+            and len(store_data.get("releases", [])) >= 1
+        )
+        if r_mig["ok"] and not mig_ok:
+            self.record_friction(
+                suite="R17",
+                level="D2",
+                severity="P1",
+                title="R17 arks migrate did not persist imported issues/PRs/releases or fail closed",
+                argv=["migrate", "--from", str(export_ok), "--to", str(repo)],
+                detail=f"store_exists={store_json.is_file()} bad_rc={r_mig_bad['rc']} keys={sorted(store_data.keys())}",
+                personality="arks",
+            )
+        checks.append(mig_ok)
+
+        # 12. arks maintenance run + post-write git fsck --full --strict
+        r_maint = self.run_arks(
+            suite="R17",
+            level="D2",
+            personality="git",
+            argv=["maintenance", "run", "--task=commit-graph", "--task=loose-objects", "--task=pack-refs"],
+            cwd=repo,
+            env=env,
+            label="R17 maintenance run commit-graph+loose-objects+pack-refs",
+        )
+        fsck_ok = self.run_fsck_oracle("R17", repo, "R17 hooks/stash/migrate/maintenance repo") and self.run_fsck_oracle("R17", bare, "R17 bare remote")
+        checks.append(r_maint["ok"] and fsck_ok)
+        return {"passed": sum(checks), "total": len(checks)}
+
     def write_artifacts(self) -> dict[str, Any]:
         # 1. telemetry.jsonl
         tel_path = self.out_dir / "telemetry.jsonl"
@@ -5357,12 +6322,17 @@ PACK_SUITES: dict[str, list[str]] = {
     "pack-b": ["R10", "R11"],
     "pack-c": ["R12", "R13"],
     "pack-d": ["R14", "R15"],
-    "all": ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"],
+    "pack-e": ["R16", "R17"],
+    "all": [
+        "R1", "R2", "R3", "R4", "R5", "R6", "R7",
+        "R8", "R9", "R10", "R11", "R12", "R13",
+        "R14", "R15", "R16", "R17",
+    ],
 }
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run v1.0 arks dogfooding maintenance routine (R1-R15)")
+    parser = argparse.ArgumentParser(description="Run v1.0 arks dogfooding maintenance routine (R1-R17)")
     parser.add_argument("--arks-bin", default="target/release/arks", help="Path to compiled arks binary")
     parser.add_argument("--repo", default=".", help="Path to modootoday/arks repository root")
     parser.add_argument(
@@ -5386,7 +6356,7 @@ def main() -> int:
         "--pack",
         default="all",
         choices=sorted(PACK_SUITES.keys()),
-        help="Scenario pack selector (core=R1..R7, pack-a=R8..R9, pack-b=R10..R11, pack-c=R12..R13, pack-d=R14..R15, all=R1..R15; overridden by --suites)",
+        help="Scenario pack selector (core=R1..R7, pack-a=R8..R9, pack-b=R10..R11, pack-c=R12..R13, pack-d=R14..R15, pack-e=R16..R17, all=R1..R17; overridden by --suites)",
     )
     parser.add_argument(
         "--suites",
@@ -5434,6 +6404,8 @@ def main() -> int:
         "R13": runner.suite_r13,
         "R14": runner.suite_r14,
         "R15": runner.suite_r15,
+        "R16": runner.suite_r16,
+        "R17": runner.suite_r17,
     }
     if args.suites.strip():
         requested = [s.strip().upper() for s in args.suites.split(",") if s.strip()]
