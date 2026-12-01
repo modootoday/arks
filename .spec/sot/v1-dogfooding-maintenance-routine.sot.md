@@ -3,7 +3,7 @@ id: sot:root/v1-dogfooding-maintenance-routine
 title: v1.0 dogfooding maintenance routine — real-world arks self-use and empirical friction measurement
 status: active
 created: 2026-12-01T08:15:00Z
-updated: 2026-12-01T08:15:00Z
+updated: 2026-12-01T12:05:00Z
 tags: [v1, maintenance, dogfooding, telemetry, verification, cli, hub, shim, doctor, lease]
 verify: manual
 rel:
@@ -24,7 +24,7 @@ rel:
 
 # `v1.0` dogfooding maintenance routine
 
-Version **0.1.0** (SoT edit counter only — not a product or crate release).
+Version **0.2.0** (SoT edit counter only — not a product or crate release).
 
 This SoT defines the normative **dogfooding maintenance routine layer** for the feature-frozen
 `v1.0` (`1.x` GA LTS) branch of `modootoday/arks`. Its goal is to put `arks` itself (`git`,
@@ -63,6 +63,15 @@ central multi-line control-plane labels).
   https://git-scm.com/docs/git-fetch , https://git-scm.com/docs/git-push ,
   https://git-scm.com/docs/git-rebase , https://git-scm.com/docs/git-worktree ,
   https://git-scm.com/docs/git-stash
+- Git advanced porcelain & patch/history (`merge`, `rerere`, `format-patch`, `am`, `apply`,
+  `cherry-pick`, `switch`, `restore`, `bisect`, `bundle`, `archive`, `notes`, `log`, `clean`) —
+  https://git-scm.com/docs/git-merge , https://git-scm.com/docs/git-rerere ,
+  https://git-scm.com/docs/git-format-patch , https://git-scm.com/docs/git-am ,
+  https://git-scm.com/docs/git-apply , https://git-scm.com/docs/git-cherry-pick ,
+  https://git-scm.com/docs/git-switch , https://git-scm.com/docs/git-restore ,
+  https://git-scm.com/docs/git-bisect , https://git-scm.com/docs/git-bundle ,
+  https://git-scm.com/docs/git-archive , https://git-scm.com/docs/git-notes ,
+  https://git-scm.com/docs/git-log , https://git-scm.com/docs/git-clean
 - GitHub CLI (`gh`) command & JSON/jq conventions — https://cli.github.com/manual/
 
 ## 3. Four dogfooding routine levels (`D1`–`D4`)
@@ -70,15 +79,18 @@ central multi-line control-plane labels).
 | Level | Name | Real maintenance operations routed through `arks` | Oracle / invariant |
 |-------|------|---------------------------------------------------|--------------------|
 | **D1** | Read & Inspect | `fetch +refs/heads/<line>:refs/remotes/origin/<line>`, `ls-remote --heads origin`, `show <ref>:<path>`, `rev-parse`, `status --porcelain`, `diff --stat`, `log --oneline`, `doctor --json` | Side-by-side stdout & exit comparison against stock `git` |
-| **D2** | Local Write & Hygiene | `checkout -b agy/...`, `add`, `commit` (`GIT_AUTHOR_*`/`GIT_COMMITTER_*`), `diff --name-only <base>...HEAD`, `rev-list --merges`, `show -s --format=...`, `diff-tree --no-commit-id --name-only -r`, `rebase` (incl. conflict continue/abort), `cherry-pick`, `stash`, `worktree`, `reset`, `reflog`, `arks lease grant|inspect|expire` | Post-write stock `git fsck --full --strict` = `0` errors; expected ref/tree/index state match |
+| **D2** | Local Write & Hygiene | `checkout -b agy/...`, `add`, `commit` (`GIT_AUTHOR_*`/`GIT_COMMITTER_*`), `diff --name-only <base>...HEAD`, `rev-list --merges`, `show -s --format=...`, `diff-tree --no-commit-id --name-only -r`, `rebase` (incl. conflict continue/abort), `cherry-pick`, `stash`, `worktree`, `reset`, `reflog`, `arks lease grant|inspect|expire`, plus extended Pack A–D porcelain/patch/history writes | Post-write stock `git fsck --full --strict` = `0` errors; expected ref/tree/index state match |
 | **D3** | Remote & Forge Ops | Smart HTTP `clone`/`fetch`/`pull --ff-only`/`push -u`/`push --force-with-lease`/tag push against local `arks serve` mirror (plus proxy/CA/`url.<base>.insteadOf`/`http.extraHeader` checks); `arks hub` (`gh` personality) `pr`/`issue`/`run`/`api` (`--json`, `--jq`, `--paginate`, `--state`, `--base`, `--limit`) against local `arks serve` forge and read-only GitHub API probe | Remote refs/objects match; `fsck` clean; JSON contract valid; zero secret leakage |
 | **D4** | Full Maintenance Gate | `verify/scripts/agy-governance-check.py` `sweep` and `gate` executed with `--vcs-bin <arks>` (`ARKS_PERSONALITY=git`) and `--forge-bin <arks>` (`ARKS_PERSONALITY=gh`) plus `--dogfood-log <jsonl>` | Exit `0` on clean repository state with `fallback_used = 0` |
 
-## 4. Seven empirical scenario suites (`R1`–`R7`)
+## 4. Empirical scenario suites (`R1`–`R7` core regression + expandable Packs A–D)
 
-The routine harness executes seven reproducible scenario groups on an isolated clone/worktree of
-the real `modootoday/arks` repository (never mutating the working checkout's `.git` without
-isolation):
+The routine harness executes reproducible scenario groups on isolated clones/worktrees of the
+real `modootoday/arks` repository (never mutating the working checkout's `.git` without
+isolation). `R1`–`R7` remain mandatory regression suites on every cycle; subsequent cycles
+incrementally expand coverage through Scenario Packs A–D:
+
+### 4a. Core regression suites (`R1`–`R7`, Cycle 1 — converged in `v1.3.2`)
 
 - **R1 — Step 0 Multi-Line Sweep & Inspection:** active-line refspec fetch, `ls-remote`,
   `show origin/main:.github/release-lines.json`, `rev-parse`, `status --porcelain`, `doctor --json`.
@@ -101,7 +113,30 @@ isolation):
   (`grant`/`inspect`/`expire`) for lane/hot-file coordination.
 - **R7 — Real-Repository Performance & Memory Profile:** wall-clock milliseconds and peak RSS
   (`arks` vs stock `git`) across `status`, `diff`, `log -n 50 --oneline`, `grep`, `blame`,
-  `rev-list`, `diff-tree`, and `fetch` on the real `modootoday/arks` history.
+  `rev-list`, `diff-tree`, and `show` on the real `modootoday/arks` history.
+
+### 4b. Expandable real-world scenario packs (`Pack A`–`Pack D`)
+
+- **Pack A — Advanced Git Porcelain, Patch & History (`R8`–`R9`, Cycle 2 target):**
+  - **R8 — Merge Conflicts, `rerere`, Patch Exchange & Checkout Ergonomics:** 3-way merge
+    conflict generation, `merge --abort`, conflict resolution + `merge --continue`, `rerere`
+    recorded-resolution replay (`rerere.enabled=true`), `format-patch` -> `am` and
+    `apply --check --3way`, `cherry-pick -x` and `cherry-pick --no-commit`, `switch -c`/`switch`,
+    `restore --staged` and `restore --source`, plus post-write `git fsck --full --strict`.
+  - **R9 — Bisect, Bundle, Archive, Notes, Graph Log, Diff & Clean:** automated
+    `bisect start/good/bad/run` and `bisect reset`, `bundle create/verify/unbundle` round-trip
+    against stock `git`, `archive --format=tar.gz` content check, `notes add/show/list`,
+    `log --graph --follow --stat` across a file rename, `diff --word-diff` and `diff --numstat`,
+    `clean -fdxn` dry-run + `clean -fd`, plus post-write `git fsck --full --strict`.
+- **Pack B — Scale, Monorepo, Storage Formats & LFS (`R10`–`R11`, future cycle):** submodules,
+  sparse-checkout cone mode, partial clones (`blob:none`/`tree:0`), native LFS via `arks serve`,
+  Reftable v1/v2 + `refs migrate`, SHA-256 interop, and `gc`/`repack`/`commit-graph`/`MIDX`.
+- **Pack C — Signing, SSH, Self-Hosted Server & Forge E2E (`R12`–`R13`, future cycle):** SSH
+  signing (`gpg.format=ssh`), in-process `arks serve` SSH + `arks daemon`, full `arks serve`
+  Web UI/REST/rulesets/webhooks/LFS/CSRF, and `arks hub` full PR/issue/release/search lifecycle.
+- **Pack D — Multi-Session Concurrency, IDE Drop-In & Edge Paths (`R14`–`R15`, future cycle):**
+  N-way parallel linked worktrees + `arks lease` + `arks lock` dead-PID recovery, IDE drop-in
+  porcelain `-z` commands, and Unicode/symlink/CRLF/executable-bit/unborn-HEAD edge paths.
 
 ## 5. Friction severity taxonomy (`P0`–`P3`)
 
