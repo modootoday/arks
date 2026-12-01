@@ -14,6 +14,8 @@ sections:
 
 `arks serve` exposes both a **GitHub-compatible REST surface** (`/repos/{owner}/{repo}/*`) for seamless `arks pr` / `arks issue` / `arks api` integration and **arks-native endpoints** (`/api/v1/*`) for leases and self-hosted forge automation.
 
+`arks serve` answers on two listeners. The main listener (`--listen`, for example `127.0.0.1:8080`) serves the Web UI, Git, Git LFS, and every route below unless it is marked ‡. Routes marked ‡ are currently served only by the forge API listener (`--forge-listen`, default `127.0.0.1:3920`).
+
 Machine-readable schema: [OpenAPI 3.1 specification (`/assets/data/openapi.json`)](../assets/data/openapi.json).
 
 ## Authentication
@@ -35,13 +37,13 @@ arks api repos/acme/demo/issues --jq '.[].title'
 |----------|---------|---------|
 | `/repos/{o}/{r}/issues` | `GET`, `POST` | List or create issues |
 | `/repos/{o}/{r}/issues/{n}` | `GET`, `PATCH` | Read or update issue state/title/body |
-| `/repos/{o}/{r}/issues/{n}/comments` | `GET`, `POST` | List or post issue/PR comments |
+| `/repos/{o}/{r}/issues/{n}/comments` | `GET` ‡, `POST` | List or post issue/PR comments |
 | `/repos/{o}/{r}/pulls` | `GET`, `POST` | List or open pull requests |
-| `/repos/{o}/{r}/pulls/{n}` | `GET`, `PATCH` | Read or update a pull request |
-| `/repos/{o}/{r}/pulls/{n}/merge` | `PUT` | Merge a PR (honors branch protection & draft guard) |
+| `/repos/{o}/{r}/pulls/{n}` ‡ | `GET`, `PATCH` | Read or update a pull request |
+| `/repos/{o}/{r}/pulls/{n}/merge` ‡ | `PUT` | Merge a PR (honors branch protection & draft guard) |
 | `/repos/{o}/{r}/releases` | `GET`, `POST` | List or publish releases with SHA-256 assets |
-| `/repos/{o}/{r}/statuses/{sha}` | `GET`, `POST` | Read or post commit CI statuses |
-| `/repos/{o}/{r}/rulesets` | `GET`, `POST` | List or create push/merge rulesets |
+| `/repos/{o}/{r}/statuses/{sha}` ‡ | `GET`, `POST` | Read or post commit CI statuses |
+| `/repos/{o}/{r}/rulesets` ‡ | `GET`, `POST` | List or create push/merge rulesets |
 | `/repos/{o}/{r}/actions/runs` | `GET` | List local async Actions workflow runs |
 
 ## arks-native endpoints (`/api/v1/*` and ops)
@@ -63,7 +65,7 @@ arks api repos/acme/demo/issues --jq '.[].title'
 | `403 Forbidden` | Insufficient RBAC role, CSRF failure, or write attempt against an **archived** repository |
 | `413 Payload Too Large` | Request body exceeded configured server limit |
 | `429 Too Many Requests` | Rate limit triggered (for example repeated login attempts) |
-| `503 Service Unavailable` | Server overload or graceful shutdown in progress |
+| `503 Service Unavailable` | Server overload (concurrency cap reached) |
 
 ## Next
 
