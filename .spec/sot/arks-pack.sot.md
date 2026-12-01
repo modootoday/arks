@@ -3,8 +3,8 @@ id: sot:root/arks-pack
 title: arks-pack unit
 status: active
 created: 2026-11-08T10:12:00Z
-updated: 2026-11-08T10:12:00Z
-tags: [m4, unit, pack, idx, ring-2, phase-p]
+updated: 2026-12-01T08:52:00Z
+tags: [m4, unit, pack, idx, midx, bitmap, streaming, ring-2, phase-p]
 verify: manual
 rel:
   governs: [crates/arks-pack]
@@ -25,27 +25,30 @@ rel:
 
 # arks-pack unit
 
-Version 0.1.0. Unit SoT for Ring 2 pack + idx codec ([[plan:root/20261108090649]], M4 Phase P under [[sot:root/program-roadmap]] **v0.3.1**). Formats from [gitformat-pack](https://git-scm.com/docs/gitformat-pack) via [[research:root/20261108071913]]. Paths: `$GIT_DIR/objects/pack/pack-*.{pack,idx}` per [gitrepository-layout](https://git-scm.com/docs/gitrepository-layout).
+Version 0.2.0. Unit SoT for Ring 2 pack + idx + MIDX + EWAH bitmap codec ([[plan:root/20261108090649]], M4 Phase P under [[sot:root/program-roadmap]] **v0.3.1**, extended for streaming pack emission, directory-aware `--name-hash-version=2`, and read-path `MIDX`/`.bitmap`/`.rev` verification). Formats from [gitformat-pack](https://git-scm.com/docs/gitformat-pack), [gitformat-chunk](https://git-scm.com/docs/gitformat-chunk), and [git-pack-objects](https://git-scm.com/docs/git-pack-objects) via [[research:root/20261108071913]]. Paths: `$GIT_DIR/objects/pack/{pack-*.{pack,idx,rev,bitmap},multi-pack-index}` per [gitrepository-layout](https://git-scm.com/docs/gitrepository-layout).
 
 **Entry:** M3 exit proven — [[evidence:root/20261108191033]].
 
 ## Rule
 
-1. **Public surface (M4 claimed):** pack decode + idx decode for the subset below; phased undeltified pack/idx **encode** sufficient for clean-room **G4** interchange with stock Git. Prefer modular `pack` / `idx` / `delta` / `error` layout ([[sot:root/structural-conventions]]).
+1. **Public surface:** pack decode/encode, idx v2 decode/encode/view, streaming pack writer (`StreamingPackWriter<W: Write>`), delta codec, name-hash v1/v2 (`NameHashVersion`), `MultiPackIndex` (`MIDX` v1 read-path), and EWAH v1 `.bitmap` / `RIDX` `.rev` read-path (`PackBitmap`, `RevIndexView`, `BitmapIndex`). Prefer modular `pack` / `idx` / `delta` / `midx` / `bitmap` / `name_hash` / `error` layout ([[sot:root/structural-conventions]]).
 2. **Claimed decode subset (MUST):**
    - Pack **version 2** (`PACK` + version + object count + entries + trailer checksum).
    - Object types: `OBJ_COMMIT` (1), `OBJ_TREE` (2), `OBJ_BLOB` (3), `OBJ_TAG` (4), `OBJ_OFS_DELTA` (6), `OBJ_REF_DELTA` (7). Refuse type 0 and reserved type 5.
    - zlib-compressed undeltified payloads; OFS/REF delta apply per gitformat-pack (base + size encodings; copy/insert instructions).
    - Idx **version 2** (`\377tOc` magic, fanout, names, CRCs, 4-byte offsets, optional 8-byte large-offset table, trailers).
-   - Object format **SHA-1** for M4 G4 fixtures (OID width via [[sot:root/arks-oid]] / [[sot:root/arks-hash]]). SHA-256 pack/idx API MAY exist but MUST NOT be claimed verified in M4.
+   - **Multi-pack-index (`MIDX` v1)** per gitformat-pack & gitformat-chunk (`MIDX`, `PNAM`, `OIDF`, `OIDL`, `OOFF`, optional `LOFF`/`RIDX`, strict container checksum; fail-closed on incremental MIDX chains or corruption so callers fall back cleanly to `.idx` v2).
+   - **Reachability `.bitmap` (EWAH v1) & `.rev` (`RIDX` v1)** per gitformat-pack (`BITM` v1, full-DAG flag, strict trailing checksum, bounded iterative XOR-chain resolution, optional hash-cache `HSHC`, fail-closed fallback on corrupt/missing bitmaps).
+   - Object format **SHA-1** and **SHA-256** (OID width via [[sot:root/arks-oid]] / [[sot:root/arks-hash]]).
    - Reconstructed object OID MUST match `type SP size NUL` + payload hashing ([[sot:root/arks-object]] / gitformat-loose).
-3. **Claimed encode subset (phased, for G4):**
-   - Write **pack version 2** containing **undeltified** objects only (no OFS/REF delta emission required in M4).
+3. **Claimed encode subset:**
+   - Write **pack version 2** supporting undeltified, `OBJ_OFS_DELTA`, and `OBJ_REF_DELTA` entries via both in-memory `PackWriter` and bounded-RAM `StreamingPackWriter<W: Write>` (incremental container trailer checksum; optional `finish_patching_count` for seekable sinks when count is finalized after streaming).
+   - Support `NameHashVersion::V1` and directory-aware `NameHashVersion::V2` (`--name-hash-version=2` / `pack.nameHashVersion`) for delta window locality.
    - Write matching **idx version 2** (CRC32 of each packed object entry; offsets; trailers).
-   - Pack trailer and idx trailers MUST use the repository object-format hash (SHA-1 for claimed fixtures).
-4. **MUST NOT invent** pack/idx bytes, type codes, delta instructions, or trailer rules. Primary only: gitformat-pack (+ chunk docs only if a later claim adds MIDX — not M4).
+   - Pack trailer and idx trailers MUST use the repository object-format hash.
+4. **MUST NOT invent** pack/idx/MIDX/bitmap/rev bytes, type codes, delta instructions, or trailer rules. Primary only: gitformat-pack, gitformat-chunk, and git-pack-objects.
 5. **No `gix`** and no product-path `git` subprocess ([[adr:root/20261108083507]]). Stock Git is clean-room oracle only.
-6. **Out of scope (M4):** MIDX write/read product claims; `.rev` / `.mtimes` product claims; pack version 3; thin-pack as standalone product claim; pack-objects heuristics / delta window tuning; CLI porcelain; remotes; CELIR; leases.
+6. **Out of scope:** pack version 3; incremental multi-layer MIDX chains (`num_base_files > 0`, fail-closed fallback to `.idx` v2); pseudo-merge bitmap synthesis; CLI porcelain; remotes; CELIR; leases.
 
 ## Why
 

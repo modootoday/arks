@@ -12,4 +12,7 @@ mod reuse;
 pub use decode::{DecodedPack, ResolvedObject};
 pub use encode::EncodedPack;
 pub use reader::PackReader;
-pub use reuse::{ReusablePackEntry, ReusableRepr, scan_reusable_entries};
+pub use reuse::{
+    ReusableFileEntry, ReusablePackEntry, ReusableRepr, scan_reusable_entries,
+    scan_reusable_entries_file,
+};

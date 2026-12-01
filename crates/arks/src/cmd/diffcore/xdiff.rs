@@ -180,6 +180,15 @@ pub fn diff_lines(a: &[&[u8]], b: &[&[u8]], o: &LineOpts) -> Vec<Op> {
         ops.extend(std::iter::repeat_n(Op::Eq, suf));
         return ops;
     }
+    if ra.len() == 1 && rb.len() == 1 && o.is_raw_identity() {
+        // Common prefix/suffix trimming already guarantees `ra[0] != rb[0]`.
+        let mut ops = Vec::with_capacity(pre + 2 + suf);
+        ops.extend(std::iter::repeat_n(Op::Eq, pre));
+        ops.push(Op::Del);
+        ops.push(Op::Ins);
+        ops.extend(std::iter::repeat_n(Op::Eq, suf));
+        return ops;
+    }
     let mut ids: HashMap<Cow<'_, [u8]>, u32> = HashMap::with_capacity(ra.len().max(rb.len()));
     let mut ai = Vec::with_capacity(ra.len());
     for &l in ra {
@@ -634,5 +643,100 @@ mod tests {
         };
         let ops = run("x\nu\ny\n", "y\nu\nx\n", &o);
         assert_eq!(count(&ops), (2, 2));
+    }
+
+    #[test]
+    fn single_line_edit_short_circuit_parity_across_algorithms() {
+        let cases = [
+            ("only-a\n", "only-b\n", vec![Op::Del, Op::Ins]),
+            (
+                "a\nb\nc\n",
+                "x\nb\nc\n",
+                vec![Op::Del, Op::Ins, Op::Eq, Op::Eq],
+            ),
+            (
+                "a\nb\nc\nd\n",
+                "a\nb\nX\nd\n",
+                vec![Op::Eq, Op::Eq, Op::Del, Op::Ins, Op::Eq],
+            ),
+            (
+                "a\nb\nc\n",
+                "a\nb\nz\n",
+                vec![Op::Eq, Op::Eq, Op::Del, Op::Ins],
+            ),
+            ("no-nl-a", "no-nl-b", vec![Op::Del, Op::Ins]),
+        ];
+        for algo in [Algo::Myers, Algo::Minimal, Algo::Patience, Algo::Histogram] {
+            let o = LineOpts {
+                algo,
+                ..Default::default()
+            };
+            for (a, b, expected) in &cases {
+                let got = run(a, b, &o);
+                assert_eq!(&got, expected, "algo={algo:?} a={a:?} b={b:?}");
+                // Verify exact parity with direct Myers on interned IDs.
+                let al = split_lines(a.as_bytes());
+                let bl = split_lines(b.as_bytes());
+                let mut ids: HashMap<&[u8], u32> = HashMap::new();
+                let ai: Vec<u32> = al
+                    .iter()
+                    .map(|l| {
+                        let n = ids.len() as u32;
+                        *ids.entry(*l).or_insert(n)
+                    })
+                    .collect();
+                let bi: Vec<u32> = bl
+                    .iter()
+                    .map(|l| {
+                        let n = ids.len() as u32;
+                        *ids.entry(*l).or_insert(n)
+                    })
+                    .collect();
+                let mut ref_ops = myers(&ai, &bi);
+                normalize_runs(&mut ref_ops);
+                assert_eq!(got, ref_ops);
+            }
+        }
+    }
+
+    #[test]
+    fn single_line_edit_respects_whitespace_options() {
+        let ws_opts = [
+            (
+                LineOpts {
+                    ignore_all_space: true,
+                    ..Default::default()
+                },
+                "a\nfoo  bar\nc\n",
+                "a\nfoobar\nc\n",
+            ),
+            (
+                LineOpts {
+                    ignore_space_change: true,
+                    ..Default::default()
+                },
+                "a\nfoo   bar\nc\n",
+                "a\nfoo bar\nc\n",
+            ),
+            (
+                LineOpts {
+                    ignore_space_at_eol: true,
+                    ..Default::default()
+                },
+                "a\nfoo   \nc\n",
+                "a\nfoo\nc\n",
+            ),
+            (
+                LineOpts {
+                    ignore_cr_at_eol: true,
+                    ..Default::default()
+                },
+                "a\nfoo\r\nc\n",
+                "a\nfoo\nc\n",
+            ),
+        ];
+        for (o, a, b) in ws_opts {
+            assert_eq!(run(a, b, &o), vec![Op::Eq, Op::Eq, Op::Eq]);
+        }
     }
 }

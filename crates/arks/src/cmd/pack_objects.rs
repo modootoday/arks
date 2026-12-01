@@ -14,15 +14,20 @@ use crate::cmd::revwalk::{self, RevOpts};
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_object::{ObjectKind, RawObject, Tree, TreeMode};
-use arks_oid::Oid;
-use arks_pack::{DeltaIndex, PackCompressor, PackIndex, PackIndexView, PackWriter, WrittenPack};
+use arks_oid::{Oid, OidHashMap, OidHashSet, OidPrefixBuildHasher};
+use arks_pack::{
+    DeltaIndex, NameHashVersion, PackCompressor, PackIndex, PackIndexEntry, PackIndexView,
+    ReusableFileEntry, ReusablePackEntry, ReusableRepr, StreamedPack, StreamingPackWriter,
+    pack_name_hash, scan_reusable_entries, scan_reusable_entries_file,
+};
 use arks_repo::Repository;
 use arks_store::ObjectStore;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const USAGE: &str = "usage: git pack-objects --stdout [<options>] [< <ref-list> | < <object-list>]
    or: git pack-objects [<options>] <base-name> [< <ref-list> | < <object-list>]
@@ -72,10 +77,51 @@ const DEFS: &[OptDef] = &[
     o("exclude-promisor-objects", ' ', No, true),
     o("delta-islands", ' ', No, true),
     o("uri-protocol", ' ', Req, true),
+    o("name-hash-version", ' ', Req, false),
 ];
 
 fn usage() -> CliError {
     CliError::Exit(129, USAGE.to_string())
+}
+
+/// Parse `--name-hash-version=<1|2>` or `pack.nameHashVersion`, rejecting any
+/// other value with exit status 128 (`fatal:`).
+pub(crate) fn parse_name_hash_version(val: &str) -> CliResult<NameHashVersion> {
+    val.trim()
+        .parse::<u8>()
+        .ok()
+        .and_then(NameHashVersion::from_u8)
+        .ok_or_else(|| {
+            CliError::fatal(format!(
+                "invalid name hash version '{val}' (expected 1 or 2)"
+            ))
+        })
+}
+
+/// Resolve `pack.nameHashVersion` from repository config (default `V1`),
+/// rejecting invalid configured values with exit status 128.
+pub(crate) fn config_name_hash_version(repo: &Repository) -> CliResult<NameHashVersion> {
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    match cfg.get("pack.namehashversion") {
+        Some(v) => parse_name_hash_version(&v),
+        None => Ok(NameHashVersion::V1),
+    }
+}
+
+fn config_use_bitmaps(repo: &Repository) -> bool {
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let parse_bool = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
+        "false" | "no" | "off" | "0" => Some(false),
+        "true" | "yes" | "on" | "1" => Some(true),
+        _ => None,
+    };
+    if let Some(v) = cfg.get("pack.usebitmaps").and_then(|s| parse_bool(&s)) {
+        return v;
+    }
+    if let Some(v) = cfg.get("core.usebitmaps").and_then(|s| parse_bool(&s)) {
+        return v;
+    }
+    true
 }
 
 /// `--filter=<spec>` of the object walk.
@@ -120,10 +166,11 @@ fn parse_filter(v: &str) -> CliResult<Filter> {
     Err(bad())
 }
 
-/// One object chosen for the pack, with the path it was reached by.
+/// One object chosen for the pack, with the path (or cached bitmap name hash) it was reached by.
 struct Want {
     oid: Oid,
     name: String,
+    name_hash: Option<u32>,
 }
 
 /// Packs on disk: base path, kept?, promisor?, object names.
@@ -194,10 +241,12 @@ struct Opts {
     max_pack_size: u64,
     index_version: u32,
     non_empty: bool,
+    use_bitmap: bool,
     write_bitmap: bool,
     include_tag: bool,
     filter: Option<Filter>,
     missing: String,
+    name_hash_version: NameHashVersion,
 }
 
 fn int_opt(p: &crate::cmd::opt_parse::Parsed, key: &str) -> CliResult<Option<i64>> {
@@ -287,6 +336,18 @@ pub fn cmd_pack_objects(args: &[String]) -> CliResult<()> {
     if cruft && stdin_packs {
         return Err(CliError::fatal("cannot use --stdin-packs with --cruft"));
     }
+    let cli_name_hash_ver = match p.value("name-hash-version") {
+        Some(v) => Some(parse_name_hash_version(&v)?),
+        None => None,
+    };
+    let mut repo = open_repo()?;
+    let name_hash_version = match cli_name_hash_ver {
+        Some(v) => v,
+        None => config_name_hash_version(&repo)?,
+    };
+    let use_bitmap = p
+        .flag("use-bitmap-index")
+        .unwrap_or_else(|| config_use_bitmaps(&repo));
     let o = Opts {
         stdout: stdout_pack,
         quiet: p.on("quiet"),
@@ -299,12 +360,13 @@ pub fn cmd_pack_objects(args: &[String]) -> CliResult<()> {
         max_pack_size,
         index_version,
         non_empty: p.on("non-empty"),
+        use_bitmap,
         write_bitmap: p.on("write-bitmap-index"),
         include_tag: p.on("include-tag"),
         filter,
         missing,
+        name_hash_version,
     };
-    let mut repo = open_repo()?;
     let packs = load_packs(&repo);
     // Objects excluded because they already live in a pack we must not repack.
     let mut skip: HashSet<Oid> = HashSet::new();
@@ -359,6 +421,7 @@ pub fn cmd_pack_objects(args: &[String]) -> CliResult<()> {
                 wants.push(Want {
                     oid: x,
                     name: String::new(),
+                    name_hash: None,
                 });
             }
         }
@@ -387,6 +450,7 @@ fn object_list(repo: &Repository, skip: &HashSet<Oid>) -> CliResult<Vec<Want>> {
         out.push(Want {
             oid,
             name: name.trim_start().to_string(),
+            name_hash: None,
         });
     }
     Ok(out)
@@ -424,6 +488,7 @@ fn stdin_pack_objects(packs: &[PackInfo]) -> CliResult<Vec<Want>> {
                 out.push(Want {
                     oid: *x,
                     name: String::new(),
+                    name_hash: None,
                 });
             }
         }
@@ -494,6 +559,7 @@ fn cruft_objects(
         out.push(Want {
             oid,
             name: String::new(),
+            name_hash: None,
         });
     };
     for pk in discard {
@@ -549,6 +615,7 @@ fn rev_objects(
 ) -> CliResult<Vec<Want>> {
     let mut rev = RevOpts::default();
     let mut revs: Vec<String> = Vec::new();
+    let mut has_shallow = false;
     if p.on("revs") {
         let mut not = false;
         for line in io::stdin().lock().lines() {
@@ -562,6 +629,7 @@ fn rev_objects(
                 continue;
             }
             if l.starts_with("--shallow ") || l == "--shallow" {
+                has_shallow = true;
                 continue;
             }
             if l.starts_with('-') {
@@ -603,16 +671,34 @@ fn rev_objects(
                     index_objects.push(Want {
                         oid: e.oid,
                         name: e.path.clone(),
+                        name_hash: None,
                     });
                 }
             }
         }
     }
+    let keep = |kind: ObjectKind, oid: &Oid, depth: usize| -> bool {
+        match o.filter {
+            None => true,
+            Some(Filter::NoBlobs) => kind != ObjectKind::Blob,
+            Some(Filter::BlobLimit(n)) => {
+                kind != ObjectKind::Blob
+                    || repo
+                        .get_object(oid)
+                        .is_ok_and(|x| (x.payload.len() as u64) < n)
+            }
+            Some(Filter::TreeDepth(n)) => {
+                !matches!(kind, ObjectKind::Tree | ObjectKind::Blob) || depth < n
+            }
+            Some(Filter::Kind(k)) => kind == k,
+        }
+    };
     let mut out: Vec<Want> = Vec::new();
     let mut seen: HashSet<Oid> = skip.clone();
     let mut tags: Vec<Oid> = Vec::new();
     let mut commits: Vec<Oid> = Vec::new();
     let mut hidden_trees: Vec<Oid> = Vec::new();
+    let mut used_bitmap = false;
     if !rev.revs.is_empty() || !extra_tips.is_empty() {
         let mut tips = revwalk::resolve_tips(repo, &rev, None)?;
         for t in &extra_tips {
@@ -650,67 +736,115 @@ fn rev_objects(
                 }
             }
         }
-        if !tips.include.is_empty() {
-            for w in revwalk::walk(repo, &rev, &tips)? {
-                commits.push(w.oid);
+        // Bitmap reachability fast path: supports unfiltered, Filter::NoBlobs, and
+        // Filter::Kind via type bitmaps; fails closed to full revwalk + tree walk.
+        let type_flags = match o.filter {
+            None => Some((true, true, true, true)),
+            Some(Filter::NoBlobs) => Some((true, true, false, true)),
+            Some(Filter::Kind(k)) => Some((
+                k == ObjectKind::Commit,
+                k == ObjectKind::Tree,
+                k == ObjectKind::Blob,
+                k == ObjectKind::Tag,
+            )),
+            Some(Filter::BlobLimit(_) | Filter::TreeDepth(_)) => None,
+        };
+        if o.use_bitmap
+            && !has_shallow
+            && !tips.symmetric
+            && !tips.include.is_empty()
+            && (index_objects.is_empty() || tips.exclude.is_empty())
+        {
+            if let Some((inc_c, inc_t, inc_b, inc_tag)) = type_flags {
+                if let Some(bm) =
+                    arks_pack::BitmapIndex::open(repo.store().objects_dir(), repo.object_format())
+                {
+                    let mut parents_of =
+                        |oid: &Oid| crate::cmd::shared::commit_parents_fast(repo, oid).ok();
+                    if let Some(bm_oids) = bm.collect_reachable_oids(
+                        &tips.include,
+                        &tips.exclude,
+                        inc_c,
+                        inc_t,
+                        inc_b,
+                        inc_tag,
+                        &mut parents_of,
+                    ) {
+                        let use_cached_hash = o.name_hash_version == NameHashVersion::V1;
+                        for (oid, nh) in bm_oids {
+                            if seen.insert(oid) {
+                                out.push(Want {
+                                    oid,
+                                    name: String::new(),
+                                    name_hash: (use_cached_hash && nh != 0).then_some(nh),
+                                });
+                            }
+                        }
+                        for &t in &tags {
+                            if seen.insert(t) && keep(ObjectKind::Tag, &t, 0) {
+                                out.push(Want {
+                                    oid: t,
+                                    name: String::new(),
+                                    name_hash: None,
+                                });
+                            }
+                        }
+                        used_bitmap = true;
+                    }
+                }
             }
         }
-        for x in &tips.exclude {
-            if let Ok(c) = crate::cmd::log_format::read_commit(repo, x) {
-                hidden_trees.push(c.tree);
+        if !used_bitmap {
+            if !tips.include.is_empty() {
+                for w in revwalk::walk(repo, &rev, &tips)? {
+                    commits.push(w.oid);
+                }
+            }
+            for x in &tips.exclude {
+                if let Ok(c) = crate::cmd::log_format::read_commit(repo, x) {
+                    hidden_trees.push(c.tree);
+                }
             }
         }
     }
-    // Objects reachable from excluded commits stay out (they are "edges").
     let mut hidden: HashSet<Oid> = HashSet::new();
-    for t in &hidden_trees {
-        mark_tree(repo, t, &mut hidden)?;
-    }
-    let keep = |kind: ObjectKind, oid: &Oid, depth: usize| -> bool {
-        match o.filter {
-            None => true,
-            Some(Filter::NoBlobs) => kind != ObjectKind::Blob,
-            Some(Filter::BlobLimit(n)) => {
-                kind != ObjectKind::Blob
-                    || repo
-                        .get_object(oid)
-                        .is_ok_and(|x| (x.payload.len() as u64) < n)
+    if !used_bitmap {
+        // Objects reachable from excluded commits stay out (they are "edges").
+        for t in &hidden_trees {
+            mark_tree(repo, t, &mut hidden)?;
+        }
+        for c in &commits {
+            if seen.insert(*c) && keep(ObjectKind::Commit, c, 0) {
+                out.push(Want {
+                    oid: *c,
+                    name: String::new(),
+                    name_hash: None,
+                });
             }
-            Some(Filter::TreeDepth(n)) => {
-                !matches!(kind, ObjectKind::Tree | ObjectKind::Blob) || depth < n
+        }
+        for t in &tags {
+            if seen.insert(*t) && keep(ObjectKind::Tag, t, 0) {
+                out.push(Want {
+                    oid: *t,
+                    name: String::new(),
+                    name_hash: None,
+                });
             }
-            Some(Filter::Kind(k)) => kind == k,
         }
-    };
-    for c in &commits {
-        if seen.insert(*c) && keep(ObjectKind::Commit, c, 0) {
-            out.push(Want {
-                oid: *c,
-                name: String::new(),
-            });
+        let mut stack_trees: Vec<(Oid, String, usize)> = Vec::new();
+        for c in &commits {
+            let commit = crate::cmd::log_format::read_commit(repo, c)?;
+            stack_trees.push((commit.tree, String::new(), 0));
+            walk_tree_objects(
+                repo,
+                &mut stack_trees,
+                &hidden,
+                &mut seen,
+                &keep,
+                &mut out,
+                &o.missing,
+            )?;
         }
-    }
-    for t in &tags {
-        if seen.insert(*t) && keep(ObjectKind::Tag, t, 0) {
-            out.push(Want {
-                oid: *t,
-                name: String::new(),
-            });
-        }
-    }
-    let mut stack_trees: Vec<(Oid, String, usize)> = Vec::new();
-    for c in &commits {
-        let commit = crate::cmd::log_format::read_commit(repo, c)?;
-        stack_trees.push((commit.tree, String::new(), 0));
-        walk_tree_objects(
-            repo,
-            &mut stack_trees,
-            &hidden,
-            &mut seen,
-            &keep,
-            &mut out,
-            &o.missing,
-        )?;
     }
     for w in index_objects {
         if !hidden.contains(&w.oid) && seen.insert(w.oid) && keep(ObjectKind::Blob, &w.oid, 1) {
@@ -738,6 +872,7 @@ fn rev_objects(
                         out.push(Want {
                             oid: t,
                             name: name.clone(),
+                            name_hash: None,
                         });
                     }
                 }
@@ -791,6 +926,7 @@ fn walk_tree_objects(
             out.push(Want {
                 oid: t,
                 name: path.clone(),
+                name_hash: None,
             });
         }
         let mut subtrees = Vec::new();
@@ -821,6 +957,7 @@ fn walk_tree_objects(
                     out.push(Want {
                         oid: e.oid,
                         name: p,
+                        name_hash: None,
                     });
                 }
             }
@@ -832,21 +969,100 @@ fn walk_tree_objects(
     Ok(())
 }
 
-/// Incremental Git-style trailing path hash (`pack-objects.c` `pack_name_hash`).
-#[inline]
-pub(crate) fn pack_name_hash_extend(mut h: u32, bytes: &[u8]) -> u32 {
-    for &c in bytes {
-        if !c.is_ascii_whitespace() {
-            h = (h >> 2).wrapping_add(u32::from(c) << 24);
-        }
-    }
-    h
+/// Maximum uncompressed bytes per parallel deflate batch (keeps RAM << 64 MiB).
+const DEFLATE_BATCH_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum object count per parallel deflate batch.
+const DEFLATE_BATCH_MAX_OBJECTS: usize = 2048;
+/// Source packs larger than 32 MiB use `scan_reusable_entries_file` + positional
+/// 64 KiB buffered reads instead of reading the whole pack into RAM.
+const LARGE_SOURCE_PACK_BYTES: u64 = 32 * 1024 * 1024;
+/// Buffered chunk size (64 KiB) for positional large-pack reads and stdout copies.
+const STREAM_COPY_CHUNK: usize = 64 * 1024;
+/// Cap on retained per-reader scratch buffer capacity (1 MiB).
+const MAX_SCRATCH_CAP: usize = 1024 * 1024;
+
+static TMP_PACK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII temporary pack file (`tmp_pack_<pid>_<seq>.pack`, NOT `.lock` so
+/// `maint.rs` PACK-001 lock checks stay clean). Automatically unlinked on drop
+/// unless persisted via [`Self::persist`].
+pub(crate) struct TempPackFile {
+    path: PathBuf,
+    armed: bool,
 }
 
-/// Delta grouping key: objects with the same trailing path sort together.
-#[inline]
-pub(crate) fn pack_name_hash(name: &str) -> u32 {
-    pack_name_hash_extend(0, name.as_bytes())
+impl TempPackFile {
+    pub(crate) fn create(dir: &Path) -> CliResult<(Self, fs::File)> {
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)?;
+        }
+        let pid = std::process::id();
+        loop {
+            let seq = TMP_PACK_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("tmp_pack_{pid}_{seq}.pack"));
+            match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => return Ok((Self { path, armed: true }, file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Atomically move the completed pack file to `dest` and disarm drop cleanup.
+    pub(crate) fn persist(mut self, dest: &Path) -> CliResult<()> {
+        if dest.is_file() {
+            self.armed = false;
+            let _ = fs::remove_file(&self.path);
+            return Ok(());
+        }
+        if let Err(e) = fs::rename(&self.path, dest) {
+            if dest.is_file() {
+                self.armed = false;
+                let _ = fs::remove_file(&self.path);
+                return Ok(());
+            }
+            return Err(e.into());
+        }
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for TempPackFile {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Already-loaded source pack descriptor passed from `maint.rs` into
+/// [`build_repack_pack`] to avoid duplicate `.idx` reads/parses.
+pub(crate) struct SourcePack<'a> {
+    pub base: &'a Path,
+    pub view: &'a PackIndexView,
+}
+
+/// Completed streaming repack output: RAII temp pack ready for atomic rename,
+/// pack index entries, pack trailer checksum, and optional object kinds map.
+pub(crate) struct RepackWritten {
+    pub temp_pack: TempPackFile,
+    pub entries: Vec<PackIndexEntry>,
+    pub checksum: Vec<u8>,
+    pub kinds: OidHashMap<ObjectKind>,
+}
+
+fn parent_dir_for_base(base: &str) -> PathBuf {
+    let p = Path::new(base);
+    match p.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
 }
 
 fn kind_rank(k: ObjectKind) -> u8 {
@@ -927,7 +1143,10 @@ fn load_entries_parallel(
             .collect();
         handles
             .into_iter()
-            .map(|h| h.join().expect("pack loader worker"))
+            .map(|h| {
+                h.join()
+                    .map_err(|_| CliError::fatal("pack loader worker panicked"))?
+            })
             .collect()
     });
 
@@ -940,9 +1159,14 @@ fn load_entries_parallel(
 
 /// Choose delta bases across `threads` workers using a reusable `DeltaIndex`
 /// per sliding-window slot over objects sorted by `(kind, name_hash, -size)`.
-fn find_deltas_parallel(entries: &mut [Entry], window: usize, max_depth: usize, threads: usize) {
+fn find_deltas_parallel(
+    entries: &mut [Entry],
+    window: usize,
+    max_depth: usize,
+    threads: usize,
+) -> CliResult<()> {
     if window == 0 || max_depth == 0 || entries.len() < 2 {
-        return;
+        return Ok(());
     }
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by(|a, b| {
@@ -1048,11 +1272,15 @@ fn find_deltas_parallel(entries: &mut [Entry], window: usize, max_depth: usize, 
                 .iter()
                 .map(|&(lo, hi)| s.spawn(move || run_slice(&order_ref[lo..hi])))
                 .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("delta worker"))
-                .collect()
-        })
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                out.push(
+                    h.join()
+                        .map_err(|_| CliError::fatal("delta search worker panicked"))?,
+                );
+            }
+            Ok::<_, CliError>(out)
+        })?
     };
 
     for batch in all_found {
@@ -1060,6 +1288,7 @@ fn find_deltas_parallel(entries: &mut [Entry], window: usize, max_depth: usize, 
             entries[target_idx].delta = Some((base_idx, delta));
         }
     }
+    Ok(())
 }
 
 /// Topological pack write order: commits, tags, trees, blobs, with every delta
@@ -1094,227 +1323,685 @@ fn compute_write_order(entries: &[Entry]) -> Vec<usize> {
     write_order
 }
 
-/// Compress all entries in `write_order` across `threads` workers, reusing one
-/// `PackCompressor` per worker thread.
-fn compress_entries_parallel(
+/// Compress and stream `entries` in `write_order` into `writer` using bounded
+/// batches (`<= 16 MiB` uncompressed or `<= 2048` objects) so peak compressed
+/// staging RAM stays well under 64 MiB.
+fn stream_entries_batched<W: Write>(
+    writer: &mut StreamingPackWriter<W>,
     entries: &[Entry],
     write_order: &[usize],
+    ofs_delta: bool,
     level: Option<u32>,
     threads: usize,
-) -> CliResult<Vec<Vec<u8>>> {
+) -> CliResult<usize> {
     if write_order.is_empty() {
-        return Ok(Vec::new());
+        return Ok(0);
     }
-    let n_workers = threads.min((write_order.len() / 64).max(1)).max(1);
-    let compress_chunk = |indices: &[usize]| -> Result<Vec<Vec<u8>>, arks_pack::PackError> {
-        let mut comp = PackCompressor::new(level);
-        let mut out = Vec::with_capacity(indices.len());
-        for &i in indices {
-            let raw: &[u8] = match &entries[i].delta {
-                Some((_, d)) => d,
-                None => &entries[i].obj.payload,
+    let mut deltas = 0usize;
+    let mut cursor = 0usize;
+    let mut single_comp = PackCompressor::new(level);
+    let mut single_scratch: Vec<u8> = Vec::new();
+
+    while cursor < write_order.len() {
+        let mut batch_end = cursor;
+        let mut batch_bytes = 0usize;
+        while batch_end < write_order.len() && (batch_end - cursor) < DEFLATE_BATCH_MAX_OBJECTS {
+            let e = &entries[write_order[batch_end]];
+            let sz = match &e.delta {
+                Some((_, d)) => d.len(),
+                None => e.obj.payload.len(),
             };
-            out.push(comp.compress(raw)?);
+            if batch_end > cursor && batch_bytes.saturating_add(sz) > DEFLATE_BATCH_MAX_BYTES {
+                break;
+            }
+            batch_bytes = batch_bytes.saturating_add(sz);
+            batch_end += 1;
         }
-        Ok(out)
-    };
+        let batch = &write_order[cursor..batch_end];
+        let n_workers = threads.min((batch.len() / 32).max(1)).max(1);
 
-    let compressed_chunks: Vec<Result<Vec<Vec<u8>>, arks_pack::PackError>> = if n_workers == 1 {
-        vec![compress_chunk(write_order)]
-    } else {
-        let chunk_size = write_order.len().div_ceil(n_workers);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = write_order
-                .chunks(chunk_size)
-                .map(|chunk| s.spawn(move || compress_chunk(chunk)))
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("pack deflate worker"))
-                .collect()
-        })
-    };
+        if n_workers == 1 {
+            for &i in batch {
+                let e = &entries[i];
+                let raw: &[u8] = match &e.delta {
+                    Some((_, d)) => d,
+                    None => &e.obj.payload,
+                };
+                single_comp.compress_into(raw, &mut single_scratch)?;
+                deltas += emit_precompressed_entry(writer, entries, e, &single_scratch, ofs_delta)?;
+                if single_scratch.capacity() > MAX_SCRATCH_CAP {
+                    single_scratch = Vec::new();
+                }
+            }
+        } else {
+            let chunk_size = batch.len().div_ceil(n_workers);
+            let compressed_chunks: Vec<Vec<Vec<u8>>> = std::thread::scope(|s| {
+                let handles: Vec<_> = batch
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        s.spawn(move || -> Result<Vec<Vec<u8>>, arks_pack::PackError> {
+                            let mut comp = PackCompressor::new(level);
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for &i in chunk {
+                                let raw: &[u8] = match &entries[i].delta {
+                                    Some((_, d)) => d,
+                                    None => &entries[i].obj.payload,
+                                };
+                                out.push(comp.compress(raw)?);
+                            }
+                            Ok(out)
+                        })
+                    })
+                    .collect();
+                let mut parts = Vec::with_capacity(handles.len());
+                for h in handles {
+                    let part = h
+                        .join()
+                        .map_err(|_| CliError::fatal("pack deflate worker panicked"))??;
+                    parts.push(part);
+                }
+                Ok::<_, CliError>(parts)
+            })?;
 
-    let mut compressed: Vec<Vec<u8>> = Vec::with_capacity(write_order.len());
-    for part in compressed_chunks {
-        compressed.extend(part?);
+            let mut idx_iter = batch.iter();
+            for part in &compressed_chunks {
+                for z in part {
+                    if let Some(&i) = idx_iter.next() {
+                        let e = &entries[i];
+                        deltas += emit_precompressed_entry(writer, entries, e, z, ofs_delta)?;
+                    }
+                }
+            }
+        }
+        cursor = batch_end;
     }
-    Ok(compressed)
+    Ok(deltas)
 }
 
-/// Compress all entries in `write_order` across `threads` workers and assemble a single `WrittenPack`.
-fn assemble_single_pack(
+#[inline]
+fn emit_precompressed_entry<W: Write>(
+    writer: &mut StreamingPackWriter<W>,
+    entries: &[Entry],
+    e: &Entry,
+    compressed: &[u8],
+    ofs_delta: bool,
+) -> CliResult<usize> {
+    match &e.delta {
+        Some((b, d)) => {
+            if ofs_delta {
+                let base_off = writer
+                    .offset_of(&entries[*b].oid)
+                    .ok_or(arks_pack::PackError::BadOfsOffset)?;
+                writer.add_ofs_delta_precompressed(e.oid, base_off, d.len(), compressed)?;
+            } else {
+                writer.add_ref_delta_precompressed(e.oid, entries[*b].oid, d.len(), compressed)?;
+            }
+            Ok(1)
+        }
+        None => {
+            writer.add_full_precompressed(e.oid, e.obj.kind, e.obj.payload.len(), compressed)?;
+            Ok(0)
+        }
+    }
+}
+
+/// Stream a single pack directly to `sink` using bounded parallel deflate batches.
+fn assemble_single_pack<W: Write>(
+    sink: W,
     format: arks_hash::ObjectFormat,
     entries: &[Entry],
     ofs_delta: bool,
     level: Option<u32>,
     threads: usize,
-) -> CliResult<(WrittenPack, usize)> {
+) -> CliResult<(StreamedPack<W>, usize)> {
     let write_order = compute_write_order(entries);
-    let compressed = compress_entries_parallel(entries, &write_order, level, threads)?;
-    let mut byte_hint: usize = 64;
-    for z in &compressed {
-        byte_hint += z.len() + 16;
+    let count =
+        u32::try_from(write_order.len()).map_err(|_| arks_pack::PackError::CountOverflow)?;
+    let mut writer = StreamingPackWriter::new(sink, format, count, level)?;
+    let deltas = stream_entries_batched(
+        &mut writer,
+        entries,
+        &write_order,
+        ofs_delta,
+        level,
+        threads,
+    )?;
+    let streamed = writer.finish()?;
+    Ok((streamed, deltas))
+}
+
+/// Positional 64 KiB windowed reader for reusing compressed slices from `> 32 MiB`
+/// source packs without loading the full packfile into memory.
+struct PositionalPackReader {
+    file: fs::File,
+    pack_len: u64,
+    win_start: u64,
+    win_len: usize,
+    win_buf: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+impl PositionalPackReader {
+    fn new(file: &fs::File, pack_len: u64) -> CliResult<Self> {
+        Ok(Self {
+            file: file.try_clone()?,
+            pack_len,
+            win_start: 0,
+            win_len: 0,
+            win_buf: Vec::new(),
+            scratch: Vec::new(),
+        })
     }
 
-    let mut writer = PackWriter::with_capacity(format, write_order.len() as u32, level, byte_hint);
-    let mut deltas = 0usize;
-    for (&i, z) in write_order.iter().zip(compressed.iter()) {
-        let e = &entries[i];
-        match &e.delta {
-            Some((b, d)) => {
-                if ofs_delta {
-                    writer.add_ofs_delta_precompressed(
-                        e.oid,
-                        &entries[*b].oid,
-                        d.len() as u64,
-                        z,
-                    )?;
-                } else {
-                    writer.add_ref_delta_precompressed(
-                        e.oid,
-                        &entries[*b].oid,
-                        d.len() as u64,
-                        z,
-                    )?;
-                }
-                deltas += 1;
+    fn read_slice(&mut self, offset: u64, len: u64) -> CliResult<&[u8]> {
+        let len_usize = usize::try_from(len).map_err(|_| arks_pack::PackError::SizeOverflow)?;
+        if offset
+            .checked_add(len)
+            .is_none_or(|end| end > self.pack_len)
+        {
+            return Err(arks_pack::PackError::Truncated.into());
+        }
+        if len_usize <= STREAM_COPY_CHUNK {
+            if self.scratch.capacity() > MAX_SCRATCH_CAP {
+                self.scratch = Vec::new();
             }
-            None => {
-                writer.add_full_precompressed(e.oid, e.obj.kind, e.obj.payload.len() as u64, z)?;
+            let win_end = self.win_start.saturating_add(self.win_len as u64);
+            if offset >= self.win_start && offset + len <= win_end {
+                let rel = (offset - self.win_start) as usize;
+                return Ok(&self.win_buf[rel..rel + len_usize]);
+            }
+            let avail = (self.pack_len - offset).min(STREAM_COPY_CHUNK as u64) as usize;
+            self.win_buf.resize(avail, 0);
+            read_exact_pos(&mut self.file, offset, &mut self.win_buf)?;
+            self.win_start = offset;
+            self.win_len = avail;
+            return Ok(&self.win_buf[..len_usize]);
+        }
+        if self.scratch.capacity() > MAX_SCRATCH_CAP && len_usize <= MAX_SCRATCH_CAP {
+            self.scratch = Vec::new();
+        }
+        self.scratch.resize(len_usize, 0);
+        let mut done = 0usize;
+        while done < len_usize {
+            let take = (len_usize - done).min(STREAM_COPY_CHUNK);
+            read_exact_pos(
+                &mut self.file,
+                offset + done as u64,
+                &mut self.scratch[done..done + take],
+            )?;
+            done += take;
+        }
+        Ok(&self.scratch[..len_usize])
+    }
+}
+
+fn read_exact_pos(file: &mut fs::File, offset: u64, buf: &mut [u8]) -> CliResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Read;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(buf)?;
+        Ok(())
+    }
+}
+
+enum SourceStorage {
+    Mem(Vec<u8>),
+    File(fs::File, u64),
+}
+
+enum PackScan<'a> {
+    Mem(Vec<ReusablePackEntry<'a>>),
+    File {
+        file: &'a fs::File,
+        pack_len: u64,
+        entries: Vec<ReusableFileEntry>,
+    },
+}
+
+impl PackScan<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Mem(v) => v.len(),
+            Self::File { entries, .. } => entries.len(),
+        }
+    }
+
+    #[inline]
+    fn meta(&self, i: usize) -> (Oid, u64, ReusableRepr) {
+        match self {
+            Self::Mem(v) => {
+                let e = &v[i];
+                (e.oid, e.raw_len, e.repr)
+            }
+            Self::File { entries, .. } => {
+                let e = &entries[i];
+                (e.oid, e.raw_len, e.repr)
             }
         }
     }
-    Ok((writer.finish(), deltas))
+
+    fn emit_into<W: Write>(
+        &self,
+        i: usize,
+        kind: ObjectKind,
+        base_offset: Option<u64>,
+        reader: &mut Option<PositionalPackReader>,
+        writer: &mut StreamingPackWriter<W>,
+    ) -> CliResult<u64> {
+        let (oid, raw_len_u64, _repr) = self.meta(i);
+        let raw_len =
+            usize::try_from(raw_len_u64).map_err(|_| arks_pack::PackError::SizeOverflow)?;
+        let compressed: &[u8] = match self {
+            Self::Mem(v) => v[i].compressed,
+            Self::File { entries, .. } => {
+                let fe = &entries[i];
+                let r = reader
+                    .as_mut()
+                    .ok_or_else(|| CliError::fatal("missing positional source pack reader"))?;
+                r.read_slice(fe.data_offset, fe.data_len)?
+            }
+        };
+        let off = match base_offset {
+            Some(base_off) => {
+                writer.add_ofs_delta_precompressed(oid, base_off, raw_len, compressed)?
+            }
+            None => writer.add_full_precompressed(oid, kind, raw_len, compressed)?,
+        };
+        Ok(off)
+    }
 }
 
-/// Build one deltified pack (`OBJ_OFS_DELTA`) in parallel for `arks repack`,
-/// optionally reusing already-compressed objects and deltas from `source_packs`
-/// (matching Git's default `--reuse-object` / `--reuse-delta`, disabled by `-F`/`-f`).
+/// Build one streaming deltified pack (`OBJ_OFS_DELTA`) into a temporary file
+/// in `pack_dir` for `arks repack`, reusing already-compressed objects and
+/// deltas from `source_packs` (using already-loaded `PackIndexView`s, O(N)
+/// single-pass `base_idx` delta validation, and zero full-pack reads for
+/// source packs `> 32 MiB`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_repack_pack(
     repo: &Repository,
+    pack_dir: &Path,
     wants: &[(Oid, u32)],
-    source_packs: &[PathBuf],
+    source_packs: &[SourcePack<'_>],
     reuse_object: bool,
     reuse_delta: bool,
     window: usize,
     depth: usize,
     threads: usize,
     level: Option<u32>,
-) -> CliResult<Option<WrittenPack>> {
+    collect_kinds: bool,
+) -> CliResult<Option<RepackWritten>> {
     if wants.is_empty() {
         return Ok(None);
     }
     let format = repo.object_format();
 
-    // Load source pack buffers + indices for zero-inflate/zero-deflate reuse.
-    let mut loaded_sources: Vec<(Vec<u8>, PackIndexView)> = Vec::new();
+    let mut want_set = OidHashSet::with_capacity_and_hasher(wants.len(), OidPrefixBuildHasher);
+    for &(oid, _) in wants {
+        want_set.insert(oid);
+    }
+    let want_count = want_set.len();
+
+    // Open source packs: <= 32 MiB in memory, > 32 MiB file-backed via positional reads.
+    let mut storages: Vec<(SourceStorage, &PackIndexView)> = Vec::new();
     if reuse_object && !source_packs.is_empty() {
-        for base in source_packs {
-            let Ok(pack_bytes) = fs::read(base.with_extension("pack")) else {
+        for sp in source_packs {
+            let pack_path = sp.base.with_extension("pack");
+            let Ok(meta) = fs::metadata(&pack_path) else {
                 continue;
             };
-            let Ok(idx_bytes) = fs::read(base.with_extension("idx")) else {
-                continue;
-            };
-            let Ok(view) = PackIndexView::from_bytes(idx_bytes, format) else {
-                continue;
-            };
-            loaded_sources.push((pack_bytes, view));
+            let pack_len = meta.len();
+            if pack_len > LARGE_SOURCE_PACK_BYTES {
+                let Ok(file) = fs::File::open(&pack_path) else {
+                    continue;
+                };
+                storages.push((SourceStorage::File(file, pack_len), sp.view));
+            } else {
+                let Ok(bytes) = fs::read(&pack_path) else {
+                    continue;
+                };
+                storages.push((SourceStorage::Mem(bytes), sp.view));
+            }
         }
     }
 
-    let want_set: HashSet<Oid> = wants.iter().map(|&(o, _)| o).collect();
-    let mut raw_reused: HashMap<Oid, arks_pack::ReusablePackEntry<'_>> = HashMap::new();
-    for (pack_bytes, view) in &loaded_sources {
-        let Ok(scanned) = arks_pack::scan_reusable_entries(pack_bytes, view) else {
-            continue;
-        };
-        for entry in scanned {
-            if !want_set.contains(&entry.oid) || raw_reused.contains_key(&entry.oid) {
+    let mut scans: Vec<PackScan<'_>> = Vec::with_capacity(storages.len());
+    for (storage, view) in &storages {
+        match storage {
+            SourceStorage::Mem(bytes) => {
+                if let Ok(entries) = scan_reusable_entries(bytes, view) {
+                    scans.push(PackScan::Mem(entries));
+                }
+            }
+            SourceStorage::File(file, pack_len) => {
+                if let Ok(entries) = scan_reusable_entries_file(file, *pack_len, view, format) {
+                    scans.push(PackScan::File {
+                        file,
+                        pack_len: *pack_len,
+                        entries,
+                    });
+                }
+            }
+        }
+    }
+
+    let max_depth_u16 = u16::try_from(depth).unwrap_or(u16::MAX);
+    let eff_level = level.or(Some(1));
+
+    // Single-source-pack O(N) forward-pass fast path (handles `deep_repack_1000`
+    // 100%-reused packs and single-pack + fresh-objects repacks with zero
+    // HashMap chain rebuilding or topological sort for reused entries).
+    if scans.len() == 1 {
+        let scan = &scans[0];
+        let n = scan.len();
+        let mut state: Vec<Option<(ObjectKind, u16)>> = vec![None; n];
+        let mut accepted_count = 0usize;
+        let mut has_ref_delta_wanted = false;
+
+        for i in 0..n {
+            let (oid, _, repr) = scan.meta(i);
+            if !want_set.contains(&oid) {
                 continue;
             }
-            match entry.repr {
-                arks_pack::ReusableRepr::Full(_) => {
-                    raw_reused.insert(entry.oid, entry);
+            match repr {
+                ReusableRepr::Full(kind) => {
+                    state[i] = Some((kind, 0));
+                    accepted_count += 1;
                 }
-                arks_pack::ReusableRepr::Delta { base_oid }
-                    if reuse_delta && want_set.contains(&base_oid) =>
-                {
-                    raw_reused.insert(entry.oid, entry);
+                ReusableRepr::Delta {
+                    base_idx: Some(pos),
+                    ..
+                } if reuse_delta => {
+                    if let Some((base_kind, base_depth)) = state[pos] {
+                        if base_depth < max_depth_u16 {
+                            state[i] = Some((base_kind, base_depth + 1));
+                            accepted_count += 1;
+                        }
+                    }
+                }
+                ReusableRepr::Delta {
+                    base_oid,
+                    base_idx: None,
+                } if reuse_delta && want_set.contains(&base_oid) => {
+                    has_ref_delta_wanted = true;
+                }
+                _ => {}
+            }
+        }
+
+        if !has_ref_delta_wanted {
+            // Fast path A: 100% of wants reused from this single pack in exact pack-offset order.
+            if accepted_count == want_count {
+                let mut pos_reader = match scan {
+                    PackScan::File { file, pack_len, .. } => {
+                        Some(PositionalPackReader::new(file, *pack_len)?)
+                    }
+                    PackScan::Mem(_) => None,
+                };
+                let (tmp, file) = TempPackFile::create(pack_dir)?;
+                let count = u32::try_from(accepted_count)
+                    .map_err(|_| arks_pack::PackError::CountOverflow)?;
+                let mut writer = StreamingPackWriter::new(file, format, count, eff_level)?;
+                let mut out_offsets = vec![0u64; n];
+                let mut kinds = if collect_kinds {
+                    OidHashMap::with_capacity_and_hasher(accepted_count, OidPrefixBuildHasher)
+                } else {
+                    OidHashMap::default()
+                };
+                for i in 0..n {
+                    let Some((kind, _)) = state[i] else {
+                        continue;
+                    };
+                    let (oid, _, repr) = scan.meta(i);
+                    let base_off = match repr {
+                        ReusableRepr::Full(_) => None,
+                        ReusableRepr::Delta {
+                            base_idx: Some(pos),
+                            ..
+                        } => Some(out_offsets[pos]),
+                        ReusableRepr::Delta { base_idx: None, .. } => None,
+                    };
+                    let off = scan.emit_into(i, kind, base_off, &mut pos_reader, &mut writer)?;
+                    out_offsets[i] = off;
+                    if collect_kinds {
+                        kinds.insert(oid, kind);
+                    }
+                }
+                let streamed = writer.finish()?;
+                drop(streamed.writer);
+                return Ok(Some(RepackWritten {
+                    temp_pack: tmp,
+                    entries: streamed.entries,
+                    checksum: streamed.checksum,
+                    kinds,
+                }));
+            }
+
+            // Fast path B: single source pack + fresh objects; reused entries still stream
+            // directly in pack-offset order with zero HashMap chain rebuilding.
+            let mut reused_set =
+                OidHashSet::with_capacity_and_hasher(accepted_count, OidPrefixBuildHasher);
+            for (i, st) in state.iter().enumerate() {
+                if st.is_some() {
+                    reused_set.insert(scan.meta(i).0);
+                }
+            }
+            let fresh_wants: Vec<(Oid, u32)> = wants
+                .iter()
+                .copied()
+                .filter(|(o, _)| !reused_set.contains(o))
+                .collect();
+            let mut fresh_entries =
+                load_entries_parallel(repo, &fresh_wants, "allow-any", threads)?;
+            if accepted_count == 0 && fresh_entries.is_empty() {
+                return Ok(None);
+            }
+            find_deltas_parallel(&mut fresh_entries, window, depth, threads)?;
+            let fresh_order = compute_write_order(&fresh_entries);
+            let total_count = accepted_count + fresh_order.len();
+            let count =
+                u32::try_from(total_count).map_err(|_| arks_pack::PackError::CountOverflow)?;
+
+            let mut pos_reader = match scan {
+                PackScan::File { file, pack_len, .. } => {
+                    Some(PositionalPackReader::new(file, *pack_len)?)
+                }
+                PackScan::Mem(_) => None,
+            };
+            let (tmp, file) = TempPackFile::create(pack_dir)?;
+            let mut writer = StreamingPackWriter::new(file, format, count, eff_level)?;
+            let mut out_offsets = vec![0u64; n];
+            let mut kinds = if collect_kinds {
+                OidHashMap::with_capacity_and_hasher(total_count, OidPrefixBuildHasher)
+            } else {
+                OidHashMap::default()
+            };
+            for i in 0..n {
+                let Some((kind, _)) = state[i] else {
+                    continue;
+                };
+                let (oid, _, repr) = scan.meta(i);
+                let base_off = match repr {
+                    ReusableRepr::Full(_) => None,
+                    ReusableRepr::Delta {
+                        base_idx: Some(pos),
+                        ..
+                    } => Some(out_offsets[pos]),
+                    ReusableRepr::Delta { base_idx: None, .. } => None,
+                };
+                let off = scan.emit_into(i, kind, base_off, &mut pos_reader, &mut writer)?;
+                out_offsets[i] = off;
+                if collect_kinds {
+                    kinds.insert(oid, kind);
+                }
+            }
+            stream_entries_batched(
+                &mut writer,
+                &fresh_entries,
+                &fresh_order,
+                true,
+                eff_level,
+                threads,
+            )?;
+            if collect_kinds {
+                for &i in &fresh_order {
+                    kinds.insert(fresh_entries[i].oid, fresh_entries[i].obj.kind);
+                }
+            }
+            let streamed = writer.finish()?;
+            drop(streamed.writer);
+            return Ok(Some(RepackWritten {
+                temp_pack: tmp,
+                entries: streamed.entries,
+                checksum: streamed.checksum,
+                kinds,
+            }));
+        }
+    }
+
+    // General path: zero, multiple, or REF_DELTA-bearing source packs.
+    // Forward O(N) pass per pack using `base_idx` + `OidHashMap`.
+    #[derive(Clone, Copy)]
+    struct ClaimedEntry {
+        pack_idx: usize,
+        entry_idx: usize,
+        kind: ObjectKind,
+        depth: u16,
+        base_oid: Option<Oid>,
+    }
+
+    let mut claimed: OidHashMap<ClaimedEntry> =
+        OidHashMap::with_capacity_and_hasher(want_count.min(65_536), OidPrefixBuildHasher);
+    let mut deferred_ref: OidHashMap<(usize, usize, Oid)> = OidHashMap::default();
+
+    for (p_idx, scan) in scans.iter().enumerate() {
+        let n = scan.len();
+        let mut state: Vec<Option<(ObjectKind, u16)>> = vec![None; n];
+        for i in 0..n {
+            let (oid, _, repr) = scan.meta(i);
+            if !want_set.contains(&oid) || claimed.contains_key(&oid) {
+                continue;
+            }
+            match repr {
+                ReusableRepr::Full(kind) => {
+                    state[i] = Some((kind, 0));
+                    claimed.insert(
+                        oid,
+                        ClaimedEntry {
+                            pack_idx: p_idx,
+                            entry_idx: i,
+                            kind,
+                            depth: 0,
+                            base_oid: None,
+                        },
+                    );
+                }
+                ReusableRepr::Delta {
+                    base_oid,
+                    base_idx: Some(pos),
+                } if reuse_delta => {
+                    let base_info =
+                        state[pos].or_else(|| claimed.get(&base_oid).map(|c| (c.kind, c.depth)));
+                    if let Some((base_kind, base_depth)) = base_info {
+                        if base_depth < max_depth_u16 {
+                            let d = base_depth + 1;
+                            state[i] = Some((base_kind, d));
+                            claimed.insert(
+                                oid,
+                                ClaimedEntry {
+                                    pack_idx: p_idx,
+                                    entry_idx: i,
+                                    kind: base_kind,
+                                    depth: d,
+                                    base_oid: Some(base_oid),
+                                },
+                            );
+                        }
+                    }
+                }
+                ReusableRepr::Delta {
+                    base_oid,
+                    base_idx: None,
+                } if reuse_delta && want_set.contains(&base_oid) => {
+                    deferred_ref.entry(oid).or_insert((p_idx, i, base_oid));
                 }
                 _ => {}
             }
         }
     }
 
-    // Validate reusable delta chains: every accepted delta must terminate at a
-    // Full entry in `raw_reused` without cycles and within `depth`.
-    let mut reused_kind: HashMap<Oid, ObjectKind> = HashMap::with_capacity(raw_reused.len());
-    let mut accepted_reused: Vec<Oid> = Vec::with_capacity(raw_reused.len());
-    let mut chain_buf: Vec<Oid> = Vec::new();
-    for &(oid, _) in wants {
-        if !raw_reused.contains_key(&oid) {
-            continue;
-        }
-        if reused_kind.contains_key(&oid) {
-            accepted_reused.push(oid);
-            continue;
-        }
-        chain_buf.clear();
-        let mut cur = oid;
-        let resolved: Option<ObjectKind> = loop {
-            if let Some(&k) = reused_kind.get(&cur) {
-                break Some(k);
+    // Resolve any rare `OBJ_REF_DELTA` chains with strict cycle and depth bounds.
+    if !deferred_ref.is_empty() {
+        let candidates: Vec<Oid> = deferred_ref.keys().copied().collect();
+        let mut chain_buf: Vec<(Oid, usize, usize, Oid)> = Vec::new();
+        for start_oid in candidates {
+            if claimed.contains_key(&start_oid) {
+                continue;
             }
-            let Some(e) = raw_reused.get(&cur) else {
-                break None;
+            chain_buf.clear();
+            let mut cur = start_oid;
+            let resolved: Option<(ObjectKind, u16)> = loop {
+                if let Some(c) = claimed.get(&cur) {
+                    break Some((c.kind, c.depth));
+                }
+                let Some(&(p_idx, e_idx, base_oid)) = deferred_ref.get(&cur) else {
+                    break None;
+                };
+                if base_oid == cur
+                    || chain_buf.len() >= depth
+                    || chain_buf.iter().any(|(o, _, _, _)| *o == cur)
+                {
+                    break None;
+                }
+                chain_buf.push((cur, p_idx, e_idx, base_oid));
+                cur = base_oid;
             };
-            match e.repr {
-                arks_pack::ReusableRepr::Full(k) => {
-                    reused_kind.insert(cur, k);
-                    break Some(k);
-                }
-                arks_pack::ReusableRepr::Delta { base_oid } => {
-                    if chain_buf.len() >= depth || chain_buf.contains(&cur) || base_oid == cur {
-                        break None;
+            if let Some((kind, mut cur_depth)) = resolved {
+                let total_depth = usize::from(cur_depth) + chain_buf.len();
+                if total_depth <= depth && total_depth <= usize::from(max_depth_u16) {
+                    for &(oid, p_idx, e_idx, base_oid) in chain_buf.iter().rev() {
+                        cur_depth += 1;
+                        claimed.insert(
+                            oid,
+                            ClaimedEntry {
+                                pack_idx: p_idx,
+                                entry_idx: e_idx,
+                                kind,
+                                depth: cur_depth,
+                                base_oid: Some(base_oid),
+                            },
+                        );
                     }
-                    chain_buf.push(cur);
-                    cur = base_oid;
                 }
             }
-        };
-        if let Some(k) = resolved {
-            for c in &chain_buf {
-                reused_kind.insert(*c, k);
-            }
-            accepted_reused.push(oid);
         }
     }
-    let reused_set: HashSet<Oid> = accepted_reused.iter().copied().collect();
 
-    // Only objects not reused from existing packs need loading, delta search, and deflate.
     let fresh_wants: Vec<(Oid, u32)> = wants
         .iter()
         .copied()
-        .filter(|(o, _)| !reused_set.contains(o))
+        .filter(|(o, _)| !claimed.contains_key(o))
         .collect();
     let mut fresh_entries = load_entries_parallel(repo, &fresh_wants, "allow-any", threads)?;
-    if accepted_reused.is_empty() && fresh_entries.is_empty() {
+    if claimed.is_empty() && fresh_entries.is_empty() {
         return Ok(None);
     }
 
-    let eff_level = level.or(Some(1));
-    find_deltas_parallel(&mut fresh_entries, window, depth, threads);
+    find_deltas_parallel(&mut fresh_entries, window, depth, threads)?;
     let fresh_order = compute_write_order(&fresh_entries);
-    let fresh_compressed =
-        compress_entries_parallel(&fresh_entries, &fresh_order, eff_level, threads)?;
 
     // Topologically order reused entries (commits, tags, trees, blobs; bases first).
-    accepted_reused.sort_by_key(|o| kind_rank(reused_kind[o]));
+    let mut accepted_reused: Vec<Oid> = claimed.keys().copied().collect();
+    accepted_reused.sort_by_key(|o| claimed.get(o).map_or(u8::MAX, |c| kind_rank(c.kind)));
     let mut reused_order: Vec<Oid> = Vec::with_capacity(accepted_reused.len());
-    let mut reused_placed: HashSet<Oid> = HashSet::with_capacity(accepted_reused.len());
+    let mut reused_placed =
+        OidHashSet::with_capacity_and_hasher(accepted_reused.len(), OidPrefixBuildHasher);
     let mut rstack: Vec<Oid> = Vec::new();
     for &start in &accepted_reused {
         if reused_placed.contains(&start) {
@@ -1326,10 +2013,12 @@ pub(crate) fn build_repack_pack(
                 rstack.pop();
                 continue;
             }
-            if let arks_pack::ReusableRepr::Delta { base_oid } = raw_reused[&o].repr {
-                if !reused_placed.contains(&base_oid) {
-                    rstack.push(base_oid);
-                    continue;
+            if let Some(c) = claimed.get(&o) {
+                if let Some(base_oid) = c.base_oid {
+                    if !reused_placed.contains(&base_oid) {
+                        rstack.push(base_oid);
+                        continue;
+                    }
                 }
             }
             rstack.pop();
@@ -1339,43 +2028,136 @@ pub(crate) fn build_repack_pack(
     }
 
     let total_count = reused_order.len() + fresh_order.len();
-    let mut byte_hint: usize = 64;
-    for o in &reused_order {
-        byte_hint += raw_reused[o].compressed.len() + 16;
-    }
-    for z in &fresh_compressed {
-        byte_hint += z.len() + 16;
+    let count = u32::try_from(total_count).map_err(|_| arks_pack::PackError::CountOverflow)?;
+
+    let mut pos_readers: Vec<Option<PositionalPackReader>> = Vec::with_capacity(scans.len());
+    for scan in &scans {
+        match scan {
+            PackScan::File { file, pack_len, .. } => {
+                pos_readers.push(Some(PositionalPackReader::new(file, *pack_len)?));
+            }
+            PackScan::Mem(_) => pos_readers.push(None),
+        }
     }
 
-    let mut writer = PackWriter::with_capacity(format, total_count as u32, eff_level, byte_hint);
+    let (tmp, file) = TempPackFile::create(pack_dir)?;
+    let mut writer = StreamingPackWriter::new(file, format, count, eff_level)?;
+    let mut kinds = if collect_kinds {
+        OidHashMap::with_capacity_and_hasher(total_count, OidPrefixBuildHasher)
+    } else {
+        OidHashMap::default()
+    };
+
     for o in &reused_order {
-        let e = &raw_reused[o];
-        match e.repr {
-            arks_pack::ReusableRepr::Full(kind) => {
-                writer.add_full_precompressed(e.oid, kind, e.raw_len, e.compressed)?;
-            }
-            arks_pack::ReusableRepr::Delta { base_oid } => {
-                writer.add_ofs_delta_precompressed(e.oid, &base_oid, e.raw_len, e.compressed)?;
-            }
+        let Some(&c) = claimed.get(o) else {
+            continue;
+        };
+        let base_off = match c.base_oid {
+            Some(base) => Some(
+                writer
+                    .offset_of(&base)
+                    .ok_or(arks_pack::PackError::BadOfsOffset)?,
+            ),
+            None => None,
+        };
+        scans[c.pack_idx].emit_into(
+            c.entry_idx,
+            c.kind,
+            base_off,
+            &mut pos_readers[c.pack_idx],
+            &mut writer,
+        )?;
+        if collect_kinds {
+            kinds.insert(*o, c.kind);
         }
     }
-    for (&i, z) in fresh_order.iter().zip(fresh_compressed.iter()) {
-        let e = &fresh_entries[i];
-        match &e.delta {
-            Some((b, d)) => {
-                writer.add_ofs_delta_precompressed(
-                    e.oid,
-                    &fresh_entries[*b].oid,
-                    d.len() as u64,
-                    z,
-                )?;
-            }
-            None => {
-                writer.add_full_precompressed(e.oid, e.obj.kind, e.obj.payload.len() as u64, z)?;
-            }
+
+    stream_entries_batched(
+        &mut writer,
+        &fresh_entries,
+        &fresh_order,
+        true,
+        eff_level,
+        threads,
+    )?;
+    if collect_kinds {
+        for &i in &fresh_order {
+            kinds.insert(fresh_entries[i].oid, fresh_entries[i].obj.kind);
         }
     }
-    Ok(Some(writer.finish()))
+    let streamed = writer.finish()?;
+    drop(streamed.writer);
+    Ok(Some(RepackWritten {
+        temp_pack: tmp,
+        entries: streamed.entries,
+        checksum: streamed.checksum,
+        kinds,
+    }))
+}
+
+struct DiskPackCtx<'a> {
+    repo: &'a Repository,
+    opts: &'a Opts,
+    base: &'a str,
+    write_rev: bool,
+    mtimes: Option<&'a HashMap<Oid, u32>>,
+    kind_map: &'a OidHashMap<ObjectKind>,
+}
+
+fn finalize_disk_pack(
+    ctx: &DiskPackCtx<'_>,
+    tmp: TempPackFile,
+    entries: Vec<PackIndexEntry>,
+    checksum: Vec<u8>,
+) -> CliResult<()> {
+    let format = ctx.repo.object_format();
+    let hex: String = checksum.iter().map(|b| format!("{b:02x}")).collect();
+    let stem = format!("{}-{hex}", ctx.base);
+    if let Some(parent) = Path::new(&stem).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let index = PackIndex::from_entries(format, entries, checksum)?;
+    tmp.persist(&PathBuf::from(format!("{stem}.pack")))?;
+    let idx = if ctx.opts.index_version == 1 {
+        arks_pack::encode_idx_v1(&index)?
+    } else {
+        index.encode()?
+    };
+    if let Some(m) = ctx.mtimes {
+        fs::write(
+            format!("{stem}.mtimes"),
+            arks_pack::encode_mtimes(&index, m),
+        )?;
+    }
+    if ctx.write_rev || ctx.mtimes.is_some() || ctx.opts.write_bitmap {
+        fs::write(format!("{stem}.rev"), arks_pack::encode_rev(&index))?;
+    }
+    if ctx.opts.write_bitmap {
+        let kinds = entries_kinds(ctx.repo, &index, ctx.kind_map);
+        let bitmap = crate::cmd::pack_bitmap::encode(ctx.repo, &index, &kinds)?;
+        fs::write(format!("{stem}.bitmap"), bitmap)?;
+    }
+    fs::write(format!("{stem}.idx"), idx)?;
+    println!("{hex}");
+    Ok(())
+}
+
+fn stream_file_to_stdout(file: &mut fs::File) -> CliResult<()> {
+    use std::io::Read;
+    file.seek(SeekFrom::Start(0))?;
+    let mut out = io::stdout().lock();
+    let mut buf = vec![0u8; STREAM_COPY_CHUNK];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+    }
+    out.flush()?;
+    Ok(())
 }
 
 fn write_packs(
@@ -1388,121 +2170,169 @@ fn write_packs(
     let format = repo.object_format();
     let want_hashes: Vec<(Oid, u32)> = wants
         .iter()
-        .map(|w| (w.oid, pack_name_hash(&w.name)))
+        .map(|w| {
+            let nh = w
+                .name_hash
+                .unwrap_or_else(|| pack_name_hash(o.name_hash_version, w.name.as_bytes()));
+            (w.oid, nh)
+        })
         .collect();
     let mut entries = load_entries_parallel(repo, &want_hashes, &o.missing, o.threads)?;
     if entries.is_empty() && o.non_empty {
         return Ok(());
     }
-    find_deltas_parallel(&mut entries, o.window, o.depth, o.threads);
+    find_deltas_parallel(&mut entries, o.window, o.depth, o.threads)?;
 
-    let (packs, total, deltas) = if o.max_pack_size == 0 {
-        let total = entries.len();
-        let (pk, deltas) = assemble_single_pack(format, &entries, o.ofs_delta, o.level, o.threads)?;
-        (vec![pk], total, deltas)
+    let kind_map: OidHashMap<ObjectKind> = if o.write_bitmap && !o.stdout {
+        let mut m = OidHashMap::with_capacity_and_hasher(entries.len(), OidPrefixBuildHasher);
+        for e in &entries {
+            m.insert(e.oid, e.obj.kind);
+        }
+        m
     } else {
-        // Split-pack path (`--max-pack-size`): respect pack boundaries for delta bases.
-        let mut order: Vec<usize> = (0..entries.len()).collect();
-        order.sort_by_key(|i| kind_rank(entries[*i].obj.kind));
-        let mut packs: Vec<WrittenPack> = Vec::new();
-        let mut writer = PackWriter::new(format, 0, o.level);
-        let mut placed: Vec<Option<usize>> = vec![None; entries.len()];
-        let mut stack: Vec<usize> = Vec::new();
-        let (mut deltas, mut total) = (0usize, 0usize);
-        for &start in &order {
-            stack.push(start);
-            while let Some(&i) = stack.last() {
-                if placed[i].is_some() {
-                    stack.pop();
+        OidHashMap::default()
+    };
+
+    let write_rev = !o.stdout
+        && arks_config::ConfigSet::load(Some(repo.common_dir()))
+            .get("pack.writeReverseIndex")
+            .is_some_and(|v| {
+                matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1")
+            });
+
+    if o.max_pack_size == 0 {
+        let total = entries.len();
+        if o.stdout {
+            let stdout = io::stdout().lock();
+            let (_streamed, deltas) =
+                assemble_single_pack(stdout, format, &entries, o.ofs_delta, o.level, o.threads)?;
+            if o.progress && !o.quiet {
+                eprintln!("Total {total} (delta {deltas}), reused 0 (delta 0), pack-reused 0");
+            }
+            return Ok(());
+        }
+        let base = &argv[0];
+        let tmp_dir = parent_dir_for_base(base);
+        let (tmp, file) = TempPackFile::create(&tmp_dir)?;
+        let (streamed, deltas) =
+            assemble_single_pack(file, format, &entries, o.ofs_delta, o.level, o.threads)?;
+        drop(streamed.writer);
+        if o.progress && !o.quiet {
+            eprintln!("Total {total} (delta {deltas}), reused 0 (delta 0), pack-reused 0");
+        }
+        let ctx = DiskPackCtx {
+            repo,
+            opts: o,
+            base,
+            write_rev,
+            mtimes,
+            kind_map: &kind_map,
+        };
+        return finalize_disk_pack(&ctx, tmp, streamed.entries, streamed.checksum);
+    }
+
+    // Split-pack streaming path (`--max-pack-size`): each pack streams into a
+    // seekable `TempPackFile` and finalizes via `finish_patching_count()`.
+    let tmp_dir = if o.stdout {
+        std::env::temp_dir()
+    } else {
+        parent_dir_for_base(&argv[0])
+    };
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_key(|i| kind_rank(entries[*i].obj.kind));
+    let (mut cur_tmp, first_file) = TempPackFile::create(&tmp_dir)?;
+    let mut writer = StreamingPackWriter::new(first_file, format, 0, o.level)?;
+    let mut pack_idx = 0usize;
+    let mut placed: Vec<Option<usize>> = vec![None; entries.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    let (mut deltas, mut total) = (0usize, 0usize);
+
+    let disk_ctx = (!o.stdout).then(|| DiskPackCtx {
+        repo,
+        opts: o,
+        base: &argv[0],
+        write_rev,
+        mtimes,
+        kind_map: &kind_map,
+    });
+    let finish_split = |tmp: TempPackFile, sw: StreamingPackWriter<fs::File>| -> CliResult<()> {
+        let mut streamed = sw.finish_patching_count()?;
+        if let Some(ref ctx) = disk_ctx {
+            drop(streamed.writer);
+            finalize_disk_pack(ctx, tmp, streamed.entries, streamed.checksum)
+        } else {
+            stream_file_to_stdout(&mut streamed.writer)?;
+            drop(streamed.writer);
+            drop(tmp);
+            Ok(())
+        }
+    };
+
+    for &start in &order {
+        stack.push(start);
+        while let Some(&i) = stack.last() {
+            if placed[i].is_some() {
+                stack.pop();
+                continue;
+            }
+            if let Some((b, _)) = &entries[i].delta {
+                if placed[*b].is_none() {
+                    stack.push(*b);
                     continue;
                 }
-                if let Some((b, _)) = &entries[i].delta {
-                    if placed[*b].is_none() {
-                        stack.push(*b);
-                        continue;
-                    }
-                }
-                stack.pop();
-                if !writer.is_empty() && writer.len() >= o.max_pack_size {
-                    let full = std::mem::replace(&mut writer, PackWriter::new(format, 0, o.level));
-                    packs.push(full.finish());
-                }
-                let e = &entries[i];
-                let here = packs.len();
-                match &e.delta {
-                    Some((b, d)) if placed[*b] == Some(here) => {
-                        if o.ofs_delta {
-                            writer.add_ofs_delta(e.oid, &entries[*b].oid, d)?;
+            }
+            stack.pop();
+            if writer.entry_count() > 0 && writer.bytes_written() >= o.max_pack_size {
+                let (next_tmp, next_file) = TempPackFile::create(&tmp_dir)?;
+                let next_writer = StreamingPackWriter::new(next_file, format, 0, o.level)?;
+                let full_tmp = std::mem::replace(&mut cur_tmp, next_tmp);
+                let full_writer = std::mem::replace(&mut writer, next_writer);
+                finish_split(full_tmp, full_writer)?;
+                pack_idx += 1;
+            }
+            let e = &entries[i];
+            match &e.delta {
+                Some((b, d)) if placed[*b] == Some(pack_idx) => {
+                    if o.ofs_delta {
+                        if let Some(base_off) = writer.offset_of(&entries[*b].oid) {
+                            writer.add_ofs_delta(e.oid, base_off, d)?;
+                            deltas += 1;
                         } else {
-                            writer.add_ref_delta(e.oid, &entries[*b].oid, d)?;
+                            writer.add_full(e.oid, e.obj.kind, &e.obj.payload)?;
                         }
+                    } else {
+                        writer.add_ref_delta(e.oid, entries[*b].oid, d)?;
                         deltas += 1;
                     }
-                    _ => writer.add_full(e.oid, e.obj.kind, &e.obj.payload)?,
                 }
-                total += 1;
-                placed[i] = Some(here);
+                _ => {
+                    writer.add_full(e.oid, e.obj.kind, &e.obj.payload)?;
+                }
             }
+            total += 1;
+            placed[i] = Some(pack_idx);
         }
-        packs.push(writer.finish());
-        (packs, total, deltas)
-    };
+    }
+    finish_split(cur_tmp, writer)?;
     if o.progress && !o.quiet {
         eprintln!("Total {total} (delta {deltas}), reused 0 (delta 0), pack-reused 0");
-    }
-    if o.stdout {
-        let mut out = io::stdout().lock();
-        for pk in &packs {
-            out.write_all(&pk.pack)?;
-        }
-        return Ok(out.flush()?);
-    }
-    let base = &argv[0];
-    let write_rev = arks_config::ConfigSet::load(Some(repo.common_dir()))
-        .get("pack.writeReverseIndex")
-        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"));
-    for pk in packs {
-        let hex: String = pk.checksum.iter().map(|b| format!("{b:02x}")).collect();
-        let stem = format!("{base}-{hex}");
-        if let Some(parent) = Path::new(&stem).parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        let index = PackIndex::from_entries(format, pk.entries.clone(), pk.checksum.clone())?;
-        fs::write(format!("{stem}.pack"), &pk.pack)?;
-        let idx = if o.index_version == 1 {
-            arks_pack::encode_idx_v1(&index)?
-        } else {
-            index.encode()?
-        };
-        if let Some(m) = mtimes {
-            fs::write(
-                format!("{stem}.mtimes"),
-                arks_pack::encode_mtimes(&index, m),
-            )?;
-        }
-        if write_rev || mtimes.is_some() || o.write_bitmap {
-            fs::write(format!("{stem}.rev"), arks_pack::encode_rev(&index))?;
-        }
-        if o.write_bitmap {
-            let bitmap =
-                crate::cmd::pack_bitmap::encode(repo, &index, &entries_kinds(repo, &index))?;
-            fs::write(format!("{stem}.bitmap"), bitmap)?;
-        }
-        fs::write(format!("{stem}.idx"), idx)?;
-        println!("{hex}");
     }
     Ok(())
 }
 
-fn entries_kinds(repo: &Repository, index: &PackIndex) -> Vec<ObjectKind> {
+fn entries_kinds(
+    repo: &Repository,
+    index: &PackIndex,
+    kind_map: &OidHashMap<ObjectKind>,
+) -> Vec<ObjectKind> {
     index
         .entries
         .iter()
         .map(|e| {
-            repo.get_object(&e.oid)
-                .map(|o| o.kind)
+            kind_map
+                .get(&e.oid)
+                .copied()
+                .or_else(|| repo.get_object(&e.oid).map(|o| o.kind).ok())
                 .unwrap_or(ObjectKind::Blob)
         })
         .collect()

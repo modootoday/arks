@@ -16,13 +16,17 @@ pub mod xdiff;
 
 use crate::cmd::bre::Bre;
 use crate::error::{CliError, CliResult};
-use arks_object::{ObjectKind, RawObject, Tree, TreeMode};
+use arks_object::{RawObject, Tree, TreeMode};
 use arks_oid::Oid;
 use arks_repo::Repository;
+use arks_store::ObjectStore;
 use options::{DiffOptions, Pickaxe};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Deref;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
 
 pub const MODE_TREE: u32 = 0o040000;
 pub const MODE_LINK: u32 = 0o120000;
@@ -128,10 +132,40 @@ impl Pair {
 /// Cache key of one side's bytes: its object id or its worktree path.
 type BlobKey = (Option<Oid>, Option<PathBuf>);
 
+/// Zero-copy shared handle to a side's bytes, holding an ODB `Arc<RawObject>` directly
+/// when backed by the object store or an `Rc<Vec<u8>>` for worktree / seeded content.
+#[derive(Clone)]
+pub enum SharedBytes {
+    Empty,
+    Object(Arc<RawObject>),
+    Owned(Rc<Vec<u8>>),
+}
+
+impl Deref for SharedBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Empty => &[],
+            Self::Object(obj) => &obj.payload,
+            Self::Owned(buf) => buf,
+        }
+    }
+}
+
+impl AsRef<[u8]> for SharedBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
 /// Blob content and object-name cache for one diff run.
 pub struct Content<'r> {
     pub repo: &'r Repository,
-    data: RefCell<HashMap<BlobKey, std::rc::Rc<Vec<u8>>>>,
+    data: RefCell<HashMap<BlobKey, Rc<Vec<u8>>>>,
+    shared_objects: RefCell<HashMap<Oid, Arc<RawObject>>>,
     abbrevs: RefCell<HashMap<(Oid, usize), String>>,
 }
 
@@ -140,15 +174,42 @@ impl<'r> Content<'r> {
         Self {
             repo,
             data: RefCell::new(HashMap::new()),
+            shared_objects: RefCell::new(HashMap::new()),
             abbrevs: RefCell::new(HashMap::new()),
         }
     }
 
-    /// Bytes of one side (symlinks: the link target).
-    pub fn bytes(&self, s: &Side) -> CliResult<std::rc::Rc<Vec<u8>>> {
+    /// Zero-clone bytes of one side (symlinks: the link target). Holds `Arc<RawObject>`
+    /// directly in the cache for object-store blobs without deep-cloning payloads.
+    pub fn bytes_shared(&self, s: &Side) -> CliResult<SharedBytes> {
         let key = (s.oid, s.work.clone());
         if let Some(v) = self.data.borrow().get(&key) {
-            return Ok(v.clone());
+            return Ok(SharedBytes::Owned(Rc::clone(v)));
+        }
+        match (&s.work, &s.oid) {
+            (None, Some(o)) => {
+                if s.mode == MODE_GITLINK {
+                    return Ok(SharedBytes::Empty);
+                }
+                if let Some(obj) = self.shared_objects.borrow().get(o) {
+                    return Ok(SharedBytes::Object(Arc::clone(obj)));
+                }
+                let obj = self.repo.store().get_shared(o)?;
+                self.shared_objects
+                    .borrow_mut()
+                    .insert(*o, Arc::clone(&obj));
+                Ok(SharedBytes::Object(obj))
+            }
+            (None, None) => Ok(SharedBytes::Empty),
+            (Some(_), _) => Ok(SharedBytes::Owned(self.bytes(s)?)),
+        }
+    }
+
+    /// Bytes of one side (symlinks: the link target).
+    pub fn bytes(&self, s: &Side) -> CliResult<Rc<Vec<u8>>> {
+        let key = (s.oid, s.work.clone());
+        if let Some(v) = self.data.borrow().get(&key) {
+            return Ok(Rc::clone(v));
         }
         let v = match (&s.work, &s.oid) {
             (Some(p), _) => {
@@ -165,14 +226,24 @@ impl<'r> Content<'r> {
             (None, Some(o)) => {
                 if s.mode == MODE_GITLINK {
                     Vec::new()
+                } else if let Some(cached) = self.shared_objects.borrow().get(o) {
+                    cached.payload.clone()
                 } else {
-                    self.repo.get_object(o)?.payload
+                    let obj = self.repo.store().get_shared(o)?;
+                    match Arc::try_unwrap(obj) {
+                        Ok(raw) => raw.payload,
+                        Err(shared) => {
+                            let bytes = shared.payload.clone();
+                            self.shared_objects.borrow_mut().insert(*o, shared);
+                            bytes
+                        }
+                    }
                 }
             }
             (None, None) => Vec::new(),
         };
-        let v = std::rc::Rc::new(v);
-        self.data.borrow_mut().insert(key, v.clone());
+        let v = Rc::new(v);
+        self.data.borrow_mut().insert(key, Rc::clone(&v));
         Ok(v)
     }
 
@@ -181,7 +252,7 @@ impl<'r> Content<'r> {
     pub fn seed(&self, oid: Oid, bytes: Vec<u8>) {
         self.data
             .borrow_mut()
-            .insert((Some(oid), None), std::rc::Rc::new(bytes));
+            .insert((Some(oid), None), Rc::new(bytes));
     }
 
     /// Object id of a side, hashing work-tree content when needed.
@@ -189,8 +260,10 @@ impl<'r> Content<'r> {
         if let Some(o) = s.oid {
             return Ok(o);
         }
-        let b = self.bytes(s)?;
-        Ok(RawObject::new(ObjectKind::Blob, b.to_vec()).oid(self.repo.object_format())?)
+        let b = self.bytes_shared(s)?;
+        let digest = arks_hash::hash_object(self.repo.object_format(), "blob", &b)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        Ok(Oid::from_bytes(self.repo.oid_kind(), digest.as_bytes())?)
     }
 
     pub fn abbrev(&self, oid: &Oid, min: usize) -> String {
@@ -202,7 +275,7 @@ impl<'r> Content<'r> {
         }
         // An object not in the repository (work-tree content) cannot
         // collide with a longer prefix of an existing object's name.
-        let s = if self.repo.get_object(oid).is_ok() {
+        let s = if self.repo.store().exists(oid).unwrap_or(false) {
             crate::cmd::shared::abbrev_hex(self.repo, oid, min)
         } else {
             oid.to_hex()[..min.max(4)].to_string()
@@ -221,7 +294,7 @@ impl<'r> Content<'r> {
         let mut data = self.data.borrow_mut();
         // A key no work-tree path can take.
         let key = PathBuf::from(format!("\0virtual/{}/{path}", data.len()));
-        data.insert((None, Some(key.clone())), std::rc::Rc::new(bytes));
+        data.insert((None, Some(key.clone())), Rc::new(bytes));
         Side {
             path: path.to_string(),
             mode: 0o100644,
@@ -238,7 +311,7 @@ pub fn tree_level(
 ) -> CliResult<BTreeMap<String, (u32, Oid)>> {
     let mut out = BTreeMap::new();
     if let Some(t) = tree {
-        let obj = repo.get_object(t)?;
+        let obj = repo.store().get_shared(t)?;
         for e in Tree::decode(&obj.payload, repo.oid_kind())?.entries {
             out.insert(e.name.clone(), (tree_mode(e.mode), e.oid));
         }
@@ -307,11 +380,96 @@ pub fn tree_pairs(
 
 #[inline]
 fn cmp_tree_key(a_name: &[u8], a_tree: bool, b_name: &[u8], b_tree: bool) -> std::cmp::Ordering {
-    a_name
-        .iter()
-        .copied()
-        .chain(a_tree.then_some(b'/'))
-        .cmp(b_name.iter().copied().chain(b_tree.then_some(b'/')))
+    let common = a_name.len().min(b_name.len());
+    match a_name[..common].cmp(&b_name[..common]) {
+        std::cmp::Ordering::Equal => {
+            let ca = a_name
+                .get(common)
+                .copied()
+                .or_else(|| a_tree.then_some(b'/'));
+            let cb = b_name
+                .get(common)
+                .copied()
+                .or_else(|| b_tree.then_some(b'/'));
+            ca.cmp(&cb)
+        }
+        other => other,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RawTreeEntry<'a> {
+    mode: u32,
+    name: &'a [u8],
+    oid_bytes: &'a [u8],
+}
+
+/// Zero-allocation cursor scanning raw Git tree bytes (`<mode> SP <name> NUL <raw-oid>`).
+struct RawTreeCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    oid_len: usize,
+}
+
+#[inline]
+fn parse_raw_tree_mode(bytes: &[u8]) -> CliResult<u32> {
+    match bytes {
+        b"100644" | b"644" => Ok(0o100644),
+        b"100755" | b"755" => Ok(0o100755),
+        b"120000" => Ok(MODE_LINK),
+        b"40000" | b"040000" => Ok(MODE_TREE),
+        b"160000" => Ok(MODE_GITLINK),
+        other => {
+            let s = std::str::from_utf8(other)
+                .map_err(|_| arks_object::ObjectError::BadTreeEntry("mode utf-8".into()))?;
+            Ok(tree_mode(TreeMode::parse(s)?))
+        }
+    }
+}
+
+impl<'a> RawTreeCursor<'a> {
+    #[inline]
+    fn new(bytes: &'a [u8], oid_kind: arks_oid::OidKind) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            oid_len: oid_kind.digest_len(),
+        }
+    }
+
+    #[inline]
+    fn next_entry(&mut self) -> CliResult<Option<RawTreeEntry<'a>>> {
+        if self.pos >= self.bytes.len() {
+            return Ok(None);
+        }
+        let rest = &self.bytes[self.pos..];
+        let sp = rest
+            .iter()
+            .position(|&b| b == b' ')
+            .ok_or_else(|| arks_object::ObjectError::BadTreeEntry("truncated mode".into()))?;
+        let mode = parse_raw_tree_mode(&rest[..sp])?;
+        let after_sp = &rest[sp + 1..];
+        let nul = after_sp
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| arks_object::ObjectError::BadTreeEntry("truncated name".into()))?;
+        if nul == 0 {
+            return Err(arks_object::ObjectError::BadTreeEntry("empty name".into()).into());
+        }
+        let name = &after_sp[..nul];
+        let oid_start = self.pos + sp + 1 + nul + 1;
+        let oid_end = oid_start + self.oid_len;
+        if oid_end > self.bytes.len() {
+            return Err(arks_object::ObjectError::BadTreeEntry("truncated oid".into()).into());
+        }
+        let oid_bytes = &self.bytes[oid_start..oid_end];
+        self.pos = oid_end;
+        Ok(Some(RawTreeEntry {
+            mode,
+            name,
+            oid_bytes,
+        }))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -337,55 +495,57 @@ fn tree_pairs_into(
         Some(t) => Some(repo.store().get_shared(t)?),
         None => None,
     };
-    let mut va: Vec<(u32, &[u8], Oid)> = Vec::new();
-    if let Some(obj) = &obj_a {
-        Tree::visit_raw(&obj.payload, oid_kind, |m, n, o| {
-            va.push((tree_mode(m), n, o));
-        })?;
-    }
-    let mut vb: Vec<(u32, &[u8], Oid)> = Vec::new();
-    if let Some(obj) = &obj_b {
-        Tree::visit_raw(&obj.payload, oid_kind, |m, n, o| {
-            vb.push((tree_mode(m), n, o));
-        })?;
-    }
+    let bytes_a: &[u8] = obj_a.as_deref().map_or(&[], |o| o.payload.as_slice());
+    let bytes_b: &[u8] = obj_b.as_deref().map_or(&[], |o| o.payload.as_slice());
+    let mut ca = RawTreeCursor::new(bytes_a, oid_kind);
+    let mut cb = RawTreeCursor::new(bytes_b, oid_kind);
+    let mut cur_a = ca.next_entry()?;
+    let mut cur_b = cb.next_entry()?;
 
-    let (mut ia, mut ib) = (0usize, 0usize);
-    while ia < va.len() || ib < vb.len() {
-        let (name_bytes, x, y) = match (va.get(ia), vb.get(ib)) {
-            (Some(&(ma, na, oa)), Some(&(mb, nb, ob))) => {
-                if na == nb && (ma == MODE_TREE) == (mb == MODE_TREE) {
-                    ia += 1;
-                    ib += 1;
-                    if ma == mb && oa == ob {
+    while cur_a.is_some() || cur_b.is_some() {
+        let (name_bytes, x, y) = match (cur_a, cur_b) {
+            (Some(ea), Some(eb)) => {
+                if ea.name == eb.name && (ea.mode == MODE_TREE) == (eb.mode == MODE_TREE) {
+                    cur_a = ca.next_entry()?;
+                    cur_b = cb.next_entry()?;
+                    if ea.mode == eb.mode && ea.oid_bytes == eb.oid_bytes {
                         continue;
                     }
-                    (na, Some((ma, oa)), Some((mb, ob)))
+                    let oa = Oid::from_bytes(oid_kind, ea.oid_bytes)?;
+                    let ob = Oid::from_bytes(oid_kind, eb.oid_bytes)?;
+                    (ea.name, Some((ea.mode, oa)), Some((eb.mode, ob)))
                 } else {
-                    match cmp_tree_key(na, ma == MODE_TREE, nb, mb == MODE_TREE) {
+                    match cmp_tree_key(ea.name, ea.mode == MODE_TREE, eb.name, eb.mode == MODE_TREE)
+                    {
                         std::cmp::Ordering::Less => {
-                            ia += 1;
-                            (na, Some((ma, oa)), None)
+                            cur_a = ca.next_entry()?;
+                            let oa = Oid::from_bytes(oid_kind, ea.oid_bytes)?;
+                            (ea.name, Some((ea.mode, oa)), None)
                         }
                         std::cmp::Ordering::Greater => {
-                            ib += 1;
-                            (nb, None, Some((mb, ob)))
+                            cur_b = cb.next_entry()?;
+                            let ob = Oid::from_bytes(oid_kind, eb.oid_bytes)?;
+                            (eb.name, None, Some((eb.mode, ob)))
                         }
                         std::cmp::Ordering::Equal => {
-                            ia += 1;
-                            ib += 1;
-                            (na, Some((ma, oa)), Some((mb, ob)))
+                            cur_a = ca.next_entry()?;
+                            cur_b = cb.next_entry()?;
+                            let oa = Oid::from_bytes(oid_kind, ea.oid_bytes)?;
+                            let ob = Oid::from_bytes(oid_kind, eb.oid_bytes)?;
+                            (ea.name, Some((ea.mode, oa)), Some((eb.mode, ob)))
                         }
                     }
                 }
             }
-            (Some(&(ma, na, oa)), None) => {
-                ia += 1;
-                (na, Some((ma, oa)), None)
+            (Some(ea), None) => {
+                cur_a = ca.next_entry()?;
+                let oa = Oid::from_bytes(oid_kind, ea.oid_bytes)?;
+                (ea.name, Some((ea.mode, oa)), None)
             }
-            (None, Some(&(mb, nb, ob))) => {
-                ib += 1;
-                (nb, None, Some((mb, ob)))
+            (None, Some(eb)) => {
+                cur_b = cb.next_entry()?;
+                let ob = Oid::from_bytes(oid_kind, eb.oid_bytes)?;
+                (eb.name, None, Some((eb.mode, ob)))
             }
             (None, None) => break,
         };
@@ -547,10 +707,10 @@ pub fn pickaxe_hit(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<bool
     let Some(px) = &o.pickaxe else {
         return Ok(true);
     };
-    let blob = |s: &Option<Side>| -> CliResult<Vec<u8>> {
+    let blob = |s: &Option<Side>| -> CliResult<SharedBytes> {
         Ok(match s {
-            Some(s) if !s.is_tree() => c.bytes(s)?.to_vec(),
-            _ => Vec::new(),
+            Some(s) if !s.is_tree() => c.bytes_shared(s)?,
+            _ => SharedBytes::Empty,
         })
     };
     let (a, b) = (blob(&p.old)?, blob(&p.new)?);
@@ -699,4 +859,335 @@ pub fn transform_with_sources(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arks_object::{ObjectKind, TreeEntry};
+    use arks_store::ObjectFormat;
+    use tempfile::TempDir;
+
+    fn seed_repo(format: ObjectFormat) -> (TempDir, Repository) {
+        let tmp = TempDir::new().unwrap();
+        let git_dir = tmp.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+        std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        let cfg = match format {
+            ObjectFormat::Sha1 => "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+            ObjectFormat::Sha256 => {
+                "[core]\n\trepositoryformatversion = 1\n\tbare = false\n[extensions]\n\tobjectFormat = sha256\n"
+            }
+        };
+        std::fs::write(git_dir.join("config"), cfg).unwrap();
+        let repo = Repository::open(&git_dir).unwrap();
+        (tmp, repo)
+    }
+
+    fn put_blob(repo: &mut Repository, data: &[u8]) -> Oid {
+        let fmt = repo.object_format();
+        repo.store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Blob, data))
+            .unwrap()
+    }
+
+    fn put_tree(repo: &mut Repository, entries: Vec<TreeEntry>) -> Oid {
+        let fmt = repo.object_format();
+        let bytes = Tree::new(entries).unwrap().encode().unwrap();
+        repo.store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Tree, bytes))
+            .unwrap()
+    }
+
+    /// Reference tree diff implemented via full `Tree::decode` to verify `RawTreeCursor`.
+    #[allow(clippy::too_many_arguments)]
+    fn ref_tree_pairs_decoded(
+        repo: &Repository,
+        a: Option<&Oid>,
+        b: Option<&Oid>,
+        prefix: &str,
+        recursive: bool,
+        show_trees: bool,
+        specs: &[String],
+        out: &mut Vec<Pair>,
+    ) {
+        if a == b {
+            return;
+        }
+        let decode_entries = |t: Option<&Oid>| -> Vec<(u32, String, Oid)> {
+            let Some(t) = t else {
+                return Vec::new();
+            };
+            let obj = repo.get_object(t).unwrap();
+            Tree::decode(&obj.payload, repo.oid_kind())
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|e| (tree_mode(e.mode), e.name, e.oid))
+                .collect()
+        };
+        let va = decode_entries(a);
+        let vb = decode_entries(b);
+        let (mut ia, mut ib) = (0usize, 0usize);
+        while ia < va.len() || ib < vb.len() {
+            let (name, x, y) = match (va.get(ia), vb.get(ib)) {
+                (Some((ma, na, oa)), Some((mb, nb, ob))) => {
+                    match cmp_tree_key(
+                        na.as_bytes(),
+                        *ma == MODE_TREE,
+                        nb.as_bytes(),
+                        *mb == MODE_TREE,
+                    ) {
+                        std::cmp::Ordering::Less => {
+                            ia += 1;
+                            (na.as_str(), Some((*ma, *oa)), None)
+                        }
+                        std::cmp::Ordering::Greater => {
+                            ib += 1;
+                            (nb.as_str(), None, Some((*mb, *ob)))
+                        }
+                        std::cmp::Ordering::Equal => {
+                            ia += 1;
+                            ib += 1;
+                            if ma == mb && oa == ob {
+                                continue;
+                            }
+                            (na.as_str(), Some((*ma, *oa)), Some((*mb, *ob)))
+                        }
+                    }
+                }
+                (Some((ma, na, oa)), None) => {
+                    ia += 1;
+                    (na.as_str(), Some((*ma, *oa)), None)
+                }
+                (None, Some((mb, nb, ob))) => {
+                    ib += 1;
+                    (nb.as_str(), None, Some((*mb, *ob)))
+                }
+                (None, None) => break,
+            };
+            let path = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let side = |e: Option<(u32, Oid)>| e.map(|(m, o)| Side::blob(&path, m, o));
+            let is_tree = |e: Option<(u32, Oid)>| e.is_some_and(|e| e.0 == MODE_TREE);
+            if recursive && (is_tree(x) || is_tree(y)) {
+                if !spec_may_descend(&path, specs) {
+                    continue;
+                }
+                if show_trees && is_tree(x) && is_tree(y) && spec_match(&path, specs) {
+                    out.push(Pair::new(side(x), side(y)));
+                }
+                let sub = |e: Option<(u32, Oid)>| e.filter(|e| e.0 == MODE_TREE).map(|e| e.1);
+                if !is_tree(x) && x.is_some() && spec_match(&path, specs) {
+                    out.push(Pair::new(side(x), None));
+                }
+                if show_trees && (is_tree(x) != is_tree(y)) && spec_match(&path, specs) {
+                    if is_tree(x) {
+                        out.push(Pair::new(side(x), None));
+                    } else if is_tree(y) {
+                        out.push(Pair::new(None, side(y)));
+                    }
+                }
+                ref_tree_pairs_decoded(
+                    repo,
+                    sub(x).as_ref(),
+                    sub(y).as_ref(),
+                    &path,
+                    recursive,
+                    show_trees,
+                    specs,
+                    out,
+                );
+                if !is_tree(y) && y.is_some() && spec_match(&path, specs) {
+                    out.push(Pair::new(None, side(y)));
+                }
+                continue;
+            }
+            if !spec_match(&path, specs) && !(is_tree(x) || is_tree(y)) {
+                continue;
+            }
+            if (is_tree(x) || is_tree(y)) && !spec_may_descend(&path, specs) {
+                continue;
+            }
+            if x.is_some() && y.is_some() && is_tree(x) != is_tree(y) {
+                out.push(Pair::new(side(x), None));
+                out.push(Pair::new(None, side(y)));
+            } else {
+                out.push(Pair::new(side(x), side(y)));
+            }
+        }
+    }
+
+    fn pair_summary(pairs: &[Pair]) -> Vec<(Option<Side>, Option<Side>)> {
+        pairs
+            .iter()
+            .map(|p| (p.old.clone(), p.new.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn raw_tree_cursor_matches_tree_decode_including_dir_slash_sort_order() {
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let (_tmp, mut repo) = seed_repo(format);
+            let b1 = put_blob(&mut repo, b"hello\n");
+            let b2 = put_blob(&mut repo, b"world\n");
+            let b3 = put_blob(&mut repo, b"nested\n");
+            let b4 = put_blob(&mut repo, b"nested-updated\n");
+
+            // Unchanged subtree (must short-circuit cleanly)
+            let same_sub = put_tree(
+                &mut repo,
+                vec![TreeEntry {
+                    mode: TreeMode::File,
+                    name: "keep.txt".into(),
+                    oid: b1,
+                }],
+            );
+            // Subtree for `foo/` (sorts AFTER `foo-bar` because '-' (0x2d) < '/' (0x2f) < '0' (0x30))
+            let foo_dir_b = put_tree(
+                &mut repo,
+                vec![TreeEntry {
+                    mode: TreeMode::File,
+                    name: "inside.txt".into(),
+                    oid: b3,
+                }],
+            );
+            let sub_a = put_tree(
+                &mut repo,
+                vec![
+                    TreeEntry {
+                        mode: TreeMode::File,
+                        name: "a.txt".into(),
+                        oid: b3,
+                    },
+                    TreeEntry {
+                        mode: TreeMode::File,
+                        name: "del.txt".into(),
+                        oid: b1,
+                    },
+                ],
+            );
+            let sub_b = put_tree(
+                &mut repo,
+                vec![
+                    TreeEntry {
+                        mode: TreeMode::Executable,
+                        name: "a.txt".into(),
+                        oid: b4,
+                    },
+                    TreeEntry {
+                        mode: TreeMode::File,
+                        name: "add.txt".into(),
+                        oid: b2,
+                    },
+                ],
+            );
+
+            // Tree A has file `foo`, file `foo-bar`, file `foo0`, unchanged `same/`, changed `sub/`.
+            let tree_a = put_tree(
+                &mut repo,
+                vec![
+                    TreeEntry {
+                        mode: TreeMode::File,
+                        name: "foo".into(),
+                        oid: b1,
+                    },
+                    TreeEntry {
+                        mode: TreeMode::File,
+                        name: "foo-bar".into(),
+                        oid: b2,
+                    },
+                    TreeEntry {
+                        mode: TreeMode::File,
+                        name: "foo0".into(),
+                        oid: b1,
+                    },
+                    TreeEntry {
+                        mode: TreeMode::Tree,
+                        name: "same".into(),
+                        oid: same_sub,
+                    },
+                    TreeEntry {
+                        mode: TreeMode::Tree,
+                        name: "sub".into(),
+                        oid: sub_a,
+                    },
+                ],
+            );
+            // Tree B replaces file `foo` with directory `foo/`, keeps `foo-bar`, changes mode of `foo0`,
+            // keeps `same/`, updates `sub/`.
+            let tree_b = put_tree(
+                &mut repo,
+                vec![
+                    TreeEntry {
+                        mode: TreeMode::Tree,
+                        name: "foo".into(),
+                        oid: foo_dir_b,
+                    },
+                    TreeEntry {
+                        mode: TreeMode::File,
+                        name: "foo-bar".into(),
+                        oid: b2,
+                    },
+                    TreeEntry {
+                        mode: TreeMode::Executable,
+                        name: "foo0".into(),
+                        oid: b1,
+                    },
+                    TreeEntry {
+                        mode: TreeMode::Tree,
+                        name: "same".into(),
+                        oid: same_sub,
+                    },
+                    TreeEntry {
+                        mode: TreeMode::Tree,
+                        name: "sub".into(),
+                        oid: sub_b,
+                    },
+                ],
+            );
+
+            for (recursive, show_trees) in
+                [(true, false), (true, true), (false, false), (false, true)]
+            {
+                let got = tree_pairs(
+                    &repo,
+                    Some(&tree_a),
+                    Some(&tree_b),
+                    recursive,
+                    show_trees,
+                    &[],
+                )
+                .unwrap();
+                let mut expected = Vec::new();
+                ref_tree_pairs_decoded(
+                    &repo,
+                    Some(&tree_a),
+                    Some(&tree_b),
+                    "",
+                    recursive,
+                    show_trees,
+                    &[],
+                    &mut expected,
+                );
+                assert_eq!(
+                    pair_summary(&got),
+                    pair_summary(&expected),
+                    "format={format:?} recursive={recursive} show_trees={show_trees}"
+                );
+            }
+
+            // Also verify Content::bytes and Content::bytes_shared return identical payloads.
+            let content = Content::new(&repo);
+            let side = Side::blob("foo", 0o100644, b1);
+            let shared = content.bytes_shared(&side).unwrap();
+            assert_eq!(&*shared, b"hello\n");
+            let rc = content.bytes(&side).unwrap();
+            assert_eq!(rc.as_slice(), b"hello\n");
+        }
+    }
 }

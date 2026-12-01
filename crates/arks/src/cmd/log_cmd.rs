@@ -321,6 +321,9 @@ fn take_log_opt(o: &mut LogOpts, a: &mut Args<'_>) -> CliResult<bool> {
 
 /// Worktree-relative pathspecs from cwd-relative arguments.
 fn pathspecs(repo: &Repository, paths: &[String]) -> Vec<String> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
     let work = work_tree(repo).ok();
     paths
         .iter()
@@ -409,12 +412,14 @@ fn decorations_filtered(
             name.clone()
         };
         let mut target = *oid;
-        if let Ok(obj) = repo.get_object(oid) {
-            if obj.kind == ObjectKind::Tag {
-                if let Some(t) = tag_target(&obj.payload) {
-                    target = crate::cmd::shared::peel_tags(repo, &t).unwrap_or(t);
-                }
+        if let Ok(Some(t)) = repo.store().visit_object(oid, |kind, payload| {
+            if kind == ObjectKind::Tag {
+                tag_target(payload)
+            } else {
+                None
             }
+        }) {
+            target = crate::cmd::shared::peel_tags(repo, &t).unwrap_or(t);
         }
         map.entry(target).or_default().push(label);
     }

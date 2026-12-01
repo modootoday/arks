@@ -11,6 +11,25 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// Format-v1 repository extensions understood by arks (`CFG-004`).
+/// Unknown keys under `[extensions]` when `core.repositoryformatversion = 1`
+/// must be refused.
+const KNOWN_EXTENSIONS: &[&str] = &[
+    "worktreeconfig",
+    "partialclone",
+    "preciousobjects",
+    "refstorage",
+    "objectformat",
+    "relativeworktrees",
+];
+
+struct RepoConfigMeta {
+    object_format: ObjectFormat,
+    format_version: u32,
+    unknown_extensions: Vec<String>,
+    config_text: Option<String>,
+}
+
 /// Open repository: filesystem object store + ref store under `$GIT_DIR` /
 /// `$GIT_COMMON_DIR` (linked worktrees).
 #[derive(Debug)]
@@ -20,6 +39,9 @@ pub struct Repository {
     work_tree: Option<PathBuf>,
     kind: GitDirKind,
     object_format: ObjectFormat,
+    repository_format_version: u32,
+    unknown_extensions: Vec<String>,
+    config_text: Option<String>,
     store: FilesystemGitStore,
     refs: FilesystemRefStore,
     shallow: OnceLock<HashSet<Oid>>,
@@ -36,7 +58,7 @@ impl Repository {
             Some(wt) => Some(wt),
             None => infer_work_tree(&d.git_dir, d.kind)?,
         };
-        Self::open_git_dir(d.git_dir, d.kind, work_tree)
+        Self::open_git_dir(d.git_dir, d.kind, work_tree, true)
     }
 
     /// Open a known `$GIT_DIR` (must look like a Git directory).
@@ -53,19 +75,20 @@ impl Repository {
             GitDirKind::Bare
         };
         let work_tree = infer_work_tree(&git_dir, kind)?;
-        Self::open_git_dir(git_dir, kind, work_tree)
+        Self::open_git_dir(git_dir, kind, work_tree, false)
     }
 
     fn open_git_dir(
         git_dir: PathBuf,
         kind: GitDirKind,
         work_tree: Option<PathBuf>,
+        already_discovered: bool,
     ) -> Result<Self, RepoError> {
-        if !git_dir.join("HEAD").is_file() {
+        if !already_discovered && !git_dir.join("HEAD").is_file() {
             return Err(RepoError::NotFound(git_dir.display().to_string()));
         }
         let common_dir = resolve_common_dir(&git_dir)?;
-        if !common_dir.join("objects").is_dir() {
+        if (!already_discovered || common_dir != git_dir) && !common_dir.join("objects").is_dir() {
             return Err(RepoError::NotFound(format!(
                 "objects missing under common dir {}",
                 common_dir.display()
@@ -77,13 +100,16 @@ impl Repository {
         } else {
             FilesystemRefStore::open_with_common(&git_dir, Some(&common_dir))?
         };
-        let object_format = read_object_format(&common_dir.join("config"));
+        let meta = read_repo_config_meta(&common_dir.join("config"));
         Ok(Self {
             git_dir,
             common_dir,
             work_tree,
             kind,
-            object_format,
+            object_format: meta.object_format,
+            repository_format_version: meta.format_version,
+            unknown_extensions: meta.unknown_extensions,
+            config_text: meta.config_text,
             store,
             refs,
             shallow: OnceLock::new(),
@@ -111,6 +137,34 @@ impl Repository {
     /// Repository object hash format (`extensions.objectFormat`, default sha1).
     pub fn object_format(&self) -> ObjectFormat {
         self.object_format
+    }
+
+    /// Parsed `core.repositoryformatversion` from `$GIT_COMMON_DIR/config` (default 0).
+    pub fn repository_format_version(&self) -> u32 {
+        self.repository_format_version
+    }
+
+    /// Unknown `[extensions]` keys observed in `$GIT_COMMON_DIR/config` (lowercase).
+    pub fn unknown_extensions(&self) -> &[String] {
+        &self.unknown_extensions
+    }
+
+    /// Validate format-v1 repository extensions (`CFG-004`) using the config metadata
+    /// parsed once during [`Self::open`] / [`Self::discover`], without re-opening
+    /// `$GIT_COMMON_DIR/config`.
+    pub fn validate_extensions(&self) -> Result<(), RepoError> {
+        if self.repository_format_version == 1 && !self.unknown_extensions.is_empty() {
+            return Err(RepoError::Io(format!(
+                "unknown repository extension(s): {} (CFG-004 — format v1 unknown extensions.* hard refuse; MUST NOT proceed)",
+                self.unknown_extensions.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    /// Cached raw contents of `$GIT_COMMON_DIR/config` read when opening the repository.
+    pub fn repo_config_text(&self) -> Option<&str> {
+        self.config_text.as_deref()
     }
 
     /// OID width matching [`Self::object_format`].
@@ -189,10 +243,19 @@ fn read_shallow_commits(path: &Path) -> HashSet<Oid> {
     set
 }
 
-fn read_object_format(config_path: &Path) -> ObjectFormat {
+fn read_repo_config_meta(config_path: &Path) -> RepoConfigMeta {
     let Ok(text) = fs::read_to_string(config_path) else {
-        return ObjectFormat::Sha1;
+        return RepoConfigMeta {
+            object_format: ObjectFormat::Sha1,
+            format_version: 0,
+            unknown_extensions: Vec::new(),
+            config_text: None,
+        };
     };
+    let mut object_format = ObjectFormat::Sha1;
+    let mut format_version: u32 = 0;
+    let mut unknown_extensions = Vec::new();
+    let mut in_core = false;
     let mut in_extensions = false;
     for raw in text.lines() {
         let line = raw.trim();
@@ -200,23 +263,41 @@ fn read_object_format(config_path: &Path) -> ObjectFormat {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            in_extensions = line[1..line.len() - 1]
-                .trim()
-                .eq_ignore_ascii_case("extensions");
+            let sect = line[1..line.len() - 1].trim();
+            in_core = sect.eq_ignore_ascii_case("core");
+            in_extensions = sect.eq_ignore_ascii_case("extensions");
             continue;
         }
-        if in_extensions {
-            if let Some((k, v)) = line.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("objectformat") {
-                    let val = v.trim().trim_matches('"').to_ascii_lowercase();
-                    if val == "sha256" {
-                        return ObjectFormat::Sha256;
+        if !in_core && !in_extensions {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim().trim_matches('"');
+            if in_core && key.eq_ignore_ascii_case("repositoryformatversion") {
+                if let Ok(ver) = val.parse::<u32>() {
+                    format_version = ver;
+                }
+            } else if in_extensions {
+                if key.eq_ignore_ascii_case("objectformat") {
+                    if val.eq_ignore_ascii_case("sha256") {
+                        object_format = ObjectFormat::Sha256;
                     }
+                } else if !KNOWN_EXTENSIONS
+                    .iter()
+                    .any(|known| key.eq_ignore_ascii_case(known))
+                {
+                    unknown_extensions.push(key.to_ascii_lowercase());
                 }
             }
         }
     }
-    ObjectFormat::Sha1
+    RepoConfigMeta {
+        object_format,
+        format_version,
+        unknown_extensions,
+        config_text: Some(text),
+    }
 }
 
 fn infer_work_tree(git_dir: &Path, kind: GitDirKind) -> Result<Option<PathBuf>, RepoError> {
@@ -359,5 +440,59 @@ mod tests {
             fs::canonicalize(repo.work_tree().unwrap()).unwrap(),
             fs::canonicalize(&linked).unwrap()
         );
+    }
+
+    #[test]
+    fn config_meta_detects_sha256_and_known_v1_extensions() {
+        let tmp = TempDir::new().unwrap();
+        let git_dir = seed_worktree(tmp.path());
+        let cfg = "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectFormat = sha256\n\tworktreeConfig = true\n";
+        fs::write(git_dir.join("config"), cfg).unwrap();
+
+        let repo = Repository::open(&git_dir).unwrap();
+        assert_eq!(repo.object_format(), ObjectFormat::Sha256);
+        assert_eq!(repo.oid_kind(), OidKind::Sha256);
+        assert_eq!(repo.repository_format_version(), 1);
+        assert!(repo.unknown_extensions().is_empty());
+        assert!(repo.validate_extensions().is_ok());
+        assert_eq!(repo.repo_config_text(), Some(cfg));
+    }
+
+    #[test]
+    fn config_meta_refuses_unknown_v1_extension_cfg004() {
+        let tmp = TempDir::new().unwrap();
+        let git_dir = seed_worktree(tmp.path());
+        fs::write(
+            git_dir.join("config"),
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tarksUnknownCx3 = true\n",
+        )
+        .unwrap();
+
+        let repo = Repository::open(&git_dir).unwrap();
+        assert_eq!(repo.repository_format_version(), 1);
+        assert_eq!(repo.unknown_extensions(), &["arksunknowncx3".to_string()]);
+        let err = repo.validate_extensions().unwrap_err().to_string();
+        assert!(err.contains("CFG-004"), "unexpected error: {err}");
+        assert!(err.contains("arksunknowncx3"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn config_meta_allows_extensions_under_format_v0_and_missing_config() {
+        let tmp = TempDir::new().unwrap();
+        let git_dir = seed_worktree(tmp.path());
+        let repo_missing = Repository::open(&git_dir).unwrap();
+        assert_eq!(repo_missing.object_format(), ObjectFormat::Sha1);
+        assert_eq!(repo_missing.repository_format_version(), 0);
+        assert!(repo_missing.repo_config_text().is_none());
+        assert!(repo_missing.validate_extensions().is_ok());
+
+        fs::write(
+            git_dir.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n[extensions]\n\tignoredUnderV0 = true\n",
+        )
+        .unwrap();
+        let repo_v0 = Repository::discover(tmp.path()).unwrap();
+        assert_eq!(repo_v0.repository_format_version(), 0);
+        assert!(repo_v0.validate_extensions().is_ok());
     }
 }

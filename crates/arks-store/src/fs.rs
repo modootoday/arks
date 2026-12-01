@@ -8,8 +8,10 @@ use crate::{ObjectStore, StoreError};
 use arks_hash::ObjectFormat;
 use arks_object::{ObjectError, RawObject, loose_rel_path, read_loose_hot, write_loose};
 use arks_oid::Oid;
-use arks_pack::{DecodedPack, PackIndex, PackIndexEntry, PackReader, ResolvedObject};
-use std::collections::HashMap;
+use arks_pack::{
+    DecodedPack, MultiPackIndex, PackIndex, PackIndexEntry, PackReader, ResolvedObject,
+};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,6 +70,15 @@ pub fn write_promisor_marker(pack_path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Validated multi-pack-index paired with its indexed pack readers plus any
+/// extra pack files on disk not yet covered by the MIDX (PACK-002/MAINT-006 safety).
+#[derive(Debug)]
+struct LoadedMidx {
+    index: MultiPackIndex,
+    readers: Vec<Arc<PackReader>>,
+    uncovered: Vec<Arc<PackReader>>,
+}
+
 /// Loose + pack object store rooted at a Git `objects/` directory.
 ///
 /// Pf4-2 / Pf5: `RwLock` + `Arc` pack cache so parallel checkout readers share
@@ -85,6 +96,10 @@ pub struct FilesystemGitStore {
     pack_objects: RwLock<HashMap<Oid, Arc<RawObject>>>,
     /// Lock-free fast check: true iff `pack_objects` may be non-empty.
     has_pack_objects: AtomicBool,
+    /// Optional validated multi-pack-index routing lookups in one binary search.
+    midx: RwLock<Option<Arc<LoadedMidx>>>,
+    /// Lock-free fast check: true iff `midx` holds `Some(_)`.
+    has_midx: AtomicBool,
     /// Random-access `.pack` + `.idx` v2 readers opened lazily on first packed lookup.
     pack_readers: RwLock<Vec<Arc<PackReader>>>,
     packs_loaded: RwLock<bool>,
@@ -107,15 +122,28 @@ const ALTERNATES_MAX_DEPTH: usize = 5;
 
 impl Clone for FilesystemGitStore {
     fn clone(&self) -> Self {
-        let pack_obj = self.pack_objects.read().expect("pack_objects").clone();
+        let pack_obj = self
+            .pack_objects
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let has_po = !pack_obj.is_empty();
-        let loaded = *self.packs_loaded.read().expect("packs_loaded");
+        let loaded = *self.packs_loaded.read().unwrap_or_else(|e| e.into_inner());
+        let midx = self.midx.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let has_midx = midx.is_some();
+        let pack_readers = self
+            .pack_readers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         Self {
             mark_next_promisor: false,
             objects_dir: self.objects_dir.clone(),
             pack_objects: RwLock::new(pack_obj),
             has_pack_objects: AtomicBool::new(has_po),
-            pack_readers: RwLock::new(self.pack_readers.read().expect("pack_readers").clone()),
+            midx: RwLock::new(midx),
+            has_midx: AtomicBool::new(has_midx),
+            pack_readers: RwLock::new(pack_readers),
             packs_loaded: RwLock::new(loaded),
             packs_loaded_fast: AtomicBool::new(loaded),
             loose_buckets: RwLock::new(HashMap::new()),
@@ -142,6 +170,8 @@ impl FilesystemGitStore {
             objects_dir: objects_dir.into(),
             pack_objects: RwLock::new(HashMap::new()),
             has_pack_objects: AtomicBool::new(false),
+            midx: RwLock::new(None),
+            has_midx: AtomicBool::new(false),
             pack_readers: RwLock::new(Vec::new()),
             packs_loaded: RwLock::new(false),
             packs_loaded_fast: AtomicBool::new(false),
@@ -427,10 +457,62 @@ impl FilesystemGitStore {
     /// lazy rediscovery (required on Windows before `repack -ad` unlinks old
     /// packfiles).
     pub fn release_pack_readers(&self) {
-        let mut flag = self.packs_loaded.write().expect("packs_loaded");
-        self.pack_readers.write().expect("pack_readers").clear();
+        let mut flag = self.packs_loaded.write().unwrap_or_else(|e| e.into_inner());
+        *self.midx.write().unwrap_or_else(|e| e.into_inner()) = None;
+        self.has_midx.store(false, Ordering::Release);
+        self.pack_readers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         *flag = false;
         self.packs_loaded_fast.store(false, Ordering::Release);
+    }
+
+    /// Look up `(reader, offset)` for `oid`, routing through `LoadedMidx` first
+    /// (single `O(log(N/256))` MIDX lookup + uncovered packs) and falling back
+    /// transparently to `pack_readers` when no valid MIDX is loaded.
+    fn find_in_packs(&self, oid: &Oid) -> Option<(Arc<PackReader>, u64)> {
+        if self.has_midx.load(Ordering::Acquire) {
+            let midx_guard = self.midx.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = midx_guard.as_ref() {
+                if let Some((pack_id, offset)) = m.index.lookup(oid) {
+                    if let Some(reader) = m.readers.get(pack_id as usize) {
+                        return Some((Arc::clone(reader), offset));
+                    }
+                }
+                for reader in &m.uncovered {
+                    if let Some(offset) = reader.index().find_offset(oid) {
+                        return Some((Arc::clone(reader), offset));
+                    }
+                }
+                return None;
+            }
+        }
+        let readers = self.pack_readers.read().unwrap_or_else(|e| e.into_inner());
+        readers
+            .iter()
+            .find_map(|r| r.index().find_offset(oid).map(|off| (Arc::clone(r), off)))
+    }
+
+    /// Check presence of `oid` in loaded packs (MIDX + uncovered, or `pack_readers`).
+    fn exists_in_packs(&self, oid: &Oid) -> bool {
+        if self.has_midx.load(Ordering::Acquire) {
+            let midx_guard = self.midx.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = midx_guard.as_ref() {
+                if m.index.lookup(oid).is_some() {
+                    return true;
+                }
+                return m
+                    .uncovered
+                    .iter()
+                    .any(|r| r.index().find_offset(oid).is_some());
+            }
+        }
+        self.pack_readers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|r| r.index().find_offset(oid).is_some())
     }
 
     /// Bulk pack-cache lookup under a single read lock (clone checkout hot path).
@@ -443,7 +525,7 @@ impl FilesystemGitStore {
         if !self.has_pack_objects.load(Ordering::Acquire) {
             return None;
         }
-        let pack = self.pack_objects.read().expect("pack_objects");
+        let pack = self.pack_objects.read().unwrap_or_else(|e| e.into_inner());
         if pack.is_empty() {
             return None;
         }
@@ -457,7 +539,7 @@ impl FilesystemGitStore {
     /// Shared object handle (cheap `Arc` clone). Prefer for parallel checkout.
     pub fn get_shared(&self, oid: &Oid) -> Result<Arc<RawObject>, StoreError> {
         if self.has_pack_objects.load(Ordering::Acquire) {
-            let pack = self.pack_objects.read().expect("pack_objects");
+            let pack = self.pack_objects.read().unwrap_or_else(|e| e.into_inner());
             if let Some(obj) = pack.get(oid) {
                 return Ok(Arc::clone(obj));
             }
@@ -467,19 +549,13 @@ impl FilesystemGitStore {
         }
         // Find matching (reader, offset) under read lock, then drop lock before
         // positional disk I/O and recursive REF_DELTA resolution.
-        let hit = {
-            let readers = self.pack_readers.read().expect("pack_readers");
-            readers
-                .iter()
-                .find_map(|r| r.index().find_offset(oid).map(|off| (Arc::clone(r), off)))
-        };
-        if let Some((reader, offset)) = hit {
+        if let Some((reader, offset)) = self.find_in_packs(oid) {
             return reader
                 .read_at_offset(offset, &|base| self.get_shared(base).ok())
                 .map_err(|e| StoreError::Io(e.to_string()));
         }
         if self.has_pack_objects.load(Ordering::Acquire) {
-            let pack = self.pack_objects.read().expect("pack_objects");
+            let pack = self.pack_objects.read().unwrap_or_else(|e| e.into_inner());
             if let Some(obj) = pack.get(oid) {
                 return Ok(Arc::clone(obj));
             }
@@ -507,7 +583,7 @@ impl FilesystemGitStore {
         f: impl FnOnce(arks_object::ObjectKind, &[u8]) -> R,
     ) -> Result<R, StoreError> {
         if self.has_pack_objects.load(Ordering::Acquire) {
-            let pack = self.pack_objects.read().expect("pack_objects");
+            let pack = self.pack_objects.read().unwrap_or_else(|e| e.into_inner());
             if let Some(obj) = pack.get(oid) {
                 return Ok(f(obj.kind, &obj.payload));
             }
@@ -515,19 +591,13 @@ impl FilesystemGitStore {
         if !self.packs_loaded_fast.load(Ordering::Acquire) {
             self.load_packs_if_needed()?;
         }
-        let hit = {
-            let readers = self.pack_readers.read().expect("pack_readers");
-            readers
-                .iter()
-                .find_map(|r| r.index().find_offset(oid).map(|off| (Arc::clone(r), off)))
-        };
-        if let Some((reader, offset)) = hit {
+        if let Some((reader, offset)) = self.find_in_packs(oid) {
             return reader
                 .visit_at_offset(offset, &|base| self.get_shared(base).ok(), f)
                 .map_err(|e| StoreError::Io(e.to_string()));
         }
         if self.has_pack_objects.load(Ordering::Acquire) {
-            let pack = self.pack_objects.read().expect("pack_objects");
+            let pack = self.pack_objects.read().unwrap_or_else(|e| e.into_inner());
             if let Some(obj) = pack.get(oid) {
                 return Ok(f(obj.kind, &obj.payload));
             }
@@ -542,15 +612,113 @@ impl FilesystemGitStore {
         let mut f_opt = Some(f);
         for alt in self.alternate_stores() {
             if let Ok(obj) = alt.get_shared(oid) {
-                let func = f_opt.take().expect("closure once");
-                return Ok(func(obj.kind, &obj.payload));
+                if let Some(func) = f_opt.take() {
+                    return Ok(func(obj.kind, &obj.payload));
+                }
+            }
+        }
+        Err(StoreError::NotFound(oid.to_hex()))
+    }
+
+    /// Walk `steps` first-parent commits starting from `start`, acquiring the
+    /// MIDX / pack-reader handles once instead of once per step.
+    ///
+    /// Returns `Ok(Some(oid))` after `steps` first-parent hops, `Ok(None)` if
+    /// a commit has no parent before `steps` completes, or `Err` if any visited
+    /// object is missing, corrupt, or not a commit.
+    pub fn walk_first_parent_n(&self, start: Oid, steps: usize) -> Result<Option<Oid>, StoreError> {
+        if steps == 0 {
+            return Ok(Some(start));
+        }
+        if !self.packs_loaded_fast.load(Ordering::Acquire) {
+            self.load_packs_if_needed()?;
+        }
+        let midx_snap = if self.has_midx.load(Ordering::Acquire) {
+            self.midx.read().unwrap_or_else(|e| e.into_inner()).clone()
+        } else {
+            None
+        };
+        let readers_snap: Vec<Arc<PackReader>> = if midx_snap.is_none() {
+            self.pack_readers
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            Vec::new()
+        };
+
+        let mut cur = start;
+        for _ in 0..steps {
+            let next = if self.has_pack_objects.load(Ordering::Acquire) {
+                let cached = {
+                    let pack = self.pack_objects.read().unwrap_or_else(|e| e.into_inner());
+                    pack.get(&cur).cloned()
+                };
+                if let Some(obj) = cached {
+                    parse_first_parent(&cur, obj.kind, &obj.payload)?
+                } else {
+                    self.first_parent_from_disk(&cur, midx_snap.as_deref(), &readers_snap)?
+                }
+            } else {
+                self.first_parent_from_disk(&cur, midx_snap.as_deref(), &readers_snap)?
+            };
+            match next {
+                Some(parent) => cur = parent,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(cur))
+    }
+
+    fn first_parent_from_disk(
+        &self,
+        oid: &Oid,
+        midx: Option<&LoadedMidx>,
+        readers: &[Arc<PackReader>],
+    ) -> Result<Option<Oid>, StoreError> {
+        let hit: Option<(&PackReader, u64)> = if let Some(m) = midx {
+            if let Some((pack_id, offset)) = m.index.lookup(oid) {
+                m.readers
+                    .get(pack_id as usize)
+                    .map(|r| (r.as_ref(), offset))
+            } else {
+                m.uncovered
+                    .iter()
+                    .find_map(|r| r.index().find_offset(oid).map(|off| (r.as_ref(), off)))
+            }
+        } else {
+            readers
+                .iter()
+                .find_map(|r| r.index().find_offset(oid).map(|off| (r.as_ref(), off)))
+        };
+        if let Some((reader, offset)) = hit {
+            return reader
+                .visit_at_offset(
+                    offset,
+                    &|base| self.get_shared(base).ok(),
+                    |kind, payload| parse_first_parent(oid, kind, payload),
+                )
+                .map_err(|e| StoreError::Io(e.to_string()))?;
+        }
+        match read_loose_hot(&self.objects_dir, oid) {
+            Ok(obj) => return parse_first_parent(oid, obj.kind, &obj.payload),
+            Err(e) => match map_read_error(oid, e) {
+                StoreError::NotFound(_) => {}
+                other => return Err(other),
+            },
+        }
+        for alt in self.alternate_stores() {
+            match alt.visit_object(oid, |kind, payload| parse_first_parent(oid, kind, payload)) {
+                Ok(res) => return res,
+                Err(StoreError::NotFound(_)) => continue,
+                Err(other) => return Err(other),
             }
         }
         Err(StoreError::NotFound(oid.to_hex()))
     }
 
     /// Collect up to `limit` distinct OIDs matching `prefix_hex` (len >= 2)
-    /// across packs (`.idx` binary search), cached loose buckets, and alternates.
+    /// across packs (MIDX or `.idx` binary search), cached loose buckets, and alternates.
     pub fn find_oid_prefix(&self, prefix_hex: &str, limit: usize) -> Vec<Oid> {
         let mut hits = Vec::new();
         self.find_oid_prefix_into(prefix_hex, limit, &mut hits);
@@ -566,8 +734,28 @@ impl FilesystemGitStore {
         };
 
         let _ = self.load_packs_if_needed();
-        {
-            let readers = self.pack_readers.read().expect("pack_readers");
+        let searched_midx = if self.has_midx.load(Ordering::Acquire) {
+            let midx_guard = self.midx.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = midx_guard.as_ref() {
+                m.index.find_prefix(prefix_hex, hits, limit);
+                if hits.len() >= limit {
+                    return;
+                }
+                for reader in &m.uncovered {
+                    reader.index().find_prefix(prefix_hex, hits, limit);
+                    if hits.len() >= limit {
+                        return;
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !searched_midx {
+            let readers = self.pack_readers.read().unwrap_or_else(|e| e.into_inner());
             for reader in readers.iter() {
                 reader.index().find_prefix(prefix_hex, hits, limit);
                 if hits.len() >= limit {
@@ -679,18 +867,21 @@ impl FilesystemGitStore {
         if self.packs_loaded_fast.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut loaded_flag = self.packs_loaded.write().expect("packs_loaded");
+        let mut loaded_flag = self.packs_loaded.write().unwrap_or_else(|e| e.into_inner());
         if *loaded_flag {
             self.packs_loaded_fast.store(true, Ordering::Release);
             return Ok(());
         }
         let pack_dir = self.objects_dir.join("pack");
         if !pack_dir.is_dir() {
+            *self.midx.write().unwrap_or_else(|e| e.into_inner()) = None;
+            self.has_midx.store(false, Ordering::Release);
             *loaded_flag = true;
             self.packs_loaded_fast.store(true, Ordering::Release);
             return Ok(());
         }
         let mut readers: Vec<Arc<PackReader>> = Vec::new();
+        let mut readers_by_idx: HashMap<String, Arc<PackReader>> = HashMap::new();
         let mut orphan_objects: HashMap<Oid, Arc<RawObject>> = HashMap::new();
         for entry in fs::read_dir(&pack_dir).map_err(|e| StoreError::Io(e.to_string()))? {
             let entry = entry.map_err(|e| StoreError::Io(e.to_string()))?;
@@ -705,7 +896,11 @@ impl FilesystemGitStore {
                 if let Ok(reader) = PackReader::open(&pack_path, &idx_path, ObjectFormat::Sha1)
                     .or_else(|_| PackReader::open(&pack_path, &idx_path, ObjectFormat::Sha256))
                 {
-                    readers.push(Arc::new(reader));
+                    let reader = Arc::new(reader);
+                    if let Some(idx_name) = idx_path.file_name().and_then(|n| n.to_str()) {
+                        readers_by_idx.insert(idx_name.to_owned(), Arc::clone(&reader));
+                    }
+                    readers.push(reader);
                     continue;
                 }
             }
@@ -722,11 +917,15 @@ impl FilesystemGitStore {
         }
         // Largest pack first so the main pack hits on iteration 0.
         readers.sort_by_key(|r| std::cmp::Reverse(r.index().len()));
-        *self.pack_readers.write().expect("pack_readers") = readers;
+        let loaded_midx = try_build_loaded_midx(&pack_dir, &readers_by_idx);
+        let has_midx = loaded_midx.is_some();
+        *self.midx.write().unwrap_or_else(|e| e.into_inner()) = loaded_midx;
+        self.has_midx.store(has_midx, Ordering::Release);
+        *self.pack_readers.write().unwrap_or_else(|e| e.into_inner()) = readers;
         if !orphan_objects.is_empty() {
             self.pack_objects
                 .write()
-                .expect("pack_objects")
+                .unwrap_or_else(|e| e.into_inner())
                 .extend(orphan_objects);
             self.has_pack_objects.store(true, Ordering::Release);
         }
@@ -734,6 +933,71 @@ impl FilesystemGitStore {
         self.packs_loaded_fast.store(true, Ordering::Release);
         Ok(())
     }
+}
+
+/// Open and validate `objects/pack/multi-pack-index`, failing closed to `None`
+/// whenever the MIDX is absent, corrupt, empty, or references a missing or
+/// format-mismatched packfile. Extra packs not listed in `midx.pack_names()`
+/// are kept in `LoadedMidx::uncovered` for PACK-002/MAINT-006 race safety.
+fn try_build_loaded_midx(
+    pack_dir: &Path,
+    readers_by_idx: &HashMap<String, Arc<PackReader>>,
+) -> Option<Arc<LoadedMidx>> {
+    let midx_path = pack_dir.join("multi-pack-index");
+    if !midx_path.is_file() || readers_by_idx.is_empty() {
+        return None;
+    }
+    let index = MultiPackIndex::open(&midx_path, ObjectFormat::Sha1)
+        .or_else(|_| MultiPackIndex::open(&midx_path, ObjectFormat::Sha256))
+        .ok()?;
+    let pack_names = index.pack_names();
+    if pack_names.is_empty() {
+        return None;
+    }
+    let mut midx_readers = Vec::with_capacity(pack_names.len());
+    let mut covered: HashSet<&str> = HashSet::with_capacity(pack_names.len());
+    for name in pack_names {
+        let reader = readers_by_idx.get(name)?;
+        if reader.format() != index.format() {
+            return None;
+        }
+        covered.insert(name.as_str());
+        midx_readers.push(Arc::clone(reader));
+    }
+    let mut uncovered: Vec<Arc<PackReader>> = readers_by_idx
+        .iter()
+        .filter(|(name, _)| !covered.contains(name.as_str()))
+        .map(|(_, reader)| Arc::clone(reader))
+        .collect();
+    uncovered.sort_by_key(|r| std::cmp::Reverse(r.index().len()));
+    Some(Arc::new(LoadedMidx {
+        index,
+        readers: midx_readers,
+        uncovered,
+    }))
+}
+
+fn parse_first_parent(
+    oid: &Oid,
+    kind: arks_object::ObjectKind,
+    payload: &[u8],
+) -> Result<Option<Oid>, StoreError> {
+    if kind != arks_object::ObjectKind::Commit {
+        return Err(StoreError::Io(format!("{}: not a commit", oid.to_hex())));
+    }
+    for line in payload.split(|&b| b == b'\n') {
+        if line.is_empty() || line.starts_with(b"author ") {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(b"parent ") {
+            let s = std::str::from_utf8(rest)
+                .map_err(|_| StoreError::Io("invalid commit parent utf-8".into()))?;
+            let parent = Oid::from_hex(s)
+                .map_err(|e| StoreError::Io(format!("invalid commit parent oid: {e}")))?;
+            return Ok(Some(parent));
+        }
+    }
+    Ok(None)
 }
 
 struct HexPrefix {
@@ -839,16 +1103,21 @@ impl ObjectStore for FilesystemGitStore {
         if let Some(mask) = self
             .loose_dir_mask
             .write()
-            .expect("loose_dir_mask")
+            .unwrap_or_else(|e| e.into_inner())
             .as_mut()
         {
             mask[oid.as_bytes()[0] as usize] = true;
         }
-        if !self.loose_buckets.read().expect("loose_buckets").is_empty() {
+        if !self
+            .loose_buckets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
             let key = oid_bucket_key(&oid);
             self.loose_buckets
                 .write()
-                .expect("loose_buckets")
+                .unwrap_or_else(|e| e.into_inner())
                 .remove(&key);
         }
         Ok(oid)
@@ -863,7 +1132,7 @@ impl ObjectStore for FilesystemGitStore {
             && self
                 .pack_objects
                 .read()
-                .expect("pack_objects")
+                .unwrap_or_else(|e| e.into_inner())
                 .contains_key(oid)
         {
             return Ok(true);
@@ -871,20 +1140,14 @@ impl ObjectStore for FilesystemGitStore {
         if !self.packs_loaded_fast.load(Ordering::Acquire) {
             self.load_packs_if_needed()?;
         }
-        if self
-            .pack_readers
-            .read()
-            .expect("pack_readers")
-            .iter()
-            .any(|r| r.index().find_offset(oid).is_some())
-        {
+        if self.exists_in_packs(oid) {
             return Ok(true);
         }
         if self.has_pack_objects.load(Ordering::Acquire)
             && self
                 .pack_objects
                 .read()
-                .expect("pack_objects")
+                .unwrap_or_else(|e| e.into_inner())
                 .contains_key(oid)
         {
             return Ok(true);
@@ -1041,5 +1304,275 @@ mod tests {
         assert!(reopened.pack_readers.read().unwrap().is_empty());
         assert_eq!(reopened.get(&packed_oid).unwrap(), packed_blob);
         assert_eq!(reopened.pack_readers.read().unwrap().len(), 1);
+    }
+
+    fn write_pack_pair(
+        pack_dir: &Path,
+        format: ObjectFormat,
+        objects: &[RawObject],
+    ) -> (String, PackIndex) {
+        fs::create_dir_all(pack_dir).unwrap();
+        let encoded = EncodedPack::from_undeltified(format, objects).unwrap();
+        let idx = PackIndex::decode(&encoded.idx, format).unwrap();
+        let hex = checksum_hex(&idx.pack_checksum);
+        fs::write(pack_dir.join(format!("pack-{hex}.pack")), &encoded.pack).unwrap();
+        fs::write(pack_dir.join(format!("pack-{hex}.idx")), &encoded.idx).unwrap();
+        (format!("pack-{hex}.idx"), idx)
+    }
+
+    fn write_midx_file(pack_dir: &Path, format: ObjectFormat, packs: &[(String, PackIndex)]) {
+        let mut pnam = Vec::new();
+        for (name, _) in packs {
+            pnam.extend_from_slice(name.as_bytes());
+            pnam.push(0);
+        }
+        while pnam.len() % 4 != 0 {
+            pnam.push(0);
+        }
+
+        let mut records: Vec<(Oid, u32, u64)> = Vec::new();
+        let mut seen = HashSet::new();
+        for (pi, (_, idx)) in packs.iter().enumerate() {
+            for e in &idx.entries {
+                if seen.insert(e.oid) {
+                    records.push((e.oid, pi as u32, e.offset));
+                }
+            }
+        }
+        records.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+
+        let mut counts = [0u32; 256];
+        for (oid, _, _) in &records {
+            counts[usize::from(oid.as_bytes()[0])] += 1;
+        }
+        let mut oidf = Vec::with_capacity(1024);
+        let mut acc = 0u32;
+        for c in counts {
+            acc += c;
+            oidf.extend_from_slice(&acc.to_be_bytes());
+        }
+
+        let mut oidl = Vec::new();
+        let mut ooff = Vec::new();
+        for (oid, pi, off) in &records {
+            oidl.extend_from_slice(oid.as_bytes());
+            ooff.extend_from_slice(&pi.to_be_bytes());
+            ooff.extend_from_slice(&(*off as u32).to_be_bytes());
+        }
+
+        let chunks: [([u8; 4], Vec<u8>); 4] = [
+            (*b"PNAM", pnam),
+            (*b"OIDF", oidf),
+            (*b"OIDL", oidl),
+            (*b"OOFF", ooff),
+        ];
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"MIDX");
+        out.push(1);
+        out.push(match format {
+            ObjectFormat::Sha1 => 1,
+            ObjectFormat::Sha256 => 2,
+        });
+        out.push(chunks.len() as u8);
+        out.push(0);
+        out.extend_from_slice(&(packs.len() as u32).to_be_bytes());
+
+        let mut off = (12 + (chunks.len() + 1) * 12) as u64;
+        for (id, body) in &chunks {
+            out.extend_from_slice(id);
+            out.extend_from_slice(&off.to_be_bytes());
+            off += body.len() as u64;
+        }
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&off.to_be_bytes());
+        for (_, body) in &chunks {
+            out.extend_from_slice(body);
+        }
+        arks_pack::trailer(&mut out, format);
+        fs::write(pack_dir.join("multi-pack-index"), &out).unwrap();
+    }
+
+    fn make_commit(tree: &Oid, parent: Option<&Oid>, msg: &str) -> RawObject {
+        let mut body = format!("tree {}\n", tree.to_hex());
+        if let Some(p) = parent {
+            body.push_str(&format!("parent {}\n", p.to_hex()));
+        }
+        body.push_str(
+            "author Test <test@example.invalid> 1700000000 +0000\n\
+             committer Test <test@example.invalid> 1700000000 +0000\n\n",
+        );
+        body.push_str(msg);
+        body.push('\n');
+        RawObject::new(ObjectKind::Commit, body.into_bytes())
+    }
+
+    #[test]
+    fn midx_lookup_resolves_objects_across_multiple_packs() {
+        let (_dir, store) = store_in_temp();
+        let pack_dir = store.objects_dir().join("pack");
+        let b1 = RawObject::new(ObjectKind::Blob, b"midx-pack-one-blob");
+        let b2 = RawObject::new(ObjectKind::Blob, b"midx-pack-two-blob");
+        let o1 = b1.oid(ObjectFormat::Sha1).unwrap();
+        let o2 = b2.oid(ObjectFormat::Sha1).unwrap();
+
+        let p1 = write_pack_pair(&pack_dir, ObjectFormat::Sha1, std::slice::from_ref(&b1));
+        let p2 = write_pack_pair(&pack_dir, ObjectFormat::Sha1, std::slice::from_ref(&b2));
+        write_midx_file(&pack_dir, ObjectFormat::Sha1, &[p1, p2]);
+
+        let reopened = FilesystemGitStore::open(store.objects_dir());
+        assert!(reopened.exists(&o1).unwrap());
+        assert!(reopened.exists(&o2).unwrap());
+        assert!(reopened.midx.read().unwrap().is_some());
+        assert_eq!(reopened.get(&o1).unwrap(), b1);
+        assert_eq!(reopened.get(&o2).unwrap(), b2);
+        let visited = reopened
+            .visit_object(&o2, |k, payload| (k, payload.to_vec()))
+            .unwrap();
+        assert_eq!(visited, (ObjectKind::Blob, b"midx-pack-two-blob".to_vec()));
+        assert_eq!(reopened.find_oid_prefix(&o1.to_hex()[..8], 4), vec![o1]);
+        assert_eq!(reopened.find_oid_prefix(&o2.to_hex()[..8], 4), vec![o2]);
+
+        // Clone preserves loaded MIDX; release_pack_readers clears it cleanly.
+        let cloned = reopened.clone();
+        assert!(cloned.midx.read().unwrap().is_some());
+        assert_eq!(cloned.get(&o1).unwrap(), b1);
+        reopened.release_pack_readers();
+        assert!(reopened.midx.read().unwrap().is_none());
+        assert_eq!(reopened.get(&o2).unwrap(), b2);
+        assert!(reopened.midx.read().unwrap().is_some());
+    }
+
+    #[test]
+    fn corrupt_midx_fails_closed_and_falls_back_to_idx_v2() {
+        let (_dir, store) = store_in_temp();
+        let pack_dir = store.objects_dir().join("pack");
+        let b1 = RawObject::new(ObjectKind::Blob, b"corrupt-midx-fallback-1");
+        let b2 = RawObject::new(ObjectKind::Blob, b"corrupt-midx-fallback-2");
+        let o1 = b1.oid(ObjectFormat::Sha1).unwrap();
+        let o2 = b2.oid(ObjectFormat::Sha1).unwrap();
+
+        let p1 = write_pack_pair(&pack_dir, ObjectFormat::Sha1, std::slice::from_ref(&b1));
+        let p2 = write_pack_pair(&pack_dir, ObjectFormat::Sha1, std::slice::from_ref(&b2));
+        write_midx_file(&pack_dir, ObjectFormat::Sha1, &[p1, p2]);
+
+        // Corrupt the MIDX trailer checksum.
+        let midx_path = pack_dir.join("multi-pack-index");
+        let mut raw = fs::read(&midx_path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xff;
+        fs::write(&midx_path, &raw).unwrap();
+
+        let reopened = FilesystemGitStore::open(store.objects_dir());
+        assert_eq!(reopened.get(&o1).unwrap(), b1);
+        assert_eq!(reopened.get(&o2).unwrap(), b2);
+        assert!(reopened.exists(&o1).unwrap());
+        assert_eq!(reopened.find_oid_prefix(&o2.to_hex()[..8], 4), vec![o2]);
+        assert!(reopened.midx.read().unwrap().is_none());
+        assert_eq!(reopened.pack_readers.read().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn midx_finds_newly_added_uncovered_pack_for_race_safety() {
+        let (_dir, store) = store_in_temp();
+        let pack_dir = store.objects_dir().join("pack");
+        let covered_blob = RawObject::new(ObjectKind::Blob, b"covered-by-midx");
+        let uncovered_blob = RawObject::new(ObjectKind::Blob, b"added-after-midx");
+        let covered_oid = covered_blob.oid(ObjectFormat::Sha1).unwrap();
+        let uncovered_oid = uncovered_blob.oid(ObjectFormat::Sha1).unwrap();
+
+        let p1 = write_pack_pair(
+            &pack_dir,
+            ObjectFormat::Sha1,
+            std::slice::from_ref(&covered_blob),
+        );
+        // Write MIDX covering only p1, then drop a second pack on disk.
+        write_midx_file(&pack_dir, ObjectFormat::Sha1, &[p1]);
+        let _p2 = write_pack_pair(
+            &pack_dir,
+            ObjectFormat::Sha1,
+            std::slice::from_ref(&uncovered_blob),
+        );
+
+        let reopened = FilesystemGitStore::open(store.objects_dir());
+        assert_eq!(reopened.get(&covered_oid).unwrap(), covered_blob);
+        let midx_ref = reopened.midx.read().unwrap();
+        let loaded = midx_ref.as_ref().expect("valid midx loaded");
+        assert_eq!(loaded.readers.len(), 1);
+        assert_eq!(loaded.uncovered.len(), 1);
+        drop(midx_ref);
+
+        assert!(reopened.exists(&uncovered_oid).unwrap());
+        assert_eq!(reopened.get(&uncovered_oid).unwrap(), uncovered_blob);
+        assert_eq!(
+            reopened.find_oid_prefix(&uncovered_oid.to_hex()[..8], 4),
+            vec![uncovered_oid]
+        );
+    }
+
+    #[test]
+    fn walk_first_parent_n_matches_step_by_step_across_midx_packs_and_loose() {
+        let (_dir, mut store) = store_in_temp();
+        let pack_dir = store.objects_dir().join("pack");
+        let empty_tree = RawObject::new(ObjectKind::Tree, Vec::new());
+        let tree_oid = empty_tree.oid(ObjectFormat::Sha1).unwrap();
+
+        // Build a 12-commit linear chain: c0..c3 in pack1, c4..c7 in pack2 (MIDX),
+        // c8..c9 in uncovered pack3, c10..c11 as loose objects.
+        let mut commits: Vec<(Oid, RawObject)> = Vec::new();
+        let mut prev: Option<Oid> = None;
+        for i in 0..12 {
+            let obj = make_commit(&tree_oid, prev.as_ref(), &format!("commit {i}"));
+            let oid = obj.oid(ObjectFormat::Sha1).unwrap();
+            commits.push((oid, obj));
+            prev = Some(oid);
+        }
+
+        let pack1_objs: Vec<RawObject> = std::iter::once(empty_tree.clone())
+            .chain(commits[0..4].iter().map(|(_, o)| o.clone()))
+            .collect();
+        let pack2_objs: Vec<RawObject> = commits[4..8].iter().map(|(_, o)| o.clone()).collect();
+        let pack3_objs: Vec<RawObject> = commits[8..10].iter().map(|(_, o)| o.clone()).collect();
+
+        let p1 = write_pack_pair(&pack_dir, ObjectFormat::Sha1, &pack1_objs);
+        let p2 = write_pack_pair(&pack_dir, ObjectFormat::Sha1, &pack2_objs);
+        write_midx_file(&pack_dir, ObjectFormat::Sha1, &[p1, p2]);
+        let _p3 = write_pack_pair(&pack_dir, ObjectFormat::Sha1, &pack3_objs);
+        for (_, obj) in &commits[10..12] {
+            store.put(ObjectFormat::Sha1, obj).unwrap();
+        }
+
+        let reopened = FilesystemGitStore::open(store.objects_dir());
+        let tip = commits[11].0;
+
+        // Verify every step count 0..=11 matches step-by-step walk and 12 returns Ok(None).
+        for step in 0..commits.len() {
+            let expected = commits[commits.len() - 1 - step].0;
+            assert_eq!(
+                reopened.walk_first_parent_n(tip, step).unwrap(),
+                Some(expected),
+                "step={step}"
+            );
+            // Compare against manual single-step walk.
+            let mut cur = tip;
+            for _ in 0..step {
+                cur = reopened.walk_first_parent_n(cur, 1).unwrap().unwrap();
+            }
+            assert_eq!(cur, expected, "step-by-step mismatch at step={step}");
+        }
+        assert_eq!(
+            reopened.walk_first_parent_n(tip, commits.len()).unwrap(),
+            None
+        );
+
+        // Non-commit returns Err.
+        assert!(reopened.walk_first_parent_n(tree_oid, 1).is_err());
+
+        // Missing OID returns Err(NotFound).
+        let missing = Oid::from_hex("1111111111111111111111111111111111111111").unwrap();
+        assert!(matches!(
+            reopened.walk_first_parent_n(missing, 1),
+            Err(StoreError::NotFound(_))
+        ));
     }
 }
