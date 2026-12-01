@@ -202,7 +202,7 @@ pub fn cmd_serve(args: &[String]) -> CliResult<()> {
         return cmd_serve_restore(&args[1..]);
     }
     if args.first().map(String::as_str) == Some("openapi") {
-        print!("{}", arks_server::web::api::openapi_json_pretty(false));
+        print!("{}", arks_server::web::api::openapi_json_pretty(true));
         return Ok(());
     }
 

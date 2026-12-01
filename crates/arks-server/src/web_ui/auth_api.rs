@@ -2343,7 +2343,7 @@ fn handle_unified_api_get(
         return Some(HttpResponse {
             status: 200,
             content_type: "application/json; charset=utf-8".into(),
-            body: crate::web::api::openapi_json_pretty(false).into_bytes(),
+            body: crate::web::api::openapi_json_pretty(true).into_bytes(),
             www_authenticate: None,
             extra_headers: vec![
                 ("X-Content-Type-Options".into(), "nosniff".into()),
@@ -2972,6 +2972,7 @@ mod tests {
             &req_ctx,
             crate::web::core::ctx::MountPrefix::root(),
             shared,
+            None,
         );
 
         for route in crate::web::api::API_ROUTES {
@@ -3009,7 +3010,7 @@ mod tests {
         assert_eq!(oas_resp.status, 200);
         assert_eq!(
             String::from_utf8(oas_resp.body).unwrap(),
-            crate::web::api::openapi_json_pretty(false)
+            crate::web::api::openapi_json_pretty(true)
         );
 
         // Unknown /api/v1/* and /repos/* return RFC 9457 application/problem+json 404 (never HTML).

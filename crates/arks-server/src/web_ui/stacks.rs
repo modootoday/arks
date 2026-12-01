@@ -123,7 +123,7 @@ pub fn handle_kinetic_api(
     }
     let pusher = pusher_from_http(&vis_store, req);
 
-    match (method, sub) {
+    let resp = match (method, sub) {
         ("POST", "push-onto") => {
             let mut parsed: PushOntoRequest = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
@@ -241,7 +241,80 @@ pub fn handle_kinetic_api(
             repo, &req.query,
         )),
         ("POST", "stack") => Some(super::kinetic_api::api_headless_post_stack(repo, ctx, req)),
-        _ => None,
+        _ => Some(crate::web::api::problem::problem_response_with_options(
+            404,
+            "not-found",
+            "Not Found",
+            "unknown /api/v1/kinetic endpoint",
+            req.path.as_str(),
+            Vec::new(),
+            Some(false),
+            Vec::new(),
+        )),
+    };
+    resp.map(|r| normalize_kinetic_error(r, req.path.as_str()))
+}
+
+/// Normalize Kinetic `>=400` JSON errors to RFC 9457 `application/problem+json` while preserving
+/// the v2 transition fields `ok: false` and `error` for existing Kinetic clients (K-d).
+fn normalize_kinetic_error(resp: HttpResponse, instance: &str) -> HttpResponse {
+    if resp.status < 400 || resp.content_type == crate::web::api::problem::PROBLEM_JSON_CONTENT_TYPE
+    {
+        return resp;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&resp.body) else {
+        return resp;
+    };
+    let detail = val
+        .get("error")
+        .or_else(|| val.get("detail"))
+        .or_else(|| val.get("message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("request failed")
+        .to_string();
+    let slug = match resp.status {
+        400 => "bad-request",
+        401 => "unauthorized",
+        403 => "forbidden",
+        404 => "not-found",
+        409 => "conflict",
+        422 => "unprocessable-entity",
+        503 => "service-unavailable",
+        _ => "error",
+    };
+    let title = match resp.status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        422 => "Unprocessable Entity",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "type".into(),
+        serde_json::json!(format!("https://arks.build/problems/{slug}")),
+    );
+    obj.insert("title".into(), serde_json::json!(title));
+    obj.insert("status".into(), serde_json::json!(resp.status));
+    obj.insert("detail".into(), serde_json::json!(detail));
+    obj.insert("instance".into(), serde_json::json!(instance));
+    obj.insert("message".into(), serde_json::json!(detail));
+    obj.insert("error".into(), serde_json::json!(detail));
+    obj.insert("ok".into(), serde_json::json!(false));
+    if let Some(orig) = val.as_object() {
+        for (k, v) in orig {
+            obj.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    HttpResponse {
+        status: resp.status,
+        content_type: crate::web::api::problem::PROBLEM_JSON_CONTENT_TYPE.into(),
+        body: serde_json::to_vec_pretty(&serde_json::Value::Object(obj)).unwrap_or(resp.body),
+        www_authenticate: resp.www_authenticate,
+        extra_headers: resp.extra_headers,
     }
 }
 
