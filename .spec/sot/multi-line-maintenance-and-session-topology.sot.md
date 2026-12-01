@@ -23,6 +23,7 @@ rel:
     - .github/workflows/port-policy.yml
     - .github/workflows/_reusable-auto-port.yml
     - .github/workflows/auto-port.yml
+    - .github/workflows/close-port-conflicts.yml
     - .github/workflows/branch-parity-audit.yml
     - .github/workflows/upstream-radar.yml
     - .github/workflows/daily-sec-patrol.yml
@@ -155,6 +156,14 @@ labels (or on manual `workflow_dispatch` with `pr_number` + `target_branches`),
 5. **On merge conflict:** aborts the cherry-pick cleanly and opens (or updates) a GitHub issue
    labeled `port-conflict` + `needs-human` listing the source PR, target branch, failing commit
    SHA, and exact conflicting file paths so `S-sec` picks it up at Step 0 Sweep.
+6. **Non-default-branch conflict auto-close (`.github/workflows/close-port-conflicts.yml`):**
+   GitHub only auto-closes `Fixes #N` when a PR merges into the default branch (`main`). To keep
+   `port-conflict` trackers accurate across `v1.0` and `v2.0`, `main` hosts a lightweight
+   `pull_request_target: [closed]` hook (zero untrusted code checkout; runs only when
+   `merged == true` into an active line) invoking `scripts/port-control.py close-resolved-conflicts`.
+   It closes ONLY open `port-conflict`-labeled issues matched either by `Fixes`/`Closes`/`Resolves #N`
+   in the merged PR body or by matching `Ports #<src>` against the issue's
+   `<!-- arks:port-conflict:pr-<src>:to-<base_branch> -->` marker.
 
 ## 4. Centralized Multi-Branch Security Radar, Dependabot & Parity Audit
 

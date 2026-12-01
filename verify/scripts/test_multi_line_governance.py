@@ -218,6 +218,56 @@ class TestPortControl(unittest.TestCase):
             self.assertIn("RUSTSEC-2026-0620", text)
             self.assertIn("| `v1.0` | **0** |", text)
 
+    def test_find_resolved_port_conflict_issues_matches_fixes_and_markers(self) -> None:
+        open_conflicts = [
+            {
+                "number": 391,
+                "labels": [{"name": "port-conflict"}, {"name": "needs-human"}],
+                "body": "<!-- arks:port-conflict:pr-389:to-v2.0 -->\nConflict on v2.0",
+            },
+            {
+                "number": 390,
+                "labels": [{"name": "port-conflict"}],
+                "body": "<!-- arks:port-conflict:pr-389:to-main -->\nConflict on main",
+            },
+            {
+                "number": 340,
+                "labels": [{"name": "port-conflict"}],
+                "body": "<!-- arks:port-conflict:pr-339:to-v2.0 -->\nConflict on v2.0",
+            },
+            {
+                "number": 500,
+                "labels": [{"name": "bug"}],
+                "body": "Regular non-conflict issue",
+            },
+        ]
+        # 1) Direct Fixes #391 on v2.0 closes #391 only (never non-conflict #500 or main #390)
+        m1 = port_control.find_resolved_port_conflict_issues(
+            base_branch="v2.0",
+            pr_title="fix(lease): [v2.0] port #389",
+            pr_body="Fixes #391\nFixes #500\nPorts #389",
+            open_conflict_issues=open_conflicts,
+        )
+        self.assertEqual([num for num, _ in m1], [391])
+
+        # 2) Ports #339 on v2.0 matches marker even without Fixes #340
+        m2 = port_control.find_resolved_port_conflict_issues(
+            base_branch="v2.0",
+            pr_title="fix(server): H0 hotfixes (v2.0)",
+            pr_body="Ports #339 cleanly.",
+            open_conflict_issues=open_conflicts,
+        )
+        self.assertEqual([num for num, _ in m2], [340])
+
+        # 3) Ports #339 on v1.0 does NOT close v2.0's conflict marker #340
+        m3 = port_control.find_resolved_port_conflict_issues(
+            base_branch="v1.0",
+            pr_title="fix(server): H0 hotfixes",
+            pr_body="Ports #339",
+            open_conflict_issues=open_conflicts,
+        )
+        self.assertEqual(m3, [])
+
 
 class TestBranchParityAudit(unittest.TestCase):
     def test_parse_cargo_lock_crates(self) -> None:
