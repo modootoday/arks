@@ -11,7 +11,7 @@
 //! (merge, rebase, cherry-pick) are not printed.
 
 use crate::cmd::shared::{
-    collapse_untracked_dirs_sorted, collect_untracked_sorted, commit_tree_fast, head_blob_map,
+    collapse_untracked_dirs_sorted, collect_untracked_sorted, commit_tree_fast, file_mode,
     index_contains_path,
 };
 use crate::error::CliResult;
@@ -91,6 +91,7 @@ fn check_worktree_entry(
     e: &arks_index::IndexEntry,
     format: arks_store::ObjectFormat,
     index_mtime: Option<(u32, u32)>,
+    check_filemode: bool,
 ) -> CliResult<Option<(String, char)>> {
     let meta = if cwd_is_work {
         fs::symlink_metadata(Path::new(&e.path))
@@ -109,6 +110,9 @@ fn check_worktree_entry(
     }
     let is_link = ft.is_symlink();
     if is_link != (e.mode == 0o120000) {
+        return Ok(Some((e.path.clone(), 'M')));
+    }
+    if check_filemode && !is_link && e.mode != 0o160000 && file_mode(&meta) != e.mode {
         return Ok(Some((e.path.clone(), 'M')));
     }
     // Skip re-hash when index stat cache matches and entry is not racily clean.
@@ -140,6 +144,10 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
     let cwd_opt = crate::util::cwd().ok();
     let cwd_is_work = cwd_opt.as_deref() == Some(work.as_path());
     let index = read_index(repo)?;
+    let check_filemode = cfg!(unix)
+        && arks_config::ConfigSet::load(Some(repo.common_dir()))
+            .get_bool("core.filemode")
+            .unwrap_or(true);
     let (branch, head_abbrev) = match repo.head_target()? {
         RefTarget::Symbolic(s) => (
             Some(s.strip_prefix("refs/heads/").unwrap_or(&s).to_string()),
@@ -215,13 +223,16 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
     };
 
     if !head_matches_cache_tree {
-        let head_paths = head_blob_map(repo)?;
+        let head_paths = match head_oid {
+            Some(h) => crate::cmd::switch_tree::commit_files(repo, &h)?,
+            None => std::collections::HashMap::new(),
+        };
         for e in index.entries.iter().filter(|e| e.stage() == 0) {
             match head_paths.get(&e.path) {
                 None => {
                     staged.insert(e.path.clone(), 'A');
                 }
-                Some(oid) if *oid != e.oid => {
+                Some(hf) if hf.oid != e.oid || hf.mode != e.mode => {
                     staged.insert(e.path.clone(), 'M');
                 }
                 Some(_) => {}
@@ -258,9 +269,14 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
                 let h_right = s.spawn(move || -> CliResult<(UnstagedList, Vec<String>)> {
                     let mut local = Vec::new();
                     for &e in right {
-                        if let Some(hit) =
-                            check_worktree_entry(work_ref, cwd_is_work, e, format, index_mtime)?
-                        {
+                        if let Some(hit) = check_worktree_entry(
+                            work_ref,
+                            cwd_is_work,
+                            e,
+                            format,
+                            index_mtime,
+                            check_filemode,
+                        )? {
                             local.push(hit);
                         }
                     }
@@ -271,7 +287,14 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
                 let mut local_left = Vec::new();
                 let mut left_err = None;
                 for &e in left {
-                    match check_worktree_entry(work_ref, cwd_is_work, e, format, index_mtime) {
+                    match check_worktree_entry(
+                        work_ref,
+                        cwd_is_work,
+                        e,
+                        format,
+                        index_mtime,
+                        check_filemode,
+                    ) {
                         Ok(Some(hit)) => local_left.push(hit),
                         Ok(None) => {}
                         Err(err) => {
@@ -310,9 +333,14 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
                     handles.push(s.spawn(move || -> CliResult<Vec<(String, char)>> {
                         let mut local = Vec::new();
                         for &e in chunk {
-                            if let Some(hit) =
-                                check_worktree_entry(work_ref, cwd_is_work, e, format, index_mtime)?
-                            {
+                            if let Some(hit) = check_worktree_entry(
+                                work_ref,
+                                cwd_is_work,
+                                e,
+                                format,
+                                index_mtime,
+                                check_filemode,
+                            )? {
                                 local.push(hit);
                             }
                         }
@@ -347,9 +375,14 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
         untracked = untracked_res?;
     } else {
         for &e in &stage0 {
-            if let Some((p, code)) =
-                check_worktree_entry(&work, cwd_is_work, e, format, index_mtime)?
-            {
+            if let Some((p, code)) = check_worktree_entry(
+                &work,
+                cwd_is_work,
+                e,
+                format,
+                index_mtime,
+                check_filemode,
+            )? {
                 unstaged.insert(p, code);
             }
         }
