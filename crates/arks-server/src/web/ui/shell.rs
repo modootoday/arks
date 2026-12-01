@@ -9,7 +9,8 @@ use crate::http::HttpResponse;
 use crate::web::core::ctx::UiCtx;
 use crate::web::core::html::{Attr, HtmlBuf, Render, TrustedHtml};
 use crate::web::core::route::AppRoute;
-use crate::web::ui::components::{Badge, BadgeTone, Form, TextInput};
+use crate::web::ui::components::{Badge, BadgeTone, Form};
+use crate::web::ui::icons::{Icon, IconSize, icon_sized};
 
 /// Strict CSP header enforced on every Web UI HTML response (zero inline style/script).
 pub const STRICT_WEB_UI_CSP: &str = crate::web::core::headers::WEB_UI_CSP;
@@ -76,13 +77,14 @@ impl<'a> RepoHeaderView<'a> {
     }
 }
 
-/// Additional navigation tab (used by `v2.0` extensions such as `Graph` and `Stacks`).
+/// Additional navigation tab (used by `v2.0` extensions such as `Kinetic`).
 #[derive(Debug, Clone, Copy)]
 pub struct NavTab<'a> {
     pub label: &'a str,
     pub href: &'a str,
     pub active: bool,
     pub counter: Option<usize>,
+    pub icon: Option<Icon>,
 }
 
 /// Top-level layout chrome variant rendered by [`respond_page`].
@@ -249,10 +251,14 @@ fn render_head<C: UiCtx + ?Sized, M: Render>(ctx: &C, page: &Page<'_, M>, out: &
 }
 
 fn render_body<C: UiCtx + ?Sized, M: Render>(ctx: &C, page: &Page<'_, M>, out: &mut HtmlBuf) {
-    out.el(
-        "body",
-        &[Attr::Hx("boost", "true")],
-        |b: &mut HtmlBuf| match &page.shell {
+    out.el("body", &[Attr::Hx("boost", "true")], |b: &mut HtmlBuf| {
+        // WCAG 2.4.1 bypass block skip link.
+        b.el(
+            "a",
+            &[Attr::Class("skip-link"), Attr::Href("#main-content")],
+            "Skip to main content",
+        );
+        match &page.shell {
             ShellKind::Repo {
                 header,
                 tab,
@@ -279,8 +285,20 @@ fn render_body<C: UiCtx + ?Sized, M: Render>(ctx: &C, page: &Page<'_, M>, out: &
                     |m: &mut HtmlBuf| page.main.render_to(m),
                 );
             }
-        },
-    );
+        }
+        // WCAG 4.1.3 status live region for client-side toasts and copy feedback.
+        b.el(
+            "div",
+            &[
+                Attr::Id("arks-toast"),
+                Attr::Class("toast-region"),
+                Attr::Role("status"),
+                Attr::Aria("live", "polite"),
+                Attr::Aria("atomic", "true"),
+            ],
+            (),
+        );
+    });
 }
 
 fn render_auth_controls<C: UiCtx + ?Sized>(ctx: &C, out: &mut HtmlBuf) {
@@ -292,7 +310,10 @@ fn render_auth_controls<C: UiCtx + ?Sized>(ctx: &C, out: &mut HtmlBuf) {
             f.el(
                 "button",
                 &[Attr::Class("btn"), Attr::Type("submit")],
-                "Sign out",
+                |btn: &mut HtmlBuf| {
+                    icon_sized(Icon::LogOut, IconSize::Sm).render_to(btn);
+                    btn.text("Sign out");
+                },
             );
         })
         .render_to(out);
@@ -301,7 +322,10 @@ fn render_auth_controls<C: UiCtx + ?Sized>(ctx: &C, out: &mut HtmlBuf) {
         out.el(
             "a",
             &[Attr::Class("btn"), Attr::Href(&login_href)],
-            "Sign in",
+            |a: &mut HtmlBuf| {
+                icon_sized(Icon::User, IconSize::Sm).render_to(a);
+                a.text("Sign in");
+            },
         );
     }
 }
@@ -326,18 +350,24 @@ fn render_repo_header<C: UiCtx + ?Sized>(
             |inner: &mut HtmlBuf| {
                 inner.el("div", &[Attr::Class("repo-head")], |rh: &mut HtmlBuf| {
                     rh.el("div", &[Attr::Class("repo-title")], |rt: &mut HtmlBuf| {
-                        rt.void_el(
-                            "img",
+                        rt.el(
+                            "a",
                             &[
-                                Attr::Src("/favicon.svg"),
-                                Attr::Width("26"),
-                                Attr::Height("26"),
-                                Attr::Alt("arks"),
+                                Attr::Class("brand-mark"),
+                                Attr::Href("/"),
+                                Attr::Aria("label", "arks home"),
                             ],
+                            |bm: &mut HtmlBuf| {
+                                icon_sized(Icon::Arks, IconSize::Brand).render_to(bm);
+                                bm.el("span", &[], "arks");
+                            },
+                        );
+                        rt.el(
+                            "span",
+                            &[Attr::Class("brand-sep"), Attr::Aria("hidden", "true")],
+                            "/",
                         );
                         rt.el("a", &[Attr::Href(&home_href)], header.name);
-                        Badge::new("arks serve", BadgeTone::Neutral).render_to(rt);
-                        Badge::new("HTMX v2", BadgeTone::Green).render_to(rt);
                     });
                     rh.el("div", &[Attr::Class("head-actions")], |ha: &mut HtmlBuf| {
                         ha.el(
@@ -346,22 +376,44 @@ fn render_repo_header<C: UiCtx + ?Sized>(
                                 Attr::Type("button"),
                                 Attr::Class("btn"),
                                 Attr::Data("action", "open-cmd"),
+                                Attr::Aria("label", "Open command palette"),
                             ],
-                            "Search / ⌘K",
+                            |btn: &mut HtmlBuf| {
+                                icon_sized(Icon::Search, IconSize::Sm).render_to(btn);
+                                btn.text("Search");
+                            },
                         );
                         ha.el(
                             "a",
-                            &[Attr::Class("btn"), Attr::Href(&notif_href)],
-                            "Notifications",
+                            &[
+                                Attr::Class("btn"),
+                                Attr::Href(&notif_href),
+                                Attr::Aria("label", "Notifications"),
+                            ],
+                            |a: &mut HtmlBuf| {
+                                icon_sized(Icon::Bell, IconSize::Sm).render_to(a);
+                                a.text("Notifications");
+                            },
                         );
                         ha.el(
                             "a",
                             &[Attr::Class("btn"), Attr::Href(&rel_href)],
-                            "Releases",
+                            |a: &mut HtmlBuf| {
+                                icon_sized(Icon::Tag, IconSize::Sm).render_to(a);
+                                a.text("Releases");
+                            },
                         );
                         render_auth_controls(ctx, ha);
                         ha.el("details", &[Attr::Class("popover")], |pop: &mut HtmlBuf| {
-                            pop.el("summary", &[Attr::Class("btn btn-primary")], "<> Code ▾");
+                            pop.el(
+                                "summary",
+                                &[Attr::Class("btn btn-primary")],
+                                |s: &mut HtmlBuf| {
+                                    icon_sized(Icon::Code, IconSize::Sm).render_to(s);
+                                    s.text("Code");
+                                    icon_sized(Icon::ChevronDown, IconSize::Xs).render_to(s);
+                                },
+                            );
                             pop.el(
                                 "div",
                                 &[Attr::Class("popover-panel right")],
@@ -421,7 +473,11 @@ fn render_repo_header<C: UiCtx + ?Sized>(
                                                                 "clone-cmd-text",
                                                             ),
                                                         ],
-                                                        "Copy",
+                                                        |btn: &mut HtmlBuf| {
+                                                            icon_sized(Icon::Copy, IconSize::Sm)
+                                                                .render_to(btn);
+                                                            btn.text("Copy");
+                                                        },
                                                     );
                                                 },
                                             );
@@ -436,16 +492,27 @@ fn render_repo_header<C: UiCtx + ?Sized>(
                                 Attr::Type("button"),
                                 Attr::Class("btn"),
                                 Attr::Data("action", "toggle-theme"),
+                                Attr::Aria("label", "Toggle color theme"),
                             ],
-                            "Theme",
+                            |btn: &mut HtmlBuf| {
+                                icon_sized(Icon::Sun, IconSize::Sm).render_to(btn);
+                                btn.text("Theme");
+                            },
                         );
                     });
                 });
 
-                let tabs: [(RepoTab, &str, String, Option<usize>); 9] = [
-                    (RepoTab::Code, "Code", ctx.url(AppRoute::Home), None),
+                let tabs: [(RepoTab, Icon, &str, String, Option<usize>); 9] = [
+                    (
+                        RepoTab::Code,
+                        Icon::Code,
+                        "Code",
+                        ctx.url(AppRoute::Home),
+                        None,
+                    ),
                     (
                         RepoTab::Issues,
+                        Icon::CircleDot,
                         "Issues",
                         ctx.url(AppRoute::Issues {
                             state: None,
@@ -455,81 +522,101 @@ fn render_repo_header<C: UiCtx + ?Sized>(
                     ),
                     (
                         RepoTab::Pulls,
+                        Icon::GitPullRequest,
                         "Pull Requests",
                         ctx.url(AppRoute::Pulls),
                         Some(header.open_pr_count),
                     ),
                     (
                         RepoTab::Actions,
+                        Icon::CirclePlay,
                         "Actions",
                         ctx.url(AppRoute::Actions),
                         None,
                     ),
                     (
                         RepoTab::Projects,
+                        Icon::SquareKanban,
                         "Projects",
                         ctx.url(AppRoute::Projects),
                         None,
                     ),
                     (
                         RepoTab::Wiki,
+                        Icon::BookOpen,
                         "Wiki",
                         ctx.url(AppRoute::Wiki { slug: None }),
                         None,
                     ),
                     (
                         RepoTab::Security,
+                        Icon::Shield,
                         "Security",
                         ctx.url(AppRoute::Security),
                         None,
                     ),
                     (
                         RepoTab::Insights,
+                        Icon::ChartColumn,
                         "Insights",
                         ctx.url(AppRoute::Insights),
                         None,
                     ),
                     (
                         RepoTab::Settings,
+                        Icon::Settings,
                         "Settings",
                         ctx.url(AppRoute::Settings { section: None }),
                         None,
                     ),
                 ];
-                inner.el("nav", &[Attr::Class("tabs")], |nav: &mut HtmlBuf| {
-                    for (tab_id, label, href, count) in &tabs {
-                        let cls = if *tab_id == active_tab {
-                            "tab active"
-                        } else {
-                            "tab"
-                        };
-                        nav.el(
-                            "a",
-                            &[Attr::Class(cls), Attr::Href(href)],
-                            |a: &mut HtmlBuf| {
+                inner.el(
+                    "nav",
+                    &[
+                        Attr::Class("tabs"),
+                        Attr::Aria("label", "Repository navigation"),
+                    ],
+                    |nav: &mut HtmlBuf| {
+                        for (tab_id, tab_icon, label, href, count) in &tabs {
+                            let is_active = *tab_id == active_tab;
+                            let cls = if is_active { "tab active" } else { "tab" };
+                            let mut attrs: Vec<Attr<'_>> = vec![Attr::Class(cls), Attr::Href(href)];
+                            if is_active {
+                                attrs.push(Attr::Aria("current", "page"));
+                            }
+                            nav.el("a", &attrs, |a: &mut HtmlBuf| {
+                                icon_sized(*tab_icon, IconSize::Md).render_to(a);
                                 a.text(label);
                                 if let Some(n) = count {
                                     a.text(" ");
                                     a.el("span", &[Attr::Class("counter")], *n);
                                 }
-                            },
-                        );
-                    }
-                    for ext in extra_tabs {
-                        let cls = if ext.active { "tab active" } else { "tab" };
-                        nav.el(
-                            "a",
-                            &[Attr::Class(cls), Attr::Href(ext.href)],
-                            |a: &mut HtmlBuf| {
+                            });
+                        }
+                        for ext in extra_tabs {
+                            let cls = if ext.active {
+                                "tab tab-kinetic active"
+                            } else {
+                                "tab tab-kinetic"
+                            };
+                            let mut attrs: Vec<Attr<'_>> =
+                                vec![Attr::Class(cls), Attr::Href(ext.href)];
+                            if ext.active {
+                                attrs.push(Attr::Aria("current", "page"));
+                            }
+                            nav.el("a", &attrs, |a: &mut HtmlBuf| {
+                                if let Some(ic) = ext.icon {
+                                    icon_sized(ic, IconSize::Md).render_to(a);
+                                }
                                 a.text(ext.label);
                                 if let Some(n) = ext.counter {
                                     a.text(" ");
                                     a.el("span", &[Attr::Class("counter")], n);
                                 }
-                            },
-                        );
-                    }
-                });
+                            });
+                        }
+                    },
+                );
             },
         );
     });
@@ -544,18 +631,14 @@ fn render_root_header<C: UiCtx + ?Sized>(ctx: &C, repo_count: Option<usize>, out
             &[Attr::Class("mr-header-inner")],
             |inner: &mut HtmlBuf| {
                 inner.el("div", &[Attr::Class("mr-brand")], |brand: &mut HtmlBuf| {
-                    brand.void_el(
-                        "img",
-                        &[
-                            Attr::Src("/favicon.svg"),
-                            Attr::Width("24"),
-                            Attr::Height("24"),
-                            Attr::Alt("arks"),
-                        ],
+                    brand.el(
+                        "a",
+                        &[Attr::Class("brand-mark"), Attr::Href("/")],
+                        |a: &mut HtmlBuf| {
+                            icon_sized(Icon::Arks, IconSize::Brand).render_to(a);
+                            a.el("strong", &[], "arks");
+                        },
                     );
-                    brand.el("a", &[Attr::Href("/")], |a: &mut HtmlBuf| {
-                        a.el("strong", &[], "arks Multi-Repo Forge");
-                    });
                     if let Some(count) = repo_count {
                         let label = format!("{count} repos");
                         Badge::new(&label, BadgeTone::Green).render_to(brand);
@@ -572,11 +655,28 @@ fn render_root_header<C: UiCtx + ?Sized>(ctx: &C, repo_count: Option<usize>, out
                     );
                 });
                 Form::get(&search_href, "mr-search-form", |f: &mut HtmlBuf| {
-                    TextInput::search("q", "", "Search across repos...").render_to(f);
+                    f.el(
+                        "label",
+                        &[Attr::For("mr-search-q"), Attr::Class("sr-only")],
+                        "Search across repositories",
+                    );
+                    f.void_el(
+                        "input",
+                        &[
+                            Attr::Id("mr-search-q"),
+                            Attr::Type("search"),
+                            Attr::Name("q"),
+                            Attr::Class("input"),
+                            Attr::Placeholder("Search across repos..."),
+                        ],
+                    );
                     f.el(
                         "button",
                         &[Attr::Class("btn"), Attr::Type("submit")],
-                        "Search",
+                        |btn: &mut HtmlBuf| {
+                            icon_sized(Icon::Search, IconSize::Sm).render_to(btn);
+                            btn.text("Search");
+                        },
                     );
                 })
                 .render_to(inner);
@@ -598,8 +698,12 @@ fn render_root_header<C: UiCtx + ?Sized>(ctx: &C, repo_count: Option<usize>, out
                                 Attr::Type("button"),
                                 Attr::Class("btn"),
                                 Attr::Data("action", "toggle-theme"),
+                                Attr::Aria("label", "Toggle color theme"),
                             ],
-                            "Theme",
+                            |btn: &mut HtmlBuf| {
+                                icon_sized(Icon::Sun, IconSize::Sm).render_to(btn);
+                                btn.text("Theme");
+                            },
                         );
                     },
                 );
@@ -696,28 +800,56 @@ fn render_cmd_modal<C: UiCtx + ?Sized>(ctx: &C, header: &RepoHeaderView<'_>, out
     ];
 
     out.el(
-        "div",
-        &[Attr::Id("cmd-modal"), Attr::Class("cmd-backdrop")],
-        |bg: &mut HtmlBuf| {
-            bg.el("div", &[Attr::Class("cmd-dialog")], |dlg: &mut HtmlBuf| {
-                dlg.el(
-                    "div",
-                    &[Attr::Class("popover-head u-flex u-between u-items-center")],
-                    |hd: &mut HtmlBuf| {
-                        hd.el("span", &[], "Quick Jump (⌘K)");
-                        hd.el(
-                            "button",
-                            &[
-                                Attr::Type("button"),
-                                Attr::Class("btn"),
-                                Attr::Data("action", "close-cmd"),
-                            ],
-                            "ESC",
-                        );
-                    },
-                );
+        "dialog",
+        &[
+            Attr::Id("cmd-modal"),
+            Attr::Class("cmd-dialog-native"),
+            Attr::Aria("labelledby", "cmd-modal-title"),
+        ],
+        |dlg: &mut HtmlBuf| {
+            dlg.el(
+                "div",
+                &[Attr::Class("popover-head u-flex u-between u-items-center")],
+                |hd: &mut HtmlBuf| {
+                    hd.el("span", &[Attr::Id("cmd-modal-title")], "Quick Jump");
+                    hd.el(
+                        "button",
+                        &[
+                            Attr::Type("button"),
+                            Attr::Class("btn"),
+                            Attr::Data("action", "close-cmd"),
+                            Attr::Aria("label", "Close command palette"),
+                        ],
+                        |btn: &mut HtmlBuf| {
+                            icon_sized(Icon::X, IconSize::Sm).render_to(btn);
+                            btn.text("Close");
+                        },
+                    );
+                },
+            );
+            dlg.el(
+                "div",
+                &[Attr::Class("cmd-search-box")],
+                |sb: &mut HtmlBuf| {
+                    sb.el(
+                        "label",
+                        &[Attr::For("cmd-input"), Attr::Class("sr-only")],
+                        "Filter commands",
+                    );
+                    sb.void_el(
+                        "input",
+                        &[
+                            Attr::Id("cmd-input"),
+                            Attr::Type("search"),
+                            Attr::Class("input"),
+                            Attr::Placeholder("Filter commands..."),
+                        ],
+                    );
+                },
+            );
+            dlg.el("div", &[Attr::Class("cmd-list")], |list: &mut HtmlBuf| {
                 for (label, href, hint) in &items {
-                    dlg.el(
+                    list.el(
                         "a",
                         &[Attr::Class("cmd-item"), Attr::Href(href)],
                         |item: &mut HtmlBuf| {
@@ -813,5 +945,135 @@ mod tests {
         assert!(!html.contains("<!doctype html>"));
         assert!(html.contains("id=\"main-content\""));
         assert!(html.contains("Partial body"));
+    }
+
+    /// Static HTML accessibility lint helper (WP-A11Y-7):
+    /// checks skip link, active `aria-current="page"`, no duplicate `id="..."`,
+    /// `<dialog>` accessible name, and no unlabeled non-hidden `<input>`.
+    fn assert_static_a11y_baseline(html: &str, expect_nav: bool) {
+        assert!(
+            html.contains("class=\"skip-link\"") && html.contains("href=\"#main-content\""),
+            "missing WCAG 2.4.1 skip link to #main-content"
+        );
+        assert!(
+            html.contains("id=\"main-content\""),
+            "missing #main-content landmark target"
+        );
+        assert!(
+            html.contains("aria-live=\"polite\""),
+            "missing WCAG 4.1.3 aria-live toast region"
+        );
+        if expect_nav {
+            assert!(
+                html.contains("aria-current=\"page\""),
+                "missing aria-current=\"page\" on active navigation tab"
+            );
+        }
+        // Check duplicate id="..." attributes.
+        let mut ids = std::collections::HashSet::new();
+        let mut cursor = html;
+        while let Some(pos) = cursor.find(" id=\"") {
+            let rest = &cursor[pos + 5..];
+            if let Some(end) = rest.find('"') {
+                let id = &rest[..end];
+                assert!(ids.insert(id.to_string()), "duplicate HTML id=\"{id}\"");
+                cursor = &rest[end + 1..];
+            } else {
+                break;
+            }
+        }
+        // Every <dialog ...> must carry aria-label or aria-labelledby.
+        let mut dcur = html;
+        while let Some(pos) = dcur.find("<dialog") {
+            let rest = &dcur[pos..];
+            if let Some(end) = rest.find('>') {
+                let tag = &rest[..=end];
+                assert!(
+                    tag.contains("aria-label=") || tag.contains("aria-labelledby="),
+                    "unlabelled <dialog>: {tag}"
+                );
+                dcur = &rest[end + 1..];
+            } else {
+                break;
+            }
+        }
+        // Every non-hidden <input ...> must have aria-label or a matching <label for="id">.
+        let mut icur = html;
+        while let Some(pos) = icur.find("<input") {
+            let rest = &icur[pos..];
+            if let Some(end) = rest.find('>') {
+                let tag = &rest[..=end];
+                if !tag.contains("type=\"hidden\"") && !tag.contains("aria-label=") {
+                    let has_for = tag
+                        .find("id=\"")
+                        .and_then(|ip| {
+                            let r = &tag[ip + 4..];
+                            r.find('"').map(|e| &r[..e])
+                        })
+                        .is_some_and(|id| html.contains(&format!("for=\"{id}\"")));
+                    assert!(has_for, "unlabelled <input>: {tag}");
+                }
+                icur = &rest[end + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn repo_and_multirepo_shells_pass_static_a11y_and_no_glyph_guards() {
+        let req = HttpRequest::new("GET", "/issues", "", Vec::new());
+        let ctx = RequestCtx::new(&req, MountPrefix::root());
+        let repo_resp = respond_page(
+            &ctx,
+            Page {
+                status: 200,
+                title: "Issues — alpha",
+                description: "Demo",
+                shell: ShellKind::Repo {
+                    header: sample_header(),
+                    tab: RepoTab::Issues,
+                    extra_tabs: &[],
+                },
+                main: "Main body",
+                extra_css: &[],
+                extra_js: &[],
+            },
+        );
+        let repo_html = String::from_utf8(repo_resp.body).unwrap();
+        assert_static_a11y_baseline(&repo_html, true);
+        assert!(repo_html.contains("#i-arks"));
+        assert!(repo_html.contains("#i-circle-dot"));
+        assert!(!repo_html.contains("HTMX v2"));
+        assert!(!repo_html.contains("arks serve"));
+        for &glyph in crate::web::ui::icons::FORBIDDEN_GLYPH_ICONS {
+            assert!(
+                !repo_html.contains(glyph),
+                "forbidden glyph icon '{glyph}' found in Repo shell HTML"
+            );
+        }
+
+        let mr_resp = respond_page(
+            &ctx,
+            Page {
+                status: 200,
+                title: "arks",
+                description: "Multi-repo",
+                shell: ShellKind::MultiRepoRoot {
+                    repo_count: Some(3),
+                },
+                main: "Repos",
+                extra_css: &[],
+                extra_js: &[],
+            },
+        );
+        let mr_html = String::from_utf8(mr_resp.body).unwrap();
+        assert_static_a11y_baseline(&mr_html, false);
+        for &glyph in crate::web::ui::icons::FORBIDDEN_GLYPH_ICONS {
+            assert!(
+                !mr_html.contains(glyph),
+                "forbidden glyph icon '{glyph}' found in MultiRepo shell HTML"
+            );
+        }
     }
 }
