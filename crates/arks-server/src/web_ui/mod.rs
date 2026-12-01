@@ -372,7 +372,10 @@ fn handle_web_ui_inner(
     allow_local_actions: bool,
     mount: MountPrefix,
 ) -> Option<HttpResponse> {
-    if !matches!(req.method.as_str(), "GET" | "POST" | "PATCH" | "DELETE") {
+    if !matches!(
+        req.method.as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "POST" | "PATCH" | "DELETE"
+    ) {
         return None;
     }
     let path = req.path.as_str();
@@ -398,12 +401,34 @@ fn handle_web_ui_inner(
     let query = req.query.as_str();
 
     // Unified JSON REST API (`/api/v1/*`) sharing the single atomic ForgeStore.
-    if let Some(api_resp) = auth_api::handle_unified_api(&repo, &ctx, req) {
+    if req.method == "HEAD" {
+        let mut get_req = req.clone();
+        get_req.method = "GET".into();
+        if let Some(api_resp) = auth_api::handle_unified_api(&repo, &ctx, &get_req) {
+            return Some(api_resp);
+        }
+    } else if let Some(api_resp) = auth_api::handle_unified_api(&repo, &ctx, req) {
         return Some(api_resp);
     }
 
     let store_check = ctx.forge_store(repo.common_dir());
     let router = repo_router();
+    if req.method == "OPTIONS" {
+        let allowed = router.allowed_methods(path);
+        if !allowed.is_empty() {
+            return Some(HttpResponse {
+                status: 204,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: Vec::new(),
+                www_authenticate: None,
+                extra_headers: vec![(
+                    "Allow".into(),
+                    crate::web::core::router::format_allow_header(&allowed),
+                )],
+            });
+        }
+        return Some(not_found_response(&ctx));
+    }
     match router.match_request(&req.method, path) {
         RouteMatch::Matched { route, params } => {
             if let Err(denied) =
@@ -1092,12 +1117,10 @@ fn method_not_allowed_response(ctx: &RepoContext, allow: &[Method]) -> HttpRespo
         "<div class=\"card\"><div class=\"card-body\">Method not allowed for this route.</div></div>",
     );
     if !allow.is_empty() {
-        let header = allow
-            .iter()
-            .map(|m| m.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        resp.extra_headers.push(("Allow".into(), header));
+        resp.extra_headers.push((
+            "Allow".into(),
+            crate::web::core::router::format_allow_header(allow),
+        ));
     }
     resp
 }

@@ -19,4 +19,4 @@ pub use headers::{
 };
 pub use html::{Attr, HtmlBuf, Render, SanitizedHtml, TrustedHtml, url_encode_component};
 pub use route::{AccessPolicy, AppRoute};
-pub use router::{Method, RouteDef, RouteMatch, Router};
+pub use router::{Method, RouteDef, RouteMatch, Router, format_allow_header};
