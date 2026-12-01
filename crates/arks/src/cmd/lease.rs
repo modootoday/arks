@@ -49,7 +49,8 @@ pub fn cmd_lease(args: &[String]) -> CliResult<()> {
 
 fn open_store() -> CliResult<DurableLeaseStore> {
     let repo = open_repo()?;
-    DurableLeaseStore::open(repo.git_dir()).map_err(lease_err)
+    // Linked worktrees share one repository coordination domain via common_dir (WT-001/AGENT-007).
+    DurableLeaseStore::open(repo.common_dir()).map_err(lease_err)
 }
 
 fn lease_err(e: LeaseError) -> CliError {
@@ -92,7 +93,7 @@ fn positionals(args: &[String]) -> Vec<&str> {
             i += 2;
             continue;
         }
-        if a.starts_with("--holder=") || a.starts_with("--ttl-secs=") {
+        if a.starts_with("--holder=") || a.starts_with("--ttl-secs=") || a == "--json" {
             i += 1;
             continue;
         }
@@ -117,16 +118,21 @@ fn print_record(rec: &LeaseRecord) {
 
 fn lease_grant(args: &[String]) -> CliResult<()> {
     for a in args {
-        if a.starts_with('-') && !a.starts_with("--holder") && !a.starts_with("--ttl-secs") {
+        if a.starts_with('-')
+            && !a.starts_with("--holder")
+            && !a.starts_with("--ttl-secs")
+            && a != "--json"
+        {
             return Err(CliError::NotImplemented(format!("unsupported option: {a}")));
         }
     }
+    let json = take_flag(args, "--json");
     let pos = positionals(args);
     let resource = pos.first().copied().ok_or_else(|| {
-        CliError::Usage("lease grant <resource_id> --holder <name> [--ttl-secs N]".into())
+        CliError::Usage("lease grant <resource_id> --holder <name> [--ttl-secs N] [--json]".into())
     })?;
     let holder = take_opt(args, "--holder").ok_or_else(|| {
-        CliError::Usage("lease grant <resource_id> --holder <name> [--ttl-secs N]".into())
+        CliError::Usage("lease grant <resource_id> --holder <name> [--ttl-secs N] [--json]".into())
     })?;
     let ttl_secs: u64 = take_opt(args, "--ttl-secs")
         .map(|s| {
@@ -142,32 +148,60 @@ fn lease_grant(args: &[String]) -> CliResult<()> {
         .grant(resource, holder, Duration::from_secs(ttl_secs))
         .map_err(lease_err)?;
     store.save().map_err(lease_err)?;
-    println!("granted");
-    print_record(&rec);
-    println!("note: lease ≠ skip Git locks — still acquire ref/index *.lock on Git-compat writes");
+    if json {
+        let val = serde_json::json!({
+            "status": "granted",
+            "resource_id": rec.resource_id,
+            "holder": rec.holder,
+            "expires_at_ms": rec.expires_at_ms
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&val).map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!("granted");
+        print_record(&rec);
+        println!(
+            "note: lease ≠ skip Git locks — still acquire ref/index *.lock on Git-compat writes"
+        );
+    }
     Ok(())
 }
 
 fn lease_release(args: &[String]) -> CliResult<()> {
     for a in args {
-        if a.starts_with('-') && !a.starts_with("--holder") {
+        if a.starts_with('-') && !a.starts_with("--holder") && a != "--json" {
             return Err(CliError::NotImplemented(format!("unsupported option: {a}")));
         }
     }
+    let json = take_flag(args, "--json");
     let pos = positionals(args);
-    let resource = pos
-        .first()
-        .copied()
-        .ok_or_else(|| CliError::Usage("lease release <resource_id> --holder <name>".into()))?;
-    let holder = take_opt(args, "--holder")
-        .ok_or_else(|| CliError::Usage("lease release <resource_id> --holder <name>".into()))?;
+    let resource = pos.first().copied().ok_or_else(|| {
+        CliError::Usage("lease release <resource_id> --holder <name> [--json]".into())
+    })?;
+    let holder = take_opt(args, "--holder").ok_or_else(|| {
+        CliError::Usage("lease release <resource_id> --holder <name> [--json]".into())
+    })?;
     let mut store = open_store()?;
     store
         .manager_mut()
         .release(resource, holder)
         .map_err(lease_err)?;
     store.save().map_err(lease_err)?;
-    println!("released {resource} (holder={holder})");
+    if json {
+        let val = serde_json::json!({
+            "status": "released",
+            "resource_id": resource,
+            "holder": holder
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&val).map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!("released {resource} (holder={holder})");
+    }
     Ok(())
 }
 
