@@ -882,15 +882,35 @@ fn sync_repo_ssh_keys_to_global(root: &Path, git_dir: &Path) {
     if gstore.corrupt {
         return;
     }
-    for ru in &rstore.users {
-        if let Some(gu) = gstore.users.iter_mut().find(|u| u.username == ru.username) {
-            gu.ssh_keys = ru.ssh_keys.clone();
-        } else {
-            gstore.users.push(ru.clone());
-        }
-    }
+    merge_repo_users_into_global(&mut gstore.users, &rstore.users);
     super::auth_api::sync_authorized_keys(&global_dir, &gstore);
     let _ = gstore.commit();
+}
+
+/// Merge per-repository users into the global auth store after an SSH key mutation.
+///
+/// Known users only receive their SSH keys. Users unknown to the global store are imported
+/// with the `reader` role and no 2FA material once the global store has any user, so a
+/// per-repository role can never escalate into a server-wide role. In zero-user bootstrap
+/// mode the original role is kept because the server is open to the local operator anyway.
+pub(crate) fn merge_repo_users_into_global(
+    global: &mut Vec<super::store::UserAccount>,
+    repo_users: &[super::store::UserAccount],
+) {
+    let bootstrap = global.is_empty();
+    for ru in repo_users {
+        if let Some(gu) = global.iter_mut().find(|u| u.username == ru.username) {
+            gu.ssh_keys = ru.ssh_keys.clone();
+        } else {
+            let mut imported = ru.clone();
+            if !bootstrap {
+                imported.role = "reader".into();
+                imported.totp_secret_b32 = None;
+                imported.recovery_codes = Vec::new();
+            }
+            global.push(imported);
+        }
+    }
 }
 
 pub(crate) fn sync_global_auth_into_repo(root: &Path, git_dir: &Path) {
@@ -1557,5 +1577,46 @@ mod tests {
         assert_eq!(root_resp.status, 200);
         let html = String::from_utf8(root_resp.body).unwrap();
         assert!(html.contains("<meta name=\"arks-mount\" content=\"\">"));
+    }
+}
+
+#[cfg(test)]
+mod global_merge_tests {
+    use super::merge_repo_users_into_global;
+    use crate::web_ui::store::UserAccount;
+
+    fn user(name: &str, role: &str) -> UserAccount {
+        UserAccount {
+            username: name.into(),
+            password_hash: String::new(),
+            role: role.into(),
+            ssh_keys: Vec::new(),
+            created_at: 0,
+            totp_secret_b32: None,
+            recovery_codes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn repo_local_admin_is_not_escalated_into_global_store() {
+        let mut global = vec![user("root", "admin")];
+        merge_repo_users_into_global(&mut global, &[user("mallory", "admin")]);
+        let m = global.iter().find(|u| u.username == "mallory").unwrap();
+        assert_eq!(m.role, "reader");
+    }
+
+    #[test]
+    fn known_global_user_keeps_global_role() {
+        let mut global = vec![user("root", "admin"), user("bob", "reader")];
+        merge_repo_users_into_global(&mut global, &[user("bob", "admin")]);
+        let b = global.iter().find(|u| u.username == "bob").unwrap();
+        assert_eq!(b.role, "reader");
+    }
+
+    #[test]
+    fn bootstrap_global_store_keeps_operator_role() {
+        let mut global = Vec::new();
+        merge_repo_users_into_global(&mut global, &[user("op", "admin")]);
+        assert_eq!(global[0].role, "admin");
     }
 }
