@@ -8,20 +8,26 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Top-level `.arks-app.toml` configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ArksAppConfig {
     pub lease_guard: LeaseGuardConfig,
     pub policy_gate: PolicyGateConfig,
+    pub ux: UxConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LeaseGuardConfig {
     pub enabled: bool,
     pub hot_files: Vec<String>,
     pub fail_on_hot_file_collision: bool,
+    /// Maximum concurrent open PRs allowed per target base branch (`0` = unlimited).
+    pub max_concurrent_prs: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PolicyGateConfig {
     pub enabled: bool,
     pub require_port_label: bool,
@@ -29,46 +35,92 @@ pub struct PolicyGateConfig {
     pub require_port_waiver_for_none: bool,
     pub require_evidence_for_claimed: bool,
     pub min_body_length: usize,
+    /// Glob patterns (`*`, `**`, `?`, or trailing `/`) that PRs must not modify.
+    pub forbid_paths: Vec<String>,
+    /// Maximum changed files allowed in a single PR (`0` = unlimited).
+    pub max_changed_files: usize,
+    /// Require PR titles to follow Conventional Commits (`type(scope): subject`).
+    pub require_conventional_title: bool,
 }
 
-impl Default for ArksAppConfig {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UxConfig {
+    pub sticky_comment: bool,
+    pub auto_labels: bool,
+    pub slash_commands: bool,
+}
+
+impl Default for LeaseGuardConfig {
     fn default() -> Self {
         Self {
-            lease_guard: LeaseGuardConfig {
-                enabled: true,
-                hot_files: vec![
-                    "Cargo.toml".into(),
-                    "Cargo.lock".into(),
-                    "package.json".into(),
-                    "package-lock.json".into(),
-                    "wrangler.toml".into(),
-                ],
-                fail_on_hot_file_collision: true,
-            },
-            policy_gate: PolicyGateConfig {
-                enabled: true,
-                require_port_label: false,
-                port_label_prefix: "port/".into(),
-                require_port_waiver_for_none: true,
-                require_evidence_for_claimed: true,
-                min_body_length: 20,
-            },
+            enabled: true,
+            hot_files: vec![
+                "Cargo.toml".into(),
+                "Cargo.lock".into(),
+                "package.json".into(),
+                "package-lock.json".into(),
+                "pnpm-lock.yaml".into(),
+            ],
+            fail_on_hot_file_collision: true,
+            max_concurrent_prs: 0,
         }
     }
 }
 
-/// Deterministic parser for `.arks-app.toml` (flat `[section]` + `key = value` subset).
+impl Default for PolicyGateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            require_port_label: false,
+            port_label_prefix: "port/".into(),
+            require_port_waiver_for_none: true,
+            require_evidence_for_claimed: true,
+            min_body_length: 20,
+            forbid_paths: Vec::new(),
+            max_changed_files: 0,
+            require_conventional_title: false,
+        }
+    }
+}
+
+impl Default for UxConfig {
+    fn default() -> Self {
+        Self {
+            sticky_comment: true,
+            auto_labels: false,
+            slash_commands: false,
+        }
+    }
+}
+
+/// Deterministic parser for `.arks-app.toml` (`[section]` + `key = value`, including
+/// multi-line string arrays). Unrecognized sections and keys are safely ignored for
+/// forward compatibility.
 pub fn parse_arks_app_toml(source: &str) -> ArksAppConfig {
     let mut cfg = ArksAppConfig::default();
-    let mut section = "";
+    let mut section = String::new();
+    let mut pending_array: Option<(String, String, String)> = None;
 
     for raw_line in source.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let line = strip_toml_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
+
+        if let Some((arr_sec, arr_key, mut buf)) = pending_array.take() {
+            buf.push(' ');
+            buf.push_str(line);
+            if has_closing_bracket(&buf) {
+                apply_config_entry(&mut cfg, &arr_sec, &arr_key, &buf);
+            } else {
+                pending_array = Some((arr_sec, arr_key, buf));
+            }
+            continue;
+        }
+
         if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim();
+            section = line[1..line.len() - 1].trim().to_string();
             continue;
         }
         let Some((k, v)) = line.split_once('=') else {
@@ -77,57 +129,325 @@ pub fn parse_arks_app_toml(source: &str) -> ArksAppConfig {
         let key = k.trim();
         let val = v.trim();
 
-        match section {
-            "lease_guard" => match key {
-                "enabled" => cfg.lease_guard.enabled = val == "true",
-                "fail_on_hot_file_collision" => {
-                    cfg.lease_guard.fail_on_hot_file_collision = val == "true"
-                }
-                "hot_files" => cfg.lease_guard.hot_files = parse_string_array(val),
-                _ => {}
-            },
-            "policy_gate" => match key {
-                "enabled" => cfg.policy_gate.enabled = val == "true",
-                "require_port_label" => cfg.policy_gate.require_port_label = val == "true",
-                "port_label_prefix" => {
-                    cfg.policy_gate.port_label_prefix =
-                        val.trim_matches(|c| c == '"' || c == '\'').to_string();
-                }
-                "require_port_waiver_for_none" => {
-                    cfg.policy_gate.require_port_waiver_for_none = val == "true"
-                }
-                "require_evidence_for_claimed" => {
-                    cfg.policy_gate.require_evidence_for_claimed = val == "true"
-                }
-                "min_body_length" => {
-                    if let Ok(n) = val.parse::<usize>() {
-                        cfg.policy_gate.min_body_length = n;
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
+        if val.starts_with('[') && !has_closing_bracket(val) {
+            pending_array = Some((section.clone(), key.to_string(), val.to_string()));
+            continue;
         }
+        apply_config_entry(&mut cfg, &section, key, val);
+    }
+
+    if let Some((arr_sec, arr_key, buf)) = pending_array {
+        apply_config_entry(&mut cfg, &arr_sec, &arr_key, &buf);
     }
     cfg
 }
 
+fn apply_config_entry(cfg: &mut ArksAppConfig, section: &str, key: &str, val: &str) {
+    match section {
+        "lease_guard" => match key {
+            "enabled" => {
+                if let Some(b) = parse_bool(val) {
+                    cfg.lease_guard.enabled = b;
+                }
+            }
+            "fail_on_hot_file_collision" => {
+                if let Some(b) = parse_bool(val) {
+                    cfg.lease_guard.fail_on_hot_file_collision = b;
+                }
+            }
+            "hot_files" => cfg.lease_guard.hot_files = parse_string_array(val),
+            "max_concurrent_prs" => {
+                if let Ok(n) = val.parse::<usize>() {
+                    cfg.lease_guard.max_concurrent_prs = n;
+                }
+            }
+            _ => {}
+        },
+        "policy_gate" => match key {
+            "enabled" => {
+                if let Some(b) = parse_bool(val) {
+                    cfg.policy_gate.enabled = b;
+                }
+            }
+            "require_port_label" => {
+                if let Some(b) = parse_bool(val) {
+                    cfg.policy_gate.require_port_label = b;
+                }
+            }
+            "port_label_prefix" => {
+                cfg.policy_gate.port_label_prefix = unquote_toml_string(val);
+            }
+            "require_port_waiver_for_none" => {
+                if let Some(b) = parse_bool(val) {
+                    cfg.policy_gate.require_port_waiver_for_none = b;
+                }
+            }
+            "require_evidence_for_claimed" => {
+                if let Some(b) = parse_bool(val) {
+                    cfg.policy_gate.require_evidence_for_claimed = b;
+                }
+            }
+            "min_body_length" => {
+                if let Ok(n) = val.parse::<usize>() {
+                    cfg.policy_gate.min_body_length = n;
+                }
+            }
+            "forbid_paths" => cfg.policy_gate.forbid_paths = parse_string_array(val),
+            "max_changed_files" => {
+                if let Ok(n) = val.parse::<usize>() {
+                    cfg.policy_gate.max_changed_files = n;
+                }
+            }
+            "require_conventional_title" => {
+                if let Some(b) = parse_bool(val) {
+                    cfg.policy_gate.require_conventional_title = b;
+                }
+            }
+            _ => {}
+        },
+        "ux" => match key {
+            "sticky_comment" => {
+                if let Some(b) = parse_bool(val) {
+                    cfg.ux.sticky_comment = b;
+                }
+            }
+            "auto_labels" => {
+                if let Some(b) = parse_bool(val) {
+                    cfg.ux.auto_labels = b;
+                }
+            }
+            "slash_commands" => {
+                if let Some(b) = parse_bool(val) {
+                    cfg.ux.slash_commands = b;
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn parse_bool(val: &str) -> Option<bool> {
+    match val.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn unquote_toml_string(val: &str) -> String {
+    let trimmed = val.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Strip `#` comments outside quoted strings.
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_single && !in_double => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn has_closing_bracket(raw: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    for ch in raw.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '[' if !in_single && !in_double => depth += 1,
+            ']' if !in_single && !in_double => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn parse_string_array(raw: &str) -> Vec<String> {
-    let inner = raw
-        .trim()
+    let trimmed = raw.trim();
+    let inner = trimmed
         .strip_prefix('[')
-        .unwrap_or(raw)
+        .unwrap_or(trimmed)
         .strip_suffix(']')
-        .unwrap_or(raw)
+        .unwrap_or(trimmed)
         .trim();
     if inner.is_empty() {
         return Vec::new();
     }
-    inner
-        .split(',')
-        .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for ch in inner.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(ch);
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(ch);
+            }
+            ',' if !in_single && !in_double => {
+                let s = unquote_toml_string(&cur);
+                if !s.is_empty() {
+                    items.push(s);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let tail = unquote_toml_string(&cur);
+    if !tail.is_empty() {
+        items.push(tail);
+    }
+    items
+}
+
+// ---------------------------------------------------------------------------
+// Polynomial-time pure glob matcher (`*`, `**`, `?`, trailing `/`)
+// ---------------------------------------------------------------------------
+
+fn normalize_rel_path(raw: &str) -> String {
+    let replaced = raw.replace('\\', "/");
+    let mut s = replaced.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.to_string()
+}
+
+/// Match a single path segment (containing no `/`) against a glob segment with `*` and `?`.
+fn match_segment(seg: &str, pat: &str) -> bool {
+    let s: Vec<char> = seg.chars().collect();
+    let p: Vec<char> = pat.chars().collect();
+    let (mut si, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            si += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            star_si += 1;
+            si = star_si;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Match a repository-relative path against a glob pattern supporting:
+/// - exact paths (`Cargo.toml`)
+/// - trailing `/` directory prefixes (`crates/arks/src/cmd/`)
+/// - `*` (within a single path segment), `?` (single non-`/` char),
+///   and `**` (zero or more path segments).
+pub fn matches_glob_pattern(path: &str, pattern: &str) -> bool {
+    let norm_path = normalize_rel_path(path);
+    let norm_pat = normalize_rel_path(pattern);
+    if norm_path.is_empty() || norm_pat.is_empty() {
+        return false;
+    }
+
+    let mut pat_segs: Vec<&str> = if let Some(dir_prefix) = norm_pat.strip_suffix('/') {
+        let mut v: Vec<&str> = dir_prefix.split('/').filter(|s| !s.is_empty()).collect();
+        v.push("**");
+        v
+    } else {
+        norm_pat.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    let path_segs: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
+    if pat_segs.is_empty() || path_segs.is_empty() {
+        return false;
+    }
+
+    // Collapse consecutive `**` segments to avoid redundant work.
+    pat_segs.dedup_by(|a, b| *a == "**" && *b == "**");
+
+    let plen = pat_segs.len();
+    let slen = path_segs.len();
+    // dp[j] = whether pat_segs[i..] matches path_segs[j..]
+    let mut next = vec![false; slen + 1];
+    next[slen] = true;
+
+    for i in (0..plen).rev() {
+        let mut cur = vec![false; slen + 1];
+        if pat_segs[i] == "**" {
+            // `**` matches 0 segments (next[j]) or 1+ segments (cur[j + 1]).
+            cur[slen] = next[slen];
+            for j in (0..slen).rev() {
+                cur[j] = next[j] || cur[j + 1];
+            }
+        } else {
+            for j in (0..slen).rev() {
+                if next[j + 1] && match_segment(path_segs[j], pat_segs[i]) {
+                    cur[j] = true;
+                }
+            }
+        }
+        next = cur;
+    }
+    next[0]
 }
 
 // ---------------------------------------------------------------------------
@@ -149,6 +469,9 @@ pub struct LeaseGuardInput {
     pub hot_files: Vec<String>,
     #[serde(default = "default_true")]
     pub fail_on_hot_file_collision: bool,
+    /// Optional per-base concurrent open PR cap (`0` = unlimited).
+    #[serde(default)]
+    pub max_concurrent_prs: usize,
 }
 
 fn default_true() -> bool {
@@ -169,27 +492,34 @@ pub struct LeaseGuardResult {
     pub overlapping_files: Vec<FileOverlap>,
     pub hot_file_collisions: Vec<String>,
     pub recommended_merge_order: Vec<u64>,
+    #[serde(default)]
+    pub concurrent_pr_count: usize,
+    #[serde(default)]
+    pub max_concurrent_prs_exceeded: bool,
     pub summary: String,
 }
 
 pub fn is_hot_file(path: &str, hot_files: &[String]) -> bool {
-    hot_files.iter().any(|pattern| {
-        if pattern.ends_with('/') {
-            path.starts_with(pattern.as_str())
-        } else {
-            path == pattern
-        }
-    })
+    hot_files
+        .iter()
+        .any(|pattern| matches_glob_pattern(path, pattern))
 }
 
-/// Evaluate file and hot-file contention against open PRs targeting the same base branch.
+/// Evaluate file, hot-file, and concurrent-PR contention against open PRs targeting
+/// the same base branch.
 pub fn evaluate_lease_guard(input: &LeaseGuardInput) -> LeaseGuardResult {
     let target_files: BTreeSet<&str> = input.target_pr.files.iter().map(String::as_str).collect();
     let mut overlap_map: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     let mut conflicting_peers: BTreeMap<u64, &PrFileSet> = BTreeMap::new();
+    let mut same_base_pr_numbers: BTreeSet<u64> = BTreeSet::new();
+    same_base_pr_numbers.insert(input.target_pr.number);
 
     for peer in &input.open_prs {
-        if peer.number == input.target_pr.number || peer.base != input.target_pr.base {
+        if peer.base != input.target_pr.base {
+            continue;
+        }
+        same_base_pr_numbers.insert(peer.number);
+        if peer.number == input.target_pr.number {
             continue;
         }
         for file in &peer.files {
@@ -202,6 +532,10 @@ pub fn evaluate_lease_guard(input: &LeaseGuardInput) -> LeaseGuardResult {
             }
         }
     }
+
+    let concurrent_pr_count = same_base_pr_numbers.len();
+    let max_concurrent_prs_exceeded =
+        input.max_concurrent_prs > 0 && concurrent_pr_count > input.max_concurrent_prs;
 
     let overlapping_files: Vec<FileOverlap> = overlap_map
         .into_iter()
@@ -234,7 +568,9 @@ pub fn evaluate_lease_guard(input: &LeaseGuardInput) -> LeaseGuardResult {
     });
     let recommended_merge_order: Vec<u64> = involved.iter().map(|p| p.number).collect();
 
-    let conclusion = if !hot_file_collisions.is_empty() && input.fail_on_hot_file_collision {
+    let conclusion = if (!hot_file_collisions.is_empty() && input.fail_on_hot_file_collision)
+        || max_concurrent_prs_exceeded
+    {
         "failure"
     } else if !overlapping_files.is_empty() {
         "neutral"
@@ -243,7 +579,7 @@ pub fn evaluate_lease_guard(input: &LeaseGuardInput) -> LeaseGuardResult {
     }
     .to_string();
 
-    let summary = if overlapping_files.is_empty() {
+    let mut summary = if overlapping_files.is_empty() {
         format!(
             "No overlapping files with open PRs targeting `{}`.",
             input.target_pr.base
@@ -261,12 +597,20 @@ pub fn evaluate_lease_guard(input: &LeaseGuardInput) -> LeaseGuardResult {
             input.target_pr.base
         )
     };
+    if max_concurrent_prs_exceeded {
+        summary.push_str(&format!(
+            " Concurrent open PR limit exceeded on `{}` ({concurrent_pr_count} > {}).",
+            input.target_pr.base, input.max_concurrent_prs
+        ));
+    }
 
     LeaseGuardResult {
         conclusion,
         overlapping_files,
         hot_file_collisions,
         recommended_merge_order,
+        concurrent_pr_count,
+        max_concurrent_prs_exceeded,
         summary,
     }
 }
@@ -312,6 +656,42 @@ pub fn evaluate_policy_gate(input: &PolicyGateInput, cfg: &PolicyGateConfig) -> 
                 cfg.min_body_length
             ),
         });
+    }
+
+    if cfg.require_conventional_title && !is_conventional_title(&input.title) {
+        violations.push(PolicyViolation {
+            code: "NON_CONVENTIONAL_TITLE".into(),
+            message: format!(
+                "PR title {:?} does not follow Conventional Commits (`type(scope): subject`).",
+                input.title.trim()
+            ),
+        });
+    }
+
+    if cfg.max_changed_files > 0 && input.files.len() > cfg.max_changed_files {
+        violations.push(PolicyViolation {
+            code: "TOO_MANY_CHANGED_FILES".into(),
+            message: format!(
+                "PR modifies {} files, exceeding max_changed_files={}.",
+                input.files.len(),
+                cfg.max_changed_files
+            ),
+        });
+    }
+
+    if !cfg.forbid_paths.is_empty() {
+        let forbidden: Vec<&str> = input
+            .files
+            .iter()
+            .filter(|f| cfg.forbid_paths.iter().any(|p| matches_glob_pattern(f, p)))
+            .map(String::as_str)
+            .collect();
+        if !forbidden.is_empty() {
+            violations.push(PolicyViolation {
+                code: "FORBIDDEN_PATH".into(),
+                message: format!("PR touches forbidden path(s): {}", forbidden.join(", ")),
+            });
+        }
     }
 
     let has_port_label = input
@@ -386,6 +766,37 @@ pub fn evaluate_policy_gate(input: &PolicyGateInput, cfg: &PolicyGateConfig) -> 
     }
 }
 
+/// Validate Conventional Commits PR title (`<type>[(<scope>)][!]: <subject>`).
+pub fn is_conventional_title(title: &str) -> bool {
+    const TYPES: &[&str] = &[
+        "feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore",
+        "revert", "security",
+    ];
+    let trimmed = title.trim();
+    let Some((prefix, subject)) = trimmed.split_once(": ") else {
+        return false;
+    };
+    if subject.trim().is_empty() {
+        return false;
+    }
+    let header = prefix.strip_suffix('!').unwrap_or(prefix);
+    if let Some((ty, rest)) = header.split_once('(') {
+        let Some(scope) = rest.strip_suffix(')') else {
+            return false;
+        };
+        if scope.is_empty()
+            || !scope
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ','))
+        {
+            return false;
+        }
+        TYPES.contains(&ty)
+    } else {
+        TYPES.contains(&header)
+    }
+}
+
 fn has_port_waiver(body: &str) -> bool {
     body.lines().any(|line| {
         let lower = line.trim().to_ascii_lowercase();
@@ -417,14 +828,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_arks_app_toml_overrides_defaults() {
+    fn parse_arks_app_toml_overrides_defaults_and_ignores_unknown_keys() {
         let cfg = parse_arks_app_toml(
             r#"
 # Repo config
 [lease_guard]
 enabled = true
-hot_files = ["Cargo.toml", "crates/arks/src/cmd/"]
+hot_files = [
+  "Cargo.toml", # workspace manifest
+  "crates/**/Cargo.toml",
+  "crates/arks/src/cmd/",
+]
 fail_on_hot_file_collision = false
+max_concurrent_prs = 3
+future_lease_key = "safely-ignored"
 
 [policy_gate]
 enabled = true
@@ -433,59 +850,122 @@ port_label_prefix = "port/"
 require_port_waiver_for_none = true
 require_evidence_for_claimed = true
 min_body_length = 12
+forbid_paths = ["**/.env*", "secrets/**"]
+max_changed_files = 25
+require_conventional_title = true
+future_policy_flag = true
+
+[ux]
+sticky_comment = false
+auto_labels = true
+slash_commands = true
+future_ux_option = 42
+
+[future_section]
+anything = ["x", "y"]
 "#,
         );
         assert!(cfg.lease_guard.enabled);
         assert!(!cfg.lease_guard.fail_on_hot_file_collision);
+        assert_eq!(cfg.lease_guard.max_concurrent_prs, 3);
         assert_eq!(
             cfg.lease_guard.hot_files,
-            vec!["Cargo.toml", "crates/arks/src/cmd/"]
+            vec!["Cargo.toml", "crates/**/Cargo.toml", "crates/arks/src/cmd/"]
         );
         assert!(cfg.policy_gate.require_port_label);
         assert_eq!(cfg.policy_gate.min_body_length, 12);
+        assert_eq!(cfg.policy_gate.forbid_paths, vec!["**/.env*", "secrets/**"]);
+        assert_eq!(cfg.policy_gate.max_changed_files, 25);
+        assert!(cfg.policy_gate.require_conventional_title);
+        assert!(!cfg.ux.sticky_comment);
+        assert!(cfg.ux.auto_labels);
+        assert!(cfg.ux.slash_commands);
     }
 
     #[test]
-    fn lease_guard_detects_same_base_hot_file_and_ignores_other_base() {
+    fn glob_matcher_supports_star_doublestar_question_and_dir_prefix() {
+        assert!(matches_glob_pattern("Cargo.toml", "Cargo.toml"));
+        assert!(matches_glob_pattern("Cargo.lock", "**/*.lock"));
+        assert!(matches_glob_pattern("sub/dir/Cargo.lock", "**/*.lock"));
+        assert!(matches_glob_pattern(
+            "crates/Cargo.toml",
+            "crates/**/Cargo.toml"
+        ));
+        assert!(matches_glob_pattern(
+            "crates/arks-lease/Cargo.toml",
+            "crates/**/Cargo.toml"
+        ));
+        assert!(matches_glob_pattern(
+            "crates/arks/src/cmd/core.rs",
+            "crates/arks/src/cmd/"
+        ));
+        assert!(!matches_glob_pattern(
+            "crates/arks/src/cmd_extra/core.rs",
+            "crates/arks/src/cmd/"
+        ));
+        assert!(matches_glob_pattern("src/a.rs", "src/?.rs"));
+        assert!(!matches_glob_pattern("src/ab.rs", "src/?.rs"));
+        assert!(matches_glob_pattern("src/lib.rs", "src/*.rs"));
+        assert!(!matches_glob_pattern("src/sub/lib.rs", "src/*.rs"));
+        assert!(matches_glob_pattern("docs/a/b/c.md", "docs/**"));
+        assert!(matches_glob_pattern("a\\b\\c.lock", "**/*.lock"));
+        assert!(matches_glob_pattern(".env.local", "**/.env*"));
+        assert!(matches_glob_pattern("apps/web/.env", "**/.env*"));
+    }
+
+    #[test]
+    fn lease_guard_detects_glob_hot_file_and_max_concurrent_prs() {
         let input = LeaseGuardInput {
             target_pr: PrFileSet {
                 number: 12,
                 title: "pr12".into(),
                 base: "main".into(),
-                files: vec!["Cargo.toml".into(), "src/a.rs".into()],
+                files: vec!["crates/arks/Cargo.toml".into(), "src/a.rs".into()],
             },
             open_prs: vec![
                 PrFileSet {
                     number: 10,
                     title: "pr10".into(),
                     base: "main".into(),
-                    files: vec!["Cargo.toml".into()],
+                    files: vec!["crates/arks/Cargo.toml".into()],
                 },
                 PrFileSet {
                     number: 11,
                     title: "pr11".into(),
                     base: "v1.0".into(),
-                    files: vec!["Cargo.toml".into()],
+                    files: vec!["crates/arks/Cargo.toml".into()],
+                },
+                PrFileSet {
+                    number: 13,
+                    title: "pr13".into(),
+                    base: "main".into(),
+                    files: vec!["README.md".into()],
                 },
             ],
-            hot_files: vec!["Cargo.toml".into(), "Cargo.lock".into()],
+            hot_files: vec!["crates/**/Cargo.toml".into(), "**/*.lock".into()],
             fail_on_hot_file_collision: true,
+            max_concurrent_prs: 2,
         };
         let res = evaluate_lease_guard(&input);
         assert_eq!(res.conclusion, "failure");
-        assert_eq!(res.hot_file_collisions, vec!["Cargo.toml"]);
+        assert_eq!(res.hot_file_collisions, vec!["crates/arks/Cargo.toml"]);
         assert_eq!(res.overlapping_files.len(), 1);
         assert_eq!(res.overlapping_files[0].pr_numbers, vec![10]);
         assert_eq!(res.recommended_merge_order, vec![10, 12]);
+        assert_eq!(res.concurrent_pr_count, 3);
+        assert!(res.max_concurrent_prs_exceeded);
 
-        // JSON contract roundtrip check.
+        // JSON contract roundtrip + legacy JSON without new fields deserializes cleanly.
         let json = serde_json::to_string(&res).unwrap();
         let decoded: LeaseGuardResult = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, res);
+
+        let legacy_cfg: ArksAppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_cfg, ArksAppConfig::default());
     }
 
     #[test]
-    fn policy_gate_enforces_waiver_and_evidence_honesty() {
+    fn policy_gate_enforces_waiver_evidence_forbid_paths_count_and_conventional_title() {
         let cfg = PolicyGateConfig {
             enabled: true,
             require_port_label: true,
@@ -493,15 +973,18 @@ min_body_length = 12
             require_port_waiver_for_none: true,
             require_evidence_for_claimed: true,
             min_body_length: 10,
+            forbid_paths: vec!["**/.env*".into(), "secrets/**".into()],
+            max_changed_files: 2,
+            require_conventional_title: true,
         };
 
         let bad = evaluate_policy_gate(
             &PolicyGateInput {
                 pr_number: 5,
-                title: "fix: demo".into(),
+                title: "Update stuff".into(),
                 body: "This feature is Verified (Docker)!".into(),
                 labels: vec!["port/none".into()],
-                files: vec!["src/lib.rs".into()],
+                files: vec!["src/lib.rs".into(), "secrets/key.pem".into(), "a.rs".into()],
             },
             &cfg,
         );
@@ -509,13 +992,19 @@ min_body_length = 12
         let codes: Vec<&str> = bad.violations.iter().map(|v| v.code.as_str()).collect();
         assert_eq!(
             codes,
-            vec!["MISSING_PORT_WAIVER", "UNVERIFIED_CLAIMED_WORDING"]
+            vec![
+                "NON_CONVENTIONAL_TITLE",
+                "TOO_MANY_CHANGED_FILES",
+                "FORBIDDEN_PATH",
+                "MISSING_PORT_WAIVER",
+                "UNVERIFIED_CLAIMED_WORDING",
+            ]
         );
 
         let good = evaluate_policy_gate(
             &PolicyGateInput {
                 pr_number: 6,
-                title: "fix: demo".into(),
+                title: "fix(lease): enforce glob hot files".into(),
                 body:
                     "Port-Waiver: main only\nVerified (Docker) via .spec/evidence/demo/receipt.json"
                         .into(),
@@ -526,5 +1015,16 @@ min_body_length = 12
         );
         assert_eq!(good.conclusion, "success");
         assert!(good.violations.is_empty());
+    }
+
+    #[test]
+    fn conventional_title_validation_handles_scopes_and_breaking() {
+        assert!(is_conventional_title("feat(core): add glob matcher"));
+        assert!(is_conventional_title("fix!: handle breaking change"));
+        assert!(is_conventional_title("security(arks-lease): guard path"));
+        assert!(!is_conventional_title("fix: "));
+        assert!(!is_conventional_title("update readme"));
+        assert!(!is_conventional_title("unknown(scope): nope"));
+        assert!(!is_conventional_title("fix(bad scope): spaces disallowed"));
     }
 }
