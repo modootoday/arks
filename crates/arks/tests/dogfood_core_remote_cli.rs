@@ -374,3 +374,146 @@ fn smart_http_fetch_refspec_insteadof_extra_header_and_scoped_credential() {
         "ls-remote hdr: {ls_hdr}"
     );
 }
+
+#[test]
+fn bundle_create_verify_unbundle_on_shallow_repository() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("shallow-bundle");
+    fs::create_dir_all(&repo_dir).unwrap();
+    assert_ok(&run_arks(&repo_dir, &["init", "-b", "main"], &[]), "init");
+
+    let mut repo = Repository::open(repo_dir.join(".git")).unwrap();
+    let blob_base = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject {
+                kind: ObjectKind::Blob,
+                payload: b"shallow base\n".to_vec(),
+            },
+        )
+        .unwrap();
+    let tree_base = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject {
+                kind: ObjectKind::Tree,
+                payload: Tree::new(vec![TreeEntry {
+                    mode: TreeMode::File,
+                    name: "base.txt".into(),
+                    oid: blob_base,
+                }])
+                .unwrap()
+                .encode()
+                .unwrap(),
+            },
+        )
+        .unwrap();
+    let missing_parent = Oid::from_hex("1111111111111111111111111111111111111111").unwrap();
+    let shallow_base = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject {
+                kind: ObjectKind::Commit,
+                payload: make_commit_bytes(
+                    tree_base,
+                    vec![missing_parent],
+                    "base: shallow boundary\n",
+                    1_700_000_000,
+                ),
+            },
+        )
+        .unwrap();
+    repo.refs_mut()
+        .update("refs/heads/main", &shallow_base, None)
+        .unwrap();
+    fs::write(
+        repo.common_dir().join("shallow"),
+        format!("{}\n", shallow_base.to_hex()),
+    )
+    .unwrap();
+    drop(repo);
+
+    assert_ok(
+        &run_arks(&repo_dir, &["reset", "--hard", "HEAD"], &[]),
+        "reset --hard",
+    );
+    assert_ok(
+        &run_arks(&repo_dir, &["checkout", "-b", "feature"], &[]),
+        "checkout -b feature",
+    );
+    fs::write(repo_dir.join("feat.txt"), "bundle payload\n").unwrap();
+    assert_ok(&run_arks(&repo_dir, &["add", "feat.txt"], &[]), "add feat");
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "feat: bundle tip"], &[]),
+        "commit feat",
+    );
+    let feat_oid = assert_ok(
+        &run_arks(&repo_dir, &["rev-parse", "HEAD"], &[]),
+        "rev-parse HEAD",
+    );
+    let feat_oid = feat_oid.trim().to_string();
+
+    // 1. Range bundle anchored at the shallow boundary commit (`main..feature`).
+    let range_bundle = tmp.path().join("range.bundle");
+    let range_str = range_bundle.to_string_lossy().to_string();
+    assert_ok(
+        &run_arks(
+            &repo_dir,
+            &["bundle", "create", &range_str, "main..feature"],
+            &[],
+        ),
+        "bundle create main..feature",
+    );
+    let verify_range = assert_ok(
+        &run_arks(&repo_dir, &["bundle", "verify", &range_str], &[]),
+        "bundle verify range",
+    );
+    assert!(
+        verify_range.contains(&shallow_base.to_hex()),
+        "range bundle verify should list shallow prerequisite: {verify_range}"
+    );
+    assert!(
+        verify_range.contains("refs/heads/feature"),
+        "range bundle verify should list feature ref: {verify_range}"
+    );
+
+    // 2. Full bundle (`HEAD`) including the shallow boundary commit itself.
+    let full_bundle = tmp.path().join("full.bundle");
+    let full_str = full_bundle.to_string_lossy().to_string();
+    assert_ok(
+        &run_arks(&repo_dir, &["bundle", "create", &full_str, "HEAD"], &[]),
+        "bundle create HEAD",
+    );
+    let verify_full = assert_ok(
+        &run_arks(&repo_dir, &["bundle", "verify", &full_str], &[]),
+        "bundle verify full",
+    );
+    assert!(
+        verify_full.contains("complete history"),
+        "full bundle verify should record complete history: {verify_full}"
+    );
+
+    // 3. Unbundle full bundle into a brand-new empty repo and inspect the tip commit.
+    let target_dir = tmp.path().join("unbundle-target");
+    fs::create_dir_all(&target_dir).unwrap();
+    assert_ok(
+        &run_arks(&target_dir, &["init", "-b", "main"], &[]),
+        "init target",
+    );
+    let unbundled = assert_ok(
+        &run_arks(&target_dir, &["bundle", "unbundle", &full_str], &[]),
+        "bundle unbundle full",
+    );
+    assert!(
+        unbundled.contains(&feat_oid),
+        "unbundle output should list tip oid: {unbundled}"
+    );
+    let tip_msg = assert_ok(
+        &run_arks(&target_dir, &["show", "-s", "--format=%s", &feat_oid], &[]),
+        "show unbundled tip",
+    );
+    assert_eq!(tip_msg.trim(), "feat: bundle tip");
+}

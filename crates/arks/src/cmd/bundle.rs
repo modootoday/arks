@@ -95,7 +95,7 @@ fn read_bundle(path: &str) -> CliResult<Bundle> {
     })
 }
 
-/// Commits reachable from `tips` (including them).
+/// Commits reachable from `tips` (including them), stopping at shallow boundaries.
 fn reachable(repo: &Repository, tips: &[Oid]) -> CliResult<HashSet<Oid>> {
     let mut seen = HashSet::new();
     let mut stack = tips.to_vec();
@@ -104,7 +104,7 @@ fn reachable(repo: &Repository, tips: &[Oid]) -> CliResult<HashSet<Oid>> {
             continue;
         }
         let obj = repo.get_object(&c)?;
-        if obj.kind == ObjectKind::Commit {
+        if obj.kind == ObjectKind::Commit && !repo.is_shallow_commit(&c) {
             stack.extend(Commit::decode(&obj.payload)?.parents);
         }
     }
@@ -224,6 +224,9 @@ fn bundle_create(args: &[String]) -> CliResult<()> {
     // Prerequisites: excluded parents of included commits, newest first.
     let mut prereqs: Vec<(i64, Oid, String)> = Vec::new();
     for c in &included {
+        if repo.is_shallow_commit(c) {
+            continue;
+        }
         let commit = Commit::decode(&repo.get_object(c)?.payload)?;
         for par in commit.parents {
             if excluded.contains(&par) && !prereqs.iter().any(|(_, o, _)| *o == par) {
