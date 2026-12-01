@@ -109,6 +109,9 @@ fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts> {
         Some(r) => arks_config::ConfigSet::load(Some(r.common_dir())),
         None => arks_config::ConfigSet::load(None),
     };
+    let default_abbrev = repo
+        .as_ref()
+        .map_or(7, crate::cmd::shared::default_abbrev_len);
     let mut diff = DiffOptions::default();
     crate::cmd::diff_cmd::porcelain_defaults_from_config(&cfg, &mut diff);
     let mut o = LogOpts {
@@ -121,7 +124,7 @@ fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts> {
         decorate_refs_exclude: Vec::new(),
         graph: false,
         abbrev_commit: None,
-        abbrev: 7,
+        abbrev: default_abbrev,
         source: false,
         mailmap: false,
         quiet: false,
@@ -166,7 +169,7 @@ fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts> {
             a.i += 1;
             continue;
         }
-        if take_log_opt(&mut o, &mut a)? {
+        if take_log_opt(&mut o, &mut a, default_abbrev)? {
             a.i += 1;
             continue;
         }
@@ -188,7 +191,7 @@ fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts> {
         o.abbrev = match o.diff.abbrev {
             Some(0) => 40,
             Some(n) => n.clamp(4, 40),
-            None => 7,
+            None => default_abbrev,
         };
     }
     // `--remerge-diff` (not `--diff-merges=remerge`) without a format implies `-p`.
@@ -207,7 +210,7 @@ fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts> {
     Ok((o, paths, repo, cfg))
 }
 
-fn take_log_opt(o: &mut LogOpts, a: &mut Args<'_>) -> CliResult<bool> {
+fn take_log_opt(o: &mut LogOpts, a: &mut Args<'_>, default_abbrev: usize) -> CliResult<bool> {
     let cur = a.cur();
     match cur {
         "--graph" => o.graph = true,
@@ -287,7 +290,7 @@ fn take_log_opt(o: &mut LogOpts, a: &mut Args<'_>) -> CliResult<bool> {
                             .map_err(|_| CliError::fatal("--abbrev expects a numerical value"))?;
                         if n == 0 { 40 } else { n.clamp(4, 40) }
                     }
-                    None => 7,
+                    None => default_abbrev,
                 };
                 o.diff.abbrev = Some(o.abbrev);
             } else if let Some(v) = a.long_req("--diff-merges")? {
@@ -561,7 +564,12 @@ impl HeaderFmt<'_> {
                 let ps: Vec<String> = c
                     .parents
                     .iter()
-                    .map(|p| abbrev_hex(self.repo, p, self.abbrev.unwrap_or(7).min(40)))
+                    .map(|p| {
+                        let min = self
+                            .abbrev
+                            .unwrap_or_else(|| crate::cmd::shared::default_abbrev_len(self.repo));
+                        abbrev_hex(self.repo, p, min)
+                    })
                     .collect();
                 s.push_str(&format!("Merge: {}\n", ps.join(" ")));
             }
@@ -1703,6 +1711,8 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
             ctx: FmtCtx {
                 date: opts.date,
                 decorations: decos.as_ref(),
+                abbrev: Some(opts.abbrev),
+                repo: Some(&repo),
             },
         },
         shown_one: false,
@@ -1988,6 +1998,8 @@ pub fn cmd_show(args: &[String]) -> CliResult<()> {
             ctx: FmtCtx {
                 date: opts.date,
                 decorations: decos.as_ref(),
+                abbrev: Some(opts.abbrev),
+                repo: Some(&repo),
             },
         },
         shown_one: false,

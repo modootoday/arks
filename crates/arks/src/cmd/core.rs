@@ -559,7 +559,7 @@ pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
             "--verify" => verify = true,
             "-q" | "--quiet" => quiet = true,
             "--short" => {
-                short = Some(7);
+                short = Some(crate::cmd::shared::default_abbrev_len(&repo));
                 verify = true;
             }
             "--show-toplevel" => match &work {
@@ -605,10 +605,14 @@ pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
             }
             x => {
                 if let Some(n) = x.strip_prefix("--short=") {
+                    let hex_len = match repo.object_format() {
+                        arks_store::ObjectFormat::Sha256 => 64,
+                        _ => 40,
+                    };
                     short = Some(
                         n.parse::<usize>()
                             .map_err(|_| CliError::fatal(format!("bad --short: {n}")))?
-                            .clamp(4, 40),
+                            .clamp(4, hex_len),
                     );
                     verify = true;
                 } else if x.starts_with('-') && x.len() > 1 && !x.starts_with("^") {
