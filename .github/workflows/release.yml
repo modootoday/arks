@@ -288,6 +288,14 @@ jobs:
           DOCKER_VER="$(docker run --rm arks-dryrun:smoke --version)"
           echo "- GHCR release container (\`deploy/Dockerfile.release\`): OK (\`${DOCKER_VER}\`)" | tee -a "$GITHUB_STEP_SUMMARY"
 
+          # 10. Fail-closed CHANGELOG.md release notes extraction smoke
+          python3 -I scripts/extract-release-notes.py \
+            --latest \
+            --changelog CHANGELOG.md \
+            --out "$SMOKE/RELEASE_NOTES.md"
+          test -s "$SMOKE/RELEASE_NOTES.md"
+          echo "- Release notes extractor (\`scripts/extract-release-notes.py\`): OK" | tee -a "$GITHUB_STEP_SUMMARY"
+
   # --- Ungated: draft GitHub Release + SBOM + Homebrew/Scoop/AUR recipes + Attestations ---
   github-release:
     name: GitHub Release (draft)
@@ -364,14 +372,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          NOTES_FILE: ${{ runner.temp }}/RELEASE_NOTES.md
         shell: bash
         run: |
           set -euo pipefail
+          python3 -I scripts/extract-release-notes.py \
+            --tag "$TAG" \
+            --changelog CHANGELOG.md \
+            --repo "$GH_REPO" \
+            --out "$NOTES_FILE"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG exists; uploading missing assets only"
+            echo "Release $TAG exists; refreshing notes from CHANGELOG.md and uploading missing assets"
+            gh release edit "$TAG" --title "arks $TAG" --notes-file "$NOTES_FILE"
           else
             gh release create "$TAG" --draft --title "arks $TAG" \
-              --notes "arks $TAG — checksum-verified & attested GitHub Release assets (8 targets + CycloneDX 1.5 SBOM + Homebrew/Scoop/AUR recipes). External registry publishes are approve-gated OIDC jobs (environments: crates, npm, pypi, rubygems)."
+              --notes-file "$NOTES_FILE"
           fi
           gh release upload "$TAG" artifacts/* --clobber
 

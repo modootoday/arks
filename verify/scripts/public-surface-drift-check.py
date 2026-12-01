@@ -250,7 +250,28 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
         if hits:
             warnings.append(f"Internal Specfold jargon in {root_doc}: {', '.join(hits)}")
 
-    # 11. Check workspace version alignment in SECURITY.md and docs/release.md
+    # 11. Check multi-line live release alignment in SECURITY.md, docs/release.md, docs/index.md, and CHANGELOG.md
+    changelog_path = ROOT / "CHANGELOG.md"
+    latest_changelog_ver = "unknown"
+    if changelog_path.exists():
+        cl_text = read_text(changelog_path)
+        cl_m = re.search(r"^##\s+\[(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\]", cl_text, re.MULTILINE)
+        if cl_m:
+            latest_changelog_ver = cl_m.group(1)
+        extractor_path = ROOT / "scripts" / "extract-release-notes.py"
+        if extractor_path.exists() and latest_changelog_ver != "unknown":
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("extract_release_notes", str(extractor_path))
+            if spec and spec.loader:
+                ext_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(ext_mod)
+                try:
+                    ext_mod.render_release_notes(cl_text, version=latest_changelog_ver)
+                except ValueError as exc:
+                    errors.append(f"CHANGELOG.md latest section [{latest_changelog_ver}] invalid: {exc}")
+    stats["latest_changelog_version"] = latest_changelog_ver
+
     if ws_version != "unknown":
         sec_path = ROOT / "SECURITY.md"
         if sec_path.exists() and ws_version not in read_text(sec_path):
@@ -258,6 +279,13 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
         rel_path = DOCS / "release.md"
         if rel_path.exists() and ws_version not in read_text(rel_path):
             warnings.append(f"docs/release.md does not reference current workspace version {ws_version}")
+        idx_path = DOCS / "index.md"
+        if idx_path.exists():
+            idx_m = re.search(r'softwareVersion:\s*"([^"]+)"', read_text(idx_path))
+            if idx_m and idx_m.group(1) != ws_version:
+                warnings.append(
+                    f"docs/index.md softwareVersion ({idx_m.group(1)}) != workspace version {ws_version}"
+                )
 
     # 12. Verify repo-internal GitHub links in README.md and docs/*.md resolve on disk
     repo_link_re = re.compile(r"https://github\.com/modootoday/arks/(?:tree|blob)/main/([^)\s\"<>#]+)")
