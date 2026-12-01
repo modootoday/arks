@@ -107,20 +107,23 @@ pub fn cmd_sparse_checkout(args: &[String]) -> CliResult<()> {
 }
 
 fn sparse_init(cone: bool, sparse_index: Option<bool>) -> CliResult<()> {
+    // Primary: https://git-scm.com/docs/git-sparse-checkout
+    // `init` writes config and baseline `/*` / `!/*/` (when absent) AND
+    // immediately updates the index/worktree to match the sparsity patterns.
     let repo = open_repo()?;
-    set_config_bool(repo.git_dir(), "core.sparseCheckout", true)?;
-    set_config_bool(repo.git_dir(), "core.sparseCheckoutCone", cone)?;
-    if let Some(si) = sparse_index {
-        set_config_bool(repo.git_dir(), "index.sparse", si)?;
-    }
-    let info = repo.git_dir().join("info");
-    fs::create_dir_all(&info)?;
-    let path = info.join("sparse-checkout");
-    if !path.is_file() {
-        // Baseline for both modes: everything at the root, no subdirectories.
-        fs::write(&path, "/*\n!/*/\n")?;
-    }
-    Ok(())
+    let path = repo.git_dir().join("info/sparse-checkout");
+    let pats: Vec<String> = if path.is_file() {
+        let text = fs::read_to_string(&path)?;
+        if cone {
+            cone_dirs_from_patterns(&text)
+        } else {
+            text.lines().map(String::from).collect()
+        }
+    } else {
+        Vec::new()
+    };
+    drop(repo);
+    sparse_set(&pats, cone, sparse_index)
 }
 
 fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliResult<()> {
@@ -158,7 +161,11 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
     fs::create_dir_all(&info)?;
     fs::write(info.join("sparse-checkout"), lines.join("\n") + "\n")?;
     let work = work_tree(&repo)?;
+    let had_index = repo.index_path().is_file();
     let mut index = read_index(&repo)?;
+    if index.entries.is_empty() && !had_index {
+        return Ok(());
+    }
     // skip-worktree uses CE_EXTENDED → index version >= 3 (gitformat-index).
     if index.version < 3 {
         index.version = 3;
