@@ -3,8 +3,8 @@ id: sot:root/v1-dogfooding-maintenance-routine
 title: v1.0 dogfooding maintenance routine — real-world arks self-use and empirical friction measurement
 status: active
 created: 2026-12-01T08:15:00Z
-updated: 2026-12-01T12:05:00Z
-tags: [v1, maintenance, dogfooding, telemetry, verification, cli, hub, shim, doctor, lease]
+updated: 2026-12-01T19:00:00Z
+tags: [v1, maintenance, dogfooding, telemetry, verification, cli, hub, shim, doctor, lease, release-cadence]
 verify: manual
 rel:
   depends_on:
@@ -15,6 +15,7 @@ rel:
     - sot:root/agy-automated-development
     - sot:root/autonomous-operation
     - sot:root/product-verification-clean-room
+    - sot:root/external-distribution-and-registry-publishing
   governs:
     - verify/scripts/agy-governance-check.py
     - verify/scripts
@@ -24,7 +25,7 @@ rel:
 
 # `v1.0` dogfooding maintenance routine
 
-Version **0.2.0** (SoT edit counter only — not a product or crate release).
+Version **0.3.0** (SoT edit counter only — not a product or crate release).
 
 This SoT defines the normative **dogfooding maintenance routine layer** for the feature-frozen
 `v1.0` (`1.x` GA LTS) branch of `modootoday/arks`. Its goal is to put `arks` itself (`git`,
@@ -184,3 +185,11 @@ following keys:
    `fallback_used = 0` across `agy-governance-check.py` `sweep` + `gate`, `git fsck --strict`
    = `0` errors, zero regressions on pin `2.39.5` symmetry / drift / OSV CVE-0 / 18-crate
    packaging, and zero Kinetic leakage.
+4. **Decoupled release cadence (`BATCH_UNRELEASED` default):** Dogfooding convergence PRs record
+   verified changes under `CHANGELOG.md` `## [Unreleased]` and MUST NOT automatically cut a
+   public `v*` release tag per pack. Cutting a public `1.x` patch release requires satisfying
+   [[sot:root/external-distribution-and-registry-publishing]] §5 (passing
+   `scripts/release-cadence-check.py` with minimum 7-day cooldown and user-visible product code
+   changes, or a qualifying `expedited` class / `owner-override`), automated CHANGELOG release
+   notes via `scripts/extract-release-notes.py`, and post-release synchronization into `main`
+   (`scripts/sync-release-to-main.py` / `.github/workflows/release-main-sync.yml`).
