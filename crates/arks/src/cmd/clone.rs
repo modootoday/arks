@@ -130,7 +130,9 @@ pub fn cmd_clone(args: &[String]) -> CliResult<()> {
             "the option '--also-filter-submodules' requires '--recurse-submodules'",
         ));
     }
-    let url = operands[0].clone();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let clone_cfg = arks_config::ConfigSet::load_discovered(&cwd);
+    let url = arks_net::rewrite_url_instead_of_from_config(&clone_cfg, &operands[0], false);
     let dest = match operands.get(1) {
         Some(d) => PathBuf::from(d),
         None => {

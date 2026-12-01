@@ -1,0 +1,376 @@
+//! End-to-end CLI regression tests for Wave 3 Track A dogfooding fixes:
+//! - `.git/shallow` boundary graft handling across `rev-list`, 3-dot `diff`,
+//!   `show`, `blame`, and `rebase`
+//! - Smart HTTP explicit `[+]<src>:<dst>` fetch refspecs
+//! - `url.<base>.insteadOf` rewriting
+//! - `http.extraHeader` auth and URL-scoped `[credential "<url>"]` isolation
+
+use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
+use arks_oid::Oid;
+use arks_repo::Repository;
+use arks_store::{ObjectFormat, ObjectStore};
+use base64::Engine as _;
+use std::fs;
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+fn arks_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_arks")
+}
+
+fn run_arks(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = Command::new(arks_bin());
+    cmd.current_dir(dir)
+        .args(args)
+        .env("ARKS_PERSONALITY", "git")
+        .env("GIT_AUTHOR_NAME", "Test User")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test User")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("spawn arks")
+}
+
+fn assert_ok(out: &std::process::Output, label: &str) -> String {
+    assert!(
+        out.status.success(),
+        "{label} failed ({:?})\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn pick_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn wait_port(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("server did not bind 127.0.0.1:{port}");
+}
+
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn make_commit_bytes(tree: Oid, parents: Vec<Oid>, msg: &str, ts: i64) -> Vec<u8> {
+    let sig = Signature {
+        name: "Test User".into(),
+        email: "test@example.com".into(),
+        timestamp: ts,
+        timezone: "+0000".into(),
+    };
+    Commit {
+        tree,
+        parents,
+        author: sig.clone(),
+        committer: sig,
+        gpgsig: None,
+        message: msg.into(),
+    }
+    .encode()
+    .unwrap()
+}
+
+#[test]
+fn shallow_boundary_commits_work_across_rev_list_diff_blame_show_and_rebase() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("shallow-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    assert_ok(&run_arks(&repo_dir, &["init", "-b", "main"], &[]), "init");
+
+    // Seed a shallow base commit whose parent OID is absent from the object store.
+    let mut repo = Repository::open(repo_dir.join(".git")).unwrap();
+    let blob_base = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject {
+                kind: ObjectKind::Blob,
+                payload: b"alpha\nbeta\n".to_vec(),
+            },
+        )
+        .unwrap();
+    let tree_base = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject {
+                kind: ObjectKind::Tree,
+                payload: Tree::new(vec![TreeEntry {
+                    mode: TreeMode::File,
+                    name: "file.txt".into(),
+                    oid: blob_base,
+                }])
+                .unwrap()
+                .encode()
+                .unwrap(),
+            },
+        )
+        .unwrap();
+    let missing_parent = Oid::from_hex("11fad0cb4d78518333cdc5e0d36f4f4da8be7abe").unwrap();
+    let shallow_base = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject {
+                kind: ObjectKind::Commit,
+                payload: make_commit_bytes(
+                    tree_base,
+                    vec![missing_parent],
+                    "shallow base commit\n",
+                    1_700_000_000,
+                ),
+            },
+        )
+        .unwrap();
+    repo.refs_mut()
+        .update("refs/heads/main", &shallow_base, None)
+        .unwrap();
+    fs::write(
+        repo.common_dir().join("shallow"),
+        format!("{}\n", shallow_base.to_hex()),
+    )
+    .unwrap();
+    drop(repo);
+
+    // Sync worktree/index to main
+    assert_ok(
+        &run_arks(&repo_dir, &["reset", "--hard", "HEAD"], &[]),
+        "reset --hard",
+    );
+
+    // Create feature branch with one commit
+    assert_ok(
+        &run_arks(&repo_dir, &["checkout", "-b", "feature"], &[]),
+        "checkout -b feature",
+    );
+    fs::write(repo_dir.join("feat.txt"), "feature line\n").unwrap();
+    assert_ok(&run_arks(&repo_dir, &["add", "feat.txt"], &[]), "add feat");
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "feat: add feature file"], &[]),
+        "commit feat",
+    );
+
+    // 1. rev-list --count, rev-list --merges, rev-list main..HEAD
+    let count = assert_ok(
+        &run_arks(&repo_dir, &["rev-list", "--count", "HEAD"], &[]),
+        "rev-list --count",
+    );
+    assert_eq!(count.trim(), "2");
+
+    let merges = assert_ok(
+        &run_arks(&repo_dir, &["rev-list", "--merges", "main..HEAD"], &[]),
+        "rev-list --merges",
+    );
+    assert_eq!(merges.trim(), "");
+
+    let range = assert_ok(
+        &run_arks(&repo_dir, &["rev-list", "main..HEAD"], &[]),
+        "rev-list main..HEAD",
+    );
+    assert_eq!(range.lines().count(), 1);
+
+    // 2. 3-dot symmetric diff main...HEAD
+    let diff_names = assert_ok(
+        &run_arks(&repo_dir, &["diff", "--name-only", "main...HEAD"], &[]),
+        "diff main...HEAD",
+    );
+    assert_eq!(diff_names.trim(), "feat.txt");
+
+    // 3. show -s --format=%P on shallow commit is empty, while cat-file -p keeps raw parent
+    let show_parents = assert_ok(
+        &run_arks(
+            &repo_dir,
+            &["show", "-s", "--format=%P", &shallow_base.to_hex()],
+            &[],
+        ),
+        "show -s --format=%P shallow",
+    );
+    assert_eq!(show_parents.trim(), "");
+
+    let raw_cat = assert_ok(
+        &run_arks(&repo_dir, &["cat-file", "-p", &shallow_base.to_hex()], &[]),
+        "cat-file -p shallow",
+    );
+    assert!(raw_cat.contains(&format!("parent {}", missing_parent.to_hex())));
+
+    // 4. blame across shallow boundary succeeds
+    let blame_out = assert_ok(
+        &run_arks(&repo_dir, &["blame", "file.txt"], &[]),
+        "blame file.txt",
+    );
+    assert!(blame_out.contains("alpha"));
+
+    // 5. Advance main on a disjoint file and rebase feature onto main cleanly
+    assert_ok(
+        &run_arks(&repo_dir, &["checkout", "main"], &[]),
+        "checkout main",
+    );
+    fs::write(repo_dir.join("main_only.txt"), "main update\n").unwrap();
+    assert_ok(
+        &run_arks(&repo_dir, &["add", "main_only.txt"], &[]),
+        "add main_only",
+    );
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "chore: advance main"], &[]),
+        "commit main",
+    );
+    assert_ok(
+        &run_arks(&repo_dir, &["checkout", "feature"], &[]),
+        "checkout feature",
+    );
+    assert_ok(
+        &run_arks(&repo_dir, &["rebase", "main"], &[]),
+        "rebase main",
+    );
+    assert!(repo_dir.join("main_only.txt").is_file());
+    assert!(repo_dir.join("feat.txt").is_file());
+}
+
+#[test]
+fn smart_http_fetch_refspec_insteadof_extra_header_and_scoped_credential() {
+    let tmp = TempDir::new().unwrap();
+    let seed = tmp.path().join("seed");
+    let bare = tmp.path().join("mirror.git");
+    fs::create_dir_all(&seed).unwrap();
+    assert_ok(&run_arks(&seed, &["init", "-b", "v1.0"], &[]), "init seed");
+    fs::write(seed.join("README.md"), "# smart http test\n").unwrap();
+    assert_ok(&run_arks(&seed, &["add", "README.md"], &[]), "add readme");
+    assert_ok(
+        &run_arks(&seed, &["commit", "-m", "chore: initial"], &[]),
+        "commit seed",
+    );
+    assert_ok(
+        &run_arks(
+            tmp.path(),
+            &[
+                "clone",
+                "--bare",
+                seed.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+            &[],
+        ),
+        "clone bare",
+    );
+
+    let port = pick_port();
+    let listen = format!("127.0.0.1:{port}");
+    let _srv = ChildGuard(
+        Command::new(arks_bin())
+            .args([
+                "serve-http",
+                "--listen",
+                &listen,
+                "--basic-auth",
+                "maint:secret123",
+                bare.to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn serve-http"),
+    );
+    wait_port(port);
+
+    // Plant a global config with a github.com-scoped gh helper (matching `gh auth setup-git`)
+    // to prove it does NOT fire against http://127.0.0.1:<port>.
+    let global_cfg = tmp.path().join("global.gitconfig");
+    fs::write(
+        &global_cfg,
+        "[credential \"https://github.com\"]\n\thelper = !/usr/bin/gh auth git-credential\n",
+    )
+    .unwrap();
+    let global_env = [("GIT_CONFIG_GLOBAL", global_cfg.to_str().unwrap())];
+
+    let auth_url = format!("http://maint:secret123@{listen}/mirror.git");
+    let plain_url = format!("http://{listen}/mirror.git");
+    let clone_dir = tmp.path().join("client");
+
+    assert_ok(
+        &run_arks(
+            tmp.path(),
+            &["clone", &auth_url, clone_dir.to_str().unwrap()],
+            &global_env,
+        ),
+        "smart-http clone",
+    );
+
+    // 1. Explicit +<src>:<dst> fetch refspec over Smart HTTP
+    assert_ok(
+        &run_arks(
+            &clone_dir,
+            &[
+                "fetch",
+                "origin",
+                "+refs/heads/v1.0:refs/remotes/origin/v1.0",
+            ],
+            &global_env,
+        ),
+        "smart-http fetch +refspec",
+    );
+    let fetch_head = fs::read_to_string(clone_dir.join(".git/FETCH_HEAD")).unwrap();
+    assert!(
+        fetch_head.contains("branch 'v1.0'"),
+        "FETCH_HEAD: {fetch_head}"
+    );
+
+    // 2. url.<base>.insteadOf rewrite on ls-remote
+    let base_key = format!("url.http://maint:secret123@{listen}/.insteadOf");
+    assert_ok(
+        &run_arks(
+            &clone_dir,
+            &["config", &base_key, "arks-alias://"],
+            &global_env,
+        ),
+        "config insteadOf",
+    );
+    let ls_alias = assert_ok(
+        &run_arks(
+            &clone_dir,
+            &["ls-remote", "--heads", "arks-alias://mirror.git"],
+            &global_env,
+        ),
+        "ls-remote via insteadOf",
+    );
+    assert!(
+        ls_alias.contains("refs/heads/v1.0"),
+        "ls-remote: {ls_alias}"
+    );
+
+    // 3. -c http.extraHeader Authorization against Basic-Auth-protected server
+    //    with unrelated [credential "https://github.com"] helper present.
+    let basic = base64::engine::general_purpose::STANDARD.encode("maint:secret123");
+    let hdr_opt = format!("http.extraHeader=Authorization: Basic {basic}");
+    let ls_hdr = assert_ok(
+        &run_arks(
+            &clone_dir,
+            &["-c", &hdr_opt, "ls-remote", "--heads", &plain_url],
+            &global_env,
+        ),
+        "ls-remote via -c http.extraHeader",
+    );
+    assert!(
+        ls_hdr.contains("refs/heads/v1.0"),
+        "ls-remote hdr: {ls_hdr}"
+    );
+}

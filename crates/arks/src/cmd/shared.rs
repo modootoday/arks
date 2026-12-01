@@ -128,6 +128,9 @@ pub(crate) fn resolve_rev(repo: &Repository, rev: &str) -> CliResult<Oid> {
 
 /// Fast zero-String-allocation extraction of a commit's first parent OID.
 pub(crate) fn commit_first_parent_fast(repo: &Repository, oid: &Oid) -> CliResult<Option<Oid>> {
+    if repo.is_shallow_commit(oid) {
+        return Ok(None);
+    }
     repo.store().visit_object(oid, |kind, payload| {
         if kind != arks_object::ObjectKind::Commit {
             return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
@@ -160,6 +163,9 @@ pub(crate) fn commit_parents_fast_into(
     out: &mut Vec<Oid>,
 ) -> CliResult<()> {
     out.clear();
+    if repo.is_shallow_commit(oid) {
+        return Ok(());
+    }
     repo.store().visit_object(oid, |kind, payload| {
         if kind != arks_object::ObjectKind::Commit {
             return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
@@ -258,8 +264,13 @@ fn parse_commit_lite(
 
 /// Zero-payload-allocation commit header parse for pass-through walks (e.g. `blame`).
 pub(crate) fn read_commit_lite_only(repo: &Repository, oid: &Oid) -> CliResult<CommitLite> {
-    repo.store()
-        .visit_object(oid, |kind, payload| parse_commit_lite(oid, kind, payload))?
+    let mut lite = repo
+        .store()
+        .visit_object(oid, |kind, payload| parse_commit_lite(oid, kind, payload))??;
+    if repo.is_shallow_commit(oid) {
+        lite.parents.clear();
+    }
+    Ok(lite)
 }
 
 /// Read a commit object once and parse only `tree`, `parent`, and committer timestamp.
@@ -270,7 +281,10 @@ pub(crate) fn read_commit_lite(
     oid: &Oid,
 ) -> CliResult<(CommitLite, std::sync::Arc<arks_object::RawObject>)> {
     let obj = repo.store().get_shared(oid)?;
-    let lite = parse_commit_lite(oid, obj.kind, &obj.payload)?;
+    let mut lite = parse_commit_lite(oid, obj.kind, &obj.payload)?;
+    if repo.is_shallow_commit(oid) {
+        lite.parents.clear();
+    }
     Ok((lite, obj))
 }
 
