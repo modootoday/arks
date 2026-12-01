@@ -11,6 +11,7 @@ mod daemon;
 mod dav;
 mod dumb;
 mod error;
+pub mod github_app_webhook;
 mod hooks;
 mod http;
 pub mod lfs;
