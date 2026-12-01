@@ -705,3 +705,55 @@ fn log_and_show_signature_displays_verification_and_honors_config() {
         "expected inline verification diagnostic:\n{log_err_inline}"
     );
 }
+#[cfg(unix)]
+#[test]
+fn status_detects_staged_and_worktree_filemode_changes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("mode-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    assert_ok(&run_arks(&repo_dir, &["init", "-b", "main"], &[]), "init");
+
+    let script = repo_dir.join("run.sh");
+    fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_ok(&run_arks(&repo_dir, &["add", "run.sh"], &[]), "add run.sh");
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "feat: add script"], &[]),
+        "commit run.sh",
+    );
+
+    // 1. update-index --chmod=-x changes index mode to 100644 while worktree stays 0755 -> MM
+    assert_ok(
+        &run_arks(&repo_dir, &["update-index", "--chmod=-x", "run.sh"], &[]),
+        "update-index --chmod=-x",
+    );
+    let st_both = assert_ok(
+        &run_arks(&repo_dir, &["status", "--porcelain=v1", "run.sh"], &[]),
+        "status MM",
+    );
+    assert_eq!(st_both.trim_end(), "MM run.sh");
+
+    // 2. Commit staged mode drop -> worktree still 0755 vs HEAD/index 100644 -> " M run.sh"
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "chore: drop exec bit"], &[]),
+        "commit chmod=-x",
+    );
+    let st_wt = assert_ok(
+        &run_arks(&repo_dir, &["status", "--porcelain=v1", "run.sh"], &[]),
+        "status M",
+    );
+    assert_eq!(st_wt.trim_end(), " M run.sh");
+
+    // 3. core.fileMode=false suppresses worktree exec-bit diff
+    assert_ok(
+        &run_arks(&repo_dir, &["config", "core.fileMode", "false"], &[]),
+        "config core.fileMode false",
+    );
+    let st_ignored = assert_ok(
+        &run_arks(&repo_dir, &["status", "--porcelain=v1", "run.sh"], &[]),
+        "status fileMode=false",
+    );
+    assert_eq!(st_ignored.trim(), "");
+}
