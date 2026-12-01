@@ -1540,7 +1540,10 @@ pub fn cmd_show(args: &[String]) -> CliResult<()> {
             let obj = repo.store().get_shared(&oid)?;
             match obj.kind {
                 ObjectKind::Commit => {
-                    let c = Commit::decode(&obj.payload)?;
+                    let mut c = Commit::decode(&obj.payload)?;
+                    if repo.is_shallow_commit(&oid) {
+                        c.parents.clear();
+                    }
                     show_commit(
                         &mut printer,
                         &mut out,

@@ -118,13 +118,14 @@ pub fn cmd_ls_remote(args: &[String]) -> CliResult<()> {
             return Err(CliError::fatal("No remote configured to list refs from."));
         }
     };
-    let url = match configured_source(&cfg, &remote) {
+    let raw_url = match configured_source(&cfg, &remote) {
         Some(s) => s.url,
         None if explicit.is_none() => {
             return Err(CliError::fatal("No remote configured to list refs from."));
         }
         None => remote.clone(),
     };
+    let url = arks_net::rewrite_url_instead_of_from_config(&cfg, &raw_url, false);
     if p.on("get-url") {
         println!("{url}");
         return Ok(());

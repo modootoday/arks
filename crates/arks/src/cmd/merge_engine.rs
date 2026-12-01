@@ -428,7 +428,11 @@ fn load_commit(repo: &Repository, oid: &Oid) -> CliResult<Commit> {
     if obj.kind != ObjectKind::Commit {
         return Err(CliError::Msg(format!("{} is not a commit", oid.to_hex())));
     }
-    Ok(Commit::decode(&obj.payload)?)
+    let mut commit = Commit::decode(&obj.payload)?;
+    if repo.is_shallow_commit(oid) {
+        commit.parents.clear();
+    }
+    Ok(commit)
 }
 
 fn blob_sides(repo: &Repository, tree: &Oid) -> CliResult<BTreeMap<String, Side>> {
