@@ -12,7 +12,7 @@ use crate::web::core::route::AppRoute;
 use crate::web::ui::components::{Badge, BadgeTone, Form, TextInput};
 
 /// Strict CSP header enforced on every Web UI HTML response (zero inline style/script).
-pub const STRICT_WEB_UI_CSP: &str = "default-src 'self'; script-src 'self'";
+pub const STRICT_WEB_UI_CSP: &str = crate::web::core::headers::WEB_UI_CSP;
 
 /// Standard forge navigation tab identifiers (plus `Custom` for `v2.0` tabs like `Graph`/`Stacks`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,12 +117,7 @@ pub fn respond_html(status: u16, html: String) -> HttpResponse {
         content_type: "text/html; charset=utf-8".into(),
         body: html.into_bytes(),
         www_authenticate: None,
-        extra_headers: vec![
-            ("Content-Security-Policy".into(), STRICT_WEB_UI_CSP.into()),
-            ("X-Content-Type-Options".into(), "nosniff".into()),
-            ("X-Frame-Options".into(), "DENY".into()),
-            ("Referrer-Policy".into(), "same-origin".into()),
-        ],
+        extra_headers: crate::web::core::headers::html_security_headers(false),
     }
 }
 
@@ -135,34 +130,36 @@ pub fn respond_partial(status: u16, fragment: impl Render) -> HttpResponse {
         content_type: "text/html; charset=utf-8".into(),
         body: buf.finish().into_bytes(),
         www_authenticate: None,
-        extra_headers: vec![
-            ("Content-Security-Policy".into(), STRICT_WEB_UI_CSP.into()),
-            ("X-Content-Type-Options".into(), "nosniff".into()),
-        ],
+        extra_headers: crate::web::core::headers::html_security_headers(false),
     }
 }
 
 /// Render [`Page`] as either an HTMX main-content partial or a full strict-CSP HTML5 document.
 pub fn respond_page<C: UiCtx + ?Sized, M: Render>(ctx: &C, page: Page<'_, M>) -> HttpResponse {
-    if ctx.htmx().wants_main_partial() {
-        return respond_partial(page.status, |b: &mut HtmlBuf| {
+    let mut resp = if ctx.htmx().wants_main_partial() {
+        respond_partial(page.status, |b: &mut HtmlBuf| {
             b.el("div", &[Attr::Id("main-content")], |m: &mut HtmlBuf| {
                 page.main.render_to(m);
             });
-        });
-    }
-
-    let mut out = HtmlBuf::with_capacity(4096);
-    out.raw_trusted(TrustedHtml::from_static("<!doctype html>\n"));
-    out.el(
-        "html",
-        &[Attr::Lang("en"), Attr::Data("theme", "dark")],
-        |doc: &mut HtmlBuf| {
-            render_head(ctx, &page, doc);
-            render_body(ctx, &page, doc);
-        },
-    );
-    respond_html(page.status, out.finish())
+        })
+    } else {
+        let mut out = HtmlBuf::with_capacity(4096);
+        out.raw_trusted(TrustedHtml::from_static("<!doctype html>\n"));
+        out.el(
+            "html",
+            &[Attr::Lang("en"), Attr::Data("theme", "dark")],
+            |doc: &mut HtmlBuf| {
+                render_head(ctx, &page, doc);
+                render_body(ctx, &page, doc);
+            },
+        );
+        respond_html(page.status, out.finish())
+    };
+    resp.extra_headers
+        .extend(crate::web::core::headers::html_cache_headers(
+            ctx.session().is_some(),
+        ));
+    resp
 }
 
 fn render_head<C: UiCtx + ?Sized, M: Render>(ctx: &C, page: &Page<'_, M>, out: &mut HtmlBuf) {
