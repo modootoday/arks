@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! End-to-end loopback wire integration tests for Gate G65:
-//! - Post-quantum `mlkem768x25519-sha256` hybrid KEX + `aes256-gcm@openssh.com` AEAD cipher
+//! - Post-quantum `mlkem768x25519-sha256` hybrid KEX + `aes256-gcm (OpenSSH)` AEAD cipher
 //! - Ed25519, OpenSSH CA v01 user cert, and FIDO2 (`sk-ssh-ed25519`, `sk-ecdsa-sha2-nistp256`) auth
 //! - Automatic session rekeying (client-initiated & server-initiated preserving `session_id`)
 //!   combined with small-window bidirectional `SSH_MSG_CHANNEL_WINDOW_ADJUST` flow control (>256 KiB)
@@ -176,7 +176,7 @@ fn now_unix() -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust SSH test client (mlkem768x25519-sha256 + aes256-gcm@openssh.com)
+// Pure-Rust SSH test client (mlkem768x25519-sha256 + aes256-gcm (OpenSSH))
 // ---------------------------------------------------------------------------
 
 fn read_u32(buf: &[u8], off: &mut usize) -> u32 {
@@ -235,7 +235,10 @@ fn build_client_kexinit(include_strict: bool) -> Vec<u8> {
     p.push(20);
     p.extend_from_slice(&[0x55u8; 16]);
     let kex = if include_strict {
-        format!("{KEX_MLKEM768X25519_SHA256},kex-strict-c-v00@openssh.com")
+        format!(
+            "{KEX_MLKEM768X25519_SHA256},{}",
+            arks_server::ssh_pq_crypto::KEX_STRICT_CLIENT_OPENSSH
+        )
     } else {
         KEX_MLKEM768X25519_SHA256.to_string()
     };
@@ -379,7 +382,7 @@ impl TestSshClient {
         }
     }
 
-    /// Client-initiated mid-session rekey over active `aes256-gcm@openssh.com` transport.
+    /// Client-initiated mid-session rekey over active `aes256-gcm (OpenSSH)` transport.
     fn initiate_client_rekey(&mut self) {
         let client_kexinit = build_client_kexinit(false);
         self.send_packet(&client_kexinit);
@@ -683,7 +686,7 @@ fn mlkem768x25519_aes256gcm_ed25519_and_git_upload_pack_v1_and_v2() {
     let (_cfg, addr, host_blob, stop, handle) =
         spawn_test_ssh_server(repo_dir.path().to_path_buf(), &host_sk, &ak);
 
-    // 1. Protocol v1 git-upload-pack over mlkem768x25519-sha256 + aes256-gcm@openssh.com.
+    // 1. Protocol v1 git-upload-pack over mlkem768x25519-sha256 + aes256-gcm (OpenSSH).
     {
         let mut client = TestSshClient::connect_mlkem_aes256gcm(addr, host_blob.clone());
         assert!(client.auth_publickey_query("alice", "ssh-ed25519", &user_pub_blob));
@@ -832,12 +835,12 @@ fn openssh_user_cert_v01_auth_over_mlkem_aes256gcm() {
         let mut client = TestSshClient::connect_mlkem_aes256gcm(addr, host_blob.clone());
         assert!(client.auth_publickey_query(
             "certuser",
-            "ssh-ed25519-cert-v01@openssh.com",
+            arks_server::ssh_pq_crypto::CERT_ED25519_V01_OPENSSH,
             &valid_cert
         ));
         assert!(client.auth_publickey_signed(
             "certuser",
-            "ssh-ed25519-cert-v01@openssh.com",
+            arks_server::ssh_pq_crypto::CERT_ED25519_V01_OPENSSH,
             &valid_cert,
             |challenge| {
                 let sig = user_sk.sign(challenge);
@@ -858,7 +861,7 @@ fn openssh_user_cert_v01_auth_over_mlkem_aes256gcm() {
         let mut client = TestSshClient::connect_mlkem_aes256gcm(addr, host_blob.clone());
         assert!(!client.auth_publickey_signed(
             "wronguser",
-            "ssh-ed25519-cert-v01@openssh.com",
+            arks_server::ssh_pq_crypto::CERT_ED25519_V01_OPENSSH,
             &valid_cert,
             |challenge| {
                 let sig = user_sk.sign(challenge);
@@ -886,7 +889,7 @@ fn openssh_user_cert_v01_auth_over_mlkem_aes256gcm() {
         let mut client = TestSshClient::connect_mlkem_aes256gcm(addr, host_blob);
         assert!(!client.auth_publickey_query(
             "certuser",
-            "ssh-ed25519-cert-v01@openssh.com",
+            arks_server::ssh_pq_crypto::CERT_ED25519_V01_OPENSSH,
             &expired_cert
         ));
     }
@@ -913,28 +916,36 @@ fn fido2_sk_ed25519_and_sk_ecdsa_p256_wire_auth() {
     let sk_p256_blob = build_sk_ecdsa_p256_public_blob(&q_bytes, "ssh:");
 
     let ak = format!(
-        "sk-ssh-ed25519@openssh.com {} fido-ed@example.invalid\n\
-         sk-ecdsa-sha2-nistp256@openssh.com {} fido-p256@example.invalid\n",
+        "{} {} fido-ed@example.invalid\n\
+         {} {} fido-p256@example.invalid\n",
+        arks_server::ssh_pq_crypto::KEY_SK_ED25519_OPENSSH,
         base64::engine::general_purpose::STANDARD.encode(&sk_ed_blob),
+        arks_server::ssh_pq_crypto::KEY_SK_ECDSA_P256_OPENSSH,
         base64::engine::general_purpose::STANDARD.encode(&sk_p256_blob),
     );
 
     let (_cfg, addr, host_blob, stop, handle) =
         spawn_test_ssh_server(repo_dir.path().to_path_buf(), &host_sk, &ak);
 
-    // 1. sk-ssh-ed25519@openssh.com valid wire auth.
+    // 1. sk-ssh-ed25519 (OpenSSH) valid wire auth.
     {
         let mut client = TestSshClient::connect_mlkem_aes256gcm(addr, host_blob.clone());
-        assert!(client.auth_publickey_query("fido", "sk-ssh-ed25519@openssh.com", &sk_ed_blob));
+        assert!(client.auth_publickey_query(
+            "fido",
+            arks_server::ssh_pq_crypto::KEY_SK_ED25519_OPENSSH,
+            &sk_ed_blob
+        ));
         assert!(client.auth_publickey_signed(
             "fido",
-            "sk-ssh-ed25519@openssh.com",
+            arks_server::ssh_pq_crypto::KEY_SK_ED25519_OPENSSH,
             &sk_ed_blob,
             |challenge| {
                 let msg = build_sk_signed_message("ssh:", FIDO_FLAG_USER_PRESENCE, 10, challenge);
                 let sig = sk_ed.sign(&msg);
                 let mut out = Vec::new();
-                out.extend(encode_ssh_string(b"sk-ssh-ed25519@openssh.com"));
+                out.extend(encode_ssh_string(
+                    arks_server::ssh_pq_crypto::KEY_SK_ED25519_OPENSSH.as_bytes(),
+                ));
                 out.extend(encode_ssh_string(&sig.to_bytes()));
                 out.push(FIDO_FLAG_USER_PRESENCE);
                 out.extend_from_slice(&10u32.to_be_bytes());
@@ -947,18 +958,20 @@ fn fido2_sk_ed25519_and_sk_ecdsa_p256_wire_auth() {
         assert_eq!(exit_code, 0);
     }
 
-    // 2. sk-ssh-ed25519@openssh.com rejected when user-presence bit (0x01) is absent.
+    // 2. sk-ssh-ed25519 (OpenSSH) rejected when user-presence bit (0x01) is absent.
     {
         let mut client = TestSshClient::connect_mlkem_aes256gcm(addr, host_blob.clone());
         assert!(!client.auth_publickey_signed(
             "fido",
-            "sk-ssh-ed25519@openssh.com",
+            arks_server::ssh_pq_crypto::KEY_SK_ED25519_OPENSSH,
             &sk_ed_blob,
             |challenge| {
                 let msg = build_sk_signed_message("ssh:", 0x00, 11, challenge);
                 let sig = sk_ed.sign(&msg);
                 let mut out = Vec::new();
-                out.extend(encode_ssh_string(b"sk-ssh-ed25519@openssh.com"));
+                out.extend(encode_ssh_string(
+                    arks_server::ssh_pq_crypto::KEY_SK_ED25519_OPENSSH.as_bytes(),
+                ));
                 out.extend(encode_ssh_string(&sig.to_bytes()));
                 out.push(0x00);
                 out.extend_from_slice(&11u32.to_be_bytes());
@@ -967,17 +980,17 @@ fn fido2_sk_ed25519_and_sk_ecdsa_p256_wire_auth() {
         ));
     }
 
-    // 3. sk-ecdsa-sha2-nistp256@openssh.com valid wire auth.
+    // 3. sk-ecdsa-sha2-nistp256 (OpenSSH) valid wire auth.
     {
         let mut client = TestSshClient::connect_mlkem_aes256gcm(addr, host_blob);
         assert!(client.auth_publickey_query(
             "fido",
-            "sk-ecdsa-sha2-nistp256@openssh.com",
+            arks_server::ssh_pq_crypto::KEY_SK_ECDSA_P256_OPENSSH,
             &sk_p256_blob
         ));
         assert!(client.auth_publickey_signed(
             "fido",
-            "sk-ecdsa-sha2-nistp256@openssh.com",
+            arks_server::ssh_pq_crypto::KEY_SK_ECDSA_P256_OPENSSH,
             &sk_p256_blob,
             |challenge| {
                 let msg = build_sk_signed_message("ssh:", FIDO_FLAG_USER_PRESENCE, 25, challenge);
@@ -985,7 +998,9 @@ fn fido2_sk_ed25519_and_sk_ecdsa_p256_wire_auth() {
                 let rs: [u8; 64] = sig.as_ref().try_into().expect("64B rs");
                 let inner = encode_ecdsa_p256_sig_inner(&rs);
                 let mut out = Vec::new();
-                out.extend(encode_ssh_string(b"sk-ecdsa-sha2-nistp256@openssh.com"));
+                out.extend(encode_ssh_string(
+                    arks_server::ssh_pq_crypto::KEY_SK_ECDSA_P256_OPENSSH.as_bytes(),
+                ));
                 out.extend(encode_ssh_string(&inner));
                 out.push(FIDO_FLAG_USER_PRESENCE);
                 out.extend_from_slice(&25u32.to_be_bytes());

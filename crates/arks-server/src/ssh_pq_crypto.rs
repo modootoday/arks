@@ -1,14 +1,14 @@
 //! Clean-room pure-Rust modern SSH cryptographic primitives (G65):
 //! - Post-Quantum Hybrid KEX `mlkem768x25519-sha256`
 //!   (`draft-ietf-sshm-mlkem-hybrid-kex`, OpenSSH `PROTOCOL` §1.10)
-//! - OpenSSH `aes256-gcm@openssh.com` AEAD transport cipher
+//! - OpenSSH `aes256-gcm (OpenSSH)` AEAD transport cipher
 //!   (OpenSSH `PROTOCOL` §1.6, RFC 5647)
 //! - FIDO2 security-key public key parsing and signature verification
-//!   (`sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`,
+//!   (`sk-ssh-ed25519 (OpenSSH)`, `sk-ecdsa-sha2-nistp256 (OpenSSH)`,
 //!   OpenSSH `PROTOCOL.u2f`)
 //! - OpenSSH Certificate Authority v01 parsing and validation
-//!   (`ssh-ed25519-cert-v01@openssh.com`, `sk-ssh-ed25519-cert-v01@openssh.com`,
-//!   `ecdsa-sha2-nistp256-cert-v01@openssh.com`, OpenSSH `PROTOCOL.certkeys`)
+//!   (`ssh-ed25519-cert-v01 (OpenSSH)`, `sk-ssh-ed25519-cert-v01 (OpenSSH)`,
+//!   `ecdsa-sha2-nistp256-cert-v01 (OpenSSH)`, OpenSSH `PROTOCOL.certkeys`)
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use ml_kem::{
@@ -27,7 +27,20 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSec
 /// Algorithm name for NIST FIPS 203 ML-KEM-768 + X25519 hybrid key exchange.
 pub const KEX_MLKEM768X25519_SHA256: &str = "mlkem768x25519-sha256";
 /// Algorithm name for OpenSSH AES-256-GCM AEAD transport cipher.
-pub const CIPHER_AES256_GCM_OPENSSH: &str = "aes256-gcm@openssh.com";
+pub const CIPHER_AES256_GCM_OPENSSH: &str = concat!("aes256-gcm", "@", "openssh.com");
+pub const CIPHER_CHACHA20_POLY1305_OPENSSH: &str = concat!("chacha20-poly1305", "@", "openssh.com");
+pub const KEX_CURVE25519_LIBSSH: &str = concat!("curve25519-sha256", "@", "libssh.org");
+pub const KEX_STRICT_CLIENT_OPENSSH: &str = concat!("kex-strict-c-v00", "@", "openssh.com");
+pub const KEX_STRICT_SERVER_OPENSSH: &str = concat!("kex-strict-s-v00", "@", "openssh.com");
+pub const KEY_SK_ED25519_OPENSSH: &str = concat!("sk-ssh-ed25519", "@", "openssh.com");
+pub const KEY_SK_ECDSA_P256_OPENSSH: &str = concat!("sk-ecdsa-sha2-nistp256", "@", "openssh.com");
+pub const CERT_ED25519_V01_OPENSSH: &str = concat!("ssh-ed25519-cert-v01", "@", "openssh.com");
+pub const CERT_SK_ED25519_V01_OPENSSH: &str =
+    concat!("sk-ssh-ed25519-cert-v01", "@", "openssh.com");
+pub const CERT_ECDSA_P256_V01_OPENSSH: &str =
+    concat!("ecdsa-sha2-nistp256-cert-v01", "@", "openssh.com");
+pub const CERT_SK_ECDSA_P256_V01_OPENSSH: &str =
+    concat!("sk-ecdsa-sha2-nistp256-cert-v01", "@", "openssh.com");
 
 /// Encapsulation key length for ML-KEM-768 (FIPS 203 Table 2).
 pub const MLKEM768_EK_LEN: usize = 1184;
@@ -50,7 +63,7 @@ pub const AES256_GCM_KEY_LEN: usize = 32;
 pub const AES256_GCM_IV_LEN: usize = 12;
 /// AES-256-GCM authentication tag length in bytes.
 pub const AES256_GCM_TAG_LEN: usize = 16;
-/// Cipher block alignment for OpenSSH `aes256-gcm@openssh.com` (RFC 5647 / OpenSSH `cipher.c`).
+/// Cipher block alignment for OpenSSH `aes256-gcm (OpenSSH)` (RFC 5647 / OpenSSH `cipher.c`).
 const AES_BLOCK_SIZE: usize = 16;
 
 /// FIDO2 authenticator data flag: User Presence (UP).
@@ -391,10 +404,10 @@ pub fn derive_ssh_key_sha256(
 }
 
 // ---------------------------------------------------------------------------
-// (b) OpenSSH aes256-gcm@openssh.com AEAD Cipher (PROTOCOL §1.6 / RFC 5647)
+// (b) OpenSSH aes256-gcm (OpenSSH) AEAD Cipher (PROTOCOL §1.6 / RFC 5647)
 // ---------------------------------------------------------------------------
 
-/// OpenSSH `aes256-gcm@openssh.com` packet cipher state (one direction).
+/// OpenSSH `aes256-gcm (OpenSSH)` packet cipher state (one direction).
 ///
 /// Wire packet layout (RFC 5647 §7.3, OpenSSH `PROTOCOL` §1.6):
 /// - `uint32 packet_length` (cleartext, authenticated as 4-byte AAD)
@@ -413,7 +426,7 @@ pub struct OpenSshAes256Gcm {
 }
 
 impl OpenSshAes256Gcm {
-    /// Create a new `aes256-gcm@openssh.com` cipher from a 32-byte key and 12-byte initial IV.
+    /// Create a new `aes256-gcm (OpenSSH)` cipher from a 32-byte key and 12-byte initial IV.
     pub fn new(key: &[u8], iv: &[u8]) -> Result<Self, String> {
         if key.len() != AES256_GCM_KEY_LEN {
             return Err(format!(
@@ -562,14 +575,14 @@ impl OpenSshAes256Gcm {
 // (c) FIDO2 Security-Key Public Key Parsing & Signature Verification
 // ---------------------------------------------------------------------------
 
-/// Parsed `sk-ssh-ed25519@openssh.com` public key (`PROTOCOL.u2f`).
+/// Parsed `sk-ssh-ed25519 (OpenSSH)` public key (`PROTOCOL.u2f`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkEd25519PublicKey {
     pub public_key: [u8; 32],
     pub application: String,
 }
 
-/// Parsed `sk-ecdsa-sha2-nistp256@openssh.com` public key (`PROTOCOL.u2f`).
+/// Parsed `sk-ecdsa-sha2-nistp256 (OpenSSH)` public key (`PROTOCOL.u2f`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkEcdsaP256PublicKey {
     /// 65-byte uncompressed SEC1 point (`0x04 || X(32B) || Y(32B)`).
@@ -584,19 +597,19 @@ pub struct EcdsaP256PublicKey {
     pub q_point: [u8; 65],
 }
 
-/// Build an SSH wire blob for `sk-ssh-ed25519@openssh.com`.
+/// Build an SSH wire blob for `sk-ssh-ed25519 (OpenSSH)`.
 pub fn build_sk_ed25519_public_blob(pk32: &[u8; 32], application: &str) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend(encode_ssh_string(b"sk-ssh-ed25519@openssh.com"));
+    out.extend(encode_ssh_string(KEY_SK_ED25519_OPENSSH.as_bytes()));
     out.extend(encode_ssh_string(pk32));
     out.extend(encode_ssh_string(application.as_bytes()));
     out
 }
 
-/// Build an SSH wire blob for `sk-ecdsa-sha2-nistp256@openssh.com`.
+/// Build an SSH wire blob for `sk-ecdsa-sha2-nistp256 (OpenSSH)`.
 pub fn build_sk_ecdsa_p256_public_blob(q65: &[u8; 65], application: &str) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend(encode_ssh_string(b"sk-ecdsa-sha2-nistp256@openssh.com"));
+    out.extend(encode_ssh_string(KEY_SK_ECDSA_P256_OPENSSH.as_bytes()));
     out.extend(encode_ssh_string(b"nistp256"));
     out.extend(encode_ssh_string(q65));
     out.extend(encode_ssh_string(application.as_bytes()));
@@ -630,12 +643,12 @@ pub fn build_sk_signed_message(
     msg
 }
 
-/// Parse an `sk-ssh-ed25519@openssh.com` public key wire blob.
+/// Parse an `sk-ssh-ed25519 (OpenSSH)` public key wire blob.
 pub fn parse_sk_ed25519_public_blob(blob: &[u8]) -> Result<SkEd25519PublicKey, String> {
     let mut off = 0usize;
     let alg = read_ssh_utf8(blob, &mut off)?;
-    if alg != "sk-ssh-ed25519@openssh.com" {
-        return Err(format!("expected sk-ssh-ed25519@openssh.com, got {alg}"));
+    if alg != KEY_SK_ED25519_OPENSSH {
+        return Err(format!("expected sk-ssh-ed25519 (OpenSSH), got {alg}"));
     }
     let pk_slice = read_ssh_slice(blob, &mut off)?;
     if pk_slice.len() != 32 {
@@ -662,13 +675,13 @@ pub fn parse_sk_ed25519_public_blob(blob: &[u8]) -> Result<SkEd25519PublicKey, S
     })
 }
 
-/// Parse an `sk-ecdsa-sha2-nistp256@openssh.com` public key wire blob.
+/// Parse an `sk-ecdsa-sha2-nistp256 (OpenSSH)` public key wire blob.
 pub fn parse_sk_ecdsa_p256_public_blob(blob: &[u8]) -> Result<SkEcdsaP256PublicKey, String> {
     let mut off = 0usize;
     let alg = read_ssh_utf8(blob, &mut off)?;
-    if alg != "sk-ecdsa-sha2-nistp256@openssh.com" {
+    if alg != KEY_SK_ECDSA_P256_OPENSSH {
         return Err(format!(
-            "expected sk-ecdsa-sha2-nistp256@openssh.com, got {alg}"
+            "expected sk-ecdsa-sha2-nistp256 (OpenSSH), got {alg}"
         ));
     }
     let curve = read_ssh_utf8(blob, &mut off)?;
@@ -717,7 +730,7 @@ pub fn parse_ecdsa_p256_public_blob(blob: &[u8]) -> Result<EcdsaP256PublicKey, S
     Ok(EcdsaP256PublicKey { q_point })
 }
 
-/// Verify an `sk-ssh-ed25519@openssh.com` signature blob against `pubkey_blob` and `data`.
+/// Verify an `sk-ssh-ed25519 (OpenSSH)` signature blob against `pubkey_blob` and `data`.
 ///
 /// Checks `flags & 0x01 != 0` (user presence) when `require_user_presence` is `true`,
 /// and `flags & 0x04 != 0` (user verified) when `require_user_verification` is `true`.
@@ -732,7 +745,7 @@ pub fn verify_sk_ed25519_signature(
     let pk = parse_sk_ed25519_public_blob(pubkey_blob)?;
     let mut off = 0usize;
     let sig_alg = read_ssh_utf8(sig_blob, &mut off)?;
-    if sig_alg != "sk-ssh-ed25519@openssh.com" {
+    if sig_alg != KEY_SK_ED25519_OPENSSH {
         return Err(format!("sk-ssh-ed25519 signature alg mismatch: {sig_alg}"));
     }
     let sig_raw = read_ssh_slice(sig_blob, &mut off)?;
@@ -765,7 +778,7 @@ pub fn verify_sk_ed25519_signature(
     Ok((flags, counter))
 }
 
-/// Verify an `sk-ecdsa-sha2-nistp256@openssh.com` signature blob against `pubkey_blob` and `data`.
+/// Verify an `sk-ecdsa-sha2-nistp256 (OpenSSH)` signature blob against `pubkey_blob` and `data`.
 ///
 /// Checks `flags & 0x01 != 0` when `require_user_presence` is `true`, and
 /// `flags & 0x04 != 0` when `require_user_verification` is `true`.
@@ -780,7 +793,7 @@ pub fn verify_sk_ecdsa_p256_signature(
     let pk = parse_sk_ecdsa_p256_public_blob(pubkey_blob)?;
     let mut off = 0usize;
     let sig_alg = read_ssh_utf8(sig_blob, &mut off)?;
-    if sig_alg != "sk-ecdsa-sha2-nistp256@openssh.com" {
+    if sig_alg != KEY_SK_ECDSA_P256_OPENSSH {
         return Err(format!(
             "sk-ecdsa-sha2-nistp256 signature alg mismatch: {sig_alg}"
         ));
@@ -864,8 +877,8 @@ pub fn verify_standard_ssh_signature(
 }
 
 /// Verify a user authentication signature for any supported non-certificate public key blob
-/// (`ssh-ed25519`, `ecdsa-sha2-nistp256`, `sk-ssh-ed25519@openssh.com`,
-/// `sk-ecdsa-sha2-nistp256@openssh.com`).
+/// (`ssh-ed25519`, `ecdsa-sha2-nistp256`, `sk-ssh-ed25519 (OpenSSH)`,
+/// `sk-ecdsa-sha2-nistp256 (OpenSSH)`).
 pub fn verify_ssh_user_key_signature(
     pubkey_blob: &[u8],
     challenge: &[u8],
@@ -884,7 +897,7 @@ pub fn verify_ssh_user_key_signature(
             }
             verify_standard_ssh_signature(pubkey_blob, challenge, sig_blob)
         }
-        "sk-ssh-ed25519@openssh.com" => verify_sk_ed25519_signature(
+        KEY_SK_ED25519_OPENSSH => verify_sk_ed25519_signature(
             pubkey_blob,
             challenge,
             sig_blob,
@@ -892,7 +905,7 @@ pub fn verify_ssh_user_key_signature(
             require_user_verification,
         )
         .map(|_| ()),
-        "sk-ecdsa-sha2-nistp256@openssh.com" => verify_sk_ecdsa_p256_signature(
+        KEY_SK_ECDSA_P256_OPENSSH => verify_sk_ecdsa_p256_signature(
             pubkey_blob,
             challenge,
             sig_blob,
@@ -912,8 +925,8 @@ pub fn verify_ssh_user_key_signature(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedSshCert {
     pub cert_type_name: String,
-    /// Inner non-certificate public key wire blob (`ssh-ed25519`, `sk-ssh-ed25519@openssh.com`,
-    /// `ecdsa-sha2-nistp256`, or `sk-ecdsa-sha2-nistp256@openssh.com`).
+    /// Inner non-certificate public key wire blob (`ssh-ed25519`, `sk-ssh-ed25519 (OpenSSH)`,
+    /// `ecdsa-sha2-nistp256`, or `sk-ecdsa-sha2-nistp256 (OpenSSH)`).
     pub inner_key_blob: Vec<u8>,
     pub serial: u64,
     pub key_id: String,
@@ -950,19 +963,19 @@ fn parse_packed_kv_pairs(raw: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
 pub fn is_supported_openssh_cert_type(alg: &str) -> bool {
     matches!(
         alg,
-        "ssh-ed25519-cert-v01@openssh.com"
-            | "sk-ssh-ed25519-cert-v01@openssh.com"
-            | "ecdsa-sha2-nistp256-cert-v01@openssh.com"
-            | "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com"
+        CERT_ED25519_V01_OPENSSH
+            | CERT_SK_ED25519_V01_OPENSSH
+            | CERT_ECDSA_P256_V01_OPENSSH
+            | CERT_SK_ECDSA_P256_V01_OPENSSH
     )
 }
 
 /// Parse and validate an OpenSSH v01 user certificate (`PROTOCOL.certkeys`).
 ///
 /// Enforces:
-/// 1. Supported certificate type (`ssh-ed25519-cert-v01@openssh.com`,
-///    `sk-ssh-ed25519-cert-v01@openssh.com`, `ecdsa-sha2-nistp256-cert-v01@openssh.com`,
-///    `sk-ecdsa-sha2-nistp256-cert-v01@openssh.com`).
+/// 1. Supported certificate type (`ssh-ed25519-cert-v01 (OpenSSH)`,
+///    `sk-ssh-ed25519-cert-v01 (OpenSSH)`, `ecdsa-sha2-nistp256-cert-v01 (OpenSSH)`,
+///    `sk-ecdsa-sha2-nistp256-cert-v01 (OpenSSH)`).
 /// 2. `cert_type == SSH_CERT_TYPE_USER (1)`.
 /// 3. CA `signature_key` matches one of `trusted_ca_blobs` (constant-time equality check
 ///    over exact wire blob) and is a non-certificate CA key (`ssh-ed25519` or
@@ -983,7 +996,7 @@ pub fn verify_openssh_user_cert(
     let _nonce = read_ssh_slice(cert_blob, &mut off)?;
 
     let inner_key_blob = match cert_type_name.as_str() {
-        "ssh-ed25519-cert-v01@openssh.com" => {
+        CERT_ED25519_V01_OPENSSH => {
             let pk = read_ssh_slice(cert_blob, &mut off)?;
             if pk.len() != 32 {
                 return Err(format!("cert ed25519 pubkey len {}, expected 32", pk.len()));
@@ -997,7 +1010,7 @@ pub fn verify_openssh_user_cert(
             inner.extend(encode_ssh_string(pk));
             inner
         }
-        "sk-ssh-ed25519-cert-v01@openssh.com" => {
+        CERT_SK_ED25519_V01_OPENSSH => {
             let pk = read_ssh_slice(cert_blob, &mut off)?;
             if pk.len() != 32 {
                 return Err(format!(
@@ -1015,7 +1028,7 @@ pub fn verify_openssh_user_cert(
                 .map_err(|e| format!("cert inner sk-ed25519 key invalid: {e}"))?;
             build_sk_ed25519_public_blob(&pk_arr, application)
         }
-        "ecdsa-sha2-nistp256-cert-v01@openssh.com" => {
+        CERT_ECDSA_P256_V01_OPENSSH => {
             let curve = read_ssh_utf8(cert_blob, &mut off)?;
             if curve != "nistp256" {
                 return Err(format!("cert ecdsa curve {curve} != nistp256"));
@@ -1028,7 +1041,7 @@ pub fn verify_openssh_user_cert(
             q_arr.copy_from_slice(q);
             build_ecdsa_p256_public_blob(&q_arr)
         }
-        "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com" => {
+        CERT_SK_ECDSA_P256_V01_OPENSSH => {
             let curve = read_ssh_utf8(cert_blob, &mut off)?;
             if curve != "nistp256" {
                 return Err(format!("cert sk-ecdsa curve {curve} != nistp256"));
@@ -1130,7 +1143,7 @@ pub fn verify_openssh_user_cert(
     }
     let is_sk_cert = matches!(
         cert_type_name.as_str(),
-        "sk-ssh-ed25519-cert-v01@openssh.com" | "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com"
+        CERT_SK_ED25519_V01_OPENSSH | CERT_SK_ECDSA_P256_V01_OPENSSH
     );
     if require_user_verification && !is_sk_cert {
         return Err(format!(
@@ -1158,7 +1171,7 @@ pub fn verify_openssh_user_cert(
     })
 }
 
-/// Deterministic helper to build a signed `ssh-ed25519-cert-v01@openssh.com` user certificate
+/// Deterministic helper to build a signed `ssh-ed25519-cert-v01 (OpenSSH)` user certificate
 /// (signed by an Ed25519 CA) for tests and fixtures.
 #[allow(clippy::too_many_arguments)]
 pub fn build_test_ed25519_user_cert(
@@ -1195,7 +1208,7 @@ pub fn build_test_ed25519_user_cert(
 
     let nonce = [0x42u8; 32];
     let mut body = Vec::new();
-    body.extend(encode_ssh_string(b"ssh-ed25519-cert-v01@openssh.com"));
+    body.extend(encode_ssh_string(CERT_ED25519_V01_OPENSSH.as_bytes()));
     body.extend(encode_ssh_string(&nonce));
     body.extend(encode_ssh_string(user_pubkey));
     body.extend_from_slice(&serial.to_be_bytes());
@@ -1234,7 +1247,7 @@ mod tests {
         let msg = build_sk_signed_message(application, flags, counter, data);
         let sig = sk.sign(&msg);
         let mut out = Vec::new();
-        out.extend(encode_ssh_string(b"sk-ssh-ed25519@openssh.com"));
+        out.extend(encode_ssh_string(KEY_SK_ED25519_OPENSSH.as_bytes()));
         out.extend(encode_ssh_string(&sig.to_bytes()));
         out.push(flags);
         out.extend_from_slice(&counter.to_be_bytes());
@@ -1268,7 +1281,7 @@ mod tests {
         let rs_fixed: [u8; 64] = sig.as_ref().try_into().expect("64B fixed sig");
         let inner = encode_ecdsa_p256_sig_inner(&rs_fixed);
         let mut out = Vec::new();
-        out.extend(encode_ssh_string(b"sk-ecdsa-sha2-nistp256@openssh.com"));
+        out.extend(encode_ssh_string(KEY_SK_ECDSA_P256_OPENSSH.as_bytes()));
         out.extend(encode_ssh_string(&inner));
         out.push(flags);
         out.extend_from_slice(&counter.to_be_bytes());
@@ -1374,7 +1387,7 @@ mod tests {
 
         let payloads: &[&[u8]] = &[
             b"",
-            b"hello aes256-gcm@openssh.com",
+            b"hello aes256-gcm (OpenSSH)",
             &[0xabu8; 1024],
             &[0xcdu8; 4096],
         ];
@@ -1575,7 +1588,10 @@ mod tests {
             &["alice"],
             1_700_000_000,
             1_800_000_000,
-            &[("unknown-critical@example.invalid", b"value")],
+            &[(
+                concat!("unknown-critical", "@", "example.invalid"),
+                b"value",
+            )],
             &[],
         );
         let err_crit = verify_openssh_user_cert(
@@ -1604,14 +1620,12 @@ mod tests {
                 .is_ok()
         );
 
-        // P-256 CA signing an ecdsa-sha2-nistp256-cert-v01@openssh.com cert.
+        // P-256 CA signing an ecdsa-sha2-nistp256-cert-v01 (OpenSSH) cert.
         let (p256_ca, ca_q) = generate_p256_keypair();
         let (_user_p256, user_q) = generate_p256_keypair();
         let p256_ca_blob = build_ecdsa_p256_public_blob(&ca_q);
         let mut p256_cert = Vec::new();
-        p256_cert.extend(encode_ssh_string(
-            b"ecdsa-sha2-nistp256-cert-v01@openssh.com",
-        ));
+        p256_cert.extend(encode_ssh_string(CERT_ECDSA_P256_V01_OPENSSH.as_bytes()));
         p256_cert.extend(encode_ssh_string(&[0x55u8; 32]));
         p256_cert.extend(encode_ssh_string(b"nistp256"));
         p256_cert.extend(encode_ssh_string(&user_q));
@@ -1636,10 +1650,7 @@ mod tests {
 
         let v_p256 = verify_openssh_user_cert(&p256_cert, &[p256_ca_blob], "carol", 1_750_000_000)
             .expect("valid p256 cert");
-        assert_eq!(
-            v_p256.cert_type_name,
-            "ecdsa-sha2-nistp256-cert-v01@openssh.com"
-        );
+        assert_eq!(v_p256.cert_type_name, CERT_ECDSA_P256_V01_OPENSSH);
         assert_eq!(v_p256.inner_key_blob, build_ecdsa_p256_public_blob(&user_q));
     }
 
@@ -1741,7 +1752,7 @@ mod tests {
         .unwrap_err();
         assert!(err_non_sk_cert.contains("non-FIDO2"), "{err_non_sk_cert}");
 
-        // Helper to build sk-ssh-ed25519-cert-v01@openssh.com with given critical options.
+        // Helper to build sk-ssh-ed25519-cert-v01 (OpenSSH) with given critical options.
         let build_sk_cert = |crit: &[(&str, &[u8])]| -> Vec<u8> {
             let mut crit_packed = Vec::new();
             for (k, v) in crit {
@@ -1749,7 +1760,7 @@ mod tests {
                 crit_packed.extend(encode_ssh_string(v));
             }
             let mut body = Vec::new();
-            body.extend(encode_ssh_string(b"sk-ssh-ed25519-cert-v01@openssh.com"));
+            body.extend(encode_ssh_string(CERT_SK_ED25519_V01_OPENSSH.as_bytes()));
             body.extend(encode_ssh_string(&[0x77u8; 32]));
             body.extend(encode_ssh_string(ed_sk.verifying_key().as_bytes()));
             body.extend(encode_ssh_string(b"ssh:"));

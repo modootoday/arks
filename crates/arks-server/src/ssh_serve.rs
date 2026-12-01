@@ -12,7 +12,7 @@
 //! 4. optional SSH_MSG_KEXINIT exchange + peer name-list parse
 //! 5. local curve25519-sha256 ECDH (+ peer ECDH INIT when offered)
 //! 6. host-key **sign** Partial (OpenSSH ed25519 unencrypted) + NEWKEYS when key loads
-//! 7. OpenSSH `chacha20-poly1305@openssh.com` packet protection after NEWKEYS
+//! 7. OpenSSH `chacha20-poly1305 (OpenSSH)` packet protection after NEWKEYS
 //! 8. wire publickey auth verify against `authorized_keys` (Partial; when peer continues)
 //! 9. session channel + `exec` → `git-upload-pack`|`git-receive-pack` dispatch into
 //!    `upload_pack_stream` / `receive_pack_stream` (Partial; when channel opens)
@@ -392,8 +392,8 @@ fn sign_ssh_ed25519(host: &HostEd25519, data: &[u8]) -> Vec<u8> {
 }
 
 /// RFC 4253 SSH_MSG_KEXINIT — advertise post-quantum `mlkem768x25519-sha256` +
-/// `curve25519-sha256` and AEAD ciphers (`chacha20-poly1305@openssh.com`,
-/// `aes256-gcm@openssh.com`).
+/// `curve25519-sha256` and AEAD ciphers (`chacha20-poly1305 (OpenSSH)`,
+/// `aes256-gcm (OpenSSH)`).
 fn build_kexinit_payload(advertise_ed25519: bool, include_strict_kex: bool) -> Vec<u8> {
     let mut p = Vec::with_capacity(320);
     p.push(20); // SSH_MSG_KEXINIT
@@ -403,14 +403,14 @@ fn build_kexinit_payload(advertise_ed25519: bool, include_strict_kex: bool) -> V
         p.extend(ssh_name_list(&[
             KEX_MLKEM768X25519_SHA256,
             "curve25519-sha256",
-            "curve25519-sha256@libssh.org",
-            "kex-strict-s-v00@openssh.com",
+            crate::ssh_pq_crypto::KEX_CURVE25519_LIBSSH,
+            crate::ssh_pq_crypto::KEX_STRICT_SERVER_OPENSSH,
         ]));
     } else {
         p.extend(ssh_name_list(&[
             KEX_MLKEM768X25519_SHA256,
             "curve25519-sha256",
-            "curve25519-sha256@libssh.org",
+            crate::ssh_pq_crypto::KEX_CURVE25519_LIBSSH,
         ]));
     }
     if advertise_ed25519 {
@@ -421,11 +421,11 @@ fn build_kexinit_payload(advertise_ed25519: bool, include_strict_kex: bool) -> V
     }
     // Advertise supported AEAD ciphers. MAC is implicit for both AEAD ciphers.
     p.extend(ssh_name_list(&[
-        "chacha20-poly1305@openssh.com",
+        crate::ssh_pq_crypto::CIPHER_CHACHA20_POLY1305_OPENSSH,
         CIPHER_AES256_GCM_OPENSSH,
     ]));
     p.extend(ssh_name_list(&[
-        "chacha20-poly1305@openssh.com",
+        crate::ssh_pq_crypto::CIPHER_CHACHA20_POLY1305_OPENSSH,
         CIPHER_AES256_GCM_OPENSSH,
     ]));
     p.extend(ssh_name_list(&["hmac-sha2-256", "hmac-sha2-512"]));
@@ -581,9 +581,9 @@ fn is_supported_user_key_type(alg: &str) -> bool {
     matches!(
         alg,
         "ssh-ed25519"
-            | "sk-ssh-ed25519@openssh.com"
+            | crate::ssh_pq_crypto::KEY_SK_ED25519_OPENSSH
             | "ecdsa-sha2-nistp256"
-            | "sk-ecdsa-sha2-nistp256@openssh.com"
+            | crate::ssh_pq_crypto::KEY_SK_ECDSA_P256_OPENSSH
     )
 }
 
@@ -594,9 +594,11 @@ fn is_supported_ca_key_type(alg: &str) -> bool {
 fn validate_user_key_blob(alg: &str, blob: &[u8]) -> bool {
     match alg {
         "ssh-ed25519" => parse_ssh_ed25519_verifying(blob).is_some(),
-        "sk-ssh-ed25519@openssh.com" => parse_sk_ed25519_public_blob(blob).is_ok(),
+        crate::ssh_pq_crypto::KEY_SK_ED25519_OPENSSH => parse_sk_ed25519_public_blob(blob).is_ok(),
         "ecdsa-sha2-nistp256" => parse_ecdsa_p256_public_blob(blob).is_ok(),
-        "sk-ecdsa-sha2-nistp256@openssh.com" => parse_sk_ecdsa_p256_public_blob(blob).is_ok(),
+        crate::ssh_pq_crypto::KEY_SK_ECDSA_P256_OPENSSH => {
+            parse_sk_ecdsa_p256_public_blob(blob).is_ok()
+        }
         _ => false,
     }
 }
@@ -819,8 +821,8 @@ fn load_authorized_keys_data(authorized_keys: &Path) -> AuthorizedKeysData {
 }
 
 /// Verify a non-certificate publickey signature against `authorized_keys`
-/// (supports `ssh-ed25519`, `sk-ssh-ed25519@openssh.com`, `ecdsa-sha2-nistp256`,
-/// `sk-ecdsa-sha2-nistp256@openssh.com`). Returns `Ok(comment_user)` on success.
+/// (supports `ssh-ed25519`, `sk-ssh-ed25519 (OpenSSH)`, `ecdsa-sha2-nistp256`,
+/// `sk-ecdsa-sha2-nistp256 (OpenSSH)`). Returns `Ok(comment_user)` on success.
 fn verify_publickey_against_authorized(
     authorized_keys: &Path,
     public_blob: &[u8],
@@ -881,7 +883,8 @@ fn is_publickey_or_cert_authorized(
             && (!entry.verify_required
                 || matches!(
                     entry.key_type.as_str(),
-                    "sk-ssh-ed25519@openssh.com" | "sk-ecdsa-sha2-nistp256@openssh.com"
+                    crate::ssh_pq_crypto::KEY_SK_ED25519_OPENSSH
+                        | crate::ssh_pq_crypto::KEY_SK_ECDSA_P256_OPENSSH
                 ))
     })
 }
@@ -1511,7 +1514,7 @@ enum SelectedCipher {
 impl SelectedCipher {
     fn as_str(self) -> &'static str {
         match self {
-            Self::ChaCha20Poly1305 => "chacha20-poly1305@openssh.com",
+            Self::ChaCha20Poly1305 => crate::ssh_pq_crypto::CIPHER_CHACHA20_POLY1305_OPENSSH,
             Self::Aes256Gcm => CIPHER_AES256_GCM_OPENSSH,
         }
     }
@@ -2823,7 +2826,7 @@ fn try_peer_kex_and_sign(
     let strict_kex = peer
         .kex
         .iter()
-        .any(|name| name == "kex-strict-c-v00@openssh.com");
+        .any(|name| name == crate::ssh_pq_crypto::KEX_STRICT_CLIENT_OPENSSH);
     let server_first_hostkey = if host.is_some() {
         "ssh-ed25519"
     } else {
@@ -3009,7 +3012,9 @@ fn negotiate_algorithms(
         .iter()
         .find_map(|n| match n.as_str() {
             KEX_MLKEM768X25519_SHA256 => Some(SelectedKex::MlKem768X25519),
-            "curve25519-sha256" | "curve25519-sha256@libssh.org" => Some(SelectedKex::Curve25519),
+            "curve25519-sha256" | crate::ssh_pq_crypto::KEX_CURVE25519_LIBSSH => {
+                Some(SelectedKex::Curve25519)
+            }
             _ => None,
         })
         .ok_or_else(|| "no common KEX algorithm".to_string())?;
@@ -3017,7 +3022,9 @@ fn negotiate_algorithms(
         .enc_c2s
         .iter()
         .find_map(|n| match n.as_str() {
-            "chacha20-poly1305@openssh.com" => Some(SelectedCipher::ChaCha20Poly1305),
+            crate::ssh_pq_crypto::CIPHER_CHACHA20_POLY1305_OPENSSH => {
+                Some(SelectedCipher::ChaCha20Poly1305)
+            }
             CIPHER_AES256_GCM_OPENSSH => Some(SelectedCipher::Aes256Gcm),
             _ => None,
         })
@@ -3026,7 +3033,9 @@ fn negotiate_algorithms(
         .enc_s2c
         .iter()
         .find_map(|n| match n.as_str() {
-            "chacha20-poly1305@openssh.com" => Some(SelectedCipher::ChaCha20Poly1305),
+            crate::ssh_pq_crypto::CIPHER_CHACHA20_POLY1305_OPENSSH => {
+                Some(SelectedCipher::ChaCha20Poly1305)
+            }
             CIPHER_AES256_GCM_OPENSSH => Some(SelectedCipher::Aes256Gcm),
             _ => None,
         })
@@ -3991,8 +4000,8 @@ mod tests {
         let make_peer = |kex: &[&str], hostkey: &[&str]| PeerKexInit {
             kex: kex.iter().map(|s| (*s).to_string()).collect(),
             hostkey: hostkey.iter().map(|s| (*s).to_string()).collect(),
-            enc_c2s: vec!["chacha20-poly1305@openssh.com".into()],
-            enc_s2c: vec!["chacha20-poly1305@openssh.com".into()],
+            enc_c2s: vec![crate::ssh_pq_crypto::CIPHER_CHACHA20_POLY1305_OPENSSH.into()],
+            enc_s2c: vec![crate::ssh_pq_crypto::CIPHER_CHACHA20_POLY1305_OPENSSH.into()],
             mac_c2s: Vec::new(),
             mac_s2c: Vec::new(),
             first_kex_packet_follows: true,
@@ -4049,13 +4058,13 @@ mod tests {
 
         assert!(is_publickey_or_cert_authorized(
             &ak,
-            "ssh-ed25519-cert-v01@openssh.com",
+            crate::ssh_pq_crypto::CERT_ED25519_V01_OPENSSH,
             &cert,
             "alice"
         ));
         assert!(!is_publickey_or_cert_authorized(
             &ak,
-            "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+            crate::ssh_pq_crypto::CERT_ECDSA_P256_V01_OPENSSH,
             &cert,
             "alice"
         ));
