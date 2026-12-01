@@ -1,12 +1,12 @@
-# Centralized auto-close hook for port-conflict issues resolved on any active
-# release line (including non-default branches v1.0 and v2.0 where GitHub does
-# not auto-close `Fixes #N`).
+# Centralized post-merge conflict auto-close, deterministic DIRTY port PR
+# reconciliation, and queue-drain hook across all active release lines
+# (including non-default branches v1.0 and v2.0).
 #
 # Uses pull_request_target: [closed] strictly when merged == true and checks out
-# ONLY trusted control-plane files from main (zero checkout of PR code). Closes
-# ONLY open issues carrying the `port-conflict` label.
+# ONLY trusted control-plane code from main (zero checkout of untrusted PR code).
+# Operates strictly on open `port-conflict` issues and same-repo `auto-port` PRs.
 #
-# Cite: .spec/sot/multi-line-maintenance-and-session-topology.sot.md (§3.2)
+# Cite: .spec/sot/multi-line-maintenance-and-session-topology.sot.md (§3.2, §5)
 
 name: close-port-conflicts
 
@@ -15,24 +15,28 @@ on:
     types: [closed]
 
 permissions:
-  contents: read
+  contents: write
   issues: write
-  pull-requests: read
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: post-merge-reconcile-${{ github.event.pull_request.base.ref }}
+  cancel-in-progress: false
 
 jobs:
   close-conflicts:
-    name: Auto-close resolved port-conflict issues
+    name: Auto-close resolved port-conflict issues & drain queue
     if: github.event.pull_request.merged == true
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - name: Checkout trusted control-plane files from main
+      - name: Checkout trusted control-plane repo from main
         uses: actions/checkout@v7
         with:
           ref: main
-          sparse-checkout: |
-            .github/release-lines.json
-            scripts/port-control.py
+          fetch-depth: 0
+          token: ${{ secrets.ARKS_PORT_BOT_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Close open port-conflict issues resolved by merged PR
         env:
@@ -41,3 +45,25 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I scripts/port-control.py close-resolved-conflicts --pr-number "$PR_NUMBER"
+
+      - name: Reconcile open auto-port PRs on merged target branch (zero LLM)
+        id: reconcile
+        env:
+          GH_TOKEN: ${{ secrets.ARKS_PORT_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+          ARKS_PORT_BOT_CUSTOM_TOKEN: ${{ secrets.ARKS_PORT_BOT_TOKEN != '' }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/port-control.py reconcile-open-ports \
+            --base "$BASE_BRANCH" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Drain queued port-conflict / dirty-pr items on freed target branch (best-effort)
+        if: steps.reconcile.outputs.should_dispatch_patrol == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.ARKS_PORT_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! gh workflow run daily-sec-patrol.yml --ref main -f invoke_agent=true; then
+            echo "Note: workflow_dispatch deferred (token lacks actions:write); 2-hour watchdog cron will drain queue."
+          fi

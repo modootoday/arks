@@ -132,13 +132,14 @@ def analyze_open_prs_by_base(
     max_per_base: int = DEFAULT_MAX_OPEN_AGENT_PRS_PER_BASE,
     max_total: int = DEFAULT_MAX_OPEN_AGENT_PRS_TOTAL,
 ) -> dict[str, Any]:
-    """Compute per-base-branch agent PR counts, lane locks, hot-file locks, and violations."""
+    """Compute per-base-branch agent PR counts, lane locks, hot-file/file locks, and violations."""
     agent_prs = [
         pr for pr in open_prs if pr.get("headRefName", "").startswith(("agy/", "claude/"))
     ]
     agent_prs_by_base: dict[str, list[int]] = {}
     lanes_in_use: dict[str, list[int]] = {}
     hot_files_in_use: dict[str, list[int]] = {}
+    all_files_in_use: dict[str, list[int]] = {}
     conflicting: list[int] = []
 
     for pr in open_prs:
@@ -146,15 +147,29 @@ def analyze_open_prs_by_base(
         base = pr.get("baseRefName") or "main"
         if pr.get("headRefName", "").startswith(("agy/", "claude/")):
             agent_prs_by_base.setdefault(base, []).append(num)
-        if pr.get("mergeable") == "CONFLICTING":
+        if (
+            str(pr.get("mergeable") or "").upper() == "CONFLICTING"
+            or str(pr.get("mergeStateStatus") or "").upper() == "DIRTY"
+        ):
             conflicting.append(num)
         lane = parse_lease_field(pr.get("body", ""), "Lane")
         if lane:
             lanes_in_use.setdefault(f"{base}:{lane}", []).append(num)
+        seen_paths: set[str] = set()
         for fobj in pr.get("files", []):
             path = fobj.get("path", "") if isinstance(fobj, dict) else str(fobj)
+            if not path or path in seen_paths:
+                continue
+            seen_paths.add(path)
+            all_files_in_use.setdefault(f"{base}:{path}", []).append(num)
             if path in HOT_FILES:
                 hot_files_in_use.setdefault(f"{base}:{path}", []).append(num)
+
+    file_overlaps_in_use = {
+        k: v
+        for k, v in all_files_in_use.items()
+        if len(v) > 1 and k not in hot_files_in_use
+    }
 
     errors: list[str] = []
     if conflicting:
@@ -171,6 +186,8 @@ def analyze_open_prs_by_base(
     for scoped_hf, nums in sorted(hot_files_in_use.items()):
         if len(nums) > 1:
             errors.append(f"concurrent hot-file edit on {scoped_hf} across PRs {nums}")
+    for scoped_file, nums in sorted(file_overlaps_in_use.items()):
+        errors.append(f"concurrent file overlap on {scoped_file} across PRs {nums}")
     for scoped_lane, nums in sorted(lanes_in_use.items()):
         if len(nums) > 1:
             errors.append(f"concurrent ownership lane {scoped_lane} across PRs {nums}")
@@ -180,6 +197,7 @@ def analyze_open_prs_by_base(
         "agent_prs_by_base": agent_prs_by_base,
         "lanes_in_use": lanes_in_use,
         "hot_files_in_use": hot_files_in_use,
+        "file_overlaps_in_use": file_overlaps_in_use,
         "conflicting": conflicting,
         "errors": errors,
     }
@@ -334,6 +352,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         ]
     )
 
+    file_overlaps_in_use = analysis["file_overlaps_in_use"]
     red_main = red_by_branch.get("main", [])
     report = {
         "active_lines": active_branches,
@@ -347,6 +366,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         "conflicting_prs": conflicting,
         "lanes_in_use": lanes_in_use,
         "hot_files_in_use": hot_files_in_use,
+        "file_overlaps_in_use": file_overlaps_in_use,
         "red_main_runs": red_main,
         "red_runs_by_branch": red_by_branch,
         "open_port_conflicts": port_conflicts,
@@ -367,6 +387,9 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         print(f"Conflicting PRs: {conflicting if conflicting else 'none'}")
         print(f"Lanes in use (base:lane): {lanes_in_use if lanes_in_use else 'none'}")
         print(f"Hot files in use (base:path): {hot_files_in_use if hot_files_in_use else 'none'}")
+        print(
+            f"File overlaps in use (base:path): {file_overlaps_in_use if file_overlaps_in_use else 'none'}"
+        )
         red_summary = {b: len(rs) for b, rs in red_by_branch.items()}
         print(f"Red runs by active line: {red_summary if red_summary else 'none'}")
         print(
@@ -623,7 +646,8 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
             )
 
         my_lane = parse_lease_field(body or "", "Lane")
-        my_hot = {f for f in pr_files if f in HOT_FILES}
+        my_files = {f for f in pr_files if f}
+        my_hot = {f for f in my_files if f in HOT_FILES}
         for other in open_prs:
             if pr_number is not None and other["number"] == pr_number:
                 continue
@@ -636,15 +660,17 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
                 errors.append(
                     f"lane collision on '{base_ref}': {my_lane} is also claimed by open PR #{other['number']}"
                 )
-            other_hot = {
-                f.get("path", "")
-                for f in other.get("files", [])
-                if f.get("path", "") in HOT_FILES
-            }
-            overlap = sorted(my_hot & other_hot)
-            if overlap:
+            other_files = {f.get("path", "") for f in other.get("files", []) if f.get("path", "")}
+            other_hot = {f for f in other_files if f in HOT_FILES}
+            hot_overlap = sorted(my_hot & other_hot)
+            if hot_overlap:
                 errors.append(
-                    f"hot-file collision on '{base_ref}' with open PR #{other['number']}: {', '.join(overlap)}"
+                    f"hot-file collision on '{base_ref}' with open PR #{other['number']}: {', '.join(hot_overlap)}"
+                )
+            non_hot_overlap = sorted((my_files & other_files) - HOT_FILES)
+            if non_hot_overlap:
+                errors.append(
+                    f"file overlap on '{base_ref}' with open PR #{other['number']}: {', '.join(non_hot_overlap[:5])}"
                 )
 
     if errors:
