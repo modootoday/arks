@@ -225,14 +225,14 @@ fn lease_inspect(args: &[String]) -> CliResult<()> {
             Some(rec) => print_record(rec),
             None => println!("no lease for {id}"),
         }
+        return Ok(());
+    }
+    let list = store.manager().list();
+    if list.is_empty() {
+        println!("no active leases");
     } else {
-        let list = store.manager().list();
-        if list.is_empty() {
-            println!("no active leases");
-        } else {
-            for rec in list {
-                print_record(rec);
-            }
+        for rec in list {
+            print_record(rec);
         }
     }
     println!(
@@ -420,7 +420,7 @@ fn lease_inspect(args: &[String]) -> CliResult<()> {
         "note: AGENT-004 — cross-host NFS: agent:nfs:refuse honesty — do not green multi-host shared WT on NFS"
     );
     println!(
-        "note: lease ≠ skip Git locks; L3 HighConcurrency = opt-in claimed shape (shared-index N-way OUT)"
+        "note: advisory leases coordinate parallel sessions and do not bypass Git .lock files"
     );
     Ok(())
 }
@@ -436,7 +436,18 @@ fn lease_list(args: &[String]) -> CliResult<()> {
     if json {
         return lease_inspect(&["--json".to_string()]);
     }
-    lease_inspect(&[])
+    let mut store = open_store()?;
+    store.manager_mut().expire_due();
+    store.save().map_err(lease_err)?;
+    let list = store.manager().list();
+    if list.is_empty() {
+        println!("no active leases");
+    } else {
+        for rec in list {
+            print_record(rec);
+        }
+    }
+    Ok(())
 }
 
 fn lease_expire(args: &[String]) -> CliResult<()> {
