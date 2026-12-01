@@ -2374,10 +2374,12 @@ mod tests {
                 title: "laptop".into(),
                 public_key: format!("ssh-ed25519 {alice_b64} alice@example.invalid"),
                 added_at: 1,
+                fingerprint: String::new(),
             }],
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         store.users.push(crate::web_ui::store::UserAccount {
             username: "bob".into(),
@@ -2387,10 +2389,12 @@ mod tests {
                 title: "reader-key".into(),
                 public_key: format!("ssh-ed25519 {bob_b64} bob@example.invalid"),
                 added_at: 1,
+                fingerprint: String::new(),
             }],
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         store.users.push(crate::web_ui::store::UserAccount {
             username: "carol".into(),
@@ -2400,10 +2404,12 @@ mod tests {
                 title: "collab-key".into(),
                 public_key: format!("ssh-ed25519 {carol_b64} carol@example.invalid"),
                 added_at: 1,
+                fingerprint: String::new(),
             }],
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         store.collaborators.push("carol".into());
 
@@ -2707,6 +2713,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
 
         // Unannotated key claiming `request_user: "admin"` MUST NOT bind to keyless admin.
@@ -2746,6 +2753,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         store.users.push(crate::web_ui::store::UserAccount {
             username: "maint1".into(),
@@ -2755,6 +2763,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         store.collaborators.push("reader_collab".into());
 
@@ -2790,10 +2799,12 @@ mod tests {
                 title: "deploy".into(),
                 public_key: format!("ssh-ed25519 {admin_b64} global-admin@example.invalid"),
                 added_at: 1,
+                fingerprint: String::new(),
             }],
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         gstore.save(&global).unwrap();
 

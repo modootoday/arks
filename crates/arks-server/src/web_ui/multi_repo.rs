@@ -375,14 +375,16 @@ pub fn handle_multi_repo_full(
                     created_at: now,
                     totp_secret_b32: None,
                     recovery_codes: Vec::new(),
+                    external_ids: Vec::new(),
                 });
                 let tok = super::auth_api::generate_token("arks_gsess_");
                 let csrf = super::auth_api::generate_token("csrf_g_");
                 gstore.sessions.push(super::store::SessionRecord {
-                    token: tok.clone(),
+                    token: super::auth_api::hash_session_token(&tok),
                     username: username.to_string(),
                     csrf_token: csrf,
-                    expires_at: now + 86400 * 30,
+                    expires_at: now + super::auth_api::SESSION_ABS_SECS,
+                    last_seen_at: now,
                 });
                 let _ = gstore.commit();
                 return Some(HttpResponse {
@@ -473,10 +475,11 @@ pub fn handle_multi_repo_full(
                 let tok = super::auth_api::generate_token("arks_gsess_");
                 let csrf = super::auth_api::generate_token("csrf_g_");
                 gstore.sessions.push(super::store::SessionRecord {
-                    token: tok.clone(),
+                    token: super::auth_api::hash_session_token(&tok),
                     username: username.to_string(),
                     csrf_token: csrf,
-                    expires_at: now + 86400 * 30,
+                    expires_at: now + super::auth_api::SESSION_ABS_SECS,
+                    last_seen_at: now,
                 });
                 let _ = gstore.commit();
                 return Some(HttpResponse {
@@ -506,11 +509,11 @@ pub fn handle_multi_repo_full(
                 }
                 let mut revoked_tokens = Vec::new();
                 if let Some(ref cookie_hdr) = req.cookie {
-                    for part in cookie_hdr.split(';') {
-                        if let Some(val) = part.trim().strip_prefix("arks_session=") {
-                            gstore.sessions.retain(|s| s.token != val);
-                            revoked_tokens.push(val.to_string());
-                        }
+                    if let Some(val) = super::auth_api::extract_session_cookie_value(cookie_hdr) {
+                        gstore
+                            .sessions
+                            .retain(|s| !super::auth_api::session_token_matches(&s.token, val));
+                        revoked_tokens.push(val.to_string());
                     }
                 }
                 let _ = gstore.commit();
@@ -521,9 +524,11 @@ pub fn handle_multi_repo_full(
                             continue;
                         }
                         let before = rstore.sessions.len();
-                        rstore
-                            .sessions
-                            .retain(|s| !revoked_tokens.iter().any(|t| t == &s.token));
+                        rstore.sessions.retain(|s| {
+                            !revoked_tokens
+                                .iter()
+                                .any(|t| super::auth_api::session_token_matches(&s.token, t))
+                        });
                         if rstore.sessions.len() != before {
                             let _ = rstore.commit();
                         }
@@ -1204,12 +1209,14 @@ mod tests {
                 created_at: 1,
                 totp_secret_b32: None,
                 recovery_codes: Vec::new(),
+                external_ids: Vec::new(),
             });
             gstore.sessions.push(super::super::store::SessionRecord {
                 token: "arks_sess_fp".into(),
                 username: "alice".into(),
                 csrf_token: "csrf_fp_token".into(),
                 expires_at: super::super::store::now_unix() + 3600,
+                last_seen_at: 0,
             });
             gstore.commit().unwrap();
         }
@@ -1349,6 +1356,7 @@ mod tests {
                 username: "alice".into(),
                 csrf_token: "csrf_alice".into(),
                 expires_at: super::super::store::now_unix() + 3600,
+                last_seen_at: 0,
             });
             gstore.commit().unwrap();
         }
@@ -1385,6 +1393,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         fs::write(
             legacy_forge.join("store.json"),
@@ -1453,12 +1462,14 @@ mod tests {
                 created_at: 1,
                 totp_secret_b32: None,
                 recovery_codes: Vec::new(),
+                external_ids: Vec::new(),
             });
             gstore.sessions.push(super::super::store::SessionRecord {
                 token: "arks_gsess_nested".into(),
                 username: "alice".into(),
                 csrf_token: "csrf_nested".into(),
                 expires_at: super::super::store::now_unix() + 3600,
+                last_seen_at: 0,
             });
             gstore.commit().unwrap();
         }
@@ -1497,6 +1508,7 @@ mod tests {
                 created_at: 1,
                 totp_secret_b32: None,
                 recovery_codes: Vec::new(),
+                external_ids: Vec::new(),
             });
             st.users.push(super::super::store::UserAccount {
                 username: "reader".into(),
@@ -1506,6 +1518,7 @@ mod tests {
                 created_at: 1,
                 totp_secret_b32: None,
                 recovery_codes: Vec::new(),
+                external_ids: Vec::new(),
             });
             st.commit().unwrap();
         }
@@ -1614,6 +1627,7 @@ mod global_merge_tests {
             created_at: 0,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         }
     }
 

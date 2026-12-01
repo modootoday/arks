@@ -1098,6 +1098,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         store.users.push(UserAccount {
             username: "root".into(),
@@ -1107,18 +1108,21 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         store.sessions.push(SessionRecord {
             token: "tok_alice".into(),
             username: "alice".into(),
             csrf_token: "c1".into(),
             expires_at: now_unix() + 3600,
+            last_seen_at: 0,
         });
         store.sessions.push(SessionRecord {
             token: "tok_root".into(),
             username: "root".into(),
             csrf_token: "c2".into(),
             expires_at: now_unix() + 3600,
+            last_seen_at: 0,
         });
 
         let mut alice_req = HttpRequest::new("POST", "/api/v1/kinetic/commit", "", Vec::new());

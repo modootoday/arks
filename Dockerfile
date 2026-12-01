@@ -33,5 +33,8 @@ WORKDIR /data
 VOLUME ["/data/repos"]
 EXPOSE 8080 2222
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/livez || exit 1
+
 ENTRYPOINT ["/usr/local/bin/arks"]
 CMD ["serve", "--root", "/data/repos", "--listen", "0.0.0.0:8080", "--ssh-listen", "0.0.0.0:2222"]

@@ -4,6 +4,7 @@
 
 pub mod openapi;
 pub mod problem;
+pub mod standards;
 
 pub use openapi::{
     API_ROUTES, ApiRouteDef, ApiSurface, ReleaseLine, openapi_document, openapi_json_pretty,

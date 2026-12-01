@@ -1326,6 +1326,19 @@ fn deliver_webhook_ureq_with_policy(
     deliver_webhook_ureq_with_resolver(url, event, sig, body, resolver)
 }
 
+/// Compute Standard Webhooks signature header (`v1,<base64(HMAC-SHA256(secret, "{id}.{ts}.{body}"))>`).
+pub fn standard_webhook_signature(secret: &str, msg_id: &str, ts: i64, body: &str) -> String {
+    use base64::Engine as _;
+    let payload = format!("{msg_id}.{ts}.{body}");
+    let mac_hex = hmac_sha256_hex(secret.as_bytes(), payload.as_bytes());
+    let mut mac_bytes = [0u8; 32];
+    for (i, slot) in mac_bytes.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&mac_hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(mac_bytes);
+    format!("v1,{b64}")
+}
+
 fn deliver_webhook_ureq_with_resolver(
     url: &str,
     event: &str,
@@ -1339,6 +1352,9 @@ fn deliver_webhook_ureq_with_resolver(
         .timeout_connect(std::time::Duration::from_secs(3))
         .timeout(std::time::Duration::from_secs(5))
         .build();
+    let ts = now_unix();
+    let msg_id = format!("msg_{ts}_{}", body.len());
+    let std_sig = standard_webhook_signature(sig, &msg_id, ts, body);
     let backoffs_ms = [0u64, 50, 150];
     let mut last_status = 0u16;
     for (attempt, delay_ms) in backoffs_ms.iter().enumerate() {
@@ -1348,9 +1364,15 @@ fn deliver_webhook_ureq_with_resolver(
         match agent
             .post(url)
             .set("Content-Type", "application/json")
-            .set("User-Agent", "arks-webhook/0.6")
+            .set("User-Agent", "arks-webhook/1.0")
             .set("X-Arks-Event", event)
             .set("X-Arks-Signature-256", sig)
+            .set("X-GitHub-Event", event)
+            .set("X-GitHub-Delivery", &msg_id)
+            .set("X-Hub-Signature-256", sig)
+            .set("webhook-id", &msg_id)
+            .set("webhook-timestamp", &ts.to_string())
+            .set("webhook-signature", &std_sig)
             .send_string(body)
         {
             Ok(resp) => return resp.status(),

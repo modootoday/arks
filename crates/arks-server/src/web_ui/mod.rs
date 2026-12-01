@@ -10,7 +10,7 @@
 mod actions;
 mod admin_2fa;
 mod archives;
-mod auth_api;
+pub(crate) mod auth_api;
 mod code;
 mod diff;
 mod editor;
@@ -22,6 +22,7 @@ pub(crate) mod kinetic_api;
 pub(crate) mod kinetic_ui;
 mod merge;
 mod multi_repo;
+pub mod oauth_oidc;
 mod polish;
 mod projects_wiki;
 pub(crate) mod stacks;
@@ -510,6 +511,10 @@ fn handle_web_ui_inner(
         csrf_override.map(String::from),
     );
     let query = req.query.as_str();
+
+    if let Some(oauth_resp) = oauth_oidc::handle_oauth_oidc_route(&repo, &ctx, req) {
+        return Some(oauth_resp);
+    }
 
     // Kinetic v2.0 K-Forge JSON API (`/api/v1/kinetic/*`, `/api/v1/repos/{o}/{r}/kinetic/*`).
     if let Some(k_resp) = stacks::handle_kinetic_api(&repo, &ctx, req) {
