@@ -195,17 +195,15 @@ pub fn cmd_serve(args: &[String]) -> CliResult<()> {
     if args.first().map(String::as_str) == Some("ssh-smoke") {
         return cmd_serve_ssh_smoke(&args[1..]);
     }
-<<<<<<< HEAD
     if args.first().map(String::as_str) == Some("backup") {
         return cmd_serve_backup(&args[1..]);
     }
     if args.first().map(String::as_str) == Some("restore") {
         return cmd_serve_restore(&args[1..]);
-=======
+    }
     if args.first().map(String::as_str) == Some("openapi") {
         print!("{}", arks_server::web::api::openapi_json_pretty(false));
         return Ok(());
->>>>>>> 9cdb84f (feat(server): add single-source OpenAPI 3.1 generator and drift gate)
     }
 
     // Partial: file store seeds defaults; clap flags still win when present.
