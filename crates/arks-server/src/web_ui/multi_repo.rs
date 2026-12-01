@@ -1393,6 +1393,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         fs::write(
             legacy_forge.join("store.json"),

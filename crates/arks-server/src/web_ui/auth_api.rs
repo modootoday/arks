@@ -27,7 +27,13 @@ const PBKDF2_ITERS: u32 = 600_000;
 const MIN_PASSWORD_LEN: usize = 8;
 pub(crate) const SESSION_IDLE_SECS: i64 = 12 * 3600;
 pub(crate) const SESSION_ABS_SECS: i64 = 7 * 86_400;
-pub(crate) const VALID_PAT_SCOPES: &[&str] = &["repo:read", "repo:write", "admin", "webhooks"];
+pub(crate) const VALID_PAT_SCOPES: &[&str] = &[
+    "repo:read",
+    "repo:write",
+    "admin",
+    "webhooks",
+    "kinetic:write",
+];
 
 fn sha256_hex(input: &[u8]) -> String {
     hex_encode(&Sha256::digest(input))
@@ -3761,6 +3767,7 @@ mod tests {
             &HttpRequest::new("POST", "/login/device/code", "", Vec::new()),
             crate::web::core::ctx::MountPrefix::root(),
             ForgeStore::load_shared(repo.common_dir()),
+            None,
         );
         let dc_resp = handle_device_code(&repo, &ctx);
         assert_eq!(dc_resp.status, 200);

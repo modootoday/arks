@@ -1000,6 +1000,7 @@ mod tests {
             &auth_req,
             crate::web::core::ctx::MountPrefix::root(),
             ForgeStore::load_shared(repo.common_dir()),
+            None,
         );
         let r_auth = handle_oauth_oidc_route(&repo, &ctx, &auth_req).unwrap();
         assert_eq!(r_auth.status, 302);
