@@ -195,7 +195,7 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
 
     # 10. Guard all human-facing docs against internal Specfold gate & process jargon
     gate_jargon_re = re.compile(
-        r"\b(?:B[1-9]\+?|G[0-4]?[0-9]|M[0-2]?[0-9]|IW-[A-Z0-9-]+|PF5|FS_final|FS[0-9]|"
+        r"\b(?:B[1-9]\+?|G[0-7]?[0-9]|M[0-2]?[0-9]|IW-[A-Z0-9-]+|PF5|FS_final|FS[0-9]|"
         r"SoTs?|Specfold|Claimed|Parity-candidate|CEV|DoD|J-DIFF-01|J-LOCAL-01|J-SUBMODULE-01)\b"
     )
     jargon_ignore = {"M1", "M2", "M3", "M4", "B1", "B2"}
@@ -265,17 +265,26 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
             warnings.append(f"docs/release.md does not reference current workspace version {ws_version}")
 
     # 12. Verify repo-internal GitHub links in README.md and docs/*.md resolve on disk
-    repo_link_re = re.compile(r"https://github\.com/modootoday/arks/(?:tree|blob)/main/([^)\s\"<>#]+)")
+    # and reject v2.0-only evidence links pointing at blob/main/ (or tree/main/) while Cargo.toml is 1.x
+    repo_link_re = re.compile(r"https://github\.com/modootoday/arks/(?:tree|blob)/(main|v2\.0)/([^)\s\"<>#]+)")
+    v2_evidence_re = re.compile(r"^\.spec/evidence/[^/]*(?:v200|v2-0)")
     broken_repo_links = 0
     for md_path in [ROOT / "README.md", *sorted(DOCS.glob("*.md"))]:
         if not md_path.exists():
             continue
         rel_md = md_path.relative_to(ROOT).as_posix()
         for m in repo_link_re.finditer(read_text(md_path)):
-            target_rel = m.group(1).rstrip("/")
+            branch = m.group(1)
+            target_rel = m.group(2).rstrip("/")
             if not (ROOT / target_rel).exists():
                 broken_repo_links += 1
-                errors.append(f"Broken repo-internal GitHub link in {rel_md}: {target_rel}")
+                errors.append(f"Broken repo-internal GitHub link in {rel_md}: {branch}/{target_rel}")
+            if branch == "main" and ws_version.startswith("1.") and v2_evidence_re.match(target_rel):
+                broken_repo_links += 1
+                errors.append(
+                    f"v2.0-only evidence link uses '{branch}/' instead of 'v2.0/' while Cargo.toml is {ws_version} "
+                    f"in {rel_md}: {target_rel}"
+                )
     stats["broken_repo_links"] = broken_repo_links
 
     # 13. Guard against twins: source with YAML front matter (causes 404s on llms.txt)

@@ -50,7 +50,7 @@ Selected medians from a Docker clean-room receipt (stock Git 2.39.5 vs release `
 
 *Median wall-clock ms on selected journeys (Docker clean-room measurement at tip `79fc9bf`, comparing stock Git 2.39.5 and release `arks`)*
 
-Clean-room Docker receipts cover **19/19** journeys at or under `0.8×` wall-clock time (**19/19** at or under `0.5×` in the sole hardlink run), **22/24** `v1.3.0` scale workloads (`0.697×` geomean), and **10/10** Arks Kinetic suites (`0/140` OSV CVEs). See [Performance](performance/) and [Arks Kinetic](kinetic/).
+Clean-room Docker receipts cover **19/19** journeys at or under `0.8×` wall-clock time (**19/19** at or under `0.5×` in the sole hardlink run), **22/24** `v1.3.0` scale workloads (`0.697×` geomean), and **21/21** Arks Kinetic, zero-coercion interop & engine integrity suites across **23** Kinetic verbs incl. `history` (**0** `v1.x` regressions, `0/140` OSV CVEs; `/dev/fuse` host-gated; [integrated receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json) · [engine integrity receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130210013-v200-g55-g60-kinetic-integrity/receipt.json)). See [Performance](performance/) and [Arks Kinetic](kinetic/).
 
 Overload saturation, 100-agent contention, 10k-file monorepos, 5-minute soaks, and chaos drills passed **6/6** suites with **0** findings ([Stress & resilience](resilience/)). For feature boundaries and install channels, see [Git vs arks](git-vs-arks/), [Completeness](completion/), and [Install & setup](install/).
 

@@ -65,7 +65,7 @@ See [Stacks, `push --onto` & Kinetic UI](../kinetic-forge-ui/) for CLI pairing (
 
 ## Verification status
 
-The embedded SSR Web UI, multi-repo `base_path` rewriting, collaboration forms, archived repository `403` enforcement, private repository `401` hiding, and Zero-Node Kinetic Graph UI (`/graph`, `/stacks`, `/agents/topology`, local `arks ui`, DAST `0` findings, 120-request Keep-Alive soak `fd_delta=0`) are clean-room verified in Docker ([stacked PR & UI receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129175500-v200-g47-stacked-pr-and-ui-security/receipt.json)). See [Completeness](../completion/).
+The embedded SSR Web UI, multi-repo `base_path` rewriting, collaboration forms, archived repository `403` enforcement, private repository `401` hiding, and Zero-Node Kinetic Graph UI (`/graph`, `/stacks`, `/agents/topology`, local `arks ui`, DAST `0` findings, 120-request Keep-Alive soak `fd_delta=0`) are clean-room verified in Docker ([stacked PR & UI receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261129175500-v200-g47-stacked-pr-and-ui-security/receipt.json)). See [Completeness](../completion/).
 
 ## Next
 

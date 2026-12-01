@@ -88,8 +88,8 @@ cargo build -p arks --release --features vfs
 
 | Scale workload | Docker clean-room result | Receipt |
 |----------------|--------------------------|---------|
-| **100 concurrent agent workspaces** | 80 Tier 1A in-memory + 20 Tier 1B CoW agents on a **50,000-file** repo; `0` contamination, `0` disk leaks, `0` lost journal ops, `git fsck` PASS. | [100-agent receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129170000-v200-g44-100agent-workspace-scale/receipt.json) |
-| **100k-commit graph & `dirstate-v2`** | **100,000** commits, **20,000** `O(1)` ancestry queries, Merkle `O(changed)` scan, `arks-vfs` codec + `--features vfs` build PASS. | [100k graph receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129170500-v200-g45-monorepo-kdag-scale/receipt.json) |
+| **100 concurrent agent workspaces** | 80 Tier 1A in-memory + 20 Tier 1B CoW agents on a **50,000-file** repo; `0` contamination, `0` disk leaks, `0` lost journal ops, `git fsck` PASS. | [100-agent receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261129170000-v200-g44-100agent-workspace-scale/receipt.json) |
+| **100k-commit graph & `dirstate-v2`** | **100,000** commits, **20,000** `O(1)` ancestry queries, Merkle `O(changed)` scan, `arks-vfs` codec + `--features vfs` build PASS. | [100k graph receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261129170500-v200-g45-monorepo-kdag-scale/receipt.json) |
 
 ## Next
 

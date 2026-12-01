@@ -95,8 +95,8 @@ Every mutating route enforces RBAC, CSRF checks, private `401` hiding, and archi
 
 | Verification suite | Docker clean-room result | Receipt |
 |--------------------|--------------------------|---------|
-| **32-agent `push --onto` & Commit Fabric** | **32/32** landed first try (`0` rejects); overlaps failed closed `409`; pod-crash drill recovered `100%` of drafts (`0` loss); `git fsck` OK. | [push --onto receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129172000-v200-g46-fabric-push-onto/receipt.json) |
-| **Stacked PRs & Zero-Node UI security** | Drag-and-drop rebase, `ChangeUid` inter-diff, undo scrubber, GitHub/GitLab mock sync, DAST audit (`0` findings), 120-req Keep-Alive soak (`fd_delta=0`). | [stacked PR & UI receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129175500-v200-g47-stacked-pr-and-ui-security/receipt.json) |
+| **32-agent `push --onto` & Commit Fabric** | **32/32** landed first try (`0` rejects); overlaps failed closed `409`; pod-crash drill recovered `100%` of drafts (`0` loss); `git fsck` OK. | [push --onto receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261129172000-v200-g46-fabric-push-onto/receipt.json) |
+| **Stacked PRs & Zero-Node UI security** | Drag-and-drop rebase, `ChangeUid` inter-diff, undo scrubber, GitHub/GitLab mock sync, DAST audit (`0` findings), 120-req Keep-Alive soak (`fd_delta=0`). | [stacked PR & UI receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261129175500-v200-g47-stacked-pr-and-ui-security/receipt.json) |
 
 ## Next
 

@@ -102,7 +102,7 @@ Both `arks` and stock Git ran identically generated 10,002-file repositories und
 | **Disk-full `ENOSPC` (`16 MiB` tmpfs)** | **PASS** | `arks add` and `arks commit` failed closed with exit `1` (no crash); existing files and `.git` passed `git fsck --full --strict` after space recovered |
 | **Low file-descriptor cap (`RLIMIT_NOFILE=128`, 180 sockets)** | **PASS** | `arks serve` backed off cleanly on transient `EMFILE` accept errors, stayed alive, and recovered to `/healthz` `200` |
 | **Live `SIGHUP` reload storm (`×10` under 24 active clients)** | **PASS** | **5,623/5,623** HTTP `200` responses (**0** client errors); server survived and `/healthz` returned `200` |
-| **Kinetic journal (`K-Journal`) 64-process MVCC & Fabric recovery (`v2.0`)** | **PASS** | **64** processes writing the operation journal (`0` lost ops, `0` `.tmp` files), pod-crash draft recovery `100%`, and `arks ui` 120-req soak **`fd_delta=0`** ([MVCC](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129162500-v200-g42-algebraic-mvcc-stress/receipt.json) · [fabric](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129172000-v200-g46-fabric-push-onto/receipt.json)). |
+| **Kinetic journal (`K-Journal`) 64-process MVCC & Fabric recovery (`v2.0`)** | **PASS** | **64** processes writing the operation journal (`0` lost ops, `0` `.tmp` files), pod-crash draft recovery `100%`, and `arks ui` 120-req soak **`fd_delta=0`** ([MVCC](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261129162500-v200-g42-algebraic-mvcc-stress/receipt.json) · [fabric](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261129172000-v200-g46-fabric-push-onto/receipt.json)). |
 
 ## What overload testing caught and fixed
 

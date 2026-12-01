@@ -111,8 +111,8 @@ Full 21-endpoint Kinetic REST table (including `patch`, `attest`, `stack`, `push
 
 | Autonomous swarm test | Docker clean-room result | Receipt |
 |-----------------------|--------------------------|---------|
-| **24-agent autonomous swarm E2E** | **24/24** converged (12 local sandboxes + 12 cloud API agents, `0` rejects), **24/24** SHA-256 proofs, conflict tickets & wave undo verified, `git fsck` `0` errors. | [24-agent swarm receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129182000-v200-g48-autonomous-swarm-e2e/receipt.json) |
-| **Post-`v1.3.0` integrated prerelease** | All 10 Kinetic suites + `v1.x` non-regression + `--features vfs` + **`0/140`** OSV CVEs + **`0`** stubs + **`0`** prod `.unwrap()`. | [integrated receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json) |
+| **24-agent autonomous swarm E2E** | **24/24** converged (12 local sandboxes + 12 cloud API agents, `0` rejects), **24/24** SHA-256 proofs, conflict tickets & wave undo verified, `git fsck` `0` errors. | [24-agent swarm receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261129182000-v200-g48-autonomous-swarm-e2e/receipt.json) |
+| **Full `v2.0` Kinetic verification** | All **21/21** Kinetic, zero-coercion interop & engine integrity suites (**23** verbs incl. `history`), **0** `v1.x` regressions, **`0/140`** OSV CVEs, **`0`** prod `.unwrap()` (`/dev/fuse` host-gated). | [integrated](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json) · [integrity](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130210013-v200-g55-g60-kinetic-integrity/receipt.json) |
 
 ## Next
 

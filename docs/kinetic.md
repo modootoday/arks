@@ -62,6 +62,8 @@ arks undo                              # Atomically roll back the previous opera
 
 - **Portable identity across hosts:** Standard Git notes (`refs/notes/arks/meta`) and optional commit trailers (`Arks-Change-Id: <crockford-base32>`) preserve change identity across GitHub, GitLab, and plain Git servers without mutating commit hashes.
 - **External `git` reconciliation:** If an IDE, hook, or teammate runs stock `git commit` or `git rebase`, Arks Kinetic imports those external changes cleanly on the next command.
+- **Lossless off-ramp:** `arks kinetic disable [--branch <name> | --detach] [--purge]` cleanly returns any Kinetic repository to classic Git (`git fsck --full --strict` clean), with optional `--purge` removing `.git/arks/kinetic/` and internal `refs/arks/*` refs completely.
+- **Repository workflow symmetry:** `.arks/` mirrors `.github/` conventions (`workflows/`, `ISSUE_TEMPLATE/`, `PULL_REQUEST_TEMPLATE.md`, `CODEOWNERS`, `dependabot.yml`, `resolvers.toml`) with zero forced migration.
 
 ## Everyday `K-Flow` commands (Two-Tier Hybrid CLI)
 
@@ -112,7 +114,7 @@ arks lease release --holder agent-01 --path crates/arks-core --json
 
 ## Portable history (`refs/notes/arks/meta`) & `arks.*` config
 
-When working with teammates on stock `git`, GitHub, GitLab, or regulated repositories with strict `commit-msg` hooks, **Arks Kinetic** preserves commit identity, evolution predecessors, provenance, and attestation summaries without altering commit hashes or requiring teammates to install `arks` *(implemented and host-tested on `v2.0`; Docker clean-room `G50–G54` receipt pending)*:
+When working with teammates on stock `git`, GitHub, GitLab, or regulated repositories with strict `commit-msg` hooks, **Arks Kinetic** preserves commit identity, evolution predecessors, provenance, and attestation summaries without altering commit hashes or requiring teammates to install `arks`. Zero-coercion bidirectional Git interoperability and portable `refs/notes/arks/meta` history are Docker clean-room verified on `v2.0` (`396/396` tests PASS):
 
 ```bash
 # Inspect portable notes wiring and local envelope coverage:
@@ -145,15 +147,17 @@ All settings live in standard Git config files (`.git/config`, `config.worktree`
 
 ## Clean-room verification summary
 
-All **Arks Kinetic** pillars pass Docker clean-room checks (`git version 2.39.5`) with zero `v1.x` regressions and `0/140` OSV.dev advisories:
+All **21/21** **Arks Kinetic**, zero-coercion interoperability, and engine integrity suites pass Docker clean-room checks (`git version 2.39.5`) on the ongoing non-release `v2.0` R&D branch with zero `v1.x` regressions and `0/140` OSV.dev advisories (`/dev/fuse` kernel mounts remain host-gated in containers):
 
 | Verified area | Clean-room result | Receipt |
 |---------------|-------------------|---------|
-| **Clean-room IP & supply chain** | `0` license/IP violations (`Apache-2.0 OR MIT`), `0` `gix`/CELIR/stock-tool spawns, `0/140` OSV CVEs | [IP & license](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129161000-v200-g40-cleanroom-ip/receipt.json) · [integrated receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json) |
-| **Dual-plane `git fsck` purity** | 1,000 randomized interleaved Kinetic + stock `git` writes (incl. conflicts), `0` `git fsck` errors, `0` tree leaks | [dual-plane receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129162000-v200-g41-dual-plane-fsck/receipt.json) |
-| **Algebraic merge & 64-proc journal** | 256-seed cancellation & 4-commit stack propagation PASS; 64-process concurrent storm, `0` lost ops, `0` `.tmp` residue | [MVCC receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129162500-v200-g42-algebraic-mvcc-stress/receipt.json) |
-| **`K-Flow` UX, Revsets & isolation** | Secret quarantine `0` bypasses, `v1.x` CLI oracle `0` regressions, strict `git`/`gh` personality isolation | [UX receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129164000-v200-g43-kinetic-ux-and-personality/receipt.json) |
-| **Two-Tier Hybrid CLI & adaptive factory** | `65/65` help cases, `arks help --json` (`127` commands), unified `arks lease`, read-only opt-in safety, `6/6` governance suites PASS | [CLI UX receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130034205-v200-cli-ux-governance/receipt.json) |
+| **Clean-room IP & supply chain** | `0` license/IP violations (`Apache-2.0 OR MIT`), `0` `gix`/CELIR/stock-tool spawns, `0/140` OSV CVEs | [IP & license](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261129161000-v200-g40-cleanroom-ip/receipt.json) · [integrated receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json) |
+| **Dual-plane `git fsck` purity** | 1,000 randomized interleaved Kinetic + stock `git` writes (incl. conflicts), `0` `git fsck` errors, `0` tree leaks | [dual-plane receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261129162000-v200-g41-dual-plane-fsck/receipt.json) |
+| **Algebraic merge & 64-proc journal** | 256-seed cancellation & 4-commit stack propagation PASS; 64-process concurrent storm, `0` lost ops, `0` `.tmp` residue | [MVCC receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261129162500-v200-g42-algebraic-mvcc-stress/receipt.json) |
+| **`K-Flow` UX, Revsets & isolation** | Secret quarantine `0` bypasses, `v1.x` CLI oracle `0` regressions, strict `git`/`gh` personality isolation | [UX receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261129164000-v200-g43-kinetic-ux-and-personality/receipt.json) |
+| **Two-Tier Hybrid CLI & adaptive factory** | `72/72` help cases, `arks help --json` (`128` commands incl. `history`), unified `arks lease`, read-only opt-in safety PASS | [CLI UX receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130034205-v200-cli-ux-governance/receipt.json) |
+| **Zero-coercion bidirectional Git interop** | `396/396` tests PASS: `.git/arks/kinetic/` layout, `.arks/`↔`.github/` symmetry, `refs/notes/arks/meta`, `disable --purge` & `git gc` clean | [zero-coercion receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130110343-v200-g50-g54-zero-coercion-interop/receipt.json) |
+| **Kinetic engine completeness & integrity** | `190/190` tests PASS: crash/pin-safe GC, racy-git `DirstateV2`, 10k-seed rename/criss-cross `K-Merge`, 100k `K-DAG` (191ms) + 5k revset fuzz, 19-op FUSE v7 + dynamic OS watcher, mixed chaos oracle + 1 GiB cgroup | [engine integrity receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130210013-v200-g55-g60-kinetic-integrity/receipt.json) |
 
 Dive deeper into each **Arks Kinetic** subsystem:
 - [Workspaces & monorepo scale](../kinetic-workspaces/) — 100-agent `arks workspace`, 100k-commit graph (`K-DAG`), `dirstate-v2`, optional `--features vfs`
@@ -175,7 +179,7 @@ The compiled `v2.0` binary was measured in resource-capped Docker containers (`-
 | **24-workload scale suite vs Git 2.43.0** | **`21/24`** workloads `<= 1.00×` Git (**`16/16`** on 10k monorepo: `add` `0.36×`, `commit` `0.22×`, `repack` `0.31×`), **`0.73×`** geomean | 1,000-commit pack **`0.98×`** (`637 KB` vs `653 KB`), peak RSS **`22.1 MiB`** |
 | **Overload, chaos & 5-minute soak** | 100/100 commits (`71.13 c/s`), 48/48 Slowloris `408`, 180/180 Forge writes, `SIGKILL ×3`/`ENOSPC`/`EMFILE`/`SIGHUP ×10`, 300s soak (`46,669` 200s) | **`0` findings**, soak p95 **`1.58ms`**, peak RSS **`16.4 MiB`**, **`fd_delta = 0`** |
 
-Receipts: [Kinetic benchmark report](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261130022149-v2-0-kinetic-bench/report.md) · [24-workload scale report](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261130021459-v2-0-scale-bench/report.md) · [Overload, chaos & soak report](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261130022115-v2-0-stress-s1-s6-zero-findings/report.md).
+Receipts: [Kinetic benchmark report](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130022149-v2-0-kinetic-bench/report.md) · [24-workload scale report](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130021459-v2-0-scale-bench/report.md) · [Overload, chaos & soak report](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130022115-v2-0-stress-s1-s6-zero-findings/report.md).
 
 Reproduce locally inside Docker:
 
