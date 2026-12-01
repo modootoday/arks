@@ -717,6 +717,68 @@ impl FilesystemGitStore {
         Err(StoreError::NotFound(oid.to_hex()))
     }
 
+    /// Open a lock-amortized read session snapshotting loaded MIDX, pack
+    /// readers, and the loose-object directory mask once for tight read loops
+    /// (e.g. `log --oneline`).
+    pub fn pack_session(&self) -> Result<PackSession<'_>, StoreError> {
+        if !self.packs_loaded_fast.load(Ordering::Acquire) {
+            self.load_packs_if_needed()?;
+        }
+        let midx = if self.has_midx.load(Ordering::Acquire) {
+            self.midx.read().unwrap_or_else(|e| e.into_inner()).clone()
+        } else {
+            None
+        };
+        let readers = if midx.is_none() {
+            self.pack_readers
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            Vec::new()
+        };
+        let has_pack_objects = self.has_pack_objects.load(Ordering::Acquire);
+        let loose_mask = self.load_loose_dir_mask();
+        let has_alternates = !self.alternate_stores().is_empty();
+        Ok(PackSession {
+            store: self,
+            midx,
+            readers,
+            has_pack_objects,
+            loose_mask,
+            has_alternates,
+        })
+    }
+
+    fn load_loose_dir_mask(&self) -> [bool; 256] {
+        if let Some(mask) = *self
+            .loose_dir_mask
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return mask;
+        }
+        let mut mask = [false; 256];
+        if let Ok(rd) = fs::read_dir(&self.objects_dir) {
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                if let Some(s) = name.to_str() {
+                    let b = s.as_bytes();
+                    if b.len() == 2 {
+                        if let (Some(hi), Some(lo)) = (hex_nibble(b[0]), hex_nibble(b[1])) {
+                            mask[((hi << 4) | lo) as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+        *self
+            .loose_dir_mask
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(mask);
+        mask
+    }
+
     /// Collect up to `limit` distinct OIDs matching `prefix_hex` (len >= 2)
     /// across packs (MIDX or `.idx` binary search), cached loose buckets, and alternates.
     pub fn find_oid_prefix(&self, prefix_hex: &str, limit: usize) -> Vec<Oid> {
@@ -932,6 +994,122 @@ impl FilesystemGitStore {
         *loaded_flag = true;
         self.packs_loaded_fast.store(true, Ordering::Release);
         Ok(())
+    }
+}
+
+/// Lock-amortized object-store read session snapshotting MIDX, pack readers,
+/// and loose-object directory presence once for tight sequential read loops.
+#[derive(Debug)]
+pub struct PackSession<'a> {
+    store: &'a FilesystemGitStore,
+    midx: Option<Arc<LoadedMidx>>,
+    readers: Vec<Arc<PackReader>>,
+    has_pack_objects: bool,
+    loose_mask: [bool; 256],
+    has_alternates: bool,
+}
+
+impl PackSession<'_> {
+    /// Visit an object's `(kind, payload)` without per-call `RwLock` overhead.
+    pub fn visit_object<R>(
+        &self,
+        oid: &Oid,
+        f: impl FnOnce(arks_object::ObjectKind, &[u8]) -> R,
+    ) -> Result<R, StoreError> {
+        if self.has_pack_objects {
+            return self.store.visit_object(oid, f);
+        }
+        let hit: Option<(&PackReader, u64)> = if let Some(m) = self.midx.as_deref() {
+            if let Some((pack_id, offset)) = m.index.lookup(oid) {
+                m.readers
+                    .get(pack_id as usize)
+                    .map(|r| (r.as_ref(), offset))
+            } else {
+                m.uncovered
+                    .iter()
+                    .find_map(|r| r.index().find_offset(oid).map(|off| (r.as_ref(), off)))
+            }
+        } else {
+            self.readers
+                .iter()
+                .find_map(|r| r.index().find_offset(oid).map(|off| (r.as_ref(), off)))
+        };
+        if let Some((reader, offset)) = hit {
+            return reader
+                .visit_at_offset(offset, &|base| self.store.get_shared(base).ok(), f)
+                .map_err(|e| StoreError::Io(e.to_string()));
+        }
+        if self.loose_mask[oid.as_bytes()[0] as usize] {
+            match read_loose_hot(&self.store.objects_dir, oid) {
+                Ok(obj) => return Ok(f(obj.kind, &obj.payload)),
+                Err(e) => match map_read_error(oid, e) {
+                    StoreError::NotFound(_) => {}
+                    other => return Err(other),
+                },
+            }
+        }
+        if self.has_alternates {
+            let mut f_opt = Some(f);
+            for alt in self.store.alternate_stores() {
+                if let Ok(obj) = alt.get_shared(oid) {
+                    if let Some(func) = f_opt.take() {
+                        return Ok(func(obj.kind, &obj.payload));
+                    }
+                }
+            }
+        }
+        Err(StoreError::NotFound(oid.to_hex()))
+    }
+
+    /// Write `oid`'s shortest unique hex prefix (`>= min`) into `hex_buf` and
+    /// return its byte length without per-call `RwLock` or heap allocations.
+    pub fn abbrev_hex_into(
+        &self,
+        oid: &Oid,
+        min: usize,
+        scratch: &mut Vec<Oid>,
+        hex_buf: &mut [u8; 64],
+    ) -> usize {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let raw = oid.as_bytes();
+        let hex_len = raw.len() * 2;
+        for (i, &b) in raw.iter().enumerate() {
+            hex_buf[i * 2] = HEX[(b >> 4) as usize];
+            hex_buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+        }
+        let mut n = min.clamp(4, hex_len);
+        let first_byte = raw[0] as usize;
+        let need_fallback =
+            self.has_pack_objects || self.loose_mask[first_byte] || self.has_alternates;
+        while n < hex_len {
+            scratch.clear();
+            let prefix_str = std::str::from_utf8(&hex_buf[..n]).unwrap_or("");
+            if need_fallback {
+                self.store.find_oid_prefix_into(prefix_str, 2, scratch);
+            } else if let Some(m) = self.midx.as_deref() {
+                m.index.find_prefix(prefix_str, scratch, 2);
+                if scratch.len() < 2 {
+                    for reader in &m.uncovered {
+                        reader.index().find_prefix(prefix_str, scratch, 2);
+                        if scratch.len() >= 2 {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for reader in &self.readers {
+                    reader.index().find_prefix(prefix_str, scratch, 2);
+                    if scratch.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+            if scratch.len() <= 1 {
+                break;
+            }
+            n += 1;
+        }
+        n
     }
 }
 

@@ -78,6 +78,12 @@ impl LineOpts {
             && !self.ignore_cr_at_eol
     }
 
+    /// Returns true when neither whitespace normalization nor blank-line/regex filtering is active.
+    #[inline]
+    pub(crate) fn is_plain_raw(&self) -> bool {
+        self.is_raw_identity() && !self.ignore_blank_lines && self.ignore_regex.is_empty()
+    }
+
     /// Comparison key of one line (newline presence is kept).
     /// Zero-allocation fast path when no whitespace/CR normalization flags are active.
     fn key<'a>(&self, line: &'a [u8]) -> Cow<'a, [u8]> {

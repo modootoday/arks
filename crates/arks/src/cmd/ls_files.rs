@@ -541,7 +541,7 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
     }
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
-    let cwd_is_work = crate::util::cwd().ok().as_deref() == Some(work.as_path());
+    let cwd_is_work = o.full_name || crate::util::cwd().ok().as_deref() == Some(work.as_path());
     if o.cached
         && !o.stage
         && !o.deleted
@@ -556,42 +556,39 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
         && o.format.is_none()
         && o.specs.is_empty()
         && o.with_tree.is_none()
-        && (cwd_is_work || o.full_name)
+        && cwd_is_work
         && !o.dedup
     {
         let idx_path = repo.index_path();
-        if idx_path.is_file() {
-            let term = if o.nul { b"\0" } else { b"\n" };
-            let mut buf: Vec<u8> = Vec::with_capacity(256 * 1024);
-            let streamed = arks_index::Index::visit_paths_v2_v3(
-                &idx_path,
-                repo.oid_kind(),
-                |raw| -> CliResult<()> {
-                    if o.nul
-                        || raw
-                            .iter()
-                            .all(|&b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
-                    {
-                        buf.extend_from_slice(raw);
-                    } else {
-                        let s = String::from_utf8_lossy(raw);
-                        buf.extend_from_slice(
-                            crate::cmd::diffcore::emit::quote_path(&s).as_bytes(),
-                        );
-                    }
-                    buf.extend_from_slice(term);
-                    Ok(())
-                },
-            )?;
-            if let Some(res) = streamed {
+        let term = if o.nul { b'\0' } else { b'\n' };
+        let mut buf: Vec<u8> = Vec::with_capacity(512 * 1024);
+        match arks_index::Index::visit_paths_v2_v3(
+            &idx_path,
+            repo.oid_kind(),
+            |raw| -> CliResult<()> {
+                if o.nul
+                    || !raw
+                        .iter()
+                        .any(|&b| !(0x20..0x7f).contains(&b) || b == b'"' || b == b'\\')
+                {
+                    buf.extend_from_slice(raw);
+                } else {
+                    let s = String::from_utf8_lossy(raw);
+                    buf.extend_from_slice(crate::cmd::diffcore::emit::quote_path(&s).as_bytes());
+                }
+                buf.push(term);
+                Ok(())
+            },
+        ) {
+            Ok(Some(res)) => {
                 res?;
                 let mut stdout = std::io::stdout().lock();
                 stdout.write_all(&buf)?;
-                stdout.flush()?;
                 return Ok(());
             }
-        } else {
-            return Ok(());
+            Ok(None) => {}
+            Err(arks_index::IndexError::Io(_)) if !idx_path.exists() => return Ok(()),
+            Err(e) => return Err(e.into()),
         }
     }
     let mut index = if o.sparse {
