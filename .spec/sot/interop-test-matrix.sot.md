@@ -3,7 +3,7 @@ id: sot:root/interop-test-matrix
 title: Interop test matrix
 status: active
 created: 2026-11-08T08:21:48Z
-updated: 2026-11-10T23:50:00Z
+updated: 2026-12-01T05:55:00Z
 tags: [verification, interop, docker, clean-room, git, github, matrix, cli-parity, alias, server, journey, concurrency, issue-resolution, perf, m15, m16, m17, g020-cli-symmetric-parity, g021-cli-flag-symmetry, g022-celir-index-contention, g023-celir-dual-path, g024-l3-celir-joint, g025-celir-index-scale, g026-local-branch-pr-sim, g027-smart-http-pr-contention, g028-live-private-arks, g029-server-dumb-http, g030-server-ssh-command, g031-server-protocol-v2, g032-git-daemon-wire, g033-cred-askpass, g034-shared-index-contention, g035-shallow-depth, g036-http-basic-auth, g037-gpgsig-ssh, g038-gpgsig-openpgp, g039-partial-clone-filter, g040-dumb-http-push-deletes, m23, m24, m25, m26, s6]
 verify: manual
 rel:
@@ -12,7 +12,7 @@ rel:
 
 # Interop test matrix
 
-Version **0.6.6**. Normative **sequencing** of stock-Git and remote interop gates **inside the Docker clean-room**. Authority and venue rules live in [[sot:root/product-verification-clean-room]]; dimension catalog in [[research:root/20261108073650]]. This SoT answers: **which gates unlock after which inner slices**, and what each gate must prove. Milestone / production mapping: [[sot:root/program-roadmap]] (**CLI-parity production historical = M9**; **full CLI inventory residual = M15 / G20**; **complete flag symmetry active alias = M16 / G21**; **production-server = M11 / G15**; **issue-resolution = M12/G17 + M13/G18**; **comparative-perf frozen allow-list = M14/G19**; **full G19 journeys = M17**; **L3 Claimed = M23 / G11-L3**; **CELIR index dual-path = M24 / G22–G25**; **M25** server transports **G29–G32**; **shared-index N-way = M26 / G34**). Additive journey-compare observability: [[sot:root/clean-room-journey-compare]] (**G16** — does not unlock/replace M9/M10/M11 and does **not** substitute for G17/G18 issue-resolution). Post-M24 additive Claimed gates: **G26** local PR-sim, **G27** arks smart-HTTP PR contention, **G28** live-private journeys + offline clone PASS (checklist N/A=0; land tip ~`902d728`). Residual additive Claimed: **G33** CRED, **G34** shared-index, **G35** `--depth` only (filter N/A), **G36** HTTP Basic (OAuth Refuse), **G37** gpgsig SSH (OpenPGP N/A).
+Version **0.7.0**. Normative **sequencing** of stock-Git and remote interop gates **inside the Docker clean-room**. Authority and venue rules live in [[sot:root/product-verification-clean-room]]; dimension catalog in [[research:root/20261108073650]]. This SoT answers: **which gates unlock after which inner slices**, and what each gate must prove. Milestone / production mapping: [[sot:root/program-roadmap]] (**CLI-parity production historical = M9**; **full CLI inventory residual = M15 / G20**; **complete flag symmetry active alias = M16 / G21**; **production-server = M11 / G15**; **issue-resolution = M12/G17 + M13/G18**; **comparative-perf frozen allow-list = M14/G19**; **full G19 journeys = M17**; **L3 Claimed = M23 / G11-L3**; **CELIR index dual-path = M24 / G22–G25**; **M25** server transports **G29–G32**; **shared-index N-way = M26 / G34**). Additive journey-compare observability: [[sot:root/clean-room-journey-compare]] (**G16** — does not unlock/replace M9/M10/M11 and does **not** substitute for G17/G18 issue-resolution). Post-M24 additive Claimed gates: **G26** local PR-sim, **G27** arks smart-HTTP PR contention, **G28** live-private journeys + offline clone PASS (checklist N/A=0; land tip ~`902d728`). Residual additive Claimed: **G33** CRED, **G34** shared-index, **G35** `--depth` only (filter N/A), **G36** HTTP Basic (OAuth Refuse), **G37** gpgsig SSH (OpenPGP N/A).
 
 ## Rule
 
@@ -141,6 +141,25 @@ Minimum scenarios when the corresponding gate is unlocked:
 | Stock `git fetch` / `git push` | G15 | Round-trip refs/objects; report-status as claimed |
 | Capability refuse | G15 | Unimplemented caps not advertised; baseline still works |
 | SSH / `git://` (only if claimed) | G15 | Same clone/fetch/push matrix on that transport |
+
+### Serve standards gate candidates (Open — not unlocking)
+
+Candidates from [[sot:root/identity-and-access]], [[sot:root/rest-api-standards]],
+[[sot:root/web-platform-baseline]], [[sot:root/serve-operations]], and
+[[sot:root/git-lfs-locking]]. Each stays **Open** until a Docker clean-room receipt exists; host
+runs are advisory. Numbered gate IDs are assigned only when a recipe lands.
+
+| Candidate | Status | Must prove |
+|---|---|---|
+| `cand-openapi-drift` | Open | Live `GET /api/v1/openapi.json` equals the published artifact; every documented route answers non-404 |
+| `cand-web-headers` | Open | Full CSP + Permissions-Policy + COOP + CORP on HTML; none on Git/LFS/WebDAV paths; HEAD/OPTIONS correct |
+| `cand-pwa` | Open | Manifest and `sw.js` served; opt-out serves the unregister worker |
+| `cand-serve-drain` | Open | `SIGTERM` drains an in-flight clone and `/readyz` flips to 503 before exit |
+| `cand-backup-restore` | Open | Online backup during pushes restores to a connected repository set |
+| `cand-lfs-locking` | Open | Stock `git lfs lock` / `locks` / `unlock` / push verify against `arks serve` |
+| `cand-oauth-device` | Open | RFC 8628 device grant conformance (error codes, `slow_down`, expiry) |
+| `cand-oauth-as` | Open | Authorization code + PKCE S256 round trip, refresh rotation, revoke, introspect |
+| `cand-oidc-rp` | Open | Login through a containerized OIDC provider with `state`, `nonce`, PKCE |
 
 ### Host-advisory (non-unlocking)
 
