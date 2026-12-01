@@ -16,8 +16,13 @@ pub const PROJECT_COLUMNS: &[(&str, &str)] = &[
     ("done", "Done"),
 ];
 
+/// Current `ForgeStore` on-disk schema version (SO-MIG-1).
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ForgeStore {
+    #[serde(default)]
+    pub schema_version: u32,
     pub next_id: u64,
     pub issues: Vec<ForgeIssue>,
     #[serde(default)]
@@ -826,6 +831,7 @@ impl ForgeStore {
             Ok(content) => content,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Arc::new(Self {
+                    schema_version: CURRENT_SCHEMA_VERSION,
                     next_id: 1,
                     next_card_id: 1,
                     next_run_id: 1,
@@ -852,6 +858,48 @@ impl ForgeStore {
                 });
             }
         };
+        if s.schema_version > CURRENT_SCHEMA_VERSION {
+            eprintln!(
+                "arks serve: store {} has schema_version {} > supported {} (fail-closed)",
+                path.display(),
+                s.schema_version,
+                CURRENT_SCHEMA_VERSION
+            );
+            let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
+            cache.remove(&path);
+            return Arc::new(Self {
+                schema_version: s.schema_version,
+                corrupt: true,
+                ..Self::default()
+            });
+        }
+        if s.schema_version < CURRENT_SCHEMA_VERSION {
+            let from = s.schema_version;
+            let bak = path.with_extension(format!("json.pre-migrate-v{from}.bak"));
+            if !bak.exists() {
+                let _ = atomic_write_file(&bak, raw.as_bytes());
+            }
+            while s.schema_version < CURRENT_SCHEMA_VERSION {
+                match s.schema_version {
+                    0 => {
+                        // v0 -> v1: normalize sequence counters and stamp schema_version = 1.
+                        if s.next_id == 0 {
+                            s.next_id = s.issues.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+                        }
+                        if s.next_card_id == 0 {
+                            s.next_card_id =
+                                s.project_cards.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+                        }
+                        if s.next_run_id == 0 {
+                            s.next_run_id =
+                                s.workflow_runs.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+                        }
+                        s.schema_version = 1;
+                    }
+                    _ => break,
+                }
+            }
+        }
         if s.next_id == 0 {
             s.next_id = s.issues.iter().map(|i| i.id).max().unwrap_or(0) + 1;
         }
@@ -869,13 +917,23 @@ impl ForgeStore {
         arc
     }
 
-    fn save_owned_unlocked(self, git_dir: &Path) -> std::io::Result<()> {
+    fn save_owned_unlocked(mut self, git_dir: &Path) -> std::io::Result<()> {
         if self.corrupt {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "refusing to overwrite corrupted forge store.json (fail-closed)",
             ));
         }
+        if self.schema_version > CURRENT_SCHEMA_VERSION {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to overwrite future store schema_version {} (supported {})",
+                    self.schema_version, CURRENT_SCHEMA_VERSION
+                ),
+            ));
+        }
+        self.schema_version = CURRENT_SCHEMA_VERSION;
         let path = store_path(git_dir);
         let data = serde_json::to_vec_pretty(&self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -1224,5 +1282,69 @@ mod tests {
             drop(fl);
             assert!(!lock_path.exists());
         }
+    }
+
+    #[test]
+    fn schema_version_migrates_v0_and_fails_closed_on_future_version() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let forge_dir = dir.path().join("arks-forge");
+        fs::create_dir_all(&forge_dir).unwrap();
+        let path = forge_dir.join("store.json");
+
+        // Legacy v0 store without schema_version field.
+        fs::write(&path, r#"{"next_id":0,"issues":[]}"#).unwrap();
+        let loaded = ForgeStore::load_shared(dir.path());
+        assert!(!loaded.corrupt);
+        assert_eq!(loaded.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(loaded.next_id, 1);
+        let bak = forge_dir.join("store.json.pre-migrate-v0.bak");
+        assert!(bak.is_file(), "pre-migration backup must be written");
+
+        // Saving stamps schema_version = CURRENT_SCHEMA_VERSION.
+        ForgeStore::update(dir.path(), |s| {
+            s.create_issue(
+                "Migrated".into(),
+                "ok".into(),
+                "alice".into(),
+                Vec::new(),
+                None,
+            );
+        })
+        .unwrap();
+        let saved_raw = fs::read_to_string(&path).unwrap();
+        assert!(saved_raw.contains(&format!("\"schema_version\": {CURRENT_SCHEMA_VERSION}")));
+
+        // Future schema_version must fail closed and refuse mutations without touching disk.
+        let future_json = format!(
+            r#"{{"schema_version":{},"next_id":1,"issues":[]}}"#,
+            CURRENT_SCHEMA_VERSION + 99
+        );
+        let dir2 = tempfile::TempDir::new().unwrap();
+        let forge_dir2 = dir2.path().join("arks-forge");
+        fs::create_dir_all(&forge_dir2).unwrap();
+        let path2 = forge_dir2.join("store.json");
+        fs::write(&path2, &future_json).unwrap();
+
+        let future_loaded = ForgeStore::load_shared(dir2.path());
+        assert!(
+            future_loaded.corrupt,
+            "future schema_version must fail closed"
+        );
+        let err = ForgeStore::update(dir2.path(), |s| {
+            s.create_issue(
+                "Should fail".into(),
+                "".into(),
+                "bob".into(),
+                Vec::new(),
+                None,
+            );
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            fs::read_to_string(&path2).unwrap(),
+            future_json,
+            "fail-closed must not overwrite future store.json"
+        );
     }
 }
