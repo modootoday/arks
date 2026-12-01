@@ -845,6 +845,7 @@ pub(crate) fn restore_paths_mode(
     }
     matched.sort();
     matched.dedup();
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     for rel in matched {
         let abs = work.join(&rel);
         match src_map.get(&rel) {
@@ -872,7 +873,9 @@ pub(crate) fn restore_paths_mode(
                         let payload =
                             arks_remote::smudge_worktree_blob(&repo, &work, &rel, &blob.payload)
                                 .map_err(|e| CliError::Msg(e.to_string()))?;
-                        fs::write(&abs, &payload)?;
+                        let payload =
+                            eol_cfg.normalize_checkout(&work, repo.common_dir(), &rel, &payload);
+                        fs::write(&abs, payload.as_ref())?;
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::PermissionsExt;
