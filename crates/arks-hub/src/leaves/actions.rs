@@ -10,8 +10,8 @@
 //! Never spawns `git` or `gh`.
 
 use super::common::enc;
-use super::{Args, Ctx, Fail, Res, arr, emit, n, s, usage};
-use serde_json::{Value, json};
+use super::{Args, Ctx, Fail, Res, arr, emit, json_out, n, s, usage};
+use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -228,7 +228,7 @@ pub(crate) fn run(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
             };
             let v = ctx.api("GET", &format!("{base_path}?{}", qs.join("&")), None)?;
             let items: Vec<Value> = arr(v.get("workflow_runs").unwrap_or(&v)).to_vec();
-            if emit_if_json(&a, &Value::Array(items.clone()), out)? {
+            if emit_run_if_json(&a, &items, out)? {
                 return Ok(());
             }
             for item in &items {
@@ -272,7 +272,7 @@ pub(crate) fn run(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
                 &format!("/repos/{o}/{r}/actions/runs/{}", enc(id)),
                 None,
             )?;
-            if emit_if_json(&a, &v, out)? {
+            if emit_single_run_if_json(&a, &v, out)? {
                 return Ok(());
             }
             writeln!(
@@ -688,6 +688,112 @@ pub(crate) fn secret(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
     }
 }
 
+const RUN_JSON_FIELDS: &[&str] = &[
+    "attempt",
+    "conclusion",
+    "createdAt",
+    "databaseId",
+    "displayTitle",
+    "event",
+    "headBranch",
+    "headSha",
+    "name",
+    "number",
+    "startedAt",
+    "status",
+    "updatedAt",
+    "url",
+    "workflowDatabaseId",
+    "workflowName",
+];
+
+fn run_gh_row(item: &Value) -> Map<String, Value> {
+    let mut m = Map::new();
+    let name = s(item, "name");
+    let display_title = item
+        .get("display_title")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(name);
+    let url = item
+        .get("html_url")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .or_else(|| item.get("url").and_then(Value::as_str))
+        .unwrap_or("");
+    let created_at = item
+        .get("created_at")
+        .cloned()
+        .unwrap_or_else(|| Value::String(String::new()));
+    let started_at = item
+        .get("run_started_at")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| created_at.clone());
+    let updated_at = item
+        .get("updated_at")
+        .cloned()
+        .unwrap_or_else(|| created_at.clone());
+    let conclusion = item
+        .get("conclusion")
+        .cloned()
+        .unwrap_or_else(|| Value::String(String::new()));
+    m.insert(
+        "attempt".into(),
+        json!(item.get("run_attempt").and_then(Value::as_u64).unwrap_or(1)),
+    );
+    m.insert("conclusion".into(), conclusion);
+    m.insert("createdAt".into(), created_at);
+    m.insert("databaseId".into(), json!(n(item, "id")));
+    m.insert("displayTitle".into(), json!(display_title));
+    m.insert("event".into(), json!(s(item, "event")));
+    m.insert("headBranch".into(), json!(s(item, "head_branch")));
+    m.insert("headSha".into(), json!(s(item, "head_sha")));
+    m.insert("name".into(), json!(name));
+    m.insert("number".into(), json!(n(item, "run_number")));
+    m.insert("startedAt".into(), started_at);
+    m.insert("status".into(), json!(s(item, "status")));
+    m.insert("updatedAt".into(), updated_at);
+    m.insert("url".into(), json!(url));
+    m.insert("workflowDatabaseId".into(), json!(n(item, "workflow_id")));
+    m.insert("workflowName".into(), json!(name));
+    m
+}
+
+fn emit_run_if_json(a: &Args<'_>, items: &[Value], out: &mut dyn Write) -> Result<bool, Fail> {
+    if a.get(&["--json"]).is_some() {
+        let rows: Vec<Map<String, Value>> = items.iter().map(run_gh_row).collect();
+        return json_out(out, a, &rows, RUN_JSON_FIELDS, false);
+    }
+    if a.get(&["-q", "--jq"]).is_some() || a.get(&["-t", "--template"]).is_some() {
+        emit(
+            out,
+            &Value::Array(items.to_vec()),
+            a.get(&["-q", "--jq"]),
+            a.get(&["-t", "--template"]),
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn emit_single_run_if_json(a: &Args<'_>, item: &Value, out: &mut dyn Write) -> Result<bool, Fail> {
+    if a.get(&["--json"]).is_some() {
+        let row = run_gh_row(item);
+        return json_out(out, a, std::slice::from_ref(&row), RUN_JSON_FIELDS, true);
+    }
+    if a.get(&["-q", "--jq"]).is_some() || a.get(&["-t", "--template"]).is_some() {
+        emit(
+            out,
+            item,
+            a.get(&["-q", "--jq"]),
+            a.get(&["-t", "--template"]),
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn emit_if_json(a: &Args<'_>, v: &Value, out: &mut dyn Write) -> Result<bool, Fail> {
     if a.get(&["--json"]).is_some()
         || a.get(&["-q", "--jq"]).is_some()
@@ -1012,5 +1118,103 @@ mod tests {
             received_secret.lock().unwrap().as_deref(),
             Some("top-secret-42")
         );
+    }
+
+    #[test]
+    fn run_list_json_projects_gh_camel_case_fields_and_local_forge_serves_actions_runs() {
+        let dir =
+            std::env::temp_dir().join(format!("arks-hub-actions-runs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = crate::store::HubStore::open(&dir).unwrap();
+        let repo: crate::store::Repo = serde_json::from_value(json!({
+            "id": 1,
+            "owner": "local",
+            "name": "dogfood",
+            "description": "",
+            "private": false,
+            "default_branch": "v1.0"
+        }))
+        .unwrap();
+        st.db.repos.push(repo);
+        st.save().unwrap();
+
+        // Unknown repo returns 404.
+        let req_404 = crate::forge::Req {
+            method: "GET",
+            path: "/repos/local/missing/actions/runs",
+            query: "",
+            body: &[],
+            accept: "application/json",
+            content_type: "application/json",
+        };
+        let (code, _) = crate::forge::actions::route(&mut st, &req_404)
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, 404);
+
+        // Existing repo with 0 runs returns 200 with empty workflow_runs array.
+        let req_empty = crate::forge::Req {
+            method: "GET",
+            path: "/repos/local/dogfood/actions/runs",
+            query: "branch=v1.0&per_page=15",
+            body: &[],
+            accept: "application/json",
+            content_type: "application/json",
+        };
+        let (code, body) = crate::forge::actions::route(&mut st, &req_empty)
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(body["total_count"], 0);
+        assert_eq!(body["workflow_runs"], json!([]));
+
+        // Seed a run via POST and verify GET filtering + gh --json field projection.
+        let post_body = serde_json::to_vec(&json!({
+            "name": "CI",
+            "head_branch": "v1.0",
+            "head_sha": "abc1234",
+            "status": "completed",
+            "conclusion": "success",
+            "event": "push"
+        }))
+        .unwrap();
+        let req_post = crate::forge::Req {
+            method: "POST",
+            path: "/repos/local/dogfood/actions/runs",
+            query: "",
+            body: &post_body,
+            accept: "application/json",
+            content_type: "application/json",
+        };
+        let (code, _) = crate::forge::actions::route(&mut st, &req_post)
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, 201);
+
+        let (code, listed) = crate::forge::actions::route(&mut st, &req_empty)
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, 200);
+        let items = listed["workflow_runs"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+
+        let raw: Vec<String> = ["--json", "workflowName,headSha,status,conclusion,createdAt"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let a = Args::parse(&raw, &["--json", "-q", "--jq", "-t", "--template"], &[]).unwrap();
+        let mut out = Vec::new();
+        assert!(emit_run_if_json(&a, items, &mut out).unwrap());
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        let row = &parsed.as_array().unwrap()[0];
+        assert_eq!(row["workflowName"], "CI");
+        assert_eq!(row["headSha"], "abc1234");
+        assert_eq!(row["status"], "completed");
+        assert_eq!(row["conclusion"], "success");
+        assert!(row["createdAt"].as_str().unwrap().ends_with('Z'));
+        assert!(row.get("head_branch").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
