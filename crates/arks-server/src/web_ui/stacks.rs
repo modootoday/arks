@@ -265,6 +265,9 @@ fn normalize_kinetic_error(resp: HttpResponse, instance: &str) -> HttpResponse {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(&resp.body) else {
         return resp;
     };
+    if val.get("status").and_then(|v| v.as_str()).is_some() {
+        return resp;
+    }
     let detail = val
         .get("error")
         .or_else(|| val.get("detail"))
