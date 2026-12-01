@@ -106,7 +106,8 @@ fn wants_help(args: &[String]) -> bool {
 
 fn open_store() -> CliResult<DurableLeaseStore> {
     let repo = open_repo()?;
-    DurableLeaseStore::open(repo.git_dir()).map_err(lease_err)
+    // Linked worktrees share one repository coordination domain via common_dir (WT-001/AGENT-007).
+    DurableLeaseStore::open(repo.common_dir()).map_err(lease_err)
 }
 
 fn lease_err(e: LeaseError) -> CliError {
@@ -220,6 +221,7 @@ fn lease_grant(args: &[String]) -> CliResult<()> {
             serde_json::to_string_pretty(&serde_json::json!({
                 "ok": true,
                 "kind": "resource",
+                "status": "granted",
                 "resource_id": rec.resource_id,
                 "holder": rec.holder,
                 "expires_at_ms": rec.expires_at_ms
@@ -263,6 +265,8 @@ fn lease_release_durable(args: &[String]) -> CliResult<()> {
             serde_json::to_string_pretty(&serde_json::json!({
                 "ok": true,
                 "kind": "resource",
+                "status": "released",
+                "resource_id": resource,
                 "released": resource,
                 "holder": holder
             }))

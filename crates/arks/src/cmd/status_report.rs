@@ -11,7 +11,7 @@
 //! (merge, rebase, cherry-pick) are not printed.
 
 use crate::cmd::shared::{
-    collapse_untracked_dirs_sorted, collect_untracked_sorted, commit_tree_fast, head_blob_map,
+    collapse_untracked_dirs_sorted, collect_untracked_sorted, commit_tree_fast, file_mode,
     index_contains_path, index_stat_matches, tree_entry_at,
 };
 use crate::error::{CliError, CliResult};
@@ -89,19 +89,27 @@ pub enum Untracked {
     All,
 }
 
-fn check_worktree_entry(
-    work: &Path,
+#[derive(Clone, Copy)]
+struct WorktreeCheckCtx<'a> {
+    work: &'a Path,
+    common_dir: &'a Path,
+    eol_cfg: &'a crate::cmd::attr::EolConfig,
     cwd_is_work: bool,
-    e: &arks_index::IndexEntry,
     format: arks_store::ObjectFormat,
+    check_filemode: bool,
+}
+
+fn check_worktree_entry(
+    ctx: WorktreeCheckCtx<'_>,
+    e: &arks_index::IndexEntry,
 ) -> CliResult<Option<(String, char)>> {
     if e.is_skip_worktree() || e.is_sparse_dir() {
         return Ok(None);
     }
-    let meta = if cwd_is_work {
+    let meta = if ctx.cwd_is_work {
         fs::symlink_metadata(Path::new(&e.path))
     } else {
-        fs::symlink_metadata(work.join(&e.path))
+        fs::symlink_metadata(ctx.work.join(&e.path))
     };
     let Ok(meta) = meta else {
         return Ok(Some((e.path.clone(), 'D')));
@@ -117,14 +125,17 @@ fn check_worktree_entry(
     if is_link != (e.mode == 0o120000) {
         return Ok(Some((e.path.clone(), 'M')));
     }
+    if ctx.check_filemode && !is_link && e.mode != 0o160000 && file_mode(&meta) != e.mode {
+        return Ok(Some((e.path.clone(), 'M')));
+    }
     // Skip re-hash when index stat cache matches (git ce_match_stat class).
     if index_stat_matches(e, &meta) {
         return Ok(None);
     }
-    let abs = if cwd_is_work {
+    let abs = if ctx.cwd_is_work {
         std::path::PathBuf::from(&e.path)
     } else {
-        work.join(&e.path)
+        ctx.work.join(&e.path)
     };
     let bytes = if is_link {
         fs::read_link(&abs)?
@@ -132,9 +143,12 @@ fn check_worktree_entry(
             .into_owned()
             .into_bytes()
     } else {
-        fs::read(&abs)?
+        let raw = fs::read(&abs)?;
+        ctx.eol_cfg
+            .normalize_checkin(ctx.work, ctx.common_dir, &e.path, &raw)
+            .into_owned()
     };
-    let oid = RawObject::new(ObjectKind::Blob, bytes).oid(format)?;
+    let oid = RawObject::new(ObjectKind::Blob, bytes).oid(ctx.format)?;
     if oid != e.oid {
         return Ok(Some((e.path.clone(), 'M')));
     }
@@ -243,8 +257,8 @@ fn diff_two_trees(
                 staged.insert(full.clone(), 'D');
                 emit_tree_blobs(repo, &i_oid, &format!("{full}/"), 'A', staged, depth + 1)?;
             }
-            (false, Some((_, i_oid))) => {
-                if h_oid != i_oid {
+            (false, Some((i_mode, i_oid))) => {
+                if h_oid != i_oid || h_mode != i_mode {
                     staged.insert(full, 'M');
                 }
             }
@@ -339,7 +353,7 @@ fn diff_tree_vs_index_dir(
                 emit_tree_blobs(repo, &h_oid, &format!("{full}/"), 'D', staged, depth + 1)?;
             }
             (false, Some(IdxChild::File(e))) => {
-                if h_oid != e.oid {
+                if h_oid != e.oid || TreeMode::from_index_mode(e.mode).ok() != Some(h_mode) {
                     staged.insert(full, 'M');
                 }
             }
@@ -392,6 +406,12 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
     let cwd_opt = crate::util::cwd().ok();
     let cwd_is_work = cwd_opt.as_deref() == Some(work.as_path());
     let index = read_index_raw(repo)?;
+    let common_dir = repo.common_dir().to_path_buf();
+    let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
+    let check_filemode = cfg!(unix)
+        && arks_config::ConfigSet::load(Some(&common_dir))
+            .get_bool("core.filemode")
+            .unwrap_or(true);
     let (branch, head_abbrev) = match repo.head_target()? {
         RefTarget::Symbolic(s) => (
             Some(s.strip_prefix("refs/heads/").unwrap_or(&s).to_string()),
@@ -470,13 +490,16 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
         if index.is_sparse() {
             diff_head_vs_sparse_index(repo, head_oid.as_ref(), &index.entries, &mut staged)?;
         } else {
-            let head_paths = head_blob_map(repo)?;
+            let head_paths = match head_oid {
+                Some(h) => crate::cmd::switch_tree::commit_files(repo, &h)?,
+                None => std::collections::HashMap::new(),
+            };
             for e in index.entries.iter().filter(|e| e.stage() == 0) {
                 match head_paths.get(&e.path) {
                     None => {
                         staged.insert(e.path.clone(), 'A');
                     }
-                    Some(oid) if *oid != e.oid => {
+                    Some(hf) if hf.oid != e.oid || hf.mode != e.mode => {
                         staged.insert(e.path.clone(), 'M');
                     }
                     Some(_) => {}
@@ -491,6 +514,14 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
     }
 
     let format = repo.object_format();
+    let check_ctx = WorktreeCheckCtx {
+        work: &work,
+        common_dir: &common_dir,
+        eol_cfg: &eol_cfg,
+        cwd_is_work,
+        format,
+        check_filemode,
+    };
     let mut untracked = Vec::new();
     let stage0: Vec<&arks_index::IndexEntry> = index
         .entries
@@ -516,7 +547,7 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
                 let h_right = s.spawn(move || -> CliResult<(UnstagedList, Vec<String>)> {
                     let mut local = Vec::new();
                     for &e in right {
-                        if let Some(hit) = check_worktree_entry(work_ref, cwd_is_work, e, format)? {
+                        if let Some(hit) = check_worktree_entry(check_ctx, e)? {
                             local.push(hit);
                         }
                     }
@@ -527,7 +558,7 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
                 let mut local_left = Vec::new();
                 let mut left_err = None;
                 for &e in left {
-                    match check_worktree_entry(work_ref, cwd_is_work, e, format) {
+                    match check_worktree_entry(check_ctx, e) {
                         Ok(Some(hit)) => local_left.push(hit),
                         Ok(None) => {}
                         Err(err) => {
@@ -566,9 +597,7 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
                     handles.push(s.spawn(move || -> CliResult<Vec<(String, char)>> {
                         let mut local = Vec::new();
                         for &e in chunk {
-                            if let Some(hit) =
-                                check_worktree_entry(work_ref, cwd_is_work, e, format)?
-                            {
+                            if let Some(hit) = check_worktree_entry(check_ctx, e)? {
                                 local.push(hit);
                             }
                         }
@@ -603,7 +632,7 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
         untracked = untracked_res?;
     } else {
         for &e in &stage0 {
-            if let Some((p, code)) = check_worktree_entry(&work, cwd_is_work, e, format)? {
+            if let Some((p, code)) = check_worktree_entry(check_ctx, e)? {
                 unstaged.insert(p, code);
             }
         }
@@ -923,21 +952,17 @@ mod tests {
         let skipped = file_entry("missing_skipped.txt", oid, true);
         let sparse_dir = IndexEntry::sparse_dir("excluded/".to_owned(), oid);
 
-        assert_eq!(
-            check_worktree_entry(dir.path(), false, &skipped, arks_store::ObjectFormat::Sha1)
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            check_worktree_entry(
-                dir.path(),
-                false,
-                &sparse_dir,
-                arks_store::ObjectFormat::Sha1
-            )
-            .unwrap(),
-            None
-        );
+        let eol_cfg = crate::cmd::attr::EolConfig::load(dir.path());
+        let ctx = WorktreeCheckCtx {
+            work: dir.path(),
+            common_dir: dir.path(),
+            eol_cfg: &eol_cfg,
+            cwd_is_work: false,
+            format: arks_store::ObjectFormat::Sha1,
+            check_filemode: false,
+        };
+        assert_eq!(check_worktree_entry(ctx, &skipped).unwrap(), None);
+        assert_eq!(check_worktree_entry(ctx, &sparse_dir).unwrap(), None);
     }
 
     #[test]
