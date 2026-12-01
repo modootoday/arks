@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_PER_PAGE: usize = 30;
 pub const MAX_PER_PAGE: usize = 100;
-pub const DEFAULT_API_RATE_LIMIT_PER_MIN: u32 = 300;
+pub const DEFAULT_API_RATE_LIMIT_PER_MIN: u32 = 10_000;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
