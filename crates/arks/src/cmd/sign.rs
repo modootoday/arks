@@ -332,6 +332,29 @@ fn verify_commit_object(repo: &Repository, commit: &Commit) -> CliResult<String>
     verify_bytes(repo, armor, &payload, "verify-commit")
 }
 
+/// Format commit signature verification status for `log/show --show-signature`.
+/// Returns `None` for unsigned commits; never aborts traversal on invalid or
+/// unconfigured signatures (matching `git-log --show-signature`).
+pub(crate) fn verify_commit_for_display(repo: &Repository, commit: &Commit) -> Option<String> {
+    commit.gpgsig.as_ref()?;
+    let raw = match verify_commit_object(repo, commit) {
+        Ok(out) => {
+            let trimmed = out.trim();
+            if trimmed.is_empty() {
+                "Good signature".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        Err(err) => err.to_string(),
+    };
+    let mut formatted = raw;
+    if !formatted.ends_with('\n') {
+        formatted.push('\n');
+    }
+    Some(formatted)
+}
+
 fn ssh_keygen_verify(
     program: &str,
     allowed_signers: &Path,
