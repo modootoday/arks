@@ -2,7 +2,8 @@
 
 use crate::advertise::{encode_http_advertisement, encode_pack_advertisement};
 use crate::error::ServerError;
-use crate::walk::collect_closure;
+use crate::walk::{ObjectFilter, collect_closure_filtered};
+use arks_config::ConfigSet;
 use arks_oid::Oid;
 use arks_pack::EncodedPack;
 use arks_protocol::{Packet, decode_packet, decode_text_line, encode_packet, encode_text_line};
@@ -13,6 +14,14 @@ use arks_store::{ObjectFormat, ObjectStore};
 type RefsAndCaps = (Vec<(String, Oid)>, Vec<String>);
 type RefsAndHead = (Vec<(String, Oid)>, Option<String>);
 
+/// True when `uploadpack.allowFilter` is enabled in repository or global Git config.
+/// Primary: <https://git-scm.com/docs/git-config#Documentation/git-config.txt-uploadpackallowFilter>.
+pub(crate) fn uploadpack_allow_filter(repo: &Repository) -> bool {
+    ConfigSet::load(Some(repo.common_dir()))
+        .get_bool("uploadpack.allowFilter")
+        .unwrap_or(false)
+}
+
 fn upload_caps(repo: &Repository) -> Result<RefsAndCaps, ServerError> {
     let (refs, head) = list_refs_and_head(repo)?;
     let mut caps = vec![
@@ -22,6 +31,12 @@ fn upload_caps(repo: &Repository) -> Result<RefsAndCaps, ServerError> {
         "include-tag".into(),
         "agent=arks/0.0.0".into(),
     ];
+    if uploadpack_allow_filter(repo) {
+        caps.push("filter".into());
+    }
+    if repo.object_format() == ObjectFormat::Sha256 {
+        caps.push("object-format=sha256".into());
+    }
     if let Some(h) = &head {
         caps.insert(0, format!("symref=HEAD:{h}"));
     }
@@ -53,6 +68,17 @@ pub fn upload_pack_result_with_nak(
 ) -> Result<Vec<u8>, ServerError> {
     let req = parse_upload_request(body)?;
     let mut wants = req.wants;
+    let filter = match req.filter {
+        Some(spec) => {
+            if !uploadpack_allow_filter(repo) {
+                return Err(ServerError::Protocol(
+                    "filter requested but uploadpack.allowFilter is not enabled".into(),
+                ));
+            }
+            Some(ObjectFilter::parse(&spec)?)
+        }
+        None => None,
+    };
     let want_sideband = request_wants_sideband(body);
     if request_has_cap(body, "include-tag") {
         include_tags_for(repo, &mut wants)?;
@@ -67,7 +93,7 @@ pub fn upload_pack_result_with_nak(
     // J-CLONE-LOCAL / bare clone: tips already live in objects/pack/*.pack.
     // Reuse the on-disk pack when no negotiation `have`s or shallow/filter
     // clauses apply instead of re-walking + zlib re-encoding undeltified.
-    if req.haves.is_empty() && !req.has_shallow_or_filter {
+    if req.haves.is_empty() && !req.has_shallow_or_filter && filter.is_none() {
         if let Some(pack) = try_reuse_on_disk_pack(repo, &wants)? {
             return if want_sideband {
                 sideband_pack(&pack, include_nak)
@@ -76,18 +102,22 @@ pub fn upload_pack_result_with_nak(
             };
         }
     }
-    let objects =
-        match collect_objects_with_bitmap(repo, &wants, &req.haves, req.has_shallow_or_filter)? {
-            Some(objs) => objs,
-            None => {
-                let get = |oid: &Oid| match repo.store().get(oid) {
-                    Ok(obj) => Ok(Some(obj)),
-                    Err(arks_store::StoreError::NotFound(_)) => Ok(None),
-                    Err(e) => Err(ServerError::Msg(e.to_string())),
-                };
-                collect_closure(&wants, get)?
-            }
-        };
+    let objects = match collect_objects_with_bitmap(
+        repo,
+        &wants,
+        &req.haves,
+        req.has_shallow_or_filter || filter.is_some(),
+    )? {
+        Some(objs) => objs,
+        None => {
+            let get = |oid: &Oid| match repo.store().get(oid) {
+                Ok(obj) => Ok(Some(obj)),
+                Err(arks_store::StoreError::NotFound(_)) => Ok(None),
+                Err(e) => Err(ServerError::Msg(e.to_string())),
+            };
+            collect_closure_filtered(&wants, filter, get)?
+        }
+    };
     let pack = encode_pack_streaming(repo.object_format(), &objects)?;
     if want_sideband {
         sideband_pack(&pack, include_nak)
@@ -247,6 +277,7 @@ struct UploadRequest {
     wants: Vec<Oid>,
     haves: Vec<Oid>,
     has_shallow_or_filter: bool,
+    filter: Option<String>,
 }
 
 fn parse_upload_request(body: &[u8]) -> Result<UploadRequest, ServerError> {
@@ -254,6 +285,7 @@ fn parse_upload_request(body: &[u8]) -> Result<UploadRequest, ServerError> {
     let mut wants = Vec::new();
     let mut haves = Vec::new();
     let mut has_shallow_or_filter = false;
+    let mut filter = None;
     while offset < body.len() {
         let (packet, n) =
             decode_packet(&body[offset..]).map_err(|e| ServerError::Protocol(e.to_string()))?;
@@ -279,10 +311,15 @@ fn parse_upload_request(body: &[u8]) -> Result<UploadRequest, ServerError> {
                             haves.push(oid);
                         }
                     }
-                } else if text.starts_with("shallow ")
-                    || text.starts_with("deepen")
-                    || text.starts_with("filter ")
-                {
+                } else if let Some(spec) = text.strip_prefix("filter ") {
+                    if filter.is_some() {
+                        return Err(ServerError::Protocol(
+                            "multiple filter lines are not supported".into(),
+                        ));
+                    }
+                    filter = Some(spec.trim().to_string());
+                    has_shallow_or_filter = true;
+                } else if text.starts_with("shallow ") || text.starts_with("deepen") {
                     has_shallow_or_filter = true;
                 }
             }
@@ -293,6 +330,7 @@ fn parse_upload_request(body: &[u8]) -> Result<UploadRequest, ServerError> {
         wants,
         haves,
         has_shallow_or_filter,
+        filter,
     })
 }
 
@@ -685,5 +723,95 @@ mod tests {
         }
         let fb_decoded = arks_pack::DecodedPack::decode(&fb_pack, ObjectFormat::Sha1).unwrap();
         assert_eq!(fb_decoded.objects.len(), 6);
+    }
+
+    #[test]
+    fn upload_pack_honors_allow_filter_and_fails_closed_when_disabled() {
+        let dir = TempDir::new().unwrap();
+        let git = dir.path();
+        std::fs::create_dir_all(git.join("objects")).unwrap();
+        std::fs::create_dir_all(git.join("refs/heads")).unwrap();
+        std::fs::write(git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        let mut repo = Repository::open(git).unwrap();
+        let blob = RawObject::new(ObjectKind::Blob, b"hello filter\n".to_vec());
+        let blob_oid = repo.store_mut().put(ObjectFormat::Sha1, &blob).unwrap();
+        let tree = Tree::new(vec![TreeEntry {
+            mode: TreeMode::File,
+            name: "hello.txt".into(),
+            oid: blob_oid,
+        }])
+        .unwrap();
+        let tree_oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Tree, tree.encode().unwrap()),
+            )
+            .unwrap();
+        let sig = Signature {
+            name: "arks".into(),
+            email: "arks@example.com".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        };
+        let commit = Commit {
+            tree: tree_oid,
+            parents: Vec::new(),
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: "seed\n".into(),
+        };
+        let oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Commit, commit.encode().unwrap()),
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &oid, None)
+            .unwrap();
+
+        let pack_ad =
+            String::from_utf8_lossy(&upload_pack_advertisement(&repo).unwrap()).into_owned();
+        assert!(
+            !pack_ad.contains(" filter"),
+            "filter cap must stay disabled by default: {pack_ad}"
+        );
+
+        let mut req = encode_text_line(&format!("want {} filter", oid.to_hex())).unwrap();
+        req.extend(encode_text_line("filter blob:none").unwrap());
+        req.extend(encode_packet(&Packet::Flush).unwrap());
+        req.extend(encode_text_line("done").unwrap());
+
+        // Disabled by default -> fail closed.
+        assert!(upload_pack_result(&repo, &req).is_err());
+
+        // Enable uploadpack.allowFilter = true -> advertise filter and omit blobs.
+        std::fs::write(
+            dir.path().join("config"),
+            "[uploadpack]\n\tallowFilter = true\n",
+        )
+        .unwrap();
+        let ad = String::from_utf8_lossy(&upload_advertisement(&repo).unwrap()).into_owned();
+        assert!(ad.contains("filter"), "missing filter cap: {ad}");
+
+        let resp = upload_pack_result(&repo, &req).unwrap();
+        // Raw pack follows "0008NAK\n".
+        let pack_start = resp.windows(4).position(|w| w == b"PACK").unwrap();
+        let decoded =
+            arks_pack::DecodedPack::decode(&resp[pack_start..], ObjectFormat::Sha1).unwrap();
+        assert_eq!(
+            decoded.objects.len(),
+            2,
+            "blob:none must omit blob (commit + tree)"
+        );
+        assert!(
+            decoded
+                .objects
+                .iter()
+                .all(|o| o.object.kind != ObjectKind::Blob)
+        );
     }
 }

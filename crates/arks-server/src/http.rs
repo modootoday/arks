@@ -15,7 +15,7 @@ use crate::error::ServerError;
 use crate::push_policy::Pusher;
 use crate::receive::{receive_advertisement, receive_pack_as};
 use crate::upload::{upload_advertisement, upload_pack_result};
-use crate::v2::{handle_v2_request, v2_capability_advertisement};
+use crate::v2::{handle_v2_request, v2_capability_advertisement_for};
 use arks_repo::Repository;
 
 const UPLOAD_AD: &str = "application/x-git-upload-pack-advertisement";
@@ -171,7 +171,7 @@ pub fn handle_smart_http_auth_opts(
                 arks_protocol::encode_packet(&arks_protocol::Packet::Flush)
                     .map_err(|e| ServerError::Protocol(e.to_string()))?,
             );
-            body.extend(v2_capability_advertisement()?);
+            body.extend(v2_capability_advertisement_for(repo)?);
             return Ok(typed(200, UPLOAD_AD, body));
         }
         // receive-pack stays v1 (push over v2 not claimed).
