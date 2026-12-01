@@ -1311,11 +1311,21 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     }
     if !dirty.is_empty() {
         let objects_dir = repo.store().objects_dir().to_path_buf();
+        let common_dir = repo.common_dir().to_path_buf();
+        let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
         let format = repo.object_format();
         let workers = parallel_workers(dirty.len());
         if workers <= 1 {
             for rel in dirty {
-                let entry = stage_blob_entry(&work, &objects_dir, &rel, chmod_mode, format)?;
+                let entry = stage_blob_entry(
+                    &work,
+                    &common_dir,
+                    &objects_dir,
+                    &eol_cfg,
+                    &rel,
+                    chmod_mode,
+                    format,
+                )?;
                 updates.insert(rel, entry);
             }
         } else {
@@ -1326,13 +1336,17 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                 let mut handles = Vec::with_capacity(workers);
                 for piece in dirty.chunks(chunk) {
                     let objects_dir = &objects_dir;
+                    let common_dir = &common_dir;
+                    let eol_cfg = &eol_cfg;
                     let work = &work;
                     handles.push(scope.spawn(move || -> CliResult<Vec<IndexEntry>> {
                         let mut local = Vec::with_capacity(piece.len());
                         for rel in piece {
                             local.push(stage_blob_entry(
                                 work,
+                                common_dir,
                                 objects_dir,
+                                eol_cfg,
                                 rel,
                                 chmod_mode,
                                 format,
@@ -1484,14 +1498,17 @@ fn parallel_workers(n: usize) -> usize {
 
 fn stage_blob_entry(
     work: &Path,
+    common_dir: &Path,
     objects_dir: &Path,
+    eol_cfg: &crate::cmd::attr::EolConfig,
     rel: &str,
     chmod_mode: Option<u32>,
     format: arks_store::ObjectFormat,
 ) -> CliResult<IndexEntry> {
     let abs = work.join(rel);
     let meta = fs::symlink_metadata(&abs)?;
-    let (payload, mode) = if meta.file_type().is_symlink() {
+    let is_link = meta.file_type().is_symlink();
+    let (payload, mode) = if is_link {
         let target = fs::read_link(&abs)?;
         let bytes = target.to_string_lossy().as_bytes().to_vec();
         (bytes, 0o120000u32)
@@ -1501,9 +1518,19 @@ fn stage_blob_entry(
         if let Some(filtered) = apply_clean_filter(work, rel, &payload)? {
             payload = filtered;
         }
+        // Apply gitattributes(5) checkin EOL normalization (CRLF -> LF for text files).
+        if let std::borrow::Cow::Owned(norm) =
+            eol_cfg.normalize_checkin(work, common_dir, rel, &payload)
+        {
+            payload = norm;
+        }
         (payload, chmod_mode.unwrap_or_else(|| file_mode(&meta)))
     };
-    let size = payload.len().min(u32::MAX as usize) as u32;
+    let size = if is_link {
+        payload.len().min(u32::MAX as usize) as u32
+    } else {
+        meta.len().min(u32::MAX as u64) as u32
+    };
     let obj = RawObject::new(ObjectKind::Blob, payload);
     let oid = write_loose(objects_dir, format, &obj)?;
     let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec) = file_times(&meta);

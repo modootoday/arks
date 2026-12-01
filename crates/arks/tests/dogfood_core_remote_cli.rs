@@ -803,7 +803,14 @@ fn cross_worktree_durable_lease_shared_via_common_dir_and_json_output() {
         assert_ok(
             &run_arks(
                 &main_wt,
-                &["worktree", "add", "-b", branch, dir.to_str().unwrap(), "HEAD"],
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    branch,
+                    dir.to_str().unwrap(),
+                    "HEAD",
+                ],
                 &[],
             ),
             &format!("worktree add {branch}"),
@@ -828,8 +835,7 @@ fn cross_worktree_durable_lease_shared_via_common_dir_and_json_output() {
         ),
         "lease grant --json from wt0",
     );
-    let grant_json: serde_json::Value =
-        serde_json::from_str(&grant_out).expect("valid grant json");
+    let grant_json: serde_json::Value = serde_json::from_str(&grant_out).expect("valid grant json");
     assert_eq!(grant_json["status"], "granted");
     assert_eq!(grant_json["resource_id"], "lane:pack-d:hotfile");
     assert_eq!(grant_json["holder"], "agent-wt0");
@@ -883,8 +889,7 @@ fn cross_worktree_durable_lease_shared_via_common_dir_and_json_output() {
         ),
         "lease release --json from wt0",
     );
-    let rel_json: serde_json::Value =
-        serde_json::from_str(&rel_out).expect("valid release json");
+    let rel_json: serde_json::Value = serde_json::from_str(&rel_out).expect("valid release json");
     assert_eq!(rel_json["status"], "released");
 
     assert_ok(
@@ -1025,5 +1030,89 @@ fn status_detects_staged_and_worktree_filemode_changes() {
     assert_eq!(st_ignored.trim(), "");
 }
 
+#[test]
+fn gitattributes_crlf_lf_binary_checkin_status_and_checkout() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("attr-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    assert_ok(&run_arks(&repo_dir, &["init", "-b", "main"], &[]), "init");
+    assert_ok(
+        &run_arks(&repo_dir, &["config", "core.autocrlf", "false"], &[]),
+        "config core.autocrlf false",
+    );
 
+    fs::write(
+        repo_dir.join(".gitattributes"),
+        "* text=auto\n*.win text eol=crlf\n*.lf text eol=lf\n*.bin binary\n",
+    )
+    .unwrap();
+    let bin_bytes: &[u8] = b"\x00\x01\r\n\xff\xfe";
+    fs::write(repo_dir.join("sample.win"), b"win1\r\nwin2\r\n").unwrap();
+    fs::write(repo_dir.join("sample.lf"), b"lf1\r\nlf2\r\n").unwrap();
+    fs::write(repo_dir.join("sample.bin"), bin_bytes).unwrap();
 
+    assert_ok(
+        &run_arks(
+            &repo_dir,
+            &[
+                "add",
+                ".gitattributes",
+                "sample.win",
+                "sample.lf",
+                "sample.bin",
+            ],
+            &[],
+        ),
+        "add gitattributes fixtures",
+    );
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "feat: gitattributes"], &[]),
+        "commit gitattributes fixtures",
+    );
+
+    // 1. Check stored blobs directly via arks cat-file -p
+    let lf_blob = run_arks(&repo_dir, &["cat-file", "-p", "HEAD:sample.lf"], &[]);
+    assert!(lf_blob.status.success());
+    assert_eq!(lf_blob.stdout, b"lf1\nlf2\n");
+
+    let win_blob = run_arks(&repo_dir, &["cat-file", "-p", "HEAD:sample.win"], &[]);
+    assert!(win_blob.status.success());
+    assert_eq!(win_blob.stdout, b"win1\nwin2\n");
+
+    let bin_blob = run_arks(&repo_dir, &["cat-file", "-p", "HEAD:sample.bin"], &[]);
+    assert!(bin_blob.status.success());
+    assert_eq!(bin_blob.stdout, bin_bytes);
+
+    // 2. Status immediately after commit is clean
+    let st_clean = assert_ok(
+        &run_arks(&repo_dir, &["status", "--porcelain=v1"], &[]),
+        "status clean after checkin",
+    );
+    assert_eq!(st_clean.trim(), "");
+
+    // 3. Delete worktree files and restore via checkout --: eol=crlf -> CRLF, eol=lf -> LF, binary -> exact
+    for name in ["sample.win", "sample.lf", "sample.bin"] {
+        fs::remove_file(repo_dir.join(name)).unwrap();
+    }
+    assert_ok(
+        &run_arks(
+            &repo_dir,
+            &["checkout", "--", "sample.win", "sample.lf", "sample.bin"],
+            &[],
+        ),
+        "checkout -- eol files",
+    );
+    assert_eq!(
+        fs::read(repo_dir.join("sample.win")).unwrap(),
+        b"win1\r\nwin2\r\n"
+    );
+    assert_eq!(fs::read(repo_dir.join("sample.lf")).unwrap(), b"lf1\nlf2\n");
+    assert_eq!(fs::read(repo_dir.join("sample.bin")).unwrap(), bin_bytes);
+
+    // 4. Status stays clean even after checkout materializes CRLF for sample.win
+    let st_after = assert_ok(
+        &run_arks(&repo_dir, &["status", "--porcelain=v1"], &[]),
+        "status clean after checkout",
+    );
+    assert_eq!(st_after.trim(), "");
+}

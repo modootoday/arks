@@ -216,3 +216,194 @@ impl Attributes {
         out
     }
 }
+
+/// Git's `buffer_is_binary` heuristic: NUL byte in the first 8000 bytes.
+pub fn is_binary_bytes(data: &[u8]) -> bool {
+    data[..data.len().min(8000)].contains(&0)
+}
+
+/// Cached repository EOL config (`core.autocrlf`, `core.eol`) shared across
+/// `add`, `status`, `restore`, and `checkout` without re-reading config per file.
+#[derive(Debug, Clone)]
+pub struct EolConfig {
+    autocrlf: Option<String>,
+    core_eol: Option<String>,
+}
+
+impl EolConfig {
+    pub fn load(git_dir: &Path) -> Self {
+        let cfg = arks_config::ConfigSet::load(Some(git_dir));
+        Self {
+            autocrlf: cfg.get("core.autocrlf").map(|s| s.to_ascii_lowercase()),
+            core_eol: cfg.get("core.eol").map(|s| s.to_ascii_lowercase()),
+        }
+    }
+
+    /// Normalize worktree bytes into Git's canonical LF blob representation on checkin
+    /// per gitattributes(5) (`text`, `-text`/`binary`, `text=auto`, `eol=lf|crlf`, `core.autocrlf`).
+    pub fn normalize_checkin<'a>(
+        &self,
+        work: &Path,
+        git_dir: &Path,
+        rel: &str,
+        payload: &'a [u8],
+    ) -> std::borrow::Cow<'a, [u8]> {
+        if !payload.windows(2).any(|w| w == b"\r\n") {
+            return std::borrow::Cow::Borrowed(payload);
+        }
+        let attrs = Attributes::load(work, git_dir, rel).for_path(rel);
+        let convert = match attrs.get("text") {
+            Some(AttrValue::Unset) => false,
+            Some(AttrValue::Set) => true,
+            Some(AttrValue::Value(v)) if v.eq_ignore_ascii_case("auto") => {
+                !is_binary_bytes(payload)
+            }
+            _ => {
+                if matches!(
+                    attrs.get("eol"),
+                    Some(AttrValue::Value(v))
+                        if v.eq_ignore_ascii_case("lf") || v.eq_ignore_ascii_case("crlf")
+                ) {
+                    true
+                } else if matches!(self.autocrlf.as_deref(), Some("true" | "input")) {
+                    !is_binary_bytes(payload)
+                } else {
+                    false
+                }
+            }
+        };
+        if !convert {
+            return std::borrow::Cow::Borrowed(payload);
+        }
+        let mut out = Vec::with_capacity(payload.len());
+        let mut i = 0;
+        while i < payload.len() {
+            if payload[i] == b'\r' && i + 1 < payload.len() && payload[i + 1] == b'\n' {
+                out.push(b'\n');
+                i += 2;
+            } else {
+                out.push(payload[i]);
+                i += 1;
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    }
+
+    /// Convert canonical LF blob bytes into worktree EOL representation on checkout
+    /// per gitattributes(5) (`-text`/`binary`, `eol=crlf|lf`, `text`/`text=auto`, `core.autocrlf`, `core.eol`).
+    pub fn normalize_checkout<'a>(
+        &self,
+        work: &Path,
+        git_dir: &Path,
+        rel: &str,
+        payload: &'a [u8],
+    ) -> std::borrow::Cow<'a, [u8]> {
+        if !payload.contains(&b'\n') {
+            return std::borrow::Cow::Borrowed(payload);
+        }
+        let attrs = Attributes::load(work, git_dir, rel).for_path(rel);
+        if matches!(attrs.get("text"), Some(AttrValue::Unset)) {
+            return std::borrow::Cow::Borrowed(payload);
+        }
+        let auto_binary = matches!(
+            attrs.get("text"),
+            Some(AttrValue::Value(v)) if v.eq_ignore_ascii_case("auto")
+        ) && is_binary_bytes(payload);
+        if auto_binary {
+            return std::borrow::Cow::Borrowed(payload);
+        }
+        let want_crlf = match attrs.get("eol") {
+            Some(AttrValue::Value(v)) if v.eq_ignore_ascii_case("crlf") => true,
+            Some(AttrValue::Value(v)) if v.eq_ignore_ascii_case("lf") => false,
+            _ => {
+                let text_enabled = matches!(attrs.get("text"), Some(AttrValue::Set))
+                    || matches!(
+                        attrs.get("text"),
+                        Some(AttrValue::Value(v)) if v.eq_ignore_ascii_case("auto")
+                    );
+                if text_enabled {
+                    matches!(self.autocrlf.as_deref(), Some("true"))
+                        || matches!(self.core_eol.as_deref(), Some("crlf"))
+                        || (cfg!(windows) && !matches!(self.core_eol.as_deref(), Some("lf")))
+                } else if matches!(self.autocrlf.as_deref(), Some("true")) {
+                    !is_binary_bytes(payload)
+                } else {
+                    false
+                }
+            }
+        };
+        if !want_crlf {
+            return std::borrow::Cow::Borrowed(payload);
+        }
+        let mut out = Vec::with_capacity(payload.len() + 16);
+        let mut prev = 0u8;
+        for &b in payload {
+            if b == b'\n' && prev != b'\r' {
+                out.push(b'\r');
+            }
+            out.push(b);
+            prev = b;
+        }
+        std::borrow::Cow::Owned(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eol_checkin_and_checkout_honor_text_eol_and_binary_attrs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let work = tmp.path();
+        let git_dir = work.join(".git");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::write(
+            work.join(".gitattributes"),
+            "* text=auto\n*.win text eol=crlf\n*.lf text eol=lf\n*.bin binary\n",
+        )
+        .unwrap();
+        let eol = EolConfig {
+            autocrlf: Some("false".into()),
+            core_eol: None,
+        };
+
+        assert_eq!(
+            eol.normalize_checkin(work, &git_dir, "a.win", b"one\r\ntwo\r\n")
+                .as_ref(),
+            b"one\ntwo\n"
+        );
+        assert_eq!(
+            eol.normalize_checkin(work, &git_dir, "a.lf", b"one\r\ntwo\r\n")
+                .as_ref(),
+            b"one\ntwo\n"
+        );
+        let bin = b"\x00\x01\r\n\xff\xfe";
+        assert_eq!(
+            eol.normalize_checkin(work, &git_dir, "a.bin", bin).as_ref(),
+            bin
+        );
+        // text=auto skips NUL-containing binary payloads
+        assert_eq!(
+            eol.normalize_checkin(work, &git_dir, "raw.dat", bin)
+                .as_ref(),
+            bin
+        );
+
+        assert_eq!(
+            eol.normalize_checkout(work, &git_dir, "a.win", b"one\ntwo\n")
+                .as_ref(),
+            b"one\r\ntwo\r\n"
+        );
+        assert_eq!(
+            eol.normalize_checkout(work, &git_dir, "a.lf", b"one\ntwo\n")
+                .as_ref(),
+            b"one\ntwo\n"
+        );
+        assert_eq!(
+            eol.normalize_checkout(work, &git_dir, "a.bin", bin)
+                .as_ref(),
+            bin
+        );
+    }
+}
