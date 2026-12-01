@@ -85,7 +85,8 @@ pub use kinetic::{
     FabricSyncClientRequest, FabricSyncClientResponse, PushOntoClientRequest,
     PushOntoClientResponse, PushOntoRewrittenCommit, build_pack_for_commits, encode_pack_b64,
     fabric_list_http, fabric_recover_http, fabric_sync_http, ingest_pack_b64_into_repo,
-    kinetic_api_base, push_onto_http,
+    kinetic_api_base, kinetic_v1_command_http, kinetic_v1_command_ssh, probe_kinetic_v1_v2_http,
+    push_onto_http,
 };
 pub use local::{copy_objects, is_local_remote, local_refs, open_local_remote};
 pub use ls_remote::{RemoteRef, ls_remote, ls_remote_for_push, ls_remote_with_head};
