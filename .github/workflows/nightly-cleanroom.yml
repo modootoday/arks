@@ -15,7 +15,7 @@ concurrency:
 jobs:
   cleanroom-v100:
     name: Docker Clean-Room (V1-V5, P1-P4, Q1-Q3, S1-S4, T1-T3, U1-U4, W1-W4, X1-X6 + OSV + SBOM)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -198,4 +198,122 @@ jobs:
             verify/out/v160-perf-round2/
             verify/out/v170-cli-exhaustive-oracle/
             ${{ runner.temp }}/sbom/
+          retention-days: 14
+
+  cleanroom-v200:
+    name: Docker Clean-Room v2.0 (G40-G60 + Scale/Kinetic Benchmarks + Stress)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Detect v2.0 verification suite presence
+        id: detect
+        shell: bash
+        run: |
+          if [ -f verify/scripts/run-v200-g55-g60-kinetic-integrity.sh ]; then
+            echo "has_v200=true" >> "$GITHUB_OUTPUT"
+            echo "v2.0 verification suite detected — running G40-G60, scale/kinetic benchmarks, and stress suite."
+          else
+            echo "has_v200=false" >> "$GITHUB_OUTPUT"
+            echo "v2.0 verification suite not present on this ref — skipping cleanroom-v200 cleanly."
+          fi
+
+      - name: Prepare shared Cargo cache directories
+        if: steps.detect.outputs.has_v200 == 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/cargo-target-v200" "${{ runner.temp }}/cargo-registry-v200"
+
+      - name: Build clean-room and stress images (arks-verify-m1:0.1.0 + arks-stress:latest)
+        if: steps.detect.outputs.has_v200 == 'true'
+        run: |
+          docker build -f verify/Dockerfile -t arks-verify-m1:0.1.0 verify
+          docker build -f verify/stress/Dockerfile -t arks-stress:latest verify/stress
+
+      - name: Run G40-G49 Integrated v2.0 Prerelease clean-room gate
+        if: steps.detect.outputs.has_v200 == 'true'
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -v "${{ runner.temp }}/cargo-target-v200:/tmp/cargo-target" \
+            -v "${{ runner.temp }}/cargo-registry-v200:/usr/local/cargo/registry" \
+            -w /work \
+            -e CARGO_TARGET_DIR=/tmp/cargo-target \
+            -e ARKS_G49_EVIDENCE_DIR=/work/verify/out/v200-g49-integrated-prerelease \
+            arks-verify-m1:0.1.0 \
+            bash verify/scripts/run-v200-g49-integrated-prerelease.sh
+
+      - name: Run G50-G54 Zero-Coercion Cross-Mode Interop clean-room gate
+        if: steps.detect.outputs.has_v200 == 'true'
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -v "${{ runner.temp }}/cargo-target-v200:/tmp/cargo-target" \
+            -v "${{ runner.temp }}/cargo-registry-v200:/usr/local/cargo/registry" \
+            -w /work \
+            -e CARGO_TARGET_DIR=/tmp/cargo-target \
+            -e ARKS_G50_EVIDENCE_DIR=/work/verify/out/v200-g50-g54-zero-coercion-interop \
+            arks-verify-m1:0.1.0 \
+            bash verify/scripts/run-v200-g50-g54-zero-coercion-interop.sh
+
+      - name: Run G55-G60 Kinetic Engine Completeness & Integrity clean-room gate
+        if: steps.detect.outputs.has_v200 == 'true'
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -v "${{ runner.temp }}/cargo-target-v200:/tmp/cargo-target" \
+            -v "${{ runner.temp }}/cargo-registry-v200:/usr/local/cargo/registry" \
+            -w /work \
+            -e CARGO_TARGET_DIR=/tmp/cargo-target \
+            -e ARKS_G60_EVIDENCE_DIR=/work/verify/out/v200-g55-g60-kinetic-integrity \
+            arks-verify-m1:0.1.0 \
+            bash verify/scripts/run-v200-g55-g60-kinetic-integrity.sh
+
+      - name: Build release arks binary inside clean-room container for benchmark & stress suites
+        if: steps.detect.outputs.has_v200 == 'true'
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -v "${{ runner.temp }}/cargo-target-v200:/tmp/cargo-target" \
+            -v "${{ runner.temp }}/cargo-registry-v200:/usr/local/cargo/registry" \
+            -w /work \
+            -e CARGO_TARGET_DIR=/tmp/cargo-target \
+            arks-verify-m1:0.1.0 \
+            cargo build --locked --release -p arks --bin arks
+
+      - name: Run cgroup-isolated Docker 24-workload scale benchmark
+        if: steps.detect.outputs.has_v200 == 'true'
+        run: |
+          bash verify/bench/run-scale-docker.sh \
+            --arks-bin "${{ runner.temp }}/cargo-target-v200/release/arks" \
+            --repeats 3
+
+      - name: Run cgroup-isolated Docker Kinetic v2.0 benchmark (K1-K6)
+        if: steps.detect.outputs.has_v200 == 'true'
+        run: |
+          bash verify/bench/run-kinetic-bench-docker.sh \
+            --arks-bin "${{ runner.temp }}/cargo-target-v200/release/arks"
+
+      - name: Run cgroup-isolated Docker overload stress & chaos suite (quick, 1m soak)
+        if: steps.detect.outputs.has_v200 == 'true'
+        run: |
+          bash verify/stress/run-stress-docker.sh \
+            --profile quick \
+            --soak-minutes 1 \
+            --arks-bin "${{ runner.temp }}/cargo-target-v200/release/arks"
+
+      - name: Upload v2.0 clean-room, benchmark, and stress receipts
+        if: always() && steps.detect.outputs.has_v200 == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-cleanroom-v200-receipts
+          path: |
+            verify/out/v200-g49-integrated-prerelease/
+            verify/out/v200-g50-g54-zero-coercion-interop/
+            verify/out/v200-g55-g60-kinetic-integrity/
+            verify/out/scale-bench/
+            verify/out/kinetic-bench/
+            verify/out/stress-quick/
+          if-no-files-found: warn
           retention-days: 14

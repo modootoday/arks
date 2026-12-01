@@ -108,6 +108,16 @@ jobs:
         if: needs.changes.outputs.code_changed == 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: G40 clean-room IP, license & subprocess hygiene
+        if: needs.changes.outputs.code_changed == 'true'
+        shell: bash
+        run: |
+          if [ -f verify/scripts/check-v2-cleanroom-license.py ]; then
+            python3 -I verify/scripts/check-v2-cleanroom-license.py
+          else
+            echo "verify/scripts/check-v2-cleanroom-license.py not present on this ref — skipping G40 check."
+          fi
+
   test:
     name: test (${{ matrix.os }})
     needs: [changes]
@@ -139,6 +149,18 @@ jobs:
       - name: cargo test (workspace)
         if: needs.changes.outputs.code_changed == 'true'
         run: cargo test --workspace
+
+      - name: cargo check & test (--features vfs + arks-vfs)
+        if: needs.changes.outputs.code_changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d crates/arks-vfs ]; then
+            cargo check -p arks --features vfs --tests
+            cargo test -p arks-vfs
+          else
+            echo "crates/arks-vfs not present on this ref — skipping --features vfs check."
+          fi
 
   msrv:
     name: msrv (1.88)

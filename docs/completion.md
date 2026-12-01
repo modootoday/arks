@@ -25,7 +25,7 @@ Short public answer to "is arks ready?" without overstating coverage or inventin
 | **Behavioral symmetry** | Everyday Git commands, `arks daemon`, and flat forge client (`arks pr` / `issue` / `auth`) pass Docker verification against stock Git 2.39.5. |
 | **CLI survey** | **185/185 commands verified** with zero remaining unverified rows ([zero-partial receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129010000-v1-0-0-zero-partial-verified/receipt.json)). |
 | **Self-hosted forge** | Single-process `arks serve` (HTTP, SSH, TLS, REST API, SSR Web UI, RBAC, 2FA, LFS, atomic store, audit chain) passes Docker verification. |
-| **Arks Kinetic** | **10/10** opt-in Kinetic clean-room suites pass with **0** `v1.x` regressions and **0/140** OSV advisories. |
+| **Arks Kinetic** | **21/21** opt-in Kinetic, zero-coercion interop & engine integrity clean-room suites pass on `v2.0` (**0** `v1.x` regressions, **0/140** OSV advisories; `/dev/fuse` host-gated). |
 | **Honest boundaries** | Unsupported flags and out-of-scope command groups fail closed with non-zero exit codes rather than stubbing behavior. |
 
 > [!IMPORTANT]
@@ -54,7 +54,7 @@ Short public answer to "is arks ready?" without overstating coverage or inventin
 | Surface | Class | Clean-room summary & receipt |
 |---------|-------|------------------------------|
 | **Git CLI & personalities** (`git` / `gh` / `arks`) | **Verified (Docker)** | **185/185** commands verified, 1:1 stock-Git oracle PASS, **19/19** journeys faster, **22/24** `v1.3.0` scale workloads `≤1.00×` ([receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129201620-v1-2-0-scale-bench-final/receipt.json)). |
-| **Arks Kinetic (opt-in)** | **Verified (Docker)** | **10/10** suites PASS (**0** `v1.x` regressions, **0/140** CVEs): dual-plane `fsck`, 64-proc journal (`K-Journal`), 100 workspaces, 100k graph (`K-DAG`), 32-agent `push --onto`, UI DAST, 24-agent swarm ([receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json)). |
+| **Arks Kinetic (opt-in)** | **Verified (Docker)** | **21/21** Kinetic, zero-coercion & integrity suites PASS (**0** `v1.x` regressions, **0/140** CVEs; `/dev/fuse` host-gated): 23 verbs incl. `history`, 100 workspaces, 100k graph, 32-agent `push --onto`, 24-agent swarm ([integrated](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json) · [integrity](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130210013-v200-g55-g60-kinetic-integrity/receipt.json)). |
 | **Self-hosted forge (`arks serve`)** | **Verified (Docker)** | HTTP, SSH, TLS, `SIGHUP`/mtime reload, atomic `ForgeStoreTx`, RBAC/2FA/CSRF, LFS, webhooks, Keep-Alive `fd_delta=0`, 6/6 overload & chaos suites ([receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129164822-v1-2-0-final-s1-s6-zero-findings/receipt.json)). |
 | **Daemon & forge client** | **Verified (Docker)** | **37/37** `arks daemon` options + syslog; **171/171** forge client v1 commands + 12-agent concurrent forge journeys ([receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261125044100-hub-local-multi-agent/receipt.json)). |
 | **Hosted agents & optional LLM review** | **Verified (Docker)** | Proxy/CA/SSH-sign agent drop-in (147/147 tier-A); `arks agent` OpenAI-compatible fixture E2E + advisory HTTPS smoke ([receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261110231959-claimed-agent-llm)). |
@@ -79,7 +79,7 @@ Short public answer to "is arks ready?" without overstating coverage or inventin
 | **1:1 stock-Git exhaustive oracle** | Symlink `120000` staging, `porcelain=v2` unmerged records, global `--git-dir`/`--work-tree`, unborn `HEAD`, plumbing stdin. | [CLI oracle receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129075000-v1-7-0-cli-exhaustive-oracle/receipt.json) |
 | **Overload, 10k monorepo & chaos** | 6/6 cgroup-capped suites PASS (**0** findings): 100-agent `71.0 c/s`, 340-client Forge storm, `SIGKILL`/`ENOSPC`/`EMFILE`, 5m soak. | [stress receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129164822-v1-2-0-final-s1-s6-zero-findings/receipt.json) |
 | **Large-scale Git engine (`v1.3.0`)** | Paged `.idx` v2 reader, `OBJ_OFS_DELTA` repack, `commit-graph`, `TREE` cache-tree, parallel `grep`/`add`/`fsck` (`0.697×` geomean). | [scale receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129201620-v1-2-0-scale-bench-final/receipt.json) |
-| **Arks Kinetic (opt-in)** | Dual-plane `.git/arks/kinetic/`, 22+ verbs, 100 workspaces, 100k graph, 32-agent `push --onto`, Zero-Node UI, 24-agent swarm; `/dev/fuse` host-gated. | [v2.0 integrated receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json) |
+| **Arks Kinetic (opt-in, `v2.0` R&D)** | 21/21 suites, 23 verbs incl. `history`, `.git/arks/kinetic/`, zero-coercion interop, 100 workspaces, 100k graph, 32-agent `push --onto`, 24-agent swarm, chaos oracle; `/dev/fuse` host-gated. | [integrated](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json) · [interop](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130110343-v200-g50-g54-zero-coercion-interop/receipt.json) · [integrity](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130210013-v200-g55-g60-kinetic-integrity/receipt.json) |
 
 ### Documented non-goals
 
@@ -97,7 +97,7 @@ Short public answer to "is arks ready?" without overstating coverage or inventin
 
 All **19/19** measured clean-room journeys run faster than stock Git 2.39.5 (`0.17x–0.73x`). Representative medians include large file diff (`0.515x`), local commit cycle (`0.57x`), and submodule operations (`0.17x`). Under the stricter ≤0.5× bar, the sole Docker hardlink run reaches **19/19** ([hardlink receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261111032000-eng-hard-alias-hardlink-g19)). Details: [Performance](../performance/).
 
-Authoritative checks run inside Docker clean-room containers against stock Git 2.39.5 via `verify/docker-compose.yml` and `.github/workflows/nightly-cleanroom.yml`. Suites cover all 185 CLI commands + 1:1 oracle, 27 self-hosted forge E2E & soak suites (`0/140` OSV advisories on `v2.0`), and all 10 opt-in Arks Kinetic clean-room suites. Host CI runs are advisory only; every receipt lives under `.spec/evidence/`.
+Authoritative checks run inside Docker clean-room containers against stock Git 2.39.5 via `verify/docker-compose.yml` and `.github/workflows/nightly-cleanroom.yml`. Suites cover both `v1.x` (all 185 CLI commands + 1:1 oracle, 27 self-hosted forge E2E & soak suites) and `v2.0` (all 21 opt-in Arks Kinetic, zero-coercion interop & engine integrity clean-room suites, `0/140` OSV advisories; `/dev/fuse` host-gated). Host CI runs are advisory only; every receipt lives under `.spec/evidence/`.
 
 ## Next
 
