@@ -679,6 +679,46 @@ pub fn cmd_serve_config(args: &[String]) -> CliResult<()> {
             println!("{}", serve_config_path().display());
             Ok(())
         }
+        "check" => {
+            let mut path: Option<PathBuf> = None;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--config" => {
+                        i += 1;
+                        let p = args
+                            .get(i)
+                            .ok_or_else(|| CliError::Usage("--config requires a path".into()))?;
+                        path = Some(PathBuf::from(p));
+                    }
+                    other if other.starts_with("--config=") => {
+                        path = Some(PathBuf::from(&other["--config=".len()..]));
+                    }
+                    other if !other.starts_with('-') && path.is_none() => {
+                        path = Some(PathBuf::from(other));
+                    }
+                    other => {
+                        return Err(CliError::Usage(format!(
+                            "serve config check: unknown flag `{other}`"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let cfg = match path {
+                Some(p) => arks_server::ops::ServeConfig::from_file(&p).map_err(CliError::Msg)?,
+                None => {
+                    let default_cfg = arks_server::ops::ServeConfig::default();
+                    default_cfg.validate().map_err(CliError::Msg)?;
+                    default_cfg
+                }
+            };
+            println!("config check: ok");
+            for (k, v) in cfg.summary_map() {
+                println!("{k} = {v}");
+            }
+            Ok(())
+        }
         "show" => {
             let path = serve_config_path();
             if !path.is_file() {

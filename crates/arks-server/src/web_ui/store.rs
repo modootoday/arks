@@ -635,7 +635,7 @@ impl ForgeStoreTx {
 /// Atomically write `data` to `path` via a sibling temp file, `sync_all`, and `rename`.
 /// On Windows, retries transient `PermissionDenied` rename collisions (e.g. concurrent readers
 /// or antivirus/indexer handle holds) up to 5 times with 10ms backoff.
-pub(super) fn atomic_write_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn atomic_write_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static WRITE_SEQ: AtomicU64 = AtomicU64::new(1);

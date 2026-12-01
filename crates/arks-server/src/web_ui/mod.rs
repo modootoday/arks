@@ -10,7 +10,7 @@
 mod actions;
 mod admin_2fa;
 mod archives;
-mod auth_api;
+pub(crate) mod auth_api;
 mod code;
 mod diff;
 mod editor;
