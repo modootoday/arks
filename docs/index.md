@@ -10,7 +10,7 @@ schema:
   type: SoftwareApplication
   applicationCategory: DeveloperApplication
   operatingSystem: Linux, macOS, Windows
-  softwareVersion: "1.3.3"
+  softwareVersion: "1.3.4"
   license: https://github.com/modootoday/arks/blob/main/LICENSE
   downloadUrl: https://github.com/modootoday/arks/releases
   offers:
