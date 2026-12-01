@@ -88,6 +88,10 @@ pub struct ForgeStore {
     pub next_stack_id: u64,
     #[serde(default)]
     pub stacks: Vec<StackRecord>,
+    #[serde(default)]
+    pub next_deploy_key_id: u64,
+    #[serde(default)]
+    pub deploy_keys: Vec<DeployKeyRecord>,
     /// Set when an existing `store.json` fails read or JSON parse (SEC-05 fail-closed).
     #[serde(skip)]
     pub corrupt: bool,
@@ -226,11 +230,33 @@ pub struct UserAccount {
     pub recovery_codes: Vec<String>,
 }
 
+fn default_device_interval() -> u64 {
+    5
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SshKeyRecord {
     pub title: String,
     pub public_key: String,
     pub added_at: i64,
+    #[serde(default)]
+    pub fingerprint: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeployKeyRecord {
+    pub id: u64,
+    pub title: String,
+    pub public_key: String,
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default = "default_true")]
+    pub read_only: bool,
+    pub added_at: i64,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -239,6 +265,8 @@ pub struct SessionRecord {
     pub username: String,
     pub csrf_token: String,
     pub expires_at: i64,
+    #[serde(default)]
+    pub last_seen_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -249,6 +277,37 @@ pub struct PatRecord {
     pub token_hash: String,
     pub prefix: String,
     pub created_at: i64,
+    /// Scopes granted to this token (e.g. `repo:read`, `repo:write`, `admin`, `webhooks`).
+    /// An empty list represents a legacy pre-E3 token with default read/write/webhooks access.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Optional Unix timestamp after which this PAT is rejected.
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    /// Last Unix timestamp when this PAT was accepted.
+    #[serde(default)]
+    pub last_used_at: Option<i64>,
+}
+
+impl PatRecord {
+    pub fn is_expired(&self, now: i64) -> bool {
+        self.expires_at.is_some_and(|exp| exp <= now)
+    }
+
+    pub fn has_scope(&self, required: &str) -> bool {
+        if self.scopes.is_empty() {
+            // Backward compatibility for legacy pre-E3 tokens: read/write/webhooks allowed,
+            // explicit `admin` scope only when user role is admin (checked by caller).
+            return required != "admin";
+        }
+        if self.scopes.iter().any(|s| s == "admin" || s == required) {
+            return true;
+        }
+        if required == "repo:read" && self.scopes.iter().any(|s| s == "repo:write") {
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -258,6 +317,12 @@ pub struct DeviceCodeRecord {
     #[serde(default)]
     pub approved_user: Option<String>,
     pub expires_at: i64,
+    #[serde(default)]
+    pub denied: bool,
+    #[serde(default)]
+    pub last_polled_at: i64,
+    #[serde(default = "default_device_interval")]
+    pub interval: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

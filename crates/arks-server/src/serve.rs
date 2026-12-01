@@ -1668,6 +1668,9 @@ mod tests {
             token_hash: reader_hash,
             prefix: "arks_pat_r".into(),
             created_at: 1,
+            scopes: Vec::new(),
+            expires_at: None,
+            last_used_at: None,
         });
         store.save(dir.path()).unwrap();
 
