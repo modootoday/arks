@@ -317,7 +317,7 @@ pub(crate) fn render_view_ext<M: Render>(
             icon: Some(crate::web::ui::Icon::Layers),
         },
     ];
-    respond_page(
+    let mut resp = respond_page(
         ctx,
         Page {
             status,
@@ -332,7 +332,12 @@ pub(crate) fn render_view_ext<M: Render>(
             extra_css,
             extra_js,
         },
-    )
+    );
+    if ctx.store.as_ref().is_some_and(|s| s.is_private()) {
+        resp.extra_headers
+            .push(("X-Robots-Tag".into(), "noindex, nofollow".into()));
+    }
+    resp
 }
 
 /// Render a typed [`Render`] main view inside the unified strict-CSP [`Page`] shell.
@@ -488,6 +493,9 @@ fn handle_web_ui_inner(
     }
     if let Some(asset_resp) = crate::web::core::assets::serve_core_asset(req) {
         return Some(asset_resp);
+    }
+    if let Some(pwa_resp) = crate::web::core::pwa::serve_pwa_route(req) {
+        return Some(pwa_resp);
     }
 
     let Ok(mut repo) = Repository::open(git_dir) else {
