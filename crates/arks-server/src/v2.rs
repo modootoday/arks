@@ -7,8 +7,8 @@ use crate::advertise::is_internal_arks_ref;
 use crate::error::ServerError;
 use crate::fabric::list_fabric_drafts;
 use crate::push_onto::normalize_target_ref;
-use crate::upload::{collect_objects_with_bitmap, encode_pack_streaming};
-use crate::walk::collect_closure;
+use crate::upload::{collect_objects_with_bitmap, encode_pack_streaming, uploadpack_allow_filter};
+use crate::walk::{ObjectFilter, collect_closure_filtered};
 use arks_kinetic::{KineticDag, KineticStore};
 use arks_oid::{Oid, OidKind};
 use arks_protocol::{
@@ -20,7 +20,7 @@ use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::{ObjectFormat, ObjectStore};
 
-fn v2_capability_lines_for_format(format: ObjectFormat) -> Vec<String> {
+fn v2_capability_lines_for_format(format: ObjectFormat, allow_filter: bool) -> Vec<String> {
     // gitprotocol-v2: command features as `fetch=<feature>…` (SP-separated values).
     // G3 / NET-006 server: advertise `bundle-uri` (command handled below).
     // Wave 4 (arks v2.0): advertise `arks-kinetic-v1` (ignored by stock Git clients).
@@ -30,9 +30,14 @@ fn v2_capability_lines_for_format(format: ObjectFormat) -> Vec<String> {
         ObjectFormat::Sha1 => "object-format=sha1",
         ObjectFormat::Sha256 => "object-format=sha256",
     };
+    let fetch_cap = if allow_filter {
+        "fetch=ofs-delta filter"
+    } else {
+        "fetch=ofs-delta"
+    };
     vec![
         "ls-refs".into(),
-        "fetch=ofs-delta".into(),
+        fetch_cap.into(),
         "bundle-uri".into(),
         KINETIC_V1_CAPABILITY.into(),
         "agent=arks/2.0.0".into(),
@@ -40,14 +45,15 @@ fn v2_capability_lines_for_format(format: ObjectFormat) -> Vec<String> {
     ]
 }
 
-/// Capability lines advertised for Protocol v2 matching `repo.object_format()` (`INT-S07`).
+/// Capability lines advertised for Protocol v2 matching `repo.object_format()` (`INT-S07`)
+/// and `uploadpack.allowFilter`.
 pub fn v2_capability_lines_for(repo: &Repository) -> Vec<String> {
-    v2_capability_lines_for_format(repo.object_format())
+    v2_capability_lines_for_format(repo.object_format(), uploadpack_allow_filter(repo))
 }
 
 /// Capability lines advertised for v2 (default SHA-1 compatibility wrapper).
 pub fn v2_capability_lines() -> Vec<String> {
-    v2_capability_lines_for_format(ObjectFormat::Sha1)
+    v2_capability_lines_for_format(ObjectFormat::Sha1, false)
 }
 
 /// Encode Protocol v2 capability advertisement for `repo` (SHA-1 or SHA-256).
@@ -237,6 +243,7 @@ fn fetch_v2(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> 
     let mut wants = Vec::new();
     let mut haves = Vec::new();
     let mut has_shallow_or_filter = false;
+    let mut filter_spec: Option<String> = None;
     let mut done = false;
     for a in args {
         if let Some(hex) = a.strip_prefix("want ") {
@@ -258,7 +265,15 @@ fn fetch_v2(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> 
                     haves.push(oid);
                 }
             }
-        } else if a.starts_with("shallow ") || a.starts_with("deepen") || a.starts_with("filter ") {
+        } else if let Some(spec) = a.strip_prefix("filter ") {
+            if filter_spec.is_some() {
+                return Err(ServerError::Protocol(
+                    "multiple filter args are not supported".into(),
+                ));
+            }
+            filter_spec = Some(spec.trim().to_string());
+            has_shallow_or_filter = true;
+        } else if a.starts_with("shallow ") || a.starts_with("deepen") {
             has_shallow_or_filter = true;
         } else if a == "done" {
             done = true;
@@ -267,6 +282,17 @@ fn fetch_v2(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> 
     if wants.is_empty() {
         return Err(ServerError::Protocol("fetch without want".into()));
     }
+    let filter = match filter_spec {
+        Some(spec) => {
+            if !uploadpack_allow_filter(repo) {
+                return Err(ServerError::Protocol(
+                    "filter requested but uploadpack.allowFilter is not enabled".into(),
+                ));
+            }
+            Some(ObjectFilter::parse(&spec)?)
+        }
+        None => None,
+    };
     if !done {
         // Ask client to continue / send done — acknowledgments section + flush.
         let mut out = encode_text_line("acknowledgments")
@@ -278,7 +304,12 @@ fn fetch_v2(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> 
         return Ok(out);
     }
 
-    let objects = match collect_objects_with_bitmap(repo, &wants, &haves, has_shallow_or_filter)? {
+    let objects = match collect_objects_with_bitmap(
+        repo,
+        &wants,
+        &haves,
+        has_shallow_or_filter || filter.is_some(),
+    )? {
         Some(objs) => objs,
         None => {
             let get = |oid: &Oid| match repo.store().get(oid) {
@@ -286,7 +317,7 @@ fn fetch_v2(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> 
                 Err(arks_store::StoreError::NotFound(_)) => Ok(None),
                 Err(e) => Err(ServerError::Msg(e.to_string())),
             };
-            collect_closure(&wants, get)?
+            collect_closure_filtered(&wants, filter, get)?
         }
     };
     let pack = encode_pack_streaming(repo.object_format(), &objects)?;
@@ -630,5 +661,72 @@ mod tests {
             String::from_utf8_lossy(&handle_v2_request(&repo, &req, true).unwrap()).into_owned();
         assert!(canon_out.contains("bundle.seed1.uri=https://example.invalid/canonical.bundle"));
         assert!(!canon_out.contains("legacy.bundle"));
+    }
+
+    #[test]
+    fn v2_fetch_honors_allow_filter_for_blob_none_and_tree_zero() {
+        let (dir, repo, oid) = seed_bare_with_format(ObjectFormat::Sha1);
+        assert!(
+            v2_capability_lines_for(&repo)
+                .iter()
+                .any(|c| c == "fetch=ofs-delta"),
+            "filter must stay hidden until uploadpack.allowFilter=true"
+        );
+
+        let build_req = |spec: &str| {
+            let mut req = encode_text_line("command=fetch").unwrap();
+            req.extend(encode_packet(&Packet::Delim).unwrap());
+            req.extend(encode_text_line(&format!("want {}", oid.to_hex())).unwrap());
+            req.extend(encode_text_line(&format!("filter {spec}")).unwrap());
+            req.extend(encode_text_line("done").unwrap());
+            req.extend(encode_packet(&Packet::Flush).unwrap());
+            req
+        };
+
+        // Fail closed when disabled.
+        assert!(handle_v2_request(&repo, &build_req("blob:none"), true).is_err());
+
+        // Enable uploadpack.allowFilter = true.
+        std::fs::write(
+            dir.path().join("config"),
+            "[uploadpack]\n\tallowFilter = true\n",
+        )
+        .unwrap();
+        assert!(
+            v2_capability_lines_for(&repo)
+                .iter()
+                .any(|c| c == "fetch=ofs-delta filter")
+        );
+
+        let extract_pack = |resp: &[u8]| -> Vec<u8> {
+            let mut off = 0;
+            let mut pack = Vec::new();
+            while off < resp.len() {
+                let (pkt, n) = decode_packet(&resp[off..]).unwrap();
+                off += n;
+                if let Packet::Data(p) = pkt {
+                    if p.first() == Some(&1) {
+                        pack.extend_from_slice(&p[1..]);
+                    }
+                }
+            }
+            pack
+        };
+
+        let resp_blob = handle_v2_request(&repo, &build_req("blob:none"), true).unwrap();
+        let objs_blob =
+            arks_pack::DecodedPack::decode(&extract_pack(&resp_blob), ObjectFormat::Sha1)
+                .unwrap()
+                .objects;
+        assert_eq!(objs_blob.len(), 2);
+        assert!(objs_blob.iter().all(|o| o.object.kind != ObjectKind::Blob));
+
+        let resp_tree0 = handle_v2_request(&repo, &build_req("tree:0"), true).unwrap();
+        let objs_tree0 =
+            arks_pack::DecodedPack::decode(&extract_pack(&resp_tree0), ObjectFormat::Sha1)
+                .unwrap()
+                .objects;
+        assert_eq!(objs_tree0.len(), 1);
+        assert_eq!(objs_tree0[0].object.kind, ObjectKind::Commit);
     }
 }
