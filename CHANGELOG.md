@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.3] - 2026-12-01
+
+Feature-frozen `1.x` GA maintenance release (`18` workspace crates, zero `v2.0` Kinetic
+infrastructure): Cycle 2 Pack A (`R8`–`R9`) advanced Git porcelain/patch/history dogfooding
+expansion, shallow-clone `bundle create`/`verify`/`unbundle` boundary compliance, true
+single-file rename tracking in `log --follow` (exact & similarity renames with per-commit diff
+pathspecs), `racy-git` working-tree stat-cache hardening across `status`/`diff`/`add`/`commit -a`,
+and Windows NTFS 32-thread `arks-lease` durable lock backoff hardening (`0/140` live OSV.dev CVEs).
+
 ### Added
 
 - **`v1.0` Dogfooding Routine Pack A (`verify/scripts/run-v1-dogfood-routine.py`, `scripts/arks-maint.sh`, `.agents/skills/v1-arks-dogfooding/SKILL.md`):**
@@ -21,6 +30,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Added `index_file_mtime()` and `index_stat_matches_clean()` per `git-scm.com/docs/racy-git` so index entries with `mtime >= index_mtime` are content-verified rather than falsely short-circuited as clean on rapid same-size overwrites.
 - **Windows NTFS Lease Lock Contention Hardening (`crates/arks-lease/src/durable.rs`):**
   - Raised bounded `LOCK_TIMEOUT` from `5s` to `30s`, added initial `thread::yield_now()` before backoff sleeps, and added `remove_file_with_retry()` on `FileLockGuard::drop` and stale-lock cleanup to eliminate 32-thread NTFS contention timeouts on Windows CI.
+
+### Verification (Cycle 2 Pack A Convergence)
+
+- **Authoritative Docker clean-room (`arks-stress:local`, `git 2.43.0`):** `R1`–`R9` `120/121` PASS (`R1`–`R5`, `R7`, `R8 15/15`, `R9 17/17` 100% PASS; `R6 12/13` intentional G18-compat `P3`), `166` commands, `fallback_used=0`, `git fsck --full --strict` `0/7` failures, `P0=0`, `P1=0`, `P2=0`, `P3=1`; CLI UX & Zero-Kinetic `6/6 PASS`.
+- **Advisory Host (`git 2.56.1` + live `api.github.com` probe):** `R1`–`R9` `121/122` PASS (`R5 12/12`), `167` commands, `fallback_used=0`, `fsck 0/7`, `P0=0`, `P1=0`, `P2=0`, `P3=1`.
+- **Release-readiness & security:** `18/18` crates packaged (`cargo package --workspace --no-verify`, 0 yanked warnings), `public-surface-drift-check.py --strict` `0` errors/`0` warnings, symmetry matrices `Missing=0`/`Partial=0`, live `OSV.dev` `0/140` CVEs.
 
 ## [1.3.2] - 2026-12-01
 
