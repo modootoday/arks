@@ -307,12 +307,14 @@ pub(crate) fn render_view_ext<M: Render>(
             href: &graph_href,
             active: tab == RepoTab::Custom("Graph"),
             counter: None,
+            icon: Some(crate::web::ui::Icon::GitGraph),
         },
         NavTab {
             label: "Stacks",
             href: &stacks_href,
             active: tab == RepoTab::Custom("Stacks"),
             counter: None,
+            icon: Some(crate::web::ui::Icon::Layers),
         },
     ];
     respond_page(
