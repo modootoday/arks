@@ -2594,6 +2594,775 @@ class DogfoodRunner:
         checks.append(self.run_fsck_oracle("R9", repo, "R9 bisect/bundle/notes/log/clean"))
         return {"passed": sum(checks), "total": len(checks)}
 
+    # ------------------------------------------------------------------
+    # R10 — Pack B: Submodules, Sparse-Checkout (Cone), Partial Clone & Native LFS
+    # ------------------------------------------------------------------
+    def suite_r10(self) -> dict[str, Any]:
+        checks: list[bool] = []
+        env = {
+            "GIT_AUTHOR_NAME": "Dogfood Maintainer",
+            "GIT_AUTHOR_EMAIL": "dogfood@example.com",
+            "GIT_COMMITTER_NAME": "Dogfood Maintainer",
+            "GIT_COMMITTER_EMAIL": "dogfood@example.com",
+        }
+
+        # --- Part 1: Submodules (add / status / foreach / update --init) ---
+        sub_src = self.tmp_root / "r10-sub-src"
+        super_repo = self.tmp_root / "r10-super"
+        super_clone = self.tmp_root / "r10-super-clone"
+        sub_src.mkdir(parents=True, exist_ok=True)
+        super_repo.mkdir(parents=True, exist_ok=True)
+
+        self.run_arks(suite="R10", level="D2", personality="git", argv=["init", "-b", "main"], cwd=sub_src, label="R10 init sub_src")
+        (sub_src / "lib.txt").write_text("sub v1\n", encoding="utf-8")
+        self.run_arks(suite="R10", level="D2", personality="git", argv=["add", "lib.txt"], cwd=sub_src, label="R10 add sub v1")
+        self.run_arks(suite="R10", level="D2", personality="git", argv=["commit", "-m", "feat(sub): initial lib"], cwd=sub_src, env=env, label="R10 commit sub v1")
+        (sub_src / "lib.txt").write_text("sub v2\n", encoding="utf-8")
+        self.run_arks(suite="R10", level="D2", personality="git", argv=["add", "lib.txt"], cwd=sub_src, label="R10 add sub v2")
+        self.run_arks(suite="R10", level="D2", personality="git", argv=["commit", "-m", "feat(sub): bump lib v2"], cwd=sub_src, env=env, label="R10 commit sub v2")
+
+        self.run_arks(suite="R10", level="D2", personality="git", argv=["init", "-b", "main"], cwd=super_repo, label="R10 init super")
+        (super_repo / "README.md").write_text("superproject\n", encoding="utf-8")
+        self.run_arks(suite="R10", level="D2", personality="git", argv=["add", "README.md"], cwd=super_repo, label="R10 add super readme")
+        self.run_arks(suite="R10", level="D2", personality="git", argv=["commit", "-m", "chore(super): init"], cwd=super_repo, env=env, label="R10 commit super init")
+
+        r_sub_add = self.run_arks(
+            suite="R10",
+            level="D2",
+            personality="git",
+            argv=["-c", "protocol.file.allow=always", "submodule", "add", str(sub_src), "libs/sub"],
+            cwd=super_repo,
+            env=env,
+            label="R10 submodule add",
+        )
+        sub_add_ok = r_sub_add["ok"] and (super_repo / ".gitmodules").is_file() and (super_repo / "libs" / "sub" / "lib.txt").is_file()
+        if r_sub_add["ok"] and not sub_add_ok:
+            self.record_friction(
+                suite="R10",
+                level="D2",
+                severity="P1",
+                title="R10 submodule add did not materialize .gitmodules or libs/sub/lib.txt",
+                argv=["-c", "protocol.file.allow=always", "submodule", "add", "<sub_src>", "libs/sub"],
+                detail=f"gitmodules={(super_repo / '.gitmodules').is_file()} lib={(super_repo / 'libs' / 'sub' / 'lib.txt').is_file()}",
+            )
+        checks.append(sub_add_ok)
+
+        if sub_add_ok:
+            self.run_arks(
+                suite="R10",
+                level="D2",
+                personality="git",
+                argv=["commit", "-m", "feat(super): add libs/sub submodule"],
+                cwd=super_repo,
+                env=env,
+                label="R10 commit submodule",
+            )
+
+        r_sub_st = self.run_arks(
+            suite="R10",
+            level="D1",
+            personality="git",
+            argv=["submodule", "status"],
+            cwd=super_repo,
+            label="R10 submodule status",
+        )
+        sub_st_ok = r_sub_st["ok"] and "libs/sub" in r_sub_st["stdout"]
+        if r_sub_st["ok"] and not sub_st_ok:
+            self.record_friction(
+                suite="R10",
+                level="D1",
+                severity="P1",
+                title="R10 submodule status missing libs/sub entry",
+                argv=["submodule", "status"],
+                detail=f"stdout={r_sub_st['stdout'][:250]}",
+            )
+        checks.append(sub_st_ok)
+
+        r_sub_fe = self.run_arks(
+            suite="R10",
+            level="D1",
+            personality="git",
+            argv=["submodule", "foreach", "echo sub=$sm_path"],
+            cwd=super_repo,
+            label="R10 submodule foreach",
+        )
+        sub_fe_ok = r_sub_fe["ok"] and "sub=libs/sub" in r_sub_fe["stdout"]
+        if r_sub_fe["ok"] and not sub_fe_ok:
+            self.record_friction(
+                suite="R10",
+                level="D1",
+                severity="P1",
+                title="R10 submodule foreach did not emit sub=libs/sub",
+                argv=["submodule", "foreach", "echo sub=$sm_path"],
+                detail=f"stdout={r_sub_fe['stdout'][:250]}",
+            )
+        checks.append(sub_fe_ok)
+
+        r_sub_cl = self.run_arks(
+            suite="R10",
+            level="D2",
+            personality="git",
+            argv=["clone", str(super_repo), str(super_clone)],
+            cwd=self.tmp_root,
+            label="R10 clone superproject",
+        )
+        sub_upd_ok = False
+        if r_sub_cl["ok"]:
+            r_sub_up = self.run_arks(
+                suite="R10",
+                level="D2",
+                personality="git",
+                argv=["-c", "protocol.file.allow=always", "submodule", "update", "--init"],
+                cwd=super_clone,
+                env=env,
+                label="R10 submodule update --init",
+            )
+            lib_path = super_clone / "libs" / "sub" / "lib.txt"
+            sub_upd_ok = r_sub_up["ok"] and lib_path.is_file() and lib_path.read_text(encoding="utf-8").strip() == "sub v2"
+            if r_sub_up["ok"] and not sub_upd_ok:
+                self.record_friction(
+                    suite="R10",
+                    level="D2",
+                    severity="P1",
+                    title="R10 submodule update --init did not populate libs/sub/lib.txt",
+                    argv=["-c", "protocol.file.allow=always", "submodule", "update", "--init"],
+                    detail=f"exists={lib_path.is_file()}",
+                )
+        checks.append(sub_upd_ok)
+        checks.append(self.run_fsck_oracle("R10", super_repo, "R10 superproject with submodule"))
+
+        # --- Part 2: Sparse-Checkout (Cone Mode: init / set / add / list / disable) ---
+        mono = self.tmp_root / "r10-mono"
+        sparse_wt = self.tmp_root / "r10-sparse"
+        mono.mkdir(parents=True, exist_ok=True)
+        self.run_arks(suite="R10", level="D2", personality="git", argv=["init", "-b", "main"], cwd=mono, label="R10 init mono")
+        for rel, content in [
+            ("README.md", "monorepo root\n"),
+            ("apps/web/index.txt", "web app\n"),
+            ("apps/api/server.txt", "api server\n"),
+            ("libs/core/core.txt", "core lib\n"),
+            ("docs/guide.md", "guide\n"),
+        ]:
+            p = mono / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        self.run_arks(suite="R10", level="D2", personality="git", argv=["add", "."], cwd=mono, label="R10 add mono files")
+        self.run_arks(suite="R10", level="D2", personality="git", argv=["commit", "-m", "feat(mono): seed tree"], cwd=mono, env=env, label="R10 commit mono")
+        self.run_arks(suite="R10", level="D2", personality="git", argv=["clone", str(mono), str(sparse_wt)], cwd=self.tmp_root, label="R10 clone mono")
+
+        r_sp_init = self.run_arks(
+            suite="R10",
+            level="D2",
+            personality="git",
+            argv=["sparse-checkout", "init", "--cone"],
+            cwd=sparse_wt,
+            label="R10 sparse-checkout init --cone",
+        )
+        sp_init_ok = (
+            r_sp_init["ok"]
+            and (sparse_wt / "README.md").is_file()
+            and not (sparse_wt / "apps" / "web" / "index.txt").exists()
+            and not (sparse_wt / "libs" / "core" / "core.txt").exists()
+        )
+        if r_sp_init["ok"] and not sp_init_ok:
+            self.record_friction(
+                suite="R10",
+                level="D2",
+                severity="P1",
+                title="R10 sparse-checkout init --cone worktree mismatch",
+                argv=["sparse-checkout", "init", "--cone"],
+                detail=f"readme={(sparse_wt / 'README.md').is_file()} web={(sparse_wt / 'apps/web/index.txt').exists()} core={(sparse_wt / 'libs/core/core.txt').exists()}",
+            )
+        checks.append(sp_init_ok)
+
+        r_sp_set = self.run_arks(
+            suite="R10",
+            level="D2",
+            personality="git",
+            argv=["sparse-checkout", "set", "apps/web"],
+            cwd=sparse_wt,
+            label="R10 sparse-checkout set apps/web",
+        )
+        sp_set_ok = (
+            r_sp_set["ok"]
+            and (sparse_wt / "apps" / "web" / "index.txt").is_file()
+            and not (sparse_wt / "apps" / "api" / "server.txt").exists()
+            and not (sparse_wt / "libs" / "core" / "core.txt").exists()
+        )
+        if r_sp_set["ok"] and not sp_set_ok:
+            self.record_friction(
+                suite="R10",
+                level="D2",
+                severity="P1",
+                title="R10 sparse-checkout set apps/web worktree mismatch",
+                argv=["sparse-checkout", "set", "apps/web"],
+                detail=f"web={(sparse_wt / 'apps/web/index.txt').is_file()} api={(sparse_wt / 'apps/api/server.txt').exists()}",
+            )
+        checks.append(sp_set_ok)
+
+        r_sp_add = self.run_arks(
+            suite="R10",
+            level="D2",
+            personality="git",
+            argv=["sparse-checkout", "add", "libs/core"],
+            cwd=sparse_wt,
+            label="R10 sparse-checkout add libs/core",
+        )
+        r_sp_list = self.run_arks(
+            suite="R10",
+            level="D1",
+            personality="git",
+            argv=["sparse-checkout", "list"],
+            cwd=sparse_wt,
+            label="R10 sparse-checkout list",
+        )
+        sp_add_ok = (
+            r_sp_add["ok"]
+            and r_sp_list["ok"]
+            and (sparse_wt / "apps" / "web" / "index.txt").is_file()
+            and (sparse_wt / "libs" / "core" / "core.txt").is_file()
+            and "apps/web" in r_sp_list["stdout"]
+            and "libs/core" in r_sp_list["stdout"]
+        )
+        if r_sp_add["ok"] and r_sp_list["ok"] and not sp_add_ok:
+            self.record_friction(
+                suite="R10",
+                level="D2",
+                severity="P1",
+                title="R10 sparse-checkout add/list mismatch",
+                argv=["sparse-checkout", "add", "libs/core"],
+                detail=f"list={r_sp_list['stdout'][:250]}",
+            )
+        checks.append(sp_add_ok)
+
+        r_sp_dis = self.run_arks(
+            suite="R10",
+            level="D2",
+            personality="git",
+            argv=["sparse-checkout", "disable"],
+            cwd=sparse_wt,
+            label="R10 sparse-checkout disable",
+        )
+        sp_dis_ok = (
+            r_sp_dis["ok"]
+            and (sparse_wt / "apps" / "api" / "server.txt").is_file()
+            and (sparse_wt / "docs" / "guide.md").is_file()
+        )
+        if r_sp_dis["ok"] and not sp_dis_ok:
+            self.record_friction(
+                suite="R10",
+                level="D2",
+                severity="P1",
+                title="R10 sparse-checkout disable did not restore full worktree",
+                argv=["sparse-checkout", "disable"],
+                detail=f"api={(sparse_wt / 'apps/api/server.txt').is_file()} docs={(sparse_wt / 'docs/guide.md').is_file()}",
+            )
+        checks.append(sp_dis_ok)
+        checks.append(self.run_fsck_oracle("R10", sparse_wt, "R10 sparse-checkout cone roundtrip"))
+
+        # --- Part 3 & 4: Partial Clone (--filter=blob:none, --filter=tree:0) & Native LFS via arks serve-http ---
+        bare_http = self.tmp_root / "r10-http.git"
+        self.run_arks(
+            suite="R10",
+            level="D3",
+            personality="git",
+            argv=["clone", "--bare", str(mono), str(bare_http)],
+            cwd=self.tmp_root,
+            label="R10 bare mirror for partial clone and LFS",
+        )
+        self.run_arks(
+            suite="R10",
+            level="D3",
+            personality="git",
+            argv=["config", "uploadpack.allowFilter", "true"],
+            cwd=bare_http,
+            label="R10 enable uploadpack.allowFilter on bare repo",
+        )
+        port = free_port()
+        listen = f"127.0.0.1:{port}"
+        srv_err = self.tmp_root / "r10-serve-http.err"
+        srv_proc = subprocess.Popen(
+            [str(self.arks_bin), "serve-http", "--listen", listen, str(bare_http)],
+            cwd=str(self.tmp_root),
+            stdout=subprocess.DEVNULL,
+            stderr=open(srv_err, "w", encoding="utf-8"),
+            text=True,
+        )
+        self._bg_procs.append(srv_proc)
+        if not wait_port(port, timeout_s=10.0):
+            self.record_friction(
+                suite="R10",
+                level="D3",
+                severity="P1",
+                title="R10 arks serve-http failed to listen on loopback port",
+                argv=["serve-http", "--listen", listen, "<tmp>/r10-http.git"],
+                detail=srv_err.read_text(encoding="utf-8", errors="ignore")[:300],
+                personality="arks",
+            )
+            return {"passed": sum(checks), "total": len(checks) + 1}
+
+        http_url = f"http://{listen}/r10-http.git"
+        lfs_endpoint = f"http://{listen}/r10-http.git/info/lfs"
+        partial_blob = self.tmp_root / "r10-partial-blob"
+        partial_tree = self.tmp_root / "r10-partial-tree"
+
+        r_pb = self.run_arks(
+            suite="R10",
+            level="D3",
+            personality="git",
+            argv=["clone", "--filter=blob:none", http_url, str(partial_blob)],
+            cwd=self.tmp_root,
+            label="R10 partial clone --filter=blob:none",
+        )
+        pb_cfg = (partial_blob / ".git" / "config").read_text(encoding="utf-8", errors="ignore") if (partial_blob / ".git" / "config").is_file() else ""
+        pb_ok = r_pb["ok"] and "blob:none" in pb_cfg.lower() and (partial_blob / "README.md").is_file()
+        if r_pb["ok"] and not pb_ok:
+            self.record_friction(
+                suite="R10",
+                level="D3",
+                severity="P1",
+                title="R10 partial clone --filter=blob:none missing promisor filter config or worktree",
+                argv=["clone", "--filter=blob:none", "<http_url>", "<tmp>/r10-partial-blob"],
+                detail=f"readme={(partial_blob / 'README.md').is_file()} cfg={pb_cfg[:250]}",
+            )
+        checks.append(pb_ok)
+
+        r_pt = self.run_arks(
+            suite="R10",
+            level="D3",
+            personality="git",
+            argv=["clone", "--filter=tree:0", http_url, str(partial_tree)],
+            cwd=self.tmp_root,
+            label="R10 partial clone --filter=tree:0",
+        )
+        pt_cfg = (partial_tree / ".git" / "config").read_text(encoding="utf-8", errors="ignore") if (partial_tree / ".git" / "config").is_file() else ""
+        pt_ok = r_pt["ok"] and "tree:0" in pt_cfg.lower() and (partial_tree / "README.md").is_file()
+        if r_pt["ok"] and not pt_ok:
+            self.record_friction(
+                suite="R10",
+                level="D3",
+                severity="P1",
+                title="R10 partial clone --filter=tree:0 missing promisor filter config or worktree",
+                argv=["clone", "--filter=tree:0", "<http_url>", "<tmp>/r10-partial-tree"],
+                detail=f"readme={(partial_tree / 'README.md').is_file()} cfg={pt_cfg[:250]}",
+            )
+        checks.append(pt_ok)
+
+        # Native LFS track / commit pointer / push / wipe / pull / ls-files against arks serve-http
+        lfs_client = self.tmp_root / "r10-lfs-client"
+        lfs_client.mkdir(parents=True, exist_ok=True)
+        self.run_arks(suite="R10", level="D2", personality="git", argv=["init", "-b", "main"], cwd=lfs_client, label="R10 init lfs client")
+        r_lfs_tr = self.run_arks(
+            suite="R10",
+            level="D2",
+            personality="git",
+            argv=["lfs", "track", "*.bin"],
+            cwd=lfs_client,
+            label="R10 lfs track *.bin",
+        )
+        payload = b"\x1f\x8b\x08\x00" + bytes(range(124))
+        (lfs_client / "artifact.bin").write_bytes(payload)
+        self.run_arks(suite="R10", level="D2", personality="git", argv=["add", ".gitattributes", "artifact.bin"], cwd=lfs_client, label="R10 add lfs binary")
+        self.run_arks(suite="R10", level="D2", personality="git", argv=["commit", "-m", "feat(r10): add lfs binary"], cwd=lfs_client, env=env, label="R10 commit lfs binary")
+        r_lfs_ptr = self.run_arks(
+            suite="R10",
+            level="D1",
+            personality="git",
+            argv=["show", "HEAD:artifact.bin"],
+            cwd=lfs_client,
+            label="R10 show HEAD:artifact.bin LFS pointer",
+        )
+        lfs_ptr_ok = r_lfs_tr["ok"] and r_lfs_ptr["ok"] and "version https://git-lfs.github.com/spec/v1" in r_lfs_ptr["stdout"] and "oid sha256:" in r_lfs_ptr["stdout"]
+        if r_lfs_tr["ok"] and r_lfs_ptr["ok"] and not lfs_ptr_ok:
+            self.record_friction(
+                suite="R10",
+                level="D2",
+                severity="P1",
+                title="R10 committed LFS object is not a valid Git LFS v1 pointer",
+                argv=["show", "HEAD:artifact.bin"],
+                detail=f"stdout={r_lfs_ptr['stdout'][:250]}",
+            )
+        checks.append(lfs_ptr_ok)
+
+        lfs_env = {"ARKS_LFS_ENDPOINT": lfs_endpoint}
+        r_lfs_push = self.run_arks(
+            suite="R10",
+            level="D3",
+            personality="git",
+            argv=["lfs", "push"],
+            cwd=lfs_client,
+            env=lfs_env,
+            label="R10 lfs push to arks serve-http",
+        )
+        checks.append(r_lfs_push["ok"])
+
+        # Wipe local .git/lfs cache, replace worktree with pointer text, and lfs pull
+        lfs_cache = lfs_client / ".git" / "lfs"
+        if lfs_cache.exists():
+            shutil.rmtree(lfs_cache)
+        if r_lfs_ptr["ok"]:
+            (lfs_client / "artifact.bin").write_text(r_lfs_ptr["stdout"], encoding="utf-8")
+        r_lfs_pull = self.run_arks(
+            suite="R10",
+            level="D3",
+            personality="git",
+            argv=["lfs", "pull"],
+            cwd=lfs_client,
+            env=lfs_env,
+            label="R10 lfs pull from arks serve-http",
+        )
+        actual_bytes = (lfs_client / "artifact.bin").read_bytes() if (lfs_client / "artifact.bin").is_file() else b""
+        lfs_pull_ok = r_lfs_pull["ok"] and actual_bytes == payload
+        if r_lfs_pull["ok"] and not lfs_pull_ok:
+            self.record_friction(
+                suite="R10",
+                level="D3",
+                severity="P0",
+                title="R10 lfs pull binary byte mismatch (corrupted payload)",
+                argv=["lfs", "pull"],
+                detail=f"expected_len={len(payload)} actual_len={len(actual_bytes)}",
+            )
+        checks.append(lfs_pull_ok)
+
+        r_lfs_ls = self.run_arks(
+            suite="R10",
+            level="D1",
+            personality="git",
+            argv=["lfs", "ls-files"],
+            cwd=lfs_client,
+            env=lfs_env,
+            label="R10 lfs ls-files",
+        )
+        lfs_ls_ok = r_lfs_ls["ok"] and "artifact.bin" in r_lfs_ls["stdout"]
+        if r_lfs_ls["ok"] and not lfs_ls_ok:
+            self.record_friction(
+                suite="R10",
+                level="D1",
+                severity="P1",
+                title="R10 lfs ls-files missing artifact.bin",
+                argv=["lfs", "ls-files"],
+                detail=f"stdout={r_lfs_ls['stdout'][:250]}",
+            )
+        checks.append(lfs_ls_ok)
+        checks.append(self.run_fsck_oracle("R10", lfs_client, "R10 LFS client repo"))
+
+        return {"passed": sum(checks), "total": len(checks)}
+
+    # ------------------------------------------------------------------
+    # R11 — Pack B: Reftable v1/v2 & refs migrate, SHA-256 Interop, GC/Repack/Commit-Graph/MIDX
+    # ------------------------------------------------------------------
+    def suite_r11(self) -> dict[str, Any]:
+        checks: list[bool] = []
+        env = {
+            "GIT_AUTHOR_NAME": "Dogfood Maintainer",
+            "GIT_AUTHOR_EMAIL": "dogfood@example.com",
+            "GIT_COMMITTER_NAME": "Dogfood Maintainer",
+            "GIT_COMMITTER_EMAIL": "dogfood@example.com",
+        }
+
+        # --- Part 1: Reftable migration, live operations, verification, round-trip back to files ---
+        rt_repo = self.tmp_root / "r11-reftable"
+        rt_repo.mkdir(parents=True, exist_ok=True)
+        self.run_arks(suite="R11", level="D2", personality="git", argv=["init", "-b", "main"], cwd=rt_repo, label="R11 init reftable repo")
+        (rt_repo / "rt.txt").write_text("reftable v1\n", encoding="utf-8")
+        self.run_arks(suite="R11", level="D2", personality="git", argv=["add", "rt.txt"], cwd=rt_repo, label="R11 add rt v1")
+        self.run_arks(suite="R11", level="D2", personality="git", argv=["commit", "-m", "feat(r11): reftable seed"], cwd=rt_repo, env=env, label="R11 commit rt v1")
+        self.run_arks(suite="R11", level="D2", personality="git", argv=["branch", "rt-before"], cwd=rt_repo, label="R11 branch rt-before")
+        self.run_arks(suite="R11", level="D2", personality="git", argv=["tag", "v0.1-rt"], cwd=rt_repo, label="R11 tag v0.1-rt")
+
+        r_rt_dry = self.run_arks(
+            suite="R11",
+            level="D1",
+            personality="git",
+            argv=["refs", "migrate", "--ref-format=reftable", "--dry-run"],
+            cwd=rt_repo,
+            label="R11 refs migrate --ref-format=reftable --dry-run",
+        )
+        rt_dry_ok = r_rt_dry["ok"] and not (rt_repo / ".git" / "reftable" / "tables.list").exists()
+        if r_rt_dry["ok"] and not rt_dry_ok:
+            self.record_friction(
+                suite="R11",
+                level="D1",
+                severity="P1",
+                title="R11 refs migrate --dry-run mutated .git/reftable",
+                argv=["refs", "migrate", "--ref-format=reftable", "--dry-run"],
+                detail="tables.list created during --dry-run",
+            )
+        checks.append(rt_dry_ok)
+
+        r_rt_mig = self.run_arks(
+            suite="R11",
+            level="D2",
+            personality="git",
+            argv=["refs", "migrate", "--ref-format=reftable"],
+            cwd=rt_repo,
+            label="R11 refs migrate --ref-format=reftable",
+        )
+        rt_mig_ok = r_rt_mig["ok"] and (rt_repo / ".git" / "reftable" / "tables.list").is_file()
+        if r_rt_mig["ok"] and not rt_mig_ok:
+            self.record_friction(
+                suite="R11",
+                level="D2",
+                severity="P1",
+                title="R11 refs migrate --ref-format=reftable did not create tables.list",
+                argv=["refs", "migrate", "--ref-format=reftable"],
+                detail=f"stdout={r_rt_mig['stdout'][:250]}",
+            )
+        checks.append(rt_mig_ok)
+
+        r_rt_ver = self.run_arks(
+            suite="R11",
+            level="D1",
+            personality="git",
+            argv=["refs", "verify"],
+            cwd=rt_repo,
+            label="R11 refs verify (reftable)",
+        )
+        rt_ver_ok = r_rt_ver["ok"] and "reftable" in (r_rt_ver["stdout"] + r_rt_ver["stderr"]).lower()
+        if r_rt_ver["ok"] and not rt_ver_ok:
+            self.record_friction(
+                suite="R11",
+                level="D1",
+                severity="P1",
+                title="R11 refs verify did not report reftable format",
+                argv=["refs", "verify"],
+                detail=f"out={(r_rt_ver['stdout'] + r_rt_ver['stderr'])[:250]}",
+            )
+        checks.append(rt_ver_ok)
+
+        # Live commit + branch + tag on reftable backend
+        self.run_arks(suite="R11", level="D2", personality="git", argv=["checkout", "-b", "rt-live"], cwd=rt_repo, label="R11 checkout -b rt-live")
+        (rt_repo / "rt.txt").write_text("reftable v2 live\n", encoding="utf-8")
+        self.run_arks(suite="R11", level="D2", personality="git", argv=["add", "rt.txt"], cwd=rt_repo, label="R11 add rt v2")
+        r_rt_cm = self.run_arks(
+            suite="R11",
+            level="D2",
+            personality="git",
+            argv=["commit", "-m", "feat(r11): live commit on reftable"],
+            cwd=rt_repo,
+            env=env,
+            label="R11 commit on reftable",
+        )
+        r_rt_head = self.run_arks(suite="R11", level="D1", personality="git", argv=["rev-parse", "HEAD"], cwd=rt_repo, label="R11 rev-parse HEAD (reftable)")
+        rt_head_sha = r_rt_head["stdout"].strip()
+        checks.append(r_rt_cm["ok"] and r_rt_head["ok"] and len(rt_head_sha) == 40)
+
+        # Round-trip back to files backend and verify with stock git oracle + fsck
+        r_rt_back = self.run_arks(
+            suite="R11",
+            level="D2",
+            personality="git",
+            argv=["refs", "migrate", "--ref-format=files"],
+            cwd=rt_repo,
+            label="R11 refs migrate --ref-format=files round-trip",
+        )
+        rc_g_rt, out_g_rt, err_g_rt, _, _ = self._exec_measured(
+            ["git", "rev-parse", "refs/heads/rt-live"],
+            cwd=rt_repo,
+        )
+        rt_back_ok = (
+            r_rt_back["ok"]
+            and not (rt_repo / ".git" / "reftable").exists()
+            and rc_g_rt == 0
+            and out_g_rt.strip() == rt_head_sha
+        )
+        if r_rt_back["ok"] and not rt_back_ok:
+            self.record_friction(
+                suite="R11",
+                level="D2",
+                severity="P1",
+                title="R11 reftable -> files round-trip lost ref or diverged from stock git",
+                argv=["refs", "migrate", "--ref-format=files"],
+                detail=f"reftable_exists={(rt_repo / '.git/reftable').exists()} git_rc={rc_g_rt} git_sha={out_g_rt.strip()} arks_sha={rt_head_sha} err={err_g_rt[:200]}",
+            )
+        checks.append(rt_back_ok)
+        checks.append(self.run_fsck_oracle("R11", rt_repo, "R11 reftable -> files roundtrip"))
+
+        # --- Part 2: SHA-256 Repository Interop (arks <-> stock git) ---
+        sha256_repo = self.tmp_root / "r11-sha256"
+        sha256_repo.mkdir(parents=True, exist_ok=True)
+        r_s256_init = self.run_arks(
+            suite="R11",
+            level="D2",
+            personality="git",
+            argv=["init", "--object-format=sha256", "-b", "main"],
+            cwd=sha256_repo,
+            label="R11 init --object-format=sha256",
+        )
+        s256_cfg = (sha256_repo / ".git" / "config").read_text(encoding="utf-8", errors="ignore") if (sha256_repo / ".git" / "config").is_file() else ""
+        s256_init_ok = r_s256_init["ok"] and "sha256" in s256_cfg.lower()
+        if r_s256_init["ok"] and not s256_init_ok:
+            self.record_friction(
+                suite="R11",
+                level="D2",
+                severity="P1",
+                title="R11 init --object-format=sha256 missing objectformat=sha256 in config",
+                argv=["init", "--object-format=sha256", "-b", "main"],
+                detail=f"cfg={s256_cfg[:250]}",
+            )
+        checks.append(s256_init_ok)
+
+        (sha256_repo / "sha256_arks.txt").write_text("authored by arks sha256\n", encoding="utf-8")
+        self.run_arks(suite="R11", level="D2", personality="git", argv=["add", "sha256_arks.txt"], cwd=sha256_repo, label="R11 add sha256 file")
+        r_s256_cm = self.run_arks(
+            suite="R11",
+            level="D2",
+            personality="git",
+            argv=["commit", "-m", "feat(r11): sha256 commit from arks"],
+            cwd=sha256_repo,
+            env=env,
+            label="R11 commit sha256",
+        )
+        r_s256_rp = self.run_arks(
+            suite="R11",
+            level="D1",
+            personality="git",
+            argv=["rev-parse", "HEAD"],
+            cwd=sha256_repo,
+            oracle_argv=["rev-parse", "HEAD"],
+            compare_stdout=True,
+            label="R11 sha256 rev-parse HEAD oracle match",
+        )
+        s256_oid = r_s256_rp["stdout"].strip()
+        s256_oid_ok = r_s256_cm["ok"] and r_s256_rp["ok"] and len(s256_oid) == 64
+        if r_s256_cm["ok"] and r_s256_rp["ok"] and not s256_oid_ok:
+            self.record_friction(
+                suite="R11",
+                level="D1",
+                severity="P1",
+                title="R11 sha256 rev-parse HEAD is not a 64-hex OID",
+                argv=["rev-parse", "HEAD"],
+                detail=f"oid={s256_oid!r}",
+            )
+        checks.append(s256_oid_ok)
+
+        # Reverse interop: stock git writes a SHA-256 commit, arks reads it cleanly
+        (sha256_repo / "sha256_git.txt").write_text("authored by stock git sha256\n", encoding="utf-8")
+        self._exec_measured(["git", "add", "sha256_git.txt"], cwd=sha256_repo)
+        rc_g_s256, _, err_g_s256, _, _ = self._exec_measured(
+            ["git", "commit", "-m", "feat(r11): sha256 commit from stock git"],
+            cwd=sha256_repo,
+            env=env,
+        )
+        r_s256_show = self.run_arks(
+            suite="R11",
+            level="D1",
+            personality="git",
+            argv=["show", "HEAD:sha256_git.txt"],
+            cwd=sha256_repo,
+            oracle_argv=["show", "HEAD:sha256_git.txt"],
+            compare_stdout=True,
+            label="R11 arks reads stock git sha256 commit",
+        )
+        checks.append(rc_g_s256 == 0 and r_s256_show["ok"] and "authored by stock git sha256" in r_s256_show["stdout"])
+        checks.append(self.run_fsck_oracle("R11", sha256_repo, "R11 SHA-256 arks<->git interop"))
+
+        # --- Part 3: Repack, Commit-Graph (single + split), Multi-Pack-Index, GC + Stock Git Verifiers ---
+        pack_repo = self.tmp_root / "r11-pack"
+        pack_repo.mkdir(parents=True, exist_ok=True)
+        self.run_arks(suite="R11", level="D2", personality="git", argv=["init", "-b", "main"], cwd=pack_repo, label="R11 init pack repo")
+        for idx in range(5):
+            (pack_repo / f"p{idx}.txt").write_text(f"pack payload {idx}\n" * 4, encoding="utf-8")
+            self.run_arks(suite="R11", level="D2", personality="git", argv=["add", f"p{idx}.txt"], cwd=pack_repo, label=f"R11 add p{idx}")
+            self.run_arks(suite="R11", level="D2", personality="git", argv=["commit", "-m", f"feat(r11): pack commit {idx}"], cwd=pack_repo, env=env, label=f"R11 commit p{idx}")
+
+        r_repack = self.run_arks(
+            suite="R11",
+            level="D2",
+            personality="git",
+            argv=["repack", "-ad"],
+            cwd=pack_repo,
+            label="R11 repack -ad",
+        )
+        packs = list((pack_repo / ".git" / "objects" / "pack").glob("*.pack")) if (pack_repo / ".git" / "objects" / "pack").is_dir() else []
+        repack_ok = r_repack["ok"] and len(packs) >= 1
+        if r_repack["ok"] and not repack_ok:
+            self.record_friction(
+                suite="R11",
+                level="D2",
+                severity="P1",
+                title="R11 repack -ad produced no packfiles",
+                argv=["repack", "-ad"],
+                detail=f"packs={len(packs)}",
+            )
+        checks.append(repack_ok)
+
+        r_cg = self.run_arks(
+            suite="R11",
+            level="D2",
+            personality="git",
+            argv=["commit-graph", "write", "--reachable"],
+            cwd=pack_repo,
+            label="R11 commit-graph write --reachable",
+        )
+        rc_cg_v, _, err_cg_v, _, _ = self._exec_measured(["git", "commit-graph", "verify"], cwd=pack_repo)
+        cg_ok = r_cg["ok"] and rc_cg_v == 0
+        if r_cg["ok"] and not cg_ok:
+            self.record_friction(
+                suite="R11",
+                level="D2",
+                severity="P1",
+                title="R11 stock git commit-graph verify failed on arks commit-graph",
+                argv=["commit-graph", "write", "--reachable"],
+                detail=f"git_verify_rc={rc_cg_v} err={err_cg_v[:250]}",
+            )
+        checks.append(cg_ok)
+
+        r_cg_sp = self.run_arks(
+            suite="R11",
+            level="D2",
+            personality="git",
+            argv=["commit-graph", "write", "--reachable", "--split"],
+            cwd=pack_repo,
+            label="R11 commit-graph write --reachable --split",
+        )
+        rc_cg_sp_v, _, err_cg_sp_v, _, _ = self._exec_measured(["git", "commit-graph", "verify"], cwd=pack_repo)
+        cg_sp_ok = r_cg_sp["ok"] and rc_cg_sp_v == 0
+        if r_cg_sp["ok"] and not cg_sp_ok:
+            self.record_friction(
+                suite="R11",
+                level="D2",
+                severity="P1",
+                title="R11 stock git commit-graph verify failed on split commit-graph",
+                argv=["commit-graph", "write", "--reachable", "--split"],
+                detail=f"git_verify_rc={rc_cg_sp_v} err={err_cg_sp_v[:250]}",
+            )
+        checks.append(cg_sp_ok)
+
+        r_midx = self.run_arks(
+            suite="R11",
+            level="D2",
+            personality="git",
+            argv=["multi-pack-index", "write"],
+            cwd=pack_repo,
+            label="R11 multi-pack-index write",
+        )
+        rc_midx_v, _, err_midx_v, _, _ = self._exec_measured(["git", "multi-pack-index", "verify"], cwd=pack_repo)
+        midx_ok = r_midx["ok"] and rc_midx_v == 0
+        if r_midx["ok"] and not midx_ok:
+            self.record_friction(
+                suite="R11",
+                level="D2",
+                severity="P1",
+                title="R11 stock git multi-pack-index verify failed on arks MIDX",
+                argv=["multi-pack-index", "write"],
+                detail=f"git_verify_rc={rc_midx_v} err={err_midx_v[:250]}",
+            )
+        checks.append(midx_ok)
+
+        r_gc = self.run_arks(
+            suite="R11",
+            level="D2",
+            personality="git",
+            argv=["gc"],
+            cwd=pack_repo,
+            label="R11 gc",
+        )
+        checks.append(r_gc["ok"])
+        checks.append(self.run_fsck_oracle("R11", pack_repo, "R11 repack/commit-graph/MIDX/gc"))
+
+        return {"passed": sum(checks), "total": len(checks)}
+
     def write_artifacts(self) -> dict[str, Any]:
         # 1. telemetry.jsonl
         tel_path = self.out_dir / "telemetry.jsonl"
@@ -2719,12 +3488,13 @@ class DogfoodRunner:
 PACK_SUITES: dict[str, list[str]] = {
     "core": ["R1", "R2", "R3", "R4", "R5", "R6", "R7"],
     "pack-a": ["R8", "R9"],
-    "all": ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9"],
+    "pack-b": ["R10", "R11"],
+    "all": ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11"],
 }
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run v1.0 arks dogfooding maintenance routine (R1-R9)")
+    parser = argparse.ArgumentParser(description="Run v1.0 arks dogfooding maintenance routine (R1-R11)")
     parser.add_argument("--arks-bin", default="target/release/arks", help="Path to compiled arks binary")
     parser.add_argument("--repo", default=".", help="Path to modootoday/arks repository root")
     parser.add_argument(
@@ -2748,7 +3518,7 @@ def main() -> int:
         "--pack",
         default="all",
         choices=sorted(PACK_SUITES.keys()),
-        help="Scenario pack selector (core=R1..R7, pack-a=R8..R9, all=R1..R9; overridden by --suites)",
+        help="Scenario pack selector (core=R1..R7, pack-a=R8..R9, pack-b=R10..R11, all=R1..R11; overridden by --suites)",
     )
     parser.add_argument(
         "--suites",
@@ -2790,6 +3560,8 @@ def main() -> int:
         "R7": runner.suite_r7,
         "R8": runner.suite_r8,
         "R9": runner.suite_r9,
+        "R10": runner.suite_r10,
+        "R11": runner.suite_r11,
     }
     if args.suites.strip():
         requested = [s.strip().upper() for s in args.suites.split(",") if s.strip()]
