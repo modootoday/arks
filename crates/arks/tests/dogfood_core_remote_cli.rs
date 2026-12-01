@@ -782,3 +782,125 @@ fn log_and_show_signature_displays_verification_and_honors_config() {
         "expected inline verification diagnostic:\n{log_err_inline}"
     );
 }
+
+#[test]
+fn cross_worktree_durable_lease_shared_via_common_dir_and_json_output() {
+    let tmp = TempDir::new().unwrap();
+    let main_wt = tmp.path().join("main-wt");
+    let wt0 = tmp.path().join("wt0");
+    let wt1 = tmp.path().join("wt1");
+    let wt2 = tmp.path().join("wt2");
+    fs::create_dir_all(&main_wt).unwrap();
+
+    assert_ok(&run_arks(&main_wt, &["init", "-b", "main"], &[]), "init");
+    fs::write(main_wt.join("README.md"), "seed\n").unwrap();
+    assert_ok(&run_arks(&main_wt, &["add", "README.md"], &[]), "add seed");
+    assert_ok(
+        &run_arks(&main_wt, &["commit", "-m", "chore: seed"], &[]),
+        "commit seed",
+    );
+    for (branch, dir) in [("lane-0", &wt0), ("lane-1", &wt1), ("lane-2", &wt2)] {
+        assert_ok(
+            &run_arks(
+                &main_wt,
+                &["worktree", "add", "-b", branch, dir.to_str().unwrap(), "HEAD"],
+                &[],
+            ),
+            &format!("worktree add {branch}"),
+        );
+    }
+
+    // 1. Grant from wt0 with --json (matching LEASE_HELP)
+    let grant_out = assert_ok(
+        &run_arks(
+            &wt0,
+            &[
+                "lease",
+                "grant",
+                "lane:pack-d:hotfile",
+                "--holder",
+                "agent-wt0",
+                "--ttl-secs",
+                "60",
+                "--json",
+            ],
+            &[("ARKS_PERSONALITY", "arks")],
+        ),
+        "lease grant --json from wt0",
+    );
+    let grant_json: serde_json::Value =
+        serde_json::from_str(&grant_out).expect("valid grant json");
+    assert_eq!(grant_json["status"], "granted");
+    assert_eq!(grant_json["resource_id"], "lane:pack-d:hotfile");
+    assert_eq!(grant_json["holder"], "agent-wt0");
+
+    // 2. Contending grant from sibling linked worktree wt1 MUST fail closed!
+    let contend = run_arks(
+        &wt1,
+        &[
+            "lease",
+            "grant",
+            "lane:pack-d:hotfile",
+            "--holder",
+            "agent-wt1",
+            "--ttl-secs",
+            "60",
+        ],
+        &[("ARKS_PERSONALITY", "arks")],
+    );
+    assert!(
+        !contend.status.success(),
+        "wt1 must not bypass active lease held by wt0"
+    );
+
+    // 3. Inspect from sibling linked worktree wt2 sees wt0's active lease
+    let inspect_out = assert_ok(
+        &run_arks(
+            &wt2,
+            &["lease", "inspect", "--json"],
+            &[("ARKS_PERSONALITY", "arks")],
+        ),
+        "lease inspect --json from wt2",
+    );
+    assert!(
+        inspect_out.contains("lane:pack-d:hotfile") && inspect_out.contains("agent-wt0"),
+        "wt2 inspect must show wt0 lease:\n{inspect_out}"
+    );
+
+    // 4. Release with --json from wt0, then wt1 can acquire
+    let rel_out = assert_ok(
+        &run_arks(
+            &wt0,
+            &[
+                "lease",
+                "release",
+                "lane:pack-d:hotfile",
+                "--holder",
+                "agent-wt0",
+                "--json",
+            ],
+            &[("ARKS_PERSONALITY", "arks")],
+        ),
+        "lease release --json from wt0",
+    );
+    let rel_json: serde_json::Value =
+        serde_json::from_str(&rel_out).expect("valid release json");
+    assert_eq!(rel_json["status"], "released");
+
+    assert_ok(
+        &run_arks(
+            &wt1,
+            &[
+                "lease",
+                "grant",
+                "lane:pack-d:hotfile",
+                "--holder",
+                "agent-wt1",
+                "--ttl-secs",
+                "60",
+            ],
+            &[("ARKS_PERSONALITY", "arks")],
+        ),
+        "lease grant from wt1 after release",
+    );
+}
