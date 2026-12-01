@@ -256,13 +256,31 @@ pub fn handle_admin_update_role(
     let form = parse_form_urlencoded(&req.body);
     let new_role = match form.get("role").map(|s| s.trim()) {
         Some("admin") => "admin",
+        Some("maintainer") => "maintainer",
         Some("reader") => "reader",
-        _ => "maintainer",
+        _ => {
+            return render_page(
+                400,
+                ctx,
+                ActiveTab::Settings,
+                "Invalid role",
+                "Role must be one of: admin, maintainer, reader.",
+            );
+        }
     };
     let mut store = ForgeStore::lock_mut(repo.common_dir());
     let actor = super::auth_api::resolve_actor(&store, req)
         .map(|(u, _)| u)
         .unwrap_or_else(|| "admin".into());
+    if would_remove_last_admin(&store.users, username, new_role) {
+        return render_page(
+            409,
+            ctx,
+            ActiveTab::Settings,
+            "Cannot demote the last admin",
+            "At least one admin must remain. Promote another user to admin first.",
+        );
+    }
     if let Some(u) = store.users.iter_mut().find(|u| u.username == username) {
         u.role = new_role.to_string();
         let _ = store.commit();
@@ -274,6 +292,22 @@ pub fn handle_admin_update_role(
         );
     }
     ctx.redirect("/admin")
+}
+
+/// True when changing `username` to `new_role` would leave the store with zero admins.
+pub(crate) fn would_remove_last_admin(
+    users: &[super::store::UserAccount],
+    username: &str,
+    new_role: &str,
+) -> bool {
+    if new_role == "admin" {
+        return false;
+    }
+    let target_is_admin = users
+        .iter()
+        .any(|u| u.username == username && u.role == "admin");
+    let admins = users.iter().filter(|u| u.role == "admin").count();
+    target_is_admin && admins == 1
 }
 
 fn is_safe_artifact_name(name: &str) -> bool {
