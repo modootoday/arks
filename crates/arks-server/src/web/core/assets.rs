@@ -17,6 +17,7 @@ const DIFF2HTML_JS: &[u8] = include_bytes!("../../assets/diff2html.min.js");
 const DIFF2HTML_CSS: &[u8] = include_bytes!("../../assets/diff2html.min.css");
 const APP_JS: &[u8] = include_bytes!("../../assets/app.js");
 const FAVICON_SVG: &[u8] = include_bytes!("../../assets/favicon.svg");
+const ICONS_SVG: &[u8] = include_bytes!("../../assets/icons.svg");
 
 /// A compile-time embedded static asset served by `arks serve`.
 #[derive(Debug, Clone, Copy)]
@@ -93,6 +94,12 @@ pub const CORE_ASSETS: &[EmbeddedAsset] = &[
         path: "/favicon.svg",
         content_type: "image/svg+xml",
         bytes: FAVICON_SVG,
+        immutable: true,
+    },
+    EmbeddedAsset {
+        path: "/assets/icons.svg",
+        content_type: "image/svg+xml",
+        bytes: ICONS_SVG,
         immutable: true,
     },
 ];
