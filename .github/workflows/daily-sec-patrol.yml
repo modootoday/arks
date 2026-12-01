@@ -22,8 +22,8 @@ name: Daily S-sec Patrol
 
 on:
   schedule:
-    # Daily 07:00 UTC (16:00 KST)
-    - cron: "0 7 * * *"
+    # Daily off-peak 07:17 UTC (16:17 KST) to avoid top-of-hour GitHub Actions cron lag
+    - cron: "17 7 * * *"
   issues:
     types: [labeled]
   workflow_dispatch:
@@ -63,7 +63,11 @@ concurrency:
 jobs:
   patrol:
     name: Layer 1 — Multi-line patrol & trust-gated queue
-    if: github.event_name != 'issues' || github.event.label.name == 'agy-approved'
+    if: >-
+      github.event_name != 'issues' ||
+      github.event.label.name == 'agy-approved' ||
+      github.event.label.name == 'port-conflict' ||
+      github.event.label.name == 'security-tracking'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

@@ -190,7 +190,7 @@ To detect and remediate CVEs, port conflicts, persistent post-merge CI regressio
 owner-approved bugs without keeping an interactive local IDE open, `main` hosts a two-layer
 autonomous patrol pipeline (`.github/workflows/daily-sec-patrol.yml`):
 
-1. **Layer 1 — Deterministic Patrol (`scripts/daily-sec-patrol.py`, daily `07:00 UTC` / `16:00 KST`, `issues: [labeled]`, `workflow_dispatch`):**
+1. **Layer 1 — Deterministic Patrol (`scripts/daily-sec-patrol.py`, daily off-peak `07:17 UTC` / `16:17 KST`, `issues: [labeled]` for `agy-approved` / `port-conflict` / `security-tracking`, `workflow_dispatch`):**
    - Scans `Cargo.lock` across every active `cve_scan: true` line against `api.osv.dev` and
      creates/updates/closes the central `security-tracking` tracker.
    - Checks the latest post-merge `ci` workflow run on every active branch (`main`, `v1.0`,
