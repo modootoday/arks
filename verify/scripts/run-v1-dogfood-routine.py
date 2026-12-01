@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v1.0 Dogfooding Maintenance Routine Harness (R1-R9 / D1-D4; Core + Pack A).
+"""v1.0 Dogfooding Maintenance Routine Harness (R1-R13 / D1-D4; Core + Packs A-C).
 
 Executes real-world v1.0 repository maintenance workflows directly through `arks`
 (`git`, `gh`, and `arks` personalities plus `arks lease`, `arks shim`, `arks doctor`)
@@ -30,6 +30,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from typing import Any
 
@@ -3363,6 +3364,992 @@ class DogfoodRunner:
 
         return {"passed": sum(checks), "total": len(checks)}
 
+    # --- R12: SSH Signing, In-Process SSH Transport & arks daemon git:// (Pack C, D2/D3) ---
+    def suite_r12(self) -> dict[str, Any]:
+        checks: list[bool] = []
+        env = {
+            "GIT_AUTHOR_NAME": "Dogfood Signer",
+            "GIT_AUTHOR_EMAIL": "r12@example.invalid",
+            "GIT_COMMITTER_NAME": "Dogfood Signer",
+            "GIT_COMMITTER_EMAIL": "r12@example.invalid",
+        }
+
+        # --- Part 1: SSH Commit & Tag Signing (gpg.format=ssh) + Stock Git Oracle ---
+        key_dir = self.tmp_root / "r12-keys"
+        key_dir.mkdir(parents=True, exist_ok=True)
+        priv_key = key_dir / "id_ed25519"
+        pub_key = key_dir / "id_ed25519.pub"
+        rc_kg, _, err_kg, _, _ = self._exec_measured(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "r12@example.invalid", "-f", str(priv_key)],
+            cwd=key_dir,
+        )
+        if rc_kg != 0 or not pub_key.is_file():
+            self.record_friction(
+                suite="R12",
+                level="D2",
+                severity="P1",
+                title="R12 ephemeral ssh-keygen setup failed",
+                argv=["ssh-keygen"],
+                detail=err_kg[:250],
+            )
+            return {"passed": 0, "total": 1}
+        os.chmod(priv_key, 0o600)
+        pub_line = pub_key.read_text(encoding="utf-8").strip()
+        allowed_signers = key_dir / "allowed_signers"
+        allowed_signers.write_text(
+            f'r12@example.invalid namespaces="git" {pub_line}\n', encoding="utf-8"
+        )
+
+        sign_repo = self.tmp_root / "r12-sign"
+        sign_repo.mkdir(parents=True, exist_ok=True)
+        self.run_arks(suite="R12", level="D2", personality="git", argv=["init", "-b", "main"], cwd=sign_repo, label="R12 init sign repo")
+        for k, v in [
+            ("user.name", "Dogfood Signer"),
+            ("user.email", "r12@example.invalid"),
+            ("gpg.format", "ssh"),
+            ("user.signingKey", str(priv_key)),
+            ("gpg.ssh.allowedSignersFile", str(allowed_signers)),
+        ]:
+            self.run_arks(suite="R12", level="D2", personality="git", argv=["config", k, v], cwd=sign_repo, label=f"R12 config {k}")
+
+        (sign_repo / "signed.txt").write_text("signed payload v1\n", encoding="utf-8")
+        self.run_arks(suite="R12", level="D2", personality="git", argv=["add", "signed.txt"], cwd=sign_repo, label="R12 add signed.txt")
+        r_cm_s = self.run_arks(
+            suite="R12",
+            level="D2",
+            personality="git",
+            argv=["commit", "-S", "-m", "feat(r12): ssh signed commit"],
+            cwd=sign_repo,
+            env=env,
+            label="R12 commit -S (ssh)",
+        )
+        r_cat = self.run_arks(
+            suite="R12",
+            level="D1",
+            personality="git",
+            argv=["cat-file", "-p", "HEAD"],
+            cwd=sign_repo,
+            label="R12 cat-file -p HEAD check gpgsig",
+        )
+        cm_s_ok = r_cm_s["ok"] and r_cat["ok"] and "-----BEGIN SSH SIGNATURE-----" in r_cat["stdout"]
+        if r_cm_s["ok"] and not cm_s_ok:
+            self.record_friction(
+                suite="R12",
+                level="D2",
+                severity="P1",
+                title="R12 commit -S missing SSH signature armor in commit object",
+                argv=["commit", "-S", "-m", "..."],
+                detail=r_cat["stdout"][:250],
+            )
+        checks.append(cm_s_ok)
+
+        r_vc = self.run_arks(
+            suite="R12",
+            level="D2",
+            personality="git",
+            argv=["verify-commit", "HEAD"],
+            cwd=sign_repo,
+            label="R12 arks verify-commit HEAD",
+        )
+        checks.append(r_vc["ok"])
+
+        rc_g_vc, _, err_g_vc, _, _ = self._exec_measured(["git", "verify-commit", "HEAD"], cwd=sign_repo)
+        g_vc_ok = rc_g_vc == 0
+        if not g_vc_ok:
+            self.record_friction(
+                suite="R12",
+                level="D2",
+                severity="P1",
+                title="R12 stock git verify-commit failed on arks SSH-signed commit",
+                argv=["verify-commit", "HEAD"],
+                detail=f"git_rc={rc_g_vc} err={err_g_vc[:250]}",
+            )
+        checks.append(g_vc_ok)
+
+        r_log_sig = self.run_arks(
+            suite="R12",
+            level="D1",
+            personality="git",
+            argv=["log", "--show-signature", "-1"],
+            cwd=sign_repo,
+            label="R12 log --show-signature -1",
+        )
+        log_sig_combined = (r_log_sig["stdout"] + "\n" + r_log_sig["stderr"]).lower()
+        log_sig_ok = r_log_sig["ok"] and ("good" in log_sig_combined or "signature" in log_sig_combined)
+        if r_log_sig["ok"] and not log_sig_ok:
+            self.record_friction(
+                suite="R12",
+                level="D1",
+                severity="P1",
+                title="R12 log --show-signature omitted signature verification status",
+                argv=["log", "--show-signature", "-1"],
+                detail=log_sig_combined[:250],
+            )
+        checks.append(log_sig_ok)
+
+        r_tag_s = self.run_arks(
+            suite="R12",
+            level="D2",
+            personality="git",
+            argv=["tag", "-s", "v1.0.0", "-m", "R12 signed tag"],
+            cwd=sign_repo,
+            env=env,
+            label="R12 tag -s v1.0.0",
+        )
+        r_vt = self.run_arks(
+            suite="R12",
+            level="D2",
+            personality="git",
+            argv=["verify-tag", "v1.0.0"],
+            cwd=sign_repo,
+            label="R12 arks verify-tag v1.0.0",
+        )
+        checks.append(r_tag_s["ok"] and r_vt["ok"])
+
+        rc_g_vt, _, err_g_vt, _, _ = self._exec_measured(["git", "verify-tag", "v1.0.0"], cwd=sign_repo)
+        # Reverse interop: stock git creates an SSH-signed commit and arks verifies it.
+        (sign_repo / "signed_by_git.txt").write_text("signed by stock git\n", encoding="utf-8")
+        self._exec_measured(["git", "add", "signed_by_git.txt"], cwd=sign_repo)
+        rc_g_cm_s, _, err_g_cm_s, _, _ = self._exec_measured(
+            ["git", "commit", "-S", "-m", "feat(r12): stock git ssh signed commit"],
+            cwd=sign_repo,
+            env=env,
+        )
+        r_vc_rev = self.run_arks(
+            suite="R12",
+            level="D2",
+            personality="git",
+            argv=["verify-commit", "HEAD"],
+            cwd=sign_repo,
+            label="R12 arks verify-commit on stock git SSH signature",
+        )
+        rev_sig_ok = rc_g_vt == 0 and rc_g_cm_s == 0 and r_vc_rev["ok"]
+        if not rev_sig_ok and r_vc_rev["ok"]:
+            self.record_friction(
+                suite="R12",
+                level="D2",
+                severity="P1",
+                title="R12 stock git verify-tag or reverse SSH sign interop failed",
+                argv=["verify-tag", "v1.0.0"],
+                detail=f"git_vt_rc={rc_g_vt} err={err_g_vt[:140]} git_cm_rc={rc_g_cm_s} err2={err_g_cm_s[:140]}",
+            )
+        checks.append(rev_sig_ok)
+        checks.append(self.run_fsck_oracle("R12", sign_repo, "R12 SSH signed commits and tags"))
+
+        # --- Part 2: In-Process arks serve SSH Transport (--ssh-listen, --authorized-keys) ---
+        ssh_bare = self.tmp_root / "r12-ssh.git"
+        self.run_arks(
+            suite="R12",
+            level="D3",
+            personality="git",
+            argv=["clone", "--bare", str(sign_repo), str(ssh_bare)],
+            cwd=self.tmp_root,
+            label="R12 bare mirror for SSH serve",
+        )
+        auth_keys = key_dir / "authorized_keys"
+        auth_keys.write_text(f"{pub_line}\n", encoding="utf-8")
+        host_key = key_dir / "ssh_host_ed25519_key"
+        self._exec_measured(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(host_key)],
+            cwd=key_dir,
+        )
+        os.chmod(host_key, 0o600)
+        srv_home = self.tmp_root / "r12-ssh-home"
+        srv_home.mkdir(parents=True, exist_ok=True)
+        srv_cfg = self.tmp_root / "r12-serve.conf"
+        ssh_port = free_port()
+        ssh_listen = f"127.0.0.1:{ssh_port}"
+        ssh_err = self.tmp_root / "r12-ssh-serve.err"
+        ssh_env = dict(os.environ)
+        ssh_env["HOME"] = str(srv_home)
+        ssh_env["ARKS_SERVE_CONFIG"] = str(srv_cfg)
+        ssh_proc = subprocess.Popen(
+            [
+                str(self.arks_bin),
+                "serve",
+                "--no-http",
+                "--no-forge",
+                "--ssh-listen",
+                ssh_listen,
+                "--ssh-host-key",
+                str(host_key),
+                "--authorized-keys",
+                str(auth_keys),
+                str(ssh_bare),
+            ],
+            cwd=str(self.tmp_root),
+            env=ssh_env,
+            stdout=subprocess.DEVNULL,
+            stderr=open(ssh_err, "w", encoding="utf-8"),
+            text=True,
+        )
+        self._bg_procs.append(ssh_proc)
+        if not wait_port(ssh_port, timeout_s=10.0):
+            self.record_friction(
+                suite="R12",
+                level="D3",
+                severity="P1",
+                title="R12 arks serve --ssh-listen failed to open port",
+                argv=["serve", "--no-http", "--no-forge", "--ssh-listen", ssh_listen],
+                detail=ssh_err.read_text(encoding="utf-8", errors="ignore")[:300],
+                personality="arks",
+            )
+            return {"passed": sum(checks), "total": len(checks) + 5}
+
+        r_smoke1 = self.run_arks(
+            suite="R12",
+            level="D3",
+            personality="arks",
+            argv=["serve", "ssh-smoke", "--listen", ssh_listen],
+            cwd=self.tmp_root,
+            env={"HOME": str(srv_home), "ARKS_SERVE_CONFIG": str(srv_cfg)},
+            label="R12 serve ssh-smoke --listen",
+        )
+        smoke1_ok = (
+            r_smoke1["ok"]
+            and "ssh_banner=ok" in r_smoke1["stdout"]
+            and "SSH-2.0-arks" in r_smoke1["stdout"]
+        )
+        if r_smoke1["ok"] and not smoke1_ok:
+            self.record_friction(
+                suite="R12",
+                level="D3",
+                severity="P1",
+                title="R12 serve ssh-smoke --listen missing SSH-2.0-arks banner",
+                argv=["serve", "ssh-smoke", "--listen", ssh_listen],
+                detail=r_smoke1["stdout"][:250],
+                personality="arks",
+            )
+        checks.append(smoke1_ok)
+
+        r_smoke2 = self.run_arks(
+            suite="R12",
+            level="D3",
+            personality="arks",
+            argv=["serve", "ssh-smoke", "--git-pack"],
+            cwd=srv_home,
+            env={"HOME": str(srv_home)},
+            label="R12 serve ssh-smoke --git-pack",
+        )
+        smoke2_ok = (
+            r_smoke2["ok"]
+            and "server_kexinit=ok" in r_smoke2["stdout"]
+            and "git_over_ssh_smoke=ok" in r_smoke2["stdout"]
+        )
+        if r_smoke2["ok"] and not smoke2_ok:
+            self.record_friction(
+                suite="R12",
+                level="D3",
+                severity="P1",
+                title="R12 serve ssh-smoke --git-pack missing kexinit/smoke markers",
+                argv=["serve", "ssh-smoke", "--git-pack"],
+                detail=r_smoke2["stdout"][:250],
+                personality="arks",
+            )
+        checks.append(smoke2_ok)
+
+        ssh_cmd = (
+            f"ssh -i {priv_key} -o StrictHostKeyChecking=no "
+            f"-o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o BatchMode=yes"
+        )
+        ssh_cli_env = {**env, "GIT_SSH_COMMAND": ssh_cmd}
+        ssh_clone = self.tmp_root / "r12-ssh-clone"
+        ssh_url = f"ssh://git@127.0.0.1:{ssh_port}/r12-ssh.git"
+        r_ssh_cl = self.run_arks(
+            suite="R12",
+            level="D3",
+            personality="git",
+            argv=["clone", ssh_url, str(ssh_clone)],
+            cwd=self.tmp_root,
+            env=ssh_cli_env,
+            label="R12 clone over in-process arks SSH",
+        )
+        ssh_cl_ok = r_ssh_cl["ok"] and (ssh_clone / "signed.txt").is_file()
+        if r_ssh_cl["ok"] and not ssh_cl_ok:
+            self.record_friction(
+                suite="R12",
+                level="D3",
+                severity="P1",
+                title="R12 SSH clone missing signed.txt in worktree",
+                argv=["clone", "<ssh_url>", "<tmp>/r12-ssh-clone"],
+                detail=f"exists={(ssh_clone / 'signed.txt').is_file()}",
+            )
+        checks.append(ssh_cl_ok)
+
+        ssh_push_ok = False
+        if ssh_cl_ok:
+            (ssh_clone / "via_ssh.txt").write_text("pushed over arks in-process ssh\n", encoding="utf-8")
+            self.run_arks(suite="R12", level="D2", personality="git", argv=["add", "via_ssh.txt"], cwd=ssh_clone, label="R12 add via_ssh.txt")
+            self.run_arks(
+                suite="R12",
+                level="D2",
+                personality="git",
+                argv=["commit", "-m", "feat(r12): push over ssh"],
+                cwd=ssh_clone,
+                env=env,
+                label="R12 commit via_ssh.txt",
+            )
+            r_ssh_push = self.run_arks(
+                suite="R12",
+                level="D3",
+                personality="git",
+                argv=["push", "origin", "main"],
+                cwd=ssh_clone,
+                env=ssh_cli_env,
+                label="R12 push over in-process arks SSH",
+            )
+            r_c_head = self.run_arks(suite="R12", level="D1", personality="git", argv=["rev-parse", "HEAD"], cwd=ssh_clone, label="R12 ssh clone HEAD")
+            r_s_head = self.run_arks(suite="R12", level="D1", personality="git", argv=["rev-parse", "refs/heads/main"], cwd=ssh_bare, label="R12 ssh bare HEAD")
+            ssh_push_ok = (
+                r_ssh_push["ok"]
+                and r_c_head["ok"]
+                and r_s_head["ok"]
+                and r_c_head["stdout"].strip() == r_s_head["stdout"].strip()
+            )
+            if r_ssh_push["ok"] and not ssh_push_ok:
+                self.record_friction(
+                    suite="R12",
+                    level="D3",
+                    severity="P1",
+                    title="R12 SSH push server ref mismatch",
+                    argv=["push", "origin", "main"],
+                    detail=f"client={r_c_head['stdout'].strip()} server={r_s_head['stdout'].strip()}",
+                )
+        checks.append(ssh_push_ok)
+        checks.append(
+            self.run_fsck_oracle("R12", ssh_bare, "R12 bare repo after SSH push")
+            and (not ssh_cl_ok or self.run_fsck_oracle("R12", ssh_clone, "R12 SSH clone worktree"))
+        )
+
+        # --- Part 3: arks daemon Read-Only git:// Transport ---
+        daemon_root = self.tmp_root / "r12-daemon-root"
+        daemon_root.mkdir(parents=True, exist_ok=True)
+        daemon_bare = daemon_root / "pub.git"
+        self.run_arks(
+            suite="R12",
+            level="D3",
+            personality="git",
+            argv=["clone", "--bare", str(sign_repo), str(daemon_bare)],
+            cwd=self.tmp_root,
+            label="R12 bare repo for arks daemon",
+        )
+        d_port = free_port()
+        d_err = self.tmp_root / "r12-daemon.err"
+        d_proc = subprocess.Popen(
+            [
+                str(self.arks_bin),
+                "daemon",
+                "--listen=127.0.0.1",
+                f"--port={d_port}",
+                "--export-all",
+                f"--base-path={daemon_root}",
+            ],
+            cwd=str(self.tmp_root),
+            stdout=subprocess.DEVNULL,
+            stderr=open(d_err, "w", encoding="utf-8"),
+            text=True,
+        )
+        self._bg_procs.append(d_proc)
+        if not wait_port(d_port, timeout_s=10.0):
+            self.record_friction(
+                suite="R12",
+                level="D3",
+                severity="P1",
+                title="R12 arks daemon failed to open git:// port",
+                argv=["daemon", "--listen=127.0.0.1", f"--port={d_port}"],
+                detail=d_err.read_text(encoding="utf-8", errors="ignore")[:300],
+                personality="arks",
+            )
+            return {"passed": sum(checks), "total": len(checks) + 4}
+
+        git_url = f"git://127.0.0.1:{d_port}/pub.git"
+        r_lsr = self.run_arks(
+            suite="R12",
+            level="D3",
+            personality="git",
+            argv=["ls-remote", git_url],
+            cwd=self.tmp_root,
+            label="R12 ls-remote over arks daemon git://",
+        )
+        lsr_ok = r_lsr["ok"] and "refs/heads/main" in r_lsr["stdout"]
+        if r_lsr["ok"] and not lsr_ok:
+            self.record_friction(
+                suite="R12",
+                level="D3",
+                severity="P1",
+                title="R12 ls-remote git:// missing refs/heads/main",
+                argv=["ls-remote", "<git_url>"],
+                detail=r_lsr["stdout"][:250],
+            )
+        checks.append(lsr_ok)
+
+        d_clone = self.tmp_root / "r12-daemon-clone"
+        r_d_cl = self.run_arks(
+            suite="R12",
+            level="D3",
+            personality="git",
+            argv=["clone", git_url, str(d_clone)],
+            cwd=self.tmp_root,
+            label="R12 clone over arks daemon git://",
+        )
+        d_cl_ok = r_d_cl["ok"] and (d_clone / "signed.txt").is_file()
+        checks.append(d_cl_ok)
+
+        # Read-only git:// daemon must fail closed on push (receive-pack disabled by default).
+        d_ro_ok = False
+        if d_cl_ok:
+            (d_clone / "nope.txt").write_text("should be rejected\n", encoding="utf-8")
+            self.run_arks(suite="R12", level="D2", personality="git", argv=["add", "nope.txt"], cwd=d_clone, label="R12 add nope.txt")
+            self.run_arks(
+                suite="R12",
+                level="D2",
+                personality="git",
+                argv=["commit", "-m", "feat(r12): forbidden git:// push"],
+                cwd=d_clone,
+                env=env,
+                label="R12 commit forbidden git:// push",
+            )
+            r_d_push = self.run_arks(
+                suite="R12",
+                level="D3",
+                personality="git",
+                argv=["push", "origin", "main"],
+                cwd=d_clone,
+                expect_rc=None,
+                label="R12 push over read-only git:// must fail closed",
+            )
+            d_ro_ok = r_d_push["rc"] != 0
+            if not d_ro_ok:
+                self.record_friction(
+                    suite="R12",
+                    level="D3",
+                    severity="P0",
+                    title="R12 read-only arks daemon accepted unauthenticated receive-pack push",
+                    argv=["push", "origin", "main"],
+                    detail=f"rc={r_d_push['rc']} out={r_d_push['stdout'][:150]} err={r_d_push['stderr'][:150]}",
+                )
+        checks.append(d_ro_ok)
+        checks.append(self.run_fsck_oracle("R12", d_clone, "R12 daemon git:// clone") if d_cl_ok else False)
+
+        return {"passed": sum(checks), "total": len(checks)}
+
+    # --- R13: Self-Hosted arks serve Full Forge Lifecycle & arks hub (gh) E2E (Pack C, D3/D4) ---
+    def suite_r13(self) -> dict[str, Any]:
+        checks: list[bool] = []
+        env = {
+            "GIT_AUTHOR_NAME": "Dogfood Forge",
+            "GIT_AUTHOR_EMAIL": "r13@example.invalid",
+            "GIT_COMMITTER_NAME": "Dogfood Forge",
+            "GIT_COMMITTER_EMAIL": "r13@example.invalid",
+        }
+
+        forge_data = self.tmp_root / "r13-forge-data"
+        bare = forge_data / "git" / "local" / "demo.git"
+        bare.parent.mkdir(parents=True, exist_ok=True)
+        self.run_arks(
+            suite="R13",
+            level="D3",
+            personality="git",
+            argv=["init", "-q", "--bare", "-b", "main", str(bare)],
+            cwd=self.tmp_root,
+            label="R13 init bare forge repo",
+        )
+
+        http_port = free_port()
+        api_port = free_port()
+        http_listen = f"127.0.0.1:{http_port}"
+        api_listen = f"127.0.0.1:{api_port}"
+        srv_home = self.tmp_root / "r13-srv-home"
+        srv_home.mkdir(parents=True, exist_ok=True)
+        srv_err = self.tmp_root / "r13-serve.err"
+        srv_env = dict(os.environ)
+        srv_env["HOME"] = str(srv_home)
+        srv_env["ARKS_SERVE_CONFIG"] = str(self.tmp_root / "r13-serve.conf")
+        srv_proc = subprocess.Popen(
+            [
+                str(self.arks_bin),
+                "serve",
+                "--no-ssh",
+                "--listen",
+                http_listen,
+                f"--forge-listen={api_listen}",
+                f"--forge-data={forge_data}",
+                str(bare),
+            ],
+            cwd=str(self.tmp_root),
+            env=srv_env,
+            stdout=subprocess.DEVNULL,
+            stderr=open(srv_err, "w", encoding="utf-8"),
+            text=True,
+        )
+        self._bg_procs.append(srv_proc)
+        if not (wait_port(http_port, timeout_s=10.0) and wait_port(api_port, timeout_s=10.0)):
+            self.record_friction(
+                suite="R13",
+                level="D3",
+                severity="P1",
+                title="R13 arks serve HTTP + forge listener failed to start",
+                argv=["serve", "--no-ssh", "--listen", http_listen, f"--forge-listen={api_listen}"],
+                detail=srv_err.read_text(encoding="utf-8", errors="ignore")[:300],
+                personality="arks",
+            )
+            return {"passed": 0, "total": 1}
+
+        def http_req(
+            port: int,
+            method: str,
+            path: str,
+            body: bytes = b"",
+            headers: dict[str, str] | None = None,
+        ) -> tuple[int, dict[str, str], str]:
+            hdrs = {"Host": f"127.0.0.1:{port}", "Connection": "close"}
+            if headers:
+                hdrs.update(headers)
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=body if method in ("POST", "PUT", "PATCH", "DELETE") else None,
+                headers=hdrs,
+                method=method,
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return (
+                        resp.status,
+                        {k.lower(): v for k, v in resp.headers.items()},
+                        resp.read().decode("utf-8", errors="replace"),
+                    )
+            except urllib.error.HTTPError as exc:
+                return (
+                    exc.code,
+                    {k.lower(): v for k, v in exc.headers.items()},
+                    exc.read().decode("utf-8", errors="replace"),
+                )
+            except Exception as exc:
+                return (0, {}, str(exc))
+
+        # --- Part 1: Seed via Smart HTTP + SSR Web UI, CSP, XSS Escaping, Health, OpenAPI, CSRF ---
+        work = self.tmp_root / "r13-work"
+        work.mkdir(parents=True, exist_ok=True)
+        http_git_url = f"http://{http_listen}/local/demo.git"
+        self.run_arks(suite="R13", level="D2", personality="git", argv=["init", "-b", "main"], cwd=work, label="R13 init client worktree")
+        self.run_arks(suite="R13", level="D2", personality="git", argv=["remote", "add", "origin", http_git_url], cwd=work, label="R13 add origin")
+        (work / "README.md").write_text("# R13 Self-Hosted Demo\n", encoding="utf-8")
+        (work / "xss.txt").write_text("<script>alert('r13-xss')</script>\n", encoding="utf-8")
+        self.run_arks(suite="R13", level="D2", personality="git", argv=["add", "README.md", "xss.txt"], cwd=work, label="R13 add initial files")
+        self.run_arks(
+            suite="R13",
+            level="D2",
+            personality="git",
+            argv=["commit", "-m", "feat(r13): seed <b>demo</b> repo"],
+            cwd=work,
+            env=env,
+            label="R13 seed commit",
+        )
+        r_seed_push = self.run_arks(
+            suite="R13",
+            level="D3",
+            personality="git",
+            argv=["push", "origin", "main"],
+            cwd=work,
+            label="R13 push seed commit to arks serve",
+        )
+        checks.append(r_seed_push["ok"])
+
+        st_root, hdr_root, body_root = http_req(http_port, "GET", "/")
+        ui_ok = (
+            st_root == 200
+            and "content-security-policy" in hdr_root
+            and 'hx-boost="true"' in body_root
+            and "<b>demo</b>" not in body_root
+        )
+        if not ui_ok:
+            self.record_friction(
+                suite="R13",
+                level="D3",
+                severity="P1",
+                title="R13 SSR Web UI root failed CSP/hx-boost/XSS-escape check",
+                argv=["GET", "/"],
+                detail=f"status={st_root} has_csp={'content-security-policy' in hdr_root} body={body_root[:200]}",
+                personality="arks",
+            )
+        checks.append(ui_ok)
+
+        pages_status = {p: http_req(http_port, "GET", p)[0] for p in ("/issues", "/pulls", "/releases", "/livez", "/readyz", "/healthz")}
+        pages_ok = all(code == 200 for code in pages_status.values())
+        if not pages_ok:
+            self.record_friction(
+                suite="R13",
+                level="D3",
+                severity="P1",
+                title="R13 Web UI or health endpoint returned non-200",
+                argv=["GET", "/issues|/pulls|/releases|/livez|/readyz|/healthz"],
+                detail=str(pages_status),
+                personality="arks",
+            )
+        checks.append(pages_ok)
+
+        st_oas, _, body_oas = http_req(http_port, "GET", "/api/v1/openapi.json")
+        oas_ok = False
+        oas_paths: set[str] = set()
+        if st_oas == 200:
+            try:
+                doc = json.loads(body_oas)
+                oas_paths = set(doc.get("paths", {}).keys())
+                kinetic_leak = any(
+                    any(tok in p.lower() for tok in ("kinetic", "revset", "sandbox", "swarm"))
+                    for p in oas_paths
+                )
+                oas_ok = doc.get("openapi") == "3.1.0" and "/api/v1/openapi.json" in oas_paths and not kinetic_leak
+            except Exception:
+                oas_ok = False
+        if not oas_ok:
+            self.record_friction(
+                suite="R13",
+                level="D3",
+                severity="P1",
+                title="R13 GET /api/v1/openapi.json invalid or leaked Kinetic route",
+                argv=["GET", "/api/v1/openapi.json"],
+                detail=f"status={st_oas} len={len(body_oas)}",
+                personality="arks",
+            )
+        checks.append(oas_ok)
+
+        r_cli_oas = self.run_arks(
+            suite="R13",
+            level="D3",
+            personality="arks",
+            argv=["serve", "openapi"],
+            cwd=self.tmp_root,
+            label="R13 arks serve openapi CLI matches live HTTP",
+        )
+        cli_oas_ok = False
+        if r_cli_oas["ok"] and oas_ok:
+            try:
+                cli_doc = json.loads(r_cli_oas["stdout"])
+                cli_oas_ok = cli_doc.get("openapi") == "3.1.0" and set(cli_doc.get("paths", {}).keys()) == oas_paths
+            except Exception:
+                cli_oas_ok = False
+        if r_cli_oas["ok"] and not cli_oas_ok:
+            self.record_friction(
+                suite="R13",
+                level="D3",
+                severity="P1",
+                title="R13 arks serve openapi CLI drifted from live /api/v1/openapi.json",
+                argv=["serve", "openapi"],
+                detail=f"http_paths={len(oas_paths)}",
+                personality="arks",
+            )
+        checks.append(cli_oas_ok)
+
+        # Cross-site POST mutation must be rejected fail-closed (CSRF / Sec-Fetch-Site defense).
+        st_csrf, _, body_csrf = http_req(
+            http_port,
+            "POST",
+            "/issues",
+            body=b"title=evil&body=csrf",
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": "https://evil.example.invalid",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        )
+        csrf_ok = st_csrf in (401, 403)
+        if not csrf_ok:
+            self.record_friction(
+                suite="R13",
+                level="D3",
+                severity="P0",
+                title="R13 cross-site POST /issues was not rejected by CSRF guard",
+                argv=["POST", "/issues"],
+                detail=f"status={st_csrf} body={body_csrf[:200]}",
+                personality="arks",
+            )
+        checks.append(csrf_ok)
+
+        # --- Part 2: Branch Rulesets & Webhook SSRF Guard ---
+        # Register `local/demo` on the forge API before applying repository rulesets.
+        r13_home = self.tmp_root / "r13-hub-home"
+        r13_home.mkdir(parents=True, exist_ok=True)
+        hub_env = {
+            "HOME": str(r13_home),
+            "ARKS_HUB_API": f"http://{api_listen}",
+            "ARKS_HUB_CLIENT_STATE": str(r13_home / "hub-state.json"),
+        }
+        self.run_arks(suite="R13", level="D3", personality="gh", argv=["auth", "login"], cwd=work, env=hub_env, label="R13 gh auth login")
+        self.run_arks(
+            suite="R13",
+            level="D3",
+            personality="gh",
+            argv=["repo", "create", "demo", "--public", "--description", "r13 demo repo"],
+            cwd=work,
+            env=hub_env,
+            expect_rc=None,
+            label="R13 gh repo create demo",
+        )
+        r13_token_file = r13_home / ".config" / "arks" / "hub-token"
+        r13_token = r13_token_file.read_text(encoding="utf-8").strip() if r13_token_file.is_file() else "local-dev-token"
+
+        ruleset_payload = json.dumps(
+            {
+                "name": "protect main",
+                "target": "branch",
+                "enforcement": "active",
+                "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+                "rules": [{"type": "deletion"}, {"type": "non_fast_forward"}],
+            }
+        ).encode("utf-8")
+        st_rs, _, body_rs = http_req(
+            api_port,
+            "POST",
+            "/repos/local/demo/rulesets",
+            body=ruleset_payload,
+            headers={
+                "Authorization": f"token {r13_token}",
+                "Content-Type": "application/json",
+            },
+        )
+        rs_ok = st_rs == 201
+        if not rs_ok:
+            self.record_friction(
+                suite="R13",
+                level="D3",
+                severity="P1",
+                title="R13 POST /repos/local/demo/rulesets failed",
+                argv=["POST", "/repos/local/demo/rulesets"],
+                detail=f"status={st_rs} body={body_rs[:200]}",
+                personality="arks",
+            )
+        checks.append(rs_ok)
+
+        r_del_ref = self.run_arks(
+            suite="R13",
+            level="D3",
+            personality="git",
+            argv=["push", "origin", ":refs/heads/main"],
+            cwd=work,
+            expect_rc=None,
+            label="R13 protected branch deletion refused by ruleset",
+        )
+        del_ref_ok = r_del_ref["rc"] != 0 and "remote rejected" in r_del_ref["stderr"]
+        if not del_ref_ok:
+            self.record_friction(
+                suite="R13",
+                level="D3",
+                severity="P0",
+                title="R13 protected main branch deletion was not rejected by ruleset",
+                argv=["push", "origin", ":refs/heads/main"],
+                detail=f"rc={r_del_ref['rc']} err={r_del_ref['stderr'][:250]}",
+            )
+        checks.append(del_ref_ok)
+
+        # Create a divergent commit and verify --force push is rejected, then fast-forward succeeds.
+        (work / "ff.txt").write_text("ff commit\n", encoding="utf-8")
+        self.run_arks(suite="R13", level="D2", personality="git", argv=["add", "ff.txt"], cwd=work, label="R13 add ff.txt")
+        self.run_arks(suite="R13", level="D2", personality="git", argv=["commit", "-m", "feat(r13): ff commit"], cwd=work, env=env, label="R13 ff commit")
+        r_ff_push = self.run_arks(suite="R13", level="D3", personality="git", argv=["push", "origin", "main"], cwd=work, label="R13 fast-forward push allowed")
+        self.run_arks(suite="R13", level="D2", personality="git", argv=["commit", "--amend", "-m", "feat(r13): rewritten history"], cwd=work, env=env, label="R13 amend for force push test")
+        r_fp = self.run_arks(
+            suite="R13",
+            level="D3",
+            personality="git",
+            argv=["push", "--force", "origin", "main"],
+            cwd=work,
+            expect_rc=None,
+            label="R13 force push refused by ruleset",
+        )
+        # Reset local worktree back to origin/main so downstream PR flow has clean lineage.
+        self.run_arks(suite="R13", level="D2", personality="git", argv=["fetch", "origin"], cwd=work, label="R13 fetch origin")
+        self.run_arks(suite="R13", level="D2", personality="git", argv=["reset", "--hard", "origin/main"], cwd=work, label="R13 reset to origin/main")
+        fp_ok = r_ff_push["ok"] and r_fp["rc"] != 0 and "remote rejected" in r_fp["stderr"]
+        if not fp_ok:
+            self.record_friction(
+                suite="R13",
+                level="D3",
+                severity="P0",
+                title="R13 ruleset non_fast_forward force push or fast-forward check failed",
+                argv=["push", "--force", "origin", "main"],
+                detail=f"ff_ok={r_ff_push['ok']} fp_rc={r_fp['rc']} err={r_fp['stderr'][:250]}",
+            )
+        checks.append(fp_ok)
+
+        # Webhook SSRF guard: create hook pointing to cloud metadata IP, trigger delivery via push, verify 403 block.
+        hook_payload = json.dumps(
+            {
+                "url": "http://169.254.169.254/latest/meta-data/",
+                "secret": "r13-secret",
+                "events": ["push"],
+            }
+        ).encode("utf-8")
+        st_hk, _, body_hk = http_req(
+            http_port,
+            "POST",
+            "/repos/local/demo/hooks",
+            body=hook_payload,
+            headers={"Content-Type": "application/json"},
+        )
+        ssrf_ok = False
+        if st_hk in (400, 403, 422):
+            ssrf_ok = True
+        elif st_hk in (200, 201):
+            # Trigger push delivery and verify delivery log records 403 SSRF block.
+            (work / "hook_trigger.txt").write_text("trigger webhook\n", encoding="utf-8")
+            self.run_arks(suite="R13", level="D2", personality="git", argv=["add", "hook_trigger.txt"], cwd=work, label="R13 add hook_trigger.txt")
+            self.run_arks(suite="R13", level="D2", personality="git", argv=["commit", "-m", "chore(r13): trigger webhook ssrf check"], cwd=work, env=env, label="R13 commit hook trigger")
+            self.run_arks(suite="R13", level="D3", personality="git", argv=["push", "origin", "main"], cwd=work, label="R13 push hook trigger")
+            st_wh_page, _, body_wh_page = http_req(http_port, "GET", "/settings/webhooks")
+            ssrf_ok = st_wh_page == 200 and "403" in body_wh_page
+        if not ssrf_ok:
+            self.record_friction(
+                suite="R13",
+                level="D3",
+                severity="P0",
+                title="R13 webhook SSRF guard did not block metadata IP (169.254.169.254)",
+                argv=["POST", "/repos/local/demo/hooks"],
+                detail=f"hook_status={st_hk} body={body_hk[:200]}",
+                personality="arks",
+            )
+        checks.append(ssrf_ok)
+
+        # --- Part 3: arks hub (gh personality) Full Issue, PR & Release Lifecycle against arks serve ---
+
+        r_ic = self.run_arks(
+            suite="R13",
+            level="D3",
+            personality="gh",
+            argv=["issue", "create", "-R", "local/demo", "--title", "Pack C issue", "--body", "repro details"],
+            cwd=work,
+            env=hub_env,
+            label="R13 gh issue create",
+        )
+        r_il = self.run_arks(
+            suite="R13",
+            level="D3",
+            personality="gh",
+            argv=["issue", "list", "-R", "local/demo", "--json", "number,title"],
+            cwd=work,
+            env=hub_env,
+            label="R13 gh issue list",
+        )
+        issue_create_ok = r_ic["ok"] and r_il["ok"] and "Pack C issue" in r_il["stdout"]
+        if r_ic["ok"] and r_il["ok"] and not issue_create_ok:
+            self.record_friction(
+                suite="R13",
+                level="D3",
+                severity="P1",
+                title="R13 gh issue list missing newly created issue",
+                argv=["issue", "list", "-R", "local/demo"],
+                detail=r_il["stdout"][:250],
+                personality="gh",
+            )
+        checks.append(issue_create_ok)
+
+        r_icom = self.run_arks(
+            suite="R13",
+            level="D3",
+            personality="gh",
+            argv=["issue", "comment", "1", "-R", "local/demo", "--body", "triaged in R13"],
+            cwd=work,
+            env=hub_env,
+            label="R13 gh issue comment 1",
+        )
+        r_iclose = self.run_arks(
+            suite="R13",
+            level="D3",
+            personality="gh",
+            argv=["issue", "close", "1", "-R", "local/demo"],
+            cwd=work,
+            env=hub_env,
+            label="R13 gh issue close 1",
+        )
+        checks.append(r_icom["ok"] and r_iclose["ok"])
+
+        # Feature branch -> push -> PR create -> view -> merge
+        self.run_arks(suite="R13", level="D2", personality="git", argv=["switch", "-c", "feat/r13-pr"], cwd=work, label="R13 switch -c feat/r13-pr")
+        (work / "pr_feature.txt").write_text("feature via PR\n", encoding="utf-8")
+        self.run_arks(suite="R13", level="D2", personality="git", argv=["add", "pr_feature.txt"], cwd=work, label="R13 add pr_feature.txt")
+        self.run_arks(suite="R13", level="D2", personality="git", argv=["commit", "-m", "feat(r13): pr feature"], cwd=work, env=env, label="R13 commit pr feature")
+        self.run_arks(suite="R13", level="D3", personality="git", argv=["push", "origin", "feat/r13-pr"], cwd=work, label="R13 push feat/r13-pr")
+
+        r_prc = self.run_arks(
+            suite="R13",
+            level="D3",
+            personality="gh",
+            argv=["pr", "create", "-R", "local/demo", "--base", "main", "--head", "feat/r13-pr", "--title", "Pack C PR", "--body", "verify merge"],
+            cwd=work,
+            env=hub_env,
+            label="R13 gh pr create",
+        )
+        checks.append(r_prc["ok"])
+
+        r_prv = self.run_arks(
+            suite="R13",
+            level="D3",
+            personality="gh",
+            argv=["pr", "view", "1", "-R", "local/demo", "--json", "number,title,state"],
+            cwd=work,
+            env=hub_env,
+            label="R13 gh pr view 1",
+        )
+        r_prm = self.run_arks(
+            suite="R13",
+            level="D3",
+            personality="gh",
+            argv=["pr", "merge", "1", "-R", "local/demo", "--merge"],
+            cwd=work,
+            env=hub_env,
+            label="R13 gh pr merge 1",
+        )
+        pr_merge_ok = r_prv["ok"] and "Pack C PR" in r_prv["stdout"] and r_prm["ok"]
+        if r_prv["ok"] and r_prm["ok"] and not pr_merge_ok:
+            self.record_friction(
+                suite="R13",
+                level="D3",
+                severity="P1",
+                title="R13 gh pr view 1 missing PR title",
+                argv=["pr", "view", "1", "-R", "local/demo"],
+                detail=r_prv["stdout"][:250],
+                personality="gh",
+            )
+        checks.append(pr_merge_ok)
+
+        r_relc = self.run_arks(
+            suite="R13",
+            level="D3",
+            personality="gh",
+            argv=["release", "create", "v0.1.0", "-R", "local/demo", "--title", "v0.1.0", "--notes", "Pack C release"],
+            cwd=work,
+            env=hub_env,
+            label="R13 gh release create v0.1.0",
+        )
+        r_rell = self.run_arks(
+            suite="R13",
+            level="D3",
+            personality="gh",
+            argv=["release", "list", "-R", "local/demo"],
+            cwd=work,
+            env=hub_env,
+            label="R13 gh release list",
+        )
+        rel_ok = r_relc["ok"] and r_rell["ok"] and "v0.1.0" in r_rell["stdout"]
+        if r_relc["ok"] and r_rell["ok"] and not rel_ok:
+            self.record_friction(
+                suite="R13",
+                level="D3",
+                severity="P1",
+                title="R13 gh release list missing created release v0.1.0",
+                argv=["release", "list", "-R", "local/demo"],
+                detail=r_rell["stdout"][:250],
+                personality="gh",
+            )
+        checks.append(rel_ok)
+
+        checks.append(
+            self.run_fsck_oracle("R13", work, "R13 client worktree")
+            and self.run_fsck_oracle("R13", bare, "R13 self-hosted bare repo")
+        )
+
+        return {"passed": sum(checks), "total": len(checks)}
+
     def write_artifacts(self) -> dict[str, Any]:
         # 1. telemetry.jsonl
         tel_path = self.out_dir / "telemetry.jsonl"
@@ -3489,12 +4476,13 @@ PACK_SUITES: dict[str, list[str]] = {
     "core": ["R1", "R2", "R3", "R4", "R5", "R6", "R7"],
     "pack-a": ["R8", "R9"],
     "pack-b": ["R10", "R11"],
-    "all": ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11"],
+    "pack-c": ["R12", "R13"],
+    "all": ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13"],
 }
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run v1.0 arks dogfooding maintenance routine (R1-R11)")
+    parser = argparse.ArgumentParser(description="Run v1.0 arks dogfooding maintenance routine (R1-R13)")
     parser.add_argument("--arks-bin", default="target/release/arks", help="Path to compiled arks binary")
     parser.add_argument("--repo", default=".", help="Path to modootoday/arks repository root")
     parser.add_argument(
@@ -3518,7 +4506,7 @@ def main() -> int:
         "--pack",
         default="all",
         choices=sorted(PACK_SUITES.keys()),
-        help="Scenario pack selector (core=R1..R7, pack-a=R8..R9, pack-b=R10..R11, all=R1..R11; overridden by --suites)",
+        help="Scenario pack selector (core=R1..R7, pack-a=R8..R9, pack-b=R10..R11, pack-c=R12..R13, all=R1..R13; overridden by --suites)",
     )
     parser.add_argument(
         "--suites",
@@ -3562,6 +4550,8 @@ def main() -> int:
         "R9": runner.suite_r9,
         "R10": runner.suite_r10,
         "R11": runner.suite_r11,
+        "R12": runner.suite_r12,
+        "R13": runner.suite_r13,
     }
     if args.suites.strip():
         requested = [s.strip().upper() for s in args.suites.split(",") if s.strip()]
