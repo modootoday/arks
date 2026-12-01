@@ -1,0 +1,151 @@
+---
+id: sot:root/v1-dogfooding-maintenance-routine
+title: v1.0 dogfooding maintenance routine — real-world arks self-use and empirical friction measurement
+status: active
+created: 2026-12-01T08:15:00Z
+updated: 2026-12-01T08:15:00Z
+tags: [v1, maintenance, dogfooding, telemetry, verification, cli, hub, shim, doctor, lease]
+verify: manual
+rel:
+  depends_on:
+    - sot:root/cloud-agent-dropin
+    - sot:root/arks-cli-personality-factory
+    - sot:root/arks-hub-cli-surface
+    - sot:root/arks-lease
+    - sot:root/agy-automated-development
+    - sot:root/autonomous-operation
+    - sot:root/product-verification-clean-room
+  governs:
+    - verify/scripts/agy-governance-check.py
+    - verify/scripts
+    - scripts
+    - .agents/skills
+---
+
+# `v1.0` dogfooding maintenance routine
+
+Version **0.1.0** (SoT edit counter only — not a product or crate release).
+
+This SoT defines the normative **dogfooding maintenance routine layer** for the feature-frozen
+`v1.0` (`1.x` GA LTS) branch of `modootoday/arks`. Its goal is to put `arks` itself (`git`,
+`gh`, and `arks` personalities plus `arks lease`, `arks shim`, and `arks doctor`) into actual
+daily `v1.0` repository maintenance, capture every real-world defect and friction point without
+silent fallback, and drive empirical root-cause fixes on `v1.0` (with shared fixes ported via
+central multi-line control-plane labels).
+
+## 1. Scope and hard boundaries
+
+1. **Pure `1.x` domain:** applies strictly to the `18` workspace crates on `v1.0` (Git-compat
+   CLI, `arks daemon`, `arks hub`, `arks serve`, `arks agent`, v1 durable `arks lease`, and ops
+   `shim`/`doctor`/`completion`/`help`/`migrate`). Zero `v2.0` Kinetic infrastructure or
+   `.git/arks/` v2 layout changes are permitted on `v1.0`.
+2. **Product subprocess boundary (Rule 30):** Rust product crates MUST NEVER spawn stock `git`
+   or `gh`. Only the external routine harness and verification scripts under `verify/scripts/`
+   and `scripts/` may invoke stock `git` (for example `git fsck --full --strict` or side-by-side
+   oracle comparison) or stock `gh` as an independent reference oracle.
+3. **Zero silent fallback:** when the routine executes a step through `arks`, any failure, exit
+   mismatch, stdout/stderr divergence, or fallback MUST be recorded explicitly in the structured
+   JSONL telemetry log (`fallback_used: true` or `status: "fail"`). Silent fallback is a
+   governance violation.
+4. **Evidence honesty:** host repository runs are labelled **advisory**; only isolated Docker
+   clean-room runs per [[sot:root/product-verification-clean-room]] produce **authoritative**
+   convergence receipts.
+
+## 2. Primary sources
+
+- Git CLI & global options — https://git-scm.com/docs/git
+- Git config precedence, `url.<base>.insteadOf`, HTTP/TLS — https://git-scm.com/docs/git-config
+- Git `diff` symmetric range (`A...B`), `rev-list`, `diff-tree`, `show`, `fsck` —
+  https://git-scm.com/docs/git-diff , https://git-scm.com/docs/git-rev-list ,
+  https://git-scm.com/docs/git-diff-tree , https://git-scm.com/docs/git-show ,
+  https://git-scm.com/docs/git-fsck
+- Git refspecs, `fetch`, `push --force-with-lease`, `rebase`, `worktree`, `stash` —
+  https://git-scm.com/docs/git-fetch , https://git-scm.com/docs/git-push ,
+  https://git-scm.com/docs/git-rebase , https://git-scm.com/docs/git-worktree ,
+  https://git-scm.com/docs/git-stash
+- GitHub CLI (`gh`) command & JSON/jq conventions — https://cli.github.com/manual/
+
+## 3. Four dogfooding routine levels (`D1`–`D4`)
+
+| Level | Name | Real maintenance operations routed through `arks` | Oracle / invariant |
+|-------|------|---------------------------------------------------|--------------------|
+| **D1** | Read & Inspect | `fetch +refs/heads/<line>:refs/remotes/origin/<line>`, `ls-remote --heads origin`, `show <ref>:<path>`, `rev-parse`, `status --porcelain`, `diff --stat`, `log --oneline`, `doctor --json` | Side-by-side stdout & exit comparison against stock `git` |
+| **D2** | Local Write & Hygiene | `checkout -b agy/...`, `add`, `commit` (`GIT_AUTHOR_*`/`GIT_COMMITTER_*`), `diff --name-only <base>...HEAD`, `rev-list --merges`, `show -s --format=...`, `diff-tree --no-commit-id --name-only -r`, `rebase` (incl. conflict continue/abort), `cherry-pick`, `stash`, `worktree`, `reset`, `reflog`, `arks lease grant|inspect|expire` | Post-write stock `git fsck --full --strict` = `0` errors; expected ref/tree/index state match |
+| **D3** | Remote & Forge Ops | Smart HTTP `clone`/`fetch`/`pull --ff-only`/`push -u`/`push --force-with-lease`/tag push against local `arks serve` mirror (plus proxy/CA/`url.<base>.insteadOf`/`http.extraHeader` checks); `arks hub` (`gh` personality) `pr`/`issue`/`run`/`api` (`--json`, `--jq`, `--paginate`, `--state`, `--base`, `--limit`) against local `arks serve` forge and read-only GitHub API probe | Remote refs/objects match; `fsck` clean; JSON contract valid; zero secret leakage |
+| **D4** | Full Maintenance Gate | `verify/scripts/agy-governance-check.py` `sweep` and `gate` executed with `--vcs-bin <arks>` (`ARKS_PERSONALITY=git`) and `--forge-bin <arks>` (`ARKS_PERSONALITY=gh`) plus `--dogfood-log <jsonl>` | Exit `0` on clean repository state with `fallback_used = 0` |
+
+## 4. Seven empirical scenario suites (`R1`–`R7`)
+
+The routine harness executes seven reproducible scenario groups on an isolated clone/worktree of
+the real `modootoday/arks` repository (never mutating the working checkout's `.git` without
+isolation):
+
+- **R1 — Step 0 Multi-Line Sweep & Inspection:** active-line refspec fetch, `ls-remote`,
+  `show origin/main:.github/release-lines.json`, `rev-parse`, `status --porcelain`, `doctor --json`.
+- **R2 — Branch, Edit, Commit & H1–H7 Governance Gate:** task branch creation, staging,
+  3-dot symmetric `diff --name-only <base>...HEAD`, `diff --stat`, owner-identity commit,
+  `rev-list --merges`, `show -s --format=...`, `diff-tree`, `agy-governance-check.py gate`,
+  and `git fsck --full --strict`.
+- **R3 — Rebase, Conflict, Cherry-Pick, Stash, Worktree & Recovery:** clean rebase, conflict
+  `--abort` and resolution `--continue`, `cherry-pick`, `stash push/pop`, `worktree add/list/remove`,
+  `reset --soft/--hard`, `reflog`.
+- **R4 — Remote Sync, Proxy/CA, Auth & URL Rewrites:** local `arks serve` mirror round-trip
+  (`clone`, `fetch`, `pull --ff-only`, `push -u`, `push --force-with-lease`, tag push),
+  `url.<base>.insteadOf`, `http.extraHeader`, and TLS/askpass checks.
+- **R5 — `arks hub` (`gh` Personality) Governance & PR Operations:** `pr list/view/create/diff/checks`,
+  `issue list`, `run list`, `api --paginate`, `--json`/`--jq`, remote `origin` `owner/repo`
+  auto-detection, `GH_TOKEN`/`GITHUB_TOKEN`/`ARKS_HUB_TOKEN` auth precedence, and endpoint routing
+  (local `arks serve` + read-only GitHub API).
+- **R6 — `arks shim`, `arks doctor` & `arks lease` Ergonomics:** isolated shim `install`/`status`/`uninstall`,
+  selective shim options, `PATH` precedence diagnostics, and durable resource lease lifecycle
+  (`grant`/`inspect`/`expire`) for lane/hot-file coordination.
+- **R7 — Real-Repository Performance & Memory Profile:** wall-clock milliseconds and peak RSS
+  (`arks` vs stock `git`) across `status`, `diff`, `log -n 50 --oneline`, `grep`, `blame`,
+  `rev-list`, `diff-tree`, and `fetch` on the real `modootoday/arks` history.
+
+## 5. Friction severity taxonomy (`P0`–`P3`)
+
+| Severity | Definition | Convergence exit bar |
+|----------|------------|----------------------|
+| **P0** | Repository corruption, stock `git fsck --full --strict` error, unhandled panic, auth/security bypass, or lock/data loss | Must be `0` |
+| **P1** | Maintenance routine failure (`D1`–`D4`), exit code or semantic stdout divergence breaking `agy-governance-check.py` or core Git/`gh` workflows | Must be `0` |
+| **P2** | Real-world integration gap (missing token/remote auto-detection, missing `--json`/`--jq`/`--paginate` flags, missing `url.*.insteadOf`, `shim`/`doctor` gaps) | Fix all high-ROI blockers; any remaining item explicitly documented |
+| **P3** | Unclear error diagnostics, minor UX friction, or non-blocking latency/RSS overhead on large repo commands | Fix high-ROI hotspots; record residual benchmarks honestly |
+
+## 6. Structured telemetry schema (`telemetry.jsonl`)
+
+Every command invoked by the routine harness MUST append one JSON object per line with the
+following keys:
+
+```json
+{
+  "ts": "2026-12-01T08:15:00Z",
+  "wave": "baseline|fix|convergence",
+  "suite": "R1..R7",
+  "level": "D1|D2|D3|D4",
+  "personality": "git|gh|arks",
+  "argv": ["status", "--porcelain"],
+  "exit_code": 0,
+  "duration_ms": 12.4,
+  "max_rss_kb": 18432,
+  "oracle_exit_code": 0,
+  "oracle_match": true,
+  "fallback_used": false,
+  "friction_id": null,
+  "severity": null,
+  "stderr_excerpt": ""
+}
+```
+
+## 7. Governance and convergence acceptance
+
+1. Baseline measurement MUST be committed unmodified under
+   `.spec/evidence/<ts>-v1-dogfooding-baseline/` (`summary.json`, `telemetry.jsonl`,
+   `friction-ledger.md`, `venue-note.txt`).
+2. Root-cause fixes in `crates/` MUST land as atomic PRs targeting `v1.0` with `port/all-active`
+   (or `port/v2.0`) labels, regression tests, and `arks` routine self-verification logs.
+3. Final convergence requires a Docker clean-room receipt under
+   `.spec/evidence/<ts>-v1-dogfooding-convergence/` proving `P0 = 0`, `P1 = 0`,
+   `fallback_used = 0` across `agy-governance-check.py` `sweep` + `gate`, `git fsck --strict`
+   = `0` errors, zero regressions on pin `2.39.5` symmetry / drift / OSV CVE-0 / 18-crate
+   packaging, and zero Kinetic leakage.
