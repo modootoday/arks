@@ -375,17 +375,147 @@ fn token_path() -> PathBuf {
 
 fn api_base() -> String {
     if let Ok(v) = env::var("ARKS_HUB_API") {
-        return v;
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(host) = env::var("GH_HOST") {
+        let host = host.trim();
+        if !host.is_empty() {
+            if host.eq_ignore_ascii_case("github.com") {
+                return "https://api.github.com".into();
+            }
+            return format!("https://{host}/api/v3");
+        }
+    }
+    if let Some(remote_url) = discover_origin_remote_url() {
+        if let Some((Some(host), _, _)) = parse_remote_url(&remote_url) {
+            if host.eq_ignore_ascii_case("github.com") {
+                return "https://api.github.com".into();
+            }
+        }
     }
     "http://127.0.0.1:3920".into()
 }
 
 fn read_token() -> Option<String> {
+    if let Ok(t) = env::var("ARKS_HUB_TOKEN") {
+        let t = t.trim().to_string();
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+    // Explicit ARKS_HUB_TOKEN_FILE wins over ambient GH_TOKEN/GITHUB_TOKEN (isolation).
+    if let Ok(p) = env::var("ARKS_HUB_TOKEN_FILE") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return fs::read_to_string(trimmed)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+    }
+    for var in ["GH_TOKEN", "GITHUB_TOKEN"] {
+        if let Ok(t) = env::var(var) {
+            let t = t.trim().to_string();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+    }
     let p = token_path();
     fs::read_to_string(&p)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Discover `remote.origin.url` from the enclosing Git repository's config in-process
+/// (never spawns `git`).
+fn discover_origin_remote_url() -> Option<String> {
+    let cwd = env::current_dir().ok()?;
+    let repo = arks_repo::Repository::discover(&cwd).ok()?;
+    let cfg_path = repo.common_dir().join("config");
+    let text = fs::read_to_string(cfg_path).ok()?;
+    parse_origin_url_from_config(&text)
+}
+
+fn parse_origin_url_from_config(text: &str) -> Option<String> {
+    let mut in_origin = false;
+    let mut found = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let inner = line[1..line.len() - 1].trim();
+            in_origin = if let Some((sec, rest)) = inner.split_once('"') {
+                sec.trim().eq_ignore_ascii_case("remote")
+                    && rest.rfind('"').is_some_and(|e| &rest[..e] == "origin")
+            } else {
+                false
+            };
+            continue;
+        }
+        if in_origin {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("url") {
+                    let val = v.trim().trim_matches('"').to_string();
+                    if !val.is_empty() {
+                        found = Some(val);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Extract `(Option<host>, owner, repo)` from HTTPS, HTTP, `ssh://`, or SCP-like Git remote URLs.
+pub(crate) fn parse_remote_url(raw: &str) -> Option<(Option<String>, String, String)> {
+    let s = raw.trim().trim_end_matches('/');
+    if s.is_empty() {
+        return None;
+    }
+    let (host, path) = if let Some((_, rest)) = s.split_once("://") {
+        let (authority, path) = rest.split_once('/')?;
+        let hostport = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
+        let host = if hostport.starts_with('[') {
+            hostport
+                .split_once(']')
+                .map(|(h, _)| h.trim_start_matches('['))
+                .unwrap_or(hostport)
+        } else {
+            hostport.split(':').next().unwrap_or(hostport)
+        };
+        (Some(host.to_string()), path)
+    } else if let Some((left, path)) = s.split_once(':') {
+        // SCP-like: `git@github.com:owner/repo.git` (avoid Windows drive letters like `C:\...`).
+        if left.len() <= 1 || left.contains('/') || left.contains('\\') {
+            return None;
+        }
+        let host = left.rsplit_once('@').map(|(_, h)| h).unwrap_or(left);
+        (Some(host.to_string()), path)
+    } else {
+        return None;
+    };
+    let clean = path.trim_start_matches('/').trim_end_matches('/');
+    let clean = clean.strip_suffix(".git").unwrap_or(clean);
+    let parts: Vec<&str> = clean.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let owner = parts[parts.len() - 2].to_string();
+    let repo = parts[parts.len() - 1].to_string();
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some((host, owner, repo))
 }
 
 fn is_local_http(base: &str) -> bool {
@@ -420,10 +550,13 @@ fn repo_slug(args: &[String]) -> Result<(String, String), String> {
         return Ok((o.to_string(), n.to_string()));
     }
     if let Ok(r) = env::var("ARKS_HUB_REPO") {
-        let (o, n) = r
-            .split_once('/')
-            .ok_or_else(|| "ARKS_HUB_REPO must be owner/name".to_string())?;
-        return Ok((o.to_string(), n.to_string()));
+        let r = r.trim();
+        if !r.is_empty() {
+            let (o, n) = r
+                .split_once('/')
+                .ok_or_else(|| "ARKS_HUB_REPO must be owner/name".to_string())?;
+            return Ok((o.to_string(), n.to_string()));
+        }
     }
     let st = load_hub_client_state();
     if let Some(r) = st.default_repo.as_deref().filter(|s| !s.is_empty()) {
@@ -431,6 +564,11 @@ fn repo_slug(args: &[String]) -> Result<(String, String), String> {
             .split_once('/')
             .ok_or_else(|| "default_repo must be owner/name".to_string())?;
         return Ok((o.to_string(), n.to_string()));
+    }
+    if let Some(remote_url) = discover_origin_remote_url() {
+        if let Some((_, owner, name)) = parse_remote_url(&remote_url) {
+            return Ok((owner, name));
+        }
     }
     Err("set ARKS_HUB_REPO=owner/name, --repo owner/name, or hub repo set-default".to_string())
 }
@@ -844,5 +982,55 @@ mod tests {
         ] {
             assert_eq!(run_from_args(&argv(leaf)), ExitCode::SUCCESS, "{leaf}");
         }
+    }
+
+    #[test]
+    fn parse_remote_url_handles_https_http_ssh_and_scp() {
+        assert_eq!(
+            parse_remote_url("https://github.com/modootoday/arks.git"),
+            Some((
+                Some("github.com".into()),
+                "modootoday".into(),
+                "arks".into()
+            ))
+        );
+        assert_eq!(
+            parse_remote_url("http://127.0.0.1:3920/local/dogfood.git"),
+            Some((Some("127.0.0.1".into()), "local".into(), "dogfood".into()))
+        );
+        assert_eq!(
+            parse_remote_url("git@github.com:modootoday/arks.git"),
+            Some((
+                Some("github.com".into()),
+                "modootoday".into(),
+                "arks".into()
+            ))
+        );
+        assert_eq!(
+            parse_remote_url("ssh://git@github.com:22/modootoday/arks/"),
+            Some((
+                Some("github.com".into()),
+                "modootoday".into(),
+                "arks".into()
+            ))
+        );
+        assert_eq!(parse_remote_url("C:\\local\\repo"), None);
+    }
+
+    #[test]
+    fn parse_origin_url_from_config_reads_last_origin_url() {
+        let cfg = "\
+[core]
+\trepositoryformatversion = 0
+[remote \"upstream\"]
+\turl = https://example.com/other/repo.git
+[remote \"origin\"]
+\turl = https://github.com/modootoday/arks.git
+\tfetch = +refs/heads/*:refs/remotes/origin/*
+";
+        assert_eq!(
+            parse_origin_url_from_config(cfg).as_deref(),
+            Some("https://github.com/modootoday/arks.git")
+        );
     }
 }

@@ -4,6 +4,7 @@
 //! REST routes. Paths and field names follow the GitHub REST shape as a wire
 //! convention only; arks defines the semantics. Never spawns git/gh.
 
+pub(crate) mod actions;
 pub(crate) mod archive;
 pub(crate) mod artifacts;
 pub(crate) mod autolink;
@@ -58,6 +59,7 @@ pub(crate) type RouteResult = Result<Option<Resp>, String>;
 /// Try every arks-owned feature router in turn.
 pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
     for router in [
+        actions::route,
         gist::route,
         keys::route,
         project::route,
