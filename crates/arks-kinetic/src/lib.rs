@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 pub mod absorb;
+pub mod ast_merge;
 pub mod atomic;
 pub mod attest;
 pub mod conflict;
@@ -30,6 +31,7 @@ pub mod dirstate_v2;
 pub mod envelope;
 pub mod error;
 pub mod format;
+pub mod intent_graph;
 pub mod journal;
 pub mod mem_ws;
 pub mod notes_history;
@@ -41,6 +43,7 @@ pub use absorb::{
     AbsorbOutcome, AbsorbPlan, AbsorbedHunk, UnattributedHunk, apply_absorb, plan_absorb,
     write_flat_tree,
 };
+pub use ast_merge::{AstLanguage, SymbolSpan, extract_symbols, merge_ast_semantic};
 pub use atomic::{clean_orphan_tmp_files, sync_parent_dir, write_content_addressed_sharded};
 pub use attest::{
     AttestationSpec, VerificationAttestation, list_attestations, load_attestation,
@@ -72,6 +75,10 @@ pub use format::{
     is_two_hex_dir_name, journal_dir, journal_heads_dir, journal_ops_dir, journal_views_dir,
     kinetic_root, kmeta_dir, list_object_files, meta_dir, purge_kinetic_sidecar,
     resolve_object_path, sharded_object_path, workspaces_dir,
+};
+pub use intent_graph::{
+    SemanticIntentGraph, SymbolGuidedMergeOutcome, changed_symbols_between,
+    merge_files_with_symbol_leases,
 };
 pub use journal::{
     GcJournalReport, JournalIntegrityReport, Operation, OperationJournal, RefState, RepoView,

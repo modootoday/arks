@@ -69,6 +69,26 @@ impl CommandLayer for AgentLayer {
             },
             |_ctx, args| arks_agent::run_from_args(args),
         ));
+        builder.register_command(FnCommand::new(
+            CommandMeta {
+                name: "mcp",
+                aliases: &[],
+                layer: LayerId::Agent,
+                domain: CommandDomain::AgentBot,
+                tier: CommandTier::Core,
+                personalities: ARKS_ONLY,
+                umbrella_subcommand: false,
+                canonical_path: "arks mcp",
+                json_support: true,
+                help_mode: HelpMode::Delegated,
+                preserve_short_h: false,
+                subcommands: &["serve"],
+                summary: "Built-in Model Context Protocol (MCP) JSON-RPC 2.0 server (`serve --stdio|--http`)",
+                arks_summary: None,
+                show_in_top_help: true,
+            },
+            |_ctx, args| cli_result_to_exit(cmd::mcp::cmd_mcp(args)),
+        ));
     }
 }
 

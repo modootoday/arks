@@ -4,6 +4,7 @@
 //!
 //! Coordinates multi-agent swarms *before* overlapping edits occur on:
 //! - Path prefixes (`path:<prefix>`, with hierarchical ancestor/descendant overlap checks);
+//! - Code symbols (`symbol:<path>#<kind>:<name>`, permitting disjoint same-file symbol edits);
 //! - Stable `ChangeUid` revisions (`change:<uid>`).
 //!
 //! Still additive to Git locks (`lease != skip Git locks` invariant preserved).
@@ -11,7 +12,6 @@
 use crate::durable::{FileLockGuard, atomic_rename_with_retry, read_file_with_retry};
 use crate::error::LeaseError;
 use crate::types::{expiry_from, now_ms};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Write as _;
@@ -20,124 +20,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-/// Prefix for path-prefix scoped intent leases.
-pub const PREFIX_INTENT_PATH: &str = "path:";
-
-/// Prefix for `ChangeUid` scoped intent leases.
-pub const PREFIX_INTENT_CHANGE: &str = "change:";
+pub use crate::rules::{
+    IntentConflictDiagnostic, IntentLeaseRecord, PREFIX_INTENT_CHANGE, PREFIX_INTENT_PATH,
+    PREFIX_INTENT_SYMBOL, SymbolLeaseRef, check_intent_conflicts_pure, intent_change, intent_path,
+    intent_symbol, normalize_rel_prefix, parse_symbol_ref, path_prefixes_overlap, symbols_overlap,
+    validate_rel_prefix,
+};
 
 /// Relative durable path for scoped intent leases under `$GIT_COMMON_DIR`.
 pub const INTENT_LEASES_REL: &str = "arks/leases/intent.json";
 
 static INTENT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Build a canonical `path:<prefix>` resource ID.
-pub fn intent_path(prefix: impl AsRef<str>) -> String {
-    let raw = prefix.as_ref().trim();
-    let stripped = raw.strip_prefix(PREFIX_INTENT_PATH).unwrap_or(raw);
-    let norm = normalize_rel_prefix(stripped);
-    format!("{PREFIX_INTENT_PATH}{norm}")
-}
-
-/// Build a canonical `change:<uid>` resource ID.
-pub fn intent_change(change_uid: impl AsRef<str>) -> String {
-    let raw = change_uid.as_ref().trim();
-    let stripped = raw.strip_prefix(PREFIX_INTENT_CHANGE).unwrap_or(raw);
-    format!("{PREFIX_INTENT_CHANGE}{}", stripped.to_ascii_lowercase())
-}
-
-/// Validate and normalize a repository-relative path prefix for intent leases.
-///
-/// Rejects NUL bytes, leading `/` or `\` separators, and any `..` traversal
-/// component. Accepts an optional leading `path:` resource prefix.
-pub fn validate_rel_prefix(path: &str) -> Result<String, LeaseError> {
-    if path.contains('\0') {
-        return Err(LeaseError::InvalidPath(
-            "path prefix must not contain NUL bytes".into(),
-        ));
-    }
-    let trimmed = path.trim();
-    let stripped = trimmed
-        .strip_prefix(PREFIX_INTENT_PATH)
-        .unwrap_or(trimmed)
-        .trim();
-    if stripped.starts_with('/')
-        || stripped.starts_with('\\')
-        || (stripped.len() >= 2
-            && stripped.as_bytes()[0].is_ascii_alphabetic()
-            && stripped.as_bytes()[1] == b':')
-    {
-        return Err(LeaseError::InvalidPath(format!(
-            "path prefix must be repository-relative (leading separator or drive prefix rejected): {path:?}"
-        )));
-    }
-    let normalized = stripped.replace('\\', "/");
-    let mut parts = Vec::new();
-    for seg in normalized.split('/') {
-        let s = seg.trim();
-        if s.is_empty() || s == "." {
-            continue;
-        }
-        if s == ".." {
-            return Err(LeaseError::InvalidPath(format!(
-                "path traversal '..' is not allowed in intent lease prefix: {path:?}"
-            )));
-        }
-        parts.push(s);
-    }
-    Ok(parts.join("/"))
-}
-
-/// Normalize a repository-relative path prefix for hierarchical overlap detection.
-pub fn normalize_rel_prefix(path: &str) -> String {
-    let normalized = path.replace('\\', "/");
-    let mut parts = Vec::new();
-    for seg in normalized.split('/') {
-        let s = seg.trim();
-        if s.is_empty() || s == "." {
-            continue;
-        }
-        parts.push(s);
-    }
-    parts.join("/")
-}
-
-/// True iff two normalized path prefixes overlap hierarchically
-/// (e.g., `src/auth` overlaps `src/auth/jwt.rs` and `""` overlaps everything).
-pub fn path_prefixes_overlap(a: &str, b: &str) -> bool {
-    let na = normalize_rel_prefix(a);
-    let nb = normalize_rel_prefix(b);
-    if na.is_empty() || nb.is_empty() || na == nb {
-        return true;
-    }
-    na.starts_with(&format!("{nb}/")) || nb.starts_with(&format!("{na}/"))
-}
-
-/// Scoped Intent Lease record bound to a `K-Journal` epoch token.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IntentLeaseRecord {
-    pub resource_id: String,
-    pub holder: String,
-    pub workspace_id: String,
-    pub journal_epoch: u64,
-    pub expires_at_ms: u64,
-    #[serde(default)]
-    pub intent_summary: String,
-}
-
-impl IntentLeaseRecord {
-    pub fn is_expired_at(&self, now: u64) -> bool {
-        now >= self.expires_at_ms
-    }
-
-    pub fn path_prefix(&self) -> Option<&str> {
-        self.resource_id.strip_prefix(PREFIX_INTENT_PATH)
-    }
-
-    pub fn change_uid(&self) -> Option<&str> {
-        self.resource_id.strip_prefix(PREFIX_INTENT_CHANGE)
-    }
-}
 
 /// Canonical scoped intent lease file path (`<common_dir>/arks/leases/intent.json`).
 ///
@@ -306,6 +199,30 @@ impl IntentLeaseStore {
         )
     }
 
+    /// Acquire a symbol-level intent lease (`symbol:<path>#<kind>:<name>`), allowing
+    /// disjoint symbols in the same file while rejecting colliding symbols or
+    /// covering path leases held by other actors.
+    pub fn acquire_symbol(
+        &mut self,
+        symbol: &str,
+        holder: impl Into<String>,
+        workspace_id: impl Into<String>,
+        journal_epoch: u64,
+        ttl: Duration,
+        intent_summary: impl Into<String>,
+    ) -> Result<IntentLeaseRecord, LeaseError> {
+        let canonical = intent_symbol(symbol)?;
+        self.acquire_at(
+            canonical,
+            holder.into(),
+            workspace_id.into(),
+            journal_epoch,
+            ttl,
+            intent_summary.into(),
+            now_ms(),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn acquire_at(
         &mut self,
@@ -320,6 +237,10 @@ impl IntentLeaseStore {
         let resource_id = if let Some(raw_path) = resource_id.strip_prefix(PREFIX_INTENT_PATH) {
             let norm = validate_rel_prefix(raw_path)?;
             format!("{PREFIX_INTENT_PATH}{norm}")
+        } else if resource_id.starts_with(PREFIX_INTENT_SYMBOL) {
+            intent_symbol(&resource_id)?
+        } else if resource_id.starts_with(PREFIX_INTENT_CHANGE) {
+            intent_change(&resource_id)
         } else {
             resource_id
         };
@@ -327,25 +248,40 @@ impl IntentLeaseStore {
         let _lock = FileLockGuard::acquire(&self.path)?;
         self.records = self.read_records_unlocked()?;
         self.records.retain(|r| !r.is_expired_at(now));
-        let req_path = resource_id.strip_prefix(PREFIX_INTENT_PATH);
 
+        // Evaluate typed path/symbol/change collisions via the pure WASM rules module.
+        let mut req_paths = Vec::new();
+        let mut req_symbols = Vec::new();
+        let mut req_change = None;
+        if let Some(path) = resource_id.strip_prefix(PREFIX_INTENT_PATH) {
+            req_paths.push(path.to_string());
+        } else if resource_id.starts_with(PREFIX_INTENT_SYMBOL) {
+            req_symbols.push(resource_id.clone());
+        } else if let Some(uid) = resource_id.strip_prefix(PREFIX_INTENT_CHANGE) {
+            req_change = Some(uid);
+        }
+
+        if let Err(diag) = check_intent_conflicts_pure(
+            &self.records,
+            &holder,
+            &req_paths,
+            &req_symbols,
+            req_change,
+            now,
+        ) {
+            return Err(LeaseError::AlreadyHeld {
+                resource_id: diag.held_resource,
+                holder: diag.holder,
+            });
+        }
+
+        // Preserve exact-ID mutual exclusion for opaque non-prefixed resource IDs.
         for existing in &self.records {
-            if existing.holder == holder {
-                continue;
-            }
-            if existing.resource_id == resource_id {
+            if existing.holder != holder && existing.resource_id == resource_id {
                 return Err(LeaseError::AlreadyHeld {
                     resource_id: existing.resource_id.clone(),
                     holder: existing.holder.clone(),
                 });
-            }
-            if let (Some(a), Some(b)) = (req_path, existing.path_prefix()) {
-                if path_prefixes_overlap(a, b) {
-                    return Err(LeaseError::AlreadyHeld {
-                        resource_id: existing.resource_id.clone(),
-                        holder: existing.holder.clone(),
-                    });
-                }
             }
         }
 
@@ -379,6 +315,10 @@ impl IntentLeaseStore {
         let canonical = if let Some(raw_path) = resource_id.strip_prefix(PREFIX_INTENT_PATH) {
             let norm = validate_rel_prefix(raw_path)?;
             format!("{PREFIX_INTENT_PATH}{norm}")
+        } else if resource_id.starts_with(PREFIX_INTENT_SYMBOL) {
+            intent_symbol(resource_id)?
+        } else if resource_id.starts_with(PREFIX_INTENT_CHANGE) {
+            intent_change(resource_id)
         } else {
             resource_id.to_string()
         };
@@ -425,6 +365,69 @@ impl IntentLeaseStore {
             .collect()
     }
 
+    /// Validate candidate paths/symbols and return structured conflict diagnostics if any
+    /// active lease owned by another actor overlaps at `now`.
+    pub fn diagnose_conflicts_at(
+        &self,
+        holder: &str,
+        paths: &[String],
+        symbols: &[String],
+        change_uid: Option<&str>,
+        now: u64,
+    ) -> Result<Option<IntentConflictDiagnostic>, LeaseError> {
+        let mut norm_paths = Vec::with_capacity(paths.len());
+        for p in paths {
+            norm_paths.push(validate_rel_prefix(p)?);
+        }
+        let mut norm_symbols = Vec::with_capacity(symbols.len());
+        for s in symbols {
+            norm_symbols.push(intent_symbol(s)?);
+        }
+        match check_intent_conflicts_pure(
+            &self.records,
+            holder,
+            &norm_paths,
+            &norm_symbols,
+            change_uid,
+            now,
+        ) {
+            Ok(()) => Ok(None),
+            Err(diag) => Ok(Some(diag)),
+        }
+    }
+
+    /// Verify that a candidate write for `paths`, `symbols`, or `change_uid` does not
+    /// violate another holder's active intent lease at `now`, rejecting invalid paths or
+    /// malformed symbol references fail-closed.
+    pub fn check_conflicts_full_at(
+        &self,
+        holder: &str,
+        paths: &[String],
+        symbols: &[String],
+        change_uid: Option<&str>,
+        now: u64,
+    ) -> Result<(), LeaseError> {
+        match self.diagnose_conflicts_at(holder, paths, symbols, change_uid, now)? {
+            None => Ok(()),
+            Some(diag) => Err(LeaseError::AlreadyHeld {
+                resource_id: diag.held_resource,
+                holder: diag.holder,
+            }),
+        }
+    }
+
+    /// Alias for [`Self::check_conflicts_full_at`] checking path, symbol, and change leases.
+    pub fn check_conflicts_with_symbols_at(
+        &self,
+        holder: &str,
+        paths: &[String],
+        symbols: &[String],
+        change_uid: Option<&str>,
+        now: u64,
+    ) -> Result<(), LeaseError> {
+        self.check_conflicts_full_at(holder, paths, symbols, change_uid, now)
+    }
+
     /// Verify that a candidate write for `paths` or `change_uid` does not violate
     /// another holder's active intent lease at `now`, rejecting invalid traversal paths.
     pub fn check_conflicts_at(
@@ -434,35 +437,7 @@ impl IntentLeaseStore {
         change_uid: Option<&str>,
         now: u64,
     ) -> Result<(), LeaseError> {
-        let mut norm_paths = Vec::with_capacity(paths.len());
-        for p in paths {
-            norm_paths.push(validate_rel_prefix(p)?);
-        }
-        let norm_change = change_uid.map(str::to_ascii_lowercase);
-        for rec in &self.records {
-            if rec.is_expired_at(now) || rec.holder == holder {
-                continue;
-            }
-            if let (Some(c_req), Some(c_held)) = (norm_change.as_deref(), rec.change_uid()) {
-                if c_req == c_held {
-                    return Err(LeaseError::AlreadyHeld {
-                        resource_id: rec.resource_id.clone(),
-                        holder: rec.holder.clone(),
-                    });
-                }
-            }
-            if let Some(held_prefix) = rec.path_prefix() {
-                for p in &norm_paths {
-                    if path_prefixes_overlap(p, held_prefix) {
-                        return Err(LeaseError::AlreadyHeld {
-                            resource_id: rec.resource_id.clone(),
-                            holder: rec.holder.clone(),
-                        });
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.check_conflicts_full_at(holder, paths, &[], change_uid, now)
     }
 }
 

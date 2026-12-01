@@ -60,6 +60,7 @@ pub mod mailmap;
 pub mod maint;
 pub mod matrix_cmds;
 pub mod matrix_rest;
+pub mod mcp;
 pub mod merge;
 pub mod merge_base;
 pub mod merge_engine;
