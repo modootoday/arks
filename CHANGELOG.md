@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.4] - 2026-12-01
+
+Feature-frozen `1.x` GA maintenance release (`18` workspace crates, zero `v2.0` Kinetic
+infrastructure): Cycle 3 Pack B (`R10`–`R11`) scale/monorepo/storage-format/LFS dogfooding
+expansion, immediate worktree/index application on `sparse-checkout init`, Git-standard
+`uploadpack.allowFilter` partial-clone filtering (`blob:none`, `tree:<depth>`, `blob:limit=<n>`)
+across Protocol v0/v1 and v2 in `arks-server`, and `remote.<name>.promisor` +
+`remote.<name>.partialclonefilter` persistence in `arks-remote` (`0/140` live OSV.dev CVEs).
+
 ### Added
 
 - **`v1.0` Dogfooding Routine Pack B (`verify/scripts/run-v1-dogfood-routine.py`, `scripts/arks-maint.sh`, `.agents/skills/v1-arks-dogfooding/SKILL.md`):**
