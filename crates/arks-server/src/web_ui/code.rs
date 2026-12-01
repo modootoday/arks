@@ -206,7 +206,7 @@ pub fn render_tree(repo: &Repository, ctx: &RepoContext, rev: &str, subpath: &st
 
     let subject = commit.message.lines().next().unwrap_or("(no message)");
     let sig_badge = if super::commit_has_sig(&commit) {
-        "<span class=\"badge badge-green\">Verified</span>"
+        super::SIG_BADGE_UNVERIFIED
     } else {
         ""
     };
