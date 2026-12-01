@@ -81,22 +81,67 @@ pub fn sync_index_to_tree_at(
     let oid_kind = repo.oid_kind();
     let flat = flatten_tree_local(repo, oid_kind, commit.tree)?;
 
-    let existing_skip_worktree: std::collections::HashSet<String> = if profile.is_none() {
-        Index::read_path(index_path, oid_kind)
-            .map(|idx| {
-                idx.entries
-                    .into_iter()
-                    .filter(|e| {
-                        e.flags_extended
-                            .is_some_and(|f| (f & CE_SKIP_WORKTREE) != 0)
-                    })
-                    .map(|e| e.path)
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        std::collections::HashSet::new()
-    };
+    let existing_index = Index::read_path(index_path, oid_kind).ok();
+    let index_mtime_sec = fs::metadata(index_path)
+        .ok()
+        .map(|m| file_times(&m).2)
+        .unwrap_or(0);
+
+    let mut existing_skip_worktree: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut existing_by_path: std::collections::HashMap<&str, &IndexEntry> =
+        std::collections::HashMap::new();
+    if let Some(ref idx) = existing_index {
+        existing_by_path.reserve(idx.entries.len());
+        for entry in &idx.entries {
+            if entry.stage() == 0 {
+                existing_by_path.insert(entry.path.as_str(), entry);
+            }
+            if profile.is_none()
+                && entry
+                    .flags_extended
+                    .is_some_and(|f| (f & CE_SKIP_WORKTREE) != 0)
+            {
+                existing_skip_worktree.insert(entry.path.clone());
+            }
+        }
+    }
+
+    if let Some(ref idx) = existing_index
+        && profile.is_none()
+        && idx.extensions.is_empty()
+        && idx.entries.len() == flat.len()
+        && index_mtime_sec != 0
+    {
+        let all_match = idx.entries.iter().all(|ex| {
+            if ex.stage() != 0 {
+                return false;
+            }
+            let Some(&(mode, oid)) = flat.get(&ex.path) else {
+                return false;
+            };
+            let mode_u32 = match mode {
+                TreeMode::Gitlink => 0o160000,
+                TreeMode::Symlink => 0o120000,
+                TreeMode::Executable => 0o100755,
+                TreeMode::File | TreeMode::Tree => 0o100644,
+            };
+            if ex.mode != mode_u32 || ex.oid != oid {
+                return false;
+            }
+            let is_skip = ex
+                .flags_extended
+                .is_some_and(|f| (f & CE_SKIP_WORKTREE) != 0);
+            if mode == TreeMode::Gitlink || is_skip {
+                true
+            } else {
+                ex.mtime_sec != 0 && ex.mtime_sec < index_mtime_sec
+            }
+        });
+        if all_match {
+            return Ok(());
+        }
+    }
 
     let mut entries = Vec::with_capacity(flat.len());
     let mut needs_v3 = false;
@@ -121,16 +166,34 @@ pub fn sync_index_to_tree_at(
             } else if let Some(root) = wt {
                 let full = root.join(&rel);
                 if let Ok(meta) = fs::symlink_metadata(&full) {
-                    if worktree_file_matches_oid(repo, &full, mode, &oid) {
-                        let (cs, cn, ms, mn) = file_times(&meta);
-                        let sz = meta.len().min(u32::MAX as u64) as u32;
-                        #[cfg(unix)]
-                        let (d, i, u, g) = {
-                            use std::os::unix::fs::MetadataExt;
-                            (meta.dev() as u32, meta.ino() as u32, meta.uid(), meta.gid())
-                        };
-                        #[cfg(not(unix))]
-                        let (d, i, u, g) = (0u32, 0u32, 0u32, 0u32);
+                    let (cs, cn, ms, mn) = file_times(&meta);
+                    let sz = meta.len().min(u32::MAX as u64) as u32;
+                    #[cfg(unix)]
+                    let (d, i, u, g) = {
+                        use std::os::unix::fs::MetadataExt;
+                        (meta.dev() as u32, meta.ino() as u32, meta.uid(), meta.gid())
+                    };
+                    #[cfg(not(unix))]
+                    let (d, i, u, g) = (0u32, 0u32, 0u32, 0u32);
+
+                    let cached_stat_clean = existing_by_path.get(rel.as_str()).is_some_and(|ex| {
+                        ex.oid == oid
+                            && ex.mode == mode_u32
+                            && ex.mtime_sec != 0
+                            && index_mtime_sec != 0
+                            && ms < index_mtime_sec
+                            && ex.ctime_sec == cs
+                            && ex.ctime_nsec == cn
+                            && ex.mtime_sec == ms
+                            && ex.mtime_nsec == mn
+                            && ex.dev == d
+                            && ex.ino == i
+                            && ex.uid == u
+                            && ex.gid == g
+                            && ex.size == sz
+                    });
+
+                    if cached_stat_clean || worktree_file_matches_oid(repo, &full, mode, &oid) {
                         (cs, cn, ms, mn, d, i, u, g, sz)
                     } else {
                         // File on disk differs from the tree blob (e.g. preserved dirty edit on
@@ -173,8 +236,15 @@ pub fn sync_index_to_tree_at(
     }
 
     sort_entries(&mut entries);
+    let version = if needs_v3 { 3 } else { 2 };
+    if existing_index.as_ref().is_some_and(|ex| {
+        ex.version == version && ex.extensions.is_empty() && ex.entries == entries
+    }) {
+        return Ok(());
+    }
+
     let index = Index {
-        version: if needs_v3 { 3 } else { 2 },
+        version,
         entries,
         extensions: Vec::new(),
     };

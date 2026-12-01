@@ -414,12 +414,30 @@ fn cmd_status(args: &[String]) -> CliResult<()> {
         }
         return Ok(());
     };
-    let (heads, view, dag) = load_view_and_dag(&repo, &kstore)?;
+    let (heads, view, dag) = super::load_view_and_dag_readonly(&repo, &kstore)?;
+    let ws_id = colocated::workspace_id_for_repo(&repo);
     let wc = colocated::current_wc_oid_for_repo(&repo, &view).map(|o| o.to_hex());
     let leases = IntentLeaseStore::open(repo.common_dir())
         .map(|s| s.list_active())
         .unwrap_or_default();
     let divergent = view.divergent_changes().len();
+    let dirstate = arks_kinetic::DirstateV2::load(repo.common_dir(), &ws_id)
+        .ok()
+        .flatten();
+    let dirstate_cached_files = dirstate
+        .as_ref()
+        .map(|ds| ds.root.file_count().max(ds.blob_cache.len()));
+    let dirstate_merkle = dirstate
+        .as_ref()
+        .and_then(|ds| (!ds.root.merkle_hash.is_empty()).then(|| ds.root.merkle_hash.clone()));
+    let dirstate_json = dirstate.as_ref().map(|ds| {
+        serde_json::json!({
+            "workspace_id": ws_id,
+            "version": ds.version,
+            "cached_files": ds.root.file_count().max(ds.blob_cache.len()),
+            "merkle_hash": (!ds.root.merkle_hash.is_empty()).then_some(ds.root.merkle_hash.as_str()),
+        })
+    });
     if json_out {
         println!(
             "{}",
@@ -431,6 +449,9 @@ fn cmd_status(args: &[String]) -> CliResult<()> {
                 "lease_epoch": view.lease_epoch,
                 "active_intent_leases": leases.len(),
                 "divergent_changes": divergent,
+                "dirstate_cached_files": dirstate_cached_files,
+                "dirstate_merkle": dirstate_merkle,
+                "dirstate": dirstate_json,
             }))
             .map_err(|e| CliError::Msg(e.to_string()))?
         );
@@ -442,6 +463,17 @@ fn cmd_status(args: &[String]) -> CliResult<()> {
         println!("Lease epoch: {}", view.lease_epoch);
         println!("Active intent leases: {}", leases.len());
         println!("Divergent changes: {divergent}");
+        if let Some(ref ds) = dirstate {
+            let count = ds.root.file_count().max(ds.blob_cache.len());
+            let merkle: String = if ds.root.merkle_hash.is_empty() {
+                "(blob-cache)".to_string()
+            } else {
+                ds.root.merkle_hash.chars().take(16).collect()
+            };
+            println!("Dirstate-v2 cache: {count} file(s) (merkle={merkle})");
+        } else {
+            println!("Dirstate-v2 cache: (not initialized)");
+        }
     }
     Ok(())
 }

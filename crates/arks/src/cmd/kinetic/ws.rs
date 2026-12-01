@@ -746,6 +746,10 @@ pub fn cmd_clone_with_profile(args: &[String]) -> CliResult<()> {
     colocated::sync_index_to_tree_sparse(&repo, &head_oid, Some(&profile))?;
     let _ = colocated::configure_kinetic_hide_refs(&repo, true);
     let _ = kstore.reconcile_external_git(&repo, &ws_id);
+    // Initialize Merkle dirstate-v2 for fast O(changed) subsequent scans and status queries.
+    if let Ok((ds, _)) = DirstateV2::build_full(&dest) {
+        let _ = ds.save(repo.common_dir(), &ws_id);
+    }
     let rec = WorkspaceRecord {
         workspace_id: ws_id,
         tier: WorkspaceTier::Physical,

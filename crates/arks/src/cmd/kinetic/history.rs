@@ -89,18 +89,9 @@ pub fn cmd_history(args: &[String]) -> CliResult<()> {
 
 fn count_local_envelopes(common_dir: &Path) -> usize {
     let meta = kinetic_root(common_dir).join("meta");
-    let Ok(rd) = fs::read_dir(&meta) else {
-        return 0;
-    };
-    rd.flatten()
-        .filter(|e| {
-            e.path().is_file()
-                && e.path()
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext == "json")
-        })
-        .count()
+    arks_kinetic::list_object_files(&meta, "json")
+        .map(|items| items.len())
+        .unwrap_or(0)
 }
 
 fn cmd_history_status(args: &[String]) -> CliResult<()> {
@@ -704,21 +695,12 @@ pub fn sync_imported_envelopes_into_view(
     kstore: &KineticStore,
 ) -> CliResult<usize> {
     let meta = kinetic_root(repo.common_dir()).join("meta");
-    let Ok(rd) = fs::read_dir(&meta) else {
+    let Ok(items) = arks_kinetic::list_object_files(&meta, "json") else {
         return Ok(0);
     };
 
     let mut envelopes: Vec<(String, String)> = Vec::new();
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if !path.is_file()
-            || path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_none_or(|e| e != "json")
-        {
-            continue;
-        }
+    for (_id, path) in items {
         let Ok(bytes) = fs::read(&path) else {
             continue;
         };

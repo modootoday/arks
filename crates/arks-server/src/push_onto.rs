@@ -2,14 +2,17 @@
 //!
 //! Eliminates N-agent push-race rejection storms without requiring client-side
 //! pull-rebase-retry loops:
-//! 1. Acquires a per-repository serialization lock for the atomic rebase+CAS window.
-//! 2. Ingests the client's Git packfile & optional `KineticEnvelope`s into the ODB/K-Store.
-//! 3. Enforces the fail-closed conflict fence (unless `allow_conflicts = true`).
-//! 4. Rebases the pushed commit stack in memory atop the live target branch tip via
-//!    `K-Merge` algebraic lattice (`KineticStore::rebase_commit_algebraic`).
-//! 5. Rejects cleanly with HTTP 409 + structured `PathConflict` list if a genuine overlap
+//! 1. Validates inputs and runs a fast fail-closed `ForgeStore` (`corrupt`/`archived`)
+//!    pre-check before touching `.git/objects`.
+//! 2. Decodes the client's Git packfile and writes content-addressed objects into `.git/objects`
+//!    **outside** the per-repository ref lock (deferring thin-pack decode once into the lock
+//!    only if an external delta base is concurrently landing).
+//! 3. Acquires the per-repository `RefUpdateGate` lock strictly for re-opening fresh repo state,
+//!    re-checking `ForgeStore`, persisting `KineticEnvelope`s, conflict-fence validation,
+//!    in-memory `K-Merge` rebase (`KineticStore::rebase_commit_algebraic`), and atomic CAS ref
+//!    advance (`apply_gated_ref_update_locked`).
+//! 4. Rejects cleanly with HTTP 409 + structured `PathConflict` list if a genuine overlap
 //!    conflict occurs (leaving the target ref untouched).
-//! 6. Atomically advances `target_ref` and records a `K-Journal` operation on clean land.
 //!
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §8.3.
 
@@ -19,7 +22,7 @@ use arks_kinetic::{
     KineticEnvelope, KineticStore, MutationCause, PathConflict, ResolverRegistry, SameChangePolicy,
 };
 use arks_oid::Oid;
-use arks_pack::DecodedPack;
+use arks_pack::{DecodedPack, PackError};
 use arks_repo::Repository;
 use arks_store::ObjectStore;
 use base64::Engine as _;
@@ -169,7 +172,7 @@ pub fn execute_push_onto_as(
         None => None,
     };
 
-    // Decode packfile BEFORE taking the per-repo critical-section lock to maximize concurrency.
+    // Base64-decode packfile BEFORE taking the per-repo critical-section lock.
     let pack_bytes = if req.pack_b64.trim().is_empty() {
         Vec::new()
     } else {
@@ -191,35 +194,16 @@ pub fn execute_push_onto_as(
         );
     };
 
-    // Serialize rebase + ref CAS per repository across threads and OS processes.
-    let guard = match acquire_repo_ref_lock(repo.common_dir()) {
-        Ok(g) => g,
-        Err(msg) => return (500, err_result(&target_ref, msg)),
-    };
-
-    // Re-open inside the lock to see fresh pack/ref state written by prior waiters.
-    if let Ok(fresh) = Repository::open(git_dir) {
-        repo = fresh;
+    // Fast fail-closed pre-check before touching `.git/objects` so corrupt or archived
+    // repositories never write loose objects to disk.
+    if let Some(resp) = check_forge_store_writable(repo.common_dir(), &target_ref) {
+        return resp;
     }
 
-    // Fail closed early before mutating ODB or Kinetic sidecar if archived or corrupt.
-    let fstore = crate::web_ui::store::ForgeStore::load_shared(repo.common_dir());
-    if fstore.corrupt {
-        return (
-            500,
-            err_result(
-                &target_ref,
-                "forge store is corrupted; refusing push-onto (fail-closed)",
-            ),
-        );
-    }
-    if fstore.archived {
-        return (
-            403,
-            err_result(&target_ref, "repository is archived (read-only)"),
-        );
-    }
-
+    // Perform heavy packfile decoding and idempotent content-addressed ODB persistence
+    // OUTSIDE `acquire_repo_ref_lock` so concurrent pushers never block each other during
+    // zlib inflate, delta application, and loose-object writes.
+    let mut deferred_thin_pack = false;
     if !pack_bytes.is_empty() {
         if !pack_bytes.starts_with(b"PACK") {
             return (
@@ -231,7 +215,56 @@ pub fn execute_push_onto_as(
             );
         }
         let format = repo.object_format();
-        let decoded = match DecodedPack::decode(&pack_bytes, format) {
+        match DecodedPack::decode_with_external_base(&pack_bytes, format, |base| {
+            repo.get_object(base).ok()
+        }) {
+            Ok(decoded) => {
+                if let Some(resp) = ingest_decoded_pack(&mut repo, decoded, &target_ref) {
+                    return resp;
+                }
+            }
+            Err(PackError::DeltaBaseMissing) => {
+                // A concurrent `push --onto` may be landing the external base object right now;
+                // defer thin-pack decode once into the critical section after re-opening `repo`.
+                deferred_thin_pack = true;
+            }
+            Err(e) => {
+                return (
+                    400,
+                    err_result(&target_ref, format!("pack decode failed: {e}")),
+                );
+            }
+        }
+    }
+
+    // Serialize rebase + ref CAS per repository across threads and OS processes.
+    let guard = match acquire_repo_ref_lock(repo.common_dir()) {
+        Ok(g) => g,
+        Err(msg) => return (500, err_result(&target_ref, msg)),
+    };
+
+    // Re-open inside the lock so `loose_dir_mask`, pack indices, and refs reflect both
+    // our unlocked ODB writes and any objects/refs landed by prior lock holders.
+    repo = match Repository::open(git_dir) {
+        Ok(fresh) => fresh,
+        Err(_) => {
+            return (
+                500,
+                err_result(&target_ref, "repository could not be re-opened"),
+            );
+        }
+    };
+
+    // Re-verify `ForgeStore` under lock in case the repo was archived or corrupted concurrently.
+    if let Some(resp) = check_forge_store_writable(repo.common_dir(), &target_ref) {
+        return resp;
+    }
+
+    if deferred_thin_pack {
+        let format = repo.object_format();
+        let decoded = match DecodedPack::decode_with_external_base(&pack_bytes, format, |base| {
+            repo.get_object(base).ok()
+        }) {
             Ok(d) => d,
             Err(e) => {
                 return (
@@ -240,13 +273,8 @@ pub fn execute_push_onto_as(
                 );
             }
         };
-        for obj in decoded.objects {
-            if let Err(e) = repo.store_mut().put(format, &obj.object) {
-                return (
-                    500,
-                    err_result(&target_ref, format!("object ingest failed: {e}")),
-                );
-            }
+        if let Some(resp) = ingest_decoded_pack(&mut repo, decoded, &target_ref) {
+            return resp;
         }
     }
 
@@ -283,17 +311,14 @@ pub fn execute_push_onto_as(
 
     // Fail-closed push conflict fence on incoming commits.
     if let Err(e) = kstore.push_fence_check(&commit_oids, req.allow_conflicts) {
+        let previous_tip = repo.refs().resolve(&target_ref).ok().map(|o| o.to_hex());
         return (
             409,
             PushOntoResult {
                 ok: false,
                 status: "conflict".into(),
                 target_ref,
-                previous_tip: repo
-                    .refs()
-                    .resolve(&req.target_ref)
-                    .ok()
-                    .map(|o| o.to_hex()),
+                previous_tip,
                 new_tip: None,
                 rebased: false,
                 rewritten: Vec::new(),
@@ -463,6 +488,46 @@ pub fn execute_push_onto_as(
     )
 }
 
+fn check_forge_store_writable(
+    common_dir: &Path,
+    target_ref: &str,
+) -> Option<(u16, PushOntoResult)> {
+    let fstore = crate::web_ui::store::ForgeStore::load_shared(common_dir);
+    if fstore.corrupt {
+        return Some((
+            500,
+            err_result(
+                target_ref,
+                "forge store is corrupted; refusing push-onto (fail-closed)",
+            ),
+        ));
+    }
+    if fstore.archived {
+        return Some((
+            403,
+            err_result(target_ref, "repository is archived (read-only)"),
+        ));
+    }
+    None
+}
+
+fn ingest_decoded_pack(
+    repo: &mut Repository,
+    decoded: DecodedPack,
+    target_ref: &str,
+) -> Option<(u16, PushOntoResult)> {
+    let format = repo.object_format();
+    for obj in decoded.objects {
+        if let Err(e) = repo.store_mut().put(format, &obj.object) {
+            return Some((
+                500,
+                err_result(target_ref, format!("object ingest failed: {e}")),
+            ));
+        }
+    }
+    None
+}
+
 fn first_parent_oid(repo: &Repository, commit_oid: &Oid) -> Option<Oid> {
     let raw = repo.get_object(commit_oid).ok()?;
     let commit = arks_object::Commit::decode(&raw.payload).ok()?;
@@ -481,5 +546,313 @@ fn err_result(target_ref: &str, msg: impl Into<String>) -> PushOntoResult {
         conflicted_commit: None,
         conflicts: Vec::new(),
         message: Some(msg.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arks_kinetic::ChangeUid;
+    use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
+    use arks_pack::EncodedPack;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    fn test_signature(ts: i64) -> Signature {
+        Signature {
+            name: "test".into(),
+            email: "test@example.invalid".into(),
+            timestamp: ts,
+            timezone: "+0000".into(),
+        }
+    }
+
+    fn init_bare_repo(root: &Path) -> (Repository, Oid) {
+        fs::create_dir_all(root.join("objects")).unwrap();
+        fs::create_dir_all(root.join("refs/heads")).unwrap();
+        fs::write(root.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(root.join("config"), b"[core]\n\tbare = true\n").unwrap();
+        let mut repo = Repository::open(root).unwrap();
+        let fmt = repo.object_format();
+        let blob_oid = repo
+            .store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Blob, b"base\n".to_vec()))
+            .unwrap();
+        let tree_oid = repo
+            .store_mut()
+            .put(
+                fmt,
+                &RawObject::new(
+                    ObjectKind::Tree,
+                    Tree {
+                        entries: vec![TreeEntry {
+                            mode: TreeMode::File,
+                            name: "base.txt".into(),
+                            oid: blob_oid,
+                        }],
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+        let sig = test_signature(1_700_000_000);
+        let commit_oid = repo
+            .store_mut()
+            .put(
+                fmt,
+                &RawObject::new(
+                    ObjectKind::Commit,
+                    Commit {
+                        tree: tree_oid,
+                        parents: Vec::new(),
+                        author: sig.clone(),
+                        committer: sig,
+                        gpgsig: None,
+                        message: "init\n".into(),
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &commit_oid, None)
+            .unwrap();
+        (repo, commit_oid)
+    }
+
+    fn build_unpacked_commit_bundle(
+        repo: &Repository,
+        parent: Oid,
+        file_name: &str,
+        file_bytes: &[u8],
+        msg: &str,
+    ) -> (Oid, Oid, Oid, String) {
+        let fmt = repo.object_format();
+        let blob = RawObject::new(ObjectKind::Blob, file_bytes.to_vec());
+        let blob_oid = blob.oid(fmt).unwrap();
+
+        let tree_bytes = Tree {
+            entries: vec![TreeEntry {
+                mode: TreeMode::File,
+                name: file_name.to_string(),
+                oid: blob_oid,
+            }],
+        }
+        .encode()
+        .unwrap();
+        let tree = RawObject::new(ObjectKind::Tree, tree_bytes);
+        let tree_oid = tree.oid(fmt).unwrap();
+
+        let sig = test_signature(1_700_000_100);
+        let commit_bytes = Commit {
+            tree: tree_oid,
+            parents: vec![parent],
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: msg.to_string(),
+        }
+        .encode()
+        .unwrap();
+        let commit = RawObject::new(ObjectKind::Commit, commit_bytes);
+        let commit_oid = commit.oid(fmt).unwrap();
+
+        let encoded = EncodedPack::from_undeltified(fmt, &[blob, tree, commit]).unwrap();
+        let pack_b64 = base64::engine::general_purpose::STANDARD.encode(&encoded.pack);
+        (blob_oid, tree_oid, commit_oid, pack_b64)
+    }
+
+    fn loose_object_path(common_dir: &Path, oid: &Oid) -> PathBuf {
+        let hex = oid.to_hex();
+        common_dir.join("objects").join(&hex[..2]).join(&hex[2..])
+    }
+
+    #[test]
+    fn unlocked_pack_decode_persists_objects_while_ref_lock_held() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, base_oid) = init_bare_repo(tmp.path());
+        let common_dir = repo.common_dir().to_path_buf();
+
+        let (blob_oid, _tree_oid, commit_oid, pack_b64) = build_unpacked_commit_bundle(
+            &repo,
+            base_oid,
+            "unlocked.txt",
+            b"persisted-while-ref-lock-held\n",
+            "unlocked pack commit\n",
+        );
+
+        let blob_path = loose_object_path(&common_dir, &blob_oid);
+        let commit_path = loose_object_path(&common_dir, &commit_oid);
+        assert!(!blob_path.exists());
+        assert!(!commit_path.exists());
+
+        // Thread A holds the per-repository RefUpdateGate lock.
+        let guard = acquire_repo_ref_lock(&common_dir).unwrap();
+
+        let req = PushOntoRequest {
+            target_ref: "main".into(),
+            old_base_oid: Some(base_oid.to_hex()),
+            commit_oids: vec![commit_oid.to_hex()],
+            pack_b64,
+            envelopes: Vec::new(),
+            actor: Some("agent-b".into()),
+            allow_conflicts: false,
+        };
+        let git_dir_b = common_dir.clone();
+        let handle = std::thread::spawn(move || execute_push_onto(&git_dir_b, &req));
+
+        // Poll while Thread A STILL holds `guard`: Thread B MUST decode the packfile and
+        // persist both the blob and commit loose objects into `.git/objects/` BEFORE `guard`
+        // is released!
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(blob_path.is_file() && commit_path.is_file()) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for unlocked pack decode to persist objects while ref lock held"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Verify the ref itself was NOT mutated while Thread A held the lock.
+        let fresh_during_lock = Repository::open(&common_dir).unwrap();
+        assert_eq!(
+            fresh_during_lock.refs().resolve("refs/heads/main").unwrap(),
+            base_oid
+        );
+
+        // Release Thread A's lock and verify Thread B lands cleanly with HTTP 200.
+        drop(guard);
+        let (status, res) = handle.join().unwrap();
+        assert_eq!(status, 200, "unexpected push-onto result: {res:?}");
+        assert!(res.ok);
+        assert_eq!(res.status, "landed");
+        assert_eq!(res.target_ref, "refs/heads/main");
+        assert_eq!(
+            res.previous_tip.as_deref(),
+            Some(base_oid.to_hex().as_str())
+        );
+        assert_eq!(res.new_tip.as_deref(), Some(commit_oid.to_hex().as_str()));
+        assert!(!res.rebased);
+
+        let after = Repository::open(&common_dir).unwrap();
+        assert_eq!(after.refs().resolve("refs/heads/main").unwrap(), commit_oid);
+        assert_eq!(
+            after.get_object(&blob_oid).unwrap().payload,
+            b"persisted-while-ref-lock-held\n"
+        );
+    }
+
+    #[test]
+    fn archived_and_corrupt_precheck_rejects_without_writing_objects() {
+        // 1. Archived repository -> 403 and zero loose objects written.
+        {
+            let tmp = TempDir::new().unwrap();
+            let (repo, base_oid) = init_bare_repo(tmp.path());
+            let common_dir = repo.common_dir().to_path_buf();
+
+            crate::web_ui::store::ForgeStore::update(&common_dir, |s| {
+                s.archived = true;
+            })
+            .unwrap();
+
+            let (blob_oid, tree_oid, commit_oid, pack_b64) = build_unpacked_commit_bundle(
+                &repo,
+                base_oid,
+                "archived.txt",
+                b"must-not-write-archived\n",
+                "archived reject\n",
+            );
+            let req = PushOntoRequest {
+                target_ref: "main".into(),
+                old_base_oid: Some(base_oid.to_hex()),
+                commit_oids: vec![commit_oid.to_hex()],
+                pack_b64,
+                envelopes: Vec::new(),
+                actor: Some("agent".into()),
+                allow_conflicts: false,
+            };
+
+            let (status, res) = execute_push_onto(&common_dir, &req);
+            assert_eq!(status, 403, "expected 403 for archived repo: {res:?}");
+            assert!(!res.ok);
+            assert!(!loose_object_path(&common_dir, &blob_oid).exists());
+            assert!(!loose_object_path(&common_dir, &tree_oid).exists());
+            assert!(!loose_object_path(&common_dir, &commit_oid).exists());
+        }
+
+        // 2. Corrupt ForgeStore -> 500 and zero loose objects written.
+        {
+            let tmp = TempDir::new().unwrap();
+            let (repo, base_oid) = init_bare_repo(tmp.path());
+            let common_dir = repo.common_dir().to_path_buf();
+
+            let forge_dir = crate::web_ui::store::active_forge_dir(&common_dir);
+            fs::create_dir_all(&forge_dir).unwrap();
+            fs::write(forge_dir.join("store.json"), b"{corrupt forge json").unwrap();
+
+            let (blob_oid, tree_oid, commit_oid, pack_b64) = build_unpacked_commit_bundle(
+                &repo,
+                base_oid,
+                "corrupt.txt",
+                b"must-not-write-corrupt\n",
+                "corrupt reject\n",
+            );
+            let req = PushOntoRequest {
+                target_ref: "main".into(),
+                old_base_oid: Some(base_oid.to_hex()),
+                commit_oids: vec![commit_oid.to_hex()],
+                pack_b64,
+                envelopes: Vec::new(),
+                actor: Some("agent".into()),
+                allow_conflicts: false,
+            };
+
+            let (status, res) = execute_push_onto(&common_dir, &req);
+            assert_eq!(status, 500, "expected 500 for corrupt forge store: {res:?}");
+            assert!(!res.ok);
+            assert!(!loose_object_path(&common_dir, &blob_oid).exists());
+            assert!(!loose_object_path(&common_dir, &tree_oid).exists());
+            assert!(!loose_object_path(&common_dir, &commit_oid).exists());
+        }
+    }
+
+    #[test]
+    fn push_fence_rejection_resolves_normalized_target_ref() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, base_oid) = init_bare_repo(tmp.path());
+        let common_dir = repo.common_dir().to_path_buf();
+
+        let (_blob_oid, _tree_oid, commit_oid, pack_b64) = build_unpacked_commit_bundle(
+            &repo,
+            base_oid,
+            "conflict.txt",
+            b"conflicted\n",
+            "conflicted commit\n",
+        );
+        let mut env = KineticEnvelope::new_draft(&commit_oid, ChangeUid::generate());
+        env.conflict_ref = Some("synthetic-conflict-manifest".into());
+
+        let req = PushOntoRequest {
+            target_ref: "main".into(),
+            old_base_oid: Some(base_oid.to_hex()),
+            commit_oids: vec![commit_oid.to_hex()],
+            pack_b64,
+            envelopes: vec![env],
+            actor: Some("agent".into()),
+            allow_conflicts: false,
+        };
+
+        let (status, res) = execute_push_onto(&common_dir, &req);
+        assert_eq!(status, 409, "expected 409 from push_fence_check: {res:?}");
+        assert_eq!(res.status, "conflict");
+        assert_eq!(res.target_ref, "refs/heads/main");
+        assert_eq!(
+            res.previous_tip.as_deref(),
+            Some(base_oid.to_hex().as_str())
+        );
     }
 }

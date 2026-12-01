@@ -3,8 +3,8 @@
 
 use crate::cmd::kinetic::{
     build_revset_ctx, colocated, default_actor, default_signature, load_view_and_dag,
-    materialize_commit_to_worktree, open_kinetic_and_sync, resolve_single_rev, set_workspace_head,
-    wants_help_flag,
+    materialize_commit_to_worktree, materialize_commit_to_worktree_diff, open_kinetic_and_sync,
+    resolve_single_rev, set_workspace_head, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::{
@@ -59,7 +59,7 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
     let actor = default_actor();
     let resolvers = ResolverRegistry::default();
     let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
-    let snap_changed = snap_report.as_ref().is_some_and(|r| r.changed);
+    let worktree_snapshotted = snap_report.is_some();
 
     let ctx = build_revset_ctx(&repo, &kstore, &dag, &view);
     let mutable_set: BTreeSet<String> = evaluate("mutable()", &ctx)
@@ -71,7 +71,6 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
     if let Some(target_expr) = to_expr {
         let target_oid = resolve_single_rev(&target_expr, &repo, &kstore, &dag, &view)?;
         if target_oid == wc_oid {
-            let _ = snap_changed;
             return amend_in_place(
                 &mut repo,
                 &kstore,
@@ -85,6 +84,7 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
                 &ws_id,
                 &resolvers,
                 emit_trailer,
+                worktree_snapshotted,
                 json_out,
             );
         }
@@ -208,7 +208,11 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
         }
 
         colocated::update_local_branches_pointing_at(&mut repo, &mut view, &rewrites)?;
-        materialize_commit_to_worktree(&repo, &new_wc, Some(&wc_oid))?;
+        if worktree_snapshotted {
+            materialize_commit_to_worktree_diff(&repo, &new_wc, Some(&wc_oid))?;
+        } else {
+            materialize_commit_to_worktree(&repo, &new_wc, Some(&wc_oid))?;
+        }
         colocated::sync_colocated_head_and_index(&mut repo, &new_wc, head_branch_at_wc.as_deref())?;
         colocated::record_colocated_head_in_view(&repo, &mut view);
 
@@ -249,7 +253,6 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
 
-    let _ = snap_changed;
     amend_in_place(
         &mut repo,
         &kstore,
@@ -263,6 +266,7 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
         &ws_id,
         &resolvers,
         emit_trailer,
+        worktree_snapshotted,
         json_out,
     )
 }
@@ -281,6 +285,7 @@ fn amend_in_place(
     ws_id: &str,
     resolvers: &ResolverRegistry,
     emit_trailer: bool,
+    worktree_snapshotted: bool,
     json_out: bool,
 ) -> CliResult<()> {
     let raw = repo.get_object(&wc_oid)?;
@@ -362,7 +367,11 @@ fn amend_in_place(
     )?;
 
     colocated::update_local_branches_pointing_at(repo, view, &rewrites)?;
-    materialize_commit_to_worktree(repo, &new_oid, Some(&wc_oid))?;
+    if worktree_snapshotted {
+        materialize_commit_to_worktree_diff(repo, &new_oid, Some(&wc_oid))?;
+    } else {
+        materialize_commit_to_worktree(repo, &new_oid, Some(&wc_oid))?;
+    }
     colocated::sync_colocated_head_and_index(repo, &new_oid, head_branch_at_wc.as_deref())?;
     colocated::record_colocated_head_in_view(repo, view);
 
