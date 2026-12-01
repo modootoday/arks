@@ -16,12 +16,14 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import pathlib
 import re
 import subprocess
 import sys
+import time
 from typing import Any
 
 OWNER_IDENTITY = "Choi Won <1237913+myso-kr@users.noreply.github.com>"
@@ -82,6 +84,105 @@ DEFAULT_MAX_OPEN_AGENT_PRS_PER_BASE = 3
 DEFAULT_MAX_OPEN_AGENT_PRS_TOTAL = 6
 MAX_OPEN_AGENT_PRS = DEFAULT_MAX_OPEN_AGENT_PRS_PER_BASE
 
+_ENGINE: dict[str, Any] = {
+    "vcs_bin": os.environ.get("ARKS_MAINT_VCS_BIN", "git") or "git",
+    "forge_bin": os.environ.get("ARKS_MAINT_FORGE_BIN", "gh") or "gh",
+    "dogfood_log": os.environ.get("ARKS_DOGFOOD_LOG") or None,
+    "dogfood_wave": os.environ.get("ARKS_DOGFOOD_WAVE", "routine") or "routine",
+}
+
+
+def configure_engine(
+    *,
+    vcs_bin: str | None = None,
+    forge_bin: str | None = None,
+    dogfood_log: str | None = None,
+    dogfood_wave: str | None = None,
+) -> None:
+    if vcs_bin:
+        _ENGINE["vcs_bin"] = vcs_bin
+    if forge_bin:
+        _ENGINE["forge_bin"] = forge_bin
+    if dogfood_log is not None:
+        _ENGINE["dogfood_log"] = dogfood_log or None
+    if dogfood_wave:
+        _ENGINE["dogfood_wave"] = dogfood_wave
+
+
+def _is_arks_binary(bin_path: str) -> bool:
+    name = os.path.basename(bin_path).lower()
+    return name in ("arks", "arks.exe") or name.startswith("arks-")
+
+
+def _append_dogfood_log(entry: dict[str, Any]) -> None:
+    log_path = _ENGINE.get("dogfood_log")
+    if not log_path:
+        return
+    p = pathlib.Path(log_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, sort_keys=False) + "\n")
+
+
+def run_engine(
+    role: str,
+    args: list[str],
+    *,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    if role == "vcs":
+        bin_path = str(_ENGINE["vcs_bin"])
+        personality = "git"
+    elif role == "forge":
+        bin_path = str(_ENGINE["forge_bin"])
+        personality = "gh"
+    else:
+        raise ValueError(f"unknown engine role: {role}")
+
+    env = os.environ.copy()
+    if _is_arks_binary(bin_path):
+        env["ARKS_PERSONALITY"] = personality
+
+    cmd = [bin_path, *args]
+    t0 = time.perf_counter()
+    proc = subprocess.run(cmd, text=True, capture_output=True, env=env)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    _append_dogfood_log(
+        {
+            "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "wave": _ENGINE["dogfood_wave"],
+            "suite": "D4-governance",
+            "level": "D4",
+            "personality": personality,
+            "binary": bin_path,
+            "argv": args,
+            "exit_code": proc.returncode,
+            "duration_ms": elapsed_ms,
+            "max_rss_kb": None,
+            "oracle_exit_code": None,
+            "oracle_match": None,
+            "fallback_used": False,
+            "friction_id": None,
+            "severity": None,
+            "stderr_excerpt": (proc.stderr or "").strip()[:300],
+        }
+    )
+
+    if check and proc.returncode != 0:
+        raise RuntimeError(
+            f"command failed ({proc.returncode}): {' '.join(cmd)}\n{proc.stderr.strip()}"
+        )
+    return proc
+
+
+def run_vcs(args: list[str], *, check: bool = True) -> str:
+    return run_engine("vcs", args, check=check).stdout.strip()
+
+
+def run_forge(args: list[str], *, check: bool = True) -> str:
+    return run_engine("forge", args, check=check).stdout.strip()
+
 
 def load_release_lines_config(
     manifest_path: pathlib.Path | None = None,
@@ -95,11 +196,7 @@ def load_release_lines_config(
         except OSError:
             raw_text = None
     elif manifest_path is None:
-        proc = subprocess.run(
-            ["git", "show", "origin/main:.github/release-lines.json"],
-            text=True,
-            capture_output=True,
-        )
+        proc = run_engine("vcs", ["show", "origin/main:.github/release-lines.json"], check=False)
         if proc.returncode == 0 and proc.stdout.strip():
             raw_text = proc.stdout
     if not raw_text:
@@ -186,6 +283,10 @@ def analyze_open_prs_by_base(
 
 
 def run(cmd: list[str], *, check: bool = True) -> str:
+    if cmd and cmd[0] == "git":
+        return run_vcs(cmd[1:], check=check)
+    if cmd and cmd[0] == "gh":
+        return run_forge(cmd[1:], check=check)
     proc = subprocess.run(cmd, text=True, capture_output=True)
     if check and proc.returncode != 0:
         raise RuntimeError(
@@ -204,16 +305,14 @@ def parse_lease_field(body: str, label: str) -> str | None:
 
 
 def gh_json(args: list[str]) -> Any:
-    return json.loads(run(["gh", *args]))
+    return json.loads(run_forge(args))
 
 
 def list_remote_branches(repo: str | None) -> list[str]:
     if repo:
         data = gh_json(["api", f"repos/{repo}/branches", "--paginate"])
         return sorted(b["name"] for b in data)
-    proc = subprocess.run(
-        ["git", "ls-remote", "--heads", "origin"], text=True, capture_output=True
-    )
+    proc = run_engine("vcs", ["ls-remote", "--heads", "origin"], check=False)
     if proc.returncode == 0 and proc.stdout.strip():
         out: list[str] = []
         for line in proc.stdout.splitlines():
@@ -232,8 +331,8 @@ def cmd_sweep(args: argparse.Namespace) -> int:
 
     if not args.no_fetch:
         for branch in active_branches:
-            run(
-                ["git", "fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
+            run_vcs(
+                ["fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
                 check=False,
             )
 
@@ -657,6 +756,29 @@ def cmd_pr_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_engine_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--vcs-bin",
+        default=None,
+        help="VCS executable path (default: $ARKS_MAINT_VCS_BIN or git; sets ARKS_PERSONALITY=git for arks)",
+    )
+    p.add_argument(
+        "--forge-bin",
+        default=None,
+        help="Forge executable path (default: $ARKS_MAINT_FORGE_BIN or gh; sets ARKS_PERSONALITY=gh for arks)",
+    )
+    p.add_argument(
+        "--dogfood-log",
+        default=None,
+        help="Optional JSONL path to record every VCS/forge invocation (default: $ARKS_DOGFOOD_LOG)",
+    )
+    p.add_argument(
+        "--dogfood-wave",
+        default=None,
+        help="Telemetry wave label (default: $ARKS_DOGFOOD_WAVE or routine)",
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="agy automated-development governance checker")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -666,6 +788,7 @@ def main() -> int:
     p_sweep.add_argument("--no-fetch", action="store_true", help="Skip git fetch of active lines")
     p_sweep.add_argument("--json", action="store_true", help="Emit JSON output")
     p_sweep.add_argument("--strict", action="store_true", help="Exit 1 on any sweep finding")
+    _add_engine_args(p_sweep)
     p_sweep.set_defaults(func=cmd_sweep)
 
     p_gate = sub.add_parser("gate", help="Portable local pre-push gate")
@@ -674,6 +797,7 @@ def main() -> int:
     p_gate.add_argument("--skip-rust", action="store_true", help="Skip Rust checks")
     p_gate.add_argument("--allow-dirty", action="store_true", help="Allow dirty working tree")
     p_gate.add_argument("--allow-any-branch", action="store_true", help="Skip agy/* branch check")
+    _add_engine_args(p_gate)
     p_gate.set_defaults(func=cmd_gate)
 
     p_pr = sub.add_parser("pr-check", help="Validate agy PR lease and per-base overlap")
@@ -688,9 +812,16 @@ def main() -> int:
         action="store_true",
         help="Check per-base open PR cap, lane collisions, and hot-file collisions via gh",
     )
+    _add_engine_args(p_pr)
     p_pr.set_defaults(func=cmd_pr_check)
 
     args = parser.parse_args()
+    configure_engine(
+        vcs_bin=args.vcs_bin,
+        forge_bin=args.forge_bin,
+        dogfood_log=args.dogfood_log,
+        dogfood_wave=args.dogfood_wave,
+    )
     return args.func(args)
 
 
