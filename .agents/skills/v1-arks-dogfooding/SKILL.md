@@ -1,6 +1,6 @@
 ---
 name: v1-arks-dogfooding
-description: 'Use when maintaining the v1.0 GA LTS branch using arks itself: run arks-maint.sh sweep/gate/exec/hub, execute the R1-R7 dogfooding harness (host advisory or Docker clean-room), capture zero-silent-fallback JSONL telemetry, and triage P0-P3 friction into atomic port/all-active fix PRs.'
+description: 'Use when maintaining the v1.0 GA LTS branch using arks itself: run arks-maint.sh sweep/gate/exec/hub, execute the R1-R9 dogfooding harness (--pack core|pack-a|all; host advisory or Docker clean-room), capture zero-silent-fallback JSONL telemetry, and triage P0-P3 friction into atomic port/all-active fix PRs.'
 ---
 # `v1.0` `arks` Dogfooding Maintenance Routine
 
@@ -10,7 +10,7 @@ Governance rules: `96-agy-parallel-governance`, `28-evidence-honesty`, `30-cli-s
 ## When to use
 
 - Running day-to-day `v1.0` maintenance (`sweep`, branch/commit/diff, `gate`) through `arks` itself.
-- Measuring real-world `arks` CLI, remote, `arks hub`, `shim`, `doctor`, and `lease` friction on `modootoday/arks`.
+- Measuring real-world `arks` CLI, patch/merge/history (Pack A `R8`–`R9`), remote, `arks hub`, `shim`, `doctor`, and `lease` friction on `modootoday/arks`.
 - Reproducing and verifying `P0`–`P3` fixes before cutting a `1.x` maintenance release.
 
 ## Commands
@@ -29,8 +29,8 @@ bash scripts/arks-maint.sh fsck   # external stock-git integrity oracle
 # 3. Portable pre-push gate executed via arks
 bash scripts/arks-maint.sh gate --base origin/v1.0
 
-# 4. Full R1-R7 empirical measurement suite (host advisory)
-bash scripts/arks-maint.sh dogfood --wave routine --venue host-advisory --out-dir .spec.local/dogfood/latest
+# 4. Full R1-R9 empirical measurement suite (host advisory; --pack core|pack-a|all)
+bash scripts/arks-maint.sh dogfood --pack all --wave routine --venue host-advisory --out-dir .spec.local/dogfood/latest
 ```
 
 ## Hard rules

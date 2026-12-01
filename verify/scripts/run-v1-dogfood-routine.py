@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v1.0 Dogfooding Maintenance Routine Harness (R1-R7 / D1-D4).
+"""v1.0 Dogfooding Maintenance Routine Harness (R1-R9 / D1-D4; Core + Pack A).
 
 Executes real-world v1.0 repository maintenance workflows directly through `arks`
 (`git`, `gh`, and `arks` personalities plus `arks lease`, `arks shim`, `arks doctor`)
@@ -27,6 +27,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.request
@@ -1833,6 +1834,766 @@ class DogfoodRunner:
             checks.append(ok)
         return {"passed": sum(checks), "total": len(checks)}
 
+    # --- R8: Pack A — Merge Conflicts, rerere, Patch Exchange & Checkout Ergonomics (D2) ---
+    def suite_r8(self) -> dict[str, Any]:
+        repo = self.make_isolated_clone("r8-pack-a-merge")
+        checks: list[bool] = []
+        env = {**self._owner_env(), "GIT_EDITOR": "true", "EDITOR": "true"}
+
+        # 1. Branch creation via `switch -c` / `switch` and conflicting 3-way setup
+        r = self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["switch", "-c", "pack-a-base"],
+            cwd=repo,
+            env=env,
+            label="R8 switch -c pack-a-base",
+        )
+        checks.append(r["ok"])
+
+        merge_file = repo / "pack_a_merge.txt"
+        merge_file.write_text("line1\nshared\nline3\n", encoding="utf-8")
+        self.run_arks(suite="R8", level="D2", personality="git", argv=["add", "pack_a_merge.txt"], cwd=repo, label="R8 add base")
+        self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["commit", "-m", "chore(pack-a): seed merge base"],
+            cwd=repo,
+            env=env,
+            label="R8 commit base",
+        )
+        base_seed_oid = self._exec_measured(["git", "rev-parse", "HEAD"], cwd=repo)[1].strip()
+
+        self.run_arks(suite="R8", level="D2", personality="git", argv=["switch", "-c", "pack-a-side"], cwd=repo, label="R8 switch -c pack-a-side")
+        merge_file.write_text("line1\nside-change\nline3\n", encoding="utf-8")
+        self.run_arks(suite="R8", level="D2", personality="git", argv=["add", "pack_a_merge.txt"], cwd=repo, label="R8 add side")
+        self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["commit", "-m", "feat(pack-a): side branch change"],
+            cwd=repo,
+            env=env,
+            label="R8 commit side",
+        )
+
+        checks.append(
+            self.run_arks(
+                suite="R8",
+                level="D2",
+                personality="git",
+                argv=["switch", "pack-a-base"],
+                cwd=repo,
+                label="R8 switch pack-a-base",
+            )["ok"]
+        )
+        merge_file.write_text("line1\nbase-change\nline3\n", encoding="utf-8")
+        self.run_arks(suite="R8", level="D2", personality="git", argv=["add", "pack_a_merge.txt"], cwd=repo, label="R8 add base edit")
+        self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["commit", "-m", "feat(pack-a): base branch change"],
+            cwd=repo,
+            env=env,
+            label="R8 commit base edit",
+        )
+        pre_merge_oid = self._exec_measured(["git", "rev-parse", "HEAD"], cwd=repo)[1].strip()
+
+        # Enable rerere before conflicting merges
+        self.run_arks(suite="R8", level="D2", personality="git", argv=["config", "rerere.enabled", "true"], cwd=repo, label="R8 enable rerere")
+
+        # 2. Conflicting 3-way merge -> must fail with conflict markers, then `merge --abort`
+        r_m1 = self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["merge", "pack-a-side"],
+            cwd=repo,
+            env=env,
+            expect_rc=None,
+            label="R8 conflicting 3-way merge",
+        )
+        m1_text = merge_file.read_text(encoding="utf-8", errors="ignore") if merge_file.is_file() else ""
+        m1_ok = r_m1["rc"] != 0 and "<<<<<<<" in m1_text and "=======" in m1_text and ">>>>>>>" in m1_text
+        if not m1_ok:
+            self.record_friction(
+                suite="R8",
+                level="D2",
+                severity="P1",
+                title="R8 conflicting merge did not fail with standard conflict markers",
+                argv=["merge", "pack-a-side"],
+                detail=f"rc={r_m1['rc']} file={m1_text[:200]} stderr={r_m1['stderr'][:200]}",
+            )
+        checks.append(m1_ok)
+
+        r_ab = self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["merge", "--abort"],
+            cwd=repo,
+            env=env,
+            label="R8 merge --abort",
+        )
+        ab_clean = self._exec_measured(["git", "status", "--porcelain"], cwd=repo)[1].strip() == ""
+        ab_ok = r_ab["ok"] and ab_clean and "base-change" in merge_file.read_text(encoding="utf-8", errors="ignore")
+        if r_ab["ok"] and not ab_ok:
+            self.record_friction(
+                suite="R8",
+                level="D2",
+                severity="P1",
+                title="R8 merge --abort left dirty worktree or wrong content",
+                argv=["merge", "--abort"],
+                detail=f"clean={ab_clean} content={merge_file.read_text(encoding='utf-8', errors='ignore')[:200]}",
+            )
+        checks.append(ab_ok)
+
+        # 3. Conflict resolution + `merge --continue` (creates 2-parent merge commit & records rerere)
+        self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["merge", "pack-a-side"],
+            cwd=repo,
+            env=env,
+            expect_rc=None,
+            label="R8 merge conflict for continue",
+        )
+        merge_file.write_text("line1\nresolved-both\nline3\n", encoding="utf-8")
+        self.run_arks(suite="R8", level="D2", personality="git", argv=["add", "pack_a_merge.txt"], cwd=repo, label="R8 stage resolved merge")
+        r_cont = self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["merge", "--continue"],
+            cwd=repo,
+            env=env,
+            label="R8 merge --continue",
+        )
+        parents_out = self._exec_measured(["git", "show", "-s", "--format=%P", "HEAD"], cwd=repo)[1].strip().split()
+        cont_ok = r_cont["ok"] and len(parents_out) == 2
+        if r_cont["ok"] and not cont_ok:
+            self.record_friction(
+                suite="R8",
+                level="D2",
+                severity="P1",
+                title="R8 merge --continue did not produce a 2-parent merge commit",
+                argv=["merge", "--continue"],
+                detail=f"parents={parents_out}",
+            )
+        checks.append(cont_ok)
+
+        # 4. rerere recorded-resolution replay on fresh branch at pre_merge_oid
+        self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["switch", "-c", "pack-a-rerere", pre_merge_oid],
+            cwd=repo,
+            env=env,
+            label="R8 switch -c pack-a-rerere",
+        )
+        self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["merge", "pack-a-side"],
+            cwd=repo,
+            env=env,
+            expect_rc=None,
+            label="R8 merge for rerere replay",
+        )
+        rerere_text = merge_file.read_text(encoding="utf-8", errors="ignore") if merge_file.is_file() else ""
+        if "resolved-both" not in rerere_text or "<<<<<<<" in rerere_text:
+            # Try explicit `arks rerere` if merge did not auto-invoke rerere
+            self.run_arks(
+                suite="R8",
+                level="D2",
+                personality="git",
+                argv=["rerere"],
+                cwd=repo,
+                env=env,
+                expect_rc=None,
+                label="R8 explicit rerere",
+            )
+            rerere_text = merge_file.read_text(encoding="utf-8", errors="ignore") if merge_file.is_file() else ""
+        rerere_ok = "resolved-both" in rerere_text and "<<<<<<<" not in rerere_text
+        if not rerere_ok:
+            self.record_friction(
+                suite="R8",
+                level="D2",
+                severity="P2",
+                title="R8 rerere failed to replay recorded conflict resolution",
+                argv=["merge", "pack-a-side"],
+                detail=f"content after merge+rerere={rerere_text[:250]}",
+            )
+        checks.append(rerere_ok)
+        # Clean up conflict state regardless of rerere result
+        self.run_arks(suite="R8", level="D2", personality="git", argv=["merge", "--abort"], cwd=repo, env=env, expect_rc=None, label="R8 abort rerere merge")
+        self._exec_measured(["git", "reset", "--hard", "HEAD"], cwd=repo)
+
+        # 5. format-patch -> am & apply --check --3way
+        self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["switch", "-c", "pack-a-patch-src", base_seed_oid],
+            cwd=repo,
+            label="R8 switch -c pack-a-patch-src",
+        )
+        patch_file = repo / "pack_a_patch.txt"
+        patch_file.write_text("alpha\nbeta\n", encoding="utf-8")
+        self.run_arks(suite="R8", level="D2", personality="git", argv=["add", "pack_a_patch.txt"], cwd=repo, label="R8 add patch 1")
+        self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["commit", "-m", "feat(pack-a): patch commit one"],
+            cwd=repo,
+            env=env,
+            label="R8 commit patch 1",
+        )
+        patch_file.write_text("alpha\nbeta-patched\n", encoding="utf-8")
+        self.run_arks(suite="R8", level="D2", personality="git", argv=["add", "pack_a_patch.txt"], cwd=repo, label="R8 add patch 2")
+        self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["commit", "-m", "feat(pack-a): patch commit two"],
+            cwd=repo,
+            env=env,
+            label="R8 commit patch 2",
+        )
+
+        patch_dir = self.tmp_root / "r8-patches"
+        patch_dir.mkdir(parents=True, exist_ok=True)
+        r_fp = self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["format-patch", "-2", "-o", str(patch_dir)],
+            cwd=repo,
+            env=env,
+            label="R8 format-patch -2",
+        )
+        patches = sorted(patch_dir.glob("*.patch"))
+        fp_ok = r_fp["ok"] and len(patches) == 2
+        if r_fp["ok"] and not fp_ok:
+            self.record_friction(
+                suite="R8",
+                level="D2",
+                severity="P1",
+                title="R8 format-patch -2 did not emit 2 patch files",
+                argv=["format-patch", "-2", "-o", "<tmp>/r8-patches"],
+                detail=f"found={len(patches)} stdout={r_fp['stdout'][:200]}",
+            )
+        checks.append(fp_ok)
+
+        self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["switch", "-c", "pack-a-am-target", base_seed_oid],
+            cwd=repo,
+            label="R8 switch -c pack-a-am-target",
+        )
+        am_ok = False
+        if len(patches) == 2:
+            r_am = self.run_arks(
+                suite="R8",
+                level="D2",
+                personality="git",
+                argv=["am", str(patches[0]), str(patches[1])],
+                cwd=repo,
+                env=env,
+                label="R8 am 2 patches",
+            )
+            am_ok = (
+                r_am["ok"]
+                and patch_file.is_file()
+                and patch_file.read_text(encoding="utf-8", errors="ignore") == "alpha\nbeta-patched\n"
+            )
+            if r_am["ok"] and not am_ok:
+                self.record_friction(
+                    suite="R8",
+                    level="D2",
+                    severity="P1",
+                    title="R8 am exited 0 but did not apply expected patch content",
+                    argv=["am", "<patch1>", "<patch2>"],
+                    detail=f"exists={patch_file.is_file()}",
+                )
+            if not r_am["ok"]:
+                self.run_arks(suite="R8", level="D2", personality="git", argv=["am", "--abort"], cwd=repo, env=env, expect_rc=None, label="R8 am --abort cleanup")
+        checks.append(am_ok)
+
+        self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["switch", "-c", "pack-a-apply-target", base_seed_oid],
+            cwd=repo,
+            label="R8 switch -c pack-a-apply-target",
+        )
+        apply_ok = False
+        if patches:
+            r_chk = self.run_arks(
+                suite="R8",
+                level="D2",
+                personality="git",
+                argv=["apply", "--check", "--3way", str(patches[0])],
+                cwd=repo,
+                label="R8 apply --check --3way",
+            )
+            r_app = self.run_arks(
+                suite="R8",
+                level="D2",
+                personality="git",
+                argv=["apply", "--3way", str(patches[0])],
+                cwd=repo,
+                label="R8 apply --3way",
+            )
+            apply_ok = (
+                r_chk["ok"]
+                and r_app["ok"]
+                and patch_file.is_file()
+                and patch_file.read_text(encoding="utf-8", errors="ignore") == "alpha\nbeta\n"
+            )
+            if r_chk["ok"] and r_app["ok"] and not apply_ok:
+                self.record_friction(
+                    suite="R8",
+                    level="D2",
+                    severity="P1",
+                    title="R8 apply --3way exited 0 without materializing expected file",
+                    argv=["apply", "--3way", "<patch1>"],
+                    detail=f"exists={patch_file.is_file()}",
+                )
+        checks.append(apply_ok)
+        self.run_arks(suite="R8", level="D2", personality="git", argv=["reset", "--hard", "HEAD"], cwd=repo, label="R8 reset after apply")
+        if patch_file.exists():
+            patch_file.unlink()
+
+        # 6. cherry-pick -x and cherry-pick --no-commit
+        r_cpx = self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["cherry-pick", "-x", "pack-a-patch-src~1"],
+            cwd=repo,
+            env=env,
+            label="R8 cherry-pick -x",
+        )
+        cp_msg = self._exec_measured(["git", "show", "-s", "--format=%B", "HEAD"], cwd=repo)[1]
+        cpx_ok = r_cpx["ok"] and "cherry picked from commit" in cp_msg
+        if r_cpx["ok"] and not cpx_ok:
+            self.record_friction(
+                suite="R8",
+                level="D2",
+                severity="P1",
+                title="R8 cherry-pick -x did not append cherry-picked-from trailer",
+                argv=["cherry-pick", "-x", "pack-a-patch-src~1"],
+                detail=cp_msg.strip()[:300],
+            )
+        checks.append(cpx_ok)
+
+        head_before_nc = self._exec_measured(["git", "rev-parse", "HEAD"], cwd=repo)[1].strip()
+        r_cpnc = self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["cherry-pick", "--no-commit", "pack-a-patch-src"],
+            cwd=repo,
+            env=env,
+            label="R8 cherry-pick --no-commit",
+        )
+        head_after_nc = self._exec_measured(["git", "rev-parse", "HEAD"], cwd=repo)[1].strip()
+        staged_after_nc = self._exec_measured(["git", "diff", "--cached", "--name-only"], cwd=repo)[1].strip()
+        cpnc_ok = r_cpnc["ok"] and head_before_nc == head_after_nc and "pack_a_patch.txt" in staged_after_nc
+        if r_cpnc["ok"] and not cpnc_ok:
+            self.record_friction(
+                suite="R8",
+                level="D2",
+                severity="P1",
+                title="R8 cherry-pick --no-commit committed or failed to stage changes",
+                argv=["cherry-pick", "--no-commit", "pack-a-patch-src"],
+                detail=f"same_head={head_before_nc == head_after_nc} staged={staged_after_nc!r}",
+            )
+        checks.append(cpnc_ok)
+        self.run_arks(suite="R8", level="D2", personality="git", argv=["reset", "--hard", "HEAD"], cwd=repo, label="R8 reset after cherry-pick -n")
+
+        # 7. restore --staged, restore worktree, and restore --source=<ref>
+        merge_file.write_text("line1\ntemp-dirty\nline3\n", encoding="utf-8")
+        self.run_arks(suite="R8", level="D2", personality="git", argv=["add", "pack_a_merge.txt"], cwd=repo, label="R8 stage dirty for restore")
+        r_rs = self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["restore", "--staged", "pack_a_merge.txt"],
+            cwd=repo,
+            label="R8 restore --staged",
+        )
+        staged_empty = self._exec_measured(["git", "diff", "--cached", "--name-only"], cwd=repo)[1].strip() == ""
+        rs_ok = r_rs["ok"] and staged_empty and "temp-dirty" in merge_file.read_text(encoding="utf-8", errors="ignore")
+        if r_rs["ok"] and not rs_ok:
+            self.record_friction(
+                suite="R8",
+                level="D2",
+                severity="P1",
+                title="R8 restore --staged failed to unstage while preserving worktree",
+                argv=["restore", "--staged", "pack_a_merge.txt"],
+                detail=f"staged_empty={staged_empty}",
+            )
+        checks.append(rs_ok)
+
+        r_rw = self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["restore", "pack_a_merge.txt"],
+            cwd=repo,
+            label="R8 restore worktree",
+        )
+        rw_ok = r_rw["ok"] and "shared" in merge_file.read_text(encoding="utf-8", errors="ignore")
+        checks.append(rw_ok)
+
+        r_rsrc = self.run_arks(
+            suite="R8",
+            level="D2",
+            personality="git",
+            argv=["restore", "--source=pack-a-side", "--", "pack_a_merge.txt"],
+            cwd=repo,
+            label="R8 restore --source=pack-a-side",
+        )
+        rsrc_ok = r_rsrc["ok"] and "side-change" in merge_file.read_text(encoding="utf-8", errors="ignore")
+        if r_rsrc["ok"] and not rsrc_ok:
+            self.record_friction(
+                suite="R8",
+                level="D2",
+                severity="P1",
+                title="R8 restore --source did not restore file from target ref",
+                argv=["restore", "--source=pack-a-side", "--", "pack_a_merge.txt"],
+                detail=merge_file.read_text(encoding="utf-8", errors="ignore")[:200],
+            )
+        checks.append(rsrc_ok)
+        self.run_arks(suite="R8", level="D2", personality="git", argv=["reset", "--hard", "HEAD"], cwd=repo, label="R8 final reset")
+
+        checks.append(self.run_fsck_oracle("R8", repo, "R8 merge/rerere/patch/restore"))
+        return {"passed": sum(checks), "total": len(checks)}
+
+    # --- R9: Pack A — Bisect, Bundle, Archive, Notes, Graph/Follow Log, Word-Diff & Clean (D1/D2) ---
+    def suite_r9(self) -> dict[str, Any]:
+        repo = self.make_isolated_clone("r9-pack-a-history")
+        checks: list[bool] = []
+        env = self._owner_env()
+
+        # 1. Automated bisect start/good/bad/run + bisect reset
+        self.run_arks(suite="R9", level="D2", personality="git", argv=["switch", "-c", "pack-a-bisect"], cwd=repo, label="R9 switch -c pack-a-bisect")
+        bfile = repo / "bisect_val.txt"
+        oids: list[str] = []
+        for idx in range(6):
+            bfile.write_text(f"ok step {idx}\n" if idx < 3 else f"broken step {idx}\n", encoding="utf-8")
+            self.run_arks(suite="R9", level="D2", personality="git", argv=["add", "bisect_val.txt"], cwd=repo, label=f"R9 add bisect c{idx}")
+            self.run_arks(
+                suite="R9",
+                level="D2",
+                personality="git",
+                argv=["commit", "-m", f"chore(bisect): step {idx}"],
+                cwd=repo,
+                env=env,
+                label=f"R9 commit bisect c{idx}",
+            )
+            oids.append(self._exec_measured(["git", "rev-parse", "HEAD"], cwd=repo)[1].strip())
+        first_bad_oid = oids[3]
+
+        r_bs = self.run_arks(
+            suite="R9",
+            level="D2",
+            personality="git",
+            argv=["bisect", "start", "HEAD", oids[0]],
+            cwd=repo,
+            label="R9 bisect start HEAD <good>",
+        )
+        r_br = self.run_arks(
+            suite="R9",
+            level="D2",
+            personality="git",
+            argv=["bisect", "run", "sh", "-c", 'grep -q "^ok " bisect_val.txt'],
+            cwd=repo,
+            label="R9 bisect run",
+        )
+        bisect_found = r_bs["ok"] and r_br["ok"] and first_bad_oid[:8] in (r_br["stdout"] + r_br["stderr"])
+        if r_bs["ok"] and r_br["ok"] and not bisect_found:
+            self.record_friction(
+                suite="R9",
+                level="D2",
+                severity="P1",
+                title="R9 bisect run did not identify first bad commit",
+                argv=["bisect", "run", "sh", "-c", 'grep -q "^ok " bisect_val.txt'],
+                detail=f"expected={first_bad_oid[:12]} out={(r_br['stdout'] + r_br['stderr']).strip()[:300]}",
+            )
+        checks.append(bisect_found)
+
+        r_breset = self.run_arks(
+            suite="R9",
+            level="D2",
+            personality="git",
+            argv=["bisect", "reset"],
+            cwd=repo,
+            label="R9 bisect reset",
+        )
+        branch_after = self._exec_measured(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo)[1].strip()
+        breset_ok = r_breset["ok"] and branch_after == "pack-a-bisect"
+        if r_breset["ok"] and not breset_ok:
+            self.record_friction(
+                suite="R9",
+                level="D2",
+                severity="P1",
+                title="R9 bisect reset did not return to original branch",
+                argv=["bisect", "reset"],
+                detail=f"branch_after={branch_after!r}",
+            )
+        checks.append(breset_ok)
+
+        # 2. bundle create / verify (arks + stock git) / unbundle
+        bundle_path = self.tmp_root / "r9-pack-a.bundle"
+        r_bc = self.run_arks(
+            suite="R9",
+            level="D2",
+            personality="git",
+            argv=["bundle", "create", str(bundle_path), f"{oids[0]}..pack-a-bisect"],
+            cwd=repo,
+            label="R9 bundle create",
+        )
+        checks.append(r_bc["ok"] and bundle_path.is_file())
+
+        r_bv = self.run_arks(
+            suite="R9",
+            level="D1",
+            personality="git",
+            argv=["bundle", "verify", str(bundle_path)],
+            cwd=repo,
+            label="R9 bundle verify (arks)",
+        )
+        git_bv_rc, _, git_bv_err, _, _ = self._exec_measured(["git", "bundle", "verify", str(bundle_path)], cwd=repo)
+        bv_ok = r_bv["ok"] and git_bv_rc == 0
+        if r_bv["ok"] and git_bv_rc != 0:
+            self.record_friction(
+                suite="R9",
+                level="D2",
+                severity="P0",
+                title="R9 arks bundle create failed stock git bundle verify",
+                argv=["bundle", "verify", "<tmp>/r9-pack-a.bundle"],
+                detail=git_bv_err.strip()[:300],
+            )
+        checks.append(bv_ok)
+
+        # Unbundle into a second clone rolled back to oids[0]
+        unb_repo = self.tmp_root / "r9-unbundle-target"
+        self._exec_measured(["git", "clone", "--no-hardlinks", str(repo), str(unb_repo)], cwd=self.tmp_root)
+        self._exec_measured(["git", "checkout", "-B", "pack-a-bisect", oids[0]], cwd=unb_repo)
+        r_bu = self.run_arks(
+            suite="R9",
+            level="D2",
+            personality="git",
+            argv=["bundle", "unbundle", str(bundle_path)],
+            cwd=unb_repo,
+            label="R9 bundle unbundle",
+        )
+        checks.append(r_bu["ok"] and oids[-1][:12] in r_bu["stdout"])
+        checks.append(self.run_fsck_oracle("R9", unb_repo, "R9 unbundled target repo"))
+
+        # 3. archive --format=tar.gz
+        archive_path = self.tmp_root / "r9-pack-a.tar.gz"
+        r_arc = self.run_arks(
+            suite="R9",
+            level="D1",
+            personality="git",
+            argv=["archive", "--format=tar.gz", "--prefix=arks-pack-a/", "-o", str(archive_path), "HEAD"],
+            cwd=repo,
+            label="R9 archive --format=tar.gz",
+        )
+        arc_ok = False
+        if r_arc["ok"] and archive_path.is_file():
+            try:
+                with tarfile.open(archive_path, "r:gz") as tf:
+                    names = set(tf.getnames())
+                arc_ok = "arks-pack-a/Cargo.toml" in names and "arks-pack-a/bisect_val.txt" in names
+            except Exception as exc:
+                self.record_friction(
+                    suite="R9",
+                    level="D1",
+                    severity="P1",
+                    title="R9 archive --format=tar.gz produced unreadable tar.gz",
+                    argv=["archive", "--format=tar.gz", "--prefix=arks-pack-a/", "-o", "<tmp>", "HEAD"],
+                    detail=str(exc),
+                )
+        if r_arc["ok"] and not arc_ok and archive_path.is_file():
+            self.record_friction(
+                suite="R9",
+                level="D1",
+                severity="P1",
+                title="R9 archive --format=tar.gz missing expected prefixed entries",
+                argv=["archive", "--format=tar.gz", "--prefix=arks-pack-a/", "-o", "<tmp>", "HEAD"],
+                detail="missing arks-pack-a/Cargo.toml or arks-pack-a/bisect_val.txt",
+            )
+        checks.append(arc_ok)
+
+        # 4. notes add / show / list (oracle compared against stock git)
+        checks.append(
+            self.run_arks(
+                suite="R9",
+                level="D2",
+                personality="git",
+                argv=["notes", "add", "-m", "cycle-2 dogfood note", "HEAD"],
+                cwd=repo,
+                env=env,
+                label="R9 notes add",
+            )["ok"]
+        )
+        checks.append(
+            self.run_arks(
+                suite="R9",
+                level="D1",
+                personality="git",
+                argv=["notes", "show", "HEAD"],
+                cwd=repo,
+                oracle_argv=["notes", "show", "HEAD"],
+                compare_stdout=True,
+                label="R9 notes show HEAD",
+            )["ok"]
+        )
+        checks.append(
+            self.run_arks(
+                suite="R9",
+                level="D1",
+                personality="git",
+                argv=["notes", "list"],
+                cwd=repo,
+                oracle_argv=["notes", "list"],
+                compare_stdout=True,
+                label="R9 notes list",
+            )["ok"]
+        )
+
+        # 5. mv + log --follow --oneline + log --graph --oneline + log --stat
+        orig = repo / "rename_orig.txt"
+        moved = repo / "rename_moved.txt"
+        orig.write_text("line one\nline two\nline three\nline four\n", encoding="utf-8")
+        self.run_arks(suite="R9", level="D2", personality="git", argv=["add", "rename_orig.txt"], cwd=repo, label="R9 add rename_orig")
+        self.run_arks(suite="R9", level="D2", personality="git", argv=["commit", "-m", "feat(r9): add rename_orig"], cwd=repo, env=env, label="R9 commit rename_orig")
+        self.run_arks(suite="R9", level="D2", personality="git", argv=["mv", "rename_orig.txt", "rename_moved.txt"], cwd=repo, label="R9 mv rename_orig")
+        self.run_arks(suite="R9", level="D2", personality="git", argv=["commit", "-m", "refactor(r9): rename to rename_moved"], cwd=repo, env=env, label="R9 commit mv")
+        moved.write_text("line one\nline TWO edited\nline three\nline four\n", encoding="utf-8")
+        self.run_arks(suite="R9", level="D2", personality="git", argv=["add", "rename_moved.txt"], cwd=repo, label="R9 add edited moved")
+        self.run_arks(suite="R9", level="D2", personality="git", argv=["commit", "-m", "fix(r9): edit rename_moved"], cwd=repo, env=env, label="R9 commit edited moved")
+
+        r_follow = self.run_arks(
+            suite="R9",
+            level="D1",
+            personality="git",
+            argv=["log", "--follow", "--oneline", "--", "rename_moved.txt"],
+            cwd=repo,
+            oracle_argv=["log", "--follow", "--oneline", "--", "rename_moved.txt"],
+            compare_stdout=True,
+            label="R9 log --follow --oneline across rename",
+        )
+        checks.append(r_follow["ok"])
+
+        r_graph = self.run_arks(
+            suite="R9",
+            level="D1",
+            personality="git",
+            argv=["log", "--graph", "--oneline", "-n", "6"],
+            cwd=repo,
+            label="R9 log --graph --oneline -n 6",
+        )
+        checks.append(r_graph["ok"] and "*" in r_graph["stdout"])
+
+        # 6. diff --numstat (oracle-compared) and diff --word-diff
+        checks.append(
+            self.run_arks(
+                suite="R9",
+                level="D1",
+                personality="git",
+                argv=["diff", "--numstat", "HEAD~1", "HEAD"],
+                cwd=repo,
+                oracle_argv=["diff", "--numstat", "HEAD~1", "HEAD"],
+                compare_stdout=True,
+                label="R9 diff --numstat HEAD~1 HEAD",
+            )["ok"]
+        )
+        r_wd = self.run_arks(
+            suite="R9",
+            level="D1",
+            personality="git",
+            argv=["diff", "--word-diff", "HEAD~1", "HEAD"],
+            cwd=repo,
+            label="R9 diff --word-diff HEAD~1 HEAD",
+        )
+        wd_ok = r_wd["ok"] and ("[-" in r_wd["stdout"] or "{+" in r_wd["stdout"])
+        if r_wd["ok"] and not wd_ok:
+            self.record_friction(
+                suite="R9",
+                level="D1",
+                severity="P2",
+                title="R9 diff --word-diff did not emit inline word-diff markers",
+                argv=["diff", "--word-diff", "HEAD~1", "HEAD"],
+                detail=r_wd["stdout"][:300],
+            )
+        checks.append(wd_ok)
+
+        # 7. clean -fdxn (dry-run) and clean -fd
+        junk_file = repo / "untracked_junk.tmp"
+        junk_dir = repo / "untracked_dir"
+        junk_dir.mkdir(exist_ok=True)
+        junk_file.write_text("junk\n", encoding="utf-8")
+        (junk_dir / "nested.txt").write_text("nested\n", encoding="utf-8")
+
+        r_cn = self.run_arks(
+            suite="R9",
+            level="D1",
+            personality="git",
+            argv=["clean", "-fdxn"],
+            cwd=repo,
+            label="R9 clean -fdxn dry-run",
+        )
+        cn_ok = r_cn["ok"] and junk_file.exists() and junk_dir.exists() and "untracked_junk.tmp" in r_cn["stdout"]
+        if r_cn["ok"] and not cn_ok:
+            self.record_friction(
+                suite="R9",
+                level="D1",
+                severity="P1",
+                title="R9 clean -fdxn dry-run removed files or missed untracked path",
+                argv=["clean", "-fdxn"],
+                detail=f"file={junk_file.exists()} dir={junk_dir.exists()} out={r_cn['stdout'][:250]}",
+            )
+        checks.append(cn_ok)
+
+        r_cd = self.run_arks(
+            suite="R9",
+            level="D2",
+            personality="git",
+            argv=["clean", "-fd"],
+            cwd=repo,
+            label="R9 clean -fd",
+        )
+        cd_ok = r_cd["ok"] and not junk_file.exists() and not junk_dir.exists()
+        if r_cd["ok"] and not cd_ok:
+            self.record_friction(
+                suite="R9",
+                level="D2",
+                severity="P1",
+                title="R9 clean -fd failed to remove untracked file or directory",
+                argv=["clean", "-fd"],
+                detail=f"file_remains={junk_file.exists()} dir_remains={junk_dir.exists()}",
+            )
+        checks.append(cd_ok)
+
+        checks.append(self.run_fsck_oracle("R9", repo, "R9 bisect/bundle/notes/log/clean"))
+        return {"passed": sum(checks), "total": len(checks)}
+
     def write_artifacts(self) -> dict[str, Any]:
         # 1. telemetry.jsonl
         tel_path = self.out_dir / "telemetry.jsonl"
@@ -1893,7 +2654,11 @@ class DogfoodRunner:
             "| Suite | Passed | Total | Status |",
             "|-------|--------|-------|--------|",
         ]
-        for sname, sdata in sorted(self.suite_results.items()):
+        def suite_sort_key(item: tuple[str, Any]) -> tuple[int, str]:
+            k = item[0]
+            return (int(k[1:]) if k.startswith("R") and k[1:].isdigit() else 999, k)
+
+        for sname, sdata in sorted(self.suite_results.items(), key=suite_sort_key):
             st = "PASS" if sdata["passed"] == sdata["total"] else "FINDINGS"
             lines.append(f"| `{sname}` | {sdata['passed']} | {sdata['total']} | **{st}** |")
 
@@ -1951,8 +2716,15 @@ class DogfoodRunner:
         return summary
 
 
+PACK_SUITES: dict[str, list[str]] = {
+    "core": ["R1", "R2", "R3", "R4", "R5", "R6", "R7"],
+    "pack-a": ["R8", "R9"],
+    "all": ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9"],
+}
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run v1.0 arks dogfooding maintenance routine (R1-R7)")
+    parser = argparse.ArgumentParser(description="Run v1.0 arks dogfooding maintenance routine (R1-R9)")
     parser.add_argument("--arks-bin", default="target/release/arks", help="Path to compiled arks binary")
     parser.add_argument("--repo", default=".", help="Path to modootoday/arks repository root")
     parser.add_argument(
@@ -1973,9 +2745,15 @@ def main() -> int:
         help="Execution venue label",
     )
     parser.add_argument(
+        "--pack",
+        default="all",
+        choices=sorted(PACK_SUITES.keys()),
+        help="Scenario pack selector (core=R1..R7, pack-a=R8..R9, all=R1..R9; overridden by --suites)",
+    )
+    parser.add_argument(
         "--suites",
-        default="R1,R2,R3,R4,R5,R6,R7",
-        help="Comma-separated subset of suites to run (default: R1,R2,R3,R4,R5,R6,R7)",
+        default="",
+        help="Explicit comma-separated subset of suites to run (overrides --pack)",
     )
     parser.add_argument(
         "--skip-github-probe",
@@ -2010,8 +2788,13 @@ def main() -> int:
         "R5": runner.suite_r5,
         "R6": runner.suite_r6,
         "R7": runner.suite_r7,
+        "R8": runner.suite_r8,
+        "R9": runner.suite_r9,
     }
-    requested = [s.strip().upper() for s in args.suites.split(",") if s.strip()]
+    if args.suites.strip():
+        requested = [s.strip().upper() for s in args.suites.split(",") if s.strip()]
+    else:
+        requested = list(PACK_SUITES[args.pack])
     try:
         for s in requested:
             if s not in suite_map:

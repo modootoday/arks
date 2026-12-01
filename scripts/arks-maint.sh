@@ -4,7 +4,7 @@
 # Usage:
 #   bash scripts/arks-maint.sh sweep [extra agy-governance-check sweep flags...]
 #   bash scripts/arks-maint.sh gate [--base origin/v1.0] [extra gate flags...]
-#   bash scripts/arks-maint.sh dogfood [--out-dir <dir>] [extra harness flags...]
+#   bash scripts/arks-maint.sh dogfood [--pack core|pack-a|all] [--out-dir <dir>] [flags...]
 #   bash scripts/arks-maint.sh exec <git-subcommand-and-args...>
 #   bash scripts/arks-maint.sh hub <gh-subcommand-and-args...>
 #   bash scripts/arks-maint.sh fsck
