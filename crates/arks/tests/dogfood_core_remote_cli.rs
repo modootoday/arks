@@ -1307,3 +1307,80 @@ fn gitattributes_crlf_lf_binary_checkin_status_and_checkout() {
     );
     assert_eq!(st_after.trim(), "");
 }
+
+#[test]
+fn core_abbrev_config_and_explicit_overrides_across_rev_parse_log_branch() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("abbrev-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    assert_ok(&run_arks(&repo_dir, &["init", "-b", "main"], &[]), "init");
+    fs::write(repo_dir.join("a.txt"), "hello\n").unwrap();
+    assert_ok(&run_arks(&repo_dir, &["add", "a.txt"], &[]), "add a");
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "chore: seed"], &[]),
+        "commit seed",
+    );
+    let full = assert_ok(
+        &run_arks(&repo_dir, &["rev-parse", "HEAD"], &[]),
+        "full oid",
+    );
+    let full = full.trim();
+    assert_eq!(full.len(), 40);
+
+    // 1. Default auto on tiny repo -> 7 chars
+    let rp_auto = assert_ok(
+        &run_arks(&repo_dir, &["rev-parse", "--short", "HEAD"], &[]),
+        "rev-parse --short auto",
+    );
+    assert_eq!(rp_auto.trim(), &full[..7]);
+
+    // 2. core.abbrev = 10 applies to rev-parse --short, log --oneline, log --format=%h, rev-list, branch -v
+    assert_ok(
+        &run_arks(&repo_dir, &["config", "core.abbrev", "10"], &[]),
+        "config core.abbrev 10",
+    );
+    let rp_10 = assert_ok(
+        &run_arks(&repo_dir, &["rev-parse", "--short", "HEAD"], &[]),
+        "rev-parse --short core.abbrev=10",
+    );
+    assert_eq!(rp_10.trim(), &full[..10]);
+
+    let log_10 = assert_ok(
+        &run_arks(&repo_dir, &["log", "--oneline", "-1"], &[]),
+        "log --oneline core.abbrev=10",
+    );
+    assert!(
+        log_10.starts_with(&format!("{} ", &full[..10])),
+        "got: {log_10:?}"
+    );
+
+    let fmt_10 = assert_ok(
+        &run_arks(&repo_dir, &["log", "-1", "--format=%h"], &[]),
+        "log --format=%h core.abbrev=10",
+    );
+    assert_eq!(fmt_10.trim(), &full[..10]);
+
+    let br_10 = assert_ok(
+        &run_arks(&repo_dir, &["branch", "-v"], &[]),
+        "branch -v core.abbrev=10",
+    );
+    assert!(br_10.contains(&full[..10]), "got: {br_10:?}");
+
+    // 3. Explicit --short=6 / --abbrev=6 overrides core.abbrev
+    let rp_6 = assert_ok(
+        &run_arks(&repo_dir, &["rev-parse", "--short=6", "HEAD"], &[]),
+        "rev-parse --short=6",
+    );
+    assert_eq!(rp_6.trim(), &full[..6]);
+
+    // 4. core.abbrev = no emits full 40-char hash
+    assert_ok(
+        &run_arks(&repo_dir, &["config", "core.abbrev", "no"], &[]),
+        "config core.abbrev no",
+    );
+    let rp_no = assert_ok(
+        &run_arks(&repo_dir, &["rev-parse", "--short", "HEAD"], &[]),
+        "rev-parse --short core.abbrev=no",
+    );
+    assert_eq!(rp_no.trim(), full);
+}

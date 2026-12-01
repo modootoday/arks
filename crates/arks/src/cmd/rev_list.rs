@@ -115,7 +115,7 @@ fn size_value(v: &str) -> Option<u64> {
     num.parse::<u64>().ok().map(|n| n * mul)
 }
 
-fn take_out(o: &mut Out, a: &mut Args<'_>) -> CliResult<bool> {
+fn take_out(o: &mut Out, a: &mut Args<'_>, default_abbrev: usize) -> CliResult<bool> {
     match a.cur() {
         "--count" => o.count = true,
         "--parents" => o.parents = true,
@@ -156,7 +156,7 @@ fn take_out(o: &mut Out, a: &mut Args<'_>) -> CliResult<bool> {
                     .map_err(|_| CliError::fatal("--abbrev expects a numerical value"))?;
                 o.abbrev = if n == 0 { 40 } else { n.clamp(4, 40) };
             } else if x == "--abbrev" {
-                o.abbrev = 7;
+                o.abbrev = default_abbrev;
             } else if let Some(v) = x.strip_prefix("--disk-usage=") {
                 return Err(CliError::fatal(format!(
                     "invalid value for '--disk-usage=<format>': '{v}', the only allowed format is 'human'"
@@ -357,9 +357,11 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
     } else {
         None
     };
+    let repo = open_repo()?;
+    let default_abbrev = crate::cmd::shared::default_abbrev_len(&repo);
     let mut rev = RevOpts::default();
     let mut out = Out {
-        abbrev: 7,
+        abbrev: default_abbrev,
         commit_header: true,
         object_names: true,
         ..Default::default()
@@ -367,7 +369,7 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
     let mut a = Args::new(&head);
     while a.i < head.len() {
         let cur = a.cur().to_string();
-        if take_out(&mut out, &mut a)? || rev.take(&mut a)? {
+        if take_out(&mut out, &mut a, default_abbrev)? || rev.take(&mut a)? {
             a.i += 1;
             continue;
         }
@@ -383,7 +385,6 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
     if oneline_abbrevs {
         out.abbrev_commit = true;
     }
-    let repo = open_repo()?;
     rev.specs = paths;
     if out.parents || out.children || out.graph {
         rev.rewrite = true;
@@ -549,6 +550,8 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
     let ctx = FmtCtx {
         date: Default::default(),
         decorations: decos.as_ref(),
+        abbrev: Some(out.abbrev),
+        repo: Some(&repo),
     };
     let mut ex: Vec<Oid> = Vec::new();
     if out.objects {
