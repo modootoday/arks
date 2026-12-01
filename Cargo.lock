@@ -95,6 +95,7 @@ dependencies = [
  "crc32fast",
  "crypto_secretbox",
  "flate2",
+ "ring",
  "rustls",
  "salsa20",
  "serde",
