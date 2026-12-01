@@ -745,3 +745,75 @@ fn cev_skips_oversized_files_with_claim_and_attributes_claimed_line_accurately()
         "must point to Claimed+PASS line, not password line"
     );
 }
+
+#[test]
+fn cev_v1_json_contract_matches_exact_schema_across_success_action_required_and_failure() {
+    // 1. Clean English text -> conclusion="success", cev_version="1", verified claims
+    let clean_req = json!({
+        "target_path": "docs/guide.md",
+        "text": "# Guide\n\nClean English documentation.\n",
+        "engine": "arks-agent-cev"
+    })
+    .to_string();
+    let clean_out = arks_agent::evaluate_cev_v1_json(&clean_req).expect("clean v1 json");
+    let clean_val: Value = serde_json::from_str(&clean_out).expect("parse v1");
+    assert_eq!(clean_val["cev_version"], "1");
+    assert_eq!(clean_val["conclusion"], "success");
+    assert_eq!(clean_val["engine"], "arks-agent-cev");
+    assert!(
+        clean_val["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("passed")
+    );
+    let claims = clean_val["claims"].as_array().expect("claims array");
+    assert!(claims.len() >= 2);
+    assert!(claims.iter().all(|c| c["verdict"] == "verified"));
+    let rt: arks_agent::CevV1Report = serde_json::from_str(&clean_out).expect("typed roundtrip");
+    assert_eq!(rt.cev_version, arks_agent::CEV_V1_VERSION);
+    assert_eq!(rt.conclusion, arks_agent::CevV1Conclusion::Success);
+
+    // 2. Unverified Claimed+PASS phrasing -> conclusion="action_required", severity="warning"
+    let warn_req = json!({
+        "target_path": "docs/notes.md",
+        "text": "line 1 ok\nline 2 Claimed and PASS without receipt\n"
+    })
+    .to_string();
+    let warn_out = arks_agent::evaluate_cev_v1_json(&warn_req).expect("warn v1 json");
+    let warn_val: Value = serde_json::from_str(&warn_out).expect("parse warn");
+    assert_eq!(warn_val["cev_version"], "1");
+    assert_eq!(warn_val["conclusion"], "action_required");
+    let warn_claim = warn_val["claims"]
+        .as_array()
+        .expect("claims")
+        .iter()
+        .find(|c| c["id"] == "cev.evidence_honesty")
+        .expect("honesty claim");
+    assert_eq!(warn_claim["verdict"], "unverified");
+    assert_eq!(warn_claim["severity"], "warning");
+    assert_eq!(warn_claim["path"], "docs/notes.md");
+    assert_eq!(warn_claim["start_line"], 2);
+    assert_eq!(warn_claim["end_line"], 2);
+
+    // 3. Hangul violation -> conclusion="failure", verdict="contradicted", severity="failure"
+    let fail_req = json!({
+        "target_path": "docs/bad.md",
+        "text": "ok\nbad \u{AC00} line\n"
+    })
+    .to_string();
+    let fail_out = arks_agent::evaluate_cev_v1_json(&fail_req).expect("fail v1 json");
+    let fail_val: Value = serde_json::from_str(&fail_out).expect("parse fail");
+    assert_eq!(fail_val["cev_version"], "1");
+    assert_eq!(fail_val["conclusion"], "failure");
+    let fail_claim = fail_val["claims"]
+        .as_array()
+        .expect("claims")
+        .iter()
+        .find(|c| c["id"] == "cev.english_only")
+        .expect("hangul claim");
+    assert_eq!(fail_claim["verdict"], "contradicted");
+    assert_eq!(fail_claim["severity"], "failure");
+    assert_eq!(fail_claim["path"], "docs/bad.md");
+    assert_eq!(fail_claim["start_line"], 2);
+    assert_eq!(fail_claim["end_line"], 2);
+}
