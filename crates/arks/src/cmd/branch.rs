@@ -854,10 +854,32 @@ pub(crate) fn restore_paths_mode(
                     if let Some(parent) = abs.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    let payload =
-                        arks_remote::smudge_worktree_blob(&repo, &work, &rel, &blob.payload)
-                            .map_err(|e| CliError::Msg(e.to_string()))?;
-                    fs::write(&abs, &payload)?;
+                    if *mode == 0o120000 {
+                        if fs::symlink_metadata(&abs).is_ok() {
+                            let _ = fs::remove_file(&abs);
+                        }
+                        #[cfg(unix)]
+                        {
+                            let target = String::from_utf8_lossy(&blob.payload).into_owned();
+                            std::os::unix::fs::symlink(target, &abs)?;
+                        }
+                        #[cfg(not(unix))]
+                        fs::write(&abs, &blob.payload)?;
+                    } else {
+                        if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
+                            fs::remove_file(&abs)?;
+                        }
+                        let payload =
+                            arks_remote::smudge_worktree_blob(&repo, &work, &rel, &blob.payload)
+                                .map_err(|e| CliError::Msg(e.to_string()))?;
+                        fs::write(&abs, &payload)?;
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let perm = if *mode == 0o100755 { 0o755 } else { 0o644 };
+                            fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
+                        }
+                    }
                 }
                 if staged {
                     let size = repo.get_object(oid)?.payload.len().min(u32::MAX as usize) as u32;

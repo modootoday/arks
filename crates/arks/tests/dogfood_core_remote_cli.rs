@@ -1095,3 +1095,71 @@ fn cross_worktree_durable_lease_shared_via_common_dir_and_json_output() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn symlink_add_commit_status_and_restore_preserve_120000_mode() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("sym-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    assert_ok(&run_arks(&repo_dir, &["init", "-b", "main"], &[]), "init");
+    fs::write(repo_dir.join("README.md"), "# target\n").unwrap();
+    fs::write(repo_dir.join("other.txt"), "other\n").unwrap();
+    assert_ok(
+        &run_arks(&repo_dir, &["add", "README.md", "other.txt"], &[]),
+        "add base",
+    );
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "chore: base"], &[]),
+        "commit base",
+    );
+
+    let sym = repo_dir.join("link_to_readme");
+    std::os::unix::fs::symlink("README.md", &sym).unwrap();
+    assert_ok(
+        &run_arks(&repo_dir, &["add", "link_to_readme"], &[]),
+        "add symlink",
+    );
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "feat: add symlink"], &[]),
+        "commit symlink",
+    );
+
+    let ls_tree = assert_ok(
+        &run_arks(&repo_dir, &["ls-tree", "HEAD", "link_to_readme"], &[]),
+        "ls-tree symlink",
+    );
+    assert!(
+        ls_tree.starts_with("120000 blob "),
+        "expected 120000 blob entry, got: {ls_tree:?}"
+    );
+
+    // Retarget symlink and verify status + restore preserve symlink without clobbering target
+    fs::remove_file(&sym).unwrap();
+    std::os::unix::fs::symlink("other.txt", &sym).unwrap();
+    let st = assert_ok(
+        &run_arks(&repo_dir, &["status", "--porcelain=v1"], &[]),
+        "status retargeted symlink",
+    );
+    assert!(
+        st.contains(" M link_to_readme"),
+        "expected retargeted symlink in status, got: {st:?}"
+    );
+
+    assert_ok(
+        &run_arks(&repo_dir, &["restore", "link_to_readme"], &[]),
+        "restore symlink",
+    );
+    assert!(sym.is_symlink(), "restore must preserve symlink type");
+    assert_eq!(
+        fs::read_link(&sym).unwrap().to_str().unwrap(),
+        "README.md",
+        "restore must revert symlink target"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("other.txt")).unwrap(),
+        "other\n",
+        "restore must not overwrite previous symlink target"
+    );
+}
+
+
