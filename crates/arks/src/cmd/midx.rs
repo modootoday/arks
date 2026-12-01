@@ -284,7 +284,7 @@ fn select(packs: &[Pack], preferred: Option<usize>) -> Vec<(Oid, u32, u64)> {
     v
 }
 
-fn write(
+pub(crate) fn write(
     repo: &Repository,
     dir: &Path,
     only: Option<&[String]>,
@@ -417,114 +417,44 @@ fn write(
     Ok(())
 }
 
-/// A parsed MIDX: pack names and (oid, pack, offset) records.
-struct Midx {
-    packs: Vec<String>,
-    objects: Vec<(Oid, u32, u64)>,
-}
-
-fn read_midx(repo: &Repository, dir: &Path) -> Result<Option<Midx>, String> {
+fn open_midx(repo: &Repository, dir: &Path) -> Result<Option<arks_pack::MultiPackIndex>, String> {
     let path = dir.join("pack/multi-pack-index");
-    let Ok(d) = fs::read(&path) else {
+    if !path.is_file() {
         return Ok(None);
-    };
-    let format = repo.object_format();
-    let hl = format.digest_len();
-    if d.len() < 12 + hl || &d[..4] != b"MIDX" {
-        return Err("multi-pack-index signature does not match".into());
     }
-    let body = &d[..d.len() - hl];
-    if arks_hash::hash_bytes(format, body)
-        .map(|x| x.as_bytes() != &d[d.len() - hl..])
-        .unwrap_or(true)
-    {
-        return Err("incorrect checksum".into());
-    }
-    let n_chunks = d[6] as usize;
-    let mut table = Vec::new();
-    for i in 0..=n_chunks {
-        let at = 12 + i * 12;
-        let id: [u8; 4] = d[at..at + 4].try_into().map_err(|_| "truncated")?;
-        let off =
-            u64::from_be_bytes(d[at + 4..at + 12].try_into().map_err(|_| "truncated")?) as usize;
-        table.push((id, off));
-    }
-    let chunk = |id: &[u8; 4]| -> Option<&[u8]> {
-        let i = table.iter().position(|(c, _)| c == id)?;
-        d.get(table[i].1..table.get(i + 1)?.1)
-    };
-    let pnam =
-        chunk(b"PNAM").ok_or("multi-pack-index required pack-name chunk missing or corrupted")?;
-    let packs: Vec<String> = pnam
-        .split(|b| *b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect();
-    let oidl =
-        chunk(b"OIDL").ok_or("multi-pack-index required OID lookup chunk missing or corrupted")?;
-    let ooff = chunk(b"OOFF")
-        .ok_or("multi-pack-index required object offsets chunk missing or corrupted")?;
-    let loff = chunk(b"LOFF").unwrap_or(&[]);
-    let kind = match format {
-        ObjectFormat::Sha1 => arks_oid::OidKind::Sha1,
-        ObjectFormat::Sha256 => arks_oid::OidKind::Sha256,
-    };
-    let mut objects = Vec::new();
-    for (i, raw) in oidl.chunks(hl).enumerate() {
-        let oid = Oid::from_bytes(kind, raw).map_err(|e| e.to_string())?;
-        let rec = ooff
-            .get(i * 8..i * 8 + 8)
-            .ok_or("bad object offsets chunk")?;
-        let pi = u32::from_be_bytes(rec[..4].try_into().map_err(|_| "bad")?);
-        let mut off = u64::from(u32::from_be_bytes(rec[4..].try_into().map_err(|_| "bad")?));
-        if off & u64::from(LARGE) != 0 {
-            let li = (off & 0x7fff_ffff) as usize;
-            off = u64::from_be_bytes(
-                loff.get(li * 8..li * 8 + 8)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or("bad large offset")?,
-            );
-        }
-        objects.push((oid, pi, off));
-    }
-    Ok(Some(Midx { packs, objects }))
+    arks_pack::MultiPackIndex::open(&path, repo.object_format())
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
 fn verify(repo: &Repository, dir: &Path) -> CliResult<()> {
-    let midx = match read_midx(repo, dir) {
+    let midx = match open_midx(repo, dir) {
         Ok(Some(m)) => m,
         Ok(None) => return Ok(()),
-        Err(e) => return Err(CliError::Exit(1, e)),
+        Err(e) => return Err(CliError::Exit(1, format!("error: {e}"))),
     };
-    let packs = load_packs(repo, dir);
     let mut errs = Vec::new();
-    for w in midx.objects.windows(2) {
-        if w[0].0.as_bytes() >= w[1].0.as_bytes() {
-            errs.push(format!(
-                "oid lookup out of order: oid[{}] = {} >= {} = oid[{}]",
-                0,
-                w[0].0.to_hex(),
-                w[1].0.to_hex(),
-                1
-            ));
-        }
+    if let Err(e) = midx.verify_sorted_and_bounds() {
+        errs.push(e.to_string());
     }
-    for (oid, pi, off) in &midx.objects {
-        let Some(name) = midx.packs.get(*pi as usize) else {
+    let packs = load_packs(repo, dir);
+    let by_name: HashMap<&str, &Pack> = packs.iter().map(|p| (p.name.as_str(), p)).collect();
+    let pack_names = midx.pack_names();
+    for (idx_pos, (oid, pi, off)) in midx.iter_objects().enumerate() {
+        let Some(name) = pack_names.get(pi as usize) else {
             errs.push(format!("failed to load pack in position {pi}"));
             continue;
         };
-        let Some(pk) = packs.iter().find(|p| &p.name == name) else {
+        let Some(pk) = by_name.get(name.as_str()) else {
             errs.push(format!("failed to load pack-index for packfile {name}"));
             continue;
         };
-        match pk.index.lookup(oid) {
-            Some(e) if e.offset == *off => {}
-            _ => errs.push(format!(
-                "incorrect object offset for oid[{}] = {}: {off:x} != {:x}",
-                0,
+        match pk.index.lookup(&oid) {
+            Some(e) if e.offset == off => {}
+            other => errs.push(format!(
+                "incorrect object offset for oid[{idx_pos}] = {}: {off:x} != {:x}",
                 oid.to_hex(),
-                pk.index.lookup(oid).map_or(0, |e| e.offset)
+                other.map_or(0, |e| e.offset)
             )),
         }
     }
@@ -542,46 +472,51 @@ fn verify(repo: &Repository, dir: &Path) -> CliResult<()> {
 }
 
 fn expire(repo: &Repository, dir: &Path) -> CliResult<()> {
-    let midx = match read_midx(repo, dir) {
+    let midx = match open_midx(repo, dir) {
         Ok(Some(m)) => m,
         Ok(None) => return Ok(()),
         Err(e) => return Err(CliError::Exit(1, format!("error: {e}"))),
     };
-    let used: HashSet<u32> = midx.objects.iter().map(|(_, p, _)| *p).collect();
+    let used: HashSet<u32> = midx.iter_objects().map(|(_, p, _)| p).collect();
     let packs = load_packs(repo, dir);
-    let mut removed = false;
-    for (i, name) in midx.packs.iter().enumerate() {
+    let by_name: HashMap<&str, &Pack> = packs.iter().map(|p| (p.name.as_str(), p)).collect();
+    let mut to_remove: Vec<&str> = Vec::new();
+    for (i, name) in midx.pack_names().iter().enumerate() {
         if used.contains(&(i as u32)) {
             continue;
         }
-        let Some(pk) = packs.iter().find(|p| &p.name == name) else {
+        let Some(pk) = by_name.get(name.as_str()) else {
             continue;
         };
         if pk.keep {
             continue;
         }
-        let base = dir.join("pack").join(name.trim_end_matches(".idx"));
-        for ext in ["pack", "idx", "rev", "bitmap", "mtimes", "promisor"] {
-            let _ = fs::remove_file(base.with_extension(ext));
-        }
-        removed = true;
+        to_remove.push(name.as_str());
     }
-    if removed {
+    if !to_remove.is_empty() {
+        repo.store().release_pack_readers();
+        for name in to_remove {
+            let base = dir.join("pack").join(name.trim_end_matches(".idx"));
+            for ext in ["pack", "idx", "rev", "bitmap", "mtimes", "promisor"] {
+                let _ = fs::remove_file(base.with_extension(ext));
+            }
+        }
         write(repo, dir, None, None, false)?;
     }
     Ok(())
 }
 
 fn repack(repo: &Repository, dir: &Path, batch: u64) -> CliResult<()> {
-    let midx = match read_midx(repo, dir) {
+    let midx = match open_midx(repo, dir) {
         Ok(Some(m)) => m,
         Ok(None) => return Ok(()),
         Err(e) => return Err(CliError::Exit(1, format!("error: {e}"))),
     };
     let packs = load_packs(repo, dir);
+    let pack_names = midx.pack_names();
     let in_midx: Vec<&Pack> = packs
         .iter()
-        .filter(|p| midx.packs.contains(&p.name) && !p.keep)
+        .filter(|p| pack_names.contains(&p.name) && !p.keep)
         .collect();
     let mut chosen: Vec<&Pack> = Vec::new();
     if batch == 0 {
@@ -605,32 +540,31 @@ fn repack(repo: &Repository, dir: &Path, batch: u64) -> CliResult<()> {
         }
     }
     let names: HashSet<&str> = chosen.iter().map(|p| p.name.as_str()).collect();
-    let mut list = String::new();
-    for (oid, pi, _) in &midx.objects {
-        if names.contains(midx.packs[*pi as usize].as_str()) {
-            list.push_str(&oid.to_hex());
-            list.push('\n');
-        }
-    }
-    // A new pack of the chosen objects, written in-process.
-    let mut wants = Vec::new();
-    for line in list.lines() {
-        if let Ok(oid) = Oid::from_hex(line) {
-            if let Ok(obj) = repo.get_object(&oid) {
-                wants.push((oid, obj));
-            }
-        }
-    }
     let format = repo.object_format();
-    let mut writer = arks_pack::PackWriter::new(format, 0, None);
-    for (oid, obj) in &wants {
-        writer.add_full(*oid, obj.kind, &obj.payload)?;
+    let pack_dir = dir.join("pack");
+    let (tmp, file) = crate::cmd::pack_objects::TempPackFile::create(&pack_dir)?;
+    let mut writer = arks_pack::StreamingPackWriter::new(file, format, 0, None)?;
+    for (oid, pi, _) in midx.iter_objects() {
+        let Some(pack_name) = pack_names.get(pi as usize) else {
+            continue;
+        };
+        if !names.contains(pack_name.as_str()) {
+            continue;
+        }
+        if let Ok(obj) = repo.store().get_shared(&oid) {
+            writer.add_full(oid, obj.kind, &obj.payload)?;
+        }
     }
-    let pk = writer.finish();
-    let hex: String = pk.checksum.iter().map(|b| format!("{b:02x}")).collect();
-    let index = PackIndex::from_entries(format, pk.entries.clone(), pk.checksum.clone())?;
-    let stem = dir.join("pack").join(format!("pack-{hex}"));
-    fs::write(stem.with_extension("pack"), &pk.pack)?;
+    let streamed = writer.finish_patching_count()?;
+    drop(streamed.writer);
+    let hex: String = streamed
+        .checksum
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let index = PackIndex::from_entries(format, streamed.entries, streamed.checksum)?;
+    let stem = pack_dir.join(format!("pack-{hex}"));
+    tmp.persist(&stem.with_extension("pack"))?;
     fs::write(stem.with_extension("idx"), index.encode()?)?;
     write(repo, dir, None, None, false)
 }

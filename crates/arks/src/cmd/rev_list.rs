@@ -41,6 +41,7 @@ struct Out {
     bisect_all: bool,
     graph: bool,
     filter: Option<Filter>,
+    use_bitmap_index: Option<bool>,
 }
 
 /// `--filter=<spec>` for `--objects` listings.
@@ -142,6 +143,8 @@ fn take_out(o: &mut Out, a: &mut Args<'_>) -> CliResult<bool> {
         "--bisect-vars" => o.bisect_vars = true,
         "--bisect-all" => o.bisect_all = true,
         "--graph" => o.graph = true,
+        "--use-bitmap-index" => o.use_bitmap_index = Some(true),
+        "--no-use-bitmap-index" => o.use_bitmap_index = Some(false),
         "--progress"
         | "--no-progress"
         | "--indexed-objects"
@@ -398,7 +401,9 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
     }
     let tips = revwalk::resolve_tips(&repo, &rev, None)?;
     let (bisect, vars, all_b) = (out.bisect, out.bisect_vars, out.bisect_all);
+    let use_bitmaps = bitmaps_enabled(&repo, out.use_bitmap_index);
     if out.count
+        && !out.objects
         && !out.unpacked
         && !out.quiet
         && !bisect
@@ -407,8 +412,59 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
         && out.disk_usage.is_none()
         && !rev.walk_reflogs
     {
+        if use_bitmaps && rev_opts_bitmap_safe(&rev, &tips) {
+            if let Some(n) = try_bitmap_count(&repo, &tips) {
+                println!("{n}");
+                return Ok(());
+            }
+        }
         if let Some(n) = revwalk::count_commits_fast(&repo, &rev, &tips)? {
             println!("{n}");
+            return Ok(());
+        }
+    }
+    if out.objects
+        && use_bitmaps
+        && rev_opts_bitmap_safe(&rev, &tips)
+        && !out.unpacked
+        && !out.quiet
+        && !bisect
+        && !vars
+        && !all_b
+        && !out.parents
+        && !out.children
+        && !out.timestamp
+        && !out.header
+        && !out.objects_edge
+        && !out.graph
+        && pretty.is_none()
+        && !out.abbrev_commit
+        && (!out.object_names
+            || out.use_bitmap_index == Some(true)
+            || out.disk_usage.is_some()
+            || out.count)
+    {
+        if let Some(bm_oids) = try_bitmap_objects(&repo, &tips, out.filter) {
+            let mut w = io::BufWriter::new(io::stdout().lock());
+            if let Some(human_fmt) = out.disk_usage {
+                let packs = load_packs(&repo);
+                let mut total = 0u64;
+                for (oid, _) in &bm_oids {
+                    total += disk_size(&repo, oid, &packs);
+                }
+                if human_fmt {
+                    writeln!(w, "{}", human(total))?;
+                } else {
+                    writeln!(w, "{total}")?;
+                }
+            } else if out.count {
+                writeln!(w, "{}", bm_oids.len())?;
+            } else {
+                for (oid, _) in &bm_oids {
+                    writeln!(w, "{}", oid.to_hex())?;
+                }
+            }
+            w.flush()?;
             return Ok(());
         }
     }
@@ -518,6 +574,14 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
         } else if rev.cherry_mark {
             let e = list.iter().filter(|x| x.cherry == Some('=')).count();
             writeln!(w, "{}\t{e}", list.len() - e)?;
+        } else if out.objects {
+            let ex: Vec<Oid> = tips
+                .exclude
+                .iter()
+                .filter_map(|e| read_commit(&repo, e).ok().map(|c| c.tree))
+                .collect();
+            let obj_count = list_objects(&repo, &list, &ex, out.filter)?.len();
+            writeln!(w, "{}", list.len() + obj_count)?;
         } else {
             writeln!(w, "{}", list.len())?;
         }
@@ -648,4 +712,88 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
     }
     w.flush()?;
     Ok(())
+}
+
+/// Resolve whether reachability bitmaps may be consulted, honoring explicit
+/// `--[no-]use-bitmap-index` first, then `pack.useBitmaps` / `core.useBitmaps`
+/// (default `true`).
+fn bitmaps_enabled(repo: &Repository, cli_override: Option<bool>) -> bool {
+    if let Some(v) = cli_override {
+        return v;
+    }
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let parse_bool = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
+        "false" | "no" | "off" | "0" => Some(false),
+        "true" | "yes" | "on" | "1" => Some(true),
+        _ => None,
+    };
+    if let Some(v) = cfg.get("pack.usebitmaps").and_then(|s| parse_bool(&s)) {
+        return v;
+    }
+    if let Some(v) = cfg.get("core.usebitmaps").and_then(|s| parse_bool(&s)) {
+        return v;
+    }
+    true
+}
+
+fn rev_opts_bitmap_safe(o: &RevOpts, tips: &revwalk::Tips) -> bool {
+    o.specs.is_empty()
+        && o.no_walk.is_none()
+        && !o.simplify_by_decoration
+        && !o.simplify_merges
+        && !o.boundary
+        && !o.cherry_pick
+        && !o.cherry_mark
+        && !o.left_right
+        && !o.left_only
+        && !o.right_only
+        && !o.walk_reflogs
+        && o.ancestry_path.is_none()
+        && o.since.is_none()
+        && o.until.is_none()
+        && o.authors.is_empty()
+        && o.committers.is_empty()
+        && o.greps.is_empty()
+        && o.min_parents.is_none()
+        && o.max_parents.is_none()
+        && !o.first_parent
+        && !o.exclude_first_parent_only
+        && o.skip == 0
+        && o.max_count.is_none()
+        && !tips.symmetric
+}
+
+fn try_bitmap_count(repo: &Repository, tips: &revwalk::Tips) -> Option<usize> {
+    let bm = arks_pack::BitmapIndex::open(repo.store().objects_dir(), repo.object_format())?;
+    let mut parents_of = |oid: &Oid| crate::cmd::shared::commit_parents_fast(repo, oid).ok();
+    bm.count_reachable_commits(&tips.include, &tips.exclude, &mut parents_of)
+}
+
+fn try_bitmap_objects(
+    repo: &Repository,
+    tips: &revwalk::Tips,
+    filter: Option<Filter>,
+) -> Option<Vec<(Oid, u32)>> {
+    let (inc_c, inc_t, inc_b, inc_tag) = match filter {
+        None => (true, true, true, true),
+        Some(Filter::NoBlobs) => (true, true, false, true),
+        Some(Filter::Kind(k)) => (
+            k == ObjectKind::Commit,
+            k == ObjectKind::Tree,
+            k == ObjectKind::Blob,
+            k == ObjectKind::Tag,
+        ),
+        Some(Filter::BlobLimit(_) | Filter::TreeDepth(_)) => return None,
+    };
+    let bm = arks_pack::BitmapIndex::open(repo.store().objects_dir(), repo.object_format())?;
+    let mut parents_of = |oid: &Oid| crate::cmd::shared::commit_parents_fast(repo, oid).ok();
+    bm.collect_reachable_oids(
+        &tips.include,
+        &tips.exclude,
+        inc_c,
+        inc_t,
+        inc_b,
+        inc_tag,
+        &mut parents_of,
+    )
 }

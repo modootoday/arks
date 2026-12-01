@@ -83,61 +83,9 @@ pub fn open_repo() -> CliResult<Repository> {
     Ok(repo)
 }
 
-/// Extensions arks understands enough to open a format-v1 repository.
-/// Unknown keys under `[extensions]` with `core.repositoryformatversion=1` refuse.
-const KNOWN_EXTENSIONS: &[&str] = &[
-    "worktreeconfig",
-    "partialclone",
-    "preciousobjects",
-    "refstorage",
-    "objectformat",
-    "relativeworktrees",
-];
-
 fn refuse_unknown_repo_extensions(repo: &Repository) -> CliResult<()> {
-    let config_path = repo.common_dir().join("config");
-    if !config_path.is_file() {
-        return Ok(());
-    }
-    let text = std::fs::read_to_string(&config_path).unwrap_or_default();
-    let mut format_v1 = false;
-    let mut in_extensions = false;
-    let mut in_core = false;
-    let mut unknown = Vec::new();
-    let mut object_format: Option<String> = None;
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let sect = line[1..line.len() - 1].trim().to_ascii_lowercase();
-            in_core = sect == "core";
-            in_extensions = sect == "extensions";
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().trim_matches('"');
-            if in_core && key == "repositoryformatversion" {
-                format_v1 = val == "1";
-            }
-            if in_extensions && key == "objectformat" {
-                object_format = Some(val.to_ascii_lowercase());
-            }
-            if in_extensions && !KNOWN_EXTENSIONS.contains(&key.as_str()) {
-                unknown.push(key);
-            }
-        }
-    }
-    if format_v1 && !unknown.is_empty() {
-        return Err(CliError::Msg(format!(
-            "unknown repository extension(s): {} (CFG-004 — format v1 unknown extensions.* hard refuse; MUST NOT proceed)",
-            unknown.join(", ")
-        )));
-    }
-    let _ = object_format; // Repository.object_format() is authoritative
-    Ok(())
+    repo.validate_extensions()
+        .map_err(|e| CliError::Msg(e.to_string()))
 }
 
 pub fn work_tree(repo: &Repository) -> CliResult<PathBuf> {
@@ -170,7 +118,10 @@ pub fn work_tree(repo: &Repository) -> CliResult<PathBuf> {
     }
 }
 
-pub fn read_index(repo: &Repository) -> CliResult<Index> {
+/// Read `$GIT_DIR/index` directly, preserving `SDIR` sparse-directory entries.
+///
+/// Returns an empty v2 index when the index file does not yet exist.
+pub fn read_index_raw(repo: &Repository) -> CliResult<Index> {
     let path = repo.index_path();
     if !path.is_file() {
         return Ok(Index {
@@ -180,6 +131,102 @@ pub fn read_index(repo: &Repository) -> CliResult<Index> {
         });
     }
     Ok(Index::read_path(&path, repo.oid_kind())?)
+}
+
+fn decode_tree_entries(
+    repo: &Repository,
+    oid_kind: arks_oid::OidKind,
+    tree_oid: &arks_oid::Oid,
+) -> Result<Vec<(u32, String, arks_oid::Oid)>, arks_index::IndexError> {
+    let obj = repo
+        .get_object(tree_oid)
+        .map_err(|e| arks_index::IndexError::Io(e.to_string()))?;
+    if obj.kind != arks_object::ObjectKind::Tree {
+        return Err(arks_index::IndexError::Corrupt(format!(
+            "sparse-directory object {} is not a tree",
+            tree_oid.to_hex()
+        )));
+    }
+    let tree = arks_object::Tree::decode(&obj.payload, oid_kind)
+        .map_err(|e| arks_index::IndexError::Corrupt(e.to_string()))?;
+    Ok(tree
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let mode = match entry.mode {
+                arks_object::TreeMode::File => 0o100644,
+                arks_object::TreeMode::Executable => 0o100755,
+                arks_object::TreeMode::Symlink => 0o120000,
+                arks_object::TreeMode::Tree => arks_index::MODE_SPARSE_DIR,
+                arks_object::TreeMode::Gitlink => 0o160000,
+            };
+            (mode, entry.name, entry.oid)
+        })
+        .collect())
+}
+
+/// Expand a sparse index (`SDIR` / `040000` sparse-directory entries) in-place into a
+/// full index of stage-0 `CE_SKIP_WORKTREE` entries, clearing `SDIR` and stale `TREE`.
+///
+/// Returns `Ok(false)` without modifying `idx` when `!idx.is_sparse()`.
+pub fn expand_index_if_sparse(repo: &Repository, idx: &mut Index) -> CliResult<bool> {
+    if !idx.is_sparse() {
+        return Ok(false);
+    }
+    let oid_kind = repo.oid_kind();
+    Ok(idx.expand_sparse(|tree_oid| decode_tree_entries(repo, oid_kind, tree_oid))?)
+}
+
+/// Expand only the sparse-directory entries whose trailing-slash path matches
+/// `should_expand`, leaving unrelated sparse directories and the `SDIR` marker intact.
+///
+/// Drops any stale `TREE` cache-tree extension and preserves canonical entry sort order.
+pub fn expand_sparse_entries_matching<P>(
+    repo: &Repository,
+    idx: &mut Index,
+    mut should_expand: P,
+) -> CliResult<bool>
+where
+    P: FnMut(&str) -> bool,
+{
+    if !idx.has_sparse_dirs() {
+        return Ok(false);
+    }
+    let oid_kind = repo.oid_kind();
+    let mut out = Vec::with_capacity(idx.entries.len());
+    let mut expanded_any = false;
+    for entry in &idx.entries {
+        if entry.is_sparse_dir() && should_expand(&entry.path) {
+            let mut single = Index {
+                version: idx.version.max(3),
+                entries: vec![entry.clone()],
+                extensions: Vec::new(),
+            };
+            single.set_sparse_marker(true);
+            single.expand_sparse(|tree_oid| decode_tree_entries(repo, oid_kind, tree_oid))?;
+            out.extend(single.entries);
+            expanded_any = true;
+        } else {
+            out.push(entry.clone());
+        }
+    }
+    if expanded_any {
+        if !arks_index::entries_sorted(&out) {
+            arks_index::sort_entries(&mut out);
+        }
+        idx.entries = out;
+        idx.extensions
+            .retain(|e| e.signature != arks_index::TREE_SIGNATURE);
+    }
+    Ok(expanded_any)
+}
+
+/// Read `$GIT_DIR/index`, automatically expanding `SDIR` sparse-directory entries into a
+/// full in-memory index so non-sparse-aware commands never corrupt sparse indices.
+pub fn read_index(repo: &Repository) -> CliResult<Index> {
+    let mut idx = read_index_raw(repo)?;
+    let _ = expand_index_if_sparse(repo, &mut idx)?;
+    Ok(idx)
 }
 
 pub fn write_index(repo: &Repository, index: &Index) -> CliResult<()> {

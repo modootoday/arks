@@ -4,7 +4,10 @@ use crate::cmd::shared::{
     committer_signature, file_mode, file_times, index_stat_matches, resolve_rev,
 };
 use crate::error::{CliError, CliResult};
-use crate::util::{FORMAT, cwd, open_repo, read_index, work_tree, write_index};
+use crate::util::{
+    FORMAT, cwd, expand_sparse_entries_matching, open_repo, read_index, read_index_raw, work_tree,
+    write_index,
+};
 use arks_index::{IndexEntry, sort_entries};
 use arks_object::{ObjectKind, RawObject, write_loose};
 use arks_oid::Oid;
@@ -809,6 +812,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     let dry_run = p.on("dry-run");
     let verbose = p.on("verbose") || dry_run;
     let force = p.on("force");
+    let sparse = p.on("sparse");
     let intent = p.on("intent-to-add");
     let ignore_missing = p.on("ignore-missing");
     if ignore_missing && !dry_run {
@@ -890,7 +894,78 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
     let cwd_is_work = cwd().ok().as_deref() == Some(work.as_path());
-    let mut index = read_index(&repo)?;
+    let mut index = read_index_raw(&repo)?;
+
+    if sparse && index.has_sparse_dirs() && (all || update || positional.is_empty()) {
+        let _ = crate::util::expand_index_if_sparse(&repo, &mut index)?;
+    } else if !positional.is_empty()
+        && (index.has_sparse_dirs() || index.entries.iter().any(IndexEntry::is_skip_worktree))
+    {
+        let mut sparse_refused: Vec<String> = Vec::new();
+        let mut dirs_to_expand: HashSet<String> = HashSet::new();
+        let mut expand_all_sparse = false;
+        for p in &positional {
+            let rel = pathspec_rel(&work, p)?;
+            if rel.is_empty() {
+                if sparse && index.has_sparse_dirs() {
+                    expand_all_sparse = true;
+                }
+                continue;
+            }
+            let rel_prefix = format!("{rel}/");
+            let mut hit_sparse_dir = false;
+            for e in &index.entries {
+                if e.is_sparse_dir() {
+                    let dir_no_slash = e.path.trim_end_matches('/');
+                    if rel == dir_no_slash || rel.starts_with(e.path.as_str()) {
+                        hit_sparse_dir = true;
+                        if sparse {
+                            dirs_to_expand.insert(e.path.clone());
+                        } else {
+                            sparse_refused.push((*p).clone());
+                        }
+                        break;
+                    }
+                    if sparse && e.path.starts_with(&rel_prefix) {
+                        dirs_to_expand.insert(e.path.clone());
+                    }
+                }
+            }
+            if !hit_sparse_dir && !sparse {
+                let prefix = format!("{rel}/");
+                let start = index
+                    .entries
+                    .partition_point(|e| e.path.as_str() < rel.as_str());
+                let mut any_matching = false;
+                let mut all_skipped = true;
+                for e in index.entries.iter().skip(start) {
+                    if e.path == rel || e.path.starts_with(&prefix) {
+                        if e.stage() == 0 {
+                            any_matching = true;
+                            if !e.is_skip_worktree() {
+                                all_skipped = false;
+                                break;
+                            }
+                        }
+                    } else if e.path.as_bytes() > prefix.as_bytes() {
+                        break;
+                    }
+                }
+                if any_matching && all_skipped {
+                    sparse_refused.push((*p).clone());
+                }
+            }
+        }
+        if !sparse_refused.is_empty() {
+            return Err(sparse_path_refusal(&sparse_refused));
+        }
+        if expand_all_sparse {
+            let _ = crate::util::expand_index_if_sparse(&repo, &mut index)?;
+        } else if !dirs_to_expand.is_empty() {
+            let _ =
+                expand_sparse_entries_matching(&repo, &mut index, |d| dirs_to_expand.contains(d))?;
+        }
+    }
     let mut tracked_idxs: Vec<usize> = Vec::new();
     let mut new_paths: Vec<String> = Vec::new();
     let mut select_all_tracked = false;
@@ -1047,7 +1122,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         tracked_idxs.clear();
         tracked_idxs.reserve(index.entries.len());
         for (idx, e) in index.entries.iter().enumerate() {
-            if e.stage() == 0 {
+            if e.stage() == 0 && !e.is_sparse_dir() && (!e.is_skip_worktree() || sparse) {
                 tracked_idxs.push(idx);
             }
         }
@@ -1059,6 +1134,14 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     new_paths.dedup();
     if !new_paths.is_empty() && !index.entries.is_empty() {
         new_paths.retain(|p| stage0_exact(&index.entries, p).is_none());
+        if !sparse && index.has_sparse_dirs() {
+            new_paths.retain(|p| {
+                !index
+                    .entries
+                    .iter()
+                    .any(|e| e.is_sparse_dir() && p.starts_with(e.path.as_str()))
+            });
+        }
     }
 
     if !ignored_named.is_empty() {
@@ -1087,20 +1170,23 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
             let mut local_removals = Vec::new();
             for &idx in slice {
                 let existing = &entries[idx];
+                if existing.is_sparse_dir() || (existing.is_skip_worktree() && !sparse) {
+                    continue;
+                }
                 let meta_res = if cwd_is_work {
                     fs::symlink_metadata(Path::new(&existing.path))
                 } else {
                     fs::symlink_metadata(work.join(&existing.path))
                 };
                 let Ok(meta) = meta_res else {
-                    if !no_removal {
+                    if !no_removal && !existing.is_skip_worktree() {
                         local_removals.push(existing.path.clone());
                     }
                     continue;
                 };
                 let is_link = meta.file_type().is_symlink();
                 if !is_link && !meta.file_type().is_file() {
-                    if !no_removal {
+                    if !no_removal && !existing.is_skip_worktree() {
                         local_removals.push(existing.path.clone());
                     }
                     continue;
@@ -1274,6 +1360,11 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         }
     }
     if !updates.is_empty() || !removals.is_empty() {
+        if index.has_sparse_dirs() && !updates.is_empty() {
+            let _ = expand_sparse_entries_matching(&repo, &mut index, |d| {
+                updates.keys().any(|k| k.starts_with(d))
+            })?;
+        }
         index.entries.retain(|e| {
             if updates.contains_key(&e.path) {
                 return false;
@@ -1291,6 +1382,25 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         write_index(&repo, &index)?;
     }
     Ok(())
+}
+
+fn sparse_path_refusal(paths: &[String]) -> CliError {
+    let mut msg = String::from(
+        "The following paths and/or pathspecs matched paths that exist\n\
+         outside of your sparse-checkout definition, so will not be\n\
+         updated in the index:\n",
+    );
+    for p in paths {
+        msg.push_str(p);
+        msg.push('\n');
+    }
+    msg.push_str(
+        "hint: If you intend to update such entries, try one of the following:\n\
+         hint: * Use the --sparse option.\n\
+         hint: * Disable or modify the sparsity rules.\n\
+         hint: Disable this message with \"git config advice.updateSparsePath false\"",
+    );
+    CliError::Exit(1, msg)
 }
 
 /// On-disk extended flag of an intent-to-add entry (gitformat-index).
