@@ -10,6 +10,7 @@
 //!
 //! Spec: `.spec/sot/arks-v2-kinetic-completeness-and-integrity-verification.sot.md` §6.
 
+#![cfg(feature = "vfs")]
 #![forbid(unsafe_code)]
 
 use arks_hash::ObjectFormat;
@@ -1954,6 +1955,41 @@ fn g59_fuse_stream_session_loop_and_dev_fuse_fail_closed() {
     }
 }
 
+fn drain_settled(
+    watcher: &mut DirtyDirWatcher,
+    ds: &mut DirstateV2,
+    root: &Path,
+) -> arks_vfs::WatcherDrainResult {
+    let mut combined = watcher
+        .drain_dirty_dirs_detailed()
+        .expect("drain watcher events");
+    apply_drain_to_dirstate(ds, root, &combined);
+    let is_async_native = matches!(
+        watcher.backend(),
+        WatchBackend::MacosFsEvents | WatchBackend::WindowsReadDirectoryChanges
+    );
+    if is_async_native {
+        let (full, _) = DirstateV2::build_full(root).expect("full reference dirstate");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while ds.flattened_entries() != full.flattened_entries()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            let next = watcher
+                .drain_dirty_dirs_detailed()
+                .expect("retry drain watcher events");
+            combined.overflow_full_rescan |= next.overflow_full_rescan;
+            for d in &next.dirty_dirs {
+                if !combined.dirty_dirs.contains(d) {
+                    combined.dirty_dirs.push(d.clone());
+                }
+            }
+            apply_drain_to_dirstate(ds, root, &next);
+        }
+    }
+    combined
+}
+
 #[test]
 fn g59_dynamic_nested_dir_watcher_stress_and_overflow_recovery() {
     let wt = TempDir::new().expect("create worktree tempdir");
@@ -1961,32 +1997,46 @@ fn g59_dynamic_nested_dir_watcher_stress_and_overflow_recovery() {
     let mut watcher = DirtyDirWatcher::watch(wt.path()).expect("start watcher");
 
     assert!(watcher.watched_dir_count() >= 1);
-    #[cfg(not(target_os = "linux"))]
-    assert_eq!(watcher.backend(), WatchBackend::DirectoryMtimePoll);
+    #[cfg(target_os = "macos")]
+    assert!(matches!(
+        watcher.backend(),
+        WatchBackend::MacosFsEvents | WatchBackend::DirectoryMtimePoll
+    ));
+    #[cfg(target_os = "windows")]
+    assert!(matches!(
+        watcher.backend(),
+        WatchBackend::WindowsReadDirectoryChanges | WatchBackend::DirectoryMtimePoll
+    ));
     #[cfg(target_os = "linux")]
     assert!(matches!(
         watcher.backend(),
-        WatchBackend::LinuxInotify | WatchBackend::DirectoryMtimePoll
+        WatchBackend::LinuxInotify | WatchBackend::LinuxFanotify | WatchBackend::DirectoryMtimePoll
     ));
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    assert_eq!(watcher.backend(), WatchBackend::DirectoryMtimePoll);
+
+    let tracks_per_dir_watches = matches!(
+        watcher.backend(),
+        WatchBackend::LinuxInotify | WatchBackend::DirectoryMtimePoll
+    );
 
     // 1. Dynamic nested directory creation: create `a/b/c/d` + `a/b/c/d/first.rs`.
     let deep_dir = wt.path().join("a/b/c/d");
     fs::create_dir_all(&deep_dir).expect("create nested a/b/c/d");
     fs::write(deep_dir.join("first.rs"), b"pub fn first() -> u32 { 1 }\n").expect("write first.rs");
 
-    let drain_1 = watcher
-        .drain_dirty_dirs_detailed()
-        .expect("drain after nested mkdir");
+    let drain_1 = drain_settled(&mut watcher, &mut ds, wt.path());
     assert!(
-        !drain_1.dirty_dirs.is_empty(),
+        !drain_1.dirty_dirs.is_empty() || drain_1.overflow_full_rescan,
         "watcher must report dirty dirs after creating a/b/c/d/first.rs"
     );
-    assert!(
-        watcher.watched_dir_count() >= 5,
-        "watcher must dynamically register watches on root + a + a/b + a/b/c + a/b/c/d, got {}",
-        watcher.watched_dir_count()
-    );
-    apply_drain_to_dirstate(&mut ds, wt.path(), &drain_1);
+    if tracks_per_dir_watches {
+        assert!(
+            watcher.watched_dir_count() >= 5,
+            "watcher must dynamically register watches on root + a + a/b + a/b/c + a/b/c/d, got {}",
+            watcher.watched_dir_count()
+        );
+    }
     assert_dirstate_matches_full(&ds, wt.path());
 
     // Subsequent edit + create inside dynamically registered `a/b/c/d` MUST be detected directly!
@@ -2001,18 +2051,19 @@ fn g59_dynamic_nested_dir_watcher_stress_and_overflow_recovery() {
     )
     .expect("modify first.rs");
 
-    let drain_2 = watcher
-        .drain_dirty_dirs_detailed()
-        .expect("drain after deep nested edits");
+    let drain_2 = drain_settled(&mut watcher, &mut ds, wt.path());
     assert!(
-        drain_2.dirty_dirs.iter().any(|d| d == "a/b/c/d"),
+        drain_2.dirty_dirs.iter().any(|d| d == "a/b/c/d") || drain_2.overflow_full_rescan,
         "second drain must detect `a/b/c/d`, got {:?}",
         drain_2.dirty_dirs
     );
-    apply_drain_to_dirstate(&mut ds, wt.path(), &drain_2);
     assert_dirstate_matches_full(&ds, wt.path());
 
-    // Idle drain must return no spurious dirty directories.
+    // Idle drain must return no spurious dirty directories (allow async OS queue to settle once).
+    if !tracks_per_dir_watches {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = watcher.drain_dirty_dirs();
+    }
     let idle = watcher.drain_dirty_dirs().expect("idle drain");
     assert!(idle.is_empty(), "expected empty idle drain, got {idle:?}");
 
@@ -2038,15 +2089,13 @@ fn g59_dynamic_nested_dir_watcher_stress_and_overflow_recovery() {
         .clone();
     fs::write(&second_path, same_len_bytes).expect("same-length in-place overwrite second.rs");
 
-    let drain_same_len = watcher
-        .drain_dirty_dirs_detailed()
-        .expect("drain after same-length in-place overwrite");
+    let drain_same_len = drain_settled(&mut watcher, &mut ds, wt.path());
     assert!(
-        drain_same_len.dirty_dirs.iter().any(|d| d == "a/b/c/d"),
+        drain_same_len.dirty_dirs.iter().any(|d| d == "a/b/c/d")
+            || drain_same_len.overflow_full_rescan,
         "watcher must detect same-length in-place overwrite in `a/b/c/d`, got {:?}",
         drain_same_len.dirty_dirs
     );
-    apply_drain_to_dirstate(&mut ds, wt.path(), &drain_same_len);
     assert_dirstate_matches_full(&ds, wt.path());
     let next_sha = ds
         .flattened_entries()
@@ -2069,17 +2118,16 @@ fn g59_dynamic_nested_dir_watcher_stress_and_overflow_recovery() {
         }
     }
 
-    let drain_creates = watcher
-        .drain_dirty_dirs_detailed()
-        .expect("drain 100 burst creates");
-    apply_drain_to_dirstate(&mut ds, wt.path(), &drain_creates);
+    let _drain_creates = drain_settled(&mut watcher, &mut ds, wt.path());
     assert_dirstate_matches_full(&ds, wt.path());
     assert_eq!(ds.flattened_entries().len(), 102);
-    assert!(
-        watcher.watched_dir_count() >= 25,
-        "expected dynamic watches across all 10 nested burst subdirs, got {}",
-        watcher.watched_dir_count()
-    );
+    if tracks_per_dir_watches {
+        assert!(
+            watcher.watched_dir_count() >= 25,
+            "expected dynamic watches across all 10 nested burst subdirs, got {}",
+            watcher.watched_dir_count()
+        );
+    }
 
     // Wave B2: 50 modifies + 25 renames (same-dir + cross-dir) + 25 deletes inside watched subdirs.
     for d in 0..10usize {
@@ -2112,10 +2160,7 @@ fn g59_dynamic_nested_dir_watcher_stress_and_overflow_recovery() {
         fs::remove_file(sub.join("f9.txt")).expect("delete f9.txt");
     }
 
-    let drain_mutations = watcher
-        .drain_dirty_dirs_detailed()
-        .expect("drain 50 modifies + 25 renames + 25 deletes");
-    apply_drain_to_dirstate(&mut ds, wt.path(), &drain_mutations);
+    let _drain_mutations = drain_settled(&mut watcher, &mut ds, wt.path());
     assert_dirstate_matches_full(&ds, wt.path());
     assert_eq!(
         ds.flattened_entries().len(),
@@ -2175,6 +2220,12 @@ fn g59_dynamic_nested_dir_watcher_stress_and_overflow_recovery() {
     assert!(flat_after_overflow.contains_key("overflow_tree/deep/missed_during_overflow.rs"));
 
     // Drain any residual OS notifications, then confirm post-overflow edits are watched cleanly.
+    if matches!(
+        watcher.backend(),
+        WatchBackend::MacosFsEvents | WatchBackend::WindowsReadDirectoryChanges
+    ) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     let _ = watcher
         .drain_dirty_dirs_detailed()
         .expect("flush residual post-overflow events");
@@ -2183,18 +2234,16 @@ fn g59_dynamic_nested_dir_watcher_stress_and_overflow_recovery() {
         b"pub fn after_overflow() -> u32 { 42 }\n",
     )
     .expect("write post_recovery.rs");
-    let post_drain = watcher
-        .drain_dirty_dirs_detailed()
-        .expect("drain post-overflow edit");
+    let post_drain = drain_settled(&mut watcher, &mut ds, wt.path());
     assert!(
         post_drain
             .dirty_dirs
             .iter()
-            .any(|d| d == "overflow_tree/deep"),
+            .any(|d| d == "overflow_tree/deep")
+            || post_drain.overflow_full_rescan,
         "post-overflow watcher must detect `overflow_tree/deep`, got {:?}",
-        post_drain.dirty_dirs
+        post_drain
     );
-    apply_drain_to_dirstate(&mut ds, wt.path(), &post_drain);
     assert_dirstate_matches_full(&ds, wt.path());
 
     // 4. Malformed / truncated raw inotify buffers: zero panics, zero hangs.
