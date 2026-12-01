@@ -117,25 +117,25 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
             .unwrap_or_else(|| default_remote(&repo, &cfg))
     });
     let configured = configured_source(&cfg, &remote_name);
-    let url = match &configured {
+    let raw_url = match &configured {
         Some(s) => cfg
             .get_all(&format!("remote.{remote_name}.pushurl"))
             .into_iter()
             .next()
             .unwrap_or_else(|| s.url.clone()),
-        None if arks_remote::is_local_remote(&remote_name)
-            || arks_remote::HttpRemoteUrl::parse(&remote_name).is_ok()
-            || arks_remote::SshRemoteUrl::parse(&remote_name).is_ok()
-            || arks_remote::GitDaemonUrl::parse(&remote_name).is_ok() =>
-        {
-            remote_name.clone()
-        }
-        None => {
-            return Err(CliError::fatal(format!(
-                "'{remote_name}' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists."
-            )));
-        }
+        None => arks_net::rewrite_url_instead_of_from_config(&cfg, &remote_name, true),
     };
+    let url = arks_net::rewrite_url_instead_of_from_config(&cfg, &raw_url, true);
+    if configured.is_none()
+        && !arks_remote::is_local_remote(&url)
+        && arks_remote::HttpRemoteUrl::parse(&url).is_err()
+        && arks_remote::SshRemoteUrl::parse(&url).is_err()
+        && arks_remote::GitDaemonUrl::parse(&url).is_err()
+    {
+        return Err(CliError::fatal(format!(
+            "'{remote_name}' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists."
+        )));
+    }
     let local = arks_remote::is_local_remote(&url);
     let mirror = p.on("mirror")
         || (configured.is_some()

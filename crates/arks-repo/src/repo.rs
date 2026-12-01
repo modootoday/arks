@@ -6,8 +6,10 @@ use arks_object::RawObject;
 use arks_oid::{Oid, OidKind};
 use arks_refs::{FilesystemRefStore, RefTarget};
 use arks_store::{FilesystemGitStore, ObjectFormat, ObjectStore};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Open repository: filesystem object store + ref store under `$GIT_DIR` /
 /// `$GIT_COMMON_DIR` (linked worktrees).
@@ -20,6 +22,7 @@ pub struct Repository {
     object_format: ObjectFormat,
     store: FilesystemGitStore,
     refs: FilesystemRefStore,
+    shallow: OnceLock<HashSet<Oid>>,
 }
 
 impl Repository {
@@ -83,6 +86,7 @@ impl Repository {
             object_format,
             store,
             refs,
+            shallow: OnceLock::new(),
         })
     }
 
@@ -152,6 +156,37 @@ impl Repository {
     pub fn get_object(&self, oid: &Oid) -> Result<RawObject, RepoError> {
         Ok(self.store.get(oid)?)
     }
+
+    /// Shallow boundary commit OIDs listed in `$GIT_COMMON_DIR/shallow`
+    /// (<https://git-scm.com/docs/gitrepository-layout>).
+    ///
+    /// Commits in this set are treated as having zero parents during history traversal.
+    pub fn shallow_commits(&self) -> &HashSet<Oid> {
+        self.shallow
+            .get_or_init(|| read_shallow_commits(&self.common_dir.join("shallow")))
+    }
+
+    /// True when `oid` is a shallow boundary commit whose parents are grafted away.
+    pub fn is_shallow_commit(&self, oid: &Oid) -> bool {
+        self.shallow_commits().contains(oid)
+    }
+}
+
+fn read_shallow_commits(path: &Path) -> HashSet<Oid> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return HashSet::new();
+    };
+    let mut set = HashSet::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Ok(oid) = Oid::from_hex(line) {
+            set.insert(oid);
+        }
+    }
+    set
 }
 
 fn read_object_format(config_path: &Path) -> ObjectFormat {

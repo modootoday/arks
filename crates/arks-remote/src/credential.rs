@@ -160,6 +160,10 @@ pub struct CredentialSource {
     pub helpers: Vec<String>,
     pub askpass: Option<PathBuf>,
     pub username: Option<String>,
+    /// URL-scoped `(Option<url_pattern>, helper)` entries from Git config in read order.
+    scoped_helpers: Vec<(Option<String>, String)>,
+    /// URL-scoped `(Option<url_pattern>, username)` entries from Git config in read order.
+    scoped_usernames: Vec<(Option<String>, String)>,
     /// Process-local filled credential (avoids re-prompting TTY/askpass per HTTP exchange).
     filled_cache: RefCell<Option<Credential>>,
 }
@@ -170,6 +174,8 @@ impl Clone for CredentialSource {
             helpers: self.helpers.clone(),
             askpass: self.askpass.clone(),
             username: self.username.clone(),
+            scoped_helpers: self.scoped_helpers.clone(),
+            scoped_usernames: self.scoped_usernames.clone(),
             filled_cache: RefCell::new(self.filled_cache.borrow().clone()),
         }
     }
@@ -182,6 +188,8 @@ impl CredentialSource {
             helpers: Vec::new(),
             askpass: None,
             username: None,
+            scoped_helpers: Vec::new(),
+            scoped_usernames: Vec::new(),
             filled_cache: RefCell::new(None),
         }
     }
@@ -189,7 +197,8 @@ impl CredentialSource {
     /// Discover helpers / askpass / username from env + optional config files.
     pub fn discover(extra_config_paths: &[PathBuf]) -> Self {
         let mut helpers = Vec::new();
-        let mut username = None;
+        let mut scoped_helpers = Vec::new();
+        let mut scoped_usernames = Vec::new();
         let mut askpass_cfg: Option<PathBuf> = None;
 
         let mut paths: Vec<PathBuf> = global_config_paths(
@@ -209,7 +218,12 @@ impl CredentialSource {
 
         for p in &paths {
             if let Ok(text) = std::fs::read_to_string(p) {
-                merge_credential_config(&text, &mut helpers, &mut username, &mut askpass_cfg);
+                merge_credential_config(
+                    &text,
+                    &mut scoped_helpers,
+                    &mut scoped_usernames,
+                    &mut askpass_cfg,
+                );
             }
         }
 
@@ -227,9 +241,76 @@ impl CredentialSource {
         Self {
             helpers,
             askpass,
-            username,
+            username: None,
+            scoped_helpers,
+            scoped_usernames,
             filled_cache: RefCell::new(None),
         }
+    }
+
+    fn matching_helpers(&self, desc: &Credential) -> Vec<String> {
+        let target_url = credential_target_url(desc);
+        let mut out = Vec::new();
+        for (scope, helper) in &self.scoped_helpers {
+            let matches = match (scope.as_deref(), target_url.as_deref()) {
+                (None, _) => true,
+                (Some(pat), Some(url)) => arks_net::url_scope_matches(pat, url),
+                (Some(_), None) => false,
+            };
+            if !matches {
+                continue;
+            }
+            if helper.is_empty() {
+                out.clear();
+            } else {
+                out.push(helper.clone());
+            }
+        }
+        for h in &self.helpers {
+            if h.is_empty() {
+                out.clear();
+            } else {
+                out.push(h.clone());
+            }
+        }
+        out
+    }
+
+    fn matching_username(&self, desc: &Credential) -> Option<String> {
+        if let Some(u) = &self.username {
+            return Some(u.clone());
+        }
+        let target_url = credential_target_url(desc);
+        let mut resolved = None;
+        for (scope, user) in &self.scoped_usernames {
+            let matches = match (scope.as_deref(), target_url.as_deref()) {
+                (None, _) => true,
+                (Some(pat), Some(url)) => arks_net::url_scope_matches(pat, url),
+                (Some(_), None) => false,
+            };
+            if matches && !user.is_empty() {
+                resolved = Some(user.clone());
+            }
+        }
+        resolved
+    }
+}
+
+fn credential_target_url(desc: &Credential) -> Option<String> {
+    let host = desc.host.as_deref()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let proto = desc.protocol.as_deref().unwrap_or("https").trim();
+    let path = desc
+        .path
+        .as_deref()
+        .map(|p| p.trim_start_matches('/'))
+        .unwrap_or("");
+    if path.is_empty() {
+        Some(format!("{proto}://{host}"))
+    } else {
+        Some(format!("{proto}://{host}/{path}"))
     }
 }
 
@@ -272,23 +353,37 @@ fn find_git_config(start: &Path) -> Option<PathBuf> {
     }
 }
 
+fn parse_section_header(line: &str) -> (String, Option<String>) {
+    let inner = line[1..line.len() - 1].trim();
+    if let Some((head, rest)) = inner.split_once('"') {
+        let sec = head.trim().to_ascii_lowercase();
+        let sub = rest
+            .rfind('"')
+            .map(|end| rest[..end].to_string())
+            .filter(|s| !s.is_empty());
+        (sec, sub)
+    } else {
+        (inner.to_ascii_lowercase(), None)
+    }
+}
+
 fn merge_credential_config(
     text: &str,
-    helpers: &mut Vec<String>,
-    username: &mut Option<String>,
+    scoped_helpers: &mut Vec<(Option<String>, String)>,
+    scoped_usernames: &mut Vec<(Option<String>, String)>,
     askpass: &mut Option<PathBuf>,
 ) {
     let mut section = String::new();
+    let mut subsection: Option<String> = None;
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim().to_ascii_lowercase();
-            if let Some((head, _)) = section.split_once('"') {
-                section = head.trim().to_string();
-            }
+            let (sec, sub) = parse_section_header(line);
+            section = sec;
+            subsection = sub;
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
@@ -298,9 +393,8 @@ fn merge_credential_config(
         let value = value.trim().trim_matches('"').to_string();
         if section == "credential" {
             match key.as_str() {
-                "helper" if value.is_empty() => helpers.clear(),
-                "helper" => helpers.push(value),
-                "username" if username.is_none() => *username = Some(value),
+                "helper" => scoped_helpers.push((subsection.clone(), value)),
+                "username" => scoped_usernames.push((subsection.clone(), value)),
                 _ => {}
             }
         } else if section == "core" && key == "askpass" && askpass.is_none() {
@@ -312,7 +406,7 @@ fn merge_credential_config(
 /// Enrich description via env / helpers / askpass / TTY (gitcredentials order).
 pub fn fill(mut desc: Credential, source: &CredentialSource) -> Result<Credential, RemoteError> {
     if let Some(cached) = source.filled_cache.borrow().clone() {
-        if cached.has_userpass() {
+        if cached.has_userpass() && cached.protocol == desc.protocol && cached.host == desc.host {
             merge_helper_output(&mut desc, cached);
             if desc.has_userpass() {
                 return Ok(desc);
@@ -320,9 +414,9 @@ pub fn fill(mut desc: Credential, source: &CredentialSource) -> Result<Credentia
         }
     }
 
-    if let Some(u) = &source.username {
-        if desc.username.is_none() {
-            desc.username = Some(u.clone());
+    if desc.username.is_none() {
+        if let Some(u) = source.matching_username(&desc) {
+            desc.username = Some(u);
         }
     }
 
@@ -340,11 +434,11 @@ pub fn fill(mut desc: Credential, source: &CredentialSource) -> Result<Credentia
     }
 
     if !desc.has_userpass() {
-        for helper in &source.helpers {
+        for helper in source.matching_helpers(&desc) {
             if desc.has_userpass() {
                 break;
             }
-            if let Some(got) = run_helper(helper, "get", &desc)? {
+            if let Some(got) = run_helper(&helper, "get", &desc)? {
                 merge_helper_output(&mut desc, got);
             }
         }
@@ -369,16 +463,16 @@ pub fn fill(mut desc: Credential, source: &CredentialSource) -> Result<Credentia
 
 /// Forward `store` to helpers (`approve`).
 pub fn approve(desc: &Credential, source: &CredentialSource) -> Result<(), RemoteError> {
-    for helper in &source.helpers {
-        let _ = run_helper(helper, "store", desc)?;
+    for helper in source.matching_helpers(desc) {
+        let _ = run_helper(&helper, "store", desc)?;
     }
     Ok(())
 }
 
 /// Forward `erase` to helpers (`reject`).
 pub fn reject(desc: &Credential, source: &CredentialSource) -> Result<(), RemoteError> {
-    for helper in &source.helpers {
-        let _ = run_helper(helper, "erase", desc)?;
+    for helper in source.matching_helpers(desc) {
+        let _ = run_helper(&helper, "erase", desc)?;
     }
     Ok(())
 }
@@ -1396,6 +1490,55 @@ mod tests {
                 PathBuf::from("/tmp/test-home/.config/git/config"),
                 PathBuf::from("/tmp/test-home/.gitconfig"),
             ]
+        );
+    }
+
+    #[test]
+    fn url_scoped_credential_helper_ignores_other_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("gitconfig");
+        std::fs::write(
+            &cfg,
+            r#"
+[credential "https://github.com"]
+    helper = !/opt/antigravity/bin/gh auth git-credential
+    username = gh-user
+[credential "http://127.0.0.1:8080"]
+    username = local-user
+"#,
+        )
+        .unwrap();
+        let mut scoped_helpers = Vec::new();
+        let mut scoped_usernames = Vec::new();
+        let mut askpass = None;
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        merge_credential_config(
+            &text,
+            &mut scoped_helpers,
+            &mut scoped_usernames,
+            &mut askpass,
+        );
+        let source = CredentialSource {
+            scoped_helpers,
+            scoped_usernames,
+            ..Default::default()
+        };
+
+        let local_desc = credential_from_url("http://127.0.0.1:8080/repo.git").unwrap();
+        assert!(source.matching_helpers(&local_desc).is_empty());
+        assert_eq!(
+            source.matching_username(&local_desc).as_deref(),
+            Some("local-user")
+        );
+
+        let gh_desc = credential_from_url("https://github.com/modootoday/arks.git").unwrap();
+        assert_eq!(
+            source.matching_helpers(&gh_desc),
+            vec!["!/opt/antigravity/bin/gh auth git-credential".to_string()]
+        );
+        assert_eq!(
+            source.matching_username(&gh_desc).as_deref(),
+            Some("gh-user")
         );
     }
 }
