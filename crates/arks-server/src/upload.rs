@@ -4,7 +4,8 @@ use crate::advertise::{
     encode_http_advertisement, encode_pack_advertisement, is_internal_arks_ref,
 };
 use crate::error::ServerError;
-use crate::walk::collect_closure;
+use crate::walk::{ObjectFilter, collect_closure_filtered};
+use arks_config::ConfigSet;
 use arks_oid::Oid;
 use arks_pack::EncodedPack;
 use arks_protocol::{Packet, decode_packet, decode_text_line, encode_packet, encode_text_line};
@@ -15,6 +16,14 @@ use arks_store::{ObjectFormat, ObjectStore};
 type RefsAndCaps = (Vec<(String, Oid)>, Vec<String>);
 type RefsAndHead = (Vec<(String, Oid)>, Option<String>);
 
+/// True when `uploadpack.allowFilter` is enabled in repository or global Git config.
+/// Primary: <https://git-scm.com/docs/git-config#Documentation/git-config.txt-uploadpackallowFilter>.
+pub(crate) fn uploadpack_allow_filter(repo: &Repository) -> bool {
+    ConfigSet::load(Some(repo.common_dir()))
+        .get_bool("uploadpack.allowFilter")
+        .unwrap_or(false)
+}
+
 fn upload_caps(repo: &Repository) -> Result<RefsAndCaps, ServerError> {
     let (refs, head) = list_refs_and_head(repo)?;
     let mut caps = vec![
@@ -24,6 +33,9 @@ fn upload_caps(repo: &Repository) -> Result<RefsAndCaps, ServerError> {
         "include-tag".into(),
         "agent=arks/0.0.0".into(),
     ];
+    if uploadpack_allow_filter(repo) {
+        caps.push("filter".into());
+    }
     if repo.object_format() == ObjectFormat::Sha256 {
         caps.push("object-format=sha256".into());
     }
@@ -56,7 +68,18 @@ pub fn upload_pack_result_with_nak(
     body: &[u8],
     include_nak: bool,
 ) -> Result<Vec<u8>, ServerError> {
-    let mut wants = parse_wants(body)?;
+    let (mut wants, filter_spec) = parse_wants_and_filter(body)?;
+    let filter = match filter_spec {
+        Some(spec) => {
+            if !uploadpack_allow_filter(repo) {
+                return Err(ServerError::Protocol(
+                    "filter requested but uploadpack.allowFilter is not enabled".into(),
+                ));
+            }
+            Some(ObjectFilter::parse(&spec)?)
+        }
+        None => None,
+    };
     let want_sideband = request_wants_sideband(body);
     if request_has_cap(body, "include-tag") {
         include_tags_for(repo, &mut wants)?;
@@ -71,19 +94,22 @@ pub fn upload_pack_result_with_nak(
     // J-CLONE-LOCAL / bare clone: tips already live in objects/pack/*.pack.
     // Reuse the on-disk pack instead of re-walking + zlib re-encoding undeltified
     // (profile: cgi_wait ≈26ms was almost entirely pack generate).
-    if let Some(pack) = try_reuse_on_disk_pack(repo, &wants)? {
-        return if want_sideband {
-            sideband_pack(&pack, include_nak)
-        } else {
-            raw_pack_result(&pack, include_nak)
-        };
+    // Never reuse an unfiltered on-disk pack when a partial-clone filter was requested.
+    if filter.is_none() {
+        if let Some(pack) = try_reuse_on_disk_pack(repo, &wants)? {
+            return if want_sideband {
+                sideband_pack(&pack, include_nak)
+            } else {
+                raw_pack_result(&pack, include_nak)
+            };
+        }
     }
     let get = |oid: &Oid| match repo.store().get(oid) {
         Ok(obj) => Ok(Some(obj)),
         Err(arks_store::StoreError::NotFound(_)) => Ok(None),
         Err(e) => Err(ServerError::Msg(e.to_string())),
     };
-    let objects = collect_closure(&wants, get)?;
+    let objects = collect_closure_filtered(&wants, filter, get)?;
     let pack = EncodedPack::from_undeltified(repo.object_format(), &objects)
         .map_err(|e| ServerError::Protocol(format!("pack encode: {e}")))?;
     if want_sideband {
@@ -168,9 +194,10 @@ fn list_refs_and_head(repo: &Repository) -> Result<RefsAndHead, ServerError> {
     Ok((refs, head))
 }
 
-fn parse_wants(body: &[u8]) -> Result<Vec<Oid>, ServerError> {
+fn parse_wants_and_filter(body: &[u8]) -> Result<(Vec<Oid>, Option<String>), ServerError> {
     let mut offset = 0;
     let mut wants = Vec::new();
+    let mut filter = None;
     while offset < body.len() {
         let (packet, n) =
             decode_packet(&body[offset..]).map_err(|e| ServerError::Protocol(e.to_string()))?;
@@ -189,6 +216,13 @@ fn parse_wants(body: &[u8]) -> Result<Vec<Oid>, ServerError> {
                     if !wants.contains(&oid) {
                         wants.push(oid);
                     }
+                } else if let Some(spec) = text.strip_prefix("filter ") {
+                    if filter.is_some() {
+                        return Err(ServerError::Protocol(
+                            "multiple filter lines are not supported".into(),
+                        ));
+                    }
+                    filter = Some(spec.trim().to_string());
                 } else if text.starts_with("have ") || text == "done" {
                     // ignore negotiation detail for claimed undeltified full pack
                 }
@@ -196,7 +230,7 @@ fn parse_wants(body: &[u8]) -> Result<Vec<Oid>, ServerError> {
             _ => {}
         }
     }
-    Ok(wants)
+    Ok((wants, filter))
 }
 
 /// True when the first `want` line lists `side-band` / `side-band-64k`.
@@ -441,5 +475,48 @@ mod tests {
             String::from_utf8_lossy(&upload_pack_advertisement(&repo).unwrap()).into_owned();
         assert!(pack_ad.contains("refs/heads/main"), "{pack_ad}");
         assert!(!pack_ad.contains("refs/arks/"), "{pack_ad}");
+        assert!(
+            !pack_ad.contains(" filter"),
+            "filter cap must stay disabled by default: {pack_ad}"
+        );
+    }
+
+    #[test]
+    fn upload_pack_honors_allow_filter_and_fails_closed_when_disabled() {
+        let (dir, repo, oid) = seed_repo_with_internal_refs();
+
+        let mut req = encode_text_line(&format!("want {} filter", oid.to_hex())).unwrap();
+        req.extend(encode_text_line("filter blob:none").unwrap());
+        req.extend(encode_packet(&Packet::Flush).unwrap());
+        req.extend(encode_text_line("done").unwrap());
+
+        // Disabled by default -> fail closed.
+        assert!(upload_pack_result(&repo, &req).is_err());
+
+        // Enable uploadpack.allowFilter = true -> advertise filter and omit blobs.
+        std::fs::write(
+            dir.path().join("config"),
+            "[uploadpack]\n\tallowFilter = true\n",
+        )
+        .unwrap();
+        let ad = String::from_utf8_lossy(&upload_advertisement(&repo).unwrap()).into_owned();
+        assert!(ad.contains("filter"), "missing filter cap: {ad}");
+
+        let resp = upload_pack_result(&repo, &req).unwrap();
+        // Raw pack follows "0008NAK\n".
+        let pack_start = resp.windows(4).position(|w| w == b"PACK").unwrap();
+        let decoded =
+            arks_pack::DecodedPack::decode(&resp[pack_start..], ObjectFormat::Sha1).unwrap();
+        assert_eq!(
+            decoded.objects.len(),
+            2,
+            "blob:none must omit blob (commit + tree)"
+        );
+        assert!(
+            decoded
+                .objects
+                .iter()
+                .all(|o| o.object.kind != ObjectKind::Blob)
+        );
     }
 }
