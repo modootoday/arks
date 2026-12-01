@@ -68,11 +68,17 @@ pub fn add_remote(config_file: &Path, name: &str, url: &str) -> Result<(), Remot
     Ok(())
 }
 
-/// Set `core.repositoryformatversion=1` + `extensions.partialClone=<remote>`.
+/// Set `core.repositoryformatversion=1`, `extensions.partialClone=<remote>`,
+/// `remote.<remote>.promisor=true`, and (when provided) `remote.<remote>.partialclonefilter=<spec>`.
 ///
 /// Cite: [partial-clone](https://git-scm.com/docs/partial-clone),
-/// [git-config](https://git-scm.com/docs/git-config) `extensions.partialClone`.
-pub fn enable_partial_clone(git_dir: &Path, remote_name: &str) -> Result<(), RemoteError> {
+/// [git-config](https://git-scm.com/docs/git-config) `extensions.partialClone`,
+/// `remote.<name>.promisor`, `remote.<name>.partialclonefilter`.
+pub fn enable_partial_clone(
+    git_dir: &Path,
+    remote_name: &str,
+    filter: Option<&str>,
+) -> Result<(), RemoteError> {
     let config_file = git_dir.join("config");
     let mut text = match fs::read_to_string(&config_file) {
         Ok(text) => text,
@@ -81,6 +87,11 @@ pub fn enable_partial_clone(git_dir: &Path, remote_name: &str) -> Result<(), Rem
     };
     text = upsert_config_key(&text, "core", "repositoryformatversion", "1");
     text = upsert_config_key(&text, "extensions", "partialClone", remote_name);
+    let remote_section = format!("remote \"{remote_name}\"");
+    text = upsert_config_key(&text, &remote_section, "promisor", "true");
+    if let Some(spec) = filter {
+        text = upsert_config_key(&text, &remote_section, "partialclonefilter", spec);
+    }
     if !text.ends_with('\n') {
         text.push('\n');
     }
@@ -88,8 +99,19 @@ pub fn enable_partial_clone(git_dir: &Path, remote_name: &str) -> Result<(), Rem
     Ok(())
 }
 
+fn section_header_matches(header_inner: &str, target: &str) -> bool {
+    let h = header_inner.trim();
+    let t = target.trim();
+    match (h.find(char::is_whitespace), t.find(char::is_whitespace)) {
+        (Some(hi), Some(ti)) => {
+            h[..hi].eq_ignore_ascii_case(&t[..ti]) && h[hi..].trim() == t[ti..].trim()
+        }
+        (None, None) => h.eq_ignore_ascii_case(t),
+        _ => false,
+    }
+}
+
 fn upsert_config_key(text: &str, section: &str, key: &str, value: &str) -> String {
-    let section_l = section.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len() + 64);
     let mut in_section = false;
     let mut section_seen = false;
@@ -101,8 +123,8 @@ fn upsert_config_key(text: &str, section: &str, key: &str, value: &str) -> Strin
                 out.push_str(&format!("\t{key} = {value}\n"));
                 key_written = true;
             }
-            let name = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
-            in_section = name == section_l;
+            let inner = &trimmed[1..trimmed.len() - 1];
+            in_section = section_header_matches(inner, section);
             if in_section {
                 section_seen = true;
             }
@@ -501,5 +523,35 @@ mod tests {
         assert!(get_remote(&cfg, "missing").unwrap().is_none());
         let err = set_remote_url(&cfg, "missing", "http://example.com/x.git").unwrap_err();
         assert!(matches!(err, RemoteError::Config(_)));
+    }
+
+    #[test]
+    fn enable_partial_clone_writes_promisor_and_filter_under_remote_section() {
+        let dir = TempDir::new().unwrap();
+        let cfg = dir.path().join("config");
+        fs::write(
+            &cfg,
+            "[core]\n\trepositoryformatversion = 0\n[remote \"Origin\"]\n\turl = http://example.com/other.git\n[remote \"origin\"]\n\turl = http://example.com/main.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+        )
+        .unwrap();
+        enable_partial_clone(dir.path(), "origin", Some("blob:none")).unwrap();
+        let out = fs::read_to_string(&cfg).unwrap();
+        assert!(out.contains("repositoryformatversion = 1"), "{out}");
+        assert!(out.contains("partialClone = origin"), "{out}");
+        assert!(out.contains("\tpromisor = true\n"), "{out}");
+        assert!(out.contains("\tpartialclonefilter = blob:none\n"), "{out}");
+        // Case-sensitive subsection: [remote "Origin"] must not be modified.
+        let origin_upper = out.split("[remote \"origin\"]").next().unwrap();
+        assert!(
+            !origin_upper.contains("promisor"),
+            "uppercase subsection must stay untouched: {out}"
+        );
+
+        // Updating filter overwrites cleanly without duplicating [remote "origin"].
+        enable_partial_clone(dir.path(), "origin", Some("tree:0")).unwrap();
+        let out2 = fs::read_to_string(&cfg).unwrap();
+        assert_eq!(out2.matches("[remote \"origin\"]").count(), 1, "{out2}");
+        assert!(out2.contains("\tpartialclonefilter = tree:0\n"), "{out2}");
+        assert!(!out2.contains("blob:none"), "{out2}");
     }
 }
