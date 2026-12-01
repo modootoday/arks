@@ -326,7 +326,7 @@ pub fn render_commit(repo: &Repository, ctx: &RepoContext, oid_str: &str) -> Htt
     let diffs = diff_two_trees(repo, parent_tree, commit.tree);
     let has_sig = super::commit_has_sig(&commit);
     let sig_badge = if has_sig {
-        "<span class=\"badge badge-green\">Signed (gpgsig)</span>"
+        super::SIG_BADGE_UNVERIFIED
     } else {
         "<span class=\"badge\">Unsigned</span>"
     };
