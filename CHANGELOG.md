@@ -6,6 +6,203 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.5] - 2026-12-01
+
+Feature-frozen `1.x` GA maintenance release (`18` workspace crates, zero `v2.0` Kinetic
+infrastructure): Cycle 4 Pack C (`R12`–`R13`) SSH signing, in-process SSH transport, `arks daemon`,
+self-hosted `arks serve` & `arks hub` E2E dogfooding expansion, and full `--show-signature` /
+`--no-show-signature` + `log.showSignature` commit signature verification display across `arks log`
+and `arks show` (`0/140` live OSV.dev CVEs).
+
+### Added
+
+- **`v1.0` Dogfooding Routine Pack C (`verify/scripts/run-v1-dogfood-routine.py`, `scripts/arks-maint.sh`, `.agents/skills/v1-arks-dogfooding/SKILL.md`):**
+  - Added Pack C signing, SSH transport, `arks daemon`, self-hosted `arks serve`, and `arks hub` E2E suites (`R12`: SSH commit/tag signing & bidirectional stock-Git verification, in-process `arks serve --ssh-listen` clone/push & `ssh-smoke`, read-only `arks daemon` `git://` clone + fail-closed push refusal; `R13`: SSR Web UI strict CSP/XSS escaping/health, live `/api/v1/openapi.json` vs CLI parity, cross-site CSRF rejection, branch rulesets, webhook SSRF metadata-IP block, and `arks hub` issue/PR/release E2E) with `--pack pack-c` selection.
+
+### Fixed
+
+- **Commit Signature Verification Output in `log`/`show --show-signature` (`crates/arks/src/cmd/log_cmd.rs`, `crates/arks/src/cmd/sign.rs`):**
+  - Implemented `--show-signature` / `--no-show-signature` and `log.showSignature` config handling across `arks log` and `arks show`, emitting verified signature status right after the `commit <oid>` line (and inline diagnostics for invalid/unconfigured signers without aborting traversal) per `git-log(1)` and `git-show(1)`.
+
+### Verification (Cycle 4 Pack C Convergence)
+
+- **Authoritative Docker clean-room (`arks-stress:local`, `git 2.43.0`):** `R1`–`R13` `185/186` PASS (`R1`–`R5`, `R7`–`R11`, `R12 16/16`, `R13 16/16` 100% PASS; `R6 12/13` intentional G18-compat `P3`), `297` commands, `fallback_used=0`, `git fsck --full --strict` `0/19` failures, `P0=0`, `P1=0`, `P2=0`, `P3=1`; CLI UX & Zero-Kinetic `6/6 PASS`.
+- **Advisory Host (`git 2.56.1` + live `api.github.com` probe):** `R1`–`R13` `186/187` PASS (`R5 12/12`), `298` commands, `fallback_used=0`, `fsck 0/19`, `P0=0`, `P1=0`, `P2=0`, `P3=1`.
+- **Release-readiness & security:** `18/18` crates packaged (`cargo package --workspace --no-verify`), `public-surface-drift-check.py --strict` `0` errors/`0` warnings, symmetry matrices `Missing=0`/`Partial=0`, live `OSV.dev` `0/140` CVEs.
+
+## [1.3.4] - 2026-12-01
+
+Feature-frozen `1.x` GA maintenance release (`18` workspace crates, zero `v2.0` Kinetic
+infrastructure): Cycle 3 Pack B (`R10`–`R11`) scale/monorepo/storage-format/LFS dogfooding
+expansion, immediate worktree/index application on `sparse-checkout init`, Git-standard
+`uploadpack.allowFilter` partial-clone filtering (`blob:none`, `tree:<depth>`, `blob:limit=<n>`)
+across Protocol v0/v1 and v2 in `arks-server`, and `remote.<name>.promisor` +
+`remote.<name>.partialclonefilter` persistence in `arks-remote` (`0/140` live OSV.dev CVEs).
+
+### Added
+
+- **`v1.0` Dogfooding Routine Pack B (`verify/scripts/run-v1-dogfood-routine.py`, `scripts/arks-maint.sh`, `.agents/skills/v1-arks-dogfooding/SKILL.md`):**
+  - Added Pack B scale, monorepo, storage format, and LFS suites (`R10`: submodules `add`/`status`/`foreach`/`update --init`, sparse-checkout cone `init`/`set`/`add`/`list`/`disable`, partial clone `--filter=blob:none`/`--filter=tree:0` against loopback `arks serve-http` with `uploadpack.allowFilter=true`, native LFS `track`/`push`/`pull`/`ls-files`; `R11`: reftable `refs migrate`/`refs verify`/round-trip, SHA-256 `init --object-format=sha256` & reverse stock-Git interop, `repack -ad`, `commit-graph write --reachable`/`--split` + stock `git commit-graph verify`, `multi-pack-index write` + stock `git multi-pack-index verify`, `gc`) with `--pack pack-b` selection.
+
+### Fixed
+
+- **Immediate Worktree Application in `sparse-checkout init` (`crates/arks/src/cmd/sparse_checkout.rs`):**
+  - Updated `arks sparse-checkout init` to immediately apply sparsity rules to the index (`CE_SKIP_WORKTREE`, index v3) and working tree per `git-sparse-checkout(1)` while preserving existing `info/sparse-checkout` rules on re-init, preserving dirty local edits, and avoiding empty index writes on unborn repositories.
+- **Server-Side Partial-Clone Object Filtering (`crates/arks-server/src/{walk.rs,upload.rs,v2.rs}`):**
+  - Honored Git-standard `uploadpack.allowFilter` across Protocol v0/v1 (`filter` capability) and Protocol v2 (`fetch=ofs-delta filter`), added `ObjectFilter` (`blob:none`, `tree:<depth>`, `blob:limit=<n>[k|m|g]`) matching `git-rev-list(1)` boundaries while keeping directly wanted tips and bypassing unfiltered pack reuse, and failed closed when disabled or given unrecognized specs.
+- **Partial-Clone Remote Config Persistence (`crates/arks-remote/src/{config.rs,fetch.rs}`):**
+  - Persisted standard `remote.<name>.promisor = true` and `remote.<name>.partialclonefilter = <spec>` alongside `core.repositoryformatversion = 1` and `extensions.partialClone = <name>` with case-sensitive Git subsection matching.
+
+### Verification (Cycle 3 Pack B Convergence)
+
+- **Authoritative Docker clean-room (`arks-stress:local`, `git 2.43.0`):** `R1`–`R11` `153/154` PASS (`R1`–`R5`, `R7`–`R9`, `R10 17/17`, `R11 16/16` 100% PASS; `R6 12/13` intentional G18-compat `P3`), `235` commands, `fallback_used=0`, `git fsck --full --strict` `0/13` failures, `P0=0`, `P1=0`, `P2=0`, `P3=1`; CLI UX & Zero-Kinetic `6/6 PASS`.
+- **Advisory Host (`git 2.56.1` + live `api.github.com` probe):** `R1`–`R11` `154/155` PASS (`R5 12/12`), `236` commands, `fallback_used=0`, `fsck 0/13`, `P0=0`, `P1=0`, `P2=0`, `P3=1`.
+- **Release-readiness & security:** `18/18` crates packaged (`cargo package --workspace --no-verify`), `public-surface-drift-check.py --strict` `0` errors/`0` warnings, symmetry matrices `Missing=0`/`Partial=0`, live `OSV.dev` `0/140` CVEs.
+
+## [1.3.3] - 2026-12-01
+
+Feature-frozen `1.x` GA maintenance release (`18` workspace crates, zero `v2.0` Kinetic
+infrastructure): Cycle 2 Pack A (`R8`–`R9`) advanced Git porcelain/patch/history dogfooding
+expansion, shallow-clone `bundle create`/`verify`/`unbundle` boundary compliance, true
+single-file rename tracking in `log --follow` (exact & similarity renames with per-commit diff
+pathspecs), `racy-git` working-tree stat-cache hardening across `status`/`diff`/`add`/`commit -a`,
+and Windows NTFS 32-thread `arks-lease` durable lock backoff hardening (`0/140` live OSV.dev CVEs).
+
+### Added
+
+- **`v1.0` Dogfooding Routine Pack A (`verify/scripts/run-v1-dogfood-routine.py`, `scripts/arks-maint.sh`, `.agents/skills/v1-arks-dogfooding/SKILL.md`):**
+  - Added Pack A advanced Git porcelain, patch-exchange, and history suites (`R8`: `switch`, 3-way conflict markers, `merge --abort`/`--continue`, `rerere`, `format-patch`/`am`/`apply --3way`, `cherry-pick -x`/`--no-commit`, `restore`; `R9`: `bisect run`, `bundle create`/`verify`/`unbundle`, `archive`, `notes`, `mv` + `log --follow`/`--graph`, `diff --numstat`/`--word-diff`, `clean`) with `--pack core|pack-a|all` selection.
+
+### Fixed
+
+- **Shallow-Clone Bundle Creation (`crates/arks/src/cmd/bundle.rs`):**
+  - Stopped `bundle create` reachability walks and prerequisite scans at `.git/shallow` boundary commits so both range (`A..B`) and full (`HEAD`) bundles succeed on shallow clones and pass stock `git bundle verify` and `git fsck --full --strict`.
+- **Single-File Rename Following in `log --follow` (`crates/arks/src/cmd/log_cmd.rs`):**
+  - Implemented `follow_select()` to track a single file across exact and similarity-based renames (per `git-log`), preserving rename propagation across `--author`/`--grep`/`--since` filters, rewriting simplified parents for `--graph`/`--parents`, and supplying per-commit pathspecs to `-p`/`--stat`/`--name-status`/`--diff-filter` output.
+- **Racy-Git Working-Tree Stat Cache Guard (`crates/arks/src/cmd/shared.rs`, `core.rs`, `status_report.rs`, `diffcore/sources.rs`, `diff_cmd.rs`):**
+  - Added `index_file_mtime()` and `index_stat_matches_clean()` per `git-scm.com/docs/racy-git` so index entries with `mtime >= index_mtime` are content-verified rather than falsely short-circuited as clean on rapid same-size overwrites.
+- **Windows NTFS Lease Lock Contention Hardening (`crates/arks-lease/src/durable.rs`):**
+  - Raised bounded `LOCK_TIMEOUT` from `5s` to `30s`, added initial `thread::yield_now()` before backoff sleeps, and added `remove_file_with_retry()` on `FileLockGuard::drop` and stale-lock cleanup to eliminate 32-thread NTFS contention timeouts on Windows CI.
+
+### Verification (Cycle 2 Pack A Convergence)
+
+- **Authoritative Docker clean-room (`arks-stress:local`, `git 2.43.0`):** `R1`–`R9` `120/121` PASS (`R1`–`R5`, `R7`, `R8 15/15`, `R9 17/17` 100% PASS; `R6 12/13` intentional G18-compat `P3`), `166` commands, `fallback_used=0`, `git fsck --full --strict` `0/7` failures, `P0=0`, `P1=0`, `P2=0`, `P3=1`; CLI UX & Zero-Kinetic `6/6 PASS`.
+- **Advisory Host (`git 2.56.1` + live `api.github.com` probe):** `R1`–`R9` `121/122` PASS (`R5 12/12`), `167` commands, `fallback_used=0`, `fsck 0/7`, `P0=0`, `P1=0`, `P2=0`, `P3=1`.
+- **Release-readiness & security:** `18/18` crates packaged (`cargo package --workspace --no-verify`, 0 yanked warnings), `public-surface-drift-check.py --strict` `0` errors/`0` warnings, symmetry matrices `Missing=0`/`Partial=0`, live `OSV.dev` `0/140` CVEs.
+
+## [1.3.2] - 2026-12-01
+
+Feature-frozen `1.x` GA maintenance release (`18` workspace crates, zero `v2.0` Kinetic
+infrastructure): `v1.0` dogfooding maintenance routine (`scripts/arks-maint.sh`, `R1`–`R7`
+harness, engine-injectable `agy-governance-check.py`), shallow-clone boundary graft support,
+Smart HTTP explicit refspecs + `url.*.insteadOf` + `http.extraHeader` + URL-scoped credentials
++ cleartext `EINTR` retry hardening, `arks hub`/`gh` parity (`GH_TOKEN`, origin auto-detect,
+local forge `/actions/runs`, camelCase `run --json`), `arks shim --only` & `arks doctor --json`
+readiness diagnostics, concise `arks lease list`, and un-yanked `sha2 v0.11.3` (`0/140` OSV CVEs).
+
+### Added
+
+- **`v1.0` Dogfooding Maintenance Routine (`verify/scripts/agy-governance-check.py`, `verify/scripts/run-v1-dogfood-routine.py`, `scripts/arks-maint.sh`, `.agents/skills/v1-arks-dogfooding/SKILL.md`):**
+  - Added backward-compatible `--vcs-bin`, `--forge-bin`, `--dogfood-log`, and `--dogfood-wave` engine injection flags (`ARKS_MAINT_VCS_BIN` / `ARKS_MAINT_FORGE_BIN`) to `agy-governance-check.py` with zero silent fallbacks.
+  - Added isolated 7-scenario real-repository dogfooding harness (`R1`–`R7`, `D1`–`D4`) with stock `git` oracle verification, post-write `git fsck --full --strict` checks, `os.wait4` RSS/latency profiling, and one-line maintenance wrapper `scripts/arks-maint.sh`.
+- **CLI Onboarding & Ergonomics (`crates/arks/src/cmd/onboarding.rs`):**
+  - Added `--only <git|gh|both>` (and `--dir=` / `--only=`) and `PATH` precedence diagnostics to `arks shim install|uninstall|remove|status`.
+  - Extended `arks doctor --json` (and text output) with `shims` (`dir`, `git_installed`, `gh_installed`, `dir_in_path`, `git_precedes_system`, `gh_precedes_system`) and `remote` (credential-redacted `origin_url`, boolean `hub_token_configured`, `hub_api_override`).
+
+### Fixed
+
+- **Shallow-Clone Boundary Traversal (`crates/arks-repo`, `crates/arks`):**
+  - Added lazy `.git/shallow` boundary graft support on `arks_repo::Repository` so `rev-list`, 3-dot `diff`, `rebase`, `cherry-pick`, `blame`, `show`, `merge`, and `pull` treat shallow grafts as parentless roots instead of failing with `object not found` on truncated ancestors (raw `cat-file -p` preserved).
+- **Smart HTTP Refspecs, `insteadOf`, `extraHeader`, Scoped Credentials & `EINTR` Hardening (`crates/arks-net`, `crates/arks-remote`, `crates/arks`):**
+  - Implemented explicit `[+]<src>:<dst>` refspec updates (with fast-forward checks and checked-out branch guards) on Smart HTTP `fetch`.
+  - Wired `url.<base>.insteadOf` / `pushInsteadOf`, `http.extraHeader` / `http.<url>.extraHeader` (with empty-value reset), and URL-scoped `[credential "<url>"]` subsection preservation across `ls-remote`, `clone`, `fetch`, and `push` (preventing host-specific credential helpers from firing on unrelated remotes).
+  - Retried POSIX `ErrorKind::Interrupted` (`EINTR`, `os error 4`) on cleartext Smart HTTP `TcpStream::connect`, `read`, and `write_vectored` loops in `crates/arks-remote/src/http.rs`.
+- **`arks hub` / `gh` Personality Parity (`crates/arks-hub`):**
+  - Added `GH_TOKEN` / `GITHUB_TOKEN` environment fallbacks in `read_token()` while preserving `ARKS_HUB_TOKEN` and `ARKS_HUB_TOKEN_FILE` isolation.
+  - Added in-process `remote.origin.url` repository slug auto-detection and automatic `github.com` / `GH_HOST` API routing (`https://api.github.com` / `/api/v3`).
+  - Added local forge `/repos/{owner}/{repo}/actions/runs` and `/actions/workflows` routes (preserving legacy DB compatibility), `gh` camelCase `--json` field projection for `run list`/`run view`, and `per_page`/`merged_at` parity on `pr list`.
+- **Lease Ergonomics (`crates/arks/src/cmd/lease.rs`):**
+  - Kept `arks lease list` and targeted `arks lease inspect <resource_id>` concise without dumping the 45-line G18 scenario catalog, and removed the stale `shared-index N-way OUT` note while preserving bare `arks lease inspect` G18 compatibility.
+- **Dependency Hygiene (`Cargo.lock`):**
+  - Updated yanked `sha2 v0.11.2` to `sha2 v0.11.3` (`0/140` live OSV.dev advisories; zero yanked crate warnings during `cargo package`).
+
+### Verification (Dogfooding Convergence)
+
+- **Authoritative Docker clean-room (`arks-stress:local`, Git `2.43.0`, `.spec/evidence/20261201093700-v1-dogfooding-convergence/`):** converged from `69/89` (`P0=0, P1=13, P2=6, P3=1`) to `88/89` (`P0=0, P1=0, P2=0, P3=1`), `fallback_used=0`, `git fsck --full --strict` `0/4` failures; Docker CLI UX & Zero-Kinetic `6/6 PASS`; live OSV.dev `0/140` CVEs; `18/18` crates packaged; `public-surface-drift-check --strict` `0` errors / `0` warnings.
+- **Host real-repo advisory (`git 2.56.1`, live read-only `api.github.com` probe):** converged from `69/90` (`P0=0, P1=13, P2=7, P3=1`) to `89/90` (`P0=0, P1=0, P2=0, P3=1`), `fallback_used=0`, `git fsck --full --strict` `0/4` failures.
+
+## [1.3.1] - 2026-11-30
+
+Feature-frozen `1.x` GA maintenance release (`18` workspace crates, zero `v2.0` Kinetic
+infrastructure): supply-chain `0/140` OSV CVE cryptography (`dalek 3.0`), core engine
+atomicity/locking hardening, 7-layer Adaptive `CommandFactory` + SSOT `CommandRegistry`, unified
+`RefUpdateGate` + SSH/SSRF/CSRF server hardening, post-`SIGKILL` dead-PID lockfile recovery,
+`arks migrate` locking/fail-closed durability, and 5/5 Docker clean-room convergence verification.
+
+### Security & Supply Chain
+
+- **0-CVE Cryptography & Pure-Rust `sealed_box` (`Cargo.toml`, `Cargo.lock`, `crates/arks-hub`):**
+  upgraded `x25519-dalek` / `ed25519-dalek` to `3.0` (`curve25519-dalek 5.1.0`), eliminating
+  `RUSTSEC-2026-0620` (`0/140` live OSV.dev advisories across `Cargo.lock`), and replaced
+  `crypto_box 0.9` with a pure-Rust libsodium `crypto_box_seal` implementation.
+- **Unified `RefUpdateGate`, Wire Isolation & Transport Hardening (`crates/arks-server`):**
+  - Added leak-free `Arc<RepoSlot>` + `Weak` + cross-process `arks-ref-gate.lock` `RefUpdateGate`
+    across `receive-pack` (including `proc-receive`), WebDAV, and Web UI merge/editor/forge
+    writes with clean non-bare `updateInstead` worktree and `.git/index` sync (`arks-index`,
+    failing closed `409` on dirty worktrees) and immediate Linux `/proc` dead-PID lockfile
+    reclamation plus startup GC (`sweep_stale_temps`).
+  - Hidden and rejected internal `refs/arks/*` case-insensitively across Smart HTTP v1, Protocol
+    v2 `ls-refs`, dumb HTTP, WebDAV (`PUT`/`DELETE`/`MOVE`), SSH, `arks daemon`, and
+    `arks push --mirror`; added Protocol v2 `object-format=sha256` advertisement and dynamic OID
+    walking; enforced `arks daemon` private/archived repository checks.
+  - Bound verified SSH Ed25519 identities into `Pusher` (removing keyless `request_user` spoofing
+    and blocking `reader` pushes), added bidirectional RFC 4254 `SSH_MSG_CHANNEL_WINDOW_ADJUST`
+    flow control (>2 MiB), and eliminated parser panics (`read_u32` truncation handling).
+  - Hardened HTTP/Web UI security: RFC 9112 request-smuggling rejection (`400`), connect-time
+    `ureq::Resolver` DNS-rebinding SSRF guard + `.redirects(0)` + default loopback blocking,
+    fail-closed corrupt `ForgeStore` (`503`), OpenSSH key validation/deletion/global sync,
+    `Sec-Fetch-Site: cross-site` and logout CSRF enforcement, no cookie fallback on bogus
+    `Authorization`, Slow-POST cumulative timeout (`408`), removal of raw body hex logs, and
+    multi-repo CLI flag forwarding (`--no-web-ui`, `--no-lfs`, `--allow-local-actions`, `--gitweb`).
+- **Forge Client Hardening (`crates/arks-hub`):**
+  removed `local-dev-token` auth bypass, enforced fail-closed corrupt `db.json` and atomic locked
+  persistence, and isolated `repo fork` from leaking private forge/lease/lock/hook state.
+
+### Fixed & Hardened (Core Engine & CLI)
+
+- **Core Atomicity, Locking & Integrity (`arks-refs`, `arks-lease`, `arks-object`, `arks-config`, `arks`):**
+  enforced `O_CREAT|O_EXCL` atomic `<ref>.lock` / `packed-refs.lock` / reftable `tables.list.lock`
+  with Windows/POSIX contention retries and `packed-refs.lock` delete coordination (preventing
+  branch resurrection), isolated linked-worktree reftable `HEAD`, added atomic `<leases.json>.lock`
+  RMW + path-traversal fail-closed rejection and `shared_index` stage-0 deduplication, rejected
+  duplicate tree entries in `Tree::new`/`Tree::decode`, hardened linked-worktree `commondir` /
+  `extensions.worktreeConfig` / `core.hooksPath` resolution, and fixed Windows config backslash
+  escaping and network `clone --no-checkout`.
+- **`arks migrate` Durability (`crates/arks/src/cmd/ergonomics.rs`):**
+  removed all `.unwrap()` panics, refused to overwrite corrupted or non-object
+  `arks-forge/store.json`, synchronized writes under exclusive sibling `store.json.lock` (with
+  dead-PID reclaim), and added `sync_all()` prior to atomic rename.
+- **CLI Architecture & Governance (`crates/arks/src/factory/`):**
+  adopted the 7-layer `v1.x` Adaptive `CommandFactory` and single-source-of-truth
+  `CommandRegistry` (`HubAlias`, `Agent`, `Ops`, `Overlap`, `Forge`, `Serve`, `Git`), separated
+  `global_opts`, dynamic `arks help --json` (`arks-cli-help/v1`), dynamic shell completion and
+  personality-filtered typo suggestions, `HelpMode::Delegated` + `preserve_short_h`, and pure
+  `v1.x` OpenAPI 3.1.0 schema (`docs/assets/data/openapi.json`).
+- **CI & Multi-Line Maintenance Control Plane:**
+  connected `v1.0` to the central `@main` multi-line maintenance control plane (`port-policy.yml`,
+  `auto-port.yml`, `agy-hygiene.yml`), added docs-only CI fast-pass and Drift Checks #13–#16, and
+  fixed the Windows Winsock TCP RST drain race in mock redirect webhook tests.
+
+### Verification (Docker Clean-Room `v1.0`)
+
+- **5/5** authoritative gates PASS on `v1.0` (`.spec/evidence/20261130112000-v1-0-full-security-and-brand-convergence/`):
+  `18` workspace crates (`18/18` `cargo package --locked`), `0` Kinetic files/leaks, `0/140` live
+  OSV.dev CVEs, `0` strict drift errors/warnings, Docker CLI UX `6/6` PASS, Docker cgroup
+  `S1`–`S6` (`512 MiB`, 5-minute soak) `6/6` PASS with `0` findings (`S5a` `SIGKILL x3` `73/73`
+  persisted & `orphan_locks=0`; `S6` `46,733/46,733` HTTP 200 & `fd_delta=0`), and Docker cgroup
+  24-workload scale benchmark EXIT 0 PASS (`21/24 <= 1.00x`, `0 > 1.20x`, `0.723x` geomean,
+  `0.98x` pack size, `22.0 MiB` peak RSS).
+
 ## [1.3.0] - 2026-11-29
 
 Large-scale Git engine performance overhaul (22/24 monorepo and deep-history workloads faster than
