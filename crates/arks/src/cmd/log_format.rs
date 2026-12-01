@@ -341,11 +341,13 @@ impl DateMode {
     }
 }
 
-/// Per-walk formatting context: date mode and ref decorations (`%d`/`%D`).
+/// Per-walk formatting context: date mode, ref decorations (`%d`/`%D`), and abbrev length.
 #[derive(Default)]
 pub struct FmtCtx<'a> {
     pub date: DateMode,
     pub decorations: Option<&'a std::collections::HashMap<Oid, Vec<String>>>,
+    pub abbrev: Option<usize>,
+    pub repo: Option<&'a Repository>,
 }
 
 impl FmtCtx<'_> {
@@ -356,6 +358,16 @@ impl FmtCtx<'_> {
             .map(|v| v.join(", "))
             .unwrap_or_default()
     }
+
+    fn short_hex(&self, oid: &Oid) -> String {
+        let min = self.abbrev.unwrap_or(7);
+        if let Some(repo) = self.repo {
+            crate::cmd::shared::abbrev_hex(repo, oid, min)
+        } else {
+            let h = oid.to_hex();
+            h[..min.min(h.len())].to_string()
+        }
+    }
 }
 
 /// Expand pretty-format placeholders for one commit.
@@ -364,7 +376,7 @@ pub fn expand(fmt: &str, oid: &Oid, c: &Commit) -> String {
     expand_ctx(fmt, oid, c, &FmtCtx::default())
 }
 
-/// [`expand`] honouring `--date=` and decorations.
+/// [`expand`] honouring `--date=`, decorations, and abbreviation length.
 pub fn expand_ctx(fmt: &str, oid: &Oid, c: &Commit, ctx: &FmtCtx<'_>) -> String {
     let hex = oid.to_hex();
     let mut out = String::new();
@@ -382,11 +394,11 @@ pub fn expand_ctx(fmt: &str, oid: &Oid, c: &Commit, ctx: &FmtCtx<'_>) -> String 
             '%' => out.push('%'),
             'n' => out.push('\n'),
             'H' => out.push_str(&hex),
-            'h' => out.push_str(&hex[..7]),
+            'h' => out.push_str(&ctx.short_hex(oid)),
             'T' => out.push_str(&c.tree.to_hex()),
-            't' => out.push_str(&c.tree.to_hex()[..7]),
+            't' => out.push_str(&ctx.short_hex(&c.tree)),
             'P' => out.push_str(&join(c.parents.iter().map(|p| p.to_hex()))),
-            'p' => out.push_str(&join(c.parents.iter().map(|p| p.to_hex()[..7].to_string()))),
+            'p' => out.push_str(&join(c.parents.iter().map(|p| ctx.short_hex(p)))),
             's' => out.push_str(&subject_line(&c.message)),
             'b' => out.push_str(&body(&c.message)),
             'B' => out.push_str(&c.message),

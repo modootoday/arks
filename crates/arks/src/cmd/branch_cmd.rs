@@ -242,8 +242,7 @@ pub fn cmd_branch(args: &[String]) -> CliResult<()> {
         },
         ignore_case: p.on("ignore-case"),
         abbrev: match p.last("abbrev") {
-            None => 7,
-            Some(None) => 7,
+            None | Some(None) => crate::cmd::shared::default_abbrev_len(&repo),
             Some(Some(n)) => n
                 .parse::<usize>()
                 .map_err(|_| CliError::fatal(format!("invalid --abbrev: {n}")))?

@@ -853,8 +853,81 @@ fn resolve_upstream(repo: &Repository, branch: &str) -> CliResult<Oid> {
     Ok(repo.refs().resolve(&full)?)
 }
 
+/// Approximate packed object count per Git `packfile.c:repo_approximate_object_count`:
+/// sums `fanout[255]` (`num_objects`) across all pack `.idx` headers in O(num_packs).
+pub(crate) fn approximate_packed_object_count(repo: &Repository) -> u64 {
+    use std::io::Read as _;
+    let pack_dir = repo.store().objects_dir().join("pack");
+    let Ok(rd) = fs::read_dir(&pack_dir) else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("idx") {
+            continue;
+        }
+        let Ok(mut f) = fs::File::open(&path) else {
+            continue;
+        };
+        let mut hdr = [0u8; 1032];
+        let mut read_n = 0usize;
+        while read_n < hdr.len() {
+            match f.read(&mut hdr[read_n..]) {
+                Ok(0) => break,
+                Ok(n) => read_n += n,
+                Err(_) => break,
+            }
+        }
+        let count = if read_n >= 1032 && hdr[0..4] == [0xff, b't', b'O', b'c'] {
+            u32::from_be_bytes([hdr[1028], hdr[1029], hdr[1030], hdr[1031]]) as u64
+        } else if read_n >= 1024 {
+            u32::from_be_bytes([hdr[1020], hdr[1021], hdr[1022], hdr[1023]]) as u64
+        } else {
+            0
+        };
+        total = total.saturating_add(count);
+    }
+    total
+}
+
+/// Auto abbreviation length for an approximate object count per Git `object-name.c`
+/// (`repo_find_unique_abbrev_r`, `FALLBACK_DEFAULT_ABBREV = 7`).
+pub(crate) fn auto_abbrev_for_count(count: u64, hex_len: usize) -> usize {
+    const FALLBACK_DEFAULT_ABBREV: usize = 7;
+    let msb = if count == 0 {
+        0usize
+    } else {
+        (u64::BITS - 1 - count.leading_zeros()) as usize
+    };
+    let bits = msb + 1;
+    bits.div_ceil(2).clamp(FALLBACK_DEFAULT_ABBREV, hex_len)
+}
+
+/// Default object-ID abbreviation length honoring `core.abbrev` (`auto` | `no` | `<n>`)
+/// and Git's `repo_approximate_object_count` auto-scaling (git-config `core.abbrev`).
+pub(crate) fn default_abbrev_len(repo: &Repository) -> usize {
+    let hex_len = match repo.object_format() {
+        arks_store::ObjectFormat::Sha256 => 64,
+        _ => 40,
+    };
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    if let Some(raw) = cfg.get("core.abbrev") {
+        let v = raw.trim().to_ascii_lowercase();
+        if v == "no" || v == "false" {
+            return hex_len;
+        }
+        if v != "auto" {
+            if let Ok(n) = v.parse::<usize>() {
+                return if n == 0 { hex_len } else { n.clamp(4, hex_len) };
+            }
+        }
+    }
+    auto_abbrev_for_count(approximate_packed_object_count(repo), hex_len)
+}
+
 /// Shortest unambiguous hex prefix of `oid`, at least `min` digits
-/// (git `find_unique_abbrev`; default `core.abbrev` minimum is 7).
+/// (git `find_unique_abbrev`; default `core.abbrev` uses `default_abbrev_len`).
 pub(crate) fn abbrev_hex(repo: &Repository, oid: &Oid, min: usize) -> String {
     let hex = oid.to_hex();
     let mut n = min.clamp(4, hex.len());
@@ -866,6 +939,23 @@ pub(crate) fn abbrev_hex(repo: &Repository, oid: &Oid, min: usize) -> String {
         n += 1;
     }
     hex[..n].to_string()
+}
+
+#[cfg(test)]
+mod abbrev_tests {
+    use super::auto_abbrev_for_count;
+
+    #[test]
+    fn auto_abbrev_matches_git_object_name_c_thresholds() {
+        assert_eq!(auto_abbrev_for_count(0, 40), 7);
+        assert_eq!(auto_abbrev_for_count(1, 40), 7);
+        assert_eq!(auto_abbrev_for_count(16_383, 40), 7);
+        assert_eq!(auto_abbrev_for_count(16_384, 40), 8);
+        assert_eq!(auto_abbrev_for_count(17_884, 40), 8);
+        assert_eq!(auto_abbrev_for_count(65_535, 40), 8);
+        assert_eq!(auto_abbrev_for_count(65_536, 40), 9);
+        assert_eq!(auto_abbrev_for_count(1_000_000, 40), 10);
+    }
 }
 
 /// Unique object whose hex starts with `prefix` (4+ hex digits), loose or packed.
