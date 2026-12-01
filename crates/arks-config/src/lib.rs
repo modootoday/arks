@@ -8,15 +8,17 @@
 //! <https://git-scm.com/docs/git-commit-tree> (§COMMIT INFORMATION).
 //! Cite: `.spec/sot/cloud-agent-dropin.sot.md` §C.
 //!
-//! Partial: `includeIf` conditions are skipped (unconditional `include.path` is honored).
+//! Supports unconditional `[include]` and conditional `[includeIf]` (`gitdir:`, `gitdir/i:`, `onbranch:`).
 
 #![forbid(unsafe_code)]
 
 mod ident;
+mod include_if;
 mod parse;
 mod set;
 
 pub use ident::{Ident, IdentError, IdentRole, resolve_ident};
+pub use include_if::{include_if_condition, include_if_matches};
 pub use parse::{ParseError, parse_config_text};
 pub use set::{
     ConfigEntry, ConfigScope, ConfigSet, cli_overrides, parse_bool, parse_config_parameters,
