@@ -3,8 +3,8 @@ id: sot:root/arks-index
 title: arks-index unit
 status: active
 created: 2026-11-08T10:05:00Z
-updated: 2026-11-08T10:05:00Z
-tags: [m3, unit, index, ring-2]
+updated: 2026-12-01T08:52:00Z
+tags: [m3, unit, index, ring-2, sdir, sparse-index]
 verify: manual
 rel:
   governs: [crates/arks-index]
@@ -23,20 +23,20 @@ rel:
 
 # arks-index unit
 
-Version 0.1.2. Unit SoT for Ring 2 Git index file read/write ([[plan:root/20261108090648]], M3 Phase R under [[sot:root/program-roadmap]] **v0.3.1**). Formats from [gitformat-index](https://git-scm.com/docs/gitformat-index) via [[research:root/20261108071915]]. Path: `$GIT_DIR/index` per [gitrepository-layout](https://git-scm.com/docs/gitrepository-layout).
+Version 0.1.3. Unit SoT for Ring 2 Git index file read/write ([[plan:root/20261108090648]], M3 Phase R under [[sot:root/program-roadmap]] **v0.3.1**, extended for native `SDIR` sparse-index read/write). Formats from [gitformat-index](https://git-scm.com/docs/gitformat-index) via [[research:root/20261108071915]]. Path: `$GIT_DIR/index` per [gitrepository-layout](https://git-scm.com/docs/gitrepository-layout).
 
 **Pre-restart caution:** host-only or pre-restart M3 index trees are **not** product-verified. M3 claims **index r/w** only — **not** full **G3** index-commit round-trip ([[sot:root/interop-test-matrix]]; full G3 waits for M5).
 
 ## Rule
 
-1. **Public surface** MUST remain: `Index` (`read`, `read_path`, `write`, `write_path`), `IndexEntry`, `IndexExtension`, `IndexError`, `sort_entries`, `cmp_entries`, `entries_sorted`, and the documented entry flag constants (`CE_EXTENDED`, `CE_STAGEMASK`, `CE_VALID`).
+1. **Public surface** MUST remain: `Index` (`read`, `read_path`, `write`, `write_path`), `IndexEntry`, `IndexExtension`, `IndexError`, `sort_entries`, `cmp_entries`, `entries_sorted`, and the documented entry flag constants (`CE_EXTENDED`, `CE_STAGEMASK`, `CE_VALID`, `CE_SKIP_WORKTREE`, `CE_INTENT_TO_ADD`, `MODE_SPARSE_DIR`).
 2. **Claimed versions:**
    - **Read:** index versions **2, 3, and 4** (header `DIRC` + version + entry count; trailing hash checksum over content before the checksum; OID width follows repository object format via [[sot:root/arks-oid]] / [[sot:root/arks-hash]]).
-   - **Write:** produce **version 2** by default; emit **version 3** when extended entry flags / long-name needs documented by gitformat-index require it. **Do not claim v4 write** in M3 (v4 path compression is read-only).
+   - **Write:** produce **version 2** by default; emit **version 3** when extended entry flags / sparse-directory entries / long-name needs documented by gitformat-index require it. **Do not claim v4 write** (v4 path compression is read-only).
 3. **Entries** MUST be ordered by path as unsigned bytes (`memcmp`) then stage, per gitformat-index. Writes MUST refuse unsorted entry lists.
-4. **Extensions:** optional extensions whose signature starts with `A`–`Z` MAY be ignored when unknown on read (gitformat-index). M3 MUST **refuse** split-index (`LINK`) and sparse-directory (`SDIR`) rather than silently expand or corrupt. Safe optional extensions MAY pass through on rewrite when the crate marks them passthrough-safe; do not invent new extension signatures. Extensions whose payload describes entries, directories, or byte offsets — cache tree `TREE`, untracked cache `UNTR`, fsmonitor `FSMN`, end-of-index `EOIE`, index-entry offset table `IEOT` — are **not** passthrough-safe: a rewrite MUST drop them (stock Git rebuilds them; a stale `TREE` makes Git read wrong trees and commit wrong content when arks and Git share one `.git`). Resolve-undo `REUC` and unknown optional extensions MAY pass through.
+4. **Extensions:** optional extensions whose signature starts with `A`–`Z` MAY be ignored when unknown on read (gitformat-index). `arks-index` MUST **refuse** split-index (`LINK`) and unknown mandatory lowercase extensions rather than silently expand or corrupt. Native **sparse-directory (`sdir`, `0x73646972`)** indices ARE supported per [gitformat-index](https://git-scm.com/docs/gitformat-index): the mandatory lowercase `sdir` marker MUST have zero payload bytes (`size == 0`, fail-closed on non-zero payload), every `mode == 0o040000` sparse-directory entry MUST end with `/`, have `stage == 0`, carry `CE_SKIP_WORKTREE`, and force index version `>= 3`; `Index::expand_sparse` and `Index::collapse_to_sparse` provide lossless callback-driven conversion without introducing Ring-3 store dependencies. Safe optional extensions MAY pass through on rewrite when the crate marks them passthrough-safe; do not invent new extension signatures. Extensions whose payload describes entries, directories, or byte offsets — cache tree `TREE`, untracked cache `UNTR`, fsmonitor `FSMN`, end-of-index `EOIE`, index-entry offset table `IEOT` — are **not** passthrough-safe: a rewrite MUST drop them (stock Git rebuilds them; a stale `TREE` makes Git read wrong trees and commit wrong content when arks and Git share one `.git`). Resolve-undo `REUC` and unknown optional extensions MAY pass through.
 5. **L0 locks:** `write_path` MUST use exclusive `index.lock` (`create_new`), write payload, `sync_all`, rename over `index` — same short-lived exclusive pattern documented for Git index updates; cite layout + update-ref/index lock practice via [[research:root/20261108071915]] / [[sot:root/lease-concurrency-intent]] **L0**. **No L1+ lease API.**
-6. **Out of scope (M3):** full **G3** (index + commit/tree porcelain round-trip — **M5**); sparse-index write semantics; split-index; cache-tree correctness product claims; racy-git policy invention beyond documented fields; pack/protocol/CLI; remotes; CELIR; `gix`.
+6. **Out of scope:** split-index (`LINK`); index version 4 write; racy-git policy invention beyond documented fields; pack/protocol/CLI; remotes; CELIR; `gix`.
 
 ## Why
 
