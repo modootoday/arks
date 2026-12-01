@@ -3,8 +3,8 @@
 //! sharing the single atomic `ForgeStore`.
 
 use super::store::{
-    DeviceCodeRecord, ForgeStore, PatRecord, SessionRecord, SshKeyRecord, UserAccount, now_unix,
-    parse_form_urlencoded, parse_labels_csv,
+    DeployKeyRecord, DeviceCodeRecord, ForgeStore, PatRecord, SessionRecord, SshKeyRecord,
+    UserAccount, now_unix, parse_form_urlencoded, parse_labels_csv,
 };
 use super::{ActiveTab, RepoContext, WEB_UI_CSP, format_timestamp, render_page, render_view};
 use crate::http::{HttpRequest, HttpResponse};
@@ -15,6 +15,7 @@ use crate::web::ui::components::{Badge, BadgeTone, Card, Form, TextInput};
 use arks_repo::Repository;
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,7 +23,11 @@ static NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use subtle::ConstantTimeEq;
 
-const PBKDF2_ITERS: u32 = 100_000;
+const PBKDF2_ITERS: u32 = 600_000;
+const MIN_PASSWORD_LEN: usize = 8;
+pub(crate) const SESSION_IDLE_SECS: i64 = 12 * 3600;
+pub(crate) const SESSION_ABS_SECS: i64 = 7 * 86_400;
+pub(crate) const VALID_PAT_SCOPES: &[&str] = &["repo:read", "repo:write", "admin", "webhooks"];
 
 fn sha256_hex(input: &[u8]) -> String {
     hex_encode(&Sha256::digest(input))
@@ -72,48 +77,22 @@ pub(crate) fn generate_token(prefix: &str) -> String {
     format!("{prefix}{}", hex_encode(&raw))
 }
 
-fn hmac_sha256_raw(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut k_block = [0u8; 64];
-    if key.len() > 64 {
-        let digest = Sha256::digest(key);
-        k_block[..32].copy_from_slice(&digest);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-    let mut i_key_pad = [0x36u8; 64];
-    let mut o_key_pad = [0x5cu8; 64];
-    for i in 0..64 {
-        i_key_pad[i] ^= k_block[i];
-        o_key_pad[i] ^= k_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(i_key_pad);
-    inner.update(msg);
-    let inner_digest = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(o_key_pad);
-    outer.update(inner_digest);
-    let out = outer.finalize();
-    let mut res = [0u8; 32];
-    res.copy_from_slice(&out);
-    res
+/// RFC 2898 PBKDF2-HMAC-SHA256 (32-byte derived key) backed by `ring::pbkdf2`.
+pub(crate) fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut dk = [0u8; 32];
+    let iters = NonZeroU32::new(iterations.max(1)).expect("non-zero iterations");
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        iters,
+        salt,
+        password,
+        &mut dk,
+    );
+    dk
 }
 
-/// Pure-Rust RFC 2898 PBKDF2-HMAC-SHA256 (32-byte derived key).
-pub(crate) fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let mut salt_block = Vec::with_capacity(salt.len() + 4);
-    salt_block.extend_from_slice(salt);
-    salt_block.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = hmac_sha256_raw(password, &salt_block);
-    let mut dk = u;
-    for _ in 1..iterations {
-        u = hmac_sha256_raw(password, &u);
-        for (d, ui) in dk.iter_mut().zip(u.iter()) {
-            *d ^= *ui;
-        }
-    }
-    dk
+pub(crate) fn password_needs_rehash(stored: &str) -> bool {
+    !stored.starts_with(&format!("pbkdf2_sha256${PBKDF2_ITERS}$"))
 }
 
 pub(crate) fn hash_user_password(_username: &str, password: &str) -> String {
@@ -159,13 +138,86 @@ pub(crate) fn verify_user_password(username: &str, password: &str, stored: &str)
     legacy.len() == stored.len() && bool::from(legacy.as_bytes().ct_eq(stored.as_bytes()))
 }
 
-pub(crate) fn session_cookie_header(tok: &str, req: &HttpRequest, clear: bool) -> String {
-    let secure = if req.is_https() { "; Secure" } else { "" };
-    if clear {
-        format!("arks_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}")
+/// Hash a raw session cookie token for at-rest storage in `ForgeStore`.
+pub(crate) fn hash_session_token(raw: &str) -> String {
+    format!("sha256:{}", sha256_hex(raw.as_bytes()))
+}
+
+/// Constant-time match for a stored session token (hashed `sha256:...` or legacy raw).
+pub(crate) fn session_token_matches(stored: &str, raw: &str) -> bool {
+    if let Some(expected_hex) = stored.strip_prefix("sha256:") {
+        let actual_hex = sha256_hex(raw.as_bytes());
+        ct_str_eq(expected_hex, &actual_hex)
     } else {
-        format!("arks_session={tok}; HttpOnly; SameSite=Lax; Path=/{secure}")
+        ct_str_eq(stored, raw)
     }
+}
+
+/// Check both absolute (`expires_at`) and 12-hour idle (`last_seen_at`) session limits.
+pub(crate) fn session_is_active(s: &SessionRecord, now: i64) -> bool {
+    s.expires_at > now && (s.last_seen_at == 0 || now - s.last_seen_at <= SESSION_IDLE_SECS)
+}
+
+/// Extract the session token value from either `__Host-arks_session=` or `arks_session=`.
+pub(crate) fn extract_session_cookie_value(cookie_hdr: &str) -> Option<&str> {
+    for part in cookie_hdr.split(';') {
+        let trimmed = part.trim();
+        if let Some(val) = trimmed
+            .strip_prefix("__Host-arks_session=")
+            .or_else(|| trimmed.strip_prefix("arks_session="))
+        {
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn session_cookie_header(tok: &str, req: &HttpRequest, clear: bool) -> String {
+    let https = req.is_https();
+    let name = if https {
+        "__Host-arks_session"
+    } else {
+        "arks_session"
+    };
+    let secure = if https { "; Secure" } else { "" };
+    if clear {
+        format!("{name}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}")
+    } else {
+        format!("{name}={tok}; HttpOnly; SameSite=Lax; Path=/{secure}")
+    }
+}
+
+/// Sanitize client IP and User-Agent for single-line audit trail entries.
+pub(crate) fn audit_req_meta(req: &HttpRequest) -> String {
+    let ip = sanitize_single_line_label(req.client_ip().unwrap_or(""));
+    let ua = req
+        .header("user-agent")
+        .map(sanitize_single_line_label)
+        .unwrap_or_default();
+    let ua_short: String = ua.chars().take(120).collect();
+    format!("ip={ip} ua={ua_short}")
+}
+
+/// RFC 6750 Bearer error response with `WWW-Authenticate: Bearer ...` and RFC 9457 body.
+pub fn bearer_error_response(
+    status: u16,
+    error: &str,
+    scope: Option<&str>,
+    detail: &str,
+) -> HttpResponse {
+    let mut challenge = format!("Bearer realm=\"arks\", error=\"{error}\"");
+    if let Some(sc) = scope {
+        challenge.push_str(&format!(", scope=\"{sc}\""));
+    }
+    let mut resp = if status == 403 {
+        crate::web::api::problem::forbidden("", detail)
+    } else {
+        crate::web::api::problem::unauthorized("", detail)
+    };
+    resp.www_authenticate = Some(challenge);
+    resp
 }
 
 pub fn json_response(status: u16, value: &serde_json::Value) -> HttpResponse {
@@ -254,8 +306,60 @@ pub(crate) fn pusher_from_http(
     }
 }
 
+/// Find a matching non-expired PAT for the request's `Authorization` header (Bearer/token or Basic PAT).
+pub(crate) fn find_matching_pat<'a>(
+    store: &'a ForgeStore,
+    req: &HttpRequest,
+    now: i64,
+) -> Option<&'a PatRecord> {
+    let auth = req.authorization.as_deref()?;
+    if let Some(tok) = auth
+        .strip_prefix("Bearer ")
+        .or_else(|| auth.strip_prefix("token "))
+    {
+        let h = sha256_hex(tok.trim().as_bytes());
+        return store
+            .pats
+            .iter()
+            .find(|p| ct_str_eq(&p.token_hash, &h) && !p.is_expired(now));
+    }
+    if let Some(b64) = auth.strip_prefix("Basic ") {
+        if let Some(decoded) = decode_base64_basic(b64.trim()) {
+            if let Some((user, secret)) = decoded.split_once(':') {
+                let secret_hash = sha256_hex(secret.as_bytes());
+                return store.pats.iter().find(|p| {
+                    ct_str_eq(&p.token_hash, &secret_hash)
+                        && !p.is_expired(now)
+                        && (user.is_empty() || p.username == user)
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Enforce that an explicit PAT carries `required_scope` (RFC 6750 §3.1 `insufficient_scope`).
+pub fn enforce_pat_scope(
+    store: &ForgeStore,
+    req: &HttpRequest,
+    required_scope: &str,
+) -> Result<(), HttpResponse> {
+    let now = now_unix();
+    if let Some(pat) = find_matching_pat(store, req, now) {
+        if !pat.has_scope(required_scope) {
+            return Err(bearer_error_response(
+                403,
+                "insufficient_scope",
+                Some(required_scope),
+                &format!("Token is missing required scope `{required_scope}`."),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve the authenticated `(username, role)` from `Authorization: Bearer ...`,
-/// `Authorization: Basic ...` (user:password or user:pat), or `Cookie: arks_session=...`.
+/// `Authorization: Basic ...` (user:password or user:pat), or `Cookie: __Host-arks_session=...` / `arks_session=...`.
 pub fn resolve_actor(store: &ForgeStore, req: &HttpRequest) -> Option<(String, String)> {
     if store.corrupt {
         return None;
@@ -267,7 +371,11 @@ pub fn resolve_actor(store: &ForgeStore, req: &HttpRequest) -> Option<(String, S
             .or_else(|| auth.strip_prefix("token "))
         {
             let h = sha256_hex(tok.trim().as_bytes());
-            if let Some(pat) = store.pats.iter().find(|p| ct_str_eq(&p.token_hash, &h)) {
+            if let Some(pat) = store
+                .pats
+                .iter()
+                .find(|p| ct_str_eq(&p.token_hash, &h) && !p.is_expired(now))
+            {
                 let role = store
                     .users
                     .iter()
@@ -284,6 +392,7 @@ pub fn resolve_actor(store: &ForgeStore, req: &HttpRequest) -> Option<(String, S
                     let secret_hash = sha256_hex(secret.as_bytes());
                     if let Some(pat) = store.pats.iter().find(|p| {
                         ct_str_eq(&p.token_hash, &secret_hash)
+                            && !p.is_expired(now)
                             && (user.is_empty() || p.username == user)
                     }) {
                         let role = store
@@ -294,16 +403,22 @@ pub fn resolve_actor(store: &ForgeStore, req: &HttpRequest) -> Option<(String, S
                             .unwrap_or_else(|| "maintainer".into());
                         return Some((pat.username.clone(), role));
                     }
-                    // 2. Check salted user password (PBKDF2-HMAC-SHA256 or legacy).
-                    //    Accounts with two-factor authentication enabled must use a PAT:
-                    //    a bare password over Basic auth would bypass the TOTP factor.
-                    if let Some(acct) = store
-                        .users
-                        .iter()
-                        .find(|u| u.username == user && u.totp_secret_b32.is_none())
-                    {
-                        if verify_user_password(&acct.username, secret, &acct.password_hash) {
-                            return Some((acct.username.clone(), acct.role.clone()));
+                    // 2. Check salted user password (PBKDF2-HMAC-SHA256 or legacy),
+                    //    enforcing per-(client IP, username) failed-auth rate limiting.
+                    //    Accounts with two-factor authentication enabled must use a PAT.
+                    let client_ip = req.client_ip().unwrap_or("");
+                    if !is_login_rate_limited_for(client_ip, user) {
+                        if let Some(acct) = store
+                            .users
+                            .iter()
+                            .find(|u| u.username == user && u.totp_secret_b32.is_none())
+                        {
+                            if verify_user_password(&acct.username, secret, &acct.password_hash) {
+                                return Some((acct.username.clone(), acct.role.clone()));
+                            }
+                        }
+                        if !user.is_empty() {
+                            record_login_failure_for(client_ip, user);
                         }
                     }
                 }
@@ -313,22 +428,19 @@ pub fn resolve_actor(store: &ForgeStore, req: &HttpRequest) -> Option<(String, S
         return None;
     }
     if let Some(ref cookie_hdr) = req.cookie {
-        for part in cookie_hdr.split(';') {
-            let trimmed = part.trim();
-            if let Some(val) = trimmed.strip_prefix("arks_session=") {
-                if let Some(sess) = store
-                    .sessions
+        if let Some(val) = extract_session_cookie_value(cookie_hdr) {
+            if let Some(sess) = store
+                .sessions
+                .iter()
+                .find(|s| session_token_matches(&s.token, val) && session_is_active(s, now))
+            {
+                let role = store
+                    .users
                     .iter()
-                    .find(|s| ct_str_eq(&s.token, val) && s.expires_at > now)
-                {
-                    let role = store
-                        .users
-                        .iter()
-                        .find(|u| u.username == sess.username)
-                        .map(|u| u.role.clone())
-                        .unwrap_or_else(|| "maintainer".into());
-                    return Some((sess.username.clone(), role));
-                }
+                    .find(|u| u.username == sess.username)
+                    .map(|u| u.role.clone())
+                    .unwrap_or_else(|| "maintainer".into());
+                return Some((sess.username.clone(), role));
             }
         }
     }
@@ -350,16 +462,13 @@ pub fn resolve_session_with_csrf(
     }
     let now = now_unix();
     let cookie_hdr = req.cookie.as_deref()?;
-    for part in cookie_hdr.split(';') {
-        if let Some(val) = part.trim().strip_prefix("arks_session=") {
-            if let Some(sess) = store
-                .sessions
-                .iter()
-                .find(|s| ct_str_eq(&s.token, val) && s.expires_at > now)
-            {
-                return Some((sess.username.clone(), sess.csrf_token.clone()));
-            }
-        }
+    let val = extract_session_cookie_value(cookie_hdr)?;
+    if let Some(sess) = store
+        .sessions
+        .iter()
+        .find(|s| session_token_matches(&s.token, val) && session_is_active(s, now))
+    {
+        return Some((sess.username.clone(), sess.csrf_token.clone()));
     }
     None
 }
@@ -525,12 +634,13 @@ pub fn verify_csrf_with_fetch_site(
     if store.users.is_empty() || req.authorization.is_some() {
         return Ok(());
     }
-    let sid = req.cookie.as_deref().and_then(|raw| {
-        raw.split(';')
-            .find_map(|p| p.trim().strip_prefix("arks_session="))
-    });
+    let sid = req.cookie.as_deref().and_then(extract_session_cookie_value);
     if let Some(sid) = sid {
-        if let Some(sess) = store.sessions.iter().find(|s| ct_str_eq(&s.token, sid)) {
+        if let Some(sess) = store
+            .sessions
+            .iter()
+            .find(|s| session_token_matches(&s.token, sid))
+        {
             let provided_owned = extract_csrf_from_body(&req.body);
             if !ct_str_eq(&provided_owned, &sess.csrf_token) {
                 return Err(HttpResponse {
@@ -583,12 +693,13 @@ pub fn verify_logout_csrf(
             extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
         });
     }
-    let sid = req.cookie.as_deref().and_then(|raw| {
-        raw.split(';')
-            .find_map(|p| p.trim().strip_prefix("arks_session="))
-    });
+    let sid = req.cookie.as_deref().and_then(extract_session_cookie_value);
     if let Some(sid) = sid {
-        if let Some(sess) = store.sessions.iter().find(|s| ct_str_eq(&s.token, sid)) {
+        if let Some(sess) = store
+            .sessions
+            .iter()
+            .find(|s| session_token_matches(&s.token, sid))
+        {
             let provided = extract_csrf_from_body(&req.body);
             if ct_str_eq(&provided, &sess.csrf_token) || has_matching_same_origin(req) {
                 return Ok(());
@@ -618,23 +729,38 @@ pub fn enforce_write_rbac(
     if store.users.is_empty() {
         return Ok(None);
     }
-
+    enforce_pat_scope(store, req, "repo:write")?;
     match resolve_actor(store, req) {
         Some((user, role)) if role == "admin" || role == "maintainer" => Ok(Some(user)),
         Some((_, role)) => Err(HttpResponse {
             status: 403,
             content_type: "text/plain; charset=utf-8".into(),
-            body: format!("Forbidden: role '{role}' does not have write permission.\n").into_bytes(),
+            body: format!("Forbidden: role '{role}' does not have write permission.\n")
+                .into_bytes(),
             www_authenticate: None,
             extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
         }),
-        None => Err(HttpResponse {
-            status: 401,
-            content_type: "text/plain; charset=utf-8".into(),
-            body: b"Authentication required. Sign in at /login or supply Authorization: Bearer <pat>.\n".to_vec(),
-            www_authenticate: None,
-            extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
-        }),
+        None => {
+            if req
+                .authorization
+                .as_deref()
+                .is_some_and(|a| a.starts_with("Bearer ") || a.starts_with("token "))
+            {
+                return Err(bearer_error_response(
+                    401,
+                    "invalid_token",
+                    None,
+                    "Bearer token is invalid or expired.",
+                ));
+            }
+            Err(HttpResponse {
+                status: 401,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: b"Authentication required. Sign in at /login or supply Authorization: Bearer <pat>.\n".to_vec(),
+                www_authenticate: None,
+                extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+            })
+        }
     }
 }
 
@@ -649,6 +775,7 @@ pub fn enforce_admin_rbac(store: &ForgeStore, req: &HttpRequest) -> Result<(), H
     if store.users.is_empty() {
         return Ok(());
     }
+    enforce_pat_scope(store, req, "admin")?;
     match resolve_actor(store, req) {
         Some((_, role)) if role == "admin" => Ok(()),
         Some((_, role)) => Err(HttpResponse {
@@ -659,13 +786,27 @@ pub fn enforce_admin_rbac(store: &ForgeStore, req: &HttpRequest) -> Result<(), H
             www_authenticate: None,
             extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
         }),
-        None => Err(HttpResponse {
-            status: 401,
-            content_type: "text/plain; charset=utf-8".into(),
-            body: b"Authentication required: sign in as an admin at /login.\n".to_vec(),
-            www_authenticate: None,
-            extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
-        }),
+        None => {
+            if req
+                .authorization
+                .as_deref()
+                .is_some_and(|a| a.starts_with("Bearer ") || a.starts_with("token "))
+            {
+                return Err(bearer_error_response(
+                    401,
+                    "invalid_token",
+                    None,
+                    "Bearer token is invalid or expired.",
+                ));
+            }
+            Err(HttpResponse {
+                status: 401,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: b"Authentication required: sign in as an admin at /login.\n".to_vec(),
+                www_authenticate: None,
+                extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+            })
+        }
     }
 }
 
@@ -849,6 +990,15 @@ pub fn handle_register(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
             "Username and password are required.",
         );
     }
+    if password.chars().count() < MIN_PASSWORD_LEN {
+        return render_page(
+            400,
+            ctx,
+            ActiveTab::Settings,
+            "Password too short",
+            "Password must be at least 8 characters.",
+        );
+    }
     let mut store = ForgeStore::lock_mut(repo.common_dir());
     if store.corrupt {
         return corrupt_store_response();
@@ -876,24 +1026,32 @@ pub fn handle_register(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
             _ => "maintainer".to_string(),
         }
     };
+    let now = now_unix();
     store.users.push(UserAccount {
         username: username.to_string(),
         password_hash: hash_user_password(username, password),
         role,
         ssh_keys: Vec::new(),
-        created_at: now_unix(),
+        created_at: now,
         totp_secret_b32: None,
         recovery_codes: Vec::new(),
     });
     let tok = generate_token("arks_sess_");
     let csrf = generate_token("csrf_");
     store.sessions.push(SessionRecord {
-        token: tok.clone(),
+        token: hash_session_token(&tok),
         username: username.to_string(),
         csrf_token: csrf,
-        expires_at: now_unix() + 86_400 * 7,
+        expires_at: now + SESSION_ABS_SECS,
+        last_seen_at: now,
     });
     let _ = store.commit();
+    super::admin_2fa::record_audit(
+        repo.common_dir(),
+        username,
+        "auth.register",
+        &audit_req_meta(req),
+    );
     let mut resp = ctx.redirect("/");
     resp.extra_headers
         .push(("Set-Cookie".into(), session_cookie_header(&tok, req, false)));
@@ -904,27 +1062,45 @@ static LOGIN_FAILURES: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, Vec<i64>>>,
 > = std::sync::OnceLock::new();
 
-pub(crate) fn is_login_rate_limited(username: &str) -> bool {
+fn login_limit_key(client_ip: &str, username: &str) -> String {
+    format!("{}:{}", client_ip.trim(), username.to_ascii_lowercase())
+}
+
+pub(crate) fn is_login_rate_limited_for(client_ip: &str, username: &str) -> bool {
     let now = now_unix();
     let map =
         LOGIN_FAILURES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let Ok(mut guard) = map.lock() else {
         return false;
     };
-    let entry = guard.entry(username.to_ascii_lowercase()).or_default();
+    let entry = guard
+        .entry(login_limit_key(client_ip, username))
+        .or_default();
     entry.retain(|&ts| now - ts < 60);
     entry.len() >= 10
 }
 
-pub(crate) fn record_login_failure(username: &str) {
+pub(crate) fn record_login_failure_for(client_ip: &str, username: &str) {
     let now = now_unix();
     let map =
         LOGIN_FAILURES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     if let Ok(mut guard) = map.lock() {
-        let entry = guard.entry(username.to_ascii_lowercase()).or_default();
+        let entry = guard
+            .entry(login_limit_key(client_ip, username))
+            .or_default();
         entry.retain(|&ts| now - ts < 60);
         entry.push(now);
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_login_rate_limited(username: &str) -> bool {
+    is_login_rate_limited_for("", username)
+}
+
+#[allow(dead_code)]
+pub(crate) fn record_login_failure(username: &str) {
+    record_login_failure_for("", username);
 }
 
 /// Handle `POST /login`.
@@ -932,7 +1108,8 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
     let form = parse_form_urlencoded(&req.body);
     let username = form.get("username").map(|s| s.trim()).unwrap_or("");
     let password = form.get("password").map(String::as_str).unwrap_or("");
-    if is_login_rate_limited(username) {
+    let client_ip = req.client_ip().unwrap_or("");
+    if is_login_rate_limited_for(client_ip, username) {
         let mut resp = render_page(
             429,
             ctx,
@@ -955,7 +1132,18 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
         })
         .cloned()
     else {
-        record_login_failure(username);
+        record_login_failure_for(client_ip, username);
+        drop(store);
+        super::admin_2fa::record_audit(
+            repo.common_dir(),
+            if username.is_empty() {
+                "anonymous"
+            } else {
+                username
+            },
+            "auth.login.failure",
+            &audit_req_meta(req),
+        );
         return render_page(
             401,
             ctx,
@@ -977,7 +1165,14 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
             }
         }
         if !totp_ok && !used_recovery {
-            record_login_failure(username);
+            record_login_failure_for(client_ip, username);
+            drop(store);
+            super::admin_2fa::record_audit(
+                repo.common_dir(),
+                username,
+                "auth.login.failure",
+                &format!("reason=totp {}", audit_req_meta(req)),
+            );
             return render_page(
                 401,
                 ctx,
@@ -987,15 +1182,29 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
             );
         }
     }
+    // Transparently upgrade legacy or lower-iteration password hashes on login.
+    if password_needs_rehash(&acct.password_hash) {
+        if let Some(u) = store.users.iter_mut().find(|u| u.username == username) {
+            u.password_hash = hash_user_password(username, password);
+        }
+    }
+    let now = now_unix();
     let tok = generate_token("arks_sess_");
     let csrf = generate_token("csrf_");
     store.sessions.push(SessionRecord {
-        token: tok.clone(),
+        token: hash_session_token(&tok),
         username: username.to_string(),
         csrf_token: csrf,
-        expires_at: now_unix() + 86_400 * 7,
+        expires_at: now + SESSION_ABS_SECS,
+        last_seen_at: now,
     });
     let _ = store.commit();
+    super::admin_2fa::record_audit(
+        repo.common_dir(),
+        username,
+        "auth.login.success",
+        &audit_req_meta(req),
+    );
     let mut resp = ctx.redirect("/");
     resp.extra_headers
         .push(("Set-Cookie".into(), session_cookie_header(&tok, req, false)));
@@ -1008,29 +1217,45 @@ pub fn handle_logout(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) ->
     if let Err(denied) = verify_logout_csrf(&store, req, req.sec_fetch_site.as_deref()) {
         return denied;
     }
+    let actor = resolve_actor(&store, req).map(|(u, _)| u);
     if let Some(ref cookie_hdr) = req.cookie {
-        for part in cookie_hdr.split(';') {
-            if let Some(val) = part.trim().strip_prefix("arks_session=") {
-                store.sessions.retain(|s| s.token != val);
-            }
+        if let Some(val) = extract_session_cookie_value(cookie_hdr) {
+            store
+                .sessions
+                .retain(|s| !session_token_matches(&s.token, val));
         }
     }
     let _ = store.commit();
+    if let Some(user) = actor {
+        super::admin_2fa::record_audit(
+            repo.common_dir(),
+            &user,
+            "auth.logout",
+            &audit_req_meta(req),
+        );
+    }
     let mut resp = ctx.redirect("/login");
     resp.extra_headers
         .push(("Set-Cookie".into(), session_cookie_header("", req, true)));
     resp
 }
 
-const ALLOWED_OPENSSH_KEY_TYPES: &[&str] = &[
-    "ssh-ed25519",
-    "ssh-rsa",
-    "ecdsa-sha2-nistp256",
-    "ecdsa-sha2-nistp384",
-    "ecdsa-sha2-nistp521",
-    concat!("sk-ssh-ed25519", "@", "openssh.com"),
-    concat!("sk-ecdsa-sha2-nistp256", "@", "openssh.com"),
-];
+/// Key types accepted by both the Web UI and `ssh_serve` (exact parity per I-5).
+const ALLOWED_OPENSSH_KEY_TYPES: &[&str] = &["ssh-ed25519"];
+
+/// Compute the OpenSSH SHA-256 fingerprint (`SHA256:<unpadded-base64>`) for a validated key line.
+pub fn ssh_key_fingerprint(public_key: &str) -> Option<String> {
+    use base64::Engine as _;
+    let mut parts = public_key.split_whitespace();
+    let _key_type = parts.next()?;
+    let key_b64 = parts.next()?;
+    let wire = base64::engine::general_purpose::STANDARD
+        .decode(key_b64)
+        .ok()?;
+    let digest = Sha256::digest(&wire);
+    let b64 = base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest);
+    Some(format!("SHA256:{b64}"))
+}
 
 /// Strictly validate and normalize an OpenSSH public key line (`SEC-03`).
 ///
@@ -1088,7 +1313,7 @@ fn sanitize_single_line_label(raw: &str) -> String {
         .to_string()
 }
 
-/// Sync all registered user SSH public keys atomically to `<git_dir>/arks-forge/authorized_keys`.
+/// Sync all registered user SSH public keys and repo deploy keys atomically to `<git_dir>/arks-forge/authorized_keys`.
 pub(crate) fn sync_authorized_keys(git_dir: &Path, store: &ForgeStore) {
     let path = git_dir.join("arks-forge").join("authorized_keys");
     let mut lines = Vec::new();
@@ -1101,6 +1326,17 @@ pub(crate) fn sync_authorized_keys(git_dir: &Path, store: &ForgeStore) {
             let safe_title = sanitize_single_line_label(&k.title);
             lines.push(format!("# {safe_user} ({safe_title})\n{clean_key}"));
         }
+    }
+    for dk in &store.deploy_keys {
+        let Ok(clean_key) = validate_openssh_public_key(&dk.public_key) else {
+            continue;
+        };
+        let safe_title = sanitize_single_line_label(&dk.title);
+        let mode = if dk.read_only { "ro" } else { "rw" };
+        lines.push(format!(
+            "# deploy-key#{} ({safe_title}, {mode})\n{clean_key}",
+            dk.id
+        ));
     }
     let payload = if lines.is_empty() {
         String::new()
@@ -1140,6 +1376,11 @@ pub fn render_ssh_keys(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
                         for (idx, k) in u.ssh_keys.iter().enumerate() {
                             count += 1;
                             let user_badge = format!("@{}", u.username);
+                            let fp = if !k.fingerprint.is_empty() {
+                                k.fingerprint.clone()
+                            } else {
+                                ssh_key_fingerprint(&k.public_key).unwrap_or_default()
+                            };
                             let key_preview: String = k.public_key.chars().take(60).collect();
                             let del_action =
                                 ctx.path(&format!("/settings/keys/{}/{idx}/delete", u.username));
@@ -1148,6 +1389,9 @@ pub fn render_ssh_keys(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) 
                                     td.el("strong", &[], k.title.as_str());
                                     td.text(" ");
                                     Badge::new(&user_badge, BadgeTone::Neutral).render_to(td);
+                                    if !fp.is_empty() {
+                                        td.el("div", &[Attr::Class("mono u-text-sm")], fp.as_str());
+                                    }
                                     td.el(
                                         "div",
                                         &[Attr::Class("muted mono u-text-sm")],
@@ -1265,21 +1509,24 @@ pub fn handle_add_ssh_key(repo: &Repository, ctx: &RepoContext, req: &HttpReques
         .or_else(|| form.get("username").map(|s| sanitize_single_line_label(s)))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "operator".into());
+    let fp = ssh_key_fingerprint(&normalized_pubkey).unwrap_or_default();
     if let Some(user) = store.users.iter_mut().find(|u| u.username == username) {
         user.ssh_keys.push(SshKeyRecord {
-            title,
+            title: title.clone(),
             public_key: normalized_pubkey,
             added_at: now_unix(),
+            fingerprint: fp.clone(),
         });
     } else {
         store.users.push(UserAccount {
-            username,
+            username: username.clone(),
             password_hash: String::new(),
             role: "maintainer".into(),
             ssh_keys: vec![SshKeyRecord {
-                title,
+                title: title.clone(),
                 public_key: normalized_pubkey,
                 added_at: now_unix(),
+                fingerprint: fp.clone(),
             }],
             created_at: now_unix(),
             totp_secret_b32: None,
@@ -1288,6 +1535,12 @@ pub fn handle_add_ssh_key(repo: &Repository, ctx: &RepoContext, req: &HttpReques
     }
     sync_authorized_keys(repo.common_dir(), &store);
     let _ = store.commit();
+    super::admin_2fa::record_audit(
+        repo.common_dir(),
+        &username,
+        "auth.ssh_key.added",
+        &format!("title={title} fp={fp} {}", audit_req_meta(req)),
+    );
     ctx.redirect("/settings/keys")
 }
 
@@ -1486,6 +1739,42 @@ pub fn handle_create_token(
             .unwrap_or_else(|| "operator".into()),
         None => return auth_required_response(),
     };
+    // Parse optional comma/space-separated PAT scopes (default: repo:read, repo:write).
+    let scopes: Vec<String> = match form
+        .get("scopes")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let mut out = Vec::new();
+            for s in raw
+                .split([',', ' '])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !VALID_PAT_SCOPES.contains(&s) {
+                    return render_page(
+                        400,
+                        ctx,
+                        ActiveTab::Settings,
+                        "Invalid PAT scope",
+                        "Unsupported PAT scope requested.",
+                    );
+                }
+                if !out.iter().any(|x| x == s) {
+                    out.push(s.to_string());
+                }
+            }
+            out
+        }
+        None => vec!["repo:read".into(), "repo:write".into()],
+    };
+    let now = now_unix();
+    let expires_at = form
+        .get("expires_days")
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&d| d > 0)
+        .map(|d| now + d.saturating_mul(86_400));
     let raw_tok = generate_token("arks_pat_");
     let id = store.next_pat_id.max(1);
     store.next_pat_id = id + 1;
@@ -1495,14 +1784,17 @@ pub fn handle_create_token(
         name: name.to_string(),
         token_hash: sha256_hex(raw_tok.as_bytes()),
         prefix: raw_tok.chars().take(14).collect(),
-        created_at: now_unix(),
+        created_at: now,
+        scopes,
+        expires_at,
+        last_used_at: None,
     });
     let _ = store.commit();
     super::admin_2fa::record_audit(
         repo.common_dir(),
         &username,
         "pat.created",
-        &format!("{username}#{id}"),
+        &format!("{username}#{id} {}", audit_req_meta(req)),
     );
     let back_href = ctx.path("/settings/tokens");
     render_view(
@@ -1567,7 +1859,7 @@ pub fn handle_revoke_token(
         repo.common_dir(),
         &who,
         "pat.revoked",
-        &format!("{owner}#{id}"),
+        &format!("{owner}#{id} {}", audit_req_meta(req)),
     );
     ctx.redirect("/settings/tokens")
 }
@@ -1613,11 +1905,15 @@ pub fn handle_device_code(repo: &Repository, ctx: &RepoContext) -> HttpResponse 
     let device_code = generate_token("arks_dev_");
     let raw_hex = sha256_hex(device_code.as_bytes()).to_ascii_uppercase();
     let user_code = format!("{}-{}", &raw_hex[..4], &raw_hex[4..8]);
+    let interval = 5u64;
     store.device_codes.push(DeviceCodeRecord {
         device_code: device_code.clone(),
         user_code: user_code.clone(),
         approved_user: None,
         expires_at: now_unix() + 600,
+        denied: false,
+        last_polled_at: 0,
+        interval,
     });
     let _ = store.commit();
     let verification_uri = format!("{}login/device", ctx.clone_url);
@@ -1628,7 +1924,7 @@ pub fn handle_device_code(repo: &Repository, ctx: &RepoContext) -> HttpResponse 
             "user_code": user_code,
             "verification_uri": verification_uri,
             "expires_in": 600,
-            "interval": 1
+            "interval": interval
         }),
     )
 }
@@ -1674,7 +1970,7 @@ pub fn render_device_approve(_repo: &Repository, ctx: &RepoContext) -> HttpRespo
     )
 }
 
-/// Handle `POST /login/device` marking `user_code` as approved.
+/// Handle `POST /login/device` marking `user_code` as approved or denied (`action=deny`).
 pub fn handle_device_approve(
     repo: &Repository,
     ctx: &RepoContext,
@@ -1682,12 +1978,13 @@ pub fn handle_device_approve(
 ) -> HttpResponse {
     let form = parse_form_urlencoded(&req.body);
     let code = form.get("user_code").map(|s| s.trim()).unwrap_or("");
+    let deny = form.get("action").map(|s| s.trim()) == Some("deny");
     let mut store = ForgeStore::lock_mut(repo.common_dir());
     if store.corrupt {
         return corrupt_store_response();
     }
-    if let Err(denied) = verify_csrf_if_mutating(&store, req) {
-        return denied;
+    if let Err(denied_resp) = verify_csrf_if_mutating(&store, req) {
+        return denied_resp;
     }
     let user = if store.users.is_empty() {
         form.get("username")
@@ -1716,6 +2013,17 @@ pub fn handle_device_approve(
         .iter_mut()
         .find(|d| d.user_code.eq_ignore_ascii_case(code))
     {
+        if deny {
+            rec.denied = true;
+            let _ = store.commit();
+            return render_page(
+                200,
+                ctx,
+                ActiveTab::Settings,
+                "Device Denied",
+                "<div class=\"card\"><div class=\"card-body\">Device authorization request was denied.</div></div>",
+            );
+        }
         rec.approved_user = Some(user);
         let _ = store.commit();
         return render_page(
@@ -1751,13 +2059,32 @@ pub fn handle_device_token(repo: &Repository, req: &HttpRequest) -> HttpResponse
     else {
         return json_response(400, &serde_json::json!({"error": "invalid_grant"}));
     };
+    if store.device_codes[idx].denied {
+        store.device_codes.remove(idx);
+        let _ = store.commit();
+        return json_response(400, &serde_json::json!({"error": "access_denied"}));
+    }
     if store.device_codes[idx].expires_at < now {
         store.device_codes.remove(idx);
         let _ = store.commit();
         return json_response(400, &serde_json::json!({"error": "expired_token"}));
     }
     let Some(approved_user) = store.device_codes[idx].approved_user.clone() else {
-        return json_response(200, &serde_json::json!({"error": "authorization_pending"}));
+        let rec = &mut store.device_codes[idx];
+        let min_gap = rec.interval.max(1) as i64;
+        if rec.last_polled_at > 0 && now.saturating_sub(rec.last_polled_at) < min_gap {
+            rec.interval = rec.interval.saturating_add(5);
+            rec.last_polled_at = now;
+            let next_interval = rec.interval;
+            let _ = store.commit();
+            return json_response(
+                400,
+                &serde_json::json!({"error": "slow_down", "interval": next_interval}),
+            );
+        }
+        rec.last_polled_at = now;
+        let _ = store.commit();
+        return json_response(400, &serde_json::json!({"error": "authorization_pending"}));
     };
     store.device_codes.remove(idx);
     let raw_tok = generate_token("arks_pat_");
@@ -1770,6 +2097,9 @@ pub fn handle_device_token(repo: &Repository, req: &HttpRequest) -> HttpResponse
         token_hash: sha256_hex(raw_tok.as_bytes()),
         prefix: raw_tok.chars().take(14).collect(),
         created_at: now,
+        scopes: vec!["repo:read".into(), "repo:write".into()],
+        expires_at: None,
+        last_used_at: None,
     });
     let _ = store.commit();
     json_response(
@@ -2063,6 +2393,106 @@ pub fn handle_unified_api(
                 }),
             ));
         }
+        if req.method == "POST" && sub == "keys" {
+            let actor = match enforce_write_rbac(&store, req) {
+                Ok(a) => a,
+                Err(resp) => return Some(resp),
+            };
+            let parsed = match crate::web::api::problem::parse_json_body::<serde_json::Value>(req) {
+                Ok(v) => v,
+                Err(resp) => return Some(resp),
+            };
+            let title = parsed
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(sanitize_single_line_label)
+                .unwrap_or_default();
+            let raw_key = parsed.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            if title.is_empty() || raw_key.trim().is_empty() {
+                return Some(crate::web::api::problem::bad_request(
+                    path,
+                    "title and key are required",
+                ));
+            }
+            let normalized = match validate_openssh_public_key(raw_key) {
+                Ok(k) => k,
+                Err(e) => return Some(crate::web::api::problem::bad_request(path, &e)),
+            };
+            let read_only = parsed
+                .get("read_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let fp = ssh_key_fingerprint(&normalized).unwrap_or_default();
+            let id = store.next_deploy_key_id.max(1);
+            store.next_deploy_key_id = id + 1;
+            let now = now_unix();
+            store.deploy_keys.push(DeployKeyRecord {
+                id,
+                title: title.clone(),
+                public_key: normalized.clone(),
+                fingerprint: fp.clone(),
+                read_only,
+                added_at: now,
+            });
+            sync_authorized_keys(repo.common_dir(), &store);
+            let _ = store.commit();
+            let who = actor.unwrap_or_else(|| "api".into());
+            super::admin_2fa::record_audit(
+                repo.common_dir(),
+                &who,
+                "auth.deploy_key.added",
+                &format!("id={id} fp={fp} {}", audit_req_meta(req)),
+            );
+            return Some(json_response(
+                201,
+                &serde_json::json!({
+                    "id": id,
+                    "title": title,
+                    "key": normalized,
+                    "fingerprint": fp,
+                    "read_only": read_only,
+                    "added_at": now,
+                }),
+            ));
+        }
+        if req.method == "DELETE" {
+            if let Some(id_str) = sub.strip_prefix("keys/") {
+                let actor = match enforce_write_rbac(&store, req) {
+                    Ok(a) => a,
+                    Err(resp) => return Some(resp),
+                };
+                let Ok(id) = id_str.parse::<u64>() else {
+                    return Some(crate::web::api::problem::bad_request(
+                        path,
+                        "invalid deploy key id",
+                    ));
+                };
+                let before = store.deploy_keys.len();
+                store.deploy_keys.retain(|k| k.id != id);
+                if store.deploy_keys.len() == before {
+                    return Some(crate::web::api::problem::not_found(
+                        path,
+                        "deploy key not found",
+                    ));
+                }
+                sync_authorized_keys(repo.common_dir(), &store);
+                let _ = store.commit();
+                let who = actor.unwrap_or_else(|| "api".into());
+                super::admin_2fa::record_audit(
+                    repo.common_dir(),
+                    &who,
+                    "auth.deploy_key.deleted",
+                    &format!("id={id} {}", audit_req_meta(req)),
+                );
+                return Some(HttpResponse {
+                    status: 204,
+                    content_type: "application/json; charset=utf-8".into(),
+                    body: Vec::new(),
+                    www_authenticate: None,
+                    extra_headers: vec![("X-Content-Type-Options".into(), "nosniff".into())],
+                });
+            }
+        }
         return Some(crate::web::api::problem::not_found(
             path,
             "unknown /repos API endpoint on arks serve listener",
@@ -2207,6 +2637,23 @@ fn handle_unified_api_get(
                     "archived": store.archived,
                 }),
             ));
+        }
+        if sub == "keys" {
+            let items: Vec<serde_json::Value> = store
+                .deploy_keys
+                .iter()
+                .map(|k| {
+                    serde_json::json!({
+                        "id": k.id,
+                        "title": k.title,
+                        "key": k.public_key,
+                        "fingerprint": k.fingerprint,
+                        "read_only": k.read_only,
+                        "added_at": k.added_at,
+                    })
+                })
+                .collect();
+            return Some(json_response(200, &serde_json::Value::Array(items)));
         }
         if sub == "issues" {
             let items: Vec<serde_json::Value> = store
@@ -2430,6 +2877,9 @@ mod tests {
             token_hash: sha256_hex(b"arks_pat_secret"),
             prefix: "arks_pat_secr".into(),
             created_at: 0,
+            scopes: Vec::new(),
+            expires_at: None,
+            last_used_at: None,
         });
         assert_eq!(
             resolve_actor(&store, &basic("alice", "arks_pat_secret")).map(|(u, _)| u),
@@ -2488,7 +2938,9 @@ mod tests {
     fn password_hash_uses_pbkdf2_and_supports_legacy() {
         let h1 = hash_user_password("alice", "hunter2");
         let h2 = hash_user_password("alice", "hunter2");
-        assert!(h1.starts_with("pbkdf2_sha256$100000$"));
+        assert!(h1.starts_with("pbkdf2_sha256$600000$"));
+        assert!(!password_needs_rehash(&h1));
+        assert!(password_needs_rehash("pbkdf2_sha256$100000$00$00"));
         assert_ne!(h1, h2, "per-password random salt must differ");
         assert!(verify_user_password("alice", "hunter2", &h1));
         assert!(!verify_user_password("alice", "wrong", &h1));
@@ -2524,6 +2976,7 @@ mod tests {
             username: "admin".into(),
             csrf_token: "csrf_xyz".into(),
             expires_at: now_unix() + 3600,
+            last_seen_at: 0,
         });
 
         let mut req_missing = HttpRequest::new("POST", "/issues", "", b"title=hello".to_vec());
@@ -2615,12 +3068,14 @@ mod tests {
                 username: "alice".into(),
                 csrf_token: "csrf_alice".into(),
                 expires_at: now_unix() + 3600,
+                last_seen_at: 0,
             });
             st.sessions.push(SessionRecord {
                 token: "tok_bob".into(),
                 username: "bob".into(),
                 csrf_token: "csrf_bob".into(),
                 expires_at: now_unix() + 3600,
+                last_seen_at: 0,
             });
             st.commit().unwrap();
         }
@@ -2747,6 +3202,7 @@ mod tests {
             username: "admin".into(),
             csrf_token: "csrf_logout".into(),
             expires_at: now_unix() + 3600,
+            last_seen_at: 0,
         });
 
         // Sec-Fetch-Site: cross-site with Cookie and no Origin must be rejected.
@@ -2809,6 +3265,7 @@ mod tests {
             username: "admin".into(),
             csrf_token: "csrf_cookie_valid".into(),
             expires_at: now_unix() + 3600,
+            last_seen_at: 0,
         });
 
         // Bogus Basic header + valid session cookie MUST NOT authenticate or bypass CSRF.
@@ -2936,5 +3393,165 @@ mod tests {
                 crate::web::api::problem::PROBLEM_JSON_CONTENT_TYPE
             );
         }
+    }
+
+    #[test]
+    fn e3b1_pat_scopes_expiry_and_rfc6750_errors() {
+        let mut store = ForgeStore::default();
+        store.users.push(UserAccount {
+            username: "alice".into(),
+            password_hash: "x".into(),
+            role: "admin".into(),
+            ssh_keys: Vec::new(),
+            created_at: 1,
+            totp_secret_b32: None,
+            recovery_codes: Vec::new(),
+        });
+        let now = now_unix();
+        store.pats.push(PatRecord {
+            id: 1,
+            username: "alice".into(),
+            name: "ro".into(),
+            token_hash: sha256_hex(b"arks_pat_ro"),
+            prefix: "arks_pat_ro".into(),
+            created_at: now,
+            scopes: vec!["repo:read".into()],
+            expires_at: Some(now + 3600),
+            last_used_at: None,
+        });
+        store.pats.push(PatRecord {
+            id: 2,
+            username: "alice".into(),
+            name: "expired".into(),
+            token_hash: sha256_hex(b"arks_pat_exp"),
+            prefix: "arks_pat_exp".into(),
+            created_at: now - 7200,
+            scopes: vec!["repo:write".into()],
+            expires_at: Some(now - 10),
+            last_used_at: None,
+        });
+
+        let mut ro_req = HttpRequest::new("POST", "/api/v1/issues", "", Vec::new());
+        ro_req.authorization = Some("Bearer arks_pat_ro".into());
+        let err = enforce_write_rbac(&store, &ro_req).unwrap_err();
+        assert_eq!(err.status, 403);
+        assert!(
+            err.www_authenticate
+                .as_deref()
+                .unwrap_or("")
+                .contains("error=\"insufficient_scope\"")
+        );
+
+        let mut exp_req = HttpRequest::new("POST", "/api/v1/issues", "", Vec::new());
+        exp_req.authorization = Some("Bearer arks_pat_exp".into());
+        let err2 = enforce_write_rbac(&store, &exp_req).unwrap_err();
+        assert_eq!(err2.status, 401);
+        assert!(
+            err2.www_authenticate
+                .as_deref()
+                .unwrap_or("")
+                .contains("error=\"invalid_token\"")
+        );
+    }
+
+    #[test]
+    fn e3b1_session_hardening_host_cookie_hashed_store_and_idle_expiry() {
+        let mut https_req = HttpRequest::new("POST", "/login", "", Vec::new());
+        https_req.forwarded_proto = Some("https".into());
+        let hdr = session_cookie_header("tok123", &https_req, false);
+        assert!(hdr.starts_with("__Host-arks_session=tok123;"));
+        assert!(hdr.contains("; Secure"));
+
+        let now = now_unix();
+        let mut store = ForgeStore::default();
+        store.users.push(UserAccount {
+            username: "alice".into(),
+            password_hash: "x".into(),
+            role: "admin".into(),
+            ssh_keys: Vec::new(),
+            created_at: 1,
+            totp_secret_b32: None,
+            recovery_codes: Vec::new(),
+        });
+        store.sessions.push(SessionRecord {
+            token: hash_session_token("raw_active"),
+            username: "alice".into(),
+            csrf_token: "csrf1".into(),
+            expires_at: now + SESSION_ABS_SECS,
+            last_seen_at: now - 60,
+        });
+        store.sessions.push(SessionRecord {
+            token: hash_session_token("raw_idle"),
+            username: "alice".into(),
+            csrf_token: "csrf2".into(),
+            expires_at: now + SESSION_ABS_SECS,
+            last_seen_at: now - SESSION_IDLE_SECS - 10,
+        });
+
+        let mut active_req = HttpRequest::new("GET", "/", "", Vec::new());
+        active_req.cookie = Some("__Host-arks_session=raw_active".into());
+        assert_eq!(
+            resolve_actor(&store, &active_req),
+            Some(("alice".into(), "admin".into()))
+        );
+
+        let mut idle_req = HttpRequest::new("GET", "/", "", Vec::new());
+        idle_req.cookie = Some("__Host-arks_session=raw_idle".into());
+        assert_eq!(resolve_actor(&store, &idle_req), None);
+    }
+
+    #[test]
+    fn e3b1_ssh_key_parity_fingerprint_and_rfc8628_device_flow() {
+        let ed = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey alice@example.invalid";
+        assert!(validate_openssh_public_key(ed).is_ok());
+        let fp = ssh_key_fingerprint(ed).unwrap();
+        assert!(fp.starts_with("SHA256:"));
+        // Non-ed25519 keys are rejected for exact parity with ssh_serve.
+        assert!(validate_openssh_public_key("ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQTest").is_err());
+
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("objects")).unwrap();
+        fs::create_dir_all(dir.path().join("refs/heads")).unwrap();
+        fs::write(dir.path().join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        let repo = Repository::open(dir.path()).unwrap();
+        let ctx = RepoContext::from_request(
+            &repo,
+            &HttpRequest::new("POST", "/login/device/code", "", Vec::new()),
+            crate::web::core::ctx::MountPrefix::root(),
+            ForgeStore::load_shared(repo.common_dir()),
+        );
+        let dc_resp = handle_device_code(&repo, &ctx);
+        assert_eq!(dc_resp.status, 200);
+        let dc: serde_json::Value = serde_json::from_slice(&dc_resp.body).unwrap();
+        let code = dc["device_code"].as_str().unwrap();
+        let user_code = dc["user_code"].as_str().unwrap();
+        assert_eq!(dc["interval"], 5);
+
+        // First poll -> 400 authorization_pending; immediate second poll -> 400 slow_down.
+        let poll_req = HttpRequest::new(
+            "POST",
+            "/login/oauth/access_token",
+            "",
+            format!("device_code={code}").into_bytes(),
+        );
+        let p1 = handle_device_token(&repo, &poll_req);
+        assert_eq!(p1.status, 400);
+        assert!(String::from_utf8_lossy(&p1.body).contains("authorization_pending"));
+        let p2 = handle_device_token(&repo, &poll_req);
+        assert_eq!(p2.status, 400);
+        assert!(String::from_utf8_lossy(&p2.body).contains("slow_down"));
+
+        // Deny -> 400 access_denied.
+        let deny_req = HttpRequest::new(
+            "POST",
+            "/login/device",
+            "",
+            format!("user_code={user_code}&action=deny").into_bytes(),
+        );
+        let deny_resp = handle_device_approve(&repo, &ctx, &deny_req);
+        assert_eq!(deny_resp.status, 200);
+        let p3 = handle_device_token(&repo, &poll_req);
+        assert_eq!(p3.status, 400);
+        assert!(String::from_utf8_lossy(&p3.body).contains("access_denied"));
     }
 }
