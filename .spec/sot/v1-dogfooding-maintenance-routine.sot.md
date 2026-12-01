@@ -3,8 +3,8 @@ id: sot:root/v1-dogfooding-maintenance-routine
 title: v1.0 dogfooding maintenance routine — real-world arks self-use and empirical friction measurement
 status: active
 created: 2026-12-01T08:15:00Z
-updated: 2026-12-01T19:00:00Z
-tags: [v1, maintenance, dogfooding, telemetry, verification, cli, hub, shim, doctor, lease, release-cadence]
+updated: 2026-12-01T20:20:00Z
+tags: [v1, maintenance, dogfooding, telemetry, verification, cli, hub, shim, doctor, lease, release-cadence, pack-e]
 verify: manual
 rel:
   depends_on:
@@ -25,7 +25,7 @@ rel:
 
 # `v1.0` dogfooding maintenance routine
 
-Version **0.3.0** (SoT edit counter only — not a product or crate release).
+Version **0.4.0** (SoT edit counter only — not a product or crate release).
 
 This SoT defines the normative **dogfooding maintenance routine layer** for the feature-frozen
 `v1.0` (`1.x` GA LTS) branch of `modootoday/arks`. Its goal is to put `arks` itself (`git`,
@@ -135,9 +135,22 @@ incrementally expand coverage through Scenario Packs A–D:
 - **Pack C — Signing, SSH, Self-Hosted Server & Forge E2E (`R12`–`R13`, future cycle):** SSH
   signing (`gpg.format=ssh`), in-process `arks serve` SSH + `arks daemon`, full `arks serve`
   Web UI/REST/rulesets/webhooks/LFS/CSRF, and `arks hub` full PR/issue/release/search lifecycle.
-- **Pack D — Multi-Session Concurrency, IDE Drop-In & Edge Paths (`R14`–`R15`, future cycle):**
+- **Pack D — Multi-Session Concurrency, IDE Drop-In & Edge Paths (`R14`–`R15`, converged in `v1.3.6`):**
   N-way parallel linked worktrees + `arks lease` + `arks lock` dead-PID recovery, IDE drop-in
   porcelain `-z` commands, and Unicode/symlink/CRLF/executable-bit/unborn-HEAD edge paths.
+- **Pack E — Power-User Config (`includeIf`), `.gitignore`, Interactive Rebase (`--autosquash`), Hooks, Stash & Webhook Ops (`R16`–`R17`, Cycle 6 `BATCH_UNRELEASED`):**
+  - **R16 — Config `includeIf`, `.gitignore`, Interactive Rebase & History:** `[include]` and
+    `[includeIf "gitdir:..."]` / `[includeIf "gitdir/i:..."]` / `[includeIf "onbranch:..."]` +
+    `config --show-origin --show-scope`; complex `.gitignore` precedence (`!`, leading `/`,
+    trailing `/`, nested `.gitignore`, `.git/info/exclude`, `core.excludesFile`, `check-ignore -v`);
+    interactive `rebase -i` (`reword`/`squash`/`fixup`/`drop`/`exec`/`--autosquash` `fixup!`/`squash!`
+    / `--onto` / `--update-refs`), `range-diff`, `.mailmap` (`shortlog`/`log`/`check-mailmap`),
+    `worktree lock`/`unlock`/`move`/`repair`, `submodule deinit`/`sync`/`--recursive`, and `git fsck --full --strict`.
+  - **R17 — Git Hooks, Advanced Stash, Ops Recovery & Server Webhook E2E:** Git hook execution
+    (`pre-commit`, `commit-msg`, `pre-push`, `core.hooksPath`), `stash push --include-untracked` /
+    `--keep-index` / `stash branch`, `arks serve --github-app-config` HMAC-SHA256 pass/fail-closed
+    (`401`/`403`) + `X-GitHub-Delivery` dedup E2E, `arks migrate` round-trip, `arks maintenance run`,
+    and `git fsck --full --strict`.
 
 ## 5. Friction severity taxonomy (`P0`–`P3`)
 
