@@ -57,7 +57,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: daily-sec-patrol
+  group: daily-sec-patrol-${{ github.event_name }}-${{ github.event.issue.number || 'all' }}-${{ github.event.label.name || 'default' }}
   cancel-in-progress: false
 
 jobs:
