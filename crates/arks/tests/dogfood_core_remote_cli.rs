@@ -374,3 +374,190 @@ fn smart_http_fetch_refspec_insteadof_extra_header_and_scoped_credential() {
         "ls-remote hdr: {ls_hdr}"
     );
 }
+
+#[test]
+fn log_follow_tracks_exact_and_inexact_renames_across_history() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("follow-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    assert_ok(&run_arks(&repo_dir, &["init", "-b", "main"], &[]), "init");
+
+    // c1: add a.txt (by Alice)
+    fs::write(
+        repo_dir.join("a.txt"),
+        "line1\nline2\nline3\nline4\nline5\n",
+    )
+    .unwrap();
+    assert_ok(&run_arks(&repo_dir, &["add", "a.txt"], &[]), "add a");
+    assert_ok(
+        &run_arks(
+            &repo_dir,
+            &["commit", "-m", "c1 add a"],
+            &[
+                ("GIT_AUTHOR_NAME", "Alice"),
+                ("GIT_AUTHOR_EMAIL", "alice@example.com"),
+            ],
+        ),
+        "commit c1",
+    );
+
+    // c2: edit a.txt (by Bob)
+    fs::write(
+        repo_dir.join("a.txt"),
+        "line1\nline2\nline3\nline4\nline5\nline6\n",
+    )
+    .unwrap();
+    assert_ok(&run_arks(&repo_dir, &["add", "a.txt"], &[]), "add a2");
+    assert_ok(
+        &run_arks(
+            &repo_dir,
+            &["commit", "-m", "c2 edit a"],
+            &[
+                ("GIT_AUTHOR_NAME", "Bob"),
+                ("GIT_AUTHOR_EMAIL", "bob@example.com"),
+            ],
+        ),
+        "commit c2",
+    );
+
+    // c3: exact rename a.txt -> sub/b.txt (by Bob)
+    fs::create_dir_all(repo_dir.join("sub")).unwrap();
+    assert_ok(
+        &run_arks(&repo_dir, &["mv", "a.txt", "sub/b.txt"], &[]),
+        "mv a -> sub/b",
+    );
+    assert_ok(
+        &run_arks(
+            &repo_dir,
+            &["commit", "-m", "c3 mv a to sub/b"],
+            &[
+                ("GIT_AUTHOR_NAME", "Bob"),
+                ("GIT_AUTHOR_EMAIL", "bob@example.com"),
+            ],
+        ),
+        "commit c3",
+    );
+
+    // c4: unrelated commit (must NOT appear in --follow output)
+    fs::write(repo_dir.join("unrelated.txt"), "noise\n").unwrap();
+    assert_ok(
+        &run_arks(&repo_dir, &["add", "unrelated.txt"], &[]),
+        "add unrelated",
+    );
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "c4 unrelated"], &[]),
+        "commit c4",
+    );
+
+    // c5: similarity rename + edit sub/b.txt -> c.txt (by Alice)
+    fs::remove_file(repo_dir.join("sub/b.txt")).unwrap();
+    fs::write(
+        repo_dir.join("c.txt"),
+        "line1\nline2\nline3\nline4\nline5\nline6\nline7\n",
+    )
+    .unwrap();
+    assert_ok(&run_arks(&repo_dir, &["add", "-A"], &[]), "add -A");
+    assert_ok(
+        &run_arks(
+            &repo_dir,
+            &["commit", "-m", "c5 mv+edit sub/b to c"],
+            &[
+                ("GIT_AUTHOR_NAME", "Alice"),
+                ("GIT_AUTHOR_EMAIL", "alice@example.com"),
+            ],
+        ),
+        "commit c5",
+    );
+
+    // 1. `--follow --oneline` follows both renames and skips c4 unrelated.
+    let oneline = assert_ok(
+        &run_arks(
+            &repo_dir,
+            &["log", "--follow", "--format=%s", "--", "c.txt"],
+            &[],
+        ),
+        "log --follow --format=%s",
+    );
+    let subjects: Vec<&str> = oneline.lines().collect();
+    assert_eq!(
+        subjects,
+        vec![
+            "c5 mv+edit sub/b to c",
+            "c3 mv a to sub/b",
+            "c2 edit a",
+            "c1 add a",
+        ]
+    );
+
+    // 2. `--follow --name-status` renders rename pairs and historical names accurately.
+    let name_status = assert_ok(
+        &run_arks(
+            &repo_dir,
+            &[
+                "log",
+                "--follow",
+                "--name-status",
+                "--format=%s",
+                "--",
+                "c.txt",
+            ],
+            &[],
+        ),
+        "log --follow --name-status",
+    );
+    assert!(
+        name_status.contains("sub/b.txt\tc.txt"),
+        "missing similarity rename status: {name_status}"
+    );
+    assert!(
+        name_status.contains("R100\ta.txt\tsub/b.txt"),
+        "missing exact rename status: {name_status}"
+    );
+    assert!(
+        name_status.contains("M\ta.txt") && name_status.contains("A\ta.txt"),
+        "missing pre-rename path status: {name_status}"
+    );
+
+    // 3. `--follow --author=Alice` still tracks through Bob's c3 rename to find Alice's c1!
+    let alice = assert_ok(
+        &run_arks(
+            &repo_dir,
+            &[
+                "log",
+                "--follow",
+                "--author=Alice",
+                "--format=%s",
+                "--",
+                "c.txt",
+            ],
+            &[],
+        ),
+        "log --follow --author=Alice",
+    );
+    let alice_subjects: Vec<&str> = alice.lines().collect();
+    assert_eq!(alice_subjects, vec!["c5 mv+edit sub/b to c", "c1 add a"]);
+
+    // 4. `--follow --reverse -n 2` honors slicing and reverse ordering.
+    let rev_lim = assert_ok(
+        &run_arks(
+            &repo_dir,
+            &[
+                "log",
+                "--follow",
+                "--reverse",
+                "-n",
+                "2",
+                "--format=%s",
+                "--",
+                "c.txt",
+            ],
+            &[],
+        ),
+        "log --follow --reverse -n 2",
+    );
+    let rev_subjects: Vec<&str> = rev_lim.lines().collect();
+    assert_eq!(
+        rev_subjects,
+        vec!["c3 mv a to sub/b", "c5 mv+edit sub/b to c"]
+    );
+}
