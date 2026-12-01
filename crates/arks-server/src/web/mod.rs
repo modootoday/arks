@@ -3,5 +3,6 @@
 //!
 //! Spec: `.spec/sot/arks-web-ui-core-framework.sot.md`.
 
+pub mod api;
 pub mod core;
 pub mod ui;
