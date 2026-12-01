@@ -139,12 +139,34 @@ def path_matches_prefixes(path: str, prefixes: tuple[str, ...]) -> bool:
     return False
 
 
+def is_maintenance_pr(
+    manifest: dict[str, Any],
+    *,
+    title: str,
+    commit_subjects: list[str] | None = None,
+    files: list[str] | None = None,
+) -> bool:
+    """Return True when a PR qualifies for feature-frozen GA maintenance lines."""
+    gov = manifest.get("governance", {})
+    req_types = set(gov.get("port_required_commit_types", ["fix", "security", "revert"]))
+    if subject_matches_types(title, req_types):
+        return True
+    for subj in commit_subjects or []:
+        if subject_matches_types(subj, req_types):
+            return True
+    for path in files or []:
+        if path == "SECURITY.md":
+            return True
+    return False
+
+
 def resolve_port_targets(
     manifest: dict[str, Any],
     *,
     base_branch: str,
     labels: list[str],
     explicit_targets: list[str] | None = None,
+    allow_feature_frozen: bool = True,
 ) -> list[dict[str, Any]]:
     lines = active_lines(manifest)
     by_branch = {line["branch"]: line for line in lines}
@@ -168,8 +190,11 @@ def resolve_port_targets(
     label_set = set(labels)
     if "port/all-active" in label_set:
         for line in lines:
-            if line.get("auto_port_on_all_active") and line["branch"] != base_branch:
-                selected[line["branch"]] = line
+            if not line.get("auto_port_on_all_active") or line["branch"] == base_branch:
+                continue
+            if line.get("feature_freeze", False) and not allow_feature_frozen:
+                continue
+            selected[line["branch"]] = line
 
     for lbl in labels:
         line = by_label.get(lbl)
@@ -226,12 +251,20 @@ def evaluate_port_policy(
         )
         return False, True, [], messages
 
-    resolved = resolve_port_targets(manifest, base_branch=base_branch, labels=labels)
+    maint_pr = is_maintenance_pr(
+        manifest, title=title, commit_subjects=commit_subjects, files=files
+    )
+    resolved = resolve_port_targets(
+        manifest,
+        base_branch=base_branch,
+        labels=labels,
+        allow_feature_frozen=maint_pr,
+    )
     resolved_branches = [line["branch"] for line in resolved]
 
     if target_port_labels and not resolved_branches:
         messages.append(
-            f"Port label(s) {target_port_labels} only match the PR's own base branch '{base_branch}'."
+            f"Port label(s) {target_port_labels} match no eligible target line from base '{base_branch}'."
         )
         return False, True, [], messages
 
@@ -502,12 +535,33 @@ def cmd_auto_port(args: argparse.Namespace) -> int:
         print(f"PR #{args.pr_number} carries 'auto-port'; skipping to prevent recursion.")
         return 0
 
+    pr_files = [f.get("path", "") for f in pr.get("files", [])]
+    maint_pr = is_maintenance_pr(
+        manifest,
+        title=pr.get("title", ""),
+        files=pr_files,
+    )
     targets = resolve_port_targets(
         manifest,
         base_branch=base_branch,
         labels=labels,
         explicit_targets=explicit_targets,
+        allow_feature_frozen=maint_pr,
     )
+    if "port/all-active" in set(labels) and not explicit_targets and not maint_pr:
+        skipped_frozen = [
+            line["branch"]
+            for line in active_lines(manifest)
+            if line.get("auto_port_on_all_active")
+            and line.get("feature_freeze", False)
+            and line["branch"] != base_branch
+            and line["branch"] not in {t["branch"] for t in targets}
+        ]
+        if skipped_frozen:
+            print(
+                f"PR #{args.pr_number} ({pr.get('title', '')}) is non-maintenance; "
+                f"skipping feature_freeze line(s): {', '.join(skipped_frozen)}."
+            )
     if not targets:
         print(f"PR #{args.pr_number} has no target release lines to port.")
         return 0

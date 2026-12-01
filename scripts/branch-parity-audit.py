@@ -156,18 +156,36 @@ def is_ancestor(commit_oid: str, branch: str) -> bool:
     return proc.returncode == 0
 
 
+def pr_is_maintenance(pr: dict[str, Any], req_types: set[str]) -> bool:
+    title = pr.get("title", "")
+    m = COMMIT_TYPE_RE.match(title.strip())
+    if m and m.group(1) in req_types:
+        return True
+    for fobj in pr.get("files", []):
+        if fobj.get("path", "") == "SECURITY.md":
+            return True
+    return False
+
+
 def expected_targets_for_pr(
     *,
     base: str,
     labels: set[str],
     active_branches: list[str],
     port_label_to_branch: dict[str, str] | None = None,
+    is_maintenance: bool = True,
+    feature_frozen_branches: set[str] | None = None,
 ) -> list[str]:
     """Determine which target branches a merged PR must be audited against."""
     if "port/none" in labels:
         return []
+    frozen = feature_frozen_branches or set()
     if "port/all-active" in labels:
-        return [b for b in active_branches if b != base]
+        return [
+            b
+            for b in active_branches
+            if b != base and (is_maintenance or b not in frozen)
+        ]
 
     label_map = port_label_to_branch or {f"port/{b}": b for b in active_branches}
     explicit = [
@@ -180,8 +198,12 @@ def expected_targets_for_pr(
         explicit_set = set(explicit)
         return [b for b in active_branches if b in explicit_set]
 
-    # Legacy or unlabeled PRs fall back to auditing against all other active branches
-    return [b for b in active_branches if b != base]
+    # Legacy or unlabeled PRs fall back to auditing against all other eligible active branches
+    return [
+        b
+        for b in active_branches
+        if b != base and (is_maintenance or b not in frozen)
+    ]
 
 
 def analyze_pr_parity(
@@ -195,6 +217,7 @@ def analyze_pr_parity(
     req_prefixes: tuple[str, ...],
     ancestor_checker: Any | None = None,
     port_label_to_branch: dict[str, str] | None = None,
+    feature_frozen_branches: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Return unported/untracked parity gap entries across active branches."""
     # Map (source_pr_num, target_branch) -> status ("merged", "open", "conflict")
@@ -228,6 +251,8 @@ def analyze_pr_parity(
             labels=labels,
             active_branches=active_branches,
             port_label_to_branch=port_label_to_branch,
+            is_maintenance=pr_is_maintenance(pr, req_types),
+            feature_frozen_branches=feature_frozen_branches,
         )
         if not expected_targets:
             continue
@@ -337,6 +362,9 @@ def main() -> int:
         line for line in manifest.get("lines", []) if line.get("status") != "eol"
     ]
     active_branches = [line["branch"] for line in active_line_objs]
+    feature_frozen_branches = {
+        line["branch"] for line in active_line_objs if line.get("feature_freeze", False)
+    }
     port_label_to_branch = {
         line["port_label"]: line["branch"]
         for line in active_line_objs
@@ -431,6 +459,7 @@ def main() -> int:
         req_prefixes=req_prefixes,
         ancestor_checker=is_ancestor,
         port_label_to_branch=port_label_to_branch,
+        feature_frozen_branches=feature_frozen_branches,
     )
     lock_audit = analyze_lockfile_parity(active_branches, skip_network=args.skip_network)
 

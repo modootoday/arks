@@ -117,9 +117,9 @@ MUST declare its cross-line propagation intent via at least one GitHub label:
 
 | Label | Meaning |
 |-------|---------|
-| `port/all-active` | Automatically port to every other active line with `auto_port_on_all_active: true` |
+| `port/all-active` | Automatically port to every other active line with `auto_port_on_all_active: true`; lines with `feature_freeze: true` (e.g. `v1.0`) are included only for maintenance PRs (`fix`, `security`, `revert`, or `SECURITY.md` updates) and skipped automatically for `feat`/`perf`/`refactor` PRs |
 | `port/main` | Automatically port to `main` |
-| `port/v1.0` | Automatically port to `v1.0` |
+| `port/v1.0` | Automatically port to `v1.0` (explicit override even on a `feature_freeze: true` line) |
 | `port/v2.0` | Automatically port to `v2.0` |
 | `port/none` | Explicitly scoped to the single base branch only; PR body MUST include a non-empty `Port-Waiver: <reason>` line |
 
@@ -133,8 +133,9 @@ When a Pull Request merges (`merged == true`) into a protected branch with one o
 labels (or on manual `workflow_dispatch` with `pr_number` + `target_branches`),
 `_reusable-auto-port.yml@main` invokes `scripts/port-control.py auto-port`:
 
-1. Resolves target branches from `.github/release-lines.json` (excluding the PR's own base branch
-   and any `eol` line).
+1. Resolves target branches from `.github/release-lines.json` (excluding the PR's own base branch,
+   any `eol` line, and — for `port/all-active` on non-maintenance `feat`/`perf` PRs — any
+   `feature_freeze: true` line unless explicitly targeted via `port/<branch>` or `--targets`).
 2. Extracts the PR's linear topic-branch commits (`MERGE_SHA^1..MERGE_SHA^2`) rather than
    cherry-picking the merge commit itself, preserving atomic Conventional Commit subjects for
    `playpilot history-check` (H1–H7).
