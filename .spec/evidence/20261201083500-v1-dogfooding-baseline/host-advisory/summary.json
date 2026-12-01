@@ -1,0 +1,527 @@
+{
+  "generated_at": "2026-12-01T08:34:29Z",
+  "wave": "baseline",
+  "venue": "host-advisory",
+  "authoritative": false,
+  "repo_head": "ef15a5e9",
+  "arks_version": "arks version 1.3.1",
+  "oracle_git_version": "git version 2.56.1",
+  "suites": {
+    "R1": {
+      "passed": 8,
+      "total": 8
+    },
+    "R2": {
+      "passed": 14,
+      "total": 18
+    },
+    "R3": {
+      "passed": 15,
+      "total": 19
+    },
+    "R4": {
+      "passed": 9,
+      "total": 12
+    },
+    "R5": {
+      "passed": 7,
+      "total": 12
+    },
+    "R6": {
+      "passed": 10,
+      "total": 13
+    },
+    "R7": {
+      "passed": 6,
+      "total": 8
+    }
+  },
+  "commands_recorded": 95,
+  "fallback_used_count": 0,
+  "fsck_checks": [
+    {
+      "suite": "R2",
+      "label": "R2 branch+commit+gate",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 1030.03,
+      "stderr": ""
+    },
+    {
+      "suite": "R3",
+      "label": "R3 rebase+cherry-pick+stash+worktree+reset",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 1262.27,
+      "stderr": ""
+    },
+    {
+      "suite": "R4",
+      "label": "R4 client clone",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 20.59,
+      "stderr": ""
+    },
+    {
+      "suite": "R4",
+      "label": "R4 bare server mirror",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 20.65,
+      "stderr": ""
+    }
+  ],
+  "fsck_failures": 0,
+  "friction_counts": {
+    "P0": 0,
+    "P1": 13,
+    "P2": 7,
+    "P3": 1
+  },
+  "frictions": [
+    {
+      "id": "F-R2-001",
+      "suite": "R2",
+      "level": "D2",
+      "severity": "P1",
+      "personality": "git",
+      "title": "R2 gate rev-list --merges",
+      "argv": [
+        "rev-list",
+        "--merges",
+        "origin/v1.0..HEAD"
+      ],
+      "detail": "expected exit 0, got 1; oracle mismatch (arks rc=1 vs git rc=0; arks_out='' vs oracle_out='') | stderr: error: store: object not found: 11fad0cb4d78518333cdc5e0d36f4f4da8be7abe"
+    },
+    {
+      "id": "F-R2-002",
+      "suite": "R2",
+      "level": "D2",
+      "severity": "P1",
+      "personality": "git",
+      "title": "R2 gate rev-list origin/v1.0..HEAD",
+      "argv": [
+        "rev-list",
+        "origin/v1.0..HEAD"
+      ],
+      "detail": "expected exit 0, got 1; oracle mismatch (arks rc=1 vs git rc=0; arks_out='' vs oracle_out='f2a9e3088ccc938a9ad178e6bf07a357ddd29516') | stderr: error: store: object not found: 11fad0cb4d78518333cdc5e0d36f4f4da8be7abe"
+    },
+    {
+      "id": "F-R2-003",
+      "suite": "R2",
+      "level": "D2",
+      "severity": "P1",
+      "personality": "git",
+      "title": "R2 gate 3-dot diff --name-only origin/v1.0...HEAD",
+      "argv": [
+        "diff",
+        "--name-only",
+        "origin/v1.0...HEAD"
+      ],
+      "detail": "expected exit 0, got 1; oracle mismatch (arks rc=1 vs git rc=0; arks_out='' vs oracle_out='docs/dogfood-smoke.txt') | stderr: error: store: object not found: 11fad0cb4d78518333cdc5e0d36f4f4da8be7abe"
+    },
+    {
+      "id": "F-R2-004",
+      "suite": "R2",
+      "level": "D4",
+      "severity": "P1",
+      "personality": "git",
+      "title": "agy-governance-check.py gate failed under --vcs-bin arks",
+      "argv": [
+        "agy-governance-check.py",
+        "gate",
+        "--base",
+        "origin/v1.0",
+        "--skip-rust",
+        "--vcs-bin",
+        "<arks-bin>"
+      ],
+      "detail": "Traceback (most recent call last):\n  File \"<repo>/verify/scripts/agy-governance-check.py\", line 829, in <module>\n    raise SystemExit(main())\n                     ^^^^^^\n  File \"<repo>/verify/scripts/agy-governance-check.py\", line 825, in main\n    return args.func(args)\n           ^^^^^^^^^^^^^^^\n  File \"<repo>/verify/scripts/agy-governance-check.py\", line 556, in cmd_gate\n    merges = run([\"git\", \"rev-list\", \"--mer"
+    },
+    {
+      "id": "F-R3-005",
+      "suite": "R3",
+      "level": "D2",
+      "severity": "P1",
+      "personality": "git",
+      "title": "R3 clean rebase v1.0",
+      "argv": [
+        "rebase",
+        "v1.0"
+      ],
+      "detail": "expected exit 0, got 1 | stderr: error: store: object not found: 11fad0cb4d78518333cdc5e0d36f4f4da8be7abe"
+    },
+    {
+      "id": "F-R3-006",
+      "suite": "R3",
+      "level": "D2",
+      "severity": "P1",
+      "personality": "git",
+      "title": "R3 rebase --abort",
+      "argv": [
+        "rebase",
+        "--abort"
+      ],
+      "detail": "expected exit 0, got 128 | stderr: fatal: No rebase in progress?"
+    },
+    {
+      "id": "F-R3-007",
+      "suite": "R3",
+      "level": "D2",
+      "severity": "P1",
+      "personality": "git",
+      "title": "R3 rebase --continue",
+      "argv": [
+        "rebase",
+        "--continue"
+      ],
+      "detail": "expected exit 0, got 128 | stderr: fatal: No rebase in progress?"
+    },
+    {
+      "id": "F-R3-008",
+      "suite": "R3",
+      "level": "D2",
+      "severity": "P1",
+      "personality": "git",
+      "title": "R3 cherry-pick",
+      "argv": [
+        "cherry-pick",
+        "515c1241ec8d080f5fcfa91818c7c139b53ccb39"
+      ],
+      "detail": "expected exit 0, got 1 | stderr: The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty"
+    },
+    {
+      "id": "F-R4-009",
+      "suite": "R4",
+      "level": "D3",
+      "severity": "P1",
+      "personality": "git",
+      "title": "R4 Smart HTTP fetch +refspec",
+      "argv": [
+        "fetch",
+        "origin",
+        "+refs/heads/v1.0:refs/remotes/origin/v1.0"
+      ],
+      "detail": "expected exit 0, got 1 | stderr: error: fetch <src>:<dst> refspec not claimed: +refs/heads/v1.0:refs/remotes/origin/v1.0"
+    },
+    {
+      "id": "F-R4-010",
+      "suite": "R4",
+      "level": "D3",
+      "severity": "P2",
+      "personality": "git",
+      "title": "R4 ls-remote via url.<base>.insteadOf",
+      "argv": [
+        "ls-remote",
+        "--heads",
+        "arks-alias://r4-mirror.git"
+      ],
+      "detail": "expected exit 0, got 128 | stderr: fatal: 'arks-alias://r4-mirror.git' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists."
+    },
+    {
+      "id": "F-R4-011",
+      "suite": "R4",
+      "level": "D3",
+      "severity": "P2",
+      "personality": "git",
+      "title": "R4 ls-remote via -c http.extraHeader",
+      "argv": [
+        "-c",
+        "http.extraHeader=Authorization: Basic <redacted>",
+        "ls-remote",
+        "--heads",
+        "http://127.0.0.1:45897/r4-mirror.git"
+      ],
+      "detail": "expected exit 0, got 128 | stderr: fatal: credential.helper refuses spawning `/opt/antigravity/plugins/github/skills/github/scripts/gh` (arks never invokes git/gh; use store/wincred/libsecret/osxkeychain or a non-git/gh helper path)"
+    },
+    {
+      "id": "F-R5-012",
+      "suite": "R5",
+      "level": "D3",
+      "severity": "P2",
+      "personality": "gh",
+      "title": "R5 gh auth via GH_TOKEN env var (no hub-token file)",
+      "argv": [
+        "repo",
+        "create",
+        "dogfood",
+        "--public",
+        "--description",
+        "r5 dogfood forge"
+      ],
+      "detail": "expected exit 0, got 1 | stderr: arks repo create: not logged in \u2014 arks auth login"
+    },
+    {
+      "id": "F-R5-013",
+      "suite": "R5",
+      "level": "D3",
+      "severity": "P2",
+      "personality": "gh",
+      "title": "R5 pr list auto-detecting owner/repo from remote.origin.url",
+      "argv": [
+        "pr",
+        "list",
+        "--state",
+        "open",
+        "--limit",
+        "10",
+        "--json",
+        "number,title"
+      ],
+      "detail": "expected exit 0, got 1 | stderr: arks pr list: set --repo owner/name, ARKS_HUB_REPO, or repo set-default"
+    },
+    {
+      "id": "F-R5-014",
+      "suite": "R5",
+      "level": "D3",
+      "severity": "P1",
+      "personality": "gh",
+      "title": "R5 governance run list --branch --json",
+      "argv": [
+        "run",
+        "list",
+        "-R",
+        "local/dogfood",
+        "--branch",
+        "v1.0",
+        "--limit",
+        "15",
+        "--json",
+        "workflowName,headSha,status,conclusion,createdAt"
+      ],
+      "detail": "expected exit 0, got 1 | stderr: arks run list: Not Found (HTTP 404)"
+    },
+    {
+      "id": "F-R5-015",
+      "suite": "R5",
+      "level": "D4",
+      "severity": "P1",
+      "personality": "gh",
+      "title": "agy-governance-check.py sweep failed under --vcs-bin/--forge-bin arks",
+      "argv": [
+        "agy-governance-check.py",
+        "sweep",
+        "--repo",
+        "local/dogfood",
+        "--no-fetch",
+        "--vcs-bin",
+        "<arks-bin>",
+        "--forge-bin",
+        "<arks-bin>"
+      ],
+      "detail": "Traceback (most recent call last):\n  File \"<repo>/verify/scripts/agy-governance-check.py\", line 829, in <module>\n    raise SystemExit(main())\n                     ^^^^^^\n  File \"<repo>/verify/scripts/agy-governance-check.py\", line 825, in main\n    return args.func(args)\n           ^^^^^^^^^^^^^^^\n  File \"<repo>/verify/scripts/agy-governance-check.py\", line 373, in cmd_sweep\n    runs = gh_json(\n           ^^^^^^^^\n  "
+    },
+    {
+      "id": "F-R5-016",
+      "suite": "R5",
+      "level": "D3",
+      "severity": "P2",
+      "personality": "gh",
+      "title": "gh pr list without ARKS_HUB_API failed against real github.com repo origin",
+      "argv": [
+        "pr",
+        "list",
+        "--state",
+        "open",
+        "--limit",
+        "3",
+        "--json",
+        "number,title,baseRefName,headRefName"
+      ],
+      "detail": "arks pr list: set --repo owner/name, ARKS_HUB_REPO, or repo set-default"
+    },
+    {
+      "id": "F-R6-017",
+      "suite": "R6",
+      "level": "D1",
+      "severity": "P2",
+      "personality": "arks",
+      "title": "R6 shim install --only git",
+      "argv": [
+        "shim",
+        "install",
+        "--only",
+        "git",
+        "--dir",
+        "<tmp>/r6-shims-only-git"
+      ],
+      "detail": "expected exit 0, got 2 | stderr: error: shim: unknown option '--only'"
+    },
+    {
+      "id": "F-R6-018",
+      "suite": "R6",
+      "level": "D1",
+      "severity": "P2",
+      "personality": "arks",
+      "title": "doctor --json lacks shim/PATH/remote dogfooding readiness diagnostics",
+      "argv": [
+        "doctor",
+        "--json"
+      ],
+      "detail": "keys present: ['arks_version', 'binary', 'git_compat_version', 'personality', 'repository', 'ssh_agent', 'ssh_config', 'ssl_cainfo']"
+    },
+    {
+      "id": "F-R6-019",
+      "suite": "R6",
+      "level": "D2",
+      "severity": "P3",
+      "personality": "arks",
+      "title": "lease inspect leaks internal jargon (AGENT-004)",
+      "argv": [
+        "lease",
+        "inspect"
+      ],
+      "detail": "lane:v1.0:L-verify\tholder=session-a\texpires_at_ms=1796114126543\nnote: AGENT-003 \u2014 on AlreadyHeld, wait/backoff with jitter; blind herds amplify lock storms (M13 lease coordination)\nnote: LOCK-002 \u2014 TTL fencing: `arks lease expire` reclaims due leases before grant (lease \u2260 skip Git locks)\nnote: WT-00"
+    },
+    {
+      "id": "F-R7-020",
+      "suite": "R7",
+      "level": "D1",
+      "severity": "P1",
+      "personality": "git",
+      "title": "R7 workload exit mismatch: blame Cargo.toml",
+      "argv": [
+        "blame",
+        "Cargo.toml"
+      ],
+      "detail": "arks_rc=1, git_rc=0"
+    },
+    {
+      "id": "F-R7-021",
+      "suite": "R7",
+      "level": "D1",
+      "severity": "P1",
+      "personality": "git",
+      "title": "R7 workload exit mismatch: rev-list --count HEAD",
+      "argv": [
+        "rev-list",
+        "--count",
+        "HEAD"
+      ],
+      "detail": "arks_rc=1, git_rc=0"
+    }
+  ],
+  "r7_benchmarks": [
+    {
+      "workload": "status --porcelain",
+      "argv": [
+        "status",
+        "--porcelain"
+      ],
+      "arks_median_ms": 28.0,
+      "git_median_ms": 44.15,
+      "ratio": 0.63,
+      "arks_max_rss_kb": 21888,
+      "git_max_rss_kb": 21888,
+      "arks_rc": 0,
+      "git_rc": 0
+    },
+    {
+      "workload": "diff HEAD~5..HEAD --stat",
+      "argv": [
+        "diff",
+        "HEAD~5..HEAD",
+        "--stat"
+      ],
+      "arks_median_ms": 34.38,
+      "git_median_ms": 20.97,
+      "ratio": 1.64,
+      "arks_max_rss_kb": 21888,
+      "git_max_rss_kb": 21888,
+      "arks_rc": 0,
+      "git_rc": 0
+    },
+    {
+      "workload": "log -n 50 --oneline",
+      "argv": [
+        "log",
+        "-n",
+        "50",
+        "--oneline"
+      ],
+      "arks_median_ms": 6.41,
+      "git_median_ms": 7.91,
+      "ratio": 0.81,
+      "arks_max_rss_kb": 21888,
+      "git_max_rss_kb": 21888,
+      "arks_rc": 0,
+      "git_rc": 0
+    },
+    {
+      "workload": "grep -n RefUpdateGate",
+      "argv": [
+        "grep",
+        "-n",
+        "RefUpdateGate"
+      ],
+      "arks_median_ms": 54.14,
+      "git_median_ms": 38.49,
+      "ratio": 1.41,
+      "arks_max_rss_kb": 21888,
+      "git_max_rss_kb": 21888,
+      "arks_rc": 0,
+      "git_rc": 0
+    },
+    {
+      "workload": "blame Cargo.toml",
+      "argv": [
+        "blame",
+        "Cargo.toml"
+      ],
+      "arks_median_ms": 11.59,
+      "git_median_ms": 11.77,
+      "ratio": 0.98,
+      "arks_max_rss_kb": 21888,
+      "git_max_rss_kb": 21888,
+      "arks_rc": 1,
+      "git_rc": 0
+    },
+    {
+      "workload": "rev-list --count HEAD",
+      "argv": [
+        "rev-list",
+        "--count",
+        "HEAD"
+      ],
+      "arks_median_ms": 9.37,
+      "git_median_ms": 9.55,
+      "ratio": 0.98,
+      "arks_max_rss_kb": 21888,
+      "git_max_rss_kb": 21888,
+      "arks_rc": 1,
+      "git_rc": 0
+    },
+    {
+      "workload": "diff-tree -r HEAD",
+      "argv": [
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "HEAD"
+      ],
+      "arks_median_ms": 7.19,
+      "git_median_ms": 7.47,
+      "ratio": 0.96,
+      "arks_max_rss_kb": 21888,
+      "git_max_rss_kb": 21888,
+      "arks_rc": 0,
+      "git_rc": 0
+    },
+    {
+      "workload": "show origin/main:.github/release-lines.json",
+      "argv": [
+        "show",
+        "origin/main:.github/release-lines.json"
+      ],
+      "arks_median_ms": 5.72,
+      "git_median_ms": 5.73,
+      "ratio": 1.0,
+      "arks_max_rss_kb": 21888,
+      "git_max_rss_kb": 21888,
+      "arks_rc": 0,
+      "git_rc": 0
+    }
+  ]
+}
