@@ -1,0 +1,42 @@
+---
+name: v1-arks-dogfooding
+description: 'Use when maintaining the v1.0 GA LTS branch using arks itself: run arks-maint.sh sweep/gate/exec/hub, execute the R1-R7 dogfooding harness (host advisory or Docker clean-room), capture zero-silent-fallback JSONL telemetry, and triage P0-P3 friction into atomic port/all-active fix PRs.'
+---
+# `v1.0` `arks` Dogfooding Maintenance Routine
+
+Normative SoT: `.spec/sot/v1-dogfooding-maintenance-routine.sot.md`.
+Governance rules: `96-agy-parallel-governance`, `28-evidence-honesty`, `30-cli-surface-no-git-gh-spawn`, `05-english-only`.
+
+## When to use
+
+- Running day-to-day `v1.0` maintenance (`sweep`, branch/commit/diff, `gate`) through `arks` itself.
+- Measuring real-world `arks` CLI, remote, `arks hub`, `shim`, `doctor`, and `lease` friction on `modootoday/arks`.
+- Reproducing and verifying `P0`–`P3` fixes before cutting a `1.x` maintenance release.
+
+## Commands
+
+```bash
+# 1. Step 0 multi-line sweep using arks for VCS and forge calls
+bash scripts/arks-maint.sh sweep
+
+# 2. Execute day-to-day Git commands through arks (logged to .spec.local/dogfood/routine.jsonl)
+bash scripts/arks-maint.sh exec checkout -b agy/fix/<slug> origin/v1.0
+bash scripts/arks-maint.sh exec status -sb
+bash scripts/arks-maint.sh exec add <paths>
+bash scripts/arks-maint.sh exec commit -m "fix(<scope>): <subject>"
+bash scripts/arks-maint.sh fsck   # external stock-git integrity oracle
+
+# 3. Portable pre-push gate executed via arks
+bash scripts/arks-maint.sh gate --base origin/v1.0
+
+# 4. Full R1-R7 empirical measurement suite (host advisory)
+bash scripts/arks-maint.sh dogfood --wave routine --venue host-advisory --out-dir .spec.local/dogfood/latest
+```
+
+## Hard rules
+
+1. **Zero silent fallback:** if `arks` fails on a command, log the exact exit code, `argv`, and `stderr` in `.spec.local/dogfood/` and file/fix the root cause — never silently mask it behind stock `git` or `gh`.
+2. **Product boundary (Rule 30):** never spawn stock `git` or `gh` from Rust crates under `crates/`. Stock `git fsck --full --strict` and side-by-side comparisons belong strictly in the external harness (`verify/scripts/`, `scripts/`).
+3. **Pure `1.x` scope (`S-v1`):** keep `18` workspace crates and zero `v2.0` Kinetic infrastructure on `v1.0`.
+4. **Port policy:** label shared `crates/` bugfix PRs `port/all-active` (or `port/v2.0`) with atomic commits separate from `v1.0`-only routine/evidence PRs (`port/none` + `Port-Waiver`).
+5. **Honesty:** host runs are `advisory`; only Docker clean-room runs produce `authoritative` convergence receipts under `.spec/evidence/`.
