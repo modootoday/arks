@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **`v1.0` Dogfooding Routine Pack D (`verify/scripts/run-v1-dogfood-routine.py`, `scripts/arks-maint.sh`, `.agents/skills/v1-arks-dogfooding/SKILL.md`):**
+  - Added Pack D multi-session concurrency, IDE drop-in `-z` porcelain, and edge-path suites (`R14`: 4-way parallel linked worktrees under thread barrier, `worktree list --porcelain`/`remove`/`prune`, cross-worktree durable `arks lease` grant/contention/inspect/release/TTL-expiry-reclaim, `arks lock inspect` & `lock clear --stale` dead-PID/live-PID/unknown-liveness safety; `R15`: unborn HEAD, NUL-delimited `-z` IDE porcelain parity with spaces/Unicode/brackets across `ls-files`/`status`/`diff`, `120000` symlinks + non-dereferencing restore, `100755`/`100644` executable bits & filemode diff detection, `.gitattributes` `text`/`text=auto`/`eol=crlf`/`eol=lf`/`binary` checkin & checkout normalization) with `--pack pack-d` selection (`R1`–`R15` total).
+
+### Fixed
+
+- **Cross-Worktree Durable `arks lease` Store & `--json` Parity (`crates/arks/src/cmd/lease.rs`):**
+  - Opened `DurableLeaseStore` under `repo.common_dir()` instead of per-worktree `repo.git_dir()` so linked worktrees share one repository coordination domain and cannot bypass sibling leases, and honored `--json` in `lease grant` and `lease release` matching `LEASE_HELP`.
+- **Symlink Pathspec Preservation & `120000` Restore (`crates/arks/src/cmd/core.rs`, `crates/arks/src/cmd/branch.rs`):**
+  - Updated `pathspec_rel` to resolve relative pathspecs lexically from canonicalized `cwd` and avoid dereferencing symlink leaves on absolute paths, updated `cmd_add` directory check to use `symlink_metadata`, and updated `restore_paths_mode` to restore `0o120000` symlinks without dereferencing and restore Unix executable permissions.
+- **Executable Filemode Status Detection (`crates/arks/src/cmd/status_report.rs`):**
+  - Added `core.fileMode`-aware worktree executable mode mismatch detection and HEAD tree mode comparison for staged mode-only changes (`update-index --chmod=-x/+x`).
+- **`gitattributes(5)` EOL Normalization (`crates/arks/src/cmd/{attr.rs,core.rs,status_report.rs,branch.rs,switch_tree.rs}`):**
+  - Implemented cached `EolConfig` checkin (`CRLF -> LF`) and checkout (`LF -> CRLF` for `eol=crlf`, preserving `eol=lf` and `binary`/`-text`/NUL payloads) normalization across `add`, `status`, `restore`/`checkout --`, and `switch_tree`.
+- **Automatic OID Abbreviation Scaling & `core.abbrev` (`crates/arks/src/cmd/{shared.rs,core.rs,log_format.rs,log_cmd.rs,rev_list.rs,branch_cmd.rs}`):**
+  - Implemented Git `v2.43.0` `core.abbrev` (`auto` | `no` | `<n>`) and packed-object count auto-scaling (`7` -> `8` at `16,384` objects, etc.) across `rev-parse --short`, `log`/`show`, `rev-list`, and `branch -v`.
+
+### Verification (Cycle 5 Pack D Convergence)
+
+- **Authoritative Docker clean-room (`arks-stress:local`, `git 2.43.0`):** `R1`–`R15` `217/218` PASS (`R1`–`R5`, `R7`–`R15` 100% PASS incl. `R14 15/15`, `R15 17/17`; `R6 12/13` intentional G18-compat `P3`), `383` commands, `fallback_used=0`, `git fsck --full --strict` `0/21` failures, `P0=0`, `P1=0`, `P2=0`, `P3=2` (G18 compat + advisory R7 `grep` container latency); CLI UX & Zero-Kinetic `6/6 PASS`.
+- **Advisory Host (`git 2.56.1` + live `api.github.com` probe):** `R1`–`R15` `218/219` PASS (`R5 12/12`), `384` commands, `fallback_used=0`, `fsck 0/21`, `P0=0`, `P1=0`, `P2=0`, `P3=1`.
+- **Release-readiness & security:** `18/18` crates packaged (`cargo package --workspace --no-verify`), `public-surface-drift-check.py --strict` `0` errors/`0` warnings, symmetry matrices `Missing=0`/`Partial=0`, live `OSV.dev` `0/140` CVEs.
+
 ## [1.3.5] - 2026-12-01
 
 Feature-frozen `1.x` GA maintenance release (`18` workspace crates, zero `v2.0` Kinetic
