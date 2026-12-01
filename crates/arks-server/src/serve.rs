@@ -68,7 +68,7 @@ fn metrics_authorized(
     let token = opts
         .metrics_token
         .clone()
-        .or_else(|| std::env::var("ARKS_METRICS_TOKEN").ok())
+        .or_else(|| crate::ops::resolve_secret_env("ARKS_METRICS_TOKEN"))
         .filter(|t| !t.trim().is_empty());
     if let (Some(expected), Some(auth)) = (token.as_deref(), authorization) {
         if let Some(presented) = auth
@@ -1217,21 +1217,39 @@ fn handle_connection_io<S: HttpStream>(
             let is_git_write = req.path.contains("/git-receive-pack")
                 || (req.path.contains("/info/refs") && req.query.contains("git-receive-pack"))
                 || (req.path.contains("/info/lfs/") && req.method.eq_ignore_ascii_case("PUT"))
+                || (req.path.contains("/info/lfs/locks")
+                    && req.method.eq_ignore_ascii_case("POST"))
                 || is_dav_write;
             let auth_denied = if page.is_none() && opts.basic_auth.is_none() {
                 crate::web_ui::check_git_http_auth(git_dir, &req, is_git_write).err()
             } else {
                 None
             };
-            match page.or(auth_denied).map(Ok).unwrap_or_else(|| {
-                handle_smart_http_auth_opts(
-                    &mut repo,
-                    &req,
-                    opts.basic_auth.as_ref(),
-                    !opts.disable_lfs,
-                    scheme,
-                )
-            }) {
+            let lfs_lock_resp = if page.is_none()
+                && auth_denied.is_none()
+                && !opts.disable_lfs
+                && req.path.contains("/info/lfs/locks")
+            {
+                let store = crate::web_ui::store::ForgeStore::load_shared(git_dir);
+                let actor = crate::web_ui::auth_api::resolve_actor(&store, &req);
+                let actor_ref = actor.as_ref().map(|(u, r)| (u.as_str(), r.as_str()));
+                crate::lfs_locks::handle_lfs_locks(git_dir, &req, actor_ref)
+            } else {
+                None
+            };
+            match page
+                .or(auth_denied)
+                .or(lfs_lock_resp)
+                .map(Ok)
+                .unwrap_or_else(|| {
+                    handle_smart_http_auth_opts(
+                        &mut repo,
+                        &req,
+                        opts.basic_auth.as_ref(),
+                        !opts.disable_lfs,
+                        scheme,
+                    )
+                }) {
                 Ok(r) => r,
                 Err(e) => {
                     // Fail closed with an HTTP error body (never silent empty close).
@@ -1252,9 +1270,12 @@ fn handle_connection_io<S: HttpStream>(
             }
         };
         let mut resp = resp;
+        let trace = crate::ops::RequestTrace::from_request(&req);
+        trace.attach_headers(&mut resp);
         if !is_head {
             maybe_gzip_response(&mut resp, &req);
         }
+        crate::ops::maybe_emit_json_access_log(&trace, &req, resp.status, 0);
         let keep_alive = if matches!(resp.status, 408 | 413 | 503) {
             None
         } else {

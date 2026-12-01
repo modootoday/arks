@@ -14,6 +14,8 @@ mod error;
 mod hooks;
 mod http;
 pub mod lfs;
+pub mod lfs_locks;
+pub mod ops;
 pub mod proxy;
 mod push_policy;
 mod receive;
