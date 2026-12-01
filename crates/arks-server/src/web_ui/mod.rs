@@ -299,7 +299,6 @@ pub(crate) fn render_view_ext<M: Render>(
     extra_css: &[&str],
     extra_js: &[&str],
 ) -> HttpResponse {
-<<<<<<< HEAD
     let graph_href = ctx.path("/graph");
     let stacks_href = ctx.path("/stacks");
     let extra_tabs = [
@@ -318,10 +317,7 @@ pub(crate) fn render_view_ext<M: Render>(
             icon: Some(crate::web::ui::Icon::Layers),
         },
     ];
-    respond_page(
-=======
     let mut resp = respond_page(
->>>>>>> ed10fd3 (feat(server): add PWA, offline, well-known, and private X-Robots-Tag)
         ctx,
         Page {
             status,
