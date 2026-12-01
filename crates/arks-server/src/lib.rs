@@ -12,6 +12,7 @@ mod dav;
 mod dumb;
 mod error;
 pub mod fabric;
+pub mod github_app_webhook;
 mod hooks;
 mod http;
 pub mod kinetic_wave;

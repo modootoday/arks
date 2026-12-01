@@ -340,7 +340,7 @@ pub fn cmd_serve(args: &[String]) -> CliResult<()> {
                     .ok_or_else(|| CliError::Usage("serve --ssh-listen needs ADDR".into()))?
                     .clone();
             }
-            "--basic-auth" | "--basic-auth-file" => {
+            "--basic-auth" | "--basic-auth-file" | "--github-app-config" => {
                 if a == "--basic-auth-file" {
                     // Drop seeded basic_auth_file pair so CLI wins.
                     if let Some(pos) = forwarded.iter().position(|x| x == "--basic-auth-file") {
@@ -1236,6 +1236,7 @@ fn run_serve_http_listener(args: &[String], label: &str) -> CliResult<()> {
     let mut basic_auth_file: Option<PathBuf> = None;
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
+    let mut github_app_config: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1303,6 +1304,15 @@ fn run_serve_http_listener(args: &[String], label: &str) -> CliResult<()> {
             }
             _ if args[i].starts_with("--tls-key=") => {
                 tls_key = Some(PathBuf::from(&args[i][10..]));
+            }
+            "--github-app-config" => {
+                i += 1;
+                github_app_config = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                    CliError::Usage("serve --github-app-config needs PATH".into())
+                })?));
+            }
+            _ if args[i].starts_with("--github-app-config=") => {
+                github_app_config = Some(PathBuf::from(&args[i][20..]));
             }
             other if other.starts_with('-') => {
                 return Err(CliError::NotImplemented(format!(
@@ -1379,6 +1389,16 @@ fn run_serve_http_listener(args: &[String], label: &str) -> CliResult<()> {
     } else {
         None
     };
+    let github_app_webhook = match github_app_config {
+        Some(ref path) => {
+            let cfg = arks_server::github_app_webhook::GithubAppWebhookConfig::load_from_path(path)
+                .map_err(CliError::Msg)?;
+            Some(Arc::new(
+                arks_server::github_app_webhook::GithubAppWebhookState::new(cfg),
+            ))
+        }
+        None => None,
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let mut http_opts = ServeHttpOptions {
         dumb_only,
@@ -1390,6 +1410,7 @@ fn run_serve_http_listener(args: &[String], label: &str) -> CliResult<()> {
         multi_repo_root: is_multi_repo,
         header_timeout: None,
         shutdown_flag: Some(stop.clone()),
+        github_app_webhook,
         ..ServeHttpOptions::default()
     };
     let scheme = serve_http_scheme(&http_opts);
