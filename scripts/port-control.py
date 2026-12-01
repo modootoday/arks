@@ -416,6 +416,53 @@ def extract_topic_commits(merge_oid: str) -> list[str]:
     return [merge_oid]
 
 
+def format_conflict_issue_body(
+    *,
+    pr_number: int,
+    pr_url: str,
+    base_branch: str,
+    target_branch: str,
+    failing_sha: str,
+    all_commits: list[str] | None = None,
+    conflicted_files: list[str],
+    stderr_snippet: str,
+) -> str:
+    marker = f"<!-- arks:port-conflict:pr-{pr_number}:to-{target_branch} -->"
+    port_branch = build_port_branch(pr_number, target_branch)
+    ordered_commits = [c.strip() for c in (all_commits or []) if c.strip()] or [failing_sha]
+    if failing_sha not in ordered_commits:
+        ordered_commits.append(failing_sha)
+    failing_idx = ordered_commits.index(failing_sha) + 1
+    commits_md = ", ".join(f"`{c}`" for c in ordered_commits)
+    cherry_pick_args = " ".join(ordered_commits)
+    files_md = (
+        "\n".join(f"- `{f}`" for f in conflicted_files)
+        if conflicted_files
+        else "- *(see stderr below)*"
+    )
+    return (
+        f"{marker}\n"
+        f"Automated cherry-pick of PR #{pr_number} ({pr_url}) from `{base_branch}` into "
+        f"`{target_branch}` encountered merge conflicts.\n\n"
+        f"### Conflict Details\n"
+        f"- **Source PR:** #{pr_number} ({pr_url})\n"
+        f"- **Source Branch:** `{base_branch}`\n"
+        f"- **Target Branch:** `{target_branch}`\n"
+        f"- **Source Commits ({len(ordered_commits)}):** {commits_md}\n"
+        f"- **Failing Commit:** `{failing_sha}` (commit {failing_idx} of {len(ordered_commits)})\n\n"
+        f"### Conflicted Files\n{files_md}\n\n"
+        f"### Manual Resolution (`S-sec` / target-line session)\n"
+        f"```bash\n"
+        f"git fetch origin {target_branch} {base_branch}\n"
+        f"git checkout -b {port_branch} origin/{target_branch}\n"
+        f"git cherry-pick -x {cherry_pick_args}\n"
+        f"# Resolve conflicts across ALL {len(ordered_commits)} commit(s), commit with owner noreply identity, run gate, and open PR --base {target_branch}\n"
+        f"```\n\n"
+        f"Include `Ports #{pr_number}` and `Port-Waiver: Manual port of #{pr_number}` in the PR body.\n\n"
+        f"<details><summary>git cherry-pick output</summary>\n\n```\n{stderr_snippet[:1500]}\n```\n</details>\n"
+    )
+
+
 def create_or_update_conflict_issue(
     *,
     repo_flags: list[str],
@@ -424,6 +471,7 @@ def create_or_update_conflict_issue(
     base_branch: str,
     target_branch: str,
     failing_sha: str,
+    all_commits: list[str] | None = None,
     conflicted_files: list[str],
     stderr_snippet: str,
 ) -> str:
@@ -444,31 +492,15 @@ def create_or_update_conflict_issue(
             "number,body,url",
         ]
     )
-    port_branch = build_port_branch(pr_number, target_branch)
-    files_md = (
-        "\n".join(f"- `{f}`" for f in conflicted_files)
-        if conflicted_files
-        else "- *(see stderr below)*"
-    )
-    body = (
-        f"{marker}\n"
-        f"Automated cherry-pick of PR #{pr_number} ({pr_url}) from `{base_branch}` into "
-        f"`{target_branch}` encountered merge conflicts.\n\n"
-        f"### Conflict Details\n"
-        f"- **Source PR:** #{pr_number} ({pr_url})\n"
-        f"- **Source Branch:** `{base_branch}`\n"
-        f"- **Target Branch:** `{target_branch}`\n"
-        f"- **Failing Commit:** `{failing_sha}`\n\n"
-        f"### Conflicted Files\n{files_md}\n\n"
-        f"### Manual Resolution (`S-sec` / target-line session)\n"
-        f"```bash\n"
-        f"git fetch origin {target_branch} {base_branch}\n"
-        f"git checkout -b {port_branch} origin/{target_branch}\n"
-        f"git cherry-pick -x {failing_sha}\n"
-        f"# Resolve conflicts, commit with owner noreply identity, run gate, and open PR --base {target_branch}\n"
-        f"```\n\n"
-        f"Include `Ports #{pr_number}` and `Port-Waiver: Manual port of #{pr_number}` in the PR body.\n\n"
-        f"<details><summary>git cherry-pick output</summary>\n\n```\n{stderr_snippet[:1500]}\n```\n</details>\n"
+    body = format_conflict_issue_body(
+        pr_number=pr_number,
+        pr_url=pr_url,
+        base_branch=base_branch,
+        target_branch=target_branch,
+        failing_sha=failing_sha,
+        all_commits=all_commits,
+        conflicted_files=conflicted_files,
+        stderr_snippet=stderr_snippet,
     )
 
     for issue in existing:
@@ -646,6 +678,7 @@ def cmd_auto_port(args: argparse.Namespace) -> int:
                     base_branch=base_branch,
                     target_branch=target_branch,
                     failing_sha=conflict_sha,
+                    all_commits=commits,
                     conflicted_files=conflict_files,
                     stderr_snippet=conflict_err,
                 )
@@ -1018,6 +1051,320 @@ def cmd_close_resolved_conflicts(args: argparse.Namespace) -> int:
     return 0
 
 
+PORT_BRANCH_TRUSTED_RE = re.compile(r"^agy/fix/port-(\d+)-to-[a-z0-9-]+$")
+PORT_CONFLICT_MARKER_RE = re.compile(
+    r"<!--\s*arks:port-conflict:pr-(\d+):to-([^\s]+)\s*-->"
+)
+
+
+def extract_label_names(labels: list[Any] | None) -> set[str]:
+    out: set[str] = set()
+    for lbl in labels or []:
+        if isinstance(lbl, dict):
+            name = str(lbl.get("name") or "")
+        else:
+            name = str(lbl or "")
+        if name:
+            out.add(name)
+    return out
+
+
+def is_pr_conflicting(pr: dict[str, Any]) -> bool:
+    mergeable = str(pr.get("mergeable") or "").upper()
+    merge_state = str(pr.get("mergeStateStatus") or "").upper()
+    return mergeable == "CONFLICTING" or merge_state == "DIRTY"
+
+
+def is_trusted_auto_port_pr(pr: dict[str, Any]) -> bool:
+    """True only for same-repo auto-port PRs on agy/fix/port-<N>-to-<line>."""
+    if pr.get("isCrossRepository") is True:
+        return False
+    head = str(pr.get("headRefName") or "")
+    if not PORT_BRANCH_TRUSTED_RE.match(head):
+        return False
+    return "auto-port" in extract_label_names(pr.get("labels"))
+
+
+def extract_source_pr_number(pr: dict[str, Any]) -> int | None:
+    head = str(pr.get("headRefName") or "")
+    m = PORT_BRANCH_TRUSTED_RE.match(head)
+    if m:
+        return int(m.group(1))
+    text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
+    m2 = PORTS_SRC_RE.search(text)
+    return int(m2.group(1)) if m2 else None
+
+
+def is_stale_frozen_auto_port(
+    manifest: dict[str, Any],
+    *,
+    base_branch: str,
+    source_pr_title: str,
+    source_pr_labels: list[str],
+    source_pr_files: list[str] | None = None,
+    source_commit_subjects: list[str] | None = None,
+) -> bool:
+    """Return True when an auto-port PR violates feature_freeze on base_branch."""
+    line = next(
+        (ln for ln in active_lines(manifest) if ln.get("branch") == base_branch),
+        None,
+    )
+    if not line or not line.get("feature_freeze", False):
+        return False
+    explicit_label = str(line.get("port_label") or "")
+    label_set = set(source_pr_labels)
+    if explicit_label and explicit_label in label_set:
+        return False
+    return not is_maintenance_pr(
+        manifest,
+        title=source_pr_title,
+        commit_subjects=source_commit_subjects,
+        files=source_pr_files,
+    )
+
+
+def parse_port_conflict_target(body: str) -> str | None:
+    m = PORT_CONFLICT_MARKER_RE.search(body or "")
+    return m.group(2).strip() if m else None
+
+
+def cmd_reconcile_open_ports(args: argparse.Namespace) -> int:
+    """Deterministically reconcile stale frozen auto-ports and cleanly rebasable DIRTY port PRs."""
+    manifest = load_manifest(args.manifest)
+    active_branches = {line["branch"] for line in active_lines(manifest)}
+    repo_flags = ["-R", args.repo] if args.repo else []
+    target_filter = args.base.strip() if args.base else ""
+
+    open_prs = gh_json(
+        [
+            "pr",
+            "list",
+            *repo_flags,
+            "--state",
+            "open",
+            "--limit",
+            "100",
+            "--json",
+            "number,title,body,baseRefName,headRefName,headRefOid,isCrossRepository,"
+            "mergeable,mergeStateStatus,labels,autoMergeRequest,url",
+        ]
+    )
+
+    git_env = os.environ.copy()
+    git_env["GIT_AUTHOR_NAME"] = OWNER_NAME
+    git_env["GIT_AUTHOR_EMAIL"] = OWNER_EMAIL
+    git_env["GIT_COMMITTER_NAME"] = OWNER_NAME
+    git_env["GIT_COMMITTER_EMAIL"] = OWNER_EMAIL
+
+    closed_stale: list[int] = []
+    rebased_clean: list[int] = []
+    needs_agent_rebase: list[dict[str, Any]] = []
+    actions: list[dict[str, Any]] = []
+
+    orig_head = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], check=False).stdout.strip()
+    if not orig_head or orig_head == "HEAD":
+        orig_head = run_cmd(["git", "rev-parse", "HEAD"], check=False).stdout.strip()
+
+    try:
+        for pr in open_prs:
+            base_branch = str(pr.get("baseRefName") or "")
+            if base_branch not in active_branches:
+                continue
+            if target_filter and base_branch != target_filter:
+                continue
+            if not is_trusted_auto_port_pr(pr):
+                continue
+
+            pr_num = int(pr["number"])
+            head_branch = str(pr["headRefName"])
+            head_oid = str(pr.get("headRefOid") or "")
+            src_pr_num = extract_source_pr_number(pr)
+
+            # 1. Auto-close stale non-maintenance auto-port PRs targeting feature_freeze lines.
+            line_cfg = next(
+                (ln for ln in active_lines(manifest) if ln.get("branch") == base_branch),
+                None,
+            )
+            if line_cfg and line_cfg.get("feature_freeze", False) and src_pr_num is not None:
+                src_pr = gh_json(
+                    [
+                        "pr",
+                        "view",
+                        str(src_pr_num),
+                        *repo_flags,
+                        "--json",
+                        "title,labels,files",
+                    ]
+                )
+                src_labels = sorted(extract_label_names(src_pr.get("labels")))
+                src_files = [f.get("path", "") for f in src_pr.get("files", [])]
+                if is_stale_frozen_auto_port(
+                    manifest,
+                    base_branch=base_branch,
+                    source_pr_title=str(src_pr.get("title") or ""),
+                    source_pr_labels=src_labels,
+                    source_pr_files=src_files,
+                ):
+                    msg = (
+                        f"Closing stale non-maintenance `auto-port` PR #{pr_num} targeting "
+                        f"feature-frozen `{base_branch}` (source PR #{src_pr_num} is not a "
+                        f"maintenance fix and carries no explicit `{line_cfg.get('port_label')}` override)."
+                    )
+                    if args.dry_run:
+                        print(f"[DRY-RUN] {msg}")
+                    else:
+                        run_cmd(
+                            [
+                                "gh",
+                                "pr",
+                                "close",
+                                str(pr_num),
+                                *repo_flags,
+                                "--delete-branch",
+                                "--comment",
+                                msg,
+                            ]
+                        )
+                        print(msg)
+                    closed_stale.append(pr_num)
+                    actions.append({"pr": pr_num, "base": base_branch, "action": "closed_stale_frozen"})
+                    continue
+
+            # 2. Deterministically auto-rebase conflicting/dirty trusted auto-port PRs.
+            if not is_pr_conflicting(pr):
+                continue
+
+            if args.dry_run:
+                print(
+                    f"[DRY-RUN] Would attempt deterministic rebase of PR #{pr_num} "
+                    f"({head_branch} -> origin/{base_branch})"
+                )
+                actions.append({"pr": pr_num, "base": base_branch, "action": "dry_run_rebase"})
+                continue
+
+            run_cmd(
+                [
+                    "git",
+                    "fetch",
+                    "origin",
+                    f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}",
+                    f"+refs/heads/{head_branch}:refs/remotes/origin/{head_branch}",
+                ]
+            )
+            tmp_local = f"_reconcile-pr-{pr_num}"
+            run_cmd(["git", "checkout", "-B", tmp_local, f"origin/{head_branch}"])
+            rb = run_cmd(
+                ["git", "rebase", f"origin/{base_branch}"],
+                env=git_env,
+                check=False,
+            )
+            if rb.returncode != 0:
+                run_cmd(["git", "rebase", "--abort"], check=False)
+                print(
+                    f"PR #{pr_num} ({head_branch}) rebase onto {base_branch} conflicted; "
+                    f"escalating to Layer 2 dirty-pr self-healing."
+                )
+                needs_agent_rebase.append(
+                    {
+                        "pr_number": pr_num,
+                        "base_branch": base_branch,
+                        "head_branch": head_branch,
+                        "url": pr.get("url", ""),
+                    }
+                )
+                actions.append({"pr": pr_num, "base": base_branch, "action": "needs_agent_rebase"})
+                continue
+
+            had_auto_merge = bool(pr.get("autoMergeRequest"))
+            if had_auto_merge:
+                run_cmd(
+                    ["gh", "pr", "merge", str(pr_num), *repo_flags, "--disable-auto"],
+                    check=False,
+                )
+            lease_arg = (
+                f"--force-with-lease=refs/heads/{head_branch}:{head_oid}"
+                if head_oid
+                else "--force-with-lease"
+            )
+            push_proc = run_cmd(
+                ["git", "push", lease_arg, "origin", f"HEAD:refs/heads/{head_branch}"],
+                check=False,
+            )
+            if push_proc.returncode != 0:
+                print(
+                    f"Warning: force-with-lease push skipped for PR #{pr_num}: "
+                    f"{(push_proc.stderr or push_proc.stdout).strip()}",
+                    file=sys.stderr,
+                )
+                actions.append({"pr": pr_num, "base": base_branch, "action": "push_race_skipped"})
+                continue
+            if had_auto_merge or os.environ.get("ARKS_PORT_BOT_CUSTOM_TOKEN", "false") == "true":
+                run_cmd(
+                    ["gh", "pr", "merge", str(pr_num), *repo_flags, "--auto", "--merge"],
+                    check=False,
+                )
+            print(f"Deterministically rebased PR #{pr_num} ({head_branch}) onto origin/{base_branch}.")
+            rebased_clean.append(pr_num)
+            actions.append({"pr": pr_num, "base": base_branch, "action": "rebased_clean"})
+    finally:
+        if orig_head:
+            run_cmd(["git", "checkout", orig_head], check=False)
+
+    # 3. Check whether queued port-conflict issues (without needs-owner) or un-rebasable
+    #    DIRTY PRs are waiting on the target line(s) so post-merge hooks can wake patrol.
+    open_conflicts = gh_json(
+        [
+            "issue",
+            "list",
+            *repo_flags,
+            "--state",
+            "open",
+            "--label",
+            "port-conflict",
+            "--limit",
+            "50",
+            "--json",
+            "number,body,labels",
+        ]
+    )
+    waiting_conflicts: list[int] = []
+    for issue in open_conflicts:
+        lbls = extract_label_names(issue.get("labels"))
+        if "needs-owner" in lbls:
+            continue
+        tgt = parse_port_conflict_target(str(issue.get("body") or ""))
+        if target_filter and tgt and tgt != target_filter:
+            continue
+        waiting_conflicts.append(int(issue["number"]))
+
+    should_dispatch = bool(needs_agent_rebase or waiting_conflicts)
+    report = {
+        "base_filter": target_filter or None,
+        "closed_stale": closed_stale,
+        "rebased_clean": rebased_clean,
+        "needs_agent_rebase": needs_agent_rebase,
+        "waiting_conflicts": sorted(waiting_conflicts),
+        "should_dispatch_patrol": should_dispatch,
+        "actions": actions,
+    }
+    print(json.dumps(report, indent=2))
+
+    if args.out_json:
+        p = pathlib.Path(args.out_json)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    gh_out = args.github_output or os.environ.get("GITHUB_OUTPUT")
+    if gh_out:
+        with open(gh_out, "a", encoding="utf-8") as fh:
+            fh.write(f"should_dispatch_patrol={'true' if should_dispatch else 'false'}\n")
+            fh.write(f"closed_stale_count={len(closed_stale)}\n")
+            fh.write(f"rebased_clean_count={len(rebased_clean)}\n")
+            fh.write(f"needs_agent_rebase_count={len(needs_agent_rebase)}\n")
+
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="arks multi-line maintenance control plane")
     parser.add_argument(
@@ -1068,6 +1415,17 @@ def main() -> int:
     p_close.add_argument("--pr-number", type=int, required=True)
     p_close.add_argument("--dry-run", action="store_true")
     p_close.set_defaults(func=cmd_close_resolved_conflicts)
+
+    p_rec = sub.add_parser(
+        "reconcile-open-ports",
+        help="Close stale frozen auto-ports and deterministically rebase conflicting port PRs",
+    )
+    p_rec.add_argument("--repo", default=None)
+    p_rec.add_argument("--base", default=None, help="Optional base branch filter")
+    p_rec.add_argument("--dry-run", action="store_true")
+    p_rec.add_argument("--out-json", default=None)
+    p_rec.add_argument("--github-output", default=None)
+    p_rec.set_defaults(func=cmd_reconcile_open_ports)
 
     args = parser.parse_args()
     return args.func(args)

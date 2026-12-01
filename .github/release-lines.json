@@ -5,6 +5,8 @@
   "governance": {
     "max_open_agent_prs_per_base": 3,
     "max_open_agent_prs_total": 6,
+    "priority_arbitration": true,
+    "auto_reconcile_dirty_ports": true,
     "port_required_commit_types": [
       "fix",
       "security",

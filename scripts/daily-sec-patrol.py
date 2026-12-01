@@ -57,15 +57,139 @@ INTERNAL_TRACKER_LABELS = {"security-tracking", "port-conflict", "ci-regression"
 SECURITY_TRACKER_MARKER = "<!-- arks:central-security-radar-tracker -->"
 
 CATEGORY_PRIORITY = {
-    "security-tracking": 1,
-    "port-conflict": 2,
-    "ci-regression": 3,
+    "security-tracking": 0,
+    "ci-regression": 1,
+    "dirty-pr": 2,
+    "port-conflict": 3,
     "agy-approved": 4,
 }
+
+PORT_CONFLICT_MARKER_RE = re.compile(
+    r"<!--\s*arks:port-conflict:pr-(\d+):to-([^\s]+)\s*-->"
+)
+PORT_SOURCE_COMMITS_RE = re.compile(
+    r"^\s*-\s*\*\*Source Commits\s*\(\d+\):\*\*\s*(.+?)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+PORT_FAILING_COMMIT_RE = re.compile(
+    r"^\s*-\s*\*\*Failing Commit:\*\*\s*`([0-9a-f]{7,40})`",
+    re.IGNORECASE | re.MULTILINE,
+)
+PR_LANE_RE = re.compile(
+    r"^\s*-\s*\*\*Lane:\*\*\s*(L-[a-z0-9-]+)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+PORT_BRANCH_RE = re.compile(r"^agy/fix/port-(\d+)-to-[a-z0-9-]+$")
+PORTS_SRC_RE = re.compile(r"\bports\s+#(\d+)\b", re.IGNORECASE)
 
 
 def ci_regression_marker(branch: str) -> str:
     return f"<!-- arks:ci-regression:{branch} -->"
+
+
+def extract_label_names(labels: list[Any] | None) -> set[str]:
+    out: set[str] = set()
+    for lbl in labels or []:
+        name = str(lbl.get("name") or "") if isinstance(lbl, dict) else str(lbl or "")
+        if name:
+            out.add(name)
+    return out
+
+
+def parse_pr_lane(body: str) -> str | None:
+    m = PR_LANE_RE.search(body or "")
+    return m.group(1).strip() if m else None
+
+
+def is_pr_conflicting(pr: dict[str, Any]) -> bool:
+    mergeable = str(pr.get("mergeable") or "").upper()
+    merge_state = str(pr.get("mergeStateStatus") or "").upper()
+    return mergeable == "CONFLICTING" or merge_state == "DIRTY"
+
+
+def parse_port_conflict_metadata(body: str) -> dict[str, Any]:
+    text = body or ""
+    source_pr: int | None = None
+    target_branch: str | None = None
+    m_marker = PORT_CONFLICT_MARKER_RE.search(text)
+    if m_marker:
+        source_pr = int(m_marker.group(1))
+        target_branch = m_marker.group(2).strip()
+    commits: list[str] = []
+    m_commits = PORT_SOURCE_COMMITS_RE.search(text)
+    if m_commits:
+        commits = re.findall(r"`([0-9a-f]{7,40})`", m_commits.group(1))
+    if not commits:
+        m_fail = PORT_FAILING_COMMIT_RE.search(text)
+        if m_fail:
+            commits = [m_fail.group(1)]
+    return {
+        "source_pr": source_pr,
+        "target_branch": target_branch,
+        "all_commits": commits,
+    }
+
+
+def build_dirty_pr_items(open_prs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Synthesize P2 dirty-pr self-healing items for conflicting same-repo S-sec/auto-port PRs."""
+    items: list[dict[str, Any]] = []
+    for pr in open_prs:
+        if pr.get("isCrossRepository") is True:
+            continue
+        if not is_pr_conflicting(pr):
+            continue
+        head = str(pr.get("headRefName") or "")
+        if not AGENT_BRANCH_RE.match(head):
+            continue
+        labels = extract_label_names(pr.get("labels"))
+        lane = parse_pr_lane(str(pr.get("body") or ""))
+        if "auto-port" not in labels and lane != "L-security" and not PORT_BRANCH_RE.match(head):
+            continue
+        pr_num = int(pr["number"])
+        base = str(pr.get("baseRefName") or "main")
+        text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
+        linked_issues = sorted({int(m) for m in ISSUE_FIX_RE.findall(text)})
+        src_pr_match = PORT_BRANCH_RE.match(head) or PORTS_SRC_RE.search(text)
+        source_pr = int(src_pr_match.group(1)) if src_pr_match else None
+        items.append(
+            {
+                "kind": "dirty-pr",
+                "number": pr_num,
+                "priority": CATEGORY_PRIORITY["dirty-pr"],
+                "category": "dirty-pr",
+                "title": str(pr.get("title") or f"Conflicting PR #{pr_num}"),
+                "url": str(pr.get("url") or ""),
+                "labels": sorted(labels),
+                "target_branch": base,
+                "head_branch": head,
+                "head_sha": str(pr.get("headRefOid") or ""),
+                "linked_issues": linked_issues,
+                "source_pr": source_pr,
+                "trust_source": "open_s_sec_pr",
+                "body_excerpt": str(pr.get("body") or "")[:1200],
+            }
+        )
+    items.sort(key=lambda item: (item["priority"], item["number"]))
+    return items
+
+
+def compute_healthy_occupied_lanes(
+    open_prs: list[dict[str, Any]],
+) -> dict[tuple[str, str], list[int]]:
+    """Map (base_branch, lane) -> [pr_numbers] for non-conflicting open PRs."""
+    occupied: dict[tuple[str, str], list[int]] = {}
+    for pr in open_prs:
+        if is_pr_conflicting(pr):
+            continue
+        base = str(pr.get("baseRefName") or "main")
+        lane = parse_pr_lane(str(pr.get("body") or ""))
+        if not lane:
+            labels = extract_label_names(pr.get("labels"))
+            if "auto-port" in labels or PORT_BRANCH_RE.match(str(pr.get("headRefName") or "")):
+                lane = "L-security"
+        if lane:
+            occupied.setdefault((base, lane), []).append(int(pr["number"]))
+    return occupied
 
 
 def run_cmd(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -185,11 +309,18 @@ def filter_actionable_issues(
     candidates: list[dict[str, Any]],
     in_flight_issues: set[int],
     permission_lookup: Callable[[str], str],
+    occupied_lanes: dict[tuple[str, str], list[int]] | None = None,
+    open_agent_prs_by_base: dict[str, int] | None = None,
+    max_agent_prs_per_base: int | None = None,
+    dirty_pr_items: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Apply trust-gating, deduplication, and priority ranking to candidate issues."""
+    """Apply trust-gating, deduplication, lane arbitration, and priority ranking."""
     seen: set[int] = set()
-    actionable: list[dict[str, Any]] = []
+    actionable: list[dict[str, Any]] = list(dirty_pr_items or [])
     skipped: list[dict[str, Any]] = []
+    dirty_bases = {str(item.get("target_branch") or "") for item in actionable}
+    occupied = occupied_lanes or {}
+    by_base = open_agent_prs_by_base or {}
 
     for issue in candidates:
         number = int(issue["number"])
@@ -200,6 +331,12 @@ def filter_actionable_issues(
         labels = {str(lbl) for lbl in issue.get("labels", [])}
         author = str(issue.get("author_login") or "")
         approved_by = str(issue.get("agy_approved_by") or "")
+
+        if "needs-owner" in labels:
+            skipped.append(
+                {"number": number, "title": issue.get("title", ""), "reason": "needs_owner"}
+            )
+            continue
 
         matched_internal = [lbl for lbl in INTERNAL_TRACKER_LABELS if lbl in labels]
         has_agy_approved = "agy-approved" in labels
@@ -247,18 +384,65 @@ def filter_actionable_issues(
         primary_category = min(eligible_categories, key=lambda c: CATEGORY_PRIORITY[c])
         priority = CATEGORY_PRIORITY[primary_category]
 
-        actionable.append(
-            {
-                "number": number,
-                "priority": priority,
-                "category": primary_category,
-                "title": str(issue.get("title") or ""),
-                "url": str(issue.get("url") or ""),
-                "labels": sorted(labels),
-                "trust_source": trust_source,
-                "body_excerpt": str(issue.get("body") or "")[:2000],
-            }
-        )
+        target_branch: str | None = None
+        source_pr: int | None = None
+        all_commits: list[str] = []
+        if primary_category == "port-conflict":
+            meta = parse_port_conflict_metadata(str(issue.get("body") or ""))
+            target_branch = meta["target_branch"]
+            source_pr = meta["source_pr"]
+            all_commits = meta["all_commits"]
+            if target_branch:
+                if target_branch in dirty_bases:
+                    skipped.append(
+                        {
+                            "number": number,
+                            "title": issue.get("title", ""),
+                            "reason": f"preempted_by_dirty_pr:{target_branch}",
+                        }
+                    )
+                    continue
+                holders = occupied.get((target_branch, "L-security"))
+                if holders:
+                    skipped.append(
+                        {
+                            "number": number,
+                            "title": issue.get("title", ""),
+                            "reason": f"lane_occupied:{target_branch}:L-security(#{holders[0]})",
+                        }
+                    )
+                    continue
+                if (
+                    max_agent_prs_per_base is not None
+                    and by_base.get(target_branch, 0) >= max_agent_prs_per_base
+                ):
+                    skipped.append(
+                        {
+                            "number": number,
+                            "title": issue.get("title", ""),
+                            "reason": f"base_pr_cap_reached:{target_branch}",
+                        }
+                    )
+                    continue
+
+        item: dict[str, Any] = {
+            "kind": "issue",
+            "number": number,
+            "priority": priority,
+            "category": primary_category,
+            "title": str(issue.get("title") or ""),
+            "url": str(issue.get("url") or ""),
+            "labels": sorted(labels),
+            "trust_source": trust_source,
+            "body_excerpt": str(issue.get("body") or "")[:2000],
+        }
+        if target_branch:
+            item["target_branch"] = target_branch
+        if source_pr is not None:
+            item["source_pr"] = source_pr
+        if all_commits:
+            item["all_commits"] = all_commits
+        actionable.append(item)
 
     actionable.sort(key=lambda item: (item["priority"], item["number"]))
     return actionable, skipped
@@ -272,6 +456,9 @@ def decide_agent_invocation(
 ) -> tuple[bool, str]:
     if not actionable:
         return False, "no_actionable_items"
+    # P2 dirty-pr heals an existing open PR in place without increasing open PR count.
+    if actionable[0].get("category") == "dirty-pr":
+        return True, f"dirty-pr self-healing ({len(actionable)} actionable item(s))"
     if open_agent_prs_total >= max_agent_prs_total:
         return (
             False,
@@ -667,7 +854,9 @@ def main() -> int:
     manifest = load_manifest(args.manifest)
     lines = active_lines(manifest)
     branches = [line["branch"] for line in lines]
-    max_total = int(manifest.get("governance", {}).get("max_open_agent_prs_total", 6))
+    gov_cfg = manifest.get("governance", {})
+    max_total = int(gov_cfg.get("max_open_agent_prs_total", 6))
+    max_per_base = int(gov_cfg.get("max_open_agent_prs_per_base", 3))
 
     repo = resolve_repo_slug(args.repo)
     repo_flags = ["-R", repo]
@@ -695,11 +884,14 @@ def main() -> int:
             "--limit",
             "100",
             "--json",
-            "number,title,body,baseRefName,headRefName",
+            "number,title,body,baseRefName,headRefName,headRefOid,isCrossRepository,"
+            "mergeable,mergeStateStatus,labels,url",
         ]
     )
     in_flight = find_in_flight_issue_numbers(open_prs)
     open_agent_total, open_agent_by_base = count_open_agent_prs(open_prs)
+    dirty_pr_items = build_dirty_pr_items(open_prs)
+    occupied_lanes = compute_healthy_occupied_lanes(open_prs)
 
     candidates = fetch_candidate_issues(
         repo=repo,
@@ -711,12 +903,19 @@ def main() -> int:
         candidates=candidates,
         in_flight_issues=in_flight,
         permission_lookup=perm_lookup,
+        occupied_lanes=occupied_lanes,
+        open_agent_prs_by_base=open_agent_by_base,
+        max_agent_prs_per_base=max_per_base,
+        dirty_pr_items=dirty_pr_items if args.issue_number is None else [],
     )
 
     needs_agent, decision_reason = decide_agent_invocation(
         actionable=actionable,
         open_agent_prs_total=open_agent_total,
         max_agent_prs_total=max_total,
+    )
+    top_target_branch = (
+        str(actionable[0].get("target_branch") or "global") if actionable else "global"
     )
 
     cve_total = sum(len(h["ids"]) for hits in osv_findings.values() for h in hits)
@@ -732,10 +931,14 @@ def main() -> int:
         "ci_health": ci_health,
         "open_agent_prs_total": open_agent_total,
         "open_agent_prs_by_base": open_agent_by_base,
+        "max_agent_prs_per_base": max_per_base,
         "max_agent_prs_total": max_total,
+        "occupied_lanes": {f"{b}:{l}": nums for (b, l), nums in sorted(occupied_lanes.items())},
+        "dirty_prs": [item["number"] for item in dirty_pr_items],
         "in_flight_issues": sorted(in_flight),
         "actionable_issues": actionable,
         "skipped_issues": skipped,
+        "target_branch": top_target_branch,
         "needs_agent": needs_agent,
         "agent_decision_reason": decision_reason,
     }
@@ -762,6 +965,7 @@ def main() -> int:
         with open(gh_out, "a", encoding="utf-8") as fh:
             fh.write(f"needs_agent={'true' if needs_agent else 'false'}\n")
             fh.write(f"actionable_count={len(actionable)}\n")
+            fh.write(f"target_branch={top_target_branch}\n")
             fh.write(f"cve_total={cve_total}\n")
             fh.write(f"persistent_ci_failures={persistent_ci}\n")
 

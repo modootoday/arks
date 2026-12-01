@@ -714,5 +714,264 @@ class TestInvokeAntigravityAgent(unittest.TestCase):
         self.assertIn("Do NOT modify files", prompt)
 
 
+class TestSelfHealingAndLaneArbitration(unittest.TestCase):
+    def setUp(self) -> None:
+        self.manifest = port_control.load_manifest(REPO_ROOT / ".github" / "release-lines.json")
+
+    def test_conflict_issue_body_includes_all_ordered_commits(self) -> None:
+        commits = [
+            "2fdd2069704b8f9b4a0e56af5c16cf9f86cccd4d",
+            "f04b8221aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "256893f1bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ]
+        body = port_control.format_conflict_issue_body(
+            pr_number=442,
+            pr_url="https://github.com/modootoday/arks/pull/442",
+            base_branch="v1.0",
+            target_branch="v2.0",
+            failing_sha=commits[0],
+            all_commits=commits,
+            conflicted_files=["crates/arks/src/cmd/lease.rs"],
+            stderr_snippet="CONFLICT (content)",
+        )
+        self.assertIn("Source Commits (3):", body)
+        self.assertIn("(commit 1 of 3)", body)
+        self.assertIn(f"git cherry-pick -x {' '.join(commits)}", body)
+        meta = daily_patrol.parse_port_conflict_metadata(body)
+        self.assertEqual(meta["source_pr"], 442)
+        self.assertEqual(meta["target_branch"], "v2.0")
+        self.assertEqual(meta["all_commits"], commits)
+
+    def test_stale_frozen_auto_port_detection_and_trust_guard(self) -> None:
+        # Non-maintenance feat PR targeting feature-frozen v1.0 without explicit port/v1.0 -> stale
+        self.assertTrue(
+            port_control.is_stale_frozen_auto_port(
+                self.manifest,
+                base_branch="v1.0",
+                source_pr_title="feat(hub): add GitHub App auth",
+                source_pr_labels=["port/all-active"],
+                source_pr_files=["crates/arks-hub/src/auth.rs"],
+            )
+        )
+        # Explicit port/v1.0 override is respected
+        self.assertFalse(
+            port_control.is_stale_frozen_auto_port(
+                self.manifest,
+                base_branch="v1.0",
+                source_pr_title="feat(hub): explicit backport",
+                source_pr_labels=["port/v1.0"],
+            )
+        )
+        # Maintenance fix PR on v1.0 is NOT stale
+        self.assertFalse(
+            port_control.is_stale_frozen_auto_port(
+                self.manifest,
+                base_branch="v1.0",
+                source_pr_title="fix(lease): share durable store",
+                source_pr_labels=["port/all-active"],
+            )
+        )
+        # Fork PRs are never trusted for auto-reconcile
+        self.assertFalse(
+            port_control.is_trusted_auto_port_pr(
+                {
+                    "isCrossRepository": True,
+                    "headRefName": "agy/fix/port-442-to-v2-0",
+                    "labels": [{"name": "auto-port"}],
+                }
+            )
+        )
+        self.assertTrue(
+            port_control.is_trusted_auto_port_pr(
+                {
+                    "isCrossRepository": False,
+                    "headRefName": "agy/fix/port-442-to-v2-0",
+                    "labels": [{"name": "auto-port"}],
+                }
+            )
+        )
+
+    def test_dirty_pr_preempts_new_port_conflicts_and_bypasses_total_cap(self) -> None:
+        open_prs = [
+            {
+                "number": 445,
+                "title": "fix(cli): [v2.0] port #442",
+                "body": "Fixes #444\nPorts #442\n- **Lane:** L-security\n",
+                "baseRefName": "v2.0",
+                "headRefName": "agy/fix/port-442-to-v2-0",
+                "headRefOid": "deadbeef",
+                "isCrossRepository": False,
+                "mergeable": "CONFLICTING",
+                "mergeStateStatus": "DIRTY",
+                "labels": [{"name": "auto-port"}, {"name": "port/none"}],
+                "url": "https://github.com/modootoday/arks/pull/445",
+            }
+        ]
+        dirty_items = daily_patrol.build_dirty_pr_items(open_prs)
+        self.assertEqual(len(dirty_items), 1)
+        self.assertEqual(dirty_items[0]["category"], "dirty-pr")
+        self.assertEqual(dirty_items[0]["priority"], 2)
+        self.assertEqual(dirty_items[0]["target_branch"], "v2.0")
+        self.assertEqual(dirty_items[0]["linked_issues"], [444])
+
+        candidates = [
+            {
+                "number": 449,
+                "title": "[Port Conflict] PR #446 (v1.0 -> v2.0)",
+                "url": "https://github.com/modootoday/arks/issues/449",
+                "body": "<!-- arks:port-conflict:pr-446:to-v2.0 -->",
+                "author_login": "github-actions[bot]",
+                "labels": ["port-conflict", "needs-human"],
+                "agy_approved_by": "",
+            },
+            {
+                "number": 419,
+                "title": "[Port Conflict] PR #415 (v1.0 -> main)",
+                "url": "https://github.com/modootoday/arks/issues/419",
+                "body": "<!-- arks:port-conflict:pr-415:to-main -->",
+                "author_login": "github-actions[bot]",
+                "labels": ["port-conflict", "needs-human"],
+                "agy_approved_by": "",
+            },
+        ]
+        actionable, skipped = daily_patrol.filter_actionable_issues(
+            candidates=candidates,
+            in_flight_issues={444},
+            permission_lookup=lambda _: "none",
+            dirty_pr_items=dirty_items,
+        )
+        # P2 dirty-pr #445 comes first; #449 on v2.0 is preempted; #419 on main stays eligible
+        self.assertEqual([(i["category"], i["number"]) for i in actionable], [("dirty-pr", 445), ("port-conflict", 419)])
+        self.assertEqual(skipped[0]["number"], 449)
+        self.assertEqual(skipped[0]["reason"], "preempted_by_dirty_pr:v2.0")
+
+        # Even at total agent PR cap=6, healing an existing dirty-pr is allowed (does not add a PR)
+        needs, reason = daily_patrol.decide_agent_invocation(
+            actionable=actionable, open_agent_prs_total=6, max_agent_prs_total=6
+        )
+        self.assertTrue(needs)
+        self.assertIn("dirty-pr", reason)
+
+    def test_per_base_lane_arbitration_defers_same_base_allows_other_base(self) -> None:
+        open_prs = [
+            {
+                "number": 459,
+                "title": "fix(port): [v2.0] port #433",
+                "body": "Fixes #435\n- **Lane:** L-security\n",
+                "baseRefName": "v2.0",
+                "headRefName": "agy/fix/port-433-to-v2-0",
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "BLOCKED",
+                "labels": [{"name": "auto-port"}],
+            }
+        ]
+        occupied = daily_patrol.compute_healthy_occupied_lanes(open_prs)
+        self.assertEqual(occupied[("v2.0", "L-security")], [459])
+
+        candidates = [
+            {
+                "number": 444,
+                "title": "[Port Conflict] PR #442 (v1.0 -> v2.0)",
+                "url": "https://github.com/modootoday/arks/issues/444",
+                "body": "<!-- arks:port-conflict:pr-442:to-v2.0 -->",
+                "author_login": "github-actions[bot]",
+                "labels": ["port-conflict"],
+                "agy_approved_by": "",
+            },
+            {
+                "number": 419,
+                "title": "[Port Conflict] PR #415 (v1.0 -> main)",
+                "url": "https://github.com/modootoday/arks/issues/419",
+                "body": "<!-- arks:port-conflict:pr-415:to-main -->",
+                "author_login": "github-actions[bot]",
+                "labels": ["port-conflict"],
+                "agy_approved_by": "",
+            },
+            {
+                "number": 457,
+                "title": "[Port Conflict] PR #454 (v2.0 -> main)",
+                "url": "https://github.com/modootoday/arks/issues/457",
+                "body": "<!-- arks:port-conflict:pr-454:to-main -->",
+                "author_login": "github-actions[bot]",
+                "labels": ["port-conflict", "needs-owner"],
+                "agy_approved_by": "",
+            },
+        ]
+        actionable, skipped = daily_patrol.filter_actionable_issues(
+            candidates=candidates,
+            in_flight_issues={435},
+            permission_lookup=lambda _: "none",
+            occupied_lanes=occupied,
+            open_agent_prs_by_base={"v2.0": 1},
+            max_agent_prs_per_base=3,
+        )
+        self.assertEqual([i["number"] for i in actionable], [419])
+        skipped_map = {s["number"]: s["reason"] for s in skipped}
+        self.assertEqual(skipped_map[444], "lane_occupied:v2.0:L-security(#459)")
+        self.assertEqual(skipped_map[457], "needs_owner")
+
+    def test_invoke_prompt_includes_dirty_pr_and_multi_commit_metadata(self) -> None:
+        report = {
+            "active_branches": ["main", "v1.0", "v2.0"],
+            "actionable_issues": [
+                {
+                    "kind": "dirty-pr",
+                    "number": 445,
+                    "priority": 2,
+                    "category": "dirty-pr",
+                    "title": "fix(cli): [v2.0] port #442",
+                    "url": "https://github.com/modootoday/arks/pull/445",
+                    "labels": ["auto-port"],
+                    "trust_source": "open_s_sec_pr",
+                    "target_branch": "v2.0",
+                    "head_branch": "agy/fix/port-442-to-v2-0",
+                    "head_sha": "deadbeef",
+                    "source_pr": 442,
+                    "body_excerpt": "Ports #442",
+                }
+            ],
+        }
+        prompt = agent_invoker.build_prompt(report, repo="modootoday/arks")
+        self.assertIn("disablePullRequestAutoMerge", prompt)
+        self.assertIn("agy/fix/port-442-to-v2-0", prompt)
+        self.assertIn("--skip-rust", prompt)
+
+    def test_agy_governance_detects_same_base_file_overlap_and_dirty_state(self) -> None:
+        open_prs = [
+            {
+                "number": 445,
+                "baseRefName": "v2.0",
+                "headRefName": "agy/fix/port-442-to-v2-0",
+                "mergeable": "UNKNOWN",
+                "mergeStateStatus": "DIRTY",
+                "body": "- **Lane:** L-security",
+                "files": [{"path": "crates/arks/tests/dogfood_core_remote_cli.rs"}],
+            },
+            {
+                "number": 459,
+                "baseRefName": "v2.0",
+                "headRefName": "agy/fix/port-433-to-v2-0",
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "body": "- **Lane:** L-cli",
+                "files": [{"path": "crates/arks/tests/dogfood_core_remote_cli.rs"}],
+            },
+            {
+                "number": 461,
+                "baseRefName": "main",
+                "headRefName": "agy/fix/port-415-to-main",
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "body": "- **Lane:** L-security",
+                "files": [{"path": "crates/arks/tests/dogfood_core_remote_cli.rs"}],
+            },
+        ]
+        res = agy_gov.analyze_open_prs_by_base(open_prs)
+        self.assertEqual(res["conflicting"], [445])
+        self.assertIn("v2.0:crates/arks/tests/dogfood_core_remote_cli.rs", res["file_overlaps_in_use"])
+        self.assertNotIn("main:crates/arks/tests/dogfood_core_remote_cli.rs", res["file_overlaps_in_use"])
+        self.assertTrue(any("concurrent file overlap on v2.0:crates/arks/tests/dogfood_core_remote_cli.rs" in e for e in res["errors"]))
+
+
 if __name__ == "__main__":
     unittest.main()

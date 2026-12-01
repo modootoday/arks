@@ -3,7 +3,7 @@ id: sot:root/agy-automated-development
 title: agy automated development — parallel orchestration, branch lifecycle and GitHub-native governance
 status: active
 created: 2026-11-28T03:50:00Z
-updated: 2026-11-30T11:35:00Z
+updated: 2026-12-01T20:30:00Z
 tags: [agents, governance, agy, parallelism, branches, pull-requests, orchestration, hygiene, autonomy]
 verify: manual
 rel:
@@ -19,6 +19,7 @@ rel:
     - adr:root/20261128035000
     - adr:root/20261130113500
     - research:root/20261128034500
+    - research:root/20261201203000
   governs:
     - .agents/rules/96-agy-parallel-governance.md
     - .agents/skills/agy-parallel-orchestration/SKILL.md
@@ -29,10 +30,10 @@ rel:
 
 # `agy` automated development governance
 
-Version **0.2.0**. Normative process canon for **Antigravity (`agy`)** automated and parallel
+Version **0.3.0**. Normative process canon for **Antigravity (`agy`)** automated and parallel
 development in `modootoday/arks`. This SoT specializes [[sot:root/autonomous-operation]] for the
 `agy` runtime, solves multi-session PR/branch contention identified in
-[[research:root/20261128034500]], and pairs with
+[[research:root/20261128034500]] and [[research:root/20261201203000]], and pairs with
 [[sot:root/multi-line-maintenance-and-session-topology]] for concurrent multi-branch (`main`,
 `v1.0`, `v2.0`) and 4-session operations. Product semantics remain owned by domain SoTs;
 commit-history law remains owned by [[adr:root/20261119220000]] (H1–H7).
@@ -152,11 +153,12 @@ Multiple independent `agy` sessions (separate conversations or VMs, including th
 | `L-security` | CVE remediation, `Cargo.lock` security bumps, `SECURITY.md`, cross-branch porting & `port-conflict` resolution (owned by `S-sec`) |
 | `L-gov` | `.spec/sot|plan|adr|research/**`, `.agents/**`, `AGENTS.md`, `.github/**`, `scripts/**` |
 
-3. **Zero hot-file contention (per base branch):** Before editing any Hot File (§3.3), the
+3. **Zero hot-file and file-level contention (per base branch):** Before editing any file, the
    session MUST inspect all open PRs (`gh pr list --state open --json number,baseRefName,files,headRefName`).
-   If another open PR targeting the **same base branch** touches the same hot file, the session
-   MUST NOT edit it concurrently; either wait for that PR to merge or fold the work into a
-   Tier A Integrator wave.
+   If another open PR targeting the **same base branch** modifies any shared Hot File (§3.3) or
+   overlaps any modified path (including append-heavy integration test files such as
+   `crates/arks/tests/dogfood_core_remote_cli.rs`), the session MUST NOT edit it concurrently;
+   either wait for that PR to merge or fold the work into a Tier A Integrator wave.
 
 ### 3.3 Shared Hot-File Lock List
 
@@ -187,10 +189,11 @@ Before creating a new branch or starting implementation, every `agy` session MUS
 | Finding | Required action |
 |---------|-----------------|
 | Red required check on `main` or own target release line | Preempts new feature work; open one A0 fix PR |
-| Open `security-tracking` or `port-conflict` issue | Triaged by `S-sec` (or target-line session) before opening lower-priority work |
+| Open `security-tracking` or `port-conflict` issue | Triaged by `S-sec` (or target-line session) in priority order (P0→P3) before opening lower-priority work |
 | Remote `agy/*` branch with no PR (**orphan**) | Inspect diff against base; if own/active, open Draft PR or rebase+PR immediately; if foreign/stale, report in Korean and/or open a `needs-owner` summary (do not delete foreign branches) |
 | Legacy `claude/*` branch with no PR | Report in audit/briefing; salvage into a new `agy/*` PR only on owner direction; deletion is A2 |
-| Open PR with `CONFLICTING` or red CI | Fix/rebase own PR first (at most 2 attempts per failing step); do not stack new work on a `needs-human` PR |
+| Open PR with `CONFLICTING` / `DIRTY` or red CI | Fix/rebase own PR (or self-heal `auto-port` PR at P2) first (at most 2 attempts per failing step); do not stack new work on a `needs-human` PR |
+| Same-base file overlap across open PRs | Do not open an overlapping PR targeting the same base branch; wait for merge or coordinate via Tier A |
 | Open agent PRs ≥ 3 on target base (or ≥ 6 repo-wide) | Do not open another PR; triage/unblock existing PRs or stop and report |
 
 ## 5. `agy` operating loop

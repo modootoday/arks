@@ -35,28 +35,29 @@ Confirm open agent PRs are below `.github/release-lines.json` caps (`3/base`, `6
 
 ### 2. Priority triage order
 
-Handle at most **one highest-priority issue per run** (or one shared CVE across lines via `port/all-active`) so every PR stays small, atomic, and auditable:
+Handle at most **one highest-priority item per run** (serialized per target release line so `(target_branch, L-security)` never collides):
 
-1. **`security-tracking` (OSV CVE > 0 on any active line):**
+1. **`P0` `security-tracking` (OSV CVE > 0 on any active line):**
    - Pick the primary affected line (`main` or `v1.0`), branch `agy/fix/cve-<advisory-slug>` from `origin/<line>`.
-   - If Rust/Cargo is absent in the sandbox, install minimal `rustup` (`curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable`).
    - Apply the minimal safe dependency bump (`cargo update -p <crate>` or minimal `Cargo.toml` constraint bump preserving MSRV `1.88`).
-   - Verify locally: `cargo check --workspace`, scoped `cargo test`, and confirm `python3 -I scripts/branch-parity-audit.py` / OSV batch query returns `0` CVEs for the patched `Cargo.lock`.
    - Attach label `port/all-active` (or exact affected `port/<branch>` labels) so `auto-port` propagates the fix to all remaining lines automatically.
-2. **`port-conflict` (automated cherry-pick conflict):**
-   - Read the source PR number, target branch, failing SHA, and conflicted files from the tracker.
-   - Branch `agy/fix/port-<source-pr>-to-<target-id>` from `origin/<target>`.
-   - Run `git cherry-pick -x <sha>`, resolve conflicts faithfully preserving line invariants (`v1.0` = zero Kinetic; `v2.0` = Kinetic intact), and run scoped `cargo test`.
-   - Include `Ports #<source-pr>` and `Port-Waiver: Manual port of #<source-pr>` in the PR body and label `port/none` + `auto-port`.
-3. **`ci-regression` (persistent post-merge CI failure after retry):**
+2. **`P1` `ci-regression` (persistent post-merge CI failure after retry):**
    - Inspect failed job logs via GitHub REST API (`GET /repos/modootoday/arks/actions/runs/<run_id>/jobs`).
    - Reproduce and apply a minimal, root-cause fix with a regression test in `agy/fix/ci-<branch>-<slug>`.
    - Label `port/all-active`, `port/<branch>`, or `port/none` (+ `Port-Waiver:`).
-4. **`agy-approved` (maintainer-approved issue):**
+3. **`P2` `dirty-pr` (conflicting open `auto-port` / `L-security` PR blocking its lane):**
+   - Preempts new `port-conflict` issues on the same target branch so conflicted PRs never deadlock.
+   - Fetch `origin/<base_branch>` and `origin/<head_branch>`, disable auto-merge on the PR via GraphQL `disablePullRequestAutoMerge`, rebase `origin/<head_branch>` onto `origin/<base_branch>` (and verify every commit from `Ports #<src>` is present), resolve conflicts cleanly preserving target-line invariants, run the portable pre-push gate, push with `--force-with-lease=<head_branch>:<expected_sha>`, and re-enable native auto-merge via `enablePullRequestAutoMerge`. Never open a duplicate PR.
+4. **`P3` `port-conflict` (automated cherry-pick conflict, oldest-first FIFO per target branch):**
+   - Read the source PR number, target branch, **complete ordered list of `all_commits`**, and conflicted files from the tracker (verify all topic commits of `Ports #<source-pr>` via `git rev-list --reverse <merge>^1..<merge>^2` when available).
+   - Branch `agy/fix/port-<source-pr>-to-<target-id>` from `origin/<target>`.
+   - Cherry-pick **every** ordered topic commit (`git cherry-pick -x <sha1> ... <shaN>`), resolve conflicts faithfully preserving line invariants (`v1.0` = zero Kinetic; `v2.0` = Kinetic intact; `main` = bitmap/streaming intact). Never silently drop trailing commits from a multi-commit PR.
+   - Include `Fixes #<issue>`, `Ports #<source-pr>`, and `Port-Waiver: Manual port of #<source-pr>` in the PR body and label `port/none` + `auto-port` + `needs-human`.
+5. **`P4` `agy-approved` (maintainer-approved issue):**
    - Branch `agy/fix/issue-<n>-<slug>` from the target release line (`main`, `v1.0`, or `v2.0`).
    - Implement the minimal fix with unit/regression test coverage. If requirements are ambiguous or require A2 approval, do not guess: post an English triage comment summarizing findings and add label `needs-owner`.
 
-### 3. Commit, Gate, Push, and PR
+### 3. Commit, Gate, Push, and PR (Timeout-Resilient)
 
 1. Commit strictly with English-only Conventional Commits (subject ≤72 chars, zero Hangul, zero forbidden trailers) and owner noreply identity:
    ```bash
@@ -67,15 +68,14 @@ Handle at most **one highest-priority issue per run** (or one shared CVE across 
    git commit -m "fix(<scope>): <concise English subject>"
    ```
 2. Run the portable pre-push governance gate before pushing:
-   ```bash
-   python3 -I verify/scripts/agy-governance-check.py gate --base origin/<target-line>
-   ```
+   - If `cargo` and a C linker (`cc`) are preinstalled in the sandbox, run scoped crate checks (`cargo fmt --all -- --check`, `cargo clippy -p <affected-crate> --all-targets -- -D warnings`, scoped `cargo test -p <affected-crate>`) plus `python3 -I verify/scripts/agy-governance-check.py gate --base origin/<target-line> --skip-rust`.
+   - If the ephemeral sandbox lacks `cargo` or `cc`, do **not** spend the 1200s interaction budget installing `rustup` and cold-compiling all 18 crates; run `python3 -I verify/scripts/agy-governance-check.py gate --base origin/<target-line> --skip-rust`, record that explicitly in `## Verification`, and rely on GitHub Actions 3-OS CI + native auto-merge to gate Rust compilation and tests.
 3. Push the task-scoped branch:
    ```bash
    git push -u origin agy/fix/<slug>
    ```
-4. Immediately open the Pull Request in the same turn (Zero-Orphan Invariant) via GitHub REST API (`POST https://api.github.com/repos/modootoday/arks/pulls`) including:
-   - `## Summary` with `Fixes #<issue>` (and `Ports #<pr>` if porting)
+4. Immediately open (or update, for `dirty-pr`) the Pull Request in the same turn (Zero-Orphan Invariant) via GitHub REST API (`POST https://api.github.com/repos/modootoday/arks/pulls`) including:
+   - `## Summary` with `Fixes #<issue>` (and `Ports #<pr>` + all ported commit SHAs if porting)
    - `## Parallel Lease` (`Runtime: agy`, `Tier: Tier B`, `Lane: L-security`, `Hot files touched`, `Base tip`, and `Port-Waiver:` when `port/none`)
    - `## Verification` with exact measured commands run (never claiming Docker clean-room PASS)
    - `## Class` (`A0` or `A1`)
