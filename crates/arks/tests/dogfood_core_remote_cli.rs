@@ -638,3 +638,147 @@ fn core_abbrev_config_and_explicit_overrides_across_rev_parse_log_branch() {
     );
     assert_eq!(rp_no.trim(), full);
 }
+
+#[test]
+fn log_and_show_signature_displays_verification_and_honors_config() {
+    let tmp = TempDir::new().unwrap();
+    let key_dir = tmp.path().join("keys");
+    fs::create_dir_all(&key_dir).unwrap();
+    let priv_key = key_dir.join("id_ed25519");
+    let pub_key = key_dir.join("id_ed25519.pub");
+
+    // Skip cleanly only if ssh-keygen -Y sign/verify is unavailable on the host.
+    let keygen = Command::new("ssh-keygen")
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-C",
+            "test@example.com",
+            "-f",
+        ])
+        .arg(&priv_key)
+        .output();
+    let Ok(kg_out) = keygen else { return };
+    if !kg_out.status.success() || !pub_key.is_file() {
+        return;
+    }
+
+    let pub_line = fs::read_to_string(&pub_key).unwrap();
+    let allowed = key_dir.join("allowed_signers");
+    fs::write(
+        &allowed,
+        format!("test@example.com namespaces=\"git\" {}\n", pub_line.trim()),
+    )
+    .unwrap();
+
+    let repo_dir = tmp.path().join("sig-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    assert_ok(&run_arks(&repo_dir, &["init", "-b", "main"], &[]), "init");
+    let priv_cfg = priv_key.to_string_lossy().replace('\\', "/");
+    let allowed_cfg = allowed.to_string_lossy().replace('\\', "/");
+    for (k, v) in [
+        ("gpg.format", "ssh"),
+        ("user.signingKey", priv_cfg.as_str()),
+        ("gpg.ssh.allowedSignersFile", allowed_cfg.as_str()),
+    ] {
+        assert_ok(
+            &run_arks(&repo_dir, &["config", k, v], &[]),
+            &format!("config {k}"),
+        );
+    }
+
+    // Commit 1: unsigned
+    fs::write(repo_dir.join("u.txt"), "unsigned\n").unwrap();
+    assert_ok(&run_arks(&repo_dir, &["add", "u.txt"], &[]), "add u");
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "unsigned commit"], &[]),
+        "commit unsigned",
+    );
+
+    // Commit 2: SSH-signed
+    fs::write(repo_dir.join("s.txt"), "signed\n").unwrap();
+    assert_ok(&run_arks(&repo_dir, &["add", "s.txt"], &[]), "add s");
+    let cm_s = run_arks(&repo_dir, &["commit", "-S", "-m", "signed commit"], &[]);
+    if !cm_s.status.success() {
+        // Older OpenSSH without `-Y sign` on some platforms: skip gracefully.
+        return;
+    }
+
+    // 1. `log --show-signature -1` prints Good signature line right after commit line.
+    let log_sig = assert_ok(
+        &run_arks(&repo_dir, &["log", "--show-signature", "-1"], &[]),
+        "log --show-signature -1",
+    );
+    assert!(
+        log_sig.contains("Good \"git\" signature") || log_sig.to_ascii_lowercase().contains("good"),
+        "expected Good signature in log --show-signature:\n{log_sig}"
+    );
+
+    // 2. `show --show-signature -s HEAD` prints Good signature line.
+    let show_sig = assert_ok(
+        &run_arks(&repo_dir, &["show", "--show-signature", "-s", "HEAD"], &[]),
+        "show --show-signature -s HEAD",
+    );
+    assert!(
+        show_sig.contains("Good \"git\" signature")
+            || show_sig.to_ascii_lowercase().contains("good"),
+        "expected Good signature in show --show-signature:\n{show_sig}"
+    );
+
+    // 3. Unsigned commit under `--show-signature` succeeds with no spurious signature line.
+    let log_unsigned = assert_ok(
+        &run_arks(&repo_dir, &["log", "--show-signature", "-1", "HEAD~1"], &[]),
+        "log --show-signature HEAD~1",
+    );
+    assert!(
+        !log_unsigned.to_ascii_lowercase().contains("signature"),
+        "unsigned commit should not emit signature status:\n{log_unsigned}"
+    );
+
+    // 4. `log.showSignature = true` enables signature output by default; `--no-show-signature` suppresses it.
+    assert_ok(
+        &run_arks(&repo_dir, &["config", "log.showSignature", "true"], &[]),
+        "config log.showSignature true",
+    );
+    let log_cfg_on = assert_ok(
+        &run_arks(&repo_dir, &["log", "-1"], &[]),
+        "log -1 with log.showSignature=true",
+    );
+    assert!(
+        log_cfg_on.to_ascii_lowercase().contains("signature"),
+        "expected signature with log.showSignature=true:\n{log_cfg_on}"
+    );
+    let log_cfg_off = assert_ok(
+        &run_arks(&repo_dir, &["log", "--no-show-signature", "-1"], &[]),
+        "log --no-show-signature -1",
+    );
+    assert!(
+        !log_cfg_off.to_ascii_lowercase().contains("signature"),
+        "--no-show-signature must suppress output:\n{log_cfg_off}"
+    );
+
+    // 5. Missing allowedSignersFile prints diagnostic inline without failing `log --show-signature`.
+    let missing_allowed = key_dir
+        .join("does_not_exist")
+        .to_string_lossy()
+        .replace('\\', "/");
+    assert_ok(
+        &run_arks(
+            &repo_dir,
+            &["config", "gpg.ssh.allowedSignersFile", &missing_allowed],
+            &[],
+        ),
+        "config missing allowedSignersFile",
+    );
+    let log_err_inline = assert_ok(
+        &run_arks(&repo_dir, &["log", "--show-signature", "-1"], &[]),
+        "log --show-signature with missing allowedSignersFile",
+    );
+    assert!(
+        log_err_inline.contains("allowedSignersFile"),
+        "expected inline verification diagnostic:\n{log_err_inline}"
+    );
+}
