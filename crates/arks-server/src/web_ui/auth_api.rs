@@ -1790,7 +1790,7 @@ pub fn handle_unified_api(
     req: &HttpRequest,
 ) -> Option<HttpResponse> {
     let path = req.path.as_str();
-    if !path.starts_with("/repos/") && !path.starts_with("/api/v1/") {
+    if path != "/api/v1" && !path.starts_with("/repos/") && !path.starts_with("/api/v1/") {
         return None;
     }
 
@@ -2063,19 +2063,25 @@ pub fn handle_unified_api(
                 }),
             ));
         }
-        return None;
+        return Some(crate::web::api::problem::not_found(
+            path,
+            "unknown /repos API endpoint on arks serve listener",
+        ));
     }
 
     if !path.starts_with("/api/v1/") {
-        return None;
+        return Some(crate::web::api::problem::method_not_allowed(
+            path,
+            "GET, HEAD, OPTIONS",
+        ));
     }
     if let Err(denied) = enforce_read_visibility(&store, req) {
         return Some(denied);
     }
     if store.archived {
-        return Some(json_response(
-            403,
-            &serde_json::json!({"error": "repository is archived (read-only)"}),
+        return Some(crate::web::api::problem::forbidden(
+            path,
+            "repository is archived (read-only)",
         ));
     }
     if req.method == "DELETE" {
@@ -2085,9 +2091,9 @@ pub fn handle_unified_api(
                 Err(resp) => return Some(resp),
             };
             if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
-                return Some(json_response(
-                    400,
-                    &serde_json::json!({"error": "invalid lease name"}),
+                return Some(crate::web::api::problem::bad_request(
+                    path,
+                    "invalid lease name",
                 ));
             }
             let lease_path = repo.common_dir().join("arks-leases").join(name);
@@ -2106,10 +2112,7 @@ pub fn handle_unified_api(
                     &serde_json::json!({"deleted": true, "lease": name}),
                 ));
             }
-            return Some(json_response(
-                404,
-                &serde_json::json!({"error": "lease not found"}),
-            ));
+            return Some(crate::web::api::problem::not_found(path, "lease not found"));
         }
     }
     match (req.method.as_str(), path) {
@@ -2118,20 +2121,28 @@ pub fn handle_unified_api(
                 Ok(a) => a,
                 Err(resp) => return Some(resp),
             };
-            let parsed: serde_json::Value =
-                serde_json::from_slice(&req.body).unwrap_or_else(|_| {
-                    let f = parse_form_urlencoded(&req.body);
-                    serde_json::to_value(f).unwrap_or_default()
-                });
+            let is_form = req.header("content-type").is_some_and(|ct| {
+                ct.to_ascii_lowercase()
+                    .starts_with("application/x-www-form-urlencoded")
+            });
+            let parsed: serde_json::Value = if is_form {
+                let f = parse_form_urlencoded(&req.body);
+                serde_json::to_value(f).unwrap_or_default()
+            } else {
+                match crate::web::api::parse_json_body::<serde_json::Value>(req) {
+                    Ok(v) => v,
+                    Err(resp) => return Some(resp),
+                }
+            };
             let title = parsed
                 .get("title")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .unwrap_or("");
             if title.is_empty() {
-                return Some(json_response(
-                    400,
-                    &serde_json::json!({"error": "title is required"}),
+                return Some(crate::web::api::problem::bad_request(
+                    path,
+                    "title is required",
                 ));
             }
             let body = parsed
@@ -2157,9 +2168,9 @@ pub fn handle_unified_api(
             let _ = store.commit();
             Some(json_serialize_response(201, &created))
         }
-        _ => Some(json_response(
-            404,
-            &serde_json::json!({"error": "unknown /api/v1 endpoint"}),
+        _ => Some(crate::web::api::problem::not_found(
+            path,
+            "unknown /api/v1 endpoint",
         )),
     }
 }
@@ -2299,7 +2310,36 @@ fn handle_unified_api_get(
                 }),
             ));
         }
-        return None;
+        return Some(crate::web::api::problem::not_found(
+            path,
+            "unknown /repos API endpoint on arks serve listener",
+        ));
+    }
+
+    // Public discovery and OpenAPI 3.1.0 specification (RA-OAS-2, RA-DSC-1).
+    if path == "/api/v1" {
+        return Some(json_response(
+            200,
+            &serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "openapi": "/api/v1/openapi.json",
+                "health": "/healthz",
+                "livez": "/livez",
+                "readyz": "/readyz",
+            }),
+        ));
+    }
+    if path == "/api/v1/openapi.json" {
+        return Some(HttpResponse {
+            status: 200,
+            content_type: "application/json; charset=utf-8".into(),
+            body: crate::web::api::openapi_json_pretty(false).into_bytes(),
+            www_authenticate: None,
+            extra_headers: vec![
+                ("X-Content-Type-Options".into(), "nosniff".into()),
+                ("Cache-Control".into(), "no-cache".into()),
+            ],
+        });
     }
 
     if let Err(denied) = enforce_read_visibility(&store, req) {
@@ -2336,9 +2376,9 @@ fn handle_unified_api_get(
         "/api/v1/issues" => Some(json_serialize_response(200, &store.issues)),
         "/api/v1/pulls" => Some(json_serialize_response(200, &store.pull_requests)),
         "/api/v1/releases" => Some(json_serialize_response(200, &store.releases)),
-        _ => Some(json_response(
-            404,
-            &serde_json::json!({"error": "unknown /api/v1 endpoint"}),
+        _ => Some(crate::web::api::problem::not_found(
+            path,
+            "unknown /api/v1 endpoint",
         )),
     }
 }
@@ -2817,5 +2857,84 @@ mod tests {
                 .status,
             403
         );
+    }
+
+    #[test]
+    fn every_serve_route_in_api_routes_returns_non_404_and_unknown_returns_json_404() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("objects")).unwrap();
+        fs::create_dir_all(dir.path().join("refs/heads")).unwrap();
+        fs::write(dir.path().join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(dir.path().join("arks-leases")).unwrap();
+        fs::write(dir.path().join("arks-leases/demo"), b"{}").unwrap();
+        ForgeStore::update(dir.path(), |s| {
+            s.create_issue(
+                "Seed".into(),
+                "body".into(),
+                "alice".into(),
+                Vec::new(),
+                None,
+            );
+        })
+        .unwrap();
+
+        let repo = Repository::open(dir.path()).unwrap();
+        let req_ctx = HttpRequest::new("GET", "/api/v1", "", Vec::new());
+        let shared = ForgeStore::load_shared(repo.common_dir());
+        let ctx = RepoContext::from_request(
+            &repo,
+            &req_ctx,
+            crate::web::core::ctx::MountPrefix::root(),
+            shared,
+        );
+
+        for route in crate::web::api::API_ROUTES {
+            if route.surface != crate::web::api::ApiSurface::Serve
+                || route.line != crate::web::api::ReleaseLine::Both
+                || route.pattern.starts_with("/info/lfs")
+            {
+                continue;
+            }
+            let path = route
+                .pattern
+                .replace("{owner}", "acme")
+                .replace("{repo}", "demo")
+                .replace("{number}", "1")
+                .replace("{name}", "demo");
+            let body = if matches!(route.method, "POST" | "PATCH") {
+                b"{\"title\":\"T\",\"body\":\"B\",\"head\":\"feat\",\"base\":\"main\",\"tag_name\":\"v1\"}".to_vec()
+            } else {
+                Vec::new()
+            };
+            let req = HttpRequest::new(route.method, &path, "", body)
+                .with_header("Content-Type", "application/json");
+            let resp = handle_unified_api(&repo, &ctx, &req)
+                .unwrap_or_else(|| panic!("serve route {} {} returned None", route.method, path));
+            assert_ne!(
+                resp.status, 404,
+                "documented serve route {} {} returned 404",
+                route.method, path
+            );
+        }
+
+        // Runtime /api/v1/openapi.json matches generated spec byte-for-byte.
+        let oas_req = HttpRequest::new("GET", "/api/v1/openapi.json", "", Vec::new());
+        let oas_resp = handle_unified_api(&repo, &ctx, &oas_req).unwrap();
+        assert_eq!(oas_resp.status, 200);
+        assert_eq!(
+            String::from_utf8(oas_resp.body).unwrap(),
+            crate::web::api::openapi_json_pretty(false)
+        );
+
+        // Unknown /api/v1/* and /repos/* return RFC 9457 application/problem+json 404 (never HTML).
+        for unknown in ["/api/v1/does-not-exist", "/repos/acme/demo/does-not-exist"] {
+            let req = HttpRequest::new("GET", unknown, "", Vec::new());
+            let resp = handle_unified_api(&repo, &ctx, &req).expect("must return JSON 404");
+            assert_eq!(resp.status, 404);
+            assert_eq!(
+                resp.content_type,
+                crate::web::api::problem::PROBLEM_JSON_CONTENT_TYPE
+            );
+        }
     }
 }

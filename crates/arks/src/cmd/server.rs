@@ -201,6 +201,10 @@ pub fn cmd_serve(args: &[String]) -> CliResult<()> {
     if args.first().map(String::as_str) == Some("restore") {
         return cmd_serve_restore(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("openapi") {
+        print!("{}", arks_server::web::api::openapi_json_pretty(false));
+        return Ok(());
+    }
 
     // Partial: file store seeds defaults; clap flags still win when present.
     let file_cfg = load_serve_config_map().unwrap_or_default();
