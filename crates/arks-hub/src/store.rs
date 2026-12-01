@@ -4,6 +4,7 @@
 //! `db.json` files keep loading. Feature logic lives in `crate::forge::*`; this
 //! module owns the stored model, persistence, tokens and asset bytes.
 
+use crate::forge::actions::WorkflowRun;
 use crate::forge::artifacts::Artifact;
 use crate::forge::autolink::Autolink;
 use crate::forge::discussion::{Discussion, DiscussionComment};
@@ -72,6 +73,8 @@ pub struct HubDb {
     pub next_ruleset: u64,
     #[serde(default)]
     pub next_artifact: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub next_workflow_run: u64,
     pub tokens: Vec<String>,
     pub user_login: String,
     /// Token → account login (multi-account `auth login|switch`); unknown tokens act
@@ -119,6 +122,12 @@ pub struct HubDb {
     pub rulesets: Vec<Ruleset>,
     #[serde(default, rename = "issue_artifacts")]
     pub artifacts: Vec<Artifact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflow_runs: Vec<WorkflowRun>,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
