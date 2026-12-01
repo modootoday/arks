@@ -1,6 +1,6 @@
 ---
 name: v1-arks-dogfooding
-description: 'Use when maintaining the v1.0 GA LTS branch using arks itself: run arks-maint.sh sweep/gate/exec/hub, execute the R1-R15 dogfooding harness (--pack core|pack-a|pack-b|pack-c|pack-d|all; host advisory or Docker clean-room), capture zero-silent-fallback JSONL telemetry, and triage P0-P3 friction into atomic port/all-active fix PRs.'
+description: 'Use when maintaining the v1.0 GA LTS branch using arks itself: run arks-maint.sh sweep/gate/exec/hub/release-check, execute the R1-R17 dogfooding harness (--pack core|pack-a|pack-b|pack-c|pack-d|pack-e|all; host advisory or Docker clean-room), capture zero-silent-fallback JSONL telemetry, and triage P0-P3 friction into atomic port/all-active fix PRs.'
 ---
 # `v1.0` `arks` Dogfooding Maintenance Routine
 
@@ -10,8 +10,8 @@ Governance rules: `96-agy-parallel-governance`, `28-evidence-honesty`, `30-cli-s
 ## When to use
 
 - Running day-to-day `v1.0` maintenance (`sweep`, branch/commit/diff, `gate`) through `arks` itself.
-- Measuring real-world `arks` CLI, patch/merge/history (Pack A `R8`–`R9`), scale/storage/LFS (Pack B `R10`–`R11`), signing/SSH/daemon/self-hosted server & forge E2E (Pack C `R12`–`R13`), multi-session concurrency/worktrees/leases/locks & IDE drop-in/edge paths (Pack D `R14`–`R15`), remote, `arks hub`, `shim`, `doctor`, and `lease` friction on `modootoday/arks`.
-- Reproducing and verifying `P0`–`P3` fixes before cutting a `1.x` maintenance release.
+- Measuring real-world `arks` CLI, patch/merge/history (Pack A `R8`–`R9`), scale/storage/LFS (Pack B `R10`–`R11`), signing/SSH/daemon/self-hosted server & forge E2E (Pack C `R12`–`R13`), multi-session concurrency/worktrees/leases/locks & IDE drop-in/edge paths (Pack D `R14`–`R15`), power-user config `includeIf`/`.gitignore`/interactive `rebase --autosquash`/hooks/stash/webhook ops (Pack E `R16`–`R17`), remote, `arks hub`, `shim`, `doctor`, and `lease` friction on `modootoday/arks`.
+- Reproducing and verifying `P0`–`P3` fixes before batching into `CHANGELOG.md [Unreleased]` or cutting a `1.x` maintenance release.
 
 ## Commands
 
@@ -29,7 +29,7 @@ bash scripts/arks-maint.sh fsck   # external stock-git integrity oracle
 # 3. Portable pre-push gate executed via arks
 bash scripts/arks-maint.sh gate --base origin/v1.0
 
-# 4. Full R1-R15 empirical measurement suite (host advisory; --pack core|pack-a|pack-b|pack-c|pack-d|all)
+# 4. Full R1-R17 empirical measurement suite (host advisory; --pack core|pack-a|pack-b|pack-c|pack-d|pack-e|all)
 bash scripts/arks-maint.sh dogfood --pack all --wave routine --venue host-advisory --out-dir .spec.local/dogfood/latest
 
 # 5. Pre-tag release cadence, product-value, and CHANGELOG readiness gate
