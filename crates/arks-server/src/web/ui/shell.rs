@@ -216,36 +216,32 @@ fn render_head<C: UiCtx + ?Sized, M: Render>(ctx: &C, page: &Page<'_, M>, out: &
                 ],
             );
         }
+        let favicon_href = crate::web::core::assets::core_asset_url("/favicon.svg");
+        let diff_css_href = crate::web::core::assets::core_asset_url("/assets/diff2html.min.css");
+        let style_href = crate::web::core::assets::core_asset_url("/style.css");
+        let htmx_src = crate::web::core::assets::core_asset_url("/assets/htmx.min.js");
+        let diff_js_src = crate::web::core::assets::core_asset_url("/assets/diff2html.min.js");
+        let app_js_src = crate::web::core::assets::core_asset_url("/assets/app.js");
+
         h.void_el(
             "link",
             &[
                 Attr::Rel("icon"),
                 Attr::Type("image/svg+xml"),
-                Attr::Href("/favicon.svg"),
+                Attr::Href(favicon_href),
             ],
         );
         h.void_el(
             "link",
-            &[
-                Attr::Rel("stylesheet"),
-                Attr::Href("/assets/diff2html.min.css"),
-            ],
+            &[Attr::Rel("stylesheet"), Attr::Href(diff_css_href)],
         );
-        h.void_el("link", &[Attr::Rel("stylesheet"), Attr::Href("/style.css")]);
+        h.void_el("link", &[Attr::Rel("stylesheet"), Attr::Href(style_href)]);
         for css in page.extra_css {
             h.void_el("link", &[Attr::Rel("stylesheet"), Attr::Href(css)]);
         }
-        h.el(
-            "script",
-            &[Attr::Src("/assets/htmx.min.js"), Attr::Defer],
-            (),
-        );
-        h.el(
-            "script",
-            &[Attr::Src("/assets/diff2html.min.js"), Attr::Defer],
-            (),
-        );
-        h.el("script", &[Attr::Src("/assets/app.js"), Attr::Defer], ());
+        h.el("script", &[Attr::Src(htmx_src), Attr::Defer], ());
+        h.el("script", &[Attr::Src(diff_js_src), Attr::Defer], ());
+        h.el("script", &[Attr::Src(app_js_src), Attr::Defer], ());
         for js in page.extra_js {
             h.el("script", &[Attr::Src(js), Attr::Defer], ());
         }
