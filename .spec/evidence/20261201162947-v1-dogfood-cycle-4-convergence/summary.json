@@ -1,0 +1,363 @@
+{
+  "generated_at": "2026-12-01T16:30:37Z",
+  "wave": "convergence",
+  "venue": "docker-cleanroom",
+  "authoritative": true,
+  "repo_head": "02a1760d",
+  "arks_version": "arks version 1.3.4",
+  "oracle_git_version": "git version 2.43.0",
+  "suites": {
+    "R1": {
+      "passed": 8,
+      "total": 8
+    },
+    "R2": {
+      "passed": 18,
+      "total": 18
+    },
+    "R3": {
+      "passed": 19,
+      "total": 19
+    },
+    "R4": {
+      "passed": 12,
+      "total": 12
+    },
+    "R5": {
+      "passed": 11,
+      "total": 11
+    },
+    "R6": {
+      "passed": 12,
+      "total": 13
+    },
+    "R7": {
+      "passed": 8,
+      "total": 8
+    },
+    "R8": {
+      "passed": 15,
+      "total": 15
+    },
+    "R9": {
+      "passed": 17,
+      "total": 17
+    },
+    "R10": {
+      "passed": 17,
+      "total": 17
+    },
+    "R11": {
+      "passed": 16,
+      "total": 16
+    },
+    "R12": {
+      "passed": 16,
+      "total": 16
+    },
+    "R13": {
+      "passed": 16,
+      "total": 16
+    }
+  },
+  "commands_recorded": 297,
+  "fallback_used_count": 0,
+  "fsck_checks": [
+    {
+      "suite": "R2",
+      "label": "R2 branch+commit+gate",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 997.51,
+      "stderr": ""
+    },
+    {
+      "suite": "R3",
+      "label": "R3 rebase+cherry-pick+stash+worktree+reset",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 1395.36,
+      "stderr": ""
+    },
+    {
+      "suite": "R4",
+      "label": "R4 client clone",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 13.24,
+      "stderr": ""
+    },
+    {
+      "suite": "R4",
+      "label": "R4 bare server mirror",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 20.19,
+      "stderr": ""
+    },
+    {
+      "suite": "R8",
+      "label": "R8 merge/rerere/patch/restore",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 998.5,
+      "stderr": ""
+    },
+    {
+      "suite": "R9",
+      "label": "R9 unbundled target repo",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 1429.56,
+      "stderr": ""
+    },
+    {
+      "suite": "R9",
+      "label": "R9 bisect/bundle/notes/log/clean",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 1006.27,
+      "stderr": ""
+    },
+    {
+      "suite": "R10",
+      "label": "R10 superproject with submodule",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 18.1,
+      "stderr": ""
+    },
+    {
+      "suite": "R10",
+      "label": "R10 sparse-checkout cone roundtrip",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 14.55,
+      "stderr": ""
+    },
+    {
+      "suite": "R10",
+      "label": "R10 LFS client repo",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 17.19,
+      "stderr": ""
+    },
+    {
+      "suite": "R11",
+      "label": "R11 reftable -> files roundtrip",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 13.76,
+      "stderr": ""
+    },
+    {
+      "suite": "R11",
+      "label": "R11 SHA-256 arks<->git interop",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 18.2,
+      "stderr": ""
+    },
+    {
+      "suite": "R11",
+      "label": "R11 repack/commit-graph/MIDX/gc",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 11.59,
+      "stderr": ""
+    },
+    {
+      "suite": "R12",
+      "label": "R12 SSH signed commits and tags",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 11.59,
+      "stderr": ""
+    },
+    {
+      "suite": "R12",
+      "label": "R12 bare repo after SSH push",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 13.51,
+      "stderr": ""
+    },
+    {
+      "suite": "R12",
+      "label": "R12 SSH clone worktree",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 16.73,
+      "stderr": ""
+    },
+    {
+      "suite": "R12",
+      "label": "R12 daemon git:// clone",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 16.16,
+      "stderr": ""
+    },
+    {
+      "suite": "R13",
+      "label": "R13 client worktree",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 15.34,
+      "stderr": ""
+    },
+    {
+      "suite": "R13",
+      "label": "R13 self-hosted bare repo",
+      "ok": true,
+      "exit_code": 0,
+      "duration_ms": 12.51,
+      "stderr": ""
+    }
+  ],
+  "fsck_failures": 0,
+  "friction_counts": {
+    "P0": 0,
+    "P1": 0,
+    "P2": 0,
+    "P3": 1
+  },
+  "frictions": [
+    {
+      "id": "F-R6-001",
+      "suite": "R6",
+      "level": "D2",
+      "severity": "P3",
+      "personality": "arks",
+      "title": "lease inspect leaks internal jargon (AGENT-004)",
+      "argv": [
+        "lease",
+        "inspect"
+      ],
+      "detail": "lane:v1.0:L-verify\tholder=session-a\texpires_at_ms=1796142668898\nnote: AGENT-003 \u2014 on AlreadyHeld, wait/backoff with jitter; blind herds amplify lock storms (M13 lease coordination)\nnote: LOCK-002 \u2014 TTL fencing: `arks lease expire` reclaims due leases before grant (lease \u2260 skip Git locks)\nnote: WT-00"
+    }
+  ],
+  "r7_benchmarks": [
+    {
+      "workload": "status --porcelain",
+      "argv": [
+        "status",
+        "--porcelain"
+      ],
+      "arks_median_ms": 27.01,
+      "git_median_ms": 24.21,
+      "ratio": 1.12,
+      "arks_max_rss_kb": 31228,
+      "git_max_rss_kb": 31228,
+      "arks_rc": 0,
+      "git_rc": 0
+    },
+    {
+      "workload": "diff HEAD~5..HEAD --stat",
+      "argv": [
+        "diff",
+        "HEAD~5..HEAD",
+        "--stat"
+      ],
+      "arks_median_ms": 26.66,
+      "git_median_ms": 13.66,
+      "ratio": 1.95,
+      "arks_max_rss_kb": 31228,
+      "git_max_rss_kb": 31228,
+      "arks_rc": 0,
+      "git_rc": 0
+    },
+    {
+      "workload": "log -n 50 --oneline",
+      "argv": [
+        "log",
+        "-n",
+        "50",
+        "--oneline"
+      ],
+      "arks_median_ms": 7.24,
+      "git_median_ms": 7.23,
+      "ratio": 1.0,
+      "arks_max_rss_kb": 31228,
+      "git_max_rss_kb": 31228,
+      "arks_rc": 0,
+      "git_rc": 0
+    },
+    {
+      "workload": "grep -n RefUpdateGate",
+      "argv": [
+        "grep",
+        "-n",
+        "RefUpdateGate"
+      ],
+      "arks_median_ms": 53.25,
+      "git_median_ms": 42.45,
+      "ratio": 1.25,
+      "arks_max_rss_kb": 31228,
+      "git_max_rss_kb": 31228,
+      "arks_rc": 0,
+      "git_rc": 0
+    },
+    {
+      "workload": "blame Cargo.toml",
+      "argv": [
+        "blame",
+        "Cargo.toml"
+      ],
+      "arks_median_ms": 11.66,
+      "git_median_ms": 14.58,
+      "ratio": 0.8,
+      "arks_max_rss_kb": 31228,
+      "git_max_rss_kb": 31228,
+      "arks_rc": 0,
+      "git_rc": 0
+    },
+    {
+      "workload": "rev-list --count HEAD",
+      "argv": [
+        "rev-list",
+        "--count",
+        "HEAD"
+      ],
+      "arks_median_ms": 12.08,
+      "git_median_ms": 12.57,
+      "ratio": 0.96,
+      "arks_max_rss_kb": 31228,
+      "git_max_rss_kb": 31228,
+      "arks_rc": 0,
+      "git_rc": 0
+    },
+    {
+      "workload": "diff-tree -r HEAD",
+      "argv": [
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "HEAD"
+      ],
+      "arks_median_ms": 7.6,
+      "git_median_ms": 2.38,
+      "ratio": 3.19,
+      "arks_max_rss_kb": 31228,
+      "git_max_rss_kb": 31228,
+      "arks_rc": 0,
+      "git_rc": 0
+    },
+    {
+      "workload": "show origin/main:.github/release-lines.json",
+      "argv": [
+        "show",
+        "origin/main:.github/release-lines.json"
+      ],
+      "arks_median_ms": 7.33,
+      "git_median_ms": 5.14,
+      "ratio": 1.43,
+      "arks_max_rss_kb": 31228,
+      "git_max_rss_kb": 31228,
+      "arks_rc": 0,
+      "git_rc": 0
+    }
+  ]
+}

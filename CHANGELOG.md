@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **`v1.0` Dogfooding Routine Pack C (`verify/scripts/run-v1-dogfood-routine.py`, `scripts/arks-maint.sh`, `.agents/skills/v1-arks-dogfooding/SKILL.md`):**
+  - Added Pack C signing, SSH transport, `arks daemon`, self-hosted `arks serve`, and `arks hub` E2E suites (`R12`: SSH commit/tag signing & bidirectional stock-Git verification, in-process `arks serve --ssh-listen` clone/push & `ssh-smoke`, read-only `arks daemon` `git://` clone + fail-closed push refusal; `R13`: SSR Web UI strict CSP/XSS escaping/health, live `/api/v1/openapi.json` vs CLI parity, cross-site CSRF rejection, branch rulesets, webhook SSRF metadata-IP block, and `arks hub` issue/PR/release E2E) with `--pack pack-c` selection.
+
+### Fixed
+
+- **Commit Signature Verification Output in `log`/`show --show-signature` (`crates/arks/src/cmd/log_cmd.rs`, `crates/arks/src/cmd/sign.rs`):**
+  - Implemented `--show-signature` / `--no-show-signature` and `log.showSignature` config handling across `arks log` and `arks show`, emitting verified signature status right after the `commit <oid>` line (and inline diagnostics for invalid/unconfigured signers without aborting traversal) per `git-log(1)` and `git-show(1)`.
+
+### Verification (Cycle 4 Pack C Convergence)
+
+- **Authoritative Docker clean-room (`arks-stress:local`, `git 2.43.0`):** `R1`–`R13` `185/186` PASS (`R1`–`R5`, `R7`–`R11`, `R12 16/16`, `R13 16/16` 100% PASS; `R6 12/13` intentional G18-compat `P3`), `297` commands, `fallback_used=0`, `git fsck --full --strict` `0/19` failures, `P0=0`, `P1=0`, `P2=0`, `P3=1`; CLI UX & Zero-Kinetic `6/6 PASS`.
+- **Advisory Host (`git 2.56.1` + live `api.github.com` probe):** `R1`–`R13` `186/187` PASS (`R5 12/12`), `298` commands, `fallback_used=0`, `fsck 0/19`, `P0=0`, `P1=0`, `P2=0`, `P3=1`.
+- **Release-readiness & security:** `18/18` crates packaged (`cargo package --workspace --no-verify`), `public-surface-drift-check.py --strict` `0` errors/`0` warnings, symmetry matrices `Missing=0`/`Partial=0`, live `OSV.dev` `0/140` CVEs.
+
 ## [1.3.4] - 2026-12-01
 
 Feature-frozen `1.x` GA maintenance release (`18` workspace crates, zero `v2.0` Kinetic
