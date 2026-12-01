@@ -1,9 +1,9 @@
 ---
 id: plan:root/20261201142500
 title: v1.0 dogfooding Cycle 3 — Pack B (R10-R11) scale, storage formats, LFS measurement, fixes, and v1.3.4 release
-status: active
+status: done
 created: 2026-12-01T14:25:00Z
-updated: 2026-12-01T14:25:00Z
+updated: 2026-12-01T15:13:00Z
 tags: [v1, maintenance, dogfooding, pack-b, cycle-3, submodules, sparse-checkout, lfs, reftable, sha256, release]
 verify: manual
 rel:

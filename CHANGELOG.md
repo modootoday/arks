@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **`v1.0` Dogfooding Routine Pack B (`verify/scripts/run-v1-dogfood-routine.py`, `scripts/arks-maint.sh`, `.agents/skills/v1-arks-dogfooding/SKILL.md`):**
+  - Added Pack B scale, monorepo, storage format, and LFS suites (`R10`: submodules `add`/`status`/`foreach`/`update --init`, sparse-checkout cone `init`/`set`/`add`/`list`/`disable`, partial clone `--filter=blob:none`/`--filter=tree:0` against loopback `arks serve-http` with `uploadpack.allowFilter=true`, native LFS `track`/`push`/`pull`/`ls-files`; `R11`: reftable `refs migrate`/`refs verify`/round-trip, SHA-256 `init --object-format=sha256` & reverse stock-Git interop, `repack -ad`, `commit-graph write --reachable`/`--split` + stock `git commit-graph verify`, `multi-pack-index write` + stock `git multi-pack-index verify`, `gc`) with `--pack pack-b` selection.
+
+### Fixed
+
+- **Immediate Worktree Application in `sparse-checkout init` (`crates/arks/src/cmd/sparse_checkout.rs`):**
+  - Updated `arks sparse-checkout init` to immediately apply sparsity rules to the index (`CE_SKIP_WORKTREE`, index v3) and working tree per `git-sparse-checkout(1)` while preserving existing `info/sparse-checkout` rules on re-init, preserving dirty local edits, and avoiding empty index writes on unborn repositories.
+- **Server-Side Partial-Clone Object Filtering (`crates/arks-server/src/{walk.rs,upload.rs,v2.rs}`):**
+  - Honored Git-standard `uploadpack.allowFilter` across Protocol v0/v1 (`filter` capability) and Protocol v2 (`fetch=ofs-delta filter`), added `ObjectFilter` (`blob:none`, `tree:<depth>`, `blob:limit=<n>[k|m|g]`) matching `git-rev-list(1)` boundaries while keeping directly wanted tips and bypassing unfiltered pack reuse, and failed closed when disabled or given unrecognized specs.
+- **Partial-Clone Remote Config Persistence (`crates/arks-remote/src/{config.rs,fetch.rs}`):**
+  - Persisted standard `remote.<name>.promisor = true` and `remote.<name>.partialclonefilter = <spec>` alongside `core.repositoryformatversion = 1` and `extensions.partialClone = <name>` with case-sensitive Git subsection matching.
+
+### Verification (Cycle 3 Pack B Convergence)
+
+- **Authoritative Docker clean-room (`arks-stress:local`, `git 2.43.0`):** `R1`–`R11` `153/154` PASS (`R1`–`R5`, `R7`–`R9`, `R10 17/17`, `R11 16/16` 100% PASS; `R6 12/13` intentional G18-compat `P3`), `235` commands, `fallback_used=0`, `git fsck --full --strict` `0/13` failures, `P0=0`, `P1=0`, `P2=0`, `P3=1`; CLI UX & Zero-Kinetic `6/6 PASS`.
+- **Advisory Host (`git 2.56.1` + live `api.github.com` probe):** `R1`–`R11` `154/155` PASS (`R5 12/12`), `236` commands, `fallback_used=0`, `fsck 0/13`, `P0=0`, `P1=0`, `P2=0`, `P3=1`.
+- **Release-readiness & security:** `18/18` crates packaged (`cargo package --workspace --no-verify`), `public-surface-drift-check.py --strict` `0` errors/`0` warnings, symmetry matrices `Missing=0`/`Partial=0`, live `OSV.dev` `0/140` CVEs.
+
 ## [1.3.3] - 2026-12-01
 
 Feature-frozen `1.x` GA maintenance release (`18` workspace crates, zero `v2.0` Kinetic
