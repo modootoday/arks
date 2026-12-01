@@ -20,6 +20,17 @@ use std::time::{Duration, Instant};
 static HTTP_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static HTTP_ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 static SERVER_START: OnceLock<Instant> = OnceLock::new();
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Mark the process as shutting down so `/readyz` flips to 503 during drain (O-1).
+pub fn mark_shutting_down() {
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+}
+
+/// Returns `true` once graceful shutdown has been initiated.
+pub fn is_shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::SeqCst)
+}
 
 fn max_http_body_bytes() -> usize {
     std::env::var("ARKS_HTTP_MAX_BODY_BYTES")
@@ -161,6 +172,8 @@ pub struct ServeHttpOptions {
     /// Optional trusted reverse-proxy CIDR configuration (falls back to
     /// `ARKS_TRUSTED_PROXIES`, default loopback-only).
     pub trusted_proxies: Option<crate::proxy::TrustedProxyConfig>,
+    /// Optional per-server shutdown flag (used alongside global `SHUTTING_DOWN` for `/readyz`).
+    pub shutdown_flag: Option<Arc<AtomicBool>>,
 }
 
 impl std::fmt::Debug for ServeHttpOptions {
@@ -175,6 +188,7 @@ impl std::fmt::Debug for ServeHttpOptions {
             .field("multi_repo_root", &self.multi_repo_root)
             .field("header_timeout", &self.header_timeout)
             .field("trusted_proxies", &self.trusted_proxies.is_some())
+            .field("shutdown_flag", &self.shutdown_flag.is_some())
             .finish()
     }
 }
@@ -288,11 +302,15 @@ pub fn serve_http_with_opts(
             }
         }
     }
-    // Graceful shutdown: wait for in-flight HTTP/Git requests to finish (up to 10s).
-    let drain_secs = std::env::var("ARKS_SHUTDOWN_DRAIN_SECS")
+    // Graceful shutdown (O-1): stop accepting and wait for in-flight requests to finish
+    // up to `ARKS_SHUTDOWN_GRACE_SECS` (default 30s; legacy alias `ARKS_SHUTDOWN_DRAIN_SECS`).
+    drop(listener);
+    drop(draining);
+    let drain_secs = std::env::var("ARKS_SHUTDOWN_GRACE_SECS")
+        .or_else(|_| std::env::var("ARKS_SHUTDOWN_DRAIN_SECS"))
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(10);
+        .unwrap_or(30);
     let drain_deadline = Instant::now() + Duration::from_secs(drain_secs);
     while active_http_connections() > 0 && Instant::now() < drain_deadline {
         thread::sleep(Duration::from_millis(25));
