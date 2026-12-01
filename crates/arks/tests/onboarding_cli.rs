@@ -356,3 +356,142 @@ fn completion_install_is_idempotent_and_doctor_fix_and_migrate_from_url_work() {
     assert!(store_raw.contains("Remote URL Issue"));
     let _ = srv.join();
 }
+
+#[test]
+fn shim_only_doctor_readiness_and_concise_lease_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("dogfood-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    assert!(
+        Command::new(arks_bin())
+            .current_dir(&repo_dir)
+            .args(["init", "-b", "v1.0"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(arks_bin())
+            .current_dir(&repo_dir)
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://user:topsecret@github.com/modootoday/arks.git",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 1. Selective shim install `--only git` installs only git, not gh.
+    let shim_dir = tmp.path().join("only-git-shims");
+    let inst = Command::new(arks_bin())
+        .env("ARKS_PERSONALITY", "arks")
+        .args([
+            "shim",
+            "install",
+            "--only",
+            "git",
+            "--dir",
+            shim_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        inst.status.success(),
+        "shim install --only git failed: {}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    let git_name = if cfg!(windows) { "git.exe" } else { "git" };
+    let gh_name = if cfg!(windows) { "gh.exe" } else { "gh" };
+    assert!(shim_dir.join(git_name).exists());
+    assert!(!shim_dir.join(gh_name).exists());
+
+    // Invalid --only value fails closed with usage exit code.
+    let bad = Command::new(arks_bin())
+        .env("ARKS_PERSONALITY", "arks")
+        .args(["shim", "install", "--only", "invalid"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    // 2. `doctor --json` reports shims/PATH precedence and redacted remote readiness.
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut joined_paths = vec![shim_dir.clone()];
+    joined_paths.extend(std::env::split_paths(&orig_path));
+    let new_path = std::env::join_paths(joined_paths).unwrap();
+    let doc = Command::new(arks_bin())
+        .current_dir(&repo_dir)
+        .env("ARKS_PERSONALITY", "arks")
+        .env("ARKS_SHIM_DIR", &shim_dir)
+        .env("PATH", &new_path)
+        .env("GH_TOKEN", "dummy-nonempty-token-for-bool-check")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(doc.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert_eq!(parsed["shims"]["git_installed"], true);
+    assert_eq!(parsed["shims"]["gh_installed"], false);
+    assert_eq!(parsed["shims"]["dir_in_path"], true);
+    assert_eq!(parsed["shims"]["git_precedes_system"], true);
+    assert_eq!(parsed["shims"]["gh_precedes_system"], false);
+    assert_eq!(
+        parsed["remote"]["origin_url"],
+        "https://***@github.com/modootoday/arks.git"
+    );
+    assert_eq!(parsed["remote"]["hub_token_configured"], true);
+    let raw_out = String::from_utf8_lossy(&doc.stdout);
+    assert!(
+        !raw_out.contains("topsecret"),
+        "credential leaked in doctor"
+    );
+    assert!(
+        !raw_out.contains("dummy-nonempty-token"),
+        "token leaked in doctor"
+    );
+
+    // 3. `lease list` and targeted `lease inspect <id>` stay concise without G18 catalog noise.
+    assert!(
+        Command::new(arks_bin())
+            .current_dir(&repo_dir)
+            .args([
+                "lease",
+                "grant",
+                "lane:v1.0:L-cli",
+                "--holder",
+                "sess-1",
+                "--ttl-secs",
+                "60",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let list_out = Command::new(arks_bin())
+        .current_dir(&repo_dir)
+        .args(["lease", "list"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_txt = String::from_utf8_lossy(&list_out.stdout);
+    assert!(list_txt.contains("lane:v1.0:L-cli"));
+    assert!(
+        !list_txt.contains("AGENT-004"),
+        "list leaked G18 catalog: {list_txt}"
+    );
+
+    let insp_one = Command::new(arks_bin())
+        .current_dir(&repo_dir)
+        .args(["lease", "inspect", "lane:v1.0:L-cli"])
+        .output()
+        .unwrap();
+    assert!(insp_one.status.success());
+    let insp_txt = String::from_utf8_lossy(&insp_one.stdout);
+    assert!(insp_txt.contains("lane:v1.0:L-cli"));
+    assert!(
+        !insp_txt.contains("AGENT-004"),
+        "targeted inspect leaked G18 catalog: {insp_txt}"
+    );
+}

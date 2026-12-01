@@ -175,32 +175,50 @@ pub fn cmd_completion(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-/// `arks shim <install|uninstall|status> [--dir <path>] [--force]` — manage `git`/`gh` drop-in shims.
+/// `arks shim <install|uninstall|remove|status> [--dir <path>] [--only <git|gh|both>] [--force]` — manage `git`/`gh` drop-in shims.
 pub fn cmd_shim(args: &[String]) -> CliResult<()> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     if sub == "-h" || sub == "--help" {
         println!(
-            "usage: arks shim <install|uninstall|status> [--dir <path>] [--force]\n\n\
+            "usage: arks shim <install|uninstall|remove|status> [--dir <path>] [--only <git|gh|both>] [--force]\n\n\
              Safely create or remove `git` and `gh` drop-in symlinks pointing to `arks`."
         );
         return Ok(());
     }
     let mut target_dir: Option<PathBuf> = None;
+    let mut only = "both".to_string();
     let mut force = false;
     let mut i = 1;
     while i < args.len() {
-        match args[i].as_str() {
-            "--dir" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| CliError::Usage("shim --dir requires a path".into()))?;
-                target_dir = Some(PathBuf::from(v));
+        let arg = args[i].as_str();
+        if arg == "--dir" {
+            i += 1;
+            let v = args
+                .get(i)
+                .ok_or_else(|| CliError::Usage("shim --dir requires a path".into()))?;
+            target_dir = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--dir=") {
+            if v.is_empty() {
+                return Err(CliError::Usage("shim --dir requires a path".into()));
             }
-            "--force" | "-f" => force = true,
-            other => {
-                return Err(CliError::Usage(format!("shim: unknown option '{other}'")));
+            target_dir = Some(PathBuf::from(v));
+        } else if arg == "--only" {
+            i += 1;
+            let v = args
+                .get(i)
+                .ok_or_else(|| CliError::Usage("shim --only requires git, gh, or both".into()))?;
+            only = v.to_ascii_lowercase();
+        } else if let Some(v) = arg.strip_prefix("--only=") {
+            if v.is_empty() {
+                return Err(CliError::Usage(
+                    "shim --only requires git, gh, or both".into(),
+                ));
             }
+            only = v.to_ascii_lowercase();
+        } else if arg == "--force" || arg == "-f" {
+            force = true;
+        } else {
+            return Err(CliError::Usage(format!("shim: unknown option '{arg}'")));
         }
         i += 1;
     }
@@ -208,23 +226,49 @@ pub fn cmd_shim(args: &[String]) -> CliResult<()> {
     let dir = target_dir.unwrap_or_else(default_shim_dir);
     let exe =
         env::current_exe().map_err(|e| CliError::Msg(format!("cannot locate arks binary: {e}")))?;
-    let shim_names: &[&str] = if cfg!(windows) {
-        &["git.exe", "gh.exe"]
-    } else {
-        &["git", "gh"]
+    let git_bin = if cfg!(windows) { "git.exe" } else { "git" };
+    let gh_bin = if cfg!(windows) { "gh.exe" } else { "gh" };
+    let shim_names: Vec<&str> = match only.as_str() {
+        "git" => vec![git_bin],
+        "gh" => vec![gh_bin],
+        "both" => vec![git_bin, gh_bin],
+        other => {
+            return Err(CliError::Usage(format!(
+                "shim: invalid --only value '{other}' (expected git|gh|both)"
+            )));
+        }
     };
 
     match sub {
         "status" => {
+            let readiness = inspect_shims_readiness(&dir);
             println!("arks binary: {}", exe.display());
             println!("shim dir:    {}", dir.display());
-            for name in shim_names {
+            println!(
+                "PATH status: {}",
+                if readiness.dir_in_path {
+                    "in PATH"
+                } else {
+                    "not in PATH"
+                }
+            );
+            for name in &shim_names {
                 let link = dir.join(name);
                 if link.exists() || fs::symlink_metadata(&link).is_ok() {
                     let target = fs::read_link(&link)
                         .map(|p| format!("-> {}", p.display()))
                         .unwrap_or_else(|_| "(regular file)".into());
-                    println!("  {name}: installed ({target})");
+                    let prec = if *name == git_bin {
+                        readiness.git_precedes_system
+                    } else {
+                        readiness.gh_precedes_system
+                    };
+                    let prec_label = if prec {
+                        "precedes system"
+                    } else {
+                        "shadowed or not in PATH"
+                    };
+                    println!("  {name}: installed ({target}; {prec_label})");
                 } else {
                     println!("  {name}: not installed");
                 }
@@ -233,7 +277,7 @@ pub fn cmd_shim(args: &[String]) -> CliResult<()> {
         }
         "install" => {
             fs::create_dir_all(&dir)?;
-            for name in shim_names {
+            for name in &shim_names {
                 let link = dir.join(name);
                 if fs::symlink_metadata(&link).is_ok() {
                     let is_arks_link = fs::read_link(&link).map(|p| p == exe).unwrap_or(false);
@@ -252,14 +296,19 @@ pub fn cmd_shim(args: &[String]) -> CliResult<()> {
                 create_shim(&exe, &link)?;
                 println!("  {name}: linked -> {}", exe.display());
             }
-            println!(
-                "Ensure {} is ahead of system bin directories in PATH.",
-                dir.display()
-            );
+            let readiness = inspect_shims_readiness(&dir);
+            if readiness.dir_in_path {
+                println!("PATH already includes {}.", dir.display());
+            } else {
+                println!(
+                    "Ensure {} is ahead of system bin directories in PATH.",
+                    dir.display()
+                );
+            }
             Ok(())
         }
-        "uninstall" => {
-            for name in shim_names {
+        "uninstall" | "remove" => {
+            for name in &shim_names {
                 let link = dir.join(name);
                 if fs::symlink_metadata(&link).is_err() {
                     println!("  {name}: not present");
@@ -279,7 +328,7 @@ pub fn cmd_shim(args: &[String]) -> CliResult<()> {
             Ok(())
         }
         other => Err(CliError::Usage(format!(
-            "shim: unknown subcommand '{other}' (expected install|uninstall|status)"
+            "shim: unknown subcommand '{other}' (expected install|uninstall|remove|status)"
         ))),
     }
 }
@@ -307,6 +356,151 @@ fn create_shim(exe: &Path, link: &Path) -> CliResult<()> {
     }
 }
 
+struct ShimReadiness {
+    dir: PathBuf,
+    git_installed: bool,
+    gh_installed: bool,
+    dir_in_path: bool,
+    git_precedes_system: bool,
+    gh_precedes_system: bool,
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn bin_exists_in_dir(dir: &Path, name: &str) -> bool {
+    let p = dir.join(name);
+    p.is_file() || fs::symlink_metadata(&p).is_ok()
+}
+
+fn dir_precedes_on_path(shim_dir: &Path, bin_name: &str, path_entries: &[PathBuf]) -> bool {
+    if !bin_exists_in_dir(shim_dir, bin_name) {
+        return false;
+    }
+    for entry in path_entries {
+        if paths_match(entry, shim_dir) {
+            return true;
+        }
+        if bin_exists_in_dir(entry, bin_name) {
+            return false;
+        }
+    }
+    false
+}
+
+fn inspect_shims_readiness(shim_dir: &Path) -> ShimReadiness {
+    let git_bin = if cfg!(windows) { "git.exe" } else { "git" };
+    let gh_bin = if cfg!(windows) { "gh.exe" } else { "gh" };
+    let path_entries: Vec<PathBuf> = env::var_os("PATH")
+        .map(|p| env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let git_installed = bin_exists_in_dir(shim_dir, git_bin);
+    let gh_installed = bin_exists_in_dir(shim_dir, gh_bin);
+    let dir_in_path = path_entries.iter().any(|e| paths_match(e, shim_dir));
+    let git_precedes_system = dir_precedes_on_path(shim_dir, git_bin, &path_entries);
+    let gh_precedes_system = dir_precedes_on_path(shim_dir, gh_bin, &path_entries);
+    ShimReadiness {
+        dir: shim_dir.to_path_buf(),
+        git_installed,
+        gh_installed,
+        dir_in_path,
+        git_precedes_system,
+        gh_precedes_system,
+    }
+}
+
+struct RemoteReadiness {
+    origin_url: Option<String>,
+    hub_token_configured: bool,
+    hub_api_override: bool,
+}
+
+fn redact_url_credentials(raw: &str) -> String {
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            return format!("{scheme}://***@{host}{}", &rest[authority_end..]);
+        }
+    }
+    raw.to_string()
+}
+
+fn read_origin_url(repo: &arks_repo::Repository) -> Option<String> {
+    let text = fs::read_to_string(repo.common_dir().join("config")).ok()?;
+    let mut in_origin = false;
+    let mut found = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let inner = line[1..line.len() - 1].trim();
+            in_origin = if let Some((sec, rest)) = inner.split_once('"') {
+                sec.trim().eq_ignore_ascii_case("remote")
+                    && rest.rfind('"').is_some_and(|e| &rest[..e] == "origin")
+            } else {
+                false
+            };
+            continue;
+        }
+        if in_origin {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("url") {
+                    let val = v.trim().trim_matches('"');
+                    if !val.is_empty() {
+                        found = Some(redact_url_credentials(val));
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+fn hub_token_present() -> bool {
+    for var in ["ARKS_HUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
+        if env::var(var).ok().is_some_and(|v| !v.trim().is_empty()) {
+            return true;
+        }
+    }
+    let token_path = env::var("ARKS_HUB_TOKEN_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .or_else(|| env::var_os("USERPROFILE"))
+                .map(|h| {
+                    PathBuf::from(h)
+                        .join(".config")
+                        .join("arks")
+                        .join("hub-token")
+                })
+        });
+    token_path
+        .and_then(|p| fs::read_to_string(p).ok())
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn inspect_remote_readiness(repo: Option<&arks_repo::Repository>) -> RemoteReadiness {
+    RemoteReadiness {
+        origin_url: repo.and_then(read_origin_url),
+        hub_token_configured: hub_token_present(),
+        hub_api_override: env::var("ARKS_HUB_API")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty()),
+    }
+}
+
 /// `arks doctor [--json] [--fix] [--self-host <url>]` — diagnose & auto-remediate environment health.
 pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
     let json_mode = args.iter().any(|a| a == "--json");
@@ -319,7 +513,7 @@ pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
             "usage: arks doctor [--json] [--fix] [--self-host <url>]\n\n\
-             Diagnose arks environment, PATH, SSH, TLS, self-host connectivity, and repository health."
+             Diagnose arks environment, PATH, shims, SSH, TLS, remote/hub readiness, self-host connectivity, and repository health."
         );
         return Ok(());
     }
@@ -336,9 +530,15 @@ pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
     let ssl_ca = env::var("GIT_SSL_CAINFO")
         .or_else(|_| env::var("SSL_CERT_FILE"))
         .ok();
+    let shim_dir = env::var_os("ARKS_SHIM_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_shim_dir);
+    let shims = inspect_shims_readiness(&shim_dir);
 
-    let (in_repo, obj_fmt, ref_fmt, has_lfs) = match open_repo() {
-        Ok(repo) => {
+    let repo_opt = open_repo().ok();
+    let remote = inspect_remote_readiness(repo_opt.as_ref());
+    let (in_repo, obj_fmt, ref_fmt, has_lfs) = match repo_opt.as_ref() {
+        Some(repo) => {
             let fmt = format!("{:?}", repo.object_format());
             let is_rt = repo
                 .common_dir()
@@ -348,27 +548,41 @@ pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
             let lfs = repo.common_dir().join("lfs").join("objects").is_dir();
             (true, fmt, if is_rt { "reftable" } else { "files" }, lfs)
         }
-        Err(_) => (false, "none".into(), "none", false),
+        None => (false, "none".into(), "none", false),
     };
 
     if json_mode {
-        let ca_json = ssl_ca
-            .as_deref()
-            .map(|s| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
-            .unwrap_or_else(|| "null".into());
+        let payload = serde_json::json!({
+            "arks_version": env!("CARGO_PKG_VERSION"),
+            "git_compat_version": format!("2.39.5.arks.{}", env!("CARGO_PKG_VERSION")),
+            "binary": exe,
+            "personality": personality,
+            "ssh_agent": ssh_agent,
+            "ssh_config": ssh_config_exists,
+            "ssl_cainfo": ssl_ca,
+            "shims": {
+                "dir": shims.dir.display().to_string(),
+                "git_installed": shims.git_installed,
+                "gh_installed": shims.gh_installed,
+                "dir_in_path": shims.dir_in_path,
+                "git_precedes_system": shims.git_precedes_system,
+                "gh_precedes_system": shims.gh_precedes_system
+            },
+            "remote": {
+                "origin_url": remote.origin_url,
+                "hub_token_configured": remote.hub_token_configured,
+                "hub_api_override": remote.hub_api_override
+            },
+            "repository": {
+                "detected": in_repo,
+                "object_format": obj_fmt,
+                "ref_storage": ref_fmt,
+                "lfs_store": has_lfs
+            }
+        });
         println!(
-            "{{\n  \"arks_version\": \"{}\",\n  \"git_compat_version\": \"2.39.5.arks.{}\",\n  \"binary\": \"{}\",\n  \"personality\": \"{}\",\n  \"ssh_agent\": {},\n  \"ssh_config\": {},\n  \"ssl_cainfo\": {},\n  \"repository\": {{\n    \"detected\": {},\n    \"object_format\": \"{}\",\n    \"ref_storage\": \"{}\",\n    \"lfs_store\": {}\n  }}\n}}",
-            env!("CARGO_PKG_VERSION"),
-            env!("CARGO_PKG_VERSION"),
-            exe.replace('\\', "\\\\").replace('"', "\\\""),
-            personality.replace('"', "\\\""),
-            ssh_agent,
-            ssh_config_exists,
-            ca_json,
-            in_repo,
-            obj_fmt,
-            ref_fmt,
-            has_lfs
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| CliError::Msg(e.to_string()))?
         );
         return Ok(());
     }
@@ -379,6 +593,24 @@ pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
     println!(
         "  git compat ver:  git version 2.39.5.arks.{}",
         env!("CARGO_PKG_VERSION")
+    );
+    println!(
+        "  shims:           dir={} git={} gh={} in_path={} git_precedes={} gh_precedes={}",
+        shims.dir.display(),
+        shims.git_installed,
+        shims.gh_installed,
+        shims.dir_in_path,
+        shims.git_precedes_system,
+        shims.gh_precedes_system
+    );
+    println!(
+        "  remote:          origin={} hub_token={}",
+        remote.origin_url.as_deref().unwrap_or("none"),
+        if remote.hub_token_configured {
+            "configured"
+        } else {
+            "not configured"
+        }
     );
     println!(
         "  ssh-agent:       {}",
@@ -432,9 +664,6 @@ pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
         }
     }
     if fix_mode {
-        let shim_dir = env::var_os("ARKS_SHIM_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(default_shim_dir);
         let install_args = vec![
             "install".to_string(),
             "--dir".to_string(),
