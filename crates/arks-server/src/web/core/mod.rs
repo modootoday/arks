@@ -5,6 +5,7 @@ pub mod assets;
 pub mod ctx;
 pub mod headers;
 pub mod html;
+pub mod pwa;
 pub mod route;
 pub mod router;
 
@@ -18,5 +19,6 @@ pub use headers::{
     is_git_wire_path,
 };
 pub use html::{Attr, HtmlBuf, Render, SanitizedHtml, TrustedHtml, url_encode_component};
+pub use pwa::{pwa_enabled, serve_pwa_route};
 pub use route::{AccessPolicy, AppRoute};
 pub use router::{Method, RouteDef, RouteMatch, Router, format_allow_header};
