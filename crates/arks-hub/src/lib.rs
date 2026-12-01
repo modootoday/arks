@@ -14,6 +14,7 @@
 
 pub mod device_flow;
 mod forge;
+pub mod github_app;
 mod http_min;
 pub mod jq;
 mod key_formats;
