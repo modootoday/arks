@@ -275,11 +275,28 @@ pub fn handle_multi_repo_full(
     }
 
     if !disable_web_ui {
-        if req.method == "GET" && (path == "/" || path.is_empty()) {
+        if req.method == "OPTIONS" {
+            let allow = match path {
+                "/" | "" | "/robots.txt" | "/search" => Some("GET, HEAD, OPTIONS"),
+                "/register" | "/login" => Some("GET, HEAD, POST, OPTIONS"),
+                "/logout" => Some("POST, OPTIONS"),
+                _ => None,
+            };
+            if let Some(allow) = allow {
+                return Some(HttpResponse {
+                    status: 204,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    body: Vec::new(),
+                    www_authenticate: None,
+                    extra_headers: vec![("Allow".into(), allow.into())],
+                });
+            }
+        }
+        if matches!(req.method.as_str(), "GET" | "HEAD") && (path == "/" || path.is_empty()) {
             let req_ctx = global_request_ctx(root, req);
             return Some(render_dashboard(root, host, scheme, &req_ctx));
         }
-        if req.method == "GET" && path == "/robots.txt" {
+        if matches!(req.method.as_str(), "GET" | "HEAD") && path == "/robots.txt" {
             return Some(HttpResponse {
                 status: 200,
                 content_type: "text/plain; charset=utf-8".into(),
@@ -289,7 +306,7 @@ pub fn handle_multi_repo_full(
                 extra_headers: vec![("X-Content-Type-Options".into(), "nosniff".into())],
             });
         }
-        if req.method == "GET" && path == "/search" {
+        if matches!(req.method.as_str(), "GET" | "HEAD") && path == "/search" {
             let req_ctx = global_request_ctx(root, req);
             return Some(render_cross_repo_search(root, &req.query, &req_ctx));
         }
@@ -298,14 +315,14 @@ pub fn handle_multi_repo_full(
             let global_dir = multi_repo_auth_dir(root);
             let _ = fs::create_dir_all(&global_dir);
             let req_ctx = global_request_ctx(root, req);
-            if req.method == "GET" && path == "/register" {
+            if matches!(req.method.as_str(), "GET" | "HEAD") && path == "/register" {
                 return Some(render_root_auth_form(
                     &req_ctx,
                     "Create Global Account",
                     "/register",
                 ));
             }
-            if req.method == "GET" && path == "/login" {
+            if matches!(req.method.as_str(), "GET" | "HEAD") && path == "/login" {
                 return Some(render_root_auth_form(
                     &req_ctx,
                     "Sign in (Global)",

@@ -492,7 +492,7 @@ fn g46_commit_fabric_crash_recovery_protocol_v2_and_stacked_pr_live_sl() {
     assert_eq!(stacks_resp.status(), 200);
     assert_eq!(
         stacks_resp.header("Content-Security-Policy"),
-        Some("default-src 'self'; script-src 'self'")
+        Some(arks_server::web::core::headers::WEB_UI_CSP)
     );
     let stacks_html = stacks_resp.into_string().expect("html");
     assert!(stacks_html.contains("Kinetic Stacked Pull Requests"));

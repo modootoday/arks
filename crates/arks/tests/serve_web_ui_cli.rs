@@ -92,8 +92,18 @@ fn serve_embedded_web_ui_renders_escapes_xss_sets_csp_and_coexists_with_git() {
         "missing strict CSP header:\n{hdr}"
     );
     assert!(body.contains("hx-boost=\"true\""), "missing hx-boost");
-    assert!(body.contains("/assets/htmx.min.js"), "missing htmx script");
-    assert!(body.contains("/favicon.svg"), "missing favicon link");
+    assert!(
+        body.contains(arks_server::web::core::assets::core_asset_url(
+            "/assets/htmx.min.js"
+        )),
+        "missing fingerprinted htmx script"
+    );
+    assert!(
+        body.contains(arks_server::web::core::assets::core_asset_url(
+            "/favicon.svg"
+        )),
+        "missing fingerprinted favicon link"
+    );
     assert!(
         body.contains("<h1>Demo Repo</h1>"),
         "missing README preview"
@@ -1147,9 +1157,13 @@ fn serve_v040_wave1_p0_multirepo_auth_webhooks_verdicts_rules() {
         body_ui.contains("href=\"/alpha/issues\""),
         "multi-repo links must be prefixed with /alpha, got: {body_ui}"
     );
+    let root_css_href = format!(
+        "href=\"{}\"",
+        arks_server::web::core::assets::core_asset_url("/style.css")
+    );
     assert!(
-        body_ui.contains("href=\"/style.css\""),
-        "shared root CSS must remain at /style.css"
+        body_ui.contains(&root_css_href),
+        "shared root CSS must remain at root fingerprinted path {root_css_href}"
     );
 
     // Clicking /alpha/issues and creating an issue redirects under /alpha/issues/1!
@@ -2177,7 +2191,7 @@ fn serve_v060_round1_archived_enforcement_ui_wiring_rest_writes_and_headers() {
     let (st_home, hdr_home, body_home) = http_get(addr, "/");
     assert_eq!(st_home, 200);
     assert!(hdr_home.contains("X-Frame-Options: DENY"), "hdr={hdr_home}");
-    assert!(hdr_home.contains("Referrer-Policy: same-origin"));
+    assert!(hdr_home.contains("Referrer-Policy: strict-origin-when-cross-origin"));
     assert!(body_home.contains("/archive/main.tar.gz"));
     assert!(body_home.contains("/archive/main.zip"));
 

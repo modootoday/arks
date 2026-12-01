@@ -65,7 +65,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub const WEB_UI_CSP: &str = "default-src 'self'; script-src 'self'";
+pub const WEB_UI_CSP: &str = crate::web::core::headers::WEB_UI_CSP;
 
 pub(crate) const ICON_DIR: &str = "<svg class=\"icon icon-dir\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M1.75 1A1.75 1.75 0 0 0 0 2.75v10.5C0 14.216.784 15 1.75 15h12.5A1.75 1.75 0 0 0 16 13.25v-8.5A1.75 1.75 0 0 0 14.25 3H7.5a.25.25 0 0 1-.2-.1l-.9-1.2C6.07 1.26 5.55 1 5 1H1.75Z\"/></svg>";
 pub(crate) const ICON_FILE: &str = "<svg class=\"icon icon-file\" viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"M2 1.75C2 .784 2.784 0 3.75 0h6.586c.464 0 .909.184 1.237.513l2.914 2.914c.329.328.513.773.513 1.237v9.586A1.75 1.75 0 0 1 13.25 16h-9.5A1.75 1.75 0 0 1 2 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h9.5a.25.25 0 0 0 .25-.25V6h-2.75A1.75 1.75 0 0 1 9 4.25V1.5Zm6.75.062V4.25c0 .138.112.25.25.25h2.688l-.011-.013-2.914-2.914-.013-.011Z\"/></svg>";
@@ -307,12 +307,14 @@ pub(crate) fn render_view_ext<M: Render>(
             href: &graph_href,
             active: tab == RepoTab::Custom("Graph"),
             counter: None,
+            icon: Some(crate::web::ui::Icon::GitGraph),
         },
         NavTab {
             label: "Stacks",
             href: &stacks_href,
             active: tab == RepoTab::Custom("Stacks"),
             counter: None,
+            icon: Some(crate::web::ui::Icon::Layers),
         },
     ];
     respond_page(
@@ -467,7 +469,10 @@ fn handle_web_ui_inner(
     mount: MountPrefix,
     csrf_override: Option<&str>,
 ) -> Option<HttpResponse> {
-    if !matches!(req.method.as_str(), "GET" | "POST" | "PATCH" | "DELETE") {
+    if !matches!(
+        req.method.as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "POST" | "PATCH" | "DELETE"
+    ) {
         return None;
     }
     let path = req.path.as_str();
@@ -504,12 +509,34 @@ fn handle_web_ui_inner(
     }
 
     // Unified JSON REST API (`/api/v1/*`) sharing the single atomic ForgeStore.
-    if let Some(api_resp) = auth_api::handle_unified_api(&repo, &ctx, req) {
+    if req.method == "HEAD" {
+        let mut get_req = req.clone();
+        get_req.method = "GET".into();
+        if let Some(api_resp) = auth_api::handle_unified_api(&repo, &ctx, &get_req) {
+            return Some(api_resp);
+        }
+    } else if let Some(api_resp) = auth_api::handle_unified_api(&repo, &ctx, req) {
         return Some(api_resp);
     }
 
     let store_check = ctx.forge_store(repo.common_dir());
     let router = repo_router();
+    if req.method == "OPTIONS" {
+        let allowed = router.allowed_methods(path);
+        if !allowed.is_empty() {
+            return Some(HttpResponse {
+                status: 204,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: Vec::new(),
+                www_authenticate: None,
+                extra_headers: vec![(
+                    "Allow".into(),
+                    crate::web::core::router::format_allow_header(&allowed),
+                )],
+            });
+        }
+        return Some(not_found_response(&ctx));
+    }
     match router.match_request(&req.method, path) {
         RouteMatch::Matched { route, params } => {
             if let Err(denied) =
@@ -1214,12 +1241,10 @@ fn method_not_allowed_response(ctx: &RepoContext, allow: &[Method]) -> HttpRespo
         "<div class=\"card\"><div class=\"card-body\">Method not allowed for this route.</div></div>",
     );
     if !allow.is_empty() {
-        let header = allow
-            .iter()
-            .map(|m| m.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        resp.extra_headers.push(("Allow".into(), header));
+        resp.extra_headers.push((
+            "Allow".into(),
+            crate::web::core::router::format_allow_header(allow),
+        ));
     }
     resp
 }
