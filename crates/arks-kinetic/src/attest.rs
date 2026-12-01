@@ -2,16 +2,21 @@
 //!
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §3.1, §9.1.
 //!
-//! Stored content-addressed under `.git/arks/kinetic/attestations/<attest_oid>.json`.
+//! Stored content-addressed under `.git/arks/kinetic/attestations/<xx>/<rest>.json`
+//! (with transparent read fallback for legacy flat `<attest_oid>.json`).
 //! Powers both `verified()`/`unverified()` revset predicates (Wave 2) and
 //! `arks sandbox eval` / Headless Agent Commit API attestations (Wave 6).
 
-use crate::atomic::{now_ms, sha256_hex, write_content_addressed};
+use crate::atomic::{
+    now_ms, read_file_if_exists_retrying, sha256_hex, write_content_addressed_sharded,
+};
 use crate::error::KineticError;
-use crate::format::{attestations_dir, ensure_kinetic_layout};
+use crate::format::{
+    attestations_dir, ensure_kinetic_layout, list_object_files, resolve_object_path,
+};
+use crate::store::validate_safe_id;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 
 /// Input specification to create a signed/chained verification attestation.
@@ -118,22 +123,26 @@ pub fn record_attestation(
         prev_attest_oid: spec.prev_attest_oid,
     };
     let bytes = serde_json::to_vec(&rec)?;
-    write_content_addressed(&attestations_dir(common_dir), &attest_oid, "json", &bytes)?;
+    write_content_addressed_sharded(&attestations_dir(common_dir), &attest_oid, "json", &bytes)?;
     Ok(rec)
 }
 
-/// Load a single attestation by ID.
+/// Load a single attestation by ID (probing sharded path first, then legacy flat fallback).
 pub fn load_attestation(
     common_dir: &Path,
     attest_oid: &str,
 ) -> Result<VerificationAttestation, KineticError> {
-    let path = attestations_dir(common_dir).join(format!("{attest_oid}.json"));
-    if !path.is_file() {
+    let safe_id = validate_safe_id(attest_oid, "attestation")?;
+    let Some(path) = resolve_object_path(&attestations_dir(common_dir), &safe_id, "json") else {
         return Err(KineticError::NotFound(format!(
             "attestation `{attest_oid}`"
         )));
-    }
-    let bytes = fs::read(&path)?;
+    };
+    let Some(bytes) = read_file_if_exists_retrying(&path)? else {
+        return Err(KineticError::NotFound(format!(
+            "attestation `{attest_oid}`"
+        )));
+    };
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -163,21 +172,18 @@ pub fn verify_attestation_chain(
     Ok(chain)
 }
 
-/// Load all persisted attestations, sorted newest-first.
+/// Load all persisted attestations (from both 2-hex sharded buckets and legacy flat files),
+/// sorted newest-first.
 pub fn list_attestations(common_dir: &Path) -> Result<Vec<VerificationAttestation>, KineticError> {
     let dir = attestations_dir(common_dir);
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for entry in fs::read_dir(&dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if !name_str.ends_with(".json") || name_str.ends_with(".tmp") {
+    for (_id, path) in list_object_files(&dir, "json")? {
+        let Some(bytes) = read_file_if_exists_retrying(&path)? else {
             continue;
-        }
-        let bytes = fs::read(entry.path())?;
+        };
         let rec: VerificationAttestation = serde_json::from_slice(&bytes)?;
         out.push(rec);
     }
@@ -203,4 +209,142 @@ pub fn verified_commit_and_change_sets(
         }
     }
     Ok((commits, changes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::sharded_object_path;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn record_load_list_and_legacy_flat_attestations_work_together() {
+        let dir = TempDir::new().unwrap();
+        let common = dir.path();
+
+        let att1 = record_attestation(
+            common,
+            AttestationSpec {
+                change_uid: "00000000000000000000000001".into(),
+                commit_oid: "1".repeat(40),
+                tree_oid: "2".repeat(40),
+                command: vec!["cargo".into(), "test".into()],
+                exit_code: 0,
+                stdout_digest: sha256_hex(b"pass-1"),
+                policy_id: "unit".into(),
+                actor: "ci".into(),
+                prev_attest_oid: None,
+            },
+        )
+        .unwrap();
+
+        // Newly written attestation MUST reside at the 2-hex sharded path.
+        let sharded_path =
+            sharded_object_path(&attestations_dir(common), &att1.attest_oid, "json").unwrap();
+        assert!(sharded_path.is_file());
+        assert!(
+            !attestations_dir(common)
+                .join(format!("{}.json", att1.attest_oid))
+                .exists()
+        );
+
+        let att2 = record_attestation(
+            common,
+            AttestationSpec {
+                change_uid: "00000000000000000000000001".into(),
+                commit_oid: "1".repeat(40),
+                tree_oid: "2".repeat(40),
+                command: vec!["cargo".into(), "clippy".into()],
+                exit_code: 0,
+                stdout_digest: sha256_hex(b"pass-2"),
+                policy_id: "clippy".into(),
+                actor: "ci".into(),
+                prev_attest_oid: Some(att1.attest_oid.clone()),
+            },
+        )
+        .unwrap();
+
+        let chain = verify_attestation_chain(common, &att2.attest_oid).unwrap();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(
+            load_attestation(
+                common,
+                &format!("  {}  ", att1.attest_oid.to_ascii_uppercase())
+            )
+            .unwrap(),
+            att1
+        );
+
+        // Plant a legacy flat attestation directly in `attestations/<id>.json`.
+        let legacy_commit = "3".repeat(40);
+        let legacy_tree = "4".repeat(40);
+        let legacy_cmd = vec!["legacy".to_string()];
+        let legacy_body = AttestationBody {
+            change_uid: "00000000000000000000000002",
+            commit_oid: &legacy_commit,
+            tree_oid: &legacy_tree,
+            command: &legacy_cmd,
+            exit_code: 0,
+            stdout_digest: "sha256:legacy",
+            policy_id: "legacy-check",
+            actor: "legacy-bot",
+            timestamp_ms: 42,
+            prev_attest_oid: None,
+        };
+        let legacy_oid = sha256_hex(&serde_json::to_vec(&legacy_body).unwrap());
+        let legacy_rec = VerificationAttestation {
+            attest_oid: legacy_oid.clone(),
+            change_uid: legacy_body.change_uid.to_string(),
+            commit_oid: legacy_body.commit_oid.to_string(),
+            tree_oid: legacy_body.tree_oid.to_string(),
+            command: legacy_body.command.to_vec(),
+            exit_code: 0,
+            stdout_digest: legacy_body.stdout_digest.to_string(),
+            policy_id: legacy_body.policy_id.to_string(),
+            actor: legacy_body.actor.to_string(),
+            timestamp_ms: 42,
+            prev_attest_oid: None,
+        };
+        let flat_path = attestations_dir(common).join(format!("{legacy_oid}.json"));
+        fs::write(&flat_path, serde_json::to_vec(&legacy_rec).unwrap()).unwrap();
+
+        assert_eq!(load_attestation(common, &legacy_oid).unwrap(), legacy_rec);
+        let listed = list_attestations(common).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(listed.contains(&att1));
+        assert!(listed.contains(&att2));
+        assert!(listed.contains(&legacy_rec));
+    }
+
+    #[test]
+    fn load_attestation_rejects_invalid_and_traversal_ids() {
+        let dir = TempDir::new().unwrap();
+        let common = dir.path();
+        ensure_kinetic_layout(common).unwrap();
+
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "../meta/foo",
+            "a\0b",
+            "c:x",
+        ] {
+            assert!(
+                matches!(
+                    load_attestation(common, bad),
+                    Err(KineticError::InvalidFormat(_))
+                ),
+                "expected InvalidFormat for bad attestation id `{bad:?}`"
+            );
+        }
+        assert!(matches!(
+            load_attestation(common, &"a".repeat(64)),
+            Err(KineticError::NotFound(_))
+        ));
+    }
 }

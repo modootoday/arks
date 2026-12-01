@@ -410,7 +410,11 @@ pub fn list_workspace_records(common_dir: &Path) -> Result<Vec<WorkspaceRecord>,
         let entry = entry?;
         let name = entry.file_name();
         let s = name.to_string_lossy();
-        if !s.ends_with(".json") || s.ends_with(".dirstate.json") || s.ends_with(".tmp") {
+        if !s.ends_with(".json")
+            || s.ends_with(".dirstate.json")
+            || s.ends_with(".dirstate.bin")
+            || s.ends_with(".tmp")
+        {
             continue;
         }
         let bytes = fs::read(entry.path())?;
@@ -444,8 +448,10 @@ pub fn remove_workspace_record(
         }
         let _ = fs::remove_file(&rec_path);
     }
-    let dirstate_path = workspaces_dir(common_dir).join(format!("{workspace_id}.dirstate.json"));
-    let _ = fs::remove_file(dirstate_path);
+    let dir = workspaces_dir(common_dir);
+    let _ =
+        crate::atomic::remove_file_if_exists(&dir.join(format!("{workspace_id}.dirstate.json")));
+    let _ = crate::atomic::remove_file_if_exists(&dir.join(format!("{workspace_id}.dirstate.bin")));
     Ok(())
 }
 

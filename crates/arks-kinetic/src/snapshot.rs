@@ -10,11 +10,13 @@
 use crate::absorb::{flatten_tree_with_mode, write_flat_tree};
 use crate::atomic::now_ms;
 use crate::conflict::ConflictManifest;
+use crate::dirstate_v2::{self, CachedBlobEntry, DirstateEntryKind, DirstateV2};
 use crate::envelope::{ChangeUid, MutationCause, MutationEdge, Visibility};
 use crate::error::KineticError;
+use crate::format::is_kinetic_enabled;
 use crate::journal::WorkspaceView;
 use crate::store::{KineticCommitSpec, KineticStore};
-use arks_object::{Commit, ObjectKind, RawObject, Signature, TreeMode};
+use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
 use arks_oid::{Oid, OidKind};
 use arks_repo::Repository;
 use arks_store::ObjectStore;
@@ -217,45 +219,89 @@ pub fn snapshot_working_copy(
         .and_then(|w| Oid::from_hex(&w.commit_oid).ok())
         .or_else(|| repo.head_oid().ok());
 
-    let prev_files: BTreeMap<String, (TreeMode, Oid)> = match current_wc_oid {
-        Some(coid) => {
-            let raw = repo.get_object(&coid)?;
-            let commit = Commit::decode(&raw.payload)?;
-            flatten_tree_with_mode(repo, oid_kind, commit.tree)?
+    let (prev_commit, prev_files): (Option<Commit>, BTreeMap<String, (TreeMode, Oid)>) =
+        match current_wc_oid {
+            Some(coid) => {
+                let raw = repo.get_object(&coid)?;
+                let commit = Commit::decode(&raw.payload)?;
+                let files = flatten_tree_with_mode(repo, oid_kind, commit.tree)?;
+                (Some(commit), files)
+            }
+            None => (None, BTreeMap::new()),
+        };
+
+    // Capture scan timestamp strictly BEFORE reading worktree stat metadata so racy-git
+    // smudge checks remain sound across coarse filesystem clocks and concurrent edits.
+    let current_scan_ts_ns = dirstate_v2::now_ns();
+    let loaded_dirstate = DirstateV2::load(repo.common_dir(), workspace_id)
+        .ok()
+        .flatten();
+    let (prev_blob_scan_ts_ns, racy_window_ns, clock_jumped_back) = match loaded_dirstate.as_ref() {
+        Some(ds) if ds.version <= DirstateV2::FORMAT_VERSION => {
+            let effective_prev_ts = if ds.scan_ts_ns == 0 {
+                0
+            } else if ds.blob_scan_ts_ns != 0 {
+                ds.blob_scan_ts_ns.min(ds.scan_ts_ns)
+            } else {
+                ds.scan_ts_ns
+            };
+            let back_jump = (ds.scan_ts_ns != 0 && current_scan_ts_ns < ds.scan_ts_ns)
+                || (ds.blob_scan_ts_ns != 0 && current_scan_ts_ns < ds.blob_scan_ts_ns);
+            (effective_prev_ts, ds.racy_window_ns, back_jump)
         }
-        None => BTreeMap::new(),
+        _ => (0, DirstateV2::DEFAULT_RACY_WINDOW_NS, false),
     };
+    let policy_fp = compute_snapshot_policy_fp(format, policy);
 
     let mut ignore_rules = load_initial_ignore_rules(repo, work_tree);
     let mut new_flat: BTreeMap<String, (TreeMode, Oid)> = BTreeMap::new();
+    let mut new_blob_cache: BTreeMap<String, CachedBlobEntry> = BTreeMap::new();
     let mut oversized_skipped = Vec::new();
     let mut secret_findings = Vec::new();
 
     {
+        let prev_blob_cache = loaded_dirstate
+            .as_ref()
+            .filter(|ds| ds.version <= DirstateV2::FORMAT_VERSION)
+            .map(|ds| &ds.blob_cache);
         let mut walk_ctx = WalkCtx {
             repo,
             format,
             oid_kind,
-            root: work_tree,
             prev_files: &prev_files,
+            prev_blob_cache,
+            prev_blob_scan_ts_ns,
+            current_scan_ts_ns,
+            racy_window_ns,
+            clock_jumped_back,
+            policy_fp,
             policy,
             out: &mut new_flat,
+            new_blob_cache: &mut new_blob_cache,
             oversized: &mut oversized_skipped,
             secrets: &mut secret_findings,
         };
-        walk_work_tree(&mut walk_ctx, work_tree, &mut ignore_rules, false)?;
+        walk_work_tree(&mut walk_ctx, work_tree, "", &mut ignore_rules, false)?;
     }
 
     // Preserve out-of-cone sparse-checkout entries (`CE_SKIP_WORKTREE = 0x4000`) from the base
     // tree without introducing file/directory path collisions against working-tree transitions.
     preserve_sparse_skip_worktree(repo, oid_kind, &prev_files, &mut new_flat);
 
-    let new_tree_oid = write_flat_tree(repo, format, &new_flat)?;
+    // Zero-change fast path + incremental tree builder: reuse untouched Git subtrees in O(changed).
+    let new_tree_oid = match prev_commit.as_ref() {
+        Some(prev_c) => {
+            if new_flat == prev_files {
+                prev_c.tree
+            } else {
+                write_incremental_tree(repo, format, oid_kind, prev_c.tree, &prev_files, &new_flat)?
+            }
+        }
+        None => write_flat_tree(repo, format, &new_flat)?,
+    };
 
     // Check whether working tree actually differs from current `@`.
-    if let Some(coid) = current_wc_oid {
-        let raw = repo.get_object(&coid)?;
-        let commit = Commit::decode(&raw.payload)?;
+    if let (Some(coid), Some(commit)) = (current_wc_oid, prev_commit) {
         if commit.tree == new_tree_oid {
             let env = kstore.get_or_synth_envelope(repo, &coid)?;
             let uid_str = env.change_uid.to_base32();
@@ -283,6 +329,13 @@ pub fn snapshot_working_copy(
                     "bind workspace working copy",
                 )?;
             }
+            persist_snapshot_dirstate(
+                repo.common_dir(),
+                workspace_id,
+                loaded_dirstate,
+                current_scan_ts_ns,
+                new_blob_cache,
+            );
             return Ok(SnapshotReport {
                 changed: false,
                 commit_oid: coid.to_hex(),
@@ -381,6 +434,14 @@ pub fn snapshot_working_copy(
             "guarded working-copy snapshot",
         )?;
 
+        persist_snapshot_dirstate(
+            repo.common_dir(),
+            workspace_id,
+            loaded_dirstate,
+            current_scan_ts_ns,
+            new_blob_cache,
+        );
+
         return Ok(SnapshotReport {
             changed: true,
             commit_oid: new_oid.to_hex(),
@@ -431,6 +492,14 @@ pub fn snapshot_working_copy(
         "initial guarded working-copy snapshot",
     )?;
 
+    persist_snapshot_dirstate(
+        repo.common_dir(),
+        workspace_id,
+        loaded_dirstate,
+        current_scan_ts_ns,
+        new_blob_cache,
+    );
+
     Ok(SnapshotReport {
         changed: true,
         commit_oid: new_oid.to_hex(),
@@ -441,6 +510,255 @@ pub fn snapshot_working_copy(
         secret_findings,
         git_head_untouched: policy.stabilize_git_head,
     })
+}
+
+/// Incrementally update `prev_tree_oid` from `prev_files` to `new_flat`, reusing every untouched
+/// Git subtree OID directly without re-encoding or rewriting unchanged directories.
+///
+/// Produces the exact same canonical Git root tree OID as [`write_flat_tree`] across additions,
+/// modifications, deletions, empty directory pruning, renames, mode transitions, and file/dir swaps.
+pub fn write_incremental_tree(
+    repo: &mut Repository,
+    format: arks_hash::ObjectFormat,
+    oid_kind: OidKind,
+    prev_tree_oid: Oid,
+    prev_files: &BTreeMap<String, (TreeMode, Oid)>,
+    new_flat: &BTreeMap<String, (TreeMode, Oid)>,
+) -> Result<Oid, KineticError> {
+    let (dirty_root, any_changed) = build_dirty_dir_trie(prev_files, new_flat);
+    if !any_changed {
+        return Ok(prev_tree_oid);
+    }
+    match apply_dirty_to_tree(repo, format, oid_kind, Some(prev_tree_oid), &dirty_root)? {
+        Some(oid) => Ok(oid),
+        None => {
+            let empty_payload = Tree::new(Vec::new())?.encode()?;
+            Ok(repo
+                .store_mut()
+                .put(format, &RawObject::new(ObjectKind::Tree, empty_payload))?)
+        }
+    }
+}
+
+#[derive(Default)]
+struct DirtyDirNode {
+    leaf_changes: BTreeMap<String, Option<(TreeMode, Oid)>>,
+    dirty_subdirs: BTreeMap<String, DirtyDirNode>,
+}
+
+fn insert_dirty_change(mut node: &mut DirtyDirNode, path: &str, change: Option<(TreeMode, Oid)>) {
+    let mut parts = path.split('/').filter(|s| !s.is_empty()).peekable();
+    while let Some(seg) = parts.next() {
+        if parts.peek().is_none() {
+            node.leaf_changes.insert(seg.to_string(), change);
+            return;
+        }
+        node = node.dirty_subdirs.entry(seg.to_string()).or_default();
+    }
+}
+
+fn build_dirty_dir_trie(
+    prev_files: &BTreeMap<String, (TreeMode, Oid)>,
+    new_flat: &BTreeMap<String, (TreeMode, Oid)>,
+) -> (DirtyDirNode, bool) {
+    let mut root = DirtyDirNode::default();
+    let mut any_changed = false;
+
+    let mut prev_it = prev_files.iter().peekable();
+    let mut new_it = new_flat.iter().peekable();
+
+    loop {
+        match (prev_it.peek(), new_it.peek()) {
+            (Some(&(pk, pv)), Some(&(nk, nv))) => match pk.cmp(nk) {
+                std::cmp::Ordering::Equal => {
+                    if pv != nv {
+                        insert_dirty_change(&mut root, nk, Some(*nv));
+                        any_changed = true;
+                    }
+                    prev_it.next();
+                    new_it.next();
+                }
+                std::cmp::Ordering::Less => {
+                    insert_dirty_change(&mut root, pk, None);
+                    any_changed = true;
+                    prev_it.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    insert_dirty_change(&mut root, nk, Some(*nv));
+                    any_changed = true;
+                    new_it.next();
+                }
+            },
+            (Some(&(pk, _)), None) => {
+                insert_dirty_change(&mut root, pk, None);
+                any_changed = true;
+                prev_it.next();
+            }
+            (None, Some(&(nk, nv))) => {
+                insert_dirty_change(&mut root, nk, Some(*nv));
+                any_changed = true;
+                new_it.next();
+            }
+            (None, None) => break,
+        }
+    }
+
+    (root, any_changed)
+}
+
+fn apply_dirty_to_tree(
+    repo: &mut Repository,
+    format: arks_hash::ObjectFormat,
+    oid_kind: OidKind,
+    prev_tree_oid: Option<Oid>,
+    dirty: &DirtyDirNode,
+) -> Result<Option<Oid>, KineticError> {
+    let mut entries: BTreeMap<String, (TreeMode, Oid)> = BTreeMap::new();
+    if let Some(tree_oid) = prev_tree_oid {
+        let raw = repo.get_object(&tree_oid)?;
+        let tree = Tree::decode(&raw.payload, oid_kind)?;
+        for entry in tree.entries {
+            entries.insert(entry.name, (entry.mode, entry.oid));
+        }
+    }
+
+    // 1. Remove deleted leaves first so file -> directory transitions clear old leaf entries.
+    for (name, change) in &dirty.leaf_changes {
+        if change.is_none() {
+            entries.remove(name);
+        }
+    }
+
+    // 2. Recursively rebuild only dirty subdirectories (skipping names transitioning dir -> leaf).
+    for (sub_name, sub_dirty) in &dirty.dirty_subdirs {
+        if matches!(dirty.leaf_changes.get(sub_name), Some(Some(_))) {
+            continue;
+        }
+        let prev_sub_oid = match entries.get(sub_name) {
+            Some(&(TreeMode::Tree, oid)) => Some(oid),
+            _ => None,
+        };
+        match apply_dirty_to_tree(repo, format, oid_kind, prev_sub_oid, sub_dirty)? {
+            Some(new_sub_oid) => {
+                entries.insert(sub_name.clone(), (TreeMode::Tree, new_sub_oid));
+            }
+            None => {
+                entries.remove(sub_name);
+            }
+        }
+    }
+
+    // 3. Apply added/modified leaves (including directory -> leaf transitions).
+    for (name, change) in &dirty.leaf_changes {
+        if let Some(&(mode, oid)) = change.as_ref() {
+            entries.insert(name.clone(), (mode, oid));
+        }
+    }
+
+    if entries.is_empty() {
+        return Ok(None);
+    }
+
+    let mut tree_entries = Vec::with_capacity(entries.len());
+    for (name, (mode, oid)) in entries {
+        tree_entries.push(TreeEntry { mode, name, oid });
+    }
+    let payload = Tree::new(tree_entries)?.encode()?;
+    let oid = repo
+        .store_mut()
+        .put(format, &RawObject::new(ObjectKind::Tree, payload))?;
+    Ok(Some(oid))
+}
+
+fn compute_snapshot_policy_fp(format: arks_hash::ObjectFormat, policy: &SnapshotPolicy) -> u64 {
+    // Deterministic FNV-1a 64-bit fingerprint over object format + stat/content normalization policy.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, b: u8| {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    for &b in b"arks-snap-pol-v1" {
+        mix(&mut h, b);
+    }
+    mix(
+        &mut h,
+        match format {
+            arks_hash::ObjectFormat::Sha1 => 1,
+            arks_hash::ObjectFormat::Sha256 => 2,
+        },
+    );
+    mix(&mut h, u8::from(policy.respect_filemode));
+    mix(&mut h, u8::from(policy.respect_symlinks));
+    mix(&mut h, u8::from(policy.autocrlf));
+    h
+}
+
+fn tree_mode_to_u32(mode: TreeMode) -> u32 {
+    match mode {
+        TreeMode::File => 0o100644,
+        TreeMode::Executable => 0o100755,
+        TreeMode::Symlink => 0o120000,
+        TreeMode::Tree => 0o040000,
+        TreeMode::Gitlink => 0o160000,
+    }
+}
+
+fn tree_mode_from_u32(mode: u32) -> Option<TreeMode> {
+    match mode {
+        0o100644 => Some(TreeMode::File),
+        0o100755 => Some(TreeMode::Executable),
+        0o120000 => Some(TreeMode::Symlink),
+        0o040000 => Some(TreeMode::Tree),
+        0o160000 => Some(TreeMode::Gitlink),
+        _ => None,
+    }
+}
+
+fn persist_snapshot_dirstate(
+    common_dir: &Path,
+    workspace_id: &str,
+    loaded_dirstate: Option<DirstateV2>,
+    current_scan_ts_ns: u128,
+    new_blob_cache: BTreeMap<String, CachedBlobEntry>,
+) {
+    if !is_kinetic_enabled(common_dir) {
+        return;
+    }
+    if let Some(ref existing) = loaded_dirstate {
+        let bin_exists = crate::format::workspaces_dir(common_dir)
+            .join(format!("{workspace_id}.dirstate.bin"))
+            .is_file();
+        if bin_exists
+            && existing.version == DirstateV2::FORMAT_VERSION
+            && existing.blob_scan_ts_ns != 0
+            && current_scan_ts_ns >= existing.blob_scan_ts_ns
+            && (existing.scan_ts_ns == 0 || current_scan_ts_ns >= existing.scan_ts_ns)
+            && existing.blob_cache == new_blob_cache
+        {
+            let racy_cutoff = existing
+                .blob_scan_ts_ns
+                .saturating_sub(existing.racy_window_ns);
+            let all_strictly_outside_racy = existing
+                .blob_cache
+                .values()
+                .all(|e| e.mtime_ns < racy_cutoff && e.ctime_ns < racy_cutoff);
+            if all_strictly_outside_racy {
+                return;
+            }
+        }
+    }
+    let mut ds = loaded_dirstate.unwrap_or_default();
+    if ds.version > DirstateV2::FORMAT_VERSION {
+        ds = DirstateV2::default();
+    }
+    let root_is_empty = ds.root.files.is_empty() && ds.root.subdirs.is_empty();
+    if root_is_empty {
+        ds.scan_ts_ns = current_scan_ts_ns;
+        ds.version = DirstateV2::FORMAT_VERSION;
+    }
+    ds.blob_scan_ts_ns = current_scan_ts_ns;
+    ds.blob_cache = new_blob_cache;
+    let _ = ds.save(common_dir, workspace_id);
 }
 
 fn preserve_sparse_skip_worktree(
@@ -1145,10 +1463,16 @@ struct WalkCtx<'a> {
     repo: &'a mut Repository,
     format: arks_hash::ObjectFormat,
     oid_kind: OidKind,
-    root: &'a Path,
     prev_files: &'a BTreeMap<String, (TreeMode, Oid)>,
+    prev_blob_cache: Option<&'a BTreeMap<String, CachedBlobEntry>>,
+    prev_blob_scan_ts_ns: u128,
+    current_scan_ts_ns: u128,
+    racy_window_ns: u128,
+    clock_jumped_back: bool,
+    policy_fp: u64,
     policy: &'a SnapshotPolicy,
     out: &'a mut BTreeMap<String, (TreeMode, Oid)>,
+    new_blob_cache: &'a mut BTreeMap<String, CachedBlobEntry>,
     oversized: &'a mut Vec<OversizedFile>,
     secrets: &'a mut Vec<SecretFinding>,
 }
@@ -1156,6 +1480,7 @@ struct WalkCtx<'a> {
 fn walk_work_tree(
     ctx: &mut WalkCtx<'_>,
     dir: &Path,
+    prefix: &str,
     ignore_rules: &mut Vec<IgnoreRule>,
     parent_ignored: bool,
 ) -> Result<(), KineticError> {
@@ -1169,11 +1494,15 @@ fn walk_work_tree(
             continue;
         }
         let full = entry.path();
-        let rel = full
-            .strip_prefix(ctx.root)
-            .map_err(|e| KineticError::InvalidFormat(e.to_string()))?
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = if prefix.is_empty() {
+            name_str.into_owned()
+        } else {
+            let mut s = String::with_capacity(prefix.len() + 1 + name_str.len());
+            s.push_str(prefix);
+            s.push('/');
+            s.push_str(&name_str);
+            s
+        };
 
         let meta = fs::symlink_metadata(&full)?;
         let is_dir = meta.file_type().is_dir();
@@ -1224,7 +1553,7 @@ fn walk_work_tree(
             if !dir_ignored {
                 append_ignore_file(&full.join(".gitignore"), &rel, ignore_rules);
             }
-            walk_work_tree(ctx, &full, ignore_rules, dir_ignored)?;
+            walk_work_tree(ctx, &full, &rel, ignore_rules, dir_ignored)?;
             ignore_rules.truncate(saved_len);
             continue;
         }
@@ -1290,7 +1619,42 @@ fn walk_work_tree(
                 });
                 continue;
             }
+
+            let mt = dirstate_v2::mtime_ns(&meta);
+            let ct = dirstate_v2::ctime_ns(&meta);
+            let (ino, dev) = dirstate_v2::stat_ino_dev(&meta);
+            let exec = dirstate_v2::is_executable(&meta);
+
+            // Fast path: tracked regular file with settled matching stat identity, policy
+            // fingerprint, and defense-in-depth `prev_files` match skips `fs::read` + ODB `put`.
+            if let Some(&(prev_mode, prev_oid)) = ctx.prev_files.get(&rel)
+                && let Some(cached) = ctx.prev_blob_cache.and_then(|c| c.get(&rel))
+                && cached.policy_fp == ctx.policy_fp
+                && cached.kind == DirstateEntryKind::Regular
+                && cached.size == size
+                && cached.mtime_ns == mt
+                && cached.ctime_ns == ct
+                && cached.ino == ino
+                && cached.dev == dev
+                && cached.executable == exec
+                && !ctx.clock_jumped_back
+                && !dirstate_v2::is_stat_racy_for_window(
+                    mt,
+                    ct,
+                    ctx.prev_blob_scan_ts_ns,
+                    ctx.current_scan_ts_ns,
+                    ctx.racy_window_ns,
+                )
+                && tree_mode_from_u32(cached.mode) == Some(prev_mode)
+                && Oid::from_hex(&cached.oid_hex).ok() == Some(prev_oid)
+            {
+                ctx.new_blob_cache.insert(rel.clone(), cached.clone());
+                ctx.out.insert(rel, (prev_mode, prev_oid));
+                continue;
+            }
+
             let mut bytes = fs::read(&full)?;
+            let orig_read_len = bytes.len() as u64;
             // Safety Gate 2: Secret Quarantine for untracked files.
             if !already_tracked && let Some(rule) = detect_secret(&rel, &bytes) {
                 let blocked = ctx.policy.secret_guard == SecretGuardMode::Block;
@@ -1334,6 +1698,23 @@ fn walk_work_tree(
                 .repo
                 .store_mut()
                 .put(ctx.format, &RawObject::new(ObjectKind::Blob, bytes))?;
+            if orig_read_len == size {
+                ctx.new_blob_cache.insert(
+                    rel.clone(),
+                    CachedBlobEntry {
+                        oid_hex: oid.to_hex(),
+                        mode: tree_mode_to_u32(mode),
+                        policy_fp: ctx.policy_fp,
+                        size,
+                        mtime_ns: mt,
+                        ctime_ns: ct,
+                        ino,
+                        dev,
+                        kind: DirstateEntryKind::Regular,
+                        executable: exec,
+                    },
+                );
+            }
             ctx.out.insert(rel, (mode, oid));
         }
     }
@@ -1376,7 +1757,6 @@ mod tests {
     use crate::conflict::{ConflictExpr, SameChangePolicy, merge_trees_algebraic};
     use crate::resolvers::ResolverRegistry;
     use arks_hash::ObjectFormat;
-    use arks_object::{Tree, TreeEntry};
     use tempfile::TempDir;
 
     fn init_repo(dir: &Path) -> Repository {

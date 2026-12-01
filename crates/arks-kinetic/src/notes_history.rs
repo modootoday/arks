@@ -9,14 +9,16 @@
 //!
 //! Spec: `.spec/sot/arks-repository-layout-and-history-preservation.sot.md` §3.
 
-use crate::atomic::write_atomic;
+use crate::atomic::{
+    read_file_if_exists_retrying, remove_file_if_exists, write_content_addressed_sharded,
+};
 use crate::attest::{VerificationAttestation, list_attestations};
 use crate::envelope::{
     ChangeUid, KineticEnvelope, MutationCause, MutationEdge, ProvenanceHeader, Visibility,
     extract_change_id_trailer,
 };
 use crate::error::KineticError;
-use crate::format::meta_dir;
+use crate::format::{list_object_files, meta_dir};
 use crate::store::KineticStore;
 use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
 use arks_oid::Oid;
@@ -25,7 +27,6 @@ use arks_repo::Repository;
 use arks_store::ObjectStore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::fs;
 use std::time::Duration;
 
 /// Canonical Git notes reference for portable per-commit Kinetic metadata.
@@ -684,8 +685,14 @@ fn persist_envelope_atomic(
     envelope: &KineticEnvelope,
 ) -> Result<(), KineticError> {
     let bytes = serde_json::to_vec(envelope)?;
-    let path = meta_dir(kstore.common_dir()).join(format!("{}.json", envelope.commit_oid));
-    write_atomic(&path, &bytes)
+    let mdir = meta_dir(kstore.common_dir());
+    let written_path =
+        write_content_addressed_sharded(&mdir, &envelope.commit_oid, "json", &bytes)?;
+    let legacy_flat = mdir.join(format!("{}.json", envelope.commit_oid));
+    if legacy_flat != written_path && legacy_flat.is_file() {
+        let _ = remove_file_if_exists(&legacy_flat);
+    }
+    Ok(())
 }
 
 fn load_all_local_envelopes(kstore: &KineticStore) -> Result<Vec<KineticEnvelope>, KineticError> {
@@ -694,13 +701,10 @@ fn load_all_local_envelopes(kstore: &KineticStore) -> Result<Vec<KineticEnvelope
         return Ok(Vec::new());
     }
     let mut envelopes = Vec::new();
-    for entry in fs::read_dir(&dir)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || name.ends_with(".tmp") || !name.ends_with(".json") {
+    for (_id, path) in list_object_files(&dir, "json")? {
+        let Some(bytes) = read_file_if_exists_retrying(&path)? else {
             continue;
-        }
-        let bytes = fs::read(entry.path())?;
+        };
         let env: KineticEnvelope = serde_json::from_slice(&bytes)?;
         envelopes.push(env);
     }
@@ -1132,8 +1136,10 @@ mod tests {
     use super::*;
     use crate::attest::{AttestationSpec, record_attestation};
     use crate::envelope::ActorKind;
+    use crate::format::{resolve_object_path, sharded_object_path};
     use crate::store::KineticCommitSpec;
     use arks_hash::ObjectFormat;
+    use std::fs;
     use std::path::Path;
     use std::process::Command;
     use tempfile::TempDir;
@@ -1558,8 +1564,13 @@ mod tests {
         assert_eq!(exp2.exported, 0);
         assert_eq!(exp2.total_notes, 1);
 
-        // Remove local `arks/kinetic/meta/<c1>.json` to simulate a fresh clone with notes fetched.
-        let meta_file = meta_dir(repo.common_dir()).join(format!("{}.json", c1.to_hex()));
+        // Remove local `arks/kinetic/meta/<xx>/<rest>.json` to simulate a fresh clone with notes fetched.
+        let meta_file =
+            resolve_object_path(&meta_dir(repo.common_dir()), &c1.to_hex(), "json").unwrap();
+        assert_eq!(
+            meta_file,
+            sharded_object_path(&meta_dir(repo.common_dir()), &c1.to_hex(), "json").unwrap()
+        );
         fs::remove_file(&meta_file).unwrap();
         assert!(kstore.get_envelope(&c1).unwrap().is_none());
 
@@ -2124,5 +2135,54 @@ mod tests {
         let report2 = import_kinetic_history_from_notes(&repo, &kstore).unwrap();
         assert_eq!(report2.imported, 0);
         assert_eq!(report2.skipped_existing, 2);
+    }
+
+    #[test]
+    fn export_and_import_support_legacy_flat_and_sharded_meta_envelopes() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+        let c_flat = put_commit(&mut repo, "legacy flat\n", None, 700);
+        let c_sharded = put_commit(&mut repo, "new sharded\n", Some(c_flat), 710);
+        let uid_flat = ChangeUid::generate();
+        let uid_sharded = ChangeUid::generate();
+
+        // Plant legacy flat envelope directly under `meta/<oid>.json`.
+        let flat_env = KineticEnvelope::new_draft(&c_flat, uid_flat);
+        let flat_path = meta_dir(repo.common_dir()).join(format!("{}.json", c_flat.to_hex()));
+        fs::write(&flat_path, serde_json::to_vec(&flat_env).unwrap()).unwrap();
+
+        // Write sharded envelope through `KineticStore::put_envelope`.
+        let sharded_env = KineticEnvelope::new_draft(&c_sharded, uid_sharded);
+        kstore.put_envelope(&sharded_env).unwrap();
+
+        let exp = export_kinetic_history_to_notes(&mut repo, &kstore, sig(720)).unwrap();
+        assert_eq!(exp.exported, 2);
+        assert_eq!(
+            read_commit_history_note(&repo, &c_flat).unwrap().change_uid,
+            uid_flat.to_base32()
+        );
+        assert_eq!(
+            read_commit_history_note(&repo, &c_sharded)
+                .unwrap()
+                .change_uid,
+            uid_sharded.to_base32()
+        );
+
+        // Remove both local envelopes and re-import from notes -> written to sharded paths.
+        fs::remove_file(&flat_path).unwrap();
+        let sharded_path =
+            sharded_object_path(&meta_dir(repo.common_dir()), &c_sharded.to_hex(), "json").unwrap();
+        fs::remove_file(&sharded_path).unwrap();
+
+        let imp = import_kinetic_history_from_notes(&repo, &kstore).unwrap();
+        assert_eq!(imp.imported, 2);
+        assert!(
+            sharded_object_path(&meta_dir(repo.common_dir()), &c_flat.to_hex(), "json")
+                .unwrap()
+                .is_file()
+        );
+        assert!(sharded_path.is_file());
     }
 }

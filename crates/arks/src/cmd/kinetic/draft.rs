@@ -2,7 +2,8 @@
 
 use crate::cmd::kinetic::{
     colocated, default_actor, default_signature, load_view_and_dag, materialize_commit_to_worktree,
-    open_kinetic_and_sync, resolve_single_rev, set_workspace_head, wants_help_flag,
+    materialize_commit_to_worktree_diff, open_kinetic_and_sync, resolve_single_rev,
+    set_workspace_head, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_kinetic::{ActorKind, ChangeUid, KineticCommitSpec, ProvenanceHeader, Visibility};
@@ -57,7 +58,7 @@ pub fn cmd_draft(args: &[String]) -> CliResult<()> {
         }
     }
 
-    let (mut repo, kstore, _) = open_kinetic_and_sync(true)?;
+    let (mut repo, kstore, snap_report) = open_kinetic_and_sync(true)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
     let ws_id = colocated::workspace_id_for_repo(&repo);
 
@@ -128,7 +129,11 @@ pub fn cmd_draft(args: &[String]) -> CliResult<()> {
     colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &new_oid);
 
     let uid_str = env.change_uid.to_base32();
-    materialize_commit_to_worktree(&repo, &new_oid, prev_wc.as_ref())?;
+    if snap_report.is_some() {
+        materialize_commit_to_worktree_diff(&repo, &new_oid, prev_wc.as_ref())?;
+    } else {
+        materialize_commit_to_worktree(&repo, &new_oid, prev_wc.as_ref())?;
+    }
     colocated::sync_colocated_head_and_index(&mut repo, &new_oid, None)?;
     colocated::record_colocated_head_in_view(&repo, &mut view);
     set_workspace_head(&mut view, &ws_id, &new_oid, Some(uid_str.clone()));
@@ -177,7 +182,7 @@ pub fn cmd_prev(args: &[String]) -> CliResult<()> {
     colocated::preflight_mutation("prev")?;
 
     let json_out = args.iter().any(|a| a == "--json");
-    let (mut repo, kstore, _) = open_kinetic_and_sync(true)?;
+    let (mut repo, kstore, snap_report) = open_kinetic_and_sync(true)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
     let ws_id = colocated::workspace_id_for_repo(&repo);
     let cur = colocated::current_wc_oid_for_repo(&repo, &view)
@@ -192,7 +197,11 @@ pub fn cmd_prev(args: &[String]) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))?;
     let uid = env.change_uid.to_base32();
 
-    materialize_commit_to_worktree(&repo, &target, Some(&cur))?;
+    if snap_report.is_some() {
+        materialize_commit_to_worktree_diff(&repo, &target, Some(&cur))?;
+    } else {
+        materialize_commit_to_worktree(&repo, &target, Some(&cur))?;
+    }
     colocated::sync_colocated_head_and_index(&mut repo, &target, None)?;
     colocated::record_colocated_head_in_view(&repo, &mut view);
     set_workspace_head(&mut view, &ws_id, &target, Some(uid.clone()));
@@ -240,7 +249,7 @@ pub fn cmd_next(args: &[String]) -> CliResult<()> {
     colocated::preflight_mutation("next")?;
 
     let json_out = args.iter().any(|a| a == "--json");
-    let (mut repo, kstore, _) = open_kinetic_and_sync(true)?;
+    let (mut repo, kstore, snap_report) = open_kinetic_and_sync(true)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
     let ws_id = colocated::workspace_id_for_repo(&repo);
     let cur = colocated::current_wc_oid_for_repo(&repo, &view)
@@ -258,7 +267,11 @@ pub fn cmd_next(args: &[String]) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))?;
     let uid = env.change_uid.to_base32();
 
-    materialize_commit_to_worktree(&repo, &target, Some(&cur))?;
+    if snap_report.is_some() {
+        materialize_commit_to_worktree_diff(&repo, &target, Some(&cur))?;
+    } else {
+        materialize_commit_to_worktree(&repo, &target, Some(&cur))?;
+    }
     colocated::sync_colocated_head_and_index(&mut repo, &target, None)?;
     colocated::record_colocated_head_in_view(&repo, &mut view);
     set_workspace_head(&mut view, &ws_id, &target, Some(uid.clone()));

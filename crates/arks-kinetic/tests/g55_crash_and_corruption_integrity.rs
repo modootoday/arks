@@ -105,11 +105,18 @@ fn count_files_with_suffix(dir: &Path, suffix: &str) -> usize {
     if !dir.is_dir() {
         return 0;
     }
-    fs::read_dir(dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().ends_with(suffix))
-        .count()
+    let mut total = 0usize;
+    for entry in fs::read_dir(dir).unwrap().filter_map(|e| e.ok()) {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if path.is_dir() && arks_kinetic::is_two_hex_dir_name(&name_str) {
+            total += count_files_with_suffix(&path, suffix);
+        } else if name_str.ends_with(suffix) {
+            total += 1;
+        }
+    }
+    total
 }
 
 fn count_tmp_files(dir: &Path) -> usize {
@@ -444,15 +451,23 @@ fn g55_fault_injection_matrix_all_sidecar_dirs_fail_closed() {
     );
 
     let format_marker_path = format_path(&common);
-    let dag_index_path = dag_dir(&common).join("index.json");
+    let dag_index_path = dag_dir(&common).join("index.bin");
     let head_path = journal_heads_dir(&common).join(&op.op_id);
-    let view_path = journal_views_dir(&common).join(format!("{}.json", op.view_id));
-    let op_path = journal_ops_dir(&common).join(format!("{}.json", op.op_id));
-    let meta_path = meta_dir(&common).join(format!("{}.json", commit_oid.to_hex()));
-    let conflict_path = conflicts_dir(&common).join(format!("{conflict_id}.json"));
-    let attest_path = attestations_dir(&common).join(format!("{}.json", attest.attest_oid));
+    let view_path =
+        arks_kinetic::sharded_object_path(&journal_views_dir(&common), &op.view_id, "json")
+            .unwrap();
+    let op_path =
+        arks_kinetic::sharded_object_path(&journal_ops_dir(&common), &op.op_id, "json").unwrap();
+    let meta_path =
+        arks_kinetic::sharded_object_path(&meta_dir(&common), &commit_oid.to_hex(), "json")
+            .unwrap();
+    let conflict_path =
+        arks_kinetic::sharded_object_path(&conflicts_dir(&common), &conflict_id, "json").unwrap();
+    let attest_path =
+        arks_kinetic::sharded_object_path(&attestations_dir(&common), &attest.attest_oid, "json")
+            .unwrap();
     let ws_rec_path = workspaces_dir(&common).join(format!("{ws_id}.json"));
-    let ws_dirstate_path = workspaces_dir(&common).join(format!("{ws_id}.dirstate.json"));
+    let ws_dirstate_path = workspaces_dir(&common).join(format!("{ws_id}.dirstate.bin"));
 
     // --- Matrix A: Truncated (mid-write crash), 0-byte & corrupt files across EVERY sidecar dir ---
     struct FaultCase<'a> {

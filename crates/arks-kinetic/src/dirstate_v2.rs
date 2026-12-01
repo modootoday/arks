@@ -22,13 +22,17 @@
 //! directories (plus any brand-new nested subtrees) and recomputes Merkle hashes along their
 //! ancestor chains — skipping 100% of untouched subtrees in `O(changed)`.
 
-use crate::atomic::{sha256_hex, write_atomic};
+use crate::atomic::{
+    read_file_if_exists_retrying, remove_file_if_exists, sha256_hex, write_atomic_nosync,
+};
 use crate::error::KineticError;
 use crate::format::{ensure_kinetic_layout, workspaces_dir};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Entry classification stored in a [`FileStatRecord`].
@@ -59,6 +63,24 @@ pub struct FileStatRecord {
     #[serde(default)]
     pub kind: DirstateEntryKind,
     pub sha256: String,
+    pub executable: bool,
+}
+
+/// Cached Git blob identity keyed by repository-relative path inside [`DirstateV2::blob_cache`].
+///
+/// Allows `snapshot_working_copy` to skip `fs::read` and Git ODB hashing on settled,
+/// unchanged tracked files while preserving full racy-git, stat-identity, and policy safety.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedBlobEntry {
+    pub oid_hex: String,
+    pub mode: u32,
+    pub policy_fp: u64,
+    pub size: u64,
+    pub mtime_ns: u128,
+    pub ctime_ns: u128,
+    pub ino: u64,
+    pub dev: u64,
+    pub kind: DirstateEntryKind,
     pub executable: bool,
 }
 
@@ -126,8 +148,15 @@ fn default_racy_window_ns() -> u128 {
     DirstateV2::DEFAULT_RACY_WINDOW_NS
 }
 
+const BINARY_HEADER_LEN: usize = 104;
+const BINARY_CHECKSUM_LEN: usize = 32;
+const FLAG_ROOT_MERKLE_PRESENT: u16 = 1 << 0;
+const MAX_TREE_DEPTH: usize = 512;
+const MAX_COLLECTION_ITEMS: usize = 10_000_000;
+const MAX_STRING_BYTES: usize = 16 * 1024 * 1024;
+
 /// Persistent Tier 3 hierarchical Merkle `dirstate-v2` index.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirstateV2 {
     pub version: u32,
     #[serde(default)]
@@ -135,6 +164,10 @@ pub struct DirstateV2 {
     #[serde(default = "default_racy_window_ns")]
     pub racy_window_ns: u128,
     pub root: DirMerkleNode,
+    #[serde(default)]
+    pub blob_scan_ts_ns: u128,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blob_cache: BTreeMap<String, CachedBlobEntry>,
 }
 
 impl Default for DirstateV2 {
@@ -144,6 +177,8 @@ impl Default for DirstateV2 {
             scan_ts_ns: 0,
             racy_window_ns: Self::DEFAULT_RACY_WINDOW_NS,
             root: DirMerkleNode::default(),
+            blob_scan_ts_ns: 0,
+            blob_cache: BTreeMap::new(),
         }
     }
 }
@@ -151,6 +186,12 @@ impl Default for DirstateV2 {
 impl DirstateV2 {
     /// Current on-disk dirstate schema version (v3: full stat identity + racy-git + special entries).
     pub const FORMAT_VERSION: u32 = 3;
+
+    /// Magic header identifying versioned SHA-256 checksum-verified binary `dirstate-v2` files.
+    pub const BINARY_MAGIC: &'static [u8; 8] = b"ARKSDIR2";
+
+    /// Binary container encoding version.
+    pub const BINARY_CONTAINER_VERSION: u16 = 1;
 
     /// Default racy-git safety window: 25 ms (covers Windows NTFS 15.6 ms and Linux coarse clock ticks).
     pub const DEFAULT_RACY_WINDOW_NS: u128 = 25_000_000;
@@ -162,6 +203,8 @@ impl DirstateV2 {
             scan_ts_ns: 0,
             racy_window_ns: Self::DEFAULT_RACY_WINDOW_NS,
             root: DirMerkleNode::default(),
+            blob_scan_ts_ns: 0,
+            blob_cache: BTreeMap::new(),
         };
         let report = ds.scan_incremental(work_tree, None)?;
         Ok((ds, report))
@@ -181,24 +224,108 @@ impl DirstateV2 {
         out
     }
 
-    /// Persist atomically to `.git/arks/kinetic/workspaces/<ws_id>.dirstate.json`.
-    pub fn save(&self, common_dir: &Path, workspace_id: &str) -> Result<(), KineticError> {
-        ensure_kinetic_layout(common_dir)?;
-        let path = workspaces_dir(common_dir).join(format!("{workspace_id}.dirstate.json"));
-        let bytes = serde_json::to_vec(self)?;
-        write_atomic(&path, &bytes)
+    /// Encode this `DirstateV2` into the versioned, SHA-256 checksum-verified binary format (`ARKSDIR2`).
+    pub fn to_binary(&self) -> Result<Vec<u8>, KineticError> {
+        if self.version > Self::FORMAT_VERSION {
+            return Err(KineticError::InvalidFormat(format!(
+                "unsupported dirstate-v2 format version {} (max supported {})",
+                self.version,
+                Self::FORMAT_VERSION
+            )));
+        }
+        let total_file_count = self.root.file_count() as u64;
+        let (flags, root_merkle_raw) = match decode_hex_fixed::<32>(&self.root.merkle_hash) {
+            Some(raw) => (FLAG_ROOT_MERKLE_PRESENT, raw),
+            None => (0u16, [0u8; 32]),
+        };
+
+        let est_entries = self.root.file_count().saturating_add(self.blob_cache.len());
+        let cap = BINARY_HEADER_LEN
+            .saturating_add(est_entries.saturating_mul(128))
+            .saturating_add(BINARY_CHECKSUM_LEN)
+            .min(64 * 1024 * 1024);
+        let mut buf = Vec::with_capacity(cap);
+
+        buf.extend_from_slice(Self::BINARY_MAGIC);
+        buf.extend_from_slice(&Self::BINARY_CONTAINER_VERSION.to_le_bytes());
+        buf.extend_from_slice(&flags.to_le_bytes());
+        buf.extend_from_slice(&self.version.to_le_bytes());
+        buf.extend_from_slice(&self.scan_ts_ns.to_le_bytes());
+        buf.extend_from_slice(&self.racy_window_ns.to_le_bytes());
+        buf.extend_from_slice(&self.blob_scan_ts_ns.to_le_bytes());
+        buf.extend_from_slice(&total_file_count.to_le_bytes());
+        buf.extend_from_slice(&root_merkle_raw);
+
+        encode_dir_node(&mut buf, &self.root, 0)?;
+        encode_blob_cache(&mut buf, &self.blob_cache)?;
+
+        let digest = Sha256::digest(&buf);
+        buf.extend_from_slice(&digest);
+        Ok(buf)
     }
 
-    /// Load cached `DirstateV2` for `workspace_id` if present.
-    ///
-    /// Rejects corrupt JSON and unsupported future format versions fail-closed.
-    pub fn load(common_dir: &Path, workspace_id: &str) -> Result<Option<Self>, KineticError> {
-        let path = workspaces_dir(common_dir).join(format!("{workspace_id}.dirstate.json"));
-        if !path.is_file() {
-            return Ok(None);
+    /// Decode a `DirstateV2` from the versioned binary format (`ARKSDIR2`), strictly validating
+    /// magic, bounds, schema version, structural consistency, and the trailing SHA-256 checksum.
+    pub fn from_binary(bytes: &[u8]) -> Result<Self, KineticError> {
+        let header = validate_binary_header(bytes)?;
+        let body = &bytes[BINARY_HEADER_LEN..bytes.len() - BINARY_CHECKSUM_LEN];
+        let mut reader = BinReader::new(body);
+
+        let root = decode_dir_node(&mut reader, 0)?;
+        let blob_cache = decode_blob_cache(&mut reader)?;
+        if reader.remaining() != 0 {
+            return Err(KineticError::InvalidFormat(format!(
+                "trailing {} unexpected byte(s) in dirstate-v2 binary payload",
+                reader.remaining()
+            )));
         }
-        let bytes = fs::read(&path)?;
-        let ds: Self = serde_json::from_slice(&bytes)?;
+
+        let actual_count = root.file_count() as u64;
+        if actual_count != header.total_file_count {
+            return Err(KineticError::InvalidFormat(format!(
+                "dirstate-v2 header file count {} does not match decoded tree count {}",
+                header.total_file_count, actual_count
+            )));
+        }
+        if (header.flags & FLAG_ROOT_MERKLE_PRESENT) != 0 {
+            let expected_hex = encode_lower_hex(&header.root_merkle_raw);
+            if root.merkle_hash != expected_hex {
+                return Err(KineticError::InvalidFormat(
+                    "dirstate-v2 header root merkle hash does not match decoded root node".into(),
+                ));
+            }
+        } else if decode_hex_fixed::<32>(&root.merkle_hash).is_some() {
+            return Err(KineticError::InvalidFormat(
+                "dirstate-v2 header omitted root merkle hash flag for populated merkle root".into(),
+            ));
+        }
+
+        Ok(Self {
+            version: header.version,
+            scan_ts_ns: header.scan_ts_ns,
+            racy_window_ns: header.racy_window_ns,
+            root,
+            blob_scan_ts_ns: header.blob_scan_ts_ns,
+            blob_cache,
+        })
+    }
+
+    /// Decode a `DirstateV2` from either binary (`ARKSDIR2`) or legacy JSON bytes.
+    ///
+    /// Rejects corrupt data, truncated files, tampered checksums, and unsupported future versions
+    /// fail-closed.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, KineticError> {
+        if bytes.starts_with(Self::BINARY_MAGIC) {
+            Self::from_binary(bytes)
+        } else {
+            Self::from_json_bytes(bytes)
+        }
+    }
+
+    /// Decode legacy JSON-encoded `DirstateV2` bytes, failing closed on corrupt JSON or
+    /// unsupported future schema versions.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, KineticError> {
+        let ds: Self = serde_json::from_slice(bytes)?;
         if ds.version > Self::FORMAT_VERSION {
             return Err(KineticError::InvalidFormat(format!(
                 "unsupported dirstate-v2 format version {} (max supported {})",
@@ -206,7 +333,42 @@ impl DirstateV2 {
                 Self::FORMAT_VERSION
             )));
         }
-        Ok(Some(ds))
+        Ok(ds)
+    }
+
+    /// Persist atomically to `.git/arks/kinetic/workspaces/<ws_id>.dirstate.bin` via
+    /// [`write_atomic_nosync`] and remove any stale legacy `<ws_id>.dirstate.json` file.
+    pub fn save(&self, common_dir: &Path, workspace_id: &str) -> Result<(), KineticError> {
+        validate_dirstate_workspace_id(workspace_id)?;
+        let dir = workspaces_dir(common_dir);
+        if !dir.is_dir() {
+            ensure_kinetic_layout(common_dir)?;
+        }
+        let bytes = self.to_binary()?;
+        let bin_path = dir.join(format!("{workspace_id}.dirstate.bin"));
+        write_atomic_nosync(&bin_path, &bytes)?;
+        let legacy_json_path = dir.join(format!("{workspace_id}.dirstate.json"));
+        let _ = remove_file_if_exists(&legacy_json_path);
+        Ok(())
+    }
+
+    /// Load cached `DirstateV2` for `workspace_id` if present.
+    ///
+    /// Checks `<ws_id>.dirstate.bin` first (failing closed on any binary corruption or checksum
+    /// mismatch), falling back to legacy `<ws_id>.dirstate.json` only when `.dirstate.bin` is
+    /// absent (also failing closed on corrupt JSON or unsupported future schema versions).
+    pub fn load(common_dir: &Path, workspace_id: &str) -> Result<Option<Self>, KineticError> {
+        validate_dirstate_workspace_id(workspace_id)?;
+        let dir = workspaces_dir(common_dir);
+        let bin_path = dir.join(format!("{workspace_id}.dirstate.bin"));
+        if let Some(bytes) = read_file_if_exists_retrying(&bin_path)? {
+            return Ok(Some(Self::from_binary(&bytes)?));
+        }
+        let json_path = dir.join(format!("{workspace_id}.dirstate.json"));
+        if let Some(bytes) = read_file_if_exists_retrying(&json_path)? {
+            return Ok(Some(Self::from_json_bytes(&bytes)?));
+        }
+        Ok(None)
     }
 
     /// Incrementally update the Merkle tree.
@@ -247,24 +409,586 @@ impl DirstateV2 {
             // Preserve the global full-scan watermark and schema upgrade boundary:
             // - Legacy format versions remain un-upgraded with `scan_ts_ns = 0` until a full
             //   scan upgrades every subtree with full stat identity.
-            // - A backward system-clock jump invalidates the global watermark (`scan_ts_ns = 0`)
-            //   so unvisited subtrees are forced to re-hash on the next full scan.
+            // - A backward system-clock jump invalidates BOTH `scan_ts_ns` and `blob_scan_ts_ns`
+            //   so unvisited subtrees and snapshot blob caches are forced to re-hash.
             // - An already-zero `scan_ts_ns` remains `0` until a full scan completes.
             if self.version != Self::FORMAT_VERSION
                 || (self.scan_ts_ns != 0 && current_scan_ts_ns < self.scan_ts_ns)
+                || (self.blob_scan_ts_ns != 0 && current_scan_ts_ns < self.blob_scan_ts_ns)
             {
                 self.scan_ts_ns = 0;
+                self.blob_scan_ts_ns = 0;
             }
             finalize_report(&self.root, &mut report);
             return Ok(report);
         }
 
+        if self.blob_scan_ts_ns != 0 && current_scan_ts_ns < self.blob_scan_ts_ns {
+            self.blob_scan_ts_ns = 0;
+        }
         scan_dir_full(work_tree, "", &mut self.root, &mut ctx, &mut report)?;
         self.scan_ts_ns = current_scan_ts_ns;
         self.version = Self::FORMAT_VERSION;
         finalize_report(&self.root, &mut report);
         Ok(report)
     }
+}
+
+fn validate_dirstate_workspace_id(workspace_id: &str) -> Result<(), KineticError> {
+    if workspace_id.is_empty()
+        || workspace_id == "."
+        || workspace_id == ".."
+        || workspace_id.contains('/')
+        || workspace_id.contains('\\')
+        || workspace_id.contains("..")
+        || workspace_id.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(KineticError::InvalidFormat(format!(
+            "invalid workspace_id `{workspace_id}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Safe bounded-slice view over a verified binary `DirstateV2` (`ARKSDIR2`) buffer.
+///
+/// Validates magic, container/schema version, flags, and the trailing SHA-256 checksum once on
+/// construction, then reads header metadata in `O(1)` without full deserialization.
+#[derive(Debug, Clone)]
+pub struct DirstateV2View {
+    buf: Arc<[u8]>,
+}
+
+impl DirstateV2View {
+    /// Validate `bytes` (magic, header fields, and trailing SHA-256 checksum) and return a
+    /// bounded zero-copy view without deserializing the directory tree.
+    pub fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Result<Self, KineticError> {
+        let buf: Arc<[u8]> = bytes.into();
+        let _ = validate_binary_header(&buf)?;
+        Ok(Self { buf })
+    }
+
+    /// Open `.git/arks/kinetic/workspaces/<ws_id>.dirstate.bin` as a verified view if present.
+    pub fn open(common_dir: &Path, workspace_id: &str) -> Result<Option<Self>, KineticError> {
+        validate_dirstate_workspace_id(workspace_id)?;
+        let bin_path = workspaces_dir(common_dir).join(format!("{workspace_id}.dirstate.bin"));
+        let Some(bytes) = read_file_if_exists_retrying(&bin_path)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self::from_bytes(bytes)?))
+    }
+
+    /// Schema version stored in the fixed header (`<= DirstateV2::FORMAT_VERSION`).
+    pub fn version(&self) -> u32 {
+        read_u32_le(&self.buf, 12)
+    }
+
+    /// Full Merkle tree scan timestamp watermark in Unix nanoseconds.
+    pub fn scan_ts_ns(&self) -> u128 {
+        read_u128_le(&self.buf, 16)
+    }
+
+    /// Configured racy-git smudge window in nanoseconds.
+    pub fn racy_window_ns(&self) -> u128 {
+        read_u128_le(&self.buf, 32)
+    }
+
+    /// Snapshot blob-cache scan timestamp watermark in Unix nanoseconds.
+    pub fn blob_scan_ts_ns(&self) -> u128 {
+        read_u128_le(&self.buf, 48)
+    }
+
+    /// Total number of cached entries across `root` (stored in the fixed header).
+    pub fn file_count(&self) -> usize {
+        usize::try_from(read_u64_le(&self.buf, 64)).unwrap_or(usize::MAX)
+    }
+
+    /// Root Merkle hash hex string (`""` if the root node has not been hashed yet).
+    pub fn root_merkle_hash(&self) -> String {
+        let flags = read_u16_le(&self.buf, 10);
+        if (flags & FLAG_ROOT_MERKLE_PRESENT) == 0 {
+            return String::new();
+        }
+        match self.buf.get(72..104) {
+            Some(raw) => encode_lower_hex(raw),
+            None => String::new(),
+        }
+    }
+
+    /// Underlying verified binary bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// Fully decode this verified buffer into an owned [`DirstateV2`].
+    pub fn decode_full(&self) -> Result<DirstateV2, KineticError> {
+        DirstateV2::from_binary(&self.buf)
+    }
+}
+
+struct ParsedBinaryHeader {
+    flags: u16,
+    version: u32,
+    scan_ts_ns: u128,
+    racy_window_ns: u128,
+    blob_scan_ts_ns: u128,
+    total_file_count: u64,
+    root_merkle_raw: [u8; 32],
+}
+
+fn validate_binary_header(bytes: &[u8]) -> Result<ParsedBinaryHeader, KineticError> {
+    if bytes.len() < BINARY_HEADER_LEN + BINARY_CHECKSUM_LEN {
+        return Err(KineticError::InvalidFormat(format!(
+            "truncated dirstate-v2 binary ({} bytes, minimum {})",
+            bytes.len(),
+            BINARY_HEADER_LEN + BINARY_CHECKSUM_LEN
+        )));
+    }
+    if bytes.get(0..8) != Some(DirstateV2::BINARY_MAGIC.as_slice()) {
+        return Err(KineticError::InvalidFormat(
+            "invalid dirstate-v2 binary magic header".into(),
+        ));
+    }
+
+    let payload_end = bytes.len() - BINARY_CHECKSUM_LEN;
+    let payload = &bytes[..payload_end];
+    let stored_checksum = &bytes[payload_end..];
+    let actual_checksum = Sha256::digest(payload);
+    if actual_checksum.as_slice() != stored_checksum {
+        return Err(KineticError::InvalidFormat(
+            "dirstate-v2 binary SHA-256 checksum mismatch".into(),
+        ));
+    }
+
+    let container_version = read_u16_le(bytes, 8);
+    if container_version != DirstateV2::BINARY_CONTAINER_VERSION {
+        return Err(KineticError::InvalidFormat(format!(
+            "unsupported dirstate-v2 binary container version {container_version} (expected {})",
+            DirstateV2::BINARY_CONTAINER_VERSION
+        )));
+    }
+    let flags = read_u16_le(bytes, 10);
+    if (flags & !FLAG_ROOT_MERKLE_PRESENT) != 0 {
+        return Err(KineticError::InvalidFormat(format!(
+            "unsupported dirstate-v2 binary flags {flags:#06x}"
+        )));
+    }
+    let version = read_u32_le(bytes, 12);
+    if version > DirstateV2::FORMAT_VERSION {
+        return Err(KineticError::InvalidFormat(format!(
+            "unsupported dirstate-v2 format version {version} (max supported {})",
+            DirstateV2::FORMAT_VERSION
+        )));
+    }
+
+    let scan_ts_ns = read_u128_le(bytes, 16);
+    let racy_window_ns = read_u128_le(bytes, 32);
+    let blob_scan_ts_ns = read_u128_le(bytes, 48);
+    let total_file_count = read_u64_le(bytes, 64);
+    let mut root_merkle_raw = [0u8; 32];
+    if let Some(slice) = bytes.get(72..104) {
+        root_merkle_raw.copy_from_slice(slice);
+    }
+    if (flags & FLAG_ROOT_MERKLE_PRESENT) == 0 && root_merkle_raw != [0u8; 32] {
+        return Err(KineticError::InvalidFormat(
+            "non-zero root merkle bytes in dirstate-v2 header when merkle flag is unset".into(),
+        ));
+    }
+
+    Ok(ParsedBinaryHeader {
+        flags,
+        version,
+        scan_ts_ns,
+        racy_window_ns,
+        blob_scan_ts_ns,
+        total_file_count,
+        root_merkle_raw,
+    })
+}
+
+fn read_u16_le(buf: &[u8], offset: usize) -> u16 {
+    let Some(slice) = buf.get(offset..offset + 2) else {
+        return 0;
+    };
+    let mut arr = [0u8; 2];
+    arr.copy_from_slice(slice);
+    u16::from_le_bytes(arr)
+}
+
+fn read_u32_le(buf: &[u8], offset: usize) -> u32 {
+    let Some(slice) = buf.get(offset..offset + 4) else {
+        return 0;
+    };
+    let mut arr = [0u8; 4];
+    arr.copy_from_slice(slice);
+    u32::from_le_bytes(arr)
+}
+
+fn read_u64_le(buf: &[u8], offset: usize) -> u64 {
+    let Some(slice) = buf.get(offset..offset + 8) else {
+        return 0;
+    };
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(slice);
+    u64::from_le_bytes(arr)
+}
+
+fn read_u128_le(buf: &[u8], offset: usize) -> u128 {
+    let Some(slice) = buf.get(offset..offset + 16) else {
+        return 0;
+    };
+    let mut arr = [0u8; 16];
+    arr.copy_from_slice(slice);
+    u128::from_le_bytes(arr)
+}
+
+fn encode_kind_flags(kind: DirstateEntryKind, executable: bool) -> u8 {
+    let kind_bits = match kind {
+        DirstateEntryKind::Regular => 0u8,
+        DirstateEntryKind::Symlink => 1u8,
+        DirstateEntryKind::Gitlink => 2u8,
+    };
+    kind_bits | if executable { 0x04 } else { 0x00 }
+}
+
+fn decode_kind_flags(byte: u8) -> Result<(DirstateEntryKind, bool), KineticError> {
+    if (byte & !0x07) != 0 {
+        return Err(KineticError::InvalidFormat(format!(
+            "invalid dirstate-v2 entry kind/flags byte {byte:#04x}"
+        )));
+    }
+    let kind = match byte & 0x03 {
+        0 => DirstateEntryKind::Regular,
+        1 => DirstateEntryKind::Symlink,
+        2 => DirstateEntryKind::Gitlink,
+        other => {
+            return Err(KineticError::InvalidFormat(format!(
+                "unknown dirstate-v2 entry kind tag {other}"
+            )));
+        }
+    };
+    Ok((kind, (byte & 0x04) != 0))
+}
+
+fn hex_nibble_lower(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_fixed<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let raw = s.as_bytes();
+    if raw.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(2)) {
+        let hi = hex_nibble_lower(chunk[0])?;
+        let lo = hex_nibble_lower(chunk[1])?;
+        *dst = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn encode_lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn write_len_prefixed_str(out: &mut Vec<u8>, s: &str) -> Result<(), KineticError> {
+    if s.len() > MAX_STRING_BYTES {
+        return Err(KineticError::InvalidFormat(format!(
+            "dirstate-v2 string length {} exceeds limit {}",
+            s.len(),
+            MAX_STRING_BYTES
+        )));
+    }
+    let len = u32::try_from(s.len())
+        .map_err(|_| KineticError::InvalidFormat("dirstate-v2 string length overflow".into()))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+fn encode_hash_field(out: &mut Vec<u8>, s: &str) -> Result<(), KineticError> {
+    if s.is_empty() {
+        out.push(0);
+    } else if let Some(raw32) = decode_hex_fixed::<32>(s) {
+        out.push(1);
+        out.extend_from_slice(&raw32);
+    } else if let Some(raw20) = decode_hex_fixed::<20>(s) {
+        out.push(2);
+        out.extend_from_slice(&raw20);
+    } else {
+        out.push(3);
+        write_len_prefixed_str(out, s)?;
+    }
+    Ok(())
+}
+
+fn encode_dir_node(
+    out: &mut Vec<u8>,
+    node: &DirMerkleNode,
+    depth: usize,
+) -> Result<(), KineticError> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(KineticError::InvalidFormat(format!(
+            "dirstate-v2 directory nesting exceeds max depth {MAX_TREE_DEPTH}"
+        )));
+    }
+    out.extend_from_slice(&node.dir_mtime_ns.to_le_bytes());
+    encode_hash_field(out, &node.merkle_hash)?;
+
+    let file_count = u32::try_from(node.files.len())
+        .map_err(|_| KineticError::InvalidFormat("dirstate-v2 file count overflow".into()))?;
+    out.extend_from_slice(&file_count.to_le_bytes());
+    for (name, rec) in &node.files {
+        write_len_prefixed_str(out, name)?;
+        out.extend_from_slice(&rec.size.to_le_bytes());
+        out.extend_from_slice(&rec.mtime_ns.to_le_bytes());
+        out.extend_from_slice(&rec.ctime_ns.to_le_bytes());
+        out.extend_from_slice(&rec.ino.to_le_bytes());
+        out.extend_from_slice(&rec.dev.to_le_bytes());
+        out.push(encode_kind_flags(rec.kind, rec.executable));
+        encode_hash_field(out, &rec.sha256)?;
+    }
+
+    let subdir_count = u32::try_from(node.subdirs.len())
+        .map_err(|_| KineticError::InvalidFormat("dirstate-v2 subdir count overflow".into()))?;
+    out.extend_from_slice(&subdir_count.to_le_bytes());
+    for (name, sub) in &node.subdirs {
+        write_len_prefixed_str(out, name)?;
+        encode_dir_node(out, sub, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn encode_blob_cache(
+    out: &mut Vec<u8>,
+    cache: &BTreeMap<String, CachedBlobEntry>,
+) -> Result<(), KineticError> {
+    let count = u32::try_from(cache.len())
+        .map_err(|_| KineticError::InvalidFormat("dirstate-v2 blob cache count overflow".into()))?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for (rel_path, entry) in cache {
+        write_len_prefixed_str(out, rel_path)?;
+        encode_hash_field(out, &entry.oid_hex)?;
+        out.extend_from_slice(&entry.mode.to_le_bytes());
+        out.extend_from_slice(&entry.policy_fp.to_le_bytes());
+        out.extend_from_slice(&entry.size.to_le_bytes());
+        out.extend_from_slice(&entry.mtime_ns.to_le_bytes());
+        out.extend_from_slice(&entry.ctime_ns.to_le_bytes());
+        out.extend_from_slice(&entry.ino.to_le_bytes());
+        out.extend_from_slice(&entry.dev.to_le_bytes());
+        out.push(encode_kind_flags(entry.kind, entry.executable));
+    }
+    Ok(())
+}
+
+struct BinReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn read_exact(&mut self, len: usize) -> Result<&'a [u8], KineticError> {
+        let end = self.pos.checked_add(len).ok_or_else(|| {
+            KineticError::InvalidFormat("dirstate-v2 binary offset overflow".into())
+        })?;
+        let slice = self.data.get(self.pos..end).ok_or_else(|| {
+            KineticError::InvalidFormat("unexpected EOF in dirstate-v2 binary payload".into())
+        })?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, KineticError> {
+        let slice = self.read_exact(1)?;
+        Ok(slice[0])
+    }
+
+    fn read_u32(&mut self) -> Result<u32, KineticError> {
+        let slice = self.read_exact(4)?;
+        let mut arr = [0u8; 4];
+        arr.copy_from_slice(slice);
+        Ok(u32::from_le_bytes(arr))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, KineticError> {
+        let slice = self.read_exact(8)?;
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(slice);
+        Ok(u64::from_le_bytes(arr))
+    }
+
+    fn read_u128(&mut self) -> Result<u128, KineticError> {
+        let slice = self.read_exact(16)?;
+        let mut arr = [0u8; 16];
+        arr.copy_from_slice(slice);
+        Ok(u128::from_le_bytes(arr))
+    }
+
+    fn read_string(&mut self) -> Result<String, KineticError> {
+        let len = self.read_u32()? as usize;
+        if len > MAX_STRING_BYTES || len > self.remaining() {
+            return Err(KineticError::InvalidFormat(format!(
+                "invalid dirstate-v2 string length {len}"
+            )));
+        }
+        let bytes = self.read_exact(len)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| KineticError::InvalidFormat("invalid UTF-8 in dirstate-v2 binary".into()))
+    }
+}
+
+fn decode_hash_field(reader: &mut BinReader<'_>) -> Result<String, KineticError> {
+    match reader.read_u8()? {
+        0 => Ok(String::new()),
+        1 => Ok(encode_lower_hex(reader.read_exact(32)?)),
+        2 => Ok(encode_lower_hex(reader.read_exact(20)?)),
+        3 => reader.read_string(),
+        other => Err(KineticError::InvalidFormat(format!(
+            "invalid dirstate-v2 hash encoding tag {other}"
+        ))),
+    }
+}
+
+fn decode_dir_node(
+    reader: &mut BinReader<'_>,
+    depth: usize,
+) -> Result<DirMerkleNode, KineticError> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(KineticError::InvalidFormat(format!(
+            "dirstate-v2 binary nesting exceeds max depth {MAX_TREE_DEPTH}"
+        )));
+    }
+    let dir_mtime_ns = reader.read_u128()?;
+    let merkle_hash = decode_hash_field(reader)?;
+
+    let file_count = reader.read_u32()? as usize;
+    if file_count > MAX_COLLECTION_ITEMS {
+        return Err(KineticError::InvalidFormat(format!(
+            "dirstate-v2 binary file count {file_count} exceeds limit"
+        )));
+    }
+    let mut files = BTreeMap::new();
+    for _ in 0..file_count {
+        let name = reader.read_string()?;
+        let size = reader.read_u64()?;
+        let mtime_ns = reader.read_u128()?;
+        let ctime_ns = reader.read_u128()?;
+        let ino = reader.read_u64()?;
+        let dev = reader.read_u64()?;
+        let (kind, executable) = decode_kind_flags(reader.read_u8()?)?;
+        let sha256 = decode_hash_field(reader)?;
+        if files
+            .insert(
+                name,
+                FileStatRecord {
+                    size,
+                    mtime_ns,
+                    ctime_ns,
+                    ino,
+                    dev,
+                    kind,
+                    sha256,
+                    executable,
+                },
+            )
+            .is_some()
+        {
+            return Err(KineticError::InvalidFormat(
+                "duplicate file entry in dirstate-v2 binary".into(),
+            ));
+        }
+    }
+
+    let subdir_count = reader.read_u32()? as usize;
+    if subdir_count > MAX_COLLECTION_ITEMS {
+        return Err(KineticError::InvalidFormat(format!(
+            "dirstate-v2 binary subdir count {subdir_count} exceeds limit"
+        )));
+    }
+    let mut subdirs = BTreeMap::new();
+    for _ in 0..subdir_count {
+        let name = reader.read_string()?;
+        let sub = decode_dir_node(reader, depth + 1)?;
+        if subdirs.insert(name, sub).is_some() {
+            return Err(KineticError::InvalidFormat(
+                "duplicate subdir entry in dirstate-v2 binary".into(),
+            ));
+        }
+    }
+
+    Ok(DirMerkleNode {
+        dir_mtime_ns,
+        merkle_hash,
+        files,
+        subdirs,
+    })
+}
+
+fn decode_blob_cache(
+    reader: &mut BinReader<'_>,
+) -> Result<BTreeMap<String, CachedBlobEntry>, KineticError> {
+    let count = reader.read_u32()? as usize;
+    if count > MAX_COLLECTION_ITEMS {
+        return Err(KineticError::InvalidFormat(format!(
+            "dirstate-v2 binary blob cache count {count} exceeds limit"
+        )));
+    }
+    let mut cache = BTreeMap::new();
+    for _ in 0..count {
+        let rel_path = reader.read_string()?;
+        let oid_hex = decode_hash_field(reader)?;
+        let mode = reader.read_u32()?;
+        let policy_fp = reader.read_u64()?;
+        let size = reader.read_u64()?;
+        let mtime_ns = reader.read_u128()?;
+        let ctime_ns = reader.read_u128()?;
+        let ino = reader.read_u64()?;
+        let dev = reader.read_u64()?;
+        let (kind, executable) = decode_kind_flags(reader.read_u8()?)?;
+        if cache
+            .insert(
+                rel_path,
+                CachedBlobEntry {
+                    oid_hex,
+                    mode,
+                    policy_fp,
+                    size,
+                    mtime_ns,
+                    ctime_ns,
+                    ino,
+                    dev,
+                    kind,
+                    executable,
+                },
+            )
+            .is_some()
+        {
+            return Err(KineticError::InvalidFormat(
+                "duplicate blob_cache entry in dirstate-v2 binary".into(),
+            ));
+        }
+    }
+    Ok(cache)
 }
 
 struct ScanCtx {
@@ -312,22 +1036,42 @@ impl ScanCtx {
     }
 
     fn is_stat_racy(&self, mt: u128, ct: u128) -> bool {
-        if self.force_rehash_legacy || self.prev_scan_ts_ns == 0 || mt == 0 {
-            return true;
-        }
-        if self.current_scan_ts_ns < self.prev_scan_ts_ns {
-            return true;
-        }
-        let prev_cutoff = self.prev_scan_ts_ns.saturating_sub(self.racy_window_ns);
-        let curr_cutoff = self.current_scan_ts_ns.saturating_sub(self.racy_window_ns);
-        if mt >= prev_cutoff || mt >= curr_cutoff {
-            return true;
-        }
-        if ct != 0 && (ct >= prev_cutoff || ct >= curr_cutoff) {
-            return true;
-        }
-        false
+        self.force_rehash_legacy
+            || is_stat_racy_for_window(
+                mt,
+                ct,
+                self.prev_scan_ts_ns,
+                self.current_scan_ts_ns,
+                self.racy_window_ns,
+            )
     }
+}
+
+/// Return `true` when `(mt, ct)` cannot be trusted as settled relative to
+/// `(prev_scan_ts_ns, current_scan_ts_ns, racy_window_ns)`, including missing watermarks,
+/// backward system-clock jumps, and future file timestamps.
+pub(crate) fn is_stat_racy_for_window(
+    mt: u128,
+    ct: u128,
+    prev_scan_ts_ns: u128,
+    current_scan_ts_ns: u128,
+    racy_window_ns: u128,
+) -> bool {
+    if prev_scan_ts_ns == 0 || mt == 0 {
+        return true;
+    }
+    if current_scan_ts_ns < prev_scan_ts_ns {
+        return true;
+    }
+    let prev_cutoff = prev_scan_ts_ns.saturating_sub(racy_window_ns);
+    let curr_cutoff = current_scan_ts_ns.saturating_sub(racy_window_ns);
+    if mt >= prev_cutoff || mt >= curr_cutoff {
+        return true;
+    }
+    if ct != 0 && (ct >= prev_cutoff || ct >= curr_cutoff) {
+        return true;
+    }
+    false
 }
 
 enum EntryClass {
@@ -1071,14 +1815,14 @@ fn collect_deleted_paths(prefix: &str, node: &DirMerkleNode, out: &mut Vec<Strin
     }
 }
 
-fn now_ns() -> u128 {
+pub(crate) fn now_ns() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0)
 }
 
-fn mtime_ns(meta: &fs::Metadata) -> u128 {
+pub(crate) fn mtime_ns(meta: &fs::Metadata) -> u128 {
     meta.modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -1087,7 +1831,7 @@ fn mtime_ns(meta: &fs::Metadata) -> u128 {
 }
 
 #[cfg(unix)]
-fn ctime_ns(meta: &fs::Metadata) -> u128 {
+pub(crate) fn ctime_ns(meta: &fs::Metadata) -> u128 {
     use std::os::unix::fs::MetadataExt;
     let secs = meta.ctime();
     if secs < 0 {
@@ -1100,29 +1844,29 @@ fn ctime_ns(meta: &fs::Metadata) -> u128 {
 }
 
 #[cfg(not(unix))]
-fn ctime_ns(_meta: &fs::Metadata) -> u128 {
+pub(crate) fn ctime_ns(_meta: &fs::Metadata) -> u128 {
     0
 }
 
 #[cfg(unix)]
-fn stat_ino_dev(meta: &fs::Metadata) -> (u64, u64) {
+pub(crate) fn stat_ino_dev(meta: &fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (meta.ino(), meta.dev())
 }
 
 #[cfg(not(unix))]
-fn stat_ino_dev(_meta: &fs::Metadata) -> (u64, u64) {
+pub(crate) fn stat_ino_dev(_meta: &fs::Metadata) -> (u64, u64) {
     (0, 0)
 }
 
 #[cfg(unix)]
-fn is_executable(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_executable(meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     meta.mode() & 0o111 != 0
 }
 
 #[cfg(not(unix))]
-fn is_executable(_meta: &fs::Metadata) -> bool {
+pub(crate) fn is_executable(_meta: &fs::Metadata) -> bool {
     false
 }
 

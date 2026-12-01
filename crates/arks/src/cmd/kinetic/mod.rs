@@ -386,6 +386,23 @@ pub fn load_view_and_dag(
     repo: &Repository,
     kstore: &KineticStore,
 ) -> CliResult<(Vec<String>, RepoView, KineticDag)> {
+    load_view_and_dag_inner(repo, kstore, true)
+}
+
+/// Strictly read-only variant of [`load_view_and_dag`] that NEVER writes `index.bin`
+/// or modifies `.git/arks/kinetic/dag/` (used by `arks kinetic status`).
+pub fn load_view_and_dag_readonly(
+    repo: &Repository,
+    kstore: &KineticStore,
+) -> CliResult<(Vec<String>, RepoView, KineticDag)> {
+    load_view_and_dag_inner(repo, kstore, false)
+}
+
+fn load_view_and_dag_inner(
+    repo: &Repository,
+    kstore: &KineticStore,
+    allow_persist: bool,
+) -> CliResult<(Vec<String>, RepoView, KineticDag)> {
     let (heads, view) = if let Some(at_op) = current_at_op() {
         let (op, view) = kstore
             .journal()
@@ -424,9 +441,133 @@ pub fn load_view_and_dag(
         .into_iter()
         .filter_map(|h| Oid::from_hex(&h).ok())
         .collect();
-    let dag =
-        KineticDag::build_from_repo(repo, &tips_vec).map_err(|e| CliError::Msg(e.to_string()))?;
-    Ok((heads, view, dag))
+    load_dag_for_tips(repo, &tips_vec, allow_persist).map(|dag| (heads, view, dag))
+}
+
+fn load_dag_for_tips(
+    repo: &Repository,
+    tips_vec: &[Oid],
+    allow_persist: bool,
+) -> CliResult<KineticDag> {
+    let dag_dir_path = arks_kinetic::dag_dir(repo.common_dir());
+    let has_bin = dag_dir_path.join("index.bin").is_file();
+    let has_json = dag_dir_path.join("index.json").is_file();
+    let has_persisted = has_bin || has_json;
+
+    let (mut dag, mut dag_changed) = if has_persisted {
+        match KineticDag::load(repo.common_dir()) {
+            Ok(Some(mut loaded)) if loaded.verify_integrity().is_ok() => {
+                let added = loaded
+                    .update_incremental(repo, tips_vec, true)
+                    .map_err(|e| CliError::Msg(e.to_string()))?;
+                (loaded, added > 0)
+            }
+            _ => {
+                let rebuilt = KineticDag::build_from_repo(repo, tips_vec)
+                    .map_err(|e| CliError::Msg(e.to_string()))?;
+                (rebuilt, true)
+            }
+        }
+    } else {
+        let built = KineticDag::build_from_repo(repo, tips_vec)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        (built, true)
+    };
+
+    // Restrict the active DAG to commits reachable from `tips_vec` in RAM (preserving
+    // precomputed generations and changed-path Bloom filters) so abandoned/amended
+    // commits or future `--at-op` commits never leak into revset queries.
+    if prune_dag_to_tips(&mut dag, tips_vec) {
+        dag_changed = true;
+    }
+
+    if allow_persist
+        && current_at_op().is_none()
+        && is_kinetic_enabled(repo.common_dir())
+        && (dag_changed || !has_bin)
+    {
+        let _ = dag.save(repo.common_dir());
+    }
+    Ok(dag)
+}
+
+/// Restrict `dag` in memory to commits reachable from `tips` while preserving all
+/// precomputed `generation`, `has_merge_ancestor`, and `changed_paths` Bloom filters
+/// without re-reading Git trees from `.git/objects/`.
+///
+/// Returns `true` if any unreachable nodes were removed.
+fn prune_dag_to_tips(dag: &mut KineticDag, tips: &[Oid]) -> bool {
+    let n = dag.nodes.len();
+    if n == 0 {
+        return false;
+    }
+    let mut reachable = vec![false; n];
+    let mut stack: Vec<usize> = Vec::with_capacity(tips.len());
+    let mut reachable_count = 0usize;
+
+    for tip in tips {
+        if let Some(idx) = dag.index_of(&tip.to_hex()) {
+            let u = idx as usize;
+            if let Some(flag) = reachable.get_mut(u) {
+                if !*flag {
+                    *flag = true;
+                    reachable_count += 1;
+                    stack.push(u);
+                }
+            }
+        }
+    }
+
+    while let Some(u) = stack.pop() {
+        let Some(node) = dag.nodes.get(u) else {
+            continue;
+        };
+        for &p in &node.parents {
+            let pu = p as usize;
+            if let Some(flag) = reachable.get_mut(pu) {
+                if !*flag {
+                    *flag = true;
+                    reachable_count += 1;
+                    stack.push(pu);
+                }
+            }
+        }
+    }
+
+    if reachable_count == n {
+        return false;
+    }
+
+    let mut old_to_new = vec![u32::MAX; n];
+    let mut next_idx = 0u32;
+    for (old_idx, &keep) in reachable.iter().enumerate() {
+        if keep {
+            old_to_new[old_idx] = next_idx;
+            next_idx = next_idx.saturating_add(1);
+        }
+    }
+
+    let old_nodes = std::mem::take(&mut dag.nodes);
+    let mut kept_nodes = Vec::with_capacity(reachable_count);
+    for (old_idx, mut node) in old_nodes.into_iter().enumerate() {
+        if !reachable[old_idx] {
+            continue;
+        }
+        node.parents = node
+            .parents
+            .into_iter()
+            .filter_map(|p| {
+                old_to_new
+                    .get(p as usize)
+                    .copied()
+                    .filter(|&np| np != u32::MAX)
+            })
+            .collect();
+        kept_nodes.push(node);
+    }
+    dag.nodes = kept_nodes;
+    dag.rebuild_derived_indexes();
+    true
 }
 
 /// Build a `RevsetContext` populated with local author and active `arks-lease v2` leases.
@@ -501,9 +642,57 @@ pub fn set_workspace_head(
     );
 }
 
+/// Fast `O(changed files)` worktree materialization strictly for callers that JUST
+/// snapshotted the exact working tree into `snapshotted_prev_commit` (such as `draft`,
+/// `prev`, `next`, and `amend`).
+///
+/// Skips unchanged trees in `O(1)` (zero disk I/O when `prev_tree == target_tree`) and
+/// skips every unchanged subtree/file whose `(mode, oid)` matches between `prev` and
+/// `target`, only deleting removed paths and writing added/modified entries. Falls back
+/// to [`materialize_commit_to_worktree`] when `snapshotted_prev_commit` is unavailable.
+pub fn materialize_commit_to_worktree_diff(
+    repo: &Repository,
+    target_commit: &Oid,
+    snapshotted_prev_commit: Option<&Oid>,
+) -> CliResult<()> {
+    let Ok(wt) = work_tree(repo) else {
+        return Ok(());
+    };
+    if !wt.is_dir() {
+        return Ok(());
+    }
+    let Some(prev) = snapshotted_prev_commit else {
+        return materialize_commit_to_worktree(repo, target_commit, None);
+    };
+    if prev == target_commit {
+        return Ok(());
+    }
+    let Ok(prev_raw) = repo.get_object(prev) else {
+        return materialize_commit_to_worktree(repo, target_commit, None);
+    };
+    let Ok(prev_c) = Commit::decode(&prev_raw.payload) else {
+        return materialize_commit_to_worktree(repo, target_commit, None);
+    };
+    let target_raw = repo.get_object(target_commit)?;
+    let target_c = Commit::decode(&target_raw.payload)?;
+    if prev_c.tree == target_c.tree {
+        return Ok(());
+    }
+    let oid_kind = match repo.object_format() {
+        arks_hash::ObjectFormat::Sha1 => OidKind::Sha1,
+        arks_hash::ObjectFormat::Sha256 => OidKind::Sha256,
+    };
+    diff_and_materialize_trees(repo, oid_kind, &wt, prev_c.tree, target_c.tree, "")
+}
+
 /// Materialize a commit's Git tree cleanly into `work_tree` (removing files from
 /// `prev_commit` that are no longer present in `target_commit`, preserving `160000`
 /// submodule gitlinks without calling `get_object`, never touching `.git`).
+///
+/// Safe even when the working tree may contain external uncommitted edits (e.g. `undo`,
+/// `op restore`, `kinetic disable`): verifies existing on-disk content/mode before
+/// skipping a rewrite so unmodified files keep their mtimes while modified files are
+/// always restored cleanly.
 pub fn materialize_commit_to_worktree(
     repo: &Repository,
     target_commit: &Oid,
@@ -533,18 +722,7 @@ pub fn materialize_commit_to_worktree(
                             if *old_mode == TreeMode::Gitlink {
                                 continue;
                             }
-                            let full = wt.join(old_path);
-                            let _ = fs::remove_file(&full);
-                            let mut cur_dir = full.parent();
-                            while let Some(dir) = cur_dir {
-                                if dir == wt || !dir.starts_with(&wt) {
-                                    break;
-                                }
-                                if fs::remove_dir(dir).is_err() {
-                                    break;
-                                }
-                                cur_dir = dir.parent();
-                            }
+                            remove_worktree_file_and_empty_parents(&wt, old_path);
                         }
                     }
                 }
@@ -553,47 +731,239 @@ pub fn materialize_commit_to_worktree(
     }
 
     for (rel, (mode, blob_oid)) in &target_files {
-        let full = wt.join(rel);
-        if *mode == TreeMode::Gitlink {
-            // Submodule commit lives in its own repository; ensure mount dir exists.
-            if !full.exists() {
-                let _ = fs::create_dir_all(&full);
-            }
-            continue;
+        write_worktree_entry(repo, &wt, rel, *mode, blob_oid, true)?;
+    }
+    Ok(())
+}
+
+fn join_rel_path(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
+fn decode_tree_entries(
+    repo: &Repository,
+    oid_kind: OidKind,
+    tree_oid: Oid,
+) -> CliResult<Vec<arks_object::TreeEntry>> {
+    let raw = repo.get_object(&tree_oid)?;
+    if raw.kind != ObjectKind::Tree {
+        return Ok(Vec::new());
+    }
+    Ok(Tree::decode(&raw.payload, oid_kind)?.entries)
+}
+
+fn remove_worktree_file_and_empty_parents(wt: &Path, rel_path: &str) {
+    let full = wt.join(rel_path);
+    let _ = fs::remove_file(&full);
+    let mut cur_dir = full.parent();
+    while let Some(dir) = cur_dir {
+        if dir == wt || !dir.starts_with(wt) {
+            break;
         }
-        if let Some(parent) = full.parent() {
-            if parent.is_file() {
-                let _ = fs::remove_file(parent);
-            }
-            fs::create_dir_all(parent)?;
+        if fs::remove_dir(dir).is_err() {
+            break;
         }
-        if full.is_dir() && !full.is_symlink() {
-            let _ = fs::remove_dir_all(&full);
+        cur_dir = dir.parent();
+    }
+}
+
+fn remove_tree_entries_from_worktree(
+    repo: &Repository,
+    oid_kind: OidKind,
+    wt: &Path,
+    tree_oid: Oid,
+    prefix: &str,
+) -> CliResult<()> {
+    for entry in decode_tree_entries(repo, oid_kind, tree_oid)? {
+        let rel = join_rel_path(prefix, &entry.name);
+        if entry.mode.is_tree() {
+            remove_tree_entries_from_worktree(repo, oid_kind, wt, entry.oid, &rel)?;
+        } else if entry.mode != TreeMode::Gitlink {
+            remove_worktree_file_and_empty_parents(wt, &rel);
         }
-        let payload = repo.get_object(blob_oid)?.payload;
-        if *mode == TreeMode::Symlink {
-            let _ = fs::remove_file(&full);
-            #[cfg(unix)]
-            {
-                let target_str = String::from_utf8_lossy(&payload);
-                std::os::unix::fs::symlink(target_str.as_ref(), &full)?;
-            }
-            #[cfg(not(unix))]
-            {
-                fs::write(&full, &payload)?;
-            }
+    }
+    Ok(())
+}
+
+fn materialize_subtree_to_worktree(
+    repo: &Repository,
+    oid_kind: OidKind,
+    wt: &Path,
+    tree_oid: Oid,
+    prefix: &str,
+) -> CliResult<()> {
+    for entry in decode_tree_entries(repo, oid_kind, tree_oid)? {
+        let rel = join_rel_path(prefix, &entry.name);
+        if entry.mode.is_tree() {
+            materialize_subtree_to_worktree(repo, oid_kind, wt, entry.oid, &rel)?;
         } else {
-            fs::write(&full, &payload)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let perm = if *mode == TreeMode::Executable {
-                    0o755
-                } else {
-                    0o644
-                };
-                let _ = fs::set_permissions(&full, fs::Permissions::from_mode(perm));
+            write_worktree_entry(repo, wt, &rel, entry.mode, &entry.oid, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn diff_and_materialize_trees(
+    repo: &Repository,
+    oid_kind: OidKind,
+    wt: &Path,
+    prev_tree_oid: Oid,
+    target_tree_oid: Oid,
+    prefix: &str,
+) -> CliResult<()> {
+    if prev_tree_oid == target_tree_oid {
+        return Ok(());
+    }
+    let prev_map: BTreeMap<String, (TreeMode, Oid)> =
+        decode_tree_entries(repo, oid_kind, prev_tree_oid)?
+            .into_iter()
+            .map(|e| (e.name, (e.mode, e.oid)))
+            .collect();
+    let target_map: BTreeMap<String, (TreeMode, Oid)> =
+        decode_tree_entries(repo, oid_kind, target_tree_oid)?
+            .into_iter()
+            .map(|e| (e.name, (e.mode, e.oid)))
+            .collect();
+
+    // Pass 1: remove deleted paths and paths switching between file and directory.
+    for (name, (old_mode, old_oid)) in &prev_map {
+        let rel = join_rel_path(prefix, name);
+        match target_map.get(name) {
+            None => {
+                if old_mode.is_tree() {
+                    remove_tree_entries_from_worktree(repo, oid_kind, wt, *old_oid, &rel)?;
+                } else if *old_mode != TreeMode::Gitlink {
+                    remove_worktree_file_and_empty_parents(wt, &rel);
+                }
             }
+            Some((new_mode, _)) => {
+                if old_mode.is_tree() && !new_mode.is_tree() {
+                    remove_tree_entries_from_worktree(repo, oid_kind, wt, *old_oid, &rel)?;
+                } else if !old_mode.is_tree()
+                    && new_mode.is_tree()
+                    && *old_mode != TreeMode::Gitlink
+                {
+                    remove_worktree_file_and_empty_parents(wt, &rel);
+                }
+            }
+        }
+    }
+
+    // Pass 2: skip identical entries/subtrees in O(1); recurse or materialize only deltas.
+    for (name, (new_mode, new_oid)) in &target_map {
+        let rel = join_rel_path(prefix, name);
+        match prev_map.get(name) {
+            Some((old_mode, old_oid)) if old_mode == new_mode && old_oid == new_oid => continue,
+            Some((old_mode, old_oid)) if old_mode.is_tree() && new_mode.is_tree() => {
+                diff_and_materialize_trees(repo, oid_kind, wt, *old_oid, *new_oid, &rel)?;
+            }
+            _ => {
+                if new_mode.is_tree() {
+                    materialize_subtree_to_worktree(repo, oid_kind, wt, *new_oid, &rel)?;
+                } else {
+                    write_worktree_entry(repo, wt, &rel, *new_mode, new_oid, false)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn on_disk_entry_matches(full: &Path, mode: TreeMode, payload: &[u8]) -> bool {
+    let Ok(meta) = fs::symlink_metadata(full) else {
+        return false;
+    };
+    if mode == TreeMode::Symlink {
+        if !meta.file_type().is_symlink() {
+            return false;
+        }
+        let Ok(target) = fs::read_link(full) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            return target.as_os_str().as_bytes() == payload;
+        }
+        #[cfg(not(unix))]
+        {
+            return target.to_string_lossy().as_bytes() == payload;
+        }
+    }
+    if !meta.file_type().is_file() || meta.len() != payload.len() as u64 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let is_exec = (meta.permissions().mode() & 0o111) != 0;
+        if is_exec != (mode == TreeMode::Executable) {
+            return false;
+        }
+    }
+    fs::read(full)
+        .map(|existing| existing.as_slice() == payload)
+        .unwrap_or(false)
+}
+
+fn write_worktree_entry(
+    repo: &Repository,
+    wt: &Path,
+    rel: &str,
+    mode: TreeMode,
+    blob_oid: &Oid,
+    check_disk_first: bool,
+) -> CliResult<()> {
+    let full = wt.join(rel);
+    if mode == TreeMode::Gitlink {
+        // Submodule commit lives in its own repository; ensure mount dir exists.
+        if !full.exists() {
+            let _ = fs::create_dir_all(&full);
+        }
+        return Ok(());
+    }
+    let payload = repo.get_object(blob_oid)?.payload;
+    if check_disk_first && on_disk_entry_matches(&full, mode, &payload) {
+        return Ok(());
+    }
+    if let Some(parent) = full.parent() {
+        if parent.is_file() || parent.is_symlink() {
+            let _ = fs::remove_file(parent);
+        }
+        fs::create_dir_all(parent)?;
+    }
+    if full.is_dir() && !full.is_symlink() {
+        let _ = fs::remove_dir_all(&full);
+    }
+    if mode == TreeMode::Symlink {
+        let _ = fs::remove_file(&full);
+        #[cfg(unix)]
+        {
+            let target_str = String::from_utf8_lossy(&payload);
+            std::os::unix::fs::symlink(target_str.as_ref(), &full)?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&full, &payload)?;
+        }
+    } else {
+        if full.is_symlink() {
+            let _ = fs::remove_file(&full);
+        }
+        fs::write(&full, &payload)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = if mode == TreeMode::Executable {
+                0o755
+            } else {
+                0o644
+            };
+            let _ = fs::set_permissions(&full, fs::Permissions::from_mode(perm));
         }
     }
     Ok(())
@@ -992,5 +1362,216 @@ pub fn dispatch_at_op_classic(cmd: &str, args: &[String], at_op: &str) -> CliRes
         other => Err(CliError::Usage(format!(
             "`--at-op` is not supported for `{other}`"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arks_object::{RawObject, TreeEntry};
+    use arks_store::ObjectStore;
+    use tempfile::TempDir;
+
+    fn test_sig(ts: i64) -> Signature {
+        Signature {
+            name: "test".into(),
+            email: "test@example.invalid".into(),
+            timestamp: ts,
+            timezone: "+0000".into(),
+        }
+    }
+
+    fn init_worktree_repo(root: &Path) -> Repository {
+        let git_dir = root.join(".git");
+        fs::create_dir_all(git_dir.join("objects")).unwrap();
+        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(git_dir.join("config"), b"[core]\n\tbare = false\n").unwrap();
+        Repository::open(&git_dir).unwrap()
+    }
+
+    fn put_tree(repo: &mut Repository, entries: Vec<TreeEntry>) -> Oid {
+        let fmt = repo.object_format();
+        let tree_bytes = Tree::new(entries).unwrap().encode().unwrap();
+        repo.store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Tree, tree_bytes))
+            .unwrap()
+    }
+
+    fn put_blob(repo: &mut Repository, bytes: &[u8]) -> Oid {
+        let fmt = repo.object_format();
+        repo.store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Blob, bytes.to_vec()))
+            .unwrap()
+    }
+
+    fn put_commit(repo: &mut Repository, tree: Oid, parents: Vec<Oid>, msg: &str, ts: i64) -> Oid {
+        let fmt = repo.object_format();
+        let sig = test_sig(ts);
+        let commit_bytes = Commit {
+            tree,
+            parents,
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: msg.to_string(),
+        }
+        .encode()
+        .unwrap();
+        repo.store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Commit, commit_bytes))
+            .unwrap()
+    }
+
+    #[test]
+    fn prune_dag_to_tips_drops_unreachable_commits_and_preserves_integrity() {
+        let tmp = TempDir::new().unwrap();
+        let mut repo = init_worktree_repo(tmp.path());
+
+        let b1 = put_blob(&mut repo, b"v1\n");
+        let t1 = put_tree(
+            &mut repo,
+            vec![TreeEntry {
+                mode: TreeMode::File,
+                name: "a.txt".into(),
+                oid: b1,
+            }],
+        );
+        let c1 = put_commit(&mut repo, t1, Vec::new(), "c1\n", 10);
+
+        let b2 = put_blob(&mut repo, b"v2\n");
+        let t2 = put_tree(
+            &mut repo,
+            vec![TreeEntry {
+                mode: TreeMode::File,
+                name: "a.txt".into(),
+                oid: b2,
+            }],
+        );
+        let c2_old = put_commit(&mut repo, t2, vec![c1], "c2 old\n", 20);
+
+        let b3 = put_blob(&mut repo, b"v3\n");
+        let t3 = put_tree(
+            &mut repo,
+            vec![TreeEntry {
+                mode: TreeMode::File,
+                name: "a.txt".into(),
+                oid: b3,
+            }],
+        );
+        let c2_new = put_commit(&mut repo, t3, vec![c1], "c2 amended\n", 30);
+
+        let mut dag = KineticDag::build_from_repo(&repo, &[c2_old, c2_new]).unwrap();
+        assert_eq!(dag.len(), 3);
+
+        // No-op when all nodes are reachable.
+        assert!(!prune_dag_to_tips(&mut dag, &[c2_old, c2_new]));
+        assert_eq!(dag.len(), 3);
+
+        // Pruning to `c2_new` drops abandoned `c2_old` while keeping `c1` and `c2_new` intact.
+        assert!(prune_dag_to_tips(&mut dag, &[c2_new]));
+        assert_eq!(dag.len(), 2);
+        assert!(dag.node(&c2_old.to_hex()).is_none());
+        assert!(dag.is_ancestor(&c1.to_hex(), &c2_new.to_hex()));
+        assert!(
+            dag.node(&c2_new.to_hex())
+                .unwrap()
+                .changed_paths
+                .may_contain("a.txt")
+        );
+        dag.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn materialize_diff_skips_unchanged_subtrees_and_handles_deltas() {
+        let tmp = TempDir::new().unwrap();
+        let wt = tmp.path();
+        let mut repo = init_worktree_repo(wt);
+
+        let untouched_blob = put_blob(&mut repo, b"untouched\n");
+        let kept_sub_tree = put_tree(
+            &mut repo,
+            vec![TreeEntry {
+                mode: TreeMode::File,
+                name: "stay.txt".into(),
+                oid: untouched_blob,
+            }],
+        );
+        let mod_v1 = put_blob(&mut repo, b"v1\n");
+        let del_blob = put_blob(&mut repo, b"gone\n");
+        let t1 = put_tree(
+            &mut repo,
+            vec![
+                TreeEntry {
+                    mode: TreeMode::Tree,
+                    name: "sub".into(),
+                    oid: kept_sub_tree,
+                },
+                TreeEntry {
+                    mode: TreeMode::File,
+                    name: "mod.txt".into(),
+                    oid: mod_v1,
+                },
+                TreeEntry {
+                    mode: TreeMode::File,
+                    name: "del.txt".into(),
+                    oid: del_blob,
+                },
+            ],
+        );
+        let c1 = put_commit(&mut repo, t1, Vec::new(), "c1\n", 10);
+
+        let mod_v2 = put_blob(&mut repo, b"v2\n");
+        let add_blob = put_blob(&mut repo, b"added\n");
+        let t2 = put_tree(
+            &mut repo,
+            vec![
+                TreeEntry {
+                    mode: TreeMode::Tree,
+                    name: "sub".into(),
+                    oid: kept_sub_tree,
+                },
+                TreeEntry {
+                    mode: TreeMode::File,
+                    name: "mod.txt".into(),
+                    oid: mod_v2,
+                },
+                TreeEntry {
+                    mode: TreeMode::Executable,
+                    name: "run.sh".into(),
+                    oid: add_blob,
+                },
+            ],
+        );
+        let c2 = put_commit(&mut repo, t2, vec![c1], "c2\n", 20);
+
+        // Initial materialization of c1.
+        materialize_commit_to_worktree(&repo, &c1, None).unwrap();
+        assert_eq!(fs::read(wt.join("sub/stay.txt")).unwrap(), b"untouched\n");
+        assert_eq!(fs::read(wt.join("mod.txt")).unwrap(), b"v1\n");
+        assert!(wt.join("del.txt").is_file());
+
+        // Plant a sentinel inside untouched `sub/stay.txt` to prove `materialize_commit_to_worktree_diff`
+        // skips the identical subtree completely without rewriting unchanged files.
+        fs::write(wt.join("sub/stay.txt"), b"sentinel-not-rewritten\n").unwrap();
+
+        materialize_commit_to_worktree_diff(&repo, &c2, Some(&c1)).unwrap();
+        assert_eq!(
+            fs::read(wt.join("sub/stay.txt")).unwrap(),
+            b"sentinel-not-rewritten\n",
+            "diff fast-path must not rewrite unchanged subtrees/files"
+        );
+        assert_eq!(fs::read(wt.join("mod.txt")).unwrap(), b"v2\n");
+        assert!(!wt.join("del.txt").exists());
+        assert_eq!(fs::read(wt.join("run.sh")).unwrap(), b"added\n");
+
+        // Conservative `materialize_commit_to_worktree` (used by undo/restore) MUST restore
+        // externally edited files even when prev and target share the same `(mode, blob_oid)`.
+        materialize_commit_to_worktree(&repo, &c2, Some(&c2)).unwrap();
+        assert_eq!(
+            fs::read(wt.join("sub/stay.txt")).unwrap(),
+            b"untouched\n",
+            "conservative materialize must restore externally modified files"
+        );
     }
 }

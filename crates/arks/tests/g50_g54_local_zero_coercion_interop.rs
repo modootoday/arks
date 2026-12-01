@@ -711,9 +711,10 @@ fn g50_adversarial_branching_restack_dirty_disable_and_at_op_isolation() {
     );
 
     // 2. `--at-op` read-only commands (`log -n 1`, `log --smart`, `sl`) MUST NOT mutate journal ops!
-    let ops_before: usize = fs::read_dir(root.join(".git/arks/kinetic/journal/ops"))
-        .unwrap()
-        .count();
+    let ops_before: usize =
+        arks_kinetic::list_object_files(&root.join(".git/arks/kinetic/journal/ops"), "json")
+            .unwrap()
+            .len();
     let op_log = ok(run_arks(root, &["op", "log", "--json"]), "op log");
     let ops_json: serde_json::Value = serde_json::from_str(&op_log).unwrap();
     let first_op = ops_json.as_array().unwrap().last().unwrap()["op_id"]
@@ -739,9 +740,10 @@ fn g50_adversarial_branching_restack_dirty_disable_and_at_op_isolation() {
         run_arks(root, &["--at-op", &first_op[..12], "sl"]),
         "--at-op sl",
     );
-    let ops_after: usize = fs::read_dir(root.join(".git/arks/kinetic/journal/ops"))
-        .unwrap()
-        .count();
+    let ops_after: usize =
+        arks_kinetic::list_object_files(&root.join(".git/arks/kinetic/journal/ops"), "json")
+            .unwrap()
+            .len();
     assert_eq!(
         ops_before, ops_after,
         "read-only --at-op queries MUST NOT append journal operations"
@@ -1109,9 +1111,12 @@ fn g54_portable_git_notes_history_and_remote_roundtrip() {
         "fresh clone MUST reconstruct exact original ChangeUid from refs/notes/arks/meta"
     );
 
-    let meta_file = repo2
-        .join(".git/arks/kinetic/meta")
-        .join(format!("{stock_amended_oid}.json"));
+    let meta_file = arks_kinetic::resolve_object_path(
+        &repo2.join(".git/arks/kinetic/meta"),
+        &stock_amended_oid,
+        "json",
+    )
+    .expect("reconstructed envelope must exist in sharded or flat meta dir");
     assert!(
         meta_file.is_file(),
         "reconstructed envelope must exist at {}",

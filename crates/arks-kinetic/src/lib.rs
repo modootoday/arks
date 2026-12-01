@@ -41,7 +41,7 @@ pub use absorb::{
     AbsorbOutcome, AbsorbPlan, AbsorbedHunk, UnattributedHunk, apply_absorb, plan_absorb,
     write_flat_tree,
 };
-pub use atomic::{clean_orphan_tmp_files, sync_parent_dir};
+pub use atomic::{clean_orphan_tmp_files, sync_parent_dir, write_content_addressed_sharded};
 pub use attest::{
     AttestationSpec, VerificationAttestation, list_attestations, load_attestation,
     record_attestation, verified_commit_and_change_sets, verify_attestation_chain,
@@ -56,9 +56,10 @@ pub use cow_ws::{
     materialize_sparse_cone, remove_workspace_record, save_workspace_record,
     spawn_in_memory_workspace,
 };
-pub use dag::{DagNode, DagSegmentHeader, KineticDag, PathBloom};
+pub use dag::{DagNode, DagSegmentHeader, KineticDag, KineticDagView, PathBloom};
 pub use dirstate_v2::{
-    DirMerkleNode, DirstateEntryKind, DirstateScanReport, DirstateV2, FileStatRecord,
+    CachedBlobEntry, DirMerkleNode, DirstateEntryKind, DirstateScanReport, DirstateV2,
+    DirstateV2View, FileStatRecord,
 };
 pub use envelope::{
     ActorKind, CHANGE_ID_TRAILER_KEY, ChangeUid, KineticEnvelope, MutationCause, MutationEdge,
@@ -68,8 +69,9 @@ pub use error::KineticError;
 pub use format::{
     KINETIC_FORMAT_DISABLED_MARKER, KINETIC_FORMAT_MARKER, attestations_dir, conflicts_dir,
     dag_dir, disable_kinetic_marker, ensure_kinetic_layout, format_path, is_kinetic_enabled,
-    journal_dir, journal_heads_dir, journal_ops_dir, journal_views_dir, kinetic_root, kmeta_dir,
-    meta_dir, purge_kinetic_sidecar, workspaces_dir,
+    is_two_hex_dir_name, journal_dir, journal_heads_dir, journal_ops_dir, journal_views_dir,
+    kinetic_root, kmeta_dir, list_object_files, meta_dir, purge_kinetic_sidecar,
+    resolve_object_path, sharded_object_path, workspaces_dir,
 };
 pub use journal::{
     GcJournalReport, JournalIntegrityReport, Operation, OperationJournal, RefState, RepoView,
@@ -88,7 +90,7 @@ pub use notes_history::{
 pub use resolvers::{ResolverKind, ResolverRegistry, ResolverRule, glob_match};
 pub use snapshot::{
     DEFAULT_MAX_AUTO_TRACK_BYTES, OversizedFile, SecretFinding, SecretGuardMode, SnapshotPolicy,
-    SnapshotReport, detect_secret, snapshot_working_copy,
+    SnapshotReport, detect_secret, snapshot_working_copy, write_incremental_tree,
 };
 pub use store::{
     ExternalReconcileReport, IntegrityFinding, KEEP_REF_PREFIX, KineticCommitSpec, KineticStore,
