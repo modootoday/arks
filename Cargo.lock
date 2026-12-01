@@ -52,6 +52,9 @@ name = "arks-agent"
 version = "1.3.0"
 dependencies = [
  "arks-net",
+ "serde",
+ "serde_json",
+ "tempfile",
  "ureq",
 ]
 
