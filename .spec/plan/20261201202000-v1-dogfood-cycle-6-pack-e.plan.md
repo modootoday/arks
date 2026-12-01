@@ -1,9 +1,9 @@
 ---
 id: plan:root/20261201202000
 title: v1.0 dogfooding Cycle 6 — Pack E (R16-R17) config includeIf, gitignore, rebase autosquash, hooks, ops, and R7 perf batch
-status: active
+status: done
 created: 2026-12-01T20:20:00Z
-updated: 2026-12-01T20:20:00Z
+updated: 2026-12-01T21:36:00Z
 tags: [v1, maintenance, dogfooding, pack-e, cycle-6, config, includeif, gitignore, rebase, autosquash, hooks, perf, batch-unreleased]
 verify: manual
 rel:
@@ -40,8 +40,8 @@ during the 7-day regular patch cooldown.
 
 | Phase | Lane | Target & Port Policy | Scope | Acceptance gate |
 |-------|------|----------------------|-------|-----------------|
-| **Phase 0** | `L-gov` | `--base v1.0`, `port/none` | Register this Cycle 6 Pack E plan and update `v1-dogfooding-maintenance-routine.sot.md` v0.4.0 | `scripts/arks-maint.sh gate --base origin/v1.0 --skip-rust` PASS; PR merged |
-| **Phase 1** | `L-verify` | `--base v1.0`, `port/none` | Extend `verify/scripts/run-v1-dogfood-routine.py` with `R16`–`R17` + `--pack pack-e`, update `scripts/arks-maint.sh` & `.agents/skills/v1-arks-dogfooding/SKILL.md` | `R1`–`R15` preserved; `R16`–`R17` execute cleanly with `fallback_used=0` and `git fsck --full --strict` oracle |
-| **Phase 2** | `L-verify` | `--base v1.0`, `port/none` | Run unaltered `v1.3.6` release binary across `R1`–`R17` in Docker clean-room (`authoritative`) and host (`advisory`); commit `.spec/evidence/<ts>-v1-dogfood-cycle-6-baseline/` | Unedited telemetry & friction ledger merged |
-| **Phase 3** | Disjoint `L-*` | `--base v1.0`, `port/all-active` | Atomic fixes: `L-core` `arks-config` `includeIf`; `L-cli` `rebase --autosquash` + all `R16`/`R17` `P0`/`P1` findings; `L-cli` `R7` `grep`/`diff --stat`/`log` perf optimization | `fmt`/`clippy`/`test` + `arks` self-dogfood gate (`fallback_used=0`, `fsck` clean) + full cross-OS CI green |
-| **Phase 4** | `L-verify` | `--base v1.0`, `port/none` | Clean-room + host convergence re-run (`R1`–`R17`), CLI UX (`6/6 PASS`), non-regression gates (drift, symmetry CSV, OSV CVE-0, 18-crate packaging, zero Kinetic); commit `.spec/evidence/<ts>-v1-dogfood-cycle-6-convergence/` + `before-after.md` + `CHANGELOG.md` `## [Unreleased]`; mark plan `done` | `P0=0`, `P1=0`, `P2=0`, `fallback_used=0`, `git fsck` `0` errors across Docker & host; **no premature tag** (`BATCH_UNRELEASED`) |
+| **Phase 0** | `L-gov` | `--base v1.0`, `port/none` | Register this Cycle 6 Pack E plan and update `v1-dogfooding-maintenance-routine.sot.md` v0.4.0 | Done (`#466`) |
+| **Phase 1** | `L-verify` | `--base v1.0`, `port/none` | Extend `verify/scripts/run-v1-dogfood-routine.py` with `R16`–`R17` + `--pack pack-e`, update `scripts/arks-maint.sh` & `.agents/skills/v1-arks-dogfooding/SKILL.md` | Done (`#468`) |
+| **Phase 2** | `L-verify` | `--base v1.0`, `port/none` | Run unaltered `v1.3.6` release binary across `R1`–`R17` in Docker clean-room (`authoritative`) and host (`advisory`); commit `.spec/evidence/20261201204119-v1-dogfood-cycle-6-baseline/` | Done (`#470`) |
+| **Phase 3** | Disjoint `L-*` | `--base v1.0`, `port/all-active` | Atomic fixes: `L-core` `arks-config` `includeIf` (`#471`); `L-cli` `rebase --autosquash`, locked `worktree` `128`, `commit-msg` `$1`, `arks migrate` (`#472`); `L-cli` `R7` `grep`/`diff --stat`/`log` perf (`#480`) | Done (`#471`, `#472`, `#480`) |
+| **Phase 4** | `L-verify` | `--base v1.0`, `port/none` | Clean-room + host convergence re-run (`R1`–`R17`), CLI UX (`6/6 PASS`), non-regression gates (drift, symmetry CSV, OSV `0/140` CVEs, `18/18` packaging, zero Kinetic); `.spec/evidence/20261201213238-v1-dogfood-cycle-6-convergence/` + `before-after.md` + `CHANGELOG.md` `## [Unreleased]` (`BATCH_UNRELEASED`, no premature tag) | Done (`P0=0`, `P1=0`, `P2=0`, `P3=1`, `fallback_used=0`, `fsck 0/26`) |

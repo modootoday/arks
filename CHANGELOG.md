@@ -6,6 +6,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Pure Zero-I/O `.arks-app.toml` Additive Schema & Glob Support (`crates/arks-lease/src/github_app_rules.rs`):**
+  - Added pure zero-I/O glob matching (`*`, `**`, `?`) and additive optional schema fields (`[lease_guard].hot_files` / `max_concurrent_prs`, `[policy_gate].forbid_paths` / `max_changed_files` / `require_conventional_title`, `[ux].sticky_comment` / `auto_labels` / `slash_commands`) with forward-compatible ignoring of unknown keys/sections, preserving `wasm32-unknown-unknown` compatibility (PR `#464`).
+- **`v1.0` Dogfooding Routine Pack E (`verify/scripts/run-v1-dogfood-routine.py`, `scripts/arks-maint.sh`, `.agents/skills/v1-arks-dogfooding/SKILL.md`):**
+  - Added Pack E power-user suites (`R16`: conditional `includeIf` `gitdir:`/`gitdir/i:`/`onbranch:`, `.gitignore` precedence & `check-ignore -v`, interactive `rebase --autosquash`/`--no-autosquash`/`--onto`/`--update-refs`, `range-diff`; `R17`: `.mailmap` resolution, `core.hooksPath` & `commit-msg` `$1` editing, `stash push -u` / `branch` / `show -p`, locked `worktree` exit `128`, `arks migrate` `pull_requests[]` & releases, `maintenance run`) with `--pack pack-e` selection (`R1`–`R17` total; PR `#468`).
+
+### Fixed
+
+- **Conditional Config `[includeIf]` Evaluation (`crates/arks-config/src/{include_if.rs,set.rs}`, `crates/arks/src/cmd/config.rs`):**
+  - Implemented `git-config(1)` `[includeIf "gitdir:..."]`, `[includeIf "gitdir/i:..."]`, and `[includeIf "onbranch:..."]` conditional includes with recursive expansion and full `--show-origin` / `--show-scope` tracking across `ConfigSet::load` and `arks config` (PR `#471`).
+- **Interactive Rebase `--autosquash`, `commit-msg` `$1`, Locked Worktree Exit `128`, and `arks migrate` (`crates/arks/src/cmd/{rebase.rs,hooks.rs,commit.rs,merge.rs,worktree.rs,ergonomics.rs}`):**
+  - Added `--autosquash` / `--no-autosquash` and `rebase.autoSquash` config handling plus `fixup -C`/`-c` (`amend!`) todo reordering in `arks rebase`.
+  - Added `run_commit_msg_hook` writing `<git_dir>/COMMIT_EDITMSG`, passing the path as `$1`, reading hook edits back on `commit`/`merge`, and resolving Git-for-Windows `sh.exe` / `sh` on Windows hosts instead of the WSL `bash.exe` stub.
+  - Updated locked `worktree remove` / `worktree move` refusals to exit `128` via `CliError::fatal`.
+  - Persisted `pull_requests[]` into `ForgeStore` schema and honored GitHub `releases[].tag_name`/`name`/`body` fields in `arks migrate` (PR `#472`).
+
+### Performance
+
+- **Read-Path Latency Optimization for `grep`, `diff --stat`, and `log` (`crates/arks/src/cmd/{grep.rs,diffcore/xdiff.rs,diffcore/emit.rs,log_cmd.rs,shared.rs}`, `crates/arks-pack/src/pack/reader.rs`, `crates/arks-store/src/fs.rs`):**
+  - Added Boyer-Moore-Horspool literal prefiltering, 8-thread work-stealing with deterministic output order, and a zero-allocation literal fast path in `arks grep` (Docker `grep -n RefUpdateGate` `66.26 ms` / `1.64x` -> `41.88 ms` / `1.00x`, clearing `F-R7-002`).
+  - Added linear-space zero-trace Myers `stat_counts` with line-aligned common prefix/suffix trimming and FNV-1a interning in `arks diff --stat` / `--numstat` / `--shortstat` (Docker `diff HEAD~5..HEAD --stat` `30.59 ms` / `2.26x` -> `22.21 ms` / `1.00x`).
+  - Lazy-loaded pack chunk 0 on demand in `PackReader::open`, eliminated redundant heap allocations in `scan_loose_bucket`, and reused `ConfigSet` in `log_cmd.rs` (Docker `log -n 50 --oneline` `10.76 ms` / `5.35x` -> `6.99 ms` / `1.42x`; PR `#480`).
+
+### Verification (Cycle 6 Pack E Convergence — `BATCH_UNRELEASED`)
+
+- **Authoritative Docker clean-room (`arks-stress:local`, `git 2.43.0`, HEAD `c02a03f3`):** `R1`–`R17` `244/245` PASS (`R1`–`R5`, `R7`–`R17` 100% PASS incl. `R16 15/15`, `R17 12/12`; `R6 12/13` intentional G18-compat `P3`), `489` commands, `fallback_used=0`, `git fsck --full --strict` `0/26` failures, `P0=0`, `P1=0`, `P2=0`, `P3=1`; CLI UX & Zero-Kinetic `6/6 PASS`.
+- **Advisory Host (`git 2.56.1` + live `api.github.com` probe):** `R1`–`R17` `245/246` PASS (`R5 12/12`), `490` commands, `fallback_used=0`, `fsck 0/26`, `P0=0`, `P1=0`, `P2=0`, `P3=1`.
+- **Release-readiness & security:** `18/18` crates packaged (`cargo package --workspace --no-verify`), `public-surface-drift-check.py --strict` `0` errors/`0` warnings, symmetry matrices `Missing=0`/`Partial=0`, live `OSV.dev` `0/140` CVEs.
+
 ## [1.3.6] - 2026-12-01
 
 Feature-frozen `1.x` GA maintenance release (`18` workspace crates, zero `v2.0` Kinetic
