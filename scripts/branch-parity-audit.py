@@ -343,6 +343,54 @@ def analyze_lockfile_parity(
     }
 
 
+def analyze_release_ledger_parity(
+    *,
+    main_changelog_text: str,
+    releases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Audit that every published v* GitHub Release (>= v1.0.0) is in main:CHANGELOG.md
+    and carries real release notes rather than the legacy 1-line boilerplate stub."""
+    import importlib.util
+
+    ext_path = pathlib.Path(__file__).resolve().with_name("extract-release-notes.py")
+    spec = importlib.util.spec_from_file_location("extract_release_notes", str(ext_path))
+    assert spec and spec.loader
+    ext = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ext)
+
+    main_versions = {
+        s["version"]
+        for s in ext.parse_changelog_sections(main_changelog_text)
+        if s["version"].lower() != "unreleased"
+    }
+    min_key = ext.semver_sort_key("1.0.0")
+    missing_in_changelog: list[str] = []
+    boilerplate_releases: list[str] = []
+    checked_count = 0
+
+    for rel in releases:
+        if rel.get("draft") or rel.get("prerelease"):
+            continue
+        tag = str(rel.get("tag_name") or rel.get("tagName") or "").strip()
+        if not tag.startswith("v"):
+            continue
+        ver = tag[1:]
+        if not ext.SEMVER_RE.match(ver) or ext.semver_sort_key(ver) < min_key:
+            continue
+        checked_count += 1
+        if ver not in main_versions:
+            missing_in_changelog.append(tag)
+        body = str(rel.get("body") or "")
+        if ext.is_boilerplate_release_notes(body):
+            boilerplate_releases.append(tag)
+
+    return {
+        "checked_releases": checked_count,
+        "missing_in_main_changelog": sorted(missing_in_changelog),
+        "boilerplate_release_notes": sorted(boilerplate_releases),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Cross-branch patch and CVE parity auditor")
     parser.add_argument("--manifest", default=str(DEFAULT_MANIFEST))
@@ -354,6 +402,7 @@ def main() -> int:
     parser.add_argument("--out-md", default=None)
     parser.add_argument("--fail-on-cve", action="store_true")
     parser.add_argument("--fail-on-unported", action="store_true")
+    parser.add_argument("--fail-on-changelog-drift", action="store_true")
     args = parser.parse_args()
 
     manifest = load_manifest(args.manifest)
@@ -463,7 +512,31 @@ def main() -> int:
     )
     lock_audit = analyze_lockfile_parity(active_branches, skip_network=args.skip_network)
 
+    # Audit unified main:CHANGELOG.md and published GitHub Release notes
+    canonical_branch = (
+        (manifest.get("release_policy") or {}).get("canonical_changelog_branch")
+        or manifest.get("control_plane_branch")
+        or "main"
+    )
+    main_cl_text = run_cmd(["git", "show", f"origin/{canonical_branch}:CHANGELOG.md"], check=False)
+    if not main_cl_text and (REPO_ROOT / "CHANGELOG.md").is_file():
+        main_cl_text = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    repo_slug = args.repo or "modootoday/arks"
+    raw_releases: list[dict[str, Any]] = []
+    if not args.skip_network:
+        try:
+            raw_releases = gh_json(["api", f"repos/{repo_slug}/releases?per_page=50"])
+        except RuntimeError:
+            raw_releases = []
+    ledger_audit = analyze_release_ledger_parity(
+        main_changelog_text=main_cl_text,
+        releases=raw_releases,
+    )
+
     total_cves = sum(len(v) for v in lock_audit["cves_by_branch"].values())
+    changelog_drift_count = len(ledger_audit["missing_in_main_changelog"]) + len(
+        ledger_audit["boilerplate_release_notes"]
+    )
     report = {
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "active_branches": active_branches,
@@ -472,10 +545,11 @@ def main() -> int:
         "unported_prs": gaps,
         "total_branch_cve_findings": total_cves,
         "lockfile_parity": lock_audit,
+        "release_ledger_parity": ledger_audit,
     }
 
     md_lines = [
-        "# Cross-Branch Patch & CVE Parity Audit",
+        "# Cross-Branch Patch, CVE & Release-Ledger Parity Audit",
         "",
         f"- **Active release lines:** {', '.join(f'`{b}`' for b in active_branches)}",
         f"- **Lookback window:** last `{args.days}` days",
@@ -483,6 +557,9 @@ def main() -> int:
         f"- **Total branch OSV CVE findings:** `{total_cves}`"
         + (" *(OSV skipped)*" if args.skip_network else ""),
         f"- **Cargo.lock version-skewed crates:** `{lock_audit['skewed_crate_count']}`",
+        f"- **Published releases checked (`>= v1.0.0`):** `{ledger_audit['checked_releases']}` "
+        f"(missing in `{canonical_branch}:CHANGELOG.md`: `{len(ledger_audit['missing_in_main_changelog'])}`, "
+        f"boilerplate release notes: `{len(ledger_audit['boilerplate_release_notes'])}`)",
         "",
         "## Per-Branch Cargo.lock OSV Security Status",
         "",
@@ -498,6 +575,20 @@ def main() -> int:
         else:
             det = "Clean (0 CVEs)" if not args.skip_network else "OSV skipped"
         md_lines.append(f"| `{b}` | **{len(findings)}** | {det} |")
+
+    md_lines.extend(["", "## Release Ledger & Notes Parity", ""])
+    if changelog_drift_count:
+        if ledger_audit["missing_in_main_changelog"]:
+            miss_tags = ", ".join(f"`{t}`" for t in ledger_audit["missing_in_main_changelog"])
+            md_lines.append(f"- Missing from `{canonical_branch}:CHANGELOG.md`: {miss_tags}")
+        if ledger_audit["boilerplate_release_notes"]:
+            bp_tags = ", ".join(f"`{t}`" for t in ledger_audit["boilerplate_release_notes"])
+            md_lines.append(f"- Boilerplate GitHub Release notes detected: {bp_tags}")
+    else:
+        md_lines.append(
+            f"All checked published releases are recorded in `{canonical_branch}:CHANGELOG.md` "
+            "and have non-boilerplate GitHub Release notes."
+        )
 
     md_lines.extend(["", "## Unported / Unwaived Recent PRs", ""])
     if gaps:
@@ -535,6 +626,8 @@ def main() -> int:
     if args.fail_on_cve and total_cves > 0:
         return 1
     if args.fail_on_unported and gaps:
+        return 1
+    if args.fail_on_changelog_drift and changelog_drift_count > 0:
         return 1
     return 0
 

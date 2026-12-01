@@ -244,14 +244,52 @@ def audit() -> tuple[list[str], list[str], dict[str, object]]:
         if hits:
             warnings.append(f"Internal gate jargon in {root_doc}: {', '.join(hits)}")
 
-    # 11. Check workspace version alignment in SECURITY.md and docs/release.md
-    if ws_version != "unknown":
+    # 11. Check multi-line live release alignment in SECURITY.md, docs/release.md, docs/index.md, and CHANGELOG.md
+    changelog_path = ROOT / "CHANGELOG.md"
+    latest_changelog_ver = "unknown"
+    if changelog_path.exists():
+        cl_text = read_text(changelog_path)
+        cl_m = re.search(r"^##\s+\[(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\]", cl_text, re.MULTILINE)
+        if cl_m:
+            latest_changelog_ver = cl_m.group(1)
+        # Validate latest CHANGELOG section fail-closed when extractor is present
+        extractor_path = ROOT / "scripts" / "extract-release-notes.py"
+        if extractor_path.exists() and latest_changelog_ver != "unknown":
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("extract_release_notes", str(extractor_path))
+            if spec and spec.loader:
+                ext_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(ext_mod)
+                try:
+                    ext_mod.render_release_notes(cl_text, version=latest_changelog_ver)
+                except ValueError as exc:
+                    errors.append(f"CHANGELOG.md latest section [{latest_changelog_ver}] invalid: {exc}")
+    stats["latest_changelog_version"] = latest_changelog_ver
+
+    def _ver_tuple(v: str) -> tuple[int, int, int]:
+        m = re.match(r"^(\d+)\.(\d+)\.(\d+)", v)
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else (-1, -1, -1)
+
+    target_live_ver = ws_version
+    if latest_changelog_ver != "unknown" and _ver_tuple(latest_changelog_ver) >= _ver_tuple(ws_version):
+        target_live_ver = latest_changelog_ver
+    stats["target_live_version"] = target_live_ver
+
+    if target_live_ver != "unknown":
         sec_path = ROOT / "SECURITY.md"
-        if sec_path.exists() and ws_version not in read_text(sec_path):
-            warnings.append(f"SECURITY.md does not reference current workspace version {ws_version}")
+        if sec_path.exists() and target_live_ver not in read_text(sec_path):
+            warnings.append(f"SECURITY.md does not reference live release version {target_live_ver}")
         rel_path = DOCS / "release.md"
-        if rel_path.exists() and ws_version not in read_text(rel_path):
-            warnings.append(f"docs/release.md does not reference current workspace version {ws_version}")
+        if rel_path.exists() and target_live_ver not in read_text(rel_path):
+            warnings.append(f"docs/release.md does not reference live release version {target_live_ver}")
+        idx_path = DOCS / "index.md"
+        if idx_path.exists():
+            idx_m = re.search(r'softwareVersion:\s*"([^"]+)"', read_text(idx_path))
+            if idx_m and idx_m.group(1) != target_live_ver:
+                warnings.append(
+                    f"docs/index.md softwareVersion ({idx_m.group(1)}) != live release version {target_live_ver}"
+                )
 
     # 12. Verify repo-internal GitHub links in README.md and docs/*.md resolve on disk
     repo_link_re = re.compile(r"https://github\.com/modootoday/arks/(?:tree|blob)/main/([^)\s\"<>#]+)")
@@ -276,6 +314,7 @@ def render_markdown(errors: list[str], warnings: list[str], stats: dict[str, obj
         f"## Public Surface Drift Audit — **{status}**",
         "",
         f"- **Workspace version (`Cargo.toml`):** `{stats['workspace_version']}`",
+        f"- **Latest shipped release (`CHANGELOG.md`):** `{stats.get('latest_changelog_version', 'unknown')}`",
         f"- **Docs markdown pages:** `{stats['docs_page_count']}`",
         f"- **Hard errors:** `{len(errors)}`",
         f"- **Alignment warnings:** `{len(warnings)}`",

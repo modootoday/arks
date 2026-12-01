@@ -256,9 +256,23 @@ class TestSyncDecisionAndIdleSkip(unittest.TestCase):
         self.assertEqual(why_cap, "agent_pr_cap_reached")
 
     def test_live_tag_regex_ignores_example_tags_in_release_md(self) -> None:
-        ms = sync_mod.inspect_main_public_surface(REPO_ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "docs").mkdir(parents=True, exist_ok=True)
+            (root / "docs" / "release.md").write_text(
+                "\n".join(
+                    [
+                        "| Workspace / crate `version` | **`1.3.0`** on `main` (latest live tag [`v1.3.0`](https://github.com/modootoday/arks/releases/tag/v1.3.0)) |",
+                        "| Git tag | Push an annotated tag matching `v*` (for example `v1.3.1`) when cutting a public release |",
+                        "| **`2.x` next-major** | Promoted to primary GA on `v2.0.0` |",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            ms = sync_mod.inspect_main_public_surface(root)
         self.assertIn("v1.3.0", ms["release_md_tags"])
-        # Example tag "(for example v1.3.1)" in docs/release.md must NOT be treated as live
+        # Example tag "(for example v1.3.1)" and future v2.0.0 must NOT be treated as live
         self.assertNotIn("v1.3.1", ms["release_md_tags"])
         self.assertNotIn("v2.0.0", ms["release_md_tags"])
 
