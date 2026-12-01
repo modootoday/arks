@@ -509,29 +509,32 @@ fn verify_corrupt_index_self_healing(repo: &Repository, all_heads: &[Oid], rng: 
     let oracle = BfsDagOracle::from_repo_commits(repo, all_heads);
     let dag_full = KineticDag::build_from_repo(repo, all_heads).unwrap();
     let common_dir = repo.common_dir();
-    let index_path = dag_dir(common_dir).join("index.json");
+    let index_path = dag_dir(common_dir).join("index.bin");
+    let legacy_json_path = dag_dir(common_dir).join("index.json");
 
     // 1. Missing index -> rebuild cleanly.
-    if index_path.exists() {
-        fs::remove_file(&index_path).unwrap();
+    for p in [&index_path, &legacy_json_path] {
+        if p.exists() {
+            fs::remove_file(p).unwrap();
+        }
     }
     let from_missing = KineticDag::load_or_rebuild(common_dir, repo, all_heads).unwrap();
     assert_dag_matches_oracle("heal-missing", &from_missing, &dag_full, &oracle, rng);
 
-    // 2. Valid saved index -> load cleanly.
+    // 2. Valid saved binary index -> load cleanly.
     dag_full.save(common_dir).unwrap();
     assert!(index_path.is_file());
     let from_valid = KineticDag::load_or_rebuild(common_dir, repo, all_heads).unwrap();
     assert_dag_matches_oracle("heal-valid", &from_valid, &dag_full, &oracle, rng);
 
-    // 3. Truncated JSON corruption -> auto-heal via full rebuild.
+    // 3. Truncated binary corruption -> auto-heal via full rebuild.
     let raw_bytes = fs::read(&index_path).unwrap();
     fs::write(&index_path, &raw_bytes[..raw_bytes.len() / 2]).unwrap();
     let from_trunc = KineticDag::load_or_rebuild(common_dir, repo, all_heads).unwrap();
-    assert_dag_matches_oracle("heal-truncated-json", &from_trunc, &dag_full, &oracle, rng);
+    assert_dag_matches_oracle("heal-truncated-bin", &from_trunc, &dag_full, &oracle, rng);
 
     // 4. Garbage binary corruption -> auto-heal.
-    fs::write(&index_path, b"\x00\xff\xfe not valid kdag json").unwrap();
+    fs::write(&index_path, b"\x00\xff\xfe not valid kdag bin").unwrap();
     let from_garbage = KineticDag::load_or_rebuild(common_dir, repo, all_heads).unwrap();
     assert_dag_matches_oracle("heal-garbage", &from_garbage, &dag_full, &oracle, rng);
 
@@ -548,7 +551,7 @@ fn verify_corrupt_index_self_healing(repo: &Repository, all_heads: &[Oid], rng: 
         bad_gen.verify_integrity().is_err(),
         "verify_integrity must reject child.generation <= parent.generation"
     );
-    fs::write(&index_path, serde_json::to_vec(&bad_gen).unwrap()).unwrap();
+    fs::write(&index_path, bad_gen.to_binary().unwrap()).unwrap();
     let from_bad_gen = KineticDag::load_or_rebuild(common_dir, repo, all_heads).unwrap();
     assert_dag_matches_oracle("heal-tampered-gen", &from_bad_gen, &dag_full, &oracle, rng);
 
@@ -560,7 +563,7 @@ fn verify_corrupt_index_self_healing(repo: &Repository, all_heads: &[Oid], rng: 
         bad_interval.verify_integrity().is_err(),
         "verify_integrity must reject inverted Euler interval entry > exit"
     );
-    fs::write(&index_path, serde_json::to_vec(&bad_interval).unwrap()).unwrap();
+    fs::write(&index_path, bad_interval.to_binary().unwrap()).unwrap();
     let from_bad_interval = KineticDag::load_or_rebuild(common_dir, repo, all_heads).unwrap();
     assert_dag_matches_oracle(
         "heal-tampered-interval",
@@ -570,14 +573,20 @@ fn verify_corrupt_index_self_healing(repo: &Repository, all_heads: &[Oid], rng: 
         rng,
     );
 
-    // 7. Tampered out-of-bounds parent index -> rejected by verify_integrity and healed on disk.
+    // 7. Tampered out-of-bounds parent index -> rejected by verify_integrity and to_binary,
+    //    and healed on disk when present in a legacy index.json or corrupt binary file.
     let mut bad_parent = dag_full.clone();
     bad_parent.nodes[0].parents.push(999_999);
     assert!(
         bad_parent.verify_integrity().is_err(),
         "verify_integrity must reject out-of-bounds parent index"
     );
-    fs::write(&index_path, serde_json::to_vec(&bad_parent).unwrap()).unwrap();
+    assert!(
+        bad_parent.to_binary().is_err(),
+        "to_binary must reject out-of-bounds parent index"
+    );
+    let _ = fs::remove_file(&index_path);
+    fs::write(&legacy_json_path, serde_json::to_vec(&bad_parent).unwrap()).unwrap();
     let from_bad_parent = KineticDag::load_or_rebuild(common_dir, repo, all_heads).unwrap();
     assert_dag_matches_oracle(
         "heal-tampered-parent",
@@ -586,6 +595,12 @@ fn verify_corrupt_index_self_healing(repo: &Repository, all_heads: &[Oid], rng: 
         &oracle,
         rng,
     );
+
+    // 8. Legacy index.json fallback when index.bin is absent.
+    let _ = fs::remove_file(&index_path);
+    fs::write(&legacy_json_path, serde_json::to_vec(&dag_full).unwrap()).unwrap();
+    let from_legacy = KineticDag::load_or_rebuild(common_dir, repo, all_heads).unwrap();
+    assert_dag_matches_oracle("heal-legacy-json", &from_legacy, &dag_full, &oracle, rng);
 }
 
 #[test]

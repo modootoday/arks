@@ -8,7 +8,7 @@ use crate::error::KineticError;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -356,14 +356,31 @@ pub fn write_content_addressed(
     }
 }
 
-/// Remove orphaned temporary files directly in `dir` whose filename ends with `.tmp`.
-///
-/// Returns the number of orphan `.tmp` files actually removed by this call.
-/// Missing directories yield `Ok(0)`.
-pub fn clean_orphan_tmp_files(dir: &Path) -> Result<usize, KineticError> {
-    if !dir.is_dir() {
-        return Ok(0);
+/// Write content-addressed `bytes` atomically (`sync_all` + parent dir sync) into the
+/// 2-hex sharded path `dir/<id[..2]>/<id[2..]>.<ext>`, creating the 2-hex bucket directory
+/// if missing.
+pub fn write_content_addressed_sharded(
+    dir: &Path,
+    id: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, KineticError> {
+    let path = crate::format::sharded_object_path(dir, id, ext)?;
+    let Some(shard_dir) = path.parent() else {
+        return Err(KineticError::InvalidFormat(format!(
+            "sharded path `{}` has no parent directory",
+            path.display()
+        )));
+    };
+    if !shard_dir.is_dir() {
+        fs::create_dir_all(shard_dir)?;
     }
+    write_content_addressed(shard_dir, &id[2..], ext, bytes)?;
+    sync_parent_dir(shard_dir)?;
+    Ok(path)
+}
+
+fn clean_orphan_tmp_files_flat(dir: &Path) -> Result<usize, KineticError> {
     let entries = match fs::read_dir(dir) {
         Ok(it) => it,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -391,6 +408,45 @@ pub fn clean_orphan_tmp_files(dir: &Path) -> Result<usize, KineticError> {
         }
         if remove_file_if_exists_counted(&entry.path())? {
             removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Remove orphaned temporary files in `dir` and in any 2-hex bucket subdirectories inside `dir`
+/// whose filename ends with `.tmp`.
+///
+/// Returns the number of orphan `.tmp` files actually removed by this call.
+/// Missing directories yield `Ok(0)`.
+pub fn clean_orphan_tmp_files(dir: &Path) -> Result<usize, KineticError> {
+    if !dir.is_dir() {
+        return Ok(0);
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if ft.is_file() && name_str.ends_with(".tmp") {
+            if remove_file_if_exists_counted(&entry.path())? {
+                removed += 1;
+            }
+        } else if ft.is_dir() && crate::format::is_two_hex_dir_name(&name_str) {
+            removed += clean_orphan_tmp_files_flat(&entry.path())?;
         }
     }
     Ok(removed)
@@ -624,5 +680,66 @@ mod tests {
                 "real I/O errno {real_errno} must propagate"
             );
         }
+    }
+
+    #[test]
+    fn write_content_addressed_sharded_creates_bucket_heals_and_rejects_bad_ids() {
+        let dir = TempDir::new().unwrap();
+        let payload = br#"{"sharded":true,"value":42}"#;
+        let id = sha256_hex(payload);
+
+        let path = write_content_addressed_sharded(dir.path(), &id, "json", payload).unwrap();
+        assert_eq!(
+            path,
+            dir.path().join(&id[..2]).join(format!("{}.json", &id[2..]))
+        );
+        assert_eq!(fs::read(&path).unwrap(), payload);
+
+        // Idempotent rewrite.
+        let path2 = write_content_addressed_sharded(dir.path(), &id, "json", payload).unwrap();
+        assert_eq!(path2, path);
+
+        // Truncated sharded file is healed atomically.
+        fs::write(&path, &payload[..4]).unwrap();
+        write_content_addressed_sharded(dir.path(), &id, "json", payload).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), payload);
+
+        // Invalid IDs fail closed without writing.
+        assert!(matches!(
+            write_content_addressed_sharded(dir.path(), "ab", "json", payload),
+            Err(KineticError::InvalidFormat(_))
+        ));
+        assert!(matches!(
+            write_content_addressed_sharded(dir.path(), "../escape", "json", payload),
+            Err(KineticError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn clean_orphan_tmp_files_scans_two_hex_buckets_and_skips_non_hex_dirs() {
+        let dir = TempDir::new().unwrap();
+        let root_tmp = dir.path().join(".root.1.0.tmp");
+        let hex_bucket = dir.path().join("ab");
+        let hex_tmp_1 = hex_bucket.join(".cdef.1.0.tmp");
+        let hex_tmp_2 = hex_bucket.join("regular.tmp");
+        let hex_good = hex_bucket.join("cdef.json");
+        let non_hex_dir = dir.path().join("zz");
+        let non_hex_tmp = non_hex_dir.join(".keep.tmp");
+
+        fs::create_dir_all(&hex_bucket).unwrap();
+        fs::create_dir_all(&non_hex_dir).unwrap();
+        fs::write(&root_tmp, b"torn").unwrap();
+        fs::write(&hex_tmp_1, b"torn").unwrap();
+        fs::write(&hex_tmp_2, b"torn").unwrap();
+        fs::write(&hex_good, b"{}").unwrap();
+        fs::write(&non_hex_tmp, b"keep").unwrap();
+
+        let removed = clean_orphan_tmp_files(dir.path()).unwrap();
+        assert_eq!(removed, 3);
+        assert!(!root_tmp.exists());
+        assert!(!hex_tmp_1.exists());
+        assert!(!hex_tmp_2.exists());
+        assert!(hex_good.is_file());
+        assert!(non_hex_tmp.is_file());
     }
 }

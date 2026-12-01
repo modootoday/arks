@@ -7,7 +7,7 @@
 
 use crate::atomic::{
     clean_orphan_tmp_files, now_ms, read_file_if_exists_retrying, remove_file_if_exists,
-    sha256_hex, write_content_addressed,
+    sha256_hex, write_content_addressed_sharded,
 };
 use crate::attest::VerificationAttestation;
 use crate::conflict::{
@@ -23,8 +23,8 @@ use crate::envelope::{
 use crate::error::KineticError;
 use crate::format::{
     KINETIC_FORMAT_DISABLED_MARKER, KINETIC_FORMAT_MARKER, attestations_dir, conflicts_dir,
-    dag_dir, ensure_kinetic_layout, format_path, is_kinetic_enabled, kinetic_root, meta_dir,
-    workspaces_dir,
+    dag_dir, ensure_kinetic_layout, format_path, is_kinetic_enabled, is_two_hex_dir_name,
+    kinetic_root, list_object_files, meta_dir, resolve_object_path, workspaces_dir,
 };
 use crate::journal::{GcJournalReport, Operation, OperationJournal, RefState, WorkspaceView};
 use crate::resolvers::ResolverRegistry;
@@ -105,7 +105,7 @@ impl KineticStore {
     pub fn open(common_dir: impl AsRef<Path>) -> Result<Self, KineticError> {
         let common_dir = common_dir.as_ref().to_path_buf();
         ensure_kinetic_layout(&common_dir)?;
-        let journal = OperationJournal::open(&common_dir)?;
+        let journal = OperationJournal::from_verified_layout(common_dir.clone());
         Ok(Self {
             common_dir,
             journal,
@@ -136,21 +136,38 @@ impl KineticStore {
         &self.journal
     }
 
-    /// Persist a `KineticEnvelope` keyed by its Git commit OID hex.
+    /// Persist a `KineticEnvelope` keyed by its Git commit OID hex in 2-hex sharded `meta/`.
     pub fn put_envelope(&self, envelope: &KineticEnvelope) -> Result<(), KineticError> {
+        let parsed = Oid::from_hex(&envelope.commit_oid).map_err(|err| {
+            KineticError::InvalidFormat(format!(
+                "invalid kinetic envelope commit_oid `{}`: {err}",
+                envelope.commit_oid
+            ))
+        })?;
+        if parsed.to_hex() != envelope.commit_oid {
+            return Err(KineticError::InvalidFormat(format!(
+                "kinetic envelope commit_oid `{}` must be canonical lowercase hex",
+                envelope.commit_oid
+            )));
+        }
         let bytes = serde_json::to_vec(envelope)?;
-        write_content_addressed(
-            &meta_dir(&self.common_dir),
-            &envelope.commit_oid,
-            "json",
-            &bytes,
-        )
+        let mdir = meta_dir(&self.common_dir);
+        let written = write_content_addressed_sharded(&mdir, &envelope.commit_oid, "json", &bytes)?;
+        let legacy_flat = mdir.join(format!("{}.json", envelope.commit_oid));
+        if legacy_flat != written && legacy_flat.is_file() {
+            let _ = remove_file_if_exists(&legacy_flat);
+        }
+        Ok(())
     }
 
-    /// Load an explicit `KineticEnvelope` if present in `meta/`, verifying its `commit_oid` fail-closed.
+    /// Load an explicit `KineticEnvelope` if present in `meta/` (probing sharded path first,
+    /// then legacy flat fallback), verifying its `commit_oid` fail-closed.
     pub fn get_envelope(&self, commit_oid: &Oid) -> Result<Option<KineticEnvelope>, KineticError> {
         let expected_hex = commit_oid.to_hex();
-        let path = meta_dir(&self.common_dir).join(format!("{expected_hex}.json"));
+        let Some(path) = resolve_object_path(&meta_dir(&self.common_dir), &expected_hex, "json")
+        else {
+            return Ok(None);
+        };
         let Some(bytes) = read_file_if_exists_retrying(&path)? else {
             return Ok(None);
         };
@@ -221,21 +238,27 @@ impl KineticStore {
         self.get_or_synth_envelope(repo, commit_oid)
     }
 
-    /// Persist a `ConflictManifest` by content-addressed SHA-256 ID.
+    /// Persist a `ConflictManifest` by content-addressed SHA-256 ID in 2-hex sharded `conflicts/`.
     pub fn put_conflict_manifest(
         &self,
         manifest: &ConflictManifest,
     ) -> Result<String, KineticError> {
         let bytes = serde_json::to_vec(manifest)?;
         let id = sha256_hex(&bytes);
-        write_content_addressed(&conflicts_dir(&self.common_dir), &id, "json", &bytes)?;
+        write_content_addressed_sharded(&conflicts_dir(&self.common_dir), &id, "json", &bytes)?;
         Ok(id)
     }
 
-    /// Load a `ConflictManifest` by SHA-256 ID, verifying its content digest fail-closed.
+    /// Load a `ConflictManifest` by SHA-256 ID (probing sharded path first, then legacy flat
+    /// fallback), verifying its content digest fail-closed.
     pub fn get_conflict_manifest(&self, id: &str) -> Result<ConflictManifest, KineticError> {
         let safe_id = validate_safe_id(id, "conflict manifest")?;
-        let path = conflicts_dir(&self.common_dir).join(format!("{safe_id}.json"));
+        let Some(path) = resolve_object_path(&conflicts_dir(&self.common_dir), &safe_id, "json")
+        else {
+            return Err(KineticError::NotFound(format!(
+                "conflict manifest `{safe_id}`"
+            )));
+        };
         let Some(bytes) = read_file_if_exists_retrying(&path)? else {
             return Err(KineticError::NotFound(format!(
                 "conflict manifest `{safe_id}`"
@@ -328,10 +351,11 @@ impl KineticStore {
         Ok(deleted)
     }
 
-    /// Prune unreachable `meta/*.json`, `conflicts/*.json` (not referenced by any surviving
+    /// Prune unreachable `meta/` envelopes, `conflicts/` manifests (not referenced by any surviving
     /// `meta/` envelope), and obsolete `refs/arks/keep/*` (keeping refs targeting live commits OR
     /// synthetic gc-pin commits whose tree is referenced by a surviving conflict manifest).
     ///
+    /// Scans both 2-hex sharded buckets and legacy flat files.
     /// Returns `(pruned_meta, pruned_conflicts, pruned_keep_refs)`.
     pub fn prune_unreferenced_sidecars(
         &self,
@@ -343,24 +367,19 @@ impl KineticStore {
 
         let mdir = meta_dir(&self.common_dir);
         if mdir.is_dir() {
-            for entry in fs::read_dir(&mdir)? {
-                let entry = entry?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') || name.ends_with(".tmp") {
-                    continue;
-                }
-                let Some(stem) = name.strip_suffix(".json") else {
-                    continue;
-                };
-                if !live_commit_oids.contains(stem) {
-                    remove_file_if_exists(&entry.path())?;
-                    pruned_meta += 1;
-                } else if let Ok(bytes) = fs::read(entry.path()) {
-                    if let Ok(env) = serde_json::from_slice::<KineticEnvelope>(&bytes) {
-                        if let Some(cid) = env.conflict_ref {
-                            live_conflicts.insert(cid);
-                        }
+            for (id, path) in list_object_files(&mdir, "json")? {
+                if !live_commit_oids.contains(&id) {
+                    remove_file_if_exists(&path)?;
+                    let legacy_flat = mdir.join(format!("{id}.json"));
+                    if legacy_flat != path && legacy_flat.is_file() {
+                        remove_file_if_exists(&legacy_flat)?;
                     }
+                    pruned_meta += 1;
+                } else if let Ok(bytes) = fs::read(&path)
+                    && let Ok(env) = serde_json::from_slice::<KineticEnvelope>(&bytes)
+                    && let Some(cid) = env.conflict_ref
+                {
+                    live_conflicts.insert(cid);
                 }
             }
         }
@@ -369,29 +388,25 @@ impl KineticStore {
         let mut live_conflict_trees: BTreeSet<String> = BTreeSet::new();
         let cdir = conflicts_dir(&self.common_dir);
         if cdir.is_dir() {
-            for entry in fs::read_dir(&cdir)? {
-                let entry = entry?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') || name.ends_with(".tmp") {
-                    continue;
-                }
-                let Some(stem) = name.strip_suffix(".json") else {
-                    continue;
-                };
-                if !live_conflicts.contains(stem) {
-                    remove_file_if_exists(&entry.path())?;
+            for (id, path) in list_object_files(&cdir, "json")? {
+                if !live_conflicts.contains(&id) {
+                    remove_file_if_exists(&path)?;
+                    let legacy_flat = cdir.join(format!("{id}.json"));
+                    if legacy_flat != path && legacy_flat.is_file() {
+                        remove_file_if_exists(&legacy_flat)?;
+                    }
                     pruned_conflicts += 1;
-                } else if let Ok(bytes) = fs::read(entry.path()) {
-                    if let Ok(manifest) = serde_json::from_slice::<ConflictManifest>(&bytes) {
-                        for hex in manifest
-                            .root_tree_expr
-                            .adds
-                            .iter()
-                            .chain(manifest.root_tree_expr.removes.iter())
-                            .flatten()
-                        {
-                            live_conflict_trees.insert(hex.clone());
-                        }
+                } else if let Ok(bytes) = fs::read(&path)
+                    && let Ok(manifest) = serde_json::from_slice::<ConflictManifest>(&bytes)
+                {
+                    for hex in manifest
+                        .root_tree_expr
+                        .adds
+                        .iter()
+                        .chain(manifest.root_tree_expr.removes.iter())
+                        .flatten()
+                    {
+                        live_conflict_trees.insert(hex.clone());
                     }
                 }
             }
@@ -1213,16 +1228,16 @@ fn verify_format_and_root(
     Ok(())
 }
 
-fn verify_meta_dir(
-    common_dir: &Path,
+fn walk_sharded_json_dir(
+    dir: &Path,
+    subsystem: &str,
     report: &mut StoreIntegrityReport,
+    mut on_entry: impl FnMut(&str, &Path, &mut StoreIntegrityReport),
 ) -> Result<(), KineticError> {
-    let mdir = meta_dir(common_dir);
-    if !mdir.is_dir() {
+    if !dir.is_dir() {
         return Ok(());
     }
-    let cdir = conflicts_dir(common_dir);
-    for entry in read_sorted_entries(&mdir)? {
+    for entry in read_sorted_entries(dir)? {
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
         if is_orphan_tmp_entry(&entry, &name) {
@@ -1232,11 +1247,110 @@ fn verify_meta_dir(
         if name.starts_with('.') {
             continue;
         }
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if ft.is_dir() {
+            if is_two_hex_dir_name(&name) {
+                for child in read_sorted_entries(&path)? {
+                    let child_name = child.file_name().to_string_lossy().into_owned();
+                    let child_path = child.path();
+                    if is_orphan_tmp_entry(&child, &child_name) {
+                        report
+                            .orphan_tmp_files
+                            .push(child_path.display().to_string());
+                        continue;
+                    }
+                    if child_name.starts_with('.') {
+                        continue;
+                    }
+                    let child_ft = match child.file_type() {
+                        Ok(cft) => cft,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err.into()),
+                    };
+                    if !child_ft.is_file() {
+                        report.findings.push(IntegrityFinding {
+                            subsystem: subsystem.to_string(),
+                            path: child_path.display().to_string(),
+                            message: format!(
+                                "unexpected non-file entry `{child_name}` in {subsystem}/{name}/"
+                            ),
+                        });
+                        continue;
+                    }
+                    let Some(rest) = child_name.strip_suffix(".json") else {
+                        report.findings.push(IntegrityFinding {
+                            subsystem: subsystem.to_string(),
+                            path: child_path.display().to_string(),
+                            message: format!(
+                                "unexpected non-json entry `{child_name}` in {subsystem}/{name}/"
+                            ),
+                        });
+                        continue;
+                    };
+                    if rest.is_empty() {
+                        report.findings.push(IntegrityFinding {
+                            subsystem: subsystem.to_string(),
+                            path: child_path.display().to_string(),
+                            message: format!(
+                                "unexpected empty-stem json entry `{child_name}` in {subsystem}/{name}/"
+                            ),
+                        });
+                        continue;
+                    }
+                    let full_id = format!("{name}{rest}");
+                    on_entry(&full_id, &child_path, report);
+                }
+            } else {
+                report.findings.push(IntegrityFinding {
+                    subsystem: subsystem.to_string(),
+                    path: path.display().to_string(),
+                    message: format!("unexpected non-2-hex directory `{name}` in {subsystem}/"),
+                });
+            }
+            continue;
+        }
+        if !ft.is_file() {
+            report.findings.push(IntegrityFinding {
+                subsystem: subsystem.to_string(),
+                path: path.display().to_string(),
+                message: format!("unexpected non-file entry `{name}` in {subsystem}/"),
+            });
+            continue;
+        }
         let Some(stem) = name.strip_suffix(".json") else {
+            report.findings.push(IntegrityFinding {
+                subsystem: subsystem.to_string(),
+                path: path.display().to_string(),
+                message: format!("unexpected non-json entry `{name}` in {subsystem}/"),
+            });
             continue;
         };
+        if stem.is_empty() {
+            report.findings.push(IntegrityFinding {
+                subsystem: subsystem.to_string(),
+                path: path.display().to_string(),
+                message: format!("unexpected empty-stem json entry `{name}` in {subsystem}/"),
+            });
+            continue;
+        }
+        on_entry(stem, &path, report);
+    }
+    Ok(())
+}
+
+fn verify_meta_dir(
+    common_dir: &Path,
+    report: &mut StoreIntegrityReport,
+) -> Result<(), KineticError> {
+    let mdir = meta_dir(common_dir);
+    let cdir = conflicts_dir(common_dir);
+    walk_sharded_json_dir(&mdir, "meta", report, |expected_id, path, report| {
         report.checked_meta += 1;
-        let bytes = match fs::read(&path) {
+        let bytes = match fs::read(path) {
             Ok(b) => b,
             Err(err) => {
                 report.findings.push(IntegrityFinding {
@@ -1244,7 +1358,7 @@ fn verify_meta_dir(
                     path: path.display().to_string(),
                     message: format!("failed to read kinetic envelope: {err}"),
                 });
-                continue;
+                return;
             }
         };
         let env = match serde_json::from_slice::<KineticEnvelope>(&bytes) {
@@ -1255,15 +1369,15 @@ fn verify_meta_dir(
                     path: path.display().to_string(),
                     message: format!("corrupt kinetic envelope JSON: {err}"),
                 });
-                continue;
+                return;
             }
         };
-        if env.commit_oid != stem {
+        if env.commit_oid != expected_id {
             report.findings.push(IntegrityFinding {
                 subsystem: "meta".to_string(),
                 path: path.display().to_string(),
                 message: format!(
-                    "envelope commit_oid mismatch: filename `{stem}` != payload `{}`",
+                    "envelope commit_oid mismatch: filename `{expected_id}` != payload `{}`",
                     env.commit_oid
                 ),
             });
@@ -1271,14 +1385,13 @@ fn verify_meta_dir(
         if let Some(ref cid) = env.conflict_ref {
             match validate_safe_id(cid, "conflict_ref") {
                 Ok(safe_cid) => {
-                    let manifest_path = cdir.join(format!("{safe_cid}.json"));
-                    if !manifest_path.is_file() {
+                    if !resolve_object_path(&cdir, &safe_cid, "json").is_some_and(|p| p.is_file()) {
                         report.findings.push(IntegrityFinding {
                             subsystem: "meta".to_string(),
                             path: path.display().to_string(),
                             message: format!(
-                                "dangling conflict_ref `{cid}` (missing {})",
-                                manifest_path.display()
+                                "dangling conflict_ref `{cid}` (missing manifest in {})",
+                                cdir.display()
                             ),
                         });
                     }
@@ -1292,8 +1405,7 @@ fn verify_meta_dir(
                 }
             }
         }
-    }
-    Ok(())
+    })
 }
 
 fn verify_conflicts_dir(
@@ -1301,24 +1413,9 @@ fn verify_conflicts_dir(
     report: &mut StoreIntegrityReport,
 ) -> Result<(), KineticError> {
     let cdir = conflicts_dir(common_dir);
-    if !cdir.is_dir() {
-        return Ok(());
-    }
-    for entry in read_sorted_entries(&cdir)? {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        if is_orphan_tmp_entry(&entry, &name) {
-            report.orphan_tmp_files.push(path.display().to_string());
-            continue;
-        }
-        if name.starts_with('.') {
-            continue;
-        }
-        let Some(stem) = name.strip_suffix(".json") else {
-            continue;
-        };
+    walk_sharded_json_dir(&cdir, "conflicts", report, |expected_id, path, report| {
         report.checked_conflicts += 1;
-        let bytes = match fs::read(&path) {
+        let bytes = match fs::read(path) {
             Ok(b) => b,
             Err(err) => {
                 report.findings.push(IntegrityFinding {
@@ -1326,16 +1423,16 @@ fn verify_conflicts_dir(
                     path: path.display().to_string(),
                     message: format!("failed to read conflict manifest: {err}"),
                 });
-                continue;
+                return;
             }
         };
         let actual = sha256_hex(&bytes);
-        if actual != stem {
+        if actual != expected_id {
             report.findings.push(IntegrityFinding {
                 subsystem: "conflicts".to_string(),
                 path: path.display().to_string(),
                 message: format!(
-                    "conflict manifest sha256 mismatch: expected `{stem}`, got `{actual}`"
+                    "conflict manifest sha256 mismatch: expected `{expected_id}`, got `{actual}`"
                 ),
             });
         }
@@ -1346,8 +1443,7 @@ fn verify_conflicts_dir(
                 message: format!("corrupt conflict manifest JSON: {err}"),
             });
         }
-    }
-    Ok(())
+    })
 }
 
 fn verify_attestations_dir(
@@ -1355,77 +1451,66 @@ fn verify_attestations_dir(
     report: &mut StoreIntegrityReport,
 ) -> Result<(), KineticError> {
     let adir = attestations_dir(common_dir);
-    if !adir.is_dir() {
-        return Ok(());
-    }
-    for entry in read_sorted_entries(&adir)? {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        if is_orphan_tmp_entry(&entry, &name) {
-            report.orphan_tmp_files.push(path.display().to_string());
-            continue;
-        }
-        if name.starts_with('.') {
-            continue;
-        }
-        let Some(stem) = name.strip_suffix(".json") else {
-            continue;
-        };
-        report.checked_attestations += 1;
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(err) => {
-                report.findings.push(IntegrityFinding {
-                    subsystem: "attestations".to_string(),
-                    path: path.display().to_string(),
-                    message: format!("failed to read attestation: {err}"),
-                });
-                continue;
-            }
-        };
-        let att = match serde_json::from_slice::<VerificationAttestation>(&bytes) {
-            Ok(a) => a,
-            Err(err) => {
-                report.findings.push(IntegrityFinding {
-                    subsystem: "attestations".to_string(),
-                    path: path.display().to_string(),
-                    message: format!("corrupt attestation JSON: {err}"),
-                });
-                continue;
-            }
-        };
-        if att.attest_oid != stem {
-            report.findings.push(IntegrityFinding {
-                subsystem: "attestations".to_string(),
-                path: path.display().to_string(),
-                message: format!(
-                    "attestation attest_oid mismatch: filename `{stem}` != payload `{}`",
-                    att.attest_oid
-                ),
-            });
-        } else {
-            match att.verify_integrity() {
-                Ok(true) => {}
-                Ok(false) => {
-                    report.findings.push(IntegrityFinding {
-                        subsystem: "attestations".to_string(),
-                        path: path.display().to_string(),
-                        message: format!(
-                            "tampered attestation `{stem}`: content digest does not match attest_oid"
-                        ),
-                    });
-                }
+    walk_sharded_json_dir(
+        &adir,
+        "attestations",
+        report,
+        |expected_id, path, report| {
+            report.checked_attestations += 1;
+            let bytes = match fs::read(path) {
+                Ok(b) => b,
                 Err(err) => {
                     report.findings.push(IntegrityFinding {
                         subsystem: "attestations".to_string(),
                         path: path.display().to_string(),
-                        message: format!("failed to verify attestation `{stem}`: {err}"),
+                        message: format!("failed to read attestation: {err}"),
                     });
+                    return;
+                }
+            };
+            let att = match serde_json::from_slice::<VerificationAttestation>(&bytes) {
+                Ok(a) => a,
+                Err(err) => {
+                    report.findings.push(IntegrityFinding {
+                        subsystem: "attestations".to_string(),
+                        path: path.display().to_string(),
+                        message: format!("corrupt attestation JSON: {err}"),
+                    });
+                    return;
+                }
+            };
+            if att.attest_oid != expected_id {
+                report.findings.push(IntegrityFinding {
+                    subsystem: "attestations".to_string(),
+                    path: path.display().to_string(),
+                    message: format!(
+                        "attestation attest_oid mismatch: filename `{expected_id}` != payload `{}`",
+                        att.attest_oid
+                    ),
+                });
+            } else {
+                match att.verify_integrity() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        report.findings.push(IntegrityFinding {
+                            subsystem: "attestations".to_string(),
+                            path: path.display().to_string(),
+                            message: format!(
+                                "tampered attestation `{expected_id}`: content digest does not match attest_oid"
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        report.findings.push(IntegrityFinding {
+                            subsystem: "attestations".to_string(),
+                            path: path.display().to_string(),
+                            message: format!("failed to verify attestation `{expected_id}`: {err}"),
+                        });
+                    }
                 }
             }
-        }
-    }
-    Ok(())
+        },
+    )
 }
 
 fn verify_workspaces_dir(
@@ -1446,15 +1531,21 @@ fn verify_workspaces_dir(
         if name.starts_with('.') {
             continue;
         }
-        if name.ends_with(".dirstate.json") {
+        if name.ends_with(".dirstate.bin") || name.ends_with(".dirstate.json") {
             report.checked_workspaces += 1;
+            let is_binary = name.ends_with(".dirstate.bin");
             match fs::read(&path) {
                 Ok(bytes) => {
-                    if let Err(err) = serde_json::from_slice::<DirstateV2>(&bytes) {
+                    let parsed = if is_binary {
+                        DirstateV2::from_binary(&bytes)
+                    } else {
+                        DirstateV2::from_json_bytes(&bytes)
+                    };
+                    if let Err(err) = parsed {
                         report.findings.push(IntegrityFinding {
                             subsystem: "dirstate".to_string(),
                             path: path.display().to_string(),
-                            message: format!("corrupt dirstate-v2 JSON: {err}"),
+                            message: format!("corrupt dirstate-v2: {err}"),
                         });
                     }
                 }
@@ -1518,18 +1609,63 @@ fn verify_dag_dir(
             report.orphan_tmp_files.push(path.display().to_string());
             continue;
         }
-        if name.starts_with('.') || !name.ends_with(".json") {
+        if name.starts_with('.') {
+            continue;
+        }
+        if name == "index.bin" {
+            match fs::read(&path) {
+                Ok(bytes) => match KineticDag::from_binary(&bytes) {
+                    Ok(dag) => {
+                        if let Err(err) = dag.verify_integrity() {
+                            report.findings.push(IntegrityFinding {
+                                subsystem: "dag".to_string(),
+                                path: path.display().to_string(),
+                                message: format!("invalid K-DAG binary index invariants: {err}"),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        report.findings.push(IntegrityFinding {
+                            subsystem: "dag".to_string(),
+                            path: path.display().to_string(),
+                            message: format!("corrupt K-DAG binary index: {err}"),
+                        });
+                    }
+                },
+                Err(err) => {
+                    report.findings.push(IntegrityFinding {
+                        subsystem: "dag".to_string(),
+                        path: path.display().to_string(),
+                        message: format!("failed to read DAG binary index: {err}"),
+                    });
+                }
+            }
+            continue;
+        }
+        if !name.ends_with(".json") {
             continue;
         }
         match fs::read(&path) {
             Ok(bytes) => {
                 if name == "index.json" {
-                    if let Err(err) = serde_json::from_slice::<KineticDag>(&bytes) {
-                        report.findings.push(IntegrityFinding {
-                            subsystem: "dag".to_string(),
-                            path: path.display().to_string(),
-                            message: format!("corrupt K-DAG index JSON: {err}"),
-                        });
+                    match serde_json::from_slice::<KineticDag>(&bytes) {
+                        Ok(mut dag) => {
+                            dag.rebuild_lookup_tables();
+                            if let Err(err) = dag.verify_integrity() {
+                                report.findings.push(IntegrityFinding {
+                                    subsystem: "dag".to_string(),
+                                    path: path.display().to_string(),
+                                    message: format!("invalid K-DAG JSON index invariants: {err}"),
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            report.findings.push(IntegrityFinding {
+                                subsystem: "dag".to_string(),
+                                path: path.display().to_string(),
+                                message: format!("corrupt K-DAG index JSON: {err}"),
+                            });
+                        }
                     }
                 } else if let Err(err) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                     report.findings.push(IntegrityFinding {
@@ -2072,13 +2208,26 @@ mod tests {
         let c1 = put_raw_commit(&mut repo, t1, vec![], "c1\n", 10);
         let t2 = put_single_file_tree(&mut repo, "a.txt", b"v2\n");
         let c2 = put_raw_commit(&mut repo, t2, vec![c1], "c2\n", 20);
+        let t3 = put_single_file_tree(&mut repo, "a.txt", b"v3\n");
+        let c3 = put_raw_commit(&mut repo, t3, vec![c2], "c3\n", 30);
 
+        // Legacy flat mismatch fails closed.
         let wrong_env = KineticEnvelope::new_draft(&c1, ChangeUid::generate());
-        let bad_path = meta_dir(repo.common_dir()).join(format!("{}.json", c2.to_hex()));
-        fs::write(&bad_path, serde_json::to_vec(&wrong_env).unwrap()).unwrap();
-
+        let bad_flat = meta_dir(repo.common_dir()).join(format!("{}.json", c2.to_hex()));
+        fs::write(&bad_flat, serde_json::to_vec(&wrong_env).unwrap()).unwrap();
         assert!(matches!(
             kstore.get_envelope(&c2),
+            Err(KineticError::InvalidFormat(_))
+        ));
+
+        // 2-hex sharded mismatch also fails closed.
+        let bad_sharded =
+            crate::format::sharded_object_path(&meta_dir(repo.common_dir()), &c3.to_hex(), "json")
+                .unwrap();
+        fs::create_dir_all(bad_sharded.parent().unwrap()).unwrap();
+        fs::write(&bad_sharded, serde_json::to_vec(&wrong_env).unwrap()).unwrap();
+        assert!(matches!(
+            kstore.get_envelope(&c3),
             Err(KineticError::InvalidFormat(_))
         ));
     }
@@ -2104,8 +2253,13 @@ mod tests {
         let cid = kstore.put_conflict_manifest(&manifest).unwrap();
         assert_eq!(kstore.get_conflict_manifest(&cid).unwrap(), manifest);
 
-        // Append trailing whitespace so JSON stays valid but SHA-256 digest changes.
-        let path = conflicts_dir(repo.common_dir()).join(format!("{cid}.json"));
+        // Append trailing whitespace to the sharded file so JSON stays valid but SHA-256 changes.
+        let path = resolve_object_path(&conflicts_dir(repo.common_dir()), &cid, "json").unwrap();
+        assert_eq!(
+            path,
+            crate::format::sharded_object_path(&conflicts_dir(repo.common_dir()), &cid, "json")
+                .unwrap()
+        );
         let mut bytes = fs::read(&path).unwrap();
         bytes.push(b' ');
         fs::write(&path, &bytes).unwrap();
@@ -2197,7 +2351,7 @@ mod tests {
         assert!(kstore.verify_integrity().unwrap().ok);
         ensure_kinetic_layout(repo.common_dir()).unwrap();
 
-        // Inject both dot-prefixed and non-dot orphan `.tmp` files across store directories.
+        // Inject orphan `.tmp` files across root store directories AND inside 2-hex buckets.
         for d in [
             kinetic_root(repo.common_dir()),
             meta_dir(repo.common_dir()),
@@ -2209,10 +2363,23 @@ mod tests {
             fs::write(d.join(".orphan.1.0.tmp"), b"torn").unwrap();
         }
         fs::write(meta_dir(repo.common_dir()).join("regular.tmp"), b"orphan").unwrap();
+        let meta_path =
+            resolve_object_path(&meta_dir(repo.common_dir()), &c1.to_hex(), "json").unwrap();
+        let cpath = resolve_object_path(&conflicts_dir(repo.common_dir()), &cid, "json").unwrap();
+        let apath = resolve_object_path(
+            &attestations_dir(repo.common_dir()),
+            &att.attest_oid,
+            "json",
+        )
+        .unwrap();
+        fs::write(meta_path.parent().unwrap().join(".sharded.1.tmp"), b"torn").unwrap();
+        fs::write(cpath.parent().unwrap().join(".sharded.2.tmp"), b"torn").unwrap();
+        fs::write(apath.parent().unwrap().join(".sharded.3.tmp"), b"torn").unwrap();
+
         let with_tmps = kstore.verify_integrity().unwrap();
         assert!(with_tmps.ok);
-        assert_eq!(with_tmps.orphan_tmp_files.len(), 7);
-        assert_eq!(kstore.clean_orphan_temps().unwrap(), 7);
+        assert_eq!(with_tmps.orphan_tmp_files.len(), 10);
+        assert_eq!(kstore.clean_orphan_temps().unwrap(), 10);
         assert!(
             kstore
                 .verify_integrity()
@@ -2225,27 +2392,24 @@ mod tests {
         fs::write(format_path(repo.common_dir()), b"corrupt-format\n").unwrap();
         let mut dangling_env = env1.clone();
         dangling_env.conflict_ref = Some("0".repeat(64));
-        fs::write(
-            meta_dir(repo.common_dir()).join(format!("{}.json", c1.to_hex())),
-            serde_json::to_vec(&dangling_env).unwrap(),
-        )
-        .unwrap();
-        let cpath = conflicts_dir(repo.common_dir()).join(format!("{cid}.json"));
+        fs::write(&meta_path, serde_json::to_vec(&dangling_env).unwrap()).unwrap();
+
         let mut cbytes = fs::read(&cpath).unwrap();
         cbytes.push(b' ');
         fs::write(&cpath, &cbytes).unwrap();
+
         let mut tampered_att = att.clone();
         tampered_att.exit_code = 1;
-        fs::write(
-            attestations_dir(repo.common_dir()).join(format!("{}.json", att.attest_oid)),
-            serde_json::to_vec(&tampered_att).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            workspaces_dir(repo.common_dir()).join("ws-alpha.dirstate.json"),
-            b"{truncated",
-        )
-        .unwrap();
+        fs::write(&apath, serde_json::to_vec(&tampered_att).unwrap()).unwrap();
+
+        let ds_bin = workspaces_dir(repo.common_dir()).join("ws-alpha.dirstate.bin");
+        let ds_target = if ds_bin.is_file() {
+            ds_bin
+        } else {
+            workspaces_dir(repo.common_dir()).join("ws-alpha.dirstate.json")
+        };
+        fs::write(&ds_target, b"{truncated").unwrap();
+
         let mut bad_ws = ws_rec;
         bad_ws.workspace_id = "ws-wrong".into();
         fs::write(
@@ -2253,7 +2417,7 @@ mod tests {
             serde_json::to_vec(&bad_ws).unwrap(),
         )
         .unwrap();
-        fs::write(dag_dir(repo.common_dir()).join("index.json"), b"{bad").unwrap();
+        fs::write(dag_dir(repo.common_dir()).join("index.bin"), b"ARKSDAG2bad").unwrap();
 
         let corrupt = kstore.verify_integrity().unwrap();
         assert!(!corrupt.ok);
@@ -2276,6 +2440,58 @@ mod tests {
                 "missing expected finding for subsystem `{expected}`; got {subsystems:?}"
             );
         }
+    }
+
+    #[test]
+    fn verify_integrity_accepts_legacy_flat_and_rejects_non_hex_dirs_in_sidecars() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_temp_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+        let t1 = put_single_file_tree(&mut repo, "a.txt", b"v1\n");
+        let c1 = put_raw_commit(&mut repo, t1, vec![], "legacy flat\n", 10);
+        let legacy_env = KineticEnvelope::new_draft(&c1, ChangeUid::generate());
+        fs::write(
+            meta_dir(repo.common_dir()).join(format!("{}.json", c1.to_hex())),
+            serde_json::to_vec(&legacy_env).unwrap(),
+        )
+        .unwrap();
+        // Legacy `dag/index.json` also validates cleanly.
+        let dag = KineticDag::build_from_repo(&repo, &[c1]).unwrap();
+        fs::write(
+            dag_dir(repo.common_dir()).join("index.json"),
+            serde_json::to_vec(&dag).unwrap(),
+        )
+        .unwrap();
+
+        let clean = kstore.verify_integrity().unwrap();
+        assert!(clean.ok, "unexpected findings: {:?}", clean.findings);
+        assert_eq!(clean.checked_meta, 1);
+
+        // Non-2-hex directories and nested subdirs inside 2-hex buckets MUST be flagged.
+        fs::create_dir_all(meta_dir(repo.common_dir()).join("zz")).unwrap();
+        fs::create_dir_all(conflicts_dir(repo.common_dir()).join("nothex")).unwrap();
+        fs::create_dir_all(
+            attestations_dir(repo.common_dir())
+                .join("ab")
+                .join("nested"),
+        )
+        .unwrap();
+
+        let bad = kstore.verify_integrity().unwrap();
+        assert!(!bad.ok);
+        assert!(
+            bad.findings
+                .iter()
+                .any(|f| f.subsystem == "meta" && f.message.contains("non-2-hex directory `zz`"))
+        );
+        assert!(bad.findings.iter().any(|f| {
+            f.subsystem == "conflicts" && f.message.contains("non-2-hex directory `nothex`")
+        }));
+        assert!(bad.findings.iter().any(|f| {
+            f.subsystem == "attestations"
+                && f.message.contains("unexpected non-file entry `nested`")
+        }));
     }
 
     #[test]
@@ -2352,14 +2568,12 @@ mod tests {
             );
         }
 
-        // Poison envelope conflict_ref with a traversal pointing at an existing file in meta/.
+        // Poison sharded envelope conflict_ref with a traversal pointing at an existing file in meta/.
         let mut poisoned_env = env1;
         poisoned_env.conflict_ref = Some(traversal);
-        fs::write(
-            meta_dir(repo.common_dir()).join(format!("{}.json", c1.to_hex())),
-            serde_json::to_vec(&poisoned_env).unwrap(),
-        )
-        .unwrap();
+        let env_path =
+            resolve_object_path(&meta_dir(repo.common_dir()), &c1.to_hex(), "json").unwrap();
+        fs::write(&env_path, serde_json::to_vec(&poisoned_env).unwrap()).unwrap();
 
         let report = kstore.verify_integrity().unwrap();
         assert!(!report.ok);

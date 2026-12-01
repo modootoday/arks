@@ -13,18 +13,20 @@
 
 use crate::atomic::{
     clean_orphan_tmp_files, now_ms, read_file_if_exists_retrying, remove_file_if_exists,
-    sha256_hex, write_atomic, write_atomic_nosync, write_content_addressed,
+    sha256_hex, write_atomic, write_atomic_nosync, write_content_addressed_sharded,
 };
 use crate::error::KineticError;
 use crate::format::{
-    ensure_kinetic_layout, journal_dir, journal_heads_dir, journal_ops_dir, journal_views_dir,
+    ensure_kinetic_layout, is_two_hex_dir_name, journal_dir, journal_heads_dir, journal_ops_dir,
+    journal_views_dir, list_object_files, resolve_object_path,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// State of a Git ref or Kinetic bookmark inside an immutable `RepoView`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -464,20 +466,42 @@ impl Drop for WriterPinGuard {
 #[derive(Debug, Clone)]
 pub struct OperationJournal {
     common_dir: PathBuf,
+    layout_verified: Arc<AtomicBool>,
 }
 
 impl OperationJournal {
     pub fn open(common_dir: impl AsRef<Path>) -> Result<Self, KineticError> {
         let common_dir = common_dir.as_ref().to_path_buf();
         ensure_kinetic_layout(&common_dir)?;
-        Ok(Self { common_dir })
+        Ok(Self {
+            common_dir,
+            layout_verified: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
+    /// Construct an `OperationJournal` when the caller has already verified the Kinetic layout.
+    pub(crate) fn from_verified_layout(common_dir: PathBuf) -> Self {
+        Self {
+            common_dir,
+            layout_verified: Arc::new(AtomicBool::new(true)),
+        }
     }
 
     /// Open an existing `OperationJournal` strictly read-only without creating any directories or files.
     pub fn open_readonly(common_dir: impl AsRef<Path>) -> Result<Self, KineticError> {
         Ok(Self {
             common_dir: common_dir.as_ref().to_path_buf(),
+            layout_verified: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    fn ensure_layout_cached(&self) -> Result<(), KineticError> {
+        if self.layout_verified.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        ensure_kinetic_layout(&self.common_dir)?;
+        self.layout_verified.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub fn common_dir(&self) -> &Path {
@@ -516,15 +540,21 @@ impl OperationJournal {
 
     fn load_op_exact(&self, full_op_id: &str) -> Result<Operation, KineticError> {
         if full_op_id.is_empty()
+            || full_op_id == "."
             || full_op_id.contains('/')
             || full_op_id.contains('\\')
             || full_op_id.contains("..")
+            || full_op_id.contains('\0')
+            || full_op_id.contains(':')
         {
             return Err(KineticError::InvalidOp(format!(
                 "invalid op id `{full_op_id}`"
             )));
         }
-        let path = journal_ops_dir(&self.common_dir).join(format!("{full_op_id}.json"));
+        let ops_dir = journal_ops_dir(&self.common_dir);
+        let Some(path) = resolve_object_path(&ops_dir, full_op_id, "json") else {
+            return Err(KineticError::NotFound(format!("operation `{full_op_id}`")));
+        };
         let Some(bytes) = read_file_if_exists_retrying(&path)? else {
             return Err(KineticError::NotFound(format!("operation `{full_op_id}`")));
         };
@@ -545,40 +575,146 @@ impl OperationJournal {
         Ok(op)
     }
 
-    /// Resolve a full op ID or unique hex prefix against `journal/ops/`.
+    /// Resolve a full op ID or unique hex prefix against `journal/ops/` (probing
+    /// `<prefix[..2]>/` sharded buckets plus legacy flat fallback).
     pub fn resolve_op_id(&self, prefix: &str) -> Result<String, KineticError> {
         let norm = prefix.trim().to_ascii_lowercase();
-        if norm.is_empty() || norm.contains('/') || norm.contains('\\') || norm.contains("..") {
+        if norm.is_empty()
+            || norm == "."
+            || norm.contains('/')
+            || norm.contains('\\')
+            || norm.contains("..")
+            || norm.contains('\0')
+            || norm.contains(':')
+        {
             return Err(KineticError::InvalidOp(format!("invalid op id `{prefix}`")));
         }
         let ops_dir = journal_ops_dir(&self.common_dir);
-        let exact = ops_dir.join(format!("{norm}.json"));
-        if exact.is_file() {
+        if resolve_object_path(&ops_dir, &norm, "json").is_some_and(|p| p.is_file()) {
             return Ok(norm);
         }
         if !ops_dir.is_dir() {
             return Err(KineticError::NotFound(format!("operation `{prefix}`")));
         }
-        let mut matches = Vec::new();
-        for entry in fs::read_dir(&ops_dir)? {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(err) if is_vanishing_entry_error(&err) => continue,
-                Err(err) => return Err(err.into()),
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || name.ends_with(".tmp") {
-                continue;
-            }
-            if let Some(stem) = name.strip_suffix(".json") {
-                if stem.starts_with(&norm) {
-                    matches.push(stem.to_string());
+
+        let mut matches: BTreeSet<String> = BTreeSet::new();
+
+        // 1. Targeted 2-hex shard bucket probe when prefix has >= 2 ASCII hex chars.
+        if norm.is_char_boundary(2) && is_two_hex_dir_name(&norm[..2]) {
+            let bucket_name = &norm[..2];
+            let rest_prefix = &norm[2..];
+            let bucket_dir = ops_dir.join(bucket_name);
+            if bucket_dir.is_dir() {
+                let rd = match fs::read_dir(&bucket_dir) {
+                    Ok(rd) => Some(rd),
+                    Err(err) if is_vanishing_entry_error(&err) => None,
+                    Err(err) => return Err(err.into()),
+                };
+                if let Some(rd) = rd {
+                    for entry in rd {
+                        let entry = match entry {
+                            Ok(e) => e,
+                            Err(err) if is_vanishing_entry_error(&err) => continue,
+                            Err(err) => return Err(err.into()),
+                        };
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name.starts_with('.') || name.ends_with(".tmp") {
+                            continue;
+                        }
+                        let is_file = match entry.file_type() {
+                            Ok(ft) => ft.is_file(),
+                            Err(err) if is_vanishing_entry_error(&err) => continue,
+                            Err(err) => return Err(err.into()),
+                        };
+                        if !is_file {
+                            continue;
+                        }
+                        if let Some(rest) = name.strip_suffix(".json")
+                            && !rest.is_empty()
+                            && rest.starts_with(rest_prefix)
+                        {
+                            matches.insert(format!("{bucket_name}{rest}"));
+                        }
+                    }
                 }
             }
         }
+
+        // 2. Scan `ops_dir` for legacy flat files (and matching 2-hex buckets when `norm.len() == 1`).
+        let root_rd = match fs::read_dir(&ops_dir) {
+            Ok(rd) => Some(rd),
+            Err(err) if is_vanishing_entry_error(&err) => None,
+            Err(err) => return Err(err.into()),
+        };
+        if let Some(rd) = root_rd {
+            for entry in rd {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(err) if is_vanishing_entry_error(&err) => continue,
+                    Err(err) => return Err(err.into()),
+                };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || name.ends_with(".tmp") {
+                    continue;
+                }
+                let ft = match entry.file_type() {
+                    Ok(ft) => ft,
+                    Err(err) if is_vanishing_entry_error(&err) => continue,
+                    Err(err) => return Err(err.into()),
+                };
+                if ft.is_file() {
+                    if let Some(stem) = name.strip_suffix(".json")
+                        && stem.starts_with(&norm)
+                    {
+                        matches.insert(stem.to_string());
+                    }
+                } else if norm.len() == 1
+                    && ft.is_dir()
+                    && is_two_hex_dir_name(&name)
+                    && name.starts_with(&norm)
+                {
+                    let bucket_rd = match fs::read_dir(entry.path()) {
+                        Ok(brd) => brd,
+                        Err(err) if is_vanishing_entry_error(&err) => continue,
+                        Err(err) => return Err(err.into()),
+                    };
+                    for child in bucket_rd {
+                        let child = match child {
+                            Ok(c) => c,
+                            Err(err) if is_vanishing_entry_error(&err) => continue,
+                            Err(err) => return Err(err.into()),
+                        };
+                        let child_name = child.file_name().to_string_lossy().into_owned();
+                        if child_name.starts_with('.') || child_name.ends_with(".tmp") {
+                            continue;
+                        }
+                        let child_is_file = match child.file_type() {
+                            Ok(cft) => cft.is_file(),
+                            Err(err) if is_vanishing_entry_error(&err) => continue,
+                            Err(err) => return Err(err.into()),
+                        };
+                        if !child_is_file {
+                            continue;
+                        }
+                        if let Some(rest) = child_name.strip_suffix(".json")
+                            && !rest.is_empty()
+                        {
+                            matches.insert(format!("{name}{rest}"));
+                        }
+                    }
+                }
+            }
+        }
+
         match matches.len() {
             0 => Err(KineticError::NotFound(format!("operation `{prefix}`"))),
-            1 => Ok(matches.remove(0)),
+            1 => {
+                if let Some(only) = matches.into_iter().next() {
+                    Ok(only)
+                } else {
+                    Err(KineticError::NotFound(format!("operation `{prefix}`")))
+                }
+            }
             n => Err(KineticError::AmbiguousPrefix {
                 prefix: prefix.to_string(),
                 matches: n,
@@ -589,12 +725,22 @@ impl OperationJournal {
     /// Read an immutable `RepoView` by view SHA-256 ID, verifying content digest integrity.
     pub fn load_view(&self, view_id: &str) -> Result<RepoView, KineticError> {
         let norm = view_id.trim().to_ascii_lowercase();
-        if norm.is_empty() || norm.contains('/') || norm.contains('\\') || norm.contains("..") {
+        if norm.is_empty()
+            || norm == "."
+            || norm.contains('/')
+            || norm.contains('\\')
+            || norm.contains("..")
+            || norm.contains('\0')
+            || norm.contains(':')
+        {
             return Err(KineticError::InvalidFormat(format!(
                 "invalid view id `{view_id}`"
             )));
         }
-        let path = journal_views_dir(&self.common_dir).join(format!("{norm}.json"));
+        let views_dir = journal_views_dir(&self.common_dir);
+        let Some(path) = resolve_object_path(&views_dir, &norm, "json") else {
+            return Err(KineticError::NotFound(format!("view `{view_id}`")));
+        };
         let Some(bytes) = read_file_if_exists_retrying(&path)? else {
             return Err(KineticError::NotFound(format!("view `{view_id}`")));
         };
@@ -676,6 +822,8 @@ impl OperationJournal {
         description: String,
         is_checkpoint: bool,
     ) -> Result<Operation, KineticError> {
+        self.ensure_layout_cached()?;
+
         parent_ops.sort();
         parent_ops.dedup();
 
@@ -718,18 +866,11 @@ impl OperationJournal {
             Some(op_id.clone()),
         )?;
 
-        write_content_addressed(
-            &journal_views_dir(&self.common_dir),
-            &view_id,
-            "json",
-            &view_bytes,
-        )?;
-        write_content_addressed(
-            &journal_ops_dir(&self.common_dir),
-            &op_id,
-            "json",
-            &op_bytes,
-        )?;
+        let views_dir = journal_views_dir(&self.common_dir);
+        write_content_addressed_sharded(&views_dir, &view_id, "json", &view_bytes)?;
+
+        let ops_dir = journal_ops_dir(&self.common_dir);
+        write_content_addressed_sharded(&ops_dir, &op_id, "json", &op_bytes)?;
 
         // Publish new head first, then unlink superseded parent heads (lock-free).
         let heads_dir = journal_heads_dir(&self.common_dir);
@@ -1370,15 +1511,25 @@ impl OperationJournal {
             return Ok(report);
         }
 
-        // 1. Scan all journal subdirectories for orphaned `.tmp` files.
+        // 1. Scan all journal subdirectories (including 2-hex buckets under `ops/` & `views/`)
+        // for orphaned `.tmp` files.
         for sub in JOURNAL_SUBDIRS {
             let dir = jdir.join(sub);
             if !dir.is_dir() {
                 continue;
             }
-            for (name, path, is_file) in sorted_dir_entries(&dir)? {
+            let allow_two_hex = matches!(sub, "ops" | "views");
+            for (name, path, is_file, is_dir) in sorted_dir_entries(&dir)? {
                 if name.ends_with(".tmp") && is_file {
                     report.orphan_tmp_files.push(path.display().to_string());
+                } else if allow_two_hex && is_dir && is_two_hex_dir_name(&name) {
+                    for (child_name, child_path, child_is_file, _) in sorted_dir_entries(&path)? {
+                        if child_name.ends_with(".tmp") && child_is_file {
+                            report
+                                .orphan_tmp_files
+                                .push(child_path.display().to_string());
+                        }
+                    }
                 }
             }
         }
@@ -1389,7 +1540,7 @@ impl OperationJournal {
         let ops_dir = journal_ops_dir(&self.common_dir);
         let views_dir = journal_views_dir(&self.common_dir);
         if heads_dir.is_dir() {
-            for (name, path, is_file) in sorted_dir_entries(&heads_dir)? {
+            for (name, path, is_file, _) in sorted_dir_entries(&heads_dir)? {
                 if name.ends_with(".tmp") || name.starts_with('.') {
                     continue;
                 }
@@ -1432,13 +1583,12 @@ impl OperationJournal {
                             .push((path_str.clone(), format!("unreadable head file: {err}")));
                     }
                 }
-                let op_path = ops_dir.join(format!("{name}.json"));
-                if !op_path.is_file() {
+                if !resolve_object_path(&ops_dir, &name, "json").is_some_and(|p| p.is_file()) {
                     report.findings.push((
                         path_str,
                         format!(
-                            "dangling head `{name}`: missing operation file {}",
-                            op_path.display()
+                            "dangling head `{name}`: missing operation file in {}",
+                            ops_dir.display()
                         ),
                     ));
                 } else if let Err(err) = self.load_op_exact(&name) {
@@ -1450,13 +1600,59 @@ impl OperationJournal {
             }
         }
 
-        // 3. Verify every `ops/*.json`.
+        // 3. Verify every `ops/<xx>/<rest>.json` and legacy flat `ops/<id>.json`.
         if ops_dir.is_dir() {
-            for (name, path, is_file) in sorted_dir_entries(&ops_dir)? {
+            for (name, path, is_file, is_dir) in sorted_dir_entries(&ops_dir)? {
                 if name.ends_with(".tmp") || name.starts_with('.') {
                     continue;
                 }
                 let path_str = path.display().to_string();
+                if is_dir {
+                    if is_two_hex_dir_name(&name) {
+                        for (child_name, child_path, child_is_file, _) in sorted_dir_entries(&path)?
+                        {
+                            if child_name.ends_with(".tmp") || child_name.starts_with('.') {
+                                continue;
+                            }
+                            let child_str = child_path.display().to_string();
+                            if !child_is_file {
+                                report.findings.push((
+                                    child_str,
+                                    format!(
+                                        "unexpected non-file entry `{child_name}` in ops/{name}/"
+                                    ),
+                                ));
+                                continue;
+                            }
+                            let Some(rest) = child_name.strip_suffix(".json") else {
+                                report.findings.push((
+                                    child_str,
+                                    format!(
+                                        "unexpected non-json entry `{child_name}` in ops/{name}/"
+                                    ),
+                                ));
+                                continue;
+                            };
+                            if rest.is_empty() {
+                                report.findings.push((
+                                    child_str,
+                                    format!(
+                                        "unexpected empty-stem json entry `{child_name}` in ops/{name}/"
+                                    ),
+                                ));
+                                continue;
+                            }
+                            let full_id = format!("{name}{rest}");
+                            verify_single_op_file(&child_path, &full_id, &views_dir, &mut report);
+                        }
+                    } else {
+                        report.findings.push((
+                            path_str,
+                            format!("unexpected non-2-hex directory `{name}` in ops/"),
+                        ));
+                    }
+                    continue;
+                }
                 if !is_file {
                     report.findings.push((
                         path_str,
@@ -1471,76 +1667,70 @@ impl OperationJournal {
                     ));
                     continue;
                 };
-                report.checked_ops += 1;
-                let bytes = match read_file_if_exists_retrying(&path) {
-                    Ok(Some(b)) => b,
-                    Ok(None) => {
-                        report.checked_ops = report.checked_ops.saturating_sub(1);
-                        continue;
-                    }
-                    Err(err) => {
-                        report
-                            .findings
-                            .push((path_str, format!("unreadable operation file: {err}")));
-                        continue;
-                    }
-                };
-                let op: Operation = match serde_json::from_slice(&bytes) {
-                    Ok(o) => o,
-                    Err(err) => {
-                        report
-                            .findings
-                            .push((path_str, format!("corrupt operation JSON: {err}")));
-                        continue;
-                    }
-                };
-                if op.op_id != stem {
-                    report.findings.push((
-                        path_str.clone(),
-                        format!(
-                            "operation op_id `{}` does not match filename stem `{stem}`",
-                            op.op_id
-                        ),
-                    ));
-                }
-                match compute_operation_id(&op) {
-                    Ok(expected) if expected != op.op_id => {
-                        report.findings.push((
-                            path_str.clone(),
-                            format!(
-                                "operation body sha256 `{expected}` does not match op_id `{}`",
-                                op.op_id
-                            ),
-                        ));
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        report.findings.push((
-                            path_str.clone(),
-                            format!("failed to compute operation body hash: {err}"),
-                        ));
-                    }
-                }
-                let view_path = views_dir.join(format!("{}.json", op.view_id));
-                if !view_path.is_file() {
+                if stem.is_empty() {
                     report.findings.push((
                         path_str,
-                        format!(
-                            "operation `{stem}` references missing view `{}`",
-                            op.view_id
-                        ),
+                        format!("unexpected empty-stem json entry `{name}` in ops/"),
                     ));
+                    continue;
                 }
+                verify_single_op_file(&path, stem, &views_dir, &mut report);
             }
         }
 
-        // 4. Verify every `views/*.json`.
+        // 4. Verify every `views/<xx>/<rest>.json` and legacy flat `views/<id>.json`.
         if views_dir.is_dir() {
-            for (name, path, is_file) in sorted_dir_entries(&views_dir)? {
+            for (name, path, is_file, is_dir) in sorted_dir_entries(&views_dir)? {
                 if name.ends_with(".tmp") || name.starts_with('.') {
                     continue;
                 }
                 let path_str = path.display().to_string();
+                if is_dir {
+                    if is_two_hex_dir_name(&name) {
+                        for (child_name, child_path, child_is_file, _) in sorted_dir_entries(&path)?
+                        {
+                            if child_name.ends_with(".tmp") || child_name.starts_with('.') {
+                                continue;
+                            }
+                            let child_str = child_path.display().to_string();
+                            if !child_is_file {
+                                report.findings.push((
+                                    child_str,
+                                    format!(
+                                        "unexpected non-file entry `{child_name}` in views/{name}/"
+                                    ),
+                                ));
+                                continue;
+                            }
+                            let Some(rest) = child_name.strip_suffix(".json") else {
+                                report.findings.push((
+                                    child_str,
+                                    format!(
+                                        "unexpected non-json entry `{child_name}` in views/{name}/"
+                                    ),
+                                ));
+                                continue;
+                            };
+                            if rest.is_empty() {
+                                report.findings.push((
+                                    child_str,
+                                    format!(
+                                        "unexpected empty-stem json entry `{child_name}` in views/{name}/"
+                                    ),
+                                ));
+                                continue;
+                            }
+                            let full_id = format!("{name}{rest}");
+                            verify_single_view_file(&child_path, &full_id, &mut report);
+                        }
+                    } else {
+                        report.findings.push((
+                            path_str,
+                            format!("unexpected non-2-hex directory `{name}` in views/"),
+                        ));
+                    }
+                    continue;
+                }
                 if !is_file {
                     report.findings.push((
                         path_str,
@@ -1555,41 +1745,21 @@ impl OperationJournal {
                     ));
                     continue;
                 };
-                report.checked_views += 1;
-                let bytes = match read_file_if_exists_retrying(&path) {
-                    Ok(Some(b)) => b,
-                    Ok(None) => {
-                        report.checked_views = report.checked_views.saturating_sub(1);
-                        continue;
-                    }
-                    Err(err) => {
-                        report
-                            .findings
-                            .push((path_str, format!("unreadable view file: {err}")));
-                        continue;
-                    }
-                };
-                let actual = sha256_hex(&bytes);
-                if actual != stem {
+                if stem.is_empty() {
                     report.findings.push((
-                        path_str.clone(),
-                        format!(
-                            "view content sha256 `{actual}` does not match filename stem `{stem}`"
-                        ),
+                        path_str,
+                        format!("unexpected empty-stem json entry `{name}` in views/"),
                     ));
+                    continue;
                 }
-                if let Err(err) = serde_json::from_slice::<RepoView>(&bytes) {
-                    report
-                        .findings
-                        .push((path_str, format!("corrupt view JSON: {err}")));
-                }
+                verify_single_view_file(&path, stem, &mut report);
             }
         }
 
         // 5. Verify any persisted writer pin records in `pins/`.
         let pins_dir = jdir.join("pins");
         if pins_dir.is_dir() {
-            for (name, path, is_file) in sorted_dir_entries(&pins_dir)? {
+            for (name, path, is_file, _) in sorted_dir_entries(&pins_dir)? {
                 if name.ends_with(".tmp") || name.starts_with('.') || !is_file {
                     continue;
                 }
@@ -1700,35 +1870,23 @@ impl OperationJournal {
         Ok(dangling_heads)
     }
 
-    /// Scan all surviving `RepoView` snapshots in `journal/views/` and collect every
-    /// referenced Git commit OID hex across `refs`, `workspaces`, `visible_heads`,
-    /// `change_index`, and `head_oid`.
+    /// Scan all surviving `RepoView` snapshots in `journal/views/` (both 2-hex sharded
+    /// and legacy flat) and collect every referenced Git commit OID hex across `refs`,
+    /// `workspaces`, `visible_heads`, `change_index`, and `head_oid`.
     pub fn collect_retained_commit_oids(&self) -> Result<BTreeSet<String>, KineticError> {
         let mut oids = BTreeSet::new();
         let views_dir = journal_views_dir(&self.common_dir);
         if !views_dir.is_dir() {
             return Ok(oids);
         }
-        for entry in fs::read_dir(&views_dir)? {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(err) if is_vanishing_entry_error(&err) => continue,
-                Err(err) => return Err(err.into()),
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || name.ends_with(".tmp") {
-                continue;
-            }
-            let Some(stem) = name.strip_suffix(".json") else {
-                continue;
-            };
-            let Some(bytes) = read_file_if_exists_retrying(&entry.path())? else {
+        for (full_id, path) in list_object_files(&views_dir, "json")? {
+            let Some(bytes) = read_file_if_exists_retrying(&path)? else {
                 continue;
             };
             let actual = sha256_hex(&bytes);
-            if actual != stem {
+            if actual != full_id {
                 return Err(KineticError::InvalidFormat(format!(
-                    "corrupt view `{stem}`: content sha256 `{actual}` does not match filename"
+                    "corrupt view `{full_id}`: content sha256 `{actual}` does not match filename"
                 )));
             }
             let view: RepoView = serde_json::from_slice(&bytes)?;
@@ -1753,6 +1911,104 @@ impl OperationJournal {
             }
         }
         Ok(oids)
+    }
+}
+
+fn verify_single_op_file(
+    path: &Path,
+    expected_id: &str,
+    views_dir: &Path,
+    report: &mut JournalIntegrityReport,
+) {
+    let path_str = path.display().to_string();
+    report.checked_ops += 1;
+    let bytes = match read_file_if_exists_retrying(path) {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            report.checked_ops = report.checked_ops.saturating_sub(1);
+            return;
+        }
+        Err(err) => {
+            report
+                .findings
+                .push((path_str, format!("unreadable operation file: {err}")));
+            return;
+        }
+    };
+    let op: Operation = match serde_json::from_slice(&bytes) {
+        Ok(o) => o,
+        Err(err) => {
+            report
+                .findings
+                .push((path_str, format!("corrupt operation JSON: {err}")));
+            return;
+        }
+    };
+    if op.op_id != expected_id {
+        report.findings.push((
+            path_str.clone(),
+            format!(
+                "operation op_id `{}` does not match filename stem `{expected_id}`",
+                op.op_id
+            ),
+        ));
+    }
+    match compute_operation_id(&op) {
+        Ok(expected) if expected != op.op_id => {
+            report.findings.push((
+                path_str.clone(),
+                format!(
+                    "operation body sha256 `{expected}` does not match op_id `{}`",
+                    op.op_id
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) => {
+            report.findings.push((
+                path_str.clone(),
+                format!("failed to compute operation body hash: {err}"),
+            ));
+        }
+    }
+    if !resolve_object_path(views_dir, &op.view_id, "json").is_some_and(|p| p.is_file()) {
+        report.findings.push((
+            path_str,
+            format!(
+                "operation `{expected_id}` references missing view `{}`",
+                op.view_id
+            ),
+        ));
+    }
+}
+
+fn verify_single_view_file(path: &Path, expected_id: &str, report: &mut JournalIntegrityReport) {
+    let path_str = path.display().to_string();
+    report.checked_views += 1;
+    let bytes = match read_file_if_exists_retrying(path) {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            report.checked_views = report.checked_views.saturating_sub(1);
+            return;
+        }
+        Err(err) => {
+            report
+                .findings
+                .push((path_str, format!("unreadable view file: {err}")));
+            return;
+        }
+    };
+    let actual = sha256_hex(&bytes);
+    if actual != expected_id {
+        report.findings.push((
+            path_str.clone(),
+            format!("view content sha256 `{actual}` does not match filename stem `{expected_id}`"),
+        ));
+    }
+    if let Err(err) = serde_json::from_slice::<RepoView>(&bytes) {
+        report
+            .findings
+            .push((path_str, format!("corrupt view JSON: {err}")));
     }
 }
 
@@ -1813,7 +2069,7 @@ fn is_vanishing_entry_error(err: &std::io::Error) -> bool {
     false
 }
 
-fn sorted_dir_entries(dir: &Path) -> Result<Vec<(String, PathBuf, bool)>, KineticError> {
+fn sorted_dir_entries(dir: &Path) -> Result<Vec<(String, PathBuf, bool, bool)>, KineticError> {
     let mut entries = Vec::new();
     let read_dir = match fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -1828,12 +2084,12 @@ fn sorted_dir_entries(dir: &Path) -> Result<Vec<(String, PathBuf, bool)>, Kineti
         };
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
-        let is_file = match entry.file_type() {
-            Ok(ft) => ft.is_file(),
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
             Err(err) if is_vanishing_entry_error(&err) => continue,
             Err(err) => return Err(err.into()),
         };
-        entries.push((name, path, is_file));
+        entries.push((name, path, ft.is_file(), ft.is_dir()));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(entries)
@@ -1859,7 +2115,45 @@ fn collect_json_stems(dir: &Path) -> Result<Vec<(String, PathBuf)>, KineticError
         if name.starts_with('.') || name.ends_with(".tmp") {
             continue;
         }
-        if let Some(stem) = name.strip_suffix(".json") {
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) if is_vanishing_entry_error(&err) => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if ft.is_dir() && is_two_hex_dir_name(&name) {
+            let bucket_rd = match fs::read_dir(entry.path()) {
+                Ok(rd) => rd,
+                Err(err) if is_vanishing_entry_error(&err) => continue,
+                Err(err) => return Err(err.into()),
+            };
+            for child in bucket_rd {
+                let child = match child {
+                    Ok(c) => c,
+                    Err(err) if is_vanishing_entry_error(&err) => continue,
+                    Err(err) => return Err(err.into()),
+                };
+                let child_name = child.file_name().to_string_lossy().into_owned();
+                if child_name.starts_with('.') || child_name.ends_with(".tmp") {
+                    continue;
+                }
+                let child_is_file = match child.file_type() {
+                    Ok(cft) => cft.is_file(),
+                    Err(err) if is_vanishing_entry_error(&err) => continue,
+                    Err(err) => return Err(err.into()),
+                };
+                if !child_is_file {
+                    continue;
+                }
+                if let Some(rest) = child_name.strip_suffix(".json")
+                    && !rest.is_empty()
+                {
+                    out.push((format!("{name}{rest}"), child.path()));
+                }
+            }
+        } else if ft.is_file()
+            && let Some(stem) = name.strip_suffix(".json")
+            && !stem.is_empty()
+        {
             out.push((stem.to_string(), entry.path()));
         }
     }
@@ -1873,7 +2167,8 @@ fn collect_json_stems(dir: &Path) -> Result<Vec<(String, PathBuf)>, KineticError
 /// (`PermissionDenied` / `ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION`).
 fn quarantine_for_gc(dir: &Path, path: &Path) -> Result<Option<PathBuf>, KineticError> {
     let seq = GC_QUARANTINE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let quarantine = dir.join(format!(".gc.{}.{seq}.tmp", std::process::id()));
+    let qdir = path.parent().unwrap_or(dir);
+    let quarantine = qdir.join(format!(".gc.{}.{seq}.tmp", std::process::id()));
     match fs::rename(path, &quarantine) {
         Ok(()) => Ok(Some(quarantine)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -2310,7 +2605,8 @@ impl Drop for GcLockGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::kinetic_root;
+    use crate::atomic::write_content_addressed;
+    use crate::format::{kinetic_root, sharded_object_path};
     use tempfile::TempDir;
 
     #[test]
@@ -2350,7 +2646,7 @@ mod tests {
             chain.push(op);
         }
 
-        // Inject a concurrent head with heavily skewed old wall-clock timestamp (ts = 1).
+        // Inject a legacy-flat concurrent head with heavily skewed old wall-clock timestamp (ts = 1).
         let skewed_view = RepoView {
             head_oid: Some(format!("{:040x}", 999)),
             ..RepoView::default()
@@ -2404,7 +2700,7 @@ mod tests {
         let ops_dir = journal_ops_dir(dir.path());
         let mut before_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         for op in chain.iter().chain(std::iter::once(&skewed_op)) {
-            let p = ops_dir.join(format!("{}.json", op.op_id));
+            let p = resolve_object_path(&ops_dir, &op.op_id, "json").unwrap();
             before_bytes.insert(op.op_id.clone(), fs::read(p).unwrap());
         }
 
@@ -2418,18 +2714,14 @@ mod tests {
         assert!(journal.load_op(&skewed_op_id).is_ok());
         assert_eq!(journal.head_op_ids().unwrap().len(), 2);
 
-        // Every surviving op file must remain byte-for-byte identical (zero in-place mutation).
-        for entry in fs::read_dir(&ops_dir).unwrap() {
-            let entry = entry.unwrap();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(stem) = name.strip_suffix(".json") {
-                let after = fs::read(entry.path()).unwrap();
-                assert_eq!(
-                    before_bytes.get(stem).map(Vec::as_slice),
-                    Some(after.as_slice()),
-                    "gc_journal mutated op file {stem} in place!"
-                );
-            }
+        // Every surviving op file (sharded or legacy flat) must remain byte-for-byte identical.
+        for (stem, path) in list_object_files(&ops_dir, "json").unwrap() {
+            let after = fs::read(path).unwrap();
+            assert_eq!(
+                before_bytes.get(&stem).map(Vec::as_slice),
+                Some(after.as_slice()),
+                "gc_journal mutated op file {stem} in place!"
+            );
         }
 
         // `op_log` must gracefully stop at pruned parent boundaries.
@@ -2496,8 +2788,13 @@ mod tests {
             .commit_op(vec![], &view, "tester", "default", vec![], "seed")
             .unwrap();
 
-        // Bitflip inside view JSON while keeping valid JSON syntax -> must fail SHA-256 check.
-        let view_path = journal_views_dir(dir.path()).join(format!("{}.json", op.view_id));
+        // Bitflip inside sharded view JSON while keeping valid JSON syntax -> must fail SHA-256 check.
+        let view_path =
+            resolve_object_path(&journal_views_dir(dir.path()), &op.view_id, "json").unwrap();
+        assert_eq!(
+            view_path,
+            sharded_object_path(&journal_views_dir(dir.path()), &op.view_id, "json").unwrap()
+        );
         let orig_view = fs::read_to_string(&view_path).unwrap();
         let flipped_view = orig_view.replacen(
             "0000000000000000000000000000000000000001",
@@ -2513,8 +2810,12 @@ mod tests {
         fs::write(&view_path, orig_view.as_bytes()).unwrap();
         assert!(journal.load_view(&op.view_id).is_ok());
 
-        // Bitflip inside op JSON while keeping valid JSON syntax -> must fail body SHA-256 check.
-        let op_path = journal_ops_dir(dir.path()).join(format!("{}.json", op.op_id));
+        // Bitflip inside sharded op JSON while keeping valid JSON syntax -> must fail body SHA-256 check.
+        let op_path = resolve_object_path(&journal_ops_dir(dir.path()), &op.op_id, "json").unwrap();
+        assert_eq!(
+            op_path,
+            sharded_object_path(&journal_ops_dir(dir.path()), &op.op_id, "json").unwrap()
+        );
         let orig_op = fs::read_to_string(&op_path).unwrap();
         let flipped_op = orig_op.replacen("\"seed\"", "\"tampered\"", 1);
         assert_ne!(orig_op, flipped_op);
@@ -2664,7 +2965,8 @@ mod tests {
             chain.push(op);
         }
 
-        let head_op_path = journal_ops_dir(dir.path()).join(format!("{}.json", chain[3].op_id));
+        let head_op_path =
+            resolve_object_path(&journal_ops_dir(dir.path()), &chain[3].op_id, "json").unwrap();
         fs::write(&head_op_path, b"{truncated").unwrap();
 
         assert!(journal.gc_journal(1).is_err());
@@ -2727,17 +3029,22 @@ mod tests {
         assert_eq!(clean.checked_ops, 3);
         assert_eq!(clean.checked_views, 3);
 
-        // Seed orphan `.tmp` files across all five journal subdirectories.
+        // Seed orphan `.tmp` files across all five journal subdirectories AND inside 2-hex buckets.
         let jdir = journal_dir(dir.path());
         for sub in JOURNAL_SUBDIRS {
             let sub_dir = jdir.join(sub);
             fs::create_dir_all(&sub_dir).unwrap();
             fs::write(sub_dir.join(".orphan.123.0.tmp"), b"partial").unwrap();
         }
+        let sharded_op_bucket = journal_ops_dir(dir.path()).join(&root.op_id[..2]);
+        let sharded_view_bucket = journal_views_dir(dir.path()).join(&root.view_id[..2]);
+        fs::write(sharded_op_bucket.join(".sharded.123.1.tmp"), b"torn").unwrap();
+        fs::write(sharded_view_bucket.join(".sharded.123.2.tmp"), b"torn").unwrap();
+
         let with_tmps = journal.verify_integrity().unwrap();
-        assert_eq!(with_tmps.orphan_tmp_files.len(), 5);
+        assert_eq!(with_tmps.orphan_tmp_files.len(), 7);
         assert!(with_tmps.findings.is_empty());
-        assert_eq!(journal.clean_orphan_temps().unwrap(), 5);
+        assert_eq!(journal.clean_orphan_temps().unwrap(), 7);
         assert!(
             journal
                 .verify_integrity()
@@ -2915,5 +3222,125 @@ mod tests {
         assert!(io_head_path.is_file());
         assert!(journal_heads_dir(dir.path()).join(&healthy.op_id).is_file());
         assert!(!journal_dir(dir.path()).join("gc.lock").exists());
+    }
+
+    #[test]
+    fn sharded_ops_views_prefix_resolution_and_non_hex_dir_findings() {
+        let dir = TempDir::new().unwrap();
+        let journal = OperationJournal::open(dir.path()).unwrap();
+
+        let mut view = RepoView::default();
+        view.refs.insert(
+            "refs/heads/main".into(),
+            RefState::resolved(format!("{:040x}", 42)),
+        );
+        let op1 = journal
+            .commit_op(vec![], &view, "tester", "default", vec![], "op 1")
+            .unwrap();
+        // Second commit with identical view reuses existing immutable CAS view file cleanly.
+        let op2 = journal
+            .commit_op(
+                vec![op1.op_id.clone()],
+                &view,
+                "tester",
+                "default",
+                vec![],
+                "op 2",
+            )
+            .unwrap();
+        assert_eq!(op1.view_id, op2.view_id);
+
+        // Prefix resolution works across 1-char (when unique), 2-char, 8-char, and full IDs.
+        assert_eq!(journal.resolve_op_id(&op1.op_id[..8]).unwrap(), op1.op_id);
+        assert_eq!(journal.resolve_op_id(&op2.op_id[..8]).unwrap(), op2.op_id);
+        if op1.op_id.as_bytes()[0] != op2.op_id.as_bytes()[0] {
+            assert_eq!(journal.resolve_op_id(&op1.op_id[..1]).unwrap(), op1.op_id);
+        }
+
+        // Non-2-hex directories and nested subdirs inside 2-hex buckets MUST be flagged.
+        fs::create_dir_all(journal_ops_dir(dir.path()).join("zz")).unwrap();
+        fs::create_dir_all(journal_views_dir(dir.path()).join("nothex")).unwrap();
+        fs::create_dir_all(
+            journal_ops_dir(dir.path())
+                .join(&op1.op_id[..2])
+                .join("nested"),
+        )
+        .unwrap();
+
+        let rep = journal.verify_integrity().unwrap();
+        assert!(
+            rep.findings
+                .iter()
+                .any(|(_, msg)| msg.contains("unexpected non-2-hex directory `zz`")),
+            "expected non-2-hex dir finding in ops/, got {:?}",
+            rep.findings
+        );
+        assert!(
+            rep.findings
+                .iter()
+                .any(|(_, msg)| msg.contains("unexpected non-2-hex directory `nothex`")),
+            "expected non-2-hex dir finding in views/, got {:?}",
+            rep.findings
+        );
+        assert!(
+            rep.findings
+                .iter()
+                .any(|(_, msg)| msg.contains("unexpected non-file entry `nested`")),
+            "expected nested subdir finding inside 2-hex bucket, got {:?}",
+            rep.findings
+        );
+    }
+
+    #[test]
+    fn resolve_op_id_handles_multibyte_utf8_prefix_and_commit_heals_same_len_bitflip() {
+        let dir = TempDir::new().unwrap();
+        let journal = OperationJournal::open(dir.path()).unwrap();
+        let view = RepoView::default();
+        let op1 = journal
+            .commit_op(
+                Vec::new(),
+                &view,
+                "tester",
+                "default",
+                vec!["draft".into()],
+                "first",
+            )
+            .unwrap();
+
+        // Byte index 2 falls inside the 2-byte UTF-8 character U+00E9; must return Err, never panic.
+        let multibyte = "a\u{00e9}";
+        assert!(!multibyte.is_char_boundary(2));
+        let err = journal.resolve_op_id(multibyte).unwrap_err();
+        assert!(
+            matches!(err, KineticError::NotFound(_) | KineticError::InvalidOp(_)),
+            "unexpected error for multibyte prefix: {err:?}"
+        );
+
+        // Corrupt a single byte in the sharded view file (same length) and verify a subsequent
+        // commit referencing the same view heals the corrupted bytes atomically.
+        let view_path =
+            sharded_object_path(&journal_views_dir(dir.path()), &op1.view_id, "json").unwrap();
+        let mut corrupted = fs::read(&view_path).unwrap();
+        assert!(!corrupted.is_empty());
+        corrupted[0] ^= 0xff;
+        fs::write(&view_path, &corrupted).unwrap();
+        assert!(!journal.verify_integrity().unwrap().findings.is_empty());
+
+        let _op2 = journal
+            .commit_op(
+                vec![op1.op_id],
+                &view,
+                "tester",
+                "default",
+                vec!["draft".into()],
+                "heal",
+            )
+            .unwrap();
+        let healed = journal.verify_integrity().unwrap();
+        assert!(
+            healed.findings.is_empty(),
+            "commit_op must atomically overwrite and heal same-length corrupted view files: {:?}",
+            healed.findings
+        );
     }
 }
