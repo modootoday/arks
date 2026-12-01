@@ -34,12 +34,13 @@ pub mod projfs;
 pub use cow::{CowDirOutcome, CowMethod, CowOutcome, clone_dir_cow, clone_file_cow};
 pub use error::VfsError;
 pub use fsmonitor::{
-    DEFAULT_JOURNAL_CAPACITY, DEFAULT_POLL_INTERVAL_MS, FSMONITOR_TOKEN_PREFIX,
-    FsMonitorDaemonConfig, FsMonitorEndpoint, FsMonitorRequest, FsMonitorResponse, FsMonitorState,
-    FsMonitorStatus, PKT_FLUSH, decode_pkt_lines, decode_request, decode_response,
-    decode_response_payload, encode_pkt_line, encode_request, encode_response,
-    encode_response_payload, ipc_endpoint_for_repo, probe_fsmonitor_status, query_fsmonitor_daemon,
-    run_fsmonitor_daemon, state_file_path, stop_fsmonitor_daemon,
+    DEFAULT_JOURNAL_CAPACITY, DEFAULT_POLL_INTERVAL_MS, DetachedDaemonProcess,
+    FSMONITOR_TOKEN_PREFIX, FsMonitorDaemonConfig, FsMonitorEndpoint, FsMonitorRequest,
+    FsMonitorResponse, FsMonitorState, FsMonitorStatus, PKT_FLUSH, decode_pkt_lines,
+    decode_request, decode_response, decode_response_payload, encode_pkt_line, encode_request,
+    encode_response, encode_response_payload, ipc_endpoint_for_repo, probe_fsmonitor_status,
+    query_fsmonitor_daemon, run_fsmonitor_daemon, spawn_detached_fsmonitor_daemon, state_file_path,
+    stop_fsmonitor_daemon,
 };
 pub use watcher::{
     DirtyDirWatcher, INOTIFY_IN_CREATE, INOTIFY_IN_DELETE, INOTIFY_IN_DELETE_SELF,

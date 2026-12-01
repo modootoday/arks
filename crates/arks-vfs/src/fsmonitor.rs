@@ -990,6 +990,153 @@ fn send_request(
     }
 }
 
+/// Handle to a detached `fsmonitor--daemon` child process spawned without leaking
+/// parent stdout/stderr pipes (using `CreateProcessW(..., bInheritHandles = FALSE)` on Windows).
+pub struct DetachedDaemonProcess {
+    #[cfg(not(windows))]
+    child: std::process::Child,
+    #[cfg(windows)]
+    process: win_pipe::OwnedHandle,
+}
+
+impl DetachedDaemonProcess {
+    /// Non-blocking check for premature daemon exit.
+    pub fn try_exit_code(&mut self) -> io::Result<Option<i32>> {
+        #[cfg(not(windows))]
+        {
+            Ok(self
+                .child
+                .try_wait()?
+                .map(|status| status.code().unwrap_or(-1)))
+        }
+        #[cfg(windows)]
+        {
+            win_pipe::try_process_exit_code(&self.process)
+        }
+    }
+}
+
+/// Spawn `exe` as a detached `fsmonitor--daemon run` process with `ARKS_PERSONALITY=arks`.
+///
+/// On Windows this invokes `CreateProcessW` with `bInheritHandles = FALSE` so the detached
+/// daemon never inherits the caller's stdout/stderr pipes (avoiding deadlocks when callers
+/// capture `arks fsmonitor--daemon start` output via pipes).
+pub fn spawn_detached_fsmonitor_daemon(
+    exe: &Path,
+    git_dir: &Path,
+    work_tree: &Path,
+) -> io::Result<DetachedDaemonProcess> {
+    #[cfg(not(windows))]
+    {
+        use std::process::{Command, Stdio};
+        let child = Command::new(exe)
+            .arg("--git-dir")
+            .arg(git_dir)
+            .arg("--work-tree")
+            .arg(work_tree)
+            .arg("fsmonitor--daemon")
+            .arg("run")
+            .current_dir(work_tree)
+            .env("ARKS_PERSONALITY", "arks")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(DetachedDaemonProcess { child })
+    }
+    #[cfg(windows)]
+    {
+        let process = win_pipe::spawn_detached_no_inherit(exe, git_dir, work_tree)?;
+        Ok(DetachedDaemonProcess { process })
+    }
+}
+
+/// Quote a single UTF-16 argument according to Windows `CommandLineToArgvW` rules.
+#[cfg(any(windows, test))]
+pub(crate) fn append_windows_quoted_arg_utf16(arg: &[u16], out: &mut Vec<u16>) {
+    const SPACE: u16 = b' ' as u16;
+    const TAB: u16 = b'\t' as u16;
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+
+    let needs_quotes = arg.is_empty() || arg.iter().any(|&c| c == SPACE || c == TAB || c == QUOTE);
+    if !needs_quotes {
+        out.extend_from_slice(arg);
+        return;
+    }
+
+    out.push(QUOTE);
+    let mut backslashes = 0usize;
+    for &ch in arg {
+        if ch == BACKSLASH {
+            backslashes += 1;
+        } else if ch == QUOTE {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push(BACKSLASH);
+            }
+            out.push(QUOTE);
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push(BACKSLASH);
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push(BACKSLASH);
+    }
+    out.push(QUOTE);
+}
+
+#[cfg(any(windows, test))]
+fn ascii_upper_u16(c: u16) -> u16 {
+    if (b'a' as u16..=b'z' as u16).contains(&c) {
+        c - 32
+    } else {
+        c
+    }
+}
+
+/// Build a sorted, double-NUL-terminated UTF-16 environment block for `CreateProcessW`,
+/// overriding `override_key` (ASCII case-insensitive) with `override_val`.
+#[cfg(any(windows, test))]
+pub(crate) fn build_windows_env_block_utf16(
+    existing: Vec<(Vec<u16>, Vec<u16>)>,
+    override_key: &[u16],
+    override_val: &[u16],
+) -> Vec<u16> {
+    let mut filtered: Vec<(Vec<u16>, Vec<u16>)> = existing
+        .into_iter()
+        .filter(|(k, _)| {
+            !(k.len() == override_key.len()
+                && k.iter()
+                    .zip(override_key.iter())
+                    .all(|(&a, &b)| ascii_upper_u16(a) == ascii_upper_u16(b)))
+        })
+        .collect();
+    filtered.push((override_key.to_vec(), override_val.to_vec()));
+    filtered.sort_by(|(a, _), (b, _)| {
+        a.iter()
+            .map(|&c| ascii_upper_u16(c))
+            .cmp(b.iter().map(|&c| ascii_upper_u16(c)))
+    });
+
+    let mut block = Vec::new();
+    for (k, v) in filtered {
+        block.extend_from_slice(&k);
+        block.push(b'=' as u16);
+        block.extend_from_slice(&v);
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
 #[cfg(unix)]
 mod unix_ipc {
     use super::*;
@@ -1203,6 +1350,42 @@ mod win_pipe {
     const ERROR_PIPE_LISTENING: i32 = 536;
 
     const PIPE_BUF_BYTES: u32 = 65_536;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const STILL_ACTIVE: u32 = 259;
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: Handle,
+        h_std_output: Handle,
+        h_std_error: Handle,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct ProcessInformation {
+        h_process: Handle,
+        h_thread: Handle,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
 
     #[allow(unsafe_code)]
     #[link(name = "kernel32")]
@@ -1257,9 +1440,24 @@ mod win_pipe {
             dw_flags_and_attributes: u32,
             h_template_file: Handle,
         ) -> Handle;
+
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const c_void,
+            lp_thread_attributes: *const c_void,
+            b_inherit_handles: Bool,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> Bool;
+
+        fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> Bool;
     }
 
-    struct OwnedHandle(Handle);
+    pub(super) struct OwnedHandle(Handle);
 
     impl OwnedHandle {
         fn raw(&self) -> Handle {
@@ -1549,12 +1747,167 @@ mod win_pipe {
         drop(pipe);
         Ok(())
     }
+
+    #[allow(unsafe_code)]
+    pub(super) fn spawn_detached_no_inherit(
+        exe: &Path,
+        git_dir: &Path,
+        work_tree: &Path,
+    ) -> io::Result<OwnedHandle> {
+        let exe_arg: Vec<u16> = exe.as_os_str().encode_wide().collect();
+        let mut exe_wide = exe_arg.clone();
+        exe_wide.push(0);
+
+        let cwd_wide: Vec<u16> = work_tree
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let argv: [Vec<u16>; 7] = [
+            exe_arg,
+            "--git-dir".encode_utf16().collect(),
+            git_dir.as_os_str().encode_wide().collect(),
+            "--work-tree".encode_utf16().collect(),
+            work_tree.as_os_str().encode_wide().collect(),
+            "fsmonitor--daemon".encode_utf16().collect(),
+            "run".encode_utf16().collect(),
+        ];
+        let mut cmd_line = Vec::new();
+        for (idx, arg) in argv.iter().enumerate() {
+            if idx > 0 {
+                cmd_line.push(b' ' as u16);
+            }
+            append_windows_quoted_arg_utf16(arg, &mut cmd_line);
+        }
+        cmd_line.push(0);
+
+        let existing_env: Vec<(Vec<u16>, Vec<u16>)> = std::env::vars_os()
+            .map(|(k, v)| (k.encode_wide().collect(), v.encode_wide().collect()))
+            .collect();
+        let key: Vec<u16> = "ARKS_PERSONALITY".encode_utf16().collect();
+        let val: Vec<u16> = "arks".encode_utf16().collect();
+        let env_block = build_windows_env_block_utf16(existing_env, &key, &val);
+
+        let si = StartupInfoW {
+            cb: std::mem::size_of::<StartupInfoW>() as u32,
+            lp_reserved: std::ptr::null_mut(),
+            lp_desktop: std::ptr::null_mut(),
+            lp_title: std::ptr::null_mut(),
+            dw_x: 0,
+            dw_y: 0,
+            dw_x_size: 0,
+            dw_y_size: 0,
+            dw_x_count_chars: 0,
+            dw_y_count_chars: 0,
+            dw_fill_attribute: 0,
+            dw_flags: 0,
+            w_show_window: 0,
+            cb_reserved2: 0,
+            lp_reserved2: std::ptr::null_mut(),
+            h_std_input: std::ptr::null_mut(),
+            h_std_output: std::ptr::null_mut(),
+            h_std_error: std::ptr::null_mut(),
+        };
+        let mut pi = ProcessInformation {
+            h_process: std::ptr::null_mut(),
+            h_thread: std::ptr::null_mut(),
+            dw_process_id: 0,
+            dw_thread_id: 0,
+        };
+
+        // SAFETY: `exe_wide`, `cmd_line`, `cwd_wide`, and `env_block` are valid NUL-terminated
+        // UTF-16 buffers kept alive across `CreateProcessW`. `b_inherit_handles = 0` ensures the
+        // detached child inherits zero handles (avoiding parent stdout/stderr pipe hangs).
+        let ok = unsafe {
+            CreateProcessW(
+                exe_wide.as_ptr(),
+                cmd_line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT,
+                env_block.as_ptr().cast::<c_void>(),
+                cwd_wide.as_ptr(),
+                &si,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if !pi.h_thread.is_null() && pi.h_thread != INVALID_HANDLE_VALUE {
+            // SAFETY: `pi.h_thread` was newly created by `CreateProcessW` and is owned here.
+            unsafe {
+                CloseHandle(pi.h_thread);
+            }
+        }
+        Ok(OwnedHandle(pi.h_process))
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn try_process_exit_code(handle: &OwnedHandle) -> io::Result<Option<i32>> {
+        let mut code: u32 = 0;
+        // SAFETY: `handle.raw()` is a live process handle returned by `CreateProcessW`.
+        let ok = unsafe { GetExitCodeProcess(handle.raw(), &mut code) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if code == STILL_ACTIVE {
+            Ok(None)
+        } else {
+            Ok(Some(code as i32))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn windows_command_line_quoting_and_env_block_preserve_escaping_and_overrides() {
+        let mut quoted = Vec::new();
+        let arg1: Vec<u16> = r"C:\Workspaces\My Repo\.git\".encode_utf16().collect();
+        append_windows_quoted_arg_utf16(&arg1, &mut quoted);
+        assert_eq!(
+            String::from_utf16(&quoted).unwrap(),
+            r#""C:\Workspaces\My Repo\.git\\""#
+        );
+
+        let mut plain = Vec::new();
+        let arg2: Vec<u16> = "fsmonitor--daemon".encode_utf16().collect();
+        append_windows_quoted_arg_utf16(&arg2, &mut plain);
+        assert_eq!(String::from_utf16(&plain).unwrap(), "fsmonitor--daemon");
+
+        let mut with_quote = Vec::new();
+        let arg3: Vec<u16> = r#"a\"b"#.encode_utf16().collect();
+        append_windows_quoted_arg_utf16(&arg3, &mut with_quote);
+        assert_eq!(String::from_utf16(&with_quote).unwrap(), r#""a\\\"b""#);
+
+        let env = vec![
+            (
+                "arks_personality".encode_utf16().collect(),
+                "git".encode_utf16().collect(),
+            ),
+            (
+                "PATH".encode_utf16().collect(),
+                "C:\\bin".encode_utf16().collect(),
+            ),
+        ];
+        let block = build_windows_env_block_utf16(
+            env,
+            &"ARKS_PERSONALITY".encode_utf16().collect::<Vec<_>>(),
+            &"arks".encode_utf16().collect::<Vec<_>>(),
+        );
+        assert!(block.ends_with(&[0, 0]));
+        let entries: Vec<String> = block[..block.len() - 2]
+            .split(|&c| c == 0)
+            .map(|slice| String::from_utf16(slice).unwrap())
+            .collect();
+        assert_eq!(entries, vec!["ARKS_PERSONALITY=arks", "PATH=C:\\bin"]);
+    }
 
     #[test]
     fn pkt_line_framing_round_trips_small_empty_and_multichunk_payloads() {

@@ -379,8 +379,9 @@ fn start_fsmonitor_daemon_detached(
     git_dir: &std::path::Path,
     work_tree: &std::path::Path,
 ) -> CliResult<(arks_vfs::fsmonitor::FsMonitorEndpoint, String, bool)> {
-    use arks_vfs::fsmonitor::{FsMonitorStatus, probe_fsmonitor_status};
-    use std::process::{Command, Stdio};
+    use arks_vfs::fsmonitor::{
+        FsMonitorStatus, probe_fsmonitor_status, spawn_detached_fsmonitor_daemon,
+    };
     use std::time::{Duration, Instant};
 
     if let FsMonitorStatus::Running { endpoint, token } = probe_fsmonitor_status(git_dir) {
@@ -390,29 +391,7 @@ fn start_fsmonitor_daemon_detached(
     let exe = std::env::current_exe()
         .map_err(|e| CliError::fatal(format!("unable to locate arks executable: {e}")))?;
 
-    let mut cmd = Command::new(exe);
-    cmd.arg("--git-dir")
-        .arg(git_dir)
-        .arg("--work-tree")
-        .arg(work_tree)
-        .arg("fsmonitor--daemon")
-        .arg("run")
-        .current_dir(work_tree)
-        .env("ARKS_PERSONALITY", "arks")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
-    }
-
-    let mut child = cmd
-        .spawn()
+    let mut child = spawn_detached_fsmonitor_daemon(&exe, git_dir, work_tree)
         .map_err(|e| CliError::fatal(format!("unable to start fsmonitor--daemon: {e}")))?;
 
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -420,12 +399,12 @@ fn start_fsmonitor_daemon_detached(
         if let FsMonitorStatus::Running { endpoint, token } = probe_fsmonitor_status(git_dir) {
             return Ok((endpoint, token, true));
         }
-        if let Ok(Some(exit_status)) = child.try_wait() {
+        if let Ok(Some(exit_code)) = child.try_exit_code() {
             if let FsMonitorStatus::Running { endpoint, token } = probe_fsmonitor_status(git_dir) {
                 return Ok((endpoint, token, false));
             }
             return Err(CliError::fatal(format!(
-                "fsmonitor--daemon exited prematurely ({exit_status})"
+                "fsmonitor--daemon exited prematurely (exit code {exit_code})"
             )));
         }
         std::thread::sleep(Duration::from_millis(25));
