@@ -17,6 +17,7 @@ mod http;
 pub mod lfs;
 pub mod lfs_locks;
 pub mod ops;
+pub mod ops_p2;
 pub mod proxy;
 pub mod push_onto;
 mod push_policy;
