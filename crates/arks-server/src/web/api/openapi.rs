@@ -581,7 +581,8 @@ mod tests {
     #[test]
     fn openapi_artifact_matches_generated_spec() {
         let generated = openapi_json_pretty(false);
-        let artifact = include_str!("../../../../../docs/assets/data/openapi.json");
+        let artifact =
+            include_str!("../../../../../docs/assets/data/openapi.json").replace("\r\n", "\n");
         assert_eq!(
             artifact, generated,
             "docs/assets/data/openapi.json drifted from API_ROUTES; run `arks serve openapi > docs/assets/data/openapi.json`"
