@@ -8,7 +8,9 @@ pub mod html;
 pub mod route;
 pub mod router;
 
-pub use assets::{AssetRegistry, EmbeddedAsset, core_assets, serve_core_asset};
+pub use assets::{
+    AssetRegistry, EmbeddedAsset, core_asset_url, core_assets, core_manifest_hash, serve_core_asset,
+};
 pub use ctx::{HtmxInfo, MountPrefix, QueryMap, RequestCtx, RouteParams, SessionCtx, UserRole};
 pub use headers::{
     COOP, CORP, HSTS, PERMISSIONS_POLICY, REFERRER_POLICY, WEB_UI_CSP, WEB_UI_CSP_HTTPS,
