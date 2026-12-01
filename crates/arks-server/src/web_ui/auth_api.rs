@@ -2124,6 +2124,30 @@ pub fn handle_unified_api(
     if path != "/api/v1" && !path.starts_with("/repos/") && !path.starts_with("/api/v1/") {
         return None;
     }
+    if let Err(resp) = crate::web::api::standards::check_body_quota(req) {
+        return Some(resp);
+    }
+    let client_key = req.client_ip().unwrap_or("loopback");
+    let rl = crate::web::api::standards::check_api_rate_limit(client_key);
+    if !rl.allowed {
+        return Some(crate::web::api::standards::rate_limit_exceeded_response(
+            path, rl,
+        ));
+    }
+    let mut resp = handle_unified_api_inner(repo, ctx, req)?;
+    if req.method == "GET" {
+        crate::web::api::standards::apply_etag_and_conditional_get(req, &mut resp);
+    }
+    crate::web::api::standards::attach_rate_limit_headers(&mut resp, rl);
+    Some(resp)
+}
+
+fn handle_unified_api_inner(
+    repo: &Repository,
+    ctx: &RepoContext,
+    req: &HttpRequest,
+) -> Option<HttpResponse> {
+    let path = req.path.as_str();
 
     // Read-only GET requests must never acquire the per-repo write mutex or deep-clone ForgeStore.
     if req.method == "GET" {
@@ -2382,6 +2406,17 @@ pub fn handle_unified_api(
                 assets: Vec::new(),
             });
             let _ = store.commit();
+            let payload = serde_json::json!({
+                "action": "published",
+                "release": { "id": id, "tag_name": tag, "name": name },
+            })
+            .to_string();
+            let _ = crate::ops::enqueue_job(
+                repo.common_dir(),
+                "webhook.release",
+                serde_json::json!({"event": "release", "payload": payload}),
+                5,
+            );
             return Some(json_response(
                 201,
                 &serde_json::json!({
@@ -2485,6 +2520,94 @@ pub fn handle_unified_api(
                     "auth.deploy_key.deleted",
                     &format!("id={id} {}", audit_req_meta(req)),
                 );
+                return Some(HttpResponse {
+                    status: 204,
+                    content_type: "application/json; charset=utf-8".into(),
+                    body: Vec::new(),
+                    www_authenticate: None,
+                    extra_headers: vec![("X-Content-Type-Options".into(), "nosniff".into())],
+                });
+            }
+        }
+        if method == "POST" && sub == "hooks" {
+            let _actor = match enforce_write_rbac(&store, req) {
+                Ok(a) => a,
+                Err(resp) => return Some(resp),
+            };
+            let parsed = match crate::web::api::problem::parse_json_body::<serde_json::Value>(req) {
+                Ok(v) => v,
+                Err(resp) => return Some(resp),
+            };
+            let url = parsed
+                .get("url")
+                .or_else(|| parsed.get("config").and_then(|c| c.get("url")))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return Some(crate::web::api::problem::bad_request(
+                    path,
+                    "webhook url must start with http:// or https://",
+                ));
+            }
+            let secret = parsed
+                .get("secret")
+                .or_else(|| parsed.get("config").and_then(|c| c.get("secret")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let events: Vec<String> = parsed
+                .get("events")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|e| e.as_str().map(String::from))
+                        .collect()
+                })
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| vec!["push".into(), "release".into()]);
+            let id = store.next_webhook_id.max(1);
+            store.next_webhook_id = id + 1;
+            store.webhooks.push(super::store::WebhookRecord {
+                id,
+                url: url.to_string(),
+                secret,
+                events: events.clone(),
+                active: true,
+                created_at: now_unix(),
+            });
+            let _ = store.commit();
+            return Some(json_response(
+                201,
+                &serde_json::json!({
+                    "id": id,
+                    "url": url,
+                    "events": events,
+                    "active": true,
+                }),
+            ));
+        }
+        if method == "DELETE" {
+            if let Some(id_str) = sub.strip_prefix("hooks/") {
+                let _actor = match enforce_write_rbac(&store, req) {
+                    Ok(a) => a,
+                    Err(resp) => return Some(resp),
+                };
+                let Ok(id) = id_str.parse::<u64>() else {
+                    return Some(crate::web::api::problem::bad_request(
+                        path,
+                        "invalid webhook id",
+                    ));
+                };
+                let before = store.webhooks.len();
+                store.webhooks.retain(|w| w.id != id);
+                if store.webhooks.len() == before {
+                    return Some(crate::web::api::problem::not_found(
+                        path,
+                        "webhook not found",
+                    ));
+                }
+                let _ = store.commit();
                 return Some(HttpResponse {
                     status: 204,
                     content_type: "application/json; charset=utf-8".into(),
@@ -2665,9 +2788,26 @@ fn handle_unified_api_get(
                 .collect();
             return Some(json_response(200, &serde_json::Value::Array(items)));
         }
-        if sub == "issues" {
+        if sub == "hooks" {
             let items: Vec<serde_json::Value> = store
-                .issues
+                .webhooks
+                .iter()
+                .map(|w| {
+                    serde_json::json!({
+                        "id": w.id,
+                        "url": w.url,
+                        "events": w.events,
+                        "active": w.active,
+                        "created_at": w.created_at,
+                    })
+                })
+                .collect();
+            return Some(json_response(200, &serde_json::Value::Array(items)));
+        }
+        if sub == "issues" {
+            let params = crate::web::api::standards::PageParams::from_query(&req.query);
+            let (slice, total) = crate::web::api::standards::paginate_slice(&store.issues, params);
+            let items: Vec<serde_json::Value> = slice
                 .iter()
                 .map(|i| {
                     serde_json::json!({
@@ -2682,7 +2822,9 @@ fn handle_unified_api_get(
                     })
                 })
                 .collect();
-            return Some(json_response(200, &serde_json::Value::Array(items)));
+            let mut resp = json_response(200, &serde_json::Value::Array(items));
+            crate::web::api::standards::attach_pagination_headers(&mut resp, path, params, total);
+            return Some(resp);
         }
         if let Some(id_str) = sub.strip_prefix("issues/") {
             if let Ok(id) = id_str.parse::<u64>() {
