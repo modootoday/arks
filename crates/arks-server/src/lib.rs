@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 mod advertise;
 mod auth;
+pub mod backup;
 mod daemon;
 mod dav;
 mod dumb;
@@ -13,6 +14,7 @@ mod error;
 mod hooks;
 mod http;
 pub mod lfs;
+pub mod proxy;
 mod push_policy;
 mod receive;
 pub mod ref_gate;
@@ -44,8 +46,8 @@ pub use receive::{
     receive_pack_with,
 };
 pub use serve::{
-    ListenRebindSlot, PageHandler, ServeHttpOptions, serve_http, serve_http_scheme,
-    serve_http_with_opts, spawn_loopback, spawn_loopback_with_opts,
+    ListenRebindSlot, PageHandler, ServeHttpOptions, is_shutting_down, mark_shutting_down,
+    serve_http, serve_http_scheme, serve_http_with_opts, spawn_loopback, spawn_loopback_with_opts,
 };
 pub use ssh_serve::{
     ServeSshOptions, default_authorized_keys_path, default_host_key_path, serve_ssh_listener,

@@ -19,7 +19,71 @@ use std::time::{Duration, Instant};
 
 static HTTP_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static HTTP_ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+static GIT_UPLOAD_PACK_TOTAL: AtomicU64 = AtomicU64::new(0);
+static GIT_RECEIVE_PACK_TOTAL: AtomicU64 = AtomicU64::new(0);
+static LFS_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SERVER_START: OnceLock<Instant> = OnceLock::new();
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Mark the process as shutting down so `/readyz` flips to 503 during drain (O-1).
+pub fn mark_shutting_down() {
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+}
+
+/// Returns `true` once graceful shutdown has been initiated.
+pub fn is_shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::SeqCst)
+}
+
+/// Real readiness probe check for `/readyz` and `/healthz` (SO-PROBE-1).
+fn check_server_readiness(git_dir: &Path, opts: &ServeHttpOptions) -> Result<(), &'static str> {
+    if is_shutting_down()
+        || opts
+            .shutdown_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+    {
+        return Err("shutting_down");
+    }
+    let meta = std::fs::metadata(git_dir).map_err(|_| "data_dir_missing")?;
+    if !meta.is_dir() || meta.permissions().readonly() {
+        return Err("data_dir_unwritable");
+    }
+    if !opts.multi_repo_root {
+        let store = crate::web_ui::store::ForgeStore::load_shared(git_dir);
+        if store.corrupt {
+            return Err("store_corrupt");
+        }
+    }
+    Ok(())
+}
+
+/// Gate `/metrics` to loopback peers or a valid `Authorization: Bearer <metrics_token>` (SO-MET-1).
+fn metrics_authorized(
+    peer_ip: std::net::IpAddr,
+    authorization: Option<&str>,
+    opts: &ServeHttpOptions,
+) -> bool {
+    use subtle::ConstantTimeEq as _;
+    let token = opts
+        .metrics_token
+        .clone()
+        .or_else(|| std::env::var("ARKS_METRICS_TOKEN").ok())
+        .filter(|t| !t.trim().is_empty());
+    if let (Some(expected), Some(auth)) = (token.as_deref(), authorization) {
+        if let Some(presented) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+        {
+            let a = expected.as_bytes();
+            let b = presented.trim().as_bytes();
+            if a.len() == b.len() && bool::from(a.ct_eq(b)) {
+                return true;
+            }
+        }
+    }
+    peer_ip.is_loopback() && !opts.metrics_require_token
+}
 
 fn max_http_body_bytes() -> usize {
     std::env::var("ARKS_HTTP_MAX_BODY_BYTES")
@@ -158,6 +222,17 @@ pub struct ServeHttpOptions {
     /// Optional cumulative HTTP header-read deadline override (falls back to
     /// `ARKS_HTTP_HEADER_TIMEOUT_SECS`, default 10s).
     pub header_timeout: Option<Duration>,
+    /// Optional trusted reverse-proxy CIDR configuration (falls back to
+    /// `ARKS_TRUSTED_PROXIES`, default loopback-only).
+    pub trusted_proxies: Option<crate::proxy::TrustedProxyConfig>,
+    /// Optional per-server shutdown flag (used alongside global `SHUTTING_DOWN` for `/readyz`).
+    pub shutdown_flag: Option<Arc<AtomicBool>>,
+    /// Optional Bearer token authorizing `/metrics` from non-loopback peers
+    /// (falls back to `ARKS_METRICS_TOKEN`).
+    pub metrics_token: Option<String>,
+    /// When true, `/metrics` requires the Bearer token even from loopback peers (used in tests
+    /// and strict deployments).
+    pub metrics_require_token: bool,
 }
 
 impl std::fmt::Debug for ServeHttpOptions {
@@ -171,6 +246,10 @@ impl std::fmt::Debug for ServeHttpOptions {
             .field("disable_lfs", &self.disable_lfs)
             .field("multi_repo_root", &self.multi_repo_root)
             .field("header_timeout", &self.header_timeout)
+            .field("trusted_proxies", &self.trusted_proxies.is_some())
+            .field("shutdown_flag", &self.shutdown_flag.is_some())
+            .field("metrics_token", &self.metrics_token.is_some())
+            .field("metrics_require_token", &self.metrics_require_token)
             .finish()
     }
 }
@@ -284,11 +363,15 @@ pub fn serve_http_with_opts(
             }
         }
     }
-    // Graceful shutdown: wait for in-flight HTTP/Git requests to finish (up to 10s).
-    let drain_secs = std::env::var("ARKS_SHUTDOWN_DRAIN_SECS")
+    // Graceful shutdown (O-1): stop accepting and wait for in-flight requests to finish
+    // up to `ARKS_SHUTDOWN_GRACE_SECS` (default 30s; legacy alias `ARKS_SHUTDOWN_DRAIN_SECS`).
+    drop(listener);
+    drop(draining);
+    let drain_secs = std::env::var("ARKS_SHUTDOWN_GRACE_SECS")
+        .or_else(|_| std::env::var("ARKS_SHUTDOWN_DRAIN_SECS"))
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(10);
+        .unwrap_or(30);
     let drain_deadline = Instant::now() + Duration::from_secs(drain_secs);
     while active_http_connections() > 0 && Instant::now() < drain_deadline {
         thread::sleep(Duration::from_millis(25));
@@ -552,6 +635,10 @@ fn handle_connection(
     let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
+    let peer_ip = stream
+        .peer_addr()
+        .map(|a| a.ip())
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     if let Some(tls_cfg) = &opts.tls {
         let conn = rustls::ServerConnection::new(tls_cfg.clone())
             .map_err(|e| ServerError::Msg(format!("tls ServerConnection: {e}")))?;
@@ -560,14 +647,15 @@ fn handle_connection(
         tls.conn
             .complete_io(&mut tls.sock)
             .map_err(|e| ServerError::Msg(format!("tls handshake: {e}")))?;
-        handle_connection_io(&mut tls, git_dir, opts)
+        handle_connection_io(&mut tls, peer_ip, git_dir, opts)
     } else {
-        handle_connection_io(&mut stream, git_dir, opts)
+        handle_connection_io(&mut stream, peer_ip, git_dir, opts)
     }
 }
 
 fn handle_connection_io<S: HttpStream>(
     stream: &mut S,
+    peer_ip: std::net::IpAddr,
     git_dir: &Path,
     opts: &ServeHttpOptions,
 ) -> Result<(), ServerError> {
@@ -825,6 +913,34 @@ fn handle_connection_io<S: HttpStream>(
         };
         let body_start = header_end + 4;
         let is_head = method == "HEAD";
+        if path == "/livez" {
+            let resp = if method == "OPTIONS" {
+                HttpResponse {
+                    status: 204,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    body: Vec::new(),
+                    www_authenticate: None,
+                    extra_headers: vec![
+                        ("Allow".into(), "GET, HEAD, OPTIONS".into()),
+                        ("Cache-Control".into(), "no-store".into()),
+                    ],
+                }
+            } else {
+                HttpResponse {
+                    status: 200,
+                    content_type: "application/json; charset=utf-8".into(),
+                    body: b"{\"status\":\"alive\"}\n".to_vec(),
+                    www_authenticate: None,
+                    extra_headers: vec![("Cache-Control".into(), "no-store".into())],
+                }
+            };
+            buf.drain(..body_start.min(buf.len()));
+            write_http_response_full(stream, &resp, opts.tls.is_some(), keep_alive_rem, is_head)?;
+            if keep_alive_rem.is_some() {
+                continue;
+            }
+            return Ok(());
+        }
         if path == "/healthz" || path == "/readyz" {
             let resp = if method == "OPTIONS" {
                 HttpResponse {
@@ -838,13 +954,22 @@ fn handle_connection_io<S: HttpStream>(
                     ],
                 }
             } else {
-                let body = b"{\"status\":\"ok\"}\n";
-                HttpResponse {
-                    status: 200,
-                    content_type: "application/json; charset=utf-8".into(),
-                    body: body.to_vec(),
-                    www_authenticate: None,
-                    extra_headers: vec![("Cache-Control".into(), "no-store".into())],
+                match check_server_readiness(git_dir, opts) {
+                    Ok(()) => HttpResponse {
+                        status: 200,
+                        content_type: "application/json; charset=utf-8".into(),
+                        body: b"{\"status\":\"ok\"}\n".to_vec(),
+                        www_authenticate: None,
+                        extra_headers: vec![("Cache-Control".into(), "no-store".into())],
+                    },
+                    Err(reason) => HttpResponse {
+                        status: 503,
+                        content_type: "application/json; charset=utf-8".into(),
+                        body: format!("{{\"status\":\"not_ready\",\"reason\":\"{reason}\"}}\n")
+                            .into_bytes(),
+                        www_authenticate: None,
+                        extra_headers: vec![("Cache-Control".into(), "no-store".into())],
+                    },
                 }
             };
             buf.drain(..body_start.min(buf.len()));
@@ -855,7 +980,15 @@ fn handle_connection_io<S: HttpStream>(
             return Ok(());
         }
         if path == "/metrics" {
-            let resp = if method == "OPTIONS" {
+            let resp = if !metrics_authorized(peer_ip, authorization.as_deref(), opts) {
+                HttpResponse {
+                    status: 404,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    body: b"not found\n".to_vec(),
+                    www_authenticate: None,
+                    extra_headers: vec![("Cache-Control".into(), "no-store".into())],
+                }
+            } else if method == "OPTIONS" {
                 HttpResponse {
                     status: 204,
                     content_type: "text/plain; charset=utf-8".into(),
@@ -869,7 +1002,11 @@ fn handle_connection_io<S: HttpStream>(
             } else {
                 let total = HTTP_REQUESTS_TOTAL.load(Ordering::Relaxed);
                 let active = HTTP_ACTIVE_CONNECTIONS.load(Ordering::Relaxed);
+                let upload = GIT_UPLOAD_PACK_TOTAL.load(Ordering::Relaxed);
+                let receive = GIT_RECEIVE_PACK_TOTAL.load(Ordering::Relaxed);
+                let lfs_bytes = LFS_BYTES_TOTAL.load(Ordering::Relaxed);
                 let uptime = SERVER_START.get_or_init(Instant::now).elapsed().as_secs();
+                let ver = env!("CARGO_PKG_VERSION");
                 let metrics = format!(
                     "# HELP arks_http_requests_total Total HTTP requests handled by arks serve.\n\
                      # TYPE arks_http_requests_total counter\n\
@@ -879,7 +1016,19 @@ fn handle_connection_io<S: HttpStream>(
                      arks_http_active_connections {active}\n\
                      # HELP arks_uptime_seconds Server process uptime in seconds.\n\
                      # TYPE arks_uptime_seconds gauge\n\
-                     arks_uptime_seconds {uptime}\n"
+                     arks_uptime_seconds {uptime}\n\
+                     # HELP arks_git_upload_pack_total Total Git upload-pack RPC requests.\n\
+                     # TYPE arks_git_upload_pack_total counter\n\
+                     arks_git_upload_pack_total {upload}\n\
+                     # HELP arks_git_receive_pack_total Total Git receive-pack RPC requests.\n\
+                     # TYPE arks_git_receive_pack_total counter\n\
+                     arks_git_receive_pack_total {receive}\n\
+                     # HELP arks_lfs_bytes_total Total Git LFS bytes transferred.\n\
+                     # TYPE arks_lfs_bytes_total counter\n\
+                     arks_lfs_bytes_total {lfs_bytes}\n\
+                     # HELP arks_build_info Build version information.\n\
+                     # TYPE arks_build_info gauge\n\
+                     arks_build_info{{version=\"{ver}\"}} 1\n"
                 );
                 HttpResponse {
                     status: 200,
@@ -967,6 +1116,24 @@ fn handle_connection_io<S: HttpStream>(
             body = decoded;
         }
 
+        let proxy_cfg = opts
+            .trusted_proxies
+            .clone()
+            .unwrap_or_else(crate::proxy::TrustedProxyConfig::from_env);
+        // Strip any client-supplied internal header before injecting resolved client IP.
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-arks-client-ip"));
+        let resolved = crate::proxy::resolve_client(peer_ip, &headers, &proxy_cfg);
+        headers.push(("x-arks-client-ip".into(), resolved.ip.to_string()));
+        let effective_host = resolved.host.or(host);
+        let effective_proto = resolved.proto.or_else(|| {
+            if opts.tls.is_some() {
+                Some("https".into())
+            } else {
+                None
+            }
+        });
+        let _ = forwarded_proto;
+
         let mut req = HttpRequest {
             method,
             path: path.clone(),
@@ -976,22 +1143,23 @@ fn handle_connection_io<S: HttpStream>(
             authorization,
             destination,
             lock_token,
-            host,
+            host: effective_host,
             cookie,
             origin,
-            forwarded_proto: forwarded_proto.or_else(|| {
-                if opts.tls.is_some() {
-                    Some("https".into())
-                } else {
-                    None
-                }
-            }),
+            forwarded_proto: effective_proto,
             sec_fetch_site,
             headers,
         };
         // Enforce operator `--basic-auth` BEFORE `opts.pages` on BOTH single-repo and
         // multi-repo modes so Web UI, REST API, and Git RPC are uniformly gated
         // (`/healthz`, `/readyz`, `/metrics` were already served above).
+        if req.path.contains("/git-upload-pack") {
+            GIT_UPLOAD_PACK_TOTAL.fetch_add(1, Ordering::Relaxed);
+        } else if req.path.contains("/git-receive-pack") {
+            GIT_RECEIVE_PACK_TOTAL.fetch_add(1, Ordering::Relaxed);
+        } else if is_lfs {
+            LFS_BYTES_TOTAL.fetch_add(req.body.len() as u64, Ordering::Relaxed);
+        }
         let resp = if let Some(cfg) = &opts.basic_auth
             && !cfg.check_authorization(req.authorization.as_deref())
         {
@@ -1673,6 +1841,76 @@ mod tests {
             opt_root.contains("Allow: GET, HEAD, OPTIONS\r\n"),
             "{opt_root}"
         );
+
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn livez_readyz_and_gated_metrics_follow_o2() {
+        let dir = TempDir::new().unwrap();
+        seed_empty_bare(dir.path());
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let opts = ServeHttpOptions {
+            shutdown_flag: Some(shutdown_flag.clone()),
+            metrics_token: Some("secret-metrics-tok".into()),
+            metrics_require_token: true,
+            ..ServeHttpOptions::default()
+        };
+        let (addr, stop, handle) =
+            spawn_loopback_with_opts(dir.path().to_path_buf(), opts).unwrap();
+
+        let live = raw_http_exchange(
+            addr,
+            "GET /livez HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(live.starts_with("HTTP/1.1 200 OK\r\n"), "{live}");
+        assert!(live.contains("\"alive\""));
+
+        let ready_ok = raw_http_exchange(
+            addr,
+            "GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(ready_ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ready_ok}");
+
+        // Metrics without token -> 404 when gated.
+        let met_denied = raw_http_exchange(
+            addr,
+            "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            met_denied.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{met_denied}"
+        );
+
+        // Metrics with valid Bearer token -> 200 with full Prometheus series.
+        let met_ok = raw_http_exchange(
+            addr,
+            "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-metrics-tok\r\nConnection: close\r\n\r\n",
+        );
+        assert!(met_ok.starts_with("HTTP/1.1 200 OK\r\n"), "{met_ok}");
+        assert!(met_ok.contains("arks_git_upload_pack_total"));
+        assert!(met_ok.contains("arks_git_receive_pack_total"));
+        assert!(met_ok.contains("arks_lfs_bytes_total"));
+        assert!(met_ok.contains("arks_build_info{version="));
+
+        // Flipping shutdown_flag makes /readyz return 503 while /livez stays 200.
+        shutdown_flag.store(true, Ordering::SeqCst);
+        let ready_down = raw_http_exchange(
+            addr,
+            "GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            ready_down.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "{ready_down}"
+        );
+        assert!(ready_down.contains("shutting_down"));
+
+        let live_still = raw_http_exchange(
+            addr,
+            "GET /livez HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(live_still.starts_with("HTTP/1.1 200 OK\r\n"));
 
         stop.store(true, Ordering::SeqCst);
         handle.join().unwrap().unwrap();
