@@ -91,11 +91,13 @@ impl PackBuf {
         offset
     }
 
-    fn reference(&mut self, base: &Oid, delta: &[u8]) {
+    fn reference(&mut self, base: &Oid, delta: &[u8]) -> u64 {
+        let offset = self.buf.len() as u64;
         write_type_and_size(&mut self.buf, OBJ_REF_DELTA, delta.len() as u64);
         self.buf.extend_from_slice(base.as_bytes());
         let compressed = zlib_compress(delta).unwrap();
         self.buf.extend_from_slice(&compressed);
+        offset
     }
 
     fn finish(mut self) -> Vec<u8> {
@@ -228,6 +230,30 @@ fn resolve_ofs_and_ref_deltas() {
     assert_eq!(
         DecodedPack::decode(&thin_bytes, ObjectFormat::Sha1).unwrap_err(),
         PackError::DeltaBaseMissing
+    );
+
+    // Thin pack with external REF_DELTA base + chained OFS_DELTA resolves via external base lookup.
+    let mut thin_chain = PackBuf::new(2);
+    let ref_off = thin_chain.reference(&base_oid, &there_delta);
+    thin_chain.ofs(ref_off, &bang_delta);
+    let thin_chain_bytes = thin_chain.finish();
+    assert_eq!(
+        DecodedPack::decode(&thin_chain_bytes, ObjectFormat::Sha1).unwrap_err(),
+        PackError::DeltaBaseMissing
+    );
+    let resolved_thin =
+        DecodedPack::decode_with_external_base(&thin_chain_bytes, ObjectFormat::Sha1, |oid| {
+            (*oid == base_oid).then(|| base.clone())
+        })
+        .unwrap();
+    assert_eq!(resolved_thin.objects.len(), 2);
+    assert_eq!(
+        resolved_thin.find(&oid_of(&there_obj)).unwrap().object,
+        there_obj
+    );
+    assert_eq!(
+        resolved_thin.find(&oid_of(&bang_obj)).unwrap().object,
+        bang_obj
     );
 }
 
