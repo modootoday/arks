@@ -96,22 +96,16 @@ impl PackReader {
         }
         let body_limit = file_len - hash_len;
 
+        let mut hdr = [0u8; HEADER_LEN];
+        read_exact_at_file(&file, 0, &mut hdr)?;
+        let (_version, _count) = header::parse_header(&hdr)?;
+
         let chunks = if body_limit <= CHUNKED_PACK_MAX_BYTES {
-            let first_len = (body_limit as usize).min(CHUNK_SIZE);
-            let mut chunk0 = vec![0u8; first_len];
-            read_exact_at_file(&file, 0, &mut chunk0)?;
-            let (_version, _count) = header::parse_header(&chunk0[..HEADER_LEN])?;
             let n_chunks = (body_limit as usize).div_ceil(CHUNK_SIZE);
             let mut chunks = Vec::with_capacity(n_chunks);
-            let slot0 = OnceLock::new();
-            let _ = slot0.set(chunk0);
-            chunks.push(slot0);
             chunks.resize_with(n_chunks, OnceLock::new);
             chunks
         } else {
-            let mut hdr = [0u8; HEADER_LEN];
-            read_exact_at_file(&file, 0, &mut hdr)?;
-            let (_version, _count) = header::parse_header(&hdr)?;
             Vec::new()
         };
 
