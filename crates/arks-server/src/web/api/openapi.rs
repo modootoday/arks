@@ -557,6 +557,26 @@ pub const API_ROUTES: &[ApiRouteDef] = &[
         surface: ApiSurface::Serve,
         line: ReleaseLine::V2Only,
     },
+    ApiRouteDef {
+        method: "POST",
+        pattern: "/api/v1/kinetic/fabric/gc",
+        op_id: "kineticFabricGc",
+        tag: "Kinetic (v2.0)",
+        summary: "Garbage-collect expired K-Fabric hidden refs (supports dry_run)",
+        scopes: &["kinetic:write"],
+        surface: ApiSurface::Serve,
+        line: ReleaseLine::V2Only,
+    },
+    ApiRouteDef {
+        method: "GET",
+        pattern: "/api/v1/kinetic/events",
+        op_id: "kineticEventsStream",
+        tag: "Kinetic (v2.0)",
+        summary: "Server-Sent Events stream of Kinetic repository events with Last-Event-ID replay",
+        scopes: &["repo:read"],
+        surface: ApiSurface::Serve,
+        line: ReleaseLine::V2Only,
+    },
 ];
 
 /// Generate the canonical OpenAPI 3.1.0 JSON document from [`API_ROUTES`].
