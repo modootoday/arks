@@ -1150,7 +1150,7 @@ fn dispatch_repo_route(
         }
         RepoRoute::PostCreateToken => auth_api::handle_create_token(repo, ctx, req),
         RepoRoute::PostRevokeToken => {
-            auth_api::handle_revoke_token(repo, ctx, params.get("id").unwrap_or(""))
+            auth_api::handle_revoke_token(repo, ctx, req, params.get("id").unwrap_or(""))
         }
         RepoRoute::PostCreateWebhook => forge_extras::handle_create_webhook(repo, ctx, req),
         RepoRoute::PostDeleteWebhook => {
