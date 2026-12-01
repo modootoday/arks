@@ -20,6 +20,7 @@ mod forge_extras;
 mod highlight;
 mod merge;
 mod multi_repo;
+pub mod oauth_oidc;
 mod polish;
 mod projects_wiki;
 pub(crate) mod store;
@@ -407,6 +408,10 @@ fn handle_web_ui_inner(
     let shared_store = store::ForgeStore::load_shared(repo.common_dir());
     let ctx = RepoContext::from_request(&repo, req, mount, shared_store);
     let query = req.query.as_str();
+
+    if let Some(oauth_resp) = oauth_oidc::handle_oauth_oidc_route(&repo, &ctx, req) {
+        return Some(oauth_resp);
+    }
 
     // Unified JSON REST API (`/api/v1/*`) sharing the single atomic ForgeStore.
     if req.method == "HEAD" {

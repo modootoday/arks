@@ -333,6 +333,7 @@ pub fn handle_multi_repo_full(
                     created_at: now,
                     totp_secret_b32: None,
                     recovery_codes: Vec::new(),
+                    external_ids: Vec::new(),
                 });
                 let tok = super::auth_api::generate_token("arks_gsess_");
                 let csrf = super::auth_api::generate_token("csrf_g_");
@@ -1152,6 +1153,7 @@ mod tests {
                 created_at: 1,
                 totp_secret_b32: None,
                 recovery_codes: Vec::new(),
+                external_ids: Vec::new(),
             });
             gstore.sessions.push(super::super::store::SessionRecord {
                 token: "arks_sess_fp".into(),
@@ -1331,6 +1333,7 @@ mod tests {
                 created_at: 1,
                 totp_secret_b32: None,
                 recovery_codes: Vec::new(),
+                external_ids: Vec::new(),
             });
             gstore.sessions.push(super::super::store::SessionRecord {
                 token: "arks_gsess_nested".into(),
@@ -1376,6 +1379,7 @@ mod tests {
                 created_at: 1,
                 totp_secret_b32: None,
                 recovery_codes: Vec::new(),
+                external_ids: Vec::new(),
             });
             st.users.push(super::super::store::UserAccount {
                 username: "reader".into(),
@@ -1385,6 +1389,7 @@ mod tests {
                 created_at: 1,
                 totp_secret_b32: None,
                 recovery_codes: Vec::new(),
+                external_ids: Vec::new(),
             });
             st.commit().unwrap();
         }
@@ -1493,6 +1498,7 @@ mod global_merge_tests {
             created_at: 0,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         }
     }
 

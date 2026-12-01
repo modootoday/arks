@@ -1713,6 +1713,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         store.pats.push(crate::web_ui::store::PatRecord {
             id: 1,

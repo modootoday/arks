@@ -2377,6 +2377,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         store.users.push(crate::web_ui::store::UserAccount {
             username: "bob".into(),
@@ -2391,6 +2392,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         store.users.push(crate::web_ui::store::UserAccount {
             username: "carol".into(),
@@ -2405,6 +2407,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         store.collaborators.push("carol".into());
 
@@ -2706,6 +2709,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
 
         // Unannotated key claiming `request_user: "admin"` MUST NOT bind to keyless admin.
@@ -2745,6 +2749,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         store.users.push(crate::web_ui::store::UserAccount {
             username: "maint1".into(),
@@ -2754,6 +2759,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         store.collaborators.push("reader_collab".into());
 
@@ -2794,6 +2800,7 @@ mod tests {
             created_at: 1,
             totp_secret_b32: None,
             recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
         });
         gstore.save(&global).unwrap();
 
