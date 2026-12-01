@@ -166,9 +166,32 @@ pub fn handle_smart_http_auth_opts(
     enable_lfs: bool,
     scheme: &str,
 ) -> Result<HttpResponse, ServerError> {
+    let is_lfs = crate::lfs::is_lfs_path(&req.path);
+    let has_ssh_lfs_bearer = req
+        .authorization
+        .as_deref()
+        .is_some_and(crate::lfs::is_ssh_lfs_bearer_header);
     let verified_basic_user = if let Some(cfg) = basic {
         match cfg.authorized_user(req.authorization.as_deref()) {
             Some(user) => Some(user),
+            None if is_lfs && enable_lfs => {
+                match crate::lfs::verify_ssh_lfs_bearer(
+                    req.authorization.as_deref(),
+                    repo.common_dir(),
+                    crate::lfs::is_lfs_write_request(req),
+                ) {
+                    Some(user) => Some(user),
+                    None => {
+                        return Ok(HttpResponse {
+                            status: 401,
+                            content_type: "text/plain".into(),
+                            body: b"unauthorized\n".to_vec(),
+                            www_authenticate: Some(cfg.challenge_header()),
+                            extra_headers: Vec::new(),
+                        });
+                    }
+                }
+            }
             None => {
                 return Ok(HttpResponse {
                     status: 401,
@@ -179,10 +202,27 @@ pub fn handle_smart_http_auth_opts(
                 });
             }
         }
+    } else if is_lfs && enable_lfs && has_ssh_lfs_bearer {
+        match crate::lfs::verify_ssh_lfs_bearer(
+            req.authorization.as_deref(),
+            repo.common_dir(),
+            crate::lfs::is_lfs_write_request(req),
+        ) {
+            Some(user) => Some(user),
+            None => {
+                return Ok(HttpResponse {
+                    status: 401,
+                    content_type: "text/plain".into(),
+                    body: b"unauthorized\n".to_vec(),
+                    www_authenticate: Some("Bearer realm=\"arks\"".into()),
+                    extra_headers: Vec::new(),
+                });
+            }
+        }
     } else {
         None
     };
-    if crate::lfs::is_lfs_path(&req.path) {
+    if is_lfs {
         if enable_lfs {
             return crate::lfs::handle_lfs(repo, req, scheme);
         }
@@ -562,5 +602,73 @@ mod tests {
         let text = String::from_utf8_lossy(&resp.body);
         assert!(text.contains("object-format=sha256"), "{text}");
         assert!(!text.contains("object-format=sha1"), "{text}");
+    }
+
+    #[test]
+    fn ssh_lfs_bearer_auth_scoping_in_smart_http_auth_opts() {
+        let (_dir, mut repo) = seed_repo(ObjectFormat::Sha1);
+        let basic = BasicAuthConfig::single("alice", "s3cret");
+        let oid = "a".repeat(64);
+        let ul_tok = format!("arks_lfs_http_ul_{}", std::process::id());
+        let dl_tok = format!("arks_lfs_http_dl_{}", std::process::id());
+        crate::lfs::register_ssh_lfs_token(ul_tok.clone(), repo.common_dir(), true, 300);
+        crate::lfs::register_ssh_lfs_token(dl_tok.clone(), repo.common_dir(), false, 300);
+
+        let upload_body = serde_json::json!({
+            "operation": "upload",
+            "objects": [{ "oid": oid, "size": 5 }]
+        })
+        .to_string()
+        .into_bytes();
+
+        // Upload token accepted for batch upload on auth-protected repo.
+        let mut req_ul = HttpRequest::new(
+            "POST",
+            "/demo.git/info/lfs/objects/batch",
+            "",
+            upload_body.clone(),
+        );
+        req_ul.authorization = Some(format!("Bearer {ul_tok}"));
+        let resp_ul =
+            handle_smart_http_auth_opts(&mut repo, &req_ul, Some(&basic), true, "http").unwrap();
+        assert_eq!(resp_ul.status, 200);
+
+        // Download token rejected (401) for batch upload.
+        let mut req_dl_ul = HttpRequest::new(
+            "POST",
+            "/demo.git/info/lfs/objects/batch",
+            "",
+            upload_body.clone(),
+        );
+        req_dl_ul.authorization = Some(format!("Bearer {dl_tok}"));
+        let resp_dl_ul =
+            handle_smart_http_auth_opts(&mut repo, &req_dl_ul, Some(&basic), true, "http").unwrap();
+        assert_eq!(resp_dl_ul.status, 401);
+
+        // Download token accepted (200) for batch download.
+        let download_body = serde_json::json!({
+            "operation": "download",
+            "objects": [{ "oid": oid, "size": 5 }]
+        })
+        .to_string()
+        .into_bytes();
+        let mut req_dl = HttpRequest::new(
+            "POST",
+            "/demo.git/info/lfs/objects/batch",
+            "",
+            download_body,
+        );
+        req_dl.authorization = Some(format!("Bearer {dl_tok}"));
+        let resp_dl =
+            handle_smart_http_auth_opts(&mut repo, &req_dl, Some(&basic), true, "http").unwrap();
+        assert_eq!(resp_dl.status, 200);
+
+        // SSH LFS Bearer token MUST NOT authorize non-LFS Git endpoints.
+        let mut req_git =
+            HttpRequest::new("GET", "/info/refs", "service=git-upload-pack", Vec::new());
+        req_git.authorization = Some(format!("Bearer {ul_tok}"));
+        let resp_git =
+            handle_smart_http_auth_opts(&mut repo, &req_git, Some(&basic), true, "http").unwrap();
+        assert_eq!(resp_git.status, 401);
     }
 }

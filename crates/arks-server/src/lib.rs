@@ -27,6 +27,7 @@ mod receive;
 pub mod ref_gate;
 mod serve;
 mod ssh_openssh_chacha;
+pub mod ssh_pq_crypto;
 mod ssh_serve;
 pub mod sshsig;
 mod stdio;
