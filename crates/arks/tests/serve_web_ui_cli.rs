@@ -721,7 +721,7 @@ fn extract_session_cookie(hdr: &str) -> String {
     for line in hdr.lines() {
         if let Some(rest) = line.strip_prefix("Set-Cookie: ") {
             if let Some(kv) = rest.split(';').next() {
-                if kv.starts_with("arks_session=") {
+                if kv.starts_with("__Host-arks_session=") || kv.starts_with("arks_session=") {
                     return kv.to_string();
                 }
             }
@@ -781,8 +781,11 @@ fn serve_wave3_auth_rbac_ssh_keys_oauth_device_and_unified_api() {
     assert_eq!(st_401, 401);
 
     // 3. Register a `reader` account -> write MUST fail with 403 Forbidden.
-    let (st_reg2, hdr_reg2, _) =
-        http_post(addr, "/register", "username=viewer&password=pw&role=reader");
+    let (st_reg2, hdr_reg2, _) = http_post(
+        addr,
+        "/register",
+        "username=viewer&password=viewerpw123&role=reader",
+    );
     assert_eq!(st_reg2, 303);
     let viewer_cookie = extract_session_cookie(&hdr_reg2);
     let viewer_csrf = fetch_csrf_token(addr, &viewer_cookie);
