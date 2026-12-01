@@ -4,6 +4,8 @@
 //! - OS CoW reflink helper (`clone_file_cow`) with safe copy fallback
 //! - `DirtyDirWatcher` (`inotify` on Linux / mtime poll fallback) feeding `DirstateV2`
 
+#![cfg(feature = "vfs")]
+
 use arks_hash::ObjectFormat;
 use arks_kinetic::{ChangeUid, DirstateV2, KineticCommitSpec, KineticStore, Visibility};
 use arks_object::{ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
@@ -267,7 +269,14 @@ fn cow_clone_and_dirty_dir_watcher_feed_dirstate_v2() {
 
     // Touch only `beta/new.rs`!
     fs::write(wt.path().join("beta/new.rs"), b"fn new_b() {}\n").unwrap();
-    let dirty = watcher.drain_dirty_dirs().unwrap();
+    let mut dirty = watcher.drain_dirty_dirs().unwrap();
+    if !dirty.iter().any(|d| d == "beta") {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && !dirty.iter().any(|d| d == "beta") {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            dirty.extend(watcher.drain_dirty_dirs().unwrap());
+        }
+    }
     assert!(
         dirty.iter().any(|d| d == "beta"),
         "watcher must report dirty dir `beta`, got {dirty:?}"

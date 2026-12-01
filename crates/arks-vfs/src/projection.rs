@@ -4,7 +4,8 @@
 //! Serves full POSIX inode-indexed lifecycle operations (`lookup`, `forget`, `getattr`,
 //! `setattr`, `readlink`, `symlink`, `mkdir`, `create`, `open_file`, `flush_file`,
 //! `release_file`, `readdir`, `read`, `write`, `unlink`, `rmdir`, `rename`, `statfs`,
-//! and `commit`) without checking out untouched files to disk.
+//! `fallocate`, `fsync`, `getxattr`, `listxattr`, `access`, `lseek`, and `commit`)
+//! without checking out untouched files to disk.
 
 use crate::error::VfsError;
 use arks_hash::ObjectFormat;
@@ -14,15 +15,36 @@ use arks_kinetic::{
 };
 use arks_object::{ObjectKind, Signature, Tree, TreeMode};
 use arks_oid::{Oid, OidKind};
-use arks_repo::Repository;
+use arks_repo::{RepoError, Repository};
+use arks_store::StoreError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 /// Root inode number per POSIX / FUSE convention.
 pub const ROOT_INODE: u64 = 1;
 
 /// Maximum per-file size permitted in the RAM-backed VFS projection (64 MiB).
 pub const MAX_VFS_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default maximum total byte budget for [`VirtualTreeFs`]'s bounded LRU read cache (64 MiB).
+pub const DEFAULT_READ_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Linux `FALLOC_FL_KEEP_SIZE` flag (`include/uapi/linux/falloc.h`).
+pub const FALLOC_FL_KEEP_SIZE: u32 = 0x01;
+
+/// POSIX `SEEK_DATA` whence constant for `lseek`.
+pub const SEEK_DATA: u32 = 3;
+
+/// POSIX `SEEK_HOLE` whence constant for `lseek`.
+pub const SEEK_HOLE: u32 = 4;
+
+/// Pluggable lazy blob hydrator for partial/promisor repositories when a tree entry's
+/// blob OID is missing from the local `.git/objects` store.
+pub trait BlobHydrator: Send + Sync + std::fmt::Debug {
+    /// Fetch raw uncompressed Git blob payload for `oid` at repository-relative `rel_path`.
+    fn hydrate_blob(&self, oid: &Oid, rel_path: &str) -> Result<Vec<u8>, VfsError>;
+}
 
 /// Node kind exposed by the virtual projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +83,140 @@ pub struct VfsStatFs {
     pub bsize: u32,
     pub namelen: u32,
     pub frsize: u32,
+}
+
+#[derive(Debug, Clone)]
+struct LruEntry {
+    bytes: Vec<u8>,
+    stamp: u64,
+}
+
+/// Deterministic byte-bounded LRU cache for read-through Git blob payloads.
+#[derive(Debug)]
+struct BoundedLruCache {
+    max_bytes: usize,
+    current_bytes: usize,
+    next_stamp: u64,
+    entries: HashMap<String, LruEntry>,
+    lru_order: BTreeMap<u64, String>,
+    hits: usize,
+    misses: usize,
+    evictions: usize,
+}
+
+impl BoundedLruCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            current_bytes: 0,
+            next_stamp: 1,
+            entries: HashMap::new(),
+            lru_order: BTreeMap::new(),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    fn current_bytes(&self) -> usize {
+        self.current_bytes
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn hits(&self) -> usize {
+        self.hits
+    }
+
+    fn misses(&self) -> usize {
+        self.misses
+    }
+
+    fn evictions(&self) -> usize {
+        self.evictions
+    }
+
+    fn record_miss(&mut self) {
+        self.misses = self.misses.saturating_add(1);
+    }
+
+    fn peek(&self, key: &str) -> Option<&[u8]> {
+        self.entries.get(key).map(|e| e.bytes.as_slice())
+    }
+
+    fn get_and_touch(&mut self, key: &str) -> Option<&[u8]> {
+        let entry = self.entries.get_mut(key)?;
+        self.lru_order.remove(&entry.stamp);
+        let stamp = self.next_stamp;
+        self.next_stamp = self.next_stamp.saturating_add(1);
+        entry.stamp = stamp;
+        self.lru_order.insert(stamp, key.to_string());
+        self.hits = self.hits.saturating_add(1);
+        Some(entry.bytes.as_slice())
+    }
+
+    fn evict_lru_one(&mut self) -> bool {
+        let Some((_, oldest_key)) = self.lru_order.pop_first() else {
+            return false;
+        };
+        if let Some(removed) = self.entries.remove(&oldest_key) {
+            self.current_bytes = self.current_bytes.saturating_sub(removed.bytes.len());
+            self.evictions = self.evictions.saturating_add(1);
+        }
+        true
+    }
+
+    fn insert(&mut self, key: String, bytes: Vec<u8>) {
+        self.remove(&key);
+        let entry_len = bytes.len();
+        if self.max_bytes == 0 || entry_len > self.max_bytes {
+            return;
+        }
+        while self.current_bytes.saturating_add(entry_len) > self.max_bytes {
+            if !self.evict_lru_one() {
+                break;
+            }
+        }
+        if self.current_bytes.saturating_add(entry_len) <= self.max_bytes {
+            let stamp = self.next_stamp;
+            self.next_stamp = self.next_stamp.saturating_add(1);
+            self.current_bytes = self.current_bytes.saturating_add(entry_len);
+            self.lru_order.insert(stamp, key.clone());
+            self.entries.insert(key, LruEntry { bytes, stamp });
+        }
+    }
+
+    fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+        if self.max_bytes == 0 {
+            while self.evict_lru_one() {}
+            return;
+        }
+        while self.current_bytes > self.max_bytes {
+            if !self.evict_lru_one() {
+                break;
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(old) = self.entries.remove(key) {
+            self.lru_order.remove(&old.stamp);
+            self.current_bytes = self.current_bytes.saturating_sub(old.bytes.len());
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.lru_order.clear();
+        self.current_bytes = 0;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -104,10 +260,14 @@ pub struct VirtualTreeFs {
     detached_nodes: HashMap<u64, DetachedNode>,
     /// Next monotonic file handle identifier (starts at `1`).
     next_fh: u64,
-    /// Read-through blob cache for frequently accessed files (bounded lazily).
-    read_cache: HashMap<String, Vec<u8>>,
+    /// Deterministic byte-bounded LRU cache for read-through blobs.
+    read_cache: BoundedLruCache,
+    /// Optional lazy blob hydrator for partial/promisor repositories.
+    blob_hydrator: Option<Arc<dyn BlobHydrator>>,
     /// Counter of lazy object reads performed from `arks-store`.
     pub lazy_fetches: usize,
+    /// Counter of lazy blob hydrations satisfied via [`BlobHydrator`].
+    pub lazy_hydrations: usize,
 }
 
 impl VirtualTreeFs {
@@ -135,9 +295,59 @@ impl VirtualTreeFs {
             open_handles: HashMap::new(),
             detached_nodes: HashMap::new(),
             next_fh: 1,
-            read_cache: HashMap::new(),
+            read_cache: BoundedLruCache::new(DEFAULT_READ_CACHE_MAX_BYTES),
+            blob_hydrator: None,
             lazy_fetches: 0,
+            lazy_hydrations: 0,
         })
+    }
+
+    /// Configure the maximum byte capacity of the bounded LRU read cache.
+    pub fn with_read_cache_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.read_cache.set_max_bytes(max_bytes);
+        self
+    }
+
+    /// Dynamically adjust the maximum byte capacity of the bounded LRU read cache,
+    /// immediately evicting least-recently-used entries if current usage exceeds `max_bytes`.
+    pub fn set_read_cache_max_bytes(&mut self, max_bytes: usize) {
+        self.read_cache.set_max_bytes(max_bytes);
+    }
+
+    /// Attach a lazy ODB blob hydrator for partial/promisor repositories.
+    pub fn with_blob_hydrator(mut self, hydrator: Arc<dyn BlobHydrator>) -> Self {
+        self.blob_hydrator = Some(hydrator);
+        self
+    }
+
+    /// Current total payload bytes stored in the bounded LRU read cache.
+    pub fn read_cache_bytes(&self) -> usize {
+        self.read_cache.current_bytes()
+    }
+
+    /// Configured maximum byte budget for the bounded LRU read cache.
+    pub fn read_cache_max_bytes(&self) -> usize {
+        self.read_cache.max_bytes()
+    }
+
+    /// Number of blob entries currently resident in the bounded LRU read cache.
+    pub fn read_cache_len(&self) -> usize {
+        self.read_cache.len()
+    }
+
+    /// Total read cache hits since [`VirtualTreeFs::open`].
+    pub fn read_cache_hits(&self) -> usize {
+        self.read_cache.hits()
+    }
+
+    /// Total read cache misses since [`VirtualTreeFs::open`].
+    pub fn read_cache_misses(&self) -> usize {
+        self.read_cache.misses()
+    }
+
+    /// Total capacity-driven LRU evictions since [`VirtualTreeFs::open`].
+    pub fn read_cache_evictions(&self) -> usize {
+        self.read_cache.evictions()
     }
 
     pub fn workspace(&self) -> &InMemoryWorkspace {
@@ -968,10 +1178,6 @@ impl VirtualTreeFs {
             return Ok(slice_read_bytes(&detached.bytes, offset, size));
         }
         let path = self.resolve_live_path(ino)?;
-        let attr = self.getattr_path(repo, &path)?;
-        if attr.kind == VfsNodeKind::Directory {
-            return Err(VfsError::IsDirectory(path));
-        }
         let data = self.read_full_path(repo, &path)?;
         Ok(slice_read_bytes(&data, offset, size))
     }
@@ -1031,6 +1237,173 @@ impl VirtualTreeFs {
         Ok(data.len())
     }
 
+    /// Preallocate / zero-extend a regular file (`FUSE_FALLOCATE`).
+    ///
+    /// Supports standard zero-extension (`mode == 0`) and `FALLOC_FL_KEEP_SIZE` (`0x01`,
+    /// preserving apparent file size). Rejects unknown mode flags with [`VfsError::Unsupported`],
+    /// directories with [`VfsError::IsDirectory`], symlinks and ranges exceeding
+    /// [`MAX_VFS_FILE_BYTES`] with [`VfsError::InvalidArgument`].
+    pub fn fallocate(
+        &mut self,
+        repo: &Repository,
+        ino: u64,
+        mode: u32,
+        offset: u64,
+        length: u64,
+    ) -> Result<(), VfsError> {
+        if (mode & !FALLOC_FL_KEEP_SIZE) != 0 {
+            return Err(VfsError::Unsupported(format!(
+                "unsupported fallocate mode flags {mode:#x}"
+            )));
+        }
+        let len_usize = usize::try_from(length)
+            .ok()
+            .filter(|&n| n <= MAX_VFS_FILE_BYTES)
+            .ok_or_else(|| {
+                VfsError::InvalidArgument(format!(
+                    "fallocate length {length} exceeds VFS limit {MAX_VFS_FILE_BYTES}"
+                ))
+            })?;
+        let (_off, end) = validate_vfs_write_range(offset, len_usize)?;
+
+        if let Some(detached) = self.detached_nodes.get_mut(&ino) {
+            let attr = detached.attr(ino);
+            match attr.kind {
+                VfsNodeKind::Directory => {
+                    return Err(VfsError::IsDirectory(format!("inode {ino}")));
+                }
+                VfsNodeKind::Symlink => {
+                    return Err(VfsError::InvalidArgument(format!(
+                        "cannot fallocate symlink inode {ino}"
+                    )));
+                }
+                VfsNodeKind::RegularFile => {}
+            }
+            if (mode & FALLOC_FL_KEEP_SIZE) == 0 && length > 0 && detached.bytes.len() < end {
+                detached.bytes.resize(end, 0);
+            }
+            return Ok(());
+        }
+
+        let path = self.resolve_live_path(ino)?;
+        let attr = self.getattr_path(repo, &path)?;
+        match attr.kind {
+            VfsNodeKind::Directory => return Err(VfsError::IsDirectory(path)),
+            VfsNodeKind::Symlink => {
+                return Err(VfsError::InvalidArgument(format!(
+                    "cannot fallocate symlink `{path}`"
+                )));
+            }
+            VfsNodeKind::RegularFile => {}
+        }
+
+        if (mode & FALLOC_FL_KEEP_SIZE) != 0 {
+            return Ok(());
+        }
+
+        if length > 0 {
+            let current_len = usize::try_from(attr.size).unwrap_or(MAX_VFS_FILE_BYTES);
+            if current_len < end {
+                let mut buf = self.read_full_path(repo, &path)?;
+                if buf.len() < end {
+                    buf.resize(end, 0);
+                }
+                let tree_mode = tree_mode_from_attr(&attr);
+                self.ws.write_file(&path, buf, tree_mode)?;
+            }
+        }
+        self.read_cache.remove(&path);
+        Ok(())
+    }
+
+    /// Synchronize an inode's pending state (`FUSE_FSYNC`).
+    ///
+    /// Verifies that `ino` refers to a valid live or detached inode.
+    pub fn fsync(&self, repo: &Repository, ino: u64, _datasync: bool) -> Result<(), VfsError> {
+        let _ = self.resolve_node_kind_and_mode(repo, ino)?;
+        Ok(())
+    }
+
+    /// Read a read-only virtual extended attribute for `ino` (`FUSE_GETXATTR`).
+    ///
+    /// Exposes `user.arks.workspace`, `user.arks.kind`, and `user.arks.base_commit`.
+    /// Unknown attribute names return `Err(VfsError::NotFound("xattr:..."))` (mapped to
+    /// `FUSE_ENODATA` on the FUSE wire).
+    pub fn getxattr(&self, repo: &Repository, ino: u64, name: &str) -> Result<Vec<u8>, VfsError> {
+        let (kind, _) = self.resolve_node_kind_and_mode(repo, ino)?;
+        match name {
+            "user.arks.workspace" => Ok(self.ws.workspace_id.as_bytes().to_vec()),
+            "user.arks.kind" => Ok(match kind {
+                VfsNodeKind::RegularFile => b"file".to_vec(),
+                VfsNodeKind::Directory => b"dir".to_vec(),
+                VfsNodeKind::Symlink => b"symlink".to_vec(),
+            }),
+            "user.arks.base_commit" => Ok(self.ws.base_commit_oid.as_bytes().to_vec()),
+            _ => Err(VfsError::NotFound(format!("xattr:{name}"))),
+        }
+    }
+
+    /// List read-only virtual extended attribute names for `ino` (`FUSE_LISTXATTR`).
+    pub fn listxattr(&self, repo: &Repository, ino: u64) -> Result<Vec<String>, VfsError> {
+        let _ = self.resolve_node_kind_and_mode(repo, ino)?;
+        Ok(vec![
+            "user.arks.workspace".to_string(),
+            "user.arks.kind".to_string(),
+            "user.arks.base_commit".to_string(),
+        ])
+    }
+
+    /// Validate POSIX access permissions (`F_OK=0, X_OK=1, W_OK=2, R_OK=4`) for `ino` (`FUSE_ACCESS`).
+    pub fn access(&self, repo: &Repository, ino: u64, mask: u32) -> Result<(), VfsError> {
+        if mask > 7 {
+            return Err(VfsError::InvalidArgument(format!(
+                "invalid access mask {mask:#x}"
+            )));
+        }
+        let (kind, mode) = self.resolve_node_kind_and_mode(repo, ino)?;
+        if (mask & 1) != 0 && kind != VfsNodeKind::Directory && (mode & 0o111) == 0 {
+            return Err(VfsError::PermissionDenied(format!(
+                "inode {ino} lacks execute permission"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Reposition data/hole offset on a regular file (`FUSE_LSEEK`, `SEEK_DATA = 3`, `SEEK_HOLE = 4`).
+    ///
+    /// Returns `Err(VfsError::NotFound("ENXIO: ..."))` when `offset >= size` (mapped to
+    /// `FUSE_ENXIO` on the FUSE wire).
+    pub fn lseek(
+        &mut self,
+        repo: &Repository,
+        ino: u64,
+        offset: u64,
+        whence: u32,
+    ) -> Result<u64, VfsError> {
+        if whence != SEEK_DATA && whence != SEEK_HOLE {
+            return Err(VfsError::InvalidArgument(format!(
+                "unsupported lseek whence {whence}"
+            )));
+        }
+        let attr = self.getattr(repo, ino)?;
+        if attr.kind == VfsNodeKind::Directory {
+            return Err(VfsError::IsDirectory(format!("inode {ino}")));
+        }
+        if offset >= attr.size {
+            return Err(VfsError::NotFound(format!(
+                "ENXIO: offset {offset} past EOF {}",
+                attr.size
+            )));
+        }
+        match whence {
+            SEEK_DATA => Ok(offset),
+            SEEK_HOLE => Ok(attr.size),
+            _ => Err(VfsError::InvalidArgument(format!(
+                "unsupported lseek whence {whence}"
+            ))),
+        }
+    }
+
     /// Create or overwrite a file by repository-relative path.
     pub fn write_path(
         &mut self,
@@ -1081,12 +1454,12 @@ impl VirtualTreeFs {
                         bytes: bytes.clone(),
                     },
                 );
-            } else if let Some(cached) = self.read_cache.get(&norm) {
+            } else if let Some(cached) = self.read_cache.peek(&norm) {
                 self.detached_nodes.insert(
                     ino,
                     DetachedNode {
                         mode: TreeMode::File,
-                        bytes: cached.clone(),
+                        bytes: cached.to_vec(),
                     },
                 );
             }
@@ -1127,6 +1500,54 @@ impl VirtualTreeFs {
             }
         }
         Ok(res)
+    }
+
+    fn resolve_node_kind_and_mode(
+        &self,
+        repo: &Repository,
+        ino: u64,
+    ) -> Result<(VfsNodeKind, u32), VfsError> {
+        if let Some(detached) = self.detached_nodes.get(&ino) {
+            let attr = detached.attr(ino);
+            return Ok((attr.kind, attr.mode));
+        }
+        let path = self.resolve_live_path(ino)?;
+        if path.is_empty() {
+            return Ok((VfsNodeKind::Directory, 0o040_755));
+        }
+        if let Some(OverlayEdit::Put { mode, .. }) = self.ws.overlay.get(&path) {
+            let (kind, posix_mode) = if mode == "100755" {
+                (VfsNodeKind::RegularFile, 0o100_755)
+            } else if mode == "120000" {
+                (VfsNodeKind::Symlink, 0o120_777)
+            } else {
+                (VfsNodeKind::RegularFile, 0o100_644)
+            };
+            return Ok((kind, posix_mode));
+        }
+        if self.is_virtual_dir_path(&path) {
+            return Ok((VfsNodeKind::Directory, 0o040_755));
+        }
+        if matches!(self.ws.overlay.get(&path), Some(OverlayEdit::Delete))
+            || self.is_shadowed_by_deleted_or_file_ancestor(&path)
+        {
+            return Err(VfsError::NotFound(path));
+        }
+        let oid_kind = oid_kind_of(repo);
+        let root_tree = Oid::from_hex(&self.ws.base_tree_oid)?;
+        let Some((mode, _oid)) = lookup_tree_path(repo, oid_kind, root_tree, &path)? else {
+            return Err(VfsError::NotFound(path));
+        };
+        if mode.is_tree() || mode == TreeMode::Gitlink {
+            Ok((VfsNodeKind::Directory, 0o040_755))
+        } else {
+            let (kind, posix_mode) = match mode {
+                TreeMode::Executable => (VfsNodeKind::RegularFile, 0o100_755),
+                TreeMode::Symlink => (VfsNodeKind::Symlink, 0o120_777),
+                _ => (VfsNodeKind::RegularFile, 0o100_644),
+            };
+            Ok((kind, posix_mode))
+        }
     }
 
     fn collect_live_subtree(
@@ -1173,8 +1594,8 @@ impl VirtualTreeFs {
         {
             return Err(VfsError::NotFound(norm.to_string()));
         }
-        if let Some(cached) = self.read_cache.get(norm) {
-            return Ok(cached.clone());
+        if let Some(cached) = self.read_cache.get_and_touch(norm) {
+            return Ok(cached.to_vec());
         }
         let oid_kind = oid_kind_of(repo);
         let root_tree = Oid::from_hex(&self.ws.base_tree_oid)?;
@@ -1184,7 +1605,7 @@ impl VirtualTreeFs {
         if mode.is_tree() || mode == TreeMode::Gitlink {
             return Err(VfsError::IsDirectory(norm.to_string()));
         }
-        self.load_blob_cached(repo, norm, &oid)
+        self.fetch_and_cache_blob(repo, norm, &oid)
     }
 
     fn load_blob_cached(
@@ -1193,15 +1614,57 @@ impl VirtualTreeFs {
         norm: &str,
         oid: &Oid,
     ) -> Result<Vec<u8>, VfsError> {
-        if let Some(cached) = self.read_cache.get(norm) {
-            return Ok(cached.clone());
+        if let Some(cached) = self.read_cache.get_and_touch(norm) {
+            return Ok(cached.to_vec());
         }
-        let bytes = repo.get_object(oid)?.payload;
-        self.lazy_fetches += 1;
-        if self.read_cache.len() < 4096 {
-            self.read_cache.insert(norm.to_string(), bytes.clone());
+        self.fetch_and_cache_blob(repo, norm, oid)
+    }
+
+    fn fetch_and_cache_blob(
+        &mut self,
+        repo: &Repository,
+        norm: &str,
+        oid: &Oid,
+    ) -> Result<Vec<u8>, VfsError> {
+        self.read_cache.record_miss();
+        match repo.get_object(oid) {
+            Ok(raw) => {
+                let bytes = raw.payload;
+                self.lazy_fetches += 1;
+                self.read_cache.insert(norm.to_string(), bytes.clone());
+                Ok(bytes)
+            }
+            Err(RepoError::Store(StoreError::NotFound(_))) if self.blob_hydrator.is_some() => {
+                let Some(hydrator) = self.blob_hydrator.as_ref() else {
+                    return Err(VfsError::NotFound(norm.to_string()));
+                };
+                let bytes = hydrator.hydrate_blob(oid, norm)?;
+                if bytes.len() > MAX_VFS_FILE_BYTES {
+                    return Err(VfsError::InvalidArgument(format!(
+                        "hydrated blob `{norm}` size {} exceeds VFS limit {MAX_VFS_FILE_BYTES}",
+                        bytes.len()
+                    )));
+                }
+                let digest =
+                    arks_hash::hash_object(repo.object_format(), "blob", &bytes).map_err(|e| {
+                        VfsError::Protocol(format!(
+                            "hydrated blob hash verification failed for `{norm}`: {e}"
+                        ))
+                    })?;
+                let computed_oid = Oid::from_bytes(oid_kind_of(repo), digest.as_bytes())?;
+                if computed_oid != *oid {
+                    return Err(VfsError::Protocol(format!(
+                        "hydrated blob OID mismatch for `{norm}`: expected {}, got {}",
+                        oid.to_hex(),
+                        computed_oid.to_hex()
+                    )));
+                }
+                self.lazy_hydrations += 1;
+                self.read_cache.insert(norm.to_string(), bytes.clone());
+                Ok(bytes)
+            }
+            Err(err) => Err(VfsError::Repo(err)),
         }
-        Ok(bytes)
     }
 }
 
@@ -1283,5 +1746,381 @@ fn oid_kind_of(repo: &Repository) -> OidKind {
     match repo.object_format() {
         ObjectFormat::Sha1 => OidKind::Sha1,
         ObjectFormat::Sha256 => OidKind::Sha256,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arks_kinetic::{ChangeUid, KineticCommitSpec, Visibility};
+    use arks_object::{RawObject, TreeEntry};
+    use arks_store::ObjectStore;
+    use std::fs;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+
+    fn test_sig() -> Signature {
+        Signature {
+            name: "Projection Tester".into(),
+            email: "proj@example.invalid".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        }
+    }
+
+    fn init_repo_with_blobs(blobs: &[(&str, TreeMode, &[u8])]) -> (TempDir, Repository, Oid) {
+        let dir = TempDir::new().unwrap();
+        let git_dir = dir.path().join(".git");
+        fs::create_dir_all(git_dir.join("objects")).unwrap();
+        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        let mut repo = Repository::open(&git_dir).unwrap();
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+        let mut entries = Vec::new();
+        for &(name, mode, payload) in blobs {
+            let oid = repo
+                .store_mut()
+                .put(
+                    ObjectFormat::Sha1,
+                    &RawObject::new(ObjectKind::Blob, payload),
+                )
+                .unwrap();
+            entries.push(TreeEntry {
+                mode,
+                name: name.to_string(),
+                oid,
+            });
+        }
+        let root_tree = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(
+                    ObjectKind::Tree,
+                    Tree::new(entries).unwrap().encode().unwrap(),
+                ),
+            )
+            .unwrap();
+        let (c0, _) = kstore
+            .create_kinetic_commit(
+                &mut repo,
+                KineticCommitSpec {
+                    tree_oid: root_tree,
+                    parents: vec![],
+                    author: test_sig(),
+                    committer: test_sig(),
+                    message: "seed projection test\n".into(),
+                    change_uid: ChangeUid::generate(),
+                    predecessors: vec![],
+                    conflict_manifest: None,
+                    provenance: None,
+                    visibility: Visibility::Public,
+                    emit_change_id_trailer: true,
+                },
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &c0, None)
+            .unwrap();
+        (dir, repo, c0)
+    }
+
+    #[derive(Debug)]
+    struct MapHydrator {
+        blobs: HashMap<Oid, Vec<u8>>,
+        calls: Mutex<Vec<(Oid, String)>>,
+    }
+
+    impl BlobHydrator for MapHydrator {
+        fn hydrate_blob(&self, oid: &Oid, rel_path: &str) -> Result<Vec<u8>, VfsError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((*oid, rel_path.to_string()));
+            self.blobs
+                .get(oid)
+                .cloned()
+                .ok_or_else(|| VfsError::NotFound(format!("remote blob {}", oid.to_hex())))
+        }
+    }
+
+    #[test]
+    fn bounded_lru_evicts_least_recently_used_and_respects_cap() {
+        let (_dir, repo, c0) = init_repo_with_blobs(&[
+            ("a.bin", TreeMode::File, &[b'a'; 10]),
+            ("b.bin", TreeMode::File, &[b'b'; 10]),
+            ("c.bin", TreeMode::File, &[b'c'; 10]),
+            ("huge.bin", TreeMode::File, &[b'h'; 25]),
+        ]);
+        let mut vfs = VirtualTreeFs::open(&repo, "lru-ws", c0)
+            .unwrap()
+            .with_read_cache_max_bytes(20);
+        assert_eq!(vfs.read_cache_max_bytes(), 20);
+        assert_eq!(vfs.read_cache_bytes(), 0);
+        assert_eq!(vfs.read_cache_len(), 0);
+
+        let a = vfs.lookup(&repo, ROOT_INODE, "a.bin").unwrap();
+        let b = vfs.lookup(&repo, ROOT_INODE, "b.bin").unwrap();
+        assert_eq!(vfs.read_cache_bytes(), 20);
+        assert_eq!(vfs.read_cache_len(), 2);
+        assert_eq!(vfs.read_cache_misses(), 2);
+        assert_eq!(vfs.read_cache_evictions(), 0);
+
+        // Touch `a.bin` so `b.bin` becomes the LRU entry.
+        assert_eq!(vfs.read(&repo, a.ino, 0, 10).unwrap(), vec![b'a'; 10]);
+        assert_eq!(vfs.read_cache_hits(), 1);
+
+        // Loading `c.bin` (10B) must evict `b.bin` and keep `a.bin` + `c.bin`.
+        let c = vfs.lookup(&repo, ROOT_INODE, "c.bin").unwrap();
+        assert_eq!(vfs.read_cache_bytes(), 20);
+        assert_eq!(vfs.read_cache_len(), 2);
+        assert_eq!(vfs.read_cache_evictions(), 1);
+
+        // `a.bin` and `c.bin` hit cache; `b.bin` misses and re-evicts `a.bin`.
+        let hits_before = vfs.read_cache_hits();
+        assert_eq!(vfs.read(&repo, a.ino, 0, 10).unwrap(), vec![b'a'; 10]);
+        assert_eq!(vfs.read(&repo, c.ino, 0, 10).unwrap(), vec![b'c'; 10]);
+        assert_eq!(vfs.read_cache_hits(), hits_before + 2);
+
+        let misses_before = vfs.read_cache_misses();
+        assert_eq!(vfs.read(&repo, b.ino, 0, 10).unwrap(), vec![b'b'; 10]);
+        assert_eq!(vfs.read_cache_misses(), misses_before + 1);
+        assert!(vfs.read_cache_bytes() <= 20);
+
+        // Oversized entry (> max_bytes) is served cleanly without exceeding cap.
+        let huge = vfs.lookup(&repo, ROOT_INODE, "huge.bin").unwrap();
+        assert_eq!(vfs.read(&repo, huge.ino, 0, 25).unwrap(), vec![b'h'; 25]);
+        assert!(vfs.read_cache_bytes() <= 20);
+
+        // Dynamic shrinking evicts down to new cap (including cap == 0).
+        vfs.set_read_cache_max_bytes(10);
+        assert!(vfs.read_cache_bytes() <= 10);
+        assert_eq!(vfs.read_cache_len(), 1);
+
+        vfs.set_read_cache_max_bytes(0);
+        assert_eq!(vfs.read_cache_bytes(), 0);
+        assert_eq!(vfs.read_cache_len(), 0);
+        assert_eq!(vfs.read(&repo, a.ino, 0, 4).unwrap(), vec![b'a'; 4]);
+        assert_eq!(vfs.read_cache_bytes(), 0);
+    }
+
+    #[test]
+    fn lazy_blob_hydrator_verifies_oid_and_fails_closed_on_corruption() {
+        let dir = TempDir::new().unwrap();
+        let git_dir = dir.path().join(".git");
+        fs::create_dir_all(git_dir.join("objects")).unwrap();
+        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        let mut repo = Repository::open(&git_dir).unwrap();
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+        let good_payload = b"hydrated promisor payload\n".to_vec();
+        let good_digest =
+            arks_hash::hash_object(ObjectFormat::Sha1, "blob", &good_payload).unwrap();
+        let good_oid = Oid::from_bytes(OidKind::Sha1, good_digest.as_bytes()).unwrap();
+
+        let bad_expected_payload = b"expected original payload\n";
+        let bad_digest =
+            arks_hash::hash_object(ObjectFormat::Sha1, "blob", bad_expected_payload).unwrap();
+        let bad_oid = Oid::from_bytes(OidKind::Sha1, bad_digest.as_bytes()).unwrap();
+
+        // Store ONLY the tree and commit; omit both blobs from `.git/objects` (promisor clone).
+        let root_tree = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(
+                    ObjectKind::Tree,
+                    Tree::new(vec![
+                        TreeEntry {
+                            mode: TreeMode::File,
+                            name: "corrupt.txt".into(),
+                            oid: bad_oid,
+                        },
+                        TreeEntry {
+                            mode: TreeMode::File,
+                            name: "promisor.txt".into(),
+                            oid: good_oid,
+                        },
+                    ])
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+        let (c0, _) = kstore
+            .create_kinetic_commit(
+                &mut repo,
+                KineticCommitSpec {
+                    tree_oid: root_tree,
+                    parents: vec![],
+                    author: test_sig(),
+                    committer: test_sig(),
+                    message: "seed promisor tree\n".into(),
+                    change_uid: ChangeUid::generate(),
+                    predecessors: vec![],
+                    conflict_manifest: None,
+                    provenance: None,
+                    visibility: Visibility::Public,
+                    emit_change_id_trailer: true,
+                },
+            )
+            .unwrap();
+
+        let mut remote_map = HashMap::new();
+        remote_map.insert(good_oid, good_payload.clone());
+        remote_map.insert(bad_oid, b"tampered corrupt bytes!\n".to_vec());
+        let hydrator = Arc::new(MapHydrator {
+            blobs: remote_map,
+            calls: Mutex::new(Vec::new()),
+        });
+
+        let mut vfs = VirtualTreeFs::open(&repo, "promisor-ws", c0)
+            .unwrap()
+            .with_blob_hydrator(Arc::clone(&hydrator) as Arc<dyn BlobHydrator>);
+        assert_eq!(vfs.lazy_hydrations, 0);
+
+        // Valid promisor blob hydrates, verifies OID, caches in LRU.
+        let attr = vfs.lookup(&repo, ROOT_INODE, "promisor.txt").unwrap();
+        assert_eq!(attr.size, good_payload.len() as u64);
+        assert_eq!(vfs.lazy_hydrations, 1);
+        assert_eq!(vfs.read(&repo, attr.ino, 0, 128).unwrap(), good_payload);
+        // Second read hits LRU cache (no extra hydration).
+        assert_eq!(vfs.lazy_hydrations, 1);
+        assert_eq!(hydrator.calls.lock().unwrap().len(), 1);
+
+        // Corrupt promisor blob MUST fail closed with VfsError::Protocol!
+        let err = vfs
+            .lookup(&repo, ROOT_INODE, "corrupt.txt")
+            .expect_err("corrupt hydrated blob must fail OID check");
+        assert!(
+            matches!(err, VfsError::Protocol(_)),
+            "expected Protocol error on OID mismatch, got {err:?}"
+        );
+        assert_eq!(vfs.lazy_hydrations, 1);
+    }
+
+    #[test]
+    fn extended_posix_ops_fallocate_fsync_xattr_access_lseek() {
+        let (_dir, repo, c0) = init_repo_with_blobs(&[
+            ("data.txt", TreeMode::File, b"hello"),
+            ("run.sh", TreeMode::Executable, b"#!/bin/sh\n"),
+            ("link", TreeMode::Symlink, b"data.txt"),
+        ]);
+        let mut vfs = VirtualTreeFs::open(&repo, "ops-ws", c0).unwrap();
+        assert_eq!(vfs.read_cache_max_bytes(), DEFAULT_READ_CACHE_MAX_BYTES);
+
+        let data = vfs.lookup(&repo, ROOT_INODE, "data.txt").unwrap();
+        let exec = vfs.lookup(&repo, ROOT_INODE, "run.sh").unwrap();
+        let sym = vfs.lookup(&repo, ROOT_INODE, "link").unwrap();
+
+        // fsync succeeds on live nodes and fails on unknown inode.
+        vfs.fsync(&repo, ROOT_INODE, false).unwrap();
+        vfs.fsync(&repo, data.ino, true).unwrap();
+        assert!(matches!(
+            vfs.fsync(&repo, 99_999, false),
+            Err(VfsError::NotFound(_))
+        ));
+
+        // listxattr + getxattr expose virtual workspace metadata.
+        let xnames = vfs.listxattr(&repo, data.ino).unwrap();
+        assert_eq!(
+            xnames,
+            vec![
+                "user.arks.workspace",
+                "user.arks.kind",
+                "user.arks.base_commit"
+            ]
+        );
+        assert_eq!(
+            vfs.getxattr(&repo, data.ino, "user.arks.workspace")
+                .unwrap(),
+            b"ops-ws"
+        );
+        assert_eq!(
+            vfs.getxattr(&repo, data.ino, "user.arks.kind").unwrap(),
+            b"file"
+        );
+        assert_eq!(
+            vfs.getxattr(&repo, ROOT_INODE, "user.arks.kind").unwrap(),
+            b"dir"
+        );
+        assert_eq!(
+            vfs.getxattr(&repo, sym.ino, "user.arks.kind").unwrap(),
+            b"symlink"
+        );
+        assert_eq!(
+            vfs.getxattr(&repo, data.ino, "user.arks.base_commit")
+                .unwrap(),
+            c0.to_hex().as_bytes()
+        );
+        assert!(matches!(
+            vfs.getxattr(&repo, data.ino, "user.unknown"),
+            Err(VfsError::NotFound(_))
+        ));
+
+        // access checks F_OK/R_OK/W_OK/X_OK and rejects invalid mask > 7.
+        vfs.access(&repo, ROOT_INODE, 5).unwrap(); // R_OK | X_OK on dir
+        vfs.access(&repo, exec.ino, 1).unwrap(); // X_OK on 0o755
+        vfs.access(&repo, data.ino, 6).unwrap(); // R_OK | W_OK on 0o644
+        assert!(matches!(
+            vfs.access(&repo, data.ino, 1),
+            Err(VfsError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            vfs.access(&repo, data.ino, 8),
+            Err(VfsError::InvalidArgument(_))
+        ));
+
+        // lseek SEEK_DATA / SEEK_HOLE + ENXIO at/past EOF.
+        assert_eq!(vfs.lseek(&repo, data.ino, 2, SEEK_DATA).unwrap(), 2);
+        assert_eq!(vfs.lseek(&repo, data.ino, 2, SEEK_HOLE).unwrap(), 5);
+        assert!(matches!(
+            vfs.lseek(&repo, data.ino, 5, SEEK_DATA),
+            Err(VfsError::NotFound(_))
+        ));
+        assert!(matches!(
+            vfs.lseek(&repo, data.ino, 0, 99),
+            Err(VfsError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            vfs.lseek(&repo, ROOT_INODE, 0, SEEK_DATA),
+            Err(VfsError::IsDirectory(_))
+        ));
+
+        // fallocate: KEEP_SIZE preserves size, mode=0 zero-extends & invalidates cache.
+        vfs.fallocate(&repo, data.ino, FALLOC_FL_KEEP_SIZE, 0, 32)
+            .unwrap();
+        assert_eq!(vfs.getattr(&repo, data.ino).unwrap().size, 5);
+
+        vfs.fallocate(&repo, data.ino, 0, 4, 6).unwrap();
+        assert_eq!(vfs.getattr(&repo, data.ino).unwrap().size, 10);
+        assert_eq!(
+            vfs.read(&repo, data.ino, 0, 16).unwrap(),
+            b"hello\0\0\0\0\0"
+        );
+        assert!(matches!(
+            vfs.fallocate(&repo, data.ino, 0x02, 0, 4),
+            Err(VfsError::Unsupported(_))
+        ));
+        assert!(matches!(
+            vfs.fallocate(&repo, ROOT_INODE, 0, 0, 4),
+            Err(VfsError::IsDirectory(_))
+        ));
+        assert!(matches!(
+            vfs.fallocate(&repo, data.ino, 0, MAX_VFS_FILE_BYTES as u64, 1),
+            Err(VfsError::InvalidArgument(_))
+        ));
+
+        // Detached open inode supports fallocate + fsync + lseek after unlink.
+        let fh = vfs.open_file(&repo, data.ino).unwrap();
+        vfs.unlink(&repo, ROOT_INODE, "data.txt").unwrap();
+        vfs.fallocate(&repo, data.ino, 0, 10, 4).unwrap();
+        assert_eq!(vfs.getattr(&repo, data.ino).unwrap().size, 14);
+        vfs.fsync(&repo, data.ino, false).unwrap();
+        assert_eq!(vfs.lseek(&repo, data.ino, 10, SEEK_HOLE).unwrap(), 14);
+        vfs.release_file(data.ino, fh).unwrap();
     }
 }

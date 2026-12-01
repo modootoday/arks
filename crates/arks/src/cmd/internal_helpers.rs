@@ -15,8 +15,9 @@
 //!   (<https://git-scm.com/docs/git-sh-i18n--envsubst>).
 //! - `checkout--worker [--prefix <string>]`: the parallel-checkout worker;
 //!   arks checks out in-process, so the worker serves an empty request stream.
-//! - `fsmonitor--daemon`: stock git's Linux builds have no file-system
-//!   monitor daemon and say so; arks says the same on every platform.
+//! - `fsmonitor--daemon`: native cross-OS file-system monitor daemon backed by
+//!   `arks_vfs::fsmonitor` (preserves stock Linux Git's unsupported diagnostic
+//!   under `git` personality on Linux when `core.fsmonitor` is not `true`).
 //! - `update`: not a git command in any release; arks prints stock git's
 //!   unknown-command message and suggestion.
 
@@ -148,11 +149,415 @@ pub fn cmd_submodule_helper(args: &[String]) -> CliResult<()> {
     crate::cmd::cmd_submodule(args)
 }
 
-/// `arks fsmonitor--daemon (start|run|stop|status) [<options>]`.
-pub fn cmd_fsmonitor_daemon(_args: &[String]) -> CliResult<()> {
+const FSMONITOR_USAGE: &str = "\
+usage: arks fsmonitor--daemon start [<options>]
+   or: arks fsmonitor--daemon run [<options>]
+   or: arks fsmonitor--daemon stop
+   or: arks fsmonitor--daemon status [--json]
+   or: arks fsmonitor--daemon query [<token>] [--json]
+
+    --detach              detach daemon process from terminal
+    --ipc-threads <n>     number of IPC worker threads
+    --json                emit machine-readable JSON (arks personality)
+";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FsMonitorAction {
+    Help,
+    Start,
+    Run,
+    Stop,
+    Status,
+    Query { token: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedFsMonitorArgs {
+    action: FsMonitorAction,
+    json: bool,
+    detach: bool,
+    ipc_threads: Option<usize>,
+}
+
+fn current_cli_personality() -> crate::factory::Personality {
+    let argv0 = std::env::args().next();
+    crate::factory::personality::resolve_personality(argv0.as_deref())
+        .unwrap_or(crate::factory::Personality::Arks)
+}
+
+#[cfg(target_os = "linux")]
+fn repo_core_fsmonitor_enabled_true() -> bool {
+    let Ok(repo) = crate::util::open_repo() else {
+        return false;
+    };
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    cfg.get("core.fsmonitor")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+}
+
+fn parse_positive_ipc_threads(raw: &str) -> CliResult<usize> {
+    let n = raw.parse::<usize>().map_err(|_| {
+        CliError::Exit(
+            129,
+            format!(
+                "error: option `ipc-threads' expects a positive integer, got `{raw}'\n{FSMONITOR_USAGE}"
+            ),
+        )
+    })?;
+    if n == 0 {
+        return Err(CliError::Exit(
+            129,
+            format!("error: option `ipc-threads' must be >= 1\n{FSMONITOR_USAGE}"),
+        ));
+    }
+    Ok(n)
+}
+
+fn parse_fsmonitor_args(
+    args: &[String],
+    personality: crate::factory::Personality,
+) -> CliResult<ParsedFsMonitorArgs> {
+    let mut subcmd: Option<String> = None;
+    let mut rest: Vec<String> = Vec::new();
+    let mut json = false;
+    let mut detach = false;
+    let mut ipc_threads: Option<usize> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-h" | "--help" => {
+                return Ok(ParsedFsMonitorArgs {
+                    action: FsMonitorAction::Help,
+                    json,
+                    detach,
+                    ipc_threads,
+                });
+            }
+            "--json" => {
+                if personality != crate::factory::Personality::Arks {
+                    return Err(CliError::Exit(
+                        129,
+                        format!("error: unknown option `json'\n{FSMONITOR_USAGE}"),
+                    ));
+                }
+                json = true;
+            }
+            "--detach" => detach = true,
+            "--no-detach" => detach = false,
+            "--ipc-threads" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err(CliError::Exit(
+                        129,
+                        format!("error: option `ipc-threads' requires a value\n{FSMONITOR_USAGE}"),
+                    ));
+                };
+                ipc_threads = Some(parse_positive_ipc_threads(val)?);
+            }
+            _ if a.starts_with("--ipc-threads=") => {
+                let val = &a["--ipc-threads=".len()..];
+                ipc_threads = Some(parse_positive_ipc_threads(val)?);
+            }
+            "--" => {
+                rest.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            _ if a.starts_with('-') => {
+                return Err(CliError::Exit(
+                    129,
+                    format!("error: unknown option `{a}'\n{FSMONITOR_USAGE}"),
+                ));
+            }
+            _ => {
+                if subcmd.is_none() {
+                    subcmd = Some(a.to_string());
+                } else {
+                    rest.push(a.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let Some(verb) = subcmd else {
+        return Err(CliError::Exit(
+            129,
+            format!("error: need a subcommand\n{FSMONITOR_USAGE}"),
+        ));
+    };
+
+    let action = match verb.as_str() {
+        "start" => {
+            if !rest.is_empty() {
+                return Err(CliError::Exit(
+                    129,
+                    format!(
+                        "error: unexpected argument `{}`\n{FSMONITOR_USAGE}",
+                        rest[0]
+                    ),
+                ));
+            }
+            FsMonitorAction::Start
+        }
+        "run" => {
+            if !rest.is_empty() {
+                return Err(CliError::Exit(
+                    129,
+                    format!(
+                        "error: unexpected argument `{}`\n{FSMONITOR_USAGE}",
+                        rest[0]
+                    ),
+                ));
+            }
+            FsMonitorAction::Run
+        }
+        "stop" => {
+            if !rest.is_empty() {
+                return Err(CliError::Exit(
+                    129,
+                    format!(
+                        "error: unexpected argument `{}`\n{FSMONITOR_USAGE}",
+                        rest[0]
+                    ),
+                ));
+            }
+            FsMonitorAction::Stop
+        }
+        "status" => {
+            if !rest.is_empty() {
+                return Err(CliError::Exit(
+                    129,
+                    format!(
+                        "error: unexpected argument `{}`\n{FSMONITOR_USAGE}",
+                        rest[0]
+                    ),
+                ));
+            }
+            FsMonitorAction::Status
+        }
+        "query" => {
+            if rest.len() > 1 {
+                return Err(CliError::Exit(
+                    129,
+                    format!(
+                        "error: unexpected argument `{}`\n{FSMONITOR_USAGE}",
+                        rest[1]
+                    ),
+                ));
+            }
+            let token = rest.into_iter().next().unwrap_or_default();
+            FsMonitorAction::Query { token }
+        }
+        other => {
+            return Err(CliError::Exit(
+                129,
+                format!("error: unknown subcommand: `{other}'\n{FSMONITOR_USAGE}"),
+            ));
+        }
+    };
+
+    Ok(ParsedFsMonitorArgs {
+        action,
+        json,
+        detach,
+        ipc_threads,
+    })
+}
+
+fn open_fsmonitor_repo_paths() -> CliResult<(std::path::PathBuf, std::path::PathBuf)> {
+    let repo = crate::util::open_repo().map_err(|_| {
+        CliError::fatal("not a git repository (or any of the parent directories): .git")
+    })?;
+    let work_tree = crate::util::work_tree(&repo).map_err(|e| CliError::fatal(e.to_string()))?;
+    let git_dir = repo.git_dir().to_path_buf();
+    Ok((git_dir, work_tree))
+}
+
+fn start_fsmonitor_daemon_detached(
+    git_dir: &std::path::Path,
+    work_tree: &std::path::Path,
+) -> CliResult<(arks_vfs::fsmonitor::FsMonitorEndpoint, String, bool)> {
+    use arks_vfs::fsmonitor::{
+        FsMonitorStatus, probe_fsmonitor_status, spawn_detached_fsmonitor_daemon,
+    };
+    use std::time::{Duration, Instant};
+
+    if let FsMonitorStatus::Running { endpoint, token } = probe_fsmonitor_status(git_dir) {
+        return Ok((endpoint, token, false));
+    }
+
+    let exe = std::env::current_exe()
+        .map_err(|e| CliError::fatal(format!("unable to locate arks executable: {e}")))?;
+
+    let mut child = spawn_detached_fsmonitor_daemon(&exe, git_dir, work_tree)
+        .map_err(|e| CliError::fatal(format!("unable to start fsmonitor--daemon: {e}")))?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let FsMonitorStatus::Running { endpoint, token } = probe_fsmonitor_status(git_dir) {
+            return Ok((endpoint, token, true));
+        }
+        if let Ok(Some(exit_code)) = child.try_exit_code() {
+            if let FsMonitorStatus::Running { endpoint, token } = probe_fsmonitor_status(git_dir) {
+                return Ok((endpoint, token, false));
+            }
+            return Err(CliError::fatal(format!(
+                "fsmonitor--daemon exited prematurely (exit code {exit_code})"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
     Err(CliError::fatal(
-        "fsmonitor--daemon not supported on this platform",
+        "fsmonitor--daemon failed to start within 3s",
     ))
+}
+
+/// `arks fsmonitor--daemon (start|run|stop|status|query) [<options>]`.
+pub fn cmd_fsmonitor_daemon(args: &[String]) -> CliResult<()> {
+    let personality = current_cli_personality();
+
+    // Preserve exact stock Linux Git behavior under `git` personality unless
+    // `core.fsmonitor=true` is explicitly enabled (keeps `family-a3-helpers.txt` 100% SAME).
+    #[cfg(target_os = "linux")]
+    if personality == crate::factory::Personality::Git && !repo_core_fsmonitor_enabled_true() {
+        return Err(CliError::fatal(
+            "fsmonitor--daemon not supported on this platform",
+        ));
+    }
+
+    let parsed = parse_fsmonitor_args(args, personality)?;
+    let _ = (parsed.detach, parsed.ipc_threads);
+
+    match parsed.action {
+        FsMonitorAction::Help => {
+            print!("{FSMONITOR_USAGE}");
+            let _ = std::io::stdout().flush();
+            if personality == crate::factory::Personality::Arks {
+                Ok(())
+            } else {
+                Err(CliError::silent(129))
+            }
+        }
+        FsMonitorAction::Run => {
+            let (git_dir, work_tree) = open_fsmonitor_repo_paths()?;
+            let cfg = arks_vfs::fsmonitor::FsMonitorDaemonConfig {
+                git_dir,
+                work_tree,
+                poll_interval_ms: arks_vfs::fsmonitor::DEFAULT_POLL_INTERVAL_MS,
+            };
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            arks_vfs::fsmonitor::run_fsmonitor_daemon(cfg, stop, None)
+                .map_err(|e| CliError::fatal(e.to_string()))
+        }
+        FsMonitorAction::Start => {
+            let (git_dir, work_tree) = open_fsmonitor_repo_paths()?;
+            let (endpoint, token, started) = start_fsmonitor_daemon_detached(&git_dir, &work_tree)?;
+            if parsed.json {
+                let body = serde_json::json!({
+                    "running": true,
+                    "started": started,
+                    "work_tree": work_tree.display().to_string(),
+                    "endpoint": endpoint.to_string(),
+                    "token": token,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&body)
+                        .map_err(|e| CliError::fatal(e.to_string()))?
+                );
+            }
+            Ok(())
+        }
+        FsMonitorAction::Stop => {
+            let (git_dir, work_tree) = open_fsmonitor_repo_paths()?;
+            let stopped = arks_vfs::fsmonitor::stop_fsmonitor_daemon(&git_dir)
+                .map_err(|e| CliError::fatal(e.to_string()))?;
+            if parsed.json {
+                let body = serde_json::json!({
+                    "stopped": stopped,
+                    "work_tree": work_tree.display().to_string(),
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&body)
+                        .map_err(|e| CliError::fatal(e.to_string()))?
+                );
+            }
+            Ok(())
+        }
+        FsMonitorAction::Status => {
+            let (git_dir, work_tree) = open_fsmonitor_repo_paths()?;
+            match arks_vfs::fsmonitor::probe_fsmonitor_status(&git_dir) {
+                arks_vfs::fsmonitor::FsMonitorStatus::Running { endpoint, token } => {
+                    if parsed.json {
+                        let body = serde_json::json!({
+                            "running": true,
+                            "work_tree": work_tree.display().to_string(),
+                            "endpoint": endpoint.to_string(),
+                            "token": token,
+                        });
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&body)
+                                .map_err(|e| CliError::fatal(e.to_string()))?
+                        );
+                    } else {
+                        println!("fsmonitor-daemon is watching '{}'", work_tree.display());
+                    }
+                    Ok(())
+                }
+                arks_vfs::fsmonitor::FsMonitorStatus::NotRunning { endpoint } => {
+                    if parsed.json {
+                        let body = serde_json::json!({
+                            "running": false,
+                            "work_tree": work_tree.display().to_string(),
+                            "endpoint": endpoint.to_string(),
+                        });
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&body)
+                                .map_err(|e| CliError::fatal(e.to_string()))?
+                        );
+                    } else {
+                        println!("fsmonitor-daemon is not watching '{}'", work_tree.display());
+                    }
+                    Err(CliError::silent(1))
+                }
+            }
+        }
+        FsMonitorAction::Query { token } => {
+            let (git_dir, work_tree) = open_fsmonitor_repo_paths()?;
+            let resp = match arks_vfs::fsmonitor::query_fsmonitor_daemon(&git_dir, &token) {
+                Ok(r) => r,
+                Err(_) => {
+                    let _ = start_fsmonitor_daemon_detached(&git_dir, &work_tree)?;
+                    arks_vfs::fsmonitor::query_fsmonitor_daemon(&git_dir, &token)
+                        .map_err(|e| CliError::fatal(e.to_string()))?
+                }
+            };
+            if parsed.json {
+                let body = serde_json::json!({
+                    "token": resp.token,
+                    "dirty_paths": resp.dirty_paths,
+                    "trivial_full_rescan": resp.trivial_full_rescan,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&body)
+                        .map_err(|e| CliError::fatal(e.to_string()))?
+                );
+            } else {
+                let raw = arks_vfs::fsmonitor::encode_response_payload(&resp);
+                let mut out = std::io::stdout().lock();
+                out.write_all(&raw)?;
+                out.flush()?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// `arks env--helper --type=[bool|ulong] [--default=<value>] [--exit-code] <env-var>`.
@@ -466,5 +871,62 @@ mod tests {
         assert_eq!(EnvType::Bool.parse("maybe"), None);
         assert_eq!(EnvType::Ulong.parse("2k"), Some(2048));
         assert_eq!(EnvType::Ulong.parse("-1"), None);
+    }
+
+    #[test]
+    fn fsmonitor_args_parse_subcommands_and_personality_flags() {
+        use crate::factory::Personality;
+
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        let p = parse_fsmonitor_args(
+            &to_vec(&["start", "--detach", "--ipc-threads=4", "--json"]),
+            Personality::Arks,
+        )
+        .unwrap();
+        assert_eq!(p.action, FsMonitorAction::Start);
+        assert!(p.detach);
+        assert!(p.json);
+        assert_eq!(p.ipc_threads, Some(4));
+
+        let q = parse_fsmonitor_args(
+            &to_vec(&["query", "builtin:12:3", "--ipc-threads", "2"]),
+            Personality::Git,
+        )
+        .unwrap();
+        assert_eq!(
+            q.action,
+            FsMonitorAction::Query {
+                token: "builtin:12:3".into(),
+            }
+        );
+        assert_eq!(q.ipc_threads, Some(2));
+
+        let q_empty = parse_fsmonitor_args(&to_vec(&["query"]), Personality::Arks).unwrap();
+        assert_eq!(
+            q_empty.action,
+            FsMonitorAction::Query {
+                token: String::new(),
+            }
+        );
+
+        let help = parse_fsmonitor_args(&to_vec(&["--help"]), Personality::Arks).unwrap();
+        assert_eq!(help.action, FsMonitorAction::Help);
+
+        // `--json` must be rejected under `git` personality with exit 129.
+        let err_json =
+            parse_fsmonitor_args(&to_vec(&["status", "--json"]), Personality::Git).unwrap_err();
+        assert!(matches!(err_json, CliError::Exit(129, _)));
+
+        // Missing or unknown subcommands and `--ipc-threads=0` must exit 129.
+        for bad in [
+            to_vec(&[]),
+            to_vec(&["bogus"]),
+            to_vec(&["start", "--ipc-threads=0"]),
+            to_vec(&["status", "extra"]),
+        ] {
+            let err = parse_fsmonitor_args(&bad, Personality::Arks).unwrap_err();
+            assert!(matches!(err, CliError::Exit(129, _)));
+        }
     }
 }

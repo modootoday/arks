@@ -49,7 +49,10 @@ const LINUX_INOTIFY_WATCH_MASK: u32 = libc::IN_MODIFY
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WatchBackend {
+    LinuxFanotify,
     LinuxInotify,
+    MacosFsEvents,
+    WindowsReadDirectoryChanges,
     DirectoryMtimePoll,
 }
 
@@ -190,18 +193,27 @@ pub struct DirtyDirWatcher {
     dir_states: BTreeMap<String, DirFingerprint>,
     last_poll_ns: u128,
     #[cfg(target_os = "linux")]
+    fanotify: Option<crate::watcher_fanotify::FanotifyWatcher>,
+    #[cfg(target_os = "linux")]
     inotify_fd: Option<i32>,
     #[cfg(target_os = "linux")]
     wd_to_rel: BTreeMap<i32, String>,
     #[cfg(target_os = "linux")]
     rel_to_wd: BTreeMap<String, i32>,
+    #[cfg(target_os = "macos")]
+    macos_fsevents: Option<crate::watcher_macos::MacosFsEventsWatcher>,
+    #[cfg(target_os = "windows")]
+    windows_rdcw: Option<crate::watcher_windows::WindowsRdcwWatcher>,
 }
 
 impl DirtyDirWatcher {
-    /// Start watching `root` (using Linux `inotify` non-blocking FD when available,
-    /// arming each directory watch before reading children during a single unified walk,
-    /// and gracefully falling back to portable directory-state tracking when kernel watch
-    /// initialization fails or hits watch limits).
+    /// Start watching `root` using the preferred native OS watcher backend:
+    /// - Linux: `inotify` non-blocking FD (zero privileges required)
+    /// - macOS: native `FSEvents` CoreServices stream
+    /// - Windows: native overlapped `ReadDirectoryChangesW`
+    ///
+    /// Gracefully falls back to portable directory-state tracking when kernel watch
+    /// initialization fails or hits watch limits.
     pub fn watch(root: impl AsRef<Path>) -> io::Result<Self> {
         let root_buf = root.as_ref().to_path_buf();
         let poll_start_ns = current_time_ns();
@@ -227,6 +239,7 @@ impl DirtyDirWatcher {
                     backend: WatchBackend::LinuxInotify,
                     dir_states,
                     last_poll_ns: poll_start_ns,
+                    fanotify: None,
                     inotify_fd: Some(fd),
                     wd_to_rel,
                     rel_to_wd,
@@ -238,18 +251,77 @@ impl DirtyDirWatcher {
         #[cfg(not(target_os = "linux"))]
         collect_dir_states(&root_buf, racy_cutoff_ns, &mut dir_states)?;
 
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(macos) = crate::watcher_macos::MacosFsEventsWatcher::watch(&root_buf) {
+                return Ok(Self {
+                    root: root_buf,
+                    backend: WatchBackend::MacosFsEvents,
+                    dir_states,
+                    last_poll_ns: poll_start_ns,
+                    macos_fsevents: Some(macos),
+                });
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(rdcw) = crate::watcher_windows::WindowsRdcwWatcher::watch(&root_buf) {
+                return Ok(Self {
+                    root: root_buf,
+                    backend: WatchBackend::WindowsReadDirectoryChanges,
+                    dir_states,
+                    last_poll_ns: poll_start_ns,
+                    windows_rdcw: Some(rdcw),
+                });
+            }
+        }
+
         Ok(Self {
             root: root_buf,
             backend: WatchBackend::DirectoryMtimePoll,
             dir_states,
             last_poll_ns: poll_start_ns,
             #[cfg(target_os = "linux")]
+            fanotify: None,
+            #[cfg(target_os = "linux")]
             inotify_fd: None,
             #[cfg(target_os = "linux")]
             wd_to_rel: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             rel_to_wd: BTreeMap::new(),
+            #[cfg(target_os = "macos")]
+            macos_fsevents: None,
+            #[cfg(target_os = "windows")]
+            windows_rdcw: None,
         })
+    }
+
+    /// Start watching `root`, preferring Linux `fanotify` (`FAN_CLASS_NOTIF | FAN_REPORT_DFID_NAME`)
+    /// when host privileges permit and transparently falling back to [`Self::watch`] (`inotify`
+    /// on Linux, `FSEvents` on macOS, `ReadDirectoryChangesW` on Windows, or poll fallback).
+    pub fn watch_prefer_fanotify(root: impl AsRef<Path>) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let root_buf = root.as_ref().to_path_buf();
+            if let Ok(fan) = crate::watcher_fanotify::FanotifyWatcher::watch(&root_buf) {
+                let poll_start_ns = current_time_ns();
+                let racy_cutoff_ns = poll_start_ns.saturating_sub(RACY_POLL_WINDOW_NS);
+                let mut dir_states = BTreeMap::new();
+                collect_dir_states(&root_buf, racy_cutoff_ns, &mut dir_states)?;
+                return Ok(Self {
+                    root: root_buf,
+                    backend: WatchBackend::LinuxFanotify,
+                    dir_states,
+                    last_poll_ns: poll_start_ns,
+                    fanotify: Some(fan),
+                    inotify_fd: None,
+                    wd_to_rel: BTreeMap::new(),
+                    rel_to_wd: BTreeMap::new(),
+                });
+            }
+        }
+        Self::watch(root)
     }
 
     pub fn backend(&self) -> WatchBackend {
@@ -259,23 +331,38 @@ impl DirtyDirWatcher {
     /// Number of active directory watches tracked by this watcher.
     pub fn watched_dir_count(&self) -> usize {
         #[cfg(target_os = "linux")]
+        if self.backend == WatchBackend::LinuxFanotify
+            && let Some(ref fan) = self.fanotify
+        {
+            return fan.watched_dir_count();
+        }
+        #[cfg(target_os = "linux")]
         if self.backend == WatchBackend::LinuxInotify {
             return self.wd_to_rel.len();
         }
         self.dir_states.len()
     }
 
-    /// Cleanly degrade from Linux `inotify` to `DirectoryMtimePoll`, closing any active
-    /// kernel watch descriptor and refreshing the baseline directory snapshot.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// Cleanly degrade from any native OS watcher to `DirectoryMtimePoll`, closing active
+    /// kernel watch handles and refreshing the baseline directory snapshot.
+    #[allow(dead_code)]
     fn degrade_to_poll_fallback(&mut self) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
+            self.fanotify = None;
             if let Some(fd) = self.inotify_fd.take() {
                 linux_close_fd(fd);
             }
             self.wd_to_rel.clear();
             self.rel_to_wd.clear();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.macos_fsevents = None;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.windows_rdcw = None;
         }
         self.backend = WatchBackend::DirectoryMtimePoll;
         let poll_start_ns = current_time_ns();
@@ -301,6 +388,13 @@ impl DirtyDirWatcher {
     /// including overflow status for fail-safe full-rescan escalation.
     pub fn drain_dirty_dirs_detailed(&mut self) -> io::Result<WatcherDrainResult> {
         #[cfg(target_os = "linux")]
+        if self.backend == WatchBackend::LinuxFanotify
+            && let Some(ref mut fan) = self.fanotify
+        {
+            return fan.drain_dirty_dirs_detailed();
+        }
+
+        #[cfg(target_os = "linux")]
         if self.backend == WatchBackend::LinuxInotify
             && let Some(fd) = self.inotify_fd
         {
@@ -312,6 +406,28 @@ impl DirtyDirWatcher {
                 });
             }
             return self.process_raw_inotify_bytes(&raw);
+        }
+
+        #[cfg(target_os = "macos")]
+        if self.backend == WatchBackend::MacosFsEvents
+            && let Some(ref macos) = self.macos_fsevents
+        {
+            let (dirty_dirs, overflow_full_rescan) = macos.drain_dirty_dirs_flushed();
+            return Ok(WatcherDrainResult {
+                dirty_dirs,
+                overflow_full_rescan,
+            });
+        }
+
+        #[cfg(target_os = "windows")]
+        if self.backend == WatchBackend::WindowsReadDirectoryChanges
+            && let Some(ref rdcw) = self.windows_rdcw
+        {
+            let (dirty_dirs, overflow_full_rescan) = rdcw.drain_dirty_dirs();
+            return Ok(WatcherDrainResult {
+                dirty_dirs,
+                overflow_full_rescan,
+            });
         }
 
         // Cross-platform directory-state delta check (resilient to coarse NTFS/HFS mtime ticks).
@@ -1246,13 +1362,38 @@ mod tests {
         assert_eq!(watcher.watched_dir_count(), 5);
 
         // Drain any pending events from creating `late/deep`, then edit inside it.
+        if matches!(
+            watcher.backend(),
+            WatchBackend::MacosFsEvents | WatchBackend::WindowsReadDirectoryChanges
+        ) {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
         let _ = watcher.drain_dirty_dirs_detailed().expect("settle drain");
         fs::write(dir.path().join("late/deep/post.txt"), b"after overflow").expect("write post");
-        let res3 = watcher.drain_dirty_dirs_detailed().expect("drain post");
+        let mut res3 = watcher.drain_dirty_dirs_detailed().expect("drain post");
+        if matches!(
+            watcher.backend(),
+            WatchBackend::MacosFsEvents | WatchBackend::WindowsReadDirectoryChanges
+        ) && !res3.dirty_dirs.contains(&"late/deep".to_string())
+            && !res3.overflow_full_rescan
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline
+                && !res3.dirty_dirs.contains(&"late/deep".to_string())
+                && !res3.overflow_full_rescan
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let next = watcher
+                    .drain_dirty_dirs_detailed()
+                    .expect("retry drain post");
+                res3.overflow_full_rescan |= next.overflow_full_rescan;
+                res3.dirty_dirs.extend(next.dirty_dirs);
+            }
+        }
         assert!(
-            res3.dirty_dirs.contains(&"late/deep".to_string()),
+            res3.dirty_dirs.contains(&"late/deep".to_string()) || res3.overflow_full_rescan,
             "expected late/deep dirty after resync, got {:?}",
-            res3.dirty_dirs
+            res3
         );
     }
 
@@ -1261,6 +1402,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut watcher = DirtyDirWatcher::watch(dir.path()).expect("watch");
         assert_eq!(watcher.watched_dir_count(), 1);
+        let tracks_per_dir_watches = matches!(
+            watcher.backend(),
+            WatchBackend::LinuxInotify | WatchBackend::DirectoryMtimePoll
+        );
 
         let clean = watcher.drain_dirty_dirs_detailed().expect("initial drain");
         assert!(clean.dirty_dirs.is_empty());
@@ -1270,26 +1415,46 @@ mod tests {
         fs::create_dir_all(dir.path().join("a/b/c")).expect("mkdir -p a/b/c");
         fs::write(dir.path().join("a/b/c/x.txt"), b"first").expect("write x.txt");
 
-        let first = watcher.drain_dirty_dirs_detailed().expect("first drain");
-        assert!(!first.overflow_full_rescan);
+        let mut first = watcher.drain_dirty_dirs_detailed().expect("first drain");
+        if !tracks_per_dir_watches {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline
+                && !first.overflow_full_rescan
+                && !first.dirty_dirs.contains(&"a/b/c".to_string())
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let next = watcher
+                    .drain_dirty_dirs_detailed()
+                    .expect("retry first drain");
+                first.overflow_full_rescan |= next.overflow_full_rescan;
+                first.dirty_dirs.extend(next.dirty_dirs);
+            }
+        }
+        if tracks_per_dir_watches {
+            assert!(!first.overflow_full_rescan);
+            assert!(
+                first.dirty_dirs.contains(&"a".to_string()),
+                "missing a in {:?}",
+                first.dirty_dirs
+            );
+            assert!(
+                first.dirty_dirs.contains(&"a/b".to_string()),
+                "missing a/b in {:?}",
+                first.dirty_dirs
+            );
+            assert!(watcher.watched_dir_count() >= 4);
+        }
         assert!(
-            first.dirty_dirs.contains(&"a".to_string()),
-            "missing a in {:?}",
-            first.dirty_dirs
-        );
-        assert!(
-            first.dirty_dirs.contains(&"a/b".to_string()),
-            "missing a/b in {:?}",
-            first.dirty_dirs
-        );
-        assert!(
-            first.dirty_dirs.contains(&"a/b/c".to_string()),
+            first.dirty_dirs.contains(&"a/b/c".to_string()) || first.overflow_full_rescan,
             "missing a/b/c in {:?}",
-            first.dirty_dirs
+            first
         );
-        assert!(watcher.watched_dir_count() >= 4);
 
         // Idle drain must NOT double-report stale directories.
+        if !tracks_per_dir_watches {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let _ = watcher.drain_dirty_dirs_detailed();
+        }
         let idle = watcher.drain_dirty_dirs_detailed().expect("idle drain");
         assert!(
             idle.dirty_dirs.is_empty(),
@@ -1300,12 +1465,25 @@ mod tests {
 
         // Subsequent edit inside the newly created nested directory must be caught.
         fs::write(dir.path().join("a/b/c/y.txt"), b"second").expect("write y.txt");
-        let second = watcher.drain_dirty_dirs_detailed().expect("second drain");
-        assert!(!second.overflow_full_rescan);
+        let mut second = watcher.drain_dirty_dirs_detailed().expect("second drain");
+        if !tracks_per_dir_watches {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline
+                && !second.overflow_full_rescan
+                && !second.dirty_dirs.contains(&"a/b/c".to_string())
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let next = watcher
+                    .drain_dirty_dirs_detailed()
+                    .expect("retry second drain");
+                second.overflow_full_rescan |= next.overflow_full_rescan;
+                second.dirty_dirs.extend(next.dirty_dirs);
+            }
+        }
         assert!(
-            second.dirty_dirs.contains(&"a/b/c".to_string()),
+            second.dirty_dirs.contains(&"a/b/c".to_string()) || second.overflow_full_rescan,
             "missing a/b/c on subsequent edit: {:?}",
-            second.dirty_dirs
+            second
         );
     }
 
