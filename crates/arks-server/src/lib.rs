@@ -14,6 +14,7 @@ mod error;
 pub mod fabric;
 mod hooks;
 mod http;
+pub mod kinetic_wave;
 pub mod lfs;
 pub mod proxy;
 pub mod push_onto;

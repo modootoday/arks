@@ -185,10 +185,58 @@ pub fn handle_kinetic_api(
         }
         ("GET", "stacks") => {
             let store = ForgeStore::load_shared(repo.common_dir());
-            Some(json_response(
-                200,
-                &serde_json::json!({ "ok": true, "stacks": store.stacks }),
-            ))
+            let cursor = query_value(&req.query, "cursor");
+            let limit = query_value(&req.query, "limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(30);
+            let (slice, next_cursor) =
+                crate::kinetic_wave::paginate_cursor(&store.stacks, cursor, limit);
+            let mut body = serde_json::json!({ "ok": true, "stacks": slice });
+            if let Some(nc) = next_cursor {
+                body["next_cursor"] = serde_json::json!(nc);
+            }
+            Some(json_response(200, &body))
+        }
+        ("GET", "events") => Some(crate::kinetic_wave::handle_kinetic_events_sse(
+            repo.common_dir(),
+            req,
+        )),
+        ("POST", "fabric/gc") => {
+            let parsed = serde_json::from_slice::<serde_json::Value>(&req.body)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            let dry_run = parsed
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let max_age_secs = parsed
+                .get("max_age_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(86_400);
+            match crate::kinetic_wave::gc_fabric_refs(repo, max_age_secs, dry_run) {
+                Ok(report) => {
+                    let who = pusher.verified_user.as_deref().unwrap_or("operator");
+                    super::admin_2fa::record_audit(
+                        repo.common_dir(),
+                        who,
+                        "kinetic.fabric.gc",
+                        &format!("dry_run={dry_run} pruned={}", report.pruned.len()),
+                    );
+                    let _ = crate::kinetic_wave::append_kinetic_event(
+                        repo.common_dir(),
+                        "kinetic.fabric.gc",
+                        who,
+                        &format!("dry_run={dry_run} pruned={}", report.pruned.len()),
+                    );
+                    Some(json_response(
+                        200,
+                        &serde_json::json!({ "ok": true, "report": report }),
+                    ))
+                }
+                Err(e) => Some(json_response(
+                    500,
+                    &serde_json::json!({ "ok": false, "error": e }),
+                )),
+            }
         }
         ("POST", "stacks") => {
             let parsed: StackSubmitRequest = match serde_json::from_slice(&req.body) {

@@ -326,6 +326,36 @@
         "x-arks-surface": "serve"
       }
     },
+    "/api/v1/kinetic/events": {
+      "get": {
+        "operationId": "kineticEventsStream",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Server-Sent Events stream of Kinetic repository events with Last-Event-ID replay",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "repo:read"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
     "/api/v1/kinetic/evolution/{change_uid}": {
       "get": {
         "operationId": "kineticGetEvolution",
@@ -362,6 +392,36 @@
         ],
         "x-arks-scopes": [
           "repo:read"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/fabric/gc": {
+      "post": {
+        "operationId": "kineticFabricGc",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Garbage-collect expired K-Fabric hidden refs (supports dry_run)",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "kinetic:write"
         ],
         "x-arks-surface": "serve"
       }
