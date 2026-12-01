@@ -26,6 +26,10 @@ on:
         description: "Fail run if unported/unwaived fix PRs are found"
         type: boolean
         default: false
+      fail_on_changelog_drift:
+        description: "Fail run if published releases are missing from main:CHANGELOG.md or carry boilerplate notes"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -46,12 +50,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Run cross-branch patch & Cargo.lock OSV parity auditor
+      - name: Run cross-branch patch, CVE & release-ledger parity auditor
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LOOKBACK_DAYS: ${{ inputs.days || 30 }}
           FAIL_ON_CVE: ${{ github.event_name == 'schedule' || inputs.fail_on_cve == true }}
           FAIL_ON_UNPORTED: ${{ inputs.fail_on_unported == true }}
+          FAIL_ON_CHANGELOG_DRIFT: ${{ inputs.fail_on_changelog_drift == true }}
         run: |
           set -euo pipefail
           mkdir -p out/parity
@@ -65,6 +70,9 @@ jobs:
           fi
           if [ "$FAIL_ON_UNPORTED" = "true" ]; then
             ARGS+=(--fail-on-unported)
+          fi
+          if [ "$FAIL_ON_CHANGELOG_DRIFT" = "true" ]; then
+            ARGS+=(--fail-on-changelog-drift)
           fi
           python3 -I scripts/branch-parity-audit.py "${ARGS[@]}"
 

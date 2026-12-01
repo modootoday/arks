@@ -1,0 +1,157 @@
+# Deterministic Post-Release Ledger & Public-Surface Sync to `main`.
+#
+# Runs automatically whenever the `release` workflow finishes for a `v*` tag
+# (or on manual `workflow_dispatch`) to synchronize the shipped CHANGELOG.md
+# section, SECURITY.md active version row, docs/index.md softwareVersion, and
+# docs/release.md live channel status into `main` (default branch and Pages
+# source) via a compliant PR.
+#
+# Cite: .spec/sot/multi-line-maintenance-and-session-topology.sot.md (§3.3)
+#       .spec/sot/external-distribution-and-registry-publishing.sot.md (§5.3)
+#       .spec/sot/public-surface.sot.md (Rule 36)
+
+name: Release Main Ledger Sync
+
+on:
+  workflow_run:
+    workflows: ["release"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Specific v* tag to sync (leave empty to sync all missing v* tags)"
+        type: string
+        default: ""
+      live_tag:
+        description: "Optional explicit live tag for SECURITY.md / docs/release.md / docs/index.md"
+        type: string
+        default: ""
+      auto_merge:
+        description: "Enable native GitHub auto-merge when ARKS_PORT_BOT_TOKEN is available"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-main-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-main-ledger:
+    name: Sync shipped release ledger to main
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.ARKS_PORT_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Fetch release tags and active release lines
+        run: |
+          set -euo pipefail
+          git fetch --tags origin
+          git fetch origin +refs/heads/v1.0:refs/remotes/origin/v1.0 2>/dev/null || true
+
+      - name: Run deterministic ledger & public-surface sync
+        id: sync
+        env:
+          EVENT_TAG: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch || inputs.release_tag }}
+          LIVE_TAG: ${{ inputs.live_tag }}
+        run: |
+          set -euo pipefail
+          ARGS=()
+          if [ -n "$EVENT_TAG" ]; then
+            ARGS+=(--tag "$EVENT_TAG")
+          else
+            ARGS+=(--all-missing)
+          fi
+          if [ -n "$LIVE_TAG" ]; then
+            ARGS+=(--live-tag "$LIVE_TAG")
+          fi
+          OUT="$(python3 -I scripts/sync-release-to-main.py "${ARGS[@]}" --json)"
+          echo "$OUT"
+          CHANGED="$(python3 -I -c 'import json,sys; print("true" if json.loads(sys.argv[1])["changed"] else "false")' "$OUT")"
+          LIVE_VER="$(python3 -I -c 'import json,sys; print(json.loads(sys.argv[1])["live_version"])' "$OUT")"
+          echo "changed=$CHANGED" >> "$GITHUB_OUTPUT"
+          echo "live_version=$LIVE_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Verify public-surface drift check passes strictly
+        if: steps.sync.outputs.changed == 'true'
+        run: python3 -I verify/scripts/public-surface-drift-check.py --strict
+
+      - name: Open compliant sync PR against main
+        if: steps.sync.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.ARKS_PORT_BOT_TOKEN || secrets.GITHUB_TOKEN }}
+          HAS_BOT_TOKEN: ${{ secrets.ARKS_PORT_BOT_TOKEN != '' }}
+          AUTO_MERGE: ${{ github.event_name == 'workflow_run' || inputs.auto_merge == true }}
+          LIVE_VER: ${{ steps.sync.outputs.live_version }}
+        run: |
+          set -euo pipefail
+          SLUG="$(echo "v${LIVE_VER}" | tr '[:upper:].+' '[:lower:]--' | tr -cd 'a-z0-9-')"
+          BRANCH="agy/gov/sync-release-${SLUG}-to-main"
+          BASE_SHA="$(git rev-parse --short origin/main)"
+
+          export GIT_AUTHOR_NAME="Choi Won"
+          export GIT_AUTHOR_EMAIL="1237913+myso-kr@users.noreply.github.com"
+          export GIT_COMMITTER_NAME="Choi Won"
+          export GIT_COMMITTER_EMAIL="1237913+myso-kr@users.noreply.github.com"
+
+          git checkout -b "$BRANCH"
+          git add CHANGELOG.md SECURITY.md docs/index.md docs/release.md
+          git commit -m "docs(release): sync v${LIVE_VER} changelog ledger to main"
+          python3 -I verify/scripts/agy-governance-check.py gate --base origin/main
+          git push -f -u origin "$BRANCH"
+
+          EXISTING="$(gh pr list --base main --head "$BRANCH" --state open --json number -q '.[0].number // empty')"
+          if [ -n "$EXISTING" ]; then
+            echo "Updated existing sync PR #${EXISTING}"
+            exit 0
+          fi
+
+          BODY_FILE="${RUNNER_TEMP}/sync-pr-body.md"
+          python3 -I - "$BODY_FILE" "$LIVE_VER" "$BASE_SHA" <<'PY'
+          import pathlib, sys
+          out_path, live_ver, base_sha = sys.argv[1:4]
+          body = f"""## Class
+          Deterministic post-release ledger & public-surface sync (`v{live_ver}` -> `main`).
+
+          ## Summary
+          - Synchronizes shipped release section(s) through `v{live_ver}` into the unified `main:CHANGELOG.md` ledger via `scripts/sync-release-to-main.py`.
+          - Aligns `SECURITY.md`, `docs/index.md` (`softwareVersion`), and `docs/release.md` live channel versions on `main` (`https://arks.build/`).
+
+          ## Verification
+          - `python3 -I verify/scripts/public-surface-drift-check.py --strict` PASS
+          - `python3 -I verify/scripts/agy-governance-check.py gate --base origin/main` PASS
+
+          ## Parallel Lease
+          - **Runtime:** agy
+          - **Tier:** A
+          - **Lane:** L-gov
+          - **Hot files touched:** CHANGELOG.md
+          - **Base tip:** main @ {base_sha}
+          - **Port-Waiver:** Synchronizes shipped release ledger and public-surface metadata onto main (default branch & Pages source)
+          """
+          import textwrap
+          pathlib.Path(out_path).write_text(textwrap.dedent(body).lstrip(), encoding="utf-8")
+          PY
+
+          PR_URL="$(gh pr create \
+            --base main \
+            --head "$BRANCH" \
+            --title "docs(release): sync v${LIVE_VER} changelog ledger to main" \
+            --label "port/none" \
+            --body-file "$BODY_FILE")"
+          echo "Opened PR: ${PR_URL}"
+          if [ "$HAS_BOT_TOKEN" = "true" ] && [ "$AUTO_MERGE" = "true" ]; then
+            gh pr merge "$PR_URL" --auto --merge --delete-branch
+          fi
