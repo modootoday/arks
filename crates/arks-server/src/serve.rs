@@ -824,46 +824,73 @@ fn handle_connection_io<S: HttpStream>(
             None
         };
         let body_start = header_end + 4;
+        let is_head = method == "HEAD";
         if path == "/healthz" || path == "/readyz" {
-            let body = b"{\"status\":\"ok\"}\n";
-            let resp = HttpResponse {
-                status: 200,
-                content_type: "application/json; charset=utf-8".into(),
-                body: body.to_vec(),
-                www_authenticate: None,
-                extra_headers: vec![("Cache-Control".into(), "no-store".into())],
+            let resp = if method == "OPTIONS" {
+                HttpResponse {
+                    status: 204,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    body: Vec::new(),
+                    www_authenticate: None,
+                    extra_headers: vec![
+                        ("Allow".into(), "GET, HEAD, OPTIONS".into()),
+                        ("Cache-Control".into(), "no-store".into()),
+                    ],
+                }
+            } else {
+                let body = b"{\"status\":\"ok\"}\n";
+                HttpResponse {
+                    status: 200,
+                    content_type: "application/json; charset=utf-8".into(),
+                    body: body.to_vec(),
+                    www_authenticate: None,
+                    extra_headers: vec![("Cache-Control".into(), "no-store".into())],
+                }
             };
             buf.drain(..body_start.min(buf.len()));
-            write_http_response_with_options(stream, &resp, opts.tls.is_some(), keep_alive_rem)?;
+            write_http_response_full(stream, &resp, opts.tls.is_some(), keep_alive_rem, is_head)?;
             if keep_alive_rem.is_some() {
                 continue;
             }
             return Ok(());
         }
         if path == "/metrics" {
-            let total = HTTP_REQUESTS_TOTAL.load(Ordering::Relaxed);
-            let active = HTTP_ACTIVE_CONNECTIONS.load(Ordering::Relaxed);
-            let uptime = SERVER_START.get_or_init(Instant::now).elapsed().as_secs();
-            let metrics = format!(
-                "# HELP arks_http_requests_total Total HTTP requests handled by arks serve.\n\
-                 # TYPE arks_http_requests_total counter\n\
-                 arks_http_requests_total {total}\n\
-                 # HELP arks_http_active_connections Currently active HTTP worker connections.\n\
-                 # TYPE arks_http_active_connections gauge\n\
-                 arks_http_active_connections {active}\n\
-                 # HELP arks_uptime_seconds Server process uptime in seconds.\n\
-                 # TYPE arks_uptime_seconds gauge\n\
-                 arks_uptime_seconds {uptime}\n"
-            );
-            let resp = HttpResponse {
-                status: 200,
-                content_type: "text/plain; version=0.0.4; charset=utf-8".into(),
-                body: metrics.into_bytes(),
-                www_authenticate: None,
-                extra_headers: vec![("Cache-Control".into(), "no-store".into())],
+            let resp = if method == "OPTIONS" {
+                HttpResponse {
+                    status: 204,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    body: Vec::new(),
+                    www_authenticate: None,
+                    extra_headers: vec![
+                        ("Allow".into(), "GET, HEAD, OPTIONS".into()),
+                        ("Cache-Control".into(), "no-store".into()),
+                    ],
+                }
+            } else {
+                let total = HTTP_REQUESTS_TOTAL.load(Ordering::Relaxed);
+                let active = HTTP_ACTIVE_CONNECTIONS.load(Ordering::Relaxed);
+                let uptime = SERVER_START.get_or_init(Instant::now).elapsed().as_secs();
+                let metrics = format!(
+                    "# HELP arks_http_requests_total Total HTTP requests handled by arks serve.\n\
+                     # TYPE arks_http_requests_total counter\n\
+                     arks_http_requests_total {total}\n\
+                     # HELP arks_http_active_connections Currently active HTTP worker connections.\n\
+                     # TYPE arks_http_active_connections gauge\n\
+                     arks_http_active_connections {active}\n\
+                     # HELP arks_uptime_seconds Server process uptime in seconds.\n\
+                     # TYPE arks_uptime_seconds gauge\n\
+                     arks_uptime_seconds {uptime}\n"
+                );
+                HttpResponse {
+                    status: 200,
+                    content_type: "text/plain; version=0.0.4; charset=utf-8".into(),
+                    body: metrics.into_bytes(),
+                    www_authenticate: None,
+                    extra_headers: vec![("Cache-Control".into(), "no-store".into())],
+                }
             };
             buf.drain(..body_start.min(buf.len()));
-            write_http_response_with_options(stream, &resp, opts.tls.is_some(), keep_alive_rem)?;
+            write_http_response_full(stream, &resp, opts.tls.is_some(), keep_alive_rem, is_head)?;
             if keep_alive_rem.is_some() {
                 continue;
             }
@@ -1002,8 +1029,10 @@ fn handle_connection_io<S: HttpStream>(
                 || req.path.contains("/info/refs");
             let page = match &opts.pages {
                 Some(pages)
-                    if matches!(req.method.as_str(), "GET" | "POST" | "PATCH" | "DELETE")
-                        && !is_lfs
+                    if matches!(
+                        req.method.as_str(),
+                        "GET" | "HEAD" | "OPTIONS" | "POST" | "PATCH" | "DELETE"
+                    ) && !is_lfs
                         && !is_git_rpc =>
                 {
                     pages(&req)
@@ -1059,7 +1088,7 @@ fn handle_connection_io<S: HttpStream>(
         } else {
             keep_alive_rem
         };
-        write_http_response_with_options(stream, &resp, req.is_https(), keep_alive)?;
+        write_http_response_full(stream, &resp, req.is_https(), keep_alive, is_head)?;
         if keep_alive.is_none() {
             return Ok(());
         }
@@ -1068,14 +1097,25 @@ fn handle_connection_io<S: HttpStream>(
 }
 
 fn write_http_response<S: Write>(stream: &mut S, resp: &HttpResponse) -> Result<(), ServerError> {
-    write_http_response_with_options(stream, resp, false, None)
+    write_http_response_full(stream, resp, false, None, false)
 }
 
+#[cfg(test)]
 fn write_http_response_with_options<S: Write>(
     stream: &mut S,
     resp: &HttpResponse,
     is_https: bool,
     keep_alive_remaining: Option<usize>,
+) -> Result<(), ServerError> {
+    write_http_response_full(stream, resp, is_https, keep_alive_remaining, false)
+}
+
+fn write_http_response_full<S: Write>(
+    stream: &mut S,
+    resp: &HttpResponse,
+    is_https: bool,
+    keep_alive_remaining: Option<usize>,
+    is_head: bool,
 ) -> Result<(), ServerError> {
     let status_text = match resp.status {
         200 => "OK",
@@ -1084,6 +1124,7 @@ fn write_http_response_with_options<S: Write>(
         207 => "Multi-Status",
         302 => "Found",
         303 => "See Other",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -1093,12 +1134,15 @@ fn write_http_response_with_options<S: Write>(
         409 => "Conflict",
         412 => "Precondition Failed",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         422 => "Unprocessable Entity",
         423 => "Locked",
+        428 => "Precondition Required",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         501 => "Not Implemented",
         503 => "Service Unavailable",
+        507 => "Insufficient Storage",
         _ => "Error",
     };
     let conn_header = match keep_alive_remaining {
@@ -1118,11 +1162,31 @@ fn write_http_response_with_options<S: Write>(
     if let Some(ref wa) = resp.www_authenticate {
         header.push_str(&format!("WWW-Authenticate: {wa}\r\n"));
     }
+    let mut has_csp = false;
+    let mut has_pp = false;
+    let mut has_coop = false;
+    let mut has_corp = false;
+    let mut has_xcto = false;
     let mut has_xfo = false;
     let mut has_rp = false;
     let mut has_hsts = false;
+    let is_html = resp.content_type.starts_with("text/html");
     for (k, v) in &resp.extra_headers {
-        if k.eq_ignore_ascii_case("x-frame-options") {
+        if k.eq_ignore_ascii_case("content-security-policy") {
+            has_csp = true;
+            if is_html && is_https && !v.contains("upgrade-insecure-requests") {
+                header.push_str(&format!("{k}: {v}; upgrade-insecure-requests\r\n"));
+                continue;
+            }
+        } else if k.eq_ignore_ascii_case("permissions-policy") {
+            has_pp = true;
+        } else if k.eq_ignore_ascii_case("cross-origin-opener-policy") {
+            has_coop = true;
+        } else if k.eq_ignore_ascii_case("cross-origin-resource-policy") {
+            has_corp = true;
+        } else if k.eq_ignore_ascii_case("x-content-type-options") {
+            has_xcto = true;
+        } else if k.eq_ignore_ascii_case("x-frame-options") {
             has_xfo = true;
         } else if k.eq_ignore_ascii_case("referrer-policy") {
             has_rp = true;
@@ -1131,19 +1195,62 @@ fn write_http_response_with_options<S: Write>(
         }
         header.push_str(&format!("{k}: {v}\r\n"));
     }
-    if resp.content_type.starts_with("text/html") {
+    if is_html {
+        if !has_csp {
+            let csp = if is_https {
+                crate::web::core::headers::WEB_UI_CSP_HTTPS
+            } else {
+                crate::web::core::headers::WEB_UI_CSP
+            };
+            header.push_str(&format!("Content-Security-Policy: {csp}\r\n"));
+        }
+        if !has_pp {
+            header.push_str(&format!(
+                "Permissions-Policy: {}\r\n",
+                crate::web::core::headers::PERMISSIONS_POLICY
+            ));
+        }
+        if !has_coop {
+            header.push_str(&format!(
+                "Cross-Origin-Opener-Policy: {}\r\n",
+                crate::web::core::headers::COOP
+            ));
+        }
+        if !has_corp {
+            header.push_str(&format!(
+                "Cross-Origin-Resource-Policy: {}\r\n",
+                crate::web::core::headers::CORP
+            ));
+        }
+        if !has_xcto {
+            header.push_str(&format!(
+                "X-Content-Type-Options: {}\r\n",
+                crate::web::core::headers::X_CONTENT_TYPE_OPTIONS
+            ));
+        }
         if !has_xfo {
-            header.push_str("X-Frame-Options: DENY\r\n");
+            header.push_str(&format!(
+                "X-Frame-Options: {}\r\n",
+                crate::web::core::headers::X_FRAME_OPTIONS
+            ));
         }
         if !has_rp {
-            header.push_str("Referrer-Policy: same-origin\r\n");
+            header.push_str(&format!(
+                "Referrer-Policy: {}\r\n",
+                crate::web::core::headers::REFERRER_POLICY
+            ));
         }
     }
     if is_https && !has_hsts {
-        header.push_str("Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n");
+        header.push_str(&format!(
+            "Strict-Transport-Security: {}\r\n",
+            crate::web::core::headers::HSTS
+        ));
     }
     header.push_str("\r\n");
-    if resp.body.len() <= 64 * 1024 {
+    if is_head || resp.status == 204 || resp.status == 304 {
+        stream.write_all(header.as_bytes())?;
+    } else if resp.body.len() <= 64 * 1024 {
         let mut combined = Vec::with_capacity(header.len() + resp.body.len());
         combined.extend_from_slice(header.as_bytes());
         combined.extend_from_slice(&resp.body);
@@ -1456,5 +1563,118 @@ mod tests {
         );
         drop(srv);
         client.join().unwrap();
+    }
+
+    #[test]
+    fn html_security_headers_applied_to_html_and_excluded_from_git_wire() {
+        let html_resp = HttpResponse {
+            status: 200,
+            content_type: "text/html; charset=utf-8".into(),
+            body: b"<h1>ok</h1>".to_vec(),
+            www_authenticate: None,
+            extra_headers: Vec::new(),
+        };
+        let mut wire_http = Vec::new();
+        write_http_response_with_options(&mut wire_http, &html_resp, false, None).unwrap();
+        let http_str = String::from_utf8(wire_http).unwrap();
+        assert!(http_str.contains("Content-Security-Policy: default-src 'self'"));
+        assert!(http_str.contains("frame-ancestors 'none'"));
+        assert!(http_str.contains("Permissions-Policy: camera=()"));
+        assert!(http_str.contains("Cross-Origin-Opener-Policy: same-origin"));
+        assert!(http_str.contains("Cross-Origin-Resource-Policy: same-origin"));
+        assert!(http_str.contains("X-Content-Type-Options: nosniff"));
+        assert!(http_str.contains("X-Frame-Options: DENY"));
+        assert!(http_str.contains("Referrer-Policy: strict-origin-when-cross-origin"));
+        assert!(!http_str.contains("upgrade-insecure-requests"));
+
+        let mut wire_https = Vec::new();
+        write_http_response_with_options(&mut wire_https, &html_resp, true, None).unwrap();
+        let https_str = String::from_utf8(wire_https).unwrap();
+        assert!(https_str.contains("upgrade-insecure-requests"));
+        assert!(https_str.contains("Strict-Transport-Security:"));
+
+        let git_resp = HttpResponse {
+            status: 200,
+            content_type: "application/x-git-upload-pack-advertisement".into(),
+            body: b"001e# service=git-upload-pack\n0000".to_vec(),
+            www_authenticate: None,
+            extra_headers: Vec::new(),
+        };
+        let mut wire_git = Vec::new();
+        write_http_response_with_options(&mut wire_git, &git_resp, false, None).unwrap();
+        let git_str = String::from_utf8(wire_git).unwrap();
+        assert!(!git_str.contains("Content-Security-Policy:"));
+        assert!(!git_str.contains("Permissions-Policy:"));
+        assert!(!git_str.contains("Cross-Origin-Opener-Policy:"));
+        assert!(!git_str.contains("X-Frame-Options:"));
+    }
+
+    #[test]
+    fn head_and_options_semantics_follow_rfc9110() {
+        let resp = HttpResponse {
+            status: 200,
+            content_type: "text/html; charset=utf-8".into(),
+            body: b"<h1>hello</h1>".to_vec(),
+            www_authenticate: None,
+            extra_headers: Vec::new(),
+        };
+        let mut head_wire = Vec::new();
+        write_http_response_full(&mut head_wire, &resp, false, None, true).unwrap();
+        let head_str = String::from_utf8(head_wire).unwrap();
+        assert!(head_str.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head_str.contains("Content-Length: 14\r\n"));
+        assert!(
+            head_str.ends_with("\r\n\r\n"),
+            "HEAD wire response must carry empty body: {head_str}"
+        );
+
+        let dir = TempDir::new().unwrap();
+        seed_empty_bare(dir.path());
+        let repo_dir = dir.path().to_path_buf();
+        let pages: PageHandler =
+            Arc::new(move |req: &HttpRequest| crate::web_ui::handle_web_ui(&repo_dir, req));
+        let opts = ServeHttpOptions {
+            pages: Some(pages),
+            ..ServeHttpOptions::default()
+        };
+        let (addr, stop, handle) =
+            spawn_loopback_with_opts(dir.path().to_path_buf(), opts).unwrap();
+
+        let head_health = raw_http_exchange(
+            addr,
+            "HEAD /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(head_health.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head_health.ends_with("\r\n\r\n"));
+
+        let opt_health = raw_http_exchange(
+            addr,
+            "OPTIONS /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(opt_health.starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert!(opt_health.contains("Allow: GET, HEAD, OPTIONS\r\n"));
+
+        let head_root = raw_http_exchange(
+            addr,
+            "HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(head_root.starts_with("HTTP/1.1 200 OK\r\n"), "{head_root}");
+        assert!(head_root.ends_with("\r\n\r\n"));
+
+        let opt_root = raw_http_exchange(
+            addr,
+            "OPTIONS / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            opt_root.starts_with("HTTP/1.1 204 No Content\r\n"),
+            "{opt_root}"
+        );
+        assert!(
+            opt_root.contains("Allow: GET, HEAD, OPTIONS\r\n"),
+            "{opt_root}"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap().unwrap();
     }
 }
