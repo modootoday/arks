@@ -468,3 +468,12 @@ dialog.cmd-dialog-native::backdrop {
 .mr-clone-cell { font-size: 12px; }
 .mr-action-cell { text-align: right; }
 .mr-search-bar { display: flex; gap: 8px; margin-bottom: 16px; }
+
+@media (forced-colors: active) {
+  .btn, .card, .badge, .input, .tab.active { border-color: CanvasText; }
+  :focus-visible { outline: 2px solid Highlight; }
+}
+@media print {
+  .topbar, .mr-header, .head-actions, .toast-region, dialog.cmd-dialog-native { display: none !important; }
+  body { background: #fff; color: #000; }
+}
