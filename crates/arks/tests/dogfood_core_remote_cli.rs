@@ -704,3 +704,61 @@ fn log_follow_tracks_exact_and_inexact_renames_across_history() {
         vec!["c3 mv a to sub/b", "c5 mv+edit sub/b to c"]
     );
 }
+
+#[test]
+fn racy_git_same_size_rapid_overwrite_detected_by_status_diff_and_commit_a() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("racy-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    assert_ok(&run_arks(&repo_dir, &["init", "-b", "main"], &[]), "init");
+
+    fs::write(repo_dir.join("data.txt"), "val=0000\n").unwrap();
+    assert_ok(&run_arks(&repo_dir, &["add", "data.txt"], &[]), "add init");
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "init"], &[]),
+        "commit init",
+    );
+
+    // Perform 12 back-to-back exact-same-size overwrites (9 bytes each) without
+    // sleeping so multiple iterations land inside the same filesystem mtime tick
+    // as `.git/index`. `status`, `diff`, and `commit -am` must never miss any edit.
+    for i in 1..=12u32 {
+        let payload = format!("val={i:04}\n");
+        assert_eq!(payload.len(), 9);
+        fs::write(repo_dir.join("data.txt"), &payload).unwrap();
+
+        let st = assert_ok(
+            &run_arks(&repo_dir, &["status", "--porcelain"], &[]),
+            &format!("status iter {i}"),
+        );
+        assert!(
+            st.contains("M data.txt"),
+            "iter {i}: status missed same-size racy overwrite: {st:?}"
+        );
+
+        let df = assert_ok(
+            &run_arks(&repo_dir, &["diff", "--name-only"], &[]),
+            &format!("diff iter {i}"),
+        );
+        assert_eq!(
+            df.trim(),
+            "data.txt",
+            "iter {i}: diff missed same-size racy overwrite"
+        );
+
+        assert_ok(
+            &run_arks(
+                &repo_dir,
+                &["commit", "-am", &format!("update {i:04}")],
+                &[],
+            ),
+            &format!("commit -am iter {i}"),
+        );
+    }
+
+    let count = assert_ok(
+        &run_arks(&repo_dir, &["rev-list", "--count", "HEAD"], &[]),
+        "rev-list --count",
+    );
+    assert_eq!(count.trim(), "13");
+}

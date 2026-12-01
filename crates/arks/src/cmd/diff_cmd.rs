@@ -282,6 +282,7 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
                 stage0.push(e);
             }
         }
+        let index_mtime = crate::cmd::shared::index_file_mtime(&repo);
         let pairs = if stage0.len() >= 256 {
             let workers = std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -303,6 +304,7 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
                                 cwd_is_work,
                                 e,
                                 true,
+                                index_mtime,
                             )? {
                                 local.push(Pair::new(Some(index_side(e)), changed));
                             }
@@ -323,7 +325,7 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
             let mut pairs = Vec::new();
             for &e in &stage0 {
                 if let Some(changed) =
-                    worktree_side_if_changed_at(&repo, &work, cwd_is_work, e, true)?
+                    worktree_side_if_changed_at(&repo, &work, cwd_is_work, e, true, index_mtime)?
                 {
                     pairs.push(Pair::new(Some(index_side(e)), changed));
                 }
