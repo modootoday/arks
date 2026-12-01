@@ -1305,7 +1305,7 @@ fn http_raw(
     let mut s = {
         let mut last_err = None;
         let mut conn = None;
-        for _ in 0..40 {
+        for _ in 0..400 {
             match TcpStream::connect(addr) {
                 Ok(stream) => {
                     conn = Some(stream);
