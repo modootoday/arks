@@ -1096,7 +1096,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                 }
             }
         }
-        if abs.is_dir() {
+        if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_dir()) {
             if !update {
                 crate::cmd::shared::collect_untracked_sorted(
                     &work,
@@ -1411,17 +1411,48 @@ fn sparse_path_refusal(paths: &[String]) -> CliError {
 pub(crate) const INTENT_TO_ADD: u16 = 0x2000;
 
 /// Worktree-relative form of a cwd-relative pathspec (`""` = whole tree).
+/// Never dereferences a symlink leaf inside the worktree so `add`/`restore`/`status`
+/// address the symlink entry (`120000`) rather than its target.
 pub(crate) fn pathspec_rel(work: &Path, p: &str) -> CliResult<String> {
     let cwd = cwd()?;
-    let abs = cwd.join(p);
     let canon = |x: &Path| x.canonicalize().unwrap_or_else(|_| x.to_path_buf());
     let work_c = canon(work);
-    // Normalize lexically when the path does not exist (deleted tracked file).
-    let abs_c = if abs.exists() {
-        canon(&abs)
+    let p_path = Path::new(p);
+    let abs_c = if p_path.is_absolute() {
+        let mut lex = PathBuf::new();
+        for comp in p_path.components() {
+            match comp {
+                std::path::Component::ParentDir => {
+                    lex.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => lex.push(other),
+            }
+        }
+        if lex.strip_prefix(&work_c).is_ok() {
+            lex
+        } else {
+            let mut tail: Vec<std::ffi::OsString> = Vec::new();
+            let mut cur = lex.as_path();
+            while let Some(name) = cur.file_name() {
+                if fs::symlink_metadata(cur).is_ok_and(|m| !m.file_type().is_symlink()) {
+                    break;
+                }
+                tail.push(name.to_os_string());
+                match cur.parent() {
+                    Some(parent) => cur = parent,
+                    None => break,
+                }
+            }
+            let mut out = canon(cur);
+            for comp in tail.into_iter().rev() {
+                out.push(comp);
+            }
+            out
+        }
     } else {
         let mut out = canon(&cwd);
-        for comp in Path::new(p).components() {
+        for comp in p_path.components() {
             match comp {
                 std::path::Component::ParentDir => {
                     out.pop();
