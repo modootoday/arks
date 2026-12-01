@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v1.0 Dogfooding Maintenance Routine Harness (R1-R13 / D1-D4; Core + Packs A-C).
+"""v1.0 Dogfooding Maintenance Routine Harness (R1-R15 / D1-D4; Core + Packs A-D).
 
 Executes real-world v1.0 repository maintenance workflows directly through `arks`
 (`git`, `gh`, and `arks` personalities plus `arks lease`, `arks shim`, `arks doctor`)
@@ -16,6 +16,7 @@ Normative SoT: .spec/sot/v1-dogfooding-maintenance-routine.sot.md
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime
 import json
 import os
@@ -29,6 +30,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -4350,6 +4352,883 @@ class DogfoodRunner:
 
         return {"passed": sum(checks), "total": len(checks)}
 
+    # ------------------------------------------------------------------
+    # R14 — Pack D: Multi-Session Concurrency, Linked Worktrees, Leases & Stale Locks (D1/D2)
+    # ------------------------------------------------------------------
+    def suite_r14(self) -> dict[str, Any]:
+        repo = self.make_isolated_clone("r14-concurrency")
+        checks: list[bool] = []
+        env = self._owner_env()
+
+        # 1. Create 4 linked worktrees on distinct branches via arks worktree add
+        wt_dirs = [self.tmp_root / f"r14-wt-{i}" for i in range(4)]
+        wt_add_ok = True
+        for i, wt_dir in enumerate(wt_dirs):
+            r_wt = self.run_arks(
+                suite="R14",
+                level="D2",
+                personality="git",
+                argv=["worktree", "add", "-b", f"r14-lane-{i}", str(wt_dir), "HEAD"],
+                cwd=repo,
+                label=f"R14 worktree add r14-lane-{i}",
+            )
+            if not (r_wt["ok"] and (wt_dir / ".git").is_file()):
+                wt_add_ok = False
+        checks.append(wt_add_ok)
+
+        # 2. worktree list --porcelain parity against stock git
+        r_wtl = self.run_arks(
+            suite="R14",
+            level="D1",
+            personality="git",
+            argv=["worktree", "list", "--porcelain"],
+            cwd=repo,
+            oracle_argv=["worktree", "list", "--porcelain"],
+            compare_stdout=True,
+            label="R14 worktree list --porcelain",
+        )
+        wtl_ok = r_wtl["ok"] and all(f"branch refs/heads/r14-lane-{i}" in r_wtl["stdout"] for i in range(4))
+        checks.append(wtl_ok)
+
+        # 3. True N-way parallel concurrent add + commit across 4 linked worktrees sharing one .git common dir
+        barrier = threading.Barrier(4)
+
+        def _worker(lane_idx: int) -> dict[str, Any]:
+            wdir = wt_dirs[lane_idx]
+            w_env = os.environ.copy()
+            w_env.update(env)
+            w_env["ARKS_PERSONALITY"] = "git"
+            steps: list[dict[str, Any]] = []
+            try:
+                barrier.wait(timeout=15)
+            except threading.BrokenBarrierError:
+                return {"lane": lane_idx, "ok": False, "steps": [], "error": "barrier broken"}
+
+            for batch in (1, 2):
+                for suffix in ("a", "b", "c"):
+                    (wdir / f"lane_{lane_idx}_{suffix}.txt").write_text(
+                        f"lane={lane_idx} file={suffix} batch={batch}\n", encoding="utf-8"
+                    )
+                for cmd_argv in (
+                    ["add", f"lane_{lane_idx}_a.txt", f"lane_{lane_idx}_b.txt", f"lane_{lane_idx}_c.txt"],
+                    ["commit", "-m", f"feat(r14): lane {lane_idx} concurrent batch {batch}"],
+                ):
+                    t0 = time.perf_counter()
+                    proc = subprocess.run(
+                        [str(self.arks_bin), *cmd_argv],
+                        cwd=str(wdir),
+                        env=w_env,
+                        text=True,
+                        capture_output=True,
+                        timeout=60,
+                    )
+                    dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    steps.append(
+                        {
+                            "argv": cmd_argv,
+                            "rc": proc.returncode,
+                            "stdout": proc.stdout or "",
+                            "stderr": proc.stderr or "",
+                            "duration_ms": dur_ms,
+                        }
+                    )
+                    if proc.returncode != 0:
+                        return {
+                            "lane": lane_idx,
+                            "ok": False,
+                            "steps": steps,
+                            "error": f"{cmd_argv[0]} rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[:200]}",
+                        }
+            return {"lane": lane_idx, "ok": True, "steps": steps, "error": ""}
+
+        worker_results: list[dict[str, Any]] = []
+        if wt_add_ok:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [pool.submit(_worker, i) for i in range(4)]
+                worker_results = [f.result() for f in futs]
+
+        parallel_ok = len(worker_results) == 4 and all(w["ok"] for w in worker_results)
+        for w in worker_results:
+            for st in w["steps"]:
+                fid = None
+                sev = None
+                if st["rc"] != 0:
+                    sev = "P0" if "panicked at" in st["stderr"] or st["rc"] in (101, -11, -6) else "P1"
+                    fid = self.record_friction(
+                        suite="R14",
+                        level="D2",
+                        severity=sev,
+                        title=f"R14 parallel worktree lane-{w['lane']} {st['argv'][0]} failed",
+                        argv=st["argv"],
+                        detail=(st["stderr"] or st["stdout"]).strip()[:300],
+                    )
+                self.telemetry.append(
+                    {
+                        "ts": utc_now(),
+                        "wave": self.wave,
+                        "suite": "R14",
+                        "level": "D2",
+                        "personality": "git",
+                        "argv": [self.sanitize(a) for a in st["argv"]],
+                        "exit_code": st["rc"],
+                        "duration_ms": st["duration_ms"],
+                        "max_rss_kb": None,
+                        "oracle_exit_code": 0,
+                        "oracle_match": st["rc"] == 0,
+                        "fallback_used": False,
+                        "friction_id": fid,
+                        "severity": sev,
+                        "stderr_excerpt": self.sanitize(st["stderr"].strip()[:300]),
+                    }
+                )
+        checks.append(parallel_ok)
+
+        # 4. Verify all 4 parallel branch tips resolve cleanly, are distinct, and contain batch 2 content
+        branch_oids: set[str] = set()
+        tips_ok = parallel_ok
+        for i in range(4):
+            r_rp = self.run_arks(
+                suite="R14",
+                level="D1",
+                personality="git",
+                argv=["rev-parse", f"r14-lane-{i}"],
+                cwd=repo,
+                oracle_argv=["rev-parse", f"r14-lane-{i}"],
+                compare_stdout=True,
+                label=f"R14 rev-parse r14-lane-{i}",
+            )
+            r_sh = self.run_arks(
+                suite="R14",
+                level="D1",
+                personality="git",
+                argv=["show", f"r14-lane-{i}:lane_{i}_a.txt"],
+                cwd=repo,
+                oracle_argv=["show", f"r14-lane-{i}:lane_{i}_a.txt"],
+                compare_stdout=True,
+                label=f"R14 show r14-lane-{i}:lane_{i}_a.txt",
+            )
+            if r_rp["ok"] and r_sh["ok"] and f"lane={i} file=a batch=2" in r_sh["stdout"]:
+                branch_oids.add(r_rp["stdout"].strip())
+            else:
+                tips_ok = False
+        tips_ok = tips_ok and len(branch_oids) == 4
+        checks.append(tips_ok)
+
+        # 5. Cross-worktree shared durable arks lease visibility & contention (wt0 grants -> wt1 contends -> wt2 inspects)
+        r_lg = self.run_arks(
+            suite="R14",
+            level="D2",
+            personality="arks",
+            argv=["lease", "grant", "lane:r14:hotfile", "--holder", "agent-wt0", "--ttl-secs", "60"],
+            cwd=wt_dirs[0] if wt_dirs[0].is_dir() else repo,
+            label="R14 lease grant from wt0",
+        )
+        grant_ok = r_lg["ok"] and "lane:r14:hotfile" in r_lg["stdout"] and "agent-wt0" in r_lg["stdout"]
+        if r_lg["ok"] and not grant_ok:
+            self.record_friction(
+                suite="R14",
+                level="D2",
+                severity="P1",
+                title="R14 lease grant stdout missing resource or holder",
+                argv=["lease", "grant", "lane:r14:hotfile", "--holder", "agent-wt0", "--ttl-secs", "60"],
+                detail=r_lg["stdout"][:250],
+                personality="arks",
+            )
+        checks.append(grant_ok)
+
+        # Second linked worktree (wt1) MUST see the shared common-dir lease and fail closed!
+        r_lc = self.run_arks(
+            suite="R14",
+            level="D2",
+            personality="arks",
+            argv=["lease", "grant", "lane:r14:hotfile", "--holder", "agent-wt1", "--ttl-secs", "60"],
+            cwd=wt_dirs[1] if wt_dirs[1].is_dir() else repo,
+            expect_rc=None,
+            label="R14 cross-worktree lease contention from wt1",
+        )
+        contend_ok = r_lc["rc"] != 0
+        if not contend_ok:
+            self.record_friction(
+                suite="R14",
+                level="D2",
+                severity="P0",
+                title="R14 cross-worktree lease grant from wt1 bypassed wt0 active lease",
+                argv=["lease", "grant", "lane:r14:hotfile", "--holder", "agent-wt1", "--ttl-secs", "60"],
+                detail=(r_lc["stdout"] + r_lc["stderr"])[:300],
+                personality="arks",
+            )
+        checks.append(contend_ok)
+
+        # Third linked worktree (wt2) inspects shared lease via --json
+        r_li = self.run_arks(
+            suite="R14",
+            level="D2",
+            personality="arks",
+            argv=["lease", "inspect", "--json"],
+            cwd=wt_dirs[2] if wt_dirs[2].is_dir() else repo,
+            label="R14 cross-worktree lease inspect --json from wt2",
+        )
+        inspect_ok = r_li["ok"] and "lane:r14:hotfile" in r_li["stdout"] and "agent-wt0" in r_li["stdout"]
+        if r_li["ok"] and not inspect_ok:
+            self.record_friction(
+                suite="R14",
+                level="D2",
+                severity="P1",
+                title="R14 lease inspect --json from wt2 did not see wt0 lease",
+                argv=["lease", "inspect", "--json"],
+                detail=r_li["stdout"][:300],
+                personality="arks",
+            )
+        checks.append(inspect_ok)
+
+        # Release by wt0 -> re-grant by wt1 -> release by wt1
+        r_lrel0 = self.run_arks(
+            suite="R14",
+            level="D2",
+            personality="arks",
+            argv=["lease", "release", "lane:r14:hotfile", "--holder", "agent-wt0"],
+            cwd=wt_dirs[0] if wt_dirs[0].is_dir() else repo,
+            label="R14 lease release by wt0",
+        )
+        r_lg1 = self.run_arks(
+            suite="R14",
+            level="D2",
+            personality="arks",
+            argv=["lease", "grant", "lane:r14:hotfile", "--holder", "agent-wt1", "--ttl-secs", "60"],
+            cwd=wt_dirs[1] if wt_dirs[1].is_dir() else repo,
+            label="R14 lease re-grant by wt1 after release",
+        )
+        r_lrel1 = self.run_arks(
+            suite="R14",
+            level="D2",
+            personality="arks",
+            argv=["lease", "release", "lane:r14:hotfile", "--holder", "agent-wt1"],
+            cwd=wt_dirs[1] if wt_dirs[1].is_dir() else repo,
+            label="R14 lease release by wt1",
+        )
+        checks.append(r_lrel0["ok"] and r_lg1["ok"] and r_lrel1["ok"])
+
+        # Short-TTL (1s) lease expiry -> arks lease expire --json -> reclaim by new holder
+        r_lt1 = self.run_arks(
+            suite="R14",
+            level="D2",
+            personality="arks",
+            argv=["lease", "grant", "lane:r14:ephemeral", "--holder", "agent-short", "--ttl-secs", "1"],
+            cwd=repo,
+            label="R14 lease grant short TTL 1s",
+        )
+        time.sleep(1.5)
+        r_lexp = self.run_arks(
+            suite="R14",
+            level="D2",
+            personality="arks",
+            argv=["lease", "expire", "--json"],
+            cwd=repo,
+            label="R14 lease expire --json after TTL",
+        )
+        r_lrec = self.run_arks(
+            suite="R14",
+            level="D2",
+            personality="arks",
+            argv=["lease", "grant", "lane:r14:ephemeral", "--holder", "agent-reclaimer", "--ttl-secs", "60"],
+            cwd=repo,
+            label="R14 lease reclaim after expiry",
+        )
+        self.run_arks(
+            suite="R14",
+            level="D2",
+            personality="arks",
+            argv=["lease", "release", "lane:r14:ephemeral", "--holder", "agent-reclaimer"],
+            cwd=repo,
+            expect_rc=None,
+            label="R14 lease cleanup ephemeral",
+        )
+        checks.append(r_lt1["ok"] and r_lexp["ok"] and r_lrec["ok"])
+
+        # 6. worktree remove (wt0..wt2) + manual rmtree(wt3) + worktree prune
+        rem_ok = True
+        for i in range(3):
+            r_rm = self.run_arks(
+                suite="R14",
+                level="D2",
+                personality="git",
+                argv=["worktree", "remove", str(wt_dirs[i])],
+                cwd=repo,
+                label=f"R14 worktree remove r14-wt-{i}",
+            )
+            if not (r_rm["ok"] and not wt_dirs[i].exists()):
+                rem_ok = False
+        shutil.rmtree(wt_dirs[3], ignore_errors=True)
+        r_pr = self.run_arks(
+            suite="R14",
+            level="D2",
+            personality="git",
+            argv=["worktree", "prune"],
+            cwd=repo,
+            label="R14 worktree prune missing wt3",
+        )
+        r_wtl_after = self.run_arks(
+            suite="R14",
+            level="D1",
+            personality="git",
+            argv=["worktree", "list", "--porcelain"],
+            cwd=repo,
+            oracle_argv=["worktree", "list", "--porcelain"],
+            compare_stdout=True,
+            label="R14 worktree list after remove/prune",
+        )
+        prune_ok = (
+            rem_ok
+            and r_pr["ok"]
+            and r_wtl_after["ok"]
+            and all(f"r14-wt-{i}" not in r_wtl_after["stdout"] for i in range(4))
+        )
+        checks.append(prune_ok)
+
+        # 7. arks lock inspect & lock clear --stale dead-PID vs live-PID vs unknown-liveness safety
+        dead_pid = 99999999
+        while pathlib.Path(f"/proc/{dead_pid}").exists():
+            dead_pid += 1
+        live_pid = os.getpid()
+        locks_dir = repo / ".git" / "refs" / "heads"
+        stale_lock = locks_dir / "r14-stale.lock"
+        live_lock = locks_dir / "r14-live.lock"
+        unknown_lock = locks_dir / "r14-unknown.lock"
+        stale_lock.write_text(f"{dead_pid}\n", encoding="utf-8")
+        live_lock.write_text(f"{live_pid}\n", encoding="utf-8")
+        unknown_lock.write_text("opaque-lock-payload\n", encoding="utf-8")
+        try:
+            r_lki = self.run_arks(
+                suite="R14",
+                level="D1",
+                personality="arks",
+                argv=["lock", "inspect"],
+                cwd=repo,
+                label="R14 lock inspect classification",
+            )
+            lki_lines = r_lki["stdout"].splitlines()
+            has_stale = any("r14-stale.lock" in ln and "stale-candidate" in ln for ln in lki_lines)
+            has_live = any("r14-live.lock" in ln and "live-holder" in ln for ln in lki_lines)
+            has_unknown = any("r14-unknown.lock" in ln and "unknown-liveness" in ln for ln in lki_lines)
+            lki_ok = r_lki["ok"] and has_stale and has_live and has_unknown
+            if r_lki["ok"] and not lki_ok:
+                self.record_friction(
+                    suite="R14",
+                    level="D1",
+                    severity="P1",
+                    title="R14 lock inspect misclassified stale/live/unknown lock files",
+                    argv=["lock", "inspect"],
+                    detail=f"stale={has_stale} live={has_live} unknown={has_unknown}",
+                    personality="arks",
+                )
+            checks.append(lki_ok)
+
+            # Clear dead-PID lock cleanly
+            r_cs = self.run_arks(
+                suite="R14",
+                level="D2",
+                personality="arks",
+                argv=["lock", "clear", "--stale", str(stale_lock)],
+                cwd=repo,
+                label="R14 lock clear --stale dead PID",
+            )
+            cs_ok = r_cs["ok"] and not stale_lock.exists()
+            if r_cs["ok"] and not cs_ok:
+                self.record_friction(
+                    suite="R14",
+                    level="D2",
+                    severity="P1",
+                    title="R14 lock clear --stale exited 0 without removing dead-PID lock",
+                    argv=["lock", "clear", "--stale", "<stale-lock>"],
+                    detail="stale lock file still present",
+                    personality="arks",
+                )
+            checks.append(cs_ok)
+
+            # Refuse live-PID lock fail-closed and preserve file
+            r_cl = self.run_arks(
+                suite="R14",
+                level="D2",
+                personality="arks",
+                argv=["lock", "clear", "--stale", str(live_lock)],
+                cwd=repo,
+                expect_rc=None,
+                label="R14 lock clear --stale refuses live PID",
+            )
+            cl_ok = r_cl["rc"] != 0 and live_lock.exists()
+            if not cl_ok:
+                self.record_friction(
+                    suite="R14",
+                    level="D2",
+                    severity="P0",
+                    title="R14 lock clear --stale failed to protect live-PID lock file",
+                    argv=["lock", "clear", "--stale", "<live-lock>"],
+                    detail=f"rc={r_cl['rc']} exists={live_lock.exists()}",
+                    personality="arks",
+                )
+            checks.append(cl_ok)
+
+            # Refuse unknown-liveness lock without --force-stale, then clear WITH --force-stale
+            r_cu_deny = self.run_arks(
+                suite="R14",
+                level="D2",
+                personality="arks",
+                argv=["lock", "clear", "--stale", str(unknown_lock)],
+                cwd=repo,
+                expect_rc=None,
+                label="R14 lock clear --stale refuses unknown liveness",
+            )
+            r_cu_force = self.run_arks(
+                suite="R14",
+                level="D2",
+                personality="arks",
+                argv=["lock", "clear", "--stale", "--force-stale", str(unknown_lock)],
+                cwd=repo,
+                label="R14 lock clear --stale --force-stale unknown liveness",
+            )
+            cu_ok = r_cu_deny["rc"] != 0 and r_cu_force["ok"] and not unknown_lock.exists()
+            if not cu_ok:
+                self.record_friction(
+                    suite="R14",
+                    level="D2",
+                    severity="P1",
+                    title="R14 lock clear --stale unknown-liveness guard or --force-stale failed",
+                    argv=["lock", "clear", "--stale", "--force-stale", "<unknown-lock>"],
+                    detail=f"deny_rc={r_cu_deny['rc']} force_ok={r_cu_force['ok']} exists={unknown_lock.exists()}",
+                    personality="arks",
+                )
+            checks.append(cu_ok)
+        finally:
+            for lf in (stale_lock, live_lock, unknown_lock):
+                if lf.exists():
+                    lf.unlink()
+
+        # 8. External stock-git integrity oracle
+        checks.append(self.run_fsck_oracle("R14", repo, "R14 concurrent worktrees, leases & lock recovery"))
+        return {"passed": sum(checks), "total": len(checks)}
+
+    # ------------------------------------------------------------------
+    # R15 — Pack D: IDE Drop-In -z Porcelain, Unicode/Spaces, Symlinks, Exec Bits, CRLF & Unborn HEAD (D1/D2)
+    # ------------------------------------------------------------------
+    def suite_r15(self) -> dict[str, Any]:
+        repo = self.tmp_root / "r15-edge-paths"
+        repo.mkdir(parents=True, exist_ok=True)
+        checks: list[bool] = []
+        env = self._owner_env()
+
+        # 1. Unborn HEAD edge cases (init -b main, status --porcelain=v2 --branch -z, rev-parse HEAD, branch)
+        r_init = self.run_arks(
+            suite="R15",
+            level="D2",
+            personality="git",
+            argv=["init", "-b", "main"],
+            cwd=repo,
+            label="R15 init -b main (unborn HEAD)",
+        )
+        self.run_arks(suite="R15", level="D2", personality="git", argv=["config", "user.name", OWNER_NAME], cwd=repo, label="R15 config user.name")
+        self.run_arks(suite="R15", level="D2", personality="git", argv=["config", "user.email", OWNER_EMAIL], cwd=repo, label="R15 config user.email")
+        self.run_arks(suite="R15", level="D2", personality="git", argv=["config", "core.autocrlf", "false"], cwd=repo, label="R15 config core.autocrlf false")
+
+        r_unborn_st = self.run_arks(
+            suite="R15",
+            level="D1",
+            personality="git",
+            argv=["status", "--porcelain=v2", "--branch", "-z"],
+            cwd=repo,
+            oracle_argv=["status", "--porcelain=v2", "--branch", "-z"],
+            compare_stdout=True,
+            label="R15 unborn HEAD status --porcelain=v2 --branch -z",
+        )
+        checks.append(r_init["ok"] and r_unborn_st["ok"])
+
+        r_unborn_rp = self.run_arks(
+            suite="R15",
+            level="D1",
+            personality="git",
+            argv=["rev-parse", "--verify", "HEAD"],
+            cwd=repo,
+            expect_rc=None,
+            oracle_argv=["rev-parse", "--verify", "HEAD"],
+            label="R15 unborn HEAD rev-parse --verify HEAD",
+        )
+        r_unborn_br = self.run_arks(
+            suite="R15",
+            level="D1",
+            personality="git",
+            argv=["branch"],
+            cwd=repo,
+            oracle_argv=["branch"],
+            compare_stdout=True,
+            label="R15 unborn HEAD branch",
+        )
+        checks.append(r_unborn_rp["rc"] != 0 and r_unborn_rp["ok"] and r_unborn_br["ok"])
+
+        # Stage initial file on unborn HEAD and verify diff --cached --raw -z vs stock git
+        (repo / "README.md").write_text("# R15 edge paths\n", encoding="utf-8")
+        self.run_arks(suite="R15", level="D2", personality="git", argv=["add", "README.md"], cwd=repo, label="R15 add README.md on unborn HEAD")
+        r_unborn_diff = self.run_arks(
+            suite="R15",
+            level="D1",
+            personality="git",
+            argv=["diff", "--cached", "--raw", "-z"],
+            cwd=repo,
+            oracle_argv=["diff", "--cached", "--raw", "-z"],
+            compare_stdout=True,
+            label="R15 unborn HEAD diff --cached --raw -z",
+        )
+        r_init_commit = self.run_arks(
+            suite="R15",
+            level="D2",
+            personality="git",
+            argv=["commit", "-m", "chore(r15): initial commit"],
+            cwd=repo,
+            env=env,
+            label="R15 initial commit",
+        )
+        checks.append(r_unborn_diff["ok"] and r_init_commit["ok"])
+
+        # 2. Unicode + spaces + brackets paths & NUL-delimited (-z) IDE drop-in porcelain parity
+        space_rel = "dir with spaces/my file.txt"
+        unicode_rel = "caf\u00e9/\u65e5\u672c\u8a9e.txt"
+        bracket_rel = "nested/sub dir/item [1].txt"
+        untracked_rel = "dir with spaces/untracked na\u00efve.txt"
+
+        for rel, body in (
+            (space_rel, "space v1\n"),
+            (unicode_rel, "unicode v1\n"),
+            (bracket_rel, "bracket v1\n"),
+        ):
+            p = repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+        self.run_arks(
+            suite="R15",
+            level="D2",
+            personality="git",
+            argv=["add", space_rel, unicode_rel, bracket_rel],
+            cwd=repo,
+            label="R15 add Unicode/space paths",
+        )
+        self.run_arks(
+            suite="R15",
+            level="D2",
+            personality="git",
+            argv=["commit", "-m", "feat(r15): add Unicode and space paths"],
+            cwd=repo,
+            env=env,
+            label="R15 commit Unicode/space paths",
+        )
+
+        # ls-files -z exact parity (unquoted UTF-8 + NUL separated)
+        r_lsf = self.run_arks(
+            suite="R15",
+            level="D1",
+            personality="git",
+            argv=["ls-files", "-z"],
+            cwd=repo,
+            oracle_argv=["ls-files", "-z"],
+            compare_stdout=True,
+            label="R15 ls-files -z Unicode/spaces",
+        )
+        checks.append(r_lsf["ok"] and f"{unicode_rel}\x00" in r_lsf["stdout"] and f"{space_rel}\x00" in r_lsf["stdout"])
+
+        # Create mixed staged + unstaged + untracked changes with Unicode/spaces
+        (repo / unicode_rel).write_text("unicode v2 staged\n", encoding="utf-8")
+        self.run_arks(suite="R15", level="D2", personality="git", argv=["add", unicode_rel], cwd=repo, label="R15 stage Unicode edit")
+        (repo / space_rel).write_text("space v2 unstaged\n", encoding="utf-8")
+        (repo / untracked_rel).write_text("untracked unicode\n", encoding="utf-8")
+
+        checks.append(
+            self.run_arks(
+                suite="R15",
+                level="D1",
+                personality="git",
+                argv=["status", "--porcelain=v2", "--branch", "-z"],
+                cwd=repo,
+                oracle_argv=["status", "--porcelain=v2", "--branch", "-z"],
+                compare_stdout=True,
+                label="R15 status --porcelain=v2 --branch -z mixed Unicode/spaces",
+            )["ok"]
+        )
+        checks.append(
+            self.run_arks(
+                suite="R15",
+                level="D1",
+                personality="git",
+                argv=["status", "--porcelain=v1", "-z"],
+                cwd=repo,
+                oracle_argv=["status", "--porcelain=v1", "-z"],
+                compare_stdout=True,
+                label="R15 status --porcelain=v1 -z mixed Unicode/spaces",
+            )["ok"]
+        )
+        checks.append(
+            self.run_arks(
+                suite="R15",
+                level="D1",
+                personality="git",
+                argv=["diff", "--cached", "--raw", "-z"],
+                cwd=repo,
+                oracle_argv=["diff", "--cached", "--raw", "-z"],
+                compare_stdout=True,
+                label="R15 diff --cached --raw -z Unicode",
+            )["ok"]
+        )
+        checks.append(
+            self.run_arks(
+                suite="R15",
+                level="D1",
+                personality="git",
+                argv=["diff", "--raw", "-z"],
+                cwd=repo,
+                oracle_argv=["diff", "--raw", "-z"],
+                compare_stdout=True,
+                label="R15 diff --raw -z spaces",
+            )["ok"]
+        )
+        checks.append(
+            self.run_arks(
+                suite="R15",
+                level="D1",
+                personality="git",
+                argv=["diff", "--name-only", "-z"],
+                cwd=repo,
+                oracle_argv=["diff", "--name-only", "-z"],
+                compare_stdout=True,
+                label="R15 diff --name-only -z spaces",
+            )["ok"]
+        )
+
+        # Clean mixed state into a commit
+        self.run_arks(suite="R15", level="D2", personality="git", argv=["add", "-A"], cwd=repo, label="R15 add -A Unicode/spaces")
+        self.run_arks(suite="R15", level="D2", personality="git", argv=["commit", "-m", "chore(r15): commit Unicode/space edits"], cwd=repo, env=env, label="R15 commit mixed edits")
+
+        # 3. Symlinks (120000 mode): add, commit, ls-tree, retarget detection, restore without dereferencing
+        sym_path = repo / "link_to_readme"
+        os.symlink("README.md", sym_path)
+        self.run_arks(suite="R15", level="D2", personality="git", argv=["add", "link_to_readme"], cwd=repo, label="R15 add symlink")
+        self.run_arks(suite="R15", level="D2", personality="git", argv=["commit", "-m", "feat(r15): add relative symlink"], cwd=repo, env=env, label="R15 commit symlink")
+
+        r_sym_tree = self.run_arks(
+            suite="R15",
+            level="D1",
+            personality="git",
+            argv=["ls-tree", "HEAD", "link_to_readme"],
+            cwd=repo,
+            oracle_argv=["ls-tree", "HEAD", "link_to_readme"],
+            compare_stdout=True,
+            label="R15 ls-tree symlink 120000 mode",
+        )
+        sym_tree_ok = r_sym_tree["ok"] and r_sym_tree["stdout"].startswith("120000 blob ")
+        if r_sym_tree["ok"] and not sym_tree_ok:
+            self.record_friction(
+                suite="R15",
+                level="D2",
+                severity="P1",
+                title="R15 add/commit did not record symlink as 120000 tree entry",
+                argv=["ls-tree", "HEAD", "link_to_readme"],
+                detail=f"ls-tree={r_sym_tree['stdout']!r}",
+            )
+        checks.append(sym_tree_ok)
+
+        sym_path.unlink()
+        os.symlink(space_rel, sym_path)
+        r_sym_st = self.run_arks(
+            suite="R15",
+            level="D1",
+            personality="git",
+            argv=["status", "--porcelain=v1"],
+            cwd=repo,
+            oracle_argv=["status", "--porcelain=v1"],
+            compare_stdout=True,
+            label="R15 status detects retargeted symlink",
+        )
+        r_sym_res = self.run_arks(
+            suite="R15",
+            level="D2",
+            personality="git",
+            argv=["restore", "link_to_readme"],
+            cwd=repo,
+            label="R15 restore retargeted symlink",
+        )
+        sym_restored_ok = (
+            r_sym_st["ok"]
+            and r_sym_res["ok"]
+            and sym_path.is_symlink()
+            and os.readlink(sym_path) == "README.md"
+        )
+        if r_sym_st["ok"] and r_sym_res["ok"] and not sym_restored_ok:
+            self.record_friction(
+                suite="R15",
+                level="D2",
+                severity="P1",
+                title="R15 restore dereferenced or failed to restore symlink target",
+                argv=["restore", "link_to_readme"],
+                detail=f"is_symlink={sym_path.is_symlink()}",
+            )
+        checks.append(sym_restored_ok)
+
+        # 4. Executable mode bits (100755 -> update-index --chmod=-x -> 100644 + filemode status detection)
+        script_path = repo / "run.sh"
+        script_path.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        os.chmod(script_path, 0o755)
+        self.run_arks(suite="R15", level="D2", personality="git", argv=["add", "run.sh"], cwd=repo, label="R15 add executable run.sh")
+        self.run_arks(suite="R15", level="D2", personality="git", argv=["commit", "-m", "feat(r15): add executable script"], cwd=repo, env=env, label="R15 commit executable run.sh")
+
+        r_exec_tree = self.run_arks(
+            suite="R15",
+            level="D1",
+            personality="git",
+            argv=["ls-tree", "HEAD", "run.sh"],
+            cwd=repo,
+            oracle_argv=["ls-tree", "HEAD", "run.sh"],
+            compare_stdout=True,
+            label="R15 ls-tree executable 100755 mode",
+        )
+        checks.append(r_exec_tree["ok"] and r_exec_tree["stdout"].startswith("100755 blob "))
+
+        r_chmod = self.run_arks(
+            suite="R15",
+            level="D2",
+            personality="git",
+            argv=["update-index", "--chmod=-x", "run.sh"],
+            cwd=repo,
+            label="R15 update-index --chmod=-x run.sh",
+        )
+        self.run_arks(suite="R15", level="D2", personality="git", argv=["commit", "-m", "chore(r15): drop executable bit"], cwd=repo, env=env, label="R15 commit chmod=-x")
+        r_noexec_tree = self.run_arks(
+            suite="R15",
+            level="D1",
+            personality="git",
+            argv=["ls-tree", "HEAD", "run.sh"],
+            cwd=repo,
+            oracle_argv=["ls-tree", "HEAD", "run.sh"],
+            compare_stdout=True,
+            label="R15 ls-tree non-executable 100644 mode",
+        )
+        checks.append(r_chmod["ok"] and r_noexec_tree["ok"] and r_noexec_tree["stdout"].startswith("100644 blob "))
+
+        # Worktree run.sh is still 0755 while index/HEAD is 100644: status MUST detect mode diff (core.fileMode=true)
+        r_mode_st = self.run_arks(
+            suite="R15",
+            level="D1",
+            personality="git",
+            argv=["status", "--porcelain=v1", "run.sh"],
+            cwd=repo,
+            oracle_argv=["status", "--porcelain=v1", "run.sh"],
+            compare_stdout=True,
+            label="R15 status detects worktree filemode diff (0755 vs 100644)",
+        )
+        checks.append(r_mode_st["ok"] and " M run.sh" in r_mode_st["stdout"])
+        os.chmod(script_path, 0o644)
+
+        # 5. CRLF & .gitattributes (text=auto, eol=crlf, eol=lf, binary)
+        (repo / ".gitattributes").write_text(
+            "* text=auto\n*.win text eol=crlf\n*.lf text eol=lf\n*.bin binary\n",
+            encoding="utf-8",
+        )
+        win_path = repo / "sample.win"
+        lf_path = repo / "sample.lf"
+        bin_path = repo / "sample.bin"
+        bin_payload = b"\x00\x01\r\n\xff\xfe"
+        win_path.write_bytes(b"win1\r\nwin2\r\n")
+        lf_path.write_bytes(b"lf1\r\nlf2\r\n")
+        bin_path.write_bytes(bin_payload)
+
+        self.run_arks(
+            suite="R15",
+            level="D2",
+            personality="git",
+            argv=["add", ".gitattributes", "sample.win", "sample.lf", "sample.bin"],
+            cwd=repo,
+            label="R15 add .gitattributes and CRLF/binary fixtures",
+        )
+        self.run_arks(
+            suite="R15",
+            level="D2",
+            personality="git",
+            argv=["commit", "-m", "feat(r15): add gitattributes CRLF and binary fixtures"],
+            cwd=repo,
+            env=env,
+            label="R15 commit gitattributes fixtures",
+        )
+
+        # Verify stored blobs via raw stock git cat-file (text normalized to LF; binary byte-exact)
+        lf_blob = subprocess.run(
+            ["git", "cat-file", "-p", "HEAD:sample.lf"], cwd=str(repo), capture_output=True, timeout=30
+        ).stdout
+        win_blob = subprocess.run(
+            ["git", "cat-file", "-p", "HEAD:sample.win"], cwd=str(repo), capture_output=True, timeout=30
+        ).stdout
+        bin_blob = subprocess.run(
+            ["git", "cat-file", "-p", "HEAD:sample.bin"], cwd=str(repo), capture_output=True, timeout=30
+        ).stdout
+        r_attr_st = self.run_arks(
+            suite="R15",
+            level="D1",
+            personality="git",
+            argv=["status", "--porcelain=v1"],
+            cwd=repo,
+            oracle_argv=["status", "--porcelain=v1"],
+            compare_stdout=True,
+            label="R15 clean status after gitattributes commit",
+        )
+        attr_store_ok = (
+            lf_blob == b"lf1\nlf2\n"
+            and win_blob == b"win1\nwin2\n"
+            and bin_blob == bin_payload
+            and r_attr_st["ok"]
+            and r_attr_st["stdout"].strip() == ""
+        )
+        if not attr_store_ok:
+            self.record_friction(
+                suite="R15",
+                level="D2",
+                severity="P1",
+                title="R15 .gitattributes checkin normalization or binary preservation mismatch",
+                argv=["add", ".gitattributes", "sample.win", "sample.lf", "sample.bin"],
+                detail=(
+                    f"lf_blob={lf_blob!r} win_blob={win_blob!r} "
+                    f"bin_exact={bin_blob == bin_payload} status={r_attr_st['stdout']!r}"
+                ),
+            )
+        checks.append(attr_store_ok)
+
+        # Delete and checkout/restore to verify checkout eol=crlf / eol=lf / binary materialization
+        for p in (win_path, lf_path, bin_path):
+            p.unlink()
+        r_attr_co = self.run_arks(
+            suite="R15",
+            level="D2",
+            personality="git",
+            argv=["checkout", "--", "sample.win", "sample.lf", "sample.bin"],
+            cwd=repo,
+            label="R15 checkout CRLF/LF/binary per .gitattributes",
+        )
+        win_out = win_path.read_bytes() if win_path.is_file() else b""
+        lf_out = lf_path.read_bytes() if lf_path.is_file() else b""
+        bin_out = bin_path.read_bytes() if bin_path.is_file() else b""
+        attr_co_ok = (
+            r_attr_co["ok"]
+            and win_out == b"win1\r\nwin2\r\n"
+            and lf_out == b"lf1\nlf2\n"
+            and bin_out == bin_payload
+        )
+        if r_attr_co["ok"] and not attr_co_ok:
+            self.record_friction(
+                suite="R15",
+                level="D2",
+                severity="P1",
+                title="R15 checkout -- did not apply .gitattributes eol=crlf/eol=lf/binary",
+                argv=["checkout", "--", "sample.win", "sample.lf", "sample.bin"],
+                detail=f"win_out={win_out!r} lf_out={lf_out!r} bin_exact={bin_out == bin_payload}",
+            )
+        checks.append(attr_co_ok)
+
+        # 6. External stock-git integrity oracle
+        checks.append(self.run_fsck_oracle("R15", repo, "R15 IDE -z, Unicode, symlinks, exec bits & CRLF"))
+        return {"passed": sum(checks), "total": len(checks)}
+
     def write_artifacts(self) -> dict[str, Any]:
         # 1. telemetry.jsonl
         tel_path = self.out_dir / "telemetry.jsonl"
@@ -4477,12 +5356,13 @@ PACK_SUITES: dict[str, list[str]] = {
     "pack-a": ["R8", "R9"],
     "pack-b": ["R10", "R11"],
     "pack-c": ["R12", "R13"],
-    "all": ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13"],
+    "pack-d": ["R14", "R15"],
+    "all": ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"],
 }
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run v1.0 arks dogfooding maintenance routine (R1-R13)")
+    parser = argparse.ArgumentParser(description="Run v1.0 arks dogfooding maintenance routine (R1-R15)")
     parser.add_argument("--arks-bin", default="target/release/arks", help="Path to compiled arks binary")
     parser.add_argument("--repo", default=".", help="Path to modootoday/arks repository root")
     parser.add_argument(
@@ -4506,7 +5386,7 @@ def main() -> int:
         "--pack",
         default="all",
         choices=sorted(PACK_SUITES.keys()),
-        help="Scenario pack selector (core=R1..R7, pack-a=R8..R9, pack-b=R10..R11, pack-c=R12..R13, all=R1..R13; overridden by --suites)",
+        help="Scenario pack selector (core=R1..R7, pack-a=R8..R9, pack-b=R10..R11, pack-c=R12..R13, pack-d=R14..R15, all=R1..R15; overridden by --suites)",
     )
     parser.add_argument(
         "--suites",
@@ -4552,6 +5432,8 @@ def main() -> int:
         "R11": runner.suite_r11,
         "R12": runner.suite_r12,
         "R13": runner.suite_r13,
+        "R14": runner.suite_r14,
+        "R15": runner.suite_r15,
     }
     if args.suites.strip():
         requested = [s.strip().upper() for s in args.suites.split(",") if s.strip()]
