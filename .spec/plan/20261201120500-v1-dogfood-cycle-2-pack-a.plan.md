@@ -1,9 +1,9 @@
 ---
 id: plan:root/20261201120500
 title: v1.0 dogfooding Cycle 2 — Pack A (R8-R9) empirical measurement, root-cause fixes, and v1.3.3 release
-status: active
+status: done
 created: 2026-12-01T12:05:00Z
-updated: 2026-12-01T12:05:00Z
+updated: 2026-12-01T12:50:00Z
 tags: [v1, maintenance, dogfooding, pack-a, cycle-2, verification, release]
 verify: manual
 rel:
