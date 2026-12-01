@@ -113,7 +113,7 @@ fn login_list(v: &Value, key: &str) -> Value {
 
 /// gh-named JSON row for a forge pull.
 pub(crate) fn gh_row(ctx: &Ctx, ctxrepo: (&str, &str), p: &Value) -> Map<String, Value> {
-    let state = if p["merged"].as_bool() == Some(true) {
+    let state = if p["merged"].as_bool() == Some(true) || p["merged_at"].is_string() {
         "MERGED"
     } else if s(p, "state") == "closed" {
         "CLOSED"
@@ -620,7 +620,8 @@ fn list(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
         return web(out, &ctx.web_url(&format!("/{o}/{r}/pulls")));
     }
     let api_state = if state == "merged" { "closed" } else { state };
-    let mut path = format!("/repos/{o}/{r}/pulls?state={api_state}");
+    let per_page = limit.min(100);
+    let mut path = format!("/repos/{o}/{r}/pulls?state={api_state}&per_page={per_page}");
     if let Some(b) = a.get(&["-B", "--base"]) {
         path.push_str(&format!("&base={}", super::common::enc(b)));
     }
@@ -642,7 +643,7 @@ fn list(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
     let labels = a.list(&["-l", "--label"]);
     let app = a.get(&["--app"]);
     pulls.retain(|p| {
-        (state != "merged" || p["merged"].as_bool() == Some(true))
+        (state != "merged" || p["merged"].as_bool() == Some(true) || p["merged_at"].is_string())
             && author
                 .as_deref()
                 .is_none_or(|w| p["user"]["login"].as_str() == Some(w))
