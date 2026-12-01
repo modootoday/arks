@@ -11,6 +11,8 @@ on:
     branches: [main]
     paths:
       - "README.md"
+      - "CHANGELOG.md"
+      - "SECURITY.md"
       - "Cargo.toml"
       - "docs/**"
       - "scripts/**"
@@ -20,6 +22,8 @@ on:
   pull_request:
     paths:
       - "README.md"
+      - "CHANGELOG.md"
+      - "SECURITY.md"
       - "docs/**"
       - "verify/scripts/public-surface-drift-check.py"
       - ".github/workflows/public-surface-drift.yml"
