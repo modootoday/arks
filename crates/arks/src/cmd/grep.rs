@@ -952,6 +952,7 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
             }
         }
         if !streamed_index {
+            wt_paths.clear();
             let index = read_index(&repo)?;
             let mut last = String::new();
             for e in &index.entries {

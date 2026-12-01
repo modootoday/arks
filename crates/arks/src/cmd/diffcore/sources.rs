@@ -79,6 +79,9 @@ pub fn worktree_side_if_changed_at(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Option<Side>>> {
+    if e.is_skip_worktree() || e.is_sparse_dir() {
+        return Ok(None);
+    }
     let meta = if cwd_is_work {
         fs::symlink_metadata(Path::new(&e.path))
     } else {
