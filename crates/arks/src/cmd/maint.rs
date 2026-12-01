@@ -7,9 +7,9 @@
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, refuse_unknown_flags};
 use arks_lease::{DurableLeaseStore, LeaseError, maint_scope};
-use arks_object::RawObject;
-use arks_oid::Oid;
-use arks_pack::{PackIndex, PackIndexView};
+use arks_object::{ObjectKind, RawObject};
+use arks_oid::{Oid, OidHashMap, OidHashSet, OidPrefixBuildHasher};
+use arks_pack::{NameHashVersion, PackIndex, PackIndexView};
 use arks_store::ObjectStore;
 use std::collections::HashSet;
 use std::fs;
@@ -173,6 +173,7 @@ pub fn cmd_repack(args: &[String]) -> CliResult<()> {
         o("write-midx", 'm', No, true),
         o("expire-to", ' ', Req, true),
         o("filter-to", ' ', Req, true),
+        o("name-hash-version", ' ', Req, false),
     ];
     // Positional arguments are accepted and ignored, as in stock git.
     let items = opt_parse::parse("repack", args, SPEC, opt_parse::Mode::default())?;
@@ -180,6 +181,10 @@ pub fn cmd_repack(args: &[String]) -> CliResult<()> {
     let keep_packs = items.values("keep-pack");
     let cruft = on("cruft");
     let parse_usize = |k: &str| items.value(k).and_then(|v| v.parse::<usize>().ok());
+    let name_hash_version = match items.value("name-hash-version") {
+        Some(v) => Some(crate::cmd::pack_objects::parse_name_hash_version(&v)?),
+        None => None,
+    };
     run_repack(&RepackOpts {
         all: on("-a") || on("-A") || cruft,
         loosen_unreachable: (on("-A") || cruft) && !on("keep-unreachable"),
@@ -191,6 +196,9 @@ pub fn cmd_repack(args: &[String]) -> CliResult<()> {
         keep_largest: false,
         no_reuse_delta: on("-f"),
         no_reuse_object: on("-F"),
+        write_bitmap: on("write-bitmap-index"),
+        write_midx: on("write-midx"),
+        name_hash_version,
         window: parse_usize("window"),
         depth: parse_usize("depth"),
         threads: parse_usize("threads"),
@@ -612,9 +620,24 @@ struct RepackOpts {
     keep_largest: bool,
     no_reuse_delta: bool,
     no_reuse_object: bool,
+    write_bitmap: bool,
+    write_midx: bool,
+    name_hash_version: Option<NameHashVersion>,
     window: Option<usize>,
     depth: Option<usize>,
     threads: Option<usize>,
+}
+
+fn remove_stale_midx_files(pack_dir: &std::path::Path) {
+    let _ = fs::remove_file(pack_dir.join("multi-pack-index"));
+    if let Ok(rd) = fs::read_dir(pack_dir) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with("multi-pack-index-") && n.ends_with(".bitmap") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
 }
 
 fn run_repack(o: &RepackOpts) -> CliResult<()> {
@@ -637,6 +660,10 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
             }
         }
     }
+    let hash_ver = match o.name_hash_version {
+        Some(v) => v,
+        None => crate::cmd::pack_objects::config_name_hash_version(&repo)?,
+    };
     let mut lease = DurableLeaseStore::open(repo.git_dir()).map_err(lease_err)?;
     lease.manager_mut().expire_due();
     let resource = maint_scope("gc");
@@ -648,7 +675,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
 
     let result = (|| -> CliResult<()> {
         let (reachable, reachable_order) =
-            crate::cmd::plumbing_ext::reachable_with_name_hashes(&repo, &[])?;
+            crate::cmd::plumbing_ext::reachable_with_name_hashes(&repo, &[], hash_ver)?;
         let need_loose_scan = !o.all || o.keep_unreachable;
         let loose: Vec<(Oid, std::path::PathBuf)> = if need_loose_scan {
             crate::cmd::plumbing_ext::loose_objects(&repo)
@@ -660,8 +687,8 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
         } else {
             Vec::new()
         };
-        // Existing packs: (base path, kept?, object names).
-        let mut packs: Vec<(std::path::PathBuf, bool, Vec<Oid>)> = Vec::new();
+        // Existing packs: (base path, kept?, already-parsed PackIndexView).
+        let mut packs: Vec<(std::path::PathBuf, bool, PackIndexView)> = Vec::new();
         if let Ok(rd) = fs::read_dir(&pack_dir) {
             let mut idx: Vec<std::path::PathBuf> = rd
                 .flatten()
@@ -684,7 +711,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                         || o.keep_packs.iter().any(|k| {
                             k.trim_end_matches(".pack") == name || k == &format!("{name}.pack")
                         }));
-                packs.push((base, kept, view.iter_oids().collect()));
+                packs.push((base, kept, view));
             }
         }
         if o.keep_largest {
@@ -697,54 +724,79 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                 packs[i].1 = true;
             }
         }
-        let in_kept: HashSet<Oid> = packs
-            .iter()
-            .filter(|p| p.1)
-            .flat_map(|p| p.2.iter().copied())
-            .collect();
-        let in_any_pack: HashSet<Oid> = if o.all {
-            HashSet::new()
-        } else {
-            packs.iter().flat_map(|p| p.2.iter().copied()).collect()
-        };
+        let mut in_kept = OidHashSet::default();
+        for p in packs.iter().filter(|p| p.1) {
+            in_kept.extend(p.2.iter_oids());
+        }
+        let mut in_any_pack = OidHashSet::default();
+        if !o.all {
+            for p in &packs {
+                in_any_pack.extend(p.2.iter_oids());
+            }
+        }
+
         // Objects for the new pack in chronological commit/tree walk order (delta locality).
-        let mut want: Vec<(Oid, u32)> = Vec::new();
-        let mut chosen: HashSet<Oid> = HashSet::new();
-        if o.all {
-            for &(x, nh) in &reachable_order {
+        let want: Vec<(Oid, u32)>;
+        let mut chosen_set: Option<OidHashSet> = None;
+        if o.all && in_kept.is_empty() && !o.keep_unreachable {
+            // Common `repack -ad` fast path: `reachable_order` is already deduplicated.
+            want = reachable_order;
+        } else if o.all {
+            let mut w = Vec::with_capacity(reachable_order.len());
+            let mut chosen =
+                OidHashSet::with_capacity_and_hasher(reachable_order.len(), OidPrefixBuildHasher);
+            for (x, nh) in reachable_order {
                 if !in_kept.contains(&x) && chosen.insert(x) {
-                    want.push((x, nh));
+                    w.push((x, nh));
                 }
             }
             if o.keep_unreachable {
                 for x in packs
                     .iter()
                     .filter(|p| !p.1)
-                    .flat_map(|p| p.2.iter().copied())
+                    .flat_map(|p| p.2.iter_oids())
                     .chain(loose.iter().map(|(x, _)| *x))
                     .filter(|x| !reachable.contains(x))
                 {
                     if chosen.insert(x) {
-                        want.push((x, 0));
+                        w.push((x, 0));
                     }
                 }
             }
+            want = w;
+            chosen_set = Some(chosen);
         } else {
-            let hash_by_oid: std::collections::HashMap<Oid, u32> =
-                reachable_order.iter().copied().collect();
+            let mut hash_by_oid =
+                OidHashMap::with_capacity_and_hasher(reachable_order.len(), OidPrefixBuildHasher);
+            for (x, nh) in reachable_order {
+                hash_by_oid.insert(x, nh);
+            }
+            let mut w = Vec::new();
+            let mut chosen = OidHashSet::default();
             for (x, _) in &loose {
                 if reachable.contains(x) && !in_any_pack.contains(x) && chosen.insert(*x) {
-                    want.push((*x, hash_by_oid.get(x).copied().unwrap_or(0)));
+                    w.push((*x, hash_by_oid.get(x).copied().unwrap_or(0)));
                 }
             }
+            want = w;
+            chosen_set = Some(chosen);
         }
+
         let window = o.window.unwrap_or(10);
         let depth = o.depth.unwrap_or(50).min(4095);
         let threads = crate::cmd::pack_objects::resolve_threads(o.threads);
-        let source_packs: Vec<std::path::PathBuf> =
-            packs.iter().filter(|p| !p.1).map(|p| p.0.clone()).collect();
+        let source_packs: Vec<crate::cmd::pack_objects::SourcePack<'_>> = packs
+            .iter()
+            .filter(|p| !p.1)
+            .map(|p| crate::cmd::pack_objects::SourcePack {
+                base: p.0.as_path(),
+                view: &p.2,
+            })
+            .collect();
+        let collect_kinds = o.write_bitmap && !o.write_midx;
         let Some(written) = crate::cmd::pack_objects::build_repack_pack(
             &repo,
+            &pack_dir,
             &want,
             &source_packs,
             !o.no_reuse_object,
@@ -753,8 +805,19 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
             depth,
             threads,
             None,
+            collect_kinds,
         )?
         else {
+            if o.write_midx && !packs.is_empty() {
+                crate::cmd::midx::write(
+                    &repo,
+                    repo.store().objects_dir(),
+                    None,
+                    None,
+                    o.write_bitmap,
+                )?;
+                return Ok(());
+            }
             if !o.quiet {
                 println!("Nothing new to pack.");
             }
@@ -764,9 +827,9 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
         let mut loosen: Vec<RawObject> = Vec::new();
         if o.all && o.delete && o.loosen_unreachable {
             for p in packs.iter().filter(|p| !p.1) {
-                for x in &p.2 {
-                    if !reachable.contains(x) {
-                        if let Ok(obj) = repo.get_object(x) {
+                for x in p.2.iter_oids() {
+                    if !reachable.contains(&x) {
+                        if let Ok(obj) = repo.get_object(&x) {
                             loosen.push(obj);
                         }
                     }
@@ -785,11 +848,20 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
         let index = PackIndex::from_entries(format, written.entries, written.checksum)?;
         let idx_bytes = index.encode()?;
         fs::create_dir_all(&pack_dir)?;
-        if !pack_path.is_file() {
-            fs::write(&pack_path, &written.pack)?;
-        }
+        written.temp_pack.persist(&pack_path)?;
         if !idx_path.is_file() {
             fs::write(&idx_path, &idx_bytes)?;
+        }
+        let write_rev_cfg = arks_config::ConfigSet::load(Some(repo.common_dir()))
+            .get("pack.writeReverseIndex")
+            .is_some_and(|v| {
+                matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1")
+            });
+        if (o.write_bitmap && !o.write_midx) || write_rev_cfg {
+            fs::write(
+                new_base.with_extension("rev"),
+                arks_pack::encode_rev(&index),
+            )?;
         }
         if o.delete {
             if o.all {
@@ -802,18 +874,28 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                         let _ = fs::remove_file(base.with_extension(ext));
                     }
                 }
+                if !o.write_midx {
+                    remove_stale_midx_files(&pack_dir);
+                }
                 for obj in loosen {
                     let _ = repo.store_mut().put(format, &obj);
                 }
             }
             // prune-packed: remove loose copies of packed objects.
             if need_loose_scan {
-                let packed_now: HashSet<Oid> = chosen.union(&in_kept).copied().collect();
-                let still_packed: HashSet<Oid> = if o.all {
-                    packed_now
+                let mut still_packed = OidHashSet::with_capacity_and_hasher(
+                    want.len() + in_kept.len(),
+                    OidPrefixBuildHasher,
+                );
+                if let Some(ref chosen) = chosen_set {
+                    still_packed.extend(chosen.iter().copied());
                 } else {
-                    packed_now.union(&in_any_pack).copied().collect()
-                };
+                    still_packed.extend(want.iter().map(|(o, _)| *o));
+                }
+                still_packed.extend(in_kept.iter().copied());
+                if !o.all {
+                    still_packed.extend(in_any_pack.iter().copied());
+                }
                 let to_remove: Vec<&std::path::Path> = loose
                     .iter()
                     .filter(|(x, _)| still_packed.contains(x))
@@ -835,7 +917,9 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                 // Fast path for `repack -ad`: unlink loose copies of packed OIDs
                 // directly in parallel without scanning 256 directories first.
                 let objects_dir = repo.store().objects_dir();
-                let oids: Vec<Oid> = chosen.union(&in_kept).copied().collect();
+                let mut oids: Vec<Oid> = Vec::with_capacity(want.len() + in_kept.len());
+                oids.extend(want.iter().map(|(o, _)| *o));
+                oids.extend(in_kept.iter().copied());
                 if oids.len() >= 256 && threads > 1 {
                     let chunk_size = oids.len().div_ceil(threads);
                     std::thread::scope(|s| {
@@ -858,6 +942,36 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                     let _ = fs::remove_dir(dir);
                 }
             }
+        }
+
+        // Release stale pack handles so subsequent bitmap / MIDX generation reads the new pack.
+        if o.write_midx || o.write_bitmap {
+            repo.store().release_pack_readers();
+        }
+        if o.write_midx {
+            let pref = format!("pack-{hex}.idx");
+            crate::cmd::midx::write(
+                &repo,
+                repo.store().objects_dir(),
+                None,
+                Some(&pref),
+                o.write_bitmap,
+            )?;
+        } else if o.write_bitmap {
+            let kinds: Vec<ObjectKind> = index
+                .entries
+                .iter()
+                .map(|e| {
+                    written
+                        .kinds
+                        .get(&e.oid)
+                        .copied()
+                        .or_else(|| repo.get_object(&e.oid).map(|obj| obj.kind).ok())
+                        .unwrap_or(ObjectKind::Blob)
+                })
+                .collect();
+            let bitmap = crate::cmd::pack_bitmap::encode(&repo, &index, &kinds)?;
+            fs::write(new_base.with_extension("bitmap"), bitmap)?;
         }
         Ok(())
     })();

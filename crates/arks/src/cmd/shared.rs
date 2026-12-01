@@ -80,7 +80,7 @@ pub(crate) fn resolve_rev(repo: &Repository, rev: &str) -> CliResult<Oid> {
                 "tree" => peel_to_kind(repo, &oid, ObjKind::Tree, rev)?,
                 "object" => oid,
                 "blob" | "tag" => {
-                    let k = repo.get_object(&oid)?.kind;
+                    let k = repo.store().visit_object(&oid, |kind, _| kind)?;
                     if k.as_str() != want {
                         return Err(CliError::Msg(format!("{rev}: not a {want}")));
                     }
@@ -90,11 +90,12 @@ pub(crate) fn resolve_rev(repo: &Repository, rev: &str) -> CliResult<Oid> {
             };
             continue;
         }
-        let digits: String = ops[1..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        ops = &ops[1 + digits.len()..];
+        let digit_len = ops.as_bytes()[1..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let digits = &ops[1..1 + digit_len];
+        ops = &ops[1 + digit_len..];
         let n: usize = if digits.is_empty() {
             1
         } else {
@@ -102,28 +103,174 @@ pub(crate) fn resolve_rev(repo: &Repository, rev: &str) -> CliResult<Oid> {
                 .parse()
                 .map_err(|_| CliError::Msg(format!("unknown revision: {rev}")))?
         };
-        oid = peel_to_kind(repo, &oid, ObjKind::Commit, rev)?;
         if op == b'~' {
-            let graph = if n >= 4 {
-                crate::cmd::commit_graph::CommitGraphIndex::open(repo)
+            if n == 0 {
+                oid = peel_to_kind(repo, &oid, ObjKind::Commit, rev)?;
             } else {
-                None
-            };
-            for _ in 0..n {
-                if let Some(Some(p1)) = graph.as_ref().and_then(|g| g.first_parent(&oid)) {
-                    oid = p1;
-                    continue;
+                let has_shallow = !repo.shallow_commits().is_empty();
+                let graph = if !has_shallow && n >= 4 {
+                    crate::cmd::commit_graph::CommitGraphIndex::open(repo)
+                } else {
+                    None
+                };
+                // First hop: if already in commit-graph we know `oid` is a commit and
+                // get its first parent without hitting ODB; otherwise peel tags and
+                // extract the first parent in one single `visit_object` call.
+                match graph.as_ref().and_then(|g| g.first_parent(&oid)) {
+                    Some(Some(p1)) => oid = p1,
+                    Some(None) => return Err(CliError::Msg(format!("{rev}: no first parent"))),
+                    None => oid = peel_commit_first_parent(repo, &oid, rev)?,
                 }
-                oid = commit_first_parent_fast(repo, &oid)?
-                    .ok_or_else(|| CliError::Msg(format!("{rev}: no first parent")))?;
+                if !has_shallow && graph.is_none() && n > 1 {
+                    oid = repo
+                        .store()
+                        .walk_first_parent_n(oid, n - 1)?
+                        .ok_or_else(|| CliError::Msg(format!("{rev}: no first parent")))?;
+                } else {
+                    for _ in 1..n {
+                        if let Some(hit) = graph.as_ref().and_then(|g| g.first_parent(&oid)) {
+                            oid = hit
+                                .ok_or_else(|| CliError::Msg(format!("{rev}: no first parent")))?;
+                            continue;
+                        }
+                        oid = commit_first_parent_fast(repo, &oid)?
+                            .ok_or_else(|| CliError::Msg(format!("{rev}: no first parent")))?;
+                    }
+                }
             }
         } else if n > 0 {
-            oid = *commit_parents_fast(repo, &oid)?
-                .get(n - 1)
-                .ok_or_else(|| CliError::Msg(format!("{rev}: no parent {n}")))?;
+            oid = peel_commit_nth_parent(repo, &oid, n, rev)?;
+        } else {
+            oid = peel_to_kind(repo, &oid, ObjKind::Commit, rev)?;
         }
     }
     Ok(oid)
+}
+
+#[inline]
+fn parse_commit_first_parent(payload: &[u8]) -> CliResult<Option<Oid>> {
+    for line in payload.split(|&b| b == b'\n') {
+        if line.is_empty() || line.starts_with(b"author ") {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(b"parent ") {
+            let s = std::str::from_utf8(rest)
+                .map_err(|_| CliError::Msg("invalid commit parent utf-8".into()))?;
+            return Ok(Some(Oid::from_hex(s)?));
+        }
+    }
+    Ok(None)
+}
+
+#[inline]
+fn parse_commit_nth_parent(payload: &[u8], n: usize) -> CliResult<Option<Oid>> {
+    let mut seen = 0usize;
+    for line in payload.split(|&b| b == b'\n') {
+        if line.is_empty() || line.starts_with(b"author ") {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(b"parent ") {
+            seen += 1;
+            if seen == n {
+                let s = std::str::from_utf8(rest)
+                    .map_err(|_| CliError::Msg("invalid commit parent utf-8".into()))?;
+                return Ok(Some(Oid::from_hex(s)?));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[inline]
+fn parse_commit_tree_oid(oid: &Oid, payload: &[u8]) -> CliResult<Oid> {
+    for line in payload.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(b"tree ") {
+            let s = std::str::from_utf8(rest)
+                .map_err(|_| CliError::Msg("invalid commit tree utf-8".into()))?;
+            return Ok(Oid::from_hex(s)?);
+        }
+    }
+    Err(CliError::Msg(format!(
+        "{}: commit missing tree",
+        oid.to_hex()
+    )))
+}
+
+fn peel_commit_first_parent(repo: &Repository, oid: &Oid, rev: &str) -> CliResult<Oid> {
+    let mut cur = *oid;
+    loop {
+        enum Step {
+            Tag(Oid),
+            Parent(Option<Oid>),
+            NotCommit,
+        }
+        let step = repo
+            .store()
+            .visit_object(&cur, |kind, payload| -> CliResult<Step> {
+                match kind {
+                    arks_object::ObjectKind::Tag => {
+                        let next = tag_target(payload).ok_or_else(|| {
+                            CliError::Msg(format!("bad tag object {}", cur.to_hex()))
+                        })?;
+                        Ok(Step::Tag(next))
+                    }
+                    arks_object::ObjectKind::Commit => {
+                        if repo.is_shallow_commit(&cur) {
+                            Ok(Step::Parent(None))
+                        } else {
+                            Ok(Step::Parent(parse_commit_first_parent(payload)?))
+                        }
+                    }
+                    _ => Ok(Step::NotCommit),
+                }
+            })??;
+        match step {
+            Step::Tag(next) => cur = next,
+            Step::Parent(Some(p)) => return Ok(p),
+            Step::Parent(None) => return Err(CliError::Msg(format!("{rev}: no first parent"))),
+            Step::NotCommit => return Err(CliError::Msg(format!("{rev}: expected commit"))),
+        }
+    }
+}
+
+fn peel_commit_nth_parent(repo: &Repository, oid: &Oid, n: usize, rev: &str) -> CliResult<Oid> {
+    let mut cur = *oid;
+    loop {
+        enum Step {
+            Tag(Oid),
+            Parent(Option<Oid>),
+            NotCommit,
+        }
+        let step = repo
+            .store()
+            .visit_object(&cur, |kind, payload| -> CliResult<Step> {
+                match kind {
+                    arks_object::ObjectKind::Tag => {
+                        let next = tag_target(payload).ok_or_else(|| {
+                            CliError::Msg(format!("bad tag object {}", cur.to_hex()))
+                        })?;
+                        Ok(Step::Tag(next))
+                    }
+                    arks_object::ObjectKind::Commit => {
+                        if repo.is_shallow_commit(&cur) {
+                            Ok(Step::Parent(None))
+                        } else {
+                            Ok(Step::Parent(parse_commit_nth_parent(payload, n)?))
+                        }
+                    }
+                    _ => Ok(Step::NotCommit),
+                }
+            })??;
+        match step {
+            Step::Tag(next) => cur = next,
+            Step::Parent(Some(p)) => return Ok(p),
+            Step::Parent(None) => return Err(CliError::Msg(format!("{rev}: no parent {n}"))),
+            Step::NotCommit => return Err(CliError::Msg(format!("{rev}: expected commit"))),
+        }
+    }
 }
 
 /// Fast zero-String-allocation extraction of a commit's first parent OID.
@@ -135,17 +282,7 @@ pub(crate) fn commit_first_parent_fast(repo: &Repository, oid: &Oid) -> CliResul
         if kind != arks_object::ObjectKind::Commit {
             return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
         }
-        for line in payload.split(|&b| b == b'\n') {
-            if line.is_empty() || line.starts_with(b"author ") {
-                break;
-            }
-            if let Some(rest) = line.strip_prefix(b"parent ") {
-                let s = std::str::from_utf8(rest)
-                    .map_err(|_| CliError::Msg("invalid commit parent utf-8".into()))?;
-                return Ok(Some(Oid::from_hex(s)?));
-            }
-        }
-        Ok(None)
+        parse_commit_first_parent(payload)
     })?
 }
 
@@ -190,20 +327,7 @@ pub(crate) fn commit_tree_fast(repo: &Repository, oid: &Oid) -> CliResult<Oid> {
         if kind != arks_object::ObjectKind::Commit {
             return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
         }
-        for line in payload.split(|&b| b == b'\n') {
-            if line.is_empty() {
-                break;
-            }
-            if let Some(rest) = line.strip_prefix(b"tree ") {
-                let s = std::str::from_utf8(rest)
-                    .map_err(|_| CliError::Msg("invalid commit tree utf-8".into()))?;
-                return Ok(Oid::from_hex(s)?);
-            }
-        }
-        Err(CliError::Msg(format!(
-            "{}: commit missing tree",
-            oid.to_hex()
-        )))
+        parse_commit_tree_oid(oid, payload)
     })?
 }
 
@@ -311,47 +435,102 @@ fn rev_path_colon(rev: &str) -> Option<usize> {
 
 /// Target of an annotated tag object (`object <hex>` header line).
 pub(crate) fn tag_target(payload: &[u8]) -> Option<Oid> {
-    let text = String::from_utf8_lossy(payload);
-    text.lines()
-        .take_while(|l| !l.is_empty())
-        .find_map(|l| l.strip_prefix("object "))
-        .and_then(|h| Oid::from_hex(h.trim()).ok())
+    for line in payload.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(b"object ") {
+            let s = std::str::from_utf8(rest).ok()?;
+            return Oid::from_hex(s.trim()).ok();
+        }
+    }
+    None
+}
+
+/// Recursively dereference annotated tags (`<rev>^{}`), returning `(peeled_oid, object_kind)`
+/// without double-fetching the target object.
+pub(crate) fn peel_tags_with_kind(
+    repo: &Repository,
+    oid: &Oid,
+) -> CliResult<(Oid, arks_object::ObjectKind)> {
+    let mut cur = *oid;
+    loop {
+        enum Step {
+            Tag(Oid),
+            Done(arks_object::ObjectKind),
+        }
+        let step = repo
+            .store()
+            .visit_object(&cur, |kind, payload| -> CliResult<Step> {
+                if kind == arks_object::ObjectKind::Tag {
+                    let next = tag_target(payload)
+                        .ok_or_else(|| CliError::Msg(format!("bad tag object {}", cur.to_hex())))?;
+                    Ok(Step::Tag(next))
+                } else {
+                    Ok(Step::Done(kind))
+                }
+            })??;
+        match step {
+            Step::Tag(next) => cur = next,
+            Step::Done(kind) => return Ok((cur, kind)),
+        }
+    }
 }
 
 /// Recursively dereference annotated tags (`<rev>^{}`).
 pub(crate) fn peel_tags(repo: &Repository, oid: &Oid) -> CliResult<Oid> {
-    let mut cur = *oid;
-    loop {
-        let obj = repo.store().get_shared(&cur)?;
-        if obj.kind != arks_object::ObjectKind::Tag {
-            return Ok(cur);
-        }
-        cur = tag_target(&obj.payload)
-            .ok_or_else(|| CliError::Msg(format!("bad tag object {}", cur.to_hex())))?;
-    }
+    let (cur, _kind) = peel_tags_with_kind(repo, oid)?;
+    Ok(cur)
 }
 
 /// Peel tags (and commit -> tree) until an object of `want` kind is reached.
+/// Performs a single `visit_object` per hop (never double-fetching the peeled object).
 pub(crate) fn peel_to_kind(
     repo: &Repository,
     oid: &Oid,
     want: ObjKind,
     rev: &str,
 ) -> CliResult<Oid> {
-    let cur = peel_tags(repo, oid)?;
-    let obj = repo.store().get_shared(&cur)?;
-    match (obj.kind, want) {
-        (arks_object::ObjectKind::Commit, ObjKind::Commit)
-        | (arks_object::ObjectKind::Tree, ObjKind::Tree) => Ok(cur),
-        (arks_object::ObjectKind::Commit, ObjKind::Tree) => commit_tree_fast(repo, &cur),
-        _ => Err(CliError::Msg(format!(
-            "{rev}: expected {}",
-            if want == ObjKind::Commit {
-                "commit"
-            } else {
-                "tree"
+    let mut cur = *oid;
+    loop {
+        enum Step {
+            Tag(Oid),
+            Done(Oid),
+            Wrong,
+        }
+        let step = repo
+            .store()
+            .visit_object(&cur, |kind, payload| -> CliResult<Step> {
+                match (kind, want) {
+                    (arks_object::ObjectKind::Tag, _) => {
+                        let next = tag_target(payload).ok_or_else(|| {
+                            CliError::Msg(format!("bad tag object {}", cur.to_hex()))
+                        })?;
+                        Ok(Step::Tag(next))
+                    }
+                    (arks_object::ObjectKind::Commit, ObjKind::Commit)
+                    | (arks_object::ObjectKind::Tree, ObjKind::Tree) => Ok(Step::Done(cur)),
+                    (arks_object::ObjectKind::Commit, ObjKind::Tree) => {
+                        Ok(Step::Done(parse_commit_tree_oid(&cur, payload)?))
+                    }
+                    _ => Ok(Step::Wrong),
+                }
+            })??;
+        match step {
+            Step::Tag(next) => cur = next,
+            Step::Done(res) => return Ok(res),
+            Step::Wrong => {
+                return Err(CliError::Msg(format!(
+                    "{rev}: expected {}",
+                    if want == ObjKind::Commit {
+                        "commit"
+                    } else {
+                        "tree"
+                    }
+                )));
             }
-        ))),
+        }
     }
 }
 
@@ -369,11 +548,45 @@ pub(crate) fn tree_entry_mode_at(
         if !cur_mode.is_tree() {
             return None;
         }
-        let (mode, oid) = tree_single_entry(repo, &cur, oid_kind, comp)?;
+        let (mode, oid) = tree_single_entry_bytes(repo, &cur, oid_kind, comp.as_bytes())?;
         cur_mode = mode;
         cur = oid;
     }
     Some((cur_mode, cur))
+}
+
+/// Zero-allocation walk of pre-split raw path components inside `tree`, returning `(TreeMode, Oid)`.
+pub(crate) fn tree_entry_mode_at_parts(
+    repo: &Repository,
+    tree: &Oid,
+    parts: &[&[u8]],
+) -> Option<(arks_object::TreeMode, Oid)> {
+    let mut cur = *tree;
+    let mut cur_mode = arks_object::TreeMode::Tree;
+    let oid_kind = repo.oid_kind();
+    for &comp in parts {
+        if !cur_mode.is_tree() {
+            return None;
+        }
+        let (mode, oid) = tree_single_entry_bytes(repo, &cur, oid_kind, comp)?;
+        cur_mode = mode;
+        cur = oid;
+    }
+    Some((cur_mode, cur))
+}
+
+#[inline]
+pub(crate) fn tree_single_entry_bytes(
+    repo: &Repository,
+    tree: &Oid,
+    oid_kind: arks_oid::OidKind,
+    name: &[u8],
+) -> Option<(arks_object::TreeMode, Oid)> {
+    let obj = repo.store().get_shared(tree).ok()?;
+    if obj.kind != arks_object::ObjectKind::Tree {
+        return None;
+    }
+    arks_object::Tree::find_raw_entry(&obj.payload, oid_kind, name).ok()?
 }
 
 #[inline]
@@ -383,11 +596,7 @@ fn tree_single_entry(
     oid_kind: arks_oid::OidKind,
     name: &str,
 ) -> Option<(arks_object::TreeMode, Oid)> {
-    let obj = repo.store().get_shared(tree).ok()?;
-    if obj.kind != arks_object::ObjectKind::Tree {
-        return None;
-    }
-    arks_object::Tree::find_raw_entry(&obj.payload, oid_kind, name.as_bytes()).ok()?
+    tree_single_entry_bytes(repo, tree, oid_kind, name.as_bytes())
 }
 
 /// Result of comparing a literal path across two trees with subtree OID short-circuiting.
@@ -857,18 +1066,18 @@ fn collect_untracked_sorted_rec(
         }
         rel_buf.push_str(&name_str);
         let is_dir = ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-        let is_indexed = index_contains_path(entries, rel_buf.as_str());
-        let mut ignored = false;
-        if !is_indexed {
-            if let Some(ig) = ignore.as_deref_mut() {
-                if ig.is_ignored(rel_buf.as_str(), is_dir) {
-                    ignored = true;
+        if is_dir {
+            let child_entries = index_slice_under_dir(entries, rel_buf.as_str());
+            let is_indexed = index_contains_path(entries, rel_buf.as_str());
+            let mut ignored = false;
+            if !is_indexed {
+                if let Some(ig) = ignore.as_deref_mut() {
+                    if ig.is_ignored(rel_buf.as_str(), true) {
+                        ignored = true;
+                    }
                 }
             }
-        }
-        if !ignored {
-            if is_dir {
-                let child_entries = index_slice_under_dir(entries, rel_buf.as_str());
+            if !ignored {
                 let child_dir = dir.join(&name);
                 collect_untracked_sorted_rec(
                     &child_dir,
@@ -877,7 +1086,18 @@ fn collect_untracked_sorted_rec(
                     out,
                     ignore.as_deref_mut(),
                 )?;
-            } else if !is_indexed {
+            }
+        } else {
+            let is_indexed = index_contains_path(entries, rel_buf.as_str());
+            let mut ignored = false;
+            if !is_indexed {
+                if let Some(ig) = ignore.as_deref_mut() {
+                    if ig.is_ignored(rel_buf.as_str(), false) {
+                        ignored = true;
+                    }
+                }
+            }
+            if !ignored && !is_indexed {
                 out.push(rel_buf.clone());
             }
         }
@@ -1098,5 +1318,135 @@ mod date_tests {
             Some((1_112_911_993, "+0000".into()))
         );
         assert_eq!(parse_git_date("garbage"), None);
+    }
+
+    #[test]
+    fn collect_untracked_sorted_skips_collapsed_sparse_dirs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let work = tmp.path();
+        std::fs::create_dir_all(work.join("pkg_01/nested")).unwrap();
+        std::fs::create_dir_all(work.join("pkg_02")).unwrap();
+        std::fs::write(work.join("pkg_01/inside.txt"), b"x").unwrap();
+        std::fs::write(work.join("pkg_01/nested/deep.txt"), b"y").unwrap();
+        std::fs::write(work.join("pkg_02/tracked.txt"), b"t").unwrap();
+        std::fs::write(work.join("pkg_02/untracked.txt"), b"u").unwrap();
+        std::fs::write(work.join("top_untracked.txt"), b"top").unwrap();
+
+        let dummy_oid = arks_oid::Oid::from_hex(&"1".repeat(40)).unwrap();
+        let tracked = arks_index::IndexEntry {
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            dev: 0,
+            ino: 0,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            size: 1,
+            oid: dummy_oid,
+            flags: "pkg_02/tracked.txt".len() as u16,
+            flags_extended: None,
+            path: "pkg_02/tracked.txt".into(),
+        };
+        let sparse = arks_index::IndexEntry::sparse_dir("pkg_01/".into(), dummy_oid);
+        let mut entries = vec![tracked, sparse];
+        entries.sort_by(arks_index::cmp_entries);
+
+        let mut out = Vec::new();
+        super::collect_untracked_sorted(work, work, &entries, &mut out, false).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                "pkg_01/inside.txt".to_string(),
+                "pkg_01/nested/deep.txt".into(),
+                "pkg_02/untracked.txt".into(),
+                "top_untracked.txt".into()
+            ]
+        );
+    }
+
+    #[test]
+    fn peel_and_resolve_rev_tilde_and_caret_through_tag() {
+        use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree};
+        use arks_store::{ObjectFormat, ObjectStore};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let git_dir = tmp.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+        std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        let mut repo = arks_repo::Repository::open(&git_dir).unwrap();
+
+        let empty_tree = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Tree, Tree::default().encode().unwrap()),
+            )
+            .unwrap();
+        let sig = Signature {
+            name: "Tester".into(),
+            email: "t@example.com".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        };
+        let mut prev: Option<arks_oid::Oid> = None;
+        let mut chain = Vec::new();
+        for i in 0..6 {
+            let c = Commit {
+                tree: empty_tree,
+                parents: prev.into_iter().collect(),
+                author: sig.clone(),
+                committer: sig.clone(),
+                gpgsig: None,
+                message: format!("c{i}\n"),
+            };
+            let oid = repo
+                .store_mut()
+                .put(
+                    ObjectFormat::Sha1,
+                    &RawObject::new(ObjectKind::Commit, c.encode().unwrap()),
+                )
+                .unwrap();
+            chain.push(oid);
+            prev = Some(oid);
+        }
+        let tip = *chain.last().unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &tip, None)
+            .unwrap();
+
+        // Create an annotated tag pointing to tip.
+        let tag_payload = format!(
+            "object {}\ntype commit\ntag v1\ntagger Tester <t@example.com> 1700000000 +0000\n\nrelease\n",
+            tip.to_hex()
+        );
+        let tag_oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Tag, tag_payload.into_bytes()),
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/tags/v1", &tag_oid, None)
+            .unwrap();
+
+        assert_eq!(super::peel_tags(&repo, &tag_oid).unwrap(), tip);
+        assert_eq!(
+            super::peel_tags_with_kind(&repo, &tag_oid).unwrap(),
+            (tip, ObjectKind::Commit)
+        );
+        assert_eq!(
+            super::peel_to_kind(&repo, &tag_oid, super::ObjKind::Tree, "v1").unwrap(),
+            empty_tree
+        );
+        assert_eq!(super::resolve_rev(&repo, "HEAD~0").unwrap(), tip);
+        assert_eq!(super::resolve_rev(&repo, "HEAD~1").unwrap(), chain[4]);
+        assert_eq!(super::resolve_rev(&repo, "HEAD~5").unwrap(), chain[0]);
+        assert_eq!(super::resolve_rev(&repo, "v1~3").unwrap(), chain[2]);
+        assert_eq!(super::resolve_rev(&repo, "v1^").unwrap(), chain[4]);
+        assert!(super::resolve_rev(&repo, "HEAD~6").is_err());
     }
 }

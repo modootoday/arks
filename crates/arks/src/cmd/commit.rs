@@ -16,7 +16,7 @@ use crate::cmd::shared::{commit_signature, committer_signature, resolve_rev};
 use crate::cmd::sign::{sign_commit, want_sign_commit};
 use crate::cmd::trailers::{self, Cleanup, IfExists, IfMissing, NewTrailer, Where};
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, read_index, work_tree};
+use crate::util::{expand_index_if_sparse, open_repo, read_index, read_index_raw, work_tree};
 use arks_index::sort_entries;
 use arks_object::{Commit, ObjectKind, RawObject, Signature};
 use arks_oid::Oid;
@@ -475,7 +475,11 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
         cmd_add(&o.pathspecs)?;
     }
     let repo = open_repo()?;
-    let mut index = read_index(&repo)?;
+    let mut index = if o.pathspecs.is_empty() || o.include || o.patch || o.interactive {
+        read_index_raw(&repo)?
+    } else {
+        read_index(&repo)?
+    };
     if !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive {
         // `--only` (the default with paths): HEAD plus the named paths.
         let work = work_tree(&repo)?;
@@ -522,8 +526,18 @@ fn dry_run(p: &Parsed, o: &Opts) -> CliResult<()> {
     let result = (|| -> CliResult<bool> {
         let (entries, _) = prepare_index(o)?;
         let repo = open_repo()?;
-        let mut index = read_index(&repo)?;
+        let mut index = read_index_raw(&repo)?;
+        let has_sparse = entries.iter().any(arks_index::IndexEntry::is_sparse_dir);
         index.entries = entries;
+        if !has_sparse
+            && index.is_sparse()
+            && !o.pathspecs.is_empty()
+            && !o.include
+            && !o.patch
+            && !o.interactive
+        {
+            index.set_sparse_marker(false);
+        }
         crate::util::write_index(&repo, &index)?;
         let head = repo.head_oid().ok();
         let base = if o.amend {
@@ -535,7 +549,9 @@ fn dry_run(p: &Parsed, o: &Opts) -> CliResult<()> {
         } else {
             head
         };
-        let committable = tree_map(&repo, base.as_ref())? != index_map(&index.entries);
+        let mut check_index = index.clone();
+        let _ = expand_index_if_sparse(&repo, &mut check_index)?;
+        let committable = tree_map(&repo, base.as_ref())? != index_map(&check_index.entries);
         let mut st: Vec<String> = Vec::new();
         for it in &p.items {
             if let Item::Opt { key, val, neg } = it {

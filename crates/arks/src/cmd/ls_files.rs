@@ -13,7 +13,7 @@
 use crate::cmd::attr::{AttrValue, Attributes};
 use crate::cmd::ignore::Ignore;
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, read_index, work_tree};
+use crate::util::{open_repo, read_index, read_index_raw, work_tree};
 use arks_index::IndexEntry;
 use arks_object::{ObjectKind, RawObject};
 use arks_repo::Repository;
@@ -50,6 +50,7 @@ struct Opts {
     abbrev: Option<usize>,
     debug: bool,
     dedup: bool,
+    sparse: bool,
     format: Option<String>,
     specs: Vec<String>,
 }
@@ -122,7 +123,9 @@ fn parse(args: &[String]) -> CliResult<Opts> {
             "--no-debug" => o.debug = false,
             "--deduplicate" => o.dedup = true,
             "--no-deduplicate" => o.dedup = false,
-            "--sparse" | "--no-sparse" | "--recurse-submodules" | "--no-recurse-submodules" => {}
+            "--sparse" => o.sparse = true,
+            "--no-sparse" => o.sparse = false,
+            "--recurse-submodules" | "--no-recurse-submodules" => {}
             "-x" | "--exclude" => {
                 o.excludes.push(need(&args, i, "exclude")?);
                 i += 1;
@@ -591,7 +594,11 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
             return Ok(());
         }
     }
-    let mut index = read_index(&repo)?;
+    let mut index = if o.sparse {
+        read_index_raw(&repo)?
+    } else {
+        read_index(&repo)?
+    };
     if let Some(t) = &o.with_tree {
         // Paths of the tree missing from the index count as present.
         let oid = crate::cmd::shared::resolve_rev(&repo, t)
@@ -807,7 +814,7 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
                 continue;
             }
             let unmerged = e.stage() > 0;
-            let skip_worktree = e.flags_extended.is_some_and(|f| f & 0x4000 != 0);
+            let skip_worktree = e.is_skip_worktree();
             let assume = e.flags & 0x8000 != 0;
             if (o.cached || o.stage) && !(o.unmerged && !unmerged && !o.cached) {
                 let tag: &str = match (unmerged, skip_worktree, o.lower_assume && assume) {

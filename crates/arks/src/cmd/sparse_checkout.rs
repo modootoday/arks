@@ -3,14 +3,19 @@
 //!
 //! Primary: <https://git-scm.com/docs/git-sparse-checkout>
 
+use crate::cmd::shared::{file_times, index_stat_matches};
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, read_index, work_tree, write_index};
-use arks_index::{CE_EXTENDED, IndexEntry};
+use crate::util::{
+    expand_index_if_sparse, expand_sparse_entries_matching, open_repo, read_index_raw, work_tree,
+    write_index, write_index_with_cache_tree,
+};
+use arks_index::{CE_EXTENDED, CE_INTENT_TO_ADD, CE_SKIP_WORKTREE, IndexEntry, sort_entries};
+use arks_object::{ObjectKind, RawObject, Tree, TreeEntry, TreeMode};
+use arks_oid::Oid;
+use arks_store::ObjectStore;
+use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
-
-/// Extended-flag bit: skip-worktree (`gitformat-index` / cache.h CE_SKIP_WORKTREE).
-const CE_SKIP_WORKTREE: u16 = 0x4000;
+use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: git sparse-checkout (init | list | set | add | reapply | disable | check-rules) [<options>]";
 
@@ -58,14 +63,9 @@ pub fn cmd_sparse_checkout(args: &[String]) -> CliResult<()> {
                 );
             }
             let repo = open_repo()?;
-            let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
-            let truthy = |k: &str| {
-                cfg.get(k)
-                    .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"))
-            };
-            let existing_cone = truthy("core.sparseCheckoutCone").unwrap_or(true);
+            let existing_cone = config_bool(&repo, "core.sparseCheckoutCone").unwrap_or(true);
             if sub == "add" {
-                if truthy("core.sparseCheckout") != Some(true) {
+                if config_bool(&repo, "core.sparseCheckout") != Some(true) {
                     return Err(CliError::fatal("no sparse-checkout to add to"));
                 }
                 let old = fs::read_to_string(repo.git_dir().join("info/sparse-checkout"))
@@ -106,25 +106,14 @@ pub fn cmd_sparse_checkout(args: &[String]) -> CliResult<()> {
     }
 }
 
-fn sparse_init(cone: bool, sparse_index: Option<bool>) -> CliResult<()> {
-    let repo = open_repo()?;
-    set_config_bool(repo.git_dir(), "core.sparseCheckout", true)?;
-    set_config_bool(repo.git_dir(), "core.sparseCheckoutCone", cone)?;
-    if let Some(si) = sparse_index {
-        set_config_bool(repo.git_dir(), "index.sparse", si)?;
-    }
-    let info = repo.git_dir().join("info");
-    fs::create_dir_all(&info)?;
-    let path = info.join("sparse-checkout");
-    if !path.is_file() {
-        // Baseline for both modes: everything at the root, no subdirectories.
-        fs::write(&path, "/*\n!/*/\n")?;
+fn validate_sparse_index_cone(cone: bool, sparse_index: Option<bool>) -> CliResult<()> {
+    if !cone && sparse_index == Some(true) {
+        return Err(CliError::fatal("cannot use --sparse-index with --no-cone"));
     }
     Ok(())
 }
 
-fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliResult<()> {
-    let mut repo = open_repo()?;
+fn check_sparse_locks(repo: &arks_repo::Repository) -> CliResult<()> {
     // SPARSE-001 (M20 Cx-3): concurrent sparse-checkout cone file rewrite.
     // Cite: https://git-scm.com/docs/git-sparse-checkout + layout info/sparse-checkout
     let sparse_lock = repo.git_dir().join("info/sparse-checkout.lock");
@@ -141,12 +130,59 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
             index_lock.display()
         )));
     }
-    set_config_bool(repo.git_dir(), "core.sparseCheckout", true)?;
-    set_config_bool(repo.git_dir(), "core.sparseCheckoutCone", cone)?;
-    if let Some(si) = sparse_index {
-        set_config_bool(repo.git_dir(), "index.sparse", si)?;
-    }
-    let dirs: Vec<&str> = pats.iter().map(|d| d.trim_matches('/')).collect();
+    Ok(())
+}
+
+fn sparse_init(cone: bool, sparse_index: Option<bool>) -> CliResult<()> {
+    validate_sparse_index_cone(cone, sparse_index)?;
+    let repo = open_repo()?;
+    check_sparse_locks(&repo)?;
+    let info = repo.git_dir().join("info");
+    fs::create_dir_all(&info)?;
+    let path = info.join("sparse-checkout");
+    let pats: Vec<String> = if path.is_file() {
+        let existing = fs::read_to_string(&path)?;
+        if cone {
+            cone_dirs_from_patterns(&existing)
+        } else {
+            existing.lines().map(String::from).collect()
+        }
+    } else {
+        // Baseline for both modes: everything at the root, no subdirectories.
+        fs::write(&path, "/*\n!/*/\n")?;
+        if cone {
+            Vec::new()
+        } else {
+            vec!["/*".into(), "!/*/".into()]
+        }
+    };
+    drop(repo);
+    sparse_set(&pats, cone, sparse_index)
+}
+
+fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliResult<()> {
+    validate_sparse_index_cone(cone, sparse_index)?;
+    let mut repo = open_repo()?;
+    check_sparse_locks(&repo)?;
+    let cfg_path = local_config_path(&repo);
+    set_config_bool_at(&cfg_path, "core.sparseCheckout", true)?;
+    set_config_bool_at(&cfg_path, "core.sparseCheckoutCone", cone)?;
+    let use_sparse_index = if !cone {
+        if config_bool(&repo, "index.sparse") == Some(true) {
+            set_config_bool_at(&cfg_path, "index.sparse", false)?;
+        }
+        false
+    } else if let Some(si) = sparse_index {
+        set_config_bool_at(&cfg_path, "index.sparse", si)?;
+        si
+    } else {
+        config_bool(&repo, "index.sparse").unwrap_or(false)
+    };
+    let dirs: Vec<&str> = pats
+        .iter()
+        .map(|d| d.trim_matches('/'))
+        .filter(|d| !d.is_empty())
+        .collect();
     let lines: Vec<String> = if cone {
         cone_patterns(&dirs)
     } else if pats.is_empty() {
@@ -158,13 +194,28 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
     fs::create_dir_all(&info)?;
     fs::write(info.join("sparse-checkout"), lines.join("\n") + "\n")?;
     let work = work_tree(&repo)?;
-    let mut index = read_index(&repo)?;
-    // skip-worktree uses CE_EXTENDED → index version >= 3 (gitformat-index).
+    let had_index_file = repo.index_path().is_file();
+    let mut index = read_index_raw(&repo)?;
+    // Before modifying cones on an already-sparse index, expand only sparse dirs
+    // whose prefix overlaps the new cone (or expand the full index when switching
+    // to --no-sparse-index / --no-cone).
+    if cone && use_sparse_index {
+        if index.has_sparse_dirs() {
+            let _ = expand_sparse_entries_matching(&repo, &mut index, |d| dir_in_cone(d, &dirs))?;
+        }
+    } else if index.is_sparse() {
+        let _ = expand_index_if_sparse(&repo, &mut index)?;
+        index.set_sparse_marker(false);
+    }
+    if !had_index_file && index.entries.is_empty() {
+        return Ok(());
+    }
+    // skip-worktree uses CE_EXTENDED -> index version >= 3 (gitformat-index).
     if index.version < 3 {
         index.version = 3;
     }
     for entry in &mut index.entries {
-        if entry.stage() != 0 {
+        if entry.stage() != 0 || entry.is_sparse_dir() {
             continue;
         }
         let included = if cone {
@@ -174,42 +225,173 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
         };
         let abs = work.join(&entry.path);
         if !included {
+            if entry.mode == 0o160000 {
+                continue;
+            }
             // Files with local changes stay (git warns and leaves them).
-            let dirty = match fs::read(&abs) {
-                Ok(b) => {
-                    arks_object::RawObject::new(arks_object::ObjectKind::Blob, b)
-                        .oid(repo.object_format())
-                        .ok()
-                        != Some(entry.oid)
-                }
-                Err(_) => false,
-            };
-            if dirty {
+            if is_worktree_entry_dirty(&repo, entry, &abs) {
                 continue;
             }
             set_skip_worktree(entry, true);
-            if abs.is_file() {
+            if fs::symlink_metadata(&abs)
+                .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
+            {
                 let _ = fs::remove_file(&abs);
                 if let Some(parent) = abs.parent() {
                     let _ = remove_empty_parents(parent, &work);
                 }
             }
         } else {
-            let was_skipped = entry
-                .flags_extended
-                .is_some_and(|e| e & CE_SKIP_WORKTREE != 0);
+            let was_skipped = entry.is_skip_worktree();
             set_skip_worktree(entry, false);
-            if was_skipped && !abs.exists() {
-                if let Some(parent) = abs.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(&abs, repo.get_object(&entry.oid)?.payload)?;
+            if was_skipped {
+                materialize_entry(&repo, &work, entry)?;
             }
         }
     }
-    write_index(&repo, &index)?;
-    let _ = &mut repo;
+    if !arks_index::entries_sorted(&index.entries) {
+        sort_entries(&mut index.entries);
+    }
+    if cone && use_sparse_index {
+        let format = repo.object_format();
+        let _ = index.collapse_to_sparse(
+            |d| dir_in_cone(d, &dirs),
+            |items| build_tree_object(&mut repo, format, items),
+        )?;
+    } else {
+        index.set_sparse_marker(false);
+    }
+    persist_index_with_optional_cache_tree(&mut repo, &index)?;
     Ok(())
+}
+
+fn build_tree_object(
+    repo: &mut arks_repo::Repository,
+    format: arks_store::ObjectFormat,
+    items: &[(u32, &str, Oid)],
+) -> Result<Oid, arks_index::IndexError> {
+    let mut tree_entries = Vec::with_capacity(items.len());
+    for &(mode, name, oid) in items {
+        let tm = TreeMode::from_index_mode(mode)
+            .map_err(|e| arks_index::IndexError::Corrupt(e.to_string()))?;
+        tree_entries.push(TreeEntry {
+            mode: tm,
+            name: name.to_owned(),
+            oid,
+        });
+    }
+    let tree =
+        Tree::new(tree_entries).map_err(|e| arks_index::IndexError::Corrupt(e.to_string()))?;
+    let payload = tree
+        .encode()
+        .map_err(|e| arks_index::IndexError::Corrupt(e.to_string()))?;
+    let obj = RawObject::new(ObjectKind::Tree, payload);
+    repo.store_mut()
+        .put(format, &obj)
+        .map_err(|e| arks_index::IndexError::Io(e.to_string()))
+}
+
+fn is_worktree_entry_dirty(repo: &arks_repo::Repository, entry: &IndexEntry, abs: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(abs) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    if !ft.is_file() && !ft.is_symlink() {
+        return false;
+    }
+    let is_link = ft.is_symlink();
+    if is_link != (entry.mode == 0o120000) {
+        return true;
+    }
+    if !is_link && index_stat_matches(entry, &meta) {
+        return false;
+    }
+    let bytes = if is_link {
+        match fs::read_link(abs) {
+            Ok(target) => target.to_string_lossy().into_owned().into_bytes(),
+            Err(_) => return false,
+        }
+    } else {
+        match fs::read(abs) {
+            Ok(b) => b,
+            Err(_) => return false,
+        }
+    };
+    RawObject::new(ObjectKind::Blob, bytes)
+        .oid(repo.object_format())
+        .ok()
+        != Some(entry.oid)
+}
+
+fn materialize_entry(
+    repo: &arks_repo::Repository,
+    work: &Path,
+    entry: &mut IndexEntry,
+) -> CliResult<()> {
+    if entry.mode == 0o160000 {
+        return Ok(());
+    }
+    let abs = work.join(&entry.path);
+    if fs::symlink_metadata(&abs).is_ok() {
+        return Ok(());
+    }
+    if let Some(parent) = abs.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let payload = repo.get_object(&entry.oid)?.payload;
+    if entry.mode == 0o120000 {
+        let target = String::from_utf8_lossy(&payload).into_owned();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &abs)?;
+        #[cfg(not(unix))]
+        fs::write(&abs, &payload)?;
+    } else {
+        fs::write(&abs, &payload)?;
+        #[cfg(unix)]
+        if entry.mode == 0o100755 {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&abs)?.permissions();
+            perms.set_mode(perms.mode() | 0o111);
+            fs::set_permissions(&abs, perms)?;
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&abs) {
+        let (cs, cn, ms, mn) = file_times(&meta);
+        entry.ctime_sec = cs;
+        entry.ctime_nsec = cn;
+        entry.mtime_sec = ms;
+        entry.mtime_nsec = mn;
+        entry.size = meta.len().min(u32::MAX as u64) as u32;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            entry.dev = meta.dev() as u32;
+            entry.ino = meta.ino() as u32;
+            entry.uid = meta.uid();
+            entry.gid = meta.gid();
+        }
+    }
+    Ok(())
+}
+
+fn persist_index_with_optional_cache_tree(
+    repo: &mut arks_repo::Repository,
+    index: &arks_index::Index,
+) -> CliResult<()> {
+    let clean_stage0 = !index.entries.is_empty()
+        && index
+            .entries
+            .iter()
+            .all(|e| e.stage() == 0 && e.flags_extended.is_none_or(|f| f & CE_INTENT_TO_ADD == 0));
+    if clean_stage0 {
+        let format = repo.object_format();
+        if let Ok((_oid, ct)) =
+            crate::write_tree::write_tree_and_cache_tree(repo.store_mut(), &index.entries, format)
+        {
+            return write_index_with_cache_tree(repo, index, &ct);
+        }
+    }
+    write_index(repo, index)
 }
 
 /// Non-cone patterns (gitignore syntax, last match wins, `!` negates).
@@ -266,10 +448,24 @@ fn glob_path(pat: &str, s: &str) -> bool {
     rec(&p, &t)
 }
 
-fn is_sparse(repo: &arks_repo::Repository) -> bool {
+fn config_bool(repo: &arks_repo::Repository, key: &str) -> Option<bool> {
+    let cfg_path = local_config_path(repo);
+    if let (Some((section, name)), Ok(text)) = (key.rsplit_once('.'), fs::read_to_string(&cfg_path))
+    {
+        if let Some(v) = config_get_simple(&text, section, name) {
+            return Some(matches!(
+                v.to_ascii_lowercase().as_str(),
+                "true" | "yes" | "on" | "1"
+            ));
+        }
+    }
     arks_config::ConfigSet::load(Some(repo.common_dir()))
-        .get("core.sparseCheckout")
-        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"))
+        .get(key)
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"))
+}
+
+fn is_sparse(repo: &arks_repo::Repository) -> bool {
+    config_bool(repo, "core.sparseCheckout") == Some(true)
 }
 
 fn sparse_list() -> CliResult<()> {
@@ -282,19 +478,11 @@ fn sparse_list() -> CliResult<()> {
         return Ok(());
     }
     let text = fs::read_to_string(&path)?;
-    let cone = arks_config::ConfigSet::load(Some(repo.common_dir()))
-        .get("core.sparseCheckoutCone")
-        .is_none_or(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"));
+    let cone = config_bool(&repo, "core.sparseCheckoutCone").unwrap_or(true);
     if cone {
-        // Cone mode lists the directories (only the deepest of each chain).
         let dirs = cone_dirs_from_patterns(&text);
         for d in &dirs {
-            if !dirs
-                .iter()
-                .any(|o| o != d && o.starts_with(&format!("{d}/")))
-            {
-                println!("{d}");
-            }
+            println!("{d}");
         }
     } else {
         print!("{text}");
@@ -304,21 +492,28 @@ fn sparse_list() -> CliResult<()> {
 
 fn sparse_disable() -> CliResult<()> {
     let mut repo = open_repo()?;
-    set_config_bool(repo.git_dir(), "core.sparseCheckout", false)?;
+    check_sparse_locks(&repo)?;
     let work = work_tree(&repo)?;
-    let mut index = read_index(&repo)?;
+    let had_index_file = repo.index_path().is_file();
+    let mut index = read_index_raw(&repo)?;
+    let _ = expand_index_if_sparse(&repo, &mut index)?;
+    index.set_sparse_marker(false);
     for entry in &mut index.entries {
         if entry.stage() != 0 {
             continue;
         }
+        let was_skipped = entry.is_skip_worktree();
         set_skip_worktree(entry, false);
+        if was_skipped {
+            materialize_entry(&repo, &work, entry)?;
+        }
     }
-    write_index(&repo, &index)?;
-    // Restore skipped files from HEAD when present.
-    if let Ok(head) = repo.head_oid() {
-        arks_remote::checkout_commit(&repo, &work, &head)?;
+    let cfg_path = local_config_path(&repo);
+    set_config_bool_at(&cfg_path, "core.sparseCheckout", false)?;
+    unset_config_key_at(&cfg_path, "index.sparse")?;
+    if had_index_file || !index.entries.is_empty() {
+        persist_index_with_optional_cache_tree(&mut repo, &index)?;
     }
-    let _ = &mut repo;
     Ok(())
 }
 
@@ -331,10 +526,9 @@ fn sparse_reapply(cone: Option<bool>, sparse_index: Option<bool>) -> CliResult<(
     }
     let path = repo.git_dir().join("info/sparse-checkout");
     let text = fs::read_to_string(&path).unwrap_or_default();
-    let was_cone = arks_config::ConfigSet::load(Some(repo.common_dir()))
-        .get("core.sparseCheckoutCone")
-        .is_none_or(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"));
+    let was_cone = config_bool(&repo, "core.sparseCheckoutCone").unwrap_or(true);
     let cone = cone.unwrap_or(was_cone);
+    validate_sparse_index_cone(cone, sparse_index)?;
     let pats: Vec<String> = if cone {
         cone_dirs_from_patterns(&text)
     } else {
@@ -356,18 +550,18 @@ fn check_rules(nul: bool, cone: Option<bool>, rules_file: Option<String>) -> Cli
         None => {
             let t = fs::read_to_string(repo.git_dir().join("info/sparse-checkout"))
                 .map_err(|_| CliError::fatal("unable to load existing sparse-checkout patterns"))?;
-            let c = arks_config::ConfigSet::load(Some(repo.common_dir()))
-                .get("core.sparseCheckoutCone")
-                .is_none_or(|v| {
-                    matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1")
-                });
+            let c = config_bool(&repo, "core.sparseCheckoutCone").unwrap_or(true);
             (t, c)
         }
     };
     let cone = cone.unwrap_or(default_cone);
     let lines: Vec<String> = if cone && rules_file.is_some() {
         // A rules file in cone mode lists directories.
-        let dirs: Vec<&str> = text.lines().map(|l| l.trim().trim_matches('/')).collect();
+        let dirs: Vec<&str> = text
+            .lines()
+            .map(|l| l.trim().trim_matches('/'))
+            .filter(|l| !l.is_empty())
+            .collect();
         cone_patterns(&dirs)
     } else {
         text.lines().map(String::from).collect()
@@ -390,35 +584,65 @@ fn check_rules(nul: bool, cone: Option<bool>, rules_file: Option<String>) -> Cli
     Ok(())
 }
 
+/// Parse recursive cone directories from a cone-mode `info/sparse-checkout` file,
+/// omitting parent-only prefix entries paired with `!/<parent>/*/`.
 fn cone_dirs_from_patterns(text: &str) -> Vec<String> {
-    let mut dirs = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line == "/*" || line.starts_with('!') || line.is_empty() || line.starts_with('#') {
+    let mut parent_only: HashSet<String> = HashSet::new();
+    let mut positive: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line == "/*" || line == "!/*/" {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("!/") {
+            if let Some(parent) = rest.strip_suffix("/*/") {
+                let p = parent.trim_matches('/');
+                if !p.is_empty() {
+                    parent_only.insert(p.to_owned());
+                }
+            }
+            continue;
+        }
+        if line.starts_with('!') {
             continue;
         }
         if let Some(rest) = line.strip_prefix('/') {
             let d = rest.trim_matches('/');
-            if !d.is_empty() {
-                dirs.push(d.to_owned());
+            if !d.is_empty() && !positive.iter().any(|x| x == d) {
+                positive.push(d.to_owned());
             }
         }
     }
-    dirs
+    positive
+        .into_iter()
+        .filter(|d| !parent_only.contains(d))
+        .collect()
 }
 
 fn cone_patterns(dirs: &[&str]) -> Vec<String> {
     // Pin Git 2.39 cone file: `/*`, `!/*/`, then `/dir/` per directory
     // (recursive membership is implied by cone mode — no `/**` lines).
     // Cite: https://git-scm.com/docs/git-sparse-checkout
-    // Each directory's parents appear as `/<parent>/` plus `!/<parent>/*/`.
+    // Each directory's strict ancestors appear as `/<parent>/` plus `!/<parent>/*/`.
     let mut out: Vec<String> = vec!["/*".into(), "!/*/".into()];
-    let mut all: Vec<String> = Vec::new();
+    let mut normalized: Vec<String> = Vec::new();
     for d in dirs {
         let d = d.trim_matches('/');
-        if d.is_empty() {
-            continue;
+        if !d.is_empty() && !normalized.iter().any(|x| x == d) {
+            normalized.push(d.to_owned());
         }
+    }
+    normalized.sort();
+    // Drop redundant descendants already covered by an explicit recursive ancestor.
+    let mut recursive: Vec<String> = Vec::new();
+    for d in normalized {
+        if !recursive.iter().any(|p| d.starts_with(&format!("{p}/"))) {
+            recursive.push(d);
+        }
+    }
+    let recursive_set: HashSet<&str> = recursive.iter().map(String::as_str).collect();
+    let mut all: Vec<String> = Vec::new();
+    for d in &recursive {
         let parts: Vec<&str> = d.split('/').collect();
         for n in 1..=parts.len() {
             let p = parts[..n].join("/");
@@ -430,18 +654,39 @@ fn cone_patterns(dirs: &[&str]) -> Vec<String> {
     all.sort();
     for p in &all {
         out.push(format!("/{p}/"));
-        if all.iter().any(|o| o.starts_with(&format!("{p}/"))) {
+        if !recursive_set.contains(p.as_str()) {
             out.push(format!("!/{p}/*/"));
         }
     }
     out
 }
 
+/// Returns `true` when `dir_with_slash` (such as `"c/"` or `"c/sub1/"`) is inside
+/// the active cone or is an ancestor directory leading to a cone directory.
+fn dir_in_cone(dir_with_slash: &str, dirs: &[&str]) -> bool {
+    let dir = dir_with_slash.trim_matches('/');
+    if dir.is_empty() {
+        return true;
+    }
+    for d in dirs {
+        let d = d.trim_matches('/');
+        if d.is_empty() {
+            continue;
+        }
+        if dir == d || dir.starts_with(&format!("{d}/")) || d.starts_with(&format!("{dir}/")) {
+            return true;
+        }
+    }
+    false
+}
+
 fn path_in_cone(path: &str, dirs: &[&str]) -> bool {
-    // Cone: tracked files at repo root always included; under dirs when prefix matches.
+    // Cone mode includes root files, recursive contents of every cone directory,
+    // and direct sibling files inside ancestor directories along the cone path.
     if !path.contains('/') {
         return true;
     }
+    let parent = path.rsplit_once('/').map(|(p, _)| p);
     for d in dirs {
         let d = d.trim_matches('/');
         if d.is_empty() {
@@ -450,17 +695,21 @@ fn path_in_cone(path: &str, dirs: &[&str]) -> bool {
         if path == d || path.starts_with(&format!("{d}/")) {
             return true;
         }
+        if let Some(p) = parent {
+            if d.starts_with(&format!("{p}/")) {
+                return true;
+            }
+        }
     }
     false
 }
 
 fn set_skip_worktree(entry: &mut IndexEntry, skip: bool) {
-    let mut flags = entry.flags;
+    let flags = entry.flags;
     let mut ext = entry.flags_extended.unwrap_or(0);
     if skip {
-        flags |= CE_EXTENDED;
         ext |= CE_SKIP_WORKTREE;
-        entry.flags = flags;
+        entry.flags = flags | CE_EXTENDED;
         entry.flags_extended = Some(ext);
     } else {
         ext &= !CE_SKIP_WORKTREE;
@@ -474,12 +723,54 @@ fn set_skip_worktree(entry: &mut IndexEntry, skip: bool) {
     }
 }
 
-fn set_config_bool(git_dir: &Path, key: &str, value: bool) -> CliResult<()> {
-    let cfg_path = git_dir.join("config");
-    let text = fs::read_to_string(&cfg_path).unwrap_or_default();
+fn local_config_path(repo: &arks_repo::Repository) -> PathBuf {
+    let gd = repo.git_dir().join("config");
+    if gd.is_file() {
+        gd
+    } else {
+        repo.common_dir().join("config")
+    }
+}
+
+fn set_config_bool_at(cfg_path: &Path, key: &str, value: bool) -> CliResult<()> {
+    let text = fs::read_to_string(cfg_path).unwrap_or_default();
     let val = if value { "true" } else { "false" };
     let new = config_set_simple(&text, key, val)?;
-    fs::write(&cfg_path, new)?;
+    fs::write(cfg_path, new)?;
+    Ok(())
+}
+
+fn unset_config_key_at(cfg_path: &Path, key: &str) -> CliResult<()> {
+    let Ok(text) = fs::read_to_string(cfg_path) else {
+        return Ok(());
+    };
+    let (section, name) = key
+        .rsplit_once('.')
+        .ok_or_else(|| CliError::Usage(format!("bad config key {key}")))?;
+    let mut out = String::with_capacity(text.len());
+    let mut cur: Option<String> = None;
+    let mut changed = false;
+    for line in text.split_inclusive('\n') {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            cur = Some(t[1..t.len() - 1].trim().trim_matches('"').to_string());
+            out.push_str(line);
+            continue;
+        }
+        if let Some(sec) = &cur {
+            if sec.eq_ignore_ascii_case(section)
+                && t.split_once('=')
+                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            {
+                changed = true;
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    if changed {
+        fs::write(cfg_path, out)?;
+    }
     Ok(())
 }
 
@@ -493,19 +784,18 @@ fn config_set_simple(text: &str, key: &str, value: &str) -> CliResult<String> {
             return Ok(text.to_string());
         }
         let mut out = String::new();
-        let mut cur = None;
+        let mut cur: Option<String> = None;
         for line in text.split_inclusive('\n') {
             let t = line.trim();
             if t.starts_with('[') && t.ends_with(']') {
-                cur = Some(t[1..t.len() - 1].trim().to_string());
+                cur = Some(t[1..t.len() - 1].trim().trim_matches('"').to_string());
                 out.push_str(line);
                 continue;
             }
             if let Some(sec) = &cur {
-                if (sec.trim_matches('"') == section || *sec == section)
+                if sec.eq_ignore_ascii_case(section)
                     && t.split_once('=')
-                        .map(|(k, _)| k.trim() == name)
-                        .unwrap_or(false)
+                        .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name))
                 {
                     out.push_str(&format!("\t{name} = {value}\n"));
                     continue;
@@ -524,7 +814,7 @@ fn config_set_simple(text: &str, key: &str, value: &str) -> CliResult<String> {
 }
 
 fn config_get_simple(text: &str, section: &str, name: &str) -> Option<String> {
-    let mut cur = None;
+    let mut cur: Option<String> = None;
     for line in text.lines() {
         let t = line.trim();
         if t.starts_with('[') && t.ends_with(']') {
@@ -532,9 +822,9 @@ fn config_get_simple(text: &str, section: &str, name: &str) -> Option<String> {
             continue;
         }
         if let Some(sec) = &cur {
-            if sec.trim_matches('"') == section || *sec == section {
+            if sec.eq_ignore_ascii_case(section) {
                 if let Some((k, v)) = t.split_once('=') {
-                    if k.trim() == name {
+                    if k.trim().eq_ignore_ascii_case(name) {
                         return Some(v.trim().to_string());
                     }
                 }
@@ -558,4 +848,63 @@ fn remove_empty_parents(mut dir: &Path, work: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuse_sparse_index_with_no_cone() {
+        assert!(validate_sparse_index_cone(false, Some(true)).is_err());
+        assert!(validate_sparse_index_cone(true, Some(true)).is_ok());
+        assert!(validate_sparse_index_cone(false, Some(false)).is_ok());
+        assert!(validate_sparse_index_cone(false, None).is_ok());
+    }
+
+    #[test]
+    fn cone_patterns_and_dirs_roundtrip_nested() {
+        let pats = cone_patterns(&["c/sub1"]);
+        assert_eq!(pats, vec!["/*", "!/*/", "/c/", "!/c/*/", "/c/sub1/"]);
+        let parsed = cone_dirs_from_patterns(&pats.join("\n"));
+        assert_eq!(parsed, vec!["c/sub1"]);
+
+        // Explicit parent covers descendant without emitting !/c/*/.
+        let pats2 = cone_patterns(&["c", "c/sub1"]);
+        assert_eq!(pats2, vec!["/*", "!/*/", "/c/"]);
+        assert_eq!(cone_dirs_from_patterns(&pats2.join("\n")), vec!["c"]);
+    }
+
+    #[test]
+    fn dir_and_path_in_cone_nested_rules() {
+        let dirs = ["c/sub1"];
+        assert!(path_in_cone("root.txt", &dirs));
+        assert!(path_in_cone("c/root_in_c.txt", &dirs));
+        assert!(path_in_cone("c/sub1/f1.txt", &dirs));
+        assert!(path_in_cone("c/sub1/deep/f.txt", &dirs));
+        assert!(!path_in_cone("c/sub2/f2.txt", &dirs));
+        assert!(!path_in_cone("a/f1.txt", &dirs));
+
+        assert!(dir_in_cone("c/", &dirs));
+        assert!(dir_in_cone("c/sub1/", &dirs));
+        assert!(dir_in_cone("c/sub1/deep/", &dirs));
+        assert!(!dir_in_cone("c/sub2/", &dirs));
+        assert!(!dir_in_cone("a/", &dirs));
+    }
+
+    #[test]
+    fn config_set_and_unset_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        fs::write(&cfg, "[core]\n\tbare = false\n").unwrap();
+        set_config_bool_at(&cfg, "index.sparse", true).unwrap();
+        let after_set = fs::read_to_string(&cfg).unwrap();
+        assert_eq!(
+            config_get_simple(&after_set, "index", "sparse").as_deref(),
+            Some("true")
+        );
+        unset_config_key_at(&cfg, "index.sparse").unwrap();
+        let after_unset = fs::read_to_string(&cfg).unwrap();
+        assert_eq!(config_get_simple(&after_unset, "index", "sparse"), None);
+    }
 }

@@ -584,15 +584,12 @@ pub(crate) fn credential_store(
 
 /// Every object reachable from refs (incl. HEAD and other worktrees' HEAD),
 /// reflog entries, the index and `extra` tips.
-pub(crate) fn reachable_all(
-    repo: &Repository,
-    extra: &[Oid],
-) -> CliResult<std::collections::HashSet<Oid>> {
-    let (seen, _) = reachable_with_name_hashes(repo, extra)?;
+pub(crate) fn reachable_all(repo: &Repository, extra: &[Oid]) -> CliResult<arks_oid::OidHashSet> {
+    let (seen, _) = reachable_with_name_hashes(repo, extra, arks_pack::NameHashVersion::V1)?;
     Ok(seen)
 }
 
-pub(crate) type ReachableWalk = (std::collections::HashSet<Oid>, Vec<(Oid, u32)>);
+pub(crate) type ReachableWalk = (arks_oid::OidHashSet, Vec<(Oid, u32)>);
 
 /// Like [`reachable_all`], also returning reachable `(oid, name_hash)` pairs in
 /// commit-recency / tree-walk order so adjacent revisions of the same tree or
@@ -600,7 +597,14 @@ pub(crate) type ReachableWalk = (std::collections::HashSet<Oid>, Vec<(Oid, u32)>
 pub(crate) fn reachable_with_name_hashes(
     repo: &Repository,
     extra: &[Oid],
+    hash_ver: arks_pack::NameHashVersion,
 ) -> CliResult<ReachableWalk> {
+    use arks_oid::{OidHashSet, OidPrefixBuildHasher};
+    use arks_pack::{
+        NameHashVersion, pack_name_hash, pack_name_hash_v1_extend, pack_name_hash_v2_combine,
+        pack_name_hash_v2_dir_extend,
+    };
+
     let mut tips: Vec<Oid> = extra.to_vec();
     if let Ok(h) = repo.head_oid() {
         tips.push(h);
@@ -619,30 +623,31 @@ pub(crate) fn reachable_with_name_hashes(
         tips.push(new);
         tips.extend(old);
     }
-    let mut seen = std::collections::HashSet::new();
-    let mut ordered: Vec<(Oid, u32)> = Vec::new();
+    let mut seen = OidHashSet::with_capacity_and_hasher(4096, OidPrefixBuildHasher);
+    let mut ordered: Vec<(Oid, u32)> = Vec::with_capacity(4096);
     let oid_kind = repo.oid_kind();
 
+    // Stack item: `(oid, own_hash, child_dir_hash, has_prefix)`.
     // Walk commits/trees first so HEAD's commit->tree->subtree->blob recency order
     // is preserved for delta window locality.
-    let mut stack: Vec<(Oid, u32, bool)> =
-        tips.into_iter().rev().map(|o| (o, 0u32, false)).collect();
+    let mut stack: Vec<(Oid, u32, u32, bool)> = tips
+        .into_iter()
+        .rev()
+        .map(|o| (o, 0u32, 0u32, false))
+        .collect();
     let mut parents: Vec<Oid> = Vec::with_capacity(4);
-    let mut subtrees: Vec<(Oid, u32, bool)> = Vec::new();
-    while let Some((oid, dir_hash, has_prefix)) = stack.pop() {
+    let mut subtrees: Vec<(Oid, u32, u32, bool)> = Vec::new();
+    while let Some((oid, own_hash, dir_hash, has_prefix)) = stack.pop() {
         if !seen.insert(oid) {
             continue;
         }
-        ordered.push((oid, dir_hash));
-        let Ok(obj) = repo.store().get_shared(&oid) else {
-            continue;
-        };
-        match obj.kind {
+        ordered.push((oid, own_hash));
+        let _ = repo.store().visit_object(&oid, |kind, payload| match kind {
             ObjectKind::Commit => {
                 // Fast header scan: only `tree ` and `parent ` lines before blank line.
                 let mut tree_oid: Option<Oid> = None;
                 parents.clear();
-                for line in obj.payload.split(|&b| b == b'\n') {
+                for line in payload.split(|&b| b == b'\n') {
                     if line.is_empty() || line.starts_with(b"author ") {
                         break;
                     }
@@ -662,56 +667,78 @@ pub(crate) fn reachable_with_name_hashes(
                 // then pop first parent next (chronological newest-to-oldest order!).
                 for &p in parents.iter().rev() {
                     if !seen.contains(&p) {
-                        stack.push((p, 0, false));
+                        stack.push((p, 0, 0, false));
                     }
                 }
                 if let Some(t) = tree_oid {
                     if !seen.contains(&t) {
-                        stack.push((t, 0, false));
+                        stack.push((t, 0, 0, false));
                     }
                 }
             }
             ObjectKind::Tree => {
-                let slash_hash = if has_prefix {
-                    crate::cmd::pack_objects::pack_name_hash_extend(dir_hash, b"/")
-                } else {
-                    dir_hash
-                };
                 subtrees.clear();
-                let _ =
-                    arks_object::Tree::visit_raw(&obj.payload, oid_kind, |mode, name, e_oid| {
-                        if mode == arks_object::TreeMode::Gitlink {
-                            return;
-                        }
-                        let child_hash =
-                            crate::cmd::pack_objects::pack_name_hash_extend(slash_hash, name);
-                        if mode.is_tree() {
-                            if !seen.contains(&e_oid) {
-                                subtrees.push((e_oid, child_hash, true));
-                            }
-                        } else if seen.insert(e_oid) {
-                            // Leaf blob has no outgoing references: never inflate during reachability walk.
-                            ordered.push((e_oid, child_hash));
-                        }
-                    });
+                match hash_ver {
+                    NameHashVersion::V1 => {
+                        let slash_hash = if has_prefix {
+                            pack_name_hash_v1_extend(dir_hash, b"/")
+                        } else {
+                            dir_hash
+                        };
+                        let _ =
+                            arks_object::Tree::visit_raw(payload, oid_kind, |mode, name, e_oid| {
+                                if mode == arks_object::TreeMode::Gitlink {
+                                    return;
+                                }
+                                if mode.is_tree() {
+                                    if !seen.contains(&e_oid) {
+                                        let child_hash = pack_name_hash_v1_extend(slash_hash, name);
+                                        subtrees.push((e_oid, child_hash, child_hash, true));
+                                    }
+                                } else if seen.insert(e_oid) {
+                                    // Leaf blob has no outgoing references: never inflate during reachability walk.
+                                    let child_hash = pack_name_hash_v1_extend(slash_hash, name);
+                                    ordered.push((e_oid, child_hash));
+                                }
+                            });
+                    }
+                    NameHashVersion::V2 => {
+                        let _ =
+                            arks_object::Tree::visit_raw(payload, oid_kind, |mode, name, e_oid| {
+                                if mode == arks_object::TreeMode::Gitlink {
+                                    return;
+                                }
+                                if mode.is_tree() {
+                                    if !seen.contains(&e_oid) {
+                                        let child_own = pack_name_hash_v2_combine(dir_hash, name);
+                                        let next_dir = pack_name_hash_v2_dir_extend(dir_hash, name);
+                                        subtrees.push((e_oid, child_own, next_dir, true));
+                                    }
+                                } else if seen.insert(e_oid) {
+                                    let child_hash = pack_name_hash_v2_combine(dir_hash, name);
+                                    ordered.push((e_oid, child_hash));
+                                }
+                            });
+                    }
+                }
                 for item in subtrees.drain(..).rev() {
                     stack.push(item);
                 }
             }
             ObjectKind::Tag => {
-                if let Some(t) = crate::cmd::shared::tag_target(&obj.payload) {
+                if let Some(t) = crate::cmd::shared::tag_target(payload) {
                     if !seen.contains(&t) {
-                        stack.push((t, 0, false));
+                        stack.push((t, 0, 0, false));
                     }
                 }
             }
             ObjectKind::Blob => {}
-        }
+        });
     }
     if let Ok(index) = crate::util::read_index(repo) {
         for e in &index.entries {
             if e.mode != 0o160000 && seen.insert(e.oid) {
-                ordered.push((e.oid, crate::cmd::pack_objects::pack_name_hash(&e.path)));
+                ordered.push((e.oid, pack_name_hash(hash_ver, e.path.as_bytes())));
             }
         }
     }

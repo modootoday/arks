@@ -12,17 +12,21 @@
 
 use crate::cmd::shared::{
     collapse_untracked_dirs_sorted, collect_untracked_sorted, commit_tree_fast, head_blob_map,
-    index_contains_path, index_stat_matches,
+    index_contains_path, index_stat_matches, tree_entry_at,
 };
-use crate::error::CliResult;
-use crate::util::{read_index, work_tree};
-use arks_object::{ObjectKind, RawObject};
+use crate::error::{CliError, CliResult};
+use crate::util::{read_index, read_index_raw, work_tree};
+use arks_object::{ObjectKind, RawObject, Tree, TreeMode};
+use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+
+/// Defensive recursion bound for tree comparisons.
+const MAX_TREE_DEPTH: usize = 4096;
 
 /// Snapshot of the three-way status.
 pub struct StatusData {
@@ -91,6 +95,9 @@ fn check_worktree_entry(
     e: &arks_index::IndexEntry,
     format: arks_store::ObjectFormat,
 ) -> CliResult<Option<(String, char)>> {
+    if e.is_skip_worktree() || e.is_sparse_dir() {
+        return Ok(None);
+    }
     let meta = if cwd_is_work {
         fs::symlink_metadata(Path::new(&e.path))
     } else {
@@ -134,11 +141,257 @@ fn check_worktree_entry(
     Ok(None)
 }
 
+enum IdxChild<'a> {
+    File(&'a arks_index::IndexEntry),
+    SparseDir(&'a arks_index::IndexEntry),
+    Dir(&'a [&'a arks_index::IndexEntry]),
+}
+
+fn read_tree_children(
+    repo: &Repository,
+    tree_oid: &Oid,
+) -> CliResult<Vec<(TreeMode, String, Oid)>> {
+    let obj = repo.store().get_shared(tree_oid)?;
+    if obj.kind != ObjectKind::Tree {
+        return Err(CliError::Msg(format!("{}: not a tree", tree_oid.to_hex())));
+    }
+    let mut out = Vec::new();
+    Tree::visit_raw(&obj.payload, repo.oid_kind(), |mode, raw_name, oid| {
+        if let Ok(name) = std::str::from_utf8(raw_name) {
+            out.push((mode, name.to_owned(), oid));
+        }
+    })?;
+    Ok(out)
+}
+
+fn emit_tree_blobs(
+    repo: &Repository,
+    tree_oid: &Oid,
+    prefix: &str,
+    code: char,
+    staged: &mut BTreeMap<String, char>,
+    depth: usize,
+) -> CliResult<()> {
+    if depth >= MAX_TREE_DEPTH {
+        return Err(CliError::Msg(
+            "tree comparison exceeded maximum depth".into(),
+        ));
+    }
+    for (mode, name, oid) in read_tree_children(repo, tree_oid)? {
+        let full = format!("{prefix}{name}");
+        if mode.is_tree() {
+            emit_tree_blobs(repo, &oid, &format!("{full}/"), code, staged, depth + 1)?;
+        } else {
+            staged.insert(full, code);
+        }
+    }
+    Ok(())
+}
+
+fn emit_index_slice_added(
+    repo: &Repository,
+    entries: &[&arks_index::IndexEntry],
+    staged: &mut BTreeMap<String, char>,
+    depth: usize,
+) -> CliResult<()> {
+    for &e in entries {
+        if e.is_sparse_dir() {
+            emit_tree_blobs(repo, &e.oid, &e.path, 'A', staged, depth)?;
+        } else {
+            staged.insert(e.path.clone(), 'A');
+        }
+    }
+    Ok(())
+}
+
+fn diff_two_trees(
+    repo: &Repository,
+    head_tree: &Oid,
+    idx_tree: &Oid,
+    prefix: &str,
+    staged: &mut BTreeMap<String, char>,
+    depth: usize,
+) -> CliResult<()> {
+    if head_tree == idx_tree {
+        return Ok(());
+    }
+    if depth >= MAX_TREE_DEPTH {
+        return Err(CliError::Msg(
+            "tree comparison exceeded maximum depth".into(),
+        ));
+    }
+    let mut idx_map: BTreeMap<String, (TreeMode, Oid)> = read_tree_children(repo, idx_tree)?
+        .into_iter()
+        .map(|(m, n, o)| (n, (m, o)))
+        .collect();
+    for (h_mode, h_name, h_oid) in read_tree_children(repo, head_tree)? {
+        let full = format!("{prefix}{h_name}");
+        match (h_mode.is_tree(), idx_map.remove(&h_name)) {
+            (true, Some((i_mode, i_oid))) if i_mode.is_tree() => {
+                if h_oid != i_oid {
+                    diff_two_trees(repo, &h_oid, &i_oid, &format!("{full}/"), staged, depth + 1)?;
+                }
+            }
+            (true, Some((_, _))) => {
+                emit_tree_blobs(repo, &h_oid, &format!("{full}/"), 'D', staged, depth + 1)?;
+                staged.insert(full, 'A');
+            }
+            (true, None) => {
+                emit_tree_blobs(repo, &h_oid, &format!("{full}/"), 'D', staged, depth + 1)?;
+            }
+            (false, Some((i_mode, i_oid))) if i_mode.is_tree() => {
+                staged.insert(full.clone(), 'D');
+                emit_tree_blobs(repo, &i_oid, &format!("{full}/"), 'A', staged, depth + 1)?;
+            }
+            (false, Some((_, i_oid))) => {
+                if h_oid != i_oid {
+                    staged.insert(full, 'M');
+                }
+            }
+            (false, None) => {
+                staged.insert(full, 'D');
+            }
+        }
+    }
+    for (i_name, (i_mode, i_oid)) in idx_map {
+        let full = format!("{prefix}{i_name}");
+        if i_mode.is_tree() {
+            emit_tree_blobs(repo, &i_oid, &format!("{full}/"), 'A', staged, depth + 1)?;
+        } else {
+            staged.insert(full, 'A');
+        }
+    }
+    Ok(())
+}
+
+fn diff_tree_vs_index_dir(
+    repo: &Repository,
+    head_tree_oid: &Oid,
+    prefix: &str,
+    idx_entries: &[&arks_index::IndexEntry],
+    staged: &mut BTreeMap<String, char>,
+    depth: usize,
+) -> CliResult<()> {
+    if depth >= MAX_TREE_DEPTH {
+        return Err(CliError::Msg(
+            "tree comparison exceeded maximum depth".into(),
+        ));
+    }
+    let mut idx_children: BTreeMap<&str, IdxChild<'_>> = BTreeMap::new();
+    let mut i = 0usize;
+    while i < idx_entries.len() {
+        let e = idx_entries[i];
+        let rel = e.path.strip_prefix(prefix).unwrap_or(e.path.as_str());
+        if e.is_sparse_dir() {
+            let trimmed = rel.trim_end_matches('/');
+            if let Some((dir_name, _rest)) = trimmed.split_once('/') {
+                let child_prefix = format!("{prefix}{dir_name}/");
+                let mut end = i + 1;
+                while end < idx_entries.len() && idx_entries[end].path.starts_with(&child_prefix) {
+                    end += 1;
+                }
+                idx_children.insert(dir_name, IdxChild::Dir(&idx_entries[i..end]));
+                i = end;
+            } else {
+                idx_children.insert(trimmed, IdxChild::SparseDir(e));
+                i += 1;
+            }
+            continue;
+        }
+        if let Some((dir_name, _rest)) = rel.split_once('/') {
+            let child_prefix = format!("{prefix}{dir_name}/");
+            let mut end = i + 1;
+            while end < idx_entries.len() && idx_entries[end].path.starts_with(&child_prefix) {
+                end += 1;
+            }
+            idx_children.insert(dir_name, IdxChild::Dir(&idx_entries[i..end]));
+            i = end;
+        } else {
+            idx_children.insert(rel, IdxChild::File(e));
+            i += 1;
+        }
+    }
+
+    for (h_mode, h_name, h_oid) in read_tree_children(repo, head_tree_oid)? {
+        let full = format!("{prefix}{h_name}");
+        match (h_mode.is_tree(), idx_children.remove(h_name.as_str())) {
+            (true, Some(IdxChild::SparseDir(e))) => {
+                // O(1) short-circuit when sparse-directory OID equals HEAD subtree OID.
+                if e.oid != h_oid {
+                    diff_two_trees(repo, &h_oid, &e.oid, &format!("{full}/"), staged, depth + 1)?;
+                }
+            }
+            (true, Some(IdxChild::Dir(sub_slice))) => {
+                diff_tree_vs_index_dir(
+                    repo,
+                    &h_oid,
+                    &format!("{full}/"),
+                    sub_slice,
+                    staged,
+                    depth + 1,
+                )?;
+            }
+            (true, Some(IdxChild::File(_))) => {
+                emit_tree_blobs(repo, &h_oid, &format!("{full}/"), 'D', staged, depth + 1)?;
+                staged.insert(full, 'A');
+            }
+            (true, None) => {
+                emit_tree_blobs(repo, &h_oid, &format!("{full}/"), 'D', staged, depth + 1)?;
+            }
+            (false, Some(IdxChild::File(e))) => {
+                if h_oid != e.oid {
+                    staged.insert(full, 'M');
+                }
+            }
+            (false, Some(IdxChild::SparseDir(e))) => {
+                staged.insert(full, 'D');
+                emit_tree_blobs(repo, &e.oid, &e.path, 'A', staged, depth + 1)?;
+            }
+            (false, Some(IdxChild::Dir(sub_slice))) => {
+                staged.insert(full, 'D');
+                emit_index_slice_added(repo, sub_slice, staged, depth + 1)?;
+            }
+            (false, None) => {
+                staged.insert(full, 'D');
+            }
+        }
+    }
+
+    for (_, child) in idx_children {
+        match child {
+            IdxChild::File(e) => {
+                staged.insert(e.path.clone(), 'A');
+            }
+            IdxChild::SparseDir(e) => {
+                emit_tree_blobs(repo, &e.oid, &e.path, 'A', staged, depth + 1)?;
+            }
+            IdxChild::Dir(sub_slice) => {
+                emit_index_slice_added(repo, sub_slice, staged, depth + 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn diff_head_vs_sparse_index(
+    repo: &Repository,
+    head_oid: Option<&Oid>,
+    entries: &[arks_index::IndexEntry],
+    staged: &mut BTreeMap<String, char>,
+) -> CliResult<()> {
+    let stage0: Vec<&arks_index::IndexEntry> = entries.iter().filter(|e| e.stage() == 0).collect();
+    let Some(h) = head_oid else {
+        return emit_index_slice_added(repo, &stage0, staged, 0);
+    };
+    let head_tree = commit_tree_fast(repo, h)?;
+    diff_tree_vs_index_dir(repo, &head_tree, "", &stage0, staged, 0)
+}
+
 pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
     let work = work_tree(repo)?;
     let cwd_opt = crate::util::cwd().ok();
     let cwd_is_work = cwd_opt.as_deref() == Some(work.as_path());
-    let index = read_index(repo)?;
+    let index = read_index_raw(repo)?;
     let (branch, head_abbrev) = match repo.head_target()? {
         RefTarget::Symbolic(s) => (
             Some(s.strip_prefix("refs/heads/").unwrap_or(&s).to_string()),
@@ -214,29 +467,36 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
     };
 
     if !head_matches_cache_tree {
-        let head_paths = head_blob_map(repo)?;
-        for e in index.entries.iter().filter(|e| e.stage() == 0) {
-            match head_paths.get(&e.path) {
-                None => {
-                    staged.insert(e.path.clone(), 'A');
+        if index.is_sparse() {
+            diff_head_vs_sparse_index(repo, head_oid.as_ref(), &index.entries, &mut staged)?;
+        } else {
+            let head_paths = head_blob_map(repo)?;
+            for e in index.entries.iter().filter(|e| e.stage() == 0) {
+                match head_paths.get(&e.path) {
+                    None => {
+                        staged.insert(e.path.clone(), 'A');
+                    }
+                    Some(oid) if *oid != e.oid => {
+                        staged.insert(e.path.clone(), 'M');
+                    }
+                    Some(_) => {}
                 }
-                Some(oid) if *oid != e.oid => {
-                    staged.insert(e.path.clone(), 'M');
-                }
-                Some(_) => {}
             }
-        }
-        for p in head_paths.keys() {
-            if !index_contains_path(&index.entries, p) {
-                staged.insert(p.clone(), 'D');
+            for p in head_paths.keys() {
+                if !index_contains_path(&index.entries, p) {
+                    staged.insert(p.clone(), 'D');
+                }
             }
         }
     }
 
     let format = repo.object_format();
     let mut untracked = Vec::new();
-    let stage0: Vec<&arks_index::IndexEntry> =
-        index.entries.iter().filter(|e| e.stage() == 0).collect();
+    let stage0: Vec<&arks_index::IndexEntry> = index
+        .entries
+        .iter()
+        .filter(|e| e.stage() == 0 && !e.is_skip_worktree() && !e.is_sparse_dir())
+        .collect();
 
     if stage0.len() >= 256 {
         let cpus = std::thread::available_parallelism()
@@ -349,6 +609,29 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
         }
         if mode != Untracked::No {
             collect_untracked_sorted(&work, &work, &index.entries, &mut untracked, true)?;
+        }
+    }
+
+    if index.is_sparse() && !untracked.is_empty() {
+        let sparse_dirs: Vec<(&str, Oid)> = index
+            .entries
+            .iter()
+            .filter(|e| e.is_sparse_dir())
+            .map(|e| (e.path.as_str(), e.oid))
+            .collect();
+        if !sparse_dirs.is_empty() {
+            untracked.retain(|u| {
+                let pos = sparse_dirs.partition_point(|(sd, _)| *sd <= u.as_str());
+                if pos == 0 {
+                    return true;
+                }
+                let (dir_prefix, tree_oid) = sparse_dirs[pos - 1];
+                if !u.starts_with(dir_prefix) {
+                    return true;
+                }
+                let rel = &u[dir_prefix.len()..];
+                tree_entry_at(repo, &tree_oid, rel).is_none()
+            });
         }
     }
 
@@ -605,4 +888,177 @@ pub fn print_long_status(repo: &Repository) -> CliResult<()> {
     write_long(&mut out, &d, Untracked::Normal)?;
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arks_index::{CE_EXTENDED, CE_SKIP_WORKTREE, IndexEntry};
+    use arks_object::{Commit, Signature};
+    use arks_store::ObjectStore;
+
+    fn file_entry(path: &str, oid: Oid, skip: bool) -> IndexEntry {
+        IndexEntry {
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            dev: 0,
+            ino: 0,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            oid,
+            flags: (path.len().min(0x0fff)) as u16 | if skip { CE_EXTENDED } else { 0 },
+            flags_extended: skip.then_some(CE_SKIP_WORKTREE),
+            path: path.to_owned(),
+        }
+    }
+
+    #[test]
+    fn check_worktree_skips_sparse_and_skip_worktree_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let oid = Oid::from_bytes(arks_oid::OidKind::Sha1, &[0xaa; 20]).unwrap();
+        let skipped = file_entry("missing_skipped.txt", oid, true);
+        let sparse_dir = IndexEntry::sparse_dir("excluded/".to_owned(), oid);
+
+        assert_eq!(
+            check_worktree_entry(dir.path(), false, &skipped, arks_store::ObjectFormat::Sha1)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            check_worktree_entry(
+                dir.path(),
+                false,
+                &sparse_dir,
+                arks_store::ObjectFormat::Sha1
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn sparse_head_diff_short_circuits_equal_and_descends_changed_subtrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        fs::create_dir_all(git_dir.join("objects")).unwrap();
+        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            git_dir.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        let mut repo = Repository::open(&git_dir).unwrap();
+        let fmt = repo.object_format();
+
+        let b_root = repo
+            .store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Blob, b"root".to_vec()))
+            .unwrap();
+        let b_a1 = repo
+            .store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Blob, b"a1".to_vec()))
+            .unwrap();
+        let b_a1_mod = repo
+            .store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Blob, b"a1-mod".to_vec()))
+            .unwrap();
+        let b_b1 = repo
+            .store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Blob, b"b1".to_vec()))
+            .unwrap();
+        let b_cone = repo
+            .store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Blob, b"cone".to_vec()))
+            .unwrap();
+        let b_cone_mod = repo
+            .store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Blob, b"cone-mod".to_vec()))
+            .unwrap();
+
+        let head_entries = vec![
+            file_entry("a/f1.txt", b_a1, false),
+            file_entry("b/f1.txt", b_b1, false),
+            file_entry("cone/f1.txt", b_cone, false),
+            file_entry("root.txt", b_root, false),
+        ];
+        let (head_tree, head_ct) =
+            crate::write_tree::write_tree_and_cache_tree(repo.store_mut(), &head_entries, fmt)
+                .unwrap();
+        let a_tree_oid = head_ct
+            .subtrees
+            .iter()
+            .find(|s| s.name == "a")
+            .and_then(|s| s.oid)
+            .unwrap();
+        let b_tree_oid = head_ct
+            .subtrees
+            .iter()
+            .find(|s| s.name == "b")
+            .and_then(|s| s.oid)
+            .unwrap();
+
+        let sig = Signature {
+            name: "T".into(),
+            email: "t@e".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        };
+        let commit = Commit {
+            tree: head_tree,
+            parents: Vec::new(),
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: "init\n".into(),
+        };
+        let head_commit = repo
+            .store_mut()
+            .put(
+                fmt,
+                &RawObject::new(ObjectKind::Commit, commit.encode().unwrap()),
+            )
+            .unwrap();
+
+        // 1. Clean sparse index matching HEAD.
+        let clean_sparse = vec![
+            IndexEntry::sparse_dir("a/".to_owned(), a_tree_oid),
+            IndexEntry::sparse_dir("b/".to_owned(), b_tree_oid),
+            file_entry("cone/f1.txt", b_cone, false),
+            file_entry("root.txt", b_root, false),
+        ];
+        let mut staged = BTreeMap::new();
+        diff_head_vs_sparse_index(&repo, Some(&head_commit), &clean_sparse, &mut staged).unwrap();
+        assert!(staged.is_empty());
+
+        // 2. Modified file inside cone + modified sparse subtree `a/` while `b/` stays equal.
+        let a_mod_tree = Tree::new(vec![arks_object::TreeEntry {
+            mode: TreeMode::File,
+            name: "f1.txt".into(),
+            oid: b_a1_mod,
+        }])
+        .unwrap();
+        let a_mod_oid = repo
+            .store_mut()
+            .put(
+                fmt,
+                &RawObject::new(ObjectKind::Tree, a_mod_tree.encode().unwrap()),
+            )
+            .unwrap();
+        let dirty_sparse = vec![
+            IndexEntry::sparse_dir("a/".to_owned(), a_mod_oid),
+            IndexEntry::sparse_dir("b/".to_owned(), b_tree_oid),
+            file_entry("cone/f1.txt", b_cone_mod, false),
+            file_entry("root.txt", b_root, false),
+        ];
+        let mut staged2 = BTreeMap::new();
+        diff_head_vs_sparse_index(&repo, Some(&head_commit), &dirty_sparse, &mut staged2).unwrap();
+        assert_eq!(staged2.len(), 2);
+        assert_eq!(staged2.get("a/f1.txt"), Some(&'M'));
+        assert_eq!(staged2.get("cone/f1.txt"), Some(&'M'));
+    }
 }
