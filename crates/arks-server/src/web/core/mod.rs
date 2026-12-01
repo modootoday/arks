@@ -3,12 +3,18 @@
 
 pub mod assets;
 pub mod ctx;
+pub mod headers;
 pub mod html;
 pub mod route;
 pub mod router;
 
 pub use assets::{AssetRegistry, EmbeddedAsset, core_assets, serve_core_asset};
 pub use ctx::{HtmxInfo, MountPrefix, QueryMap, RequestCtx, RouteParams, SessionCtx, UserRole};
+pub use headers::{
+    COOP, CORP, HSTS, PERMISSIONS_POLICY, REFERRER_POLICY, WEB_UI_CSP, WEB_UI_CSP_HTTPS,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS, html_cache_headers, html_security_headers,
+    is_git_wire_path,
+};
 pub use html::{Attr, HtmlBuf, Render, SanitizedHtml, TrustedHtml, url_encode_component};
 pub use route::{AccessPolicy, AppRoute};
 pub use router::{Method, RouteDef, RouteMatch, Router};

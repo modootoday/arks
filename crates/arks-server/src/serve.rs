@@ -1086,11 +1086,31 @@ fn write_http_response_with_options<S: Write>(
     if let Some(ref wa) = resp.www_authenticate {
         header.push_str(&format!("WWW-Authenticate: {wa}\r\n"));
     }
+    let mut has_csp = false;
+    let mut has_pp = false;
+    let mut has_coop = false;
+    let mut has_corp = false;
+    let mut has_xcto = false;
     let mut has_xfo = false;
     let mut has_rp = false;
     let mut has_hsts = false;
+    let is_html = resp.content_type.starts_with("text/html");
     for (k, v) in &resp.extra_headers {
-        if k.eq_ignore_ascii_case("x-frame-options") {
+        if k.eq_ignore_ascii_case("content-security-policy") {
+            has_csp = true;
+            if is_html && is_https && !v.contains("upgrade-insecure-requests") {
+                header.push_str(&format!("{k}: {v}; upgrade-insecure-requests\r\n"));
+                continue;
+            }
+        } else if k.eq_ignore_ascii_case("permissions-policy") {
+            has_pp = true;
+        } else if k.eq_ignore_ascii_case("cross-origin-opener-policy") {
+            has_coop = true;
+        } else if k.eq_ignore_ascii_case("cross-origin-resource-policy") {
+            has_corp = true;
+        } else if k.eq_ignore_ascii_case("x-content-type-options") {
+            has_xcto = true;
+        } else if k.eq_ignore_ascii_case("x-frame-options") {
             has_xfo = true;
         } else if k.eq_ignore_ascii_case("referrer-policy") {
             has_rp = true;
@@ -1099,16 +1119,57 @@ fn write_http_response_with_options<S: Write>(
         }
         header.push_str(&format!("{k}: {v}\r\n"));
     }
-    if resp.content_type.starts_with("text/html") {
+    if is_html {
+        if !has_csp {
+            let csp = if is_https {
+                crate::web::core::headers::WEB_UI_CSP_HTTPS
+            } else {
+                crate::web::core::headers::WEB_UI_CSP
+            };
+            header.push_str(&format!("Content-Security-Policy: {csp}\r\n"));
+        }
+        if !has_pp {
+            header.push_str(&format!(
+                "Permissions-Policy: {}\r\n",
+                crate::web::core::headers::PERMISSIONS_POLICY
+            ));
+        }
+        if !has_coop {
+            header.push_str(&format!(
+                "Cross-Origin-Opener-Policy: {}\r\n",
+                crate::web::core::headers::COOP
+            ));
+        }
+        if !has_corp {
+            header.push_str(&format!(
+                "Cross-Origin-Resource-Policy: {}\r\n",
+                crate::web::core::headers::CORP
+            ));
+        }
+        if !has_xcto {
+            header.push_str(&format!(
+                "X-Content-Type-Options: {}\r\n",
+                crate::web::core::headers::X_CONTENT_TYPE_OPTIONS
+            ));
+        }
         if !has_xfo {
-            header.push_str("X-Frame-Options: DENY\r\n");
+            header.push_str(&format!(
+                "X-Frame-Options: {}\r\n",
+                crate::web::core::headers::X_FRAME_OPTIONS
+            ));
         }
         if !has_rp {
-            header.push_str("Referrer-Policy: same-origin\r\n");
+            header.push_str(&format!(
+                "Referrer-Policy: {}\r\n",
+                crate::web::core::headers::REFERRER_POLICY
+            ));
         }
     }
     if is_https && !has_hsts {
-        header.push_str("Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n");
+        header.push_str(&format!(
+            "Strict-Transport-Security: {}\r\n",
+            crate::web::core::headers::HSTS
+        ));
     }
     header.push_str("\r\n");
     if resp.body.len() <= 64 * 1024 {
@@ -1424,5 +1485,49 @@ mod tests {
         );
         drop(srv);
         client.join().unwrap();
+    }
+
+    #[test]
+    fn html_security_headers_applied_to_html_and_excluded_from_git_wire() {
+        let html_resp = HttpResponse {
+            status: 200,
+            content_type: "text/html; charset=utf-8".into(),
+            body: b"<h1>ok</h1>".to_vec(),
+            www_authenticate: None,
+            extra_headers: Vec::new(),
+        };
+        let mut wire_http = Vec::new();
+        write_http_response_with_options(&mut wire_http, &html_resp, false, None).unwrap();
+        let http_str = String::from_utf8(wire_http).unwrap();
+        assert!(http_str.contains("Content-Security-Policy: default-src 'self'"));
+        assert!(http_str.contains("frame-ancestors 'none'"));
+        assert!(http_str.contains("Permissions-Policy: camera=()"));
+        assert!(http_str.contains("Cross-Origin-Opener-Policy: same-origin"));
+        assert!(http_str.contains("Cross-Origin-Resource-Policy: same-origin"));
+        assert!(http_str.contains("X-Content-Type-Options: nosniff"));
+        assert!(http_str.contains("X-Frame-Options: DENY"));
+        assert!(http_str.contains("Referrer-Policy: strict-origin-when-cross-origin"));
+        assert!(!http_str.contains("upgrade-insecure-requests"));
+
+        let mut wire_https = Vec::new();
+        write_http_response_with_options(&mut wire_https, &html_resp, true, None).unwrap();
+        let https_str = String::from_utf8(wire_https).unwrap();
+        assert!(https_str.contains("upgrade-insecure-requests"));
+        assert!(https_str.contains("Strict-Transport-Security:"));
+
+        let git_resp = HttpResponse {
+            status: 200,
+            content_type: "application/x-git-upload-pack-advertisement".into(),
+            body: b"001e# service=git-upload-pack\n0000".to_vec(),
+            www_authenticate: None,
+            extra_headers: Vec::new(),
+        };
+        let mut wire_git = Vec::new();
+        write_http_response_with_options(&mut wire_git, &git_resp, false, None).unwrap();
+        let git_str = String::from_utf8(wire_git).unwrap();
+        assert!(!git_str.contains("Content-Security-Policy:"));
+        assert!(!git_str.contains("Permissions-Policy:"));
+        assert!(!git_str.contains("Cross-Origin-Opener-Policy:"));
+        assert!(!git_str.contains("X-Frame-Options:"));
     }
 }
