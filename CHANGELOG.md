@@ -6,6 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **`v1.0` Dogfooding Maintenance Routine (`verify/scripts/agy-governance-check.py`, `verify/scripts/run-v1-dogfood-routine.py`, `scripts/arks-maint.sh`, `.agents/skills/v1-arks-dogfooding/SKILL.md`):**
+  - Added backward-compatible `--vcs-bin`, `--forge-bin`, `--dogfood-log`, and `--dogfood-wave` engine injection flags (`ARKS_MAINT_VCS_BIN` / `ARKS_MAINT_FORGE_BIN`) to `agy-governance-check.py` with zero silent fallbacks.
+  - Added isolated 7-scenario real-repository dogfooding harness (`R1`–`R7`, `D1`–`D4`) with stock `git` oracle verification, post-write `git fsck --full --strict` checks, `os.wait4` RSS/latency profiling, and one-line maintenance wrapper `scripts/arks-maint.sh`.
+- **CLI Onboarding & Ergonomics (`crates/arks/src/cmd/onboarding.rs`):**
+  - Added `--only <git|gh|both>` (and `--dir=` / `--only=`) and `PATH` precedence diagnostics to `arks shim install|uninstall|remove|status`.
+  - Extended `arks doctor --json` (and text output) with `shims` (`dir`, `git_installed`, `gh_installed`, `dir_in_path`, `git_precedes_system`, `gh_precedes_system`) and `remote` (credential-redacted `origin_url`, boolean `hub_token_configured`, `hub_api_override`).
+
+### Fixed
+
+- **Shallow-Clone Boundary Traversal (`crates/arks-repo`, `crates/arks`):**
+  - Added lazy `.git/shallow` boundary graft support on `arks_repo::Repository` so `rev-list`, 3-dot `diff`, `rebase`, `cherry-pick`, `blame`, `show`, `merge`, and `pull` treat shallow grafts as parentless roots instead of failing with `object not found` on truncated ancestors (raw `cat-file -p` preserved).
+- **Smart HTTP Refspecs, `insteadOf`, `extraHeader` & Scoped Credentials (`crates/arks-net`, `crates/arks-remote`, `crates/arks`):**
+  - Implemented explicit `[+]<src>:<dst>` refspec updates (with fast-forward checks and checked-out branch guards) on Smart HTTP `fetch`.
+  - Wired `url.<base>.insteadOf` / `pushInsteadOf`, `http.extraHeader` / `http.<url>.extraHeader` (with empty-value reset), and URL-scoped `[credential "<url>"]` subsection preservation across `ls-remote`, `clone`, `fetch`, and `push` (preventing host-specific credential helpers from firing on unrelated remotes).
+- **`arks hub` / `gh` Personality Parity (`crates/arks-hub`):**
+  - Added `GH_TOKEN` / `GITHUB_TOKEN` environment fallbacks in `read_token()` while preserving `ARKS_HUB_TOKEN` and `ARKS_HUB_TOKEN_FILE` isolation.
+  - Added in-process `remote.origin.url` repository slug auto-detection and automatic `github.com` / `GH_HOST` API routing (`https://api.github.com` / `/api/v3`).
+  - Added local forge `/repos/{owner}/{repo}/actions/runs` and `/actions/workflows` routes (preserving legacy DB compatibility), `gh` camelCase `--json` field projection for `run list`/`run view`, and `per_page`/`merged_at` parity on `pr list`.
+- **Lease Ergonomics (`crates/arks/src/cmd/lease.rs`):**
+  - Kept `arks lease list` and targeted `arks lease inspect <resource_id>` concise without dumping the 45-line G18 scenario catalog, and removed the stale `shared-index N-way OUT` note while preserving bare `arks lease inspect` G18 compatibility.
+
+### Verification (Dogfooding Convergence)
+
+- **Authoritative Docker clean-room (`arks-stress:local`, Git `2.43.0`, `.spec/evidence/20261201093700-v1-dogfooding-convergence/`):** converged from `69/89` (`P0=0, P1=13, P2=6, P3=1`) to `88/89` (`P0=0, P1=0, P2=0, P3=1`), `fallback_used=0`, `git fsck --full --strict` `0/4` failures; Docker CLI UX & Zero-Kinetic `6/6 PASS`; live OSV.dev `0/140` CVEs; `18/18` crates packaged; `public-surface-drift-check --strict` `0` errors / `0` warnings.
+- **Host real-repo advisory (`git 2.56.1`, live read-only `api.github.com` probe):** converged from `69/90` (`P0=0, P1=13, P2=7, P3=1`) to `89/90` (`P0=0, P1=0, P2=0, P3=1`), `fallback_used=0`, `git fsck --full --strict` `0/4` failures.
+
 ## [1.3.1] - 2026-11-30
 
 Feature-frozen `1.x` GA maintenance release (`18` workspace crates, zero `v2.0` Kinetic

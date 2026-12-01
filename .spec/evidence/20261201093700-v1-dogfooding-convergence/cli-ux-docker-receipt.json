@@ -1,0 +1,29 @@
+{
+  "schema": "arks-v1-cli-ux-verify/v1",
+  "in_docker": true,
+  "arks_bin": "/work/target/release/arks",
+  "layers": [
+    "hub-alias",
+    "agent",
+    "ops",
+    "overlap",
+    "forge",
+    "serve",
+    "git"
+  ],
+  "catalog_counts": {
+    "arks": 105,
+    "git": 67,
+    "gh": 42
+  },
+  "checks": {
+    "personality_top_help": "PASS",
+    "help_json_ssot": "PASS",
+    "delegated_help_clean": "PASS",
+    "preserve_short_h": "PASS",
+    "completion_and_typos": "PASS",
+    "zero_kinetic_leakage": "PASS"
+  },
+  "failures": [],
+  "overall_pass": true
+}
