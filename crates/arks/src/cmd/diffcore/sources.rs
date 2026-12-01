@@ -58,6 +58,23 @@ pub(crate) fn stat_clean(e: &IndexEntry, meta: &fs::Metadata) -> bool {
     }
 }
 
+/// git `ie_match_stat` (core.checkStat=default) with optional racy-git guard.
+pub(crate) fn stat_clean_with_mtime(
+    e: &IndexEntry,
+    meta: &fs::Metadata,
+    index_mtime: Option<(u32, u32)>,
+) -> bool {
+    if !stat_clean(e, meta) {
+        return false;
+    }
+    if let Some((idx_s, idx_ns)) = index_mtime {
+        if (e.mtime_sec, e.mtime_nsec) >= (idx_s, idx_ns) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Fast path for index-vs-worktree diff: returns `Ok(None)` when the working-tree
 /// entry matches the index entry without allocating `Side` or cloning `e.path`.
 /// Returns `Ok(Some(None))` when deleted on disk, or `Ok(Some(Some(side)))` when modified.
@@ -67,7 +84,8 @@ pub fn worktree_side_if_changed(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Option<Side>>> {
-    worktree_side_if_changed_at(repo, work, false, e, refresh)
+    let index_mtime = crate::cmd::shared::index_file_mtime(repo);
+    worktree_side_if_changed_at(repo, work, false, e, refresh, index_mtime)
 }
 
 /// Same as [`worktree_side_if_changed`], using relative `Path::new(&e.path)` when
@@ -78,6 +96,7 @@ pub fn worktree_side_if_changed_at(
     cwd_is_work: bool,
     e: &IndexEntry,
     refresh: bool,
+    index_mtime: Option<(u32, u32)>,
 ) -> CliResult<Option<Option<Side>>> {
     let meta = if cwd_is_work {
         fs::symlink_metadata(Path::new(&e.path))
@@ -98,7 +117,7 @@ pub fn worktree_side_if_changed_at(
     } else {
         crate::cmd::shared::file_mode(&meta)
     };
-    if stat_clean(e, &meta) && mode == e.mode {
+    if stat_clean_with_mtime(e, &meta, index_mtime) && mode == e.mode {
         return Ok(None);
     }
     let abs = work.join(&e.path);

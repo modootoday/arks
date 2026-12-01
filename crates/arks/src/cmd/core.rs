@@ -1,8 +1,6 @@
 //! Core porcelain: init / objects / index / commit / log / show.
 
-use crate::cmd::shared::{
-    committer_signature, file_mode, file_times, index_stat_matches, resolve_rev,
-};
+use crate::cmd::shared::{committer_signature, file_mode, file_times, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{FORMAT, cwd, open_repo, read_index, work_tree, write_index};
 use arks_index::{IndexEntry, sort_entries};
@@ -1078,8 +1076,10 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     let mut intents: Vec<String> = Vec::new();
 
     // Parallel stat classification of tracked stage-0 entries (ce_match_stat
-    // short-circuit; gitformat-index). Uses relative paths when cwd == work.
+    // short-circuit with racy-git timestamp guard; gitformat-index + racy-git).
+    // Uses relative paths when cwd == work.
     if !tracked_idxs.is_empty() {
+        let index_mtime = crate::cmd::shared::index_file_mtime(&repo);
         let entries = &index.entries;
         let workers = parallel_workers(tracked_idxs.len());
         let classify_slice = |slice: &[usize]| -> (Vec<String>, Vec<String>) {
@@ -1107,7 +1107,13 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                 }
                 if chmod_mode.is_none() && !renormalize {
                     let expected_mode = if is_link { 0o120000 } else { file_mode(&meta) };
-                    if existing.mode == expected_mode && index_stat_matches(existing, &meta) {
+                    if existing.mode == expected_mode
+                        && crate::cmd::shared::index_stat_matches_clean(
+                            existing,
+                            &meta,
+                            index_mtime,
+                        )
+                    {
                         continue;
                     }
                 }

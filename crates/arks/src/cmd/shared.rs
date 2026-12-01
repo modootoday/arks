@@ -957,6 +957,35 @@ pub(crate) fn index_stat_matches(entry: &arks_index::IndexEntry, meta: &fs::Meta
     }
 }
 
+/// Index file mtime `(sec, nsec)` used to detect racily-clean index entries
+/// (primary: <https://git-scm.com/docs/racy-git>).
+pub(crate) fn index_file_mtime(repo: &Repository) -> Option<(u32, u32)> {
+    let meta = fs::metadata(repo.index_path()).ok()?;
+    let (_, _, mtime_sec, mtime_nsec) = file_times(&meta);
+    Some((mtime_sec, mtime_nsec))
+}
+
+/// Racy-git aware stat short-circuit: returns `true` only when size and mtime
+/// match AND the entry's mtime is strictly older than `index_mtime`. When an
+/// entry's mtime is `>= index_mtime`, it is racily clean and callers must
+/// verify file content instead of trusting stat metadata.
+/// Primary: <https://git-scm.com/docs/racy-git>.
+pub(crate) fn index_stat_matches_clean(
+    entry: &arks_index::IndexEntry,
+    meta: &fs::Metadata,
+    index_mtime: Option<(u32, u32)>,
+) -> bool {
+    if !index_stat_matches(entry, meta) {
+        return false;
+    }
+    if let Some((idx_s, idx_ns)) = index_mtime {
+        if (entry.mtime_sec, entry.mtime_nsec) >= (idx_s, idx_ns) {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) fn file_mode(meta: &fs::Metadata) -> u32 {
     #[cfg(unix)]
     {

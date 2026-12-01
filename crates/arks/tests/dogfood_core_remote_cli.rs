@@ -374,3 +374,391 @@ fn smart_http_fetch_refspec_insteadof_extra_header_and_scoped_credential() {
         "ls-remote hdr: {ls_hdr}"
     );
 }
+
+#[test]
+fn bundle_create_verify_unbundle_on_shallow_repository() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("shallow-bundle");
+    fs::create_dir_all(&repo_dir).unwrap();
+    assert_ok(&run_arks(&repo_dir, &["init", "-b", "main"], &[]), "init");
+
+    let mut repo = Repository::open(repo_dir.join(".git")).unwrap();
+    let blob_base = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject {
+                kind: ObjectKind::Blob,
+                payload: b"shallow base\n".to_vec(),
+            },
+        )
+        .unwrap();
+    let tree_base = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject {
+                kind: ObjectKind::Tree,
+                payload: Tree::new(vec![TreeEntry {
+                    mode: TreeMode::File,
+                    name: "base.txt".into(),
+                    oid: blob_base,
+                }])
+                .unwrap()
+                .encode()
+                .unwrap(),
+            },
+        )
+        .unwrap();
+    let missing_parent = Oid::from_hex("1111111111111111111111111111111111111111").unwrap();
+    let shallow_base = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject {
+                kind: ObjectKind::Commit,
+                payload: make_commit_bytes(
+                    tree_base,
+                    vec![missing_parent],
+                    "base: shallow boundary\n",
+                    1_700_000_000,
+                ),
+            },
+        )
+        .unwrap();
+    repo.refs_mut()
+        .update("refs/heads/main", &shallow_base, None)
+        .unwrap();
+    fs::write(
+        repo.common_dir().join("shallow"),
+        format!("{}\n", shallow_base.to_hex()),
+    )
+    .unwrap();
+    drop(repo);
+
+    assert_ok(
+        &run_arks(&repo_dir, &["reset", "--hard", "HEAD"], &[]),
+        "reset --hard",
+    );
+    assert_ok(
+        &run_arks(&repo_dir, &["checkout", "-b", "feature"], &[]),
+        "checkout -b feature",
+    );
+    fs::write(repo_dir.join("feat.txt"), "bundle payload\n").unwrap();
+    assert_ok(&run_arks(&repo_dir, &["add", "feat.txt"], &[]), "add feat");
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "feat: bundle tip"], &[]),
+        "commit feat",
+    );
+    let feat_oid = assert_ok(
+        &run_arks(&repo_dir, &["rev-parse", "HEAD"], &[]),
+        "rev-parse HEAD",
+    );
+    let feat_oid = feat_oid.trim().to_string();
+
+    // 1. Range bundle anchored at the shallow boundary commit (`main..feature`).
+    let range_bundle = tmp.path().join("range.bundle");
+    let range_str = range_bundle.to_string_lossy().to_string();
+    assert_ok(
+        &run_arks(
+            &repo_dir,
+            &["bundle", "create", &range_str, "main..feature"],
+            &[],
+        ),
+        "bundle create main..feature",
+    );
+    let verify_range = assert_ok(
+        &run_arks(&repo_dir, &["bundle", "verify", &range_str], &[]),
+        "bundle verify range",
+    );
+    assert!(
+        verify_range.contains(&shallow_base.to_hex()),
+        "range bundle verify should list shallow prerequisite: {verify_range}"
+    );
+    assert!(
+        verify_range.contains("refs/heads/feature"),
+        "range bundle verify should list feature ref: {verify_range}"
+    );
+
+    // 2. Full bundle (`HEAD`) including the shallow boundary commit itself.
+    let full_bundle = tmp.path().join("full.bundle");
+    let full_str = full_bundle.to_string_lossy().to_string();
+    assert_ok(
+        &run_arks(&repo_dir, &["bundle", "create", &full_str, "HEAD"], &[]),
+        "bundle create HEAD",
+    );
+    let verify_full = assert_ok(
+        &run_arks(&repo_dir, &["bundle", "verify", &full_str], &[]),
+        "bundle verify full",
+    );
+    assert!(
+        verify_full.contains("complete history"),
+        "full bundle verify should record complete history: {verify_full}"
+    );
+
+    // 3. Unbundle full bundle into a brand-new empty repo and inspect the tip commit.
+    let target_dir = tmp.path().join("unbundle-target");
+    fs::create_dir_all(&target_dir).unwrap();
+    assert_ok(
+        &run_arks(&target_dir, &["init", "-b", "main"], &[]),
+        "init target",
+    );
+    let unbundled = assert_ok(
+        &run_arks(&target_dir, &["bundle", "unbundle", &full_str], &[]),
+        "bundle unbundle full",
+    );
+    assert!(
+        unbundled.contains(&feat_oid),
+        "unbundle output should list tip oid: {unbundled}"
+    );
+    let tip_msg = assert_ok(
+        &run_arks(&target_dir, &["show", "-s", "--format=%s", &feat_oid], &[]),
+        "show unbundled tip",
+    );
+    assert_eq!(tip_msg.trim(), "feat: bundle tip");
+}
+
+#[test]
+fn log_follow_tracks_exact_and_inexact_renames_across_history() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("follow-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    assert_ok(&run_arks(&repo_dir, &["init", "-b", "main"], &[]), "init");
+
+    // c1: add a.txt (by Alice)
+    fs::write(
+        repo_dir.join("a.txt"),
+        "line1\nline2\nline3\nline4\nline5\n",
+    )
+    .unwrap();
+    assert_ok(&run_arks(&repo_dir, &["add", "a.txt"], &[]), "add a");
+    assert_ok(
+        &run_arks(
+            &repo_dir,
+            &["commit", "-m", "c1 add a"],
+            &[
+                ("GIT_AUTHOR_NAME", "Alice"),
+                ("GIT_AUTHOR_EMAIL", "alice@example.com"),
+            ],
+        ),
+        "commit c1",
+    );
+
+    // c2: edit a.txt (by Bob)
+    fs::write(
+        repo_dir.join("a.txt"),
+        "line1\nline2\nline3\nline4\nline5\nline6\n",
+    )
+    .unwrap();
+    assert_ok(&run_arks(&repo_dir, &["add", "a.txt"], &[]), "add a2");
+    assert_ok(
+        &run_arks(
+            &repo_dir,
+            &["commit", "-m", "c2 edit a"],
+            &[
+                ("GIT_AUTHOR_NAME", "Bob"),
+                ("GIT_AUTHOR_EMAIL", "bob@example.com"),
+            ],
+        ),
+        "commit c2",
+    );
+
+    // c3: exact rename a.txt -> sub/b.txt (by Bob)
+    fs::create_dir_all(repo_dir.join("sub")).unwrap();
+    assert_ok(
+        &run_arks(&repo_dir, &["mv", "a.txt", "sub/b.txt"], &[]),
+        "mv a -> sub/b",
+    );
+    assert_ok(
+        &run_arks(
+            &repo_dir,
+            &["commit", "-m", "c3 mv a to sub/b"],
+            &[
+                ("GIT_AUTHOR_NAME", "Bob"),
+                ("GIT_AUTHOR_EMAIL", "bob@example.com"),
+            ],
+        ),
+        "commit c3",
+    );
+
+    // c4: unrelated commit (must NOT appear in --follow output)
+    fs::write(repo_dir.join("unrelated.txt"), "noise\n").unwrap();
+    assert_ok(
+        &run_arks(&repo_dir, &["add", "unrelated.txt"], &[]),
+        "add unrelated",
+    );
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "c4 unrelated"], &[]),
+        "commit c4",
+    );
+
+    // c5: similarity rename + edit sub/b.txt -> c.txt (by Alice)
+    fs::remove_file(repo_dir.join("sub/b.txt")).unwrap();
+    fs::write(
+        repo_dir.join("c.txt"),
+        "line1\nline2\nline3\nline4\nline5\nline6\nline7\n",
+    )
+    .unwrap();
+    assert_ok(&run_arks(&repo_dir, &["add", "-A"], &[]), "add -A");
+    assert_ok(
+        &run_arks(
+            &repo_dir,
+            &["commit", "-m", "c5 mv+edit sub/b to c"],
+            &[
+                ("GIT_AUTHOR_NAME", "Alice"),
+                ("GIT_AUTHOR_EMAIL", "alice@example.com"),
+            ],
+        ),
+        "commit c5",
+    );
+
+    // 1. `--follow --oneline` follows both renames and skips c4 unrelated.
+    let oneline = assert_ok(
+        &run_arks(
+            &repo_dir,
+            &["log", "--follow", "--format=%s", "--", "c.txt"],
+            &[],
+        ),
+        "log --follow --format=%s",
+    );
+    let subjects: Vec<&str> = oneline.lines().collect();
+    assert_eq!(
+        subjects,
+        vec![
+            "c5 mv+edit sub/b to c",
+            "c3 mv a to sub/b",
+            "c2 edit a",
+            "c1 add a",
+        ]
+    );
+
+    // 2. `--follow --name-status` renders rename pairs and historical names accurately.
+    let name_status = assert_ok(
+        &run_arks(
+            &repo_dir,
+            &[
+                "log",
+                "--follow",
+                "--name-status",
+                "--format=%s",
+                "--",
+                "c.txt",
+            ],
+            &[],
+        ),
+        "log --follow --name-status",
+    );
+    assert!(
+        name_status.contains("sub/b.txt\tc.txt"),
+        "missing similarity rename status: {name_status}"
+    );
+    assert!(
+        name_status.contains("R100\ta.txt\tsub/b.txt"),
+        "missing exact rename status: {name_status}"
+    );
+    assert!(
+        name_status.contains("M\ta.txt") && name_status.contains("A\ta.txt"),
+        "missing pre-rename path status: {name_status}"
+    );
+
+    // 3. `--follow --author=Alice` still tracks through Bob's c3 rename to find Alice's c1!
+    let alice = assert_ok(
+        &run_arks(
+            &repo_dir,
+            &[
+                "log",
+                "--follow",
+                "--author=Alice",
+                "--format=%s",
+                "--",
+                "c.txt",
+            ],
+            &[],
+        ),
+        "log --follow --author=Alice",
+    );
+    let alice_subjects: Vec<&str> = alice.lines().collect();
+    assert_eq!(alice_subjects, vec!["c5 mv+edit sub/b to c", "c1 add a"]);
+
+    // 4. `--follow --reverse -n 2` honors slicing and reverse ordering.
+    let rev_lim = assert_ok(
+        &run_arks(
+            &repo_dir,
+            &[
+                "log",
+                "--follow",
+                "--reverse",
+                "-n",
+                "2",
+                "--format=%s",
+                "--",
+                "c.txt",
+            ],
+            &[],
+        ),
+        "log --follow --reverse -n 2",
+    );
+    let rev_subjects: Vec<&str> = rev_lim.lines().collect();
+    assert_eq!(
+        rev_subjects,
+        vec!["c3 mv a to sub/b", "c5 mv+edit sub/b to c"]
+    );
+}
+
+#[test]
+fn racy_git_same_size_rapid_overwrite_detected_by_status_diff_and_commit_a() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("racy-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    assert_ok(&run_arks(&repo_dir, &["init", "-b", "main"], &[]), "init");
+
+    fs::write(repo_dir.join("data.txt"), "val=0000\n").unwrap();
+    assert_ok(&run_arks(&repo_dir, &["add", "data.txt"], &[]), "add init");
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "init"], &[]),
+        "commit init",
+    );
+
+    // Perform 12 back-to-back exact-same-size overwrites (9 bytes each) without
+    // sleeping so multiple iterations land inside the same filesystem mtime tick
+    // as `.git/index`. `status`, `diff`, and `commit -am` must never miss any edit.
+    for i in 1..=12u32 {
+        let payload = format!("val={i:04}\n");
+        assert_eq!(payload.len(), 9);
+        fs::write(repo_dir.join("data.txt"), &payload).unwrap();
+
+        let st = assert_ok(
+            &run_arks(&repo_dir, &["status", "--porcelain"], &[]),
+            &format!("status iter {i}"),
+        );
+        assert!(
+            st.contains("M data.txt"),
+            "iter {i}: status missed same-size racy overwrite: {st:?}"
+        );
+
+        let df = assert_ok(
+            &run_arks(&repo_dir, &["diff", "--name-only"], &[]),
+            &format!("diff iter {i}"),
+        );
+        assert_eq!(
+            df.trim(),
+            "data.txt",
+            "iter {i}: diff missed same-size racy overwrite"
+        );
+
+        assert_ok(
+            &run_arks(
+                &repo_dir,
+                &["commit", "-am", &format!("update {i:04}")],
+                &[],
+            ),
+            &format!("commit -am iter {i}"),
+        );
+    }
+
+    let count = assert_ok(
+        &run_arks(&repo_dir, &["rev-list", "--count", "HEAD"], &[]),
+        "rev-list --count",
+    );
+    assert_eq!(count.trim(), "13");
+}
