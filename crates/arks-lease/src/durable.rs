@@ -18,7 +18,9 @@ static LOCK_JITTER: AtomicU64 = AtomicU64::new(0);
 pub(crate) const STALE_LOCK_AGE: Duration = Duration::from_secs(30);
 
 /// Bounded wait duration for contending lease store writers.
-pub(crate) const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Sized to accommodate high-contention bursts (e.g. 32+ concurrent durable
+/// `fsync` writers on Windows NTFS where default timer granularity is ~15.6ms).
+pub(crate) const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Sibling `.lock` path for a durable lease file.
 pub(crate) fn lock_path_for(target: &Path) -> PathBuf {
@@ -98,13 +100,13 @@ impl FileLockGuard {
                             // Re-verify staleness under reclaim lock so two reclaimers
                             // never unlink a newly created live lockfile.
                             if is_lock_stale(&lock_path, stale_age) {
-                                let _ = fs::remove_file(&lock_path);
+                                let _ = remove_file_with_retry(&lock_path);
                             }
-                            let _ = fs::remove_file(&reclaim_path);
+                            let _ = remove_file_with_retry(&reclaim_path);
                             continue;
                         }
                         if is_lock_stale(&reclaim_path, stale_age) {
-                            let _ = fs::remove_file(&reclaim_path);
+                            let _ = remove_file_with_retry(&reclaim_path);
                         }
                     }
 
@@ -115,17 +117,21 @@ impl FileLockGuard {
                             lock_path.display()
                         )));
                     }
-                    let base_ms = match attempt {
-                        0..=2 => 1,
-                        3..=6 => 2,
-                        7..=12 => 5,
-                        _ => 10,
-                    };
-                    let jitter_ms = LOCK_JITTER.fetch_add(1, Ordering::Relaxed) % 3;
-                    let sleep_dur = Duration::from_millis(base_ms + jitter_ms)
-                        .min(deadline.saturating_duration_since(now));
-                    if !sleep_dur.is_zero() {
-                        std::thread::sleep(sleep_dur);
+                    if attempt < 4 {
+                        std::thread::yield_now();
+                    } else {
+                        let base_ms = match attempt {
+                            4..=7 => 1,
+                            8..=13 => 2,
+                            14..=20 => 5,
+                            _ => 10,
+                        };
+                        let jitter_ms = LOCK_JITTER.fetch_add(1, Ordering::Relaxed) % 3;
+                        let sleep_dur = Duration::from_millis(base_ms + jitter_ms)
+                            .min(deadline.saturating_duration_since(now));
+                        if !sleep_dur.is_zero() {
+                            std::thread::sleep(sleep_dur);
+                        }
                     }
                     attempt = attempt.saturating_add(1);
                 }
@@ -142,8 +148,24 @@ impl FileLockGuard {
 
 impl Drop for FileLockGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
+        let _ = remove_file_with_retry(&self.lock_path);
     }
+}
+
+pub(crate) fn remove_file_with_retry(path: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..16u32 {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 15 => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(2 * u64::from((attempt + 1).min(8))));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("remove failed")))
 }
 
 fn unique_tmp_path(target: &Path) -> PathBuf {
@@ -551,5 +573,20 @@ mod tests {
         assert!(lock.exists());
         drop(guard);
         assert!(!lock.exists());
+    }
+
+    #[test]
+    fn remove_file_with_retry_is_idempotent_and_timeout_covers_bursts() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("leases.json.lock");
+        fs::write(&file, b"pid=1\n").unwrap();
+        remove_file_with_retry(&file).unwrap();
+        assert!(!file.exists());
+        // Removing an already-absent file succeeds cleanly (NotFound -> Ok).
+        remove_file_with_retry(&file).unwrap();
+        assert!(
+            LOCK_TIMEOUT >= Duration::from_secs(30),
+            "LOCK_TIMEOUT must accommodate 32-thread NTFS fsync bursts"
+        );
     }
 }
