@@ -1408,7 +1408,16 @@ mod tests {
         );
 
         let clean = watcher.drain_dirty_dirs_detailed().expect("initial drain");
-        assert!(clean.dirty_dirs.is_empty());
+        if tracks_per_dir_watches {
+            assert!(clean.dirty_dirs.is_empty());
+        } else {
+            // macOS FSEvents may asynchronously deliver the tempdir creation event itself.
+            assert!(
+                clean.dirty_dirs.iter().all(|d| d.is_empty()),
+                "unexpected pre-existing dirty dirs: {:?}",
+                clean.dirty_dirs
+            );
+        }
         assert!(!clean.overflow_full_rescan);
 
         // Create nested directories and write an initial file before draining.

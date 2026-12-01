@@ -11,14 +11,35 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = ["repo"]
+# Repository-backed evaluator over `arks-kinetic` and `arks-repo`.
+# Disabling default features exposes the pure Zero-FS/Zero-Net/Zero-Process
+# lexer, parser, AST, optimizer, fileset, and in-memory graph evaluator for WASM.
+repo = [
+    "dep:arks-hash",
+    "dep:arks-kinetic",
+    "dep:arks-object",
+    "dep:arks-oid",
+    "dep:arks-repo",
+]
+
 [dependencies]
-arks-hash = { workspace = true }
-arks-kinetic = { workspace = true }
-arks-object = { workspace = true }
-arks-oid = { workspace = true }
-arks-repo = { workspace = true }
+arks-hash = { workspace = true, optional = true }
+arks-kinetic = { workspace = true, optional = true }
+arks-object = { workspace = true, optional = true }
+arks-oid = { workspace = true, optional = true }
+arks-repo = { workspace = true, optional = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 arks-store = { workspace = true }
 tempfile = { workspace = true }
+
+[[test]]
+name = "g58_kdag_revset_differential_fuzz"
+required-features = ["repo"]
+
+[[test]]
+name = "revset_and_fileset"
+required-features = ["repo"]

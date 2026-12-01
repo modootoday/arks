@@ -25,6 +25,10 @@ pub enum ResolverKind {
     /// Set-union of line additions relative to base while applying explicit
     /// deletions that no other side modified.
     UnionLines,
+    /// Syntax/AST-aware semantic 3-way and N-way merge powered by `tree-sitter`
+    /// (Rust, Python, TypeScript/TSX/JS, Go, JSON). Fails closed (`None`) on
+    /// overlapping symbol edits or syntax errors so `G57` conflict lattice takes over.
+    AstMerge,
 }
 
 impl ResolverKind {
@@ -33,8 +37,9 @@ impl ResolverKind {
             "sorted-lines" => Ok(Self::SortedLines),
             "json-object-merge" => Ok(Self::JsonObjectMerge),
             "union-lines" => Ok(Self::UnionLines),
+            "ast-merge" => Ok(Self::AstMerge),
             other => Err(KineticError::InvalidResolver(format!(
-                "unknown resolver `{other}` (expected sorted-lines | json-object-merge | union-lines)"
+                "unknown resolver `{other}` (expected sorted-lines | json-object-merge | union-lines | ast-merge)"
             ))),
         }
     }
@@ -58,6 +63,24 @@ impl ResolverRegistry {
         Self { rules }
     }
 
+    /// Construct a registry enabling AST-aware semantic `K-Merge` across all
+    /// built-in `tree-sitter` languages (Rust, Python, TypeScript/TSX/JS, Go, JSON).
+    pub fn with_ast_merge() -> Self {
+        let patterns = [
+            "*.rs", "*.py", "*.ts", "*.mts", "*.cts", "*.tsx", "*.js", "*.mjs", "*.cjs", "*.jsx",
+            "*.go", "*.json",
+        ];
+        Self {
+            rules: patterns
+                .into_iter()
+                .map(|p| ResolverRule {
+                    pattern: p.to_string(),
+                    kind: ResolverKind::AstMerge,
+                })
+                .collect(),
+        }
+    }
+
     pub fn rules(&self) -> &[ResolverRule] {
         &self.rules
     }
@@ -76,6 +99,7 @@ impl ResolverRegistry {
     /// [resolvers]
     /// "package.json" = "json-object-merge"
     /// "*.gitignore" = "sorted-lines"
+    /// "*.rs" = "ast-merge"
     /// ```
     pub fn parse_toml(input: &str) -> Result<Self, KineticError> {
         let mut rules = Vec::new();
@@ -115,9 +139,13 @@ impl ResolverRegistry {
 
     /// Find the first matching resolver for repository-relative `path`.
     pub fn match_path(&self, path: &str) -> Option<ResolverKind> {
+        let basename = path.rsplit('/').next().unwrap_or(path);
         self.rules
             .iter()
-            .find(|r| glob_match(&r.pattern, path))
+            .find(|r| {
+                glob_match(&r.pattern, path)
+                    || (!r.pattern.contains('/') && glob_match(&r.pattern, basename))
+            })
             .map(|r| r.kind)
     }
 
@@ -138,6 +166,7 @@ impl ResolverRegistry {
             ResolverKind::SortedLines => Ok(resolve_sorted_lines(adds, removes)),
             ResolverKind::UnionLines => Ok(resolve_union_lines(adds, removes)),
             ResolverKind::JsonObjectMerge => Ok(resolve_json_object_merge(adds, removes)),
+            ResolverKind::AstMerge => Ok(crate::ast_merge::merge_ast_semantic(path, adds, removes)),
         }
     }
 }
@@ -236,7 +265,7 @@ fn glob_rec(pat: &[u8], txt: &[u8]) -> bool {
     p == pat.len()
 }
 
-fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+pub(crate) fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
 }
 
@@ -253,7 +282,7 @@ fn uses_pure_crlf(bytes: &[u8]) -> bool {
     saw_lf
 }
 
-fn detect_line_ending(adds: &[Option<&[u8]>]) -> &'static str {
+pub(crate) fn detect_line_ending(adds: &[Option<&[u8]>]) -> &'static str {
     let mut saw_any_newline = false;
     for bytes in adds.iter().flatten() {
         let clean = strip_utf8_bom(bytes);
@@ -388,7 +417,7 @@ fn resolve_json_object_merge(adds: &[Option<&[u8]>], removes: &[Option<&[u8]>]) 
     Some(formatted.into_bytes())
 }
 
-fn merge_json_value(base: &Value, ours: &Value, theirs: &Value) -> Option<Value> {
+pub(crate) fn merge_json_value(base: &Value, ours: &Value, theirs: &Value) -> Option<Value> {
     if ours == theirs {
         return Some(ours.clone());
     }
