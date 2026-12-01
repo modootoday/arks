@@ -40,7 +40,7 @@ One branch = one work package (or one Tier A Integrator wave) = one PR.
 
 - **4-Session Topology:**
   - `S-v1` (`--base v1.0`): pure 1.x GA maintenance (feature-frozen, zero Kinetic).
-  - `S-v2` (`--base v2.0`): next-major Kinetic development (keep shared-core bug/CVE commits atomic and separate from v2-only commits).
+  - `S-v2` (`--base v2.0`): next-major Kinetic development (keep shared-core bug/CVE commits atomic and separate from v2-only commits; use `port/all-active` for shared `fix`/`security`/`revert` and `port/main` for non-fix `feat`/`perf` work — `auto-port` skips `feature_freeze: true` `v1.0` for non-maintenance `port/all-active` PRs).
   - `S-docs` (`--base main`, lane `L-docs`): sole owner of live `https://arks.build/` (`docs/`, `README.md`, brand assets on `main`).
   - `S-sec` (control plane + cross-line fixes, lanes `L-security` / `L-gov`): `.github/`, `scripts/`, `SECURITY.md`, OSV CVE remediation, `port-conflict` resolution.
 - **Tier A (Hub-and-Spoke Integrator — preferred):**
