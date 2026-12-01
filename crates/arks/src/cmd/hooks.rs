@@ -104,6 +104,29 @@ pub(crate) fn run_sync_hook_with_args(
     exec_hook_file(repo, work.as_deref(), &path, name, args, stdin)
 }
 
+#[cfg(windows)]
+fn resolve_windows_sh() -> PathBuf {
+    for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)"] {
+        if let Some(root) = std::env::var_os(env_key) {
+            let base = PathBuf::from(root).join("Git");
+            for rel in ["bin/sh.exe", "usr/bin/sh.exe"] {
+                let cand = base.join(rel);
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+    }
+    PathBuf::from("sh")
+}
+
+#[cfg(windows)]
+fn normalize_shell_path(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.replace('\\', "/")
+}
+
 fn exec_hook_file(
     repo: &Repository,
     work: Option<&Path>,
@@ -112,13 +135,14 @@ fn exec_hook_file(
     args: &[&str],
     stdin: Option<&[u8]>,
 ) -> CliResult<()> {
-    // Unix: execute hook path. Windows host advisory: prefer bash (Git for
-    // Windows) so #!/bin/sh hooks match clean-room Linux behavior.
+    // Unix: execute hook path directly. Windows host advisory: prefer Git for
+    // Windows `sh.exe` (or `sh` on PATH) rather than `bash` so we never hit
+    // the Windows System32 WSL `bash.exe` stub when running `#!/bin/sh` hooks.
     let mut cmd = {
         #[cfg(windows)]
         {
-            let mut c = Command::new("bash");
-            c.arg(path);
+            let mut c = Command::new(resolve_windows_sh());
+            c.arg(normalize_shell_path(path));
             c
         }
         #[cfg(not(windows))]
@@ -179,6 +203,56 @@ pub(crate) fn run_sync_hooks(
     }
     for name in names {
         run_sync_hook_with_args(repo, false, name, &[], stdin)?;
+    }
+    Ok(())
+}
+
+/// Run the `commit-msg` hook per `githooks(5)`: write `message` to
+/// `<git_dir>/COMMIT_EDITMSG`, invoke `commit-msg <file>`, and read back any
+/// edits made by the hook on success.
+///
+/// Cite: <https://git-scm.com/docs/githooks#_commit_msg>.
+pub(crate) fn run_commit_msg_hook(
+    repo: &Repository,
+    no_verify: bool,
+    message: &mut String,
+) -> CliResult<()> {
+    if no_verify {
+        return Ok(());
+    }
+    let Some(hook_path) = executable_hook_path(repo, "commit-msg")? else {
+        return Ok(());
+    };
+    let msg_path = repo.git_dir().join("COMMIT_EDITMSG");
+    fs::write(&msg_path, message.as_bytes()).map_err(|e| CliError::Msg(e.to_string()))?;
+    let work = work_tree(repo).ok();
+    let arg_path = match &work {
+        Some(wt) => msg_path
+            .strip_prefix(wt)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| msg_path.clone()),
+        None => msg_path.clone(),
+    };
+    let arg_str = {
+        #[cfg(windows)]
+        {
+            normalize_shell_path(&arg_path)
+        }
+        #[cfg(not(windows))]
+        {
+            arg_path.to_string_lossy().into_owned()
+        }
+    };
+    exec_hook_file(
+        repo,
+        work.as_deref(),
+        &hook_path,
+        "commit-msg",
+        &[arg_str.as_str()],
+        None,
+    )?;
+    if let Ok(updated) = fs::read_to_string(&msg_path) {
+        *message = updated;
     }
     Ok(())
 }
