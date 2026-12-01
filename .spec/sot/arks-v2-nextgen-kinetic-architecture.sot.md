@@ -3,11 +3,14 @@ id: sot:root/arks-v2-nextgen-kinetic-architecture
 title: arks v2.0 Next-Generation Kinetic Architecture (Design SoT)
 status: active
 created: 2026-11-29T15:30:00Z
-updated: 2026-11-30T21:10:00Z
+updated: 2026-12-01T05:55:00Z
 tags: [sot, v2, kinetic, verified, clean-room, dual-plane, algebraic-conflicts, mvcc, journal, revset, vfs, stacked-pr, commit-fabric, multi-agent, zero-coercion, interop]
 verify: manual
 rel:
   depends_on:
+    - sot:root/rest-api-standards
+    - sot:root/serve-operations
+    - sot:root/identity-and-access
     - research:root/20261129153000
     - adr:root/20261129153000
     - sot:root/product-intent
@@ -36,7 +39,7 @@ rel:
 
 # `arks v2.0` Next-Generation Kinetic Architecture
 
-Version **0.5.0** (SoT document revision — **not** a Cargo or product release tag).
+Version **0.6.0** (SoT document revision — **not** a Cargo or product release tag).
 
 **Honesty class: VERIFIED ON `v2.0` R&D BRANCH (`21/21` CLEAN-ROOM GATES `G40–G60` PASS); `main` FROZEN ON `v1.x` GA (NON-RELEASE R&D PENDING LEVEL A2 OWNER DECISION).** All 7 Kinetic pillars (`K-Store`, `K-Merge`, `K-Journal + Lease v2`, `K-Scale`, `K-Flow`, `K-Forge`, `K-Agent`), Zero-Coercion cross-mode interop (`G40–G54`), and exhaustive engine completeness & adversarial integrity verification (`G55–G60`, governed by [[sot:root/arks-v2-kinetic-completeness-and-integrity-verification]]) are verified in Docker clean-room (`arks-verify-m1:0.1.0` `git version 2.39.5` + cgroup-isolated `arks-stress:latest` `--memory=1g --cpus=2`; latest receipt `.spec/evidence/20261130210013-v200-g55-g60-kinetic-integrity/receipt.json`). Per owner directive, `v2.0` remains an ongoing R&D line (`Cargo.toml` frozen at `1.3.0`) and MUST NOT be promoted to `main`, tagged, or published until explicit Level A2 owner approval. Container runners lack `/dev/fuse` kernel mount capability (`dev_fuse_kernel_mount_available: false`); all 19 POSIX FUSE v7 opcodes, `VirtualTreeFs`, dynamic OS watchers, and `--features vfs` compilation are verified in clean-room while live kernel FUSE mounts remain host-privileged (`OD-3`).
 
@@ -469,5 +472,24 @@ When security-regulated environments that mandate stock `git` coexist with exter
 
 Exhaustive Kinetic engine completeness and adversarial integrity verification (`G55` crash durability & pin/epoch-safe GC, `G56` `DirstateV2` racy-git & special entries, `G57` `K-Merge` rename/copy & 10k algebraic property fuzzing, `G58` `K-DAG` & `arks-revset` differential fuzzing & 100k scale, `G59` full 19-opcode POSIX FUSE v7 & dynamic OS watchers, `G60` long-horizon mixed state-machine chaos oracle + Docker clean-room certification) is governed by [[sot:root/arks-v2-kinetic-completeness-and-integrity-verification]] and [[plan:root/20261130143000]], and now passes **6/6** inside Docker clean-room (`arks-verify-m1:0.1.0` `git 2.39.5` + `arks-stress:latest` `--memory=1g --cpus=2`; receipt `.spec/evidence/20261130210013-v200-g55-g60-kinetic-integrity/receipt.json`, `190/190` tests PASS, `0` `v1.x` regressions, `0/140` live OSV CVEs; `/dev/fuse` kernel mount honestly host-gated `false`). `v2.0` remains non-release R&D (`Cargo.toml` frozen at `1.3.0`) pending explicit Level A2 owner release decision.
 
+---
 
+## 16. Serve infrastructure amendments (`K-a`–`K-h`, `v2.0` only)
 
+Kinetic-specific rows of the `arks serve` infra baseline. Shared rules live in
+[[sot:root/rest-api-standards]], [[sot:root/serve-operations]], and
+[[sot:root/identity-and-access]]; these rows add the Kinetic deltas only. Statuses are honest;
+none of these rows is covered by the `G40`–`G60` receipts above.
+
+| ID | Requirement | Status |
+|---|---|---|
+| K-a | `refs/arks/fabric/*` GC: once the owning stack is closed or merged and a TTL (`arks.fabric.retain`) has elapsed, the job runner prunes the fabric ref; `arks kinetic fabric gc --dry-run` lists candidates without deleting. Active leases and refs reachable from open stacks are never pruned. (`refs/arks/keep/*` pruning stays with `gc-journal`, §14.3.) | Missing |
+| K-b | Lease fencing: every lease carries a monotonically increasing `lease_epoch: u64`; writes present the epoch and a stale epoch is rejected with 409 problem+json. Single-node only; multi-node fencing is a non-goal. | Missing |
+| K-c | `GET /api/v1/kinetic/events` Server-Sent Events (`id`, `event`, `data`; `Last-Event-ID` resume); `GET /api/v1/kinetic/badges` polling stays as fallback. | Partial (polling only) |
+| K-d | Kinetic API errors use RFC 9457 problem+json; `ok:false` is sent alongside during the transition window, and its removal is recorded here. | Partial (`{"ok":false,"error"}` dialect) |
+| K-e | Kinetic list endpoints (graph, fabric, attestations) paginate with an opaque `cursor` and `Link rel="next"`. | Missing (full lists) |
+| K-f | Multi-repo Kinetic route alias. | Implemented |
+| K-g | Kinetic routes are registered in the shared API route table with `line = V2Only`, so the generated OpenAPI document covers them and the `v1.0` document has none. | Partial (hand-written paths) |
+| K-h | PAT/OAuth scope `kinetic:write` gates mutating Kinetic routes; Kinetic mutations write `kinetic.*` audit events. | Missing |
+
+Each `v2.0`-only pull request implementing a row carries a `Port-Waiver:` naming this section.
