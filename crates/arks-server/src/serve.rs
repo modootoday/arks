@@ -233,6 +233,8 @@ pub struct ServeHttpOptions {
     /// When true, `/metrics` requires the Bearer token even from loopback peers (used in tests
     /// and strict deployments).
     pub metrics_require_token: bool,
+    /// Optional opt-in BYO GitHub App webhook handler (`--github-app-config <path>`).
+    pub github_app_webhook: Option<Arc<crate::github_app_webhook::GithubAppWebhookState>>,
 }
 
 impl std::fmt::Debug for ServeHttpOptions {
@@ -250,6 +252,7 @@ impl std::fmt::Debug for ServeHttpOptions {
             .field("shutdown_flag", &self.shutdown_flag.is_some())
             .field("metrics_token", &self.metrics_token.is_some())
             .field("metrics_require_token", &self.metrics_require_token)
+            .field("github_app_webhook", &self.github_app_webhook.is_some())
             .finish()
     }
 }
@@ -1160,7 +1163,16 @@ fn handle_connection_io<S: HttpStream>(
         } else if is_lfs {
             LFS_BYTES_TOTAL.fetch_add(req.body.len() as u64, Ordering::Relaxed);
         }
-        let resp = if let Some(cfg) = &opts.basic_auth
+        let resp = if let Some(gh) = &opts.github_app_webhook
+            && req.path == gh.config.webhook_path
+        {
+            crate::github_app_webhook::handle_github_app_webhook(
+                gh,
+                &req.method,
+                &req.headers,
+                &req.body,
+            )
+        } else if let Some(cfg) = &opts.basic_auth
             && !cfg.check_authorization(req.authorization.as_deref())
         {
             HttpResponse {
