@@ -256,6 +256,7 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
     };
 
     let mut imported_issues = 0usize;
+    let mut imported_prs = 0usize;
     let mut imported_releases = 0usize;
     let mut imported_wiki = 0usize;
 
@@ -285,13 +286,22 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
             let author = iss
                 .get("author")
                 .and_then(|v| v.as_str())
+                .or_else(|| {
+                    iss.get("user")
+                        .and_then(|u| u.get("login"))
+                        .and_then(|v| v.as_str())
+                })
                 .unwrap_or("migrated");
             let labels: Vec<String> = iss
                 .get("labels")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .filter_map(|l| l.as_str().map(String::from))
+                        .filter_map(|l| {
+                            l.as_str()
+                                .or_else(|| l.get("name").and_then(|n| n.as_str()))
+                                .map(String::from)
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -312,6 +322,83 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
         store["next_id"] = serde_json::json!(next_id);
     }
 
+    if let Some(prs) = doc.get("pull_requests").and_then(|v| v.as_array()) {
+        let target_prs = store
+            .as_object_mut()
+            .ok_or_else(|| CliError::Msg("forge store root must be a JSON object".into()))?
+            .entry("pull_requests")
+            .or_insert_with(|| serde_json::json!([]))
+            .as_array_mut()
+            .ok_or_else(|| {
+                CliError::Msg("forge store `pull_requests` field must be a JSON array".into())
+            })?;
+        let mut next_pr = target_prs
+            .iter()
+            .filter_map(|p| p.get("number").and_then(|v| v.as_u64()))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        for pr in prs {
+            let number = pr
+                .get("number")
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n >= next_pr)
+                .unwrap_or(next_pr);
+            next_pr = next_pr.max(number + 1);
+            let title = pr
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Imported Pull Request");
+            let body = pr.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            let head_branch = pr
+                .get("head_branch")
+                .and_then(|v| v.as_str())
+                .or_else(|| pr.get("head").and_then(|v| v.as_str()))
+                .or_else(|| {
+                    pr.get("head")
+                        .and_then(|h| h.get("ref"))
+                        .and_then(|v| v.as_str())
+                })
+                .unwrap_or("head");
+            let base_branch = pr
+                .get("base_branch")
+                .and_then(|v| v.as_str())
+                .or_else(|| pr.get("base").and_then(|v| v.as_str()))
+                .or_else(|| {
+                    pr.get("base")
+                        .and_then(|b| b.get("ref"))
+                        .and_then(|v| v.as_str())
+                })
+                .unwrap_or("main");
+            let draft = pr.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
+            let state = pr.get("state").and_then(|v| v.as_str()).unwrap_or("open");
+            let author = pr
+                .get("author")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    pr.get("user")
+                        .and_then(|u| u.get("login"))
+                        .and_then(|v| v.as_str())
+                })
+                .unwrap_or("migrated");
+            target_prs.push(serde_json::json!({
+                "number": number,
+                "title": title,
+                "body": body,
+                "head_branch": head_branch,
+                "base_branch": base_branch,
+                "draft": draft,
+                "state": state,
+                "author": author,
+                "created_at": 1_700_000_000i64,
+                "inline_comments": [],
+                "reviewers": []
+            }));
+            imported_prs += 1;
+        }
+        store["next_pr_number"] = serde_json::json!(next_pr);
+    }
+
     if let Some(releases) = doc.get("releases").and_then(|v| v.as_array()) {
         let target_rels = store
             .as_object_mut()
@@ -329,15 +416,43 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
             .unwrap_or(0)
             + 1;
         for rel in releases {
-            let tag = rel.get("tag").and_then(|v| v.as_str()).unwrap_or("v0.0.0");
-            let title = rel.get("title").and_then(|v| v.as_str()).unwrap_or(tag);
-            let notes = rel.get("notes").and_then(|v| v.as_str()).unwrap_or("");
+            let tag = rel
+                .get("tag")
+                .or_else(|| rel.get("tag_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("v0.0.0");
+            let title = rel
+                .get("title")
+                .or_else(|| rel.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(tag);
+            let notes = rel
+                .get("notes")
+                .or_else(|| rel.get("body"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let draft = rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
+            let prerelease = rel
+                .get("prerelease")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let author = rel
+                .get("author")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    rel.get("author")
+                        .and_then(|a| a.get("login"))
+                        .and_then(|v| v.as_str())
+                })
+                .unwrap_or("migrated");
             target_rels.push(serde_json::json!({
                 "id": next_rel,
                 "tag": tag,
                 "title": title,
                 "notes": notes,
-                "author": "migrated",
+                "draft": draft,
+                "prerelease": prerelease,
+                "author": author,
                 "created_at": 1_700_000_000i64,
                 "assets": []
             }));
@@ -395,7 +510,7 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
         return Err(e.into());
     }
     println!(
-        "migrated into {}: issues={imported_issues}, releases={imported_releases}, wiki_pages={imported_wiki}",
+        "migrated into {}: issues={imported_issues}, releases={imported_releases}, wiki_pages={imported_wiki}, pull_requests={imported_prs}",
         Path::new(&git_dir).display()
     );
     Ok(())

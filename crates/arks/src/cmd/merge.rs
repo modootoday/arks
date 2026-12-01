@@ -616,8 +616,8 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         msg = std::fs::read_to_string(&path)?;
         let _ = std::fs::remove_file(&path);
     }
-    let msg = crate::cmd::trailers::cleanup(&msg, o.cleanup, o.edit);
-    crate::cmd::core::run_claimed_hooks(&repo, o.no_verify, &["commit-msg"], Some(msg.as_bytes()))?;
+    let mut msg = crate::cmd::trailers::cleanup(&msg, o.cleanup, o.edit);
+    crate::cmd::hooks::run_commit_msg_hook(&repo, o.no_verify, &mut msg)?;
     let author = commit_signature()?;
     let committer = crate::cmd::shared::committer_signature()?;
     let mut commit = Commit {

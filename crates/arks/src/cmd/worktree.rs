@@ -545,8 +545,8 @@ fn wt_remove(args: &[String]) -> CliResult<()> {
         return Err(CliError::Msg("cannot remove the main working tree".into()));
     }
     if target.locked && forces < 2 {
-        return Err(CliError::Msg(format!(
-            "working tree '{}' is locked; unlock before remove",
+        return Err(CliError::fatal(format!(
+            "cannot remove a locked working tree '{}'; use 'remove -f -f' to override or unlock first",
             target.path.display()
         )));
     }
@@ -644,8 +644,8 @@ fn wt_move(args: &[String]) -> CliResult<()> {
         return Err(CliError::Msg("cannot move the main working tree".into()));
     }
     if target.locked && forces < 2 {
-        return Err(CliError::Msg(format!(
-            "working tree '{}' is locked",
+        return Err(CliError::fatal(format!(
+            "cannot move a locked working tree '{}'; use 'move -f -f' to override or unlock first",
             target.path.display()
         )));
     }
