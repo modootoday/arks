@@ -223,8 +223,22 @@ pub const fn core_assets() -> &'static [EmbeddedAsset] {
     CORE_ASSETS
 }
 
+/// Returns `true` if `path` matches a canonical or fingerprinted core or v2 embedded asset.
+pub fn has_core_asset(path: &str) -> bool {
+    find_core_asset_with_kind(path).is_some()
+}
+
 /// Serve a core or v2 embedded asset directly (usable in both single-repo and empty multi-repo roots).
 pub fn serve_core_asset(req: &HttpRequest) -> Option<HttpResponse> {
+    if req.method == "OPTIONS" && has_core_asset(req.path.as_str()) {
+        return Some(HttpResponse {
+            status: 204,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: Vec::new(),
+            www_authenticate: None,
+            extra_headers: vec![("Allow".into(), "GET, HEAD, OPTIONS".into())],
+        });
+    }
     if !matches!(req.method.as_str(), "GET" | "HEAD") {
         return None;
     }

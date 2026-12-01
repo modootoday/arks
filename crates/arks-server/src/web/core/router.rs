@@ -114,8 +114,14 @@ impl<H> Router<H> {
     }
 
     /// Match an incoming HTTP method and path. Static/exact matches declared earlier win.
+    ///
+    /// Per RFC 9110 §9.3.2, `HEAD` matches `GET` routes.
     pub fn match_request(&self, method_str: &str, path: &str) -> RouteMatch<'_, H> {
-        let req_method = Method::parse(method_str);
+        let req_method = if method_str == "HEAD" {
+            Some(Method::Get)
+        } else {
+            Method::parse(method_str)
+        };
         let path_segs: Vec<&str> = split_segments(path);
         let mut allowed: Vec<Method> = Vec::new();
 
@@ -139,6 +145,36 @@ impl<H> Router<H> {
             RouteMatch::NotFound
         }
     }
+
+    /// Return all registered HTTP methods matching `path` (for `OPTIONS` / `Allow`).
+    pub fn allowed_methods(&self, path: &str) -> Vec<Method> {
+        let path_segs: Vec<&str> = split_segments(path);
+        let mut allowed: Vec<Method> = Vec::new();
+        for compiled in &self.routes {
+            if match_segments(&compiled.segments, &path_segs).is_some()
+                && !allowed.contains(&compiled.def.method)
+            {
+                allowed.push(compiled.def.method);
+            }
+        }
+        allowed
+    }
+}
+
+/// Format an RFC 9110 §10.2.1 `Allow` header value from router methods,
+/// automatically advertising `HEAD` when `GET` is allowed, plus `OPTIONS`.
+pub fn format_allow_header(methods: &[Method]) -> String {
+    let mut parts: Vec<&'static str> = Vec::with_capacity(methods.len() + 2);
+    for &m in methods {
+        parts.push(m.as_str());
+        if m == Method::Get && !parts.contains(&"HEAD") {
+            parts.push("HEAD");
+        }
+    }
+    if !parts.is_empty() && !parts.contains(&"OPTIONS") {
+        parts.push("OPTIONS");
+    }
+    parts.join(", ")
 }
 
 fn split_segments(path: &str) -> Vec<&str> {
