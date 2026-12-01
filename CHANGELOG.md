@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-01
+
+Feature-frozen `1.x` GA maintenance release (`18` workspace crates, zero `v2.0` Kinetic
+infrastructure): `v1.0` dogfooding maintenance routine (`scripts/arks-maint.sh`, `R1`–`R7`
+harness, engine-injectable `agy-governance-check.py`), shallow-clone boundary graft support,
+Smart HTTP explicit refspecs + `url.*.insteadOf` + `http.extraHeader` + URL-scoped credentials
++ cleartext `EINTR` retry hardening, `arks hub`/`gh` parity (`GH_TOKEN`, origin auto-detect,
+local forge `/actions/runs`, camelCase `run --json`), `arks shim --only` & `arks doctor --json`
+readiness diagnostics, concise `arks lease list`, and un-yanked `sha2 v0.11.3` (`0/140` OSV CVEs).
+
 ### Added
 
 - **`v1.0` Dogfooding Maintenance Routine (`verify/scripts/agy-governance-check.py`, `verify/scripts/run-v1-dogfood-routine.py`, `scripts/arks-maint.sh`, `.agents/skills/v1-arks-dogfooding/SKILL.md`):**
@@ -19,15 +29,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **Shallow-Clone Boundary Traversal (`crates/arks-repo`, `crates/arks`):**
   - Added lazy `.git/shallow` boundary graft support on `arks_repo::Repository` so `rev-list`, 3-dot `diff`, `rebase`, `cherry-pick`, `blame`, `show`, `merge`, and `pull` treat shallow grafts as parentless roots instead of failing with `object not found` on truncated ancestors (raw `cat-file -p` preserved).
-- **Smart HTTP Refspecs, `insteadOf`, `extraHeader` & Scoped Credentials (`crates/arks-net`, `crates/arks-remote`, `crates/arks`):**
+- **Smart HTTP Refspecs, `insteadOf`, `extraHeader`, Scoped Credentials & `EINTR` Hardening (`crates/arks-net`, `crates/arks-remote`, `crates/arks`):**
   - Implemented explicit `[+]<src>:<dst>` refspec updates (with fast-forward checks and checked-out branch guards) on Smart HTTP `fetch`.
   - Wired `url.<base>.insteadOf` / `pushInsteadOf`, `http.extraHeader` / `http.<url>.extraHeader` (with empty-value reset), and URL-scoped `[credential "<url>"]` subsection preservation across `ls-remote`, `clone`, `fetch`, and `push` (preventing host-specific credential helpers from firing on unrelated remotes).
+  - Retried POSIX `ErrorKind::Interrupted` (`EINTR`, `os error 4`) on cleartext Smart HTTP `TcpStream::connect`, `read`, and `write_vectored` loops in `crates/arks-remote/src/http.rs`.
 - **`arks hub` / `gh` Personality Parity (`crates/arks-hub`):**
   - Added `GH_TOKEN` / `GITHUB_TOKEN` environment fallbacks in `read_token()` while preserving `ARKS_HUB_TOKEN` and `ARKS_HUB_TOKEN_FILE` isolation.
   - Added in-process `remote.origin.url` repository slug auto-detection and automatic `github.com` / `GH_HOST` API routing (`https://api.github.com` / `/api/v3`).
   - Added local forge `/repos/{owner}/{repo}/actions/runs` and `/actions/workflows` routes (preserving legacy DB compatibility), `gh` camelCase `--json` field projection for `run list`/`run view`, and `per_page`/`merged_at` parity on `pr list`.
 - **Lease Ergonomics (`crates/arks/src/cmd/lease.rs`):**
   - Kept `arks lease list` and targeted `arks lease inspect <resource_id>` concise without dumping the 45-line G18 scenario catalog, and removed the stale `shared-index N-way OUT` note while preserving bare `arks lease inspect` G18 compatibility.
+- **Dependency Hygiene (`Cargo.lock`):**
+  - Updated yanked `sha2 v0.11.2` to `sha2 v0.11.3` (`0/140` live OSV.dev advisories; zero yanked crate warnings during `cargo package`).
 
 ### Verification (Dogfooding Convergence)
 
