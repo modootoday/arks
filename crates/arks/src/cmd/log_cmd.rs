@@ -15,8 +15,9 @@
 //!
 //! `-L` line-range history lives in `line_log`.
 //!
-//! Partial: `--follow` rename following is a plain pathspec limit; `log --graph` draws the lane graph
-//! over a topo-ordered walk; `show --graph` prints each commit as a lone `*`.
+//! `--follow` follows a single file across exact and similarity-based renames;
+//! `log --graph` draws the lane graph over a topo-ordered walk; `show --graph`
+//! prints each commit as a lone `*`.
 
 use crate::cmd::diffcore::combined;
 use crate::cmd::diffcore::emit::{EmitCtx, emit};
@@ -981,6 +982,288 @@ fn line_log_select(
     Ok(patches)
 }
 
+type FollowSpecs = HashMap<Oid, Vec<String>>;
+
+/// `--follow`: walk history following a single file across exact and
+/// similarity-based renames (primary: <https://git-scm.com/docs/git-log>).
+///
+/// Returns `(kept_commits, per_commit_pathspecs)` so diff renderers (`-p`,
+/// `--stat`, `--name-status`, etc.) inspect the active path at each commit
+/// (or `[old_path, new_path]` on rename commits).
+fn follow_select(
+    repo: &Repository,
+    opts: &LogOpts,
+    tips: &revwalk::Tips,
+) -> CliResult<(Vec<Walked>, FollowSpecs)> {
+    let mut base_rev = opts.rev.clone();
+    base_rev.specs.clear();
+    base_rev.max_count = None;
+    base_rev.skip = 0;
+    base_rev.reverse = false;
+    // Defer body/date/parent filters until after rename propagation so an
+    // intermediate rename commit excluded by e.g. `--author` still switches
+    // the tracked path for older commits.
+    base_rev.authors.clear();
+    base_rev.committers.clear();
+    base_rev.greps.clear();
+    base_rev.since = None;
+    base_rev.until = None;
+    base_rev.min_parents = None;
+    base_rev.max_parents = None;
+    // Topological order guarantees every child is visited strictly before all
+    // of its parents during path propagation, even under timestamp skew.
+    base_rev.order = Some(revwalk::Order::Topo);
+
+    let mut topo_list = revwalk::walk(repo, &base_rev, tips)?;
+    let target_path = opts.rev.specs[0].clone();
+    let content = Content::new(repo);
+    let mut detect_opts = opts.diff.clone();
+    if detect_opts.detect == diffcore::options::Detect::Off {
+        detect_opts.detect = diffcore::options::Detect::Renames;
+    }
+
+    let mut active_paths: HashMap<Oid, String> = HashMap::new();
+    for tip in &tips.include {
+        active_paths
+            .entry(*tip)
+            .or_insert_with(|| target_path.clone());
+    }
+    if opts.rev.no_walk.is_some() {
+        for g in &tips.given {
+            active_paths
+                .entry(*g)
+                .or_insert_with(|| target_path.clone());
+        }
+    }
+
+    let mut tree_cache: HashMap<Oid, Oid> =
+        topo_list.iter().map(|w| (w.oid, w.commit.tree)).collect();
+    let mut commit_tree = |oid: &Oid| -> CliResult<Oid> {
+        if let Some(&t) = tree_cache.get(oid) {
+            return Ok(t);
+        }
+        let t = crate::cmd::shared::commit_tree_fast(repo, oid)?;
+        tree_cache.insert(*oid, t);
+        Ok(t)
+    };
+
+    let msg_keep = revwalk::message_filter(&opts.rev);
+    let mut kept_oids: HashSet<Oid> = HashSet::new();
+    let mut follow_specs: HashMap<Oid, Vec<String>> = HashMap::new();
+    let mut simplified_parents: HashMap<Oid, Vec<Oid>> = HashMap::new();
+
+    for w in &topo_list {
+        if w.boundary {
+            continue;
+        }
+        let Some(tracked) = active_paths.remove(&w.oid) else {
+            continue;
+        };
+        let cur_entry = crate::cmd::shared::tree_entry_mode_at(repo, &w.commit.tree, &tracked);
+        let eff_parents: Vec<Oid> = if opts.rev.first_parent {
+            w.commit.parents.iter().take(1).copied().collect()
+        } else {
+            w.commit.parents.clone()
+        };
+
+        let mut shown = false;
+        let mut commit_spec: Vec<String> = Vec::new();
+        let next_parents: Vec<Oid>;
+
+        if eff_parents.is_empty() {
+            if cur_entry.is_some() {
+                shown = true;
+                commit_spec.push(tracked);
+            }
+            next_parents = Vec::new();
+        } else if eff_parents.len() > 1 {
+            let mut same_parent: Option<Oid> = None;
+            let mut all_same = true;
+            for &p in &eff_parents {
+                let pt = commit_tree(&p)?;
+                let pe = crate::cmd::shared::tree_entry_mode_at(repo, &pt, &tracked);
+                if pe == cur_entry {
+                    same_parent.get_or_insert(p);
+                } else {
+                    all_same = false;
+                }
+            }
+            let first_same = same_parent.is_some() && same_parent == eff_parents.first().copied();
+            if opts.rev.full_history {
+                shown = !all_same || opts.rev.sparse || opts.rev.rewrite;
+                commit_spec.push(tracked.clone());
+                for &p in &eff_parents {
+                    active_paths.entry(p).or_insert_with(|| tracked.clone());
+                }
+                next_parents = eff_parents;
+            } else if let Some(p) = same_parent {
+                shown = opts.rev.sparse || (opts.rev.show_pulls && !first_same);
+                if shown {
+                    commit_spec.push(tracked.clone());
+                }
+                active_paths.entry(p).or_insert(tracked);
+                next_parents = vec![p];
+            } else {
+                // Merge differs from all parents; check rename against first parent if added.
+                let p0 = eff_parents[0];
+                let p0_tree = commit_tree(&p0)?;
+                let p0_entry = crate::cmd::shared::tree_entry_mode_at(repo, &p0_tree, &tracked);
+                let mut next_path = tracked.clone();
+                if cur_entry.is_some() && p0_entry.is_none() {
+                    let mut pairs = diffcore::tree_pairs(
+                        repo,
+                        Some(&p0_tree),
+                        Some(&w.commit.tree),
+                        true,
+                        false,
+                        &[],
+                    )?;
+                    diffcore::rename::detect(&content, &detect_opts, &mut pairs, &[])?;
+                    if let Some(old_path) = pairs.iter().find_map(|pair| {
+                        if pair.is_rename_or_copy()
+                            && pair.new.as_ref().is_some_and(|s| s.path == tracked)
+                        {
+                            pair.old.as_ref().map(|s| s.path.clone())
+                        } else {
+                            None
+                        }
+                    }) {
+                        commit_spec.push(old_path.clone());
+                        next_path = old_path;
+                    }
+                }
+                commit_spec.push(tracked);
+                shown = true;
+                for &p in &eff_parents {
+                    active_paths.entry(p).or_insert_with(|| next_path.clone());
+                }
+                next_parents = eff_parents;
+            }
+        } else {
+            let p = eff_parents[0];
+            let pt = commit_tree(&p)?;
+            let par_entry = crate::cmd::shared::tree_entry_mode_at(repo, &pt, &tracked);
+            if cur_entry == par_entry {
+                shown = opts.rev.sparse;
+                if shown {
+                    commit_spec.push(tracked.clone());
+                }
+                active_paths.entry(p).or_insert(tracked);
+            } else if cur_entry.is_some() && par_entry.is_none() {
+                let mut pairs =
+                    diffcore::tree_pairs(repo, Some(&pt), Some(&w.commit.tree), true, false, &[])?;
+                diffcore::rename::detect(&content, &detect_opts, &mut pairs, &[])?;
+                let renamed_from = pairs.iter().find_map(|pair| {
+                    if pair.is_rename_or_copy()
+                        && pair.new.as_ref().is_some_and(|s| s.path == tracked)
+                    {
+                        pair.old.as_ref().map(|s| s.path.clone())
+                    } else {
+                        None
+                    }
+                });
+                shown = true;
+                if let Some(old_path) = renamed_from {
+                    commit_spec.push(old_path.clone());
+                    commit_spec.push(tracked);
+                    active_paths.entry(p).or_insert(old_path);
+                } else {
+                    commit_spec.push(tracked.clone());
+                    active_paths.entry(p).or_insert(tracked);
+                }
+            } else {
+                shown = true;
+                commit_spec.push(tracked.clone());
+                active_paths.entry(p).or_insert(tracked);
+            }
+            next_parents = vec![p];
+        }
+
+        simplified_parents.insert(w.oid, next_parents);
+
+        if shown {
+            let ts = w.commit.committer.timestamp;
+            let np = w.commit.parents.len();
+            let passes = opts.rev.since.is_none_or(|t| ts >= t)
+                && opts.rev.until.is_none_or(|t| ts <= t)
+                && opts.rev.min_parents.is_none_or(|m| np >= m)
+                && opts.rev.max_parents.is_none_or(|m| np <= m)
+                && msg_keep(&w.commit);
+            if passes {
+                kept_oids.insert(w.oid);
+                follow_specs.insert(w.oid, commit_spec);
+            }
+        }
+    }
+
+    // Rewrite simplified parents to nearest kept ancestors so `--parents`,
+    // `--children`, and `--graph` connect commits cleanly across skipped ones.
+    if opts.rev.rewrite {
+        let mut nearest: HashMap<Oid, Vec<Oid>> = HashMap::new();
+        for w in topo_list.iter().rev() {
+            let ps = simplified_parents
+                .get(&w.oid)
+                .cloned()
+                .unwrap_or_else(|| w.parents.clone());
+            let mut resolved = Vec::new();
+            for p in &ps {
+                if kept_oids.contains(p) {
+                    if !resolved.contains(p) {
+                        resolved.push(*p);
+                    }
+                } else if let Some(ancs) = nearest.get(p) {
+                    for a in ancs {
+                        if !resolved.contains(a) {
+                            resolved.push(*a);
+                        }
+                    }
+                }
+            }
+            if kept_oids.contains(&w.oid) {
+                nearest.insert(w.oid, vec![w.oid]);
+            } else {
+                nearest.insert(w.oid, resolved.clone());
+            }
+            simplified_parents.insert(w.oid, resolved);
+        }
+        for w in &mut topo_list {
+            if let Some(ps) = simplified_parents.remove(&w.oid) {
+                w.parents = ps;
+            }
+        }
+    }
+
+    let mut kept: Vec<Walked> = topo_list
+        .into_iter()
+        .filter(|w| kept_oids.contains(&w.oid))
+        .collect();
+
+    if let Some(ord @ (revwalk::Order::Date | revwalk::Order::AuthorDate)) = opts.rev.order {
+        let shown_set: HashSet<Oid> = kept.iter().map(|w| w.oid).collect();
+        let mut by: HashMap<Oid, Walked> = kept.into_iter().map(|w| (w.oid, w)).collect();
+        let ids: Vec<Oid> = by.keys().copied().collect();
+        let sorted = crate::cmd::log_format::child_first_order(
+            &ids,
+            |x| {
+                by[x]
+                    .parents
+                    .iter()
+                    .copied()
+                    .filter(|p| shown_set.contains(p))
+                    .collect()
+            },
+            |x| match ord {
+                revwalk::Order::AuthorDate => by[x].commit.author.timestamp,
+                _ => by[x].commit.committer.timestamp,
+            },
+            crate::cmd::log_format::ChildFirst::Date,
+        );
+        kept = sorted.into_iter().filter_map(|x| by.remove(&x)).collect();
+    }
+
+    Ok((kept, follow_specs))
+}
+
 fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
     let (mut opts, paths, parsed_repo, parsed_cfg) = parse_opts(args, cmd)?;
     if cmd == "whatchanged" && !opts.diff.any_format() {
@@ -1006,6 +1289,9 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
     if opts.diff.follow && opts.rev.specs.len() != 1 {
         return Err(CliError::fatal("--follow requires exactly one pathspec"));
     }
+    if opts.diff.follow && opts.diff.detect == diffcore::options::Detect::Off {
+        opts.diff.detect = diffcore::options::Detect::Renames;
+    }
     let selects = opts.diff.pickaxe.is_some()
         || opts.diff.find_object.is_some()
         || opts.diff.diff_filter.is_some();
@@ -1020,6 +1306,7 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
         && !opts.rev.boundary
         && !opts.children;
     let mut already_sliced = false;
+    let mut follow_specs: HashMap<Oid, Vec<String>> = HashMap::new();
     let mut list = if opts.rev.walk_reflogs {
         already_sliced = true;
         revwalk::walk_reflogs(&repo, &opts.rev)?
@@ -1045,17 +1332,23 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
             }
             return Ok(());
         }
-        // Diff-based limiting and the graph see past `-n` / `--skip`:
-        // walk unlimited only when a post-walk pass needs full history.
-        let mut ro = opts.rev.clone();
-        if can_limit_in_walk {
-            already_sliced = true;
+        let l = if opts.diff.follow {
+            let (kept, specs_map) = follow_select(&repo, &opts, &tips)?;
+            follow_specs = specs_map;
+            kept
         } else {
-            ro.max_count = None;
-            ro.skip = 0;
-            ro.reverse = false;
-        }
-        let mut l = revwalk::walk(&repo, &ro, &tips)?;
+            // Diff-based limiting and the graph see past `-n` / `--skip`:
+            // walk unlimited only when a post-walk pass needs full history.
+            let mut ro = opts.rev.clone();
+            if can_limit_in_walk {
+                already_sliced = true;
+            } else {
+                ro.max_count = None;
+                ro.skip = 0;
+                ro.reverse = false;
+            }
+            revwalk::walk(&repo, &ro, &tips)?
+        };
         if opts.source {
             let src = sources(&repo, &tips, &l)?;
             SOURCE.with(|s| *s.borrow_mut() = src);
@@ -1063,7 +1356,6 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
         if opts.rev.left_right {
             // sides already set by the walk
         }
-        l.retain(|_| true);
         l
     };
     let line_log = if opts.line_ranges.is_empty() {
@@ -1087,12 +1379,16 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
             if w.commit.parents.len() > 1 && merges != DiffMerges::FirstParent {
                 continue;
             }
+            let specs = follow_specs
+                .get(&w.oid)
+                .map(Vec::as_slice)
+                .unwrap_or(&opts.rev.specs);
             let pairs = diff_against(
                 &content,
                 &diff_filter_opts,
                 w.commit.parents.first(),
                 &w.commit,
-                &opts.rev.specs,
+                specs,
             )?;
             if !pairs.is_empty() {
                 keep.push(w);
@@ -1111,12 +1407,16 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
                 }
                 continue;
             }
+            let specs = follow_specs
+                .get(&w.oid)
+                .map(Vec::as_slice)
+                .unwrap_or(&opts.rev.specs);
             let pairs = diff_against(
                 &content,
                 &opts.diff,
                 w.commit.parents.first(),
                 &w.commit,
-                &opts.rev.specs,
+                specs,
             )?;
             if !pairs.is_empty() {
                 keep.push(w);
@@ -1261,6 +1561,10 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
             )?;
             continue;
         }
+        let specs = follow_specs
+            .get(&w.oid)
+            .map(Vec::as_slice)
+            .unwrap_or(&opts.rev.specs);
         if is_merge {
             match merges {
                 DiffMerges::Off => {
@@ -1283,7 +1587,7 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
                         &opts.diff,
                         w.commit.parents.first(),
                         &w.commit,
-                        &opts.rev.specs,
+                        specs,
                     )?;
                     printer.commit(
                         &mut out,
@@ -1297,13 +1601,7 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
                 }
                 DiffMerges::Separate => {
                     for parent in &w.commit.parents {
-                        let p = diff_against(
-                            &content,
-                            &opts.diff,
-                            Some(parent),
-                            &w.commit,
-                            &opts.rev.specs,
-                        )?;
+                        let p = diff_against(&content, &opts.diff, Some(parent), &w.commit, specs)?;
                         printer.commit(
                             &mut out,
                             &w.oid,
@@ -1316,12 +1614,8 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
                     }
                 }
                 DiffMerges::Remerge => {
-                    let (p, msgs) = crate::cmd::remerge::remerge_pairs(
-                        &content,
-                        &opts.diff,
-                        &w.commit,
-                        &opts.rev.specs,
-                    )?;
+                    let (p, msgs) =
+                        crate::cmd::remerge::remerge_pairs(&content, &opts.diff, &w.commit, specs)?;
                     printer.commit(
                         &mut out,
                         &w.oid,
@@ -1338,20 +1632,15 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
                     } else {
                         combined::Mode::Combined
                     };
-                    let e = combined::entries(
-                        &content,
-                        &opts.diff,
-                        &w.commit.parents,
-                        &w.oid,
-                        &opts.rev.specs,
-                    )?;
+                    let e =
+                        combined::entries(&content, &opts.diff, &w.commit.parents, &w.oid, specs)?;
                     let fp = if combined::wants_stat(&opts.diff) {
                         diff_against(
                             &content,
                             &opts.diff,
                             w.commit.parents.first(),
                             &w.commit,
-                            &opts.rev.specs,
+                            specs,
                         )?
                     } else {
                         Vec::new()
@@ -1374,7 +1663,7 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
             &opts.diff,
             w.commit.parents.first(),
             &w.commit,
-            &opts.rev.specs,
+            specs,
         )?;
         if cmd == "whatchanged" && pairs.is_empty() {
             continue;
