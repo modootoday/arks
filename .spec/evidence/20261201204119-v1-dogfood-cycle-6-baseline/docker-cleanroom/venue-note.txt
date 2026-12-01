@@ -1,0 +1,10 @@
+venue=docker-cleanroom
+authoritative=true
+generated_at=2026-12-01T20:42:12Z
+platform=Linux-6.18.57-x86_64-with-glibc2.39
+python=3.12.3
+arks_version=arks version 1.3.6
+oracle_git_version=git version 2.43.0
+repo_head=cf1c4e30
+github_probe=skipped
+note=Stock git/gh are invoked exclusively by the external verification harness as independent oracles; arks crates never spawn git or gh.
