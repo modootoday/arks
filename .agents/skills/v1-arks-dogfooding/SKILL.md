@@ -31,6 +31,9 @@ bash scripts/arks-maint.sh gate --base origin/v1.0
 
 # 4. Full R1-R15 empirical measurement suite (host advisory; --pack core|pack-a|pack-b|pack-c|pack-d|all)
 bash scripts/arks-maint.sh dogfood --pack all --wave routine --venue host-advisory --out-dir .spec.local/dogfood/latest
+
+# 5. Pre-tag release cadence, product-value, and CHANGELOG readiness gate
+bash scripts/arks-maint.sh release-check --tag v1.3.x --release-class scheduled
 ```
 
 ## Hard rules
@@ -40,3 +43,4 @@ bash scripts/arks-maint.sh dogfood --pack all --wave routine --venue host-adviso
 3. **Pure `1.x` scope (`S-v1`):** keep `18` workspace crates and zero `v2.0` Kinetic infrastructure on `v1.0`.
 4. **Port policy:** label shared `crates/` bugfix PRs `port/all-active` (or `port/v2.0`) with atomic commits separate from `v1.0`-only routine/evidence PRs (`port/none` + `Port-Waiver`).
 5. **Honesty:** host runs are `advisory`; only Docker clean-room runs produce `authoritative` convergence receipts under `.spec/evidence/`.
+6. **Batching & release cadence (`BATCH_UNRELEASED` default):** dogfooding cycles accumulate verified fixes under `CHANGELOG.md [Unreleased]` and MUST NOT automatically cut a `v*` release tag per pack. Cutting a public patch release requires passing `scripts/release-cadence-check.py` (minimum 7-day cooldown + user-visible product code changes, or explicit `expedited` class for CVE/P0/severe-regression / `owner-override`) and post-release `main` ledger sync (`scripts/sync-release-to-main.py` / `release-main-sync.yml`).

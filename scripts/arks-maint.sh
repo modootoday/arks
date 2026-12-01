@@ -8,6 +8,7 @@
 #   bash scripts/arks-maint.sh exec <git-subcommand-and-args...>
 #   bash scripts/arks-maint.sh hub <gh-subcommand-and-args...>
 #   bash scripts/arks-maint.sh fsck
+#   bash scripts/arks-maint.sh release-check --tag v1.3.x [extra release-cadence-check flags...]
 #
 # Environment overrides:
 #   ARKS_BIN           Path to compiled arks binary (default: ./target/release/arks)
@@ -118,11 +119,14 @@ case "${cmd}" in
     # External stock-git integrity oracle after mutating dogfood operations.
     exec git fsck --full --strict
     ;;
+  release-check)
+    exec python3 -I "${REPO_ROOT}/scripts/release-cadence-check.py" "$@"
+    ;;
   help|-h|--help)
-    sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     ;;
   *)
-    echo "[arks-maint] unknown subcommand: ${cmd} (try: sweep|gate|dogfood|exec|hub|fsck|help)" >&2
+    echo "[arks-maint] unknown subcommand: ${cmd} (try: sweep|gate|dogfood|exec|hub|fsck|release-check|help)" >&2
     exit 2
     ;;
 esac
