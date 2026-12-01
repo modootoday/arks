@@ -11,6 +11,10 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = ["vfs"]
+vfs = []
+
 [dependencies]
 arks-hash = { workspace = true }
 arks-kinetic = { workspace = true }
