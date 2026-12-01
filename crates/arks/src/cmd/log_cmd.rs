@@ -76,6 +76,7 @@ struct LogOpts {
     parents: bool,
     children: bool,
     log_size: bool,
+    show_signature: bool,
     /// The user asked for a diff format (`-p`, `--stat`, ...).
     diff_given: bool,
     /// `-L <range>:<file>` values (line-range history).
@@ -130,12 +131,16 @@ fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts> {
         parents: false,
         children: false,
         log_size: false,
+        show_signature: false,
         diff_given: false,
         line_ranges: Vec::new(),
     };
     if repo.is_some() {
         if cfg.get_bool("log.mailmap") == Some(true) {
             o.mailmap = true;
+        }
+        if cfg.get_bool("log.showsignature") == Some(true) {
+            o.show_signature = true;
         }
         if let Some(d) = cfg.get("log.date") {
             o.date = DateMode::parse(&d).unwrap_or_default();
@@ -251,14 +256,14 @@ fn take_log_opt(o: &mut LogOpts, a: &mut Args<'_>) -> CliResult<bool> {
         "--no-diff-merges" => o.merges = Some(DiffMerges::Off),
         "--combined-all-paths" => o.combined_all_paths = true,
         "--relative-date" => o.date = DateMode::parse("relative")?,
-        // Notes refs and signatures: with none present the output is the same.
+        "--show-signature" => o.show_signature = true,
+        "--no-show-signature" => o.show_signature = false,
+        // Notes refs and tabs: with none present the output is the same.
         "--notes"
         | "--no-notes"
         | "--show-notes"
         | "--standard-notes"
         | "--no-standard-notes"
-        | "--show-signature"
-        | "--no-show-signature"
         | "--expand-tabs"
         | "--no-expand-tabs"
         | "--show-linear-break" => {}
@@ -472,6 +477,7 @@ struct HeaderFmt<'a> {
     source: Option<&'a HashMap<Oid, String>>,
     mailmap: Option<&'a Mailmap>,
     log_size: bool,
+    show_signature: bool,
     ctx: FmtCtx<'a>,
 }
 
@@ -547,6 +553,11 @@ impl HeaderFmt<'_> {
         } else {
             format!("commit {id_line}\n")
         };
+        if self.show_signature {
+            if let Some(sig) = crate::cmd::sign::verify_commit_for_display(self.repo, c) {
+                s.push_str(&sig);
+            }
+        }
         if self.log_size {
             s.push_str(&format!("log size {}\n", rest.len()));
         }
@@ -610,6 +621,11 @@ impl HeaderFmt<'_> {
                 } else {
                     format!("commit {id_line}\n")
                 };
+                if self.show_signature {
+                    if let Some(sig) = crate::cmd::sign::verify_commit_for_display(self.repo, c) {
+                        s.push_str(&sig);
+                    }
+                }
                 s.push_str(&format!("tree {}\n", c.tree.to_hex()));
                 for p in &c.parents {
                     s.push_str(&format!("parent {}\n", p.to_hex()));
@@ -626,11 +642,19 @@ impl HeaderFmt<'_> {
                 s.push_str(&indented_message(&c.message));
                 s
             }
-            Pretty::Oneline => format!(
-                "{} {}\n",
-                self.id_line(oid, c, mark, from, true),
-                crate::cmd::log_format::subject_line(&c.message)
-            ),
+            Pretty::Oneline => {
+                let mut s = format!(
+                    "{} {}\n",
+                    self.id_line(oid, c, mark, from, true),
+                    crate::cmd::log_format::subject_line(&c.message)
+                );
+                if self.show_signature {
+                    if let Some(sig) = crate::cmd::sign::verify_commit_for_display(self.repo, c) {
+                        s.push_str(&sig);
+                    }
+                }
+                s
+            }
             Pretty::TFormat(f) => format!("{}{}\n", mark_for_format(mark), self.expand(f, oid, c)),
             Pretty::Format(f) => format!("{}{}", mark_for_format(mark), self.expand(f, oid, c)),
         }
@@ -685,6 +709,7 @@ pub(crate) fn format_commit_header(
         source: None,
         mailmap: None,
         log_size: false,
+        show_signature: false,
         ctx: FmtCtx::default(),
     };
     Ok(h.header(oid, c, "", None))
@@ -1700,6 +1725,7 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
             source: opts.source.then_some(&source_map),
             mailmap: mailmap.as_ref(),
             log_size: opts.log_size,
+            show_signature: opts.show_signature,
             ctx: FmtCtx {
                 date: opts.date,
                 decorations: decos.as_ref(),
@@ -1985,6 +2011,7 @@ pub fn cmd_show(args: &[String]) -> CliResult<()> {
             source: opts.source.then_some(&empty_src),
             mailmap: mailmap.as_ref(),
             log_size: opts.log_size,
+            show_signature: opts.show_signature,
             ctx: FmtCtx {
                 date: opts.date,
                 decorations: decos.as_ref(),
