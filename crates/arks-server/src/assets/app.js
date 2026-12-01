@@ -224,6 +224,9 @@
   document.addEventListener('DOMContentLoaded', function () {
     initTheme();
     hydrateDiffs();
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(function () {});
+    }
   });
 
   document.addEventListener('htmx:afterSwap', function () {
