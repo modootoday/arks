@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.6] - 2026-12-01
+
+Feature-frozen `1.x` GA maintenance release (`18` workspace crates, zero `v2.0` Kinetic
+infrastructure): Cycle 5 Pack D (`R14`–`R15`) multi-session concurrency, IDE drop-in `-z`
+porcelain, and edge-path dogfooding expansion, cross-worktree shared durable `arks lease` store
+(`repo.common_dir()`) + `--json` parity, symlink pathspec & `120000` restore preservation,
+`core.fileMode` executable bit status detection, `gitattributes(5)` CRLF/LF/binary EOL
+normalization across `add`/`status`/`checkout`/`switch`, and Git `v2.43.0`-compliant `core.abbrev`
+automatic OID abbreviation scaling (`0/140` live OSV.dev CVEs).
+
 ### Added
 
 - **`v1.0` Dogfooding Routine Pack D (`verify/scripts/run-v1-dogfood-routine.py`, `scripts/arks-maint.sh`, `.agents/skills/v1-arks-dogfooding/SKILL.md`):**
