@@ -158,6 +158,9 @@ pub struct ServeHttpOptions {
     /// Optional cumulative HTTP header-read deadline override (falls back to
     /// `ARKS_HTTP_HEADER_TIMEOUT_SECS`, default 10s).
     pub header_timeout: Option<Duration>,
+    /// Optional trusted reverse-proxy CIDR configuration (falls back to
+    /// `ARKS_TRUSTED_PROXIES`, default loopback-only).
+    pub trusted_proxies: Option<crate::proxy::TrustedProxyConfig>,
 }
 
 impl std::fmt::Debug for ServeHttpOptions {
@@ -171,6 +174,7 @@ impl std::fmt::Debug for ServeHttpOptions {
             .field("disable_lfs", &self.disable_lfs)
             .field("multi_repo_root", &self.multi_repo_root)
             .field("header_timeout", &self.header_timeout)
+            .field("trusted_proxies", &self.trusted_proxies.is_some())
             .finish()
     }
 }
@@ -552,6 +556,10 @@ fn handle_connection(
     let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
+    let peer_ip = stream
+        .peer_addr()
+        .map(|a| a.ip())
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     if let Some(tls_cfg) = &opts.tls {
         let conn = rustls::ServerConnection::new(tls_cfg.clone())
             .map_err(|e| ServerError::Msg(format!("tls ServerConnection: {e}")))?;
@@ -560,14 +568,15 @@ fn handle_connection(
         tls.conn
             .complete_io(&mut tls.sock)
             .map_err(|e| ServerError::Msg(format!("tls handshake: {e}")))?;
-        handle_connection_io(&mut tls, git_dir, opts)
+        handle_connection_io(&mut tls, peer_ip, git_dir, opts)
     } else {
-        handle_connection_io(&mut stream, git_dir, opts)
+        handle_connection_io(&mut stream, peer_ip, git_dir, opts)
     }
 }
 
 fn handle_connection_io<S: HttpStream>(
     stream: &mut S,
+    peer_ip: std::net::IpAddr,
     git_dir: &Path,
     opts: &ServeHttpOptions,
 ) -> Result<(), ServerError> {
@@ -967,6 +976,24 @@ fn handle_connection_io<S: HttpStream>(
             body = decoded;
         }
 
+        let proxy_cfg = opts
+            .trusted_proxies
+            .clone()
+            .unwrap_or_else(crate::proxy::TrustedProxyConfig::from_env);
+        // Strip any client-supplied internal header before injecting resolved client IP.
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-arks-client-ip"));
+        let resolved = crate::proxy::resolve_client(peer_ip, &headers, &proxy_cfg);
+        headers.push(("x-arks-client-ip".into(), resolved.ip.to_string()));
+        let effective_host = resolved.host.or(host);
+        let effective_proto = resolved.proto.or_else(|| {
+            if opts.tls.is_some() {
+                Some("https".into())
+            } else {
+                None
+            }
+        });
+        let _ = forwarded_proto;
+
         let mut req = HttpRequest {
             method,
             path: path.clone(),
@@ -976,16 +1003,10 @@ fn handle_connection_io<S: HttpStream>(
             authorization,
             destination,
             lock_token,
-            host,
+            host: effective_host,
             cookie,
             origin,
-            forwarded_proto: forwarded_proto.or_else(|| {
-                if opts.tls.is_some() {
-                    Some("https".into())
-                } else {
-                    None
-                }
-            }),
+            forwarded_proto: effective_proto,
             sec_fetch_site,
             headers,
         };

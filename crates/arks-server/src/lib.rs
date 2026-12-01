@@ -13,6 +13,7 @@ mod error;
 mod hooks;
 mod http;
 pub mod lfs;
+pub mod proxy;
 mod push_policy;
 mod receive;
 pub mod ref_gate;
