@@ -842,28 +842,39 @@ impl FilesystemGitStore {
         // Cached 2-char loose object bucket: skip immediately when `objects/` has no
         // matching fanout directory (avoids 50-256 ENOENT `openat` syscalls on packed repos).
         if self.loose_dir_exists(prefix.lower[0]) {
-            let cached = {
+            let mut found_cached = false;
+            {
                 let guard = self.loose_buckets.read().expect("loose_buckets");
-                guard.get(&prefix.bucket).cloned()
-            };
-            let bucket_oids = match cached {
-                Some(list) => list,
-                None => {
-                    let list = self.scan_loose_bucket(prefix.bucket);
-                    self.loose_buckets
-                        .write()
-                        .expect("loose_buckets")
-                        .insert(prefix.bucket, list.clone());
-                    list
-                }
-            };
-            for oid in &bucket_oids {
-                if prefix.matches(oid) && !hits.contains(oid) {
-                    hits.push(*oid);
-                    if hits.len() >= limit {
-                        return;
+                if let Some(list) = guard.get(&prefix.bucket) {
+                    found_cached = true;
+                    for oid in list {
+                        if prefix.matches(oid) && !hits.contains(oid) {
+                            hits.push(*oid);
+                            if hits.len() >= limit {
+                                return;
+                            }
+                        }
                     }
                 }
+            }
+            if !found_cached {
+                let list = self.scan_loose_bucket(prefix.bucket);
+                for oid in &list {
+                    if prefix.matches(oid) && !hits.contains(oid) {
+                        hits.push(*oid);
+                        if hits.len() >= limit {
+                            self.loose_buckets
+                                .write()
+                                .expect("loose_buckets")
+                                .insert(prefix.bucket, list);
+                            return;
+                        }
+                    }
+                }
+                self.loose_buckets
+                    .write()
+                    .expect("loose_buckets")
+                    .insert(prefix.bucket, list);
             }
         }
 
@@ -873,6 +884,19 @@ impl FilesystemGitStore {
                 return;
             }
         }
+    }
+
+    /// Return the total object count across already-loaded pack indices without
+    /// reopening `.idx` files, or `None` if packs have not been loaded yet.
+    pub fn loaded_packed_object_count(&self) -> Option<u64> {
+        if !self.packs_loaded_fast.load(Ordering::Acquire) {
+            return None;
+        }
+        let readers = self.pack_readers.read().expect("pack_readers");
+        let total = readers
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.index().len() as u64));
+        Some(total)
     }
 
     fn loose_dir_exists(&self, first_byte: u8) -> bool {
@@ -907,19 +931,24 @@ impl FilesystemGitStore {
             return Vec::new();
         };
         let mut out = Vec::new();
+        let mut full = [0u8; 64];
+        full[0] = bucket[0];
+        full[1] = bucket[1];
         for entry in rd.flatten() {
             let rest = entry.file_name();
             let Some(rest_str) = rest.to_str() else {
                 continue;
             };
-            if rest_str.len() != 38 && rest_str.len() != 62 {
+            let rest_bytes = rest_str.as_bytes();
+            let total_len = 2 + rest_bytes.len();
+            if total_len != 40 && total_len != 64 {
                 continue;
             }
-            let mut full = String::with_capacity(2 + rest_str.len());
-            full.push_str(prefix_str);
-            full.push_str(rest_str);
-            if let Ok(oid) = Oid::from_hex(&full) {
-                out.push(oid);
+            full[2..total_len].copy_from_slice(rest_bytes);
+            if let Ok(hex) = std::str::from_utf8(&full[..total_len]) {
+                if let Ok(oid) = Oid::from_hex(hex) {
+                    out.push(oid);
+                }
             }
         }
         out

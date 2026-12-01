@@ -277,14 +277,10 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
                 if bm.is_empty() {
                     return Ok(Stat::Lines(0, count_lines_bytes(am)));
                 }
-                let (al, bl) = (xdiff::split_lines(am), xdiff::split_lines(bm));
-                let ops = xdiff::diff_lines(&al, &bl, &o.line);
-                let (i, d) = xdiff::count(&ops);
+                let (i, d) = xdiff::stat_counts(am, bm, &o.line);
                 return Ok(Stat::Lines(i, d));
             }
-            let (al, bl) = (xdiff::split_lines(&a), xdiff::split_lines(&b));
-            let ops = xdiff::diff_lines(&al, &bl, &o.line);
-            let (i, d) = xdiff::count(&ops);
+            let (i, d) = xdiff::stat_counts(&a, &b, &o.line);
             Ok(Stat::Lines(i, d))
         }
     }

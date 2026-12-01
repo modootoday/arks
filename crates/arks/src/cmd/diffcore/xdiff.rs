@@ -618,6 +618,202 @@ pub fn hunks(
         .collect()
 }
 
+/// Count lines in `b` identically to `split_lines(b).len()` without allocating.
+#[inline]
+pub fn count_lines_bytes(b: &[u8]) -> usize {
+    if b.is_empty() {
+        return 0;
+    }
+    let nl = b.iter().filter(|&&c| c == b'\n').count();
+    if b.ends_with(b"\n") { nl } else { nl + 1 }
+}
+
+/// Fast non-cryptographic FNV-1a 64-bit hasher for internal line interning.
+#[derive(Default)]
+struct FnvHasher(u64);
+
+impl std::hash::Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf29ce484222325u64
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.0 = h;
+    }
+}
+
+type FnvBuildHasher = std::hash::BuildHasherDefault<FnvHasher>;
+
+/// Compute `(insertions, deletions)` for diffstat without allocating Myers
+/// backtracking traces or splitting unchanged prefix/suffix regions when
+/// standard raw-identity Myers/Minimal options are active.
+pub fn stat_counts(a: &[u8], b: &[u8], o: &LineOpts) -> (usize, usize) {
+    if a == b {
+        return (0, 0);
+    }
+    let raw_simple = o.is_raw_identity() && !o.ignore_blank_lines && o.ignore_regex.is_empty();
+    if !raw_simple || !o.anchors.is_empty() || !matches!(o.algo, Algo::Myers | Algo::Minimal) {
+        let (al, bl) = (split_lines(a), split_lines(b));
+        let ops = diff_lines(&al, &bl, o);
+        return count(&ops);
+    }
+    if a.is_empty() {
+        return (count_lines_bytes(b), 0);
+    }
+    if b.is_empty() {
+        return (0, count_lines_bytes(a));
+    }
+
+    // 1. Trim byte-identical line-aligned prefix and suffix before splitting lines.
+    let pre_bytes = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+    let pre_cut = if pre_bytes == 0 {
+        0
+    } else {
+        a[..pre_bytes]
+            .iter()
+            .rposition(|&c| c == b'\n')
+            .map_or(0, |k| k + 1)
+    };
+    let rem_a = &a[pre_cut..];
+    let rem_b = &b[pre_cut..];
+    let suf_bytes = rem_a
+        .iter()
+        .rev()
+        .zip(rem_b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let suf_cut = if suf_bytes == 0 {
+        0
+    } else {
+        let sa = rem_a.len() - suf_bytes;
+        let sb = rem_b.len() - suf_bytes;
+        if (sa == 0 || rem_a[sa - 1] == b'\n') && (sb == 0 || rem_b[sb - 1] == b'\n') {
+            suf_bytes
+        } else if let Some(k) = rem_a[sa..].iter().position(|&c| c == b'\n') {
+            suf_bytes - (k + 1)
+        } else {
+            0
+        }
+    };
+    let mid_a = &rem_a[..rem_a.len() - suf_cut];
+    let mid_b = &rem_b[..rem_b.len() - suf_cut];
+    if mid_a.is_empty() {
+        return (count_lines_bytes(mid_b), 0);
+    }
+    if mid_b.is_empty() {
+        return (0, count_lines_bytes(mid_a));
+    }
+
+    let ra = split_lines(mid_a);
+    let rb = split_lines(mid_b);
+    if ra.len() + rb.len() > MAX_LINES {
+        return (rb.len(), ra.len());
+    }
+
+    // 2. Intern lines and discard lines absent from the opposite side (xdl_cleanup_records):
+    //    any line not present on the other side can never be `Op::Eq`, so counting it
+    //    directly preserves exact shortest-edit (ins, del) while shrinking Myers D.
+    let mut ids: HashMap<&[u8], (u32, u8), FnvBuildHasher> =
+        HashMap::with_capacity_and_hasher(ra.len().max(rb.len()), FnvBuildHasher::default());
+    let mut ai = Vec::with_capacity(ra.len());
+    for &l in &ra {
+        let next_id = ids.len() as u32;
+        let e = ids.entry(l).or_insert((next_id, 0));
+        e.1 |= 1;
+        ai.push(e.0);
+    }
+    let mut bi = Vec::with_capacity(rb.len());
+    let mut ins_absent = 0usize;
+    for &l in &rb {
+        if let Some(e) = ids.get_mut(l) {
+            e.1 |= 2;
+            bi.push(e.0);
+        } else {
+            ins_absent += 1;
+        }
+    }
+    // Build fast lookup for IDs present in both sides (mask == 3).
+    let mut both = vec![false; ids.len()];
+    for &(id, mask) in ids.values() {
+        if mask == 3 {
+            both[id as usize] = true;
+        }
+    }
+    let mut ca = Vec::with_capacity(ai.len());
+    let mut del_absent = 0usize;
+    for id in ai {
+        if both[id as usize] {
+            ca.push(id);
+        } else {
+            del_absent += 1;
+        }
+    }
+
+    let (ins_common, del_common) = myers_counts(&ca, &bi);
+    (ins_absent + ins_common, del_absent + del_common)
+}
+
+/// Linear-space Myers edit distance returning exact `(insertions, deletions)`
+/// with zero O(D^2) trace allocations.
+fn myers_counts(a: &[u32], b: &[u32]) -> (usize, usize) {
+    let mut pre = 0usize;
+    while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
+        pre += 1;
+    }
+    let mut suf = 0usize;
+    while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf]
+    {
+        suf += 1;
+    }
+    let a = &a[pre..a.len() - suf];
+    let b = &b[pre..b.len() - suf];
+    if a.is_empty() || b.is_empty() {
+        return (b.len(), a.len());
+    }
+    let n = a.len() as isize;
+    let m = b.len() as isize;
+    let max = (n + m) as usize;
+    let off = max as isize + 1;
+    let mut v = vec![0isize; 2 * max + 3];
+    for d in 0..=max as isize {
+        let mut k = -d;
+        while k <= d {
+            let idx = (k + off) as usize;
+            let mut x = if k == -d || (k != d && v[idx - 1] < v[idx + 1]) {
+                v[idx + 1]
+            } else {
+                v[idx - 1] + 1
+            };
+            let mut y = x - k;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[idx] = x;
+            if x >= n && y >= m {
+                let d_usize = d as usize;
+                // d = ins + del and (b.len() - a.len()) = ins - del
+                let ins = (d_usize as isize + (m - n)) as usize / 2;
+                let del = d_usize - ins;
+                return (ins, del);
+            }
+            k += 2;
+        }
+    }
+    (b.len(), a.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,6 +939,34 @@ mod tests {
         ];
         for (o, a, b) in ws_opts {
             assert_eq!(run(a, b, &o), vec![Op::Eq, Op::Eq, Op::Eq]);
+        }
+    }
+
+    #[test]
+    fn stat_counts_matches_full_diff_lines_across_edge_cases() {
+        let o = LineOpts::default();
+        let cases = [
+            ("", ""),
+            ("", "a\nb\n"),
+            ("a\nb\n", ""),
+            ("", "no-nl"),
+            ("no-nl", ""),
+            ("a\nb\nc", "a\nb\nc\n"),
+            ("a\nb\nc\n", "a\nb\nc"),
+            ("a\nb\nc\n", "a\nx\nc\n"),
+            ("a\nb\nc\n", "c\nb\na\n"),
+            ("a\na\nb\na\n", "a\nb\na\na\n"),
+            ("x\ny", "x\nz\ny"),
+            (
+                "p1\np2\nold1\nold2\ns1\ns2\n",
+                "p1\np2\nnew1\nnew2\nnew3\ns1\ns2\n",
+            ),
+            ("a\nb\nc\nd\ne\n", "b\nc\nf\ng\ne\nh\n"),
+        ];
+        for (a, b) in cases {
+            let expected = count(&run(a, b, &o));
+            let got = stat_counts(a.as_bytes(), b.as_bytes(), &o);
+            assert_eq!(got, expected, "mismatch for a={a:?} b={b:?}");
         }
     }
 }
