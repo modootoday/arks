@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-arks
+  labels:
+    app.kubernetes.io/name: arks
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    app.kubernetes.io/name: arks
+  ports:
+    - name: http
+      port: {{ .Values.service.httpPort }}
+      targetPort: http
+    - name: ssh
+      port: {{ .Values.service.sshPort }}
+      targetPort: ssh

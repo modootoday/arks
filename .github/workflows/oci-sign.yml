@@ -1,0 +1,33 @@
+name: OCI Image Sign (cosign)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      image_digest:
+        description: "Full GHCR image@sha256:... reference to sign"
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+  packages: write
+
+jobs:
+  cosign:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Sign OCI image with keyless OIDC
+        env:
+          IMAGE_REF: ${{ github.event.inputs.image_digest || format('ghcr.io/{0}:{1}', github.repository, github.ref_name) }}
+        run: |
+          cosign sign --yes "$IMAGE_REF"
