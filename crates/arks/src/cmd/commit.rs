@@ -696,7 +696,7 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
         let raw = run_editor(&repo, &text, o.cleanup)?;
         text = raw;
     }
-    let message = trailers::cleanup(&text, o.cleanup, edited);
+    let mut message = trailers::cleanup(&text, o.cleanup, edited);
     if message.trim().is_empty() && !o.allow_empty_message {
         return Err(CliError::Exit(
             1,
@@ -711,12 +711,7 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
             ));
         }
     }
-    run_claimed_hooks(
-        &repo,
-        o.no_verify,
-        &["commit-msg"],
-        Some(message.as_bytes()),
-    )?;
+    crate::cmd::hooks::run_commit_msg_hook(&repo, o.no_verify, &mut message)?;
     // Author.
     let mut author: Signature = match (&o.reuse, &prev, o.reset_author) {
         (Some((rev, _)), _, false) => read_commit(&repo, rev)?.1.author,
