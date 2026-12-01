@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.5] - 2026-12-01
+
+Feature-frozen `1.x` GA maintenance release (`18` workspace crates, zero `v2.0` Kinetic
+infrastructure): Cycle 4 Pack C (`R12`–`R13`) SSH signing, in-process SSH transport, `arks daemon`,
+self-hosted `arks serve` & `arks hub` E2E dogfooding expansion, and full `--show-signature` /
+`--no-show-signature` + `log.showSignature` commit signature verification display across `arks log`
+and `arks show` (`0/140` live OSV.dev CVEs).
+
 ### Added
 
 - **`v1.0` Dogfooding Routine Pack C (`verify/scripts/run-v1-dogfood-routine.py`, `scripts/arks-maint.sh`, `.agents/skills/v1-arks-dogfooding/SKILL.md`):**

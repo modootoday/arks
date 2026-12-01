@@ -23,7 +23,7 @@ Maintainer notes for shipping **arks** binaries and language-registry packages. 
 |-------|------|
 | Workspace / crate `version` | **`1.3.0`** on `main` (first public binary release [`v0.1.0`](https://github.com/modootoday/arks/releases/tag/v0.1.0), first GA [`v1.0.0`](https://github.com/modootoday/arks/releases/tag/v1.0.0), latest live tag [`v1.2.0`](https://github.com/modootoday/arks/releases/tag/v1.2.0), next tag `v1.3.0`; all 18 workspace crates packaged and verified for crates.io, with only `crates/arks` declaring `[[bin]]`) |
 | Specification document versions | Internal spec revisions only; never a crates.io or git-tag product release |
-| Git tag | Push an annotated tag matching `v*` (for example `v1.3.4`) when cutting a public release |
+| Git tag | Push an annotated tag matching `v*` (for example `v1.3.5`) when cutting a public release |
 | Published artifact | **Single binary `arks` only** (no separate `arks-daemon`, `arks-hub`, or `arks-agent` release binaries) |
 
 Do **not** bump crate version or cut a `v*` tag from specification revisions alone. See [arks-dod-behavioral](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-dod-behavioral.sot.md), [release-symmetry-precheck](https://github.com/modootoday/arks/blob/main/.spec/sot/release-symmetry-precheck.sot.md), and [external-distribution-and-registry-publishing](https://github.com/modootoday/arks/blob/main/.spec/sot/external-distribution-and-registry-publishing.sot.md).
@@ -47,17 +47,17 @@ All external registry channels use **GitHub Actions OIDC** (no long-lived regist
 
 | Channel / Environment | Job / Workflow | Packaging status | Live registry status |
 |-----------------------|----------------|------------------|----------------------|
-| **GitHub Releases** | `github-release` in `release.yml` | Verified (8-target dist + `SHA256SUMS` + CycloneDX SBOM + `arks.rb` + `arks.json` + `PKGBUILD`/`.SRCINFO` + attestations) | **Live (`v1.3.3`; `v1.3.4` on tag)** |
+| **GitHub Releases** | `github-release` in `release.yml` | Verified (8-target dist + `SHA256SUMS` + CycloneDX SBOM + `arks.rb` + `arks.json` + `PKGBUILD`/`.SRCINFO` + attestations) | **Live (`v1.3.4`; `v1.3.5` on tag)** |
 | **GitHub Pages** | `.github/workflows/pages.yml` (`github-pages`) | Verified (`docs/` Jekyll build + `docs/CNAME`) | **Live** ([arks.build](https://arks.build/)) |
-| **Homebrew Tap** | `packaging/homebrew/render_formula.py` → [`modootoday/homebrew-tap`](https://github.com/modootoday/homebrew-tap) | Verified (brand-wide tap; checksummed unsigned release tarballs; macOS arm64/x64 + Linux x64/arm64) | **Live (`1.3.3`; `1.3.4` on tag)** (`brew install modootoday/tap/arks`) |
-| **Scoop Bucket** | `packaging/scoop/render_manifest.py` → [`modootoday/scoop-bucket`](https://github.com/modootoday/scoop-bucket) | Verified (brand-wide Windows bucket; checksummed unsigned release zips; 64bit + arm64) | **Live (`1.3.3`; `1.3.4` on tag)** (`scoop bucket add modootoday https://github.com/modootoday/scoop-bucket && scoop install modootoday/arks`) |
+| **Homebrew Tap** | `packaging/homebrew/render_formula.py` → [`modootoday/homebrew-tap`](https://github.com/modootoday/homebrew-tap) | Verified (brand-wide tap; checksummed unsigned release tarballs; macOS arm64/x64 + Linux x64/arm64) | **Live (`1.3.4`; `1.3.5` on tag)** (`brew install modootoday/tap/arks`) |
+| **Scoop Bucket** | `packaging/scoop/render_manifest.py` → [`modootoday/scoop-bucket`](https://github.com/modootoday/scoop-bucket) | Verified (brand-wide Windows bucket; checksummed unsigned release zips; 64bit + arm64) | **Live (`1.3.4`; `1.3.5` on tag)** (`scoop bucket add modootoday https://github.com/modootoday/scoop-bucket && scoop install modootoday/arks`) |
 | **Nix Flake** | Root `flake.nix` (`Cargo.lock`) | Verified (`packages.default`, `apps.default`, `devShells.default` across Linux/macOS) | **Live on `main`** (`nix run github:modootoday/arks`) |
 | **Arch Linux AUR** | `packaging/aur/render_pkgbuild.py` (`PKGBUILD` + `arks-bin.SRCINFO`) | Verified (emitted on `v*` tag for `x86_64` + `aarch64`; no SSH key in repo) | **Ready (asset-emitted)** — owner SSH push to `aur.archlinux.org` required before claiming AUR live |
-| **GHCR Container** | `publish-ghcr` in `release.yml` (`deploy/Dockerfile.release`) | Verified (`linux/amd64` + `linux/arm64`, non-root `arks` user + provenance attestation) | **Live (`v1.3.3`; `v1.3.4` on tag)** (`ghcr.io/modootoday/arks:latest`) |
-| `crates` (**crates.io**) | `publish-crates` (`scripts/bootstrap-crates-publish.sh`) | Verified (`18/18` crates via `cargo package --locked`) | Trusted Publishers bound; **OIDC live (`1.3.3`; `1.3.4` on tag)** |
-| `pypi` (**PyPI**, `arks-cli`) | `publish-pypi` (`packaging/pypi/build_wheels.py`) | Verified (8 PEP 427/600/656 wheels incl. Linux arm64 musl, macOS x64, Windows arm64 + `Production/Stable`) | Trusted Publisher bound; **OIDC live (`1.3.3`, 8 wheels; `1.3.4` on tag)** |
-| `npm` (**npm**, `@modootoday/arks`) | `publish-npm` (`packaging/npm/build_packages.mjs`) | Verified (`@modootoday/arks` + 3 OIDC-bound scoped platform pkgs + offline smoke) | Trusted Publishers bound on all 4 `@modootoday/*` pkgs; **OIDC live (`1.3.3`; `1.3.4` on tag)** |
-| `rubygems` (**RubyGems**, `arks`) | `publish-rubygems` (`packaging/rubygems/build_gems.rb`) | Verified (7 platform gems incl. Linux arm64 musl & macOS x64 + isolated gem smoke) | Trusted Publisher bound (`owner: "255203"`); **OIDC live (`1.3.3`, 7 platform gems; `1.3.4` on tag)** |
+| **GHCR Container** | `publish-ghcr` in `release.yml` (`deploy/Dockerfile.release`) | Verified (`linux/amd64` + `linux/arm64`, non-root `arks` user + provenance attestation) | **Live (`v1.3.4`; `v1.3.5` on tag)** (`ghcr.io/modootoday/arks:latest`) |
+| `crates` (**crates.io**) | `publish-crates` (`scripts/bootstrap-crates-publish.sh`) | Verified (`18/18` crates via `cargo package --locked`) | Trusted Publishers bound; **OIDC live (`1.3.4`; `1.3.5` on tag)** |
+| `pypi` (**PyPI**, `arks-cli`) | `publish-pypi` (`packaging/pypi/build_wheels.py`) | Verified (8 PEP 427/600/656 wheels incl. Linux arm64 musl, macOS x64, Windows arm64 + `Production/Stable`) | Trusted Publisher bound; **OIDC live (`1.3.4`, 8 wheels; `1.3.5` on tag)** |
+| `npm` (**npm**, `@modootoday/arks`) | `publish-npm` (`packaging/npm/build_packages.mjs`) | Verified (`@modootoday/arks` + 3 OIDC-bound scoped platform pkgs + offline smoke) | Trusted Publishers bound on all 4 `@modootoday/*` pkgs; **OIDC live (`1.3.4`; `1.3.5` on tag)** |
+| `rubygems` (**RubyGems**, `arks`) | `publish-rubygems` (`packaging/rubygems/build_gems.rb`) | Verified (7 platform gems incl. Linux arm64 musl & macOS x64 + isolated gem smoke) | Trusted Publisher bound (`owner: "255203"`); **OIDC live (`1.3.4`, 7 platform gems; `1.3.5` on tag)** |
 
 Ungated on every `v*` tag: 8-target **dist** binaries, CycloneDX SBOM, Homebrew `arks.rb`, Scoop `arks.json`, Arch AUR `PKGBUILD`/`.SRCINFO`, build provenance attestations, a **draft** GitHub Release with `SHA256SUMS`, and the multi-arch GHCR server container. Paid/signing-constrained catalogs (winget, signed apt repositories, Authenticode, Apple notarization, Chocolatey) remain out of scope.
 
@@ -81,7 +81,7 @@ bash scripts/release-channel-readiness.sh
 
 ## Live tag publish
 
-1. Push an annotated or lightweight tag matching `v*` (for example `v1.3.4`).
+1. Push an annotated or lightweight tag matching `v*` (for example `v1.3.5`).
 2. Wait for cross-OS dist builds and draft Release assets.
 3. Approve each Environment job you intend to publish (`crates`, `npm`, `pypi`, `rubygems`).
 4. Confirm the matching trusted publisher on the registry is bound to workflow `release.yml` and that Environment name before approving.
