@@ -1,9 +1,9 @@
 ---
 id: plan:root/20261201155500
 title: v1.0 dogfooding Cycle 4 — Pack C (R12-R13) signing, SSH, daemon, self-hosted server, and forge E2E
-status: active
+status: done
 created: 2026-12-01T15:55:00Z
-updated: 2026-12-01T15:55:00Z
+updated: 2026-12-01T16:32:00Z
 tags: [v1, maintenance, dogfooding, pack-c, cycle-4, ssh-signing, ssh-transport, daemon, serve, forge, release]
 verify: manual
 rel:
