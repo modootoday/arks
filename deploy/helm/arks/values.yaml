@@ -1,0 +1,28 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/modootoday/arks
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  httpPort: 8080
+  sshPort: 2222
+
+persistence:
+  enabled: true
+  size: 10Gi
+
+env:
+  ARKS_LOG_FORMAT: "json"
+  ARKS_SHUTDOWN_GRACE_SECS: "30"
+  ARKS_TRUSTED_PROXIES: "127.0.0.1/32,::1/128,10.0.0.0/8"
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 1000m
+    memory: 1Gi
