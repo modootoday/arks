@@ -1025,9 +1025,9 @@ pub fn render_security(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
 
     let body = format!(
         "<div class=\"stat-grid\">\
-           <div class=\"stat-card\"><div class=\"muted\">Signed Commits (recent {total})</div>\
-             <div class=\"stat-val u-text-green\">{signed} / {total} ({pct:.0}%)</div>\
-             <div class=\"muted\">SSH · OpenPGP · X.509 (G37/G38)</div></div>\
+           <div class=\"stat-card\"><div class=\"muted\">Commits with a signature header (recent {total})</div>\
+             <div class=\"stat-val\">{signed} / {total} ({pct:.0}%)</div>\
+             <div class=\"muted\">Signatures are present but not verified by the Web UI</div></div>\
            <div class=\"stat-card\"><div class=\"muted\">Web UI CSP Policy</div>\
              <div class=\"stat-val u-text-md u-mt-2 mono\">default-src 'self'</div>\
              <div class=\"muted\">Zero external CDN · strict HTML escaping</div></div>\

@@ -1673,8 +1673,24 @@ pub(crate) fn load_blob(repo: &Repository, oid: &Oid) -> Option<Vec<u8>> {
     Some(obj.payload)
 }
 
+/// Badge for commits that carry a signature header. The Web UI does not verify
+/// signatures cryptographically yet, so it must never claim "Verified".
+pub(crate) const SIG_BADGE_UNVERIFIED: &str = "<span class=\"badge\" title=\"A signature header is present; arks does not verify it yet.\">Signed (unverified)</span>";
+
+/// Returns true when the commit carries a `gpgsig` header. Presence only; no verification.
 pub(crate) fn commit_has_sig(commit: &Commit) -> bool {
     commit.gpgsig.is_some()
+}
+
+#[cfg(test)]
+mod sig_badge_honesty_tests {
+    #[test]
+    fn signature_badge_never_claims_verified() {
+        let badge = super::SIG_BADGE_UNVERIFIED;
+        assert!(badge.contains("Signed (unverified)"));
+        assert!(!badge.contains(">Verified<"));
+        assert!(!badge.contains("badge-green"));
+    }
 }
 
 pub(crate) fn collect_recent_commits(
