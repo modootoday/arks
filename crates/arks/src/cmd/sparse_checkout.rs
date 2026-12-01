@@ -340,9 +340,11 @@ fn materialize_entry(
     }
     let payload = repo.get_object(&entry.oid)?.payload;
     if entry.mode == 0o120000 {
-        let target = String::from_utf8_lossy(&payload).into_owned();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, &abs)?;
+        {
+            let target = String::from_utf8_lossy(&payload).into_owned();
+            std::os::unix::fs::symlink(&target, &abs)?;
+        }
         #[cfg(not(unix))]
         fs::write(&abs, &payload)?;
     } else {
