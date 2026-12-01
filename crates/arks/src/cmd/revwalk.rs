@@ -844,9 +844,11 @@ pub fn count_commits_fast(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliRes
     }
 
     let graph = crate::cmd::commit_graph::CommitGraphIndex::open(repo);
+    let has_shallow = !repo.shallow_commits().is_empty();
+    let session = repo.store().pack_session()?;
     let get_parents_into = |oid: &Oid, first_only: bool, out: &mut Vec<Oid>| -> CliResult<()> {
         out.clear();
-        if repo.is_shallow_commit(oid) {
+        if has_shallow && repo.is_shallow_commit(oid) {
             return Ok(());
         }
         if let Some(g) = &graph {
@@ -862,18 +864,29 @@ pub fn count_commits_fast(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliRes
                 return Ok(());
             }
         }
-        if first_only {
-            if let Some(p) = crate::cmd::shared::commit_first_parent_fast(repo, oid)? {
-                out.push(p);
+        session.visit_object(oid, |kind, payload| -> CliResult<()> {
+            if kind != ObjectKind::Commit {
+                return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
+            }
+            for line in payload.split(|&b| b == b'\n') {
+                if line.is_empty() || line.starts_with(b"author ") {
+                    break;
+                }
+                if let Some(rest) = line.strip_prefix(b"parent ") {
+                    let s = std::str::from_utf8(rest)
+                        .map_err(|_| CliError::Msg("invalid commit parent utf-8".into()))?;
+                    out.push(Oid::from_hex(s)?);
+                    if first_only {
+                        break;
+                    }
+                }
             }
             Ok(())
-        } else {
-            crate::cmd::shared::commit_parents_fast_into(repo, oid, out)
-        }
+        })?
     };
 
     let mut parents_buf: Vec<Oid> = Vec::with_capacity(2);
-    let mut hidden: HashSet<Oid> = HashSet::new();
+    let mut hidden: arks_oid::OidHashSet = arks_oid::OidHashSet::default();
     let mut stack: Vec<Oid> = tips.exclude.clone();
     while let Some(oid) = stack.pop() {
         if !hidden.insert(oid) {
@@ -887,7 +900,8 @@ pub fn count_commits_fast(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliRes
         }
     }
 
-    let mut seen: HashSet<Oid> = HashSet::with_capacity(1024);
+    let mut seen: arks_oid::OidHashSet =
+        arks_oid::OidHashSet::with_capacity_and_hasher(1024, Default::default());
     let mut count = 0usize;
     let mut inc_stack: Vec<Oid> = tips.include.clone();
     let has_hidden = !hidden.is_empty();

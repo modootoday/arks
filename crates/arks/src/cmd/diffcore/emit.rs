@@ -163,22 +163,131 @@ pub(super) fn pair_lines(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResul
     Ok((a, b, binary))
 }
 
+#[inline]
+fn count_lines_bytes(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    if bytes.last() == Some(&b'\n') {
+        newlines
+    } else {
+        newlines + 1
+    }
+}
+
+/// Strip identical leading and trailing whole lines at raw byte granularity so
+/// `split_lines` and `diff_lines` only touch the modified middle window.
+pub(crate) fn trim_common_lines_bytes<'a>(a: &'a [u8], b: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+    let min_len = a.len().min(b.len());
+    let mut prefix = 0usize;
+    let mut i = 0usize;
+    // Compare 8-byte chunks while equal to skip identical file prefixes quickly.
+    while i + 8 <= min_len && a[i..i + 8] == b[i..i + 8] {
+        let chunk = &a[i..i + 8];
+        if let Some(pos) = chunk.iter().rposition(|&c| c == b'\n') {
+            prefix = i + pos + 1;
+        }
+        i += 8;
+    }
+    while i < min_len && a[i] == b[i] {
+        if a[i] == b'\n' {
+            prefix = i + 1;
+        }
+        i += 1;
+    }
+
+    let a_rem = &a[prefix..];
+    let b_rem = &b[prefix..];
+    if a_rem.is_empty() || b_rem.is_empty() {
+        return (a_rem, b_rem);
+    }
+
+    // Walk backward from the end and record the longest matching suffix that
+    // begins immediately after `\n` (or at byte 0 of `*_rem`, which is already
+    // a whole-line boundary).
+    let mut ai = a_rem.len();
+    let mut bi = b_rem.len();
+    let mut suffix = 0usize;
+    while ai > 0 && bi > 0 && a_rem[ai - 1] == b_rem[bi - 1] {
+        ai -= 1;
+        bi -= 1;
+        let a_boundary = ai == 0 || a_rem[ai - 1] == b'\n';
+        let b_boundary = bi == 0 || b_rem[bi - 1] == b'\n';
+        if a_boundary && b_boundary {
+            suffix = a_rem.len() - ai;
+        }
+    }
+
+    (
+        &a_rem[..a_rem.len() - suffix],
+        &b_rem[..b_rem.len() - suffix],
+    )
+}
+
 fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
     if p.unmerged {
         return Ok(Stat::Unmerged);
     }
-    let (a, b, _) = pair_lines(c, o, p)?;
-    // Diffstat decides binary-ness from the content alone (`-a` is ignored).
-    if xdiff::is_binary(&a) || xdiff::is_binary(&b) {
-        return Ok(Stat::Binary(a.len(), b.len()));
+    let old_side = p.old.as_ref().filter(|s| !s.is_tree());
+    let new_side = p.new.as_ref().filter(|s| !s.is_tree());
+    match (old_side, new_side) {
+        (None, None) => Ok(Stat::Lines(0, 0)),
+        (None, Some(ns)) => {
+            let b = c.bytes(ns)?;
+            if xdiff::is_binary(&b) {
+                return Ok(Stat::Binary(0, b.len()));
+            }
+            if o.line.is_plain_raw() {
+                return Ok(Stat::Lines(count_lines_bytes(&b), 0));
+            }
+            let bl = xdiff::split_lines(&b);
+            let ops = xdiff::diff_lines(&[], &bl, &o.line);
+            let (i, d) = xdiff::count(&ops);
+            Ok(Stat::Lines(i, d))
+        }
+        (Some(os), None) => {
+            let a = c.bytes(os)?;
+            if xdiff::is_binary(&a) {
+                return Ok(Stat::Binary(a.len(), 0));
+            }
+            if o.irreversible_delete || o.line.is_plain_raw() {
+                return Ok(Stat::Lines(0, count_lines_bytes(&a)));
+            }
+            let al = xdiff::split_lines(&a);
+            let ops = xdiff::diff_lines(&al, &[], &o.line);
+            let (i, d) = xdiff::count(&ops);
+            Ok(Stat::Lines(i, d))
+        }
+        (Some(os), Some(ns)) => {
+            let a = c.bytes(os)?;
+            let b = c.bytes(ns)?;
+            // Diffstat decides binary-ness from the content alone (`-a` is ignored).
+            if xdiff::is_binary(&a) || xdiff::is_binary(&b) {
+                return Ok(Stat::Binary(a.len(), b.len()));
+            }
+            if a.as_slice() == b.as_slice() {
+                return Ok(Stat::Lines(0, 0));
+            }
+            if o.line.is_plain_raw() {
+                let (am, bm) = trim_common_lines_bytes(&a, &b);
+                if am.is_empty() {
+                    return Ok(Stat::Lines(count_lines_bytes(bm), 0));
+                }
+                if bm.is_empty() {
+                    return Ok(Stat::Lines(0, count_lines_bytes(am)));
+                }
+                let (al, bl) = (xdiff::split_lines(am), xdiff::split_lines(bm));
+                let ops = xdiff::diff_lines(&al, &bl, &o.line);
+                let (i, d) = xdiff::count(&ops);
+                return Ok(Stat::Lines(i, d));
+            }
+            let (al, bl) = (xdiff::split_lines(&a), xdiff::split_lines(&b));
+            let ops = xdiff::diff_lines(&al, &bl, &o.line);
+            let (i, d) = xdiff::count(&ops);
+            Ok(Stat::Lines(i, d))
+        }
     }
-    let (al, bl) = (xdiff::split_lines(&a), xdiff::split_lines(&b));
-    if o.irreversible_delete && p.new.is_none() {
-        return Ok(Stat::Lines(0, al.len()));
-    }
-    let ops = xdiff::diff_lines(&al, &bl, &o.line);
-    let (i, d) = xdiff::count(&ops);
-    Ok(Stat::Lines(i, d))
 }
 
 /// Display name for stat / numstat rows (a pair whose two paths differ,
@@ -1636,4 +1745,83 @@ fn write_binary<W: Write>(out: &mut Out<'_, W>, a: &[u8], b: &[u8]) -> CliResult
         out.line("", "")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod stat_trim_tests {
+    use super::*;
+
+    fn reference_counts(a: &[u8], b: &[u8]) -> (usize, usize) {
+        let al = xdiff::split_lines(a);
+        let bl = xdiff::split_lines(b);
+        let ops = xdiff::diff_lines(&al, &bl, &xdiff::LineOpts::default());
+        xdiff::count(&ops)
+    }
+
+    fn trimmed_counts(a: &[u8], b: &[u8]) -> (usize, usize) {
+        if a == b {
+            return (0, 0);
+        }
+        let (am, bm) = trim_common_lines_bytes(a, b);
+        if am.is_empty() {
+            return (count_lines_bytes(bm), 0);
+        }
+        if bm.is_empty() {
+            return (0, count_lines_bytes(am));
+        }
+        reference_counts(am, bm)
+    }
+
+    #[test]
+    fn trim_common_lines_matches_full_xdiff_across_edge_cases() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"", b""),
+            (b"", b"a\n"),
+            (b"a\n", b""),
+            (b"", b"no_nl"),
+            (b"no_nl", b""),
+            (b"a\nb\nc\n", b"a\nb\nc\n"),
+            (b"foo\nbar\n", b"foo\nbar"),
+            (b"foo\nbar", b"foo\nbar\n"),
+            (b"a\nbar", b"b\nbar"),
+            (b"ab\n", b"xb\n"),
+            (b"x\ny\n", b"x\nz\ny\n"),
+            (b"x\nz\ny\n", b"x\ny\n"),
+            (b"a\na\na\n", b"a\na\n"),
+            (b"a\na\n", b"a\na\na\n"),
+            (b"line1\nline2\nline3\n", b"line1\nLINE2\nline3\n"),
+            (b"0123456789\nabc\ndef\n", b"0123456789\nxyz\ndef\n"),
+            (
+                b"0123456789abcdef\nkeep1\nkeep2\nold\ntail1\ntail2\n",
+                b"0123456789abcdef\nkeep1\nkeep2\nnew1\nnew2\ntail1\ntail2\n",
+            ),
+        ];
+        for (idx, (a, b)) in cases.iter().enumerate() {
+            assert_eq!(
+                trimmed_counts(a, b),
+                reference_counts(a, b),
+                "case {idx} mismatch for a={a:?}, b={b:?}"
+            );
+        }
+
+        // Large 4,000-line file with a small middle edit (mirrors mono_diff_stat).
+        let mut big_a = Vec::new();
+        let mut big_b = Vec::new();
+        for i in 0..4000 {
+            let line = format!("line_{i:04}: payload content for diffstat benchmark\n");
+            big_a.extend_from_slice(line.as_bytes());
+            if i == 2000 {
+                big_b.extend_from_slice(b"line_2000: MODIFIED payload line\n");
+                big_b.extend_from_slice(b"line_2000b: INSERTED payload line\n");
+            } else {
+                big_b.extend_from_slice(line.as_bytes());
+            }
+        }
+        let (am, bm) = trim_common_lines_bytes(&big_a, &big_b);
+        assert!(am.len() < 128 && bm.len() < 256);
+        assert_eq!(
+            trimmed_counts(&big_a, &big_b),
+            reference_counts(&big_a, &big_b)
+        );
+    }
 }

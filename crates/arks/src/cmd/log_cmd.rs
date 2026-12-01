@@ -986,6 +986,190 @@ fn line_log_select(
     Ok(patches)
 }
 
+/// Append `log_format::subject_line` output for raw UTF-8 commit message bytes
+/// directly into `out` without intermediate `Vec`/`String` allocations.
+fn append_subject_bytes(msg: &[u8], out: &mut Vec<u8>) {
+    let text = std::str::from_utf8(msg);
+    match text {
+        Ok(s) => {
+            let para = s.split("\n\n").next().unwrap_or("");
+            let mut first = true;
+            for line in para.lines() {
+                if !first {
+                    out.push(b' ');
+                }
+                first = false;
+                out.extend_from_slice(line.trim().as_bytes());
+            }
+        }
+        Err(_) => {
+            let lossy = String::from_utf8_lossy(msg);
+            out.extend_from_slice(crate::cmd::log_format::subject_line(&lossy).as_bytes());
+        }
+    }
+}
+
+/// Zero-allocation fast path for linear `log --oneline` walks (e.g.
+/// `git log --oneline`, `git log -n 50 --oneline`) using a single
+/// lock-amortized `PackSession`. Buffers output until the linear chain ends or
+/// `max_count` is reached; if any merge commit (with `!first_parent`) or
+/// non-commit is encountered, returns `Ok(false)` before touching stdout so
+/// callers fall back seamlessly to the general `revwalk::walk`.
+fn try_fast_linear_oneline(
+    repo: &Repository,
+    cmd: &str,
+    opts: &LogOpts,
+    selects: bool,
+    tips: &revwalk::Tips,
+) -> CliResult<bool> {
+    if cmd != "log"
+        || !matches!(opts.pretty, Pretty::Oneline)
+        || opts.diff.any_format()
+        || selects
+        || opts.graph
+        || opts.source
+        || opts.parents
+        || opts.children
+        || opts.log_size
+        || !opts.line_ranges.is_empty()
+        || matches!(opts.decorate, Some(Decorate::Short) | Some(Decorate::Full))
+        || opts.rev.walk_reflogs
+        || opts.rev.reverse
+        || opts.rev.order.is_some()
+        || !opts.rev.specs.is_empty()
+        || !opts.rev.authors.is_empty()
+        || !opts.rev.committers.is_empty()
+        || !opts.rev.greps.is_empty()
+        || opts.rev.since.is_some()
+        || opts.rev.until.is_some()
+        || opts.rev.boundary
+        || opts.rev.cherry_pick
+        || opts.rev.cherry_mark
+        || opts.rev.left_right
+        || opts.rev.left_only
+        || opts.rev.right_only
+        || opts.rev.min_parents.is_some()
+        || opts.rev.max_parents.is_some()
+        || opts.rev.no_walk.is_some()
+        || opts.rev.simplify_by_decoration
+        || opts.rev.simplify_merges
+        || opts.rev.ancestry_path.is_some()
+        || tips.include.len() != 1
+        || !tips.exclude.is_empty()
+    {
+        return Ok(false);
+    }
+
+    let abbrev = match opts.abbrev_commit {
+        Some(false) => None,
+        Some(true) | None => Some(opts.abbrev),
+    };
+    let max_emit = opts.rev.max_count.unwrap_or(usize::MAX);
+    if max_emit == 0 {
+        return Ok(true);
+    }
+    let skip = opts.rev.skip;
+    let first_parent_only = opts.rev.first_parent;
+    let has_shallow = !repo.shallow_commits().is_empty();
+    let session = repo.store().pack_session()?;
+
+    let mut out_buf: Vec<u8> = Vec::with_capacity(max_emit.min(1024).saturating_mul(64));
+    let mut scratch: Vec<Oid> = Vec::with_capacity(4);
+    let mut hex_buf = [0u8; 64];
+    let mut cur = Some(tips.include[0]);
+    let mut seen_count = 0usize;
+    let mut emitted = 0usize;
+
+    while let Some(oid) = cur {
+        if emitted >= max_emit {
+            break;
+        }
+        enum Step {
+            Linear(Option<Oid>),
+            Fallback,
+        }
+        let need_emit = seen_count >= skip;
+        let step = session.visit_object(&oid, |kind, payload| -> CliResult<Step> {
+            if kind != ObjectKind::Commit {
+                return Ok(Step::Fallback);
+            }
+            let mut first_parent: Option<Oid> = None;
+            let mut parent_count = 0usize;
+            let mut pos = 0usize;
+            let mut msg_start = payload.len();
+            while pos < payload.len() {
+                let rel_nl = payload[pos..].iter().position(|&b| b == b'\n');
+                let line_end = match rel_nl {
+                    Some(i) => pos + i,
+                    None => payload.len(),
+                };
+                let line = &payload[pos..line_end];
+                if line.is_empty() {
+                    msg_start = if line_end < payload.len() {
+                        line_end + 1
+                    } else {
+                        payload.len()
+                    };
+                    break;
+                }
+                if let Some(rest) = line.strip_prefix(b"parent ") {
+                    parent_count += 1;
+                    if parent_count == 1 {
+                        let s = std::str::from_utf8(rest)
+                            .map_err(|_| CliError::Msg("invalid commit parent utf-8".into()))?;
+                        first_parent = Some(Oid::from_hex(s)?);
+                    } else if !first_parent_only {
+                        return Ok(Step::Fallback);
+                    }
+                }
+                pos = line_end + 1;
+            }
+            if has_shallow && repo.is_shallow_commit(&oid) {
+                first_parent = None;
+            }
+            if need_emit {
+                let hex_len = match abbrev {
+                    Some(n) if n < oid.as_bytes().len() * 2 => {
+                        session.abbrev_hex_into(&oid, n, &mut scratch, &mut hex_buf)
+                    }
+                    _ => {
+                        const HEX: &[u8; 16] = b"0123456789abcdef";
+                        let raw = oid.as_bytes();
+                        for (i, &b) in raw.iter().enumerate() {
+                            hex_buf[i * 2] = HEX[(b >> 4) as usize];
+                            hex_buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+                        }
+                        raw.len() * 2
+                    }
+                };
+                out_buf.extend_from_slice(&hex_buf[..hex_len]);
+                out_buf.push(b' ');
+                append_subject_bytes(&payload[msg_start..], &mut out_buf);
+                out_buf.push(b'\n');
+            }
+            Ok(Step::Linear(first_parent))
+        });
+
+        match step {
+            Ok(Ok(Step::Linear(next))) => {
+                if need_emit {
+                    emitted += 1;
+                }
+                seen_count += 1;
+                cur = next;
+            }
+            Ok(Ok(Step::Fallback)) => return Ok(false),
+            Ok(Err(e)) => return Err(e),
+            Err(_) if opts.rev.ignore_missing => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(&out_buf)?;
+    Ok(true)
+}
+
 fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
     let (mut opts, paths, parsed_repo, parsed_cfg) = parse_opts(args, cmd)?;
     if cmd == "whatchanged" && !opts.diff.any_format() {
@@ -1048,6 +1232,9 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
                     "your current branch '{branch}' does not have any commits yet"
                 )));
             }
+            return Ok(());
+        }
+        if try_fast_linear_oneline(&repo, cmd, &opts, selects, &tips)? {
             return Ok(());
         }
         // Diff-based limiting and the graph see past `-n` / `--skip`:
