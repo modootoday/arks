@@ -5,15 +5,28 @@
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §8.3.
 
 use crate::error::RemoteError;
+use crate::http::UreqTransport;
+use crate::ssh::{SshService, SshSession};
+use crate::transport::{HttpRequest, Transport, require_success};
+use crate::url::{SshRemoteUrl, join_url};
 use arks_kinetic::{KineticEnvelope, PathConflict};
 use arks_object::{Commit, ObjectKind, RawObject, Tree};
 use arks_oid::Oid;
 use arks_pack::{DecodedPack, EncodedPack};
+use arks_protocol::{
+    KineticV1Features, KineticV1Request, Packet, decode_kinetic_v1_response, decode_packet,
+    decode_text_line, encode_kinetic_v1_request, parse_kinetic_v1_capability,
+    parse_v2_capability_advertisement,
+};
 use arks_repo::Repository;
 use arks_store::ObjectStore;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
+
+const UPLOAD_PACK_AD: &str = "application/x-git-upload-pack-advertisement";
+const UPLOAD_PACK_REQ: &str = "application/x-git-upload-pack-request";
+const UPLOAD_PACK_RES: &str = "application/x-git-upload-pack-result";
 
 /// Client request for `POST /api/v1/kinetic/push-onto`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -361,4 +374,160 @@ pub fn fabric_recover_http(
 /// Encode raw pack bytes to standard base64 for Kinetic JSON transport.
 pub fn encode_pack_b64(pack: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(pack)
+}
+
+fn try_parse_http_v2_capabilities(body: &[u8]) -> Option<Vec<String>> {
+    if let Ok((Packet::Data(payload), n)) = decode_packet(body) {
+        if let Ok(text) = decode_text_line(&payload) {
+            if text == "# service=git-upload-pack" {
+                if let Ok((Packet::Flush, n2)) = decode_packet(&body[n..]) {
+                    if let Ok((caps, _)) = parse_v2_capability_advertisement(&body[n + n2..]) {
+                        return Some(caps);
+                    }
+                }
+            }
+        }
+    }
+    parse_v2_capability_advertisement(body)
+        .ok()
+        .map(|(caps, _)| caps)
+}
+
+fn kinetic_v1_feature_supported(feats: &KineticV1Features, req: &KineticV1Request) -> bool {
+    match req {
+        KineticV1Request::DagSegments { .. } => feats.dag_segments,
+        KineticV1Request::Envelopes { .. } => feats.envelopes,
+        KineticV1Request::FabricLookup { .. } => feats.fabric,
+        KineticV1Request::PushOntoInfo { .. } => feats.push_onto,
+    }
+}
+
+/// Probe a smart-HTTP peer for Git Wire Protocol v2 `arks-kinetic-v1` capability
+/// over a caller-supplied [`Transport`].
+///
+/// Returns `Ok(None)` cleanly if the server responds with a Protocol v1 advertisement,
+/// dumb HTTP discovery, or a Protocol v2 advertisement omitting `arks-kinetic-v1`.
+pub fn probe_kinetic_v1_v2_with<T: Transport>(
+    transport: &mut T,
+    url: &str,
+) -> Result<Option<KineticV1Features>, RemoteError> {
+    let info_url = join_url(url, "info/refs?service=git-upload-pack");
+    let info = transport.exchange(&HttpRequest {
+        method: "GET".into(),
+        url: info_url,
+        headers: vec![
+            ("Accept".into(), UPLOAD_PACK_AD.into()),
+            ("Git-Protocol".into(), "version=2".into()),
+        ],
+        body: Vec::new(),
+    })?;
+    require_success(&info, "info/refs")?;
+    let Some(caps) = try_parse_http_v2_capabilities(&info.body) else {
+        return Ok(None);
+    };
+    Ok(parse_kinetic_v1_capability(&caps))
+}
+
+/// Probe a smart-HTTP peer for Git Wire Protocol v2 `arks-kinetic-v1` capability.
+///
+/// Sends `GET <url>/info/refs?service=git-upload-pack` with `Git-Protocol: version=2`
+/// via [`UreqTransport`] (supporting HTTP/1.1, HTTP/2 `h2`/`h2c`, and IPv6 `[::1]`).
+/// Returns `Ok(None)` cleanly if the peer answers with Protocol v1 or omits `arks-kinetic-v1`.
+pub fn probe_kinetic_v1_v2_http(url: &str) -> Result<Option<KineticV1Features>, RemoteError> {
+    let mut transport = UreqTransport::new();
+    probe_kinetic_v1_v2_with(&mut transport, url)
+}
+
+/// Execute an opt-in Git Wire Protocol v2 `command=arks-kinetic-v1` request over a
+/// caller-supplied HTTP [`Transport`].
+///
+/// Probes `info/refs?service=git-upload-pack` first and returns `Ok(None)` cleanly if
+/// the server does not negotiate Protocol v2 or does not advertise the required
+/// `arks-kinetic-v1` feature.
+pub fn kinetic_v1_command_http_with<T: Transport>(
+    transport: &mut T,
+    url: &str,
+    req: &KineticV1Request,
+) -> Result<Option<Vec<String>>, RemoteError> {
+    let Some(feats) = probe_kinetic_v1_v2_with(transport, url)? else {
+        return Ok(None);
+    };
+    if !kinetic_v1_feature_supported(&feats, req) {
+        return Ok(None);
+    }
+    let body = encode_kinetic_v1_request(req)
+        .map_err(|e| RemoteError::Protocol(format!("encode arks-kinetic-v1 request: {e}")))?;
+    let post_url = join_url(url, "git-upload-pack");
+    let resp = transport.exchange(&HttpRequest {
+        method: "POST".into(),
+        url: post_url,
+        headers: vec![
+            ("Content-Type".into(), UPLOAD_PACK_REQ.into()),
+            ("Accept".into(), UPLOAD_PACK_RES.into()),
+            ("Git-Protocol".into(), "version=2".into()),
+        ],
+        body,
+    })?;
+    require_success(&resp, "git-upload-pack arks-kinetic-v1")?;
+    let lines = decode_kinetic_v1_response(&resp.body)
+        .map_err(|e| RemoteError::Protocol(format!("decode arks-kinetic-v1 response: {e}")))?;
+    Ok(Some(lines))
+}
+
+/// Execute an opt-in Git Wire Protocol v2 `command=arks-kinetic-v1` request over smart HTTP.
+///
+/// Probes `arks-kinetic-v1` capability first via [`UreqTransport`] (supporting HTTP/1.1,
+/// HTTP/2 `h2`/`h2c`, and IPv6 `[::1]`). Returns `Ok(None)` cleanly if the server does not
+/// advertise `arks-kinetic-v1` or responds with Protocol v1.
+pub fn kinetic_v1_command_http(
+    url: &str,
+    req: &KineticV1Request,
+) -> Result<Option<Vec<String>>, RemoteError> {
+    let mut transport = UreqTransport::new();
+    kinetic_v1_command_http_with(&mut transport, url, req)
+}
+
+/// Execute an opt-in Git Wire Protocol v2 `command=arks-kinetic-v1` request over SSH.
+///
+/// Connects to `git-upload-pack` with `GIT_PROTOCOL=version=2`, reads the initial
+/// advertisement through flush-pkt, and returns `Ok(None)` cleanly (sending flush and
+/// closing stdin) if the server responds with Protocol v1 or omits `arks-kinetic-v1`.
+pub fn kinetic_v1_command_ssh(
+    ssh_url: &str,
+    req: &KineticV1Request,
+) -> Result<Option<Vec<String>>, RemoteError> {
+    let parsed = SshRemoteUrl::parse(ssh_url)?;
+    let mut session = SshSession::connect_v2(&parsed, SshService::UploadPack)?;
+    let raw_ad = session.read_advertisement_raw()?;
+    let Ok((caps, _)) = parse_v2_capability_advertisement(&raw_ad) else {
+        let _ = session.write_all(b"0000");
+        session.close_stdin();
+        let _ = session.finish();
+        return Ok(None);
+    };
+    let Some(feats) = parse_kinetic_v1_capability(&caps) else {
+        let _ = session.write_all(b"0000");
+        session.close_stdin();
+        let _ = session.finish();
+        return Ok(None);
+    };
+    if !kinetic_v1_feature_supported(&feats, req) {
+        let _ = session.write_all(b"0000");
+        session.close_stdin();
+        let _ = session.finish();
+        return Ok(None);
+    }
+
+    let mut wire = encode_kinetic_v1_request(req)
+        .map_err(|e| RemoteError::Protocol(format!("encode arks-kinetic-v1 request: {e}")))?;
+    // Trailing empty flush-pkt terminates the stateful Protocol v2 command loop cleanly.
+    wire.extend_from_slice(b"0000");
+    session.write_all(&wire)?;
+    session.close_stdin();
+
+    let raw_resp = session.read_until_flush()?;
+    let lines = decode_kinetic_v1_response(&raw_resp)
+        .map_err(|e| RemoteError::Protocol(format!("decode arks-kinetic-v1 response: {e}")))?;
+    session.finish()?;
+    Ok(Some(lines))
 }
