@@ -1,9 +1,9 @@
 ---
 id: plan:root/20261201170856
 title: v1.0 dogfooding Cycle 5 — Pack D (R14-R15) concurrency, worktrees, leases, locks, IDE porcelain, and edge paths
-status: active
+status: done
 created: 2026-12-01T17:08:56Z
-updated: 2026-12-01T17:08:56Z
+updated: 2026-12-01T18:18:00Z
 tags: [v1, maintenance, dogfooding, pack-d, cycle-5, concurrency, worktree, lease, lock, porcelain, unicode, symlink, crlf, release]
 verify: manual
 rel:
