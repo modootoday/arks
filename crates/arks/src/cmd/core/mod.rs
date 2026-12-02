@@ -4,7 +4,7 @@ mod add;
 mod status;
 
 pub use add::cmd_add;
-pub(crate) use add::{INTENT_TO_ADD, pathspec_rel};
+pub(crate) use add::{INTENT_TO_ADD, is_forbidden_dotgit_path, pathspec_rel};
 pub use status::cmd_status;
 pub(crate) use status::collapse_untracked_dirs;
 
