@@ -37,6 +37,7 @@ By default, `arks serve` coexists cleanly with Smart HTTP Git (`clone`/`fetch`/`
 - **Code browser & web editor:** Browse trees, blobs, commit history, branches, tags, and diffs; edit files, create branches/tags, and commit directly from the browser.
 - **GFM & live preview:** Renders GitHub Flavored Markdown with HTMX preview support.
 - **Archives & feeds:** Download `.tar.gz` or `.zip` source archives, view raw commit `.patch` links, and subscribe via Atom feeds.
+- **Design system, PWA & web standards:** Ships the unified `arks` vector mark, an embedded **Lucide SVG icon sprite** (`/assets/icons.svg`), fingerprinted static assets, **WCAG 2.2 AA** keyboard/dialog/skip-link baseline, FOUC-free light/dark theming (`theme-init.js`, `color-scheme`, `forced-colors`, print styles), gzip response compression (excluding Git/LFS/WebDAV), `HEAD`/`OPTIONS` (`Allow`) support, i18n message catalogs with `<time>`, and default-ON **Progressive Web App (PWA)** support (`/manifest.webmanifest`, `/sw.js`, `/offline`; opt out with `ARKS_WEB_PWA=false` or `[web] pwa = false`).
 
 ![arks serve Repository Code Browser](../assets/images/forge-ui/repo-code-browser.png)
 
@@ -58,7 +59,7 @@ When running multi-session agent workflows against a shared repository, `/agents
 
 ## Verification status
 
-The embedded SSR Web UI, multi-repo `base_path` rewriting, collaboration forms, archived repository `403` enforcement, and private repository `401` hiding are clean-room verified in Docker (`serve_web_ui_cli` E2E suites + live stock Git 2.39.5 `push`/`clone`/`fsck`). See [Completeness](../completion/).
+The core embedded SSR Web UI, multi-repo `base_path` rewriting, collaboration forms, archived repository `403` enforcement, and private repository `401` hiding are clean-room verified in Docker (`serve_web_ui_cli` E2E suites + live stock Git 2.39.5 `push`/`clone`/`fsck`). The newer web-platform baseline additions (PWA manifest/service worker, Lucide icon sprite, fingerprinted assets, WCAG 2.2 AA static lint, and gzip compression) ship on the `v1.0`/`v2.0` release lines and are covered by cross-OS CI and live host probes (Docker clean-room receipts pending). See [Completeness](../completion/).
 
 ## Next
 
