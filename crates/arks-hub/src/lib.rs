@@ -22,6 +22,7 @@ mod leaves;
 mod local_tls_smoke;
 pub mod sealed_box;
 pub mod serve;
+mod sqlite_store;
 pub mod stack;
 mod store;
 

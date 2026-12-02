@@ -229,18 +229,53 @@ pub fn handle_upsert_secret(
     req: &HttpRequest,
 ) -> HttpResponse {
     let form = parse_form_urlencoded(&req.body);
-    let name = form
-        .get("name")
-        .map(|s| s.trim())
-        .unwrap_or("")
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect::<String>();
+    let name = form.get("name").map(|s| s.trim()).unwrap_or("");
     let value = form.get("value").cloned().unwrap_or_default();
-    if !name.is_empty() && !value.is_empty() {
-        let mut store = ForgeStore::lock_mut(repo.common_dir());
-        store.action_secrets.insert(name, value);
-        let _ = store.commit();
+    if let Err(err) = crate::web_ui::sqlite_store::validate_secret_name(name) {
+        let m = ctx.mount_prefix();
+        return render_page(
+            400,
+            ctx,
+            ActiveTab::Settings,
+            "Invalid secret name",
+            &format!(
+                "<div class=\"toolbar\"><a href=\"{m}/settings/secrets\">← Actions Secrets</a> \
+                 <strong>Invalid Secret Name</strong></div>\
+                 <div class=\"card\"><div class=\"card-body\">{}</div></div>",
+                html_escape(&err)
+            ),
+        );
+    }
+    if value.is_empty() {
+        let m = ctx.mount_prefix();
+        return render_page(
+            400,
+            ctx,
+            ActiveTab::Settings,
+            "Invalid secret value",
+            &format!(
+                "<div class=\"toolbar\"><a href=\"{m}/settings/secrets\">← Actions Secrets</a> \
+                 <strong>Invalid Secret Value</strong></div>\
+                 <div class=\"card\"><div class=\"card-body\">Secret value must not be empty.</div></div>"
+            ),
+        );
+    }
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
+    store.action_secrets.insert(name.to_string(), value);
+    if let Err(err) = store.commit() {
+        let m = ctx.mount_prefix();
+        return render_page(
+            500,
+            ctx,
+            ActiveTab::Settings,
+            "Failed to save secret",
+            &format!(
+                "<div class=\"toolbar\"><a href=\"{m}/settings/secrets\">← Actions Secrets</a> \
+                 <strong>Failed to Save Secret</strong></div>\
+                 <div class=\"card\"><div class=\"card-body\">Failed to persist secret: {}</div></div>",
+                html_escape(&err.to_string())
+            ),
+        );
     }
     ctx.redirect("/settings/secrets")
 }
@@ -1060,5 +1095,61 @@ jobs:
         assert!(!is_valid_workflow_path("../escape.yml"));
         assert!(!is_valid_workflow_path(".arks/workflows/../evil.yml"));
         assert!(!is_valid_workflow_path("README.md"));
+    }
+
+    #[test]
+    fn handle_upsert_secret_validates_secret_name_and_rejects_invalid_with_400() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bare = crate::web_ui::init_bare_repo(dir.path(), "demo", "desc").unwrap();
+        let repo = Repository::open(&bare).unwrap();
+        let ctx = RepoContext::from_repo(&repo, None);
+
+        let too_long = "A".repeat(129);
+        for bad in [
+            "",
+            "1BAD",
+            "BAD-DASH",
+            "HAS%20SPACE",
+            "..%2FTRAV",
+            &too_long,
+        ] {
+            let body = format!("name={bad}&value=super-secret-value");
+            let req = HttpRequest::new("POST", "/settings/secrets", "", body.into_bytes());
+            let resp = handle_upsert_secret(&repo, &ctx, &req);
+            assert_eq!(resp.status, 400, "invalid name '{bad}' must return 400");
+            let html = String::from_utf8_lossy(&resp.body);
+            assert!(html.contains("Invalid Secret Name"), "{html}");
+            assert!(!html.contains("super-secret-value"));
+        }
+        assert!(
+            ForgeStore::load_shared(repo.common_dir())
+                .action_secrets
+                .is_empty()
+        );
+
+        let empty_val = HttpRequest::new(
+            "POST",
+            "/settings/secrets",
+            "",
+            b"name=VALID_KEY&value=".to_vec(),
+        );
+        let empty_resp = handle_upsert_secret(&repo, &ctx, &empty_val);
+        assert_eq!(empty_resp.status, 400);
+
+        let ok_req = HttpRequest::new(
+            "POST",
+            "/settings/secrets",
+            "",
+            b"name=DEPLOY_TOKEN_1&value=super-secret-value".to_vec(),
+        );
+        let ok_resp = handle_upsert_secret(&repo, &ctx, &ok_req);
+        assert_eq!(ok_resp.status, 303);
+        assert_eq!(
+            ForgeStore::load_shared(repo.common_dir())
+                .action_secrets
+                .get("DEPLOY_TOKEN_1")
+                .map(String::as_str),
+            Some("super-secret-value")
+        );
     }
 }

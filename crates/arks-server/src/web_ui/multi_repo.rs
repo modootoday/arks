@@ -246,31 +246,40 @@ pub fn handle_multi_repo_full(
     let host = req.host.as_deref().unwrap_or("127.0.0.1:8080");
     let scheme = if req.is_https() { "https" } else { "http" };
 
-    // Multi-repo Kinetic API bridge: `/api/v1/repos/{owner}/{repo}/kinetic/{sub}` (`NET-03`).
+    // Multi-repo API bridge: `/api/v1/repos/{owner}/{repo}/{kinetic|actions|merge-queue}[/{sub}]`.
     if let Some(rest) = path.strip_prefix("/api/v1/repos/") {
         let mut parts = rest.splitn(4, '/');
-        if let (Some(owner), Some(repo_seg), Some("kinetic"), Some(sub)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
+        if let (Some(owner), Some(repo_seg), Some(ns @ ("kinetic" | "actions" | "merge-queue"))) =
+            (parts.next(), parts.next(), parts.next())
         {
-            if !is_valid_repo_name(owner) || !is_valid_repo_name(repo_seg.trim_end_matches(".git"))
-            {
-                return Some(super::auth_api::json_response(
-                    400,
-                    &serde_json::json!({"ok": false, "error": "invalid repository path"}),
-                ));
+            let sub = parts.next();
+            if ns != "merge-queue" && sub.is_none() {
+                // Kinetic and actions endpoints require a sub-path segment.
+            } else {
+                if !is_valid_repo_name(owner)
+                    || !is_valid_repo_name(repo_seg.trim_end_matches(".git"))
+                {
+                    return Some(super::auth_api::json_response(
+                        400,
+                        &serde_json::json!({"ok": false, "error": "invalid repository path"}),
+                    ));
+                }
+                let git_dir = resolve_repo_git_dir(&root.join(owner), repo_seg)
+                    .or_else(|| resolve_repo_git_dir(root, repo_seg));
+                let Some(git_dir) = git_dir else {
+                    return Some(super::auth_api::json_response(
+                        404,
+                        &serde_json::json!({"ok": false, "error": "repository not found"}),
+                    ));
+                };
+                sync_global_auth_into_repo(root, &git_dir);
+                let mut sub_req = req.clone();
+                sub_req.path = match sub {
+                    Some(s) if !s.is_empty() => format!("/api/v1/{ns}/{s}"),
+                    _ => format!("/api/v1/{ns}"),
+                };
+                return handle_web_ui_with_actions(&git_dir, &sub_req, allow_local_actions);
             }
-            let git_dir = resolve_repo_git_dir(&root.join(owner), repo_seg)
-                .or_else(|| resolve_repo_git_dir(root, repo_seg));
-            let Some(git_dir) = git_dir else {
-                return Some(super::auth_api::json_response(
-                    404,
-                    &serde_json::json!({"ok": false, "error": "repository not found"}),
-                ));
-            };
-            sync_global_auth_into_repo(root, &git_dir);
-            let mut sub_req = req.clone();
-            sub_req.path = format!("/api/v1/kinetic/{sub}");
-            return handle_web_ui_with_actions(&git_dir, &sub_req, allow_local_actions);
         }
     }
 
