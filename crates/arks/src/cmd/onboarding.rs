@@ -444,9 +444,13 @@ pub fn cmd_shim(args: &[String]) -> CliResult<()> {
             for name in &shim_names {
                 let link = dir.join(name);
                 if link.exists() || fs::symlink_metadata(&link).is_ok() {
-                    let target = fs::read_link(&link)
-                        .map(|p| format!("-> {}", p.display()))
-                        .unwrap_or_else(|_| "(regular file)".into());
+                    let target = match fs::read_link(&link) {
+                        Ok(p) => format!("-> {}", p.display()),
+                        Err(_) if is_arks_shim(&link, &exe) => {
+                            format!("-> {} (hardlink/copy)", exe.display())
+                        }
+                        Err(_) => "(regular file)".into(),
+                    };
                     let prec = if *name == git_bin {
                         readiness.git_precedes_system
                     } else {
@@ -469,8 +473,7 @@ pub fn cmd_shim(args: &[String]) -> CliResult<()> {
             for name in &shim_names {
                 let link = dir.join(name);
                 if fs::symlink_metadata(&link).is_ok() {
-                    let is_arks_link = fs::read_link(&link).map(|p| p == exe).unwrap_or(false);
-                    if is_arks_link {
+                    if is_arks_shim(&link, &exe) {
                         println!("  {name}: already points to {}", exe.display());
                         continue;
                     }
@@ -503,8 +506,7 @@ pub fn cmd_shim(args: &[String]) -> CliResult<()> {
                     println!("  {name}: not present");
                     continue;
                 }
-                let is_arks_link = fs::read_link(&link).map(|p| p == exe).unwrap_or(false);
-                if !is_arks_link && !force {
+                if !is_arks_shim(&link, &exe) && !force {
                     return Err(CliError::Msg(format!(
                         "refusing to remove {} (does not point to {}; pass --force to override)",
                         link.display(),
@@ -562,6 +564,69 @@ fn paths_match(a: &Path, b: &Path) -> bool {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => false,
     }
+}
+
+fn files_identical(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut fa) = fs::File::open(a) else {
+        return false;
+    };
+    let Ok(mut fb) = fs::File::open(b) else {
+        return false;
+    };
+    let mut buf_a = [0u8; 65536];
+    let mut buf_b = [0u8; 65536];
+    loop {
+        let Ok(na) = fa.read(&mut buf_a) else {
+            return false;
+        };
+        let Ok(nb) = fb.read(&mut buf_b) else {
+            return false;
+        };
+        if na == 0 && nb == 0 {
+            return true;
+        }
+        if na != nb || buf_a[..na] != buf_b[..nb] {
+            return false;
+        }
+    }
+}
+
+fn is_arks_shim(link: &Path, exe: &Path) -> bool {
+    let Ok(link_meta) = fs::symlink_metadata(link) else {
+        return false;
+    };
+    if link_meta.file_type().is_symlink() {
+        let Ok(target) = fs::read_link(link) else {
+            return false;
+        };
+        let resolved = if target.is_relative() {
+            link.parent().map(|d| d.join(&target)).unwrap_or(target)
+        } else {
+            target
+        };
+        return paths_match(&resolved, exe);
+    }
+    if !link_meta.is_file() {
+        return false;
+    }
+    if paths_match(link, exe) {
+        return true;
+    }
+    let Ok(exe_meta) = fs::metadata(exe) else {
+        return false;
+    };
+    if link_meta.len() != exe_meta.len() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if link_meta.dev() == exe_meta.dev() && link_meta.ino() == exe_meta.ino() {
+            return true;
+        }
+    }
+    files_identical(link, exe)
 }
 
 fn bin_exists_in_dir(dir: &Path, name: &str) -> bool {

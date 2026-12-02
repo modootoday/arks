@@ -955,11 +955,11 @@ fn sequence_editor() -> Option<String> {
 }
 
 fn run_editor(editor: &str, path: &Path) -> CliResult<()> {
-    let ok = std::process::Command::new("sh")
+    let ok = crate::cmd::hooks::shell_command()
         .arg("-c")
         .arg(format!("{editor} \"$@\""))
         .arg(editor)
-        .arg(path)
+        .arg(crate::cmd::hooks::shell_path_arg(path))
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -1118,7 +1118,7 @@ fn step(dir: &Path, line: &str, o: &Opts, rest: &[String]) -> Result<(), Stop> {
         }
         "exec" | "x" => {
             eprintln!("Executing: {arg}");
-            let ok = std::process::Command::new("sh")
+            let ok = crate::cmd::hooks::shell_command()
                 .arg("-c")
                 .arg(arg)
                 .status()

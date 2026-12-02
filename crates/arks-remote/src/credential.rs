@@ -1035,7 +1035,7 @@ fn spawn_helper_command(helper: &str, operation: &str) -> Result<Command, Remote
             c.arg("/C").arg(format!("{cmdline} {operation}"));
             return Ok(c);
         }
-        let mut c = Command::new("sh");
+        let mut c = crate::win_shell::shell_command();
         c.arg("-c").arg(format!("{cmdline} {operation}"));
         return Ok(c);
     }

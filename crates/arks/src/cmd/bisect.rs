@@ -528,9 +528,7 @@ fn bisect_run(args: &[String]) -> CliResult<()> {
                 return Ok(());
             }
         }
-        let status = Command::new(&args[0])
-            .args(&args[1..])
-            .status()
+        let status = run_bisect_command(args)
             .map_err(|e| CliError::Msg(format!("bisect run: failed to spawn {}: {e}", args[0])))?;
         let code = status.code().unwrap_or(128);
         if code == 0 {
@@ -614,4 +612,35 @@ fn read_oid_file(path: &Path) -> CliResult<Option<Oid>> {
         return Ok(None);
     }
     Ok(Some(Oid::from_hex(text)?))
+}
+
+fn run_bisect_command(args: &[String]) -> std::io::Result<std::process::ExitStatus> {
+    let prog = &args[0];
+    if cfg!(windows) && matches!(prog.as_str(), "sh" | "sh.exe" | "/bin/sh") {
+        return crate::cmd::hooks::shell_command().args(&args[1..]).status();
+    }
+    let mut cmd = Command::new(prog);
+    cmd.args(&args[1..]);
+    crate::cmd::hooks::apply_windows_shell_path(&mut cmd);
+    match cmd.status() {
+        Ok(st) => Ok(st),
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !prog.contains('/') && !prog.contains('\\') {
+                if let Some(resolved) = crate::cmd::hooks::resolve_windows_program(prog) {
+                    let mut c = Command::new(resolved);
+                    c.args(&args[1..]);
+                    crate::cmd::hooks::apply_windows_shell_path(&mut c);
+                    return c.status();
+                }
+            }
+            Err(e)
+        }
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(193) => crate::cmd::hooks::shell_command()
+            .arg(crate::cmd::hooks::shell_path_arg(Path::new(prog)))
+            .args(&args[1..])
+            .status(),
+        Err(e) => Err(e),
+    }
 }

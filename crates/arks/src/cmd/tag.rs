@@ -257,11 +257,11 @@ fn edit_tag_message(repo: &arks_repo::Repository, name: &str, seed: &str) -> Cli
         .iter()
         .find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty()))
     {
-        let ok = std::process::Command::new("sh")
+        let ok = crate::cmd::hooks::shell_command()
             .arg("-c")
             .arg(format!("{editor} \"$@\""))
             .arg(&editor)
-            .arg(&path)
+            .arg(crate::cmd::hooks::shell_path_arg(&path))
             .status()
             .map(|s| s.success())
             .unwrap_or(false);

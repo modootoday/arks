@@ -308,11 +308,11 @@ pub(super) fn edit(loc: &Loc) -> CliResult<()> {
     if ed == ":" {
         return Ok(());
     }
-    let st = std::process::Command::new("sh")
+    let st = crate::cmd::hooks::shell_command()
         .arg("-c")
         .arg(format!("{ed} \"$@\""))
         .arg(&ed)
-        .arg(&path)
+        .arg(crate::cmd::hooks::shell_path_arg(&path))
         .status()
         .map_err(|e| CliError::fatal(format!("unable to start editor '{ed}': {e}")))?;
     if !st.success() {
