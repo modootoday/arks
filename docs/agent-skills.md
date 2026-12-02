@@ -36,24 +36,27 @@ arks agent skills show arks-stacked-pr
 
 ## Install across AI coding tools
 
-By default, `arks agent skills install` delegates to the ecosystem installer (`npx --yes skills add modootoday/arks`), which automatically discovers installed agent tools without `arks` hardcoding brittle per-IDE dot-directory paths:
+By default, `arks agent skills install` delegates to `npx --yes skills add modootoday/arks -y --skill arks-stacked-pr --skill arks-parallel-lane --skill arks-change-id --skill arks-merge-order`, automatically discovering installed agent tools without `arks` hardcoding brittle per-IDE dot-directory paths and without pulling internal repository-maintainer skills:
 
 ```bash
 # Preview the delegated command without running it
 arks agent skills install --dry-run
 
-# Install all four built-in skills into detected agent tools
-arks agent skills install
+# Recommended: install globally (user scope) to keep project working trees clean
+arks agent skills install --scope user
 
-# Install globally or target a specific agent
-arks agent skills install --global
+# Or install into the current repository or target a specific agent
+arks agent skills install
 arks agent skills install --agent claude-code
 ```
+
+> [!TIP]
+> Prefer `--scope user` (or `-g` / `--global`) in repositories that enforce clean working-tree checks. If you install at project scope, consider adding `.agents/skills/` to `.git/info/exclude` (or `.gitignore`).
 
 You can also invoke the ecosystem CLI directly without `arks` on `PATH`:
 
 ```bash
-npx skills add modootoday/arks
+npx skills add modootoday/arks -y -g --skill arks-stacked-pr arks-parallel-lane arks-change-id arks-merge-order
 ```
 
 ## Embedded Claude Code marketplace
