@@ -596,15 +596,30 @@ fn refuse_dirty_for_rebase(repo: &arks_repo::Repository, autostash: bool) -> Cli
         .filter(|e| e.stage() == 0)
         .any(|e| head.get(&e.path) != Some(&e.oid));
     staged |= head.len() != index.entries.iter().filter(|e| e.stage() == 0).count();
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let unstaged = index.entries.iter().filter(|e| e.stage() == 0).any(|e| {
         let abs = work.join(&e.path);
-        match std::fs::read(&abs) {
-            Ok(b) => {
-                arks_object::RawObject::new(arks_object::ObjectKind::Blob, b)
+        match std::fs::symlink_metadata(&abs) {
+            Ok(meta) if crate::cmd::shared::index_stat_matches(e, &meta) => false,
+            Ok(meta) if meta.file_type().is_symlink() => {
+                std::fs::read_link(&abs).ok().and_then(|t| {
+                    arks_object::RawObject::new(
+                        arks_object::ObjectKind::Blob,
+                        t.to_string_lossy().into_owned().into_bytes(),
+                    )
                     .oid(repo.object_format())
                     .ok()
-                    != Some(e.oid)
+                }) != Some(e.oid)
             }
+            Ok(_) => match std::fs::read(&abs) {
+                Ok(b) => {
+                    eol_cfg
+                        .worktree_blob_oid(repo, &work, &e.path, Some(&e.oid), &b)
+                        .ok()
+                        != Some(e.oid)
+                }
+                Err(_) => true,
+            },
             Err(_) => true,
         }
     });

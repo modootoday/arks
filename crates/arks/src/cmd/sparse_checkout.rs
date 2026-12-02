@@ -214,6 +214,7 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
     if index.version < 3 {
         index.version = 3;
     }
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     for entry in &mut index.entries {
         if entry.stage() != 0 || entry.is_sparse_dir() {
             continue;
@@ -229,7 +230,7 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
                 continue;
             }
             // Files with local changes stay (git warns and leaves them).
-            if is_worktree_entry_dirty(&repo, entry, &abs) {
+            if is_worktree_entry_dirty(&repo, &work, &eol_cfg, entry, &abs) {
                 continue;
             }
             set_skip_worktree(entry, true);
@@ -245,7 +246,7 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
             let was_skipped = entry.is_skip_worktree();
             set_skip_worktree(entry, false);
             if was_skipped {
-                materialize_entry(&repo, &work, entry)?;
+                materialize_entry(&repo, &work, &eol_cfg, entry)?;
             }
         }
     }
@@ -291,7 +292,13 @@ fn build_tree_object(
         .map_err(|e| arks_index::IndexError::Io(e.to_string()))
 }
 
-fn is_worktree_entry_dirty(repo: &arks_repo::Repository, entry: &IndexEntry, abs: &Path) -> bool {
+fn is_worktree_entry_dirty(
+    repo: &arks_repo::Repository,
+    work: &Path,
+    eol_cfg: &crate::cmd::attr::EolConfig,
+    entry: &IndexEntry,
+    abs: &Path,
+) -> bool {
     let Ok(meta) = fs::symlink_metadata(abs) else {
         return false;
     };
@@ -306,26 +313,31 @@ fn is_worktree_entry_dirty(repo: &arks_repo::Repository, entry: &IndexEntry, abs
     if !is_link && index_stat_matches(entry, &meta) {
         return false;
     }
-    let bytes = if is_link {
-        match fs::read_link(abs) {
+    if is_link {
+        let bytes = match fs::read_link(abs) {
             Ok(target) => target.to_string_lossy().into_owned().into_bytes(),
             Err(_) => return false,
-        }
+        };
+        RawObject::new(ObjectKind::Blob, bytes)
+            .oid(repo.object_format())
+            .ok()
+            != Some(entry.oid)
     } else {
-        match fs::read(abs) {
+        let bytes = match fs::read(abs) {
             Ok(b) => b,
             Err(_) => return false,
-        }
-    };
-    RawObject::new(ObjectKind::Blob, bytes)
-        .oid(repo.object_format())
-        .ok()
-        != Some(entry.oid)
+        };
+        eol_cfg
+            .worktree_blob_oid(repo, work, &entry.path, Some(&entry.oid), &bytes)
+            .ok()
+            != Some(entry.oid)
+    }
 }
 
 fn materialize_entry(
     repo: &arks_repo::Repository,
     work: &Path,
+    eol_cfg: &crate::cmd::attr::EolConfig,
     entry: &mut IndexEntry,
 ) -> CliResult<()> {
     if entry.mode == 0o160000 {
@@ -348,7 +360,8 @@ fn materialize_entry(
         #[cfg(not(unix))]
         fs::write(&abs, &payload)?;
     } else {
-        fs::write(&abs, &payload)?;
+        let out = eol_cfg.normalize_checkout(work, repo.common_dir(), &entry.path, &payload);
+        fs::write(&abs, out.as_ref())?;
         #[cfg(unix)]
         if entry.mode == 0o100755 {
             use std::os::unix::fs::PermissionsExt;
@@ -499,6 +512,7 @@ fn sparse_disable() -> CliResult<()> {
     let mut index = read_index_raw(&repo)?;
     let _ = expand_index_if_sparse(&repo, &mut index)?;
     index.set_sparse_marker(false);
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     for entry in &mut index.entries {
         if entry.stage() != 0 {
             continue;
@@ -506,7 +520,7 @@ fn sparse_disable() -> CliResult<()> {
         let was_skipped = entry.is_skip_worktree();
         set_skip_worktree(entry, false);
         if was_skipped {
-            materialize_entry(&repo, &work, entry)?;
+            materialize_entry(&repo, &work, &eol_cfg, entry)?;
         }
     }
     let cfg_path = local_config_path(&repo);

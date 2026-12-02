@@ -863,28 +863,24 @@ impl CheckoutPolicy {
         if matches!(attrs.get("text"), Some(AttrValue::Unset)) {
             return Cow::Borrowed(payload);
         }
-        let auto_binary = matches!(
+        let text_auto = matches!(
             attrs.get("text"),
             Some(AttrValue::Value(v)) if v.eq_ignore_ascii_case("auto")
-        ) && is_binary_bytes(payload);
-        if auto_binary {
+        );
+        if text_auto && (is_binary_bytes(payload) || payload.contains(&b'\r')) {
             return Cow::Borrowed(payload);
         }
         let want_crlf = match attrs.get("eol") {
             Some(AttrValue::Value(v)) if v.eq_ignore_ascii_case("crlf") => true,
             Some(AttrValue::Value(v)) if v.eq_ignore_ascii_case("lf") => false,
             _ => {
-                let text_enabled = matches!(attrs.get("text"), Some(AttrValue::Set))
-                    || matches!(
-                        attrs.get("text"),
-                        Some(AttrValue::Value(v)) if v.eq_ignore_ascii_case("auto")
-                    );
+                let text_enabled = matches!(attrs.get("text"), Some(AttrValue::Set)) || text_auto;
                 if text_enabled {
                     matches!(self.autocrlf.as_deref(), Some("true"))
                         || matches!(self.core_eol.as_deref(), Some("crlf"))
                         || (cfg!(windows) && !matches!(self.core_eol.as_deref(), Some("lf")))
                 } else if matches!(self.autocrlf.as_deref(), Some("true")) {
-                    !is_binary_bytes(payload)
+                    !is_binary_bytes(payload) && !payload.contains(&b'\r')
                 } else {
                     false
                 }
