@@ -504,6 +504,7 @@ fn index_entry_for(repo: &Repository, path: &str, oid: Oid, mode: u32) -> CliRes
 /// git-reset (mixed) report: `Unstaged changes after reset:` + `M`/`D` lines.
 fn print_unstaged(repo: &Repository, work: &Path) -> CliResult<()> {
     let index = read_index(repo)?;
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let mut lines = Vec::new();
     for e in index.entries.iter().filter(|e| e.stage() == 0) {
         let abs = work.join(&e.path);
@@ -519,8 +520,13 @@ fn print_unstaged(repo: &Repository, work: &Path) -> CliResult<()> {
                 if crate::cmd::shared::index_stat_matches(e, &m) {
                     continue;
                 }
-                let oid =
-                    RawObject::new(ObjectKind::Blob, fs::read(&abs)?).oid(repo.object_format())?;
+                let oid = eol_cfg.worktree_blob_oid(
+                    repo,
+                    work,
+                    &e.path,
+                    Some(&e.oid),
+                    &fs::read(&abs)?,
+                )?;
                 if oid != e.oid {
                     lines.push(format!("M\t{}", e.path));
                 }
@@ -615,6 +621,7 @@ pub fn cmd_rm(args: &[String]) -> CliResult<()> {
     targets.dedup();
     if !force {
         let head = head_blob_map(&repo)?;
+        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
         let mut staged_diff = Vec::new();
         let mut local_mod = Vec::new();
         let mut both = Vec::new();
@@ -630,8 +637,7 @@ pub fn cmd_rm(args: &[String]) -> CliResult<()> {
             let wt_differs = abs.is_file() && {
                 let meta = fs::metadata(&abs)?;
                 !crate::cmd::shared::index_stat_matches(e, &meta)
-                    && RawObject::new(ObjectKind::Blob, fs::read(&abs)?)
-                        .oid(repo.object_format())?
+                    && eol_cfg.worktree_blob_oid(&repo, &work, t, Some(&e.oid), &fs::read(&abs)?)?
                         != e.oid
             };
             let idx_differs = head.get(t) != Some(&e.oid);

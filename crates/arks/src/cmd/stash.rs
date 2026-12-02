@@ -272,6 +272,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
         }
     }
     let i_tree = tree_of(repo, &index.entries)?;
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     // Work-tree state of tracked files (deleted files drop out); outside the
     // pathspec, and with --staged, the index state is kept.
     let mut w_entries = Vec::with_capacity(index.entries.len());
@@ -295,8 +296,11 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
         }
         let mut ent = e.clone();
         if !crate::cmd::shared::index_stat_matches(e, &meta) {
-            let bytes = fs::read(&abs)?;
-            ent.size = bytes.len().min(u32::MAX as usize) as u32;
+            let raw = fs::read(&abs)?;
+            let bytes = eol_cfg
+                .normalize_checkin_for_entry(repo, &work, &e.path, Some(&e.oid), &raw)
+                .into_owned();
+            ent.size = raw.len().min(u32::MAX as usize) as u32;
             ent.oid = put(repo, ObjectKind::Blob, bytes)?;
             ent.mode = crate::cmd::shared::file_mode(&meta);
         }
@@ -354,7 +358,10 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
                     .into_owned()
                     .into_bytes()
             } else {
-                fs::read(&abs)?
+                let raw = fs::read(&abs)?;
+                eol_cfg
+                    .normalize_checkin_for_entry(repo, &work, p, None, &raw)
+                    .into_owned()
             };
             let oid = put(repo, ObjectKind::Blob, bytes)?;
             u_entries.push(crate::cmd::working_tree::stat_entry(p, oid, &meta));
@@ -403,6 +410,7 @@ fn checkout_blob(
     work: &Path,
     path: &str,
     side: Option<(Oid, u32)>,
+    eol_cfg: &crate::cmd::attr::EolConfig,
 ) -> CliResult<Option<IndexEntry>> {
     let abs = work.join(path);
     match side {
@@ -411,7 +419,13 @@ fn checkout_blob(
                 fs::create_dir_all(parent)?;
             }
             let _ = fs::remove_file(&abs);
-            fs::write(&abs, repo.get_object(&oid)?.payload)?;
+            let payload = repo.get_object(&oid)?.payload;
+            if mode == 0o120000 {
+                fs::write(&abs, payload)?;
+            } else {
+                let out = eol_cfg.normalize_checkout(work, repo.common_dir(), path, &payload);
+                fs::write(&abs, out.as_ref())?;
+            }
             #[cfg(unix)]
             if mode == 0o100755 {
                 use std::os::unix::fs::PermissionsExt;
@@ -470,12 +484,13 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
             .iter()
             .map(|e| (e.path.clone(), e.clone()))
             .collect();
+        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
         for p in &c.tracked {
             let h = head_entries.get(p).copied();
             let cur = idx.get(p);
             if o.keep_index && !o.staged {
                 let side = cur.map(|e| (e.oid, e.mode));
-                if let Some(e) = checkout_blob(&repo, &work, p, side)? {
+                if let Some(e) = checkout_blob(&repo, &work, p, side, &eol_cfg)? {
                     index.entries.retain(|x| &x.path != p);
                     index.entries.push(e);
                 }
@@ -484,10 +499,11 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
             if o.staged {
                 // Undo the staged change; the work tree follows only when it
                 // held exactly the staged content.
-                let clean = worktree_differs(&repo, &work, p, cur.map(|e| &e.oid)).map(|d| !d)?;
+                let clean =
+                    worktree_differs(&repo, &work, p, cur.map(|e| &e.oid), &eol_cfg).map(|d| !d)?;
                 index.entries.retain(|x| &x.path != p);
                 if clean {
-                    if let Some(e) = checkout_blob(&repo, &work, p, h)? {
+                    if let Some(e) = checkout_blob(&repo, &work, p, h, &eol_cfg)? {
                         index.entries.push(e);
                     }
                 } else if let Some((oid, mode)) = h {
@@ -507,7 +523,7 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
                 continue;
             }
             index.entries.retain(|x| &x.path != p);
-            if let Some(e) = checkout_blob(&repo, &work, p, h)? {
+            if let Some(e) = checkout_blob(&repo, &work, p, h, &eol_cfg)? {
                 index.entries.push(e);
             }
         }
@@ -816,10 +832,11 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
         .into_iter()
         .filter(|p| base_map.get(*p) != w_map.get(*p))
         .collect();
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     // Refuse instead of merging when a touched path has local changes.
     for p in &changed {
-        let local_dirty =
-            idx.get(*p) != head.get(*p) || worktree_differs(&repo, &work, p, idx.get(*p))?;
+        let local_dirty = idx.get(*p) != head.get(*p)
+            || worktree_differs(&repo, &work, p, idx.get(*p), &eol_cfg)?;
         let head_moved = head.get(*p) != base_map.get(*p);
         if local_dirty || head_moved {
             return Err(CliError::Exit(
@@ -838,7 +855,9 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
                 if let Some(parent) = abs.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(&abs, repo.get_object(o)?.payload)?;
+                let payload = repo.get_object(o)?.payload;
+                let out = eol_cfg.normalize_checkout(&work, repo.common_dir(), p, &payload);
+                fs::write(&abs, out.as_ref())?;
                 if !base_map.contains_key(*p) && i_map.contains_key(*p) {
                     let meta = fs::metadata(&abs)?;
                     index.entries.retain(|e| &e.path != *p);
@@ -868,7 +887,7 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
             let abs = work.join(p);
             let meta = fs::metadata(&abs).or_else(|_| fs::metadata(&work))?;
             let mut e = crate::cmd::working_tree::stat_entry(p, *o, &meta);
-            if worktree_differs(&repo, &work, p, Some(o))? {
+            if worktree_differs(&repo, &work, p, Some(o), &eol_cfg)? {
                 e.mtime_sec = 0;
                 e.size = 0;
             }
@@ -896,7 +915,9 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
             if let Some(parent) = abs.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&abs, repo.get_object(&u_map[p])?.payload)?;
+            let payload = repo.get_object(&u_map[p])?.payload;
+            let out = eol_cfg.normalize_checkout(&work, repo.common_dir(), p, &payload);
+            fs::write(&abs, out.as_ref())?;
         }
     }
     if !quiet {
@@ -913,14 +934,15 @@ fn worktree_differs(
     work: &Path,
     path: &str,
     oid: Option<&Oid>,
+    eol_cfg: &crate::cmd::attr::EolConfig,
 ) -> CliResult<bool> {
     let abs = work.join(path);
     match (abs.is_file(), oid) {
         (false, None) => Ok(false),
         (false, Some(_)) | (true, None) => Ok(true),
         (true, Some(o)) => {
-            let bytes = fs::read(&abs)?;
-            let cur = RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())?;
+            let raw = fs::read(&abs)?;
+            let cur = eol_cfg.worktree_blob_oid(repo, work, path, Some(o), &raw)?;
             Ok(cur != *o)
         }
     }

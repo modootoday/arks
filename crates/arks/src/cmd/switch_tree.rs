@@ -109,7 +109,6 @@ pub(crate) fn two_way_switch(
             "you need to resolve your current index first".into(),
         ));
     }
-    let format = repo.object_format();
     let common_dir = repo.common_dir().to_path_buf();
     let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
     let has_intent = index.entries.iter().any(|e| {
@@ -161,7 +160,7 @@ pub(crate) fn two_way_switch(
             _ => false,
         };
         if !index_matches(hv) {
-            if index_matches(tv) && worktree_clean(work, &common_dir, &eol_cfg, p, iv, format)? {
+            if index_matches(tv) && worktree_clean(repo, work, &eol_cfg, p, iv)? {
                 continue; // index already holds the target content
             }
             index_matches_to = false;
@@ -169,18 +168,16 @@ pub(crate) fn two_way_switch(
             continue;
         }
         if iv.is_some() {
-            if !worktree_clean(work, &common_dir, &eol_cfg, p, iv, format)? {
+            if !worktree_clean(repo, work, &eol_cfg, p, iv)? {
                 index_matches_to = false;
                 conflicts.push(p.to_owned());
                 continue;
             }
         } else if tv.is_some() && work.join(p).exists() {
-            let same = fs::read(work.join(p)).ok().and_then(|b| {
-                let norm = eol_cfg.normalize_checkin(work, &common_dir, p, &b);
-                RawObject::new(ObjectKind::Blob, norm.into_owned())
-                    .oid(format)
-                    .ok()
-            }) == tv.map(|f| f.oid);
+            let same = fs::read(work.join(p))
+                .ok()
+                .and_then(|b| eol_cfg.worktree_blob_oid(repo, work, p, None, &b).ok())
+                == tv.map(|f| f.oid);
             if !same {
                 untracked.push(p.to_owned());
                 continue;
@@ -314,28 +311,14 @@ pub(crate) fn two_way_switch(
         let carried = if crate::util::quiet() {
             Vec::new()
         } else {
-            carried_worktree_only(
-                work,
-                &common_dir,
-                &eol_cfg,
-                cwd_is_work,
-                &index.entries,
-                format,
-            )?
+            carried_worktree_only(repo, work, &eol_cfg, cwd_is_work, &index.entries)?
         };
         let ct = crate::write_tree::build_cache_tree_from_tree(repo, &to_tree, String::new())?;
         (carried, Some(ct))
     } else {
         let t = commit_files(repo, to)?;
-        let (carried, has_staged_diff) = carried_changes_full(
-            work,
-            &common_dir,
-            &eol_cfg,
-            cwd_is_work,
-            &t,
-            &index.entries,
-            format,
-        )?;
+        let (carried, has_staged_diff) =
+            carried_changes_full(repo, work, &eol_cfg, cwd_is_work, &t, &index.entries)?;
         let ct = if !has_staged_diff && !has_intent {
             Some(crate::write_tree::build_cache_tree_from_tree(
                 repo,
@@ -363,24 +346,22 @@ pub(crate) fn two_way_switch(
 
 /// Working-tree file matches the index entry (stat shortcut, else content hash).
 fn worktree_clean(
+    repo: &Repository,
     work: &Path,
-    common_dir: &Path,
     eol_cfg: &crate::cmd::attr::EolConfig,
     p: &str,
     entry: Option<&IndexEntry>,
-    format: arks_store::ObjectFormat,
 ) -> CliResult<bool> {
-    worktree_clean_at(work, common_dir, eol_cfg, false, p, entry, format)
+    worktree_clean_at(repo, work, eol_cfg, false, p, entry)
 }
 
 fn worktree_clean_at(
+    repo: &Repository,
     work: &Path,
-    common_dir: &Path,
     eol_cfg: &crate::cmd::attr::EolConfig,
     cwd_is_work: bool,
     p: &str,
     entry: Option<&IndexEntry>,
-    format: arks_store::ObjectFormat,
 ) -> CliResult<bool> {
     let Some(e) = entry else {
         return Ok(if cwd_is_work {
@@ -405,41 +386,30 @@ fn worktree_clean_at(
     } else {
         work.join(p)
     };
-    let bytes = if meta.file_type().is_symlink() {
-        fs::read_link(&abs)?
+    if meta.file_type().is_symlink() {
+        let bytes = fs::read_link(&abs)?
             .to_string_lossy()
             .into_owned()
-            .into_bytes()
+            .into_bytes();
+        Ok(RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())? == e.oid)
     } else {
         let raw = fs::read(&abs)?;
-        eol_cfg
-            .normalize_checkin(work, common_dir, p, &raw)
-            .into_owned()
-    };
-    Ok(RawObject::new(ObjectKind::Blob, bytes).oid(format)? == e.oid)
+        Ok(eol_cfg.worktree_blob_oid(repo, work, p, Some(&e.oid), &raw)? == e.oid)
+    }
 }
 
 /// Fast parallel check of carried working-tree modifications when index == target tree.
 fn carried_worktree_only(
+    repo: &Repository,
     work: &Path,
-    common_dir: &Path,
     eol_cfg: &crate::cmd::attr::EolConfig,
     cwd_is_work: bool,
     entries: &[IndexEntry],
-    format: arks_store::ObjectFormat,
 ) -> CliResult<Vec<String>> {
     if entries.len() < 256 {
         let mut out = Vec::new();
         for e in entries {
-            if !worktree_clean_at(
-                work,
-                common_dir,
-                eol_cfg,
-                cwd_is_work,
-                &e.path,
-                Some(e),
-                format,
-            )? {
+            if !worktree_clean_at(repo, work, eol_cfg, cwd_is_work, &e.path, Some(e))? {
                 out.push(format!("M\t{}", e.path));
             }
         }
@@ -457,15 +427,7 @@ fn carried_worktree_only(
             handles.push(s.spawn(move || -> CliResult<Vec<String>> {
                 let mut local = Vec::new();
                 for e in chunk {
-                    if !worktree_clean_at(
-                        work,
-                        common_dir,
-                        eol_cfg,
-                        cwd_is_work,
-                        &e.path,
-                        Some(e),
-                        format,
-                    )? {
+                    if !worktree_clean_at(repo, work, eol_cfg, cwd_is_work, &e.path, Some(e))? {
                         local.push(format!("M\t{}", e.path));
                     }
                 }
@@ -484,13 +446,12 @@ fn carried_worktree_only(
 }
 
 fn carried_changes_full(
+    repo: &Repository,
     work: &Path,
-    common_dir: &Path,
     eol_cfg: &crate::cmd::attr::EolConfig,
     cwd_is_work: bool,
     t: &HashMap<String, TreeFile>,
     entries: &[IndexEntry],
-    format: arks_store::ObjectFormat,
 ) -> CliResult<(Vec<String>, bool)> {
     let idx: HashMap<&str, &IndexEntry> = entries.iter().map(|e| (e.path.as_str(), e)).collect();
     let mut keys: BTreeSet<&str> = t.keys().map(String::as_str).collect();
@@ -532,15 +493,7 @@ fn carried_changes_full(
                 handles.push(s.spawn(move || -> CliResult<Vec<String>> {
                     let mut local = Vec::new();
                     for &(k, e) in chunk {
-                        if !worktree_clean_at(
-                            work,
-                            common_dir,
-                            eol_cfg,
-                            cwd_is_work,
-                            k,
-                            Some(e),
-                            format,
-                        )? {
+                        if !worktree_clean_at(repo, work, eol_cfg, cwd_is_work, k, Some(e))? {
                             local.push(format!("M\t{k}"));
                         }
                     }
@@ -557,7 +510,7 @@ fn carried_changes_full(
         out.sort_by(|a, b| a[2..].cmp(&b[2..]));
     } else {
         for (k, e) in check_wt {
-            if !worktree_clean_at(work, common_dir, eol_cfg, cwd_is_work, k, Some(e), format)? {
+            if !worktree_clean_at(repo, work, eol_cfg, cwd_is_work, k, Some(e))? {
                 out.push(format!("M\t{k}"));
             }
         }

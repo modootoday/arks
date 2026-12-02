@@ -628,6 +628,7 @@ fn switch_orphan(name: &str) -> CliResult<()> {
         Err(_) => HashMap::new(),
     };
     let mut index = read_index(&repo)?;
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let mut conflicts = Vec::new();
     let mut paths: Vec<&String> = head_files.keys().collect();
     paths.sort();
@@ -639,8 +640,8 @@ fn switch_orphan(name: &str) -> CliResult<()> {
             .find(|e| e.path == *p && e.stage() == 0);
         let clean = match entry {
             Some(e) if e.oid == f.oid => fs::read(work.join(p)).ok().is_some_and(|b| {
-                arks_object::RawObject::new(arks_object::ObjectKind::Blob, b)
-                    .oid(repo.object_format())
+                eol_cfg
+                    .worktree_blob_oid(&repo, &work, p, Some(&e.oid), &b)
                     .ok()
                     == Some(f.oid)
             }),
