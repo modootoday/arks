@@ -298,10 +298,13 @@ fn wt_add(args: &[String]) -> CliResult<()> {
     let admin_abs = strip_verbatim(fs::canonicalize(&admin).unwrap_or(admin.clone()));
     {
         let mut f = fs::File::create(&gitfile)?;
-        writeln!(f, "gitdir: {}", admin_abs.display())?;
+        writeln!(f, "gitdir: {}", path_to_unix(&admin_abs))?;
     }
     let gitfile_abs = strip_verbatim(fs::canonicalize(&gitfile).unwrap_or(gitfile.clone()));
-    fs::write(admin.join("gitdir"), format!("{}\n", gitfile_abs.display()))?;
+    fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", path_to_unix(&gitfile_abs)),
+    )?;
 
     let Some(oid) = oid else {
         // --orphan: unborn branch, empty index and work tree.
@@ -665,9 +668,12 @@ fn wt_move(args: &[String]) -> CliResult<()> {
         .ok_or_else(|| CliError::Msg("missing worktree admin dir".into()))?;
     let gitfile = new_path.join(".git");
     let admin_abs = strip_verbatim(fs::canonicalize(&admin).unwrap_or(admin.clone()));
-    fs::write(&gitfile, format!("gitdir: {}\n", admin_abs.display()))?;
+    fs::write(&gitfile, format!("gitdir: {}\n", path_to_unix(&admin_abs)))?;
     let gitfile_abs = strip_verbatim(fs::canonicalize(&gitfile).unwrap_or(gitfile));
-    fs::write(admin.join("gitdir"), format!("{}\n", gitfile_abs.display()))?;
+    fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", path_to_unix(&gitfile_abs)),
+    )?;
     Ok(())
 }
 
@@ -834,7 +840,7 @@ fn is_clean_worktree(path: &Path) -> CliResult<bool> {
                 }
                 continue;
             }
-            if !cfg!(unix) && !core_symlinks && ft.is_file() {
+            if !core_symlinks && ft.is_file() {
                 let raw = fs::read(&p)?;
                 let oid =
                     arks_object::RawObject::new(arks_object::ObjectKind::Blob, raw).oid(format)?;
@@ -849,10 +855,7 @@ fn is_clean_worktree(path: &Path) -> CliResult<bool> {
             return Ok(false);
         }
         let raw = fs::read(&p)?;
-        let bytes = eol_cfg
-            .normalize_checkin(&work, &common_dir, &e.path, &raw)
-            .into_owned();
-        let oid = arks_object::RawObject::new(arks_object::ObjectKind::Blob, bytes).oid(format)?;
+        let oid = eol_cfg.worktree_blob_oid(&repo, &work, &e.path, Some(&e.oid), &raw)?;
         if oid != e.oid {
             return Ok(false);
         }
