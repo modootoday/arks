@@ -1,7 +1,7 @@
 # Weekly Upstream Tech Radar & Post-GA Health Audit for arks.
 #
 # Tracks upstream Git / gh surface continuity (vs verify/images.lock.json pin),
-# workspace MSRV (1.88) compilation, live OSV.dev zero-CVE security posture
+# workspace MSRV (1.89) compilation, live OSV.dev zero-CVE security posture
 # across Cargo.lock (fail-closed), and direct workspace dependency freshness.
 #
 # Telemetry only: NEVER claims Docker clean-room verification and NEVER edits

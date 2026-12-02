@@ -50,7 +50,7 @@ default-members = [
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0 OR MIT"
-rust-version = "1.88"
+rust-version = "1.89"
 version = "1.3.0"
 repository = "https://github.com/modootoday/arks"
 homepage = "https://arks.build/"
@@ -126,7 +126,7 @@ tree-sitter-python = "0.25"
 tree-sitter-typescript = "0.23"
 tree-sitter-go = "0.25"
 tree-sitter-json = "0.24"
-# Embedded bundled SQLite (`Apache-2.0 OR MIT` wrapper + SQLite 3.54.1 amalgamation) for unified WAL forge storage (G68; RUSTSEC-2026-0459 fix, MSRV 1.88).
+# Embedded bundled SQLite (`Apache-2.0 OR MIT` wrapper + SQLite 3.54.1 amalgamation) for unified WAL forge storage (G68; RUSTSEC-2026-0459 fix, MSRV 1.89).
 sqlite = { version = "0.37", features = ["bundled"] }
 
 [profile.dev]

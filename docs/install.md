@@ -24,7 +24,7 @@ sections:
 | **Homebrew** (`modootoday/homebrew-tap`) | `brew install modootoday/tap/arks` | macOS & Linux developers (brand-wide tap; checksummed unsigned release tarballs) |
 | **Scoop** (`modootoday/scoop-bucket`) | `scoop bucket add modootoday https://github.com/modootoday/scoop-bucket && scoop install modootoday/arks` | Windows developers (brand-wide bucket; checksummed unsigned release zips) |
 | **Nix Flake** (`flake.nix`) | `nix run github:modootoday/arks -- --version` (or `nix profile install github:modootoday/arks`) | NixOS, Linux, and macOS declarative environments (tracks `Cargo.lock`) |
-| **Cargo** (`crates.io`) | `cargo install arks` | Rust developers (`rustc 1.88+`) |
+| **Cargo** (`crates.io`) | `cargo install arks` | Rust developers (`rustc 1.89+`) |
 | **PyPI** (`arks-cli`) | `pip install arks-cli` (or `uv tool install arks-cli`) | Python environments & CI (8 binary wheels, `Production/Stable`) |
 | **npm** (`@modootoday/arks`) | `npm install -g @modootoday/arks` (or `npx @modootoday/arks`) | Node.js / frontend toolchains |
 | **RubyGems** (`arks`) | `gem install arks` | Ruby / Jekyll / Rails environments (7 platform gems) |
@@ -48,7 +48,7 @@ Each release attaches a CycloneDX 1.5 SBOM (`arks-<tag>-cyclonedx.sbom.json`), a
 
 ## Build from source
 
-Requires Rust edition 2024 (**MSRV 1.88+**):
+Requires Rust edition 2024 (**MSRV 1.89+**):
 
 ```bash
 git clone https://github.com/modootoday/arks.git
