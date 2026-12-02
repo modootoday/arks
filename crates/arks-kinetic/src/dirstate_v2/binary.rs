@@ -368,9 +368,9 @@ fn decode_hex_fixed<const N: usize>(s: &str) -> Option<[u8; N]> {
         return None;
     }
     let mut out = [0u8; N];
-    for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(2)) {
-        let hi = hex_nibble_lower(chunk[0])?;
-        let lo = hex_nibble_lower(chunk[1])?;
+    for (dst, &[hi_b, lo_b]) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
+        let hi = hex_nibble_lower(hi_b)?;
+        let lo = hex_nibble_lower(lo_b)?;
         *dst = (hi << 4) | lo;
     }
     Some(out)

@@ -449,17 +449,15 @@ pub fn handle_multi_repo_full(
                         super::store::now_unix(),
                     );
                     let mut used_recovery = false;
-                    if !totp_ok {
-                        if let Some(u) = gstore.users.iter_mut().find(|u| u.username == username) {
-                            if let Some(pos) = u
-                                .recovery_codes
-                                .iter()
-                                .position(|c| super::auth_api::ct_str_eq(c, totp))
-                            {
-                                u.recovery_codes.remove(pos);
-                                used_recovery = true;
-                            }
-                        }
+                    if !totp_ok
+                        && let Some(u) = gstore.users.iter_mut().find(|u| u.username == username)
+                        && let Some(pos) = u
+                            .recovery_codes
+                            .iter()
+                            .position(|c| super::auth_api::ct_str_eq(c, totp))
+                    {
+                        u.recovery_codes.remove(pos);
+                        used_recovery = true;
                     }
                     if !totp_ok && !used_recovery {
                         super::auth_api::record_login_failure(username);
@@ -508,13 +506,13 @@ pub fn handle_multi_repo_full(
                     return Some(denied);
                 }
                 let mut revoked_tokens = Vec::new();
-                if let Some(ref cookie_hdr) = req.cookie {
-                    if let Some(val) = super::auth_api::extract_session_cookie_value(cookie_hdr) {
-                        gstore
-                            .sessions
-                            .retain(|s| !super::auth_api::session_token_matches(&s.token, val));
-                        revoked_tokens.push(val.to_string());
-                    }
+                if let Some(ref cookie_hdr) = req.cookie
+                    && let Some(val) = super::auth_api::extract_session_cookie_value(cookie_hdr)
+                {
+                    gstore
+                        .sessions
+                        .retain(|s| !super::auth_api::session_token_matches(&s.token, val));
+                    revoked_tokens.push(val.to_string());
                 }
                 let _ = gstore.commit();
                 if !revoked_tokens.is_empty() {
@@ -600,10 +598,11 @@ pub fn handle_multi_repo_full(
         if let Some(pwa_resp) = crate::web::core::pwa::serve_pwa_route(req) {
             return Some(pwa_resp);
         }
-        if req.method == "GET" && path.starts_with("/assets/") {
-            if let Some((_, first_git, _)) = list_repos(root).into_iter().next() {
-                return handle_web_ui_with_actions(&first_git, req, allow_local_actions);
-            }
+        if req.method == "GET"
+            && path.starts_with("/assets/")
+            && let Some((_, first_git, _)) = list_repos(root).into_iter().next()
+        {
+            return handle_web_ui_with_actions(&first_git, req, allow_local_actions);
         }
     }
 
@@ -662,11 +661,10 @@ pub fn handle_multi_repo_full(
             || (rest.contains("/info/refs") && sub_req.query.contains("git-receive-pack"))
             || (rest.contains("/info/lfs/") && sub_req.method == "PUT")
             || is_dav_write;
-        if !has_basic_auth {
-            if let Err(denied) = super::auth_api::check_git_http_auth(&git_dir, &sub_req, is_write)
-            {
-                return Some(denied);
-            }
+        if !has_basic_auth
+            && let Err(denied) = super::auth_api::check_git_http_auth(&git_dir, &sub_req, is_write)
+        {
+            return Some(denied);
         }
         let Ok(mut repo) = Repository::open(&git_dir) else {
             return Some(HttpResponse {
@@ -737,12 +735,11 @@ pub fn handle_multi_repo_full(
         allow_local_actions,
         MountPrefix::new(&prefix),
     );
-    if is_ssh_key_mutation {
-        if let Some(ref r) = resp {
-            if r.status == 303 {
-                sync_repo_ssh_keys_to_global(root, &git_dir);
-            }
-        }
+    if is_ssh_key_mutation
+        && let Some(ref r) = resp
+        && r.status == 303
+    {
+        sync_repo_ssh_keys_to_global(root, &git_dir);
     }
     resp
 }
@@ -1106,16 +1103,16 @@ fn render_cross_repo_search(root: &Path, query: &str, req_ctx: &RequestCtx<'_>) 
             }
             if let Ok(repo) = Repository::open(git_dir) {
                 let default_br = super::head_branch_label(&repo);
-                if let Some(oid) = super::resolve_rev_oid(&repo, &default_br) {
-                    if let Ok(tree) = arks_repo::commit_tree_map(&repo, &oid) {
-                        for (path, _) in tree {
-                            if path.to_ascii_lowercase().contains(&q_low) {
-                                matches.push(SearchHit::File {
-                                    repo: repo_name.clone(),
-                                    branch: default_br.clone(),
-                                    path,
-                                });
-                            }
+                if let Some(oid) = super::resolve_rev_oid(&repo, &default_br)
+                    && let Ok(tree) = arks_repo::commit_tree_map(&repo, &oid)
+                {
+                    for (path, _) in tree {
+                        if path.to_ascii_lowercase().contains(&q_low) {
+                            matches.push(SearchHit::File {
+                                repo: repo_name.clone(),
+                                branch: default_br.clone(),
+                                path,
+                            });
                         }
                     }
                 }

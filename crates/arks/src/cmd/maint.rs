@@ -315,17 +315,17 @@ fn cmd_maintenance_run(args: &[String]) -> CliResult<()> {
     }
     // PACK-005 (M20 Cx-7): cruft/.keep under maintenance honesty refuse when cruft lock held.
     let pack_dir = repo.common_dir().join("objects/pack");
-    if pack_dir.is_dir() {
-        if let Ok(rd) = fs::read_dir(&pack_dir) {
-            let cruft_lock = rd.flatten().any(|e| {
-                let n = e.file_name().to_string_lossy().to_string();
-                n.contains("cruft") && n.ends_with(".lock")
-            });
-            if cruft_lock {
-                return Err(CliError::Msg(
+    if pack_dir.is_dir()
+        && let Ok(rd) = fs::read_dir(&pack_dir)
+    {
+        let cruft_lock = rd.flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.contains("cruft") && n.ends_with(".lock")
+        });
+        if cruft_lock {
+            return Err(CliError::Msg(
                     "PACK-005 — cruft pack lock under objects/pack; refuse overlapping maintenance vs cruft writers".into(),
                 ));
-            }
         }
     }
     // MAINT-006 (M20 Cx-8): incremental MIDX under pack add.
@@ -462,10 +462,10 @@ fn maintenance_config_path(args: &[String]) -> CliResult<std::path::PathBuf> {
             "maintenance: unknown option {a:?}"
         )));
     }
-    if let Ok(p) = std::env::var("GIT_CONFIG_GLOBAL") {
-        if !p.trim().is_empty() {
-            return Ok(std::path::PathBuf::from(p));
-        }
+    if let Ok(p) = std::env::var("GIT_CONFIG_GLOBAL")
+        && !p.trim().is_empty()
+    {
+        return Ok(std::path::PathBuf::from(p));
     }
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -644,20 +644,20 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
     let mut repo = open_repo()?;
     // PACK-001 (M20 Cx-5): concurrent pack-objects / index-pack while repack.
     let pack_dir = repo.common_dir().join("objects/pack");
-    if pack_dir.is_dir() {
-        if let Ok(rd) = fs::read_dir(&pack_dir) {
-            let colliding = rd.flatten().any(|e| {
-                let n = e.file_name().to_string_lossy().to_string();
-                n.ends_with(".lock")
-                    && (n.contains("tmp_pack")
-                        || n.ends_with(".pack.lock")
-                        || n.contains("pack-") && n.ends_with(".lock"))
-            });
-            if colliding {
-                return Err(CliError::Msg(
+    if pack_dir.is_dir()
+        && let Ok(rd) = fs::read_dir(&pack_dir)
+    {
+        let colliding = rd.flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.ends_with(".lock")
+                && (n.contains("tmp_pack")
+                    || n.ends_with(".pack.lock")
+                    || n.contains("pack-") && n.ends_with(".lock"))
+        });
+        if colliding {
+            return Err(CliError::Msg(
                     "PACK-001 — concurrent pack writer lock under objects/pack; refuse overlapping repack/index-pack (lease ≠ skip)".into(),
                 ));
-            }
         }
     }
     let hash_ver = match o.name_hash_version {
@@ -828,10 +828,10 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
         if o.all && o.delete && o.loosen_unreachable {
             for p in packs.iter().filter(|p| !p.1) {
                 for x in p.2.iter_oids() {
-                    if !reachable.contains(&x) {
-                        if let Ok(obj) = repo.get_object(&x) {
-                            loosen.push(obj);
-                        }
+                    if !reachable.contains(&x)
+                        && let Ok(obj) = repo.get_object(&x)
+                    {
+                        loosen.push(obj);
                     }
                 }
             }

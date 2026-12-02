@@ -229,41 +229,35 @@ pub fn serve_forge_api(opts: ForgeServeOptions, stop: Arc<AtomicBool>) -> Result
     // Bounded dual-bind drain.
     let mut draining: Vec<(TcpListener, SocketAddr, Instant)> = Vec::new();
     while !stop.load(Ordering::SeqCst) {
-        if let Some(slot) = &opts.rebind_desired {
-            if let Ok(mut g) = slot.lock() {
-                if let Some(new_addr) = g.take() {
-                    if new_addr != current {
-                        match TcpListener::bind(new_addr) {
-                            Ok(l) => match l.set_nonblocking(true) {
-                                Ok(()) => {
-                                    eprintln!(
-                                        "arks forge API: live rebind dual-bind {current} → {new_addr}; \
+        if let Some(slot) = &opts.rebind_desired
+            && let Ok(mut g) = slot.lock()
+            && let Some(new_addr) = g.take()
+            && new_addr != current
+        {
+            match TcpListener::bind(new_addr) {
+                Ok(l) => match l.set_nonblocking(true) {
+                    Ok(()) => {
+                        eprintln!(
+                            "arks forge API: live rebind dual-bind {current} → {new_addr}; \
                                          prior listener draining for 5s"
-                                    );
-                                    let old = std::mem::replace(&mut listener, l);
-                                    draining.push((
-                                        old,
-                                        current,
-                                        Instant::now() + Duration::from_secs(5),
-                                    ));
-                                    current = new_addr;
-                                }
-                                Err(e) => {
-                                    eprintln!(
-                                        "arks forge API: live rebind nonblocking setup failed \
-                                         ({e}); keeping {current}"
-                                    );
-                                    *g = Some(new_addr);
-                                }
-                            },
-                            Err(e) => {
-                                eprintln!(
-                                    "arks forge API: live rebind failed {current} → \
-                                     {new_addr} ({e}); keeping prior listen"
-                                );
-                            }
-                        }
+                        );
+                        let old = std::mem::replace(&mut listener, l);
+                        draining.push((old, current, Instant::now() + Duration::from_secs(5)));
+                        current = new_addr;
                     }
+                    Err(e) => {
+                        eprintln!(
+                            "arks forge API: live rebind nonblocking setup failed \
+                                         ({e}); keeping {current}"
+                        );
+                        *g = Some(new_addr);
+                    }
+                },
+                Err(e) => {
+                    eprintln!(
+                        "arks forge API: live rebind failed {current} → \
+                                     {new_addr} ({e}); keeping prior listen"
+                    );
                 }
             }
         }
@@ -424,11 +418,11 @@ fn handle_client<S: Read + Write>(
             &json!({"login": login, "id": 1, "type": "User", "name": login}),
         );
     }
-    if req.method == "GET" {
-        if let Some(login) = path.strip_prefix("/users/").filter(|l| !l.contains('/')) {
-            let body = crate::forge::repos::user_json(&st, login);
-            return respond(stream, 200, &body);
-        }
+    if req.method == "GET"
+        && let Some(login) = path.strip_prefix("/users/").filter(|l| !l.contains('/'))
+    {
+        let body = crate::forge::repos::user_json(&st, login);
+        return respond(stream, 200, &body);
     }
 
     let accept = header_value(&req.headers, "accept").unwrap_or_default();

@@ -22,22 +22,22 @@ struct SwitchOpts {
 }
 
 fn switch_opts(p: &Parsed, force_key: &str) -> CliResult<SwitchOpts> {
-    if let Some(style) = p.value("conflict") {
-        if !matches!(style.as_str(), "merge" | "diff3" | "zdiff3") {
-            return Err(CliError::fatal(format!("unknown conflict style '{style}'")));
-        }
+    if let Some(style) = p.value("conflict")
+        && !matches!(style.as_str(), "merge" | "diff3" | "zdiff3")
+    {
+        return Err(CliError::fatal(format!("unknown conflict style '{style}'")));
     }
     let track = match p.last("track") {
         None if p.flag("track") == Some(false) => Some(Some("no".to_string())),
         None => None,
         Some(v) => {
-            if let Some(m) = &v {
-                if !matches!(m.as_str(), "direct" | "inherit") {
-                    return Err(CliError::Exit(
-                        129,
-                        "error: option `track' expects \"direct\" or \"inherit\"".to_string(),
-                    ));
-                }
+            if let Some(m) = &v
+                && !matches!(m.as_str(), "direct" | "inherit")
+            {
+                return Err(CliError::Exit(
+                    129,
+                    "error: option `track' expects \"direct\" or \"inherit\"".to_string(),
+                ));
             }
             Some(v)
         }
@@ -111,13 +111,12 @@ fn guess_remote_branch(repo: &arks_repo::Repository, name: &str) -> Option<Strin
     }
     let packed = fs::read_to_string(repo.common_dir().join("packed-refs")).unwrap_or_default();
     for l in packed.lines() {
-        if let Some((_, r)) = l.split_once(' ') {
-            if r.starts_with("refs/remotes/")
-                && r.ends_with(&format!("/{name}"))
-                && !hits.iter().any(|h| h == r)
-            {
-                hits.push(r.to_string());
-            }
+        if let Some((_, r)) = l.split_once(' ')
+            && r.starts_with("refs/remotes/")
+            && r.ends_with(&format!("/{name}"))
+            && !hits.iter().any(|h| h == r)
+        {
+            hits.push(r.to_string());
         }
     }
     (hits.len() == 1).then(|| hits.remove(0))
@@ -299,10 +298,10 @@ fn checkout_paths(
     stage: Option<u16>,
 ) -> CliResult<()> {
     let refs: Vec<&String> = paths.iter().collect();
-    if let Some(st) = stage {
-        if checkout_stage_paths(&refs, st)? {
-            return Ok(());
-        }
+    if let Some(st) = stage
+        && checkout_stage_paths(&refs, st)?
+    {
+        return Ok(());
     }
     match source {
         Some(rev) => restore_paths_mode(&refs, true, true, Some(rev), overlay),
@@ -477,11 +476,12 @@ pub fn cmd_checkout(args: &[String]) -> CliResult<()> {
         if tracked {
             return checkout_paths(&positional, None, overlay, None);
         }
-        if o.guess && positional.len() == 1 {
-            if let Some(remote) = guess_remote_branch(&repo, &first) {
-                drop(repo);
-                return create_and_switch(&first, Some(&remote), false, &o);
-            }
+        if o.guess
+            && positional.len() == 1
+            && let Some(remote) = guess_remote_branch(&repo, &first)
+        {
+            drop(repo);
+            return create_and_switch(&first, Some(&remote), false, &o);
         }
         return Err(CliError::Exit(
             1,
@@ -603,11 +603,11 @@ pub fn cmd_switch(args: &[String]) -> CliResult<()> {
             "a branch is expected, got {kind} '{name}'\nhint: If you want to detach HEAD at the commit, try again with the --detach option."
         )));
     }
-    if o.guess {
-        if let Some(remote) = guess_remote_branch(&repo, &name) {
-            drop(repo);
-            return create_and_switch(&name, Some(&remote), false, &o);
-        }
+    if o.guess
+        && let Some(remote) = guess_remote_branch(&repo, &name)
+    {
+        drop(repo);
+        return create_and_switch(&name, Some(&remote), false, &o);
     }
     Err(CliError::fatal(format!("invalid reference: {name}")))
 }

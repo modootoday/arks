@@ -355,10 +355,10 @@ fn delete(st: &mut HubStore, owner: &str, name: &str) -> bool {
         .retain(|r| !(r.owner == owner && r.repo == name));
     db.statuses
         .retain(|r| !(r.owner == owner && r.repo == name));
-    if let Some(d) = st.git_dir(owner, name) {
-        if d.starts_with(&st.git_root) {
-            let _ = std::fs::remove_dir_all(d);
-        }
+    if let Some(d) = st.git_dir(owner, name)
+        && d.starts_with(&st.git_root)
+    {
+        let _ = std::fs::remove_dir_all(d);
     }
     true
 }
@@ -404,18 +404,16 @@ fn strip_arks_packed_refs(raw: &str) -> String {
             continue;
         }
         skip_peeled = false;
-        if !line.trim_start().starts_with('#') {
-            if let Some(refname) = line.split_whitespace().nth(1) {
-                if refname.eq_ignore_ascii_case("refs/arks")
-                    || refname
-                        .as_bytes()
-                        .get(..10)
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"refs/arks/"))
-                {
-                    skip_peeled = true;
-                    continue;
-                }
-            }
+        if !line.trim_start().starts_with('#')
+            && let Some(refname) = line.split_whitespace().nth(1)
+            && (refname.eq_ignore_ascii_case("refs/arks")
+                || refname
+                    .as_bytes()
+                    .get(..10)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"refs/arks/")))
+        {
+            skip_peeled = true;
+            continue;
         }
         out.push_str(line);
         out.push('\n');
@@ -962,13 +960,14 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
             let path = p.join("/");
             let rev = req.query_param("ref");
             let resp = contents(st, &r, &path, rev.as_deref())?;
-            if req.query_param("raw").is_some() && resp.0 == 200 {
-                if let Some(c) = resp.1.get("content").and_then(Value::as_str) {
-                    let bytes = base64::engine::general_purpose::STANDARD
-                        .decode(c)
-                        .unwrap_or_default();
-                    return Ok(Some((200, json!({"raw": String::from_utf8_lossy(&bytes)}))));
-                }
+            if req.query_param("raw").is_some()
+                && resp.0 == 200
+                && let Some(c) = resp.1.get("content").and_then(Value::as_str)
+            {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(c)
+                    .unwrap_or_default();
+                return Ok(Some((200, json!({"raw": String::from_utf8_lossy(&bytes)}))));
             }
             Ok(Some(resp))
         }

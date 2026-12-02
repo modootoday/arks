@@ -37,10 +37,10 @@ fn collect_flag_specs(flags: &[FlagSpec], out: &mut BTreeSet<&'static str>) {
         if let Some(long) = f.normalized_long() {
             out.insert(long);
         }
-        if let Some(short) = f.short {
-            if let Some(tok) = short_flag_static(short) {
-                out.insert(tok);
-            }
+        if let Some(short) = f.short
+            && let Some(tok) = short_flag_static(short)
+        {
+            out.insert(tok);
         }
     }
 }
@@ -422,10 +422,10 @@ impl CommandRegistry {
                 help_render::print_subcommand_help(personality, meta);
                 return ExitCode::SUCCESS;
             }
-            if meta.strict_flags {
-                if let Err(err) = validate_declared_flags(meta, args) {
-                    return cli_result_to_exit_with_json(args, meta.json_support, Err(err));
-                }
+            if meta.strict_flags
+                && let Err(err) = validate_declared_flags(meta, args)
+            {
+                return cli_result_to_exit_with_json(args, meta.json_support, Err(err));
             }
             return command.execute(&ctx, args);
         }

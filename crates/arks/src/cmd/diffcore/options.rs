@@ -284,10 +284,10 @@ impl<'a> Args<'a> {
             self.i += 1;
             return Ok(Some(v));
         }
-        if let Some(v) = a.strip_prefix(&p) {
-            if !a.starts_with("--") {
-                return Ok(Some(v.to_string()));
-            }
+        if let Some(v) = a.strip_prefix(&p)
+            && !a.starts_with("--")
+        {
+            return Ok(Some(v.to_string()));
         }
         Ok(None)
     }
@@ -671,20 +671,20 @@ impl DiffOptions {
         } else if let Some(v) = a.long_opt("--relative") {
             self.relative = Some(v.unwrap_or_default());
         } else if let Some(v) = a.long_opt("--ignore-submodules") {
-            if let Some(v) = v {
-                if !matches!(v.as_str(), "none" | "untracked" | "dirty" | "all") {
-                    return Err(CliError::fatal(format!(
-                        "bad --ignore-submodules argument: {v}"
-                    )));
-                }
+            if let Some(v) = v
+                && !matches!(v.as_str(), "none" | "untracked" | "dirty" | "all")
+            {
+                return Err(CliError::fatal(format!(
+                    "bad --ignore-submodules argument: {v}"
+                )));
             }
         } else if let Some(v) = a.long_opt("--submodule") {
-            if let Some(v) = v {
-                if !matches!(v.as_str(), "short" | "log" | "diff") {
-                    return Err(CliError::fatal(format!(
-                        "Failed to parse --submodule option parameter: '{v}'"
-                    )));
-                }
+            if let Some(v) = v
+                && !matches!(v.as_str(), "short" | "log" | "diff")
+            {
+                return Err(CliError::fatal(format!(
+                    "Failed to parse --submodule option parameter: '{v}'"
+                )));
             }
         } else if let Some(v) = a.short_req('S')? {
             self.pickaxe = Some(Pickaxe::Count(v));

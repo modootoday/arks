@@ -92,21 +92,21 @@ pub(super) fn decorations_filtered(
         }
         map.entry(target).or_default().push(label);
     }
-    if keep("HEAD") {
-        if let Ok(head) = repo.head_oid() {
-            let label = match &head_branch {
-                Some(b) if keep(b) => format!(
-                    "HEAD -> {}",
-                    if full {
-                        b.as_str()
-                    } else {
-                        b.strip_prefix("refs/heads/").unwrap_or(b.as_str())
-                    }
-                ),
-                _ => "HEAD".to_string(),
-            };
-            map.entry(head).or_default().insert(0, label);
-        }
+    if keep("HEAD")
+        && let Ok(head) = repo.head_oid()
+    {
+        let label = match &head_branch {
+            Some(b) if keep(b) => format!(
+                "HEAD -> {}",
+                if full {
+                    b.as_str()
+                } else {
+                    b.strip_prefix("refs/heads/").unwrap_or(b.as_str())
+                }
+            ),
+            _ => "HEAD".to_string(),
+        };
+        map.entry(head).or_default().insert(0, label);
     }
     Ok(map)
 }
@@ -216,10 +216,10 @@ impl HeaderFmt<'_> {
         } else {
             format!("commit {id_line}\n")
         };
-        if self.show_signature {
-            if let Some(sig) = crate::cmd::sign::verify_commit_for_display(self.repo, c) {
-                s.push_str(&sig);
-            }
+        if self.show_signature
+            && let Some(sig) = crate::cmd::sign::verify_commit_for_display(self.repo, c)
+        {
+            s.push_str(&sig);
         }
         if self.log_size {
             s.push_str(&format!("log size {}\n", rest.len()));
@@ -289,10 +289,10 @@ impl HeaderFmt<'_> {
                 } else {
                     format!("commit {id_line}\n")
                 };
-                if self.show_signature {
-                    if let Some(sig) = crate::cmd::sign::verify_commit_for_display(self.repo, c) {
-                        s.push_str(&sig);
-                    }
+                if self.show_signature
+                    && let Some(sig) = crate::cmd::sign::verify_commit_for_display(self.repo, c)
+                {
+                    s.push_str(&sig);
                 }
                 s.push_str(&format!("tree {}\n", c.tree.to_hex()));
                 for p in &c.parents {
@@ -316,10 +316,10 @@ impl HeaderFmt<'_> {
                     self.id_line(oid, c, mark, from, true),
                     crate::cmd::log_format::subject_line(&c.message)
                 );
-                if self.show_signature {
-                    if let Some(sig) = crate::cmd::sign::verify_commit_for_display(self.repo, c) {
-                        s.push_str(&sig);
-                    }
+                if self.show_signature
+                    && let Some(sig) = crate::cmd::sign::verify_commit_for_display(self.repo, c)
+                {
+                    s.push_str(&sig);
                 }
                 s
             }
@@ -621,10 +621,10 @@ pub(super) fn mark_of(w: &Walked, o: &LogOpts) -> String {
     if let Some(c) = w.cherry {
         return format!("{c} ");
     }
-    if o.rev.left_right {
-        if let Some(s) = w.side {
-            return format!("{s} ");
-        }
+    if o.rev.left_right
+        && let Some(s) = w.side
+    {
+        return format!("{s} ");
     }
     String::new()
 }

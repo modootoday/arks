@@ -595,10 +595,10 @@ pub fn extract_all_change_id_strings(message: &str) -> Vec<String> {
     if let Some(id) = arks_id {
         out.push(id);
     }
-    if let Some(id) = std_id {
-        if !out.contains(&id) {
-            out.push(id);
-        }
+    if let Some(id) = std_id
+        && !out.contains(&id)
+    {
+        out.push(id);
     }
     out
 }

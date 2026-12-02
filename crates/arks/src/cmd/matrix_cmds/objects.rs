@@ -470,10 +470,11 @@ pub fn cmd_unpack_objects(args: &[String]) -> CliResult<()> {
     }
     let mut buf = Vec::new();
     io::stdin().read_to_end(&mut buf)?;
-    if let Some(m) = max {
-        if m > 0 && buf.len() as u64 > m {
-            return Err(CliError::fatal("pack exceeds maximum allowed size"));
-        }
+    if let Some(m) = max
+        && m > 0
+        && buf.len() as u64 > m
+    {
+        return Err(CliError::fatal("pack exceeds maximum allowed size"));
     }
     let mut repo = open_repo()?;
     let format = repo.object_format();

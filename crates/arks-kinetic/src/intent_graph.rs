@@ -118,13 +118,13 @@ impl SemanticIntentGraph {
         let parsed = parse_symbol_ref(canonical_id)
             .map_err(|e| KineticError::InvalidOp(format!("invalid symbol lease: {e}")))?;
         let canonical = format!("{}#{}:{}", parsed.path, parsed.kind, parsed.name);
-        if let Some(indexed) = self.symbols_by_file.get(&parsed.path) {
-            if !indexed.iter().any(|s| s.canonical_id == canonical) {
-                return Err(KineticError::NotFound(format!(
-                    "symbol `{canonical}` not found in indexed file `{}`",
-                    parsed.path
-                )));
-            }
+        if let Some(indexed) = self.symbols_by_file.get(&parsed.path)
+            && !indexed.iter().any(|s| s.canonical_id == canonical)
+        {
+            return Err(KineticError::NotFound(format!(
+                "symbol `{canonical}` not found in indexed file `{}`",
+                parsed.path
+            )));
         }
         let mut store = IntentLeaseStore::open(common_dir)
             .map_err(|e| KineticError::InvalidOp(format!("intent lease store: {e}")))?;
@@ -204,11 +204,11 @@ pub fn non_symbol_bytes(source: &[u8], spans: &[SymbolSpan]) -> Vec<u8> {
 
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
     for (s, e) in intervals {
-        if let Some(last) = merged.last_mut() {
-            if s <= last.1 {
-                last.1 = last.1.max(e);
-                continue;
-            }
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+            continue;
         }
         merged.push((s, e));
     }
@@ -397,9 +397,10 @@ pub fn merge_files_with_symbol_leases(
             if sa == sb {
                 continue;
             }
-            if let Ok(pb) = parse_symbol_ref(sb) {
-                if symbols_overlap(&pa, &pb) {
-                    diagnostics.push(IntentConflictDiagnostic {
+            if let Ok(pb) = parse_symbol_ref(sb)
+                && symbols_overlap(&pa, &pb)
+            {
+                diagnostics.push(IntentConflictDiagnostic {
                         requested_resource: format!("symbol:{sb}"),
                         held_resource: format!("symbol:{sa}"),
                         holder: agent_a_holder.to_string(),
@@ -408,7 +409,6 @@ pub fn merge_files_with_symbol_leases(
                             "concurrent hierarchical symbol overlap (`{sa}` vs `{sb}`) by `{agent_a_holder}` and `{agent_b_holder}`"
                         ),
                     });
-                }
             }
         }
     }

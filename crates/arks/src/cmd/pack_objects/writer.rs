@@ -270,10 +270,10 @@ pub(super) fn find_deltas_parallel(
                     if j_idx.is_none() {
                         *j_idx = DeltaIndex::build(base);
                     }
-                    if let Some(idx) = j_idx.as_ref() {
-                        if let Some(d) = idx.create_delta(target, limit) {
-                            best = Some((*j, *j_depth + 1, d));
-                        }
+                    if let Some(idx) = j_idx.as_ref()
+                        && let Some(d) = idx.create_delta(target, limit)
+                    {
+                        best = Some((*j, *j_depth + 1, d));
                     }
                 }
             }
@@ -337,11 +337,11 @@ pub(super) fn compute_write_order(entries: &[Entry]) -> Vec<usize> {
                 stack.pop();
                 continue;
             }
-            if let Some((b, _)) = &entries[i].delta {
-                if !placed[*b] {
-                    stack.push(*b);
-                    continue;
-                }
+            if let Some((b, _)) = &entries[i].delta
+                && !placed[*b]
+            {
+                stack.push(*b);
+                continue;
             }
             stack.pop();
             placed[i] = true;
@@ -516,10 +516,10 @@ fn finalize_disk_pack(
     let format = ctx.repo.object_format();
     let hex: String = checksum.iter().map(|b| format!("{b:02x}")).collect();
     let stem = format!("{}-{hex}", ctx.base);
-    if let Some(parent) = Path::new(&stem).parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = Path::new(&stem).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
     let index = PackIndex::from_entries(format, entries, checksum)?;
     tmp.persist(&PathBuf::from(format!("{stem}.pack")))?;
@@ -678,11 +678,11 @@ pub(super) fn write_packs(
                 stack.pop();
                 continue;
             }
-            if let Some((b, _)) = &entries[i].delta {
-                if placed[*b].is_none() {
-                    stack.push(*b);
-                    continue;
-                }
+            if let Some((b, _)) = &entries[i].delta
+                && placed[*b].is_none()
+            {
+                stack.push(*b);
+                continue;
             }
             stack.pop();
             if writer.entry_count() > 0 && writer.bytes_written() >= o.max_pack_size {

@@ -942,10 +942,10 @@ impl ForgeStore {
         let path = store_path(git_dir);
         if let Some(stamp) = file_stamp(&path) {
             let cache = store_cache().read().unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_stamp, cached_store)) = cache.get(&path) {
-                if *cached_stamp == stamp {
-                    return Arc::clone(cached_store);
-                }
+            if let Some((cached_stamp, cached_store)) = cache.get(&path)
+                && *cached_stamp == stamp
+            {
+                return Arc::clone(cached_store);
             }
         }
         Self::load_shared_unlocked(git_dir)
@@ -984,10 +984,10 @@ impl ForgeStore {
         let stamp = file_stamp(&path);
         if let Some(st) = stamp {
             let cache = store_cache().read().unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_stamp, cached_store)) = cache.get(&path) {
-                if *cached_stamp == st {
-                    return Arc::clone(cached_store);
-                }
+            if let Some((cached_stamp, cached_store)) = cache.get(&path)
+                && *cached_stamp == st
+            {
+                return Arc::clone(cached_store);
             }
         }
         let raw = match fs::read_to_string(&path) {

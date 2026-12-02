@@ -196,10 +196,10 @@ struct TuiSession {
 
 impl TuiSession {
     fn open(flow: TuiFlow, render_to_stderr: bool) -> CliResult<Self> {
-        if let Ok(raw) = std::env::var("ARKS_TUI_SCRIPT") {
-            if !raw.trim().is_empty() {
-                return Self::from_script(&raw);
-            }
+        if let Ok(raw) = std::env::var("ARKS_TUI_SCRIPT")
+            && !raw.trim().is_empty()
+        {
+            return Self::from_script(&raw);
         }
         let out_is_tty = if render_to_stderr {
             io::stderr().is_terminal()
@@ -735,26 +735,24 @@ fn render_split(
             "{cur} {bold}{mark} {st}{code}{rst} {path:<40} {grn}+{add} {red}-{del}{rst}"
         )
     })?;
-    if show_preview {
-        if let Some(cur) = items.get(cursor) {
-            let (code, add, del) = (cur.status.code(), cur.lines_added, cur.lines_deleted);
-            writeln!(
-                out,
-                "{}\n{b}Preview:{rst} {} ({code}, +{add}, -{del})",
-                theme.mid(),
-                cur.path
-            )?;
-            if cur.diff_preview.is_empty() {
-                writeln!(out, "  (no text diff preview)")?;
-            }
-            for line in cur.diff_preview.iter().take(10) {
-                let col = match line.as_bytes().first() {
-                    Some(b'+') => grn,
-                    Some(b'-') => red,
-                    _ => theme.c(DIM),
-                };
-                writeln!(out, "  {col}{}{rst}", trunc(line, FRAME_W - 4))?;
-            }
+    if show_preview && let Some(cur) = items.get(cursor) {
+        let (code, add, del) = (cur.status.code(), cur.lines_added, cur.lines_deleted);
+        writeln!(
+            out,
+            "{}\n{b}Preview:{rst} {} ({code}, +{add}, -{del})",
+            theme.mid(),
+            cur.path
+        )?;
+        if cur.diff_preview.is_empty() {
+            writeln!(out, "  (no text diff preview)")?;
+        }
+        for line in cur.diff_preview.iter().take(10) {
+            let col = match line.as_bytes().first() {
+                Some(b'+') => grn,
+                Some(b'-') => red,
+                _ => theme.c(DIM),
+            };
+            writeln!(out, "  {col}{}{rst}", trunc(line, FRAME_W - 4))?;
         }
     }
     theme.finish(out, notice, "[j/k] move  [space/x] toggle  [a] all  [n] none  [p] preview  [enter/y] confirm  [q/esc] cancel")

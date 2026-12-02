@@ -91,12 +91,12 @@ pub fn cmd_status(args: &[String]) -> CliResult<()> {
             }
         },
     };
-    if let Some(Some(v)) = p.last("ignore-submodules") {
-        if !matches!(v.as_str(), "none" | "untracked" | "dirty" | "all") {
-            return Err(CliError::fatal(format!(
-                "bad --ignore-submodules argument: {v}"
-            )));
-        }
+    if let Some(Some(v)) = p.last("ignore-submodules")
+        && !matches!(v.as_str(), "none" | "untracked" | "dirty" | "all")
+    {
+        return Err(CliError::fatal(format!(
+            "bad --ignore-submodules argument: {v}"
+        )));
     }
     let porcelain_v2 = format == Fmt::V2;
     let porcelain_v1 = format == Fmt::V1 || porcelain_v2;

@@ -413,11 +413,12 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
         && out.disk_usage.is_none()
         && !rev.walk_reflogs
     {
-        if use_bitmaps && rev_opts_bitmap_safe(&rev, &tips) {
-            if let Some(n) = try_bitmap_count(&repo, &tips) {
-                println!("{n}");
-                return Ok(());
-            }
+        if use_bitmaps
+            && rev_opts_bitmap_safe(&rev, &tips)
+            && let Some(n) = try_bitmap_count(&repo, &tips)
+        {
+            println!("{n}");
+            return Ok(());
         }
         if let Some(n) = revwalk::count_commits_fast(&repo, &rev, &tips)? {
             println!("{n}");
@@ -444,30 +445,29 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
             || out.use_bitmap_index == Some(true)
             || out.disk_usage.is_some()
             || out.count)
+        && let Some(bm_oids) = try_bitmap_objects(&repo, &tips, out.filter)
     {
-        if let Some(bm_oids) = try_bitmap_objects(&repo, &tips, out.filter) {
-            let mut w = io::BufWriter::new(io::stdout().lock());
-            if let Some(human_fmt) = out.disk_usage {
-                let packs = load_packs(&repo);
-                let mut total = 0u64;
-                for (oid, _) in &bm_oids {
-                    total += disk_size(&repo, oid, &packs);
-                }
-                if human_fmt {
-                    writeln!(w, "{}", human(total))?;
-                } else {
-                    writeln!(w, "{total}")?;
-                }
-            } else if out.count {
-                writeln!(w, "{}", bm_oids.len())?;
-            } else {
-                for (oid, _) in &bm_oids {
-                    writeln!(w, "{}", oid.to_hex())?;
-                }
+        let mut w = io::BufWriter::new(io::stdout().lock());
+        if let Some(human_fmt) = out.disk_usage {
+            let packs = load_packs(&repo);
+            let mut total = 0u64;
+            for (oid, _) in &bm_oids {
+                total += disk_size(&repo, oid, &packs);
             }
-            w.flush()?;
-            return Ok(());
+            if human_fmt {
+                writeln!(w, "{}", human(total))?;
+            } else {
+                writeln!(w, "{total}")?;
+            }
+        } else if out.count {
+            writeln!(w, "{}", bm_oids.len())?;
+        } else {
+            for (oid, _) in &bm_oids {
+                writeln!(w, "{}", oid.to_hex())?;
+            }
         }
+        w.flush()?;
+        return Ok(());
     }
     let mut list = if rev.walk_reflogs {
         revwalk::walk_reflogs(&repo, &rev)?
@@ -638,10 +638,10 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
             line.push('-');
         } else if let Some(c) = x.cherry {
             line.push(c);
-        } else if rev.left_right {
-            if let Some(s) = x.side {
-                line.push(s);
-            }
+        } else if rev.left_right
+            && let Some(s) = x.side
+        {
+            line.push(s);
         }
         line.push_str(&hex(&repo, &out, &x.oid));
         // Parent and child ids stay unabbreviated in rev-list.

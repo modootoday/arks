@@ -67,12 +67,11 @@ fn ssh_rekey_bytes_limit() -> u64 {
     if let Some(ov) = rekey_bytes_override() {
         return ov.max(SSH_MIN_REKEY_BYTES);
     }
-    if let Ok(raw) = std::env::var("ARKS_SSH_REKEY_BYTES") {
-        if let Ok(val) = raw.trim().parse::<u64>() {
-            if val > 0 {
-                return val.max(SSH_MIN_REKEY_BYTES);
-            }
-        }
+    if let Ok(raw) = std::env::var("ARKS_SSH_REKEY_BYTES")
+        && let Ok(val) = raw.trim().parse::<u64>()
+        && val > 0
+    {
+        return val.max(SSH_MIN_REKEY_BYTES);
     }
     SSH_DEFAULT_REKEY_BYTES
 }
@@ -140,10 +139,10 @@ impl ServeSshOptions {
 
 /// Default host key: `ARKS_SERVE_SSH_HOST_KEY` or `~/.config/arks/ssh/host_key`.
 pub fn default_host_key_path() -> PathBuf {
-    if let Ok(p) = std::env::var("ARKS_SERVE_SSH_HOST_KEY") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
+    if let Ok(p) = std::env::var("ARKS_SERVE_SSH_HOST_KEY")
+        && !p.is_empty()
+    {
+        return PathBuf::from(p);
     }
     arks_config_dir().join("ssh").join("host_key")
 }
@@ -151,10 +150,10 @@ pub fn default_host_key_path() -> PathBuf {
 /// Default authorized_keys: `ARKS_SERVE_SSH_AUTHORIZED_KEYS` or
 /// `~/.config/arks/ssh/authorized_keys`.
 pub fn default_authorized_keys_path() -> PathBuf {
-    if let Ok(p) = std::env::var("ARKS_SERVE_SSH_AUTHORIZED_KEYS") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
+    if let Ok(p) = std::env::var("ARKS_SERVE_SSH_AUTHORIZED_KEYS")
+        && !p.is_empty()
+    {
+        return PathBuf::from(p);
     }
     arks_config_dir().join("ssh").join("authorized_keys")
 }
@@ -440,7 +439,7 @@ fn build_kexinit_payload(advertise_ed25519: bool, include_strict_kex: bool) -> V
 /// Write one unencrypted SSH binary packet (no MAC — pre-NEWKEYS / cleartext Partial).
 fn write_ssh_packet(stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
     let mut padding_len = 4usize;
-    while (4 + 1 + payload.len() + padding_len) % 8 != 0 {
+    while !(4 + 1 + payload.len() + padding_len).is_multiple_of(8) {
         padding_len += 1;
     }
     let packet_length = (1 + payload.len() + padding_len) as u32;
@@ -586,40 +585,34 @@ fn serve_ssh_on_listener(
     // Bounded dual-bind drain (mirror HTTP B7 Claimed; research:root/20261111090827).
     let mut draining: Vec<(TcpListener, SocketAddr, Instant)> = Vec::new();
     while !stop.load(Ordering::SeqCst) {
-        if let Some(slot) = &opts.rebind_desired {
-            if let Ok(mut g) = slot.lock() {
-                if let Some(new_addr) = g.take() {
-                    if new_addr != current {
-                        match TcpListener::bind(new_addr) {
-                            Ok(l) => {
-                                if let Err(e) = l.set_nonblocking(true) {
-                                    eprintln!(
-                                        "arks serve SSH: live rebind bind ok but \
+        if let Some(slot) = &opts.rebind_desired
+            && let Ok(mut g) = slot.lock()
+            && let Some(new_addr) = g.take()
+            && new_addr != current
+        {
+            match TcpListener::bind(new_addr) {
+                Ok(l) => {
+                    if let Err(e) = l.set_nonblocking(true) {
+                        eprintln!(
+                            "arks serve SSH: live rebind bind ok but \
                                          nonblocking fail ({e}); keeping {current}"
-                                    );
-                                    *g = Some(new_addr);
-                                } else {
-                                    eprintln!(
-                                        "arks serve SSH: live rebind dual-bind {current} → {new_addr}; \
+                        );
+                        *g = Some(new_addr);
+                    } else {
+                        eprintln!(
+                            "arks serve SSH: live rebind dual-bind {current} → {new_addr}; \
                                          prior listener draining for 5s"
-                                    );
-                                    let old = std::mem::replace(&mut listener, l);
-                                    draining.push((
-                                        old,
-                                        current,
-                                        Instant::now() + Duration::from_secs(5),
-                                    ));
-                                    current = new_addr;
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "arks serve SSH: live rebind fail {current} → \
-                                     {new_addr} ({e}); keeping prior listen"
-                                );
-                            }
-                        }
+                        );
+                        let old = std::mem::replace(&mut listener, l);
+                        draining.push((old, current, Instant::now() + Duration::from_secs(5)));
+                        current = new_addr;
                     }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "arks serve SSH: live rebind fail {current} → \
+                                     {new_addr} ({e}); keeping prior listen"
+                    );
                 }
             }
         }

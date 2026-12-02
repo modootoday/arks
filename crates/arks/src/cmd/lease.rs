@@ -769,15 +769,15 @@ fn resolve_remote_lease_endpoint(cli_opt: Option<&str>, cfg: &ConfigSet) -> Opti
     if let Some(raw) = cli_opt {
         return Some(raw.to_string());
     }
-    if let Ok(raw) = std::env::var("ARKS_LEASE_ENDPOINT") {
-        if !raw.trim().is_empty() {
-            return Some(raw);
-        }
+    if let Ok(raw) = std::env::var("ARKS_LEASE_ENDPOINT")
+        && !raw.trim().is_empty()
+    {
+        return Some(raw);
     }
-    if let Some(raw) = cfg.get("arks.lease.endpoint") {
-        if !raw.trim().is_empty() {
-            return Some(raw);
-        }
+    if let Some(raw) = cfg.get("arks.lease.endpoint")
+        && !raw.trim().is_empty()
+    {
+        return Some(raw);
     }
     None
 }
@@ -786,10 +786,10 @@ fn resolve_remote_lease_token(cli_opt: Option<&str>) -> CliResult<Option<String>
     if let Some(raw) = cli_opt {
         return Ok(Some(validate_lease_token(raw)?));
     }
-    if let Ok(raw) = std::env::var("ARKS_LEASE_TOKEN") {
-        if !raw.is_empty() {
-            return Ok(Some(validate_lease_token(&raw)?));
-        }
+    if let Ok(raw) = std::env::var("ARKS_LEASE_TOKEN")
+        && !raw.is_empty()
+    {
+        return Ok(Some(validate_lease_token(&raw)?));
     }
     Ok(None)
 }

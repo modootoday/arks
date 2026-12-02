@@ -338,15 +338,13 @@ pub(crate) fn fetch_with<T: Transport>(
             "info/refs was not a git-upload-pack advertisement".into(),
         ));
     }
-    if use_v2 {
-        if let Some(caps) = try_parse_http_v2_capabilities(&info.body, "git-upload-pack") {
-            let post_url = join_url(url, "git-upload-pack");
-            let mut peer = HttpV2Peer {
-                transport,
-                post_url,
-            };
-            return apply_fetch_v2(repo, remote_name, &caps, opts, &mut peer);
-        }
+    if use_v2 && let Some(caps) = try_parse_http_v2_capabilities(&info.body, "git-upload-pack") {
+        let post_url = join_url(url, "git-upload-pack");
+        let mut peer = HttpV2Peer {
+            transport,
+            post_url,
+        };
+        return apply_fetch_v2(repo, remote_name, &caps, opts, &mut peer);
     }
     let ad = parse_advertisement(&info.body, "git-upload-pack")?;
     apply_fetch_from_ad(
@@ -514,28 +512,24 @@ fn read_protocol_version_config(config_path: &std::path::Path) -> Option<String>
             in_protocol = section.eq_ignore_ascii_case("protocol");
             continue;
         }
-        if in_protocol {
-            if let Some((k, v)) = line.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("version") {
-                    result = Some(v.trim().trim_matches('"').to_string());
-                }
-            }
+        if in_protocol
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("version")
+        {
+            result = Some(v.trim().trim_matches('"').to_string());
         }
     }
     result
 }
 
 fn try_parse_http_v2_capabilities(body: &[u8], expected_service: &str) -> Option<Vec<String>> {
-    if let Ok((Packet::Data(payload), n)) = decode_packet(body) {
-        if let Ok(text) = decode_text_line(&payload) {
-            if text == format!("# service={expected_service}") {
-                if let Ok((Packet::Flush, n2)) = decode_packet(&body[n..]) {
-                    if let Ok((caps, _)) = parse_v2_capability_advertisement(&body[n + n2..]) {
-                        return Some(caps);
-                    }
-                }
-            }
-        }
+    if let Ok((Packet::Data(payload), n)) = decode_packet(body)
+        && let Ok(text) = decode_text_line(&payload)
+        && text == format!("# service={expected_service}")
+        && let Ok((Packet::Flush, n2)) = decode_packet(&body[n..])
+        && let Ok((caps, _)) = parse_v2_capability_advertisement(&body[n + n2..])
+    {
+        return Some(caps);
     }
     parse_v2_capability_advertisement(body)
         .ok()
@@ -582,12 +576,12 @@ fn apply_fetch_v2<P: V2Peer>(
     opts: &FetchOptions,
     peer: &mut P,
 ) -> Result<FetchOutcome, RemoteError> {
-    if let Some(depth) = opts.depth {
-        if depth == 0 {
-            return Err(RemoteError::Msg(
-                "fetch --depth 0 is not a deepen request; omit --depth".into(),
-            ));
-        }
+    if let Some(depth) = opts.depth
+        && depth == 0
+    {
+        return Err(RemoteError::Msg(
+            "fetch --depth 0 is not a deepen request; omit --depth".into(),
+        ));
     }
     if let Some(filter) = opts.filter.as_deref() {
         validate_claimed_filter(filter)?;
@@ -638,10 +632,10 @@ fn apply_fetch_v2<P: V2Peer>(
         let ls_resp = peer.ls_refs(&ls_bytes)?;
         let entries = parse_v2_ls_refs_response(&ls_resp).map_err(RemoteError::Protocol)?;
         for entry in entries {
-            if entry.name == "HEAD" {
-                if let Some(target) = entry.symref_target {
-                    ad.capabilities.push(format!("symref=HEAD:{target}"));
-                }
+            if entry.name == "HEAD"
+                && let Some(target) = entry.symref_target
+            {
+                ad.capabilities.push(format!("symref=HEAD:{target}"));
             }
             if entry.oid == "unborn" {
                 continue;
@@ -669,10 +663,10 @@ fn apply_fetch_v2<P: V2Peer>(
     } else if !opts.want_refs.is_empty() {
         let mut resolved = Vec::new();
         for want_name in &opts.want_refs {
-            if let Some(r) = ad.refs.iter().find(|r| &r.name == want_name) {
-                if !resolved.contains(&r.oid) {
-                    resolved.push(r.oid);
-                }
+            if let Some(r) = ad.refs.iter().find(|r| &r.name == want_name)
+                && !resolved.contains(&r.oid)
+            {
+                resolved.push(r.oid);
             }
         }
         (resolved, Vec::new())
@@ -875,14 +869,14 @@ fn apply_fetch_v2<P: V2Peer>(
         }
     }
     store_fetched_tags(repo, &ad, opts.tags, &mut updated)?;
-    if let Some(branch) = &head_branch {
-        if let Some(rest) = branch.strip_prefix("refs/heads/") {
-            let tracking = format!("refs/remotes/{remote_name}/{rest}");
-            let sym = format!("refs/remotes/{remote_name}/HEAD");
-            repo.refs_mut()
-                .set_symbolic(&sym, &tracking)
-                .map_err(|e| RemoteError::Msg(e.to_string()))?;
-        }
+    if let Some(branch) = &head_branch
+        && let Some(rest) = branch.strip_prefix("refs/heads/")
+    {
+        let tracking = format!("refs/remotes/{remote_name}/{rest}");
+        let sym = format!("refs/remotes/{remote_name}/HEAD");
+        repo.refs_mut()
+            .set_symbolic(&sym, &tracking)
+            .map_err(|e| RemoteError::Msg(e.to_string()))?;
     }
     Ok(FetchOutcome {
         updated,
@@ -908,12 +902,12 @@ where
         Option<&str>,
     ) -> Result<Vec<u8>, RemoteError>,
 {
-    if let Some(depth) = opts.depth {
-        if depth == 0 {
-            return Err(RemoteError::Msg(
-                "fetch --depth 0 is not a deepen request; omit --depth".into(),
-            ));
-        }
+    if let Some(depth) = opts.depth
+        && depth == 0
+    {
+        return Err(RemoteError::Msg(
+            "fetch --depth 0 is not a deepen request; omit --depth".into(),
+        ));
     }
     if let Some(filter) = opts.filter.as_deref() {
         validate_claimed_filter(filter)?;
@@ -1081,14 +1075,14 @@ where
         }
     }
     store_fetched_tags(repo, ad, opts.tags, &mut updated)?;
-    if let Some(branch) = &head_branch {
-        if let Some(rest) = branch.strip_prefix("refs/heads/") {
-            let tracking = format!("refs/remotes/{remote_name}/{rest}");
-            let sym = format!("refs/remotes/{remote_name}/HEAD");
-            repo.refs_mut()
-                .set_symbolic(&sym, &tracking)
-                .map_err(|e| RemoteError::Msg(e.to_string()))?;
-        }
+    if let Some(branch) = &head_branch
+        && let Some(rest) = branch.strip_prefix("refs/heads/")
+    {
+        let tracking = format!("refs/remotes/{remote_name}/{rest}");
+        let sym = format!("refs/remotes/{remote_name}/HEAD");
+        repo.refs_mut()
+            .set_symbolic(&sym, &tracking)
+            .map_err(|e| RemoteError::Msg(e.to_string()))?;
     }
     Ok(FetchOutcome {
         updated,
@@ -1153,15 +1147,16 @@ fn validate_claimed_filter_inner(spec: &str, depth: u8) -> Result<(), RemoteErro
     if spec == "blob:none" || spec == "tree:0" {
         return Ok(());
     }
-    if let Some(rest) = spec.strip_prefix("tree:") {
-        if rest.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() {
-            return Ok(());
-        }
+    if let Some(rest) = spec.strip_prefix("tree:")
+        && rest.chars().all(|c| c.is_ascii_digit())
+        && !rest.is_empty()
+    {
+        return Ok(());
     }
-    if let Some(rest) = spec.strip_prefix("blob:limit=") {
-        if parse_blob_limit(rest).is_some() {
-            return Ok(());
-        }
+    if let Some(rest) = spec.strip_prefix("blob:limit=")
+        && parse_blob_limit(rest).is_some()
+    {
+        return Ok(());
     }
     if let Some("blob" | "tree" | "commit" | "tag") = spec.strip_prefix("object:type=") {
         return Ok(());

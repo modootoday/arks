@@ -172,12 +172,11 @@ fn config_val(cfg: &str, key: &str) -> Option<String> {
             };
             continue;
         }
-        if in_sec {
-            if let Some((k, v)) = line.split_once('=') {
-                if k.trim().eq_ignore_ascii_case(keyname) {
-                    return Some(v.trim().trim_matches('"').to_string());
-                }
-            }
+        if in_sec
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case(keyname)
+        {
+            return Some(v.trim().trim_matches('"').to_string());
         }
     }
     None

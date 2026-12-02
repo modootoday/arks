@@ -415,12 +415,11 @@ impl DurableLeaseStore {
         // Apply removals that occurred relative to this handle's baseline without
         // deleting a brand-new lease granted concurrently to a different holder.
         for (k, base_rec) in base.iter() {
-            if !desired.contains_key(k) {
-                if let Some(disk_rec) = disk_map.get(k) {
-                    if disk_rec.holder == base_rec.holder {
-                        disk_map.remove(k);
-                    }
-                }
+            if !desired.contains_key(k)
+                && let Some(disk_rec) = disk_map.get(k)
+                && disk_rec.holder == base_rec.holder
+            {
+                disk_map.remove(k);
             }
         }
 
@@ -431,16 +430,16 @@ impl DurableLeaseStore {
             if base.get(k) == Some(new_rec) {
                 continue;
             }
-            if let Some(disk_rec) = disk_map.get(k) {
-                if disk_rec.holder != new_rec.holder {
-                    let expired_on_wall_clock =
-                        disk_rec.is_expired_at(wall_now) && !new_rec.is_expired_at(wall_now);
-                    if !expired_on_wall_clock {
-                        return Err(LeaseError::AlreadyHeld {
-                            resource_id: k.clone(),
-                            holder: disk_rec.holder.clone(),
-                        });
-                    }
+            if let Some(disk_rec) = disk_map.get(k)
+                && disk_rec.holder != new_rec.holder
+            {
+                let expired_on_wall_clock =
+                    disk_rec.is_expired_at(wall_now) && !new_rec.is_expired_at(wall_now);
+                if !expired_on_wall_clock {
+                    return Err(LeaseError::AlreadyHeld {
+                        resource_id: k.clone(),
+                        holder: disk_rec.holder.clone(),
+                    });
                 }
             }
             disk_map.insert(k.clone(), new_rec.clone());

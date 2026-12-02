@@ -1600,18 +1600,18 @@ impl CommandLayer for KineticLayer {
                     Some(sep) => &args[..sep],
                     None => args,
                 };
-                if let Some(pos) = before_sep.iter().position(|a| a == "-r" || a == "--revset") {
-                    if let Some(expr) = before_sep.get(pos + 1) {
-                        let mut rev_args = vec![expr.clone()];
-                        if wants_json_flag(args) {
-                            rev_args.push("--json".into());
-                        }
-                        return cli_result_to_exit_with_json(
-                            &rev_args,
-                            true,
-                            kinetic::revset_cmd::cmd_revset(&rev_args),
-                        );
+                if let Some(pos) = before_sep.iter().position(|a| a == "-r" || a == "--revset")
+                    && let Some(expr) = before_sep.get(pos + 1)
+                {
+                    let mut rev_args = vec![expr.clone()];
+                    if wants_json_flag(args) {
+                        rev_args.push("--json".into());
                     }
+                    return cli_result_to_exit_with_json(
+                        &rev_args,
+                        true,
+                        kinetic::revset_cmd::cmd_revset(&rev_args),
+                    );
                 }
                 cli_result_to_exit_with_json(
                     args,

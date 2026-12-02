@@ -608,13 +608,12 @@ fn run_inner(
             }
             // Clean working-tree short-circuit: if worktree bytes equal HEAD's blob bytes,
             // start directly at HEAD (skipping fake "Not Committed Yet" + initial full diff).
-            if positive.is_empty() {
-                if let (Some(h), Some(hb)) = (parent, head_blob) {
-                    let head_obj = repo.store().get_shared(&hb)?;
-                    if head_obj.payload == content {
-                        clean_head_origin =
-                            Some(eng.get_origin_from_object(h, &path, hb, head_obj));
-                    }
+            if positive.is_empty()
+                && let (Some(h), Some(hb)) = (parent, head_blob)
+            {
+                let head_obj = repo.store().get_shared(&hb)?;
+                if head_obj.payload == content {
+                    clean_head_origin = Some(eng.get_origin_from_object(h, &path, hb, head_obj));
                 }
             }
         }
@@ -775,15 +774,14 @@ fn run_inner(
     guilty.sort_by_key(|e| e.lno);
     let mut ents: Vec<Entry> = Vec::new();
     for e in guilty {
-        if let Some(l) = ents.last_mut() {
-            if l.origin == e.origin
-                && l.ignored == e.ignored
-                && l.lno + l.num == e.lno
-                && l.s_lno + l.num == e.s_lno
-            {
-                l.num += e.num;
-                continue;
-            }
+        if let Some(l) = ents.last_mut()
+            && l.origin == e.origin
+            && l.ignored == e.ignored
+            && l.lno + l.num == e.lno
+            && l.s_lno + l.num == e.s_lno
+        {
+            l.num += e.num;
+            continue;
         }
         ents.push(e);
     }
@@ -901,10 +899,10 @@ fn run_inner(
         let mut alive: HashSet<usize> = ents.iter().map(|e| e.origin).collect();
         let mut stack: Vec<usize> = alive.iter().copied().collect();
         while let Some(x) = stack.pop() {
-            if let Some(pv) = eng.origins[x].previous {
-                if alive.insert(pv) {
-                    stack.push(pv);
-                }
+            if let Some(pv) = eng.origins[x].previous
+                && alive.insert(pv)
+            {
+                stack.push(pv);
             }
         }
         let mut counts: HashMap<usize, usize> = HashMap::new();

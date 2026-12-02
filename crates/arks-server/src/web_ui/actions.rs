@@ -591,20 +591,20 @@ pub fn handle_cancel_workflow_run(
     let Ok(id) = id_str.parse::<u64>() else {
         return ctx.redirect("/actions");
     };
-    if let Ok(map) = active_runs().lock() {
-        if let Some(flag) = map.get(&id) {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
+    if let Ok(map) = active_runs().lock()
+        && let Some(flag) = map.get(&id)
+    {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     let mut store = ForgeStore::lock_mut(repo.common_dir());
-    if let Some(run) = store.workflow_runs.iter_mut().find(|r| r.id == id) {
-        if run.status == "running" {
-            run.status = "cancelled".into();
-            run.exit_code = 130;
-            run.finished_at = now_unix();
-            run.log.push_str("\n[Run cancelled by operator]\n");
-            let _ = store.commit();
-        }
+    if let Some(run) = store.workflow_runs.iter_mut().find(|r| r.id == id)
+        && run.status == "running"
+    {
+        run.status = "cancelled".into();
+        run.exit_code = 130;
+        run.finished_at = now_unix();
+        run.log.push_str("\n[Run cancelled by operator]\n");
+        let _ = store.commit();
     }
     ctx.redirect(&format!("/actions/runs/{id}"))
 }

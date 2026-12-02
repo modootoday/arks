@@ -194,12 +194,12 @@ fn process_client_frame<S: Read + Write>(
             if frame.flags & FLAG_ACK != 0 {
                 return Ok(false);
             }
-            if frame.payload.len() % 6 != 0 {
+            if !frame.payload.len().is_multiple_of(6) {
                 let _ = write_goaway(stream, 0, ERR_FRAME_SIZE_ERROR);
                 let _ = stream.flush();
                 return Err("server SETTINGS frame length not multiple of 6".into());
             }
-            for chunk in frame.payload.chunks_exact(6) {
+            for chunk in frame.payload.as_chunks::<6>().0 {
                 let id = u16::from_be_bytes([chunk[0], chunk[1]]);
                 let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
                 match id {

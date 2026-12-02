@@ -117,76 +117,71 @@ fn handle_unified_api_inner(
                 }),
             ));
         }
-        if method == "PATCH" {
-            if let Some(id_str) = sub.strip_prefix("issues/") {
-                if let Ok(id) = id_str.parse::<u64>() {
-                    if let Err(resp) = enforce_write_rbac(&store, req) {
-                        return Some(resp);
-                    }
-                    let parsed: serde_json::Value =
-                        serde_json::from_slice(&req.body).unwrap_or_default();
-                    if let Some(i) = store.issues.iter_mut().find(|i| i.id == id) {
-                        if let Some(t) = parsed.get("title").and_then(|v| v.as_str()) {
-                            i.title = t.to_string();
-                        }
-                        if let Some(b) = parsed.get("body").and_then(|v| v.as_str()) {
-                            i.body = b.to_string();
-                        }
-                        if let Some(st) = parsed.get("state").and_then(|v| v.as_str()) {
-                            i.state = st.to_string();
-                        }
-                        let out = serde_json::json!({
-                            "number": i.id,
-                            "title": i.title,
-                            "body": i.body,
-                            "state": i.state,
-                        });
-                        let _ = store.commit();
-                        return Some(json_response(200, &out));
-                    }
-                    return Some(json_response(
-                        404,
-                        &serde_json::json!({"message": "Not Found"}),
-                    ));
-                }
+        if method == "PATCH"
+            && let Some(id_str) = sub.strip_prefix("issues/")
+            && let Ok(id) = id_str.parse::<u64>()
+        {
+            if let Err(resp) = enforce_write_rbac(&store, req) {
+                return Some(resp);
             }
+            let parsed: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            if let Some(i) = store.issues.iter_mut().find(|i| i.id == id) {
+                if let Some(t) = parsed.get("title").and_then(|v| v.as_str()) {
+                    i.title = t.to_string();
+                }
+                if let Some(b) = parsed.get("body").and_then(|v| v.as_str()) {
+                    i.body = b.to_string();
+                }
+                if let Some(st) = parsed.get("state").and_then(|v| v.as_str()) {
+                    i.state = st.to_string();
+                }
+                let out = serde_json::json!({
+                    "number": i.id,
+                    "title": i.title,
+                    "body": i.body,
+                    "state": i.state,
+                });
+                let _ = store.commit();
+                return Some(json_response(200, &out));
+            }
+            return Some(json_response(
+                404,
+                &serde_json::json!({"message": "Not Found"}),
+            ));
         }
-        if method == "POST" {
-            if let Some(rest_iss) = sub.strip_prefix("issues/") {
-                if let Some(id_str) = rest_iss.strip_suffix("/comments") {
-                    if let Ok(id) = id_str.parse::<u64>() {
-                        let actor = match enforce_write_rbac(&store, req) {
-                            Ok(a) => a,
-                            Err(resp) => return Some(resp),
-                        };
-                        let parsed: serde_json::Value =
-                            serde_json::from_slice(&req.body).unwrap_or_default();
-                        let body = parsed
-                            .get("body")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if body.is_empty() {
-                            return Some(json_response(
-                                422,
-                                &serde_json::json!({"message": "body is required"}),
-                            ));
-                        }
-                        let author = actor.unwrap_or_else(|| "api".into());
-                        if store.add_issue_comment(id, author.clone(), body.clone()) {
-                            let _ = store.commit();
-                            return Some(json_response(
-                                201,
-                                &serde_json::json!({"body": body, "user": {"login": author}}),
-                            ));
-                        }
-                        return Some(json_response(
-                            404,
-                            &serde_json::json!({"message": "Not Found"}),
-                        ));
-                    }
-                }
+        if method == "POST"
+            && let Some(rest_iss) = sub.strip_prefix("issues/")
+            && let Some(id_str) = rest_iss.strip_suffix("/comments")
+            && let Ok(id) = id_str.parse::<u64>()
+        {
+            let actor = match enforce_write_rbac(&store, req) {
+                Ok(a) => a,
+                Err(resp) => return Some(resp),
+            };
+            let parsed: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let body = parsed
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if body.is_empty() {
+                return Some(json_response(
+                    422,
+                    &serde_json::json!({"message": "body is required"}),
+                ));
             }
+            let author = actor.unwrap_or_else(|| "api".into());
+            if store.add_issue_comment(id, author.clone(), body.clone()) {
+                let _ = store.commit();
+                return Some(json_response(
+                    201,
+                    &serde_json::json!({"body": body, "user": {"login": author}}),
+                ));
+            }
+            return Some(json_response(
+                404,
+                &serde_json::json!({"message": "Not Found"}),
+            ));
         }
         if method == "POST" && sub == "pulls" {
             let actor = match enforce_write_rbac(&store, req) {
@@ -391,43 +386,43 @@ fn handle_unified_api_inner(
                 }),
             ));
         }
-        if req.method == "DELETE" {
-            if let Some(id_str) = sub.strip_prefix("keys/") {
-                let actor = match enforce_write_rbac(&store, req) {
-                    Ok(a) => a,
-                    Err(resp) => return Some(resp),
-                };
-                let Ok(id) = id_str.parse::<u64>() else {
-                    return Some(crate::web::api::problem::bad_request(
-                        path,
-                        "invalid deploy key id",
-                    ));
-                };
-                let before = store.deploy_keys.len();
-                store.deploy_keys.retain(|k| k.id != id);
-                if store.deploy_keys.len() == before {
-                    return Some(crate::web::api::problem::not_found(
-                        path,
-                        "deploy key not found",
-                    ));
-                }
-                sync_authorized_keys(repo.common_dir(), &store);
-                let _ = store.commit();
-                let who = actor.unwrap_or_else(|| "api".into());
-                crate::web_ui::admin_2fa::record_audit(
-                    repo.common_dir(),
-                    &who,
-                    "auth.deploy_key.deleted",
-                    &format!("id={id} {}", audit_req_meta(req)),
-                );
-                return Some(HttpResponse {
-                    status: 204,
-                    content_type: "application/json; charset=utf-8".into(),
-                    body: Vec::new(),
-                    www_authenticate: None,
-                    extra_headers: vec![("X-Content-Type-Options".into(), "nosniff".into())],
-                });
+        if req.method == "DELETE"
+            && let Some(id_str) = sub.strip_prefix("keys/")
+        {
+            let actor = match enforce_write_rbac(&store, req) {
+                Ok(a) => a,
+                Err(resp) => return Some(resp),
+            };
+            let Ok(id) = id_str.parse::<u64>() else {
+                return Some(crate::web::api::problem::bad_request(
+                    path,
+                    "invalid deploy key id",
+                ));
+            };
+            let before = store.deploy_keys.len();
+            store.deploy_keys.retain(|k| k.id != id);
+            if store.deploy_keys.len() == before {
+                return Some(crate::web::api::problem::not_found(
+                    path,
+                    "deploy key not found",
+                ));
             }
+            sync_authorized_keys(repo.common_dir(), &store);
+            let _ = store.commit();
+            let who = actor.unwrap_or_else(|| "api".into());
+            crate::web_ui::admin_2fa::record_audit(
+                repo.common_dir(),
+                &who,
+                "auth.deploy_key.deleted",
+                &format!("id={id} {}", audit_req_meta(req)),
+            );
+            return Some(HttpResponse {
+                status: 204,
+                content_type: "application/json; charset=utf-8".into(),
+                body: Vec::new(),
+                www_authenticate: None,
+                extra_headers: vec![("X-Content-Type-Options".into(), "nosniff".into())],
+            });
         }
         if method == "POST" && sub == "hooks" {
             let _actor = match enforce_write_rbac(&store, req) {
@@ -487,35 +482,35 @@ fn handle_unified_api_inner(
                 }),
             ));
         }
-        if method == "DELETE" {
-            if let Some(id_str) = sub.strip_prefix("hooks/") {
-                let _actor = match enforce_write_rbac(&store, req) {
-                    Ok(a) => a,
-                    Err(resp) => return Some(resp),
-                };
-                let Ok(id) = id_str.parse::<u64>() else {
-                    return Some(crate::web::api::problem::bad_request(
-                        path,
-                        "invalid webhook id",
-                    ));
-                };
-                let before = store.webhooks.len();
-                store.webhooks.retain(|w| w.id != id);
-                if store.webhooks.len() == before {
-                    return Some(crate::web::api::problem::not_found(
-                        path,
-                        "webhook not found",
-                    ));
-                }
-                let _ = store.commit();
-                return Some(HttpResponse {
-                    status: 204,
-                    content_type: "application/json; charset=utf-8".into(),
-                    body: Vec::new(),
-                    www_authenticate: None,
-                    extra_headers: vec![("X-Content-Type-Options".into(), "nosniff".into())],
-                });
+        if method == "DELETE"
+            && let Some(id_str) = sub.strip_prefix("hooks/")
+        {
+            let _actor = match enforce_write_rbac(&store, req) {
+                Ok(a) => a,
+                Err(resp) => return Some(resp),
+            };
+            let Ok(id) = id_str.parse::<u64>() else {
+                return Some(crate::web::api::problem::bad_request(
+                    path,
+                    "invalid webhook id",
+                ));
+            };
+            let before = store.webhooks.len();
+            store.webhooks.retain(|w| w.id != id);
+            if store.webhooks.len() == before {
+                return Some(crate::web::api::problem::not_found(
+                    path,
+                    "webhook not found",
+                ));
             }
+            let _ = store.commit();
+            return Some(HttpResponse {
+                status: 204,
+                content_type: "application/json; charset=utf-8".into(),
+                body: Vec::new(),
+                www_authenticate: None,
+                extra_headers: vec![("X-Content-Type-Options".into(), "nosniff".into())],
+            });
         }
         return Some(crate::web::api::problem::not_found(
             path,
@@ -538,45 +533,45 @@ fn handle_unified_api_inner(
             "repository is archived (read-only)",
         ));
     }
-    if req.method == "DELETE" {
-        if let Some(name) = path.strip_prefix("/api/v1/leases/") {
-            let actor = match enforce_write_rbac(&store, req) {
-                Ok(a) => a,
-                Err(resp) => return Some(resp),
-            };
-            if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
-                return Some(crate::web::api::problem::bad_request(
-                    path,
-                    "invalid lease name",
-                ));
-            }
-            let mut removed = false;
-            for dir in [
-                crate::web_ui::store::server_leases_dir(repo.common_dir()),
-                crate::web_ui::store::legacy_server_leases_dir(repo.common_dir()),
-            ] {
-                let lease_path = dir.join(name);
-                if lease_path.is_file() {
-                    let _ = fs::remove_file(&lease_path);
-                    removed = true;
-                }
-            }
-            if removed {
-                let who = actor.unwrap_or_else(|| "api".into());
-                drop(store);
-                crate::web_ui::admin_2fa::record_audit(
-                    repo.common_dir(),
-                    &who,
-                    "lease.force_unlocked",
-                    name,
-                );
-                return Some(json_response(
-                    200,
-                    &serde_json::json!({"deleted": true, "lease": name}),
-                ));
-            }
-            return Some(crate::web::api::problem::not_found(path, "lease not found"));
+    if req.method == "DELETE"
+        && let Some(name) = path.strip_prefix("/api/v1/leases/")
+    {
+        let actor = match enforce_write_rbac(&store, req) {
+            Ok(a) => a,
+            Err(resp) => return Some(resp),
+        };
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+            return Some(crate::web::api::problem::bad_request(
+                path,
+                "invalid lease name",
+            ));
         }
+        let mut removed = false;
+        for dir in [
+            crate::web_ui::store::server_leases_dir(repo.common_dir()),
+            crate::web_ui::store::legacy_server_leases_dir(repo.common_dir()),
+        ] {
+            let lease_path = dir.join(name);
+            if lease_path.is_file() {
+                let _ = fs::remove_file(&lease_path);
+                removed = true;
+            }
+        }
+        if removed {
+            let who = actor.unwrap_or_else(|| "api".into());
+            drop(store);
+            crate::web_ui::admin_2fa::record_audit(
+                repo.common_dir(),
+                &who,
+                "lease.force_unlocked",
+                name,
+            );
+            return Some(json_response(
+                200,
+                &serde_json::json!({"deleted": true, "lease": name}),
+            ));
+        }
+        return Some(crate::web::api::problem::not_found(path, "lease not found"));
     }
     match (req.method.as_str(), path) {
         ("POST", "/api/v1/issues") => {
@@ -726,28 +721,28 @@ fn handle_unified_api_get(
             crate::web::api::standards::attach_pagination_headers(&mut resp, path, params, total);
             return Some(resp);
         }
-        if let Some(id_str) = sub.strip_prefix("issues/") {
-            if let Ok(id) = id_str.parse::<u64>() {
-                if let Some(i) = store.issues.iter().find(|i| i.id == id) {
-                    return Some(json_response(
-                        200,
-                        &serde_json::json!({
-                            "number": i.id,
-                            "id": i.id,
-                            "title": i.title,
-                            "body": i.body,
-                            "state": i.state,
-                            "user": { "login": i.author },
-                            "labels": i.labels.iter().map(|l| serde_json::json!({"name": l})).collect::<Vec<_>>(),
-                            "html_url": format!("/issues/{}", i.id),
-                        }),
-                    ));
-                }
+        if let Some(id_str) = sub.strip_prefix("issues/")
+            && let Ok(id) = id_str.parse::<u64>()
+        {
+            if let Some(i) = store.issues.iter().find(|i| i.id == id) {
                 return Some(json_response(
-                    404,
-                    &serde_json::json!({"message": "Not Found"}),
+                    200,
+                    &serde_json::json!({
+                        "number": i.id,
+                        "id": i.id,
+                        "title": i.title,
+                        "body": i.body,
+                        "state": i.state,
+                        "user": { "login": i.author },
+                        "labels": i.labels.iter().map(|l| serde_json::json!({"name": l})).collect::<Vec<_>>(),
+                        "html_url": format!("/issues/{}", i.id),
+                    }),
                 ));
             }
+            return Some(json_response(
+                404,
+                &serde_json::json!({"message": "Not Found"}),
+            ));
         }
         if sub == "pulls" {
             let items: Vec<serde_json::Value> = store

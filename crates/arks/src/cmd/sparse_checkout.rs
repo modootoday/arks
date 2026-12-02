@@ -453,13 +453,12 @@ fn glob_path(pat: &str, s: &str) -> bool {
 fn config_bool(repo: &arks_repo::Repository, key: &str) -> Option<bool> {
     let cfg_path = local_config_path(repo);
     if let (Some((section, name)), Ok(text)) = (key.rsplit_once('.'), fs::read_to_string(&cfg_path))
+        && let Some(v) = config_get_simple(&text, section, name)
     {
-        if let Some(v) = config_get_simple(&text, section, name) {
-            return Some(matches!(
-                v.to_ascii_lowercase().as_str(),
-                "true" | "yes" | "on" | "1"
-            ));
-        }
+        return Some(matches!(
+            v.to_ascii_lowercase().as_str(),
+            "true" | "yes" | "on" | "1"
+        ));
     }
     arks_config::ConfigSet::load(Some(repo.common_dir()))
         .get(key)
@@ -697,10 +696,10 @@ fn path_in_cone(path: &str, dirs: &[&str]) -> bool {
         if path == d || path.starts_with(&format!("{d}/")) {
             return true;
         }
-        if let Some(p) = parent {
-            if d.starts_with(&format!("{p}/")) {
-                return true;
-            }
+        if let Some(p) = parent
+            && d.starts_with(&format!("{p}/"))
+        {
+            return true;
         }
     }
     false
@@ -759,14 +758,13 @@ fn unset_config_key_at(cfg_path: &Path, key: &str) -> CliResult<()> {
             out.push_str(line);
             continue;
         }
-        if let Some(sec) = &cur {
-            if sec.eq_ignore_ascii_case(section)
-                && t.split_once('=')
-                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name))
-            {
-                changed = true;
-                continue;
-            }
+        if let Some(sec) = &cur
+            && sec.eq_ignore_ascii_case(section)
+            && t.split_once('=')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+        {
+            changed = true;
+            continue;
         }
         out.push_str(line);
     }
@@ -794,14 +792,13 @@ fn config_set_simple(text: &str, key: &str, value: &str) -> CliResult<String> {
                 out.push_str(line);
                 continue;
             }
-            if let Some(sec) = &cur {
-                if sec.eq_ignore_ascii_case(section)
-                    && t.split_once('=')
-                        .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name))
-                {
-                    out.push_str(&format!("\t{name} = {value}\n"));
-                    continue;
-                }
+            if let Some(sec) = &cur
+                && sec.eq_ignore_ascii_case(section)
+                && t.split_once('=')
+                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            {
+                out.push_str(&format!("\t{name} = {value}\n"));
+                continue;
             }
             out.push_str(line);
         }
@@ -823,14 +820,12 @@ fn config_get_simple(text: &str, section: &str, name: &str) -> Option<String> {
             cur = Some(t[1..t.len() - 1].trim().trim_matches('"').to_string());
             continue;
         }
-        if let Some(sec) = &cur {
-            if sec.eq_ignore_ascii_case(section) {
-                if let Some((k, v)) = t.split_once('=') {
-                    if k.trim().eq_ignore_ascii_case(name) {
-                        return Some(v.trim().to_string());
-                    }
-                }
-            }
+        if let Some(sec) = &cur
+            && sec.eq_ignore_ascii_case(section)
+            && let Some((k, v)) = t.split_once('=')
+            && k.trim().eq_ignore_ascii_case(name)
+        {
+            return Some(v.trim().to_string());
         }
     }
     None

@@ -388,10 +388,10 @@ fn dir_diff(
         Runner::Tool(t) => launch(&tc.command(t, false)?, &f, top)?,
     };
     for (copy, orig) in copied_back {
-        if let (Ok(a), Ok(b)) = (fs::read(&copy), fs::read(&orig)) {
-            if a != b {
-                fs::write(&orig, a)?;
-            }
+        if let (Ok(a), Ok(b)) = (fs::read(&copy), fs::read(&orig))
+            && a != b
+        {
+            fs::write(&orig, a)?;
         }
     }
     let _ = fs::remove_dir_all(&tmp);

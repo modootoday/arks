@@ -95,14 +95,16 @@ pub fn upload_pack_result_with_nak(
     // J-CLONE-LOCAL / bare clone: tips already live in objects/pack/*.pack.
     // Reuse the on-disk pack when no negotiation `have`s or shallow/filter
     // clauses apply instead of re-walking + zlib re-encoding undeltified.
-    if req.haves.is_empty() && !req.has_shallow_or_filter && filter.is_none() {
-        if let Some(pack) = try_reuse_on_disk_pack(repo, &wants)? {
-            return if want_sideband {
-                sideband_pack(&pack, include_nak)
-            } else {
-                raw_pack_result(&pack, include_nak)
-            };
-        }
+    if req.haves.is_empty()
+        && !req.has_shallow_or_filter
+        && filter.is_none()
+        && let Some(pack) = try_reuse_on_disk_pack(repo, &wants)?
+    {
+        return if want_sideband {
+            sideband_pack(&pack, include_nak)
+        } else {
+            raw_pack_result(&pack, include_nak)
+        };
     }
     let objects = match collect_objects_with_bitmap(
         repo,
@@ -284,11 +286,11 @@ pub(crate) fn encode_pack_with_deltas(
                 if base.depth >= MAX_DEPTH {
                     continue;
                 }
-                if let Some(delta) = base.index.create_delta(&obj.payload, best_limit) {
-                    if delta.len() < best_limit {
-                        best_limit = delta.len();
-                        best = Some((base.oid, base.depth + 1, delta));
-                    }
+                if let Some(delta) = base.index.create_delta(&obj.payload, best_limit)
+                    && delta.len() < best_limit
+                {
+                    best_limit = delta.len();
+                    best = Some((base.oid, base.depth + 1, delta));
                 }
             }
         }
@@ -302,17 +304,18 @@ pub(crate) fn encode_pack_with_deltas(
                 .add_full(oid, obj.kind, &obj.payload)
                 .map_err(|e| ServerError::Protocol(format!("pack full encode: {e}")))?;
         }
-        if chosen_depth < MAX_DEPTH && obj.payload.len() >= MIN_DELTA_LEN {
-            if let Some(index) = arks_pack::DeltaIndex::build(&obj.payload) {
-                if window.len() == WINDOW {
-                    window.pop_front();
-                }
-                window.push_back(WindowBase {
-                    oid,
-                    depth: chosen_depth,
-                    index,
-                });
+        if chosen_depth < MAX_DEPTH
+            && obj.payload.len() >= MIN_DELTA_LEN
+            && let Some(index) = arks_pack::DeltaIndex::build(&obj.payload)
+        {
+            if window.len() == WINDOW {
+                window.pop_front();
             }
+            window.push_back(WindowBase {
+                oid,
+                depth: chosen_depth,
+                index,
+            });
         }
     }
 
@@ -375,10 +378,10 @@ fn list_refs_and_head(repo: &Repository) -> Result<RefsAndHead, ServerError> {
             if is_internal_arks_ref(&t) {
                 None
             } else {
-                if let Ok(oid) = repo.refs().resolve("HEAD") {
-                    if !refs.iter().any(|(n, _)| n == "HEAD") {
-                        refs.insert(0, ("HEAD".into(), oid));
-                    }
+                if let Ok(oid) = repo.refs().resolve("HEAD")
+                    && !refs.iter().any(|(n, _)| n == "HEAD")
+                {
+                    refs.insert(0, ("HEAD".into(), oid));
                 }
                 Some(t)
             }
@@ -427,10 +430,10 @@ fn parse_upload_request(body: &[u8]) -> Result<UploadRequest, ServerError> {
                     }
                 } else if let Some(rest) = text.strip_prefix("have ") {
                     let hex = rest.split_whitespace().next().unwrap_or("");
-                    if let Ok(oid) = Oid::from_hex(hex) {
-                        if !haves.contains(&oid) {
-                            haves.push(oid);
-                        }
+                    if let Ok(oid) = Oid::from_hex(hex)
+                        && !haves.contains(&oid)
+                    {
+                        haves.push(oid);
                     }
                 } else if let Some(spec) = text.strip_prefix("filter ") {
                     if filter_spec.is_some() {

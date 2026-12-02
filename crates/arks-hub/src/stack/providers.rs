@@ -576,12 +576,12 @@ pub fn sync_stack_with_forge(
                         || b.branch == spec.branch
                 })
             });
-        if let Some(b) = badge {
-            if b.pr_state.eq_ignore_ascii_case("merged") {
-                merged_change_uids.push(spec.change_uid.clone());
-                merged_branches.push(spec.branch.clone());
-                continue;
-            }
+        if let Some(b) = badge
+            && b.pr_state.eq_ignore_ascii_case("merged")
+        {
+            merged_change_uids.push(spec.change_uid.clone());
+            merged_branches.push(spec.branch.clone());
+            continue;
         }
         open_specs.push((spec.clone(), badge.cloned()));
     }

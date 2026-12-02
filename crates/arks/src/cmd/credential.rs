@@ -36,15 +36,14 @@ pub fn cmd_credential(args: &[String]) -> CliResult<()> {
         "fill" => {
             let mut filled =
                 credential_fill(desc, &source).map_err(|e| CliError::Msg(e.to_string()))?;
-            if filled.password.is_none() && filled.protocol.as_deref() == Some("https") {
-                if let Some(host) = filled.host.as_deref() {
-                    if let Some(tok) = arks_hub::github_app::resolve_app_credential_token(host)
-                        .map_err(CliError::Msg)?
-                    {
-                        filled.username = Some("x-access-token".into());
-                        filled.password = Some(tok);
-                    }
-                }
+            if filled.password.is_none()
+                && filled.protocol.as_deref() == Some("https")
+                && let Some(host) = filled.host.as_deref()
+                && let Some(tok) = arks_hub::github_app::resolve_app_credential_token(host)
+                    .map_err(CliError::Msg)?
+            {
+                filled.username = Some("x-access-token".into());
+                filled.password = Some(tok);
             }
             io::stdout().write_all(filled.format_attributes().as_bytes())?;
             Ok(())

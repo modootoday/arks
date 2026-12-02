@@ -287,16 +287,16 @@ fn dispatch_authenticated_request(
     git_dir: &Path,
     opts: &ServeHttpOptions,
 ) -> HttpResponse {
-    if let Some(cfg) = &opts.basic_auth {
-        if !cfg.check_authorization(req.authorization.as_deref()) {
-            return HttpResponse {
-                status: 401,
-                content_type: "text/plain; charset=utf-8".into(),
-                body: b"unauthorized\n".to_vec(),
-                www_authenticate: Some(cfg.challenge_header()),
-                extra_headers: Vec::new(),
-            };
-        }
+    if let Some(cfg) = &opts.basic_auth
+        && !cfg.check_authorization(req.authorization.as_deref())
+    {
+        return HttpResponse {
+            status: 401,
+            content_type: "text/plain; charset=utf-8".into(),
+            body: b"unauthorized\n".to_vec(),
+            www_authenticate: Some(cfg.challenge_header()),
+            extra_headers: Vec::new(),
+        };
     }
     if let Some(forbidden) = check_cross_origin_write(opts, req) {
         return forbidden;
@@ -540,25 +540,24 @@ pub(super) fn maybe_gzip_response(resp: &mut HttpResponse, req: &HttpRequest) {
         return;
     }
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    if enc.write_all(&resp.body).is_ok() {
-        if let Ok(compressed) = enc.finish() {
-            if compressed.len() < resp.body.len() {
-                resp.body = compressed;
-                resp.extra_headers
-                    .push(("Content-Encoding".into(), "gzip".into()));
-                if let Some((_, v)) = resp
-                    .extra_headers
-                    .iter_mut()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("vary"))
-                {
-                    if !v.to_ascii_lowercase().contains("accept-encoding") {
-                        v.push_str(", Accept-Encoding");
-                    }
-                } else {
-                    resp.extra_headers
-                        .push(("Vary".into(), "Accept-Encoding".into()));
-                }
+    if enc.write_all(&resp.body).is_ok()
+        && let Ok(compressed) = enc.finish()
+        && compressed.len() < resp.body.len()
+    {
+        resp.body = compressed;
+        resp.extra_headers
+            .push(("Content-Encoding".into(), "gzip".into()));
+        if let Some((_, v)) = resp
+            .extra_headers
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case("vary"))
+        {
+            if !v.to_ascii_lowercase().contains("accept-encoding") {
+                v.push_str(", Accept-Encoding");
             }
+        } else {
+            resp.extra_headers
+                .push(("Vary".into(), "Accept-Encoding".into()));
         }
     }
 }

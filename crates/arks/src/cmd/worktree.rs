@@ -171,13 +171,14 @@ fn wt_add(args: &[String]) -> CliResult<()> {
                 format!("fatal: a branch named '{name}' already exists"),
             ));
         }
-        if reset_b.is_some() && !force {
-            if let Some(at) = checked_out_elsewhere(&repo, &branch_ref(&name))? {
-                return Err(CliError::fatal(format!(
-                    "'{name}' is already used by worktree at '{}'",
-                    at.display()
-                )));
-            }
+        if reset_b.is_some()
+            && !force
+            && let Some(at) = checked_out_elsewhere(&repo, &branch_ref(&name))?
+        {
+            return Err(CliError::fatal(format!(
+                "'{name}' is already used by worktree at '{}'",
+                at.display()
+            )));
         }
         branch = Some((name, true));
     } else if detach {
@@ -205,15 +206,15 @@ fn wt_add(args: &[String]) -> CliResult<()> {
             }
         }
     }
-    if let Some((name, false)) = &branch {
-        if !orphan && !force {
-            if let Some(at) = checked_out_elsewhere(&repo, &branch_ref(name))? {
-                return Err(CliError::fatal(format!(
-                    "'{name}' is already used by worktree at '{}'",
-                    at.display()
-                )));
-            }
-        }
+    if let Some((name, false)) = &branch
+        && !orphan
+        && !force
+        && let Some(at) = checked_out_elsewhere(&repo, &branch_ref(name))?
+    {
+        return Err(CliError::fatal(format!(
+            "'{name}' is already used by worktree at '{}'",
+            at.display()
+        )));
     }
     if !quiet {
         match (&branch, orphan, oid) {
@@ -255,17 +256,16 @@ fn wt_add(args: &[String]) -> CliResult<()> {
         let auto = commit_ish
             .as_deref()
             .is_some_and(|c| repo.refs().resolve(&format!("refs/remotes/{c}")).is_ok());
-        if track == Some(true) || (track.is_none() && auto) {
-            if let Some(line) = crate::cmd::branch::set_upstream(
+        if (track == Some(true) || (track.is_none() && auto))
+            && let Some(line) = crate::cmd::branch::set_upstream(
                 &repo,
                 &full,
                 commit_ish.as_deref().unwrap_or("HEAD"),
                 None,
-            )? {
-                if !quiet {
-                    println!("{line}");
-                }
-            }
+            )?
+            && !quiet
+        {
+            println!("{line}");
         }
     }
     let head_payload = match &branch {
@@ -763,10 +763,10 @@ fn find_worktree(repo: &Repository, arg: &str) -> CliResult<WorktreeInfo> {
         if path_canon == want_canon || wt.path == want {
             return Ok(wt);
         }
-        if let (Some(n), Some(admin)) = (&name, &wt.admin) {
-            if admin.file_name().is_some_and(|f| f == n.as_str()) {
-                return Ok(wt);
-            }
+        if let (Some(n), Some(admin)) = (&name, &wt.admin)
+            && admin.file_name().is_some_and(|f| f == n.as_str())
+        {
+            return Ok(wt);
         }
     }
     Err(CliError::fatal(format!("'{arg}' is not a working tree")))

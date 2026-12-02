@@ -788,10 +788,11 @@ impl<'a> Rewrite<'a> {
                 continue;
             }
             let mut target = sha;
-            if !self.was_rewritten(&sha) && remap {
-                if let Some(a) = self.remap_ancestor(&sha)? {
-                    target = a;
-                }
+            if !self.was_rewritten(&sha)
+                && remap
+                && let Some(a) = self.remap_ancestor(&sha)?
+            {
+                target = a;
             }
             let new = self.map(&target);
             match new.as_slice() {

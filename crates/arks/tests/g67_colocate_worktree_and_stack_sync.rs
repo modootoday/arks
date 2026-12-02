@@ -105,10 +105,10 @@ fn parse_git_worktree_porcelain(raw: &str) -> Vec<PorcelainWorktree> {
             if let Some(ref mut wt) = current {
                 wt.branch = Some(branch.trim().to_string());
             }
-        } else if line.trim() == "detached" {
-            if let Some(ref mut wt) = current {
-                wt.detached = true;
-            }
+        } else if line.trim() == "detached"
+            && let Some(ref mut wt) = current
+        {
+            wt.detached = true;
         }
     }
     if let Some(wt) = current.take() {

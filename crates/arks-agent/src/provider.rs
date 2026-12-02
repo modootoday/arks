@@ -226,14 +226,12 @@ pub(crate) fn effective_base_url(id: &str, override_url: Option<&str>) -> String
     if let Some(u) = non_empty_env("ARKS_AGENT_BASE_URL") {
         return u;
     }
-    if let Ok(map) = load_config_map() {
-        if config_matches_provider(&map, id) {
-            if let Some(u) = map.get("base_url") {
-                if !u.is_empty() {
-                    return u.clone();
-                }
-            }
-        }
+    if let Ok(map) = load_config_map()
+        && config_matches_provider(&map, id)
+        && let Some(u) = map.get("base_url")
+        && !u.is_empty()
+    {
+        return u.clone();
     }
     resolve_provider(id)
         .map(|p| p.base_url.to_string())
@@ -251,19 +249,17 @@ pub(crate) fn resolve_api_key_for(id: &str) -> Option<String> {
     if let Some(k) = non_empty_env("ARKS_AGENT_API_KEY") {
         return Some(k);
     }
-    if let Some(var) = non_empty_env("ARKS_AGENT_API_KEY_ENV") {
-        if let Some(k) = non_empty_env(&var) {
-            return Some(k);
-        }
+    if let Some(var) = non_empty_env("ARKS_AGENT_API_KEY_ENV")
+        && let Some(k) = non_empty_env(&var)
+    {
+        return Some(k);
     }
-    if let Ok(map) = load_config_map() {
-        if config_matches_provider(&map, id) {
-            if let Some(var) = map.get("api_key_env") {
-                if let Some(k) = non_empty_env(var) {
-                    return Some(k);
-                }
-            }
-        }
+    if let Ok(map) = load_config_map()
+        && config_matches_provider(&map, id)
+        && let Some(var) = map.get("api_key_env")
+        && let Some(k) = non_empty_env(var)
+    {
+        return Some(k);
     }
     if let Some(preset) = resolve_provider(id) {
         for var in preset.api_key_envs {

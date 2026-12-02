@@ -323,13 +323,14 @@ fn materialize_tree_only(files: &HashMap<String, Oid>) -> CliResult<()> {
         let oid = files[path];
         kept.insert(path.clone());
         let abs = work.join(path);
-        if let Some(prev) = prior_map.get(path) {
-            if prev.oid == oid && abs.is_file() {
-                let mut e = prev.clone();
-                e.path = path.clone();
-                entries.push(e);
-                continue;
-            }
+        if let Some(prev) = prior_map.get(path)
+            && prev.oid == oid
+            && abs.is_file()
+        {
+            let mut e = prev.clone();
+            e.path = path.clone();
+            entries.push(e);
+            continue;
         }
         let blob = repo.get_object(&oid)?;
         if blob.kind != ObjectKind::Blob {
@@ -643,14 +644,12 @@ pub(crate) fn ensure_clean(repo: &Repository) -> CliResult<HashMap<String, Oid>>
             .collect();
         for (path, oid) in &head_map {
             let abs = work.join(path);
-            if let Some(entry) = by_path.get(path.as_str()) {
-                if entry.oid == *oid {
-                    if let Ok(meta) = fs::metadata(&abs) {
-                        if index_stat_matches(entry, &meta) {
-                            continue;
-                        }
-                    }
-                }
+            if let Some(entry) = by_path.get(path.as_str())
+                && entry.oid == *oid
+                && let Ok(meta) = fs::metadata(&abs)
+                && index_stat_matches(entry, &meta)
+            {
+                continue;
             }
             let blob = repo.get_object(oid)?;
             let bytes = fs::read(&abs)

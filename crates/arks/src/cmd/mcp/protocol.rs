@@ -487,25 +487,25 @@ pub(crate) fn query_conflict_list(ctx: &McpContext) -> Result<Value, ToolError> 
     let classic = colocated::list_classic_unmerged_paths(&repo);
     let kinetic_enabled = is_kinetic_enabled(repo.common_dir());
     let mut kinetic_items = Vec::new();
-    if kinetic_enabled {
-        if let Some(kstore) = KineticStore::open_readonly(repo.common_dir()).map_err(exec_err)? {
-            let (_, view, dag) = load_view_and_dag_readonly(&repo, &kstore).map_err(exec_err)?;
-            let rctx = build_revset_ctx(&repo, &kstore, &dag, &view);
-            for oid in evaluate("conflicts()", &rctx).map_err(exec_err)? {
-                if let Some(env) = kstore.get_envelope(&oid).map_err(exec_err)? {
-                    if let Some(cid) = env.conflict_ref {
-                        let m = kstore.get_conflict_manifest(&cid).map_err(exec_err)?;
-                        let paths: Vec<Value> = m
+    if kinetic_enabled
+        && let Some(kstore) = KineticStore::open_readonly(repo.common_dir()).map_err(exec_err)?
+    {
+        let (_, view, dag) = load_view_and_dag_readonly(&repo, &kstore).map_err(exec_err)?;
+        let rctx = build_revset_ctx(&repo, &kstore, &dag, &view);
+        for oid in evaluate("conflicts()", &rctx).map_err(exec_err)? {
+            if let Some(env) = kstore.get_envelope(&oid).map_err(exec_err)?
+                && let Some(cid) = env.conflict_ref
+            {
+                let m = kstore.get_conflict_manifest(&cid).map_err(exec_err)?;
+                let paths: Vec<Value> = m
                             .paths
                             .into_iter()
                             .map(|p| json!({"path": p.path, "kind": p.kind, "adds": p.expr.adds.len(), "removes": p.expr.removes.len()}))
                             .collect();
-                        kinetic_items.push(json!({
-                            "commit_oid": oid.to_hex(), "change_uid": env.change_uid.to_base32(),
-                            "conflict_id": cid, "paths": paths
-                        }));
-                    }
-                }
+                kinetic_items.push(json!({
+                    "commit_oid": oid.to_hex(), "change_uid": env.change_uid.to_base32(),
+                    "conflict_id": cid, "paths": paths
+                }));
             }
         }
     }
@@ -592,15 +592,16 @@ pub(crate) fn query_diff(
     }
     let (mut files_out, mut patch_buf, mut truncated) = (Vec::new(), Vec::new(), false);
     for p in paths {
-        if let Some(f) = path_filter.as_deref() {
-            if p != f && !p.starts_with(&format!("{f}/")) {
-                continue;
-            }
+        if let Some(f) = path_filter.as_deref()
+            && p != f
+            && !p.starts_with(&format!("{f}/"))
+        {
+            continue;
         }
-        if let Some(ref tt) = target_tree {
-            if base_blobs.get(&p) == tt.get(&p) {
-                continue;
-            }
+        if let Some(ref tt) = target_tree
+            && base_blobs.get(&p) == tt.get(&p)
+        {
+            continue;
         }
         let old_b = base_blobs
             .get(&p)

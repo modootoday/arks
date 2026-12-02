@@ -146,15 +146,14 @@ pub fn record_audit(common_dir: &Path, actor: &str, action: &str, target: &str) 
         "prev_hash": prev_hash,
         "entry_hash": entry_hash,
     });
-    if let Ok(line) = serde_json::to_string(&chained) {
-        if let Ok(mut f) = fs::OpenOptions::new()
+    if let Ok(line) = serde_json::to_string(&chained)
+        && let Ok(mut f) = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&jsonl_path)
-        {
-            let _ = writeln!(f, "{line}");
-            let _ = f.sync_all();
-        }
+    {
+        let _ = writeln!(f, "{line}");
+        let _ = f.sync_all();
     }
     store.audit_log.push(entry);
     let max_entries = std::env::var("ARKS_AUDIT_MAX_ENTRIES")
@@ -681,9 +680,9 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (i, b) in chunk.chunks_exact(4).enumerate() {
+        for (i, b) in chunk.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
         }
         for i in 16..80 {

@@ -300,10 +300,10 @@ pub fn cmd_symbolic_ref(args: &[String]) -> CliResult<()> {
                     CliError::Msg(s)
                 }
             })?;
-            if name == "HEAD" {
-                if let (Some(msg), Ok(new)) = (reason, repo.refs().resolve(name)) {
-                    crate::reflog::append_reflog(&repo, "HEAD", old.as_ref(), &new, &msg)?;
-                }
+            if name == "HEAD"
+                && let (Some(msg), Ok(new)) = (reason, repo.refs().resolve(name))
+            {
+                crate::reflog::append_reflog(&repo, "HEAD", old.as_ref(), &new, &msg)?;
             }
             Ok(())
         }
@@ -545,20 +545,18 @@ pub fn cmd_index_pack(args: &[String]) -> CliResult<()> {
     }
     let format = if let Ok(repo) = open_repo() {
         let pack_dir = repo.common_dir().join("objects/pack");
-        if pack_dir.is_dir() {
-            if let Ok(rd) = fs::read_dir(&pack_dir) {
-                let colliding = rd.flatten().any(|e| {
-                    let n = e.file_name().to_string_lossy().to_string();
-                    n.ends_with(".lock")
-                        && (n.contains("tmp_pack")
-                            || n.ends_with(".pack.lock")
-                            || n.contains(".tmp"))
-                });
-                if colliding {
-                    return Err(CliError::Msg(
+        if pack_dir.is_dir()
+            && let Ok(rd) = fs::read_dir(&pack_dir)
+        {
+            let colliding = rd.flatten().any(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.ends_with(".lock")
+                    && (n.contains("tmp_pack") || n.ends_with(".pack.lock") || n.contains(".tmp"))
+            });
+            if colliding {
+                return Err(CliError::Msg(
                         "PACK-008 — colliding objects/pack/*.tmp / index-pack lock present; refuse concurrent index-pack".into(),
                     ));
-                }
             }
         }
         repo.object_format()
@@ -922,10 +920,10 @@ pub(crate) fn name_rev_names_ex(
         // (commit, tip name, generation, distance)
         let mut stack = vec![(commit, base, 0u64, 0u64)];
         while let Some((oid, tip_name, generation, distance)) = stack.pop() {
-            if let Some(old) = names.get(&oid) {
-                if !better(old, date, generation, distance, from_tag) {
-                    continue;
-                }
+            if let Some(old) = names.get(&oid)
+                && !better(old, date, generation, distance, from_tag)
+            {
+                continue;
             }
             let display = if generation > 0 {
                 format!("{}~{generation}", tip_name.trim_end_matches("^0"))

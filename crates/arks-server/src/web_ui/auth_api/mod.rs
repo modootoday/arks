@@ -57,7 +57,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -180,10 +180,9 @@ pub(crate) fn extract_session_cookie_value(cookie_hdr: &str) -> Option<&str> {
         if let Some(val) = trimmed
             .strip_prefix("__Host-arks_session=")
             .or_else(|| trimmed.strip_prefix("arks_session="))
+            && !val.is_empty()
         {
-            if !val.is_empty() {
-                return Some(val);
-            }
+            return Some(val);
         }
     }
     None
@@ -261,7 +260,7 @@ pub fn json_serialize_response<T: serde::Serialize + ?Sized>(
 /// Decode standard Base64 (RFC 4648) for `Authorization: Basic ...` parsing.
 fn decode_base64_basic(input: &str) -> Option<String> {
     let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
     let val = |b: u8| -> Option<u8> {
@@ -275,7 +274,7 @@ fn decode_base64_basic(input: &str) -> Option<String> {
         }
     };
     let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         out.push((a << 2) | (b >> 4));
@@ -338,17 +337,16 @@ pub(crate) fn find_matching_pat<'a>(
             .iter()
             .find(|p| ct_str_eq(&p.token_hash, &h) && !p.is_expired(now));
     }
-    if let Some(b64) = auth.strip_prefix("Basic ") {
-        if let Some(decoded) = decode_base64_basic(b64.trim()) {
-            if let Some((user, secret)) = decoded.split_once(':') {
-                let secret_hash = sha256_hex(secret.as_bytes());
-                return store.pats.iter().find(|p| {
-                    ct_str_eq(&p.token_hash, &secret_hash)
-                        && !p.is_expired(now)
-                        && (user.is_empty() || p.username == user)
-                });
-            }
-        }
+    if let Some(b64) = auth.strip_prefix("Basic ")
+        && let Some(decoded) = decode_base64_basic(b64.trim())
+        && let Some((user, secret)) = decoded.split_once(':')
+    {
+        let secret_hash = sha256_hex(secret.as_bytes());
+        return store.pats.iter().find(|p| {
+            ct_str_eq(&p.token_hash, &secret_hash)
+                && !p.is_expired(now)
+                && (user.is_empty() || p.username == user)
+        });
     }
     None
 }
@@ -360,15 +358,15 @@ pub fn enforce_pat_scope(
     required_scope: &str,
 ) -> Result<(), HttpResponse> {
     let now = now_unix();
-    if let Some(pat) = find_matching_pat(store, req, now) {
-        if !pat.has_scope(required_scope) {
-            return Err(bearer_error_response(
-                403,
-                "insufficient_scope",
-                Some(required_scope),
-                &format!("Token is missing required scope `{required_scope}`."),
-            ));
-        }
+    if let Some(pat) = find_matching_pat(store, req, now)
+        && !pat.has_scope(required_scope)
+    {
+        return Err(bearer_error_response(
+            403,
+            "insufficient_scope",
+            Some(required_scope),
+            &format!("Token is missing required scope `{required_scope}`."),
+        ));
     }
     Ok(())
 }
@@ -400,64 +398,60 @@ pub fn resolve_actor(store: &ForgeStore, req: &HttpRequest) -> Option<(String, S
                 return Some((pat.username.clone(), role));
             }
         }
-        if let Some(b64) = auth.strip_prefix("Basic ") {
-            if let Some(decoded) = decode_base64_basic(b64.trim()) {
-                if let Some((user, secret)) = decoded.split_once(':') {
-                    // 1. Check PAT as Basic password (`git clone http://user:arks_pat_...@host/...`).
-                    let secret_hash = sha256_hex(secret.as_bytes());
-                    if let Some(pat) = store.pats.iter().find(|p| {
-                        ct_str_eq(&p.token_hash, &secret_hash)
-                            && !p.is_expired(now)
-                            && (user.is_empty() || p.username == user)
-                    }) {
-                        let role = store
-                            .users
-                            .iter()
-                            .find(|u| u.username == pat.username)
-                            .map(|u| u.role.clone())
-                            .unwrap_or_else(|| "maintainer".into());
-                        return Some((pat.username.clone(), role));
-                    }
-                    // 2. Check salted user password (PBKDF2-HMAC-SHA256 or legacy),
-                    //    enforcing per-(client IP, username) failed-auth rate limiting.
-                    //    Accounts with two-factor authentication enabled must use a PAT.
-                    let client_ip = req.client_ip().unwrap_or("");
-                    if !is_login_rate_limited_for(client_ip, user) {
-                        if let Some(acct) = store
-                            .users
-                            .iter()
-                            .find(|u| u.username == user && u.totp_secret_b32.is_none())
-                        {
-                            if verify_user_password(&acct.username, secret, &acct.password_hash) {
-                                return Some((acct.username.clone(), acct.role.clone()));
-                            }
-                        }
-                        if !user.is_empty() {
-                            record_login_failure_for(client_ip, user);
-                        }
-                    }
+        if let Some(b64) = auth.strip_prefix("Basic ")
+            && let Some(decoded) = decode_base64_basic(b64.trim())
+            && let Some((user, secret)) = decoded.split_once(':')
+        {
+            // 1. Check PAT as Basic password (`git clone http://user:arks_pat_...@host/...`).
+            let secret_hash = sha256_hex(secret.as_bytes());
+            if let Some(pat) = store.pats.iter().find(|p| {
+                ct_str_eq(&p.token_hash, &secret_hash)
+                    && !p.is_expired(now)
+                    && (user.is_empty() || p.username == user)
+            }) {
+                let role = store
+                    .users
+                    .iter()
+                    .find(|u| u.username == pat.username)
+                    .map(|u| u.role.clone())
+                    .unwrap_or_else(|| "maintainer".into());
+                return Some((pat.username.clone(), role));
+            }
+            // 2. Check salted user password (PBKDF2-HMAC-SHA256 or legacy),
+            //    enforcing per-(client IP, username) failed-auth rate limiting.
+            //    Accounts with two-factor authentication enabled must use a PAT.
+            let client_ip = req.client_ip().unwrap_or("");
+            if !is_login_rate_limited_for(client_ip, user) {
+                if let Some(acct) = store
+                    .users
+                    .iter()
+                    .find(|u| u.username == user && u.totp_secret_b32.is_none())
+                    && verify_user_password(&acct.username, secret, &acct.password_hash)
+                {
+                    return Some((acct.username.clone(), acct.role.clone()));
+                }
+                if !user.is_empty() {
+                    record_login_failure_for(client_ip, user);
                 }
             }
         }
         // Never fall back to cookie sessions when an explicit Authorization header failed.
         return None;
     }
-    if let Some(ref cookie_hdr) = req.cookie {
-        if let Some(val) = extract_session_cookie_value(cookie_hdr) {
-            if let Some(sess) = store
-                .sessions
-                .iter()
-                .find(|s| session_token_matches(&s.token, val) && session_is_active(s, now))
-            {
-                let role = store
-                    .users
-                    .iter()
-                    .find(|u| u.username == sess.username)
-                    .map(|u| u.role.clone())
-                    .unwrap_or_else(|| "maintainer".into());
-                return Some((sess.username.clone(), role));
-            }
-        }
+    if let Some(ref cookie_hdr) = req.cookie
+        && let Some(val) = extract_session_cookie_value(cookie_hdr)
+        && let Some(sess) = store
+            .sessions
+            .iter()
+            .find(|s| session_token_matches(&s.token, val) && session_is_active(s, now))
+    {
+        let role = store
+            .users
+            .iter()
+            .find(|u| u.username == sess.username)
+            .map(|u| u.role.clone())
+            .unwrap_or_else(|| "maintainer".into());
+        return Some((sess.username.clone(), role));
     }
     None
 }
@@ -650,22 +644,21 @@ pub fn verify_csrf_with_fetch_site(
         return Ok(());
     }
     let sid = req.cookie.as_deref().and_then(extract_session_cookie_value);
-    if let Some(sid) = sid {
-        if let Some(sess) = store
+    if let Some(sid) = sid
+        && let Some(sess) = store
             .sessions
             .iter()
             .find(|s| session_token_matches(&s.token, sid))
-        {
-            let provided_owned = extract_csrf_from_body(&req.body);
-            if !ct_str_eq(&provided_owned, &sess.csrf_token) {
-                return Err(HttpResponse {
-                    status: 403,
-                    content_type: "text/plain; charset=utf-8".into(),
-                    body: b"Forbidden: missing or invalid CSRF token.\n".to_vec(),
-                    www_authenticate: None,
-                    extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
-                });
-            }
+    {
+        let provided_owned = extract_csrf_from_body(&req.body);
+        if !ct_str_eq(&provided_owned, &sess.csrf_token) {
+            return Err(HttpResponse {
+                status: 403,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: b"Forbidden: missing or invalid CSRF token.\n".to_vec(),
+                www_authenticate: None,
+                extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
+            });
         }
     }
     Ok(())
@@ -709,24 +702,23 @@ pub fn verify_logout_csrf(
         });
     }
     let sid = req.cookie.as_deref().and_then(extract_session_cookie_value);
-    if let Some(sid) = sid {
-        if let Some(sess) = store
+    if let Some(sid) = sid
+        && let Some(sess) = store
             .sessions
             .iter()
             .find(|s| session_token_matches(&s.token, sid))
-        {
-            let provided = extract_csrf_from_body(&req.body);
-            if ct_str_eq(&provided, &sess.csrf_token) || has_matching_same_origin(req) {
-                return Ok(());
-            }
-            return Err(HttpResponse {
+    {
+        let provided = extract_csrf_from_body(&req.body);
+        if ct_str_eq(&provided, &sess.csrf_token) || has_matching_same_origin(req) {
+            return Ok(());
+        }
+        return Err(HttpResponse {
                 status: 403,
                 content_type: "text/plain; charset=utf-8".into(),
                 body: b"Forbidden: logout requires a valid CSRF token or matching same-origin Origin header.\n".to_vec(),
                 www_authenticate: None,
                 extra_headers: vec![("Content-Security-Policy".into(), WEB_UI_CSP.into())],
             });
-        }
     }
     Ok(())
 }

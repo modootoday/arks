@@ -36,15 +36,15 @@ pub fn render_issues(repo: &Repository, ctx: &RepoContext, query: &str) -> HttpR
 
     let mut rows = String::new();
     for issue in store.issues.iter().rev() {
-        if let Some(ref st) = state_filter {
-            if &issue.state != st {
-                continue;
-            }
+        if let Some(ref st) = state_filter
+            && &issue.state != st
+        {
+            continue;
         }
-        if let Some(ref lbl) = label_filter {
-            if !issue.labels.iter().any(|l| l.eq_ignore_ascii_case(lbl)) {
-                continue;
-            }
+        if let Some(ref lbl) = label_filter
+            && !issue.labels.iter().any(|l| l.eq_ignore_ascii_case(lbl))
+        {
+            continue;
         }
         if let Some(ref q) = text_filter {
             let hay =
@@ -1203,11 +1203,11 @@ pub fn handle_edit_issue_comment(
     let body = form.get("body").map(|s| s.trim()).unwrap_or("");
     if !body.is_empty() {
         let mut store = ForgeStore::lock_mut(repo.common_dir());
-        if let Some(issue) = store.issues.iter_mut().find(|i| i.id == id) {
-            if let Some(c) = issue.comments.get_mut(idx) {
-                c.body = body.to_string();
-                let _ = store.commit();
-            }
+        if let Some(issue) = store.issues.iter_mut().find(|i| i.id == id)
+            && let Some(c) = issue.comments.get_mut(idx)
+        {
+            c.body = body.to_string();
+            let _ = store.commit();
         }
     }
     ctx.redirect(&format!("/issues/{id}"))
@@ -1224,11 +1224,11 @@ pub fn handle_delete_issue_comment(
         return ctx.redirect("/issues");
     };
     let mut store = ForgeStore::lock_mut(repo.common_dir());
-    if let Some(issue) = store.issues.iter_mut().find(|i| i.id == id) {
-        if idx < issue.comments.len() {
-            issue.comments.remove(idx);
-            let _ = store.commit();
-        }
+    if let Some(issue) = store.issues.iter_mut().find(|i| i.id == id)
+        && idx < issue.comments.len()
+    {
+        issue.comments.remove(idx);
+        let _ = store.commit();
     }
     ctx.redirect(&format!("/issues/{id}"))
 }

@@ -272,23 +272,23 @@ fn webhook_ssrf_default_blocks_loopback_and_does_not_follow_redirects() {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     req.extend_from_slice(&buf[..n]);
-                    if header_end.is_none() {
-                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = Some(pos + 4);
-                            let hdrs = String::from_utf8_lossy(&req[..pos]);
-                            for line in hdrs.lines() {
-                                if let Some((k, v)) = line.split_once(':') {
-                                    if k.trim().eq_ignore_ascii_case("content-length") {
-                                        content_len = v.trim().parse().unwrap_or(0);
-                                    }
-                                }
+                    if header_end.is_none()
+                        && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdrs = String::from_utf8_lossy(&req[..pos]);
+                        for line in hdrs.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
                             }
                         }
                     }
-                    if let Some(end) = header_end {
-                        if req.len() >= end + content_len {
-                            break;
-                        }
+                    if let Some(end) = header_end
+                        && req.len() >= end + content_len
+                    {
+                        break;
                     }
                 }
             }

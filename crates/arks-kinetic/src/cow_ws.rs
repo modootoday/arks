@@ -434,16 +434,14 @@ pub fn remove_workspace_record(
     validate_workspace_id(workspace_id)?;
     let rec_path = workspaces_dir(common_dir).join(format!("{workspace_id}.json"));
     if rec_path.is_file() {
-        if delete_files {
-            if let Ok(bytes) = fs::read(&rec_path) {
-                if let Ok(rec) = serde_json::from_slice::<WorkspaceRecord>(&bytes) {
-                    if let Some(root) = rec.root_path {
-                        let p = PathBuf::from(root);
-                        if p.is_dir() {
-                            let _ = fs::remove_dir_all(&p);
-                        }
-                    }
-                }
+        if delete_files
+            && let Ok(bytes) = fs::read(&rec_path)
+            && let Ok(rec) = serde_json::from_slice::<WorkspaceRecord>(&bytes)
+            && let Some(root) = rec.root_path
+        {
+            let p = PathBuf::from(root);
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(&p);
             }
         }
         let _ = fs::remove_file(&rec_path);
@@ -512,10 +510,11 @@ fn materialize_tree_rec<F>(
 where
     F: FnMut(&Path, &Path) -> std::io::Result<()>,
 {
-    if let Some(prof) = profile {
-        if !prefix.is_empty() && !prof.may_contain_dir(prefix) {
-            return Ok(());
-        }
+    if let Some(prof) = profile
+        && !prefix.is_empty()
+        && !prof.may_contain_dir(prefix)
+    {
+        return Ok(());
     }
     let raw = repo.get_object(&tree_oid)?;
     if raw.kind != ObjectKind::Tree {
@@ -543,10 +542,10 @@ where
             )?;
             continue;
         }
-        if let Some(prof) = profile {
-            if !prof.matches_path(&rel) {
-                continue;
-            }
+        if let Some(prof) = profile
+            && !prof.matches_path(&rel)
+        {
+            continue;
         }
         let dst = target_dir.join(&rel);
         if entry.mode == TreeMode::Gitlink {

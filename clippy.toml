@@ -1,5 +1,2 @@
-# Keep MSRV-gated Clippy style suggestions (Rust 1.87+ is_multiple_of, Rust 1.88+
-# let_chains / slice::as_chunks) at 1.85 so arks' own source stays portable back
-# to Rust 1.85 while Cargo.toml declares rust-version = "1.88" for Cargo.lock's
-# transitive dependencies (icu_*@2.4.0, time@0.3.55).
-msrv = "1.85"
+# Align Clippy MSRV with root Cargo.toml rust-version = "1.88" (G67 Wave 6).
+msrv = "1.88"

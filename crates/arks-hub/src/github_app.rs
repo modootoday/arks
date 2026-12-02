@@ -58,10 +58,10 @@ pub struct AppConfigStore {
 
 /// Path to the persisted GitHub App profile store.
 pub fn app_store_path() -> PathBuf {
-    if let Ok(p) = std::env::var("ARKS_HUB_APP_FILE") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
-        }
+    if let Ok(p) = std::env::var("ARKS_HUB_APP_FILE")
+        && !p.trim().is_empty()
+    {
+        return PathBuf::from(p);
     }
     crate::token_path()
         .parent()
@@ -260,13 +260,13 @@ pub fn resolve_installation_token(
     if let (Ok(app_id), Ok(env_inst)) = (
         std::env::var("ARKS_APP_ID"),
         std::env::var("ARKS_APP_INSTALLATION_ID"),
-    ) {
-        if !app_id.trim().is_empty() && !env_inst.trim().is_empty() {
-            let pem = read_env_private_key()?;
-            let inst = installation_override.unwrap_or(env_inst.trim());
-            let jwt = sign_app_jwt(&app_id, &pem)?;
-            return exchange_installation_token(api_base, &jwt, inst);
-        }
+    ) && !app_id.trim().is_empty()
+        && !env_inst.trim().is_empty()
+    {
+        let pem = read_env_private_key()?;
+        let inst = installation_override.unwrap_or(env_inst.trim());
+        let jwt = sign_app_jwt(&app_id, &pem)?;
+        return exchange_installation_token(api_base, &jwt, inst);
     }
 
     // 2. Persisted profile store (`~/.config/arks/hub-app.json`).
@@ -281,12 +281,11 @@ pub fn resolve_installation_token(
         .unwrap_or_else(|| profile.installation_id.clone());
 
     let now = unix_now();
-    if installation_override.is_none() {
-        if let Some(cached) = &profile.cached_token {
-            if cached.is_fresh_at(now) {
-                return Ok(cached.clone());
-            }
-        }
+    if installation_override.is_none()
+        && let Some(cached) = &profile.cached_token
+        && cached.is_fresh_at(now)
+    {
+        return Ok(cached.clone());
     }
 
     let pem = std::fs::read_to_string(&profile.key_file)
@@ -323,16 +322,16 @@ pub fn resolve_app_credential_token(host: &str) -> Result<Option<String>, String
 }
 
 fn read_env_private_key() -> Result<String, String> {
-    if let Ok(raw) = std::env::var("ARKS_APP_PRIVATE_KEY") {
-        if !raw.trim().is_empty() {
-            return Ok(raw.replace("\\n", "\n"));
-        }
+    if let Ok(raw) = std::env::var("ARKS_APP_PRIVATE_KEY")
+        && !raw.trim().is_empty()
+    {
+        return Ok(raw.replace("\\n", "\n"));
     }
-    if let Ok(path) = std::env::var("ARKS_APP_PRIVATE_KEY_FILE") {
-        if !path.trim().is_empty() {
-            return std::fs::read_to_string(&path)
-                .map_err(|e| format!("read ARKS_APP_PRIVATE_KEY_FILE '{path}': {e}"));
-        }
+    if let Ok(path) = std::env::var("ARKS_APP_PRIVATE_KEY_FILE")
+        && !path.trim().is_empty()
+    {
+        return std::fs::read_to_string(&path)
+            .map_err(|e| format!("read ARKS_APP_PRIVATE_KEY_FILE '{path}': {e}"));
     }
     Err("set ARKS_APP_PRIVATE_KEY or ARKS_APP_PRIVATE_KEY_FILE".into())
 }
@@ -349,10 +348,10 @@ pub fn normalize_host(host: &str) -> String {
 }
 
 pub fn api_base_for_host(host: &str) -> String {
-    if let Ok(override_base) = std::env::var("ARKS_APP_API_BASE") {
-        if !override_base.trim().is_empty() {
-            return override_base.trim_end_matches('/').to_string();
-        }
+    if let Ok(override_base) = std::env::var("ARKS_APP_API_BASE")
+        && !override_base.trim().is_empty()
+    {
+        return override_base.trim_end_matches('/').to_string();
     }
     if host.starts_with("http://") || host.starts_with("https://") {
         return host.trim_end_matches('/').to_string();
@@ -486,19 +485,18 @@ pub fn rate_limit_retry_delay(resp: &HttpResponse, now_unix: u64) -> Option<Dura
     if resp.status != 429 && resp.status != 403 {
         return None;
     }
-    if let Some(ra) = resp.header("retry-after") {
-        if let Ok(secs) = ra.trim().parse::<u64>() {
-            return Some(Duration::from_secs(secs.min(60)));
-        }
+    if let Some(ra) = resp.header("retry-after")
+        && let Ok(secs) = ra.trim().parse::<u64>()
+    {
+        return Some(Duration::from_secs(secs.min(60)));
     }
-    if resp.header("x-ratelimit-remaining").map(str::trim) == Some("0") {
-        if let Some(reset) = resp
+    if resp.header("x-ratelimit-remaining").map(str::trim) == Some("0")
+        && let Some(reset) = resp
             .header("x-ratelimit-reset")
             .and_then(|v| v.trim().parse::<u64>().ok())
-        {
-            let wait = reset.saturating_sub(now_unix).clamp(1, 60);
-            return Some(Duration::from_secs(wait));
-        }
+    {
+        let wait = reset.saturating_sub(now_unix).clamp(1, 60);
+        return Some(Duration::from_secs(wait));
     }
     None
 }
@@ -514,19 +512,19 @@ fn github_api_exchange(
     let extra = [("X-GitHub-Api-Version", GITHUB_API_VERSION)];
     for attempt in 1..=MAX_ATTEMPTS {
         let resp = http_exchange_full(api_base, method, path, Some(bearer), body, &extra)?;
-        if attempt < MAX_ATTEMPTS {
-            if let Some(delay) = rate_limit_retry_delay(&resp, unix_now()) {
-                // Cap test/interactive sleep when ARKS_APP_MAX_BACKOFF_MS is set.
-                let cap_ms = std::env::var("ARKS_APP_MAX_BACKOFF_MS")
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok());
-                let sleep_dur = match cap_ms {
-                    Some(ms) => delay.min(Duration::from_millis(ms)),
-                    None => delay,
-                };
-                std::thread::sleep(sleep_dur);
-                continue;
-            }
+        if attempt < MAX_ATTEMPTS
+            && let Some(delay) = rate_limit_retry_delay(&resp, unix_now())
+        {
+            // Cap test/interactive sleep when ARKS_APP_MAX_BACKOFF_MS is set.
+            let cap_ms = std::env::var("ARKS_APP_MAX_BACKOFF_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok());
+            let sleep_dur = match cap_ms {
+                Some(ms) => delay.min(Duration::from_millis(ms)),
+                None => delay,
+            };
+            std::thread::sleep(sleep_dur);
+            continue;
         }
         return Ok(resp);
     }

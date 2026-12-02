@@ -372,16 +372,16 @@ fn print_lock_honesty_notes(repo: &arks_repo::Repository, reports: &[LockReport]
         "note: TOCTOU-004 — credential exists-check then store races; two helpers can store different tokens — serialize approve"
     );
     let pack_dir = repo.common_dir().join("objects/pack");
-    if pack_dir.is_dir() {
-        if let Ok(rd) = fs::read_dir(&pack_dir) {
-            let has_keep = rd
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().ends_with(".keep"));
-            if has_keep {
-                println!(
-                    "note: PACK-009 — detected *.keep under objects/pack (crash leftover class); do not invent unlock-by-delete under live fetch"
-                );
-            }
+    if pack_dir.is_dir()
+        && let Ok(rd) = fs::read_dir(&pack_dir)
+    {
+        let has_keep = rd
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".keep"));
+        if has_keep {
+            println!(
+                "note: PACK-009 — detected *.keep under objects/pack (crash leftover class); do not invent unlock-by-delete under live fetch"
+            );
         }
     }
     if repo.common_dir().join("gc.log").is_file() {
@@ -479,17 +479,17 @@ fn print_lock_honesty_notes(repo: &arks_repo::Repository, reports: &[LockReport]
             "note: CORR-003 — refs/replace concurrent updates / live lock delete anti-pattern; serialize replace-refs writers"
         );
     }
-    if pack_dir.is_dir() {
-        if let Ok(rd) = fs::read_dir(&pack_dir) {
-            let has_cruft = rd.flatten().any(|e| {
-                let n = e.file_name().to_string_lossy().to_string();
-                n.contains("cruft") || n.ends_with(".keep")
-            });
-            if has_cruft {
-                println!(
-                    "note: PACK-005 — cruft/.keep detected under objects/pack; serialize maintenance vs writers"
-                );
-            }
+    if pack_dir.is_dir()
+        && let Ok(rd) = fs::read_dir(&pack_dir)
+    {
+        let has_cruft = rd.flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.contains("cruft") || n.ends_with(".keep")
+        });
+        if has_cruft {
+            println!(
+                "note: PACK-005 — cruft/.keep detected under objects/pack; serialize maintenance vs writers"
+            );
         }
     }
     if common.join("untracked-cache.lock").is_file()

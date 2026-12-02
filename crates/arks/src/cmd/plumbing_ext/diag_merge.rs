@@ -436,12 +436,13 @@ fn diff_hunks(a: &[&[u8]], b: &[&[u8]]) -> Vec<(usize, usize, usize, usize)> {
         }
         out[k] = (a0, a1, b0, b1);
         // Join with the next hunk when they now touch.
-        if let Some(nh) = out.get(k + 1).copied() {
-            if nh.0 == a1 && nh.2 == b1 {
-                out[k] = (a0, nh.1, b0, nh.3);
-                out.remove(k + 1);
-                continue;
-            }
+        if let Some(nh) = out.get(k + 1).copied()
+            && nh.0 == a1
+            && nh.2 == b1
+        {
+            out[k] = (a0, nh.1, b0, nh.3);
+            out.remove(k + 1);
+            continue;
         }
         k += 1;
     }

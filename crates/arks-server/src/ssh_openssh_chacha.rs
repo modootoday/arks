@@ -80,7 +80,7 @@ impl OpenSshChaCha {
         let mut padding_len = 4usize;
         // PROTOCOL.chacha20 encrypts the packet length separately. OpenSSH's
         // encrypted body (padding_length through padding) is block-aligned.
-        while (1 + payload.len() + padding_len) % SSH_BLOCK_SIZE != 0 {
+        while !(1 + payload.len() + padding_len).is_multiple_of(SSH_BLOCK_SIZE) {
             padding_len += 1;
         }
         let packet_length = 1usize

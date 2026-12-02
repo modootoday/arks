@@ -109,21 +109,21 @@ fn cmd_fabric_sync(args: &[String]) -> CliResult<()> {
     let mut oids_by_uid: BTreeMap<String, Oid> = BTreeMap::new();
     let mut all_tips: Vec<Oid> = Vec::new();
     for h_hex in &view.visible_heads {
-        if let Ok(oid) = Oid::from_hex(h_hex) {
-            if repo.get_object(&oid).is_ok() {
-                all_tips.push(oid);
-            }
+        if let Ok(oid) = Oid::from_hex(h_hex)
+            && repo.get_object(&oid).is_ok()
+        {
+            all_tips.push(oid);
         }
     }
-    if let Some(wc) = current_wc_oid(&view) {
-        if !all_tips.contains(&wc) {
-            all_tips.push(wc);
-        }
+    if let Some(wc) = current_wc_oid(&view)
+        && !all_tips.contains(&wc)
+    {
+        all_tips.push(wc);
     }
-    if all_tips.is_empty() {
-        if let Ok(head_oid) = repo.refs().resolve("HEAD") {
-            all_tips.push(head_oid);
-        }
+    if all_tips.is_empty()
+        && let Ok(head_oid) = repo.refs().resolve("HEAD")
+    {
+        all_tips.push(head_oid);
     }
 
     let mut envelopes = Vec::new();

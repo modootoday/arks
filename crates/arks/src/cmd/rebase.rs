@@ -156,23 +156,23 @@ fn options(p: &Parsed) -> CliResult<Opts> {
         }
     }
     let strategy = p.value("strategy");
-    if let Some(s) = &strategy {
-        if !matches!(
+    if let Some(s) = &strategy
+        && !matches!(
             s.as_str(),
             "ort" | "recursive" | "resolve" | "ours" | "subtree" | "octopus"
-        ) {
-            return Err(CliError::fatal(format!(
-                "Could not find merge strategy '{s}'.\nAvailable strategies are: octopus ours recursive resolve subtree."
-            )));
-        }
+        )
+    {
+        return Err(CliError::fatal(format!(
+            "Could not find merge strategy '{s}'.\nAvailable strategies are: octopus ours recursive resolve subtree."
+        )));
     }
     let empty = p.value("empty");
-    if let Some(e) = &empty {
-        if !matches!(e.as_str(), "drop" | "keep" | "ask" | "stop") {
-            return Err(CliError::fatal(format!(
-                "unrecognized empty type '{e}'; valid values are \"drop\", \"keep\", and \"ask\"."
-            )));
-        }
+    if let Some(e) = &empty
+        && !matches!(e.as_str(), "drop" | "keep" | "ask" | "stop")
+    {
+        return Err(CliError::fatal(format!(
+            "unrecognized empty type '{e}'; valid values are \"drop\", \"keep\", and \"ask\"."
+        )));
     }
     let config = arks_config::ConfigSet::load(
         open_repo()
@@ -288,12 +288,11 @@ fn start(p: &Parsed) -> CliResult<()> {
         crate::cmd::shared::peel_to_kind(repo, &oid, crate::cmd::shared::ObjKind::Commit, rev)
     };
     // Switch to <branch> first, as git does.
-    if let Some(b) = &branch_arg {
-        if repo.refs().resolve(&format!("refs/heads/{b}")).is_err()
-            && resolve_rev(&repo, b).is_err()
-        {
-            return Err(CliError::fatal(format!("no such branch/commit '{b}'")));
-        }
+    if let Some(b) = &branch_arg
+        && repo.refs().resolve(&format!("refs/heads/{b}")).is_err()
+        && resolve_rev(&repo, b).is_err()
+    {
+        return Err(CliError::fatal(format!("no such branch/commit '{b}'")));
     }
     // The upstream: argument, else the branch's configured upstream.
     let upstream: Option<Oid> = match &upstream_arg {
@@ -343,10 +342,10 @@ fn start(p: &Parsed) -> CliResult<()> {
     }
     // Local changes block a rebase unless --autostash.
     let dirty = worktree_state(&repo)?;
-    if let Some(msg) = &dirty {
-        if !o.autostash {
-            return Err(CliError::Exit(1, msg.clone()));
-        }
+    if let Some(msg) = &dirty
+        && !o.autostash
+    {
+        return Err(CliError::Exit(1, msg.clone()));
     }
     let mut stashed = false;
     if dirty.is_some() && branch_arg.is_some() {
@@ -501,15 +500,16 @@ fn start(p: &Parsed) -> CliResult<()> {
     if up_to_date && o.force && !o.quiet {
         println!("Current branch {branch_label} is up to date, rebase forced.");
     }
-    if o.stat && !root_onto {
-        if let Some(m) = mb {
-            if o.verbose {
-                println!("Changes from {} to {}:", m.to_hex(), onto.to_hex());
-            }
-            print_stat(&repo, &m, &onto, true)?;
-            if o.verbose {
-                print_stat(&repo, &m, &onto, false)?;
-            }
+    if o.stat
+        && !root_onto
+        && let Some(m) = mb
+    {
+        if o.verbose {
+            println!("Changes from {} to {}:", m.to_hex(), onto.to_hex());
+        }
+        print_stat(&repo, &m, &onto, true)?;
+        if o.verbose {
+            print_stat(&repo, &m, &onto, false)?;
         }
     }
     for c in &skipped {
@@ -1008,13 +1008,13 @@ fn step(dir: &Path, line: &str, o: &Opts, rest: &[String]) -> Result<(), Stop> {
             }
         }
         "break" | "b" => {
-            if let Ok(repo) = open_repo() {
-                if let Ok(h) = repo.head_oid() {
-                    let subject = read_commit(&repo, &h)
-                        .map(|c| crate::cmd::log_format::subject_line(&c.message))
-                        .unwrap_or_default();
-                    eprintln!("Stopped at {} ({subject})", abbrev_hex(&repo, &h, 7));
-                }
+            if let Ok(repo) = open_repo()
+                && let Ok(h) = repo.head_oid()
+            {
+                let subject = read_commit(&repo, &h)
+                    .map(|c| crate::cmd::log_format::subject_line(&c.message))
+                    .unwrap_or_default();
+                eprintln!("Stopped at {} ({subject})", abbrev_hex(&repo, &h, 7));
             }
             Err(Stop::Pause)
         }
@@ -1300,14 +1300,14 @@ fn commit_step(
     if o.signoff {
         message = add_signoff_line(&message).map_err(fail)?;
     }
-    if matches!(kind, Kind::Reword) || (kind == Kind::Squash && o.interactive) {
-        if let Some(ed) = sequence_editor_plain() {
-            let path = repo.git_dir().join("COMMIT_EDITMSG");
-            fs::write(&path, &message).map_err(|e| fail(e.into()))?;
-            run_editor(&ed, &path).map_err(fail)?;
-            let edited = fs::read_to_string(&path).map_err(|e| fail(e.into()))?;
-            message = crate::cmd::trailers::cleanup(&edited, Cleanup::Strip, true);
-        }
+    if (matches!(kind, Kind::Reword) || (kind == Kind::Squash && o.interactive))
+        && let Some(ed) = sequence_editor_plain()
+    {
+        let path = repo.git_dir().join("COMMIT_EDITMSG");
+        fs::write(&path, &message).map_err(|e| fail(e.into()))?;
+        run_editor(&ed, &path).map_err(fail)?;
+        let edited = fs::read_to_string(&path).map_err(|e| fail(e.into()))?;
+        message = crate::cmd::trailers::cleanup(&edited, Cleanup::Strip, true);
     }
     // A squash or fixup keeps the authorship of the commit it melds into.
     let mut author = match (&head_commit, squashing) {
@@ -1336,20 +1336,18 @@ fn commit_step(
         message,
     };
     let (do_sign, key) = crate::cmd::sign::want_sign_commit(&o.sign_args, repo).map_err(fail)?;
-    if do_sign {
-        if let Err(e) = crate::cmd::sign::sign_commit(repo, &mut commit, key.as_deref()) {
-            let g = repo.git_dir().to_path_buf();
-            let _ = fs::write(g.join("MERGE_MSG"), &commit.message);
-            let _ = fs::write(g.join("CHERRY_PICK_HEAD"), format!("{}\n", oid.to_hex()));
-            let _ = fs::write(g.join("REBASE_HEAD"), format!("{}\n", oid.to_hex()));
-            let _ = fs::write(dir.join("stopped-sha"), format!("{}\n", oid.to_hex()));
-            return Err(fail(CliError::Exit(
-                1,
-                format!(
-                    "{e}\nerror: failed to write commit object\nerror: could not commit staged changes."
-                ),
-            )));
-        }
+    if do_sign && let Err(e) = crate::cmd::sign::sign_commit(repo, &mut commit, key.as_deref()) {
+        let g = repo.git_dir().to_path_buf();
+        let _ = fs::write(g.join("MERGE_MSG"), &commit.message);
+        let _ = fs::write(g.join("CHERRY_PICK_HEAD"), format!("{}\n", oid.to_hex()));
+        let _ = fs::write(g.join("REBASE_HEAD"), format!("{}\n", oid.to_hex()));
+        let _ = fs::write(dir.join("stopped-sha"), format!("{}\n", oid.to_hex()));
+        return Err(fail(CliError::Exit(
+            1,
+            format!(
+                "{e}\nerror: failed to write commit object\nerror: could not commit staged changes."
+            ),
+        )));
     }
     let payload = commit.encode().map_err(|e| fail(e.into()))?;
     let new = put(repo, ObjectKind::Commit, payload).map_err(fail)?;
@@ -1425,11 +1423,11 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
     }
     if let Ok(text) = fs::read_to_string(dir.join("update-refs")) {
         for line in text.lines() {
-            if let Some((name, hex)) = line.split_once(' ') {
-                if let Ok(new) = Oid::from_hex(hex) {
-                    let old = repo.refs().resolve(name).ok();
-                    repo.refs_mut().update(name, &new, old.as_ref())?;
-                }
+            if let Some((name, hex)) = line.split_once(' ')
+                && let Ok(new) = Oid::from_hex(hex)
+            {
+                let old = repo.refs().resolve(name).ok();
+                repo.refs_mut().update(name, &new, old.as_ref())?;
             }
         }
     }

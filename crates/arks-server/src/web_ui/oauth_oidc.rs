@@ -81,12 +81,11 @@ fn keyring_path(git_dir: &Path) -> PathBuf {
 /// Load or initialize the persisted ES256 P-256 OIDC Provider keyring (`oidc_es256_keys.json`).
 pub fn load_or_init_keyring(git_dir: &Path) -> Result<OidcKeyring, String> {
     let p = keyring_path(git_dir);
-    if let Ok(bytes) = fs::read(&p) {
-        if let Ok(kr) = serde_json::from_slice::<OidcKeyring>(&bytes) {
-            if kr.keys.iter().any(|k| k.active) {
-                return Ok(kr);
-            }
-        }
+    if let Ok(bytes) = fs::read(&p)
+        && let Ok(kr) = serde_json::from_slice::<OidcKeyring>(&bytes)
+        && kr.keys.iter().any(|k| k.active)
+    {
+        return Ok(kr);
     }
     let mut kr = OidcKeyring::default();
     let entry = generate_es256_key_entry()?;
@@ -269,10 +268,10 @@ pub fn verify_es256_jwt_with_jwks(
     if exp <= now {
         return Err("JWT expired".into());
     }
-    if let Some(n) = expected_nonce {
-        if claims.get("nonce").and_then(|v| v.as_str()) != Some(n) {
-            return Err("JWT nonce mismatch".into());
-        }
+    if let Some(n) = expected_nonce
+        && claims.get("nonce").and_then(|v| v.as_str()) != Some(n)
+    {
+        return Err("JWT nonce mismatch".into());
     }
     Ok(claims)
 }
@@ -321,12 +320,12 @@ pub struct OidcRpConfig {
 
 fn resolve_secret_env_local(var_name: &str) -> Option<String> {
     let file_var = format!("{var_name}_FILE");
-    if let Ok(path) = std::env::var(&file_var) {
-        if let Ok(contents) = fs::read_to_string(path.trim()) {
-            let s = contents.trim().to_string();
-            if !s.is_empty() {
-                return Some(s);
-            }
+    if let Ok(path) = std::env::var(&file_var)
+        && let Ok(contents) = fs::read_to_string(path.trim())
+    {
+        let s = contents.trim().to_string();
+        if !s.is_empty() {
+            return Some(s);
         }
     }
     std::env::var(var_name)
@@ -478,10 +477,10 @@ fn issuer_url(req: &HttpRequest) -> String {
 
 fn load_static_clients(store: &ForgeStore) -> Vec<OAuthClientRecord> {
     let mut clients = store.oauth_clients.clone();
-    if let Ok(raw) = std::env::var("ARKS_OAUTH_CLIENTS") {
-        if let Ok(parsed) = serde_json::from_str::<Vec<OAuthClientRecord>>(&raw) {
-            clients.extend(parsed);
-        }
+    if let Ok(raw) = std::env::var("ARKS_OAUTH_CLIENTS")
+        && let Ok(parsed) = serde_json::from_str::<Vec<OAuthClientRecord>>(&raw)
+    {
+        clients.extend(parsed);
     }
     clients
 }

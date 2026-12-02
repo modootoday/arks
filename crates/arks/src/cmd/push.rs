@@ -77,12 +77,12 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
             "--delete doesn't make sense without any refs",
         ));
     }
-    if let Some(sm) = p.value("recurse-submodules") {
-        if !matches!(sm.as_str(), "check" | "on-demand" | "only" | "no") {
-            return Err(CliError::fatal(format!(
-                "bad recurse-submodules argument: {sm}"
-            )));
-        }
+    if let Some(sm) = p.value("recurse-submodules")
+        && !matches!(sm.as_str(), "check" | "on-demand" | "only" | "no")
+    {
+        return Err(CliError::fatal(format!(
+            "bad recurse-submodules argument: {sm}"
+        )));
     }
     let signed = p.value("signed").unwrap_or_else(|| {
         if p.on("signed") {
@@ -281,10 +281,10 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
     if p.on("prune") {
         for spec in &prune_globs {
             for (n, _) in &remote_refs {
-                if let Some(src) = spec.map_dst(n) {
-                    if !local_refs.iter().any(|(l, _)| *l == src) {
-                        add(lp("", n, None, true), &mut updates);
-                    }
+                if let Some(src) = spec.map_dst(n)
+                    && !local_refs.iter().any(|(l, _)| *l == src)
+                {
+                    add(lp("", n, None, true), &mut updates);
                 }
             }
         }
@@ -460,10 +460,11 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
         {
             let outcome =
                 crate::cmd::kinetic::history::push_history_notes_best_effort(&repo_mut, &url);
-            if let Some(warn) = outcome.push_warning {
-                if !opts.quiet && !opts.porcelain {
-                    eprintln!("warning: {warn}");
-                }
+            if let Some(warn) = outcome.push_warning
+                && !opts.quiet
+                && !opts.porcelain
+            {
+                eprintln!("warning: {warn}");
             }
         }
     }

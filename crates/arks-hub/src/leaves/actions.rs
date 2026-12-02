@@ -388,10 +388,10 @@ pub(crate) fn run(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
             let mut downloaded = 0usize;
             for art in artifacts {
                 let art_name = s(art, "name");
-                if let Some(want) = name_filter {
-                    if art_name != want {
-                        continue;
-                    }
+                if let Some(want) = name_filter
+                    && art_name != want
+                {
+                    continue;
                 }
                 let art_id = n(art, "id");
                 let zip_bytes = ctx.raw(

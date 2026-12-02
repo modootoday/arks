@@ -644,11 +644,10 @@ fn clone_into(
     if let Some(b) = branch
         .as_deref()
         .and_then(|b| b.strip_prefix("refs/heads/"))
+        && !bare
     {
-        if !bare {
-            cfg.set(&format!("branch.{b}.remote"), origin);
-            cfg.set(&format!("branch.{b}.merge"), &format!("refs/heads/{b}"));
-        }
+        cfg.set(&format!("branch.{b}.remote"), origin);
+        cfg.set(&format!("branch.{b}.merge"), &format!("refs/heads/{b}"));
     }
     fs::write(git_dir.join("config"), cfg.render())?;
 
@@ -720,17 +719,16 @@ fn clone_into(
             wrote.push((d, *oid));
         }
     }
-    if !bare {
-        if let Some(hb) = head_branch
+    if !bare
+        && let Some(hb) = head_branch
             .as_deref()
             .and_then(|h| h.strip_prefix("refs/heads/"))
-        {
-            let tracking = format!("refs/remotes/{origin}/{hb}");
-            let explicit_other = p.value("branch").is_some() && single;
-            if wrote.iter().any(|(n, _)| *n == tracking) && !explicit_other {
-                repo.refs_mut()
-                    .set_symbolic(&format!("refs/remotes/{origin}/HEAD"), &tracking)?;
-            }
+    {
+        let tracking = format!("refs/remotes/{origin}/{hb}");
+        let explicit_other = p.value("branch").is_some() && single;
+        if wrote.iter().any(|(n, _)| *n == tracking) && !explicit_other {
+            repo.refs_mut()
+                .set_symbolic(&format!("refs/remotes/{origin}/HEAD"), &tracking)?;
         }
     }
     let message = format!("clone: from {remote_url}");

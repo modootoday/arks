@@ -104,14 +104,11 @@ pub fn cmd_init_kinetic(args: &[String]) -> CliResult<()> {
         .refs()
         .resolve(arks_kinetic::notes_history::HISTORY_NOTES_REF)
         .is_ok()
-    {
-        if let Ok(imp) =
+        && let Ok(imp) =
             arks_kinetic::notes_history::import_kinetic_history_from_notes(&repo, &kstore)
-        {
-            if imp.imported > 0 {
-                let _ = history::sync_imported_envelopes_into_view(&repo, &kstore);
-            }
-        }
+        && imp.imported > 0
+    {
+        let _ = history::sync_imported_envelopes_into_view(&repo, &kstore);
     }
     println!("Kinetic mode enabled in {}", repo.common_dir().display());
     Ok(())
@@ -192,32 +189,32 @@ pub fn default_signature(repo: &Repository) -> Signature {
 pub fn load_snapshot_policy(repo: &Repository) -> SnapshotPolicy {
     let mut policy = SnapshotPolicy::default();
     let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
-    if let Some(raw) = cfg.get("arks.snapshot.max-file-bytes") {
-        if let Ok(v) = raw.trim().parse::<u64>() {
-            policy.max_file_bytes = v;
-        }
+    if let Some(raw) = cfg.get("arks.snapshot.max-file-bytes")
+        && let Ok(v) = raw.trim().parse::<u64>()
+    {
+        policy.max_file_bytes = v;
     }
-    if let Some(raw) = cfg.get("arks.snapshot.secret-guard") {
-        if raw.trim().eq_ignore_ascii_case("warn") {
-            policy.secret_guard = arks_kinetic::SecretGuardMode::Warn;
-        }
+    if let Some(raw) = cfg.get("arks.snapshot.secret-guard")
+        && raw.trim().eq_ignore_ascii_case("warn")
+    {
+        policy.secret_guard = arks_kinetic::SecretGuardMode::Warn;
     }
-    if let Some(raw) = cfg.get("core.filemode") {
-        if raw.trim().eq_ignore_ascii_case("false") || raw.trim() == "0" {
-            policy.respect_filemode = false;
-        }
+    if let Some(raw) = cfg.get("core.filemode")
+        && (raw.trim().eq_ignore_ascii_case("false") || raw.trim() == "0")
+    {
+        policy.respect_filemode = false;
     }
-    if let Some(raw) = cfg.get("core.symlinks") {
-        if raw.trim().eq_ignore_ascii_case("false") || raw.trim() == "0" {
-            policy.respect_symlinks = false;
-        }
+    if let Some(raw) = cfg.get("core.symlinks")
+        && (raw.trim().eq_ignore_ascii_case("false") || raw.trim() == "0")
+    {
+        policy.respect_symlinks = false;
     }
     policy.autocrlf = cfg.autocrlf_to_lf();
     policy.emit_change_id_trailer = colocated::should_emit_change_id_trailer(repo);
-    if let Ok(v) = std::env::var("ARKS_KINETIC_MAX_FILE_BYTES") {
-        if let Ok(n) = v.trim().parse::<u64>() {
-            policy.max_file_bytes = n;
-        }
+    if let Ok(v) = std::env::var("ARKS_KINETIC_MAX_FILE_BYTES")
+        && let Ok(n) = v.trim().parse::<u64>()
+    {
+        policy.max_file_bytes = n;
     }
     policy
 }
@@ -285,97 +282,94 @@ pub fn open_kinetic_and_sync(
     let mut snap_report = None;
     if auto_snapshot && current_at_op().is_none() && is_kinetic_enabled(repo.common_dir()) {
         colocated::guard_no_modal_git_state(&repo)?;
-        if let Ok(wt) = work_tree(&repo) {
-            if wt.is_dir() {
-                let pre_snap_wc = kstore
-                    .journal()
-                    .current_view()
-                    .ok()
-                    .and_then(|(_, v)| colocated::current_wc_oid_for_repo(&repo, &v));
-                let policy = load_snapshot_policy(&repo);
-                let sig = default_signature(&repo);
-                let actor = default_actor();
-                let report =
-                    snapshot_working_copy(&mut repo, &kstore, &wt, &ws, &actor, sig, &policy)
-                        .map_err(|e| CliError::Msg(e.to_string()))?;
-                for ov in &report.oversized_skipped {
-                    eprintln!(
-                        "warning: [size-fence] skipped auto-tracking `{}` ({} bytes > {} byte limit); use `arks lfs track` or `.gitignore`",
-                        ov.path, ov.bytes, ov.limit_bytes
-                    );
+        if let Ok(wt) = work_tree(&repo)
+            && wt.is_dir()
+        {
+            let pre_snap_wc = kstore
+                .journal()
+                .current_view()
+                .ok()
+                .and_then(|(_, v)| colocated::current_wc_oid_for_repo(&repo, &v));
+            let policy = load_snapshot_policy(&repo);
+            let sig = default_signature(&repo);
+            let actor = default_actor();
+            let report = snapshot_working_copy(&mut repo, &kstore, &wt, &ws, &actor, sig, &policy)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            for ov in &report.oversized_skipped {
+                eprintln!(
+                    "warning: [size-fence] skipped auto-tracking `{}` ({} bytes > {} byte limit); use `arks lfs track` or `.gitignore`",
+                    ov.path, ov.bytes, ov.limit_bytes
+                );
+            }
+            for sec in &report.secret_findings {
+                eprintln!(
+                    "warning: [secret-quarantine] {} `{}` (rule: {})",
+                    if sec.blocked { "blocked" } else { "flagged" },
+                    sec.path,
+                    sec.rule
+                );
+            }
+            // If snapshotting amended an interior draft revision in place (`pre_wc` is NOT
+            // a parent of `post_wc`), immediately restack its mutable descendants so sibling
+            // branches and downstream commits stay parented on the updated working copy.
+            if report.changed {
+                if let Ok(post_wc) = Oid::from_hex(&report.commit_oid) {
+                    colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &post_wc);
                 }
-                for sec in &report.secret_findings {
-                    eprintln!(
-                        "warning: [secret-quarantine] {} `{}` (rule: {})",
-                        if sec.blocked { "blocked" } else { "flagged" },
-                        sec.path,
-                        sec.rule
-                    );
-                }
-                // If snapshotting amended an interior draft revision in place (`pre_wc` is NOT
-                // a parent of `post_wc`), immediately restack its mutable descendants so sibling
-                // branches and downstream commits stay parented on the updated working copy.
-                if report.changed {
-                    if let Ok(post_wc) = Oid::from_hex(&report.commit_oid) {
-                        colocated::mirror_commit_history_note_best_effort(
-                            &mut repo, &kstore, &post_wc,
-                        );
-                    }
-                    if let (Some(pre_wc), Ok(post_wc)) =
-                        (pre_snap_wc, Oid::from_hex(&report.commit_oid))
-                    {
-                        let is_in_place_amend = pre_wc != post_wc
-                            && repo
-                                .get_object(&post_wc)
-                                .ok()
-                                .and_then(|raw| Commit::decode(&raw.payload).ok())
-                                .is_some_and(|c| !c.parents.contains(&pre_wc));
-                        if is_in_place_amend {
-                            let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
-                            let ctx = build_revset_ctx(&repo, &kstore, &dag, &view);
-                            let mutable_set: BTreeSet<String> = evaluate("mutable()", &ctx)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|o| o.to_hex())
-                                .collect();
-                            let resolvers = arks_kinetic::ResolverRegistry::default();
-                            let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
-                            let (rewrites, _, restacked) = restack_mutable_descendants(
-                                &mut repo,
-                                &kstore,
-                                &mut view,
-                                &dag,
-                                &mutable_set,
-                                pre_wc,
-                                post_wc,
-                                &actor,
-                                &resolvers,
-                                emit_trailer,
-                                Some(post_wc),
+                if let (Some(pre_wc), Ok(post_wc)) =
+                    (pre_snap_wc, Oid::from_hex(&report.commit_oid))
+                {
+                    let is_in_place_amend = pre_wc != post_wc
+                        && repo
+                            .get_object(&post_wc)
+                            .ok()
+                            .and_then(|raw| Commit::decode(&raw.payload).ok())
+                            .is_some_and(|c| !c.parents.contains(&pre_wc));
+                    if is_in_place_amend {
+                        let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
+                        let ctx = build_revset_ctx(&repo, &kstore, &dag, &view);
+                        let mutable_set: BTreeSet<String> = evaluate("mutable()", &ctx)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|o| o.to_hex())
+                            .collect();
+                        let resolvers = arks_kinetic::ResolverRegistry::default();
+                        let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
+                        let (rewrites, _, restacked) = restack_mutable_descendants(
+                            &mut repo,
+                            &kstore,
+                            &mut view,
+                            &dag,
+                            &mutable_set,
+                            pre_wc,
+                            post_wc,
+                            &actor,
+                            &resolvers,
+                            emit_trailer,
+                            Some(post_wc),
+                        )?;
+                        if restacked > 0 {
+                            colocated::update_local_branches_pointing_at(
+                                &mut repo, &mut view, &rewrites,
                             )?;
-                            if restacked > 0 {
-                                colocated::update_local_branches_pointing_at(
-                                    &mut repo, &mut view, &rewrites,
-                                )?;
-                                kstore
-                                    .journal()
-                                    .commit_op(
-                                        heads,
-                                        &view,
-                                        &actor,
-                                        &ws,
-                                        vec!["arks".into(), "snapshot".into()],
-                                        format!(
-                                            "auto-restack {restacked} descendant(s) after snapshot"
-                                        ),
-                                    )
-                                    .map_err(|e| CliError::Msg(e.to_string()))?;
-                            }
+                            kstore
+                                .journal()
+                                .commit_op(
+                                    heads,
+                                    &view,
+                                    &actor,
+                                    &ws,
+                                    vec!["arks".into(), "snapshot".into()],
+                                    format!(
+                                        "auto-restack {restacked} descendant(s) after snapshot"
+                                    ),
+                                )
+                                .map_err(|e| CliError::Msg(e.to_string()))?;
                         }
                     }
                 }
-                snap_report = Some(report);
             }
+            snap_report = Some(report);
         }
     }
     Ok((repo, kstore, snap_report))
@@ -509,12 +503,12 @@ fn prune_dag_to_tips(dag: &mut KineticDag, tips: &[Oid]) -> bool {
     for tip in tips {
         if let Some(idx) = dag.index_of(&tip.to_hex()) {
             let u = idx as usize;
-            if let Some(flag) = reachable.get_mut(u) {
-                if !*flag {
-                    *flag = true;
-                    reachable_count += 1;
-                    stack.push(u);
-                }
+            if let Some(flag) = reachable.get_mut(u)
+                && !*flag
+            {
+                *flag = true;
+                reachable_count += 1;
+                stack.push(u);
             }
         }
     }
@@ -525,12 +519,12 @@ fn prune_dag_to_tips(dag: &mut KineticDag, tips: &[Oid]) -> bool {
         };
         for &p in &node.parents {
             let pu = p as usize;
-            if let Some(flag) = reachable.get_mut(pu) {
-                if !*flag {
-                    *flag = true;
-                    reachable_count += 1;
-                    stack.push(pu);
-                }
+            if let Some(flag) = reachable.get_mut(pu)
+                && !*flag
+            {
+                *flag = true;
+                reachable_count += 1;
+                stack.push(pu);
             }
         }
     }
@@ -714,19 +708,17 @@ pub fn materialize_commit_to_worktree(
     let target_c = Commit::decode(&target_raw.payload)?;
     let target_files = flatten_tree_local(repo, oid_kind, target_c.tree)?;
 
-    if let Some(prev) = prev_commit {
-        if let Ok(prev_raw) = repo.get_object(prev) {
-            if let Ok(prev_c) = Commit::decode(&prev_raw.payload) {
-                if let Ok(prev_files) = flatten_tree_local(repo, oid_kind, prev_c.tree) {
-                    for (old_path, (old_mode, _)) in &prev_files {
-                        if !target_files.contains_key(old_path) {
-                            if *old_mode == TreeMode::Gitlink {
-                                continue;
-                            }
-                            remove_worktree_file_and_empty_parents(&wt, old_path);
-                        }
-                    }
+    if let Some(prev) = prev_commit
+        && let Ok(prev_raw) = repo.get_object(prev)
+        && let Ok(prev_c) = Commit::decode(&prev_raw.payload)
+        && let Ok(prev_files) = flatten_tree_local(repo, oid_kind, prev_c.tree)
+    {
+        for (old_path, (old_mode, _)) in &prev_files {
+            if !target_files.contains_key(old_path) {
+                if *old_mode == TreeMode::Gitlink {
+                    continue;
                 }
+                remove_worktree_file_and_empty_parents(&wt, old_path);
             }
         }
     }
@@ -1050,11 +1042,11 @@ pub(crate) fn linear_mutable_descendants(
     for h in &reachable {
         if let Some(node) = dag.node(h) {
             for &p_idx in &node.parents {
-                if let Some(p_node) = dag.nodes.get(p_idx as usize) {
-                    if reachable.contains(&p_node.oid) {
-                        *in_degree.entry(h.clone()).or_insert(0) += 1;
-                        adj.entry(p_node.oid.clone()).or_default().push(h.clone());
-                    }
+                if let Some(p_node) = dag.nodes.get(p_idx as usize)
+                    && reachable.contains(&p_node.oid)
+                {
+                    *in_degree.entry(h.clone()).or_insert(0) += 1;
+                    adj.entry(p_node.oid.clone()).or_default().push(h.clone());
                 }
             }
         }

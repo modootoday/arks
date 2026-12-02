@@ -144,18 +144,20 @@ fn collect_graph_state(repo: &Repository, limit: usize) -> Result<GraphState, St
     let mut seeds: Vec<Oid> = Vec::new();
     let mut seed_set: std::collections::HashSet<Oid> = std::collections::HashSet::new();
     for h in &view.visible_heads {
-        if let Ok(o) = Oid::from_hex(h) {
-            if repo.get_object(&o).is_ok() && seed_set.insert(o) {
-                seeds.push(o);
-            }
+        if let Ok(o) = Oid::from_hex(h)
+            && repo.get_object(&o).is_ok()
+            && seed_set.insert(o)
+        {
+            seeds.push(o);
         }
     }
     for state in view.refs.values() {
         for hex in state.targets() {
-            if let Ok(o) = Oid::from_hex(hex) {
-                if repo.get_object(&o).is_ok() && seed_set.insert(o) {
-                    seeds.push(o);
-                }
+            if let Ok(o) = Oid::from_hex(hex)
+                && repo.get_object(&o).is_ok()
+                && seed_set.insert(o)
+            {
+                seeds.push(o);
             }
         }
     }
@@ -194,10 +196,11 @@ fn collect_graph_state(repo: &Repository, limit: usize) -> Result<GraphState, St
             }
         }
     }
-    if let Ok(head_oid) = repo.refs().resolve("HEAD") {
-        if repo.get_object(&head_oid).is_ok() && seed_set.insert(head_oid) {
-            seeds.push(head_oid);
-        }
+    if let Ok(head_oid) = repo.refs().resolve("HEAD")
+        && repo.get_object(&head_oid).is_ok()
+        && seed_set.insert(head_oid)
+    {
+        seeds.push(head_oid);
     }
 
     let dag = KineticDag::build_from_repo(repo, &seeds).map_err(|e| e.to_string())?;
@@ -536,24 +539,24 @@ pub fn api_post_graph_rebase(repo: &Repository, req: &HttpRequest) -> HttpRespon
     // Collect ref updates and pre-validate against RefUpdateGate before mutating refs or journal.
     let mut ref_updates: Vec<GatedRefUpdate> = Vec::new();
     for (rname, state) in &mut view.refs {
-        if let RefState::Resolved(old_target) = state {
-            if let Some(new_target) = rewrites.get(old_target) {
-                if rname.starts_with("refs/heads/") {
-                    if let Ok(o) = Oid::from_hex(new_target) {
-                        let cur_tip = mut_repo.refs().resolve(rname).ok();
-                        ref_updates.push(GatedRefUpdate {
-                            refname: rname.clone(),
-                            old_oid: cur_tip,
-                            new_oid: Some(o),
-                            allow_non_ff: true,
-                            pusher: pusher.clone(),
-                            allow_internal_arks_ref: false,
-                            trigger_ci: true,
-                        });
-                    }
-                }
-                *old_target = new_target.clone();
+        if let RefState::Resolved(old_target) = state
+            && let Some(new_target) = rewrites.get(old_target)
+        {
+            if rname.starts_with("refs/heads/")
+                && let Ok(o) = Oid::from_hex(new_target)
+            {
+                let cur_tip = mut_repo.refs().resolve(rname).ok();
+                ref_updates.push(GatedRefUpdate {
+                    refname: rname.clone(),
+                    old_oid: cur_tip,
+                    new_oid: Some(o),
+                    allow_non_ff: true,
+                    pusher: pusher.clone(),
+                    allow_internal_arks_ref: false,
+                    trigger_ci: true,
+                });
             }
+            *old_target = new_target.clone();
         }
     }
     for upd in &ref_updates {
@@ -705,24 +708,23 @@ pub fn api_post_graph_undo(repo: &Repository, req: &HttpRequest) -> HttpResponse
 
     let mut planned_updates: Vec<GatedRefUpdate> = Vec::new();
     for (rname, state) in &target_view.refs {
-        if rname.starts_with("refs/heads/") {
-            if let RefState::Resolved(hex) = state {
-                if let Ok(oid) = Oid::from_hex(hex) {
-                    let cur = mut_repo.refs().resolve(rname).ok();
-                    if cur == Some(oid) {
-                        continue;
-                    }
-                    planned_updates.push(GatedRefUpdate {
-                        refname: rname.clone(),
-                        old_oid: cur,
-                        new_oid: Some(oid),
-                        allow_non_ff: true,
-                        pusher: pusher.clone(),
-                        allow_internal_arks_ref: false,
-                        trigger_ci: true,
-                    });
-                }
+        if rname.starts_with("refs/heads/")
+            && let RefState::Resolved(hex) = state
+            && let Ok(oid) = Oid::from_hex(hex)
+        {
+            let cur = mut_repo.refs().resolve(rname).ok();
+            if cur == Some(oid) {
+                continue;
             }
+            planned_updates.push(GatedRefUpdate {
+                refname: rname.clone(),
+                old_oid: cur,
+                new_oid: Some(oid),
+                allow_non_ff: true,
+                pusher: pusher.clone(),
+                allow_internal_arks_ref: false,
+                trigger_ci: true,
+            });
         }
     }
     for upd in &planned_updates {
@@ -834,14 +836,14 @@ pub fn api_get_evolution(repo: &Repository, uid_query: &str) -> HttpResponse {
     }
     if matched_uid.is_none() {
         for hex in &view.visible_heads {
-            if let Ok(oid) = Oid::from_hex(hex) {
-                if let Ok(env) = kstore.get_or_synth_envelope(repo, &oid) {
-                    let uid = env.change_uid.to_base32();
-                    if uid.to_ascii_lowercase().starts_with(&norm) {
-                        matched_uid = Some(uid);
-                        current_oids.push(hex.clone());
-                        break;
-                    }
+            if let Ok(oid) = Oid::from_hex(hex)
+                && let Ok(env) = kstore.get_or_synth_envelope(repo, &oid)
+            {
+                let uid = env.change_uid.to_base32();
+                if uid.to_ascii_lowercase().starts_with(&norm) {
+                    matched_uid = Some(uid);
+                    current_oids.push(hex.clone());
+                    break;
                 }
             }
         }
@@ -942,28 +944,28 @@ fn collect_topology_leases(common_dir: &Path) -> Vec<TopologyLeaseDto> {
     let mut out = Vec::new();
     // 1. Scoped Intent Leases under canonical `.git/arks/leases/intent.json`.
     let intent_file = common_dir.join("arks").join("leases").join("intent.json");
-    if let Ok(raw) = fs::read_to_string(&intent_file) {
-        if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
-            for v in arr {
-                out.push(TopologyLeaseDto {
-                    kind: "intent".into(),
-                    name: v
-                        .get("resource_id")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("intent")
-                        .to_string(),
-                    holder: v
-                        .get("holder")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("agent")
-                        .to_string(),
-                    scope: v
-                        .get("workspace_id")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("*")
-                        .to_string(),
-                });
-            }
+    if let Ok(raw) = fs::read_to_string(&intent_file)
+        && let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+    {
+        for v in arr {
+            out.push(TopologyLeaseDto {
+                kind: "intent".into(),
+                name: v
+                    .get("resource_id")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("intent")
+                    .to_string(),
+                holder: v
+                    .get("holder")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("agent")
+                    .to_string(),
+                scope: v
+                    .get("workspace_id")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("*")
+                    .to_string(),
+            });
         }
     }
     // 2. Server agent leases under canonical `.git/arks/leases/server/` + legacy `.git/arks-leases/`.
@@ -998,18 +1000,16 @@ fn collect_conflict_hotspots(repo: &Repository) -> Vec<ConflictHotspotDto> {
     let (_, view) = kstore.journal().current_view().unwrap_or_default();
     let mut hotspots = Vec::new();
     for hex in &view.visible_heads {
-        if let Ok(oid) = Oid::from_hex(hex) {
-            if let Ok(Some(env)) = kstore.get_envelope(&oid) {
-                if let Some(cid) = env.conflict_ref.as_deref() {
-                    if let Ok(manifest) = kstore.get_conflict_manifest(cid) {
-                        hotspots.push(ConflictHotspotDto {
-                            commit_oid: hex.clone(),
-                            change_uid: env.change_uid.to_base32(),
-                            paths: manifest.paths.into_iter().map(|p| p.path).collect(),
-                        });
-                    }
-                }
-            }
+        if let Ok(oid) = Oid::from_hex(hex)
+            && let Ok(Some(env)) = kstore.get_envelope(&oid)
+            && let Some(cid) = env.conflict_ref.as_deref()
+            && let Ok(manifest) = kstore.get_conflict_manifest(cid)
+        {
+            hotspots.push(ConflictHotspotDto {
+                commit_oid: hex.clone(),
+                change_uid: env.change_uid.to_base32(),
+                paths: manifest.paths.into_iter().map(|p| p.path).collect(),
+            });
         }
     }
     hotspots
@@ -1295,10 +1295,10 @@ fn resolve_oid_or_ref(repo: &Repository, raw: &str) -> Option<Oid> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(oid) = Oid::from_hex(trimmed) {
-        if repo.get_object(&oid).is_ok() {
-            return Some(oid);
-        }
+    if let Ok(oid) = Oid::from_hex(trimmed)
+        && repo.get_object(&oid).is_ok()
+    {
+        return Some(oid);
     }
     for cand in [
         trimmed.to_string(),

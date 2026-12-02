@@ -93,11 +93,11 @@ pub(super) fn list(entries: &[Ent], o: &Out) -> CliResult<()> {
     for e in entries {
         emit_prefix(&mut buf, e, o);
         buf.extend_from_slice(e.key.as_bytes());
-        if !o.name_only {
-            if let Some(v) = &e.value {
-                buf.push(if o.null { b'\n' } else { b'=' });
-                buf.extend_from_slice(v.as_bytes());
-            }
+        if !o.name_only
+            && let Some(v) = &e.value
+        {
+            buf.push(if o.null { b'\n' } else { b'=' });
+            buf.extend_from_slice(v.as_bytes());
         }
         buf.push(if o.null { b'\0' } else { b'\n' });
     }
@@ -257,10 +257,10 @@ impl UrlParts {
         if ph.len() != th.len() || ph.iter().zip(&th).any(|(p, h)| *p != "*" && p != h) {
             return None;
         }
-        if let Some(u) = &self.user {
-            if t.user.as_deref() != Some(u.as_str()) {
-                return None;
-            }
+        if let Some(u) = &self.user
+            && t.user.as_deref() != Some(u.as_str())
+        {
+            return None;
         }
         let pp = self.path.trim_end_matches('/');
         let tp = t.path.as_str();
@@ -283,10 +283,10 @@ fn editor() -> String {
         return e;
     }
     for v in ["VISUAL", "EDITOR"] {
-        if let Ok(e) = std::env::var(v) {
-            if !e.is_empty() {
-                return e;
-            }
+        if let Ok(e) = std::env::var(v)
+            && !e.is_empty()
+        {
+            return e;
         }
     }
     "vi".into()

@@ -252,10 +252,10 @@ pub(super) fn cfg_set(text: &str, section: &str, key: &str, value: &str) -> Stri
         }
         out.insert(end, new_line);
     } else {
-        if let Some(last) = out.last_mut() {
-            if !last.ends_with('\n') {
-                last.push('\n');
-            }
+        if let Some(last) = out.last_mut()
+            && !last.ends_with('\n')
+        {
+            last.push('\n');
         }
         out.push(format!("{header}\n"));
         out.push(new_line);

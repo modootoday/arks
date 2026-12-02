@@ -275,112 +275,112 @@ fn read_stdio_message<R: BufRead>(
 
     // Enter LSP/MCP header mode strictly when the first line begins with
     // `Content-Length:` or `Content-Type:` (case-insensitive).
-    if let Some((k, v)) = first_line.split_once(':') {
-        if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("content-type") {
-            let mut content_length: Option<usize> = None;
-            if k.eq_ignore_ascii_case("content-length") {
-                let parsed =
-                    parse_strict_content_length(v.trim()).map_err(|msg| StdioReadError::Fatal {
+    if let Some((k, v)) = first_line.split_once(':')
+        && (k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("content-type"))
+    {
+        let mut content_length: Option<usize> = None;
+        if k.eq_ignore_ascii_case("content-length") {
+            let parsed =
+                parse_strict_content_length(v.trim()).map_err(|msg| StdioReadError::Fatal {
+                    framing: StdioFraming::ContentLength,
+                    message: msg,
+                })?;
+            content_length = Some(parsed);
+        }
+        let mut header_count = 1usize;
+        loop {
+            let hdr_line = match read_bounded_line(reader, MAX_HEADER_LINE_BYTES) {
+                Ok(Some(l)) => l,
+                Ok(None) => return Err(StdioReadError::Eof),
+                Err(ReadLineError::TooLong) => {
+                    return Err(StdioReadError::Fatal {
                         framing: StdioFraming::ContentLength,
-                        message: msg,
-                    })?;
-                content_length = Some(parsed);
+                        message: "MCP framing header line exceeds maximum allowed size".into(),
+                    });
+                }
+                Err(ReadLineError::InvalidUtf8) => {
+                    return Err(StdioReadError::Fatal {
+                        framing: StdioFraming::ContentLength,
+                        message: "invalid UTF-8 in MCP framing header".into(),
+                    });
+                }
+                Err(ReadLineError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(StdioReadError::Eof);
+                }
+                Err(ReadLineError::Io(e)) => {
+                    return Err(StdioReadError::Fatal {
+                        framing: StdioFraming::ContentLength,
+                        message: format!("stdio header read error: {e}"),
+                    });
+                }
+            };
+            let trimmed = hdr_line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
             }
-            let mut header_count = 1usize;
-            loop {
-                let hdr_line = match read_bounded_line(reader, MAX_HEADER_LINE_BYTES) {
-                    Ok(Some(l)) => l,
-                    Ok(None) => return Err(StdioReadError::Eof),
-                    Err(ReadLineError::TooLong) => {
-                        return Err(StdioReadError::Fatal {
-                            framing: StdioFraming::ContentLength,
-                            message: "MCP framing header line exceeds maximum allowed size".into(),
-                        });
-                    }
-                    Err(ReadLineError::InvalidUtf8) => {
-                        return Err(StdioReadError::Fatal {
-                            framing: StdioFraming::ContentLength,
-                            message: "invalid UTF-8 in MCP framing header".into(),
-                        });
-                    }
-                    Err(ReadLineError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                        return Err(StdioReadError::Eof);
-                    }
-                    Err(ReadLineError::Io(e)) => {
-                        return Err(StdioReadError::Fatal {
-                            framing: StdioFraming::ContentLength,
-                            message: format!("stdio header read error: {e}"),
-                        });
-                    }
-                };
-                let trimmed = hdr_line.trim_end_matches(['\r', '\n']);
-                if trimmed.is_empty() {
-                    break;
-                }
-                header_count += 1;
-                if header_count > MAX_HEADER_COUNT {
-                    return Err(StdioReadError::Fatal {
-                        framing: StdioFraming::ContentLength,
-                        message: "too many MCP framing headers".into(),
-                    });
-                }
-                let Some((hk, hv)) = trimmed.split_once(':') else {
-                    return Err(StdioReadError::Fatal {
-                        framing: StdioFraming::ContentLength,
-                        message: "malformed MCP framing header".into(),
-                    });
-                };
-                if hk.is_empty() || !hk.bytes().all(is_http_tchar) {
-                    return Err(StdioReadError::Fatal {
-                        framing: StdioFraming::ContentLength,
-                        message: "invalid MCP framing header name".into(),
-                    });
-                }
-                if hk.eq_ignore_ascii_case("content-length") {
-                    if content_length.is_some() {
-                        return Err(StdioReadError::Fatal {
-                            framing: StdioFraming::ContentLength,
-                            message: "duplicate Content-Length header".into(),
-                        });
-                    }
-                    let parsed = parse_strict_content_length(hv.trim()).map_err(|msg| {
-                        StdioReadError::Fatal {
-                            framing: StdioFraming::ContentLength,
-                            message: msg,
-                        }
-                    })?;
-                    content_length = Some(parsed);
-                }
-            }
-            let Some(len) = content_length else {
+            header_count += 1;
+            if header_count > MAX_HEADER_COUNT {
                 return Err(StdioReadError::Fatal {
                     framing: StdioFraming::ContentLength,
-                    message: "missing Content-Length header".into(),
+                    message: "too many MCP framing headers".into(),
+                });
+            }
+            let Some((hk, hv)) = trimmed.split_once(':') else {
+                return Err(StdioReadError::Fatal {
+                    framing: StdioFraming::ContentLength,
+                    message: "malformed MCP framing header".into(),
                 });
             };
-            if len > MAX_MESSAGE_BYTES {
+            if hk.is_empty() || !hk.bytes().all(is_http_tchar) {
                 return Err(StdioReadError::Fatal {
                     framing: StdioFraming::ContentLength,
-                    message: format!("message body exceeds {MAX_MESSAGE_BYTES} byte limit"),
+                    message: "invalid MCP framing header name".into(),
                 });
             }
-            let mut body = vec![0u8; len];
-            reader.read_exact(&mut body).map_err(|e| {
-                if e.kind() == io::ErrorKind::UnexpectedEof {
-                    StdioReadError::Eof
-                } else {
+            if hk.eq_ignore_ascii_case("content-length") {
+                if content_length.is_some() {
+                    return Err(StdioReadError::Fatal {
+                        framing: StdioFraming::ContentLength,
+                        message: "duplicate Content-Length header".into(),
+                    });
+                }
+                let parsed = parse_strict_content_length(hv.trim()).map_err(|msg| {
                     StdioReadError::Fatal {
                         framing: StdioFraming::ContentLength,
-                        message: format!("failed to read MCP body: {e}"),
+                        message: msg,
                     }
-                }
-            })?;
-            let body_str = String::from_utf8(body).map_err(|_| StdioReadError::Fatal {
-                framing: StdioFraming::ContentLength,
-                message: "invalid UTF-8 MCP body".into(),
-            })?;
-            return Ok(Some((body_str, StdioFraming::ContentLength)));
+                })?;
+                content_length = Some(parsed);
+            }
         }
+        let Some(len) = content_length else {
+            return Err(StdioReadError::Fatal {
+                framing: StdioFraming::ContentLength,
+                message: "missing Content-Length header".into(),
+            });
+        };
+        if len > MAX_MESSAGE_BYTES {
+            return Err(StdioReadError::Fatal {
+                framing: StdioFraming::ContentLength,
+                message: format!("message body exceeds {MAX_MESSAGE_BYTES} byte limit"),
+            });
+        }
+        let mut body = vec![0u8; len];
+        reader.read_exact(&mut body).map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                StdioReadError::Eof
+            } else {
+                StdioReadError::Fatal {
+                    framing: StdioFraming::ContentLength,
+                    message: format!("failed to read MCP body: {e}"),
+                }
+            }
+        })?;
+        let body_str = String::from_utf8(body).map_err(|_| StdioReadError::Fatal {
+            framing: StdioFraming::ContentLength,
+            message: "invalid UTF-8 MCP body".into(),
+        })?;
+        return Ok(Some((body_str, StdioFraming::ContentLength)));
     }
 
     // Fallback: pass malformed non-header line to JSON-RPC handler so it emits `-32700`.
@@ -816,34 +816,34 @@ fn handle_http_connection(
         );
         return false;
     }
-    if let Some(te) = headers.get("transfer-encoding") {
-        if let Err(msg) = validate_transfer_encoding(te) {
-            write_json_response(
-                &mut writer,
-                400,
-                "Bad Request",
-                None,
-                &JsonRpcResponse::err(Value::Null, ERR_INVALID_REQUEST, msg, None),
-            );
-            return false;
-        }
+    if let Some(te) = headers.get("transfer-encoding")
+        && let Err(msg) = validate_transfer_encoding(te)
+    {
+        write_json_response(
+            &mut writer,
+            400,
+            "Bad Request",
+            None,
+            &JsonRpcResponse::err(Value::Null, ERR_INVALID_REQUEST, msg, None),
+        );
+        return false;
     }
-    if let Some(cl) = headers.get("content-length") {
-        if parse_strict_content_length(cl).is_err() {
-            write_json_response(
-                &mut writer,
-                400,
-                "Bad Request",
+    if let Some(cl) = headers.get("content-length")
+        && parse_strict_content_length(cl).is_err()
+    {
+        write_json_response(
+            &mut writer,
+            400,
+            "Bad Request",
+            None,
+            &JsonRpcResponse::err(
+                Value::Null,
+                ERR_INVALID_REQUEST,
+                "invalid Content-Length header",
                 None,
-                &JsonRpcResponse::err(
-                    Value::Null,
-                    ERR_INVALID_REQUEST,
-                    "invalid Content-Length header",
-                    None,
-                ),
-            );
-            return false;
-        }
+            ),
+        );
+        return false;
     }
 
     // DNS-rebinding & cross-origin browser mitigation on unauthenticated loopback servers.
@@ -868,22 +868,22 @@ fn handle_http_connection(
                 return false;
             }
         }
-        if let Some(origin) = headers.get("origin") {
-            if !is_loopback_origin(origin) {
-                write_json_response(
-                    &mut writer,
-                    403,
-                    "Forbidden",
+        if let Some(origin) = headers.get("origin")
+            && !is_loopback_origin(origin)
+        {
+            write_json_response(
+                &mut writer,
+                403,
+                "Forbidden",
+                None,
+                &JsonRpcResponse::err(
+                    Value::Null,
+                    ERR_UNAUTHORIZED,
+                    "forbidden: non-loopback Origin header rejected on loopback server",
                     None,
-                    &JsonRpcResponse::err(
-                        Value::Null,
-                        ERR_UNAUTHORIZED,
-                        "forbidden: non-loopback Origin header rejected on loopback server",
-                        None,
-                    ),
-                );
-                return false;
-            }
+                ),
+            );
+            return false;
         }
     }
 

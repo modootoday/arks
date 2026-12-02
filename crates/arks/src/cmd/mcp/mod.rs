@@ -122,10 +122,10 @@ pub(crate) fn repo_work_tree(repo: &Repository) -> Result<PathBuf, ToolError> {
     if let Some(wt) = repo.work_tree() {
         return Ok(wt.to_path_buf());
     }
-    if repo.kind() == GitDirKind::DotGitDir {
-        if let Some(parent) = repo.git_dir().parent() {
-            return Ok(parent.to_path_buf());
-        }
+    if repo.kind() == GitDirKind::DotGitDir
+        && let Some(parent) = repo.git_dir().parent()
+    {
+        return Ok(parent.to_path_buf());
     }
     Err(ToolError::Exec(
         "operation requires a non-bare repository working tree".into(),
@@ -179,23 +179,21 @@ pub(crate) fn open_kinetic_for_write(
         .reconcile_external_git(&repo, &ws)
         .map_err(exec_err)?;
     let mut snapshotted = false;
-    if auto_snapshot && is_kinetic_enabled(repo.common_dir()) {
-        if let Ok(wt) = repo_work_tree(&repo) {
-            if wt.is_dir() {
-                let policy = load_snapshot_policy(&repo);
-                let sig = mcp_signature(&repo, Some(actor));
-                let rep = snapshot_working_copy(&mut repo, &kstore, &wt, &ws, actor, sig, &policy)
-                    .map_err(exec_err)?;
-                if rep.changed {
-                    if let Ok(post_wc) = Oid::from_hex(&rep.commit_oid) {
-                        colocated::mirror_commit_history_note_best_effort(
-                            &mut repo, &kstore, &post_wc,
-                        );
-                    }
-                }
-                snapshotted = true;
-            }
+    if auto_snapshot
+        && is_kinetic_enabled(repo.common_dir())
+        && let Ok(wt) = repo_work_tree(&repo)
+        && wt.is_dir()
+    {
+        let policy = load_snapshot_policy(&repo);
+        let sig = mcp_signature(&repo, Some(actor));
+        let rep = snapshot_working_copy(&mut repo, &kstore, &wt, &ws, actor, sig, &policy)
+            .map_err(exec_err)?;
+        if rep.changed
+            && let Ok(post_wc) = Oid::from_hex(&rep.commit_oid)
+        {
+            colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &post_wc);
         }
+        snapshotted = true;
     }
     Ok((repo, kstore, snapshotted))
 }
@@ -266,23 +264,22 @@ pub(crate) fn collect_repo_files(root: &Path, dir: &Path, out: &mut Vec<String>,
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if name
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name
                 .trim_end_matches(['.', ' '])
                 .eq_ignore_ascii_case(".git")
-            {
-                continue;
-            }
+        {
+            continue;
         }
         if meta.file_type().is_symlink() {
             continue;
         }
         if meta.is_dir() {
             collect_repo_files(root, &path, out, limit);
-        } else if meta.is_file() {
-            if let Ok(rel) = path.strip_prefix(root) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
-            }
+        } else if meta.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
         }
     }
 }
@@ -310,18 +307,12 @@ pub(crate) fn count_kinetic_conflicts(repo: &Repository) -> usize {
 }
 
 pub(crate) fn resolve_any_commit(repo: &Repository, rev: &str) -> Result<Oid, ToolError> {
-    if is_kinetic_enabled(repo.common_dir()) {
-        if let Ok(Some(kstore)) = KineticStore::open_readonly(repo.common_dir()) {
-            if let Ok((_, view, dag)) =
-                crate::cmd::kinetic::load_view_and_dag_readonly(repo, &kstore)
-            {
-                if let Ok(oid) =
-                    crate::cmd::kinetic::resolve_single_rev(rev, repo, &kstore, &dag, &view)
-                {
-                    return Ok(oid);
-                }
-            }
-        }
+    if is_kinetic_enabled(repo.common_dir())
+        && let Ok(Some(kstore)) = KineticStore::open_readonly(repo.common_dir())
+        && let Ok((_, view, dag)) = crate::cmd::kinetic::load_view_and_dag_readonly(repo, &kstore)
+        && let Ok(oid) = crate::cmd::kinetic::resolve_single_rev(rev, repo, &kstore, &dag, &view)
+    {
+        return Ok(oid);
     }
     crate::cmd::shared::resolve_rev(repo, rev)
         .map_err(|e| ToolError::Exec(format!("cannot resolve `{rev}`: {e}")))
@@ -689,16 +680,15 @@ fn verify_inside_root(canon_root: &Path, target: &Path, raw_rel: &str) -> Result
     }
     if let Ok(rel) = target.strip_prefix(canon_root) {
         for comp in rel.components() {
-            if let Component::Normal(os) = comp {
-                if os
+            if let Component::Normal(os) = comp
+                && os
                     .to_string_lossy()
                     .trim_end_matches(['.', ' '])
                     .eq_ignore_ascii_case(".git")
-                {
-                    return Err(ToolError::PolicyDenied(format!(
-                        "resolved path enters `.git` metadata directory: `{raw_rel}`"
-                    )));
-                }
+            {
+                return Err(ToolError::PolicyDenied(format!(
+                    "resolved path enters `.git` metadata directory: `{raw_rel}`"
+                )));
             }
         }
     }

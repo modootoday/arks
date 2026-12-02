@@ -54,10 +54,10 @@ fn tips(st: &HubStore, p: &Pull) -> Option<Tips> {
 /// Ensure a fork head's objects are present in the base repository.
 fn import_head(st: &HubStore, p: &Pull, base_dir: &std::path::Path) -> Result<(), String> {
     let (ho, hr, _) = head_of(p);
-    if ho != p.owner {
-        if let Some(hd) = st.git_dir(&ho, &hr) {
-            git::union_objects(&hd, base_dir)?;
-        }
+    if ho != p.owner
+        && let Some(hd) = st.git_dir(&ho, &hr)
+    {
+        git::union_objects(&hd, base_dir)?;
     }
     Ok(())
 }
@@ -235,12 +235,12 @@ fn do_merge(
     }
     let t = tips(st, &p);
     let head_sha = t.as_ref().and_then(|t| t.head).map(|o| o.to_hex());
-    if let (Some(want), Some(have)) = (expect, &head_sha) {
-        if want != have {
-            return Ok(Err(format!(
-                "Head branch was modified. Review and try the merge again ({have})"
-            )));
-        }
+    if let (Some(want), Some(have)) = (expect, &head_sha)
+        && want != have
+    {
+        return Ok(Err(format!(
+            "Head branch was modified. Review and try the merge again ({have})"
+        )));
     }
     if !admin {
         let sha = head_sha
@@ -390,13 +390,13 @@ fn update_branch(st: &mut HubStore, idx: usize, v: &Value) -> Result<Resp, Strin
             json!({"message": "pull request has no Git content on this forge"}),
         ));
     };
-    if let Some(want) = str_field(v, "expected_head_sha") {
-        if want != head.to_hex() {
-            return Ok((
-                422,
-                json!({"message": "expected head sha didn't match current head ref."}),
-            ));
-        }
+    if let Some(want) = str_field(v, "expected_head_sha")
+        && want != head.to_hex()
+    {
+        return Ok((
+            422,
+            json!({"message": "expected head sha didn't match current head ref."}),
+        ));
     }
     let mut g = GitRepo::open(&base_dir)?;
     if g.is_ancestor(&base, &head) {

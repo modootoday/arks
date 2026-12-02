@@ -475,10 +475,10 @@ impl FilesystemGitStore {
         if self.has_midx.load(Ordering::Acquire) {
             let midx_guard = self.midx.read().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = midx_guard.as_ref() {
-                if let Some((pack_id, offset)) = m.index.lookup(oid) {
-                    if let Some(reader) = m.readers.get(pack_id as usize) {
-                        return Some((Arc::clone(reader), offset));
-                    }
+                if let Some((pack_id, offset)) = m.index.lookup(oid)
+                    && let Some(reader) = m.readers.get(pack_id as usize)
+                {
+                    return Some((Arc::clone(reader), offset));
                 }
                 for reader in &m.uncovered {
                     if let Some(offset) = reader.index().find_offset(oid) {
@@ -611,10 +611,10 @@ impl FilesystemGitStore {
         }
         let mut f_opt = Some(f);
         for alt in self.alternate_stores() {
-            if let Ok(obj) = alt.get_shared(oid) {
-                if let Some(func) = f_opt.take() {
-                    return Ok(func(obj.kind, &obj.payload));
-                }
+            if let Ok(obj) = alt.get_shared(oid)
+                && let Some(func) = f_opt.take()
+            {
+                return Ok(func(obj.kind, &obj.payload));
             }
         }
         Err(StoreError::NotFound(oid.to_hex()))
@@ -764,10 +764,10 @@ impl FilesystemGitStore {
                 let name = ent.file_name();
                 if let Some(s) = name.to_str() {
                     let b = s.as_bytes();
-                    if b.len() == 2 {
-                        if let (Some(hi), Some(lo)) = (hex_nibble(b[0]), hex_nibble(b[1])) {
-                            mask[((hi << 4) | lo) as usize] = true;
-                        }
+                    if b.len() == 2
+                        && let (Some(hi), Some(lo)) = (hex_nibble(b[0]), hex_nibble(b[1]))
+                    {
+                        mask[((hi << 4) | lo) as usize] = true;
                     }
                 }
             }
@@ -909,10 +909,10 @@ impl FilesystemGitStore {
                 let name = ent.file_name();
                 if let Some(s) = name.to_str() {
                     let b = s.as_bytes();
-                    if b.len() == 2 {
-                        if let (Some(hi), Some(lo)) = (hex_nibble(b[0]), hex_nibble(b[1])) {
-                            mask[((hi << 4) | lo) as usize] = true;
-                        }
+                    if b.len() == 2
+                        && let (Some(hi), Some(lo)) = (hex_nibble(b[0]), hex_nibble(b[1]))
+                    {
+                        mask[((hi << 4) | lo) as usize] = true;
                     }
                 }
             }
@@ -945,10 +945,10 @@ impl FilesystemGitStore {
                 continue;
             }
             full[2..total_len].copy_from_slice(rest_bytes);
-            if let Ok(hex) = std::str::from_utf8(&full[..total_len]) {
-                if let Ok(oid) = Oid::from_hex(hex) {
-                    out.push(oid);
-                }
+            if let Ok(hex) = std::str::from_utf8(&full[..total_len])
+                && let Ok(oid) = Oid::from_hex(hex)
+            {
+                out.push(oid);
             }
         }
         out
@@ -983,17 +983,16 @@ impl FilesystemGitStore {
             }
             let pack_path = entry.path();
             let idx_path = pack_path.with_extension("idx");
-            if idx_path.is_file() {
-                if let Ok(reader) = PackReader::open(&pack_path, &idx_path, ObjectFormat::Sha1)
+            if idx_path.is_file()
+                && let Ok(reader) = PackReader::open(&pack_path, &idx_path, ObjectFormat::Sha1)
                     .or_else(|_| PackReader::open(&pack_path, &idx_path, ObjectFormat::Sha256))
-                {
-                    let reader = Arc::new(reader);
-                    if let Some(idx_name) = idx_path.file_name().and_then(|n| n.to_str()) {
-                        readers_by_idx.insert(idx_name.to_owned(), Arc::clone(&reader));
-                    }
-                    readers.push(reader);
-                    continue;
+            {
+                let reader = Arc::new(reader);
+                if let Some(idx_name) = idx_path.file_name().and_then(|n| n.to_str()) {
+                    readers_by_idx.insert(idx_name.to_owned(), Arc::clone(&reader));
                 }
+                readers.push(reader);
+                continue;
             }
             // Fallback for orphan `.pack` files lacking a valid `.idx` v2 sibling.
             let bytes = fs::read(&pack_path).map_err(|e| StoreError::Io(e.to_string()))?;
@@ -1080,10 +1079,10 @@ impl PackSession<'_> {
         if self.has_alternates {
             let mut f_opt = Some(f);
             for alt in self.store.alternate_stores() {
-                if let Ok(obj) = alt.get_shared(oid) {
-                    if let Some(func) = f_opt.take() {
-                        return Ok(func(obj.kind, &obj.payload));
-                    }
+                if let Ok(obj) = alt.get_shared(oid)
+                    && let Some(func) = f_opt.take()
+                {
+                    return Ok(func(obj.kind, &obj.payload));
                 }
             }
         }

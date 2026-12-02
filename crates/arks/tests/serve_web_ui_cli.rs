@@ -725,12 +725,11 @@ fn http_post_headers(
 
 fn extract_session_cookie(hdr: &str) -> String {
     for line in hdr.lines() {
-        if let Some(rest) = line.strip_prefix("Set-Cookie: ") {
-            if let Some(kv) = rest.split(';').next() {
-                if kv.starts_with("__Host-arks_session=") || kv.starts_with("arks_session=") {
-                    return kv.to_string();
-                }
-            }
+        if let Some(rest) = line.strip_prefix("Set-Cookie: ")
+            && let Some(kv) = rest.split(';').next()
+            && (kv.starts_with("__Host-arks_session=") || kv.starts_with("arks_session="))
+        {
+            return kv.to_string();
         }
     }
     String::new()

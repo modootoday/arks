@@ -64,13 +64,13 @@ impl BitSet {
 
     /// Set bit `idx`, growing the backing storage if `idx >= self.bit_len`.
     pub fn set(&mut self, idx: usize) {
-        if let Some(next_len) = idx.checked_add(1) {
-            if next_len > self.bit_len {
-                self.bit_len = next_len;
-                let need_words = next_len.div_ceil(64);
-                if self.words.len() < need_words {
-                    self.words.resize(need_words, 0);
-                }
+        if let Some(next_len) = idx.checked_add(1)
+            && next_len > self.bit_len
+        {
+            self.bit_len = next_len;
+            let need_words = next_len.div_ceil(64);
+            if self.words.len() < need_words {
+                self.words.resize(need_words, 0);
             }
         }
         let word = idx / 64;
@@ -273,10 +273,10 @@ pub fn decode_ewah_at(
     }
 
     let rem = bit_size % 64;
-    if rem != 0 {
-        if let Some(last) = out_words.last_mut() {
-            *last &= (1u64 << rem) - 1;
-        }
+    if rem != 0
+        && let Some(last) = out_words.last_mut()
+    {
+        *last &= (1u64 << rem) - 1;
     }
 
     Ok((
@@ -1234,10 +1234,10 @@ impl BitmapIndex {
             if exc_extra.contains(oid) {
                 continue;
             }
-            if let Some(bit) = self.bit_pos_of(oid) {
-                if exc_bits.contains(bit as usize) {
-                    continue;
-                }
+            if let Some(bit) = self.bit_pos_of(oid)
+                && exc_bits.contains(bit as usize)
+            {
+                continue;
             }
             extra_only += 1;
         }

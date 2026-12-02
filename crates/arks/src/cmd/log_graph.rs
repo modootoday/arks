@@ -278,10 +278,10 @@ impl<T: Copy + Eq> Graph<T> {
     /// when it was not waited for.
     fn shown_lanes(&self) -> Vec<T> {
         let mut lanes = self.before.clone();
-        if let Some(c) = self.commit {
-            if !lanes.contains(&c) {
-                lanes.push(c);
-            }
+        if let Some(c) = self.commit
+            && !lanes.contains(&c)
+        {
+            lanes.push(c);
         }
         lanes
     }

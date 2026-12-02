@@ -466,16 +466,13 @@ fn labels_route(
                 _ => {
                     let old = st.db.labels[idx].name.clone();
                     let new_name = str_field(&v, "new_name").map(str::to_string);
-                    if let Some(nn) = &new_name {
-                        if !nn.eq_ignore_ascii_case(&old)
-                            && st.db.labels.iter().any(|l| {
-                                l.owner == owner
-                                    && l.repo == repo
-                                    && l.name.eq_ignore_ascii_case(nn)
-                            })
-                        {
-                            return Ok(Some(invalid(format!("label {nn:?} already exists"))));
-                        }
+                    if let Some(nn) = &new_name
+                        && !nn.eq_ignore_ascii_case(&old)
+                        && st.db.labels.iter().any(|l| {
+                            l.owner == owner && l.repo == repo && l.name.eq_ignore_ascii_case(nn)
+                        })
+                    {
+                        return Ok(Some(invalid(format!("label {nn:?} already exists"))));
                     }
                     let l = &mut st.db.labels[idx];
                     if let Some(nn) = &new_name {
@@ -541,12 +538,12 @@ fn milestones_route(
     };
     let v = req.json();
     // Milestone state is `open` or `closed` ([[sot:root/arks-hub-gh-command-matrix]] rule 12a).
-    if let Some(s) = str_field(&v, "state") {
-        if !matches!(s, "open" | "closed") {
-            return Ok(Some(invalid(format!(
-                "invalid milestone state {s:?}: expected open or closed"
-            ))));
-        }
+    if let Some(s) = str_field(&v, "state")
+        && !matches!(s, "open" | "closed")
+    {
+        return Ok(Some(invalid(format!(
+            "invalid milestone state {s:?}: expected open or closed"
+        ))));
     }
     match (req.method, rest) {
         ("GET", []) => {
@@ -639,27 +636,25 @@ fn list_filter(st: &HubStore, req: &Req<'_>, i: &Issue) -> bool {
     if state != "all" && i.state != state {
         return false;
     }
-    if let Some(l) = req.query_param("labels") {
-        if !l
+    if let Some(l) = req.query_param("labels")
+        && !l
             .split(',')
             .filter(|x| !x.is_empty())
             .all(|x| i.labels.iter().any(|y| y.eq_ignore_ascii_case(x)))
-        {
-            return false;
-        }
+    {
+        return false;
     }
     let me = |s: String| if s == "@me" { st.actor.clone() } else { s };
-    if let Some(a) = req.query_param("assignee").map(me) {
-        if a == "none" && !i.assignees.is_empty()
-            || a != "none" && a != "*" && !i.assignees.contains(&a)
-        {
-            return false;
-        }
+    if let Some(a) = req.query_param("assignee").map(me)
+        && (a == "none" && !i.assignees.is_empty()
+            || a != "none" && a != "*" && !i.assignees.contains(&a))
+    {
+        return false;
     }
-    if let Some(c) = req.query_param("creator").map(me) {
-        if i.user != c {
-            return false;
-        }
+    if let Some(c) = req.query_param("creator").map(me)
+        && i.user != c
+    {
+        return false;
     }
     if let Some(m) = req.query_param("mentioned").map(me) {
         let tag = format!("@{m}");

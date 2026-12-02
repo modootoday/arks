@@ -745,10 +745,10 @@ pub fn pickaxe_hit(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<bool
                         Some(bl[bi - 1])
                     }
                 };
-                if let Some(l) = line {
-                    if re.is_match(l.strip_suffix(b"\n").unwrap_or(l)) {
-                        return Ok(true);
-                    }
+                if let Some(l) = line
+                    && re.is_match(l.strip_suffix(b"\n").unwrap_or(l))
+                {
+                    return Ok(true);
                 }
             }
             Ok(false)

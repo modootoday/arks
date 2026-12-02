@@ -219,25 +219,25 @@ impl CompatObjectMap {
     pub fn insert_pair(&mut self, sha1: Oid, sha256: Oid) -> Result<(), StoreError> {
         let k1 = sha1_key(&sha1)?;
         let k2 = sha256_key(&sha256)?;
-        if let Some(&existing) = self.sha1_to_sha256.get(&k1) {
-            if existing != sha256 {
-                return Err(StoreError::CompatFormat(format!(
-                    "conflicting SHA-1 -> SHA-256 mapping for {}: existing {}, attempted {}",
-                    sha1.to_hex(),
-                    existing.to_hex(),
-                    sha256.to_hex()
-                )));
-            }
+        if let Some(&existing) = self.sha1_to_sha256.get(&k1)
+            && existing != sha256
+        {
+            return Err(StoreError::CompatFormat(format!(
+                "conflicting SHA-1 -> SHA-256 mapping for {}: existing {}, attempted {}",
+                sha1.to_hex(),
+                existing.to_hex(),
+                sha256.to_hex()
+            )));
         }
-        if let Some(&existing) = self.sha256_to_sha1.get(&k2) {
-            if existing != sha1 {
-                return Err(StoreError::CompatFormat(format!(
-                    "conflicting SHA-256 -> SHA-1 mapping for {}: existing {}, attempted {}",
-                    sha256.to_hex(),
-                    existing.to_hex(),
-                    sha1.to_hex()
-                )));
-            }
+        if let Some(&existing) = self.sha256_to_sha1.get(&k2)
+            && existing != sha1
+        {
+            return Err(StoreError::CompatFormat(format!(
+                "conflicting SHA-256 -> SHA-1 mapping for {}: existing {}, attempted {}",
+                sha256.to_hex(),
+                existing.to_hex(),
+                sha1.to_hex()
+            )));
         }
         self.sha1_to_sha256.insert(k1, sha256);
         self.sha256_to_sha1.insert(k2, sha1);

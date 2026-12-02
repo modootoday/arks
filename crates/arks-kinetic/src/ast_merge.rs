@@ -458,10 +458,10 @@ fn extract_rust(
                 }
             }
             sp.push(k, name.clone(), s, e);
-            if matches!(ch.kind(), "impl_item" | "trait_item" | "mod_item") {
-                if let Some(body) = ch.child_by_field_name("body") {
-                    extract_rust(body, Some(&name), impls, sp);
-                }
+            if matches!(ch.kind(), "impl_item" | "trait_item" | "mod_item")
+                && let Some(body) = ch.child_by_field_name("body")
+            {
+                extract_rust(body, Some(&name), impls, sp);
             }
         }
     }
@@ -501,10 +501,10 @@ fn extract_python(n: Node<'_>, cls: Option<&str>, sp: &mut Spans<'_>) {
             }
             let name = cls.map_or(raw.clone(), |p| format!("{p}.{raw}"));
             sp.node(k, name.clone(), ch);
-            if inner.kind() == "class_definition" {
-                if let Some(body) = inner.child_by_field_name("body") {
-                    extract_python(body, Some(&name), sp);
-                }
+            if inner.kind() == "class_definition"
+                && let Some(body) = inner.child_by_field_name("body")
+            {
+                extract_python(body, Some(&name), sp);
             }
         }
     }
@@ -522,22 +522,22 @@ fn extract_ts(root: Node<'_>, sp: &mut Spans<'_>) {
         } else if matches!(inner.kind(), "lexical_declaration" | "variable_declaration") {
             let k = ts_var_kind(inner, sp.1);
             for d in kids(inner) {
-                if d.kind() == "variable_declarator" {
-                    if let Some(n) = ident_fld(d, "name", sp.1) {
-                        sp.node(k, n, ch);
-                    }
+                if d.kind() == "variable_declarator"
+                    && let Some(n) = ident_fld(d, "name", sp.1)
+                {
+                    sp.node(k, n, ch);
                 }
             }
         } else if let Some((k, name)) = decl_identity(AstLanguage::TypeScript, ch, sp.1) {
             sp.node(k, name.clone(), ch);
-            if k == "class" {
-                if let Some(body) = inner.child_by_field_name("body") {
-                    for m in kids(body) {
-                        if m.kind() == "method_definition" {
-                            if let Some(mn) = fld(m, "name", sp.1) {
-                                sp.node("method", format!("{name}.{mn}"), m);
-                            }
-                        }
+            if k == "class"
+                && let Some(body) = inner.child_by_field_name("body")
+            {
+                for m in kids(body) {
+                    if m.kind() == "method_definition"
+                        && let Some(mn) = fld(m, "name", sp.1)
+                    {
+                        sp.node("method", format!("{name}.{mn}"), m);
                     }
                 }
             }
@@ -787,10 +787,10 @@ fn rust_use_root_prefix(mut arg: Node<'_>, src: &str) -> Option<String> {
 fn classify_import_key(lang: AstLanguage, n: Node<'_>, src: &str, full: &str) -> ItemKey {
     match (lang, n.kind()) {
         (AstLanguage::Rust, "use_declaration") => {
-            if let Some(arg) = n.child_by_field_name("argument") {
-                if let Some(prefix) = rust_use_root_prefix(arg, src) {
-                    return ItemKey::Import(format!("rs:{prefix}"));
-                }
+            if let Some(arg) = n.child_by_field_name("argument")
+                && let Some(prefix) = rust_use_root_prefix(arg, src)
+            {
+                return ItemKey::Import(format!("rs:{prefix}"));
             }
             ItemKey::Other("use_declaration".into(), compact(full))
         }
@@ -854,14 +854,14 @@ fn decompose_source(lang: AstLanguage, src: &str) -> Option<Vec<AstItem>> {
     let mut pending: Option<usize> = None;
     let mut pending_has_attr = false;
     for (idx, &n) in nodes.iter().enumerate() {
-        if is_comment(lang, n) && pending.is_none() {
-            if let Some((last, ls, lrow)) = items.last_mut() {
-                if n.start_position().row == *lrow {
-                    last.1 = src.get(*ls..n.end_byte())?.to_string();
-                    *lrow = n.end_position().row;
-                    continue;
-                }
-            }
+        if is_comment(lang, n)
+            && pending.is_none()
+            && let Some((last, ls, lrow)) = items.last_mut()
+            && n.start_position().row == *lrow
+        {
+            last.1 = src.get(*ls..n.end_byte())?.to_string();
+            *lrow = n.end_position().row;
+            continue;
         }
         let is_attr = (lang == AstLanguage::Rust && n.kind() == "attribute_item")
             || (matches!(lang, AstLanguage::TypeScript | AstLanguage::Tsx)
@@ -887,26 +887,25 @@ fn decompose_source(lang: AstLanguage, src: &str) -> Option<Vec<AstItem>> {
         pending_has_attr = false;
         let text = src.get(start..n.end_byte())?.to_string();
         let key = classify_top(lang, n, src, &text);
-        if key == ItemKey::GoImports {
-            if let Some((prev, ps, prow)) = items.last_mut() {
-                if prev.0 == ItemKey::GoImports {
-                    prev.1 = src.get(*ps..n.end_byte())?.to_string();
-                    *prow = n.end_position().row;
-                    continue;
-                }
-            }
+        if key == ItemKey::GoImports
+            && let Some((prev, ps, prow)) = items.last_mut()
+            && prev.0 == ItemKey::GoImports
+        {
+            prev.1 = src.get(*ps..n.end_byte())?.to_string();
+            *prow = n.end_position().row;
+            continue;
         }
         items.push(((key, text), start, n.end_position().row));
     }
-    if let Some(start) = pending {
-        if let Some(last) = nodes.last() {
-            let text = src.get(start..last.end_byte())?.to_string();
-            items.push((
-                (ItemKey::Other("comment".into(), compact(&text)), text),
-                start,
-                last.end_position().row,
-            ));
-        }
+    if let Some(start) = pending
+        && let Some(last) = nodes.last()
+    {
+        let text = src.get(start..last.end_byte())?.to_string();
+        items.push((
+            (ItemKey::Other("comment".into(), compact(&text)), text),
+            start,
+            last.end_position().row,
+        ));
     }
     Some(items.into_iter().map(|(it, _, _)| it).collect())
 }
@@ -1210,10 +1209,10 @@ fn merge_go_imports(base: &str, ours: &str, theirs: &str) -> Option<String> {
             continue;
         }
         let ot = o_map.get(pkg)?;
-        if let Some(tt) = t_map.get(pkg) {
-            if ot != tt {
-                return None;
-            }
+        if let Some(tt) = t_map.get(pkg)
+            && ot != tt
+        {
+            return None;
         }
         if emitted.insert(pkg.clone()) {
             merged.push(ot.clone());

@@ -182,13 +182,13 @@ fn split_host_port(authority: &str) -> Option<(String, Option<u16>)> {
         };
         return Some((host, port));
     }
-    if let Some((h, p)) = hostport.rsplit_once(':') {
-        if let Ok(port) = p.parse::<u16>() {
-            if h.is_empty() {
-                return None;
-            }
-            return Some((h.to_string(), Some(port)));
+    if let Some((h, p)) = hostport.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>()
+    {
+        if h.is_empty() {
+            return None;
         }
+        return Some((h.to_string(), Some(port)));
     }
     Some((hostport.to_string(), None))
 }
@@ -216,19 +216,20 @@ fn parse_remote_url_parts(raw: &str) -> Option<RemoteUrlParts> {
         }
     }
     // SCP-like SSH remote: `[user@]host:owner/repo[.git]` (exclude Windows drive letters).
-    if !trimmed.contains("://") {
-        if let Some((left, raw_path)) = trimmed.split_once(':') {
-            if left.len() > 1 && !left.contains('/') && !left.contains('\\') {
-                let host = left.rsplit_once('@').map(|(_, h)| h).unwrap_or(left).trim();
-                if !host.is_empty() {
-                    return Some(RemoteUrlParts {
-                        scheme: "ssh",
-                        host: host.to_string(),
-                        port: None,
-                        path: clean_repo_path(raw_path),
-                    });
-                }
-            }
+    if !trimmed.contains("://")
+        && let Some((left, raw_path)) = trimmed.split_once(':')
+        && left.len() > 1
+        && !left.contains('/')
+        && !left.contains('\\')
+    {
+        let host = left.rsplit_once('@').map(|(_, h)| h).unwrap_or(left).trim();
+        if !host.is_empty() {
+            return Some(RemoteUrlParts {
+                scheme: "ssh",
+                host: host.to_string(),
+                port: None,
+                path: clean_repo_path(raw_path),
+            });
         }
     }
     None
@@ -497,11 +498,11 @@ pub fn inject_pr_arks_meta(
         if let Some(rel_end) = body[after_head..].find("-->") {
             let candidate = body[after_head..after_head + rel_end].trim();
             let end = after_head + rel_end + 3;
-            if let Ok(existing) = serde_json::from_str::<PrArksMeta>(candidate) {
-                if existing.schema >= 1 {
-                    valid_span = Some((start, end));
-                    break;
-                }
+            if let Ok(existing) = serde_json::from_str::<PrArksMeta>(candidate)
+                && existing.schema >= 1
+            {
+                valid_span = Some((start, end));
+                break;
             }
             if malformed_span.is_none() && candidate.starts_with('{') && !candidate.contains("<!--")
             {
@@ -536,10 +537,10 @@ pub fn extract_pr_arks_meta(body: &str) -> Option<PrArksMeta> {
         let after_head = start + PR_ARKS_META_MARKER_HEAD.len();
         if let Some(rel_end) = body[after_head..].find("-->") {
             let candidate = body[after_head..after_head + rel_end].trim();
-            if let Ok(meta) = serde_json::from_str::<PrArksMeta>(candidate) {
-                if meta.schema >= 1 {
-                    return Some(meta);
-                }
+            if let Ok(meta) = serde_json::from_str::<PrArksMeta>(candidate)
+                && meta.schema >= 1
+            {
+                return Some(meta);
             }
         }
         search_from = after_head;
@@ -552,21 +553,20 @@ pub fn upsert_stack_table_in_body(existing_body: &str, table: &str) -> String {
     if let (Some(s), Some(e)) = (
         existing_body.find(STACK_TABLE_START),
         existing_body.find(STACK_TABLE_END),
-    ) {
-        if s <= e {
-            let mut rebuilt = String::new();
-            rebuilt.push_str(existing_body[..s].trim_end());
-            if !rebuilt.is_empty() {
-                rebuilt.push_str("\n\n");
-            }
-            rebuilt.push_str(table);
-            let tail = existing_body[e + STACK_TABLE_END.len()..].trim_start();
-            if !tail.is_empty() {
-                rebuilt.push_str("\n\n");
-                rebuilt.push_str(tail);
-            }
-            return rebuilt;
+    ) && s <= e
+    {
+        let mut rebuilt = String::new();
+        rebuilt.push_str(existing_body[..s].trim_end());
+        if !rebuilt.is_empty() {
+            rebuilt.push_str("\n\n");
         }
+        rebuilt.push_str(table);
+        let tail = existing_body[e + STACK_TABLE_END.len()..].trim_start();
+        if !tail.is_empty() {
+            rebuilt.push_str("\n\n");
+            rebuilt.push_str(tail);
+        }
+        return rebuilt;
     }
     if existing_body.trim().is_empty() {
         table.to_string()
@@ -605,10 +605,12 @@ pub fn arks_serve_kinetic_url(api_base: &str, repo_slug: &str, subpath: &str) ->
     if slug.is_empty() || slug == "local/repo" {
         return format!("{base}/api/v1/kinetic/{sub}");
     }
-    if let Some((owner, repo)) = slug.split_once('/') {
-        if !owner.is_empty() && !repo.is_empty() && !repo.contains('/') {
-            return format!("{base}/api/v1/repos/{owner}/{repo}/kinetic/{sub}");
-        }
+    if let Some((owner, repo)) = slug.split_once('/')
+        && !owner.is_empty()
+        && !repo.is_empty()
+        && !repo.contains('/')
+    {
+        return format!("{base}/api/v1/repos/{owner}/{repo}/kinetic/{sub}");
     }
     format!("{base}/{slug}/api/v1/kinetic/{sub}")
 }

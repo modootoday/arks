@@ -281,25 +281,25 @@ impl KineticStore {
         repo: &Repository,
         commit_oid: &Oid,
     ) -> Result<ConflictExpr<Option<Oid>>, KineticError> {
-        if let Some(env) = self.get_envelope(commit_oid)? {
-            if let Some(cid) = env.conflict_ref.as_deref() {
-                let manifest = self.get_conflict_manifest(cid)?;
-                let mut adds = Vec::with_capacity(manifest.root_tree_expr.adds.len());
-                for opt in &manifest.root_tree_expr.adds {
-                    adds.push(match opt {
-                        Some(hex) => Some(Oid::from_hex(hex)?),
-                        None => None,
-                    });
-                }
-                let mut removes = Vec::with_capacity(manifest.root_tree_expr.removes.len());
-                for opt in &manifest.root_tree_expr.removes {
-                    removes.push(match opt {
-                        Some(hex) => Some(Oid::from_hex(hex)?),
-                        None => None,
-                    });
-                }
-                return ConflictExpr::new(adds, removes);
+        if let Some(env) = self.get_envelope(commit_oid)?
+            && let Some(cid) = env.conflict_ref.as_deref()
+        {
+            let manifest = self.get_conflict_manifest(cid)?;
+            let mut adds = Vec::with_capacity(manifest.root_tree_expr.adds.len());
+            for opt in &manifest.root_tree_expr.adds {
+                adds.push(match opt {
+                    Some(hex) => Some(Oid::from_hex(hex)?),
+                    None => None,
+                });
             }
+            let mut removes = Vec::with_capacity(manifest.root_tree_expr.removes.len());
+            for opt in &manifest.root_tree_expr.removes {
+                removes.push(match opt {
+                    Some(hex) => Some(Oid::from_hex(hex)?),
+                    None => None,
+                });
+            }
+            return ConflictExpr::new(adds, removes);
         }
         let raw = repo.get_object(commit_oid)?;
         let commit = Commit::decode(&raw.payload)?;
@@ -473,15 +473,14 @@ impl KineticStore {
             .filter_map(|hex| Oid::from_hex(hex).ok())
             .collect();
         while let Some(oid) = queue.pop_front() {
-            if let Ok(raw) = repo.get_object(&oid) {
-                if raw.kind == ObjectKind::Commit {
-                    if let Ok(commit) = Commit::decode(&raw.payload) {
-                        for parent in commit.parents {
-                            let hex = parent.to_hex();
-                            if live.insert(hex) {
-                                queue.push_back(parent);
-                            }
-                        }
+            if let Ok(raw) = repo.get_object(&oid)
+                && raw.kind == ObjectKind::Commit
+                && let Ok(commit) = Commit::decode(&raw.payload)
+            {
+                for parent in commit.parents {
+                    let hex = parent.to_hex();
+                    if live.insert(hex) {
+                        queue.push_back(parent);
                     }
                 }
             }
@@ -743,11 +742,11 @@ impl KineticStore {
         }
         let mut conflicted = Vec::new();
         for oid in commit_oids {
-            if let Some(env) = self.get_envelope(oid)? {
-                if env.has_conflicts() {
-                    let hex = oid.to_hex();
-                    conflicted.push(hex[..12.min(hex.len())].to_string());
-                }
+            if let Some(env) = self.get_envelope(oid)?
+                && env.has_conflicts()
+            {
+                let hex = oid.to_hex();
+                conflicted.push(hex[..12.min(hex.len())].to_string());
             }
         }
         if !conflicted.is_empty() {
@@ -817,19 +816,19 @@ impl KineticStore {
                         None => None,
                     };
 
-                    if let Ok(raw_oid) = Oid::from_hex(oid_hex) {
-                        if let Some(commit_oid) = peel_to_commit_oid(repo, &raw_oid) {
-                            let commit_hex = commit_oid.to_hex();
-                            if let Ok(env) = self.get_or_synth_envelope(repo, &commit_oid) {
-                                let replaced = old_commit_hex
-                                    .as_deref()
-                                    .filter(|old| *old != commit_hex.as_str());
-                                view.record_change_commit(
-                                    &env.change_uid.to_base32(),
-                                    &commit_hex,
-                                    replaced,
-                                );
-                            }
+                    if let Ok(raw_oid) = Oid::from_hex(oid_hex)
+                        && let Some(commit_oid) = peel_to_commit_oid(repo, &raw_oid)
+                    {
+                        let commit_hex = commit_oid.to_hex();
+                        if let Ok(env) = self.get_or_synth_envelope(repo, &commit_oid) {
+                            let replaced = old_commit_hex
+                                .as_deref()
+                                .filter(|old| *old != commit_hex.as_str());
+                            view.record_change_commit(
+                                &env.change_uid.to_base32(),
+                                &commit_hex,
+                                replaced,
+                            );
                         }
                     }
                     view.refs.insert(name, RefState::Resolved(oid_hex.clone()));
@@ -1024,12 +1023,12 @@ pub fn list_remote_head_refs(repo: &Repository) -> Vec<String> {
     }
     if let Ok(listed) = repo.refs().list_refs("refs/remotes/") {
         for (name, _) in listed {
-            if let Some(rest) = name.strip_prefix("refs/remotes/") {
-                if let Some(remote) = rest.strip_suffix("/HEAD") {
-                    if !remote.is_empty() && !remote.contains('/') {
-                        remotes.insert(name);
-                    }
-                }
+            if let Some(rest) = name.strip_prefix("refs/remotes/")
+                && let Some(remote) = rest.strip_suffix("/HEAD")
+                && !remote.is_empty()
+                && !remote.contains('/')
+            {
+                remotes.insert(name);
             }
         }
     }

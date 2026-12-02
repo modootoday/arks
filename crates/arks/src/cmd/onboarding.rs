@@ -144,12 +144,12 @@ fn render_fish_completion(entries: &[CompletionEntry]) -> String {
                 lines.push(format!(
                     "complete -c arks -n '__fish_seen_subcommand_from {name}' -l '{long}' -d 'Option --{long}'"
                 ));
-            } else if let Some(short) = flag.strip_prefix('-') {
-                if short.len() == 1 {
-                    lines.push(format!(
+            } else if let Some(short) = flag.strip_prefix('-')
+                && short.len() == 1
+            {
+                lines.push(format!(
                         "complete -c arks -n '__fish_seen_subcommand_from {name}' -s '{short}' -d 'Option -{short}'"
                     ));
-                }
             }
         }
     }
@@ -641,14 +641,13 @@ fn read_origin_url(repo: &arks_repo::Repository) -> Option<String> {
             };
             continue;
         }
-        if in_origin {
-            if let Some((k, v)) = line.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("url") {
-                    let val = v.trim().trim_matches('"');
-                    if !val.is_empty() {
-                        found = Some(redact_url_credentials(val));
-                    }
-                }
+        if in_origin
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("url")
+        {
+            let val = v.trim().trim_matches('"');
+            if !val.is_empty() {
+                found = Some(redact_url_credentials(val));
             }
         }
     }
@@ -783,12 +782,11 @@ pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
                         let (_, view) = ks.journal().current_view().ok()?;
                         let mut count = 0usize;
                         for oid_hex in view.visible_heads.iter() {
-                            if let Ok(oid) = arks_oid::Oid::from_hex(oid_hex) {
-                                if let Ok(Some(env)) = ks.get_envelope(&oid) {
-                                    if env.conflict_ref.is_some() {
-                                        count += 1;
-                                    }
-                                }
+                            if let Ok(oid) = arks_oid::Oid::from_hex(oid_hex)
+                                && let Ok(Some(env)) = ks.get_envelope(&oid)
+                                && env.conflict_ref.is_some()
+                            {
+                                count += 1;
                             }
                         }
                         Some(count)

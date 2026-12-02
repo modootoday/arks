@@ -458,16 +458,16 @@ impl Parser<'_> {
             });
         }
         // Fast path: `file("src/** & ~**/*.generated.rs")` quoted string.
-        if let TokenKind::Str(s) = first_tok.kind {
-            if matches!(
+        if let TokenKind::Str(s) = first_tok.kind
+            && matches!(
                 self.tokens.get(self.idx + 1).map(|t| &t.kind),
                 Some(TokenKind::RParen)
-            ) {
-                self.next();
-                self.next();
-                let fs = parse_fileset(&s)?;
-                return Ok(RevsetExpr::File(fs));
-            }
+            )
+        {
+            self.next();
+            self.next();
+            let fs = parse_fileset(&s)?;
+            return Ok(RevsetExpr::File(fs));
         }
         let start_byte = first_tok.pos;
         let mut depth = 1usize;

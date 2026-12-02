@@ -113,10 +113,10 @@ pub fn resolve_symmetric_repo_file_at_rev(
     let tree_map = arks_repo::commit_tree_map(repo, &oid).ok()?;
     let candidates = [format!(".arks/{clean}"), format!(".github/{clean}"), clean];
     for path in candidates {
-        if let Some(blob_oid) = tree_map.get(&path) {
-            if let Some(bytes) = super::load_blob(repo, blob_oid) {
-                return Some((path, String::from_utf8_lossy(&bytes).into_owned()));
-            }
+        if let Some(blob_oid) = tree_map.get(&path)
+            && let Some(bytes) = super::load_blob(repo, blob_oid)
+        {
+            return Some((path, String::from_utf8_lossy(&bytes).into_owned()));
         }
     }
     None
@@ -262,10 +262,10 @@ pub fn resolve_local_composite_action_at_rev(
         format!("actions/{clean}/action.yaml"),
     ];
     for path in candidates {
-        if let Some(blob_oid) = tree_map.get(&path) {
-            if let Some(bytes) = super::load_blob(repo, blob_oid) {
-                return Some((path, String::from_utf8_lossy(&bytes).into_owned()));
-            }
+        if let Some(blob_oid) = tree_map.get(&path)
+            && let Some(bytes) = super::load_blob(repo, blob_oid)
+        {
+            return Some((path, String::from_utf8_lossy(&bytes).into_owned()));
         }
     }
     None
@@ -409,10 +409,9 @@ pub fn handle_resolve_inline(
             .pull_requests
             .iter_mut()
             .find(|p| p.head_branch == branch)
+            && let Some(c) = pr.inline_comments.iter_mut().find(|c| c.id == id)
         {
-            if let Some(c) = pr.inline_comments.iter_mut().find(|c| c.id == id) {
-                c.resolved = !c.resolved;
-            }
+            c.resolved = !c.resolved;
         }
         let _ = store.commit();
     }

@@ -39,10 +39,10 @@ fn accept_header_for(provider: StackForgeProvider) -> &'static str {
 
 fn stack_https_policy() -> arks_net::HttpsPolicy {
     let mut policy = arks_net::HttpsPolicy::from_environment();
-    if let Ok(p) = env::var("ARKS_HUB_CA_FILE") {
-        if !p.trim().is_empty() {
-            policy.add_ca_file(p.into());
-        }
+    if let Ok(p) = env::var("ARKS_HUB_CA_FILE")
+        && !p.trim().is_empty()
+    {
+        policy.add_ca_file(p.into());
     }
     policy
 }
@@ -294,10 +294,9 @@ fn parse_github_link_next(headers: &[(String, String)], expected_base: &str) -> 
                 .strip_prefix('<')
                 .and_then(|s| s.strip_suffix('>'))
                 .map(str::trim)
+                && (inner.starts_with('/') || same_origin(expected_base, inner))
             {
-                if inner.starts_with('/') || same_origin(expected_base, inner) {
-                    return Some(inner.to_string());
-                }
+                return Some(inner.to_string());
             }
         }
     }

@@ -359,10 +359,10 @@ fn resolve_commit_change_uid(
     if let Ok(Some(env)) = kstore.get_envelope(oid) {
         return env.change_uid;
     }
-    if let Some(note) = arks_kinetic::notes_history::read_commit_history_note(repo, oid) {
-        if let Ok(uid) = ChangeUid::parse_base32(&note.change_uid) {
-            return uid;
-        }
+    if let Some(note) = arks_kinetic::notes_history::read_commit_history_note(repo, oid)
+        && let Ok(uid) = ChangeUid::parse_base32(&note.change_uid)
+    {
+        return uid;
     }
     if let Some(cid) = extract_any_change_id_string(&commit.message) {
         return ChangeUid::from_change_id_string(&cid);
@@ -384,12 +384,12 @@ fn build_commit_track_info(
     if let Some(u) = known_uid {
         push_unique(&mut change_ids, u.to_string());
     }
-    if let Some(ks) = kstore {
-        if let Ok(Some(env)) = ks.get_envelope(&oid) {
-            let u = env.change_uid.to_base32();
-            persisted_uid = Some(u.clone());
-            push_unique(&mut change_ids, u);
-        }
+    if let Some(ks) = kstore
+        && let Ok(Some(env)) = ks.get_envelope(&oid)
+    {
+        let u = env.change_uid.to_base32();
+        persisted_uid = Some(u.clone());
+        push_unique(&mut change_ids, u);
     }
     let trailer_change_id = extract_any_change_id_string(&commit.message);
     for id in extract_all_change_id_strings(&commit.message) {
@@ -671,18 +671,18 @@ fn load_prior_baseline_view(
         while idx < ops.len() && is_external_git_op(&ops[idx]) {
             idx += 1;
         }
-        if let Some(op) = ops.get(idx) {
-            if let Ok(v) = kstore.journal().load_view(&op.view_id) {
-                return Some(v);
-            }
+        if let Some(op) = ops.get(idx)
+            && let Ok(v) = kstore.journal().load_view(&op.view_id)
+        {
+            return Some(v);
         }
         return pre_sync_view;
     }
 
-    if let Some(op) = ops.get(idx) {
-        if let Ok(v) = kstore.journal().load_view(&op.view_id) {
-            return Some(v);
-        }
+    if let Some(op) = ops.get(idx)
+        && let Ok(v) = kstore.journal().load_view(&op.view_id)
+    {
+        return Some(v);
     }
     pre_sync_view
 }
@@ -720,17 +720,17 @@ fn collect_prior_stack_candidates(
     if let Some(pv) = prior_view {
         for (uid, oids) in &pv.change_index {
             for hex in oids {
-                if let Ok(oid) = Oid::from_hex(hex) {
-                    if !trunk_ancestors.contains(&oid) {
-                        cand_map
-                            .entry(oid)
-                            .and_modify(|existing| {
-                                if existing.is_none() {
-                                    *existing = Some(uid.clone());
-                                }
-                            })
-                            .or_insert_with(|| Some(uid.clone()));
-                    }
+                if let Ok(oid) = Oid::from_hex(hex)
+                    && !trunk_ancestors.contains(&oid)
+                {
+                    cand_map
+                        .entry(oid)
+                        .and_modify(|existing| {
+                            if existing.is_none() {
+                                *existing = Some(uid.clone());
+                            }
+                        })
+                        .or_insert_with(|| Some(uid.clone()));
                 }
             }
         }
@@ -741,19 +741,19 @@ fn collect_prior_stack_candidates(
                 walk_tips.push(oid);
             }
         }
-        if let Some(ref sym) = pv.head_ref {
-            if let Some(state) = pv.refs.get(sym) {
-                for t in state.targets() {
-                    if let Ok(oid) = Oid::from_hex(t) {
-                        walk_tips.push(oid);
-                    }
+        if let Some(ref sym) = pv.head_ref
+            && let Some(state) = pv.refs.get(sym)
+        {
+            for t in state.targets() {
+                if let Ok(oid) = Oid::from_hex(t) {
+                    walk_tips.push(oid);
                 }
             }
         }
-        if let Some(ref h) = pv.head_oid {
-            if let Ok(oid) = Oid::from_hex(h) {
-                walk_tips.push(oid);
-            }
+        if let Some(ref h) = pv.head_oid
+            && let Ok(oid) = Oid::from_hex(h)
+        {
+            walk_tips.push(oid);
         }
 
         for tip in walk_tips {
@@ -937,19 +937,18 @@ fn reconcile_rewritten_stack_commits(
             let mut env =
                 existing_env.unwrap_or_else(|| KineticEnvelope::new_draft(&cur.oid, uid_val));
             env.change_uid = uid_val;
-            if let Some(ref prev_hex) = previous_oid {
-                if !env
+            if let Some(ref prev_hex) = previous_oid
+                && !env
                     .predecessors
                     .iter()
                     .any(|e| e.old_commit_oid == *prev_hex)
-                {
-                    env.predecessors.push(MutationEdge {
-                        old_commit_oid: prev_hex.clone(),
-                        cause: MutationCause::ExternalImport,
-                        timestamp_ms: arks_kinetic::atomic::now_ms(),
-                        actor: actor.clone(),
-                    });
-                }
+            {
+                env.predecessors.push(MutationEdge {
+                    old_commit_oid: prev_hex.clone(),
+                    cause: MutationCause::ExternalImport,
+                    timestamp_ms: arks_kinetic::atomic::now_ms(),
+                    actor: actor.clone(),
+                });
             }
             let _ = kstore.put_envelope(&env);
         }
@@ -1149,10 +1148,10 @@ fn cmd_stack_submit(args: &[String]) -> CliResult<()> {
 
     // Push tracking branches `refs/heads/arks/stack/<short-uid>` with `--force-with-lease`
     // over HTTP(S), SSH, or `git://`, strictly propagating errors.
-    if !opts.no_push {
-        if let Some((rn, remote_url)) = remote_resolved {
-            push_stack_branches(&mut repo, rn.as_deref(), &remote_url, &specs)?;
-        }
+    if !opts.no_push
+        && let Some((rn, remote_url)) = remote_resolved
+    {
+        push_stack_branches(&mut repo, rn.as_deref(), &remote_url, &specs)?;
     }
 
     let outcome = arks_hub::stack::submit_stack_opts(
@@ -1242,15 +1241,15 @@ fn cmd_stack_sync(args: &[String]) -> CliResult<()> {
     }
 
     // Best-effort fetch of remote trunk when the remote is a Git network URL.
-    if let Some((_, ref remote_url)) = remote_resolved {
-        if is_network_git_remote(remote_url) {
-            let _ = fetch_remote_with(
-                &mut repo,
-                remote_url,
-                &remote_name,
-                &FetchOptions::default(),
-            );
-        }
+    if let Some((_, ref remote_url)) = remote_resolved
+        && is_network_git_remote(remote_url)
+    {
+        let _ = fetch_remote_with(
+            &mut repo,
+            remote_url,
+            &remote_name,
+            &FetchOptions::default(),
+        );
     }
 
     let has_explicit_forge = opts.provider.is_some() || opts.api_base.is_some();
@@ -1334,78 +1333,76 @@ fn cmd_stack_sync(args: &[String]) -> CliResult<()> {
     // when all stack commits have landed).
     let mut restacked = 0usize;
     let mut journal_committed = false;
-    if !sync_out.merged_change_uids.is_empty() {
-        if let Some(target_trunk_oid) = new_trunk_oid {
-            let prev_oid = current_wc_oid_for_repo(&repo, &view).or_else(|| current_wc_oid(&view));
-            let branch_to_advance = checked_out_branch_if_at(&repo, &tip);
-            let (count, new_tip_oid) = restack_open_commits(
-                &mut repo,
-                &kstore,
-                &mut view,
-                &specs,
-                &sync_out.merged_change_uids,
-                old_stop_oid,
-                target_trunk_oid,
-            )?;
-            restacked = count;
-            for tc in &mut tracked_commits {
-                if tc.status == "open" {
-                    if let Some(oids) = view.change_index.get(&tc.change_uid) {
-                        if let Some(latest_oid) = oids.last() {
-                            if latest_oid != &tc.commit_oid {
-                                tc.previous_oid = Some(tc.commit_oid.clone());
-                                tc.commit_oid = latest_oid.clone();
-                            }
-                        }
-                    }
-                }
+    if !sync_out.merged_change_uids.is_empty()
+        && let Some(target_trunk_oid) = new_trunk_oid
+    {
+        let prev_oid = current_wc_oid_for_repo(&repo, &view).or_else(|| current_wc_oid(&view));
+        let branch_to_advance = checked_out_branch_if_at(&repo, &tip);
+        let (count, new_tip_oid) = restack_open_commits(
+            &mut repo,
+            &kstore,
+            &mut view,
+            &specs,
+            &sync_out.merged_change_uids,
+            old_stop_oid,
+            target_trunk_oid,
+        )?;
+        restacked = count;
+        for tc in &mut tracked_commits {
+            if tc.status == "open"
+                && let Some(oids) = view.change_index.get(&tc.change_uid)
+                && let Some(latest_oid) = oids.last()
+                && latest_oid != &tc.commit_oid
+            {
+                tc.previous_oid = Some(tc.commit_oid.clone());
+                tc.commit_oid = latest_oid.clone();
             }
-            let target_wc_oid = new_tip_oid.unwrap_or(target_trunk_oid);
-            let target_wc_hex = target_wc_oid.to_hex();
-            for spec in &specs {
-                if spec.commit_oid != target_wc_hex {
-                    view.visible_heads.remove(&spec.commit_oid);
-                }
-            }
-            materialize_commit_to_worktree(&repo, &target_wc_oid, prev_oid.as_ref())?;
-            sync_colocated_head_and_index(&mut repo, &target_wc_oid, branch_to_advance.as_deref())?;
-            let target_uid = kstore
-                .get_or_synth_envelope(&repo, &target_wc_oid)
-                .map_err(|e| CliError::Msg(e.to_string()))?
-                .change_uid
-                .to_base32();
-            view.workspaces.insert(
-                ws_id.clone(),
-                WorkspaceView {
-                    workspace_id: ws_id.clone(),
-                    commit_oid: target_wc_hex.clone(),
-                    change_uid: Some(target_uid),
-                },
-            );
-            view.visible_heads.insert(target_wc_hex);
-            record_colocated_head_in_view(&repo, &mut view);
-            let op_desc = if new_tip_oid.is_some() {
-                format!("stack sync: restacked {restacked} open commit(s)")
-            } else {
-                format!(
-                    "stack sync: all {} stack commit(s) landed on `{}`",
-                    sync_out.merged_change_uids.len(),
-                    opts.trunk
-                )
-            };
-            kstore
-                .journal()
-                .commit_op(
-                    heads.clone(),
-                    &view,
-                    default_actor(),
-                    &ws_id,
-                    vec!["arks".into(), "stack".into(), "sync".into()],
-                    op_desc,
-                )
-                .map_err(|e| CliError::Msg(e.to_string()))?;
-            journal_committed = true;
         }
+        let target_wc_oid = new_tip_oid.unwrap_or(target_trunk_oid);
+        let target_wc_hex = target_wc_oid.to_hex();
+        for spec in &specs {
+            if spec.commit_oid != target_wc_hex {
+                view.visible_heads.remove(&spec.commit_oid);
+            }
+        }
+        materialize_commit_to_worktree(&repo, &target_wc_oid, prev_oid.as_ref())?;
+        sync_colocated_head_and_index(&mut repo, &target_wc_oid, branch_to_advance.as_deref())?;
+        let target_uid = kstore
+            .get_or_synth_envelope(&repo, &target_wc_oid)
+            .map_err(|e| CliError::Msg(e.to_string()))?
+            .change_uid
+            .to_base32();
+        view.workspaces.insert(
+            ws_id.clone(),
+            WorkspaceView {
+                workspace_id: ws_id.clone(),
+                commit_oid: target_wc_hex.clone(),
+                change_uid: Some(target_uid),
+            },
+        );
+        view.visible_heads.insert(target_wc_hex);
+        record_colocated_head_in_view(&repo, &mut view);
+        let op_desc = if new_tip_oid.is_some() {
+            format!("stack sync: restacked {restacked} open commit(s)")
+        } else {
+            format!(
+                "stack sync: all {} stack commit(s) landed on `{}`",
+                sync_out.merged_change_uids.len(),
+                opts.trunk
+            )
+        };
+        kstore
+            .journal()
+            .commit_op(
+                heads.clone(),
+                &view,
+                default_actor(),
+                &ws_id,
+                vec!["arks".into(), "stack".into(), "sync".into()],
+                op_desc,
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        journal_committed = true;
     }
 
     if !journal_committed && view_dirty {

@@ -336,24 +336,24 @@ fn create(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
         (None, Some(f)) => Some(read_input(Some(f))?),
         _ => None,
     };
-    if a.has(&["--fail-on-no-commits"]) {
-        if let Ok(latest) = ctx.get(&format!("/repos/{o}/{r}/releases/latest")) {
-            let target = a.get(&["--target"]).map(str::to_string);
-            let base = s(&latest, "tag_name");
-            let tip = target.unwrap_or_else(|| s(&latest, "target_commitish").to_string());
-            let (Ok(b), Ok(t)) = (
-                ctx.get(&format!("/repos/{o}/{r}/commits/{}", seg(base))),
-                ctx.get(&format!("/repos/{o}/{r}/commits/{}", seg(&tip))),
-            ) else {
-                return Err(Fail::Api(
-                    "cannot compare commits without Git content on the forge".into(),
-                ));
-            };
-            if s(&b, "sha") == s(&t, "sha") {
-                return Err(Fail::Api(format!(
-                    "no new commits since the last release ({base})"
-                )));
-            }
+    if a.has(&["--fail-on-no-commits"])
+        && let Ok(latest) = ctx.get(&format!("/repos/{o}/{r}/releases/latest"))
+    {
+        let target = a.get(&["--target"]).map(str::to_string);
+        let base = s(&latest, "tag_name");
+        let tip = target.unwrap_or_else(|| s(&latest, "target_commitish").to_string());
+        let (Ok(b), Ok(t)) = (
+            ctx.get(&format!("/repos/{o}/{r}/commits/{}", seg(base))),
+            ctx.get(&format!("/repos/{o}/{r}/commits/{}", seg(&tip))),
+        ) else {
+            return Err(Fail::Api(
+                "cannot compare commits without Git content on the forge".into(),
+            ));
+        };
+        if s(&b, "sha") == s(&t, "sha") {
+            return Err(Fail::Api(format!(
+                "no new commits since the last release ({base})"
+            )));
         }
     }
     let mut body = json!({
@@ -379,16 +379,16 @@ fn create(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
     if let Some(c) = a.get(&["--discussion-category"]) {
         body["discussion_category_name"] = json!(c);
     }
-    if a.has(&["--generate-notes"]) {
-        if let Some(start) = a.get(&["--notes-start-tag"]) {
-            let notes_gen = ctx.api("POST", &format!("/repos/{o}/{r}/releases/generate-notes"), Some(&json!({"tag_name": tag, "previous_tag_name": start, "target_commitish": body["target_commitish"]})))?;
-            let joined = match body["body"].as_str() {
-                Some(b) => format!("{b}\n\n{}", s(&notes_gen, "body")),
-                None => s(&notes_gen, "body").to_string(),
-            };
-            body["body"] = json!(joined);
-            body["generate_release_notes"] = json!(false);
-        }
+    if a.has(&["--generate-notes"])
+        && let Some(start) = a.get(&["--notes-start-tag"])
+    {
+        let notes_gen = ctx.api("POST", &format!("/repos/{o}/{r}/releases/generate-notes"), Some(&json!({"tag_name": tag, "previous_tag_name": start, "target_commitish": body["target_commitish"]})))?;
+        let joined = match body["body"].as_str() {
+            Some(b) => format!("{b}\n\n{}", s(&notes_gen, "body")),
+            None => s(&notes_gen, "body").to_string(),
+        };
+        body["body"] = json!(joined);
+        body["generate_release_notes"] = json!(false);
     }
     // Upload assets to a draft first, then publish (gh's order).
     let publish = !assets.is_empty() && body["draft"] == json!(false);

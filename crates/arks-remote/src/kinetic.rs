@@ -377,16 +377,13 @@ pub fn encode_pack_b64(pack: &[u8]) -> String {
 }
 
 fn try_parse_http_v2_capabilities(body: &[u8]) -> Option<Vec<String>> {
-    if let Ok((Packet::Data(payload), n)) = decode_packet(body) {
-        if let Ok(text) = decode_text_line(&payload) {
-            if text == "# service=git-upload-pack" {
-                if let Ok((Packet::Flush, n2)) = decode_packet(&body[n..]) {
-                    if let Ok((caps, _)) = parse_v2_capability_advertisement(&body[n + n2..]) {
-                        return Some(caps);
-                    }
-                }
-            }
-        }
+    if let Ok((Packet::Data(payload), n)) = decode_packet(body)
+        && let Ok(text) = decode_text_line(&payload)
+        && text == "# service=git-upload-pack"
+        && let Ok((Packet::Flush, n2)) = decode_packet(&body[n..])
+        && let Ok((caps, _)) = parse_v2_capability_advertisement(&body[n + n2..])
+    {
+        return Some(caps);
     }
     parse_v2_capability_advertisement(body)
         .ok()

@@ -136,10 +136,10 @@ struct TreeEntryDto {
 
 fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == key {
-                return Some(percent_decode(v));
-            }
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(percent_decode(v));
         }
     }
     None
@@ -159,12 +159,13 @@ fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         if bytes[i] == b'+' {
             out.push(b' ');
@@ -181,10 +182,10 @@ fn resolve_commit_oid(repo: &Repository, rev: Option<&str>) -> Option<Oid> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("HEAD");
-    if let Ok(oid) = Oid::from_hex(name) {
-        if repo.get_object(&oid).is_ok() {
-            return Some(oid);
-        }
+    if let Ok(oid) = Oid::from_hex(name)
+        && repo.get_object(&oid).is_ok()
+    {
+        return Some(oid);
     }
     for cand in [
         name.to_string(),
@@ -814,18 +815,17 @@ pub fn api_headless_post_attest(repo: &Repository, req: &HttpRequest) -> HttpRes
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        && !supplied_tree.eq_ignore_ascii_case(&verified_tree_oid)
     {
-        if !supplied_tree.eq_ignore_ascii_case(&verified_tree_oid) {
-            return json_response(
-                400,
-                &serde_json::json!({
-                    "ok": false,
-                    "error": format!(
-                        "supplied tree_oid `{supplied_tree}` does not match commit tree `{verified_tree_oid}`"
-                    )
-                }),
-            );
-        }
+        return json_response(
+            400,
+            &serde_json::json!({
+                "ok": false,
+                "error": format!(
+                    "supplied tree_oid `{supplied_tree}` does not match commit tree `{verified_tree_oid}`"
+                )
+            }),
+        );
     }
 
     let stdout_digest = parsed

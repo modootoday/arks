@@ -754,12 +754,12 @@ fn substitute(input: &str, names: &[String]) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(s.len());
     let mut i = 0;
     while i < s.len() {
-        if let Some((name, end)) = variable_at(s, i) {
-            if names.contains(&name) {
-                out.extend_from_slice(std::env::var(&name).unwrap_or_default().as_bytes());
-                i = end;
-                continue;
-            }
+        if let Some((name, end)) = variable_at(s, i)
+            && names.contains(&name)
+        {
+            out.extend_from_slice(std::env::var(&name).unwrap_or_default().as_bytes());
+            i = end;
+            continue;
         }
         out.push(s[i]);
         i += 1;

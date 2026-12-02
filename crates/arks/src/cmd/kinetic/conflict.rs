@@ -107,18 +107,17 @@ fn cmd_conflict_list(args: &[String]) -> CliResult<()> {
         if let Some(env) = kstore
             .get_envelope(&oid)
             .map_err(|e| CliError::Msg(e.to_string()))?
+            && let Some(cid) = env.conflict_ref
         {
-            if let Some(cid) = env.conflict_ref {
-                let manifest = kstore
-                    .get_conflict_manifest(&cid)
-                    .map_err(|e| CliError::Msg(e.to_string()))?;
-                items.push(ConflictListItem {
-                    commit_oid: oid.to_hex(),
-                    change_uid: env.change_uid.to_base32(),
-                    conflict_id: cid,
-                    conflicted_paths: manifest.paths.into_iter().map(|p| p.path).collect(),
-                });
-            }
+            let manifest = kstore
+                .get_conflict_manifest(&cid)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            items.push(ConflictListItem {
+                commit_oid: oid.to_hex(),
+                change_uid: env.change_uid.to_base32(),
+                conflict_id: cid,
+                conflicted_paths: manifest.paths.into_iter().map(|p| p.path).collect(),
+            });
         }
     }
 

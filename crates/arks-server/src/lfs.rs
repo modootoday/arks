@@ -101,14 +101,14 @@ pub fn register_ssh_lfs_token_for_user(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     map.retain(|_, v| v.expires_at > now);
-    if map.len() >= MAX_SSH_LFS_TOKENS && !map.contains_key(&token) {
-        if let Some(evict_key) = map
+    if map.len() >= MAX_SSH_LFS_TOKENS
+        && !map.contains_key(&token)
+        && let Some(evict_key) = map
             .iter()
             .min_by_key(|(_, v)| v.expires_at)
             .map(|(k, _)| k.clone())
-        {
-            map.remove(&evict_key);
-        }
+    {
+        map.remove(&evict_key);
     }
     map.insert(token, entry);
 }
@@ -167,10 +167,10 @@ pub fn is_lfs_write_request(req: &HttpRequest) -> bool {
         return false;
     }
     if req.method.eq_ignore_ascii_case("POST") && sub == "objects/batch" {
-        if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
-            if v.get("operation").and_then(Value::as_str) == Some("download") {
-                return false;
-            }
+        if let Ok(v) = serde_json::from_slice::<Value>(&req.body)
+            && v.get("operation").and_then(Value::as_str) == Some("download")
+        {
+            return false;
         }
         return true;
     }

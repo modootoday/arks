@@ -175,16 +175,14 @@ fn download_http_bundle(url: &str) -> CliResult<PathBuf> {
         .headers
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+        && let Ok(expected) = cl.parse::<usize>()
+        && response.body.len() != expected
     {
-        if let Ok(expected) = cl.parse::<usize>() {
-            if response.body.len() != expected {
-                cleanup(&part, &lock);
-                return Err(CliError::Msg(format!(
-                    "NET-006 — truncated HTTP bundle-uri body (got {} bytes, Content-Length {expected}); refuse unbundle",
-                    response.body.len()
-                )));
-            }
-        }
+        cleanup(&part, &lock);
+        return Err(CliError::Msg(format!(
+            "NET-006 — truncated HTTP bundle-uri body (got {} bytes, Content-Length {expected}); refuse unbundle",
+            response.body.len()
+        )));
     }
     if let Err(e) = fs::write(&part, &response.body) {
         cleanup(&part, &lock);

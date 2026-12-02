@@ -272,21 +272,21 @@ impl BatchCtx<'_> {
         let mut out = String::new();
         let mut i = 0;
         while i < f.len() {
-            if f[i..].starts_with("%(") {
-                if let Some(close) = f[i..].find(')') {
-                    let atom = &f[i + 2..i + close];
-                    match atom {
-                        "objectname" => out.push_str(&oid.to_hex()),
-                        "objecttype" => out.push_str(obj.kind.as_str()),
-                        "objectsize" => out.push_str(&size.to_string()),
-                        "objectsize:disk" => out.push_str(&disk_size(self.repo, oid).to_string()),
-                        "deltabase" => out.push_str(&"0".repeat(oid.to_hex().len())),
-                        "rest" => out.push_str(rest),
-                        _ => out.push_str(&f[i..i + close + 1]),
-                    }
-                    i += close + 1;
-                    continue;
+            if f[i..].starts_with("%(")
+                && let Some(close) = f[i..].find(')')
+            {
+                let atom = &f[i + 2..i + close];
+                match atom {
+                    "objectname" => out.push_str(&oid.to_hex()),
+                    "objecttype" => out.push_str(obj.kind.as_str()),
+                    "objectsize" => out.push_str(&size.to_string()),
+                    "objectsize:disk" => out.push_str(&disk_size(self.repo, oid).to_string()),
+                    "deltabase" => out.push_str(&"0".repeat(oid.to_hex().len())),
+                    "rest" => out.push_str(rest),
+                    _ => out.push_str(&f[i..i + close + 1]),
                 }
+                i += close + 1;
+                continue;
             }
             let ch = f[i..].chars().next().unwrap_or(' ');
             out.push(ch);
@@ -346,10 +346,10 @@ impl BatchCtx<'_> {
             return Ok(());
         };
         let mut payload = obj.payload.clone();
-        if let Some(mm) = &self.mailmap {
-            if matches!(obj.kind, ObjectKind::Commit | ObjectKind::Tag) {
-                payload = apply_mailmap(mm, &payload);
-            }
+        if let Some(mm) = &self.mailmap
+            && matches!(obj.kind, ObjectKind::Commit | ObjectKind::Tag)
+        {
+            payload = apply_mailmap(mm, &payload);
         }
         let _ = self.textconv;
         let line = self.expand(&oid, &obj, payload.len(), rest);

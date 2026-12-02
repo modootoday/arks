@@ -211,12 +211,12 @@ impl<'a> Args<'a> {
                     };
                     flags.push((name, Some(v)));
                 } else if bools.contains(&name.as_str()) {
-                    if let Some(v) = inline {
-                        if !matches!(v, "true" | "false" | "1" | "0" | "t" | "f") {
-                            return usage(format!(
-                                "invalid argument {v:?} for {name:?} flag: invalid syntax"
-                            ));
-                        }
+                    if let Some(v) = inline
+                        && !matches!(v, "true" | "false" | "1" | "0" | "t" | "f")
+                    {
+                        return usage(format!(
+                            "invalid argument {v:?} for {name:?} flag: invalid syntax"
+                        ));
                     }
                     flags.push((name, inline));
                 } else {

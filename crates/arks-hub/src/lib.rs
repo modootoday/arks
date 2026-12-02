@@ -943,12 +943,11 @@ fn api_base() -> String {
             return format!("https://{host}/api/v3");
         }
     }
-    if let Some(remote_url) = discover_origin_remote_url() {
-        if let Some((Some(host), _, _)) = parse_remote_url(&remote_url) {
-            if host.eq_ignore_ascii_case("github.com") {
-                return "https://api.github.com".into();
-            }
-        }
+    if let Some(remote_url) = discover_origin_remote_url()
+        && let Some((Some(host), _, _)) = parse_remote_url(&remote_url)
+        && host.eq_ignore_ascii_case("github.com")
+    {
+        return "https://api.github.com".into();
     }
     "http://127.0.0.1:3920".into()
 }
@@ -1013,14 +1012,13 @@ fn parse_origin_url_from_config(text: &str) -> Option<String> {
             };
             continue;
         }
-        if in_origin {
-            if let Some((k, v)) = line.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("url") {
-                    let val = v.trim().trim_matches('"').to_string();
-                    if !val.is_empty() {
-                        found = Some(val);
-                    }
-                }
+        if in_origin
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("url")
+        {
+            let val = v.trim().trim_matches('"').to_string();
+            if !val.is_empty() {
+                found = Some(val);
             }
         }
     }
@@ -1119,10 +1117,10 @@ fn repo_slug(args: &[String]) -> Result<(String, String), String> {
             .ok_or_else(|| "default_repo must be owner/name".to_string())?;
         return Ok((o.to_string(), n.to_string()));
     }
-    if let Some(remote_url) = discover_origin_remote_url() {
-        if let Some((_, owner, name)) = parse_remote_url(&remote_url) {
-            return Ok((owner, name));
-        }
+    if let Some(remote_url) = discover_origin_remote_url()
+        && let Some((_, owner, name)) = parse_remote_url(&remote_url)
+    {
+        return Ok((owner, name));
     }
     Err("set ARKS_HUB_REPO=owner/name, --repo owner/name, or hub repo set-default".to_string())
 }

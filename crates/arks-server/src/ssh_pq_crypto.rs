@@ -531,7 +531,7 @@ impl OpenSshAes256Gcm {
                 "SSH aes256-gcm packet length {packet_length} out of range ({AES_BLOCK_SIZE}..={effective_max})"
             ));
         }
-        if packet_length % AES_BLOCK_SIZE != 0 {
+        if !packet_length.is_multiple_of(AES_BLOCK_SIZE) {
             return Err(format!(
                 "SSH aes256-gcm packet length {packet_length} not aligned to {AES_BLOCK_SIZE}-byte AES block (RFC 5647)"
             ));
