@@ -20,6 +20,8 @@ arks-refs = { workspace = true }
 arks-index = { workspace = true }
 arks-repo = { workspace = true }
 arks-lease = { workspace = true }
+base64 = { workspace = true }
+ed25519-dalek = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 serde = { version = "1", features = ["derive"] }

@@ -211,6 +211,9 @@ pub fn cmd_serve(args: &[String]) -> CliResult<()> {
     if args.first().map(String::as_str) == Some("restore") {
         return ops::cmd_serve_restore(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("audit-verify") {
+        return ops::cmd_serve_audit_verify(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some("openapi") {
         print!("{}", arks_server::web::api::openapi_json_pretty(true));
         return Ok(());
@@ -1075,6 +1078,7 @@ Usage:
   arks serve --root <repos_dir> [options]
   arks serve config show|set|path|validate|sync …
   arks serve ssh-smoke [--listen HOST:PORT] [--git-pack]
+  arks serve audit-verify [--repo <dir>] [--require-signed] [--json]
 
 Options:
   --root DIR                 Host multiple repositories under DIR (dashboard at /, repos at /<name>.git)

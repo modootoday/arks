@@ -28,6 +28,7 @@ pub mod conflict;
 pub mod cow_ws;
 pub mod dag;
 pub mod dirstate_v2;
+pub mod dsse;
 pub mod envelope;
 pub mod error;
 pub mod format;
@@ -46,8 +47,9 @@ pub use absorb::{
 pub use ast_merge::{AstLanguage, SymbolSpan, extract_symbols, merge_ast_semantic};
 pub use atomic::{clean_orphan_tmp_files, sync_parent_dir, write_content_addressed_sharded};
 pub use attest::{
-    AttestationSpec, VerificationAttestation, list_attestations, load_attestation,
-    record_attestation, verified_commit_and_change_sets, verify_attestation_chain,
+    AttestationSpec, VerificationAttestation, has_valid_signed_attestation, list_attestations,
+    load_attestation, record_attestation, record_attestation_with_dsse, record_signed_attestation,
+    verified_commit_and_change_sets, verify_attestation_chain,
 };
 pub use conflict::{
     AlgebraicMergeOutcome, ConflictExpr, ConflictManifest, DetectedRename, EntryTerm, PathConflict,
@@ -63,6 +65,12 @@ pub use dag::{DagNode, DagSegmentHeader, KineticDag, KineticDagView, PathBloom};
 pub use dirstate_v2::{
     CachedBlobEntry, DirMerkleNode, DirstateEntryKind, DirstateScanReport, DirstateV2,
     DirstateV2View, FileStatRecord,
+};
+pub use dsse::{
+    DsseEnvelope, DsseSignature, IN_TOTO_PAYLOAD_TYPE, IN_TOTO_STATEMENT_TYPE,
+    SIGSTORE_BUNDLE_MEDIA_TYPE, SLSA_PROVENANCE_V1_TYPE, SigstoreBundle, VerifiedDsseAttestation,
+    dsse_pae, ed25519_key_id, parse_ed25519_verifying_key, sign_attestation_dsse,
+    to_sigstore_bundle, verify_attestation_dsse, verify_sigstore_bundle_dsse,
 };
 pub use envelope::{
     ActorKind, CHANGE_ID_TRAILER_KEY, ChangeUid, KineticEnvelope, MutationCause, MutationEdge,

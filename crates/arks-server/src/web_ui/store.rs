@@ -477,6 +477,10 @@ pub struct BranchRule {
     pub required_reviews: u32,
     #[serde(default)]
     pub require_attestation: bool,
+    #[serde(default)]
+    pub require_signed_attestation: bool,
+    #[serde(default)]
+    pub trusted_attestation_keys: Vec<String>,
 }
 
 /// Canonical `$GIT_COMMON_DIR/arks/forge` directory for `arks serve` ForgeStore state.

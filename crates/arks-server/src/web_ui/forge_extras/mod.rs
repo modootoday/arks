@@ -647,9 +647,17 @@ pub fn render_branch_rules(repo: &Repository, ctx: &RepoContext) -> HttpResponse
     let store = ctx.forge_store(repo.common_dir());
     let mut rows = String::new();
     for r in &store.branch_rules {
+        let signed_badge = if r.require_signed_attestation {
+            format!(
+                " <span class=\"badge badge-green\">Signed DSSE ({} keys)</span>",
+                r.trusted_attestation_keys.len()
+            )
+        } else {
+            String::new()
+        };
         rows.push_str(&format!(
-            "<tr><td><code>{}</code></td>\
-             <td>require_pr={} · required_reviews={} · block_force_push={} · block_delete={} · require_attestation={}</td>\
+            "<tr><td><code>{}</code>{signed_badge}</td>\
+             <td>require_pr={} · required_reviews={} · block_force_push={} · block_delete={} · require_attestation={} · require_signed_attestation={}</td>\
              <td class=\"u-right\"><form method=\"post\" action=\"{m}/settings/branches/{}/delete\">\
              {csrf}\
              <button class=\"btn\" type=\"submit\">Delete</button></form></td></tr>",
@@ -659,6 +667,7 @@ pub fn render_branch_rules(repo: &Repository, ctx: &RepoContext) -> HttpResponse
             r.block_force_push,
             r.block_delete,
             r.require_attestation,
+            r.require_signed_attestation,
             html_escape(&r.pattern),
         ));
     }
@@ -678,6 +687,8 @@ pub fn render_branch_rules(repo: &Repository, ctx: &RepoContext) -> HttpResponse
            <label><input type=\"checkbox\" name=\"block_force_push\" value=\"1\" checked /> Block force-push</label>\
            <label><input type=\"checkbox\" name=\"block_delete\" value=\"1\" checked /> Block delete</label>\
            <label><input type=\"checkbox\" name=\"require_attestation\" value=\"1\" /> Require attestation</label>\
+           <label><input type=\"checkbox\" name=\"require_signed_attestation\" value=\"1\" /> Require signed DSSE attestation</label>\
+           <textarea class=\"input\" name=\"trusted_attestation_keys\" rows=\"2\" placeholder=\"Trusted Ed25519 keys (comma or newline separated)\"></textarea>\
            <button class=\"btn btn-primary\" type=\"submit\">Save Rule</button>\
          </form></div>"
     );
@@ -712,6 +723,19 @@ pub fn handle_create_branch_rule(
         .get("required_reviews")
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(0);
+    let trusted_attestation_keys: Vec<String> = form
+        .get("trusted_attestation_keys")
+        .map(|raw| {
+            let mut out = Vec::new();
+            for part in raw.split([',', '\n', '\r']) {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() && !out.iter().any(|k: &String| k == trimmed) {
+                    out.push(trimmed.to_string());
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
     store.branch_rules.retain(|r| r.pattern != pattern);
     store.branch_rules.push(BranchRule {
         pattern: pattern.to_string(),
@@ -720,6 +744,9 @@ pub fn handle_create_branch_rule(
         block_delete: form.get("block_delete").map(String::as_str) == Some("1"),
         required_reviews,
         require_attestation: form.get("require_attestation").map(String::as_str) == Some("1"),
+        require_signed_attestation: form.get("require_signed_attestation").map(String::as_str)
+            == Some("1"),
+        trusted_attestation_keys,
     });
     let _ = store.commit();
     ctx.redirect("/settings/branches")

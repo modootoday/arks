@@ -333,6 +333,61 @@ pub fn has_valid_passing_attestation(repo: &Repository, commit_oid: &Oid) -> boo
     })
 }
 
+/// Verify that `commit_oid` exists as a `Commit` in `repo` and has a valid,
+/// integrity-verified, chain-verified, passing (`exit_code == 0`) attestation carrying
+/// a cryptographically verified Ed25519 DSSE/SLSA v1.0 signature from a trusted key
+/// bound to both `commit_oid` and its true `commit.tree`.
+///
+/// Fails closed if `commit_oid` is missing/non-commit, if no valid trusted key can be
+/// resolved (falling back to `<active_forge_dir>/attestation_signing.pub` only when
+/// `raw_keys` is empty), or if no signed passing attestation verifies cleanly.
+pub fn has_valid_signed_dsse_attestation(
+    repo: &Repository,
+    commit_oid: &Oid,
+    raw_keys: &[String],
+) -> bool {
+    let Ok(raw) = repo.get_object(commit_oid) else {
+        return false;
+    };
+    if raw.kind != ObjectKind::Commit {
+        return false;
+    }
+    let Ok(commit) = Commit::decode(&raw.payload) else {
+        return false;
+    };
+    let mut trusted = Vec::new();
+    if raw_keys.is_empty() {
+        let active_pub =
+            crate::web_ui::active_forge_dir(repo.common_dir()).join("attestation_signing.pub");
+        let pub_path = if active_pub.exists() {
+            active_pub
+        } else {
+            crate::web_ui::resolve_forge_file_for_read(repo.common_dir(), "attestation_signing.pub")
+        };
+        if let Ok(pub_raw) = fs::read_to_string(&pub_path)
+            && let Ok(vk) = arks_kinetic::dsse::parse_ed25519_verifying_key(&pub_raw)
+        {
+            trusted.push(vk);
+        }
+    } else {
+        for raw_key in raw_keys {
+            if let Ok(vk) = arks_kinetic::dsse::parse_ed25519_verifying_key(raw_key) {
+                trusted.push(vk);
+            }
+        }
+    }
+    if trusted.is_empty() {
+        return false;
+    }
+    arks_kinetic::attest::has_valid_signed_attestation(
+        repo.common_dir(),
+        &commit_oid.to_hex(),
+        &commit.tree.to_hex(),
+        &trusted,
+    )
+    .unwrap_or(false)
+}
+
 /// Check non-bare checkout safety per `receive.denyCurrentBranch` / `receive.denyDeleteCurrent`.
 ///
 /// Returns:
@@ -724,8 +779,8 @@ fn sync_index_for_tree_map(
 }
 
 /// Enforce internal ref isolation, archived-repo immutability, `ForgeStore.branch_rules`
-/// (`block_delete`, `block_force_push`, `require_attestation`), non-ff rules, and the
-/// installed process-wide [`PushPolicy`](crate::push_policy::PushPolicy).
+/// (`block_delete`, `block_force_push`, `require_attestation`, `require_signed_attestation`),
+/// non-ff rules, and the installed process-wide [`PushPolicy`](crate::push_policy::PushPolicy).
 pub fn enforce_branch_rules_and_policy(
     repo: &Repository,
     upd: &GatedRefUpdate,
@@ -802,6 +857,18 @@ pub fn enforce_branch_rules_and_policy(
                     "branch '{branch}' requires a valid passing verification attestation for commit {}",
                     new_oid.to_hex()
                 )));
+            }
+            for rule in matching.iter().filter(|r| r.require_signed_attestation) {
+                if !has_valid_signed_dsse_attestation(
+                    repo,
+                    &new_oid,
+                    &rule.trusted_attestation_keys,
+                ) {
+                    return Err(GateReject::PreconditionFailed(format!(
+                        "branch '{branch}' requires a cryptographically signed DSSE/SLSA verification attestation for commit {}",
+                        new_oid.to_hex()
+                    )));
+                }
             }
         }
     }
@@ -1285,6 +1352,8 @@ mod tests {
                 block_delete: true,
                 required_reviews: 0,
                 require_attestation: true,
+                require_signed_attestation: false,
+                trusted_attestation_keys: Vec::new(),
             });
         })
         .unwrap();
@@ -1573,5 +1642,152 @@ mod tests {
             ),
             "actual uncommitted edit must still be rejected"
         );
+    }
+
+    #[test]
+    fn ref_gate_enforces_require_signed_attestation_dsse() {
+        let tmp = TempDir::new().unwrap();
+        let (mut repo, c1) = init_bare_classic(tmp.path());
+        let (c2, c2_tree) = make_commit(&mut repo, vec![c1], &[("a.txt", b"v2\n")], "c2\n");
+        let (c3, c3_tree) = make_commit(&mut repo, vec![c2], &[("a.txt", b"v3\n")], "c3\n");
+
+        let trusted_sk = ed25519_dalek::SigningKey::from_bytes(&[0x11u8; 32]);
+        let untrusted_sk = ed25519_dalek::SigningKey::from_bytes(&[0x22u8; 32]);
+        let trusted_vk_hex: String = trusted_sk
+            .verifying_key()
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        ForgeStore::update(repo.common_dir(), |s| {
+            s.branch_rules.push(BranchRule {
+                pattern: "main".into(),
+                require_pr: false,
+                block_force_push: false,
+                block_delete: false,
+                required_reviews: 0,
+                require_attestation: false,
+                require_signed_attestation: true,
+                trusted_attestation_keys: vec![trusted_vk_hex.clone()],
+            });
+        })
+        .unwrap();
+
+        let ff_c2 = GatedRefUpdate {
+            refname: "refs/heads/main".into(),
+            old_oid: Some(c1),
+            new_oid: Some(c2),
+            allow_non_ff: false,
+            pusher: Pusher::local(),
+            allow_internal_arks_ref: false,
+            trigger_ci: false,
+        };
+
+        // (a) Unsigned passing attestation MUST be rejected with PreconditionFailed.
+        record_attestation(
+            repo.common_dir(),
+            AttestationSpec {
+                change_uid: ChangeUid::generate().to_base32(),
+                commit_oid: c2.to_hex(),
+                tree_oid: c2_tree.to_hex(),
+                command: vec!["cargo".into(), "test".into()],
+                exit_code: 0,
+                stdout_digest: arks_kinetic::atomic::sha256_hex(b"unsigned-ok"),
+                policy_id: "g69".into(),
+                actor: "ci".into(),
+                prev_attest_oid: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            apply_gated_ref_update(&mut repo, &ff_c2),
+            Err(GateReject::PreconditionFailed(_))
+        ));
+
+        // (b) Untrusted-key DSSE attestation MUST be rejected with PreconditionFailed.
+        arks_kinetic::attest::record_signed_attestation(
+            repo.common_dir(),
+            AttestationSpec {
+                change_uid: ChangeUid::generate().to_base32(),
+                commit_oid: c2.to_hex(),
+                tree_oid: c2_tree.to_hex(),
+                command: vec!["cargo".into(), "test".into()],
+                exit_code: 0,
+                stdout_digest: arks_kinetic::atomic::sha256_hex(b"untrusted-ok"),
+                policy_id: "g69".into(),
+                actor: "ci".into(),
+                prev_attest_oid: None,
+            },
+            &untrusted_sk,
+        )
+        .unwrap();
+        assert!(matches!(
+            apply_gated_ref_update(&mut repo, &ff_c2),
+            Err(GateReject::PreconditionFailed(_))
+        ));
+
+        // (c) Valid trusted-key DSSE/SLSA attestation MUST be accepted.
+        arks_kinetic::attest::record_signed_attestation(
+            repo.common_dir(),
+            AttestationSpec {
+                change_uid: ChangeUid::generate().to_base32(),
+                commit_oid: c2.to_hex(),
+                tree_oid: c2_tree.to_hex(),
+                command: vec!["cargo".into(), "test".into()],
+                exit_code: 0,
+                stdout_digest: arks_kinetic::atomic::sha256_hex(b"trusted-ok"),
+                policy_id: "g69".into(),
+                actor: "ci".into(),
+                prev_attest_oid: None,
+            },
+            &trusted_sk,
+        )
+        .unwrap();
+        apply_gated_ref_update(&mut repo, &ff_c2).unwrap();
+        assert_eq!(repo.refs().resolve("refs/heads/main").unwrap(), c2);
+
+        // (d) Empty trusted_attestation_keys fails closed when attestation_signing.pub is absent,
+        // and falls back to <active_forge_dir>/attestation_signing.pub when present.
+        ForgeStore::update(repo.common_dir(), |s| {
+            s.branch_rules[0].trusted_attestation_keys.clear();
+        })
+        .unwrap();
+        arks_kinetic::attest::record_signed_attestation(
+            repo.common_dir(),
+            AttestationSpec {
+                change_uid: ChangeUid::generate().to_base32(),
+                commit_oid: c3.to_hex(),
+                tree_oid: c3_tree.to_hex(),
+                command: vec!["cargo".into(), "test".into()],
+                exit_code: 0,
+                stdout_digest: arks_kinetic::atomic::sha256_hex(b"repo-key-ok"),
+                policy_id: "g69".into(),
+                actor: "ci".into(),
+                prev_attest_oid: None,
+            },
+            &trusted_sk,
+        )
+        .unwrap();
+        let ff_c3 = GatedRefUpdate {
+            refname: "refs/heads/main".into(),
+            old_oid: Some(c2),
+            new_oid: Some(c3),
+            allow_non_ff: false,
+            pusher: Pusher::local(),
+            allow_internal_arks_ref: false,
+            trigger_ci: false,
+        };
+        assert!(matches!(
+            apply_gated_ref_update(&mut repo, &ff_c3),
+            Err(GateReject::PreconditionFailed(_))
+        ));
+
+        let pub_path =
+            crate::web_ui::active_forge_dir(repo.common_dir()).join("attestation_signing.pub");
+        fs::create_dir_all(pub_path.parent().unwrap()).unwrap();
+        fs::write(&pub_path, format!("{trusted_vk_hex}\n")).unwrap();
+        apply_gated_ref_update(&mut repo, &ff_c3).unwrap();
+        assert_eq!(repo.refs().resolve("refs/heads/main").unwrap(), c3);
     }
 }

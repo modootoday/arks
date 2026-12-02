@@ -1,11 +1,11 @@
-//! Operational `arks serve` subcommands (`backup`, `restore`, `ssh-smoke`).
+//! Operational `arks serve` subcommands (`backup`, `restore`, `ssh-smoke`, `audit-verify`).
 
 use super::config::load_serve_config_map;
 use crate::error::{CliError, CliResult};
 use arks_server::{ServeSshOptions, spawn_loopback_ssh};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -288,4 +288,175 @@ fn cmd_serve_ssh_git_pack_smoke() -> CliResult<()> {
         Err(_) => eprintln!("note: ephemeral SSH listener join panic"),
     }
     client
+}
+
+/// Resolve the repository common directory (or direct forge directory) for `arks serve audit-verify`.
+fn resolve_audit_common_dir(target: &Path) -> Result<PathBuf, String> {
+    if let Ok(repo) = arks_repo::Repository::open(target) {
+        return Ok(repo.common_dir().to_path_buf());
+    }
+    let dot_git = target.join(".git");
+    if dot_git.is_dir()
+        && let Ok(repo) = arks_repo::Repository::open(&dot_git)
+    {
+        return Ok(repo.common_dir().to_path_buf());
+    }
+    if target.join("HEAD").exists()
+        || target
+            .join("arks")
+            .join("forge")
+            .join("audit.jsonl")
+            .exists()
+        || target.join("arks-forge").join("audit.jsonl").exists()
+    {
+        return Ok(target.to_path_buf());
+    }
+    Err(format!(
+        "serve audit-verify: '{}' is not a Git repository or forge common directory",
+        target.display()
+    ))
+}
+
+/// `arks serve audit-verify [--repo <dir>] [--require-signed] [--json]` —
+/// verify the tamper-evident SHA-256 hash chain and Ed25519 signatures of `audit.jsonl`.
+pub(super) fn cmd_serve_audit_verify(args: &[String]) -> CliResult<()> {
+    let mut repo_dir: Option<PathBuf> = None;
+    let mut require_signed = false;
+    let mut json = false;
+    let mut after_double_dash = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if after_double_dash {
+            if repo_dir.is_some() {
+                return Err(CliError::Usage(format!(
+                    "serve audit-verify: unexpected extra argument `{arg}`"
+                )));
+            }
+            repo_dir = Some(PathBuf::from(arg));
+            i += 1;
+            continue;
+        }
+        match arg {
+            "--help" | "-h" => {
+                println!(
+                    "usage: arks serve audit-verify [--repo <dir> | -C <dir> | <repo-dir>] [--require-signed] [--json]"
+                );
+                return Ok(());
+            }
+            "--" => {
+                after_double_dash = true;
+            }
+            "--repo" | "-C" => {
+                i += 1;
+                let dir = args.get(i).filter(|v| !v.is_empty()).ok_or_else(|| {
+                    CliError::Usage(format!("serve audit-verify {arg} needs DIR"))
+                })?;
+                if repo_dir.is_some() {
+                    return Err(CliError::Usage(
+                        "serve audit-verify accepts at most one repository directory".into(),
+                    ));
+                }
+                repo_dir = Some(PathBuf::from(dir));
+            }
+            other if other.starts_with("--repo=") => {
+                let dir = other.strip_prefix("--repo=").unwrap_or("");
+                if dir.is_empty() {
+                    return Err(CliError::Usage(
+                        "serve audit-verify --repo needs DIR".into(),
+                    ));
+                }
+                if repo_dir.is_some() {
+                    return Err(CliError::Usage(
+                        "serve audit-verify accepts at most one repository directory".into(),
+                    ));
+                }
+                repo_dir = Some(PathBuf::from(dir));
+            }
+            "--require-signed" => require_signed = true,
+            "--json" => json = true,
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "serve audit-verify: unknown flag {other}"
+                )));
+            }
+            other => {
+                if repo_dir.is_some() {
+                    return Err(CliError::Usage(format!(
+                        "serve audit-verify: unexpected extra argument `{other}`"
+                    )));
+                }
+                repo_dir = Some(PathBuf::from(other));
+            }
+        }
+        i += 1;
+    }
+
+    let target = repo_dir.unwrap_or_else(|| PathBuf::from("."));
+    let common_dir = match resolve_audit_common_dir(&target) {
+        Ok(dir) => dir,
+        Err(err) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "error": {
+                            "code": "audit_verify_failed",
+                            "message": err,
+                            "hint": "Pass --repo <dir> pointing to a Git repository or forge common directory.",
+                        }
+                    })
+                );
+                return Err(CliError::silent(1));
+            }
+            return Err(CliError::Msg(err));
+        }
+    };
+
+    match arks_server::web_ui::admin_2fa::verify_audit_chain_detailed(&common_dir, require_signed) {
+        Ok(report) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "valid": report.valid,
+                        "entries": report.entries,
+                        "signed_entries": report.signed_entries,
+                        "unsigned_entries": report.unsigned_entries,
+                        "key_id": report.key_id,
+                    })
+                );
+            } else {
+                let key_id = report.key_id.as_deref().unwrap_or("none");
+                println!(
+                    "audit chain verified: {} entries ({} signed, {} unsigned, key_id={})",
+                    report.entries, report.signed_entries, report.unsigned_entries, key_id
+                );
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "error": {
+                            "code": "audit_verify_failed",
+                            "message": err,
+                            "hint": "Inspect audit.jsonl and audit_signing.pub for tampering or missing signatures.",
+                        }
+                    })
+                );
+                Err(CliError::silent(1))
+            } else {
+                Err(CliError::Msg(format!(
+                    "audit chain verification failed: {err}"
+                )))
+            }
+        }
+    }
 }

@@ -47,6 +47,8 @@ pub struct VerificationAttestation {
     pub actor: String,
     pub timestamp_ms: u64,
     pub prev_attest_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsse_envelope: Option<crate::dsse::DsseEnvelope>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -88,12 +90,10 @@ impl VerificationAttestation {
     }
 }
 
-/// Persist a new SHA-256-chained `VerificationAttestation`.
-pub fn record_attestation(
-    common_dir: &Path,
+fn build_attestation(
     spec: AttestationSpec,
+    dsse_envelope: Option<crate::dsse::DsseEnvelope>,
 ) -> Result<VerificationAttestation, KineticError> {
-    ensure_kinetic_layout(common_dir)?;
     let ts = now_ms();
     let body = AttestationBody {
         change_uid: &spec.change_uid,
@@ -109,8 +109,8 @@ pub fn record_attestation(
     };
     let canonical = serde_json::to_vec(&body)?;
     let attest_oid = sha256_hex(&canonical);
-    let rec = VerificationAttestation {
-        attest_oid: attest_oid.clone(),
+    Ok(VerificationAttestation {
+        attest_oid,
         change_uid: spec.change_uid,
         commit_oid: spec.commit_oid,
         tree_oid: spec.tree_oid,
@@ -121,9 +121,70 @@ pub fn record_attestation(
         actor: spec.actor,
         timestamp_ms: ts,
         prev_attest_oid: spec.prev_attest_oid,
-    };
+        dsse_envelope,
+    })
+}
+
+/// Persist a new SHA-256-chained `VerificationAttestation` with an optional pre-built DSSE
+/// envelope.
+pub fn record_attestation_with_dsse(
+    common_dir: &Path,
+    spec: AttestationSpec,
+    dsse_envelope: Option<crate::dsse::DsseEnvelope>,
+) -> Result<VerificationAttestation, KineticError> {
+    ensure_kinetic_layout(common_dir)?;
+    if let Some(env) = dsse_envelope.as_ref() {
+        if env.payload.len() > crate::dsse::MAX_DSSE_PAYLOAD_B64_BYTES {
+            return Err(KineticError::InvalidFormat(format!(
+                "DSSE base64 payload exceeds {} byte cap",
+                crate::dsse::MAX_DSSE_PAYLOAD_BYTES
+            )));
+        }
+        if env.signatures.len() > crate::dsse::MAX_DSSE_SIGNATURES {
+            return Err(KineticError::InvalidFormat(format!(
+                "DSSE envelope signature count {} exceeds limit {}",
+                env.signatures.len(),
+                crate::dsse::MAX_DSSE_SIGNATURES
+            )));
+        }
+    }
+    let rec = build_attestation(spec, dsse_envelope)?;
     let bytes = serde_json::to_vec(&rec)?;
-    write_content_addressed_sharded(&attestations_dir(common_dir), &attest_oid, "json", &bytes)?;
+    write_content_addressed_sharded(
+        &attestations_dir(common_dir),
+        &rec.attest_oid,
+        "json",
+        &bytes,
+    )?;
+    Ok(rec)
+}
+
+/// Persist a new SHA-256-chained `VerificationAttestation` (unsigned; `dsse_envelope: None`).
+pub fn record_attestation(
+    common_dir: &Path,
+    spec: AttestationSpec,
+) -> Result<VerificationAttestation, KineticError> {
+    record_attestation_with_dsse(common_dir, spec, None)
+}
+
+/// Persist a new SHA-256-chained `VerificationAttestation` signed as an `in-toto` DSSE / SLSA
+/// Provenance v1.0 envelope with `signing_key`.
+pub fn record_signed_attestation(
+    common_dir: &Path,
+    spec: AttestationSpec,
+    signing_key: &ed25519_dalek::SigningKey,
+) -> Result<VerificationAttestation, KineticError> {
+    ensure_kinetic_layout(common_dir)?;
+    let mut rec = build_attestation(spec, None)?;
+    let envelope = crate::dsse::sign_attestation_dsse(&rec, signing_key)?;
+    rec.dsse_envelope = Some(envelope);
+    let bytes = serde_json::to_vec(&rec)?;
+    write_content_addressed_sharded(
+        &attestations_dir(common_dir),
+        &rec.attest_oid,
+        "json",
+        &bytes,
+    )?;
     Ok(rec)
 }
 
@@ -209,6 +270,31 @@ pub fn verified_commit_and_change_sets(
         }
     }
     Ok((commits, changes))
+}
+
+/// Return `Ok(true)` iff at least one persisted attestation matches `commit_oid` and `tree_oid`
+/// and passes strict `in-toto` DSSE / SLSA Provenance v1.0 verification against `trusted_keys`.
+///
+/// Fails closed (`Ok(false)`) when `trusted_keys` is empty or no attestation satisfies strict
+/// Ed25519 DSSE verification.
+pub fn has_valid_signed_attestation(
+    common_dir: &Path,
+    commit_oid: &str,
+    tree_oid: &str,
+    trusted_keys: &[ed25519_dalek::VerifyingKey],
+) -> Result<bool, KineticError> {
+    if trusted_keys.is_empty() {
+        return Ok(false);
+    }
+    for rec in list_attestations(common_dir)? {
+        if rec.commit_oid == commit_oid
+            && rec.tree_oid == tree_oid
+            && crate::dsse::verify_attestation_dsse(&rec, trusted_keys).is_ok()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -305,6 +391,7 @@ mod tests {
             actor: legacy_body.actor.to_string(),
             timestamp_ms: 42,
             prev_attest_oid: None,
+            dsse_envelope: None,
         };
         let flat_path = attestations_dir(common).join(format!("{legacy_oid}.json"));
         fs::write(&flat_path, serde_json::to_vec(&legacy_rec).unwrap()).unwrap();
@@ -346,5 +433,95 @@ mod tests {
             load_attestation(common, &"a".repeat(64)),
             Err(KineticError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn record_signed_attestation_and_has_valid_signed_attestation_fail_closed() {
+        let dir = TempDir::new().unwrap();
+        let common = dir.path();
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[0x61u8; 32]);
+        let vk = sk.verifying_key();
+        let wrong_vk = ed25519_dalek::SigningKey::from_bytes(&[0x62u8; 32]).verifying_key();
+
+        let commit = "a".repeat(40);
+        let tree = "b".repeat(40);
+        let wrong_tree = "c".repeat(40);
+
+        // Unsigned attestation MUST NOT satisfy signed attestation gate.
+        record_attestation(
+            common,
+            AttestationSpec {
+                change_uid: "00000000000000000000000010".into(),
+                commit_oid: commit.clone(),
+                tree_oid: tree.clone(),
+                command: vec!["cargo".into(), "test".into()],
+                exit_code: 0,
+                stdout_digest: sha256_hex(b"unsigned-ok"),
+                policy_id: "unit".into(),
+                actor: "ci".into(),
+                prev_attest_oid: None,
+            },
+        )
+        .unwrap();
+        assert!(!has_valid_signed_attestation(common, &commit, &tree, &[vk]).unwrap());
+
+        // Signed failing attestation (exit_code != 0) MUST fail closed.
+        record_signed_attestation(
+            common,
+            AttestationSpec {
+                change_uid: "00000000000000000000000010".into(),
+                commit_oid: commit.clone(),
+                tree_oid: tree.clone(),
+                command: vec!["cargo".into(), "test".into()],
+                exit_code: 1,
+                stdout_digest: sha256_hex(b"signed-fail"),
+                policy_id: "unit".into(),
+                actor: "ci".into(),
+                prev_attest_oid: None,
+            },
+            &sk,
+        )
+        .unwrap();
+        assert!(!has_valid_signed_attestation(common, &commit, &tree, &[vk]).unwrap());
+
+        // Valid signed passing attestation allows matching commit + tree + trusted key.
+        let signed = record_signed_attestation(
+            common,
+            AttestationSpec {
+                change_uid: "00000000000000000000000010".into(),
+                commit_oid: commit.clone(),
+                tree_oid: tree.clone(),
+                command: vec!["cargo".into(), "test".into()],
+                exit_code: 0,
+                stdout_digest: sha256_hex(b"signed-ok"),
+                policy_id: "unit".into(),
+                actor: "ci".into(),
+                prev_attest_oid: None,
+            },
+            &sk,
+        )
+        .unwrap();
+        assert!(signed.dsse_envelope.is_some());
+        assert!(has_valid_signed_attestation(common, &commit, &tree, &[vk]).unwrap());
+
+        // Empty keys, wrong key, wrong tree, and wrong commit all fail closed.
+        assert!(!has_valid_signed_attestation(common, &commit, &tree, &[]).unwrap());
+        assert!(!has_valid_signed_attestation(common, &commit, &tree, &[wrong_vk]).unwrap());
+        assert!(!has_valid_signed_attestation(common, &commit, &wrong_tree, &[vk]).unwrap());
+        assert!(!has_valid_signed_attestation(common, &"d".repeat(40), &tree, &[vk]).unwrap());
+
+        // Tampering with the on-disk sharded file fails closed.
+        let path =
+            sharded_object_path(&attestations_dir(common), &signed.attest_oid, "json").unwrap();
+        let mut tampered_rec = load_attestation(common, &signed.attest_oid).unwrap();
+        tampered_rec.actor = "tampered-actor".into();
+        fs::write(&path, serde_json::to_vec(&tampered_rec).unwrap()).unwrap();
+        assert!(!has_valid_signed_attestation(common, &commit, &tree, &[vk]).unwrap());
+
+        // Stripping the DSSE envelope on disk also fails closed.
+        let mut stripped_rec = signed.clone();
+        stripped_rec.dsse_envelope = None;
+        fs::write(&path, serde_json::to_vec(&stripped_rec).unwrap()).unwrap();
+        assert!(!has_valid_signed_attestation(common, &commit, &tree, &[vk]).unwrap());
     }
 }

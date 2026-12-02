@@ -8,7 +8,7 @@
 //! Spec: `sot:root/v0-2-0-scope-expansion` §2.8 (E8).
 
 mod actions;
-mod admin_2fa;
+pub mod admin_2fa;
 mod archives;
 pub(crate) mod auth_api;
 pub mod ci_runner;
