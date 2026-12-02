@@ -526,6 +526,21 @@ fn check_branch_protection_rules(
                     "branch '{branch}' requires a valid passing verification attestation"
                 ));
             }
+            for r in store.branch_rules.iter().filter(|r| {
+                r.require_signed_attestation
+                    && crate::ref_gate::branch_rule_matches(&r.pattern, branch)
+            }) {
+                if !crate::ref_gate::has_valid_signed_dsse_attestation(
+                    repo,
+                    &new_target,
+                    &r.trusted_attestation_keys,
+                ) {
+                    return Err(format!(
+                        "branch '{branch}' requires a cryptographically signed DSSE/SLSA verification attestation for commit {}",
+                        new_target.to_hex()
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -1076,6 +1091,8 @@ mod tests {
                 block_delete: true,
                 required_reviews: 0,
                 require_attestation: true,
+                require_signed_attestation: false,
+                trusted_attestation_keys: Vec::new(),
             });
         })
         .unwrap();

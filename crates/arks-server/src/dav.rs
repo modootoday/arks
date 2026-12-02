@@ -678,6 +678,8 @@ mod tests {
             block_delete: true,
             required_reviews: 0,
             require_attestation: false,
+            require_signed_attestation: false,
+            trusted_attestation_keys: Vec::new(),
         });
         store.branch_rules.push(BranchRule {
             pattern: "topic".into(),
@@ -686,6 +688,8 @@ mod tests {
             block_delete: true,
             required_reviews: 0,
             require_attestation: false,
+            require_signed_attestation: false,
+            trusted_attestation_keys: Vec::new(),
         });
         store.save(dir.path()).unwrap();
 

@@ -124,6 +124,10 @@ pub struct HeadlessAttestRequest {
     pub actor: Option<String>,
     #[serde(default)]
     pub prev_attest_oid: Option<String>,
+    #[serde(default)]
+    pub dsse_envelope: Option<arks_kinetic::dsse::DsseEnvelope>,
+    #[serde(default)]
+    pub sign: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -770,7 +774,80 @@ pub fn api_headless_commit(repo: &Repository, req: &HttpRequest) -> HttpResponse
     )
 }
 
-/// Handle `POST .../kinetic/attest` — attach an immutable SHA-256-chained `VerificationAttestation`.
+fn decode_dsse_statement_metadata(
+    env: &arks_kinetic::dsse::DsseEnvelope,
+) -> Result<(String, u64), String> {
+    const MAX_DSSE_RAW_BYTES: usize = 512 * 1024;
+    const MAX_DSSE_B64_BYTES: usize = MAX_DSSE_RAW_BYTES.div_ceil(3) * 4;
+    if env.payload.is_empty() || env.payload.len() > MAX_DSSE_B64_BYTES {
+        return Err("DSSE payload missing or exceeds size cap".into());
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&env.payload)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&env.payload))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&env.payload))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&env.payload))
+        .map_err(|e| format!("invalid DSSE payload base64: {e}"))?;
+    if decoded.len() > MAX_DSSE_RAW_BYTES {
+        return Err("DSSE decoded payload exceeds size cap".into());
+    }
+    let stmt: serde_json::Value =
+        serde_json::from_slice(&decoded).map_err(|e| format!("invalid DSSE payload JSON: {e}"))?;
+    let attest_oid = stmt
+        .get("predicate")
+        .and_then(|p| p.get("buildDefinition"))
+        .and_then(|b| b.get("externalParameters"))
+        .and_then(|ep| ep.get("attestOid"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "DSSE payload missing externalParameters.attestOid".to_string())?;
+    let started_on = stmt
+        .get("predicate")
+        .and_then(|p| p.get("runDetails"))
+        .and_then(|r| r.get("metadata"))
+        .and_then(|m| m.get("startedOn"))
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "DSSE payload missing runDetails.metadata.startedOn".to_string())?;
+    Ok((attest_oid.to_string(), started_on))
+}
+
+fn collect_trusted_attestation_keys(
+    repo: &Repository,
+    fstore: &ForgeStore,
+) -> Vec<ed25519_dalek::VerifyingKey> {
+    let mut trusted: Vec<ed25519_dalek::VerifyingKey> = Vec::new();
+    let mut push_unique = |vk: ed25519_dalek::VerifyingKey| {
+        if !trusted
+            .iter()
+            .any(|existing| existing.as_bytes() == vk.as_bytes())
+        {
+            trusted.push(vk);
+        }
+    };
+    for rule in &fstore.branch_rules {
+        for raw in &rule.trusted_attestation_keys {
+            if let Ok(vk) = arks_kinetic::dsse::parse_ed25519_verifying_key(raw) {
+                push_unique(vk);
+            }
+        }
+    }
+    let active_pub =
+        super::store::active_forge_dir(repo.common_dir()).join("attestation_signing.pub");
+    let pub_path = if active_pub.exists() {
+        active_pub
+    } else {
+        super::store::resolve_forge_file_for_read(repo.common_dir(), "attestation_signing.pub")
+    };
+    if let Ok(pub_raw) = std::fs::read_to_string(&pub_path)
+        && let Ok(vk) = arks_kinetic::dsse::parse_ed25519_verifying_key(&pub_raw)
+    {
+        push_unique(vk);
+    }
+    trusted
+}
+
+/// Handle `POST .../kinetic/attest` — attach an immutable SHA-256-chained `VerificationAttestation`,
+/// optionally verified against a caller-supplied DSSE/SLSA envelope or signed server-side using
+/// `<active_forge_dir>/attestation_signing.key`.
 pub fn api_headless_post_attest(repo: &Repository, req: &HttpRequest) -> HttpResponse {
     let fstore = ForgeStore::load_shared(repo.common_dir());
     if fstore.corrupt {
@@ -785,6 +862,12 @@ pub fn api_headless_post_attest(repo: &Repository, req: &HttpRequest) -> HttpRes
             );
         }
     };
+    if parsed.dsse_envelope.is_some() && parsed.sign {
+        return json_response(
+            400,
+            &serde_json::json!({"ok": false, "error": "cannot specify both dsse_envelope and sign=true"}),
+        );
+    }
     let Ok(commit_oid) = Oid::from_hex(parsed.commit_oid.trim()) else {
         return json_response(
             400,
@@ -834,6 +917,82 @@ pub fn api_headless_post_attest(repo: &Repository, req: &HttpRequest) -> HttpRes
         .unwrap_or_else(|| sha256_hex(parsed.stdout.as_deref().unwrap_or("").as_bytes()));
     let actor = resolve_kinetic_actor(&fstore, req, parsed.actor.as_deref(), "headless-agent");
 
+    if let Some(dsse_env) = parsed.dsse_envelope {
+        let (attest_oid, timestamp_ms) = match decode_dsse_statement_metadata(&dsse_env) {
+            Ok(meta) => meta,
+            Err(msg) => {
+                return json_response(400, &serde_json::json!({"ok": false, "error": msg}));
+            }
+        };
+        let trusted = collect_trusted_attestation_keys(repo, &fstore);
+        let candidate = arks_kinetic::attest::VerificationAttestation {
+            attest_oid,
+            change_uid: parsed.change_uid,
+            commit_oid: commit_oid.to_hex(),
+            tree_oid: verified_tree_oid,
+            command: parsed.command,
+            exit_code: parsed.exit_code,
+            stdout_digest,
+            policy_id: parsed.policy_id,
+            actor,
+            timestamp_ms,
+            prev_attest_oid: parsed.prev_attest_oid,
+            dsse_envelope: Some(dsse_env),
+        };
+        let verified = match arks_kinetic::dsse::verify_attestation_dsse(&candidate, &trusted) {
+            Ok(v) => v,
+            Err(e) => {
+                return json_response(
+                    400,
+                    &serde_json::json!({
+                        "ok": false,
+                        "error": format!("DSSE attestation verification failed: {e}")
+                    }),
+                );
+            }
+        };
+        let bytes = match serde_json::to_vec(&candidate) {
+            Ok(b) => b,
+            Err(e) => {
+                return json_response(
+                    500,
+                    &serde_json::json!({"ok": false, "error": e.to_string()}),
+                );
+            }
+        };
+        if let Err(e) = arks_kinetic::ensure_kinetic_layout(repo.common_dir()) {
+            return json_response(
+                500,
+                &serde_json::json!({"ok": false, "error": e.to_string()}),
+            );
+        }
+        if let Err(e) = arks_kinetic::write_content_addressed_sharded(
+            &arks_kinetic::attestations_dir(repo.common_dir()),
+            &candidate.attest_oid,
+            "json",
+            &bytes,
+        ) {
+            return json_response(
+                500,
+                &serde_json::json!({"ok": false, "error": e.to_string()}),
+            );
+        }
+        let chain_len = verify_attestation_chain(repo.common_dir(), &candidate.attest_oid)
+            .map(|c| c.len())
+            .unwrap_or(0);
+        return json_response(
+            201,
+            &serde_json::json!({
+                "ok": true,
+                "attestation": candidate,
+                "signed": true,
+                "key_id": verified.key_id,
+                "chain_valid": chain_len >= 1,
+                "chain_length": chain_len,
+            }),
+        );
+    }
+
     // Chain automatically onto the latest attestation for this ChangeUid if `prev_attest_oid` unset.
     let prev = parsed.prev_attest_oid.or_else(|| {
         list_attestations(repo.common_dir()).ok().and_then(|list| {
@@ -844,20 +1003,67 @@ pub fn api_headless_post_attest(repo: &Repository, req: &HttpRequest) -> HttpRes
         })
     });
 
-    let rec = match record_attestation(
-        repo.common_dir(),
-        AttestationSpec {
-            change_uid: parsed.change_uid,
-            commit_oid: commit_oid.to_hex(),
-            tree_oid: verified_tree_oid,
-            command: parsed.command,
-            exit_code: parsed.exit_code,
-            stdout_digest,
-            policy_id: parsed.policy_id,
-            actor,
-            prev_attest_oid: prev,
-        },
-    ) {
+    let spec = AttestationSpec {
+        change_uid: parsed.change_uid,
+        commit_oid: commit_oid.to_hex(),
+        tree_oid: verified_tree_oid,
+        command: parsed.command,
+        exit_code: parsed.exit_code,
+        stdout_digest,
+        policy_id: parsed.policy_id,
+        actor,
+        prev_attest_oid: prev,
+    };
+
+    if parsed.sign {
+        if let Err(denied) = super::auth_api::enforce_admin_rbac(&fstore, req) {
+            return denied;
+        }
+        let forge_dir = super::store::active_forge_dir(repo.common_dir());
+        let (signing_key, key_id) =
+            match super::admin_2fa::load_or_init_ed25519_keypair(&forge_dir, "attestation_signing")
+            {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return json_response(
+                        500,
+                        &serde_json::json!({
+                            "ok": false,
+                            "error": format!("failed to load attestation signing key: {e}")
+                        }),
+                    );
+                }
+            };
+        let rec = match arks_kinetic::attest::record_signed_attestation(
+            repo.common_dir(),
+            spec,
+            &signing_key,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                return json_response(
+                    500,
+                    &serde_json::json!({"ok": false, "error": e.to_string()}),
+                );
+            }
+        };
+        let chain_len = verify_attestation_chain(repo.common_dir(), &rec.attest_oid)
+            .map(|c| c.len())
+            .unwrap_or(0);
+        return json_response(
+            201,
+            &serde_json::json!({
+                "ok": true,
+                "attestation": rec,
+                "signed": true,
+                "key_id": key_id,
+                "chain_valid": chain_len >= 1,
+                "chain_length": chain_len,
+            }),
+        );
+    }
+
+    let rec = match record_attestation(repo.common_dir(), spec) {
         Ok(r) => r,
         Err(e) => {
             return json_response(
@@ -1159,5 +1365,235 @@ mod tests {
         let resp = api_headless_commit(&repo, &req);
         assert_eq!(resp.status, 403);
         assert!(repo.refs().resolve("refs/arks/keep/pwned").is_err());
+    }
+
+    #[test]
+    fn post_attest_supports_server_dsse_signing_and_fails_closed_on_tampered_dsse() {
+        let (_dir, repo, commit_oid, tree_oid) = init_repo_with_commit();
+
+        // 1. Server-side signing (`sign: true`) persists 0600 keypair and emits valid DSSE envelope.
+        let req_sign = HttpRequest::new(
+            "POST",
+            "/api/v1/kinetic/attest",
+            "",
+            serde_json::to_vec(&serde_json::json!({
+                "change_uid": "aaaabbbbccccdddd",
+                "commit_oid": commit_oid.to_hex(),
+                "command": ["cargo", "test"],
+                "exit_code": 0,
+                "stdout": "all green",
+                "policy_id": "g69-ci",
+                "sign": true
+            }))
+            .unwrap(),
+        );
+        let resp_sign = api_headless_post_attest(&repo, &req_sign);
+        assert_eq!(resp_sign.status, 201);
+        let v_sign: serde_json::Value = serde_json::from_slice(&resp_sign.body).unwrap();
+        assert_eq!(v_sign["signed"], true);
+        let key_id = v_sign["key_id"].as_str().unwrap();
+        assert_eq!(key_id.len(), 16);
+        assert_eq!(
+            v_sign["attestation"]["dsse_envelope"]["signatures"][0]["keyid"],
+            key_id
+        );
+        let fdir = super::super::store::active_forge_dir(repo.common_dir());
+        let key_path = fdir.join("attestation_signing.key");
+        let pub_path = fdir.join("attestation_signing.pub");
+        assert!(key_path.is_file());
+        assert!(pub_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(crate::ref_gate::has_valid_signed_dsse_attestation(
+            &repo,
+            &commit_oid,
+            &[]
+        ));
+
+        // 2. External trusted-key DSSE envelope verified fail-closed and persisted.
+        let ext_sk = ed25519_dalek::SigningKey::from_bytes(&[0x77u8; 32]);
+        let ext_vk_hex: String = ext_sk
+            .verifying_key()
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        ForgeStore::update(repo.common_dir(), |s| {
+            s.branch_rules.push(super::super::store::BranchRule {
+                pattern: "main".into(),
+                require_pr: false,
+                block_force_push: false,
+                block_delete: false,
+                required_reviews: 0,
+                require_attestation: false,
+                require_signed_attestation: true,
+                trusted_attestation_keys: vec![ext_vk_hex],
+            });
+        })
+        .unwrap();
+
+        let ext_tmp = tempfile::tempdir().unwrap();
+        let stdout_digest = sha256_hex(b"ext-ci-pass");
+        let ext_signed = arks_kinetic::attest::record_signed_attestation(
+            ext_tmp.path(),
+            AttestationSpec {
+                change_uid: "1111222233334444".into(),
+                commit_oid: commit_oid.to_hex(),
+                tree_oid: tree_oid.to_hex(),
+                command: vec!["cargo".into(), "test".into()],
+                exit_code: 0,
+                stdout_digest: stdout_digest.clone(),
+                policy_id: "g69-ext".into(),
+                actor: "ext-ci".into(),
+                prev_attest_oid: None,
+            },
+            &ext_sk,
+        )
+        .unwrap();
+        let valid_env = ext_signed.dsse_envelope.clone().unwrap();
+
+        // Both dsse_envelope and sign=true rejected with 400.
+        let req_both = HttpRequest::new(
+            "POST",
+            "/api/v1/kinetic/attest",
+            "",
+            serde_json::to_vec(&serde_json::json!({
+                "change_uid": "1111222233334444",
+                "commit_oid": commit_oid.to_hex(),
+                "command": ["cargo", "test"],
+                "exit_code": 0,
+                "stdout_digest": stdout_digest,
+                "policy_id": "g69-ext",
+                "actor": "ext-ci",
+                "sign": true,
+                "dsse_envelope": valid_env,
+            }))
+            .unwrap(),
+        );
+        assert_eq!(api_headless_post_attest(&repo, &req_both).status, 400);
+
+        // Valid trusted DSSE envelope accepted with 201.
+        let req_ext_ok = HttpRequest::new(
+            "POST",
+            "/api/v1/kinetic/attest",
+            "",
+            serde_json::to_vec(&serde_json::json!({
+                "change_uid": "1111222233334444",
+                "commit_oid": commit_oid.to_hex(),
+                "command": ["cargo", "test"],
+                "exit_code": 0,
+                "stdout_digest": stdout_digest,
+                "policy_id": "g69-ext",
+                "actor": "ext-ci",
+                "dsse_envelope": valid_env,
+            }))
+            .unwrap(),
+        );
+        let resp_ext = api_headless_post_attest(&repo, &req_ext_ok);
+        assert_eq!(resp_ext.status, 201);
+        let v_ext: serde_json::Value = serde_json::from_slice(&resp_ext.body).unwrap();
+        assert_eq!(v_ext["signed"], true);
+        assert_eq!(
+            v_ext["key_id"],
+            arks_kinetic::dsse::ed25519_key_id(&ext_sk.verifying_key())
+        );
+
+        // Tampered DSSE signature rejected with 400.
+        let mut tampered_env = valid_env.clone();
+        let mut sig_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&tampered_env.signatures[0].sig)
+            .unwrap();
+        sig_bytes[0] ^= 0xff;
+        tampered_env.signatures[0].sig =
+            base64::engine::general_purpose::STANDARD.encode(&sig_bytes);
+        let req_tampered = HttpRequest::new(
+            "POST",
+            "/api/v1/kinetic/attest",
+            "",
+            serde_json::to_vec(&serde_json::json!({
+                "change_uid": "1111222233334444",
+                "commit_oid": commit_oid.to_hex(),
+                "command": ["cargo", "test"],
+                "exit_code": 0,
+                "stdout_digest": stdout_digest,
+                "policy_id": "g69-ext",
+                "actor": "ext-ci",
+                "dsse_envelope": tampered_env,
+            }))
+            .unwrap(),
+        );
+        assert_eq!(api_headless_post_attest(&repo, &req_tampered).status, 400);
+
+        // Untrusted key DSSE envelope rejected with 400.
+        let untrusted_sk = ed25519_dalek::SigningKey::from_bytes(&[0x88u8; 32]);
+        let untrusted_signed = arks_kinetic::attest::record_signed_attestation(
+            ext_tmp.path(),
+            AttestationSpec {
+                change_uid: "5555666677778888".into(),
+                commit_oid: commit_oid.to_hex(),
+                tree_oid: tree_oid.to_hex(),
+                command: vec!["cargo".into(), "test".into()],
+                exit_code: 0,
+                stdout_digest: stdout_digest.clone(),
+                policy_id: "g69-ext".into(),
+                actor: "ext-ci".into(),
+                prev_attest_oid: None,
+            },
+            &untrusted_sk,
+        )
+        .unwrap();
+        let req_untrusted = HttpRequest::new(
+            "POST",
+            "/api/v1/kinetic/attest",
+            "",
+            serde_json::to_vec(&serde_json::json!({
+                "change_uid": "5555666677778888",
+                "commit_oid": commit_oid.to_hex(),
+                "command": ["cargo", "test"],
+                "exit_code": 0,
+                "stdout_digest": stdout_digest,
+                "policy_id": "g69-ext",
+                "actor": "ext-ci",
+                "dsse_envelope": untrusted_signed.dsse_envelope.unwrap(),
+            }))
+            .unwrap(),
+        );
+        assert_eq!(api_headless_post_attest(&repo, &req_untrusted).status, 400);
+
+        // Non-admin caller cannot request server-side DSSE signing once users exist.
+        ForgeStore::update(repo.common_dir(), |s| {
+            s.users.push(crate::web_ui::store::UserAccount {
+                username: "bob".into(),
+                password_hash: String::new(),
+                role: "maintainer".into(),
+                ssh_keys: vec![],
+                created_at: 1_760_000_000,
+                totp_secret_b32: None,
+                recovery_codes: vec![],
+                external_ids: vec![],
+            });
+        })
+        .unwrap();
+        let req_non_admin_sign = HttpRequest::new(
+            "POST",
+            "/api/v1/kinetic/attest",
+            "",
+            serde_json::to_vec(&serde_json::json!({
+                "change_uid": "9999aaaabbbbcccc",
+                "commit_oid": commit_oid.to_hex(),
+                "command": ["cargo", "test"],
+                "exit_code": 0,
+                "stdout": "forged",
+                "policy_id": "g69-ci",
+                "sign": true,
+            }))
+            .unwrap(),
+        );
+        let non_admin_status = api_headless_post_attest(&repo, &req_non_admin_sign).status;
+        assert!(matches!(non_admin_status, 401 | 403));
     }
 }
