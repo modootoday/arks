@@ -13,9 +13,12 @@ categories.workspace = true
 
 [features]
 default = ["fs"]
+# Pure Zero-FS/Zero-Net/Zero-Process WebAssembly-compatible entrypoints, trailers,
+# and conflict/merge-order rules (`--no-default-features --features wasm`).
+wasm = []
 # Filesystem durable lease store, L3 pipeline, and shared-index integration.
 # Disabling default features exposes the pure Zero-FS/Zero-Net/Zero-Process
-# rules, symbol-lease conflict, merge-order, and policy-gate modules for WASM.
+# rules, symbol-lease conflict, merge-order, trailer, and policy-gate modules for WASM.
 fs = [
     "dep:arks-hash",
     "dep:arks-oid",

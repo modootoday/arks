@@ -53,6 +53,6 @@ pub use core_eval::{PureRevsetGraph, PureRevsetNode, evaluate_pure_expr, evaluat
 pub use error::RevsetError;
 #[cfg(feature = "repo")]
 pub use eval::{RevsetContext, evaluate, evaluate_expr};
-pub use fileset::{matches_fileset, parse_fileset};
+pub use fileset::{match_glob_path, matches_fileset, parse_fileset};
 pub use optimizer::optimize;
 pub use parser::parse_revset;

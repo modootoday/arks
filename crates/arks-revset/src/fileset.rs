@@ -132,21 +132,96 @@ fn matches_fileset_depth(expr: &FilesetExpr, norm: &str, depth: usize) -> Result
     }
 }
 
+fn normalize_glob_str(raw: &str) -> String {
+    let replaced = raw.replace('\\', "/");
+    replaced
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn strip_leading_dot_slash(mut s: &str) -> &str {
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s
+}
+
+fn is_empty_or_root_only(s: &str) -> bool {
+    s.split('/').all(|seg| seg.is_empty() || seg == ".")
+}
+
+/// Match a repository-relative `path` against a glob `pattern` supporting:
+/// - exact file paths (`Cargo.toml`) and bare or trailing-`/` directory prefixes
+///   (`docs`, `docs/`, `crates/arks/src/cmd/`)
+/// - `*` (within a single path segment), `?` (single non-`/` Unicode scalar value),
+///   and `**` (zero or more path segments, plus inline `**` such as `src/**.rs`)
+/// - cross-OS `\` -> `/` and leading `./` / `/` normalization
+/// - fail-closed (`false`) behavior on empty, root-only (`"/"`, `"///"`), or
+///   current-directory (`"."`, `"./"`) patterns or paths.
+///
+/// Pure deterministic helper with zero filesystem, network, process, or
+/// wall-clock dependencies; safe under `--no-default-features --features wasm`.
+pub fn match_glob_path(path: &str, pattern: &str) -> bool {
+    let norm_path = normalize_glob_str(path);
+    let norm_pat = normalize_glob_str(pattern);
+    if norm_path.is_empty() || norm_pat.is_empty() {
+        return false;
+    }
+
+    if !norm_pat.contains('*') && !norm_pat.contains('?') {
+        return norm_path == norm_pat || norm_path.starts_with(&format!("{norm_pat}/"));
+    }
+
+    let had_trailing_slash = pattern.ends_with('/') || pattern.ends_with('\\');
+    let effective_pat = if had_trailing_slash {
+        format!("{norm_pat}/**")
+    } else {
+        norm_pat
+    };
+
+    if effective_pat.contains("**") {
+        if effective_pat
+            .split('/')
+            .all(|seg| seg == "**" || !seg.contains("**"))
+        {
+            let mut pat_segs: Vec<&str> = effective_pat.split('/').collect();
+            pat_segs.dedup_by(|a, b| *a == "**" && *b == "**");
+            let path_segs: Vec<&str> = norm_path.split('/').collect();
+            return match_segments(&pat_segs, &path_segs);
+        }
+        return match_inline_doublestar_chars(&effective_pat, &norm_path);
+    }
+
+    let pat_segs: Vec<&str> = effective_pat.split('/').collect();
+    let path_segs: Vec<&str> = norm_path.split('/').collect();
+    pat_segs.len() == path_segs.len()
+        && pat_segs
+            .iter()
+            .zip(path_segs.iter())
+            .all(|(ps, ts)| match_single_star_chars(ps, ts))
+}
+
 /// Glob matching supporting `**` multi-segment wildcards, `*`, and `?` over full UTF-8 chars.
 pub fn match_glob_with_doublestar(pattern: &str, path: &str) -> bool {
-    let pat = pattern.trim_start_matches("./");
-    let path = path.trim_start_matches("./");
+    let pat = strip_leading_dot_slash(pattern);
+    let path = strip_leading_dot_slash(path);
+    if is_empty_or_root_only(pat) || is_empty_or_root_only(path) {
+        return false;
+    }
     if !pat.contains('*') && !pat.contains('?') {
         // Plain path or directory prefix matches exact file or subtree beneath it.
         let p = pat.trim_end_matches('/');
-        if p.is_empty() {
-            return pat.is_empty() && path.is_empty();
+        if p.is_empty() || p == "." {
+            return false;
         }
         return path == p || path.starts_with(&format!("{p}/"));
     }
     if pat.contains("**") {
         if pat.split('/').all(|seg| seg == "**" || !seg.contains("**")) {
-            let pat_segs: Vec<&str> = pat.split('/').collect();
+            let mut pat_segs: Vec<&str> = pat.split('/').collect();
+            pat_segs.dedup_by(|a, b| *a == "**" && *b == "**");
             let path_segs: Vec<&str> = path.split('/').collect();
             return match_segments(&pat_segs, &path_segs);
         }

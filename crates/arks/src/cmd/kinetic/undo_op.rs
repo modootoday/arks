@@ -1,12 +1,20 @@
+#![forbid(unsafe_code)]
 //! `arks undo [N] [--preview|-i] [--json]`, `arks redo [--json]`, and `arks op log|restore|revert [--json]`.
 
 use crate::cmd::kinetic::{
-    colocated, default_actor, emit_kinetic_disabled_notice, materialize_commit_to_worktree,
-    open_kinetic_and_sync, open_kinetic_if_enabled, wants_help_flag,
+    colocated, commit_subject, default_actor, emit_kinetic_disabled_notice,
+    materialize_commit_to_worktree, open_kinetic_and_sync, open_kinetic_if_enabled, tui,
+    wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
+use arks_kinetic::{KineticStore, RefState, RepoView, Visibility};
+use arks_object::Commit;
 use arks_oid::Oid;
-use std::io::{self, Write};
+use arks_repo::Repository;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+const MAX_UNDO_TUI_STEPS: usize = 30;
+const MAX_SMARTLOG_PREVIEW_COMMITS: usize = 12;
 
 const OP_HELP: &str = "\
 Usage: arks op <log|restore|revert> [<args>]
@@ -17,6 +25,213 @@ Subcommands:
   log     [-n|--limit <N>] [--json]        Show recent K-Journal operations
   restore <op-id-prefix> [--json]          Restore repository state to a historical operation
   revert  <op-id-prefix> [--json]          Revert the effect of a specific operation";
+
+fn short_ref_state(state: &RefState) -> String {
+    match state {
+        RefState::Resolved(hex) => hex[..8.min(hex.len())].to_string(),
+        RefState::Conflicted(targets) => {
+            let parts: Vec<String> = targets
+                .iter()
+                .map(|h| h[..8.min(h.len())].to_string())
+                .collect();
+            format!("conflict({})", parts.join("|"))
+        }
+    }
+}
+
+fn format_ref_change(
+    rname: &str,
+    before: Option<&RefState>,
+    after: Option<&RefState>,
+) -> Option<String> {
+    match (before, after) {
+        (None, Some(a)) => Some(format!("+ {rname} -> {}", short_ref_state(a))),
+        (Some(b), None) => Some(format!("- {rname} (was {})", short_ref_state(b))),
+        (Some(b), Some(a)) => Some(format!(
+            "~ {rname}: {} -> {}",
+            short_ref_state(b),
+            short_ref_state(a)
+        )),
+        (None, None) => None,
+    }
+}
+
+fn format_head_summary(repo: &Repository, hex: &str) -> String {
+    let short = &hex[..8.min(hex.len())];
+    if let Ok(oid) = Oid::from_hex(hex) {
+        if let Ok(raw) = repo.get_object(&oid) {
+            if let Ok(commit) = Commit::decode(&raw.payload) {
+                return format!("{short} {}", commit_subject(&commit.message));
+            }
+        }
+    }
+    short.to_string()
+}
+
+fn render_view_smartlog_lines(
+    repo: &Repository,
+    kstore: &KineticStore,
+    view: &RepoView,
+) -> Vec<String> {
+    let target_wc = colocated::current_wc_oid_for_repo(repo, view);
+    let mut bookmarks_by_oid: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut trunk_hexes: BTreeSet<String> = BTreeSet::new();
+    for (rname, state) in &view.refs {
+        if let Some(short) = rname.strip_prefix("refs/heads/") {
+            for t in state.targets() {
+                bookmarks_by_oid
+                    .entry(t.to_string())
+                    .or_default()
+                    .push(short.to_string());
+                if matches!(short, "main" | "master") {
+                    trunk_hexes.insert(t.to_string());
+                }
+            }
+        } else if rname.starts_with("refs/remotes/") {
+            for t in state.targets() {
+                trunk_hexes.insert(t.to_string());
+            }
+        }
+    }
+
+    let mut queue: VecDeque<Oid> = VecDeque::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let push_hex = |hex: &str, q: &mut VecDeque<Oid>, s: &mut BTreeSet<String>| {
+        if let Ok(oid) = Oid::from_hex(hex) {
+            if s.insert(oid.to_hex()) {
+                q.push_back(oid);
+            }
+        }
+    };
+    if let Some(wc) = target_wc {
+        push_hex(&wc.to_hex(), &mut queue, &mut seen);
+    }
+    if let Some(ref h) = view.head_oid {
+        push_hex(h, &mut queue, &mut seen);
+    }
+    for h in &view.visible_heads {
+        push_hex(h, &mut queue, &mut seen);
+    }
+    for (rname, state) in &view.refs {
+        if rname.starts_with("refs/heads/") {
+            for t in state.targets() {
+                push_hex(t, &mut queue, &mut seen);
+            }
+        }
+    }
+
+    let mut rows: Vec<String> = Vec::new();
+    while let Some(oid) = queue.pop_front() {
+        if rows.len() >= MAX_SMARTLOG_PREVIEW_COMMITS {
+            break;
+        }
+        let Ok(raw) = repo.get_object(&oid) else {
+            continue;
+        };
+        let Ok(commit) = Commit::decode(&raw.payload) else {
+            continue;
+        };
+        let hex = oid.to_hex();
+        let env = kstore.get_or_synth_envelope(repo, &oid).ok();
+        let short_uid = env
+            .as_ref()
+            .map(|e| {
+                let u = e.change_uid.to_base32();
+                format!("k-{}", &u[..8.min(u.len())])
+            })
+            .unwrap_or_else(|| "k-????????".to_string());
+        let is_wc = target_wc == Some(oid);
+        let is_trunk = trunk_hexes.contains(&hex)
+            || env
+                .as_ref()
+                .is_some_and(|e| e.visibility == Visibility::Public);
+        let glyph = if is_wc {
+            "@"
+        } else if is_trunk {
+            "*"
+        } else {
+            "o"
+        };
+        let bm_badge = match bookmarks_by_oid.get(&hex) {
+            Some(list) if !list.is_empty() => format!(" [{}]", list.join(",")),
+            _ => String::new(),
+        };
+        rows.push(format!(
+            "{glyph} {short_uid} {}{} {}",
+            &hex[..8.min(hex.len())],
+            bm_badge,
+            commit_subject(&commit.message)
+        ));
+        for parent in &commit.parents {
+            let phex = parent.to_hex();
+            if seen.insert(phex) {
+                queue.push_back(*parent);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(rows.len().saturating_mul(2));
+    for (idx, row) in rows.iter().enumerate() {
+        out.push(row.clone());
+        if idx + 1 < rows.len() {
+            out.push("|".to_string());
+        }
+    }
+    out
+}
+
+fn build_undo_candidates(
+    repo: &Repository,
+    kstore: &KineticStore,
+) -> CliResult<(Vec<tui::UndoCandidate>, Vec<String>)> {
+    let mut candidates = Vec::new();
+    let mut target_op_ids = Vec::new();
+    for step in 1..=MAX_UNDO_TUI_STEPS {
+        let Ok(preview) = kstore.journal().preview_undo(step) else {
+            break;
+        };
+        let (target_op, target_view) = kstore
+            .journal()
+            .load_at_op(&preview.target_op_id)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        let refs_changed: Vec<String> = preview
+            .refs_changed
+            .iter()
+            .filter_map(|(rname, before, after)| {
+                format_ref_change(rname, before.as_ref(), after.as_ref())
+            })
+            .collect();
+        let heads_added: Vec<String> = preview
+            .heads_added
+            .iter()
+            .map(|h| format_head_summary(repo, h))
+            .collect();
+        let heads_removed: Vec<String> = preview
+            .heads_removed
+            .iter()
+            .map(|h| format_head_summary(repo, h))
+            .collect();
+        let smartlog_lines = render_view_smartlog_lines(repo, kstore, &target_view);
+        let command = if target_op.command.is_empty() {
+            "arks".to_string()
+        } else {
+            target_op.command.join(" ")
+        };
+        target_op_ids.push(target_op.op_id.clone());
+        candidates.push(tui::UndoCandidate {
+            step,
+            op_id_short: target_op.op_id[..12.min(target_op.op_id.len())].to_string(),
+            timestamp: tui::format_timestamp_utc(target_op.timestamp_ms),
+            command,
+            summary: target_op.description,
+            refs_changed,
+            heads_added,
+            heads_removed,
+            smartlog_lines,
+        });
+    }
+    Ok((candidates, target_op_ids))
+}
 
 pub fn cmd_undo(args: &[String]) -> CliResult<()> {
     if wants_help_flag(args) {
@@ -45,8 +260,48 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
         }
     }
 
+    if interactive && !preview {
+        tui::ensure_interactive_available(tui::TuiFlow::Undo, json_out)?;
+    }
+
     if !preview {
         colocated::preflight_mutation("undo")?;
+    }
+
+    let mut chosen_target_op_id: Option<String> = None;
+    if interactive && !preview {
+        // Strictly read-only pre-TUI inspection: never enable Kinetic or commit ops on cancel.
+        let ro_repo = crate::util::open_repo()?;
+        let Some(ro_kstore) = KineticStore::open_readonly(ro_repo.common_dir())
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        else {
+            return Err(CliError::Msg(
+                "Kinetic mode is not enabled in this repository; no operations available to undo"
+                    .into(),
+            ));
+        };
+        let (candidates, target_op_ids) = build_undo_candidates(&ro_repo, &ro_kstore)?;
+        drop(ro_kstore);
+        drop(ro_repo);
+        let Some(chosen_steps) = tui::run_undo_tui(&candidates, json_out)? else {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "cancelled": true
+                    }))
+                    .map_err(|e| CliError::Msg(e.to_string()))?
+                );
+            } else {
+                println!("undo cancelled");
+            }
+            return Ok(());
+        };
+        steps = chosen_steps;
+        chosen_target_op_id = chosen_steps
+            .checked_sub(1)
+            .and_then(|idx| target_op_ids.get(idx).cloned());
     }
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
@@ -57,12 +312,11 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))?;
     let prev_wc = colocated::current_wc_oid_for_repo(&repo, &cur_view);
 
-    let p = kstore
-        .journal()
-        .preview_undo(steps)
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-
-    if preview || interactive {
+    if preview {
+        let p = kstore
+            .journal()
+            .preview_undo(steps)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
         if json_out {
             println!(
                 "{}",
@@ -87,18 +341,19 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
                 println!("    - head {}", &h[..8.min(h.len())]);
             }
         }
-        if preview {
-            return Ok(());
-        }
-        print!("Apply undo? [y/N]: ");
-        let _ = io::stdout().flush();
-        let mut line = String::new();
-        let _ = io::stdin().read_line(&mut line);
-        if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            println!("Aborted.");
-            return Ok(());
-        }
+        return Ok(());
     }
+
+    let target_op_id = match chosen_target_op_id {
+        Some(id) => id,
+        None => {
+            kstore
+                .journal()
+                .preview_undo(steps)
+                .map_err(|e| CliError::Msg(e.to_string()))?
+                .target_op_id
+        }
+    };
 
     // Load and verify target view, sync Git refs/HEAD/index/worktree, record the exact
     // colocated HEAD state, and commit the undo op atomically so the next command sees
@@ -109,7 +364,7 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))?;
     let (_, mut restored_view) = kstore
         .journal()
-        .load_at_op(&p.target_op_id)
+        .load_at_op(&target_op_id)
         .map_err(|e| CliError::Msg(e.to_string()))?;
     sync_git_refs_and_worktree(&mut repo, &restored_view, prev_wc.as_ref())?;
     colocated::record_colocated_head_in_view(&repo, &mut restored_view);
@@ -124,7 +379,7 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
             vec!["arks".into(), "undo".into(), steps.to_string()],
             format!(
                 "undo {steps} op(s) -> {}",
-                &p.target_op_id[..12.min(p.target_op_id.len())]
+                &target_op_id[..12.min(target_op_id.len())]
             ),
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
@@ -136,7 +391,7 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
                 "ok": true,
                 "steps": steps,
                 "op_id": op.op_id,
-                "target_op_id": p.target_op_id,
+                "target_op_id": target_op_id,
                 "working_copy_oid": colocated::current_wc_oid_for_repo(&repo, &restored_view).map(|o| o.to_hex())
             }))
             .map_err(|e| CliError::Msg(e.to_string()))?
