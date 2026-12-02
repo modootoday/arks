@@ -164,6 +164,8 @@ pub struct CredentialSource {
     scoped_helpers: Vec<(Option<String>, String)>,
     /// URL-scoped `(Option<url_pattern>, username)` entries from Git config in read order.
     scoped_usernames: Vec<(Option<String>, String)>,
+    /// Fall back to `arks` forge host store (`hub-hosts.json` / forge tokens) after helpers.
+    use_arks_hub_auth: bool,
     /// Process-local filled credential (avoids re-prompting TTY/askpass per HTTP exchange).
     filled_cache: RefCell<Option<Credential>>,
 }
@@ -176,6 +178,7 @@ impl Clone for CredentialSource {
             username: self.username.clone(),
             scoped_helpers: self.scoped_helpers.clone(),
             scoped_usernames: self.scoped_usernames.clone(),
+            use_arks_hub_auth: self.use_arks_hub_auth,
             filled_cache: RefCell::new(self.filled_cache.borrow().clone()),
         }
     }
@@ -190,6 +193,7 @@ impl CredentialSource {
             username: None,
             scoped_helpers: Vec::new(),
             scoped_usernames: Vec::new(),
+            use_arks_hub_auth: false,
             filled_cache: RefCell::new(None),
         }
     }
@@ -244,6 +248,7 @@ impl CredentialSource {
             username: None,
             scoped_helpers,
             scoped_usernames,
+            use_arks_hub_auth: true,
             filled_cache: RefCell::new(None),
         }
     }
@@ -441,6 +446,12 @@ pub fn fill(mut desc: Credential, source: &CredentialSource) -> Result<Credentia
             if let Some(got) = run_helper(&helper, "get", &desc)? {
                 merge_helper_output(&mut desc, got);
             }
+        }
+    }
+
+    if !desc.has_userpass() && source.use_arks_hub_auth {
+        if let Some(got) = run_forge_git_credential_helper("get", &desc)? {
+            merge_helper_output(&mut desc, got);
         }
     }
 
@@ -712,6 +723,11 @@ pub fn run_helper(
         let (socket, timeout) = crate::cache::helper_options(helper);
         return crate::cache::cache_client(operation, desc, &socket, timeout);
     }
+    // First-party in-process forge credential bridge for `!<gh|arks> auth git-credential`
+    // (never spawns the `gh` or `git` binary).
+    if is_forge_git_credential_helper(helper) {
+        return run_forge_git_credential_helper(operation, desc);
+    }
     refuse_forbidden_helper_program(helper)?;
     let mut cmd = spawn_helper_command(helper, operation)?;
     cmd.stdin(Stdio::piped())
@@ -841,6 +857,205 @@ fn is_abs_helper_path(h: &str) -> bool {
         || (h.len() >= 3
             && h.as_bytes()[1] == b':'
             && (h.as_bytes()[2] == b'\\' || h.as_bytes()[2] == b'/'))
+}
+
+fn is_forge_git_credential_helper(helper: &str) -> bool {
+    let Some(argv) = bang_helper_argv(helper) else {
+        return false;
+    };
+    if argv.len() != 3 || argv[1] != "auth" || argv[2] != "git-credential" {
+        return false;
+    }
+    let base = argv[0]
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&argv[0])
+        .to_ascii_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base);
+    matches!(base, "gh" | "arks")
+}
+
+fn normalize_forge_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let host = stripped.split('/').next().unwrap_or("").trim();
+    let lower = host.to_ascii_lowercase();
+    if lower == "api.github.com" {
+        "github.com".to_string()
+    } else {
+        lower
+    }
+}
+
+fn arks_hub_hosts_path() -> PathBuf {
+    if let Ok(p) = std::env::var("ARKS_HUB_HOSTS_FILE") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(p) = std::env::var("ARKS_HUB_TOKEN_FILE") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return Path::new(trimmed)
+                .parent()
+                .map(|parent| parent.join("hub-hosts.json"))
+                .unwrap_or_else(|| PathBuf::from("hub-hosts.json"));
+        }
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".config")
+        .join("arks")
+        .join("hub-hosts.json")
+}
+
+fn is_http_credential_protocol(desc: &Credential) -> bool {
+    match desc
+        .protocol
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => true,
+        Some(p) => p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("https"),
+    }
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn lookup_forge_credential_from_file(path: &Path, desc: &Credential) -> Option<Credential> {
+    if !is_http_credential_protocol(desc) {
+        return None;
+    }
+    let host = desc.host.as_deref()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let target_host = normalize_forge_host(host);
+    if target_host.is_empty() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let root: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let hosts = root.get("hosts")?.as_object()?;
+    let (_, entry) = hosts
+        .iter()
+        .find(|(k, _)| normalize_forge_host(k) == target_host)?;
+    let accounts = entry.get("accounts")?.as_object()?;
+    let requested = desc
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+    let active = entry
+        .get("active")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+    let (login, acct) = if let Some(found) =
+        requested.and_then(|u| accounts.get(u).map(|a| (u.to_string(), a)))
+    {
+        found
+    } else if let Some(found) = active.and_then(|u| accounts.get(u).map(|a| (u.to_string(), a))) {
+        found
+    } else {
+        let (k, a) = accounts.iter().next()?;
+        (k.clone(), a)
+    };
+    let token = acct
+        .get("token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let username = if login.is_empty() {
+        "x-access-token".to_string()
+    } else {
+        login
+    };
+    Some(Credential {
+        protocol: desc.protocol.clone().or_else(|| Some("https".into())),
+        host: Some(host.to_string()),
+        path: None,
+        username: Some(username),
+        password: Some(token),
+    })
+}
+
+fn run_forge_git_credential_helper(
+    operation: &str,
+    desc: &Credential,
+) -> Result<Option<Credential>, RemoteError> {
+    let hosts_file = arks_hub_hosts_path();
+    Ok(run_forge_git_credential_helper_with(
+        operation,
+        desc,
+        &hosts_file,
+        non_empty_env,
+    ))
+}
+
+fn run_forge_git_credential_helper_with(
+    operation: &str,
+    desc: &Credential,
+    hosts_file: &Path,
+    env_get: impl Fn(&str) -> Option<String>,
+) -> Option<Credential> {
+    if operation != "get" || !is_http_credential_protocol(desc) {
+        return None;
+    }
+    let host = desc
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())?;
+    if let Some(cred) = lookup_forge_credential_from_file(hosts_file, desc) {
+        return Some(cred);
+    }
+    let isolated =
+        env_get("ARKS_HUB_HOSTS_FILE").is_some() || env_get("ARKS_HUB_TOKEN_FILE").is_some();
+    if !isolated {
+        let target_host = normalize_forge_host(host);
+        let api_matches =
+            env_get("ARKS_HUB_API").is_some_and(|api| normalize_forge_host(&api) == target_host);
+        let token = if api_matches {
+            env_get("ARKS_HUB_TOKEN")
+        } else {
+            None
+        }
+        .or_else(|| {
+            if target_host == "github.com" {
+                env_get("GH_TOKEN").or_else(|| env_get("GITHUB_TOKEN"))
+            } else {
+                None
+            }
+        });
+        if let Some(tok) = token {
+            let username = desc
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .unwrap_or("x-access-token")
+                .to_string();
+            return Some(Credential {
+                protocol: desc.protocol.clone().or_else(|| Some("https".into())),
+                host: Some(host.to_string()),
+                path: None,
+                username: Some(username),
+                password: Some(tok),
+            });
+        }
+    }
+    None
 }
 
 /// Native `credential.helper=store` using the stock `~/.git-credentials` file format.
@@ -1540,5 +1755,163 @@ mod tests {
             source.matching_username(&gh_desc).as_deref(),
             Some("gh-user")
         );
+    }
+
+    #[test]
+    fn is_forge_git_credential_helper_matches_gh_and_arks_only() {
+        assert!(is_forge_git_credential_helper("!gh auth git-credential"));
+        assert!(is_forge_git_credential_helper(
+            r"!'C:\Program Files\GitHub CLI\gh.exe' auth git-credential"
+        ));
+        assert!(is_forge_git_credential_helper(
+            "!/usr/bin/gh auth git-credential"
+        ));
+        assert!(is_forge_git_credential_helper("!arks auth git-credential"));
+        assert!(is_forge_git_credential_helper(
+            r"!'C:\Program Files\arks\arks.exe' auth git-credential"
+        ));
+
+        assert!(!is_forge_git_credential_helper("!gh api /user"));
+        assert!(!is_forge_git_credential_helper("!git credential-store"));
+        assert!(!is_forge_git_credential_helper(
+            "!other auth git-credential"
+        ));
+        assert!(!is_forge_git_credential_helper("wincred"));
+    }
+
+    #[test]
+    fn lookup_forge_credential_from_file_resolves_active_and_requested_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = dir.path().join("hub-hosts.json");
+        std::fs::write(
+            &hosts,
+            r#"{
+  "hosts": {
+    "github.com": {
+      "active": "alice",
+      "accounts": {
+        "alice": { "token": "tok_alice", "git_protocol": "https" },
+        "bob": { "token": "tok_bob", "git_protocol": "https" }
+      }
+    },
+    "forge.local": {
+      "active": "",
+      "accounts": {
+        "": { "token": "tok_local", "git_protocol": "https" }
+      }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let gh_desc = Credential {
+            protocol: Some("https".into()),
+            host: Some("github.com".into()),
+            ..Default::default()
+        };
+        let resolved = lookup_forge_credential_from_file(&hosts, &gh_desc).expect("active user");
+        assert_eq!(resolved.username.as_deref(), Some("alice"));
+        assert_eq!(resolved.password.as_deref(), Some("tok_alice"));
+
+        let api_gh_desc = Credential {
+            protocol: Some("https".into()),
+            host: Some("api.github.com".into()),
+            username: Some("bob".into()),
+            ..Default::default()
+        };
+        let resolved_bob =
+            lookup_forge_credential_from_file(&hosts, &api_gh_desc).expect("requested user");
+        assert_eq!(resolved_bob.username.as_deref(), Some("bob"));
+        assert_eq!(resolved_bob.password.as_deref(), Some("tok_bob"));
+
+        let empty_login_desc = Credential {
+            protocol: Some("https".into()),
+            host: Some("forge.local".into()),
+            ..Default::default()
+        };
+        let resolved_local =
+            lookup_forge_credential_from_file(&hosts, &empty_login_desc).expect("empty login");
+        assert_eq!(resolved_local.username.as_deref(), Some("x-access-token"));
+        assert_eq!(resolved_local.password.as_deref(), Some("tok_local"));
+
+        let unknown_host = Credential {
+            protocol: Some("https".into()),
+            host: Some("127.0.0.1:8080".into()),
+            ..Default::default()
+        };
+        assert!(lookup_forge_credential_from_file(&hosts, &unknown_host).is_none());
+
+        let smtp_desc = Credential {
+            protocol: Some("smtp".into()),
+            host: Some("github.com".into()),
+            ..Default::default()
+        };
+        assert!(lookup_forge_credential_from_file(&hosts, &smtp_desc).is_none());
+    }
+
+    #[test]
+    fn forge_git_credential_helper_handles_env_fallback_isolation_and_store_erase() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = dir.path().join("hub-hosts.json");
+        std::fs::write(
+            &hosts,
+            r#"{
+  "hosts": {
+    "forge.example": {
+      "active": "myso-kr",
+      "accounts": {
+        "myso-kr": { "token": "tok_file", "git_protocol": "https" }
+      }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let gh_desc = Credential {
+            protocol: Some("https".into()),
+            host: Some("github.com".into()),
+            ..Default::default()
+        };
+
+        // Env fallback works for github.com when not isolated.
+        let got_gh = run_forge_git_credential_helper_with("get", &gh_desc, &hosts, |k| {
+            (k == "GH_TOKEN").then(|| "tok_env_gh".into())
+        })
+        .expect("GH_TOKEN fallback");
+        assert_eq!(got_gh.username.as_deref(), Some("x-access-token"));
+        assert_eq!(got_gh.password.as_deref(), Some("tok_env_gh"));
+
+        // Explicit ARKS_HUB_HOSTS_FILE suppresses GH_TOKEN leakage on host miss.
+        let isolated = run_forge_git_credential_helper_with("get", &gh_desc, &hosts, |k| match k {
+            "ARKS_HUB_HOSTS_FILE" => Some(hosts.display().to_string()),
+            "GH_TOKEN" => Some("tok_env_gh".into()),
+            _ => None,
+        });
+        assert!(isolated.is_none());
+
+        // File match succeeds even when isolated.
+        let forge_desc = Credential {
+            protocol: Some("https".into()),
+            host: Some("forge.example".into()),
+            ..Default::default()
+        };
+        let got_file =
+            run_forge_git_credential_helper_with("get", &forge_desc, &hosts, |k| match k {
+                "ARKS_HUB_HOSTS_FILE" => Some(hosts.display().to_string()),
+                _ => None,
+            })
+            .expect("file match");
+        assert_eq!(got_file.username.as_deref(), Some("myso-kr"));
+        assert_eq!(got_file.password.as_deref(), Some("tok_file"));
+
+        // Intercepted store/erase are in-process no-ops; non-git-credential `gh` helper still refuses.
+        let helper = r"!'C:\Program Files\GitHub CLI\gh.exe' auth git-credential";
+        assert!(run_helper(helper, "store", &gh_desc).unwrap().is_none());
+        assert!(run_helper(helper, "erase", &gh_desc).unwrap().is_none());
+
+        let err = run_helper("!gh api /user", "get", &gh_desc).unwrap_err();
+        assert!(err.to_string().contains("never invokes"), "{err}");
     }
 }
