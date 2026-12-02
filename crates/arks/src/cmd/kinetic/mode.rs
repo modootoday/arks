@@ -9,7 +9,7 @@ use crate::cmd::kinetic::{
     build_revset_ctx, colocated, load_view_and_dag, materialize_commit_to_worktree, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
-use crate::factory::core::{CommandContext, cli_result_to_exit};
+use crate::factory::core::{CommandContext, cli_result_to_exit_with_json};
 use crate::factory::help_render;
 use crate::util::open_repo;
 use arks_kinetic::{
@@ -38,19 +38,29 @@ pub fn cmd_kinetic(ctx: &CommandContext<'_>, args: &[String]) -> ExitCode {
 
 fn dispatch_umbrella(ctx: &CommandContext<'_>, sub: &str, rest: &[String]) -> ExitCode {
     match sub {
-        "enable" => cli_result_to_exit(cmd_enable(rest)),
-        "disable" => cli_result_to_exit(cmd_disable(rest)),
-        "status" => cli_result_to_exit(cmd_status(rest)),
-        "gc-journal" => cli_result_to_exit(cmd_gc_journal(rest)),
-        "history" => cli_result_to_exit(crate::cmd::kinetic::history::cmd_history(rest)),
+        "enable" => cli_result_to_exit_with_json(rest, true, cmd_enable(rest)),
+        "disable" => cli_result_to_exit_with_json(rest, true, cmd_disable(rest)),
+        "status" => cli_result_to_exit_with_json(rest, true, cmd_status(rest)),
+        "gc-journal" => cli_result_to_exit_with_json(rest, true, cmd_gc_journal(rest)),
+        "history" => cli_result_to_exit_with_json(
+            rest,
+            true,
+            crate::cmd::kinetic::history::cmd_history(rest),
+        ),
         other => {
             if let Some(cmd) = ctx.registry.resolve_umbrella(other) {
                 let child = ctx.child(other, true);
                 return cmd.execute(&child, rest);
             }
-            cli_result_to_exit(Err(CliError::Usage(format!(
+            let err = Err(CliError::Usage(format!(
                 "unknown `arks kinetic` subcommand `{other}` (run `arks kinetic --help` to list all v2.0 commands)"
-            ))))
+            )));
+            if other == "--json" {
+                let json_flag = [String::from("--json")];
+                cli_result_to_exit_with_json(&json_flag, true, err)
+            } else {
+                cli_result_to_exit_with_json(rest, true, err)
+            }
         }
     }
 }

@@ -3,80 +3,293 @@
 //! Spec: `sot:root/v0-3-0-adoption-and-self-hosted-forge` (A1).
 
 use crate::error::{CliError, CliResult};
+use crate::factory::registry::CompletionEntry;
 use crate::factory::{Personality, default_registry};
 use crate::util::open_repo;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// `arks completion <bash|zsh|fish|powershell> [--install] [--dest <path>]` — emit or install shell tab-completion script.
+fn render_bash_completion(entries: &[CompletionEntry]) -> String {
+    let top_words = entries.iter().map(|e| e.name).collect::<Vec<_>>().join(" ");
+    let mut out = format!(
+        "_arks_completions() {{\n\
+         \x20\x20local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n\
+         \x20\x20local cmd=\"${{COMP_WORDS[1]}}\"\n\
+         \x20\x20if [[ $COMP_CWORD -eq 1 ]]; then\n\
+         \x20\x20\x20\x20if [[ \"$cur\" == -* ]]; then\n\
+         \x20\x20\x20\x20\x20\x20COMPREPLY=( $(compgen -W \"--help --version -C -c --at-op\" -- \"$cur\") )\n\
+         \x20\x20\x20\x20else\n\
+         \x20\x20\x20\x20\x20\x20COMPREPLY=( $(compgen -W \"{top_words}\" -- \"$cur\") )\n\
+         \x20\x20\x20\x20fi\n\
+         \x20\x20\x20\x20return 0\n\
+         \x20\x20fi\n\
+         \x20\x20case \"$cmd\" in\n"
+    );
+    for entry in entries {
+        if entry.subcommands.is_empty() && entry.flags.is_empty() {
+            continue;
+        }
+        let flag_words = entry.flags.join(" ");
+        let sub_words = entry.subcommands.join(" ");
+        out.push_str(&format!("    '{}')\n", entry.name));
+        if !flag_words.is_empty() && !sub_words.is_empty() {
+            out.push_str(&format!(
+                "      if [[ \"$cur\" == -* ]]; then\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20COMPREPLY=( $(compgen -W \"{flag_words}\" -- \"$cur\") )\n\
+                 \x20\x20\x20\x20\x20\x20elif [[ $COMP_CWORD -eq 2 ]]; then\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20COMPREPLY=( $(compgen -W \"{sub_words}\" -- \"$cur\") )\n\
+                 \x20\x20\x20\x20\x20\x20fi\n"
+            ));
+        } else if !flag_words.is_empty() {
+            out.push_str(&format!(
+                "      if [[ \"$cur\" == -* ]]; then\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20COMPREPLY=( $(compgen -W \"{flag_words}\" -- \"$cur\") )\n\
+                 \x20\x20\x20\x20\x20\x20fi\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "      if [[ $COMP_CWORD -eq 2 ]]; then\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20COMPREPLY=( $(compgen -W \"{sub_words}\" -- \"$cur\") )\n\
+                 \x20\x20\x20\x20\x20\x20fi\n"
+            ));
+        }
+        out.push_str("      ;;\n");
+    }
+    out.push_str(
+        "  esac\n\
+         }\n\
+         complete -F _arks_completions arks",
+    );
+    out
+}
+
+fn render_zsh_completion(entries: &[CompletionEntry]) -> String {
+    let top_words = entries.iter().map(|e| e.name).collect::<Vec<_>>().join(" ");
+    let mut out = format!(
+        "#compdef arks\n\
+         _arks() {{\n\
+         \x20\x20local -a commands subcommands flags\n\
+         \x20\x20commands=({top_words})\n\
+         \x20\x20if (( CURRENT == 2 )); then\n\
+         \x20\x20\x20\x20if [[ \"${{words[CURRENT]}}\" == -* ]]; then\n\
+         \x20\x20\x20\x20\x20\x20flags=(--help --version -C -c --at-op)\n\
+         \x20\x20\x20\x20\x20\x20_describe 'option' flags\n\
+         \x20\x20\x20\x20else\n\
+         \x20\x20\x20\x20\x20\x20_describe 'command' commands\n\
+         \x20\x20\x20\x20fi\n\
+         \x20\x20\x20\x20return\n\
+         \x20\x20fi\n\
+         \x20\x20case \"${{words[2]}}\" in\n"
+    );
+    for entry in entries {
+        if entry.subcommands.is_empty() && entry.flags.is_empty() {
+            continue;
+        }
+        let sub_words = entry.subcommands.join(" ");
+        let flag_words = entry.flags.join(" ");
+        out.push_str(&format!("    '{}')\n", entry.name));
+        if !sub_words.is_empty() {
+            out.push_str(&format!("      subcommands=({sub_words})\n"));
+        }
+        if !flag_words.is_empty() {
+            out.push_str(&format!("      flags=({flag_words})\n"));
+        }
+        if !flag_words.is_empty() && !sub_words.is_empty() {
+            out.push_str(
+                "      if [[ \"${words[CURRENT]}\" == -* ]]; then\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20_describe 'option' flags\n\
+                 \x20\x20\x20\x20\x20\x20elif (( CURRENT == 3 )); then\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20_describe 'subcommand' subcommands\n\
+                 \x20\x20\x20\x20\x20\x20fi\n",
+            );
+        } else if !flag_words.is_empty() {
+            out.push_str(
+                "      if [[ \"${words[CURRENT]}\" == -* ]]; then\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20_describe 'option' flags\n\
+                 \x20\x20\x20\x20\x20\x20fi\n",
+            );
+        } else {
+            out.push_str(
+                "      if (( CURRENT == 3 )); then\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20_describe 'subcommand' subcommands\n\
+                 \x20\x20\x20\x20\x20\x20fi\n",
+            );
+        }
+        out.push_str("      ;;\n");
+    }
+    out.push_str(
+        "  esac\n\
+         }\n\
+         compdef _arks arks",
+    );
+    out
+}
+
+fn render_fish_completion(entries: &[CompletionEntry]) -> String {
+    let mut lines = Vec::new();
+    for entry in entries {
+        let name = entry.name;
+        lines.push(format!(
+            "complete -c arks -n '__fish_use_subcommand' -a '{name}'"
+        ));
+        if !entry.subcommands.is_empty() {
+            let sub_words = entry.subcommands.join(" ");
+            lines.push(format!(
+                "complete -c arks -n '__fish_seen_subcommand_from {name}; and not __fish_seen_subcommand_from {sub_words}' -a '{sub_words}'"
+            ));
+        }
+        for &flag in &entry.flags {
+            if let Some(long) = flag.strip_prefix("--") {
+                lines.push(format!(
+                    "complete -c arks -n '__fish_seen_subcommand_from {name}' -l '{long}' -d 'Option --{long}'"
+                ));
+            } else if let Some(short) = flag.strip_prefix('-') {
+                if short.len() == 1 {
+                    lines.push(format!(
+                        "complete -c arks -n '__fish_seen_subcommand_from {name}' -s '{short}' -d 'Option -{short}'"
+                    ));
+                }
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn render_powershell_completion(entries: &[CompletionEntry]) -> String {
+    let top_quoted: Vec<String> = entries.iter().map(|e| format!("'{}'", e.name)).collect();
+    let mut sub_rows = Vec::new();
+    let mut flag_rows = Vec::new();
+    for entry in entries {
+        if !entry.subcommands.is_empty() {
+            let items: Vec<String> = entry.subcommands.iter().map(|s| format!("'{s}'")).collect();
+            sub_rows.push(format!("    '{}' = @({})", entry.name, items.join(", ")));
+        }
+        if !entry.flags.is_empty() {
+            let items: Vec<String> = entry.flags.iter().map(|f| format!("'{f}'")).collect();
+            flag_rows.push(format!("    '{}' = @({})", entry.name, items.join(", ")));
+        }
+    }
+    format!(
+        "Register-ArgumentCompleter -Native -CommandName arks -ScriptBlock {{\n\
+         \x20\x20param($wordToComplete, $commandAst, $cursorPosition)\n\
+         \x20\x20$tokens = $commandAst.CommandElements | ForEach-Object {{ $_.Extent.Text }}\n\
+         \x20\x20$topCommands = @({top})\n\
+         \x20\x20$subcommands = @{{\n\
+         {subs}\n\
+         \x20\x20}}\n\
+         \x20\x20$flags = @{{\n\
+         {flags}\n\
+         \x20\x20}}\n\
+         \x20\x20$candidates = @()\n\
+         \x20\x20if ($tokens.Count -le 1 -or ($tokens.Count -eq 2 -and $wordToComplete -ne '')) {{\n\
+         \x20\x20\x20\x20if ($wordToComplete -like '-*') {{\n\
+         \x20\x20\x20\x20\x20\x20$candidates = @('--help', '--version', '-C', '-c', '--at-op')\n\
+         \x20\x20\x20\x20}} else {{\n\
+         \x20\x20\x20\x20\x20\x20$candidates = $topCommands\n\
+         \x20\x20\x20\x20}}\n\
+         \x20\x20}} else {{\n\
+         \x20\x20\x20\x20$cmd = $tokens[1]\n\
+         \x20\x20\x20\x20if ($wordToComplete -like '-*' -and $flags.ContainsKey($cmd)) {{\n\
+         \x20\x20\x20\x20\x20\x20$candidates = $flags[$cmd]\n\
+         \x20\x20\x20\x20}} elseif (($tokens.Count -eq 2 -or ($tokens.Count -eq 3 -and $wordToComplete -ne '')) -and $subcommands.ContainsKey($cmd)) {{\n\
+         \x20\x20\x20\x20\x20\x20$candidates = $subcommands[$cmd]\n\
+         \x20\x20\x20\x20}} elseif ($flags.ContainsKey($cmd)) {{\n\
+         \x20\x20\x20\x20\x20\x20$candidates = $flags[$cmd]\n\
+         \x20\x20\x20\x20}}\n\
+         \x20\x20}}\n\
+         \x20\x20$candidates | Where-Object {{ $_ -like \"$wordToComplete*\" }} |\n\
+         \x20\x20\x20\x20ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n\
+         }}",
+        top = top_quoted.join(", "),
+        subs = sub_rows.join("\n"),
+        flags = flag_rows.join("\n"),
+    )
+}
+
+/// `arks completion <bash|zsh|fish|powershell> [--install] [--dest <path>]` — emit or install multi-level shell tab-completion script.
 pub fn cmd_completion(args: &[String]) -> CliResult<()> {
-    let shell = args.first().map(String::as_str).ok_or_else(|| {
+    if args.is_empty() {
+        return Err(CliError::Usage(
+            "usage: arks completion <bash|zsh|fish|powershell> [--install] [--dest <path>]".into(),
+        ));
+    }
+
+    let mut shell: Option<&str> = None;
+    let mut install = false;
+    let mut explicit_dest: Option<PathBuf> = None;
+    let mut after_double_dash = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !after_double_dash {
+            if arg == "--" {
+                after_double_dash = true;
+                i += 1;
+                continue;
+            } else if matches!(arg, "-h" | "--help") {
+                println!(
+                    "usage: arks completion <bash|zsh|fish|powershell> [--install] [--dest <path>]"
+                );
+                return Ok(());
+            } else if arg == "--install" {
+                install = true;
+                i += 1;
+                continue;
+            } else if arg == "--dest" {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::Usage("completion --dest requires a path".into()))?;
+                if v.is_empty() {
+                    return Err(CliError::Usage("completion --dest requires a path".into()));
+                }
+                explicit_dest = Some(PathBuf::from(v));
+                i += 1;
+                continue;
+            } else if let Some(v) = arg.strip_prefix("--dest=") {
+                if v.is_empty() {
+                    return Err(CliError::Usage("completion --dest requires a path".into()));
+                }
+                explicit_dest = Some(PathBuf::from(v));
+                i += 1;
+                continue;
+            } else if arg.starts_with('-') {
+                return Err(CliError::Usage(format!(
+                    "unknown option `{arg}` for `completion`; run `arks completion --help` for valid options"
+                )));
+            }
+        }
+        if shell.is_none() {
+            shell = Some(arg);
+        } else {
+            return Err(CliError::Usage(format!(
+                "unexpected argument `{arg}` for `completion`; run `arks completion --help` for valid options"
+            )));
+        }
+        i += 1;
+    }
+
+    let shell = shell.ok_or_else(|| {
         CliError::Usage(
             "usage: arks completion <bash|zsh|fish|powershell> [--install] [--dest <path>]".into(),
         )
     })?;
-    if matches!(shell, "-h" | "--help") {
-        println!("usage: arks completion <bash|zsh|fish|powershell> [--install] [--dest <path>]");
-        return Ok(());
-    }
-    let install = args.iter().any(|a| a == "--install");
-    let explicit_dest = args
-        .iter()
-        .position(|a| a == "--dest")
-        .and_then(|i| args.get(i + 1))
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("ARKS_COMPLETION_DEST").map(PathBuf::from));
+    let explicit_dest =
+        explicit_dest.or_else(|| env::var_os("ARKS_COMPLETION_DEST").map(PathBuf::from));
 
-    let sorted_cmds = default_registry().completion_names(Personality::Arks);
-    let words = sorted_cmds.join(" ");
+    let entries = default_registry().completion_tree(Personality::Arks);
     let (script, default_rel) = match shell {
-        "bash" => (
-            format!(
-                "_arks_completions() {{\n\
-                 \x20\x20local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n\
-                 \x20\x20if [[ $COMP_CWORD -eq 1 ]]; then\n\
-                 \x20\x20\x20\x20COMPREPLY=( $(compgen -W \"{words}\" -- \"$cur\") )\n\
-                 \x20\x20fi\n\
-                 }}\n\
-                 complete -F _arks_completions arks"
-            ),
-            ".bashrc",
-        ),
-        "zsh" => (
-            format!(
-                "#compdef arks\n\
-                 _arks() {{\n\
-                 \x20\x20local -a commands\n\
-                 \x20\x20commands=({words})\n\
-                 \x20\x20_describe 'command' commands\n\
-                 }}\n\
-                 compdef _arks arks"
-            ),
-            ".zshrc",
-        ),
+        "bash" => (render_bash_completion(&entries), ".bashrc"),
+        "zsh" => (render_zsh_completion(&entries), ".zshrc"),
         "fish" => (
-            sorted_cmds
-                .iter()
-                .map(|cmd| format!("complete -c arks -n '__fish_use_subcommand' -a '{cmd}'"))
-                .collect::<Vec<_>>()
-                .join("\n"),
+            render_fish_completion(&entries),
             ".config/fish/completions/arks.fish",
         ),
-        "powershell" | "pwsh" => {
-            let quoted: Vec<String> = sorted_cmds.iter().map(|c| format!("'{c}'")).collect();
-            (
-                format!(
-                    "Register-ArgumentCompleter -Native -CommandName arks -ScriptBlock {{\n\
-                     \x20\x20param($wordToComplete, $commandAst, $cursorPosition)\n\
-                     \x20\x20@({}) | Where-Object {{ $_ -like \"$wordToComplete*\" }} |\n\
-                     \x20\x20\x20\x20ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n\
-                     }}",
-                    quoted.join(", ")
-                ),
-                "Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
-            )
-        }
+        "powershell" | "pwsh" => (
+            render_powershell_completion(&entries),
+            "Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
+        ),
         other => {
             return Err(CliError::Usage(format!(
                 "unsupported shell '{other}' (expected bash|zsh|fish|powershell)"
@@ -119,51 +332,85 @@ pub fn cmd_completion(args: &[String]) -> CliResult<()> {
 
 /// `arks shim <install|uninstall|remove|status> [--dir <path>] [--only <git|gh|both>] [--force]` — manage `git`/`gh` drop-in shims.
 pub fn cmd_shim(args: &[String]) -> CliResult<()> {
-    let sub = args.first().map(String::as_str).unwrap_or("status");
-    if sub == "-h" || sub == "--help" {
-        println!(
-            "usage: arks shim <install|uninstall|remove|status> [--dir <path>] [--only <git|gh|both>] [--force]\n\n\
-             Safely create or remove `git` and `gh` drop-in symlinks pointing to `arks`."
-        );
-        return Ok(());
-    }
+    let mut sub: Option<&str> = None;
     let mut target_dir: Option<PathBuf> = None;
     let mut only = "both".to_string();
     let mut force = false;
-    let mut i = 1;
+    let mut after_double_dash = false;
+    let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
-        if arg == "--dir" {
-            i += 1;
-            let v = args
-                .get(i)
-                .ok_or_else(|| CliError::Usage("shim --dir requires a path".into()))?;
-            target_dir = Some(PathBuf::from(v));
-        } else if let Some(v) = arg.strip_prefix("--dir=") {
-            if v.is_empty() {
-                return Err(CliError::Usage("shim --dir requires a path".into()));
+        if !after_double_dash {
+            if arg == "--" {
+                after_double_dash = true;
+                i += 1;
+                continue;
+            } else if matches!(arg, "-h" | "--help") {
+                println!(
+                    "usage: arks shim <install|uninstall|remove|status> [--dir <path>] [--only <git|gh|both>] [--force]\n\n\
+                     Safely create or remove `git` and `gh` drop-in symlinks pointing to `arks`."
+                );
+                return Ok(());
+            } else if arg == "--dir" {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| CliError::Usage("shim --dir requires a path".into()))?;
+                if v.is_empty() {
+                    return Err(CliError::Usage("shim --dir requires a path".into()));
+                }
+                target_dir = Some(PathBuf::from(v));
+                i += 1;
+                continue;
+            } else if let Some(v) = arg.strip_prefix("--dir=") {
+                if v.is_empty() {
+                    return Err(CliError::Usage("shim --dir requires a path".into()));
+                }
+                target_dir = Some(PathBuf::from(v));
+                i += 1;
+                continue;
+            } else if arg == "--only" {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    CliError::Usage("shim --only requires git, gh, or both".into())
+                })?;
+                if v.is_empty() {
+                    return Err(CliError::Usage(
+                        "shim --only requires git, gh, or both".into(),
+                    ));
+                }
+                only = v.to_ascii_lowercase();
+                i += 1;
+                continue;
+            } else if let Some(v) = arg.strip_prefix("--only=") {
+                if v.is_empty() {
+                    return Err(CliError::Usage(
+                        "shim --only requires git, gh, or both".into(),
+                    ));
+                }
+                only = v.to_ascii_lowercase();
+                i += 1;
+                continue;
+            } else if arg == "--force" || arg == "-f" {
+                force = true;
+                i += 1;
+                continue;
+            } else if arg.starts_with('-') {
+                return Err(CliError::Usage(format!(
+                    "unknown option `{arg}` for `shim`; run `arks shim --help` for valid options"
+                )));
             }
-            target_dir = Some(PathBuf::from(v));
-        } else if arg == "--only" {
-            i += 1;
-            let v = args
-                .get(i)
-                .ok_or_else(|| CliError::Usage("shim --only requires git, gh, or both".into()))?;
-            only = v.to_ascii_lowercase();
-        } else if let Some(v) = arg.strip_prefix("--only=") {
-            if v.is_empty() {
-                return Err(CliError::Usage(
-                    "shim --only requires git, gh, or both".into(),
-                ));
-            }
-            only = v.to_ascii_lowercase();
-        } else if arg == "--force" || arg == "-f" {
-            force = true;
+        }
+        if sub.is_none() {
+            sub = Some(arg);
         } else {
-            return Err(CliError::Usage(format!("shim: unknown option '{arg}'")));
+            return Err(CliError::Usage(format!(
+                "unexpected argument `{arg}` for `shim`; run `arks shim --help` for valid options"
+            )));
         }
         i += 1;
     }
+    let sub = sub.unwrap_or("status");
 
     let dir = target_dir.unwrap_or_else(default_shim_dir);
     let exe =
@@ -445,19 +692,42 @@ fn inspect_remote_readiness(repo: Option<&arks_repo::Repository>) -> RemoteReadi
 
 /// `arks doctor [--json] [--fix] [--self-host <url>]` — diagnose & auto-remediate environment health.
 pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
-    let json_mode = args.iter().any(|a| a == "--json");
-    let fix_mode = args.iter().any(|a| a == "--fix");
-    let self_host = args
-        .iter()
-        .position(|a| a == "--self-host")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!(
-            "usage: arks doctor [--json] [--fix] [--self-host <url>]\n\n\
-             Diagnose arks environment, PATH, shims, SSH, TLS, remote/hub readiness, self-host connectivity, and repository health."
-        );
-        return Ok(());
+    let mut json_mode = false;
+    let mut fix_mode = false;
+    let mut self_host: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-h" | "--help") {
+            println!(
+                "usage: arks doctor [--json] [--fix] [--self-host <url>]\n\n\
+                 Diagnose arks environment, PATH, shims, SSH, TLS, remote/hub readiness, self-host connectivity, and repository health."
+            );
+            return Ok(());
+        } else if arg == "--json" {
+            json_mode = true;
+        } else if arg == "--fix" {
+            fix_mode = true;
+        } else if arg == "--self-host" {
+            i += 1;
+            let v = args
+                .get(i)
+                .ok_or_else(|| CliError::Usage("doctor --self-host requires a URL".into()))?;
+            if v.is_empty() || v.starts_with("--") {
+                return Err(CliError::Usage("doctor --self-host requires a URL".into()));
+            }
+            self_host = Some(v.clone());
+        } else if let Some(v) = arg.strip_prefix("--self-host=") {
+            if v.is_empty() {
+                return Err(CliError::Usage("doctor --self-host requires a URL".into()));
+            }
+            self_host = Some(v.to_string());
+        } else {
+            return Err(CliError::Usage(format!(
+                "unknown option `{arg}` for `doctor`; run `arks doctor --help` for valid options"
+            )));
+        }
+        i += 1;
     }
 
     let exe = env::current_exe()

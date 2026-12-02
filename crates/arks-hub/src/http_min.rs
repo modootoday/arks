@@ -1,7 +1,7 @@
-//! Minimal HTTP/1.1 helpers for hub serve/client (Partial).
+//! Minimal HTTP/1.1 helpers for hub serve/client.
 //!
 //! - `http://` loopback: raw `TcpStream` (local forge).
-//! - `https://` remote: `ureq` TLS path; operator CA via `ARKS_HUB_CA_FILE` (B3 harness).
+//! - `https://` remote: `ureq` TLS path; operator CA via `ARKS_HUB_CA_FILE`.
 //!
 //! Never spawns `gh` / `git`.
 
@@ -111,7 +111,7 @@ pub fn bearer_token(headers: &[(String, String)]) -> Option<String> {
     None
 }
 
-/// Client GET/POST against `base` (`http://127.0.0.1:3920` or `https://…` Partial).
+/// Client GET/POST against `base` (`http://127.0.0.1:3920` or `https://…`).
 pub fn http_exchange(
     base: &str,
     method: &str,
@@ -177,7 +177,7 @@ pub fn http_post_form_json(url: &str, form_body: &str) -> Result<(u16, String), 
     Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-/// Raw body exchange (release assets / run download). Loopback http only for binary Claimed.
+/// Raw body exchange (release assets / run download).
 pub fn http_exchange_bytes(
     base: &str,
     method: &str,
@@ -242,8 +242,8 @@ pub fn http_exchange_bytes(
     Ok((status, body))
 }
 
-/// Partial HTTPS remote client via workspace `ureq` (TLS feature). Not Claimed e2e.
-/// Hardening Partial: timeouts, redirect cap, User-Agent, size cap, transport retry.
+/// Native HTTPS remote client via workspace `ureq` (TLS feature).
+/// Hardened with timeouts, redirect cap, User-Agent, size cap, and transport retry.
 fn http_exchange_https(
     url: &str,
     method: &str,

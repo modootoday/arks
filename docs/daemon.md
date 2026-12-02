@@ -55,7 +55,7 @@ Additional clean-room receipts:
 | Syslog facility/priority | **Verified** | Docker collector `PRI=30` (`LOG_DAEMON` + `LOG_INFO`); Windows Event Log ≠ POSIX syslog (N/A) |
 | Classic double-fork | **Out of scope** | Peer detach is single-fork + `setsid`; `arks daemon --detach` does the same |
 
-**Partial coverage is not full parity.** Do not treat daemon flag completeness as a substitute for full self-hosted forge readiness.
+**Daemon flag parity is distinct from full forge hosting.** Do not treat `git://` daemon completeness as a substitute for full self-hosted forge readiness (use [Arks Serve](../self-host/) for authenticated HTTP/SSH/TLS and forge APIs).
 
 Maintainer specifications: [daemon product intent](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-daemon-product-intent.sot.md), [daemon command matrix](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-daemon-git-command-matrix.sot.md), and [residual gates](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-claimed-residual-gates.sot.md).
 

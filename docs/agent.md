@@ -36,10 +36,10 @@ arks agent review --smoke --mock   # diagnostic review fixture through the mock
 
 | Leaf / area | Status |
 |-------------|--------|
-| `provider` / `config` / `doctor` | **Partial** (TCP connect retry + structured error classification) |
+| `provider` / `config` / `doctor` | **Host-tested** — 4 native provider wire adapters with TCP connect retry and structured error classification (live external vendor calls remain opt-in) |
 | `provider smoke [ollama\|openai-compat\|--mock]` | **Diagnostic** — exits `0` on a 2xx chat response, `1` when unreachable ([smoke receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261125031425-claimed-smoke)); never spawns the `ollama` CLI |
 | `review --smoke [--mock]` | **Diagnostic** — built-in fixture (+ optional mock server); exits `1` when unreachable ([smoke receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261125031425-claimed-smoke)) |
-| `review` / `cev-check` / `run` / `serve` / `bot` | **Partial** (health + OpenAI-compatible chat proxy; JSON + SSE streaming; `--once` supported) |
+| `review` / `cev-check` / `run` / `serve` / `bot` | **Host-tested** — multi-provider review, structured v1 JSON verification reports, and loopback chat proxy (JSON + SSE streaming; `--once` supported) |
 | LLM chatbot / review fixture E2E | **Verified** — Docker OpenAI-compatible fixture end-to-end ([agent LLM receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261110231959-claimed-agent-llm)); smoke checks remain diagnostics |
 
 **HTTPS & proxy behavior:** `https://` provider endpoints reuse the same TLS stack as the Git remote client (built-in web roots plus `GIT_SSL_CAINFO`, `http.sslCAInfo`, `SSL_CERT_FILE`, `HTTPS_PROXY`, and `NO_PROXY`); untrusted certificates fail closed with a TLS error and exit `1`. Live third-party HTTPS vendor checks are recorded as host-advisory only ([live HTTPS smoke](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261125063733-agent-live-https-smoke)).

@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use std::io::Write;
 
 pub(crate) const SSH_HELP: &str = "\
-arks ssh-key — SSH keys on your arks forge account (gh-symmetric argv; arks-owned; host-tested Partial)
+arks ssh-key — SSH keys on your arks forge account (gh-symmetric argv; arks forge client)
 
 USAGE:
   arks ssh-key list
@@ -20,7 +20,7 @@ Accepted key types: ssh-ed25519, ssh-rsa, ecdsa-sha2-nistp{256,384,521},
 sk-ssh-ed25519@openssh.com, sk-ecdsa-sha2-nistp256@openssh.com.";
 
 pub(crate) const GPG_HELP: &str = "\
-arks gpg-key — OpenPGP keys on your arks forge account (gh-symmetric argv; arks-owned; host-tested Partial)
+arks gpg-key — OpenPGP keys on your arks forge account (gh-symmetric argv; arks forge client)
 
 USAGE:
   arks gpg-key list
@@ -30,7 +30,7 @@ USAGE:
 Input must be an ASCII-armored public key (v4 or v6). Expiry is not evaluated.";
 
 pub(crate) const DEPLOY_HELP: &str = "\
-arks repo deploy-key — repository deploy keys (gh-symmetric argv; arks-owned; host-tested Partial)
+arks repo deploy-key — repository deploy keys (gh-symmetric argv; arks forge client)
 
 USAGE:
   arks repo deploy-key list [-R owner/repo] [--json <fields>]

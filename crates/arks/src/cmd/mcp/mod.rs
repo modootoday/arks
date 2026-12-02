@@ -707,12 +707,22 @@ fn verify_inside_root(canon_root: &Path, target: &Path, raw_rel: &str) -> Result
 
 /// Entry point for `arks mcp ...`.
 pub fn cmd_mcp(args: &[String]) -> CliResult<()> {
-    match args.first().map(String::as_str) {
+    let mut saw_json = false;
+    let mut rest_idx = 0;
+    while rest_idx < args.len() && args[rest_idx] == "--json" {
+        saw_json = true;
+        rest_idx += 1;
+    }
+    match args.get(rest_idx).map(String::as_str) {
+        None if saw_json => Err(CliError::Usage(
+            "missing `arks mcp` subcommand (expected `serve`); run `arks mcp --help` for usage"
+                .into(),
+        )),
         None | Some("-h" | "--help" | "help") => {
             println!("{MCP_HELP}");
             Ok(())
         }
-        Some("serve") => cmd_mcp_serve(&args[1..]),
+        Some("serve") => cmd_mcp_serve(&args[rest_idx + 1..]),
         Some(other) => Err(CliError::Usage(format!(
             "unknown `arks mcp` subcommand `{other}` (expected `serve`)"
         ))),
@@ -788,6 +798,9 @@ pub fn parse_serve_args(args: &[String]) -> CliResult<McpServeConfig> {
             i += 1;
         } else if a == "--once" {
             once = true;
+            i += 1;
+        } else if a == "--json" {
+            // CLI error-envelope modifier handled by `cli_result_to_exit_with_json`.
             i += 1;
         } else {
             return Err(CliError::Usage(format!(

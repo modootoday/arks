@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 use std::io::Write;
 
 pub(crate) const HELP: &str = "\
-arks repo autolink — repository autolink references (gh-symmetric argv; arks-owned; host-tested Partial)
+arks repo autolink — repository autolink references (gh-symmetric argv; arks forge client)
 
 USAGE:
   arks repo autolink list [-R owner/repo] [--json <fields>]

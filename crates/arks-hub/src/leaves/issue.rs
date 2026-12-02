@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::Path;
 
 pub(crate) const HELP: &str = "\
-arks issue — issues on the arks forge (gh-symmetric argv; host-tested Partial)
+arks issue — issues on the arks forge (gh-symmetric argv; arks forge client)
 
 USAGE:
   arks issue <command> [flags]

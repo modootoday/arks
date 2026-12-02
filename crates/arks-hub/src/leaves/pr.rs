@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use std::io::Write;
 
 pub(crate) const HELP: &str = "\
-arks pr — pull requests on the arks forge (gh-symmetric argv; host-tested Partial)
+arks pr — pull requests on the arks forge (gh-symmetric argv; arks forge client)
 
 USAGE:
   arks pr <command> [flags]

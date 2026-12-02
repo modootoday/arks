@@ -2,13 +2,164 @@
 
 use crate::factory::core::{
     ALL_PERSONALITIES, ARKS_AND_GH, CommandContext, CommandDomain, CommandLayer, CommandMeta,
-    CommandTier, FnCommand, GH_ONLY, HelpMode, LayerId,
+    CommandTier, FlagArity, FlagSpec, FnCommand, GH_ONLY, HelpMode, LayerId, SubcommandMeta,
 };
 use crate::factory::exit_code::{ExitClass, ExitCodePolicy};
 use crate::factory::overlap::dispatch_overlap;
 use crate::factory::personality::Personality;
 use crate::factory::registry::CommandRegistryBuilder;
 use std::process::ExitCode;
+
+const STATUS_FLAGS: &[FlagSpec] = &[
+    FlagSpec {
+        long: "--short",
+        short: Some('s'),
+        arity: FlagArity::Bool,
+        summary: "Give output in short format",
+    },
+    FlagSpec {
+        long: "--porcelain",
+        short: None,
+        arity: FlagArity::OptionalValue("v1|v2"),
+        summary: "Machine-parseable working tree status",
+    },
+    FlagSpec {
+        long: "--branch",
+        short: Some('b'),
+        arity: FlagArity::Bool,
+        summary: "Show branch and tracking info in short format",
+    },
+    FlagSpec {
+        long: "",
+        short: Some('z'),
+        arity: FlagArity::Bool,
+        summary: "Terminate entries with NUL instead of LF",
+    },
+    FlagSpec {
+        long: "--git-only",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Query local Git working tree only",
+    },
+    FlagSpec {
+        long: "--forge-only",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Query forge status only",
+    },
+];
+
+const CONFIG_FLAGS: &[FlagSpec] = &[
+    FlagSpec {
+        long: "--list",
+        short: Some('l'),
+        arity: FlagArity::Bool,
+        summary: "List all configuration variables",
+    },
+    FlagSpec {
+        long: "--get",
+        short: None,
+        arity: FlagArity::Value("key"),
+        summary: "Get value for a configuration key",
+    },
+    FlagSpec {
+        long: "--unset",
+        short: None,
+        arity: FlagArity::Value("key"),
+        summary: "Remove a configuration key",
+    },
+    FlagSpec {
+        long: "--global",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Use global configuration file",
+    },
+    FlagSpec {
+        long: "--local",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Use repository configuration file",
+    },
+    FlagSpec {
+        long: "--git-only",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Operate on Git configuration only",
+    },
+    FlagSpec {
+        long: "--forge-only",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Operate on forge client configuration only",
+    },
+];
+
+const REPO_FLAGS: &[FlagSpec] = &[
+    FlagSpec {
+        long: "--git-only",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Run local Git repository inspection only",
+    },
+    FlagSpec {
+        long: "--forge-only",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Run forge repository management only",
+    },
+];
+
+const REPO_SUBCOMMANDS: &[SubcommandMeta] = &[
+    SubcommandMeta {
+        name: "info",
+        aliases: &[],
+        summary: "Inspect local Git repository key/value info",
+        flags: &[],
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "structure",
+        aliases: &[],
+        summary: "Inspect local Git repository object and ref structure",
+        flags: &[],
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "list",
+        aliases: &[],
+        summary: "List forge repositories",
+        flags: &[],
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "view",
+        aliases: &[],
+        summary: "View forge repository details",
+        flags: &[],
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "create",
+        aliases: &[],
+        summary: "Create a forge repository",
+        flags: &[],
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "clone",
+        aliases: &[],
+        summary: "Clone a forge repository",
+        flags: &[],
+        subcommands: &[],
+    },
+];
+
+const GH_COMPLETION_FLAGS: &[FlagSpec] = &[FlagSpec {
+    long: "--shell",
+    short: Some('s'),
+    arity: FlagArity::Value("shell"),
+    summary: "Target shell type (bash|zsh|fish|powershell)",
+}];
 
 pub struct OverlapLayer;
 
@@ -18,40 +169,58 @@ impl CommandLayer for OverlapLayer {
     }
 
     fn register(&self, builder: &mut CommandRegistryBuilder) {
-        let overlap_specs: &[(&'static str, &'static str, &'static [&'static str])] = &[
-            (
-                "status",
-                "Show the working tree status (`--short`, `--porcelain[=v1|v2]`, `--branch`, `-z`)",
-                &[],
-            ),
-            (
-                "config",
-                "Get and set repository or global options (`--list`, `--get`, `--unset`, `--global`, `--local`)",
-                &[],
-            ),
-            (
-                "repo",
-                "Inspect local repository metadata (`info`, `structure`) or manage forge repositories",
-                &["info", "structure", "list", "view", "create", "clone"],
-            ),
+        struct OverlapSpec {
+            name: &'static str,
+            summary: &'static str,
+            subcommands: &'static [&'static str],
+            flags: &'static [FlagSpec],
+            subcommand_tree: &'static [SubcommandMeta],
+        }
+
+        const OVERLAP_SPECS: &[OverlapSpec] = &[
+            OverlapSpec {
+                name: "status",
+                summary: "Show the working tree status (`--short`, `--porcelain[=v1|v2]`, `--branch`, `-z`)",
+                subcommands: &[],
+                flags: STATUS_FLAGS,
+                subcommand_tree: &[],
+            },
+            OverlapSpec {
+                name: "config",
+                summary: "Get and set repository or global options (`--list`, `--get`, `--unset`, `--global`, `--local`)",
+                subcommands: &[],
+                flags: CONFIG_FLAGS,
+                subcommand_tree: &[],
+            },
+            OverlapSpec {
+                name: "repo",
+                summary: "Inspect local repository metadata (`info`, `structure`) or manage forge repositories",
+                subcommands: &["info", "structure", "list", "view", "create", "clone"],
+                flags: REPO_FLAGS,
+                subcommand_tree: REPO_SUBCOMMANDS,
+            },
         ];
 
-        for &(name, summary, subcommands) in overlap_specs {
+        for spec in OVERLAP_SPECS {
             builder.register_command(FnCommand::new(
                 CommandMeta {
-                    name,
+                    name: spec.name,
                     aliases: &[],
                     layer: LayerId::Overlap,
                     domain: CommandDomain::ClassicGit,
                     tier: CommandTier::Core,
                     personalities: ALL_PERSONALITIES,
                     umbrella_subcommand: false,
-                    canonical_path: name,
+                    canonical_path: spec.name,
                     json_support: false,
                     help_mode: HelpMode::CatalogSummary,
                     preserve_short_h: false,
-                    subcommands,
-                    summary,
+                    subcommands: spec.subcommands,
+                    flags: spec.flags,
+                    completion_flags: &[],
+                    subcommand_tree: spec.subcommand_tree,
+                    strict_flags: false,
+                    summary: spec.summary,
                     arks_summary: None,
                     show_in_top_help: true,
                 },
@@ -76,261 +245,8 @@ impl CommandLayer for ForgeClientLayer {
     }
 
     fn register(&self, builder: &mut CommandRegistryBuilder) {
-        struct ForgeSpec {
-            name: &'static str,
-            aliases: &'static [&'static str],
-            subcommands: &'static [&'static str],
-            summary: &'static str,
-            show_in_top_help: bool,
-        }
-
-        const SPECS: &[ForgeSpec] = &[
-            ForgeSpec {
-                name: "auth",
-                aliases: &[],
-                subcommands: &["login", "logout", "status", "token"],
-                summary: "Authenticate with a forge host",
-                show_in_top_help: true,
-            },
-            ForgeSpec {
-                name: "pr",
-                aliases: &[],
-                subcommands: &[
-                    "list", "view", "create", "checkout", "merge", "review", "diff", "checks",
-                    "close", "reopen",
-                ],
-                summary: "Manage pull requests",
-                show_in_top_help: true,
-            },
-            ForgeSpec {
-                name: "issue",
-                aliases: &[],
-                subcommands: &[
-                    "list", "view", "create", "edit", "comment", "close", "reopen",
-                ],
-                summary: "Manage issues",
-                show_in_top_help: true,
-            },
-            ForgeSpec {
-                name: "release",
-                aliases: &[],
-                subcommands: &["list", "view", "create", "download", "upload", "delete"],
-                summary: "Manage releases",
-                show_in_top_help: true,
-            },
-            ForgeSpec {
-                name: "run",
-                aliases: &[],
-                subcommands: &["list", "view", "watch", "rerun", "cancel"],
-                summary: "Inspect and manage workflow runs",
-                show_in_top_help: true,
-            },
-            ForgeSpec {
-                name: "workflow",
-                aliases: &[],
-                subcommands: &["list", "view", "run", "enable", "disable"],
-                summary: "Inspect and trigger forge workflows",
-                show_in_top_help: true,
-            },
-            ForgeSpec {
-                name: "cache",
-                aliases: &[],
-                subcommands: &["list", "delete"],
-                summary: "Manage forge action caches",
-                show_in_top_help: true,
-            },
-            ForgeSpec {
-                name: "secret",
-                aliases: &[],
-                subcommands: &["list", "set", "delete"],
-                summary: "Manage repository and organization secrets",
-                show_in_top_help: true,
-            },
-            ForgeSpec {
-                name: "variable",
-                aliases: &[],
-                subcommands: &["list", "get", "set", "delete"],
-                summary: "Manage repository and organization variables",
-                show_in_top_help: true,
-            },
-            ForgeSpec {
-                name: "label",
-                aliases: &[],
-                subcommands: &["list", "create", "edit", "delete"],
-                summary: "Manage labels",
-                show_in_top_help: true,
-            },
-            ForgeSpec {
-                name: "milestone",
-                aliases: &[],
-                subcommands: &["list", "create", "edit", "delete"],
-                summary: "Manage milestones",
-                show_in_top_help: true,
-            },
-            ForgeSpec {
-                name: "search",
-                aliases: &[],
-                subcommands: &["issues", "prs", "repos", "code", "commits"],
-                summary: "Search issues, pull requests, repositories, code, and commits",
-                show_in_top_help: true,
-            },
-            ForgeSpec {
-                name: "api",
-                aliases: &[],
-                subcommands: &[],
-                summary: "Make an authenticated forge API request",
-                show_in_top_help: true,
-            },
-            ForgeSpec {
-                name: "org",
-                aliases: &[],
-                subcommands: &["list"],
-                summary: "Manage organizations",
-                show_in_top_help: true,
-            },
-            ForgeSpec {
-                name: "ruleset",
-                aliases: &["rs"],
-                subcommands: &["list", "view", "check"],
-                summary: "Inspect repository rulesets (alias: rs)",
-                show_in_top_help: true,
-            },
-            ForgeSpec {
-                name: "ssh-key",
-                aliases: &[],
-                subcommands: &["list", "add", "delete"],
-                summary: "Manage SSH keys",
-                show_in_top_help: true,
-            },
-            ForgeSpec {
-                name: "gpg-key",
-                aliases: &[],
-                subcommands: &["list", "add", "delete"],
-                summary: "Manage GPG keys",
-                show_in_top_help: true,
-            },
-            ForgeSpec {
-                name: "alias",
-                aliases: &[],
-                subcommands: &["list", "set", "delete"],
-                summary: "Manage command aliases",
-                show_in_top_help: false,
-            },
-            ForgeSpec {
-                name: "co",
-                aliases: &[],
-                subcommands: &[],
-                summary: "Shorthand for `pr checkout`",
-                show_in_top_help: false,
-            },
-            ForgeSpec {
-                name: "browse",
-                aliases: &[],
-                subcommands: &[],
-                summary: "Print the forge URL for the current repository",
-                show_in_top_help: false,
-            },
-            ForgeSpec {
-                name: "gist",
-                aliases: &[],
-                subcommands: &["list", "view", "create", "edit", "delete"],
-                summary: "Manage gists",
-                show_in_top_help: false,
-            },
-            ForgeSpec {
-                name: "discussion",
-                aliases: &[],
-                subcommands: &["list", "view", "create"],
-                summary: "Manage repository discussions",
-                show_in_top_help: false,
-            },
-            ForgeSpec {
-                name: "project",
-                aliases: &[],
-                subcommands: &["list", "view", "create"],
-                summary: "Manage forge projects",
-                show_in_top_help: false,
-            },
-            ForgeSpec {
-                name: "skill",
-                aliases: &[],
-                subcommands: &["list"],
-                summary: "List forge skills",
-                show_in_top_help: false,
-            },
-            ForgeSpec {
-                name: "agent-task",
-                aliases: &[],
-                subcommands: &["list"],
-                summary: "List forge agent tasks",
-                show_in_top_help: false,
-            },
-            ForgeSpec {
-                name: "preview",
-                aliases: &[],
-                subcommands: &["list"],
-                summary: "List forge previews",
-                show_in_top_help: false,
-            },
-            ForgeSpec {
-                name: "licenses",
-                aliases: &[],
-                subcommands: &["list"],
-                summary: "Print common SPDX license identifiers",
-                show_in_top_help: false,
-            },
-            ForgeSpec {
-                name: "attestation",
-                aliases: &[],
-                subcommands: &["list"],
-                summary: "List repository attestations",
-                show_in_top_help: false,
-            },
-            ForgeSpec {
-                name: "codespace",
-                aliases: &[],
-                subcommands: &["list"],
-                summary: "Platform-specific codespaces command",
-                show_in_top_help: false,
-            },
-            ForgeSpec {
-                name: "extension",
-                aliases: &[],
-                subcommands: &[],
-                summary: "Platform-specific extensions command",
-                show_in_top_help: false,
-            },
-            ForgeSpec {
-                name: "copilot",
-                aliases: &[],
-                subcommands: &[],
-                summary: "Platform-specific copilot command",
-                show_in_top_help: false,
-            },
-            ForgeSpec {
-                name: "event",
-                aliases: &[],
-                subcommands: &["list"],
-                summary: "List repository events",
-                show_in_top_help: false,
-            },
-            ForgeSpec {
-                name: "inbox",
-                aliases: &[],
-                subcommands: &[],
-                summary: "Forge status alias",
-                show_in_top_help: false,
-            },
-            ForgeSpec {
-                name: "forge-config",
-                aliases: &[],
-                subcommands: &[],
-                summary: "Show forge client API, token, and data paths",
-                show_in_top_help: false,
-            },
-        ];
-
-        for spec in SPECS {
+        // Unified single source of truth from `arks_hub::HUB_COMMAND_CATALOG`.
+        for spec in arks_hub::HUB_COMMAND_CATALOG {
             let canonical = spec.name;
             builder.register_command(FnCommand::new(
                 CommandMeta {
@@ -346,6 +262,10 @@ impl CommandLayer for ForgeClientLayer {
                     help_mode: HelpMode::Delegated,
                     preserve_short_h: false,
                     subcommands: spec.subcommands,
+                    flags: &[],
+                    completion_flags: spec.flags,
+                    subcommand_tree: &[],
+                    strict_flags: false,
                     summary: spec.summary,
                     arks_summary: None,
                     show_in_top_help: spec.show_in_top_help,
@@ -369,6 +289,10 @@ impl CommandLayer for ForgeClientLayer {
                 help_mode: HelpMode::Delegated,
                 preserve_short_h: false,
                 subcommands: &[],
+                flags: GH_COMPLETION_FLAGS,
+                completion_flags: &[],
+                subcommand_tree: &[],
+                strict_flags: false,
                 summary: "Generate shell completion scripts",
                 arks_summary: None,
                 show_in_top_help: true,

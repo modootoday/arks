@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::Path;
 
 pub(crate) const HELP: &str = "\
-arks gist — gists on the arks forge (gh-symmetric argv; arks-owned; host-tested Partial)
+arks gist — gists on the arks forge (gh-symmetric argv; arks forge client)
 
 USAGE:
   arks gist create [<filename>... | -] [-d <desc>] [-f <name>] [-p]

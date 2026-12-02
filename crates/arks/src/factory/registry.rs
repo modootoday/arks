@@ -8,8 +8,9 @@
 //! Spec: `.spec/sot/arks-cli-personality-factory.sot.md` rules 23-30.
 
 use super::core::{
-    Command, CommandContext, CommandLayer, CommandMeta, FlagExtension, FlagExtensionMeta, HelpMode,
-    LayerId, print_version, wants_help_flag,
+    Command, CommandContext, CommandLayer, CommandMeta, CommandTier, FlagExtension,
+    FlagExtensionMeta, FlagSpec, HelpMode, LayerId, SubcommandMeta, cli_result_to_exit_with_json,
+    print_version, short_flag_static, validate_declared_flags, wants_help_flag,
 };
 use super::exit_code::{ExitClass, ExitCodePolicy};
 use super::git_dispatch;
@@ -18,10 +19,38 @@ use super::help_render;
 use super::layers::default_layers;
 use super::personality::{Personality, resolve_personality};
 use crate::error::CliError;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::process::ExitCode;
 use std::sync::OnceLock;
+
+/// Multi-level shell completion entry derived live from [`CommandRegistry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionEntry {
+    pub name: &'static str,
+    pub subcommands: Vec<&'static str>,
+    pub flags: Vec<&'static str>,
+}
+
+fn collect_flag_specs(flags: &[FlagSpec], out: &mut BTreeSet<&'static str>) {
+    for f in flags {
+        if let Some(long) = f.normalized_long() {
+            out.insert(long);
+        }
+        if let Some(short) = f.short {
+            if let Some(tok) = short_flag_static(short) {
+                out.insert(tok);
+            }
+        }
+    }
+}
+
+fn collect_subcommand_tree_flags(nodes: &[SubcommandMeta], out: &mut BTreeSet<&'static str>) {
+    for node in nodes {
+        collect_flag_specs(node.flags, out);
+        collect_subcommand_tree_flags(node.subcommands, out);
+    }
+}
 
 /// Fluent builder used by [`CommandLayer::register`] and [`CommandFactory`] to compose a [`CommandRegistry`].
 #[derive(Default)]
@@ -185,6 +214,7 @@ impl CommandRegistry {
 
     /// Sorted, deduplicated list of all registered command names and aliases for `personality`
     /// (live SSOT feeding `arks completion`).
+    #[allow(dead_code)]
     pub fn completion_names(&self, personality: Personality) -> Vec<&'static str> {
         let mut names = BTreeSet::new();
         for meta in self.commands_for(personality) {
@@ -194,6 +224,75 @@ impl CommandRegistry {
             }
         }
         names.into_iter().collect()
+    }
+
+    /// Multi-level shell completion tree deriving level-1 commands/aliases,
+    /// level-2 subcommands (including `arks kinetic` umbrella commands, recursive
+    /// `subcommand_tree`, and `subcommands`), and per-command flags (including
+    /// `FlagSpec` longs/shorts, `HUB_COMMAND_CATALOG` flags, and `FlagExtension`s).
+    pub fn completion_tree(&self, personality: Personality) -> Vec<CompletionEntry> {
+        let mut by_name: BTreeMap<&'static str, (BTreeSet<&'static str>, BTreeSet<&'static str>)> =
+            BTreeMap::new();
+
+        for meta in self.commands_for(personality) {
+            let mut subs = BTreeSet::new();
+            for &sub in meta.subcommands {
+                subs.insert(sub);
+            }
+            for node in meta.subcommand_tree {
+                subs.insert(node.name);
+                for &alias in node.aliases {
+                    subs.insert(alias);
+                }
+            }
+            if meta.tier == CommandTier::Umbrella || meta.name == "kinetic" {
+                for umb in self.umbrella_commands() {
+                    subs.insert(umb.name);
+                    for &alias in umb.aliases {
+                        subs.insert(alias);
+                    }
+                }
+            }
+
+            let mut flags = BTreeSet::new();
+            flags.insert("--help");
+            if !meta.preserve_short_h {
+                flags.insert("-h");
+            }
+            if meta.json_support {
+                flags.insert("--json");
+            }
+            collect_flag_specs(meta.flags, &mut flags);
+            collect_subcommand_tree_flags(meta.subcommand_tree, &mut flags);
+            for &raw_flag in meta.completion_flags {
+                flags.insert(raw_flag);
+            }
+            for ext in self
+                .extensions_for(personality)
+                .filter(|e| e.target_command == meta.name)
+            {
+                for tok in ext.flag_syntax.split_whitespace() {
+                    if tok.starts_with('-') {
+                        flags.insert(tok);
+                    }
+                }
+            }
+
+            for &cmd_name in std::iter::once(&meta.name).chain(meta.aliases.iter()) {
+                let entry = by_name.entry(cmd_name).or_default();
+                entry.0.extend(subs.iter().copied());
+                entry.1.extend(flags.iter().copied());
+            }
+        }
+
+        by_name
+            .into_iter()
+            .map(|(name, (subs, flags))| CompletionEntry {
+                name,
+                subcommands: subs.into_iter().collect(),
+                flags: flags.into_iter().collect(),
+            })
+            .collect()
     }
 
     /// Suggest up to 3 closest command names registered for `personality` (live SSOT feeding
@@ -208,6 +307,23 @@ impl CommandRegistry {
         for meta in self.commands_for(personality) {
             for &cand in std::iter::once(&meta.name).chain(meta.aliases.iter()) {
                 if !seen.insert(cand) {
+                    continue;
+                }
+                let d = crate::cmd::ergonomics::levenshtein(&q, cand);
+                let max_d = if cand.len() <= 3 { 1 } else { 2 };
+                if d <= max_d || (q.len() >= 3 && cand.starts_with(&q)) {
+                    scored.push((d, cand));
+                }
+            }
+        }
+        if matches!(personality, Personality::Arks | Personality::Git)
+            && self.layers.iter().any(|l| l.id() == LayerId::Git)
+        {
+            for cand in git_dispatch::known_git_leaf_names() {
+                let is_refused = git_dispatch::GIT_LEAF_CATALOG.iter().any(|m| {
+                    m.category == "external-refuse" && (m.name == cand || m.aliases.contains(&cand))
+                });
+                if is_refused || !seen.insert(cand) {
                     continue;
                 }
                 let d = crate::cmd::ergonomics::levenshtein(&q, cand);
@@ -263,13 +379,24 @@ impl CommandRegistry {
                 && !is_flag_ext
                 && !wants_help_flag(args, false)
             {
-                return crate::factory::core::cli_result_to_exit(
+                return cli_result_to_exit_with_json(
+                    args,
+                    false,
                     crate::cmd::kinetic::dispatch_at_op_classic(cmd, args, at_op),
                 );
             }
             if !is_read_only_at_op_invocation(cmd, args) {
-                eprintln!("error: `--at-op` is read-only and cannot be used with `{cmd}`");
-                return ExitCodePolicy::from_class(ExitClass::StubOrUsage);
+                let json_capable = self
+                    .resolve(personality, cmd)
+                    .map(|c| c.meta().json_support)
+                    .unwrap_or(false);
+                return cli_result_to_exit_with_json(
+                    args,
+                    json_capable,
+                    Err(CliError::Usage(format!(
+                        "`--at-op` is read-only and cannot be used with `{cmd}`"
+                    ))),
+                );
             }
         }
 
@@ -294,6 +421,11 @@ impl CommandRegistry {
             {
                 help_render::print_subcommand_help(personality, meta);
                 return ExitCode::SUCCESS;
+            }
+            if meta.strict_flags {
+                if let Err(err) = validate_declared_flags(meta, args) {
+                    return cli_result_to_exit_with_json(args, meta.json_support, Err(err));
+                }
             }
             return command.execute(&ctx, args);
         }
@@ -502,6 +634,10 @@ mod tests {
                     help_mode: HelpMode::Delegated,
                     preserve_short_h: false,
                     subcommands: &["all", "dry-run"],
+                    flags: &[],
+                    completion_flags: &[],
+                    subcommand_tree: &[],
+                    strict_flags: true,
                     summary: "Adaptive demo command registered via custom layer",
                     arks_summary: None,
                     show_in_top_help: true,
@@ -837,5 +973,56 @@ mod tests {
             "log",
             &["--smart".into()]
         ));
+    }
+
+    #[test]
+    fn default_registry_completion_tree_and_strict_flags() {
+        let reg = CommandFactory::build_default();
+        let tree = reg.completion_tree(Personality::Arks);
+        let find = |name: &str| {
+            tree.iter()
+                .find(|e| e.name == name)
+                .unwrap_or_else(|| panic!("completion_tree missing `{name}`"))
+        };
+
+        let ws = find("ws");
+        assert!(ws.subcommands.contains(&"spawn"));
+        assert!(ws.subcommands.contains(&"list"));
+        assert!(ws.flags.contains(&"--json"));
+        assert!(ws.flags.contains(&"--in-memory"));
+
+        let pr = find("pr");
+        assert!(pr.subcommands.contains(&"list"));
+        assert!(pr.subcommands.contains(&"create"));
+        assert!(pr.flags.contains(&"--repo"));
+        assert!(pr.flags.contains(&"--draft"));
+
+        let kinetic = find("kinetic");
+        assert!(kinetic.subcommands.contains(&"enable"));
+        assert!(kinetic.subcommands.contains(&"sl"));
+        assert!(kinetic.subcommands.contains(&"draft"));
+        assert!(kinetic.subcommands.contains(&"ws"));
+
+        let completion = find("completion");
+        for sh in ["bash", "zsh", "fish", "powershell"] {
+            assert!(completion.subcommands.contains(&sh));
+        }
+        assert!(completion.flags.contains(&"--install"));
+        assert!(completion.flags.contains(&"--dest"));
+
+        let doctor = find("doctor");
+        assert!(doctor.flags.contains(&"--json"));
+        assert!(doctor.flags.contains(&"--fix"));
+        assert!(doctor.flags.contains(&"--self-host"));
+
+        // `strict_flags` rejects unknown options with exit code 2 without reaching handlers.
+        assert_eq!(
+            reg.dispatch(Personality::Arks, vec!["doctor".into(), "--bogus".into()]),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            reg.dispatch(Personality::Arks, vec!["version".into(), "--bogus".into()]),
+            ExitCode::from(2)
+        );
     }
 }

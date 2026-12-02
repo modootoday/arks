@@ -756,6 +756,9 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
     }
 
     if exit_code != 0 {
+        if json_out {
+            return Err(CliError::silent(1));
+        }
         return Err(CliError::Msg(format!(
             "sandbox `{id}` verification exited with code {exit_code}"
         )));

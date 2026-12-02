@@ -1,10 +1,10 @@
-//! `arks-hub` — forge collaboration surface (Partial local forge API + client).
+//! `arks-hub` — forge collaboration surface (local forge API and native HTTPS client).
 //!
 //! Wired as flat forge leaves (`arks pr|issue|auth|…`) and transitional
 //! `arks hub …`. Library-only. MUST NOT spawn `gh` or `git`.
 //!
 //! Local forge host: `arks hub serve` or the forge module under `arks serve`
-//! ([[sot:root/arks-self-host-server]]). Design ≠ Claimed.
+//! ([[sot:root/arks-self-host-server]]).
 //!
 //! Cite: `.spec/sot/arks-hub-cli-surface.sot.md`,
 //! `.spec/sot/arks-cli-personality-factory.sot.md`
@@ -38,7 +38,559 @@ pub use serve::{
     default_forge_data_dir, forge_serve_scheme, serve_forge_api, spawn_forge_api,
 };
 
-/// Flat / hub groups shown in stub help (gh-shaped + hub-native markers).
+/// Unified metadata entry for a flat forge client command exposed under `arks` and `gh`.
+#[derive(Debug, Clone, Copy)]
+pub struct HubCommandSpec {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub subcommands: &'static [&'static str],
+    pub flags: &'static [&'static str],
+    pub summary: &'static str,
+    pub show_in_top_help: bool,
+}
+
+/// Authoritative flat forge client command catalog shared with the CLI factory and completions.
+pub const HUB_COMMAND_CATALOG: &[HubCommandSpec] = &[
+    HubCommandSpec {
+        name: "auth",
+        aliases: &[],
+        subcommands: &["login", "logout", "status", "token"],
+        flags: &[
+            "--hostname",
+            "--git-protocol",
+            "--scopes",
+            "--with-token",
+            "--web",
+            "--user",
+            "--show-token",
+            "--json",
+            "--help",
+        ],
+        summary: "Authenticate with a forge host",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "pr",
+        aliases: &[],
+        subcommands: &[
+            "list", "view", "create", "checkout", "merge", "review", "diff", "checks", "close",
+            "reopen",
+        ],
+        flags: &[
+            "--repo",
+            "--state",
+            "--limit",
+            "--base",
+            "--head",
+            "--title",
+            "--body",
+            "--draft",
+            "--label",
+            "--assignee",
+            "--reviewer",
+            "--merge",
+            "--squash",
+            "--rebase",
+            "--approve",
+            "--comment",
+            "--request-changes",
+            "--json",
+            "--jq",
+            "--template",
+            "--web",
+            "--help",
+        ],
+        summary: "Manage pull requests",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "issue",
+        aliases: &[],
+        subcommands: &[
+            "list", "view", "create", "edit", "comment", "close", "reopen",
+        ],
+        flags: &[
+            "--repo",
+            "--state",
+            "--limit",
+            "--title",
+            "--body",
+            "--body-file",
+            "--label",
+            "--assignee",
+            "--milestone",
+            "--author",
+            "--search",
+            "--json",
+            "--jq",
+            "--template",
+            "--web",
+            "--help",
+        ],
+        summary: "Manage issues",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "release",
+        aliases: &[],
+        subcommands: &["list", "view", "create", "download", "upload", "delete"],
+        flags: &[
+            "--repo",
+            "--limit",
+            "--title",
+            "--notes",
+            "--notes-file",
+            "--target",
+            "--draft",
+            "--prerelease",
+            "--generate-notes",
+            "--pattern",
+            "--dir",
+            "--clobber",
+            "--json",
+            "--jq",
+            "--template",
+            "--web",
+            "--yes",
+            "--help",
+        ],
+        summary: "Manage releases",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "run",
+        aliases: &[],
+        subcommands: &["list", "view", "watch", "rerun", "cancel"],
+        flags: &[
+            "--repo",
+            "--workflow",
+            "--branch",
+            "--status",
+            "--limit",
+            "--log",
+            "--log-failed",
+            "--interval",
+            "--exit-status",
+            "--failed",
+            "--name",
+            "--dir",
+            "--json",
+            "--jq",
+            "--template",
+            "--help",
+        ],
+        summary: "Inspect and manage workflow runs",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "workflow",
+        aliases: &[],
+        subcommands: &["list", "view", "run", "enable", "disable"],
+        flags: &[
+            "--repo",
+            "--all",
+            "--limit",
+            "--ref",
+            "--raw-field",
+            "--field",
+            "--json",
+            "--jq",
+            "--template",
+            "--web",
+            "--help",
+        ],
+        summary: "Inspect and trigger forge workflows",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "cache",
+        aliases: &[],
+        subcommands: &["list", "delete"],
+        flags: &[
+            "--repo",
+            "--key",
+            "--ref",
+            "--limit",
+            "--succeed-on-no-caches",
+            "--json",
+            "--jq",
+            "--template",
+            "--help",
+        ],
+        summary: "Manage forge action caches",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "secret",
+        aliases: &[],
+        subcommands: &["list", "set", "delete"],
+        flags: &[
+            "--repo",
+            "--env",
+            "--org",
+            "--body",
+            "--json",
+            "--jq",
+            "--template",
+            "--help",
+        ],
+        summary: "Manage repository and organization secrets",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "variable",
+        aliases: &[],
+        subcommands: &["list", "get", "set", "delete"],
+        flags: &[
+            "--repo",
+            "--env",
+            "--org",
+            "--body",
+            "--json",
+            "--jq",
+            "--template",
+            "--help",
+        ],
+        summary: "Manage repository and organization variables",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "label",
+        aliases: &[],
+        subcommands: &["list", "create", "edit", "delete"],
+        flags: &[
+            "--repo",
+            "--color",
+            "--description",
+            "--name",
+            "--limit",
+            "--order",
+            "--sort",
+            "--search",
+            "--force",
+            "--json",
+            "--jq",
+            "--template",
+            "--web",
+            "--yes",
+            "--help",
+        ],
+        summary: "Manage labels",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "milestone",
+        aliases: &[],
+        subcommands: &["list", "create", "edit", "delete"],
+        flags: &[
+            "--repo",
+            "--state",
+            "--limit",
+            "--title",
+            "--description",
+            "--json",
+            "--jq",
+            "--template",
+            "--web",
+            "--yes",
+            "--help",
+        ],
+        summary: "Manage milestones",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "search",
+        aliases: &[],
+        subcommands: &["issues", "prs", "repos", "code", "commits"],
+        flags: &[
+            "--repo",
+            "--owner",
+            "--state",
+            "--label",
+            "--author",
+            "--assignee",
+            "--language",
+            "--sort",
+            "--order",
+            "--limit",
+            "--json",
+            "--jq",
+            "--template",
+            "--web",
+            "--help",
+        ],
+        summary: "Search issues, pull requests, repositories, code, and commits",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "api",
+        aliases: &[],
+        subcommands: &[],
+        flags: &[
+            "--method",
+            "--field",
+            "--raw-field",
+            "--header",
+            "--input",
+            "--paginate",
+            "--slurp",
+            "--include",
+            "--silent",
+            "--verbose",
+            "--jq",
+            "--template",
+            "--help",
+        ],
+        summary: "Make an authenticated forge API request",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "org",
+        aliases: &[],
+        subcommands: &["list"],
+        flags: &["--limit", "--help"],
+        summary: "Manage organizations",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "ruleset",
+        aliases: &["rs"],
+        subcommands: &["list", "view", "check"],
+        flags: &[
+            "--repo",
+            "--org",
+            "--limit",
+            "--parents",
+            "--default",
+            "--web",
+            "--help",
+        ],
+        summary: "Inspect repository rulesets (alias: rs)",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "ssh-key",
+        aliases: &[],
+        subcommands: &["list", "add", "delete"],
+        flags: &["--title", "--type", "--yes", "--help"],
+        summary: "Manage SSH keys",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "gpg-key",
+        aliases: &[],
+        subcommands: &["list", "add", "delete"],
+        flags: &["--title", "--yes", "--help"],
+        summary: "Manage GPG keys",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "alias",
+        aliases: &[],
+        subcommands: &["list", "set", "delete"],
+        flags: &["--clobber", "--shell", "--all", "--help"],
+        summary: "Manage command aliases",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "co",
+        aliases: &[],
+        subcommands: &[],
+        flags: &[
+            "--repo",
+            "--branch",
+            "--detach",
+            "--force",
+            "--recurse-submodules",
+            "--help",
+        ],
+        summary: "Shorthand for `pr checkout`",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "browse",
+        aliases: &[],
+        subcommands: &[],
+        flags: &[
+            "--repo",
+            "--branch",
+            "--commit",
+            "--blame",
+            "--no-browser",
+            "--projects",
+            "--releases",
+            "--settings",
+            "--wiki",
+            "--help",
+        ],
+        summary: "Print the forge URL for the current repository",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "gist",
+        aliases: &[],
+        subcommands: &["list", "view", "create", "edit", "delete"],
+        flags: &[
+            "--desc",
+            "--filename",
+            "--public",
+            "--secret",
+            "--limit",
+            "--filter",
+            "--include-content",
+            "--files",
+            "--raw",
+            "--add",
+            "--remove",
+            "--web",
+            "--yes",
+            "--help",
+        ],
+        summary: "Manage gists",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "discussion",
+        aliases: &[],
+        subcommands: &["list", "view", "create"],
+        flags: &[
+            "--repo",
+            "--title",
+            "--body",
+            "--body-file",
+            "--category",
+            "--label",
+            "--state",
+            "--author",
+            "--search",
+            "--answered",
+            "--sort",
+            "--order",
+            "--limit",
+            "--comments",
+            "--json",
+            "--jq",
+            "--template",
+            "--web",
+            "--yes",
+            "--help",
+        ],
+        summary: "Manage repository discussions",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "project",
+        aliases: &[],
+        subcommands: &["list", "view", "create"],
+        flags: &[
+            "--owner",
+            "--title",
+            "--description",
+            "--closed",
+            "--limit",
+            "--format",
+            "--jq",
+            "--template",
+            "--repo",
+            "--undo",
+            "--visibility",
+            "--web",
+            "--help",
+        ],
+        summary: "Manage forge projects",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "skill",
+        aliases: &[],
+        subcommands: &["list"],
+        flags: &["--help"],
+        summary: "List forge skills",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "agent-task",
+        aliases: &[],
+        subcommands: &["list"],
+        flags: &["--help"],
+        summary: "List forge agent tasks",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "preview",
+        aliases: &[],
+        subcommands: &["list"],
+        flags: &["--repo", "--help"],
+        summary: "List forge previews",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "licenses",
+        aliases: &[],
+        subcommands: &["list"],
+        flags: &["--help"],
+        summary: "Print common SPDX license identifiers",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "attestation",
+        aliases: &[],
+        subcommands: &["list"],
+        flags: &["--help"],
+        summary: "List repository attestations",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "codespace",
+        aliases: &[],
+        subcommands: &["list"],
+        flags: &["--help"],
+        summary: "Platform-specific codespaces command",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "extension",
+        aliases: &[],
+        subcommands: &[],
+        flags: &["--help"],
+        summary: "Platform-specific extensions command",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "copilot",
+        aliases: &[],
+        subcommands: &[],
+        flags: &["--help"],
+        summary: "Platform-specific copilot command",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "event",
+        aliases: &[],
+        subcommands: &["list"],
+        flags: &["--help"],
+        summary: "List repository events",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "inbox",
+        aliases: &[],
+        subcommands: &[],
+        flags: &["--org", "--exclude", "--help"],
+        summary: "Forge status alias",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "forge-config",
+        aliases: &[],
+        subcommands: &[],
+        flags: &["--help"],
+        summary: "Show forge client API, token, and data paths",
+        show_in_top_help: false,
+    },
+];
+
+/// Flat / hub groups shown in help and completions.
 pub const GROUPS: &[&str] = &[
     "auth",
     "pr",
@@ -292,7 +844,7 @@ pub fn run_from_args(args: &[String]) -> ExitCode {
             leaves::misc::browse,
         ),
         "inbox" => {
-            eprintln!("arks hub inbox → status (demoted alias; Partial)");
+            eprintln!("arks hub inbox → status (demoted alias)");
             leaves::flat(
                 "status",
                 leaves::misc::STATUS_HELP,
@@ -704,8 +1256,8 @@ fn cmd_hub_local_tls_smoke(args: &[String]) -> ExitCode {
     }
 }
 
-/// Residual OUT refuse smoke Partial: prove every `HUB_OUT_GROUPS` leaf stays OUT exit 2.
-/// Never spawns `gh`. Does **not** invent Claimed forge remote e2e.
+/// Diagnostic out-of-scope refuse smoke: prove every `HUB_OUT_GROUPS` leaf stays exit 2.
+/// Never spawns `gh`.
 fn cmd_hub_out_refuse_smoke() -> ExitCode {
     println!("hub_smoke=diagnostic");
     println!("out_refuse_smoke=running");
@@ -1034,5 +1586,71 @@ mod tests {
             parse_origin_url_from_config(cfg).as_deref(),
             Some("https://github.com/modootoday/arks.git")
         );
+    }
+
+    #[test]
+    fn hub_command_catalog_has_no_duplicates_and_routes_every_entry() {
+        let mut seen = std::collections::BTreeSet::new();
+        assert!(!HUB_COMMAND_CATALOG.is_empty());
+        for spec in HUB_COMMAND_CATALOG {
+            assert!(!spec.name.is_empty(), "catalog entry has empty name");
+            assert!(
+                !spec.summary.is_empty(),
+                "catalog entry `{}` has empty summary",
+                spec.name
+            );
+            assert!(
+                seen.insert(spec.name),
+                "duplicate command name `{}` in HUB_COMMAND_CATALOG",
+                spec.name
+            );
+            assert!(
+                GROUPS.contains(&spec.name) || HUB_OUT_GROUPS.contains(&spec.name),
+                "`{}` missing from GROUPS/HUB_OUT_GROUPS",
+                spec.name
+            );
+            assert_eq!(
+                run_from_args(&[spec.name.to_string(), "--help".to_string()]),
+                ExitCode::SUCCESS,
+                "`{} --help` must succeed",
+                spec.name
+            );
+            for &alias in spec.aliases {
+                assert!(
+                    seen.insert(alias),
+                    "duplicate alias `{alias}` in HUB_COMMAND_CATALOG"
+                );
+                assert!(
+                    GROUPS.contains(&alias) || HUB_OUT_GROUPS.contains(&alias),
+                    "alias `{alias}` missing from GROUPS/HUB_OUT_GROUPS"
+                );
+                assert_eq!(
+                    run_from_args(&[alias.to_string(), "--help".to_string()]),
+                    ExitCode::SUCCESS,
+                    "alias `{alias} --help` must succeed"
+                );
+            }
+            let mut sub_seen = std::collections::BTreeSet::new();
+            for &sub in spec.subcommands {
+                assert!(
+                    sub_seen.insert(sub),
+                    "duplicate subcommand `{sub}` in `{}`",
+                    spec.name
+                );
+            }
+            let mut flag_seen = std::collections::BTreeSet::new();
+            for &flag in spec.flags {
+                assert!(
+                    flag.starts_with('-'),
+                    "flag `{flag}` in `{}` must start with '-'",
+                    spec.name
+                );
+                assert!(
+                    flag_seen.insert(flag),
+                    "duplicate flag `{flag}` in `{}`",
+                    spec.name
+                );
+            }
+        }
     }
 }
