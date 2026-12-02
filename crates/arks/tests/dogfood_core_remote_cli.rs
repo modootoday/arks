@@ -25,6 +25,7 @@ fn run_arks(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> std::proce
     let mut cmd = Command::new(arks_bin());
     cmd.current_dir(dir)
         .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("ARKS_PERSONALITY", "git")
         .env("GIT_AUTHOR_NAME", "Test User")
         .env("GIT_AUTHOR_EMAIL", "test@example.com")

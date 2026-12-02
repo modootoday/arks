@@ -89,46 +89,61 @@ pub enum Untracked {
     All,
 }
 
-fn check_worktree_entry(
-    work: &Path,
+#[derive(Clone, Copy)]
+struct WorktreeCheckCtx<'a> {
+    work: &'a Path,
+    common_dir: &'a Path,
+    eol_cfg: &'a crate::cmd::attr::EolConfig,
     cwd_is_work: bool,
-    e: &arks_index::IndexEntry,
     format: arks_store::ObjectFormat,
     check_filemode: bool,
+    check_symlinks: bool,
+}
+
+fn check_worktree_entry(
+    ctx: WorktreeCheckCtx<'_>,
+    e: &arks_index::IndexEntry,
 ) -> CliResult<Option<(String, char)>> {
     if e.is_skip_worktree() || e.is_sparse_dir() {
         return Ok(None);
     }
-    let meta = if cwd_is_work {
+    let meta = if ctx.cwd_is_work {
         fs::symlink_metadata(Path::new(&e.path))
     } else {
-        fs::symlink_metadata(work.join(&e.path))
+        fs::symlink_metadata(ctx.work.join(&e.path))
     };
     let Ok(meta) = meta else {
         return Ok(Some((e.path.clone(), 'D')));
     };
     let ft = meta.file_type();
-    if e.mode == 0o160000 && ft.is_dir() {
-        return Ok(None);
+    if e.mode == 0o160000 {
+        if ft.is_dir() {
+            return Ok(None);
+        }
+        if ft.is_file() || ft.is_symlink() {
+            return Ok(Some((e.path.clone(), 'T')));
+        }
+        return Ok(Some((e.path.clone(), 'D')));
     }
     if !ft.is_file() && !ft.is_symlink() {
         return Ok(Some((e.path.clone(), 'D')));
     }
     let is_link = ft.is_symlink();
-    if is_link != (e.mode == 0o120000) {
-        return Ok(Some((e.path.clone(), 'M')));
+    let fallback_plain_link = !ctx.check_symlinks && e.mode == 0o120000 && !is_link && ft.is_file();
+    if !fallback_plain_link && is_link != (e.mode == 0o120000) {
+        return Ok(Some((e.path.clone(), 'T')));
     }
-    if check_filemode && !is_link && e.mode != 0o160000 && file_mode(&meta) != e.mode {
+    if ctx.check_filemode && !is_link && e.mode != 0o120000 && file_mode(&meta) != e.mode {
         return Ok(Some((e.path.clone(), 'M')));
     }
     // Skip re-hash when index stat cache matches (git ce_match_stat class).
     if index_stat_matches(e, &meta) {
         return Ok(None);
     }
-    let abs = if cwd_is_work {
+    let abs = if ctx.cwd_is_work {
         std::path::PathBuf::from(&e.path)
     } else {
-        work.join(&e.path)
+        ctx.work.join(&e.path)
     };
     let bytes = if is_link {
         fs::read_link(&abs)?
@@ -136,9 +151,12 @@ fn check_worktree_entry(
             .into_owned()
             .into_bytes()
     } else {
-        fs::read(&abs)?
+        let raw = fs::read(&abs)?;
+        ctx.eol_cfg
+            .normalize_checkin(ctx.work, ctx.common_dir, &e.path, &raw)
+            .into_owned()
     };
-    let oid = RawObject::new(ObjectKind::Blob, bytes).oid(format)?;
+    let oid = RawObject::new(ObjectKind::Blob, bytes).oid(ctx.format)?;
     if oid != e.oid {
         return Ok(Some((e.path.clone(), 'M')));
     }
@@ -396,10 +414,11 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
     let cwd_opt = crate::util::cwd().ok();
     let cwd_is_work = cwd_opt.as_deref() == Some(work.as_path());
     let index = read_index_raw(repo)?;
-    let check_filemode = cfg!(unix)
-        && arks_config::ConfigSet::load(Some(repo.common_dir()))
-            .get_bool("core.filemode")
-            .unwrap_or(true);
+    let common_dir = repo.common_dir().to_path_buf();
+    let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
+    let repo_cfg = arks_config::ConfigSet::load(Some(&common_dir));
+    let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
+    let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
     let (branch, head_abbrev) = match repo.head_target()? {
         RefTarget::Symbolic(s) => (
             Some(s.strip_prefix("refs/heads/").unwrap_or(&s).to_string()),
@@ -488,7 +507,12 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
                         staged.insert(e.path.clone(), 'A');
                     }
                     Some(hf) if hf.oid != e.oid || hf.mode != e.mode => {
-                        staged.insert(e.path.clone(), 'M');
+                        let code = if (hf.mode & 0o170000) != (e.mode & 0o170000) {
+                            'T'
+                        } else {
+                            'M'
+                        };
+                        staged.insert(e.path.clone(), code);
                     }
                     Some(_) => {}
                 }
@@ -502,6 +526,15 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
     }
 
     let format = repo.object_format();
+    let check_ctx = WorktreeCheckCtx {
+        work: &work,
+        common_dir: &common_dir,
+        eol_cfg: &eol_cfg,
+        cwd_is_work,
+        format,
+        check_filemode,
+        check_symlinks,
+    };
     let mut untracked = Vec::new();
     let stage0: Vec<&arks_index::IndexEntry> = index
         .entries
@@ -527,9 +560,7 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
                 let h_right = s.spawn(move || -> CliResult<(UnstagedList, Vec<String>)> {
                     let mut local = Vec::new();
                     for &e in right {
-                        if let Some(hit) =
-                            check_worktree_entry(work_ref, cwd_is_work, e, format, check_filemode)?
-                        {
+                        if let Some(hit) = check_worktree_entry(check_ctx, e)? {
                             local.push(hit);
                         }
                     }
@@ -540,7 +571,7 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
                 let mut local_left = Vec::new();
                 let mut left_err = None;
                 for &e in left {
-                    match check_worktree_entry(work_ref, cwd_is_work, e, format, check_filemode) {
+                    match check_worktree_entry(check_ctx, e) {
                         Ok(Some(hit)) => local_left.push(hit),
                         Ok(None) => {}
                         Err(err) => {
@@ -579,13 +610,7 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
                     handles.push(s.spawn(move || -> CliResult<Vec<(String, char)>> {
                         let mut local = Vec::new();
                         for &e in chunk {
-                            if let Some(hit) = check_worktree_entry(
-                                work_ref,
-                                cwd_is_work,
-                                e,
-                                format,
-                                check_filemode,
-                            )? {
+                            if let Some(hit) = check_worktree_entry(check_ctx, e)? {
                                 local.push(hit);
                             }
                         }
@@ -620,9 +645,7 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
         untracked = untracked_res?;
     } else {
         for &e in &stage0 {
-            if let Some((p, code)) =
-                check_worktree_entry(&work, cwd_is_work, e, format, check_filemode)?
-            {
+            if let Some((p, code)) = check_worktree_entry(check_ctx, e)? {
                 unstaged.insert(p, code);
             }
         }
@@ -738,6 +761,7 @@ fn label(code: char) -> &'static str {
     match code {
         'A' => "new file:",
         'D' => "deleted:",
+        'T' => "typechange:",
         _ => "modified:",
     }
 }
@@ -938,32 +962,22 @@ mod tests {
     #[test]
     fn check_worktree_skips_sparse_and_skip_worktree_entries() {
         let dir = tempfile::tempdir().unwrap();
+        let eol_cfg = crate::cmd::attr::EolConfig::load(dir.path());
+        let ctx = WorktreeCheckCtx {
+            work: dir.path(),
+            common_dir: dir.path(),
+            eol_cfg: &eol_cfg,
+            cwd_is_work: false,
+            format: arks_store::ObjectFormat::Sha1,
+            check_filemode: true,
+            check_symlinks: true,
+        };
         let oid = Oid::from_bytes(arks_oid::OidKind::Sha1, &[0xaa; 20]).unwrap();
         let skipped = file_entry("missing_skipped.txt", oid, true);
         let sparse_dir = IndexEntry::sparse_dir("excluded/".to_owned(), oid);
 
-        assert_eq!(
-            check_worktree_entry(
-                dir.path(),
-                false,
-                &skipped,
-                arks_store::ObjectFormat::Sha1,
-                true,
-            )
-            .unwrap(),
-            None
-        );
-        assert_eq!(
-            check_worktree_entry(
-                dir.path(),
-                false,
-                &sparse_dir,
-                arks_store::ObjectFormat::Sha1,
-                true,
-            )
-            .unwrap(),
-            None
-        );
+        assert_eq!(check_worktree_entry(ctx, &skipped).unwrap(), None);
+        assert_eq!(check_worktree_entry(ctx, &sparse_dir).unwrap(), None);
     }
 
     #[test]

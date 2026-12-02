@@ -169,18 +169,41 @@ pub fn cmd_init(args: &[String]) -> CliResult<()> {
             eprintln!("warning: templates not found in {}", t.display());
         }
     }
-    fs::create_dir_all(git_dir.join("objects"))?;
+    fs::create_dir_all(git_dir.join("objects/info"))?;
+    fs::create_dir_all(git_dir.join("objects/pack"))?;
     fs::create_dir_all(git_dir.join("refs/heads"))?;
     fs::create_dir_all(git_dir.join("refs/tags"))?;
+    fs::create_dir_all(git_dir.join("info"))?;
+    fs::create_dir_all(git_dir.join("hooks"))?;
+    let info_exclude = git_dir.join("info/exclude");
+    if !info_exclude.exists() {
+        fs::write(
+            &info_exclude,
+            "# git ls-files --others --exclude-from=.git/info/exclude\n\
+             # Lines that start with '#' are comments.\n\
+             # For a project mostly in C, the following would be a good set of\n\
+             # exclude patterns (uncomment them if you want to use them):\n\
+             # *.[oa]\n\
+             # *~\n",
+        )?;
+    }
+    let description = git_dir.join("description");
+    if !description.exists() {
+        fs::write(
+            &description,
+            "Unnamed repository; edit this file 'description' to name the repository.\n",
+        )?;
+    }
     fs::write(git_dir.join("HEAD"), format!("ref: refs/heads/{branch}\n"))?;
     let bare_cfg = if bare { "true" } else { "false" };
+    let filemode_cfg = if cfg!(unix) { "true" } else { "false" };
     let mut cfg = if object_format == "sha256" {
         format!(
-            "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = {bare_cfg}\n\tlogallrefupdates = true\n[extensions]\n\tobjectFormat = sha256\n"
+            "[core]\n\trepositoryformatversion = 1\n\tfilemode = {filemode_cfg}\n\tbare = {bare_cfg}\n\tlogallrefupdates = true\n[extensions]\n\tobjectFormat = sha256\n"
         )
     } else {
         format!(
-            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = {bare_cfg}\n\tlogallrefupdates = true\n"
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = {filemode_cfg}\n\tbare = {bare_cfg}\n\tlogallrefupdates = true\n"
         )
     };
     if let Some(sh) = &shared {
@@ -1096,7 +1119,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                 }
             }
         }
-        if abs.is_dir() {
+        if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_dir()) {
             if !update {
                 crate::cmd::shared::collect_untracked_sorted(
                     &work,
@@ -1311,11 +1334,21 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     }
     if !dirty.is_empty() {
         let objects_dir = repo.store().objects_dir().to_path_buf();
+        let common_dir = repo.common_dir().to_path_buf();
+        let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
         let format = repo.object_format();
         let workers = parallel_workers(dirty.len());
         if workers <= 1 {
             for rel in dirty {
-                let entry = stage_blob_entry(&work, &objects_dir, &rel, chmod_mode, format)?;
+                let entry = stage_blob_entry(
+                    &work,
+                    &common_dir,
+                    &objects_dir,
+                    &eol_cfg,
+                    &rel,
+                    chmod_mode,
+                    format,
+                )?;
                 updates.insert(rel, entry);
             }
         } else {
@@ -1326,13 +1359,17 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                 let mut handles = Vec::with_capacity(workers);
                 for piece in dirty.chunks(chunk) {
                     let objects_dir = &objects_dir;
+                    let common_dir = &common_dir;
+                    let eol_cfg = &eol_cfg;
                     let work = &work;
                     handles.push(scope.spawn(move || -> CliResult<Vec<IndexEntry>> {
                         let mut local = Vec::with_capacity(piece.len());
                         for rel in piece {
                             local.push(stage_blob_entry(
                                 work,
+                                common_dir,
                                 objects_dir,
+                                eol_cfg,
                                 rel,
                                 chmod_mode,
                                 format,
@@ -1411,17 +1448,48 @@ fn sparse_path_refusal(paths: &[String]) -> CliError {
 pub(crate) const INTENT_TO_ADD: u16 = 0x2000;
 
 /// Worktree-relative form of a cwd-relative pathspec (`""` = whole tree).
+/// Never dereferences a symlink leaf inside the worktree so `add`/`restore`/`status`
+/// address the symlink entry (`120000`) rather than its target.
 pub(crate) fn pathspec_rel(work: &Path, p: &str) -> CliResult<String> {
     let cwd = cwd()?;
-    let abs = cwd.join(p);
     let canon = |x: &Path| x.canonicalize().unwrap_or_else(|_| x.to_path_buf());
     let work_c = canon(work);
-    // Normalize lexically when the path does not exist (deleted tracked file).
-    let abs_c = if abs.exists() {
-        canon(&abs)
+    let p_path = Path::new(p);
+    let abs_c = if p_path.is_absolute() {
+        let mut lex = PathBuf::new();
+        for comp in p_path.components() {
+            match comp {
+                std::path::Component::ParentDir => {
+                    lex.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => lex.push(other),
+            }
+        }
+        if lex.strip_prefix(&work_c).is_ok() {
+            lex
+        } else {
+            let mut tail: Vec<std::ffi::OsString> = Vec::new();
+            let mut cur = lex.as_path();
+            while let Some(name) = cur.file_name() {
+                if fs::symlink_metadata(cur).is_ok_and(|m| !m.file_type().is_symlink()) {
+                    break;
+                }
+                tail.push(name.to_os_string());
+                match cur.parent() {
+                    Some(parent) => cur = parent,
+                    None => break,
+                }
+            }
+            let mut out = canon(cur);
+            for comp in tail.into_iter().rev() {
+                out.push(comp);
+            }
+            out
+        }
     } else {
         let mut out = canon(&cwd);
-        for comp in Path::new(p).components() {
+        for comp in p_path.components() {
             match comp {
                 std::path::Component::ParentDir => {
                     out.pop();
@@ -1453,14 +1521,17 @@ fn parallel_workers(n: usize) -> usize {
 
 fn stage_blob_entry(
     work: &Path,
+    common_dir: &Path,
     objects_dir: &Path,
+    eol_cfg: &crate::cmd::attr::EolConfig,
     rel: &str,
     chmod_mode: Option<u32>,
     format: arks_store::ObjectFormat,
 ) -> CliResult<IndexEntry> {
     let abs = work.join(rel);
     let meta = fs::symlink_metadata(&abs)?;
-    let (payload, mode) = if meta.file_type().is_symlink() {
+    let is_link = meta.file_type().is_symlink();
+    let (payload, mode) = if is_link {
         let target = fs::read_link(&abs)?;
         let bytes = target.to_string_lossy().as_bytes().to_vec();
         (bytes, 0o120000u32)
@@ -1470,9 +1541,19 @@ fn stage_blob_entry(
         if let Some(filtered) = apply_clean_filter(work, rel, &payload)? {
             payload = filtered;
         }
+        // Apply gitattributes(5) checkin EOL normalization (CRLF -> LF for text files).
+        if let std::borrow::Cow::Owned(norm) =
+            eol_cfg.normalize_checkin(work, common_dir, rel, &payload)
+        {
+            payload = norm;
+        }
         (payload, chmod_mode.unwrap_or_else(|| file_mode(&meta)))
     };
-    let size = payload.len().min(u32::MAX as usize) as u32;
+    let size = if is_link {
+        payload.len().min(u32::MAX as usize) as u32
+    } else {
+        meta.len().min(u32::MAX as u64) as u32
+    };
     let obj = RawObject::new(ObjectKind::Blob, payload);
     let oid = write_loose(objects_dir, format, &obj)?;
     let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec) = file_times(&meta);
