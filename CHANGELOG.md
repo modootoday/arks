@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.8] - 2026-12-02
+
+`1.x` GA maintenance patch release (`18` workspace crates, zero `v2.0` Kinetic infrastructure):
+fixes standalone `crates.io` tarball packaging for `arks-agent` built-in Agent Skills and adds
+Windows POSIX worktree pointer, clean worktree removal, and `check-ignore` quoting parity.
+
+### Fixed
+
+- **Standalone `crates.io` Packaging for `arks-agent` Built-in Skills (`crates/arks-agent/{build.rs,skills,src/skills.rs}`):**
+  - Replaced out-of-crate `include_str!("../../../skills/...")` paths with a single git symlink (`crates/arks-agent/skills -> ../../skills`) and `build.rs` fallback resolution so `cargo package` / `cargo publish` embeds the 4 canonical `SKILL.md` files into the `.crate` tarball with zero duplicate tracked files while preserving Windows `core.symlinks=false` checkout compatibility (PR `#533`).
+- **Windows Worktree Pointers, Clean Removal & `check-ignore` Quoting (`crates/arks/src/cmd/{worktree.rs,ignore.rs}`):**
+  - Standardized POSIX-formatted worktree pointer paths, cleaned up worktree removal edge cases, and aligned `check-ignore` path quoting parity (PR `#529`).
+
 ## [1.3.7] - 2026-12-02
 
 `1.x` GA maintenance release (`18` workspace crates, zero `v2.0` Kinetic infrastructure):
