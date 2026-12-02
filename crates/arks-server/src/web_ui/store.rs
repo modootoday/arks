@@ -1176,6 +1176,7 @@ impl ForgeStore {
     }
 
     fn try_load_from_sqlite(git_dir: &Path, path: &Path) -> Option<Arc<Self>> {
+        let pre_stamp = store_stamp(git_dir);
         let sqlite_loaded = match super::sqlite_store::load_snapshot(git_dir) {
             Ok(opt) => opt,
             Err(err) => {
@@ -1239,10 +1240,12 @@ impl ForgeStore {
             s.action_secrets = loaded.utf8_secrets.clone();
             s.loaded_action_secrets = loaded.utf8_secrets;
             let arc = Arc::new(s);
-            let fresh_stamp = store_stamp(git_dir);
-            if fresh_stamp.has_any_file() {
+            if pre_stamp.has_any_file() {
                 let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
-                cache.insert(path.to_path_buf(), (fresh_stamp, Arc::clone(&arc)));
+                let post_stamp = store_stamp(git_dir);
+                if post_stamp == pre_stamp {
+                    cache.insert(path.to_path_buf(), (pre_stamp, Arc::clone(&arc)));
+                }
             }
             return Some(arc);
         }
@@ -1251,9 +1254,13 @@ impl ForgeStore {
             s.action_secrets = loaded.utf8_secrets.clone();
             s.loaded_action_secrets = loaded.utf8_secrets;
             let arc = Arc::new(s);
-            let fresh_stamp = store_stamp(git_dir);
-            let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
-            cache.insert(path.to_path_buf(), (fresh_stamp, Arc::clone(&arc)));
+            if pre_stamp.has_any_file() {
+                let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
+                let post_stamp = store_stamp(git_dir);
+                if post_stamp == pre_stamp {
+                    cache.insert(path.to_path_buf(), (pre_stamp, Arc::clone(&arc)));
+                }
+            }
             return Some(arc);
         }
         None
@@ -1460,8 +1467,8 @@ impl ForgeStore {
         let after_db_stamp = store_stamp(git_dir);
         atomic_write_file(&path, &data)?;
 
-        let stamp = store_stamp(git_dir);
         let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
+        let stamp = store_stamp(git_dir);
         if let Some(synced_secrets) = saved.synced_utf8_secrets
             && stamp.has_any_file()
             && stamp.epoch == saved.db_epoch
