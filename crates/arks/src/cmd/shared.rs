@@ -744,6 +744,29 @@ pub(crate) fn abbrev_hex(repo: &Repository, oid: &Oid, min: usize) -> String {
     hex[..n].to_string()
 }
 
+/// Normalize a Windows symlink target to POSIX forward slashes matching
+/// Git for Windows `mingw_readlink` (`\\?\` prefix stripped, `\` -> `/`).
+pub(crate) fn normalize_windows_symlink_target(s: &str) -> String {
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(s);
+    stripped.replace('\\', "/")
+}
+
+/// Read a symlink target as Git `120000` blob bytes.
+/// On Windows, `fs::read_link` returns backslash-separated paths (`..\..\skills`)
+/// whereas Git stores POSIX forward slashes (`../../skills`).
+pub(crate) fn read_link_git_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    let target = fs::read_link(path)?;
+    #[cfg(windows)]
+    {
+        Ok(normalize_windows_symlink_target(&target.to_string_lossy()).into_bytes())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(target.as_os_str().as_bytes().to_vec())
+    }
+}
+
 #[cfg(test)]
 mod abbrev_tests {
     use super::auto_abbrev_for_count;
@@ -1229,5 +1252,26 @@ mod date_tests {
             Some((1_112_911_993, "+0000".into()))
         );
         assert_eq!(parse_git_date("garbage"), None);
+    }
+}
+
+#[cfg(test)]
+mod symlink_norm_tests {
+    use super::normalize_windows_symlink_target;
+
+    #[test]
+    fn normalizes_windows_backslashes_and_verbatim_prefix() {
+        assert_eq!(
+            normalize_windows_symlink_target(r"..\..\skills"),
+            "../../skills"
+        );
+        assert_eq!(
+            normalize_windows_symlink_target(r"\\?\C:\workspace\skills"),
+            "C:/workspace/skills"
+        );
+        assert_eq!(
+            normalize_windows_symlink_target("../../skills"),
+            "../../skills"
+        );
     }
 }

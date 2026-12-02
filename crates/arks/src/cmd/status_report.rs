@@ -140,10 +140,7 @@ fn check_worktree_entry(
         ctx.work.join(&e.path)
     };
     let bytes = if is_link {
-        fs::read_link(&abs)?
-            .to_string_lossy()
-            .into_owned()
-            .into_bytes()
+        crate::cmd::shared::read_link_git_bytes(&abs)?
     } else {
         let raw = fs::read(&abs)?;
         ctx.eol_cfg

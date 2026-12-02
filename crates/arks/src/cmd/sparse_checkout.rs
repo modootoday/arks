@@ -185,14 +185,14 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
             // Files with local changes stay (git warns and leaves them).
             let dirty = match fs::symlink_metadata(&abs) {
                 Ok(meta) if meta.file_type().is_symlink() => {
-                    fs::read_link(&abs).ok().and_then(|t| {
-                        arks_object::RawObject::new(
-                            arks_object::ObjectKind::Blob,
-                            t.to_string_lossy().into_owned().into_bytes(),
-                        )
-                        .oid(repo.object_format())
+                    crate::cmd::shared::read_link_git_bytes(&abs)
                         .ok()
-                    }) != Some(entry.oid)
+                        .and_then(|bytes| {
+                            arks_object::RawObject::new(arks_object::ObjectKind::Blob, bytes)
+                                .oid(repo.object_format())
+                                .ok()
+                        })
+                        != Some(entry.oid)
                 }
                 Ok(meta) if meta.is_file() => {
                     if crate::cmd::shared::index_stat_matches(entry, &meta) {

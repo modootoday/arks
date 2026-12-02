@@ -448,10 +448,7 @@ fn diff_no_index(files: &[String], o: &DiffOptions) -> CliResult<()> {
                 crate::cmd::shared::file_mode(&meta)
             };
             let bytes = if mode == diffcore::MODE_LINK {
-                std::fs::read_link(&abs)?
-                    .to_string_lossy()
-                    .into_owned()
-                    .into_bytes()
+                crate::cmd::shared::read_link_git_bytes(&abs)?
             } else {
                 std::fs::read(&abs)?
             };
