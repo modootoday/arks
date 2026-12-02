@@ -29,12 +29,12 @@ pub mod intent;
 mod manager;
 #[cfg(feature = "fs")]
 mod mode;
-#[cfg(feature = "fs")]
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 pub mod pipeline;
 #[cfg(feature = "fs")]
 mod resource;
 pub mod rules;
-#[cfg(feature = "fs")]
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 pub mod shared_index;
 pub mod trailers;
 #[cfg(feature = "fs")]
@@ -53,7 +53,7 @@ pub use intent::{INTENT_LEASES_REL, IntentLeaseStore, intent_leases_path};
 pub use manager::LeaseManager;
 #[cfg(feature = "fs")]
 pub use mode::WriterSession;
-#[cfg(feature = "fs")]
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 pub use pipeline::{
     BatchApplyReceipt, PrepItem, PreparedObject, TipUpdate, apply_batch, materialize_objects,
     objects_dir, prep_hash, prep_hash_parallel, shard_refns, shard_worktree,
@@ -70,7 +70,7 @@ pub use rules::{
     check_intent_conflicts_pure, compute_merge_order, intent_change, intent_path, intent_symbol,
     normalize_rel_prefix, parse_symbol_ref, path_prefixes_overlap, validate_rel_prefix,
 };
-#[cfg(feature = "fs")]
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 pub use shared_index::{
     SHARED_INDEX_RESOURCE, SharedIndexWriteReceipt, apply_shared_index_entries,
     shared_index_resource, try_grant_shared_index,
@@ -86,5 +86,5 @@ pub use wasm_api::{
     evaluate_policy_gate_json, match_glob_path, parse_clone_free_trailers_json,
 };
 
-#[cfg(all(test, feature = "fs"))]
+#[cfg(all(test, feature = "fs", not(target_arch = "wasm32")))]
 mod tests;
