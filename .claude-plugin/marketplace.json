@@ -1,0 +1,15 @@
+{
+  "name": "modootoday-arks",
+  "description": "Embedded official Agent Skills marketplace shipped directly inside modootoday/arks (single canonical source under ./skills).",
+  "owner": {
+    "name": "modootoday",
+    "url": "https://github.com/modootoday"
+  },
+  "plugins": [
+    {
+      "name": "arks",
+      "source": "./",
+      "description": "Stacked PR workflows, parallel-lane conflict avoidance, Arks-Change-Id hygiene, and conflict-free merge ordering for arks v1 and v2."
+    }
+  ]
+}
