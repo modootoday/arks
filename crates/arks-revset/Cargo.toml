@@ -13,6 +13,9 @@ categories.workspace = true
 
 [features]
 default = ["repo"]
+# Pure Zero-FS/Zero-Net/Zero-Process WebAssembly-compatible revset/fileset engine
+# (`--no-default-features --features wasm`).
+wasm = []
 # Repository-backed evaluator over `arks-kinetic` and `arks-repo`.
 # Disabling default features exposes the pure Zero-FS/Zero-Net/Zero-Process
 # lexer, parser, AST, optimizer, fileset, and in-memory graph evaluator for WASM.

@@ -67,7 +67,8 @@ fn g64_cli_vfs_probe_default_cow_and_mount_lifecycle() {
     assert_eq!(caps["vfs_feature_enabled"], cfg!(feature = "vfs"));
 
     // 2. Default-build Tier 1B CoW workspace spawn works without `--features vfs`.
-    let cow_dir = dir.path().join("cow_ws");
+    let cow_parent = TempDir::new().unwrap();
+    let cow_dir = cow_parent.path().join("cow_ws");
     let spawn = run_arks(
         dir.path(),
         "arks",

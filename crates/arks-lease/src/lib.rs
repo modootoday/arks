@@ -2,7 +2,7 @@
 //! + pure Zero-FS / Zero-Net / Zero-Process WASM-compatible conflict & merge-order rules.
 //!
 //! # Layers
-//! - **Pure Core (`--no-default-features`)**: [`rules`], [`github_app_rules`], [`LeaseError`]
+//! - **Pure Core (`--no-default-features` / `--features wasm`)**: [`rules`], [`github_app_rules`], [`trailers`], [`wasm_api`], [`LeaseError`]
 //! - **L1** `LeaseManager` (`fs`): in-process grant / release / expire / inspect / list
 //! - **L2** `DurableLeaseStore` (`fs`): durable under `$GIT_DIR/arks/leases/`
 //! - **L3** claimed shape (`pipeline`, `fs`): parallel prep + lease + ordered Git-lock batch apply
@@ -36,8 +36,10 @@ mod resource;
 pub mod rules;
 #[cfg(feature = "fs")]
 pub mod shared_index;
+pub mod trailers;
 #[cfg(feature = "fs")]
 mod types;
+pub mod wasm_api;
 
 #[cfg(feature = "fs")]
 pub use durable::{
@@ -73,8 +75,16 @@ pub use shared_index::{
     SHARED_INDEX_RESOURCE, SharedIndexWriteReceipt, apply_shared_index_entries,
     shared_index_resource, try_grant_shared_index,
 };
+pub use trailers::{
+    CloneFreeTrailers, format_clone_free_trailers, is_valid_stable_change_id, is_valid_stack_id,
+    parse_clone_free_trailers, visit_unmasked_trailer_lines,
+};
 #[cfg(feature = "fs")]
 pub use types::{LeaseRecord, ResourceId, WriterMode, expiry_from, now_ms, system_time_to_ms};
+pub use wasm_api::{
+    MAX_WASM_JSON_INPUT_BYTES, PolicyGateJsonRequest, evaluate_lease_guard_json,
+    evaluate_policy_gate_json, match_glob_path, parse_clone_free_trailers_json,
+};
 
 #[cfg(all(test, feature = "fs"))]
 mod tests;

@@ -107,39 +107,40 @@ pub fn sync_index_to_tree_at(
         }
     }
 
-    if let Some(ref idx) = existing_index
-        && profile.is_none()
-        && idx.extensions.is_empty()
-        && idx.entries.len() == flat.len()
-        && index_mtime_sec != 0
-    {
-        let all_match = idx.entries.iter().all(|ex| {
-            if ex.stage() != 0 {
-                return false;
+    if let Some(ref idx) = existing_index {
+        if profile.is_none()
+            && idx.extensions.is_empty()
+            && idx.entries.len() == flat.len()
+            && index_mtime_sec != 0
+        {
+            let all_match = idx.entries.iter().all(|ex| {
+                if ex.stage() != 0 {
+                    return false;
+                }
+                let Some(&(mode, oid)) = flat.get(&ex.path) else {
+                    return false;
+                };
+                let mode_u32 = match mode {
+                    TreeMode::Gitlink => 0o160000,
+                    TreeMode::Symlink => 0o120000,
+                    TreeMode::Executable => 0o100755,
+                    TreeMode::File | TreeMode::Tree => 0o100644,
+                };
+                if ex.mode != mode_u32 || ex.oid != oid {
+                    return false;
+                }
+                let is_skip = ex
+                    .flags_extended
+                    .is_some_and(|f| (f & CE_SKIP_WORKTREE) != 0);
+                if mode == TreeMode::Gitlink || is_skip {
+                    true
+                } else {
+                    ex.mtime_sec != 0 && ex.mtime_sec < index_mtime_sec
+                }
+            });
+            if all_match {
+                return Ok(());
             }
-            let Some(&(mode, oid)) = flat.get(&ex.path) else {
-                return false;
-            };
-            let mode_u32 = match mode {
-                TreeMode::Gitlink => 0o160000,
-                TreeMode::Symlink => 0o120000,
-                TreeMode::Executable => 0o100755,
-                TreeMode::File | TreeMode::Tree => 0o100644,
-            };
-            if ex.mode != mode_u32 || ex.oid != oid {
-                return false;
-            }
-            let is_skip = ex
-                .flags_extended
-                .is_some_and(|f| (f & CE_SKIP_WORKTREE) != 0);
-            if mode == TreeMode::Gitlink || is_skip {
-                true
-            } else {
-                ex.mtime_sec != 0 && ex.mtime_sec < index_mtime_sec
-            }
-        });
-        if all_match {
-            return Ok(());
         }
     }
 
@@ -427,13 +428,21 @@ pub fn preflight_mutation(cmd: &str) -> CliResult<()> {
 }
 
 /// Derive a per-worktree workspace ID so linked `git worktree` checkouts stay
-/// isolated from the main working tree (`"default"` vs `"wt:<worktree_name>"`).
+/// isolated from the main working tree (`"default"`, `"<ws_id>"` for
+/// `worktrees/arks-<ws_id>`, or `"wt:<worktree_name>"` for external worktrees).
 pub fn workspace_id_for_repo(repo: &Repository) -> String {
     if repo.git_dir() == repo.common_dir() {
         return "default".to_string();
     }
     match repo.git_dir().file_name().and_then(|n| n.to_str()) {
-        Some(name) if !name.is_empty() => format!("wt:{name}"),
+        Some(name) if !name.is_empty() => {
+            if let Some(ws_id) = name.strip_prefix("arks-") {
+                if !ws_id.is_empty() {
+                    return ws_id.to_string();
+                }
+            }
+            format!("wt:{name}")
+        }
         _ => "default".to_string(),
     }
 }
@@ -1025,6 +1034,252 @@ fn remove_config_kv(text: &str, section: &str, key: &str, value: &str) -> String
     out
 }
 
+fn strip_unc_verbatim<'a>(raw: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = raw.strip_prefix(prefix)?;
+    if rest.len() >= 4
+        && rest.as_bytes()[..3].eq_ignore_ascii_case(b"UNC")
+        && matches!(rest.as_bytes()[3], b'\\' | b'/')
+    {
+        Some(&rest[4..])
+    } else {
+        None
+    }
+}
+
+/// Format a path using forward slashes (`/`) for Git `gitdir` files and
+/// cross-platform worktree reporting per `gitrepository-layout(5)`.
+///
+/// Strips Windows extended-length verbatim prefixes (`\\?\` and `\\?\UNC\`).
+pub fn normalize_git_path(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    let normalized = if let Some(rest) =
+        strip_unc_verbatim(&raw, r"\\?\").or_else(|| strip_unc_verbatim(&raw, "//?/"))
+    {
+        format!("//{rest}")
+    } else if let Some(stripped) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+    {
+        stripped.to_string()
+    } else {
+        raw.into_owned()
+    };
+    normalized.replace('\\', "/")
+}
+
+fn canonicalize_abs(p: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(p).unwrap_or_else(|_| {
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        }
+    });
+    strip_verbatim(resolved)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(pref) => out.push(pref.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir) | Some(Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+fn resolve_lexical_abs(p: &Path) -> PathBuf {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    let lex = normalize_lexical(&abs);
+    let mut existing = lex.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        match existing.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => existing = parent,
+            _ => break,
+        }
+    }
+    let mut base = if existing.exists() {
+        canonicalize_abs(existing)
+    } else {
+        strip_verbatim(lex)
+    };
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    normalize_lexical(&base)
+}
+
+/// Strictly validate a named workspace ID BEFORE touching the filesystem.
+///
+/// Enforces `1..=64` ASCII `[A-Za-z0-9_-]` and explicitly rejects reserved
+/// `"default"`, traversal (`..`, `/`, `\`), dots (`.`), colons (`:`),
+/// whitespace, newlines, and control characters.
+pub fn validate_workspace_id(ws_id: &str) -> CliResult<()> {
+    if ws_id.eq_ignore_ascii_case("default") {
+        return Err(CliError::Usage(
+            "invalid workspace id `default`: `default` is reserved for the main repository workspace"
+                .into(),
+        ));
+    }
+    if ws_id.is_empty()
+        || ws_id.len() > 64
+        || !ws_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(CliError::Usage(format!(
+            "invalid workspace id `{ws_id}`: expected 1..=64 ASCII characters matching [A-Za-z0-9_-] (cannot be `default` or contain `.`, `:`, `/`, `\\`, or whitespace)"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate that a materialized workspace directory lives strictly outside `.git`,
+/// `$GIT_COMMON_DIR`, and the repository's working trees (and does not enclose them).
+pub fn validate_external_workspace_dir(repo: &Repository, target_dir: &Path) -> CliResult<()> {
+    if target_dir.as_os_str().is_empty() {
+        return Err(CliError::Usage(
+            "workspace directory path must not be empty".into(),
+        ));
+    }
+    let target_abs = resolve_lexical_abs(target_dir);
+    if target_abs.exists() && !target_abs.is_dir() {
+        return Err(CliError::Usage(format!(
+            "workspace directory `{}` already exists and is not a directory",
+            target_dir.display()
+        )));
+    }
+
+    let common_abs = canonicalize_abs(repo.common_dir());
+    let git_abs = canonicalize_abs(repo.git_dir());
+    let mut forbidden: Vec<(&str, PathBuf)> = vec![
+        ("git common directory", common_abs.clone()),
+        ("git directory", git_abs),
+    ];
+    if common_abs
+        .file_name()
+        .is_some_and(|n| n == std::ffi::OsStr::new(".git"))
+    {
+        if let Some(main_wt) = common_abs.parent() {
+            forbidden.push(("main worktree", main_wt.to_path_buf()));
+        }
+    }
+    if let Ok(cur_wt) = work_tree(repo) {
+        forbidden.push(("worktree", canonicalize_abs(&cur_wt)));
+    }
+
+    for (label, path) in forbidden {
+        if target_abs.starts_with(&path) || path.starts_with(&target_abs) {
+            return Err(CliError::Usage(format!(
+                "invalid workspace directory `{}`: must be outside the repository {label} (`{}`)",
+                target_dir.display(),
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_linked_worktree_ws_id(ws_id: &str) -> CliResult<()> {
+    validate_workspace_id(ws_id)
+}
+
+/// Live Git linked-worktree metadata resolved from `$GIT_COMMON_DIR/worktrees/arks-<ws_id>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedWorktreeInfo {
+    pub admin_dir: PathBuf,
+    pub worktree_path: PathBuf,
+    pub head_oid: Option<String>,
+    pub branch: Option<String>,
+}
+
+/// Return the standard linked-worktree admin directory `$GIT_COMMON_DIR/worktrees/arks-<ws_id>`.
+pub fn linked_worktree_admin_dir(repo: &Repository, ws_id: &str) -> PathBuf {
+    repo.common_dir()
+        .join("worktrees")
+        .join(format!("arks-{ws_id}"))
+}
+
+/// Inspect `$GIT_COMMON_DIR/worktrees/arks-<ws_id>` and return live linked-worktree
+/// metadata if the worktree is registered and its `<ws>/.git` pointer exists on disk.
+pub fn linked_worktree_info_for_workspace(
+    repo: &Repository,
+    ws_id: &str,
+) -> Option<LinkedWorktreeInfo> {
+    if validate_linked_worktree_ws_id(ws_id).is_err() {
+        return None;
+    }
+    let admin = linked_worktree_admin_dir(repo, ws_id);
+    let gitdir_file = admin.join("gitdir");
+    let commondir_file = admin.join("commondir");
+    let head_file = admin.join("HEAD");
+    if !admin.is_dir()
+        || !gitdir_file.is_file()
+        || !commondir_file.is_file()
+        || !head_file.is_file()
+    {
+        return None;
+    }
+    let gitdir_raw = fs::read_to_string(&gitdir_file).ok()?;
+    let gitdir_target = gitdir_raw.trim();
+    if gitdir_target.is_empty() {
+        return None;
+    }
+    let target_path = PathBuf::from(gitdir_target);
+    let gitfile_path = if target_path.is_absolute() {
+        target_path
+    } else {
+        admin.join(target_path)
+    };
+    if !gitfile_path.is_file() {
+        return None;
+    }
+    let worktree_path = gitfile_path.parent()?.to_path_buf();
+    if !worktree_path.is_dir() {
+        return None;
+    }
+    let head_raw = fs::read_to_string(&head_file).ok()?;
+    let head_trimmed = head_raw.trim();
+    let (head_oid, branch) = if let Some(sym_rest) = head_trimmed.strip_prefix("ref:") {
+        let sym = sym_rest.trim();
+        let resolved = repo.refs().resolve(sym).ok().map(|o| o.to_hex());
+        (resolved, Some(sym.to_string()))
+    } else {
+        (Oid::from_hex(head_trimmed).ok().map(|o| o.to_hex()), None)
+    };
+    Some(LinkedWorktreeInfo {
+        admin_dir: admin,
+        worktree_path: canonicalize_abs(&worktree_path),
+        head_oid,
+        branch,
+    })
+}
+
 /// Register a standard Git linked worktree under `$GIT_COMMON_DIR/worktrees/arks-<ws_id>`
 /// and write `<wt_dir>/.git` plus populated `HEAD` and `index` so stock `git`, `arks`,
 /// and IDEs work natively inside the workspace.
@@ -1045,20 +1300,27 @@ pub fn register_linked_worktree_for_workspace_with_profile(
     commit_oid: &Oid,
     profile: Option<&SparseProfile>,
 ) -> CliResult<()> {
-    let common = repo.common_dir();
-    let admin = common.join("worktrees").join(format!("arks-{ws_id}"));
+    validate_linked_worktree_ws_id(ws_id)?;
+    validate_external_workspace_dir(repo, wt_dir)?;
+    let admin = linked_worktree_admin_dir(repo, ws_id);
     fs::create_dir_all(&admin)?;
     fs::create_dir_all(wt_dir)?;
 
     fs::write(admin.join("commondir"), b"../..\n")?;
     fs::write(admin.join("HEAD"), format!("{}\n", commit_oid.to_hex()))?;
 
-    let admin_abs = strip_verbatim(fs::canonicalize(&admin).unwrap_or_else(|_| admin.clone()));
+    let admin_abs = canonicalize_abs(&admin);
     let gitfile = wt_dir.join(".git");
-    fs::write(&gitfile, format!("gitdir: {}\n", admin_abs.display()))?;
+    fs::write(
+        &gitfile,
+        format!("gitdir: {}\n", normalize_git_path(&admin_abs)),
+    )?;
 
-    let gitfile_abs = strip_verbatim(fs::canonicalize(&gitfile).unwrap_or(gitfile));
-    fs::write(admin.join("gitdir"), format!("{}\n", gitfile_abs.display()))?;
+    let gitfile_abs = canonicalize_abs(&gitfile);
+    fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", normalize_git_path(&gitfile_abs)),
+    )?;
 
     sync_index_to_tree_at(
         repo,
@@ -1072,10 +1334,8 @@ pub fn register_linked_worktree_for_workspace_with_profile(
 
 /// Remove linked worktree admin metadata under `$GIT_COMMON_DIR/worktrees/arks-<ws_id>`.
 pub fn unregister_linked_worktree_for_workspace(repo: &Repository, ws_id: &str) -> CliResult<()> {
-    let admin = repo
-        .common_dir()
-        .join("worktrees")
-        .join(format!("arks-{ws_id}"));
+    validate_linked_worktree_ws_id(ws_id)?;
+    let admin = linked_worktree_admin_dir(repo, ws_id);
     if admin.exists() {
         let _ = fs::remove_dir_all(&admin);
     }
@@ -1123,7 +1383,9 @@ pub fn default_external_workspace_root(repo: &Repository, sub: &str) -> PathBuf 
 
 fn strip_verbatim(p: PathBuf) -> PathBuf {
     let raw = p.to_string_lossy();
-    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+    if let Some(rest) = strip_unc_verbatim(&raw, r"\\?\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
         PathBuf::from(stripped)
     } else {
         p
@@ -1243,4 +1505,126 @@ pub fn create_kinetic_commit_honoring_gpgsign(
     kstore
         .create_kinetic_commit_signed(repo, spec, gpgsig)
         .map_err(|e| CliError::Msg(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn init_minimal_repo(root: &Path) -> Repository {
+        let git_dir = root.join(".git");
+        fs::create_dir_all(git_dir.join("objects")).expect("mkdir objects");
+        fs::create_dir_all(git_dir.join("refs/heads")).expect("mkdir refs/heads");
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").expect("write HEAD");
+        fs::write(
+            git_dir.join("config"),
+            b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+        )
+        .expect("write config");
+        Repository::open(&git_dir).expect("open minimal repo")
+    }
+
+    #[test]
+    fn validate_workspace_id_enforces_strict_charset_and_rejects_reserved() {
+        assert!(validate_workspace_id("agent-w1").is_ok());
+        assert!(validate_workspace_id("A_z-09").is_ok());
+        assert!(validate_workspace_id(&"a".repeat(64)).is_ok());
+
+        for bad in [
+            "",
+            "default",
+            "DEFAULT",
+            "Default",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            r"a\b",
+            "a.b",
+            "a:b",
+            "with space",
+            "with\nnewline",
+            "with\ttab",
+            "with\0nul",
+            "café",
+            &"x".repeat(65),
+        ] {
+            assert!(
+                validate_workspace_id(bad).is_err(),
+                "expected `{bad:?}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_git_path_and_strip_verbatim_handle_windows_drive_and_unc() {
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"\\?\C:\work\repo")),
+            PathBuf::from(r"C:\work\repo")
+        );
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"\\?\UNC\filesrv\share\repo")),
+            PathBuf::from(r"\\filesrv\share\repo")
+        );
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"\\?\unc\filesrv\share\repo")),
+            PathBuf::from(r"\\filesrv\share\repo")
+        );
+        assert_eq!(
+            normalize_git_path(Path::new(r"\\?\C:\work\repo")),
+            "C:/work/repo"
+        );
+        assert_eq!(
+            normalize_git_path(Path::new(r"\\?\UNC\filesrv\share\repo")),
+            "//filesrv/share/repo"
+        );
+        assert_eq!(
+            normalize_git_path(Path::new("//?/UNC/filesrv/share/repo")),
+            "//filesrv/share/repo"
+        );
+    }
+
+    #[test]
+    fn linked_worktree_info_resolves_relative_gitdir_against_admin_dir() {
+        let dir = TempDir::new().expect("tempdir");
+        let main_root = dir.path().join("main-repo");
+        fs::create_dir_all(&main_root).expect("mkdir main");
+        let repo = init_minimal_repo(&main_root);
+
+        let wt_dir = dir.path().join("rel-wt");
+        fs::create_dir_all(&wt_dir).expect("mkdir wt");
+        let admin = linked_worktree_admin_dir(&repo, "rel-w1");
+        fs::create_dir_all(&admin).expect("mkdir admin");
+        fs::write(admin.join("commondir"), b"../..\n").expect("write commondir");
+        let head_hex = "1111111111111111111111111111111111111111";
+        fs::write(admin.join("HEAD"), format!("{head_hex}\n")).expect("write HEAD");
+        fs::write(
+            wt_dir.join(".git"),
+            "gitdir: ../main-repo/.git/worktrees/arks-rel-w1\n",
+        )
+        .expect("write wt .git");
+        // Relative gitdir from `.git/worktrees/arks-rel-w1` to `../../../../rel-wt/.git`.
+        fs::write(admin.join("gitdir"), "../../../../rel-wt/.git\n")
+            .expect("write relative gitdir");
+
+        let info = linked_worktree_info_for_workspace(&repo, "rel-w1")
+            .expect("must resolve relative gitdir against admin dir");
+        assert_eq!(info.worktree_path, canonicalize_abs(&wt_dir));
+        assert_eq!(info.head_oid.as_deref(), Some(head_hex));
+    }
+
+    #[test]
+    fn validate_external_workspace_dir_rejects_git_and_main_worktree_overlap() {
+        let dir = TempDir::new().expect("tempdir");
+        let main_root = dir.path().join("main-repo");
+        fs::create_dir_all(&main_root).expect("mkdir main");
+        let repo = init_minimal_repo(&main_root);
+
+        assert!(validate_external_workspace_dir(&repo, &main_root.join(".git/sub")).is_err());
+        assert!(validate_external_workspace_dir(&repo, &main_root.join("nested-wt")).is_err());
+        assert!(validate_external_workspace_dir(&repo, &main_root).is_err());
+        assert!(validate_external_workspace_dir(&repo, dir.path()).is_err());
+        assert!(validate_external_workspace_dir(&repo, &dir.path().join("outside-wt")).is_ok());
+    }
 }

@@ -22,6 +22,7 @@ pub mod sl;
 pub mod split_fold;
 pub mod stack;
 pub mod swarm;
+pub mod tui;
 pub mod ui;
 pub mod undo_op;
 pub mod ws;

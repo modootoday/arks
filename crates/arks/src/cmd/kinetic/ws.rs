@@ -30,7 +30,7 @@ Manage isolated parallel workspaces sharing one `.git` object store
 (also `arks kinetic workspace` / `arks kinetic ws`).
 
 Subcommands:
-  spawn     <id> [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--json]
+  spawn     <id> [--colocate] [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--json]
   exec      <id> [--read <p> | --write <p> --content <s> | --delete <p> | --diff | --commit -m <msg>] [--json]
   list      [--json]
   remove    <id> [--keep-files] [--json]       (alias: rm)
@@ -53,8 +53,8 @@ pub fn cmd_ws(args: &[String]) -> CliResult<()> {
         "spawn" => {
             if wants_help_flag(rest) {
                 println!(
-                    "Usage: arks workspace spawn <id> [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--json]\n\n\
-                     Spawn a new isolated workspace (auto-enables Kinetic mode if not already active)."
+                    "Usage: arks workspace spawn <id> [--colocate] [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--json]\n\n\
+                     Spawn a new isolated workspace (auto-enables Kinetic mode if not already active; `--colocate` registers a stock-Git linked worktree)."
                 );
                 return Ok(());
             }
@@ -128,10 +128,9 @@ pub fn cmd_ws(args: &[String]) -> CliResult<()> {
 }
 
 fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
-    colocated::preflight_mutation("workspace spawn")?;
-
     let mut ws_id: Option<String> = None;
-    let mut tier = WorkspaceTier::InMemory;
+    let mut tier_override: Option<WorkspaceTier> = None;
+    let mut colocate = false;
     let mut from_expr: Option<String> = None;
     let mut profile_name: Option<String> = None;
     let mut dir_override: Option<PathBuf> = None;
@@ -139,32 +138,52 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].as_str();
+        match arg {
+            "--colocate" => {
+                colocate = true;
+                i += 1;
+            }
             "--in-memory" | "--mem" => {
-                tier = WorkspaceTier::InMemory;
+                tier_override = Some(WorkspaceTier::InMemory);
                 i += 1;
             }
             "--cow" => {
-                tier = WorkspaceTier::Cow;
+                tier_override = Some(WorkspaceTier::Cow);
                 i += 1;
             }
             "--vfs" => {
-                tier = WorkspaceTier::Vfs;
+                tier_override = Some(WorkspaceTier::Vfs);
                 i += 1;
             }
             "--physical" => {
-                tier = WorkspaceTier::Physical;
+                tier_override = Some(WorkspaceTier::Physical);
                 i += 1;
             }
-            "--from" if i + 1 < args.len() => {
+            "--from" => {
+                if i + 1 >= args.len() {
+                    return Err(CliError::Usage(
+                        "option `--from` requires a revision value".into(),
+                    ));
+                }
                 from_expr = Some(args[i + 1].clone());
                 i += 2;
             }
-            "--profile" if i + 1 < args.len() => {
+            "--profile" => {
+                if i + 1 >= args.len() {
+                    return Err(CliError::Usage(
+                        "option `--profile` requires a profile name".into(),
+                    ));
+                }
                 profile_name = Some(args[i + 1].clone());
                 i += 2;
             }
-            "--dir" if i + 1 < args.len() => {
+            "--dir" => {
+                if i + 1 >= args.len() {
+                    return Err(CliError::Usage(
+                        "option `--dir` requires a directory path".into(),
+                    ));
+                }
                 dir_override = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
@@ -172,20 +191,63 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
                 json_out = true;
                 i += 1;
             }
+            other if other.starts_with("--from=") => {
+                from_expr = Some(other.trim_start_matches("--from=").to_string());
+                i += 1;
+            }
+            other if other.starts_with("--profile=") => {
+                profile_name = Some(other.trim_start_matches("--profile=").to_string());
+                i += 1;
+            }
+            other if other.starts_with("--dir=") => {
+                dir_override = Some(PathBuf::from(other.trim_start_matches("--dir=")));
+                i += 1;
+            }
             s if !s.starts_with('-') && ws_id.is_none() => {
                 ws_id = Some(s.to_string());
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unknown argument `{other}` for `arks workspace spawn`"
+                )));
+            }
         }
     }
 
+    let tier = match (colocate, tier_override) {
+        (true, Some(WorkspaceTier::InMemory) | Some(WorkspaceTier::Vfs)) => {
+            return Err(CliError::Usage(
+                "--colocate requires a materialized filesystem workspace (--physical or --cow)"
+                    .into(),
+            ));
+        }
+        (true, Some(t)) => t,
+        (true, None) => WorkspaceTier::Cow,
+        (false, Some(t)) => t,
+        (false, None) => WorkspaceTier::InMemory,
+    };
+
     let ws_id =
         ws_id.ok_or_else(|| CliError::Usage("usage: arks ws spawn <workspace-id> ...".into()))?;
+    colocated::validate_workspace_id(&ws_id)?;
+    colocated::preflight_mutation("workspace spawn")?;
     let started = Instant::now();
 
-    // OD-1: `arks ws spawn` defaults Kinetic mode ON!
+    // OD-1: `arks ws spawn` defaults Kinetic mode ON — validate uniqueness and target paths
+    // strictly BEFORE enabling Kinetic or creating any workspace directories.
     let repo = open_repo()?;
+    if load_workspace_record(repo.common_dir(), &ws_id).is_ok()
+        || colocated::linked_worktree_admin_dir(&repo, &ws_id).exists()
+    {
+        return Err(CliError::Msg(format!(
+            "workspace `{ws_id}` already exists; remove it first (`arks ws remove {ws_id}`) or choose a different workspace id"
+        )));
+    }
+    if let Some(ref dir) = dir_override {
+        colocated::validate_external_workspace_dir(&repo, dir)?;
+    }
+
     let cur_ws = colocated::workspace_id_for_repo(&repo);
     let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
     let _ = kstore.reconcile_external_git(&repo, &cur_ws);
@@ -228,6 +290,7 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
             let target_dir = dir_override.unwrap_or_else(|| {
                 colocated::default_external_workspace_root(&repo, &format!("wt-{ws_id}"))
             });
+            colocated::validate_external_workspace_dir(&repo, &target_dir)?;
             let cow_src = if tier == WorkspaceTier::Cow {
                 work_tree(&repo).ok().filter(|p| p.is_dir())
             } else {
@@ -267,13 +330,17 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
                 let _ = ds.save(repo.common_dir(), &ws_id);
             }
 
+            let wt_path = colocated::linked_worktree_info_for_workspace(&repo, &ws_id)
+                .map(|info| colocated::normalize_git_path(&info.worktree_path))
+                .unwrap_or_else(|| colocated::normalize_git_path(&target_dir));
+
             let rec = WorkspaceRecord {
                 workspace_id: ws_id.clone(),
                 tier,
                 base_commit_oid: base_oid.to_hex(),
                 current_commit_oid: base_oid.to_hex(),
                 profile: profile_name.clone(),
-                root_path: Some(target_dir.to_string_lossy().into_owned()),
+                root_path: Some(wt_path),
                 created_at_ms: arks_kinetic::atomic::now_ms(),
                 in_memory: None,
             };
@@ -334,6 +401,12 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
+    let wt_info = colocated::linked_worktree_info_for_workspace(&repo, &rec.workspace_id);
+    let is_colocated = wt_info.is_some();
+    let git_worktree_path = wt_info
+        .as_ref()
+        .map(|info| colocated::normalize_git_path(&info.worktree_path));
+
     let elapsed_us = started.elapsed().as_micros();
     if json_out {
         println!(
@@ -341,13 +414,25 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
             serde_json::to_string_pretty(&serde_json::json!({
                 "workspace_id": rec.workspace_id,
                 "tier": rec.tier,
+                "colocated": is_colocated,
                 "base_commit_oid": rec.base_commit_oid,
                 "profile": rec.profile,
                 "root_path": rec.root_path,
+                "git_worktree_path": git_worktree_path,
                 "files_materialized": files_materialized,
                 "spawn_us": elapsed_us,
             }))
             .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else if let Some(ref wt_path) = git_worktree_path {
+        println!(
+            "Spawned {:?} workspace `{}` at {} (colocated worktree={}, files={}, {} us)",
+            rec.tier,
+            rec.workspace_id,
+            &rec.base_commit_oid[..8],
+            wt_path,
+            files_materialized,
+            elapsed_us
         );
     } else {
         println!(
@@ -369,6 +454,7 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
                 .into(),
         ));
     };
+    colocated::validate_workspace_id(&ws_id)?;
     let rest = &args[1..];
     let mut read_path: Option<String> = None;
     let mut write_path: Option<String> = None;
@@ -430,7 +516,13 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
     let mut mem = match rec.in_memory.take() {
         Some(m) => m,
         None => {
-            let base = Oid::from_hex(&rec.current_commit_oid)?;
+            let base = match colocated::linked_worktree_info_for_workspace(&repo, &ws_id)
+                .and_then(|info| info.head_oid)
+                .and_then(|hex| Oid::from_hex(&hex).ok())
+            {
+                Some(live) => live,
+                None => Oid::from_hex(&rec.current_commit_oid)?,
+            };
             InMemoryWorkspace::spawn(&repo, &ws_id, base)
                 .map_err(|e| CliError::Msg(e.to_string()))?
         }
@@ -504,10 +596,7 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
             .map_err(|e| CliError::Msg(e.to_string()))?;
         let _ = kstore.pin_gc_keep_ref(&mut repo, &new_oid);
         if let Some(ref root) = rec.root_path {
-            let admin = repo
-                .common_dir()
-                .join("worktrees")
-                .join(format!("arks-{ws_id}"));
+            let admin = colocated::linked_worktree_admin_dir(&repo, &ws_id);
             if admin.is_dir() {
                 let profile = rec.profile.as_deref().and_then(|pname| {
                     SparseProfile::load_resolved_from_tree(&repo, &new_oid, pname)
@@ -521,14 +610,27 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
                         })
                         .ok()
                 });
-                let _ = fs::write(admin.join("HEAD"), format!("{}\n", new_oid.to_hex()));
-                let _ = colocated::sync_index_to_tree_at(
+                let head_path = admin.join("HEAD");
+                let sym_branch = fs::read_to_string(&head_path)
+                    .ok()
+                    .and_then(|raw| {
+                        raw.trim()
+                            .strip_prefix("ref:")
+                            .map(|r| r.trim().to_string())
+                    })
+                    .filter(|r| !r.is_empty());
+                if let Some(ref sym_ref) = sym_branch {
+                    repo.refs_mut().update(sym_ref, &new_oid, None)?;
+                } else {
+                    fs::write(&head_path, format!("{}\n", new_oid.to_hex()))?;
+                }
+                colocated::sync_index_to_tree_at(
                     &repo,
                     Some(Path::new(root)),
                     &admin.join("index"),
                     &new_oid,
                     profile.as_ref(),
-                );
+                )?;
             }
         }
         rec.current_commit_oid = new_oid.to_hex();
@@ -571,12 +673,23 @@ fn cmd_ws_list(args: &[String]) -> CliResult<()> {
         let compact: Vec<_> = list
             .iter()
             .map(|r| {
+                let wt_info = colocated::linked_worktree_info_for_workspace(&repo, &r.workspace_id);
+                let is_colocated = wt_info.is_some();
+                let git_worktree_path = wt_info
+                    .as_ref()
+                    .map(|info| colocated::normalize_git_path(&info.worktree_path));
+                let live_head = wt_info
+                    .as_ref()
+                    .and_then(|info| info.head_oid.clone())
+                    .unwrap_or_else(|| r.current_commit_oid.clone());
                 serde_json::json!({
                     "workspace_id": r.workspace_id,
                     "tier": r.tier,
-                    "current_commit_oid": r.current_commit_oid,
+                    "colocated": is_colocated,
+                    "current_commit_oid": live_head,
                     "profile": r.profile,
                     "root_path": r.root_path,
+                    "git_worktree_path": git_worktree_path,
                     "dirty_overlay_paths": r.in_memory.as_ref().map(|m| m.overlay.len()).unwrap_or(0),
                 })
             })
@@ -589,13 +702,29 @@ fn cmd_ws_list(args: &[String]) -> CliResult<()> {
         println!("No additional Kinetic workspaces registered.");
     } else {
         for r in list {
-            println!(
-                "{}\ttier={:?}\thead={}\tprofile={}",
-                r.workspace_id,
-                r.tier,
-                &r.current_commit_oid[..8.min(r.current_commit_oid.len())],
-                r.profile.as_deref().unwrap_or("-")
-            );
+            let wt_info = colocated::linked_worktree_info_for_workspace(&repo, &r.workspace_id);
+            let live_head = wt_info
+                .as_ref()
+                .and_then(|info| info.head_oid.clone())
+                .unwrap_or_else(|| r.current_commit_oid.clone());
+            if let Some(info) = wt_info {
+                println!(
+                    "{}\ttier={:?}\thead={}\tprofile={}\tcolocated=true\tworktree={}",
+                    r.workspace_id,
+                    r.tier,
+                    &live_head[..8.min(live_head.len())],
+                    r.profile.as_deref().unwrap_or("-"),
+                    colocated::normalize_git_path(&info.worktree_path),
+                );
+            } else {
+                println!(
+                    "{}\ttier={:?}\thead={}\tprofile={}\tcolocated=false",
+                    r.workspace_id,
+                    r.tier,
+                    &live_head[..8.min(live_head.len())],
+                    r.profile.as_deref().unwrap_or("-"),
+                );
+            }
         }
     }
     Ok(())
@@ -611,6 +740,7 @@ fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
             "usage: arks workspace remove <id> [--keep-files] [--json]".into(),
         ));
     };
+    colocated::validate_workspace_id(&ws_id)?;
     let repo = open_repo()?;
     let cur_ws = colocated::workspace_id_for_repo(&repo);
     colocated::unregister_linked_worktree_for_workspace(&repo, &ws_id)?;
@@ -669,6 +799,10 @@ fn cmd_ws_scan(args: &[String]) -> CliResult<()> {
             }
             _ => i += 1,
         }
+    }
+
+    if ws_id != "default" {
+        colocated::validate_workspace_id(&ws_id)?;
     }
 
     let repo = open_repo()?;
@@ -893,6 +1027,7 @@ fn cmd_ws_mount(args: &[String]) -> CliResult<()> {
     let ws_id = ws_id.ok_or_else(|| {
         CliError::Usage("missing workspace id: `arks workspace mount <id> <mountpoint>`".into())
     })?;
+    colocated::validate_workspace_id(&ws_id)?;
     let mountpoint = mountpoint.ok_or_else(|| {
         CliError::Usage("missing mountpoint: `arks workspace mount <id> <mountpoint>`".into())
     })?;

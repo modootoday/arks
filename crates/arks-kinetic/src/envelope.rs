@@ -5,6 +5,7 @@
 
 use crate::atomic::now_ms;
 use crate::error::KineticError;
+use arks_lease::trailers::{parse_clone_free_trailers, visit_unmasked_trailer_lines};
 use arks_oid::Oid;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,6 +17,12 @@ const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
 /// Standard portable Git commit trailer key (OD-2).
 pub const CHANGE_ID_TRAILER_KEY: &str = "Arks-Change-Id";
+
+/// Standard Gerrit / classic Git commit trailer key recognized as a fallback change identifier.
+pub const STANDARD_CHANGE_ID_TRAILER_KEY: &str = "Change-Id";
+
+/// Optional stack grouping trailer key (`Arks-Stack: <stack-id>`).
+pub const STACK_TRAILER_KEY: &str = "Arks-Stack";
 
 static UID_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -64,6 +71,24 @@ impl ChangeUid {
         let mut hasher = Sha256::new();
         hasher.update(b"arks-synth-change-v2\0");
         hasher.update(oid.as_bytes());
+        let hash = hasher.finalize();
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&hash[0..16]);
+        Self(bytes)
+    }
+
+    /// Deterministically derive a stable 128-bit `ChangeUid` from a change trailer
+    /// string (`Arks-Change-Id` or `Change-Id`).
+    ///
+    /// If `raw` is already a canonical 26-character Crockford Base32 `ChangeUid`,
+    /// returns it verbatim; otherwise derives a collision-resistant 128-bit ID.
+    pub fn from_change_id_string(raw: &str) -> Self {
+        if let Ok(uid) = Self::parse_base32(raw) {
+            return uid;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"arks-trailer-change-id-v2\0");
+        hasher.update(raw.trim().as_bytes());
         let hash = hasher.finalize();
         let mut bytes = [0u8; 16];
         bytes.copy_from_slice(&hash[0..16]);
@@ -409,18 +434,36 @@ impl KineticEnvelope {
     }
 }
 
-/// Extract `Arks-Change-Id: <crockford-base32>` from a standard Git commit message.
+/// Extract `Arks-Change-Id: <crockford-base32>` from a standard Git commit message
+/// or pull-request body outside ignored Markdown/HTML blocks (CommonMark fenced
+/// code blocks, HTML comments, 4-space/tab indented code blocks, blockquotes, and
+/// inline code spans).
 pub fn extract_change_id_trailer(message: &str) -> Option<ChangeUid> {
-    let prefix = format!("{CHANGE_ID_TRAILER_KEY}:");
-    for line in message.lines().rev() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix(&prefix) {
-            if let Ok(uid) = ChangeUid::parse_base32(rest.trim()) {
-                return Some(uid);
-            }
+    let mut found: Option<ChangeUid> = None;
+    visit_unmasked_trailer_lines(message, |after_indent| {
+        let trimmed = after_indent.trim_end_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed.contains('`') {
+            return;
         }
-    }
-    None
+        let Some((raw_key, raw_val)) = trimmed.split_once(':') else {
+            return;
+        };
+        if !raw_key.eq_ignore_ascii_case(CHANGE_ID_TRAILER_KEY) {
+            return;
+        }
+        let val = raw_val.trim_matches([' ', '\t']);
+        if val.is_empty()
+            || val
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return;
+        }
+        if let Ok(uid) = ChangeUid::parse_base32(val) {
+            found = Some(uid);
+        }
+    });
+    found
 }
 
 /// Idempotently insert or update `Arks-Change-Id: <uid>` as a standard Git trailer.
@@ -468,4 +511,356 @@ fn is_trailer_line(line: &str) -> bool {
     !key.is_empty()
         && !val.trim().is_empty()
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn normalize_valid_change_id_value(raw: &str) -> Option<String> {
+    let val = raw.trim_matches([' ', '\t']);
+    if val.is_empty()
+        || val
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    if let Some(tail) = val.strip_prefix("arks-chg-") {
+        if (4..=64).contains(&tail.len())
+            && tail
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Some(val.to_string());
+        }
+        return None;
+    }
+    if let Some(hex) = val.strip_prefix('I') {
+        if (8..=64).contains(&hex.len())
+            && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Some(val.to_string());
+        }
+        return None;
+    }
+    if let Ok(uid) = ChangeUid::parse_base32(val) {
+        return Some(uid.to_base32());
+    }
+    None
+}
+
+fn extract_change_id_strings_inner(message: &str) -> (Option<String>, Option<String>) {
+    let mut arks_id: Option<String> = None;
+    let mut std_id: Option<String> = None;
+
+    visit_unmasked_trailer_lines(message, |after_indent| {
+        let trimmed = after_indent.trim_end_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed.contains('`') {
+            return;
+        }
+        let Some((raw_key, raw_val)) = trimmed.split_once(':') else {
+            return;
+        };
+        let target = if raw_key.eq_ignore_ascii_case(CHANGE_ID_TRAILER_KEY) {
+            &mut arks_id
+        } else if raw_key.eq_ignore_ascii_case(STANDARD_CHANGE_ID_TRAILER_KEY) {
+            &mut std_id
+        } else {
+            return;
+        };
+        if let Some(norm) = normalize_valid_change_id_value(raw_val) {
+            *target = Some(norm);
+        }
+    });
+    (arks_id, std_id)
+}
+
+/// Extract a logical change identifier string from a commit message or PR body,
+/// preferring `Arks-Change-Id:` over fallback `Change-Id:`, while cleanly ignoring
+/// CommonMark fenced code blocks (`` ``` `` and `~~~` with 0-3 leading spaces),
+/// single- and multi-line HTML comments (`<!-- ... -->`), 4-space/tab indented
+/// code blocks, blockquotes (`>`), and inline code spans.
+///
+/// Accepted value forms:
+/// - `arks-chg-[A-Za-z0-9_-]{4,64}`
+/// - `I[0-9a-f]{8,64}` (standard Gerrit / classic Git `Change-Id`)
+/// - 26-character Crockford Base32 `ChangeUid` (with optional `k-` prefix)
+pub fn extract_any_change_id_string(message: &str) -> Option<String> {
+    let (arks_id, std_id) = extract_change_id_strings_inner(message);
+    arks_id.or(std_id)
+}
+
+/// Extract all distinct valid change identifier strings from `Arks-Change-Id:`
+/// and `Change-Id:` trailers outside ignored Markdown/HTML blocks (preferred first).
+pub fn extract_all_change_id_strings(message: &str) -> Vec<String> {
+    let (arks_id, std_id) = extract_change_id_strings_inner(message);
+    let mut out = Vec::new();
+    if let Some(id) = arks_id {
+        out.push(id);
+    }
+    if let Some(id) = std_id {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// Extract optional `Arks-Stack: <stack-id>` trailer outside ignored Markdown/HTML
+/// blocks, enforcing strict canonical stack ID validation (`arks_lease::is_valid_stack_id`).
+pub fn extract_stack_trailer(message: &str) -> Option<String> {
+    parse_clone_free_trailers(message).arks_stack
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_any_change_id_supports_all_three_formats() {
+        let uid = ChangeUid::from_bytes([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba,
+            0xdc, 0xfe,
+        ]);
+        let b32 = uid.to_base32();
+
+        let msg_b32 = format!("feat: base32\n\n{CHANGE_ID_TRAILER_KEY}: {b32}\n");
+        assert_eq!(extract_any_change_id_string(&msg_b32), Some(b32.clone()));
+        assert_eq!(extract_change_id_trailer(&msg_b32), Some(uid));
+
+        let msg_prefixed =
+            format!("feat: arks-chg\n\n{CHANGE_ID_TRAILER_KEY}: arks-chg-alpha_01\n");
+        assert_eq!(
+            extract_any_change_id_string(&msg_prefixed),
+            Some("arks-chg-alpha_01".to_string())
+        );
+
+        let gerrit = "I0123456789abcdef0123456789abcdef01234567";
+        let msg_gerrit = format!("feat: gerrit\n\n{STANDARD_CHANGE_ID_TRAILER_KEY}: {gerrit}\n");
+        assert_eq!(
+            extract_any_change_id_string(&msg_gerrit),
+            Some(gerrit.to_string())
+        );
+
+        let msg_both = format!(
+            "feat: both\n\n{STANDARD_CHANGE_ID_TRAILER_KEY}: {gerrit}\n{CHANGE_ID_TRAILER_KEY}: arks-chg-pref_99\n"
+        );
+        assert_eq!(
+            extract_any_change_id_string(&msg_both),
+            Some("arks-chg-pref_99".to_string())
+        );
+        assert_eq!(
+            extract_all_change_id_strings(&msg_both),
+            vec!["arks-chg-pref_99".to_string(), gerrit.to_string()]
+        );
+    }
+
+    #[test]
+    fn extract_any_change_id_ignores_markdown_fenced_code_blocks() {
+        let pr_body = "\
+Summary of change.
+
+```text
+Arks-Change-Id: arks-chg-fake_example_1
+Change-Id: Ideadbeefdeadbeefdeadbeefdeadbeefdeadbeef
+Arks-Stack: fake-stack
+```
+
+~~~markdown
+Arks-Change-Id: arks-chg-fake_example_2
+Change-Id: Icafebabecafebabecafebabecafebabecafebabe
+~~~
+";
+        assert_eq!(extract_any_change_id_string(pr_body), None);
+        assert_eq!(extract_stack_trailer(pr_body), None);
+
+        let pr_body_with_real = format!(
+            "{pr_body}\n{STANDARD_CHANGE_ID_TRAILER_KEY}: I1122334455667788\n{STACK_TRAILER_KEY}: stack/v2\n"
+        );
+        assert_eq!(
+            extract_any_change_id_string(&pr_body_with_real),
+            Some("I1122334455667788".to_string())
+        );
+        assert_eq!(
+            extract_stack_trailer(&pr_body_with_real),
+            Some("stack/v2".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_any_change_id_rejects_malformed_tokens() {
+        let bad_cases = [
+            "Arks-Change-Id: arks-chg-ab",
+            "Change-Id: I1234567",
+            "Change-Id: I12345678XYZ",
+            "Change-Id: I12345678 extra",
+            "Arks-Change-Id: not-valid-at-all",
+        ];
+        for msg in bad_cases {
+            assert_eq!(
+                extract_any_change_id_string(msg),
+                None,
+                "must reject `{msg}`"
+            );
+        }
+    }
+
+    #[test]
+    fn from_change_id_string_is_deterministic_and_preserves_base32() {
+        let uid = ChangeUid::generate();
+        assert_eq!(ChangeUid::from_change_id_string(&uid.to_base32()), uid);
+        let a = ChangeUid::from_change_id_string("I0123456789abcdef");
+        let b = ChangeUid::from_change_id_string("I0123456789abcdef");
+        let c = ChangeUid::from_change_id_string("Ifedcba9876543210");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn extract_trailers_suppress_html_comments_fences_indents_and_blockquotes() {
+        let real_uid = ChangeUid::from_bytes([
+            0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+            0x99, 0x00,
+        ]);
+        let fake_uid = ChangeUid::from_bytes([
+            0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0,
+            0xf0, 0x01,
+        ]);
+        let real_b32 = real_uid.to_base32();
+        let fake_b32 = fake_uid.to_base32();
+
+        let masked_cases = [
+            // Single-line and multi-line HTML comments.
+            format!(
+                "<!-- {CHANGE_ID_TRAILER_KEY}: {fake_b32} -->\n<!-- {STACK_TRAILER_KEY}: fake-html -->\n"
+            ),
+            format!(
+                "<!--\n{CHANGE_ID_TRAILER_KEY}: {fake_b32}\n{STANDARD_CHANGE_ID_TRAILER_KEY}: Ideadbeef\n{STACK_TRAILER_KEY}: fake-multiline\n-->\n"
+            ),
+            // Unclosed HTML comment running to EOF.
+            format!(
+                "<!-- template\n{CHANGE_ID_TRAILER_KEY}: {fake_b32}\n{STACK_TRAILER_KEY}: fake-unclosed\n"
+            ),
+            // 4-backtick fence containing inner 3-backtick line that must not close early.
+            format!(
+                "````markdown\n```\n{CHANGE_ID_TRAILER_KEY}: {fake_b32}\n```\n{STANDARD_CHANGE_ID_TRAILER_KEY}: I11111111\n{STACK_TRAILER_KEY}: fake-nested\n````\n"
+            ),
+            // 4-tilde fence containing inner 3-tilde line.
+            format!(
+                "~~~~\n~~~\n{CHANGE_ID_TRAILER_KEY}: {fake_b32}\n{STACK_TRAILER_KEY}: fake-tilde\n~~~~\n"
+            ),
+            // 3-space indented fence.
+            format!(
+                "   ```text\n{CHANGE_ID_TRAILER_KEY}: {fake_b32}\n{STACK_TRAILER_KEY}: fake-indent-fence\n   ```\n"
+            ),
+            // Unclosed fence running to EOF.
+            format!("```\n{CHANGE_ID_TRAILER_KEY}: {fake_b32}\n{STACK_TRAILER_KEY}: fake-eof\n"),
+            // 4-space indented code block.
+            format!(
+                "Indented:\n\n    {CHANGE_ID_TRAILER_KEY}: {fake_b32}\n    {STANDARD_CHANGE_ID_TRAILER_KEY}: I22222222\n    {STACK_TRAILER_KEY}: fake-4space\n"
+            ),
+            // Tab-indented and mixed space+tab indented code lines.
+            format!(
+                "Tabs:\n\t{CHANGE_ID_TRAILER_KEY}: {fake_b32}\n  \t{STANDARD_CHANGE_ID_TRAILER_KEY}: I33333333\n\t{STACK_TRAILER_KEY}: fake-tab\n"
+            ),
+            // Blockquote lines (including leading spaces and nested quotes).
+            format!(
+                "> {CHANGE_ID_TRAILER_KEY}: {fake_b32}\n  > > {STANDARD_CHANGE_ID_TRAILER_KEY}: I44444444\n> {STACK_TRAILER_KEY}: fake-quote\n"
+            ),
+            // Inline code spans.
+            format!(
+                "`{CHANGE_ID_TRAILER_KEY}: {fake_b32}`\n{CHANGE_ID_TRAILER_KEY}: `{fake_b32}`\n"
+            ),
+        ];
+
+        for (idx, sample) in masked_cases.iter().enumerate() {
+            assert_eq!(
+                extract_change_id_trailer(sample),
+                None,
+                "case #{idx}: extract_change_id_trailer leaked masked trailer"
+            );
+            assert_eq!(
+                extract_any_change_id_string(sample),
+                None,
+                "case #{idx}: extract_any_change_id_string leaked masked trailer"
+            );
+            assert!(
+                extract_all_change_id_strings(sample).is_empty(),
+                "case #{idx}: extract_all_change_id_strings leaked masked trailer"
+            );
+            assert_eq!(
+                extract_stack_trailer(sample),
+                None,
+                "case #{idx}: extract_stack_trailer leaked masked trailer"
+            );
+        }
+
+        // Real trailer placed BEFORE masked examples must win cleanly over later masked trailers.
+        let mixed = format!(
+            concat!(
+                "Note: literal `<!--` inside inline code must not hide real trailers.\n\n",
+                "{CHANGE_ID_TRAILER_KEY}: {real_b32}\n",
+                "{STACK_TRAILER_KEY}: wave-6a/lane-1_v2.0\n\n",
+                "```html\n",
+                "<!-- unclosed comment inside fence\n",
+                "{CHANGE_ID_TRAILER_KEY}: {fake_b32}\n",
+                "{STACK_TRAILER_KEY}: fake-in-fence\n",
+                "```\n\n",
+                "<!--\n",
+                "```\n",
+                "{CHANGE_ID_TRAILER_KEY}: {fake_b32}\n",
+                "-->\n\n",
+                "> {CHANGE_ID_TRAILER_KEY}: {fake_b32}\n",
+                "    {CHANGE_ID_TRAILER_KEY}: {fake_b32}\n",
+                "\t{STACK_TRAILER_KEY}: fake-in-tab\n",
+            ),
+            CHANGE_ID_TRAILER_KEY = CHANGE_ID_TRAILER_KEY,
+            STACK_TRAILER_KEY = STACK_TRAILER_KEY,
+            real_b32 = real_b32,
+            fake_b32 = fake_b32,
+        );
+        assert_eq!(extract_change_id_trailer(&mixed), Some(real_uid));
+        assert_eq!(extract_any_change_id_string(&mixed), Some(real_b32.clone()));
+        assert_eq!(extract_all_change_id_strings(&mixed), vec![real_b32]);
+        assert_eq!(
+            extract_stack_trailer(&mixed),
+            Some("wave-6a/lane-1_v2.0".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_stack_trailer_enforces_strict_stack_id_validation() {
+        let too_long = format!("s{}", "x".repeat(64));
+        let invalid_stacks = [
+            "",
+            "a",
+            "../escape",
+            "nested/../escape",
+            "bad..traversal",
+            "/leading/slash",
+            "trailing/slash/",
+            "double//slash",
+            "-leading-dash",
+            ".leading-dot",
+            "_leading-underscore",
+            "has space",
+            "bad:colon",
+            &too_long,
+        ];
+        for bad in invalid_stacks {
+            let msg = format!("feat: stack check\n\n{STACK_TRAILER_KEY}: {bad}\n");
+            assert_eq!(
+                extract_stack_trailer(&msg),
+                None,
+                "must reject invalid stack id `{bad}`"
+            );
+        }
+
+        let max_valid = format!("s{}", "x".repeat(63));
+        for good in ["ab", "wave-6a/lane-1_v2.0", max_valid.as_str()] {
+            let msg = format!("feat: stack check\n\n{STACK_TRAILER_KEY}: {good}\n");
+            assert_eq!(
+                extract_stack_trailer(&msg),
+                Some(good.to_string()),
+                "must accept valid stack id `{good}`"
+            );
+        }
+    }
 }

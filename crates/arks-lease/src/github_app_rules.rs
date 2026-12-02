@@ -355,53 +355,183 @@ fn parse_string_array(raw: &str) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Polynomial-time pure glob matcher (`*`, `**`, `?`, trailing `/`)
+// Polynomial-time pure glob matcher (`*`, `**`, `?`, bare & trailing `/` dirs)
 // ---------------------------------------------------------------------------
 
+/// Normalize a repository-relative path or glob string:
+/// - converts Windows `\` separators to `/`
+/// - strips leading `/` and `./`, collapsing redundant `/` and `.` segments
+/// - returns an empty string for empty, root-only (`"/"`, `"///"`), or
+///   current-directory (`"."`, `"./"`) inputs.
 fn normalize_rel_path(raw: &str) -> String {
     let replaced = raw.replace('\\', "/");
-    let mut s = replaced.as_str();
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest;
-    }
-    s.to_string()
+    replaced
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
-/// Match a single path segment (containing no `/`) against a glob segment with `*` and `?`.
-fn match_segment(seg: &str, pat: &str) -> bool {
-    let s: Vec<char> = seg.chars().collect();
-    let p: Vec<char> = pat.chars().collect();
-    let (mut si, mut pi) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_si = 0usize;
+/// Match a single path segment (or non-`**` pattern) with `*` and `?` over full UTF-8 chars.
+fn match_single_star_chars(pat: &str, txt: &str) -> bool {
+    let p_chars: Vec<char> = pat.chars().collect();
+    let t_chars: Vec<char> = txt.chars().collect();
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star_p: Option<usize> = None;
+    let mut star_t = 0usize;
 
-    while si < s.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
-            si += 1;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            star_si = si;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            star_si += 1;
-            si = star_si;
-            pi = sp + 1;
+    while t < t_chars.len() {
+        if p < p_chars.len() && p_chars[p] == '*' {
+            p += 1;
+            star_p = Some(p);
+            star_t = t;
+        } else if p < p_chars.len()
+            && ((p_chars[p] == '?' && t_chars[t] != '/') || p_chars[p] == t_chars[t])
+        {
+            p += 1;
+            t += 1;
+        } else if let Some(sp) = star_p {
+            if t_chars[star_t] == '/' {
+                return false;
+            }
+            star_t += 1;
+            t = star_t;
+            p = sp;
         } else {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
+
+    while p < p_chars.len() && p_chars[p] == '*' {
+        p += 1;
     }
-    pi == p.len()
+    p == p_chars.len()
+}
+
+fn match_segments(pat: &[&str], path: &[&str]) -> bool {
+    let n = path.len();
+    let mut prev = vec![false; n + 1];
+    let mut curr = vec![false; n + 1];
+    prev[0] = true;
+    for &pseg in pat {
+        curr.fill(false);
+        if pseg == "**" {
+            curr[0] = prev[0];
+            for j in 1..=n {
+                curr[j] = prev[j] || curr[j - 1];
+            }
+        } else {
+            for j in 1..=n {
+                if prev[j - 1] && match_single_star_chars(pseg, path[j - 1]) {
+                    curr[j] = true;
+                }
+            }
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
+}
+
+#[derive(Clone, Copy)]
+enum GlobAtom {
+    DoubleStar,
+    DoubleStarSlash,
+    Star,
+    AnyNonSlash,
+    Lit(char),
+}
+
+fn match_inline_doublestar_chars(pat: &str, path: &str) -> bool {
+    let mut atoms: Vec<GlobAtom> = Vec::new();
+    let mut chars = pat.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => {
+                let mut count = 1usize;
+                while matches!(chars.peek(), Some('*')) {
+                    chars.next();
+                    count += 1;
+                }
+                if count >= 2 {
+                    let at_segment_start = atoms.is_empty()
+                        || matches!(
+                            atoms.last(),
+                            Some(GlobAtom::Lit('/') | GlobAtom::DoubleStarSlash)
+                        );
+                    if at_segment_start && matches!(chars.peek(), Some('/')) {
+                        chars.next();
+                        if !matches!(atoms.last(), Some(GlobAtom::DoubleStarSlash)) {
+                            atoms.push(GlobAtom::DoubleStarSlash);
+                        }
+                    } else if !matches!(atoms.last(), Some(GlobAtom::DoubleStar)) {
+                        atoms.push(GlobAtom::DoubleStar);
+                    }
+                } else if !matches!(atoms.last(), Some(GlobAtom::DoubleStar | GlobAtom::Star)) {
+                    atoms.push(GlobAtom::Star);
+                }
+            }
+            '?' => atoms.push(GlobAtom::AnyNonSlash),
+            other => atoms.push(GlobAtom::Lit(other)),
+        }
+    }
+
+    let txt: Vec<char> = path.chars().collect();
+    let n = txt.len();
+    let mut prev = vec![false; n + 1];
+    let mut curr = vec![false; n + 1];
+    prev[0] = true;
+
+    for atom in atoms {
+        curr.fill(false);
+        match atom {
+            GlobAtom::DoubleStar => {
+                curr[0] = prev[0];
+                for j in 1..=n {
+                    curr[j] = prev[j] || curr[j - 1];
+                }
+            }
+            GlobAtom::DoubleStarSlash => {
+                let mut prefix_any = prev[0];
+                curr[0] = prev[0];
+                for j in 1..=n {
+                    curr[j] = prev[j] || (txt[j - 1] == '/' && prefix_any);
+                    prefix_any |= prev[j];
+                }
+            }
+            GlobAtom::Star => {
+                curr[0] = prev[0];
+                for j in 1..=n {
+                    curr[j] = prev[j] || (txt[j - 1] != '/' && curr[j - 1]);
+                }
+            }
+            GlobAtom::AnyNonSlash => {
+                for j in 1..=n {
+                    if prev[j - 1] && txt[j - 1] != '/' {
+                        curr[j] = true;
+                    }
+                }
+            }
+            GlobAtom::Lit(expected) => {
+                for j in 1..=n {
+                    if prev[j - 1] && txt[j - 1] == expected {
+                        curr[j] = true;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
 }
 
 /// Match a repository-relative path against a glob pattern supporting:
-/// - exact paths (`Cargo.toml`)
-/// - trailing `/` directory prefixes (`crates/arks/src/cmd/`)
-/// - `*` (within a single path segment), `?` (single non-`/` char),
-///   and `**` (zero or more path segments).
+/// - exact file paths (`Cargo.toml`) and bare or trailing-`/` directory prefixes
+///   (`docs`, `docs/`, `crates/arks/src/cmd/`)
+/// - `*` (within a single path segment), `?` (single non-`/` Unicode scalar value),
+///   and `**` (zero or more path segments, plus inline `**` such as `src/**.rs`)
+/// - cross-OS `\` -> `/` and leading `./` / `/` normalization
+/// - fail-closed (`false`) behavior on empty, root-only (`"/"`, `"///"`), or
+///   current-directory (`"."`, `"./"`) patterns or paths.
 pub fn matches_glob_pattern(path: &str, pattern: &str) -> bool {
     let norm_path = normalize_rel_path(path);
     let norm_pat = normalize_rel_path(pattern);
@@ -409,45 +539,37 @@ pub fn matches_glob_pattern(path: &str, pattern: &str) -> bool {
         return false;
     }
 
-    let mut pat_segs: Vec<&str> = if let Some(dir_prefix) = norm_pat.strip_suffix('/') {
-        let mut v: Vec<&str> = dir_prefix.split('/').filter(|s| !s.is_empty()).collect();
-        v.push("**");
-        v
+    if !norm_pat.contains('*') && !norm_pat.contains('?') {
+        return norm_path == norm_pat || norm_path.starts_with(&format!("{norm_pat}/"));
+    }
+
+    let had_trailing_slash = pattern.ends_with('/') || pattern.ends_with('\\');
+    let effective_pat = if had_trailing_slash {
+        format!("{norm_pat}/**")
     } else {
-        norm_pat.split('/').filter(|s| !s.is_empty()).collect()
+        norm_pat
     };
-    let path_segs: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
-    if pat_segs.is_empty() || path_segs.is_empty() {
-        return false;
-    }
 
-    // Collapse consecutive `**` segments to avoid redundant work.
-    pat_segs.dedup_by(|a, b| *a == "**" && *b == "**");
-
-    let plen = pat_segs.len();
-    let slen = path_segs.len();
-    // dp[j] = whether pat_segs[i..] matches path_segs[j..]
-    let mut next = vec![false; slen + 1];
-    next[slen] = true;
-
-    for i in (0..plen).rev() {
-        let mut cur = vec![false; slen + 1];
-        if pat_segs[i] == "**" {
-            // `**` matches 0 segments (next[j]) or 1+ segments (cur[j + 1]).
-            cur[slen] = next[slen];
-            for j in (0..slen).rev() {
-                cur[j] = next[j] || cur[j + 1];
-            }
-        } else {
-            for j in (0..slen).rev() {
-                if next[j + 1] && match_segment(path_segs[j], pat_segs[i]) {
-                    cur[j] = true;
-                }
-            }
+    if effective_pat.contains("**") {
+        if effective_pat
+            .split('/')
+            .all(|seg| seg == "**" || !seg.contains("**"))
+        {
+            let mut pat_segs: Vec<&str> = effective_pat.split('/').collect();
+            pat_segs.dedup_by(|a, b| *a == "**" && *b == "**");
+            let path_segs: Vec<&str> = norm_path.split('/').collect();
+            return match_segments(&pat_segs, &path_segs);
         }
-        next = cur;
+        return match_inline_doublestar_chars(&effective_pat, &norm_path);
     }
-    next[0]
+
+    let pat_segs: Vec<&str> = effective_pat.split('/').collect();
+    let path_segs: Vec<&str> = norm_path.split('/').collect();
+    pat_segs.len() == path_segs.len()
+        && pat_segs
+            .iter()
+            .zip(path_segs.iter())
+            .all(|(ps, ts)| match_single_star_chars(ps, ts))
 }
 
 // ---------------------------------------------------------------------------
@@ -508,7 +630,14 @@ pub fn is_hot_file(path: &str, hot_files: &[String]) -> bool {
 /// Evaluate file, hot-file, and concurrent-PR contention against open PRs targeting
 /// the same base branch.
 pub fn evaluate_lease_guard(input: &LeaseGuardInput) -> LeaseGuardResult {
-    let target_files: BTreeSet<&str> = input.target_pr.files.iter().map(String::as_str).collect();
+    let target_files: BTreeSet<String> = input
+        .target_pr
+        .files
+        .iter()
+        .map(String::as_str)
+        .map(normalize_rel_path)
+        .filter(|f| !f.is_empty())
+        .collect();
     let mut overlap_map: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     let mut conflicting_peers: BTreeMap<u64, &PrFileSet> = BTreeMap::new();
     let mut same_base_pr_numbers: BTreeSet<u64> = BTreeSet::new();
@@ -523,11 +652,12 @@ pub fn evaluate_lease_guard(input: &LeaseGuardInput) -> LeaseGuardResult {
             continue;
         }
         for file in &peer.files {
-            if target_files.contains(file.as_str()) {
-                overlap_map
-                    .entry(file.clone())
-                    .or_default()
-                    .insert(peer.number);
+            let norm = normalize_rel_path(file);
+            if norm.is_empty() {
+                continue;
+            }
+            if target_files.contains(&norm) {
+                overlap_map.entry(norm).or_default().insert(peer.number);
                 conflicting_peers.insert(peer.number, peer);
             }
         }
@@ -559,12 +689,18 @@ pub fn evaluate_lease_guard(input: &LeaseGuardInput) -> LeaseGuardResult {
     involved.push(&input.target_pr);
     involved.extend(conflicting_peers.values().copied());
     involved.sort_by_key(|pr| {
-        let hot_cnt = pr
+        let unique_files: BTreeSet<String> = pr
             .files
+            .iter()
+            .map(String::as_str)
+            .map(normalize_rel_path)
+            .filter(|f| !f.is_empty())
+            .collect();
+        let hot_cnt = unique_files
             .iter()
             .filter(|f| is_hot_file(f, &input.hot_files))
             .count();
-        (hot_cnt, pr.files.len(), pr.number)
+        (hot_cnt, unique_files.len(), pr.number)
     });
     let recommended_merge_order: Vec<u64> = involved.iter().map(|p| p.number).collect();
 
