@@ -1,0 +1,197 @@
+---
+title: Arks Kinetic
+description: Opt-in dual-plane Git-pure workflow in arks with stable Change IDs, non-blocking algebraic conflicts, lock-free undo, Smartlog, Revsets, and multi-agent primitives
+nav_order: 51
+sections:
+  - {c: features, name: pillars, cols: 3}
+  - quickstart
+  - dual-plane
+  - kflow
+  - safety
+  - revsets
+  - portable-history
+  - verification
+  - benchmarks
+  - {c: cta, name: next}
+---
+
+# Arks Kinetic
+
+> [!NOTE]
+> **v2.0 Next-Major Preview:** Arks Kinetic ships on the [`v2.0`](https://github.com/modootoday/arks/tree/v2.0) development line and is not part of the `1.x` GA maintenance releases (`v1.3.6`), which remain Kinetic-free.
+
+**Arks Kinetic** adds stacked commits, non-blocking conflicts, full undo, sub-millisecond agent workspaces, atomic server-side `push --onto`, and an embedded Zero-Node Graph UI to `arks`. Your repo stays **100% standard `.git` on disk** (`git fsck --full --strict` clean with zero extra tree files).
+
+- **Arks Core & Arks Hub stay untouched:** Running `arks` via `alias git=arks`, `alias gh=arks`, or `arks shim install` keeps strict `git` and `gh` behavior with **0 regressions** across all 185 verified commands.
+- **Opt-in by default:** `arks init` stays classic Git-compatible. Turn **Arks Kinetic** on per repo with `arks init --kinetic` or `arks kinetic enable`. Multi-agent commands (`arks workspace spawn`, `arks sandbox fork`) enable it automatically.
+
+## At a glance
+
+- **Zero `.git` pollution** — Conflicted revisions stay valid Git trees while conflict manifests live under `.git/arks/kinetic/`. Stock `git`, IDEs, and GitHub or GitLab always see a pure Git repo. `status:available`
+- **Non-blocking stacks & instant undo** — Stable 128-bit `ChangeUid` IDs (`k-...`) survive `amend`, `absorb`, `split`, `fold`, and restacks. Every write logs into a lock-free operation journal (`K-Journal`) with `arks undo --preview` and `--at-op <id>`. `status:available`
+- **Agent-native scale & Zero-Node UI** — Spawn 100 in-memory or CoW workspaces (`arks workspace`), land 32 concurrent agents with `arks push --onto main` (`0` rejects), inspect stacks in `arks ui`, and combine 24-agent attested swarms (`arks sandbox` + `arks swarm integrate`). `status:available`
+
+## 30-second quickstart
+
+Enable **Arks Kinetic** on a new or existing Git repository without changing `.git/objects` or breaking `git status`:
+
+```bash
+# New repository or existing Git clone:
+arks init --kinetic
+# Or enable in place on an existing repo:
+arks kinetic enable
+arks kinetic status
+
+# Daily stacked-commit loop:
+arks sl                                # Compact Smartlog of draft stacks
+arks draft -m "wip: add parser"        # Start a new tracked draft revision
+arks amend --to <change-uid>           # Amend an earlier commit and auto-restack descendants
+arks absorb --dry-run                  # Preview automatic hunk routing across your stack
+arks absorb                            # Route working-copy hunks into owning commits
+arks undo --preview                    # Inspect exact ref and head restoration before undoing
+arks undo                              # Atomically roll back the previous operation
+```
+
+## Dual-plane `.git` architecture
+
+![Arks Kinetic Dual-Plane .git Storage Architecture](../assets/diagrams/dual-plane-storage.svg)
+
+**Arks Kinetic** splits repository state into two separate planes so external Git tools never see non-standard tree entries:
+
+| Plane | On-disk path | Responsibility | Interop guarantee |
+|-------|--------------|----------------|-------------------|
+| **Standard Git plane** | `.git/objects/`, `.git/refs/`, `.git/HEAD`, `.git/index` | Pure commits, trees, blobs, packs, and refs | 100% readable/writable by stock `git`, IDEs, and remotes (`git fsck --full --strict` clean) |
+| **Kinetic sidecar plane** | `.git/arks/kinetic/` (`meta`, `conflicts`, `journal`, `attestations`) | `ChangeUid` lineage, conflict manifests, lock-free operation journal, SHA-256 attestations | Content-addressed atomic files ignored by stock Git; zero `.jjconflict-*` tree leaks |
+
+- **Portable identity across hosts:** Standard Git notes (`refs/notes/arks/meta`) and optional commit trailers (`Arks-Change-Id: <crockford-base32>`) preserve change identity across GitHub, GitLab, and plain Git servers without mutating commit hashes.
+- **External `git` reconciliation:** If an IDE, hook, or teammate runs stock `git commit` or `git rebase`, Arks Kinetic imports those external changes cleanly on the next command.
+- **Lossless off-ramp:** `arks kinetic disable [--branch <name> | --detach] [--purge]` cleanly returns any Kinetic repository to classic Git (`git fsck --full --strict` clean), with optional `--purge` removing `.git/arks/kinetic/` and internal `refs/arks/*` refs completely.
+- **Repository workflow symmetry:** `.arks/` mirrors `.github/` conventions (`workflows/`, `ISSUE_TEMPLATE/`, `PULL_REQUEST_TEMPLATE.md`, `CODEOWNERS`, `dependabot.yml`, `resolvers.toml`) with zero forced migration.
+
+## Everyday `K-Flow` commands (Two-Tier Hybrid CLI)
+
+Every **Arks Kinetic** command works both under **`arks kinetic <subcmd>`** (`arks kinetic --help` prints the full map) and as a flat shortcut under the native **`arks`** personality. Classic `git` and `gh` personalities stay 100% isolated. Run `arks help --json` for machine discovery ([CLI personality](../cli-personality/)).
+
+| Goal | Command (flat shortcut or `arks kinetic <cmd>`) | Notes |
+|------|------------------------------------------------|-------|
+| Inspect active stacks | `arks sl`, `arks sl --all`, `arks sl --live` | Read-only safe on classic repos; `--live` adds PR/CI badges; `-r <revset>` filters |
+| Create & navigate drafts | `arks draft -m "..."`, `arks next`, `arks prev` | Optional `--intent`, `--task`, `--agent` headers; full `--json` support |
+| Amend & route hunks | `arks amend [--to <rev>]`, `arks absorb [-n]` | Auto-restacks descendants while keeping `ChangeUid`; full `--json` support |
+| Split & fold history | `arks split --paths <p1,p2> -m "..."`, `arks fold --from <a> --into <b>` | Non-interactive, script-friendly history shaping with `--json` |
+| Multi-parent megamerge | `arks kinetic compose <rev1> <rev2> [-m "..."]` | Composes parallel streams non-modally via algebraic `K-Merge` (alias `arks compose`) |
+| Resolve divergent changes | `arks kinetic converge [<change-uid>]` | Merges divergent rewrites sharing one `ChangeUid` (alias `arks converge`) |
+| Inspect non-blocking conflicts | `arks conflict list [--json]`, `arks conflict inspect [<rev>] [--json]` | Read-only safe on classic repos; edit files and run `arks amend` to propagate |
+| Full undo & time-travel | `arks undo [--preview\|-i]`, `arks redo`, `arks op log\|restore\|revert` | Full `--json`; query past states via `--at-op <id>`; compact with `gc-journal` |
+| Portable history notes | `arks history status\|export\|import\|sync [<remote>] [--json]` | Mirrors & recovers `ChangeUid`, lineage, provenance & attestations via `refs/notes/arks/meta` |
+| Parallel workspaces & swarms | `arks workspace` (alias `ws`), `arks sandbox`, `arks swarm integrate` | Isolated Tier 1A/1B workspaces, attested sandboxes, and atomic fan-in |
+
+## Guarded auto-snapshot safety gates
+
+Working-copy snapshotting in **Arks Kinetic** checks three built-in guards before touching `.git/objects/`:
+
+1. **Size fence:** Large binaries above the byte limit are skipped with a warning (`arks lfs track <path>` or `.gitignore`) so they never bloat `.git/objects/`.
+2. **Secret quarantine:** High-entropy secrets (cloud keys, API tokens, private key headers) are blocked before entering `.git/objects/`.
+3. **`.git/HEAD` stabilization:** External tools (`cargo`, `rustc`, IDE Git plugins, `git status`) always see a valid `.git/HEAD` and index — never a broken state mid-edit.
+
+Read-only queries (`arks sl`, `arks revset`, `arks conflict list|inspect`, `arks op log`, `arks doctor`) never mutate a classic repo or create `.git/arks/kinetic/` before you opt in.
+
+## Revset queries & unified leases (`arks lease`)
+
+Query commit graphs and working sets with the pure-Rust `arks-revset` evaluator:
+
+```bash
+arks revset 'mutable() & ~conflicts()'
+arks revset 'ancestors(main) & author("alice")'
+arks revset 'agent("*") & verified()'
+arks revset 'mutable()' --json
+```
+
+Coordinate parallel sessions with **`arks lease`** (unified resource leases + Kinetic path/`ChangeUid` intent leases; also reachable via `arks kinetic lease`):
+
+```bash
+arks lease acquire --path crates/arks-core --holder agent-01 --ttl 300 --intent "refactor parser" --json
+arks lease list --json
+arks lease check --holder agent-01 --path crates/arks-core --json
+arks lease release --holder agent-01 --path crates/arks-core --json
+```
+
+## Portable history (`refs/notes/arks/meta`) & `arks.*` config
+
+When working with teammates on stock `git`, GitHub, GitLab, or regulated repositories with strict `commit-msg` hooks, **Arks Kinetic** preserves commit identity, evolution predecessors, provenance, and attestation summaries without altering commit hashes or requiring teammates to install `arks`. Zero-coercion bidirectional Git interoperability and portable `refs/notes/arks/meta` history are Docker clean-room verified on `v2.0` (`396/396` tests PASS):
+
+```bash
+# Inspect portable notes wiring and local envelope coverage:
+arks history status --json
+
+# Mirror local .git/arks/kinetic/meta/ + attestations into standard git-notes(1):
+arks history export
+
+# Recover Kinetic lineage on a fresh plain git clone (opt-in remote sync):
+arks history sync origin --enable-auto
+
+# Stock git users can inspect the same notes natively without arks:
+git log --notes=arks/meta -n 5
+```
+
+- **Stock `git` rewrite survival:** `arks kinetic enable` sets standard Git keys `notes.rewriteRef = refs/notes/arks/*`, `notes.rewrite.amend = true`, and `notes.rewrite.rebase = true`, so plain `git commit --amend` and `git rebase` automatically copy metadata notes to rewritten commits.
+- **GitHub / GitLab Squash & Merge survival:** `arks stack submit` embeds `<!-- arks:meta ... -->` in PR descriptions so `arks stack sync` recovers lineage even after a web Squash & Merge rewrites commit OIDs.
+
+All settings live in standard Git config files (`.git/config`, `config.worktree`, `~/.gitconfig`) so `git config` and `arks config` interoperate 1:1:
+
+| Config key (`git config` / `arks config`) | Default | Behavior |
+|---|---|---|
+| `arks.history.notes` | `auto` | Mirror envelopes & attestations to `refs/notes/arks/meta` (`auto` \| `always` \| `off`) |
+| `arks.history.sync` | `manual` | Remote `refs/notes/arks/*` sync policy (`manual` \| `push` \| `both` \| `off`) |
+| `arks.history.trailer` | `auto` | Emit `Arks-Change-Id:` commit trailer (`auto` \| `always` \| `never` for strict hook repos) |
+| `arks.history.githubPrMeta` | `auto` | Embed `<!-- arks:meta ... -->` in GitHub/GitLab PR bodies (`auto` \| `off`) |
+| `arks.hooks` | `auto` | Honor Git hooks at commit/push boundaries (`auto` \| `enforce` \| `off`) |
+| `arks.snapshot.max-file-bytes` / `secret-guard` | `10485760` / `block` | Guarded auto-snapshot size fence & secret quarantine (`block` \| `warn`) |
+| `arks.journal.retain` / `arks.fabric.enabled` | `30d` / `false` | Journal GC retention window & opt-in Commit Fabric mirroring |
+
+## Clean-room verification summary
+
+All **21/21** **Arks Kinetic**, zero-coercion interoperability, and engine integrity suites pass Docker clean-room checks (`git version 2.39.5`) on the ongoing non-release `v2.0` R&D branch with zero `v1.x` regressions and `0/140` OSV.dev advisories (`/dev/fuse` kernel mounts remain host-gated in containers):
+
+| Verified area | Clean-room result | Receipt |
+|---------------|-------------------|---------|
+| **Clean-room IP & supply chain** | `0` license/IP violations (`Apache-2.0 OR MIT`), `0` `gix`/CELIR/stock-tool spawns, `0/140` OSV CVEs | [IP & license](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261129161000-v200-g40-cleanroom-ip/receipt.json) · [integrated receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130015200-v200-g49-post-main-v130-sync/receipt.json) |
+| **Dual-plane `git fsck` purity** | 1,000 randomized interleaved Kinetic + stock `git` writes (incl. conflicts), `0` `git fsck` errors, `0` tree leaks | [dual-plane receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261129162000-v200-g41-dual-plane-fsck/receipt.json) |
+| **Algebraic merge & 64-proc journal** | 256-seed cancellation & 4-commit stack propagation PASS; 64-process concurrent storm, `0` lost ops, `0` `.tmp` residue | [MVCC receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261129162500-v200-g42-algebraic-mvcc-stress/receipt.json) |
+| **`K-Flow` UX, Revsets & isolation** | Secret quarantine `0` bypasses, `v1.x` CLI oracle `0` regressions, strict `git`/`gh` personality isolation | [UX receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261129164000-v200-g43-kinetic-ux-and-personality/receipt.json) |
+| **Two-Tier Hybrid CLI & adaptive factory** | `72/72` help cases, `arks help --json` (`128` commands incl. `history`), unified `arks lease`, read-only opt-in safety PASS | [CLI UX receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130034205-v200-cli-ux-governance/receipt.json) |
+| **Zero-coercion bidirectional Git interop** | `396/396` tests PASS: `.git/arks/kinetic/` layout, `.arks/`↔`.github/` symmetry, `refs/notes/arks/meta`, `disable --purge` & `git gc` clean | [zero-coercion receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130110343-v200-g50-g54-zero-coercion-interop/receipt.json) |
+| **Kinetic engine completeness & integrity** | `190/190` tests PASS: crash/pin-safe GC, racy-git `DirstateV2`, 10k-seed rename/criss-cross `K-Merge`, 100k `K-DAG` (191ms) + 5k revset fuzz, 19-op FUSE v7 + dynamic OS watcher, mixed chaos oracle + 1 GiB cgroup | [engine integrity receipt](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130210013-v200-g55-g60-kinetic-integrity/receipt.json) |
+
+Dive deeper into each **Arks Kinetic** subsystem:
+- [Workspaces & monorepo scale](../kinetic-workspaces/) — 100-agent `arks workspace`, 100k-commit graph (`K-DAG`), `dirstate-v2`, optional `--features vfs`
+- [Stacks, `push --onto` & Kinetic UI](../kinetic-forge-ui/) — 32-agent zero-reject `push --onto`, Commit Fabric, Stacked PRs, embedded Zero-Node `arks ui`
+- [Agent swarms & headless API](../kinetic-swarm/) — 24-agent `arks sandbox`, SHA-256 attestations, `arks swarm integrate`, zero-checkout cloud API
+
+## Measured reliability, stability & performance
+
+The compiled `v2.0` binary was measured in resource-capped Docker containers (`--cpus=2`, `--memory=768m`, stock Git **2.43.0**, `git fsck --full --strict` after every suite):
+
+| Dimension | Measured Docker cgroup result | Integrity & resource footprint |
+|---|---|---|
+| **Kinetic stack & undo latency** | `sl` **`5.76ms`**, `revset` **`4.64ms`**, `undo` **`17.53ms`**, `redo` **`17.72ms`**, `amend` **`48.81ms`**, `draft` **`54.12ms`**, `absorb` **`77.24ms`** (p50) | `git fsck` clean, `0` dummy conflict entries |
+| **Non-blocking conflict handling** | Conflicted swarm integrate **`37.71ms`** with delegation ticket; single-command `arks undo` **`16.15ms`** | `git fsck` clean during conflict and after rollback |
+| **100-agent in-memory workspaces** | **`45.37 spawns/s`** (`p50 = 21.37ms`, `p95 = 25.61ms`) + 100 concurrent isolated writes | **`0`** cross-contamination, **`0`** `.tmp` residue |
+| **32-agent concurrent `push --onto`** | **`32 / 32`** first-attempt success (**`0` rejections**), **`19.16 commits/s`**, p50 `740.13ms` | Server peak RSS **`17.0 MiB`**, **`fd_delta = 0`**, `git fsck` clean |
+| **Embedded Kinetic UI Keep-Alive soak** | 256 Keep-Alive requests across `/graph`, `/stacks`, `/agents/topology` & API: p50 **`0.51ms`**, p95 **`1.23ms`**, p99 **`1.84ms`** | **`256/256`** HTTP 200, **`96/96`** strict CSP verified, **`fd_delta = 0`** |
+| **24-agent autonomous swarm (12+12)** | 12 local attested sandboxes (`integrate` **`30.76ms`**) + 12 cloud API agents (**`12/12`** HTTP 201) in **`1.28s`** | **`24/24`** files landed, **`0`** rejections, **`fd_delta = 0`**, `git fsck` clean |
+| **24-workload scale suite vs Git 2.43.0** | **`21/24`** workloads `<= 1.00×` Git (**`16/16`** on 10k monorepo: `add` `0.36×`, `commit` `0.22×`, `repack` `0.31×`), **`0.73×`** geomean | 1,000-commit pack **`0.98×`** (`637 KB` vs `653 KB`), peak RSS **`22.1 MiB`** |
+| **Overload, chaos & 5-minute soak** | 100/100 commits (`71.13 c/s`), 48/48 Slowloris `408`, 180/180 Forge writes, `SIGKILL ×3`/`ENOSPC`/`EMFILE`/`SIGHUP ×10`, 300s soak (`46,669` 200s) | **`0` findings**, soak p95 **`1.58ms`**, peak RSS **`16.4 MiB`**, **`fd_delta = 0`** |
+
+Receipts: [Kinetic benchmark report](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130022149-v2-0-kinetic-bench/report.md) · [24-workload scale report](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130021459-v2-0-scale-bench/report.md) · [Overload, chaos & soak report](https://github.com/modootoday/arks/blob/v2.0/.spec/evidence/20261130022115-v2-0-stress-s1-s6-zero-findings/report.md).
+
+Reproduce locally inside Docker:
+
+```bash
+bash verify/bench/run-kinetic-bench-docker.sh --arks-bin target/release/arks
+bash verify/bench/run-scale-docker.sh --arks-bin target/release/arks --repeats 3 --assert-targets
+bash verify/stress/run-stress-docker.sh --profile overload --scenarios s1,s2,s3,s4,s5,s6 --soak-minutes 5 --arks-bin target/release/arks
+```
+
+## Next
+
+[Workspaces & monorepo scale](../kinetic-workspaces/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [Agent swarms & headless API](../kinetic-swarm/) [From Git / jj / Sapling](../migrating-from-jj-sapling/)

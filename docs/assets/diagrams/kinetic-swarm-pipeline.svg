@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 330" role="img" aria-labelledby="sw-title sw-desc">
+  <title id="sw-title">Arks Kinetic Autonomous Multi-Agent Swarm Pipeline</title>
+  <desc id="sw-desc">End-to-end flow from 12 local speculative sandboxes and 12 headless cloud API agents through SHA-256 verification attestations, algebraic swarm fan-in, atomic push --onto main, and one-command undo rollback.</desc>
+  <style>
+    :root {
+      --bg: #ffffff; --panel: #f6f8fa; --stroke: #d0d7de; --text: #1f2328; --muted: #59636e;
+      --accent: #0969da; --accent-bg: #ddf4ff; --ok: #1a7f37; --ok-bg: #dafbe1;
+      --kinetic: #8250df; --kinetic-bg: #fbefff; --warn: #9a6700; --warn-bg: #fff8c5;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117; --panel: #161b22; --stroke: #30363d; --text: #e6edf3; --muted: #8b949e;
+        --accent: #58a6ff; --accent-bg: #12263a; --ok: #3fb950; --ok-bg: #112a1c;
+        --kinetic: #d2a8ff; --kinetic-bg: #231936; --warn: #d29922; --warn-bg: #2d230a;
+      }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--text); }
+    .title { font-size: 16px; font-weight: 700; }
+    .muted { fill: var(--muted); font-size: 11.5px; }
+    .lbl-a { font-size: 11px; font-weight: 700; fill: var(--accent); letter-spacing: 0.3px; }
+    .lbl-k { font-size: 11px; font-weight: 700; fill: var(--kinetic); letter-spacing: 0.3px; }
+    .lbl-ok { font-size: 11px; font-weight: 700; fill: var(--ok); letter-spacing: 0.3px; }
+    .lbl-w { font-size: 11px; font-weight: 700; fill: var(--warn); letter-spacing: 0.3px; }
+    .mono { font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 600; }
+    .box-a { fill: var(--accent-bg); stroke: var(--accent); stroke-width: 1.4; rx: 8; }
+    .box-k { fill: var(--kinetic-bg); stroke: var(--kinetic); stroke-width: 1.4; rx: 8; }
+    .box-ok { fill: var(--ok-bg); stroke: var(--ok); stroke-width: 1.4; rx: 8; }
+    .box-w { fill: var(--warn-bg); stroke: var(--warn); stroke-width: 1.4; rx: 8; }
+    .arrow { stroke: var(--muted); stroke-width: 1.8; fill: none; }
+  </style>
+  <rect width="860" height="330" fill="var(--bg)" rx="10"/>
+  <text x="24" y="34" class="title">Autonomous Agent Swarm Pipeline (24-Agent Clean-Room Verified)</text>
+  <text x="24" y="54" class="muted">Deterministic revision, attestation, algebraic fan-in, and atomic landing without client push-race loops</text>
+
+  <rect x="24" y="76" width="210" height="84" class="box-a"/>
+  <text x="36" y="97" class="lbl-a">1A. LOCAL SANDBOXES (×12)</text>
+  <text x="36" y="117" class="mono">arks sandbox fork --in-memory</text>
+  <text x="36" y="135" class="mono">arks sandbox eval --policy ...</text>
+  <text x="36" y="151" class="muted">0 B working-tree disk writes</text>
+
+  <rect x="24" y="176" width="210" height="84" class="box-a"/>
+  <text x="36" y="197" class="lbl-a">1B. CLOUD HEADLESS API (×12)</text>
+  <text x="36" y="217" class="mono">POST /api/v1/.../kinetic/commit</text>
+  <text x="36" y="235" class="mono">POST /api/v1/.../kinetic/attest</text>
+  <text x="36" y="251" class="muted">Zero local clone · RBAC Bearer</text>
+
+  <path d="M 234 118 L 266 154 M 234 218 L 266 182" class="arrow"/>
+
+  <rect x="268" y="106" width="176" height="124" class="box-k"/>
+  <text x="280" y="128" class="lbl-k">2. ATTESTATION CHAIN</text>
+  <text x="280" y="150" class="mono">SHA-256 prev_attest_oid</text>
+  <text x="280" y="170" class="mono">exit_code + tree_oid</text>
+  <text x="280" y="190" class="mono">intent + task_ref</text>
+  <text x="280" y="214" class="muted">24/24 verified · Revset query</text>
+
+  <path d="M 444 168 L 474 168" class="arrow"/>
+
+  <rect x="476" y="106" width="176" height="124" class="box-k"/>
+  <text x="488" y="128" class="lbl-k">3. ALGEBRAIC FAN-IN</text>
+  <text x="488" y="150" class="mono">arks swarm integrate</text>
+  <text x="488" y="170" class="mono">K-Merge lattice</text>
+  <text x="488" y="190" class="muted">Clean edits collapse</text>
+  <text x="488" y="210" class="muted">Overlaps → conflict ticket</text>
+
+  <path d="M 652 168 L 682 168" class="arrow"/>
+
+  <rect x="684" y="76" width="152" height="90" class="box-ok"/>
+  <text x="696" y="98" class="lbl-ok">4. ATOMIC LAND</text>
+  <text x="696" y="118" class="mono">push --onto main</text>
+  <text x="696" y="138" class="muted">32/32 1st attempt</text>
+  <text x="696" y="154" class="muted">0 push-race rejects</text>
+
+  <rect x="684" y="180" width="152" height="80" class="box-w"/>
+  <text x="696" y="202" class="lbl-w">5. INSTANT UNDO</text>
+  <text x="696" y="222" class="mono">arks undo</text>
+  <text x="696" y="242" class="muted">1-cmd wave rollback</text>
+
+  <text x="24" y="302" class="muted">Verified in Docker clean-room: 12 local sandboxes + 12 headless cloud agents converged cleanly (0 rejections, 0 git fsck errors, 0/140 OSV CVEs).</text>
+</svg>
