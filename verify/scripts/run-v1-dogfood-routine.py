@@ -1563,8 +1563,9 @@ class DogfoodRunner:
             )["ok"]
         )
         # Verify invoked symlink dispatches git & gh personalities
+        exe_suffix = ".exe" if os.name == "nt" else ""
         for shim_name, expect_substr in [("git", "git version"), ("gh", "gh version")]:
-            shim_path = shim_dir / shim_name
+            shim_path = shim_dir / f"{shim_name}{exe_suffix}"
             if shim_path.exists():
                 rc, out, err, elapsed_ms, _ = self._exec_measured([str(shim_path), "--version"], cwd=repo)
                 ok = rc == 0 and expect_substr in (out + err).lower()
@@ -1624,7 +1625,7 @@ class DogfoodRunner:
             severity_on_fail="P2",
             label="R6 shim install --only git",
         )
-        only_ok = r_only["ok"] and (sel_dir / "git").exists() and not (sel_dir / "gh").exists()
+        only_ok = r_only["ok"] and (sel_dir / f"git{exe_suffix}").exists() and not (sel_dir / f"gh{exe_suffix}").exists()
         if r_only["ok"] and not only_ok:
             self.record_friction(
                 suite="R6",
@@ -1632,7 +1633,7 @@ class DogfoodRunner:
                 severity="P2",
                 title="shim install --only git did not isolate git symlink",
                 argv=["shim", "install", "--only", "git", "--dir", "<tmp>"],
-                detail=f"git_exists={(sel_dir / 'git').exists()}, gh_exists={(sel_dir / 'gh').exists()}",
+                detail=f"git_exists={(sel_dir / f'git{exe_suffix}').exists()}, gh_exists={(sel_dir / f'gh{exe_suffix}').exists()}",
                 personality="arks",
             )
         checks.append(only_ok)
@@ -3653,7 +3654,7 @@ class DogfoodRunner:
         checks.append(smoke2_ok)
 
         ssh_cmd = (
-            f"ssh -i {priv_key} -o StrictHostKeyChecking=no "
+            f'ssh -i "{priv_key.as_posix()}" -o StrictHostKeyChecking=no '
             f"-o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o BatchMode=yes"
         )
         ssh_cli_env = {**env, "GIT_SSH_COMMAND": ssh_cmd}
@@ -5073,8 +5074,11 @@ class DogfoodRunner:
         # 4. Executable mode bits (100755 -> update-index --chmod=-x -> 100644 + filemode status detection)
         script_path = repo / "run.sh"
         script_path.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
-        os.chmod(script_path, 0o755)
+        if os.name != "nt":
+            os.chmod(script_path, 0o755)
         self.run_arks(suite="R15", level="D2", personality="git", argv=["add", "run.sh"], cwd=repo, label="R15 add executable run.sh")
+        if os.name == "nt":
+            self.run_arks(suite="R15", level="D2", personality="git", argv=["update-index", "--chmod=+x", "run.sh"], cwd=repo, label="R15 chmod=+x run.sh")
         self.run_arks(suite="R15", level="D2", personality="git", argv=["commit", "-m", "feat(r15): add executable script"], cwd=repo, env=env, label="R15 commit executable run.sh")
 
         r_exec_tree = self.run_arks(
@@ -5110,19 +5114,20 @@ class DogfoodRunner:
         )
         checks.append(r_chmod["ok"] and r_noexec_tree["ok"] and r_noexec_tree["stdout"].startswith("100644 blob "))
 
-        # Worktree run.sh is still 0755 while index/HEAD is 100644: status MUST detect mode diff (core.fileMode=true)
-        r_mode_st = self.run_arks(
-            suite="R15",
-            level="D1",
-            personality="git",
-            argv=["status", "--porcelain=v1", "run.sh"],
-            cwd=repo,
-            oracle_argv=["status", "--porcelain=v1", "run.sh"],
-            compare_stdout=True,
-            label="R15 status detects worktree filemode diff (0755 vs 100644)",
-        )
-        checks.append(r_mode_st["ok"] and " M run.sh" in r_mode_st["stdout"])
-        os.chmod(script_path, 0o644)
+        if os.name != "nt":
+            # Worktree run.sh is still 0755 while index/HEAD is 100644: status MUST detect mode diff (core.fileMode=true)
+            r_mode_st = self.run_arks(
+                suite="R15",
+                level="D1",
+                personality="git",
+                argv=["status", "--porcelain=v1", "run.sh"],
+                cwd=repo,
+                oracle_argv=["status", "--porcelain=v1", "run.sh"],
+                compare_stdout=True,
+                label="R15 status detects worktree filemode diff (0755 vs 100644)",
+            )
+            checks.append(r_mode_st["ok"] and " M run.sh" in r_mode_st["stdout"])
+            os.chmod(script_path, 0o644)
 
         # 5. CRLF & .gitattributes (text=auto, eol=crlf, eol=lf, binary)
         (repo / ".gitattributes").write_text(
@@ -5519,6 +5524,12 @@ class DogfoodRunner:
         seq_ed = self.tmp_root / "r16-seq-editor.py"
         msg_ed = self.tmp_root / "r16-msg-editor.py"
         exec_marker = self.tmp_root / "r16-exec-ran.txt"
+        py_exe = pathlib.Path(sys.executable).as_posix()
+        exec_line = (
+            f'exec "{py_exe}" -c "import pathlib; pathlib.Path(\'{exec_marker.as_posix()}\').touch()"'
+            if os.name == "nt"
+            else f"exec touch {exec_marker.as_posix()}"
+        )
         seq_ed.write_text(
             "\n".join(
                 [
@@ -5529,7 +5540,7 @@ class DogfoodRunner:
                     "for ln in p.read_text(encoding='utf-8').splitlines():",
                     "    if 'feat: one' in ln:",
                     "        out.append(ln.replace('pick ', 'reword ', 1))",
-                    f"        out.append('exec touch {exec_marker.as_posix()}')",
+                    f"        out.append({exec_line!r})",
                     "    elif 'feat: two-squash' in ln:",
                     "        out.append(ln.replace('pick ', 'squash ', 1))",
                     "    elif 'chore: drop-me' in ln:",
@@ -5562,8 +5573,8 @@ class DogfoodRunner:
         msg_ed.chmod(0o755)
         rebi_env = {
             **ign_env,
-            "GIT_SEQUENCE_EDITOR": str(seq_ed),
-            "GIT_EDITOR": str(msg_ed),
+            "GIT_SEQUENCE_EDITOR": f'"{py_exe}" "{seq_ed.as_posix()}"',
+            "GIT_EDITOR": f'"{py_exe}" "{msg_ed.as_posix()}"',
         }
         r_rebi = self.run_arks(
             suite="R16",
