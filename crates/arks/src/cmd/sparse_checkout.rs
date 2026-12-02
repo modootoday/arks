@@ -170,6 +170,7 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
     if index.version < 3 {
         index.version = 3;
     }
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     for entry in &mut index.entries {
         if entry.stage() != 0 {
             continue;
@@ -182,14 +183,39 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
         let abs = work.join(&entry.path);
         if !included {
             // Files with local changes stay (git warns and leaves them).
-            let dirty = match fs::read(&abs) {
-                Ok(b) => {
-                    arks_object::RawObject::new(arks_object::ObjectKind::Blob, b)
+            let dirty = match fs::symlink_metadata(&abs) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    fs::read_link(&abs).ok().and_then(|t| {
+                        arks_object::RawObject::new(
+                            arks_object::ObjectKind::Blob,
+                            t.to_string_lossy().into_owned().into_bytes(),
+                        )
                         .oid(repo.object_format())
                         .ok()
-                        != Some(entry.oid)
+                    }) != Some(entry.oid)
                 }
-                Err(_) => false,
+                Ok(meta) if meta.is_file() => {
+                    if crate::cmd::shared::index_stat_matches(entry, &meta) {
+                        false
+                    } else {
+                        match fs::read(&abs) {
+                            Ok(b) => {
+                                eol_cfg
+                                    .worktree_blob_oid(
+                                        &repo,
+                                        &work,
+                                        &entry.path,
+                                        Some(&entry.oid),
+                                        &b,
+                                    )
+                                    .ok()
+                                    != Some(entry.oid)
+                            }
+                            Err(_) => false,
+                        }
+                    }
+                }
+                _ => false,
             };
             if dirty {
                 continue;
@@ -210,7 +236,14 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
                 if let Some(parent) = abs.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(&abs, repo.get_object(&entry.oid)?.payload)?;
+                let payload = repo.get_object(&entry.oid)?.payload;
+                if entry.mode == 0o120000 {
+                    fs::write(&abs, payload)?;
+                } else {
+                    let out =
+                        eol_cfg.normalize_checkout(&work, repo.common_dir(), &entry.path, &payload);
+                    fs::write(&abs, out.as_ref())?;
+                }
             }
         }
     }

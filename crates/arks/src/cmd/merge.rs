@@ -725,17 +725,28 @@ fn refuse_dirty_tracked(
     let head = crate::cmd::shared::head_blob_map(repo)?;
     let index = crate::util::read_index(repo)?;
     let work = work_tree(repo)?;
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let mut dirty = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for e in index.entries.iter().filter(|e| e.stage() == 0) {
         seen.insert(e.path.clone());
         let abs = work.join(&e.path);
-        let wt_same = match std::fs::metadata(&abs) {
+        let wt_same = match std::fs::symlink_metadata(&abs) {
             Ok(m) if crate::cmd::shared::index_stat_matches(e, &m) => true,
+            Ok(m) if m.file_type().is_symlink() => {
+                std::fs::read_link(&abs).ok().and_then(|t| {
+                    RawObject::new(
+                        ObjectKind::Blob,
+                        t.to_string_lossy().into_owned().into_bytes(),
+                    )
+                    .oid(repo.object_format())
+                    .ok()
+                }) == Some(e.oid)
+            }
             Ok(_) => {
                 std::fs::read(&abs).ok().and_then(|b| {
-                    RawObject::new(ObjectKind::Blob, b)
-                        .oid(repo.object_format())
+                    eol_cfg
+                        .worktree_blob_oid(repo, &work, &e.path, Some(&e.oid), &b)
                         .ok()
                 }) == Some(e.oid)
             }

@@ -1728,3 +1728,91 @@ fn checkout_honors_core_autocrlf_true_and_false() {
         b"alpha\nbeta\n"
     );
 }
+
+#[test]
+fn checkout_preserves_cr_and_bare_cr_blobs_under_autocrlf_true() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("cr-preserve");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut repo = empty_repo(&dir);
+
+    let bare_cr = b"Updating files:  25% (1/4)\rUpdating files: 100% (4/4), done.\nline\r\n";
+    let crlf_blob = b"one\r\ntwo\nthree\r\n";
+    let lf_blob = b"alpha\nbeta\n";
+
+    let bare_oid = repo
+        .store_mut()
+        .put(FORMAT, &RawObject::new(ObjectKind::Blob, bare_cr.to_vec()))
+        .unwrap();
+    let crlf_oid = repo
+        .store_mut()
+        .put(
+            FORMAT,
+            &RawObject::new(ObjectKind::Blob, crlf_blob.to_vec()),
+        )
+        .unwrap();
+    let lf_oid = repo
+        .store_mut()
+        .put(FORMAT, &RawObject::new(ObjectKind::Blob, lf_blob.to_vec()))
+        .unwrap();
+
+    let tree = Tree::new(vec![
+        TreeEntry {
+            mode: TreeMode::File,
+            name: "bare.log".into(),
+            oid: bare_oid,
+        },
+        TreeEntry {
+            mode: TreeMode::File,
+            name: "crlf.csv".into(),
+            oid: crlf_oid,
+        },
+        TreeEntry {
+            mode: TreeMode::File,
+            name: "lf.txt".into(),
+            oid: lf_oid,
+        },
+    ])
+    .unwrap();
+    let tree_oid = repo
+        .store_mut()
+        .put(
+            FORMAT,
+            &RawObject::new(ObjectKind::Tree, tree.encode().unwrap()),
+        )
+        .unwrap();
+    let sig = Signature {
+        name: "arks".into(),
+        email: "arks@example.com".into(),
+        timestamp: 1_700_000_000,
+        timezone: "+0000".into(),
+    };
+    let commit = Commit {
+        tree: tree_oid,
+        parents: vec![],
+        author: sig.clone(),
+        committer: sig,
+        gpgsig: None,
+        message: "cr preserve\n".into(),
+    };
+    let commit_oid = repo
+        .store_mut()
+        .put(
+            FORMAT,
+            &RawObject::new(ObjectKind::Commit, commit.encode().unwrap()),
+        )
+        .unwrap();
+
+    std::fs::write(
+        dir.join(".git/config"),
+        b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tautocrlf = true\n",
+    )
+    .unwrap();
+    crate::checkout_commit(&repo, &dir, &commit_oid).unwrap();
+    assert_eq!(std::fs::read(dir.join("bare.log")).unwrap(), bare_cr);
+    assert_eq!(std::fs::read(dir.join("crlf.csv")).unwrap(), crlf_blob);
+    assert_eq!(
+        std::fs::read(dir.join("lf.txt")).unwrap(),
+        b"alpha\r\nbeta\r\n"
+    );
+}

@@ -222,6 +222,19 @@ pub fn is_binary_bytes(data: &[u8]) -> bool {
     data[..data.len().min(8000)].contains(&0)
 }
 
+/// True when `data` contains a bare `\r` not immediately followed by `\n`
+/// (stock Git `convert.c` `stats.lonecr` / `i/-text`).
+fn has_bare_cr(data: &[u8]) -> bool {
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] == b'\r' && data.get(i + 1) != Some(&b'\n') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Cached repository EOL config (`core.autocrlf`, `core.eol`) shared across
 /// `add`, `status`, `restore`, and `checkout` without re-reading config per file.
 #[derive(Debug, Clone)]
@@ -248,6 +261,56 @@ impl EolConfig {
         rel: &str,
         payload: &'a [u8],
     ) -> std::borrow::Cow<'a, [u8]> {
+        self.normalize_checkin_with(work, git_dir, rel, payload, || false)
+    }
+
+    /// Normalize worktree bytes for a tracked (or untracked) path while honoring
+    /// Git's `has_cr_in_index` rule: under automatic EOL conversion (`text=auto`
+    /// or `core.autocrlf=true|input` without explicit `text`/`eol` attributes),
+    /// if the existing index blob (`entry_oid`) already contains `\r`, skip CRLF->LF
+    /// conversion so `i/crlf` and `i/-text` files stay unmodified.
+    pub fn normalize_checkin_for_entry<'a>(
+        &self,
+        repo: &arks_repo::Repository,
+        work: &Path,
+        rel: &str,
+        entry_oid: Option<&arks_oid::Oid>,
+        payload: &'a [u8],
+    ) -> std::borrow::Cow<'a, [u8]> {
+        self.normalize_checkin_with(work, repo.common_dir(), rel, payload, || {
+            entry_oid.is_some_and(|oid| {
+                repo.store()
+                    .get_shared(oid)
+                    .is_ok_and(|obj| obj.payload.contains(&b'\r'))
+            })
+        })
+    }
+
+    /// Hash `raw` worktree bytes after index-aware checkin EOL normalization.
+    pub fn worktree_blob_oid(
+        &self,
+        repo: &arks_repo::Repository,
+        work: &Path,
+        rel: &str,
+        entry_oid: Option<&arks_oid::Oid>,
+        raw: &[u8],
+    ) -> Result<arks_oid::Oid, arks_object::ObjectError> {
+        let bytes = self.normalize_checkin_for_entry(repo, work, rel, entry_oid, raw);
+        arks_object::RawObject::new(arks_object::ObjectKind::Blob, bytes.into_owned())
+            .oid(repo.object_format())
+    }
+
+    pub fn normalize_checkin_with<'a, F>(
+        &self,
+        work: &Path,
+        git_dir: &Path,
+        rel: &str,
+        payload: &'a [u8],
+        has_cr_in_index: F,
+    ) -> std::borrow::Cow<'a, [u8]>
+    where
+        F: FnOnce() -> bool,
+    {
         if !payload.windows(2).any(|w| w == b"\r\n") {
             return std::borrow::Cow::Borrowed(payload);
         }
@@ -256,7 +319,7 @@ impl EolConfig {
             Some(AttrValue::Unset) => false,
             Some(AttrValue::Set) => true,
             Some(AttrValue::Value(v)) if v.eq_ignore_ascii_case("auto") => {
-                !is_binary_bytes(payload)
+                !is_binary_bytes(payload) && !has_bare_cr(payload) && !has_cr_in_index()
             }
             _ => {
                 if matches!(
@@ -266,7 +329,7 @@ impl EolConfig {
                 ) {
                     true
                 } else if matches!(self.autocrlf.as_deref(), Some("true" | "input")) {
-                    !is_binary_bytes(payload)
+                    !is_binary_bytes(payload) && !has_bare_cr(payload) && !has_cr_in_index()
                 } else {
                     false
                 }
@@ -305,28 +368,24 @@ impl EolConfig {
         if matches!(attrs.get("text"), Some(AttrValue::Unset)) {
             return std::borrow::Cow::Borrowed(payload);
         }
-        let auto_binary = matches!(
+        let text_auto = matches!(
             attrs.get("text"),
             Some(AttrValue::Value(v)) if v.eq_ignore_ascii_case("auto")
-        ) && is_binary_bytes(payload);
-        if auto_binary {
+        );
+        if text_auto && (is_binary_bytes(payload) || payload.contains(&b'\r')) {
             return std::borrow::Cow::Borrowed(payload);
         }
         let want_crlf = match attrs.get("eol") {
             Some(AttrValue::Value(v)) if v.eq_ignore_ascii_case("crlf") => true,
             Some(AttrValue::Value(v)) if v.eq_ignore_ascii_case("lf") => false,
             _ => {
-                let text_enabled = matches!(attrs.get("text"), Some(AttrValue::Set))
-                    || matches!(
-                        attrs.get("text"),
-                        Some(AttrValue::Value(v)) if v.eq_ignore_ascii_case("auto")
-                    );
+                let text_enabled = matches!(attrs.get("text"), Some(AttrValue::Set)) || text_auto;
                 if text_enabled {
                     matches!(self.autocrlf.as_deref(), Some("true"))
                         || matches!(self.core_eol.as_deref(), Some("crlf"))
                         || (cfg!(windows) && !matches!(self.core_eol.as_deref(), Some("lf")))
                 } else if matches!(self.autocrlf.as_deref(), Some("true")) {
-                    !is_binary_bytes(payload)
+                    !is_binary_bytes(payload) && !payload.contains(&b'\r')
                 } else {
                     false
                 }
@@ -404,6 +463,56 @@ mod tests {
             eol.normalize_checkout(work, &git_dir, "a.bin", bin)
                 .as_ref(),
             bin
+        );
+    }
+
+    #[test]
+    fn eol_auto_preserves_bare_cr_and_has_cr_in_index() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let work = tmp.path();
+        let git_dir = work.join(".git");
+        fs::create_dir_all(&git_dir).unwrap();
+        let eol = EolConfig {
+            autocrlf: Some("true".into()),
+            core_eol: None,
+        };
+
+        let bare_cr = b"Updating files:  25%\rUpdating files: 100%\nline\r\n";
+        assert_eq!(
+            eol.normalize_checkout(work, &git_dir, "P10b.log", bare_cr)
+                .as_ref(),
+            bare_cr
+        );
+        assert_eq!(
+            eol.normalize_checkin_with(work, &git_dir, "P10b.log", bare_cr, || false)
+                .as_ref(),
+            bare_cr
+        );
+
+        let crlf = b"col1,col2\r\n1,2\r\n";
+        assert_eq!(
+            eol.normalize_checkout(work, &git_dir, "telemetry.csv", crlf)
+                .as_ref(),
+            crlf
+        );
+        // i/crlf tracked blob -> has_cr_in_index=true -> keep CRLF untouched
+        assert_eq!(
+            eol.normalize_checkin_with(work, &git_dir, "telemetry.csv", crlf, || true)
+                .as_ref(),
+            crlf
+        );
+        // i/lf tracked blob -> has_cr_in_index=false -> strip CRLF -> LF
+        assert_eq!(
+            eol.normalize_checkin_with(work, &git_dir, "readme.txt", crlf, || false)
+                .as_ref(),
+            b"col1,col2\n1,2\n"
+        );
+        // Explicit `text` attribute overrides has_cr_in_index
+        fs::write(work.join(".gitattributes"), "*.txt text\n").unwrap();
+        assert_eq!(
+            eol.normalize_checkin_with(work, &git_dir, "forced.txt", crlf, || true)
+                .as_ref(),
+            b"col1,col2\n1,2\n"
         );
     }
 }
