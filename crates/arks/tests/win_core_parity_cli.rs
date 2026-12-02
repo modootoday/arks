@@ -360,3 +360,342 @@ fn checkout_honors_autocrlf_and_symlink_restore_and_status_typechange() {
         "expected clean status after reset --hard, got: {st_after:?}"
     );
 }
+
+#[test]
+fn bare_cr_blob_preserved_across_checkout_reset_stash_and_merge_abort_under_autocrlf() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("bare-cr");
+    fs::create_dir_all(&repo).unwrap();
+
+    assert_ok(&run_arks(&repo, &["init", "-q", "-b", "main"], &[]), "init");
+    assert_ok(
+        &run_arks(&repo, &["config", "core.autocrlf", "true"], &[]),
+        "autocrlf",
+    );
+
+    let bare_cr: &[u8] =
+        b"Updating files:  25% (1/4)\rUpdating files: 100% (4/4), done.\nline1\r\nline2\n";
+    fs::write(repo.join("P10b.log"), bare_cr).unwrap();
+    fs::write(repo.join("shared.txt"), "base\n").unwrap();
+    assert_ok(
+        &run_arks(&repo, &["add", "P10b.log", "shared.txt"], &[]),
+        "add base",
+    );
+    assert_ok(
+        &run_arks(&repo, &["commit", "-m", "base"], &[]),
+        "commit base",
+    );
+
+    // `reset --hard` must preserve bare-CR bytes verbatim (must NOT expand lone `\n` -> `\r\n`)
+    fs::write(repo.join("shared.txt"), "dirty\n").unwrap();
+    assert_ok(
+        &run_arks(&repo, &["reset", "--hard", "HEAD"], &[]),
+        "reset hard",
+    );
+    assert_eq!(fs::read(repo.join("P10b.log")).unwrap(), bare_cr);
+    let st = assert_ok(
+        &run_arks(&repo, &["status", "--porcelain=v1"], &[]),
+        "status after reset",
+    );
+    assert!(
+        st.is_empty(),
+        "expected clean status after reset --hard, got: {st:?}"
+    );
+
+    // Create conflicting branch for `merge --abort`
+    assert_ok(
+        &run_arks(&repo, &["checkout", "-b", "side"], &[]),
+        "checkout side",
+    );
+    fs::write(repo.join("shared.txt"), "side\n").unwrap();
+    assert_ok(&run_arks(&repo, &["add", "shared.txt"], &[]), "add side");
+    assert_ok(
+        &run_arks(&repo, &["commit", "-m", "side"], &[]),
+        "commit side",
+    );
+    assert_ok(
+        &run_arks(&repo, &["checkout", "main"], &[]),
+        "checkout main",
+    );
+    fs::write(repo.join("shared.txt"), "ours\n").unwrap();
+    assert_ok(&run_arks(&repo, &["add", "shared.txt"], &[]), "add ours");
+    assert_ok(
+        &run_arks(&repo, &["commit", "-m", "ours"], &[]),
+        "commit ours",
+    );
+
+    let merge_out = run_arks(&repo, &["merge", "side"], &[]);
+    assert!(
+        !merge_out.status.success(),
+        "expected merge conflict on shared.txt"
+    );
+    assert_ok(&run_arks(&repo, &["merge", "--abort"], &[]), "merge abort");
+    assert_eq!(fs::read(repo.join("P10b.log")).unwrap(), bare_cr);
+    let st_abort = assert_ok(
+        &run_arks(&repo, &["status", "--porcelain=v1"], &[]),
+        "status after merge abort",
+    );
+    assert!(
+        st_abort.is_empty(),
+        "expected clean status after merge --abort, got: {st_abort:?}"
+    );
+
+    // Stat-mismatch on bare-CR file + stash push/pop on another file
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    fs::write(repo.join("P10b.log"), bare_cr).unwrap();
+    fs::write(repo.join("shared.txt"), "wip\r\n").unwrap();
+    assert_ok(&run_arks(&repo, &["stash", "push"], &[]), "stash push");
+    assert_eq!(fs::read(repo.join("P10b.log")).unwrap(), bare_cr);
+    assert_ok(&run_arks(&repo, &["stash", "pop"], &[]), "stash pop");
+    assert_eq!(fs::read(repo.join("P10b.log")).unwrap(), bare_cr);
+    assert_eq!(
+        assert_ok(
+            &run_arks(&repo, &["status", "--porcelain=v1"], &[]),
+            "status after stash pop"
+        )
+        .trim(),
+        "M shared.txt"
+    );
+}
+
+#[test]
+fn icrlf_tracked_blob_stays_clean_under_autocrlf_for_status_stash_rebase_and_pick() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("icrlf");
+    fs::create_dir_all(&repo).unwrap();
+
+    assert_ok(&run_arks(&repo, &["init", "-q", "-b", "main"], &[]), "init");
+    assert_ok(
+        &run_arks(&repo, &["config", "core.autocrlf", "false"], &[]),
+        "autocrlf false",
+    );
+
+    let crlf_bytes = b"col1,col2\r\n1,2\r\n";
+    fs::write(repo.join("telemetry.csv"), crlf_bytes).unwrap();
+    fs::write(repo.join("work.txt"), "base\n").unwrap();
+    assert_ok(
+        &run_arks(&repo, &["add", "telemetry.csv", "work.txt"], &[]),
+        "add base",
+    );
+    assert_ok(
+        &run_arks(&repo, &["commit", "-m", "base"], &[]),
+        "commit base",
+    );
+
+    // Switch to Windows host default `core.autocrlf=true` and create a side branch
+    assert_ok(
+        &run_arks(&repo, &["config", "core.autocrlf", "true"], &[]),
+        "autocrlf true",
+    );
+    assert_ok(
+        &run_arks(&repo, &["checkout", "-b", "topic"], &[]),
+        "checkout topic",
+    );
+    fs::write(repo.join("topic.txt"), "topic\r\n").unwrap();
+    assert_ok(&run_arks(&repo, &["add", "topic.txt"], &[]), "add topic");
+    assert_ok(
+        &run_arks(&repo, &["commit", "-m", "topic"], &[]),
+        "commit topic",
+    );
+
+    assert_ok(
+        &run_arks(&repo, &["checkout", "main"], &[]),
+        "checkout main",
+    );
+    fs::write(repo.join("main_only.txt"), "main\r\n").unwrap();
+    assert_ok(
+        &run_arks(&repo, &["add", "main_only.txt"], &[]),
+        "add main_only",
+    );
+    assert_ok(
+        &run_arks(&repo, &["commit", "-m", "main_only"], &[]),
+        "commit main_only",
+    );
+
+    // Force a stat mismatch on `telemetry.csv` without changing its CRLF bytes
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    fs::write(repo.join("telemetry.csv"), crlf_bytes).unwrap();
+
+    let st = assert_ok(
+        &run_arks(&repo, &["status", "--porcelain=v1"], &[]),
+        "status clean with icrlf",
+    );
+    assert!(
+        st.is_empty(),
+        "i/crlf blob must stay clean under autocrlf=true after stat mismatch, got: {st:?}"
+    );
+
+    // `stash push` / `stash pop` on another file must not fail or alter `telemetry.csv`
+    fs::write(repo.join("work.txt"), "stashed\r\n").unwrap();
+    assert_ok(&run_arks(&repo, &["stash", "push"], &[]), "stash push");
+    assert_ok(&run_arks(&repo, &["stash", "pop"], &[]), "stash pop");
+    assert_ok(
+        &run_arks(&repo, &["checkout", "--", "work.txt"], &[]),
+        "restore work.txt",
+    );
+
+    // `cherry-pick` from topic must succeed cleanly despite `telemetry.csv` stat mismatch
+    assert_ok(
+        &run_arks(&repo, &["cherry-pick", "topic"], &[]),
+        "cherry-pick topic",
+    );
+
+    // `rebase` on topic onto main must succeed cleanly despite `telemetry.csv` stat mismatch
+    assert_ok(
+        &run_arks(&repo, &["checkout", "topic"], &[]),
+        "checkout topic2",
+    );
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    fs::write(repo.join("telemetry.csv"), crlf_bytes).unwrap();
+    assert_ok(&run_arks(&repo, &["rebase", "main"], &[]), "rebase main");
+    assert_eq!(fs::read(repo.join("telemetry.csv")).unwrap(), crlf_bytes);
+}
+
+#[test]
+fn sparse_checkout_cone_handles_crlf_worktree_files_under_autocrlf() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("sparse-eol");
+    fs::create_dir_all(repo.join("sub1")).unwrap();
+    fs::create_dir_all(repo.join("sub2")).unwrap();
+
+    assert_ok(&run_arks(&repo, &["init", "-q", "-b", "main"], &[]), "init");
+    assert_ok(
+        &run_arks(&repo, &["config", "core.autocrlf", "true"], &[]),
+        "autocrlf",
+    );
+
+    fs::write(repo.join("root.txt"), "root\r\n").unwrap();
+    fs::write(repo.join("sub1/a.txt"), "alpha\r\n").unwrap();
+    fs::write(repo.join("sub2/b.txt"), "beta\r\n").unwrap();
+    assert_ok(
+        &run_arks(&repo, &["add", "root.txt", "sub1/a.txt", "sub2/b.txt"], &[]),
+        "add",
+    );
+    assert_ok(&run_arks(&repo, &["commit", "-m", "base"], &[]), "commit");
+
+    // Re-checkout under autocrlf=true so disk files have CRLF and LF blobs
+    assert_ok(
+        &run_arks(&repo, &["reset", "--hard", "HEAD"], &[]),
+        "reset hard",
+    );
+    assert_eq!(fs::read(repo.join("sub2/b.txt")).unwrap(), b"beta\r\n");
+
+    assert_ok(
+        &run_arks(&repo, &["sparse-checkout", "init", "--cone"], &[]),
+        "sparse init",
+    );
+    assert_ok(
+        &run_arks(&repo, &["sparse-checkout", "set", "sub1"], &[]),
+        "sparse set sub1",
+    );
+    assert!(repo.join("sub1/a.txt").is_file());
+    assert!(
+        !repo.join("sub2/b.txt").exists(),
+        "clean CRLF file outside cone must be pruned by sparse-checkout set"
+    );
+
+    assert_ok(
+        &run_arks(&repo, &["sparse-checkout", "set", "sub1", "sub2"], &[]),
+        "sparse set sub1 sub2",
+    );
+    assert_eq!(
+        fs::read(repo.join("sub2/b.txt")).unwrap(),
+        b"beta\r\n",
+        "re-materialized sparse file must honor core.autocrlf=true"
+    );
+    let st = assert_ok(
+        &run_arks(&repo, &["status", "--porcelain=v1"], &[]),
+        "status clean after sparse set",
+    );
+    assert!(st.is_empty(), "expected clean status, got: {st:?}");
+}
+
+#[test]
+fn cherry_pick_with_crlf_disk_files_under_autocrlf_and_dedups_dirty_paths() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("pick-crlf");
+    fs::create_dir_all(&repo).unwrap();
+
+    assert_ok(&run_arks(&repo, &["init", "-q", "-b", "main"], &[]), "init");
+    assert_ok(
+        &run_arks(&repo, &["config", "core.autocrlf", "true"], &[]),
+        "autocrlf",
+    );
+
+    fs::write(repo.join("shared.txt"), "line1\r\n").unwrap();
+    fs::write(repo.join("other.txt"), "other\r\n").unwrap();
+    assert_ok(
+        &run_arks(&repo, &["add", "shared.txt", "other.txt"], &[]),
+        "add base",
+    );
+    assert_ok(
+        &run_arks(&repo, &["commit", "-m", "base"], &[]),
+        "commit base",
+    );
+
+    assert_ok(
+        &run_arks(&repo, &["checkout", "-b", "cp-src"], &[]),
+        "checkout cp-src",
+    );
+    fs::write(repo.join("shared.txt"), "line1\r\nline2\r\n").unwrap();
+    fs::write(repo.join("cp.txt"), "picked\r\n").unwrap();
+    assert_ok(
+        &run_arks(&repo, &["add", "shared.txt", "cp.txt"], &[]),
+        "add cp-src",
+    );
+    assert_ok(
+        &run_arks(&repo, &["commit", "-m", "cp commit"], &[]),
+        "commit cp-src",
+    );
+    let cp_oid = assert_ok(&run_arks(&repo, &["rev-parse", "HEAD"], &[]), "rev-parse")
+        .trim()
+        .to_string();
+
+    assert_ok(
+        &run_arks(&repo, &["checkout", "main"], &[]),
+        "checkout main",
+    );
+    fs::write(repo.join("other.txt"), "other-main\r\n").unwrap();
+    assert_ok(&run_arks(&repo, &["add", "other.txt"], &[]), "add other");
+    assert_ok(
+        &run_arks(&repo, &["commit", "-m", "advance main"], &[]),
+        "commit main",
+    );
+
+    // Dirty check must report `shared.txt` at most once when genuinely modified
+    fs::write(repo.join("shared.txt"), "local-dirty\r\n").unwrap();
+    let dirty_fail = run_arks(&repo, &["cherry-pick", &cp_oid], &[]);
+    assert!(!dirty_fail.status.success(), "must refuse dirty worktree");
+    let stderr = String::from_utf8_lossy(&dirty_fail.stderr);
+    assert_eq!(
+        stderr.matches("\tshared.txt").count(),
+        1,
+        "shared.txt must be listed only once in dirty error:\n{stderr}"
+    );
+
+    // Restore clean CRLF on disk -> cherry-pick must succeed cleanly
+    assert_ok(
+        &run_arks(&repo, &["checkout", "--", "shared.txt"], &[]),
+        "restore shared",
+    );
+    assert_eq!(fs::read(repo.join("shared.txt")).unwrap(), b"line1\r\n");
+    assert_ok(
+        &run_arks(&repo, &["cherry-pick", &cp_oid], &[]),
+        "cherry-pick clean crlf",
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("cp.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "picked\n",
+        "cherry-picked file must have picked content"
+    );
+    let st_after = assert_ok(
+        &run_arks(&repo, &["status", "--porcelain=v1"], &[]),
+        "status clean after cherry-pick",
+    );
+    assert!(
+        st_after.is_empty(),
+        "expected clean status after cherry-pick, got: {st_after:?}"
+    );
+}
