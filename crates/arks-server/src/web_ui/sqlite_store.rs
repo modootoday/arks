@@ -23,13 +23,12 @@ use rusqlite::{
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const SQLITE_MAGIC_HEADER: &[u8; 16] = b"SQLite format 3\0";
 const ENV_SECRETS_KEK: &str = "ARKS_SERVE_SECRETS_KEK";
 const SECRET_AAD_VERSION: i64 = 1;
 const KEY_LEN: usize = 32;
@@ -221,33 +220,26 @@ fn open_conn(db_path: &Path, create: bool) -> Result<Connection, SqliteOpError> 
         fs::create_dir_all(parent)
             .map_err(|e| SqliteOpError::Msg(format!("create forge dir: {e}")))?;
     }
-    if db_path.exists() || !create {
-        match fs::metadata(db_path) {
-            Ok(meta) if meta.len() == 0 => {
-                if !create {
-                    return Err(SqliteOpError::Busy);
-                }
-                // Treat a 0-byte file on `create == true` as an uninitialized SQLite
-                // database so concurrent creators let SQLite open/lock/initialize it.
+    // Use stat(2) only (never raw fs::File::open + close on a live SQLite DB, which
+    // cancels POSIX fcntl advisory locks held by concurrent SQLite connections in this process).
+    match fs::metadata(db_path) {
+        Ok(meta) if meta.len() == 0 => {
+            if !create {
+                return Err(SqliteOpError::Busy);
             }
-            Ok(_) => {
-                let mut f = fs::File::open(db_path)
-                    .map_err(|e| SqliteOpError::Msg(format!("open {}: {e}", db_path.display())))?;
-                let mut hdr = [0u8; 16];
-                if f.read_exact(&mut hdr).is_err() || &hdr != SQLITE_MAGIC_HEADER {
-                    return Err(SqliteOpError::Msg(format!(
-                        "corrupt sqlite forge store {}",
-                        db_path.display()
-                    )));
-                }
-            }
-            Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(SqliteOpError::Msg(format!(
-                    "open {}: {e}",
-                    db_path.display()
-                )));
-            }
+            // Treat a 0-byte file on `create == true` as an uninitialized SQLite
+            // database so concurrent creators let SQLite open/lock/initialize it.
+        }
+        Ok(_) => {}
+        Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(SqliteOpError::Busy);
+        }
+        Err(e) => {
+            return Err(SqliteOpError::Msg(format!(
+                "open {}: {e}",
+                db_path.display()
+            )));
         }
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
