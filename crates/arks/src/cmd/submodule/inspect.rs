@@ -361,17 +361,14 @@ fn resolve_windows_sh() -> (std::path::PathBuf, Option<std::ffi::OsString>) {
                 if dir
                     .file_name()
                     .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+                    && let Some(parent) = dir.parent()
+                    && !parent
+                        .file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("usr"))
                 {
-                    if let Some(parent) = dir.parent() {
-                        if !parent
-                            .file_name()
-                            .is_some_and(|n| n.eq_ignore_ascii_case("usr"))
-                        {
-                            let usr_bin = parent.join("usr").join("bin");
-                            if usr_bin.is_dir() {
-                                extra_dirs.push(usr_bin);
-                            }
-                        }
+                    let usr_bin = parent.join("usr").join("bin");
+                    if usr_bin.is_dir() {
+                        extra_dirs.push(usr_bin);
                     }
                 }
                 break;
