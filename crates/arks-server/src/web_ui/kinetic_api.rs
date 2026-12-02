@@ -1563,5 +1563,37 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(api_headless_post_attest(&repo, &req_untrusted).status, 400);
+
+        // Non-admin caller cannot request server-side DSSE signing once users exist.
+        ForgeStore::update(repo.common_dir(), |s| {
+            s.users.push(crate::web_ui::store::UserAccount {
+                username: "bob".into(),
+                password_hash: String::new(),
+                role: "maintainer".into(),
+                ssh_keys: vec![],
+                created_at: 1_760_000_000,
+                totp_secret_b32: None,
+                recovery_codes: vec![],
+                external_ids: vec![],
+            });
+        })
+        .unwrap();
+        let req_non_admin_sign = HttpRequest::new(
+            "POST",
+            "/api/v1/kinetic/attest",
+            "",
+            serde_json::to_vec(&serde_json::json!({
+                "change_uid": "9999aaaabbbbcccc",
+                "commit_oid": commit_oid.to_hex(),
+                "command": ["cargo", "test"],
+                "exit_code": 0,
+                "stdout": "forged",
+                "policy_id": "g69-ci",
+                "sign": true,
+            }))
+            .unwrap(),
+        );
+        let non_admin_status = api_headless_post_attest(&repo, &req_non_admin_sign).status;
+        assert!(matches!(non_admin_status, 401 | 403));
     }
 }
