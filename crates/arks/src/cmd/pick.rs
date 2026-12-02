@@ -614,14 +614,15 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
             .find(|e| &e.path == *p && e.stage() == 0);
         let abs = work.join(p);
         let wt = match fs::symlink_metadata(&abs) {
-            Ok(meta) if meta.file_type().is_symlink() => fs::read_link(&abs).ok().and_then(|t| {
-                RawObject::new(
-                    ObjectKind::Blob,
-                    t.to_string_lossy().into_owned().into_bytes(),
-                )
-                .oid(repo.object_format())
-                .ok()
-            }),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                crate::cmd::shared::read_link_git_bytes(&abs)
+                    .ok()
+                    .and_then(|b| {
+                        RawObject::new(ObjectKind::Blob, b)
+                            .oid(repo.object_format())
+                            .ok()
+                    })
+            }
             Ok(meta) if meta.is_file() => {
                 if let Some(e) = entry.filter(|e| crate::cmd::shared::index_stat_matches(e, &meta))
                 {

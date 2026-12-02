@@ -387,10 +387,7 @@ fn worktree_clean_at(
         work.join(p)
     };
     if meta.file_type().is_symlink() {
-        let bytes = fs::read_link(&abs)?
-            .to_string_lossy()
-            .into_owned()
-            .into_bytes();
+        let bytes = crate::cmd::shared::read_link_git_bytes(&abs)?;
         Ok(RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())? == e.oid)
     } else {
         let raw = fs::read(&abs)?;

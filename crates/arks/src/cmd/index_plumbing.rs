@@ -84,10 +84,7 @@ fn hash_file(
     write: bool,
 ) -> CliResult<Oid> {
     let bytes = if meta.file_type().is_symlink() {
-        fs::read_link(abs)?
-            .to_string_lossy()
-            .into_owned()
-            .into_bytes()
+        crate::cmd::shared::read_link_git_bytes(abs)?
     } else {
         fs::read(abs)?
     };
@@ -471,10 +468,7 @@ impl Ui<'_> {
                 continue;
             }
             let bytes = if meta.file_type().is_symlink() {
-                fs::read_link(&abs)?
-                    .to_string_lossy()
-                    .into_owned()
-                    .into_bytes()
+                crate::cmd::shared::read_link_git_bytes(&abs)?
             } else {
                 fs::read(&abs)?
             };
@@ -955,8 +949,8 @@ fn worktree_matches(repo: &Repository, work: &Path, e: &IndexEntry) -> bool {
         return true;
     }
     let bytes = if meta.file_type().is_symlink() {
-        match fs::read_link(&abs) {
-            Ok(t) => t.to_string_lossy().into_owned().into_bytes(),
+        match crate::cmd::shared::read_link_git_bytes(&abs) {
+            Ok(b) => b,
             Err(_) => return false,
         }
     } else {

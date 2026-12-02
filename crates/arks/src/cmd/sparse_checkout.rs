@@ -314,9 +314,8 @@ fn is_worktree_entry_dirty(
         return false;
     }
     if is_link {
-        let bytes = match fs::read_link(abs) {
-            Ok(target) => target.to_string_lossy().into_owned().into_bytes(),
-            Err(_) => return false,
+        let Ok(bytes) = crate::cmd::shared::read_link_git_bytes(abs) else {
+            return false;
         };
         RawObject::new(ObjectKind::Blob, bytes)
             .oid(repo.object_format())
