@@ -39,12 +39,15 @@ jobs:
           token: ${{ secrets.ARKS_PORT_BOT_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Close open port-conflict issues resolved by merged PR
+        id: close
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          python3 -I scripts/port-control.py close-resolved-conflicts --pr-number "$PR_NUMBER"
+          python3 -I scripts/port-control.py close-resolved-conflicts \
+            --pr-number "$PR_NUMBER" \
+            --github-output "$GITHUB_OUTPUT"
 
       - name: Reconcile open auto-port PRs on merged target branch (zero LLM)
         id: reconcile
@@ -52,18 +55,20 @@ jobs:
           GH_TOKEN: ${{ secrets.ARKS_PORT_BOT_TOKEN || secrets.GITHUB_TOKEN }}
           ARKS_PORT_BOT_CUSTOM_TOKEN: ${{ secrets.ARKS_PORT_BOT_TOKEN != '' }}
           BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+          CLOSED_ISSUES: ${{ steps.close.outputs.closed_issues }}
         run: |
           set -euo pipefail
           python3 -I scripts/port-control.py reconcile-open-ports \
             --base "$BASE_BRANCH" \
+            --exclude-issues "$CLOSED_ISSUES" \
             --github-output "$GITHUB_OUTPUT"
 
-      - name: Drain queued port-conflict / dirty-pr items on freed target branch (best-effort)
+      - name: Drain queued port-conflict / dirty-pr / red-pr items on freed target branch (best-effort)
         if: steps.reconcile.outputs.should_dispatch_patrol == 'true'
         env:
           GH_TOKEN: ${{ secrets.ARKS_PORT_BOT_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           if ! gh workflow run daily-sec-patrol.yml --ref main -f invoke_agent=true; then
-            echo "Note: workflow_dispatch deferred (token lacks actions:write); 2-hour watchdog cron will drain queue."
+            echo "Note: workflow_dispatch deferred (token lacks actions:write); 6-hour watchdog cron will drain queue."
           fi

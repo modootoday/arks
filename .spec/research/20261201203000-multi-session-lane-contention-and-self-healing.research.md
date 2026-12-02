@@ -3,7 +3,7 @@ id: research:root/20261201203000
 title: Multi-session lane contention, priority inversion, and unattended self-healing analysis
 status: active
 created: 2026-12-01T20:30:00Z
-updated: 2026-12-02T11:15:00Z
+updated: 2026-12-02T15:35:00Z
 tags: [research, governance, multi-line, concurrency, lane-arbitration, self-healing, priority, agy]
 verify: manual
 rel:
@@ -89,3 +89,34 @@ However, a sixth failure mode surfaced live:
   same-repo `auto-port`/`L-security` PRs whose required checks have completed with failure (never
   firing while checks are still in progress, never firing on advisory-only failures, and attaching
   queued same-base `port-conflict` context so Layer 2 can fold follow-up fixes in place).
+
+## 5. Follow-Up Addendum (2026-12-02 UTC): F7 Patrol Trigger Storm, Ghost Dispatch & Concurrency Split
+
+After PR `#500` landed (`P2 red-pr` successfully auto-healed PR `#520` at `14:00Z`), a rapid
+multi-PR merge burst (`14:00Z`–`15:30Z`, PRs `#520`–`#550`) exposed **four trigger-amplification
+defects** that caused `Daily S-sec Patrol` to fire 15 times in 90 minutes:
+
+- **F7a (Eventual-consistency ghost dispatch):** In `close-port-conflicts` run `#46910183055`
+  (`15:05Z`), `close-resolved-conflicts` closed `#541` at `15:05:00Z`, and 3 seconds later
+  `reconcile-open-ports` queried `gh issue list --state open` which still returned `#541` from
+  GitHub's search index, firing a spurious `workflow_dispatch` (`#46910252140`).
+- **F7b (Un-gated post-merge dispatch):** `reconcile-open-ports` checked only whether any open
+  `port-conflict` existed on `--base`, ignoring `in_flight` issues, `(base, L-security)` healthy
+  lane occupancy (e.g., `#550` holding `v2.0:L-security` in run `#46913654839` -> no-op patrol
+  `#46913708771`), per-base/total PR caps, and already-active `daily-sec-patrol.yml` runs.
+- **F7c (Split concurrency groups & duplicate PR races):** `daily-sec-patrol.yml` scoped
+  concurrency by `${event}-${issue}-${label}`, allowing `issues` (`#46907070979`) and
+  `workflow_dispatch` (`#46908252136`) to execute concurrently before PRs were opened (producing
+  duplicate `#540 -> v1.0` PRs `#544` and `#548`), while `--issue-number` on `issues` events
+  bypassed `P2 dirty-pr`/`red-pr` preemption and oldest-first FIFO ordering.
+- **F7d (Transient API crash without retry):** `port-control.py`'s `gh_json()` lacked retries
+  (`close-port-conflicts` run `#46911784360` failed on a single transient `gh pr list` error).
+- **Resolution:**
+  1. Pass `closed_issues` from `close-resolved-conflicts` into `reconcile-open-ports --exclude-issues`.
+  2. Pre-gate `reconcile-open-ports` dispatch against `in_flight` issues, healthy `(base, L-security)`
+     lane occupancy, per-base/total PR caps, and active `daily-sec-patrol.yml` runs, plus add
+     exponential-backoff retries to `port-control.py` `gh_json()`.
+  3. Unify `daily-sec-patrol.yml` concurrency into a single `daily-sec-patrol-singleton` group
+     (routing non-trigger `issues: labeled` labels like `needs-human` into disposable noop groups),
+     run full prioritized sweeps on `issues` triggers (never bypassing `P0`–`P3` via `--issue-number`),
+     and relax the idle watchdog cron from `17 */2 * * *` to `17 */6 * * *`.

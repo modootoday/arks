@@ -22,9 +22,9 @@ name: Daily S-sec Patrol
 
 on:
   schedule:
-    # 2-hour off-peak watchdog (minute :17) for self-healing retry & queue drain;
-    # Layer 1 is deterministic Python and invokes Layer 2 strictly when actionable work exists (0 idle Gemini calls).
-    - cron: "17 */2 * * *"
+    # 6-hour off-peak watchdog (minute :17) for OSV scans, transient retries & safety-net queue drain;
+    # event-driven wakes handle merges/labels immediately, and Layer 1 invokes Layer 2 strictly when actionable work exists (0 idle Gemini calls).
+    - cron: "17 */6 * * *"
   issues:
     types: [labeled]
   workflow_dispatch:
@@ -58,7 +58,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: daily-sec-patrol-${{ github.event_name }}-${{ github.event.issue.number || 'all' }}-${{ github.event.label.name || 'default' }}
+  # All real triggers share one singleton group so issues/schedule/workflow_dispatch never race
+  # or open duplicate PRs; irrelevant label events (e.g. needs-human) route to disposable noop groups.
+  group: ${{ github.event_name == 'issues' && github.event.label.name != 'agy-approved' && github.event.label.name != 'port-conflict' && github.event.label.name != 'security-tracking' && format('daily-sec-patrol-noop-{0}', github.run_id) || 'daily-sec-patrol-singleton' }}
   cancel-in-progress: false
 
 jobs:
@@ -98,6 +100,7 @@ jobs:
           set -euo pipefail
           mkdir -p out/patrol
           python3 -I scripts/port-control.py reconcile-open-ports \
+            --skip-active-patrol-check \
             --out-json out/patrol/reconcile-report.json
 
       - name: Run Layer 1 deterministic multi-line patrol
@@ -106,7 +109,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           DRY_RUN: ${{ inputs.dry_run == true }}
-          ISSUE_NUM: ${{ github.event_name == 'issues' && github.event.issue.number || inputs.issue_number }}
+          ISSUE_NUM: ${{ github.event_name == 'workflow_dispatch' && inputs.issue_number || '' }}
         run: |
           set -euo pipefail
           mkdir -p out/patrol

@@ -1194,6 +1194,105 @@ class TestSelfHealingAndLaneArbitration(unittest.TestCase):
         self.assertIn("5a639932", prompt)
         self.assertIn("needs-owner", prompt)
 
+    def test_reconcile_dispatch_pre_gates_just_closed_in_flight_occupied_and_caps(self) -> None:
+        self.assertEqual(port_control.parse_exclude_issues("541, 542 "), {541, 542})
+        self.assertEqual(port_control.parse_exclude_issues(""), set())
+
+        open_prs = [
+            {
+                "number": 550,
+                "title": "fix(port): [v2.0] port #543",
+                "body": "Fixes #515\n- **Lane:** L-security\n",
+                "baseRefName": "v2.0",
+                "headRefName": "agy/fix/port-543-to-v2-0",
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "BLOCKED",
+                "labels": [{"name": "auto-port"}],
+            }
+        ]
+        open_conflicts = [
+            {
+                "number": 541,
+                "body": "<!-- arks:port-conflict:pr-540:to-v1.0 -->",
+                "labels": [{"name": "port-conflict"}],
+            },
+            {
+                "number": 515,
+                "body": "<!-- arks:port-conflict:pr-499:to-v2.0 -->",
+                "labels": [{"name": "port-conflict"}],
+            },
+            {
+                "number": 527,
+                "body": "<!-- arks:port-conflict:pr-524:to-v2.0 -->",
+                "labels": [{"name": "port-conflict"}],
+            },
+            {
+                "number": 532,
+                "body": "<!-- arks:port-conflict:pr-529:to-v2.0 -->",
+                "labels": [{"name": "port-conflict"}, {"name": "needs-owner"}],
+            },
+            {
+                "number": 560,
+                "body": "<!-- arks:port-conflict:pr-555:to-main -->",
+                "labels": [{"name": "port-conflict"}],
+            },
+        ]
+        waiting, deferred = port_control.filter_dispatchable_waiting_conflicts(
+            open_conflicts=open_conflicts,
+            open_prs=open_prs,
+            exclude_issues={541},
+            max_agent_prs_per_base=3,
+            max_agent_prs_total=6,
+        )
+        self.assertEqual(waiting, [560])
+        reasons = {d["number"]: d["reason"] for d in deferred}
+        self.assertEqual(reasons[541], "just_closed")
+        self.assertEqual(reasons[515], "in_flight_pr")
+        self.assertEqual(reasons[527], "lane_occupied:v2.0:L-security(#550)")
+        self.assertEqual(reasons[532], "needs_owner")
+
+        # When #550 is closed (or not present), #527 becomes dispatchable on v2.0.
+        waiting_after_close, _ = port_control.filter_dispatchable_waiting_conflicts(
+            open_conflicts=open_conflicts,
+            open_prs=open_prs,
+            target_filter="v2.0",
+            exclude_issues={541},
+            closed_stale_prs=[550],
+            max_agent_prs_per_base=3,
+            max_agent_prs_total=6,
+        )
+        self.assertEqual(waiting_after_close, [515, 527])
+
+        # Total cap suppresses new conflict dispatch.
+        waiting_capped, deferred_capped = port_control.filter_dispatchable_waiting_conflicts(
+            open_conflicts=[open_conflicts[-1]],
+            open_prs=open_prs,
+            max_agent_prs_per_base=3,
+            max_agent_prs_total=1,
+        )
+        self.assertEqual(waiting_capped, [])
+        self.assertEqual(deferred_capped[0]["reason"], "agent_pr_cap_reached")
+
+        self.assertTrue(port_control.has_active_patrol_run([{"status": "in_progress"}]))
+        self.assertTrue(port_control.has_active_patrol_run([{"status": "queued"}]))
+        self.assertFalse(port_control.has_active_patrol_run([{"status": "completed"}]))
+
+    def test_patrol_and_close_workflows_enforce_singleton_and_exclude_issues(self) -> None:
+        patrol_yml = (REPO_ROOT / ".github" / "workflows" / "daily-sec-patrol.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("daily-sec-patrol-singleton", patrol_yml)
+        self.assertIn("daily-sec-patrol-noop-", patrol_yml)
+        self.assertIn('cron: "17 */6 * * *"', patrol_yml)
+        self.assertIn("--skip-active-patrol-check", patrol_yml)
+        self.assertNotIn("github.event.issue.number", patrol_yml)
+
+        close_yml = (REPO_ROOT / ".github" / "workflows" / "close-port-conflicts.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("--github-output \"$GITHUB_OUTPUT\"", close_yml)
+        self.assertIn("--exclude-issues \"$CLOSED_ISSUES\"", close_yml)
+
 
 if __name__ == "__main__":
     unittest.main()
