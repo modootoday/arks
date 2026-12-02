@@ -598,11 +598,14 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
     // Local changes to paths the pick touches would be overwritten.
     let base_map = tree_map_of(&repo, &base_tree)?;
     let theirs_map = tree_map_of(&repo, &theirs_tree)?;
-    let touched: Vec<&String> = base_map
+    let mut touched: Vec<&String> = base_map
         .keys()
         .chain(theirs_map.keys())
         .filter(|k| base_map.get(*k) != theirs_map.get(*k))
         .collect();
+    touched.sort();
+    touched.dedup();
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let mut dirty = Vec::new();
     for p in &touched {
         let entry = index
@@ -610,12 +613,29 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
             .iter()
             .find(|e| &e.path == *p && e.stage() == 0);
         let abs = work.join(p);
-        let on_disk = fs::read(&abs).ok().map(|b| {
-            RawObject::new(ObjectKind::Blob, b)
+        let wt = match fs::symlink_metadata(&abs) {
+            Ok(meta) if meta.file_type().is_symlink() => fs::read_link(&abs).ok().and_then(|t| {
+                RawObject::new(
+                    ObjectKind::Blob,
+                    t.to_string_lossy().into_owned().into_bytes(),
+                )
                 .oid(repo.object_format())
                 .ok()
-        });
-        let wt = on_disk.flatten();
+            }),
+            Ok(meta) if meta.is_file() => {
+                if let Some(e) = entry.filter(|e| crate::cmd::shared::index_stat_matches(e, &meta))
+                {
+                    Some(e.oid)
+                } else {
+                    fs::read(&abs).ok().and_then(|b| {
+                        eol_cfg
+                            .worktree_blob_oid(&repo, &work, p, entry.map(|e| &e.oid), &b)
+                            .ok()
+                    })
+                }
+            }
+            _ => None,
+        };
         let worktree_dirty = wt != entry.map(|e| e.oid) && !(wt.is_none() && entry.is_none());
         let index_dirty = o.no_commit && entry.map(|e| e.oid) != head_map.get(*p).copied();
         if worktree_dirty || index_dirty {

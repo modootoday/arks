@@ -1257,15 +1257,24 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         let common_dir = repo.common_dir().to_path_buf();
         let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
         let format = repo.object_format();
+        let entry_oid_of = |rel: &str| -> Option<arks_oid::Oid> {
+            if renormalize {
+                None
+            } else {
+                stage0_exact(&index.entries, rel).map(|i| index.entries[i].oid)
+            }
+        };
         let workers = parallel_workers(dirty.len());
         if workers <= 1 {
             for rel in dirty {
+                let existing_oid = entry_oid_of(&rel);
                 let entry = stage_blob_entry(
+                    &repo,
                     &work,
-                    &common_dir,
                     &objects_dir,
                     &eol_cfg,
                     &rel,
+                    existing_oid.as_ref(),
                     chmod_mode,
                     format,
                 )?;
@@ -1275,22 +1284,29 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
             let chunk = dirty.len().div_ceil(workers);
             let mut staged: Vec<IndexEntry> = Vec::with_capacity(dirty.len());
             let mut worker_err: Option<CliError> = None;
+            let entries_ref = &index.entries;
+            let repo_ref = &repo;
             thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
                 for piece in dirty.chunks(chunk) {
                     let objects_dir = &objects_dir;
-                    let common_dir = &common_dir;
                     let eol_cfg = &eol_cfg;
                     let work = &work;
                     handles.push(scope.spawn(move || -> CliResult<Vec<IndexEntry>> {
                         let mut local = Vec::with_capacity(piece.len());
                         for rel in piece {
+                            let existing_oid = if renormalize {
+                                None
+                            } else {
+                                stage0_exact(entries_ref, rel).map(|i| entries_ref[i].oid)
+                            };
                             local.push(stage_blob_entry(
+                                repo_ref,
                                 work,
-                                common_dir,
                                 objects_dir,
                                 eol_cfg,
                                 rel,
+                                existing_oid.as_ref(),
                                 chmod_mode,
                                 format,
                             )?);
@@ -1415,12 +1431,14 @@ fn parallel_workers(n: usize) -> usize {
         .min(n)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stage_blob_entry(
+    repo: &Repository,
     work: &Path,
-    common_dir: &Path,
     objects_dir: &Path,
     eol_cfg: &crate::cmd::attr::EolConfig,
     rel: &str,
+    existing_oid: Option<&arks_oid::Oid>,
     chmod_mode: Option<u32>,
     format: arks_store::ObjectFormat,
 ) -> CliResult<IndexEntry> {
@@ -1437,9 +1455,10 @@ fn stage_blob_entry(
         if let Some(filtered) = apply_clean_filter(work, rel, &payload)? {
             payload = filtered;
         }
-        // Apply gitattributes(5) checkin EOL normalization (CRLF -> LF for text files).
+        // Apply gitattributes(5) checkin EOL normalization (CRLF -> LF for text files),
+        // honoring has_cr_in_index unless `--renormalize` cleared `existing_oid`.
         if let std::borrow::Cow::Owned(norm) =
-            eol_cfg.normalize_checkin(work, common_dir, rel, &payload)
+            eol_cfg.normalize_checkin_for_entry(repo, work, rel, existing_oid, &payload)
         {
             payload = norm;
         }

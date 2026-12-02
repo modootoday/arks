@@ -87,8 +87,8 @@ pub enum Untracked {
 
 #[derive(Clone, Copy)]
 struct WorktreeCheckCtx<'a> {
+    repo: &'a arks_repo::Repository,
     work: &'a Path,
-    common_dir: &'a Path,
     eol_cfg: &'a crate::cmd::attr::EolConfig,
     cwd_is_work: bool,
     format: arks_store::ObjectFormat,
@@ -147,7 +147,7 @@ fn check_worktree_entry(
     } else {
         let raw = fs::read(&abs)?;
         ctx.eol_cfg
-            .normalize_checkin(ctx.work, ctx.common_dir, &e.path, &raw)
+            .normalize_checkin_for_entry(ctx.repo, ctx.work, &e.path, Some(&e.oid), &raw)
             .into_owned()
     };
     let oid = RawObject::new(ObjectKind::Blob, bytes).oid(ctx.format)?;
@@ -272,8 +272,8 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
     let format = repo.object_format();
     let index_mtime = crate::cmd::shared::index_file_mtime(repo);
     let check_ctx = WorktreeCheckCtx {
+        repo,
         work: &work,
-        common_dir: &common_dir,
         eol_cfg: &eol_cfg,
         cwd_is_work,
         format,
