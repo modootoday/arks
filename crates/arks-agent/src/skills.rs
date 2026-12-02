@@ -498,7 +498,7 @@ mod tests {
             assert!(!s.name.starts_with('-') && !s.name.ends_with('-') && !s.name.contains("--"));
             assert!(!s.description.is_empty() && s.description.len() <= 1024);
             assert!(
-                s.content.starts_with("---\n"),
+                s.content.lines().next() == Some("---"),
                 "{} missing frontmatter",
                 s.name
             );
