@@ -10,6 +10,84 @@ html[data-theme="dark"] .mt-logo {
   }
 }
 
+/* Keep top-level header navigation single-row at desktop breakpoints (SoT Rule 37) */
+.mt-header nav a,
+.mt-header nav button,
+.mt-header .mt-nav a,
+.mt-header .mt-nav button {
+  white-space: nowrap;
+}
+
+/* Comfortable prose measure and vertical rhythm across documentation pages (SoT Rule 37) */
+article.mt-doc .mt-hero > p:first-of-type {
+  max-width: 46rem;
+  line-height: 1.75;
+  text-wrap: pretty;
+}
+
+article.mt-doc .mt-hero > p,
+article.mt-doc .mt-section > p,
+article.mt-doc .mt-section > ul,
+article.mt-doc .mt-section > ol {
+  max-width: 46rem;
+}
+
+article.mt-doc p,
+article.mt-doc li {
+  line-height: 1.75;
+  text-wrap: pretty;
+}
+
+article.mt-doc li + li {
+  margin-top: 0.45rem;
+}
+
+article.mt-doc h1,
+article.mt-doc h2,
+article.mt-doc h3 {
+  text-wrap: balance;
+}
+
+article.mt-doc h2 {
+  line-height: 1.28;
+  margin-top: 2.25rem;
+}
+
+article.mt-doc h3 {
+  line-height: 1.35;
+  margin-top: 1.6rem;
+}
+
+/* Prevent inline code chips from colliding vertically across wrapped prose lines */
+article.mt-doc :not(pre) > code {
+  font-size: 0.86em;
+  line-height: 1.35;
+  padding: 0.1em 0.36em;
+}
+
+/* Readable, scannable Markdown tables (line-height >= 1.65, generous padding) */
+.mt-table > table {
+  font-size: 0.9375rem;
+  line-height: 1.65;
+}
+
+.mt-table :is(th, td) {
+  padding: 0.72rem 1rem;
+}
+
+.mt-table td :not(pre) > code {
+  font-size: 0.84em;
+}
+
+.mt-table th {
+  letter-spacing: 0.01em;
+}
+
+article.mt-doc blockquote {
+  line-height: 1.7;
+  padding-block: 0.75rem;
+}
+
 /* Framed borders for real Forge Web UI captures and architecture SVGs */
 img[src*="/assets/images/forge-ui/"],
 img[src*="/assets/diagrams/"] {
