@@ -611,7 +611,7 @@ fn run_pre_push(
         };
         stdin.push_str(&format!("{lref} {loid} {} {remote}\n", u.dst));
     }
-    let mut child = std::process::Command::new(&hook)
+    let mut child = crate::cmd::hooks::hook_command(&hook)
         .arg(name)
         .arg(url)
         .env("GIT_DIR", repo.git_dir())

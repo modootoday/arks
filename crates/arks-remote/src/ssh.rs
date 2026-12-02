@@ -154,6 +154,39 @@ fn resolve_effective_ssh_target_from_env(
     (url.destination(), url.port, None)
 }
 
+fn build_ssh_command(
+    ssh_command: Option<&str>,
+    port: Option<u16>,
+    host: &str,
+    identity_file: Option<&std::path::Path>,
+    remote_cmd: &str,
+) -> Command {
+    if let Some(wrapper) = ssh_command {
+        // Match Git: sh -c '$GIT_SSH_COMMAND "$@"' 'sh' [-p port] host remote_cmd
+        let mut c = crate::win_shell::shell_command();
+        c.arg("-c").arg(format!("{wrapper} \"$@\"")).arg("sh");
+        if let Some(p) = port {
+            c.arg("-p").arg(p.to_string());
+        }
+        c.arg(host).arg(remote_cmd);
+        c
+    } else {
+        let ssh_prog = crate::win_shell::resolve_windows_program("ssh")
+            .unwrap_or_else(|| std::path::PathBuf::from("ssh"));
+        let mut c = Command::new(ssh_prog);
+        crate::win_shell::apply_windows_shell_path(&mut c);
+        c.arg("-o").arg("BatchMode=yes");
+        if let Some(id) = identity_file {
+            c.arg("-i").arg(id).arg("-o").arg("IdentitiesOnly=yes");
+        }
+        if let Some(p) = port {
+            c.arg("-p").arg(p.to_string());
+        }
+        c.arg(host).arg(remote_cmd);
+        c
+    }
+}
+
 fn spawn_ssh(
     port: Option<u16>,
     host: &str,
@@ -166,27 +199,13 @@ fn spawn_ssh(
     let ssh_command = std::env::var("GIT_SSH_COMMAND")
         .or_else(|_| std::env::var("ARKS_SSH_COMMAND"))
         .ok();
-    let mut cmd = if let Some(wrapper) = ssh_command {
-        // Match Git: sh -c '$GIT_SSH_COMMAND "$@"' 'sh' [-p port] host remote_cmd
-        let mut c = Command::new("sh");
-        c.arg("-c").arg(format!("{wrapper} \"$@\"")).arg("sh");
-        if let Some(p) = port {
-            c.arg("-p").arg(p.to_string());
-        }
-        c.arg(host).arg(remote_cmd);
-        c
-    } else {
-        let mut c = Command::new("ssh");
-        c.arg("-o").arg("BatchMode=yes");
-        if let Some(id) = identity_file {
-            c.arg("-i").arg(id).arg("-o").arg("IdentitiesOnly=yes");
-        }
-        if let Some(p) = port {
-            c.arg("-p").arg(p.to_string());
-        }
-        c.arg(host).arg(remote_cmd);
-        c
-    };
+    let mut cmd = build_ssh_command(
+        ssh_command.as_deref(),
+        port,
+        host,
+        identity_file,
+        remote_cmd,
+    );
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -284,5 +303,33 @@ Host corp-git
         let (dest2, port2, _) = resolve_effective_ssh_target(&explicit, cfg, home);
         assert_eq!(dest2, "custom@example.com");
         assert_eq!(port2, Some(2200));
+    }
+
+    #[test]
+    fn ssh_command_builder_uses_resolved_shell_and_args() {
+        let cmd = build_ssh_command(
+            Some("ssh -o BatchMode=yes"),
+            Some(2222),
+            "git@example.com",
+            None,
+            "git-upload-pack '/repo.git'",
+        );
+        assert_eq!(cmd.get_program(), crate::win_shell::resolve_windows_sh());
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "-c",
+                "ssh -o BatchMode=yes \"$@\"",
+                "sh",
+                "-p",
+                "2222",
+                "git@example.com",
+                "git-upload-pack '/repo.git'",
+            ]
+        );
     }
 }

@@ -104,27 +104,22 @@ pub(crate) fn run_sync_hook_with_args(
     exec_hook_file(repo, work.as_deref(), &path, name, args, stdin)
 }
 
-#[cfg(windows)]
-fn resolve_windows_sh() -> PathBuf {
-    for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)"] {
-        if let Some(root) = std::env::var_os(env_key) {
-            let base = PathBuf::from(root).join("Git");
-            for rel in ["bin/sh.exe", "usr/bin/sh.exe"] {
-                let cand = base.join(rel);
-                if cand.is_file() {
-                    return cand;
-                }
-            }
-        }
-    }
-    PathBuf::from("sh")
-}
+pub(crate) use arks_remote::win_shell::{apply_windows_shell_path, shell_command, shell_path_arg};
 
 #[cfg(windows)]
-fn normalize_shell_path(p: &Path) -> String {
-    let raw = p.to_string_lossy();
-    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-    stripped.replace('\\', "/")
+pub(crate) use arks_remote::win_shell::{normalize_shell_path, resolve_windows_program};
+
+pub(crate) fn hook_command(path: &Path) -> Command {
+    #[cfg(windows)]
+    {
+        let mut c = shell_command();
+        c.arg(normalize_shell_path(path));
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new(path)
+    }
 }
 
 fn exec_hook_file(
@@ -136,20 +131,10 @@ fn exec_hook_file(
     stdin: Option<&[u8]>,
 ) -> CliResult<()> {
     // Unix: execute hook path directly. Windows host advisory: prefer Git for
-    // Windows `sh.exe` (or `sh` on PATH) rather than `bash` so we never hit
-    // the Windows System32 WSL `bash.exe` stub when running `#!/bin/sh` hooks.
-    let mut cmd = {
-        #[cfg(windows)]
-        {
-            let mut c = Command::new(resolve_windows_sh());
-            c.arg(normalize_shell_path(path));
-            c
-        }
-        #[cfg(not(windows))]
-        {
-            Command::new(path)
-        }
-    };
+    // Windows `sh.exe` (with Git `usr/bin` and `bin` on `PATH`) rather than
+    // `bash` so we never hit the Windows System32 WSL `bash.exe` stub when
+    // running `#!/bin/sh` hooks.
+    let mut cmd = hook_command(path);
     cmd.args(args);
     cmd.env("GIT_DIR", repo.git_dir());
     if let Some(wt) = work {
