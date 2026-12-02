@@ -8,6 +8,10 @@
 //!
 //! Plaintext secret values are never written to SQLite `forge_snapshot`, `store.json`, or logs.
 
+use super::sqlite_compat::{
+    self, Connection, ErrorCode, OpenFlags, OptionalExtension as _, Transaction,
+    TransactionBehavior, params,
+};
 use super::store::{
     CURRENT_SCHEMA_VERSION, FileLockGuard, ForgeStore, acquire_lockfile, acquire_store_lock,
     active_forge_dir, atomic_write_file, atomic_write_file_0600, invalidate_store_cache, now_unix,
@@ -16,10 +20,6 @@ use super::store::{
 use base64::Engine as _;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use ring::rand::{SecureRandom as _, SystemRandom};
-use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension as _, Transaction, TransactionBehavior,
-    params,
-};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
@@ -138,23 +138,23 @@ fn ct_eq_32(a: &[u8; KEY_LEN], b: &[u8; KEY_LEN]) -> bool {
 }
 
 enum SqliteOpError {
-    Sqlite(rusqlite::Error),
+    Sqlite(sqlite_compat::Error),
     Busy,
     Msg(String),
 }
-impl From<rusqlite::Error> for SqliteOpError {
-    fn from(e: rusqlite::Error) -> Self {
+impl From<sqlite_compat::Error> for SqliteOpError {
+    fn from(e: sqlite_compat::Error) -> Self {
         Self::Sqlite(e)
     }
 }
 
-fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+fn is_sqlite_busy(err: &sqlite_compat::Error) -> bool {
     matches!(
         err.sqlite_error_code(),
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
     ) || matches!(
         err,
-        rusqlite::Error::SqliteFailure(f, _) if matches!(f.extended_code & 0xff, 5 | 6)
+        sqlite_compat::Error::SqliteFailure(f, _) if matches!(f.extended_code & 0xff, 5 | 6)
     )
 }
 
@@ -249,7 +249,7 @@ fn open_conn(db_path: &Path, create: bool) -> Result<Connection, SqliteOpError> 
         } else {
             OpenFlags::empty()
         };
-    let conn = Connection::open_with_flags(db_path, flags)?;
+    let mut conn = Connection::open_with_flags(db_path, flags)?;
     conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
     if create {
         conn.execute_batch(WRITE_PRAGMAS_SQL)?;
@@ -916,7 +916,7 @@ fn insert_secret_in_tx(
 }
 
 impl EncryptedSecretRow {
-    fn from_row(r: &rusqlite::Row<'_>, off: usize) -> rusqlite::Result<Self> {
+    fn from_row(r: &sqlite_compat::Row<'_>, off: usize) -> sqlite_compat::Result<Self> {
         Ok(Self {
             wrapped_dek: r.get(off)?,
             dek_nonce: r.get(off + 1)?,
@@ -937,7 +937,7 @@ fn fetch_all_secret_rows(
         .query_map([], |r| {
             Ok((r.get::<_, String>(0)?, EncryptedSecretRow::from_row(r, 1)?))
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+        .collect::<sqlite_compat::Result<Vec<_>>>()?)
 }
 
 fn get_secret_inner(
@@ -1012,7 +1012,7 @@ pub fn list_encrypted_secret_names(git_dir: &Path) -> Result<Vec<(String, i64)>,
             conn.prepare("SELECT name,updated_at FROM action_secrets ORDER BY name ASC")?;
         Ok(stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+            .collect::<sqlite_compat::Result<Vec<_>>>()?)
     })?
     .unwrap_or_default())
 }

@@ -11,13 +11,13 @@ use super::auth_api::{
     corrupt_store_json_response, enforce_admin_rbac, enforce_pat_scope, enforce_read_visibility,
     json_response, resolve_actor, verify_csrf_if_mutating,
 };
+use super::sqlite_compat::{
+    self, Connection, ErrorCode, OpenFlags, OptionalExtension as _, Params, Row, Transaction,
+    TransactionBehavior, params,
+};
 use super::store::{ForgeStore, active_forge_dir, now_unix, parse_form_urlencoded};
 use crate::http::{HttpRequest, HttpResponse};
 use arks_repo::Repository;
-use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension as _, Params, Row, Transaction,
-    TransactionBehavior, params,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -112,11 +112,11 @@ pub struct OrgTeamRecord {
 }
 
 enum DbErr {
-    Sql(rusqlite::Error),
+    Sql(sqlite_compat::Error),
     Msg(String),
 }
-impl From<rusqlite::Error> for DbErr {
-    fn from(e: rusqlite::Error) -> Self {
+impl From<sqlite_compat::Error> for DbErr {
+    fn from(e: sqlite_compat::Error) -> Self {
         Self::Sql(e)
     }
 }
@@ -146,7 +146,7 @@ fn with_busy_retry<T>(mut op: impl FnMut() -> Result<T, DbErr>) -> Result<T, Str
                 let busy = matches!(
                     e.sqlite_error_code(),
                     Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-                ) || matches!(e, rusqlite::Error::SqliteFailure(f, _) if matches!(f.extended_code & 0xff, 5 | 6));
+                ) || matches!(e, sqlite_compat::Error::SqliteFailure(f, _) if matches!(f.extended_code & 0xff, 5 | 6));
                 if !busy {
                     return Err(format!("org rbac db: {e}"));
                 }
@@ -165,6 +165,7 @@ fn open_db(dir: &Path) -> Result<Connection, DbErr> {
         fs::create_dir_all(p).map_err(|e| DbErr::Msg(format!("create forge dir: {e}")))?;
     }
     let c = Connection::open(&path)?;
+    let mut c = c;
     c.busy_timeout(Duration::from_millis(10_000))?;
     c.execute_batch(INIT_SQL)?;
     Ok(c)
@@ -181,7 +182,7 @@ fn with_readonly_conn<T>(
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     with_busy_retry(|| {
-        let c = Connection::open_with_flags(&path, flags)?;
+        let mut c = Connection::open_with_flags(&path, flags)?;
         c.busy_timeout(Duration::from_millis(10_000))?;
         match f(&c) {
             Ok(v) => Ok(v),
@@ -219,7 +220,7 @@ fn is_valid_user(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-fn row_org(r: &Row<'_>) -> rusqlite::Result<OrgRecord> {
+fn row_org(r: &Row<'_>) -> sqlite_compat::Result<OrgRecord> {
     Ok(OrgRecord {
         slug: r.get(0)?,
         display_name: r.get(1)?,

@@ -7,6 +7,9 @@ use super::auth_api::{
     corrupt_store_json_response, enforce_read_visibility, enforce_write_rbac, json_response,
     pusher_from_http,
 };
+use super::sqlite_compat::{
+    self, Connection, ErrorCode, OpenFlags, Row, TransactionBehavior, params,
+};
 use super::store::{ForgeStore, active_forge_dir, now_unix, parse_form_urlencoded};
 use crate::http::{HttpRequest, HttpResponse};
 use crate::push_policy::Pusher;
@@ -18,7 +21,6 @@ use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore as _;
-use rusqlite::{Connection, ErrorCode, OpenFlags, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
@@ -104,23 +106,23 @@ fn db_err(e: impl Display) -> String {
 }
 
 enum DbOpErr {
-    Sqlite(rusqlite::Error),
+    Sqlite(sqlite_compat::Error),
     Msg(String),
 }
 
-impl From<rusqlite::Error> for DbOpErr {
-    fn from(e: rusqlite::Error) -> Self {
+impl From<sqlite_compat::Error> for DbOpErr {
+    fn from(e: sqlite_compat::Error) -> Self {
         Self::Sqlite(e)
     }
 }
 
-fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+fn is_sqlite_busy(err: &sqlite_compat::Error) -> bool {
     matches!(
         err.sqlite_error_code(),
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
     ) || matches!(
         err,
-        rusqlite::Error::SqliteFailure(f, _) if matches!(f.extended_code & 0xff, 5 | 6)
+        sqlite_compat::Error::SqliteFailure(f, _) if matches!(f.extended_code & 0xff, 5 | 6)
     )
 }
 
@@ -162,7 +164,7 @@ fn open_db_raw(dir: &Path) -> Result<Connection, DbOpErr> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(&path, flags)?;
+    let mut conn = Connection::open_with_flags(&path, flags)?;
     conn.busy_timeout(Duration::from_millis(10_000))?;
     conn.execute_batch(INIT_SQL)?;
     Ok(conn)
@@ -172,7 +174,7 @@ fn open_db(dir: &Path) -> Result<Connection, String> {
     with_busy_retry(|| open_db_raw(dir))
 }
 
-fn row_to_entry(r: &Row<'_>) -> rusqlite::Result<MergeQueueEntry> {
+fn row_to_entry(r: &Row<'_>) -> sqlite_compat::Result<MergeQueueEntry> {
     let (pr_raw, checks, ci): (i64, String, i64) = (r.get(1)?, r.get(10)?, r.get(11)?);
     Ok(MergeQueueEntry {
         id: r.get(0)?,
@@ -210,7 +212,8 @@ fn query_entries(
         None => stmt.query_map([], row_to_entry),
     }
     .map_err(db_err)?;
-    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
+    rows.collect::<sqlite_compat::Result<Vec<_>>>()
+        .map_err(db_err)
 }
 
 fn is_entry_active(dir: &Path, id: i64) -> Result<bool, String> {
@@ -301,7 +304,7 @@ fn insert_queued_tx(
     pr: i64,
     refs: (&str, &str, &str),
     meta: (Option<&str>, &str),
-) -> rusqlite::Result<Option<MergeQueueEntry>> {
+) -> sqlite_compat::Result<Option<MergeQueueEntry>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let dq = "SELECT COUNT(*) FROM merge_queue_entries WHERE pr_number=?1 AND status IN ('queued','testing')";
     if tx.query_row(dq, params![pr], |r| r.get::<_, i64>(0))? > 0 {

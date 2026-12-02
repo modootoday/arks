@@ -32,6 +32,7 @@ mod polish;
 mod projects_wiki;
 pub mod qr_svg;
 pub mod saml;
+mod sqlite_compat;
 pub mod sqlite_store;
 pub mod sse;
 pub(crate) mod stacks;

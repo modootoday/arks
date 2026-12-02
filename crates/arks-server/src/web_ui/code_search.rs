@@ -5,6 +5,10 @@
 //! Pure-Rust linear-time Thompson NFA regex subset (zero external regex crate, zero ReDoS).
 
 use super::auth_api::{enforce_read_visibility, json_response, json_serialize_response};
+use super::sqlite_compat::{
+    self, Connection, ErrorCode, OpenFlags, OptionalExtension as _, TransactionBehavior, params,
+    params_from_iter,
+};
 use super::store::{ForgeStore, active_forge_dir, parse_form_urlencoded};
 use super::{
     ActiveTab, ICON_FILE, RepoContext, html_escape, load_blob, render_page, render_partial,
@@ -13,10 +17,6 @@ use super::{
 use crate::http::{HttpRequest, HttpResponse};
 use arks_oid::Oid;
 use arks_repo::Repository;
-use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension as _, TransactionBehavior, params,
-    params_from_iter,
-};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -108,21 +108,23 @@ impl SearchError {
     }
 }
 
-fn db_err(e: rusqlite::Error) -> String {
+fn db_err(e: sqlite_compat::Error) -> String {
     format!("trigram sqlite: {e}")
 }
 
-fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+fn is_sqlite_busy(err: &sqlite_compat::Error) -> bool {
     matches!(
         err.sqlite_error_code(),
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
     ) || matches!(
         err,
-        rusqlite::Error::SqliteFailure(f, _) if matches!(f.extended_code & 0xff, 5 | 6)
+        sqlite_compat::Error::SqliteFailure(f, _) if matches!(f.extended_code & 0xff, 5 | 6)
     )
 }
 
-fn with_busy_retry<T, F: FnMut() -> rusqlite::Result<T>>(mut op: F) -> rusqlite::Result<T> {
+fn with_busy_retry<T, F: FnMut() -> sqlite_compat::Result<T>>(
+    mut op: F,
+) -> sqlite_compat::Result<T> {
     let deadline = Instant::now() + BUSY_RETRY_BUDGET;
     let mut attempt = 0u32;
     loop {
@@ -175,10 +177,10 @@ fn open_existing_db_readonly(common_dir: &Path) -> Option<Connection> {
     .ok()
 }
 
-fn cached_stats(conn: &Connection, hex: &str) -> rusqlite::Result<Option<TrigramIndexStats>> {
+fn cached_stats(conn: &Connection, hex: &str) -> sqlite_compat::Result<Option<TrigramIndexStats>> {
     let sql = "SELECT value FROM meta WHERE key=?1";
     let get = |k| {
-        conn.query_row(sql, [k], |r| r.get::<_, String>(0))
+        conn.query_row(sql, params![k], |r| r.get::<_, String>(0))
             .optional()
     };
     if get("indexed_head_oid")?.as_deref() != Some(hex) {
@@ -226,7 +228,7 @@ fn sync_tx(
     hex: &str,
     tree: &HashMap<String, Oid>,
     conn: &mut Connection,
-) -> rusqlite::Result<TrigramIndexStats> {
+) -> sqlite_compat::Result<TrigramIndexStats> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(st) = cached_stats(&tx, hex)? {
         tx.commit()?;
@@ -235,12 +237,12 @@ fn sync_tx(
     let cur: HashMap<String, (i64, String)> = {
         let mut q = tx.prepare("SELECT file_id,path,blob_oid FROM files")?;
         let rows = q.query_map([], |r| Ok((r.get(1)?, (r.get(0)?, r.get(2)?))))?;
-        rows.collect::<rusqlite::Result<_>>()?
+        rows.collect::<sqlite_compat::Result<_>>()?
     };
     let (mut removed, mut indexed) = (0usize, 0usize);
-    let del = |id: i64| -> rusqlite::Result<()> {
-        tx.execute("DELETE FROM trigrams WHERE file_id=?1", [id])?;
-        tx.execute("DELETE FROM files WHERE file_id=?1", [id])?;
+    let del = |id: i64| -> sqlite_compat::Result<()> {
+        tx.execute("DELETE FROM trigrams WHERE file_id=?1", params![id])?;
+        tx.execute("DELETE FROM files WHERE file_id=?1", params![id])?;
         Ok(())
     };
     for (p, &(id, _)) in &cur {
@@ -699,7 +701,7 @@ fn find_lit(line: &str, needle: &str, lower: &str, cs: bool) -> Option<usize> {
     f.find(lower).map(|b| f[..b].chars().count())
 }
 
-fn query_and(conn: &Connection, tgs: &[[u8; 3]]) -> rusqlite::Result<Vec<(String, String)>> {
+fn query_and(conn: &Connection, tgs: &[[u8; 3]]) -> sqlite_compat::Result<Vec<(String, String)>> {
     let sub = vec!["SELECT file_id FROM trigrams WHERE trigram=?"; tgs.len()].join(" INTERSECT ");
     let sql = format!("SELECT path,blob_oid FROM files WHERE file_id IN ({sub}) ORDER BY path ASC");
     let mut st = conn.prepare(&sql)?;
@@ -707,7 +709,7 @@ fn query_and(conn: &Connection, tgs: &[[u8; 3]]) -> rusqlite::Result<Vec<(String
     st.query_map(p, |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
 }
 
-fn load_candidates(conn: &Connection, plan: &Plan) -> rusqlite::Result<Vec<(String, String)>> {
+fn load_candidates(conn: &Connection, plan: &Plan) -> sqlite_compat::Result<Vec<(String, String)>> {
     match plan.as_slice() {
         [] => {
             let mut st = conn.prepare("SELECT path,blob_oid FROM files ORDER BY path ASC")?;
@@ -728,12 +730,12 @@ fn load_candidates_for_oid(
     conn: &mut Connection,
     target_hex: &str,
     plan: &Plan,
-) -> rusqlite::Result<Option<Vec<(String, String)>>> {
+) -> sqlite_compat::Result<Option<Vec<(String, String)>>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
     let indexed: Option<String> = tx
         .query_row(
             "SELECT value FROM meta WHERE key=?1",
-            ["indexed_head_oid"],
+            params!["indexed_head_oid"],
             |r| r.get(0),
         )
         .optional()?;

@@ -6,6 +6,10 @@
 
 #![forbid(unsafe_code)]
 
+use super::sqlite_compat::{
+    self, Connection, ErrorCode, OpenFlags, OptionalExtension as _, Transaction,
+    TransactionBehavior, params,
+};
 use super::{
     admin_2fa::record_audit,
     auth_api::{
@@ -22,10 +26,6 @@ use arks_repo::Repository;
 use base64::{Engine as _, engine::general_purpose as b64gp};
 use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
 use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
-use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension as _, Transaction, TransactionBehavior,
-    params,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -107,11 +107,11 @@ type ChalRow = (String, Option<String>, String, String);
 type CredRow = (String, String, i64, Vec<u8>, u32, String);
 
 enum DbErr {
-    Sql(rusqlite::Error),
+    Sql(sqlite_compat::Error),
     Msg(String),
 }
-impl From<rusqlite::Error> for DbErr {
-    fn from(e: rusqlite::Error) -> Self {
+impl From<sqlite_compat::Error> for DbErr {
+    fn from(e: sqlite_compat::Error) -> Self {
         Self::Sql(e)
     }
 }
@@ -158,11 +158,11 @@ macro_rules! bail {
     };
 }
 
-fn is_busy_sql(e: &rusqlite::Error) -> bool {
+fn is_busy_sql(e: &sqlite_compat::Error) -> bool {
     matches!(
         e.sqlite_error_code(),
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-    ) || matches!(e, rusqlite::Error::SqliteFailure(x, _) if matches!(x.extended_code & 0xff, 5 | 6))
+    ) || matches!(e, sqlite_compat::Error::SqliteFailure(x, _) if matches!(x.extended_code & 0xff, 5 | 6))
 }
 
 fn with_busy_retry<T>(
@@ -217,7 +217,7 @@ fn with_readonly_conn<T>(
     let (dl, mut n) = (Instant::now() + Duration::from_secs(15), 0u32);
     loop {
         let r = (|| -> Result<T, DbErr> {
-            let c = Connection::open_with_flags(&p, flags)?;
+            let mut c = Connection::open_with_flags(&p, flags)?;
             c.busy_timeout(Duration::from_millis(10_000))?;
             f(&c)
         })();
@@ -528,7 +528,7 @@ fn load_chal(d: &Path, chal: &str, k: &str, now: i64) -> Result<Option<ChalRow>,
 }
 
 fn load_cred(d: &Path, cid: &str) -> Result<Option<CredRow>, HttpResponse> {
-    fn map_cred_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CredRow> {
+    fn map_cred_row(r: &sqlite_compat::Row<'_>) -> sqlite_compat::Result<CredRow> {
         let sc = u32::try_from(r.get::<_, i64>(4)?).unwrap_or(u32::MAX);
         Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, sc, r.get(5)?))
     }
@@ -539,7 +539,7 @@ fn load_cred(d: &Path, cid: &str) -> Result<Option<CredRow>, HttpResponse> {
         || None,
         |c| match c.query_row(q, params![cid], map_cred_row) {
             Ok(v) => Ok(Some(v)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(sqlite_compat::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) if e.to_string().contains("no such column") => Ok(c
                 .query_row(q_legacy, params![cid], map_cred_row)
                 .optional()?),

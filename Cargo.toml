@@ -126,8 +126,8 @@ tree-sitter-python = "0.25"
 tree-sitter-typescript = "0.23"
 tree-sitter-go = "0.25"
 tree-sitter-json = "0.24"
-# Embedded bundled SQLite (MIT wrapper + Public-Domain SQLite amalgamation) for unified WAL forge storage (G68).
-rusqlite = { version = "0.38", features = ["bundled"] }
+# Embedded bundled SQLite (`Apache-2.0 OR MIT` wrapper + SQLite 3.54.1 amalgamation) for unified WAL forge storage (G68; RUSTSEC-2026-0459 fix, MSRV 1.88).
+sqlite = { version = "0.37", features = ["bundled"] }
 
 [profile.dev]
 # Keep host advisory builds light when many agents share the machine.
