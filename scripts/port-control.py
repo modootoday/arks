@@ -26,6 +26,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import time
 from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -86,8 +87,17 @@ def run_cmd(
     return proc
 
 
-def gh_json(args: list[str]) -> Any:
-    return json.loads(run_cmd(["gh", *args]).stdout)
+def gh_json(args: list[str], retries: int = 3) -> Any:
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        try:
+            return json.loads(run_cmd(["gh", *args]).stdout)
+        except (RuntimeError, json.JSONDecodeError) as exc:
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(2 * (attempt + 1))
+    assert last_err is not None
+    raise last_err
 
 
 def load_manifest(path: pathlib.Path | str | None = None) -> dict[str, Any]:
@@ -1022,39 +1032,56 @@ def cmd_close_resolved_conflicts(args: argparse.Namespace) -> int:
         pr_body=pr.get("body", ""),
         open_conflict_issues=open_conflicts,
     )
+    pr_text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
+    closed_issue_nums: set[int] = set()
+    if base_branch == "main":
+        closed_issue_nums.update(int(n) for n in FIXES_ISSUE_RE.findall(pr_text))
+
     if not matches:
         print(f"No open port-conflict issues matched merged PR #{args.pr_number} ({base_branch}).")
-        return 0
+    else:
+        merge_sha = ((pr.get("mergeCommit") or {}).get("oid") or "")[:8]
+        sha_note = f" (`{merge_sha}`)" if merge_sha else ""
+        for issue_num, reason in matches:
+            comment = (
+                f"Resolved on `{base_branch}` by merged PR #{args.pr_number} "
+                f"({pr.get('url', '')}){sha_note} — {reason}. Closing port-conflict tracker automatically."
+            )
+            if args.dry_run:
+                print(f"[DRY-RUN] Would close issue #{issue_num}: {comment}")
+                continue
+            run_cmd(
+                [
+                    "gh",
+                    "issue",
+                    "close",
+                    str(issue_num),
+                    *repo_flags,
+                    "--comment",
+                    comment,
+                ]
+            )
+            closed_issue_nums.add(issue_num)
+            print(f"Closed port-conflict issue #{issue_num} ({reason}).")
 
-    merge_sha = ((pr.get("mergeCommit") or {}).get("oid") or "")[:8]
-    sha_note = f" (`{merge_sha}`)" if merge_sha else ""
-    for issue_num, reason in matches:
-        comment = (
-            f"Resolved on `{base_branch}` by merged PR #{args.pr_number} "
-            f"({pr.get('url', '')}){sha_note} — {reason}. Closing port-conflict tracker automatically."
-        )
-        if args.dry_run:
-            print(f"[DRY-RUN] Would close issue #{issue_num}: {comment}")
-            continue
-        run_cmd(
-            [
-                "gh",
-                "issue",
-                "close",
-                str(issue_num),
-                *repo_flags,
-                "--comment",
-                comment,
-            ]
-        )
-        print(f"Closed port-conflict issue #{issue_num} ({reason}).")
+    gh_out = getattr(args, "github_output", None) or os.environ.get("GITHUB_OUTPUT")
+    if gh_out:
+        csv = ",".join(str(n) for n in sorted(closed_issue_nums))
+        with open(gh_out, "a", encoding="utf-8") as fh:
+            fh.write(f"closed_issues={csv}\n")
     return 0
 
 
 PORT_BRANCH_TRUSTED_RE = re.compile(r"^agy/fix/port-(\d+)-to-[a-z0-9-]+$")
+AGENT_BRANCH_RE = re.compile(r"^(?:agy|claude)/")
+PR_LANE_RE = re.compile(
+    r"^\s*-\s*\*\*Lane:\*\*\s*(L-[a-z0-9-]+)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
 PORT_CONFLICT_MARKER_RE = re.compile(
     r"<!--\s*arks:port-conflict:pr-(\d+):to-([^\s]+)\s*-->"
 )
+ACTIVE_RUN_STATUSES = {"in_progress", "queued", "waiting", "requested", "pending"}
 REQUIRED_CHECK_NAMES = {
     "lint (fmt + clippy)",
     "test (ubuntu-24.04)",
@@ -1172,6 +1199,120 @@ def is_stale_frozen_auto_port(
 def parse_port_conflict_target(body: str) -> str | None:
     m = PORT_CONFLICT_MARKER_RE.search(body or "")
     return m.group(2).strip() if m else None
+
+
+def parse_exclude_issues(raw: str | None) -> set[int]:
+    out: set[int] = set()
+    for part in re.split(r"[\s,]+", str(raw or "").strip()):
+        if part.isdigit():
+            out.add(int(part))
+    return out
+
+
+def parse_pr_lane(body: str) -> str | None:
+    m = PR_LANE_RE.search(body or "")
+    return m.group(1).strip() if m else None
+
+
+def find_in_flight_issue_numbers(open_prs: list[dict[str, Any]]) -> set[int]:
+    referenced: set[int] = set()
+    for pr in open_prs:
+        text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
+        for match in FIXES_ISSUE_RE.findall(text):
+            referenced.add(int(match))
+    return referenced
+
+
+def count_open_agent_prs(open_prs: list[dict[str, Any]]) -> tuple[int, dict[str, int]]:
+    total = 0
+    by_base: dict[str, int] = {}
+    for pr in open_prs:
+        head = str(pr.get("headRefName") or "")
+        if AGENT_BRANCH_RE.match(head):
+            total += 1
+            base = str(pr.get("baseRefName") or "unknown")
+            by_base[base] = by_base.get(base, 0) + 1
+    return total, by_base
+
+
+def compute_healthy_occupied_lanes(
+    open_prs: list[dict[str, Any]],
+) -> dict[tuple[str, str], list[int]]:
+    occupied: dict[tuple[str, str], list[int]] = {}
+    for pr in open_prs:
+        labels = extract_label_names(pr.get("labels"))
+        if is_pr_conflicting(pr):
+            continue
+        if "needs-owner" not in labels and find_failed_required_checks(pr):
+            continue
+        base = str(pr.get("baseRefName") or "main")
+        lane = parse_pr_lane(str(pr.get("body") or ""))
+        if not lane:
+            if "auto-port" in labels or PORT_BRANCH_TRUSTED_RE.match(str(pr.get("headRefName") or "")):
+                lane = "L-security"
+        if lane:
+            occupied.setdefault((base, lane), []).append(int(pr["number"]))
+    return occupied
+
+
+def filter_dispatchable_waiting_conflicts(
+    *,
+    open_conflicts: list[dict[str, Any]],
+    open_prs: list[dict[str, Any]],
+    target_filter: str = "",
+    exclude_issues: set[int] | None = None,
+    closed_stale_prs: list[int] | None = None,
+    max_agent_prs_per_base: int | None = None,
+    max_agent_prs_total: int | None = None,
+) -> tuple[list[int], list[dict[str, Any]]]:
+    """Return (dispatchable_issue_numbers, deferred_records) matching Layer 1 arbitration rules."""
+    closed_pr_set = set(closed_stale_prs or [])
+    effective_prs = [pr for pr in open_prs if int(pr["number"]) not in closed_pr_set]
+    in_flight = find_in_flight_issue_numbers(effective_prs)
+    occupied = compute_healthy_occupied_lanes(effective_prs)
+    open_total, open_by_base = count_open_agent_prs(effective_prs)
+    excluded = set(exclude_issues or set())
+
+    waiting: list[int] = []
+    deferred: list[dict[str, Any]] = []
+    for issue in open_conflicts:
+        num = int(issue["number"])
+        if num in excluded:
+            deferred.append({"number": num, "reason": "just_closed"})
+            continue
+        lbls = extract_label_names(issue.get("labels"))
+        if "needs-owner" in lbls:
+            deferred.append({"number": num, "reason": "needs_owner"})
+            continue
+        tgt = parse_port_conflict_target(str(issue.get("body") or ""))
+        if target_filter and tgt and tgt != target_filter:
+            continue
+        if num in in_flight:
+            deferred.append({"number": num, "reason": "in_flight_pr"})
+            continue
+        if tgt:
+            holders = occupied.get((tgt, "L-security"))
+            if holders:
+                deferred.append(
+                    {"number": num, "reason": f"lane_occupied:{tgt}:L-security(#{holders[0]})"}
+                )
+                continue
+            if max_agent_prs_per_base is not None and open_by_base.get(tgt, 0) >= max_agent_prs_per_base:
+                deferred.append({"number": num, "reason": f"base_pr_cap_reached:{tgt}"})
+                continue
+        if max_agent_prs_total is not None and open_total >= max_agent_prs_total:
+            deferred.append({"number": num, "reason": "agent_pr_cap_reached"})
+            continue
+        waiting.append(num)
+    return sorted(waiting), deferred
+
+
+def has_active_patrol_run(runs: list[dict[str, Any]]) -> bool:
+    for run in runs:
+        status = str(run.get("status") or "").lower()
+        if status in ACTIVE_RUN_STATUSES:
+            return True
+    return False
 
 
 def cmd_reconcile_open_ports(args: argparse.Namespace) -> int:
@@ -1374,8 +1515,11 @@ def cmd_reconcile_open_ports(args: argparse.Namespace) -> int:
         if orig_head:
             run_cmd(["git", "checkout", orig_head], check=False)
 
-    # 3. Check whether queued port-conflict issues (without needs-owner), un-rebasable
-    #    DIRTY PRs, or red auto-port PRs are waiting on the target line(s) to wake patrol.
+    # 3. Check whether genuinely unblocked port-conflict issues, un-rebasable DIRTY PRs,
+    #    or red auto-port PRs are waiting on the target line(s) before waking patrol.
+    gov_cfg = manifest.get("governance", {})
+    max_total = int(gov_cfg.get("max_open_agent_prs_total", 6))
+    max_per_base = int(gov_cfg.get("max_open_agent_prs_per_base", 3))
     open_conflicts = gh_json(
         [
             "issue",
@@ -1391,24 +1535,47 @@ def cmd_reconcile_open_ports(args: argparse.Namespace) -> int:
             "number,body,labels",
         ]
     )
-    waiting_conflicts: list[int] = []
-    for issue in open_conflicts:
-        lbls = extract_label_names(issue.get("labels"))
-        if "needs-owner" in lbls:
-            continue
-        tgt = parse_port_conflict_target(str(issue.get("body") or ""))
-        if target_filter and tgt and tgt != target_filter:
-            continue
-        waiting_conflicts.append(int(issue["number"]))
+    waiting_conflicts, deferred_conflicts = filter_dispatchable_waiting_conflicts(
+        open_conflicts=open_conflicts,
+        open_prs=open_prs,
+        target_filter=target_filter,
+        exclude_issues=parse_exclude_issues(getattr(args, "exclude_issues", None)),
+        closed_stale_prs=closed_stale,
+        max_agent_prs_per_base=max_per_base,
+        max_agent_prs_total=max_total,
+    )
 
-    should_dispatch = bool(needs_agent_rebase or red_ports or waiting_conflicts)
+    candidate_dispatch = bool(needs_agent_rebase or red_ports or waiting_conflicts)
+    patrol_already_running = False
+    if candidate_dispatch and not getattr(args, "skip_active_patrol_check", False):
+        try:
+            recent_runs = gh_json(
+                [
+                    "run",
+                    "list",
+                    *repo_flags,
+                    "--workflow",
+                    "daily-sec-patrol.yml",
+                    "--limit",
+                    "10",
+                    "--json",
+                    "databaseId,status",
+                ]
+            )
+            patrol_already_running = has_active_patrol_run(recent_runs)
+        except Exception as exc:
+            print(f"Note: could not check active patrol runs ({exc}); proceeding.", file=sys.stderr)
+
+    should_dispatch = candidate_dispatch and not patrol_already_running
     report = {
         "base_filter": target_filter or None,
         "closed_stale": closed_stale,
         "rebased_clean": rebased_clean,
         "needs_agent_rebase": needs_agent_rebase,
         "red_ports": red_ports,
-        "waiting_conflicts": sorted(waiting_conflicts),
+        "waiting_conflicts": waiting_conflicts,
+        "deferred_conflicts": deferred_conflicts,
+        "patrol_already_running": patrol_already_running,
         "should_dispatch_patrol": should_dispatch,
         "actions": actions,
     }
@@ -1480,6 +1647,7 @@ def main() -> int:
     p_close.add_argument("--repo", default=None)
     p_close.add_argument("--pr-number", type=int, required=True)
     p_close.add_argument("--dry-run", action="store_true")
+    p_close.add_argument("--github-output", default=None)
     p_close.set_defaults(func=cmd_close_resolved_conflicts)
 
     p_rec = sub.add_parser(
@@ -1488,6 +1656,16 @@ def main() -> int:
     )
     p_rec.add_argument("--repo", default=None)
     p_rec.add_argument("--base", default=None, help="Optional base branch filter")
+    p_rec.add_argument(
+        "--exclude-issues",
+        default="",
+        help="Comma-separated issue numbers just closed (eventual-consistency guard)",
+    )
+    p_rec.add_argument(
+        "--skip-active-patrol-check",
+        action="store_true",
+        help="Skip querying active daily-sec-patrol.yml runs (used when invoked inside patrol)",
+    )
     p_rec.add_argument("--dry-run", action="store_true")
     p_rec.add_argument("--out-json", default=None)
     p_rec.add_argument("--github-output", default=None)
