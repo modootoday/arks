@@ -103,7 +103,9 @@ pub use wallet::{WalletKind, cmd_wallet_helper, is_os_wallet_helper, wallet_help
 pub mod win_shell {
     //! Cross-platform POSIX shell & Git-for-Windows tool resolution without spawning `git`.
 
-    use std::ffi::{OsStr, OsString};
+    #[cfg(any(windows, test))]
+    use std::ffi::OsStr;
+    use std::ffi::OsString;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -195,21 +197,35 @@ pub mod win_shell {
     }
 
     #[cfg(any(windows, test))]
-    fn git_posix_bin_dirs_from(roots: &[PathBuf]) -> Vec<PathBuf> {
+    fn git_usr_bin_dirs_from(roots: &[PathBuf]) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
-        let mut push_unique = |p: PathBuf| {
-            if !dirs.contains(&p) {
-                dirs.push(p);
-            }
-        };
         for root in roots {
             let usr_bin = root.join("usr").join("bin");
-            if usr_bin.is_dir() {
-                push_unique(usr_bin);
+            if usr_bin.is_dir() && !dirs.contains(&usr_bin) {
+                dirs.push(usr_bin);
             }
+        }
+        dirs
+    }
+
+    #[cfg(any(windows, test))]
+    fn git_bin_dirs_from(roots: &[PathBuf]) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        for root in roots {
             let bin = root.join("bin");
-            if bin.is_dir() {
-                push_unique(bin);
+            if bin.is_dir() && !dirs.contains(&bin) {
+                dirs.push(bin);
+            }
+        }
+        dirs
+    }
+
+    #[cfg(windows)]
+    fn git_posix_bin_dirs_from(roots: &[PathBuf]) -> Vec<PathBuf> {
+        let mut dirs = git_usr_bin_dirs_from(roots);
+        for d in git_bin_dirs_from(roots) {
+            if !dirs.contains(&d) {
+                dirs.push(d);
             }
         }
         dirs
@@ -220,10 +236,13 @@ pub mod win_shell {
         path_env: Option<&OsStr>,
         roots: &[PathBuf],
     ) -> Option<OsString> {
-        let prepend = git_posix_bin_dirs_from(roots);
-        if prepend.is_empty() {
+        let prepend = git_usr_bin_dirs_from(roots);
+        let append = git_bin_dirs_from(roots);
+        if prepend.is_empty() && append.is_empty() {
             return None;
         }
+        // Prepend Git\usr\bin (POSIX utilities only, no git.exe) ahead of existing PATH,
+        // and append Git\bin at the end so Git\bin\git.exe never shadows arks shims.
         let mut combined = Vec::new();
         for d in prepend {
             if !combined.contains(&d) {
@@ -235,6 +254,11 @@ pub mod win_shell {
                 if !combined.contains(&d) {
                     combined.push(d);
                 }
+            }
+        }
+        for d in append {
+            if !combined.contains(&d) {
+                combined.push(d);
             }
         }
         std::env::join_paths(combined).ok()
@@ -256,9 +280,9 @@ pub mod win_shell {
         }
     }
 
-    /// Return an augmented `PATH` prepending Git-for-Windows `usr\bin` and `bin`
-    /// directories when present on Windows, so POSIX tools inside `sh -c`
-    /// (`true`, `grep`, `touch`, `ssh`, etc.) resolve reliably.
+    /// Return an augmented `PATH` prepending Git-for-Windows `usr\bin` (no `git.exe`)
+    /// and appending `bin` when present on Windows, so POSIX tools inside `sh -c`
+    /// (`true`, `grep`, `touch`, `ssh`, etc.) resolve reliably without shadowing `arks` shims.
     pub fn augmented_windows_path() -> Option<OsString> {
         #[cfg(windows)]
         {
@@ -272,15 +296,15 @@ pub mod win_shell {
         }
     }
 
-    /// Build a `Command` for `sh` (`sh.exe` on Windows with Git `usr\bin` and `bin`
-    /// prepended to `PATH`).
+    /// Build a `Command` for `sh` (`sh.exe` on Windows with Git `usr\bin` prepended
+    /// and `bin` appended to `PATH`).
     pub fn shell_command() -> Command {
         let mut cmd = Command::new(resolve_windows_sh());
         apply_windows_shell_path(&mut cmd);
         cmd
     }
 
-    /// Prepend Git `usr\bin` and `bin` to `cmd`'s `PATH` on Windows when present.
+    /// Prepend Git `usr\bin` and append `bin` to `cmd`'s `PATH` on Windows when present.
     pub fn apply_windows_shell_path(cmd: &mut Command) {
         if let Some(path) = augmented_windows_path() {
             cmd.env("PATH", path);
@@ -386,9 +410,47 @@ pub mod win_shell {
 
             let aug = augmented_windows_path_from(Some(path_env.as_os_str()), &roots).unwrap();
             let parts: Vec<PathBuf> = std::env::split_paths(&aug).collect();
-            assert_eq!(parts[0], usr_bin_dir);
-            assert_eq!(parts[1], bin_dir);
-            assert!(parts.contains(&other_dir));
+            let usr_bin_idx = parts.iter().position(|p| p == &usr_bin_dir).unwrap();
+            let other_idx = parts.iter().position(|p| p == &other_dir).unwrap();
+            let cmd_idx = parts.iter().position(|p| p == &cmd_dir).unwrap();
+            let bin_idx = parts.iter().position(|p| p == &bin_dir).unwrap();
+            assert_eq!(usr_bin_idx, 0);
+            assert!(usr_bin_idx < other_idx);
+            assert!(other_idx < bin_idx);
+            assert!(cmd_idx < bin_idx);
+        }
+
+        #[test]
+        fn augmented_windows_path_does_not_shadow_git_shim_with_git_bin() {
+            let tmp = tempfile::tempdir().unwrap();
+            let shim_dir = tmp.path().join("shims");
+            let git_root = tmp.path().join("Git");
+            let cmd_dir = git_root.join("cmd");
+            let bin_dir = git_root.join("bin");
+            let usr_bin_dir = git_root.join("usr").join("bin");
+            std::fs::create_dir_all(&shim_dir).unwrap();
+            std::fs::create_dir_all(&cmd_dir).unwrap();
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            std::fs::create_dir_all(&usr_bin_dir).unwrap();
+            std::fs::write(shim_dir.join("git.exe"), b"").unwrap();
+            std::fs::write(cmd_dir.join("git.exe"), b"").unwrap();
+            std::fs::write(bin_dir.join("git.exe"), b"").unwrap();
+            std::fs::write(bin_dir.join("sh.exe"), b"").unwrap();
+            std::fs::write(usr_bin_dir.join("sh.exe"), b"").unwrap();
+
+            let path_env = std::env::join_paths([&shim_dir, &cmd_dir]).unwrap();
+            let roots = git_install_roots_from(Some(path_env.as_os_str()));
+            let aug = augmented_windows_path_from(Some(path_env.as_os_str()), &roots).unwrap();
+            let parts: Vec<PathBuf> = std::env::split_paths(&aug).collect();
+
+            let usr_bin_idx = parts.iter().position(|p| p == &usr_bin_dir).unwrap();
+            let shim_idx = parts.iter().position(|p| p == &shim_dir).unwrap();
+            let cmd_idx = parts.iter().position(|p| p == &cmd_dir).unwrap();
+            let bin_idx = parts.iter().position(|p| p == &bin_dir).unwrap();
+            assert_eq!(usr_bin_idx, 0);
+            assert!(usr_bin_idx < shim_idx);
+            assert!(shim_idx < cmd_idx);
+            assert!(shim_idx < bin_idx);
         }
 
         #[test]

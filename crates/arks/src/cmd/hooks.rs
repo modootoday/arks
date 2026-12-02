@@ -109,12 +109,10 @@ pub(crate) fn run_sync_hook_with_args(
     exec_hook_file(repo, work.as_deref(), &path, name, args, stdin)
 }
 
-pub(crate) use arks_remote::win_shell::{
-    apply_windows_shell_path, resolve_windows_program, shell_command, shell_path_arg,
-};
+pub(crate) use arks_remote::win_shell::{apply_windows_shell_path, shell_command, shell_path_arg};
 
 #[cfg(windows)]
-pub(crate) use arks_remote::win_shell::normalize_shell_path;
+pub(crate) use arks_remote::win_shell::{normalize_shell_path, resolve_windows_program};
 
 pub(crate) fn hook_command(path: &Path) -> Command {
     #[cfg(windows)]
