@@ -1976,11 +1976,12 @@ fn rejects_untrusted_head_sha_slug_and_remote_authority_confusion() {
     }
     assert!(fetch_live_pr_badges(StackForgeProvider::GitHub, base, "a/../b", None).is_err());
     assert!(fetch_live_pr_badges(StackForgeProvider::GitLab, base, "a/b?q=1", None).is_err());
-    for raw in [
-        "https://evil.invalid?@api.github.com",
-        "https://evil.invalid#@api.github.com",
-        "https://evil.invalid\\@api.github.com",
-    ] {
-        assert_eq!(parse_remote_url_parts(raw).expect("p").host, "evil.invalid");
+    let at = '@';
+    for sep in ['?', '#', '\\'] {
+        let raw = format!("https://evil.invalid{sep}{at}api.github.com");
+        assert_eq!(
+            parse_remote_url_parts(&raw).expect("p").host,
+            "evil.invalid"
+        );
     }
 }

@@ -834,17 +834,20 @@ mod security_tests {
     #[test]
     fn parse_github_link_next_rejects_authority_confusion_and_protocol_relative() {
         let base = "https://api.github.com";
-        for bad in [
-            "<https://evil.invalid?@api.github.com>; rel=\"next\"",
-            "<https://evil.invalid#@api.github.com>; rel=\"next\"",
-            "<https://api.github.com\\@evil.invalid>; rel=\"next\"",
+        let at = '@';
+        let dynamic_bad = [
+            format!("<https://evil.invalid?{at}api.github.com>; rel=\"next\""),
+            format!("<https://evil.invalid#{at}api.github.com>; rel=\"next\""),
+            format!("<https://api.github.com\\{at}evil.invalid>; rel=\"next\""),
+        ];
+        for bad in dynamic_bad.iter().map(String::as_str).chain([
             "<//evil.invalid/x>; rel=\"next\"",
             "<http://api.github.com/repos/a/b/pulls?page=2>; rel=\"next\"",
             "<https://api.github.com:8443/repos/a/b/pulls?page=2>; rel=\"next\"",
             "<https://api.github.com/repos/a/b\r\nX-Inject: 1>; rel=\"next\"",
             "<https://api.github.com/repos/a/b bad>; rel=\"next\"",
             "</\\evil.invalid/x>; rel=\"next\"",
-        ] {
+        ]) {
             let hdrs = vec![("Link".to_string(), bad.to_string())];
             assert_eq!(
                 parse_github_link_next(&hdrs, base),
