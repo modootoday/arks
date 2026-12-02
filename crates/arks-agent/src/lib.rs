@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod https;
+pub mod skills;
 
 use std::env;
 use std::fs;
@@ -33,6 +34,7 @@ pub const GROUPS: &[&str] = &[
     "run",
     "serve",
     "bot",
+    "skills",
     "doctor",
 ];
 
@@ -113,6 +115,7 @@ COMMANDS:
     provider      list|show|test|set|smoke LLM endpoints (OpenAI-compatible / Ollama)
     config        show|path agent configuration (secrets redacted)
     doctor        Configuration and TCP reachability check
+    skills        list|show|install|doctor built-in Agent Skills (offline, cross-agent)
     chat          Multi-turn OpenAI-compatible chat (`--message TEXT` repeated)
     review        Review stdin/file via OpenAI-compatible chat (`--smoke [--mock]` diagnostic)
     cev-check     Structural CEV path/config inspection
@@ -242,6 +245,7 @@ pub fn run_from_args(args: &[String]) -> ExitCode {
         "provider" => cmd_provider(&args[1..]),
         "config" => cmd_config(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
+        "skills" => skills::cmd_skills(&args[1..]),
         "chat" => cmd_chat(&args[1..]),
         "review" => cmd_review(&args[1..]),
         "cev-check" => cmd_cev_check(&args[1..]),
