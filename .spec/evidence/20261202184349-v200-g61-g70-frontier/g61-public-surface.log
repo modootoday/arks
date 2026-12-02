@@ -1,0 +1,9 @@
+## Public Surface Drift Audit — **PASS**
+
+- **Workspace version (`Cargo.toml`):** `1.3.0`
+- **Docs markdown pages:** `37`
+- **Hard errors:** `0`
+- **Alignment warnings:** `0`
+
+All checked public-surface artifacts are aligned with `main`.
+
