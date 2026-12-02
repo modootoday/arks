@@ -252,17 +252,79 @@ fn parse_gitmodules(text: &str) -> Vec<Module> {
 }
 
 fn unquote(v: &str) -> String {
-    v.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(v)
-        .to_string()
+    let mut out = String::new();
+    let mut in_quote = false;
+    let mut pending_ws = String::new();
+    let mut started = false;
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                out.push_str(&pending_ws);
+                pending_ws.clear();
+                in_quote = !in_quote;
+                started = true;
+            }
+            '\\' => {
+                out.push_str(&pending_ws);
+                pending_ws.clear();
+                started = true;
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('b') => {
+                        out.pop();
+                    }
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('\n') => {}
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => {}
+                }
+            }
+            '#' | ';' if !in_quote => break,
+            c if c.is_whitespace() && !in_quote => {
+                if started {
+                    pending_ws.push(c);
+                }
+            }
+            c => {
+                out.push_str(&pending_ws);
+                pending_ws.clear();
+                out.push(c);
+                started = true;
+            }
+        }
+    }
+    out
 }
 
 fn parse_submodule_section(header: &str) -> Option<String> {
     let inner = header.trim().strip_prefix('[')?.strip_suffix(']')?;
-    let rest = inner.strip_prefix("submodule")?.trim();
-    let name = rest.strip_prefix('"')?.strip_suffix('"')?;
-    (!name.is_empty()).then(|| name.to_string())
+    let rest = if inner
+        .get(..9)
+        .is_some_and(|s| s.eq_ignore_ascii_case("submodule"))
+    {
+        inner[9..].trim()
+    } else {
+        return None;
+    };
+    let q = rest.strip_prefix('"')?;
+    let mut name = String::new();
+    let mut chars = q.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => name.push(chars.next()?),
+            '"' => {
+                return (chars.as_str().trim().is_empty() && !name.is_empty()).then_some(name);
+            }
+            other => name.push(other),
+        }
+    }
+    None
 }
 
 fn is_relative_url(url: &str) -> bool {
@@ -294,7 +356,10 @@ fn resolve_relative_url(base: &str, url: &str) -> String {
 
 fn section_name(section: &str) -> String {
     match section.split_once('.') {
-        Some((s, sub)) => format!("[{s} \"{sub}\"]"),
+        Some((s, sub)) => {
+            let esc = sub.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("[{s} \"{esc}\"]")
+        }
         None => format!("[{section}]"),
     }
 }
@@ -366,11 +431,27 @@ fn cfg_set(text: &str, section: &str, key: &str, value: &str) -> String {
 }
 
 fn quote_value(v: &str) -> String {
-    if v.starts_with(' ') || v.ends_with(' ') || v.contains(['#', ';']) {
-        format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
-    } else {
-        v.to_string()
+    let quote = v.starts_with(|c: char| c.is_ascii_whitespace())
+        || v.ends_with(|c: char| c.is_ascii_whitespace())
+        || v.contains(';')
+        || v.contains('#');
+    let mut s = String::new();
+    if quote {
+        s.push('"');
     }
+    for c in v.chars() {
+        match c {
+            '\n' => s.push_str("\\n"),
+            '\t' => s.push_str("\\t"),
+            '"' => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            c => s.push(c),
+        }
+    }
+    if quote {
+        s.push('"');
+    }
+    s
 }
 
 /// Remove `key` from `section`; `None` when it was not set.
@@ -1637,6 +1718,77 @@ fn sm_foreach(args: &[String]) -> CliResult<()> {
     foreach_in(&sp, &args[i..], quiet, recursive, "")
 }
 
+#[cfg(windows)]
+fn resolve_windows_sh() -> (PathBuf, Option<std::ffi::OsString>) {
+    let mut sh_path: Option<PathBuf> = None;
+    let mut extra_dirs: Vec<PathBuf> = Vec::new();
+    let cur_path = std::env::var_os("PATH");
+    if let Some(ref pv) = cur_path {
+        for dir in std::env::split_paths(pv) {
+            let cand = dir.join("sh.exe");
+            if cand.is_file() {
+                sh_path = Some(cand);
+                if dir
+                    .file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+                {
+                    if let Some(parent) = dir.parent() {
+                        if !parent
+                            .file_name()
+                            .is_some_and(|n| n.eq_ignore_ascii_case("usr"))
+                        {
+                            let usr_bin = parent.join("usr").join("bin");
+                            if usr_bin.is_dir() {
+                                extra_dirs.push(usr_bin);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if sh_path.is_none() {
+        for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            if let Some(root) = std::env::var_os(env_key) {
+                let base = if env_key == "LOCALAPPDATA" {
+                    PathBuf::from(root).join("Programs").join("Git")
+                } else {
+                    PathBuf::from(root).join("Git")
+                };
+                for rel in ["bin/sh.exe", "usr/bin/sh.exe"] {
+                    let cand = base.join(rel);
+                    if cand.is_file() {
+                        let usr_bin = base.join("usr").join("bin");
+                        if usr_bin.is_dir() {
+                            extra_dirs.push(usr_bin);
+                        }
+                        let bin = base.join("bin");
+                        if bin.is_dir() {
+                            extra_dirs.push(bin);
+                        }
+                        sh_path = Some(cand);
+                        break;
+                    }
+                }
+                if sh_path.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    let sh = sh_path.unwrap_or_else(|| PathBuf::from("sh"));
+    let joined_path = if extra_dirs.is_empty() {
+        None
+    } else {
+        if let Some(pv) = cur_path {
+            extra_dirs.extend(std::env::split_paths(&pv));
+        }
+        std::env::join_paths(extra_dirs).ok()
+    };
+    (sh, joined_path)
+}
+
 fn foreach_in(
     sp: &Super,
     cmd: &[String],
@@ -1659,6 +1811,16 @@ fn foreach_in(
         std::io::stdout().flush()?;
         let abs = sp.work.join(&e.path);
         if !cmd.is_empty() {
+            #[cfg(windows)]
+            let mut c = {
+                let (sh, new_path) = resolve_windows_sh();
+                let mut c = std::process::Command::new(sh);
+                if let Some(p) = new_path {
+                    c.env("PATH", p);
+                }
+                c
+            };
+            #[cfg(not(windows))]
             let mut c = std::process::Command::new("sh");
             if cmd.len() == 1 {
                 c.arg("-c").arg(&cmd[0]);
@@ -2021,6 +2183,35 @@ mod tests {
         assert_eq!(
             relative_path(Path::new("/r/lib"), Path::new("/r/.git/modules/lib")),
             "../.git/modules/lib"
+        );
+    }
+
+    #[test]
+    fn windows_backslash_values_and_section_names_round_trip_through_config_parser() {
+        let win_url = r"C:\Work\tester\repos\sub-src";
+        let weird_url = r#"C:\Work\test #1\sub "quoted""#;
+        let t = cfg_set("", r#"submodule.libs\sub"#, "path", "libs/sub");
+        let t = cfg_set(&t, r#"submodule.libs\sub"#, "url", win_url);
+        let t = cfg_set(&t, r#"submodule.libs\sub"#, "active", "true");
+        let parsed = arks_config::parse_config_text(&t).expect("config must parse cleanly");
+        assert!(parsed.iter().any(|e| {
+            e.key == r#"submodule.libs\sub.url"# && e.value.as_deref() == Some(win_url)
+        }));
+
+        let encoded = quote_value(weird_url);
+        assert_eq!(unquote(&encoded), weird_url);
+        let t2 = cfg_set("", "submodule.weird", "url", weird_url);
+        let parsed2 = arks_config::parse_config_text(&t2).expect("quoted config must parse");
+        assert_eq!(
+            parsed2
+                .iter()
+                .find(|e| e.key == "submodule.weird.url")
+                .and_then(|e| e.value.as_deref()),
+            Some(weird_url)
+        );
+        assert_eq!(
+            parse_submodule_section(&section_name(r#"submodule.libs\sub"#)).as_deref(),
+            Some(r#"libs\sub"#)
         );
     }
 }
