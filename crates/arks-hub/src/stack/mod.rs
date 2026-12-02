@@ -3,19 +3,22 @@
 //!
 //! Supports three providers natively in pure Rust (zero `gh`/`git` spawns):
 //! - **`ArksServe`**: first-class native `StackRecord` API (`/api/v1/kinetic/stacks`, `/badges`).
-//! - **`GitHub`**: standard GitHub REST v3 `/repos/{owner}/{repo}/pulls` with cascading
-//!   `arks/stack/<short-uid>` branches, synchronized markdown stack navigation tables, and
-//!   automatic base retargeting when bottom PRs merge.
-//! - **`GitLab`**: standard GitLab REST v4 `/api/v4/projects/{id}/merge_requests` with
-//!   cascading `source_branch`/`target_branch`, synchronized stack tables, and auto-retargeting.
+//! - **`GitHub`**: GitHub GraphQL v4 batch queries (with automatic REST v3 fallback and
+//!   `429`/secondary rate-limit backoff), cascading `arks/stack/<short-uid>` branches,
+//!   synchronized markdown stack navigation tables, and automatic base retargeting.
+//! - **`GitLab`**: GitLab REST v4 `/api/v4/projects/{id}/merge_requests` + MR metadata
+//!   notes, cascading `source_branch`/`target_branch`, synchronized stack tables, and
+//!   auto-retargeting.
 //!
-//! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §7.2, §8.2.
+//! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §7.2, §8.2;
+//! `.spec/sot/arks-v2-frontier-scale-vfs-agent-forge.sot.md` §9 (`G68`).
 
 mod http;
 mod providers;
 #[cfg(test)]
 mod tests;
 
+pub use arks_lease::trailers::CloneFreeTrailers;
 pub use providers::{fetch_live_pr_badges, submit_stack, submit_stack_opts, sync_stack_with_forge};
 
 use serde::{Deserialize, Serialize};
@@ -204,8 +207,17 @@ fn parse_remote_url_parts(raw: &str) -> Option<RemoteUrlParts> {
         ("ssh://", "ssh"),
         ("git://", "git"),
     ] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            let (authority, raw_path) = rest.split_once('/').unwrap_or((rest, ""));
+        if let Some(pfx) = trimmed.get(..prefix.len())
+            && pfx.eq_ignore_ascii_case(prefix)
+            && let Some(rest) = trimmed.get(prefix.len()..)
+        {
+            let (authority, raw_path) = match rest.find(['/', '?', '#', '\\']) {
+                Some(idx) if rest.as_bytes().get(idx) == Some(&b'/') => {
+                    (&rest[..idx], &rest[idx + 1..])
+                }
+                Some(idx) => (&rest[..idx], ""),
+                None => (rest, ""),
+            };
             let (host, port) = split_host_port(authority)?;
             return Some(RemoteUrlParts {
                 scheme,
@@ -546,6 +558,97 @@ pub fn extract_pr_arks_meta(body: &str) -> Option<PrArksMeta> {
         search_from = after_head;
     }
     None
+}
+
+/// Extract clone-free `Arks-Change-Id`, `Change-Id`, and `Arks-Stack` trailers from
+/// PR/MR prose or note text via `arks_lease::trailers::parse_clone_free_trailers`,
+/// respecting CommonMark fenced code blocks, indented code blocks, blockquotes, and
+/// HTML comments.
+pub fn extract_pr_trailers(text: &str) -> CloneFreeTrailers {
+    arks_lease::trailers::parse_clone_free_trailers(text)
+}
+
+/// Extract the logical change UID from PR/MR body or note text, preferring
+/// `<!-- arks:meta {...} -->` and falling back clone-free to `Arks-Change-Id:` /
+/// `Change-Id:` trailers via `arks_lease::trailers::parse_clone_free_trailers`.
+pub fn extract_change_uid_from_pr_text(body: &str) -> Option<String> {
+    if let Some(meta) = extract_pr_arks_meta(body) {
+        let uid = meta.change_uid.trim();
+        if !uid.is_empty() {
+            return Some(uid.to_string());
+        }
+    }
+    arks_lease::trailers::parse_clone_free_trailers(body).effective_change_id
+}
+
+/// Extract the clone-free `Arks-Stack: <id>` trailer from PR/MR body or note text,
+/// ignoring fenced code blocks, indented code blocks, blockquotes, and HTML comments.
+pub fn extract_stack_id_from_pr_text(body: &str) -> Option<String> {
+    arks_lease::trailers::parse_clone_free_trailers(body).arks_stack
+}
+
+fn canonical_trailer_change_id(change_uid: &str) -> Option<String> {
+    let trimmed = change_uid.trim();
+    if arks_lease::trailers::is_valid_stable_change_id(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    let sanitized: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    let prefixed = format!("arks-chg-{sanitized}");
+    if arks_lease::trailers::is_valid_stable_change_id(&prefixed) {
+        Some(prefixed)
+    } else {
+        None
+    }
+}
+
+fn derive_stack_trailer_id(stack_change_uids: &[String]) -> Option<String> {
+    let anchor = stack_change_uids.first()?.trim();
+    let sanitized: String = anchor
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(16)
+        .collect();
+    if sanitized.is_empty() {
+        return None;
+    }
+    let candidate = format!("stack-{sanitized}");
+    if arks_lease::trailers::is_valid_stack_id(&candidate) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Render an idempotent GitLab Merge Request stack metadata note combining
+/// `<!-- arks:meta {...} -->` with clone-free `Arks-Change-Id:` and `Arks-Stack:` trailers.
+pub fn render_gitlab_meta_note(
+    change_uid: &str,
+    stack_change_uids: &[String],
+    commit_oid: &str,
+) -> String {
+    let meta_comment = inject_pr_arks_meta("", change_uid, stack_change_uids, commit_oid);
+    let trailer_cid = canonical_trailer_change_id(change_uid);
+    let stack_id = derive_stack_trailer_id(stack_change_uids);
+    match arks_lease::trailers::format_clone_free_trailers(
+        trailer_cid.as_deref(),
+        stack_id.as_deref(),
+        None,
+    ) {
+        Ok(trailers) if !trailers.is_empty() => format!("{meta_comment}\n\n{trailers}"),
+        _ => meta_comment,
+    }
+}
+
+pub(super) fn is_arks_meta_note(body: &str) -> bool {
+    if extract_pr_arks_meta(body).is_some() {
+        return true;
+    }
+    let trailers = extract_pr_trailers(body);
+    trailers.arks_change_id.is_some() && trailers.arks_stack.is_some()
 }
 
 /// Upsert the stack navigation table block into an existing PR/MR body cleanly.

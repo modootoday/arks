@@ -246,11 +246,14 @@ pub fn handle_multi_repo_full(
     let host = req.host.as_deref().unwrap_or("127.0.0.1:8080");
     let scheme = if req.is_https() { "https" } else { "http" };
 
-    // Multi-repo API bridge: `/api/v1/repos/{owner}/{repo}/{kinetic|actions|merge-queue}[/{sub}]`.
+    // Multi-repo API bridge: `/api/v1/repos/{owner}/{repo}/{kinetic|actions|merge-queue|events}[/{sub}]`.
     if let Some(rest) = path.strip_prefix("/api/v1/repos/") {
         let mut parts = rest.splitn(4, '/');
-        if let (Some(owner), Some(repo_seg), Some(ns @ ("kinetic" | "actions" | "merge-queue"))) =
-            (parts.next(), parts.next(), parts.next())
+        if let (
+            Some(owner),
+            Some(repo_seg),
+            Some(ns @ ("kinetic" | "actions" | "merge-queue" | "events")),
+        ) = (parts.next(), parts.next(), parts.next())
         {
             let sub = parts.next();
             if ns != "merge-queue" && sub.is_none() {

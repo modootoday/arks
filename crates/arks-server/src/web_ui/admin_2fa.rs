@@ -455,36 +455,9 @@ pub fn encode_base32(bytes: &[u8]) -> String {
     out
 }
 
-/// Generate a pure-Rust inline SVG visual matrix for the `otpauth://` provisioning URI (zero CDN).
+/// Generate a spec-compliant pure-Rust ISO/IEC 18004 QR SVG for the `otpauth://` provisioning URI (zero CDN).
 fn render_totp_qr_svg(uri: &str) -> String {
-    let mut svg = String::from(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 21 21\" width=\"126\" height=\"126\" role=\"img\" aria-label=\"TOTP setup matrix\" class=\"qr-box\">",
-    );
-    let digest = Sha256::digest(uri.as_bytes());
-    for y in 0..21usize {
-        for x in 0..21usize {
-            let in_finder = (x < 7 && y < 7) || (x >= 14 && y < 7) || (x < 7 && y >= 14);
-            let dark = if in_finder {
-                let lx = if x >= 14 { x - 14 } else { x };
-                let ly = if y >= 14 { y - 14 } else { y };
-                lx == 0
-                    || lx == 6
-                    || ly == 0
-                    || ly == 6
-                    || ((2..=4).contains(&lx) && (2..=4).contains(&ly))
-            } else {
-                let bit_idx = (y * 21 + x) % 256;
-                (digest[bit_idx / 8] >> (bit_idx % 8)) & 1 == 1
-            };
-            if dark {
-                svg.push_str(&format!(
-                    "<rect x=\"{x}\" y=\"{y}\" width=\"1\" height=\"1\" fill=\"#111\"/>"
-                ));
-            }
-        }
-    }
-    svg.push_str("</svg>");
-    svg
+    super::qr_svg::encode_qr_svg_m(uri)
 }
 
 /// Generate 8 one-time recovery codes (`xxxx-xxxx`) from OS CSPRNG.

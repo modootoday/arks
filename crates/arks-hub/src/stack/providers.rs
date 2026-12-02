@@ -1,12 +1,14 @@
 //! Provider-specific Stacked PR submission, sync, and live badge orchestration.
 
 use super::http::{
-    arks_serve_kinetic_exchange, forge_http_exchange, list_github_pulls, list_gitlab_mrs,
+    MAX_FORGE_PAGES, arks_serve_kinetic_exchange, forge_http_exchange, github_graphql_exchange,
+    list_github_pulls, list_gitlab_mr_notes, list_gitlab_mr_notes_if_supported, list_gitlab_mrs,
 };
 use super::{
     LivePrBadge, StackCommitSpec, StackForgeProvider, StackSubmitOutcome, StackSyncOutcome,
-    SubmittedStackItem, inject_pr_arks_meta, normalize_base, render_stack_table,
-    upsert_stack_table_in_body, url_encode_project_path,
+    SubmittedStackItem, extract_change_uid_from_pr_text, extract_pr_arks_meta, extract_pr_trailers,
+    inject_pr_arks_meta, is_arks_meta_note, normalize_base, render_gitlab_meta_note,
+    render_stack_table, upsert_stack_table_in_body, url_encode_project_path,
 };
 use std::collections::BTreeMap;
 
@@ -134,6 +136,46 @@ fn submit_stack_arks_serve(
     })
 }
 
+fn validate_forge_slug_chars(repo_slug: &str) -> Result<&str, String> {
+    if repo_slug.bytes().any(|b| {
+        b.is_ascii_whitespace() || matches!(b, b'\r' | b'\n' | b'\0' | b'?' | b'#' | b'\\')
+    }) || repo_slug
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("invalid repository slug `{repo_slug}`"));
+    }
+    let slug = repo_slug.trim_matches('/');
+    if slug.is_empty()
+        || slug.contains("..")
+        || slug.split('/').any(|seg| seg.is_empty() || seg == ".")
+    {
+        return Err(format!("invalid repository slug `{repo_slug}`"));
+    }
+    Ok(slug)
+}
+
+pub(super) fn validate_github_slug(repo_slug: &str) -> Result<&str, String> {
+    let slug = validate_forge_slug_chars(repo_slug)?;
+    let Some((owner, name)) = slug.split_once('/') else {
+        return Err("GitHub stack submit requires `--repo owner/name`".into());
+    };
+    if owner.is_empty() || name.is_empty() || name.contains('/') {
+        return Err(format!(
+            "invalid GitHub repository slug `{repo_slug}` (expected `owner/name`)"
+        ));
+    }
+    Ok(slug)
+}
+
+pub(super) fn validate_gitlab_slug(repo_slug: &str) -> Result<&str, String> {
+    let slug = validate_forge_slug_chars(repo_slug)?;
+    if !slug.contains('/') && !slug.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("GitLab stack submit requires `--repo group/project`".into());
+    }
+    Ok(slug)
+}
+
 fn github_pr_effective_state(pr: &serde_json::Value) -> String {
     let merged = pr.get("merged_at").is_some_and(|v| !v.is_null())
         || pr.get("merged").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -155,10 +197,7 @@ fn submit_stack_github(
     items: &[StackCommitSpec],
     embed_pr_meta: bool,
 ) -> Result<StackSubmitOutcome, String> {
-    let slug = repo_slug.trim().trim_matches('/');
-    if slug.is_empty() || !slug.contains('/') {
-        return Err("GitHub stack submit requires `--repo owner/name`".into());
-    }
+    let slug = validate_github_slug(repo_slug)?;
 
     let existing = list_github_pulls(base, slug, token)?;
     let stack_change_uids: Vec<String> = items.iter().map(|i| i.change_uid.clone()).collect();
@@ -359,10 +398,8 @@ fn submit_stack_gitlab(
     items: &[StackCommitSpec],
     embed_pr_meta: bool,
 ) -> Result<StackSubmitOutcome, String> {
-    let encoded_project = url_encode_project_path(repo_slug);
-    if encoded_project.is_empty() {
-        return Err("GitLab stack submit requires `--repo group/project`".into());
-    }
+    let slug = validate_gitlab_slug(repo_slug)?;
+    let encoded_project = url_encode_project_path(slug);
 
     let existing = list_gitlab_mrs(base, &encoded_project, token)?;
     let stack_change_uids: Vec<String> = items.iter().map(|i| i.change_uid.clone()).collect();
@@ -433,7 +470,7 @@ fn submit_stack_gitlab(
                 .get("web_url")
                 .and_then(|v| v.as_str())
                 .map(String::from)
-                .unwrap_or_else(|| format!("{base}/{repo_slug}/-/merge_requests/{iid}"));
+                .unwrap_or_else(|| format!("{base}/{slug}/-/merge_requests/{iid}"));
             (iid, norm_state, url, final_desc)
         } else {
             let initial_desc = if embed_pr_meta {
@@ -475,7 +512,7 @@ fn submit_stack_gitlab(
                 .get("web_url")
                 .and_then(|v| v.as_str())
                 .map(String::from)
-                .unwrap_or_else(|| format!("{base}/{repo_slug}/-/merge_requests/{iid}"));
+                .unwrap_or_else(|| format!("{base}/{slug}/-/merge_requests/{iid}"));
             let created_desc = created
                 .get("description")
                 .and_then(|v| v.as_str())
@@ -534,6 +571,9 @@ fn submit_stack_gitlab(
             token,
             Some(&upd_str),
         );
+        if embed_pr_meta {
+            upsert_gitlab_mr_meta_note(base, &encoded_project, token, sub, &stack_change_uids)?;
+        }
     }
 
     Ok(StackSubmitOutcome {
@@ -542,6 +582,77 @@ fn submit_stack_gitlab(
         trunk: trunk.to_string(),
         items: submitted,
     })
+}
+
+fn upsert_gitlab_mr_meta_note(
+    base: &str,
+    encoded_project: &str,
+    token: Option<&str>,
+    sub: &SubmittedStackItem,
+    stack_change_uids: &[String],
+) -> Result<(), String> {
+    let Some(notes) =
+        list_gitlab_mr_notes_if_supported(base, encoded_project, sub.pr_number, token)?
+    else {
+        return Ok(());
+    };
+    let note_body = render_gitlab_meta_note(&sub.change_uid, stack_change_uids, &sub.commit_oid);
+    let existing_note = notes.iter().find(|n| {
+        let body = n.get("body").and_then(|v| v.as_str()).unwrap_or("");
+        is_arks_meta_note(body)
+    });
+
+    if let Some(note) = existing_note {
+        let existing_body = note.get("body").and_then(|v| v.as_str()).unwrap_or("");
+        if existing_body.trim() == note_body.trim() {
+            return Ok(());
+        }
+        if let Some(note_id) = note.get("id").and_then(|v| v.as_u64()) {
+            let payload = serde_json::json!({ "body": note_body });
+            let payload_str = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+            let put_path = format!(
+                "/api/v4/projects/{encoded_project}/merge_requests/{}/notes/{note_id}",
+                sub.pr_number
+            );
+            let resp = forge_http_exchange(
+                StackForgeProvider::GitLab,
+                base,
+                "PUT",
+                &put_path,
+                token,
+                Some(&payload_str),
+            )?;
+            if !matches!(resp.status, 200 | 201 | 404 | 405 | 501) {
+                return Err(format!(
+                    "GitLab PUT MR !{} note #{note_id} failed (HTTP {}): {}",
+                    sub.pr_number, resp.status, resp.body
+                ));
+            }
+            return Ok(());
+        }
+    }
+
+    let payload = serde_json::json!({ "body": note_body });
+    let payload_str = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    let post_path = format!(
+        "/api/v4/projects/{encoded_project}/merge_requests/{}/notes",
+        sub.pr_number
+    );
+    let resp = forge_http_exchange(
+        StackForgeProvider::GitLab,
+        base,
+        "POST",
+        &post_path,
+        token,
+        Some(&payload_str),
+    )?;
+    if !matches!(resp.status, 200 | 201 | 404 | 405 | 501) {
+        return Err(format!(
+            "GitLab POST MR !{} note failed (HTTP {}): {}",
+            sub.pr_number, resp.status, resp.body
+        ));
+    }
+    Ok(())
 }
 
 /// Sync stack state against the forge, detect merged PRs/MRs, and automatically
@@ -601,7 +712,7 @@ pub fn sync_stack_with_forge(
             {
                 match provider {
                     StackForgeProvider::GitHub => {
-                        let slug = repo_slug.trim().trim_matches('/');
+                        let slug = validate_github_slug(repo_slug)?;
                         let patch = serde_json::json!({ "base": expected_base });
                         let body = serde_json::to_string(&patch).map_err(|e| e.to_string())?;
                         let path = format!("/repos/{slug}/pulls/{}", b.pr_number);
@@ -622,7 +733,8 @@ pub fn sync_stack_with_forge(
                         retargeted_prs.push((b.pr_number, expected_base.clone()));
                     }
                     StackForgeProvider::GitLab => {
-                        let proj = url_encode_project_path(repo_slug);
+                        let slug = validate_gitlab_slug(repo_slug)?;
+                        let proj = url_encode_project_path(slug);
                         let upd = serde_json::json!({ "target_branch": expected_base });
                         let body = serde_json::to_string(&upd).map_err(|e| e.to_string())?;
                         let path =
@@ -738,6 +850,7 @@ fn fetch_github_review_decision(
     if pr_number == 0 {
         return None;
     }
+    let slug = validate_github_slug(slug).ok()?;
     let path = format!("/repos/{slug}/pulls/{pr_number}/reviews?per_page=100");
     let resp =
         forge_http_exchange(StackForgeProvider::GitHub, base, "GET", &path, token, None).ok()?;
@@ -787,17 +900,17 @@ fn compute_github_check_runs_status(runs: &[serde_json::Value]) -> &'static str 
     }
 }
 
-fn fetch_github_check_runs_status(
+pub(super) fn fetch_github_check_runs_status(
     base: &str,
     slug: &str,
     head_sha: &str,
     token: Option<&str>,
 ) -> Option<&'static str> {
-    let sha = head_sha.trim();
-    if sha.is_empty() {
+    if !(4..=64).contains(&head_sha.len()) || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let path = format!("/repos/{slug}/commits/{sha}/check-runs?per_page=100");
+    let slug = validate_github_slug(slug).ok()?;
+    let path = format!("/repos/{slug}/commits/{head_sha}/check-runs?per_page=100");
     let resp =
         forge_http_exchange(StackForgeProvider::GitHub, base, "GET", &path, token, None).ok()?;
     if resp.status != 200 {
@@ -806,6 +919,272 @@ fn fetch_github_check_runs_status(
     let val: serde_json::Value = serde_json::from_str(&resp.body).ok()?;
     let runs = val.get("check_runs").and_then(|v| v.as_array())?;
     Some(compute_github_check_runs_status(runs))
+}
+
+const GITHUB_STACK_PRS_GRAPHQL: &str = "\
+query ArksStackPullRequests($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 100, after: $cursor, states: [OPEN, MERGED, CLOSED]) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        number
+        state
+        merged
+        headRefName
+        baseRefName
+        headRefOid
+        title
+        body
+        url
+        reviewDecision
+        commits(last: 1) {
+          nodes {
+            commit {
+              statusCheckRollup {
+                state
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}";
+
+fn map_github_status_rollup(raw: Option<&str>) -> String {
+    match raw.map(|s| s.trim().to_ascii_uppercase()).as_deref() {
+        Some("SUCCESS") => "success".to_string(),
+        Some("FAILURE" | "ERROR") => "failure".to_string(),
+        Some("PENDING" | "EXPECTED") => "pending".to_string(),
+        Some("") | None => "none".to_string(),
+        Some(other) => other.to_ascii_lowercase(),
+    }
+}
+
+fn map_github_graphql_pr_node(node: &serde_json::Value) -> Option<LivePrBadge> {
+    if !node.is_object() {
+        return None;
+    }
+    let pr_number = node.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
+    let branch = node
+        .get("headRefName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let base_branch = node
+        .get("baseRefName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let merged = node
+        .get("merged")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let raw_state = node.get("state").and_then(|v| v.as_str()).unwrap_or("OPEN");
+    let pr_state = if merged || raw_state.eq_ignore_ascii_case("merged") {
+        "merged".to_string()
+    } else {
+        raw_state.to_ascii_lowercase()
+    };
+    let review_state = node
+        .get("reviewDecision")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "pending".to_string());
+    let ci_raw = node
+        .get("commits")
+        .and_then(|c| c.get("nodes"))
+        .and_then(|n| n.as_array())
+        .and_then(|arr| arr.last())
+        .and_then(|item| item.get("commit"))
+        .and_then(|c| c.get("statusCheckRollup"))
+        .and_then(|r| r.get("state"))
+        .and_then(|v| v.as_str());
+    let ci_status = map_github_status_rollup(ci_raw);
+    let body = node.get("body").and_then(|v| v.as_str()).unwrap_or("");
+    let change_uid = extract_change_uid_from_pr_text(body)
+        .or_else(|| extract_uid_from_stack_branch(&branch))
+        .unwrap_or_default();
+
+    Some(LivePrBadge {
+        change_uid,
+        branch,
+        pr_number,
+        pr_state,
+        base_branch,
+        review_state,
+        ci_status,
+        stack_id: None,
+    })
+}
+
+fn fetch_github_pr_badges_graphql(
+    base: &str,
+    slug: &str,
+    token: Option<&str>,
+) -> Result<Option<Vec<LivePrBadge>>, String> {
+    let slug = validate_github_slug(slug)?;
+    let Some((owner, name)) = slug.split_once('/') else {
+        return Ok(None);
+    };
+
+    let mut cursor: Option<String> = None;
+    let mut badges = Vec::new();
+    for page in 0..MAX_FORGE_PAGES {
+        let variables = serde_json::json!({
+            "owner": owner,
+            "name": name,
+            "cursor": cursor,
+        });
+        let Some(data) = github_graphql_exchange(base, token, GITHUB_STACK_PRS_GRAPHQL, variables)?
+        else {
+            if page == 0 {
+                return Ok(None);
+            }
+            return Err("GitHub GraphQL pagination endpoint became unavailable".into());
+        };
+        let Some(repo) = data.get("repository") else {
+            if page == 0 {
+                return Ok(None);
+            }
+            return Err("GitHub GraphQL response missing `repository` field".into());
+        };
+        if repo.is_null() {
+            return Err(format!("GitHub GraphQL repository `{slug}` not found"));
+        }
+        let Some(pr_conn) = repo.get("pullRequests") else {
+            if page == 0 {
+                return Ok(None);
+            }
+            return Err("GitHub GraphQL response missing `pullRequests` field".into());
+        };
+        let Some(nodes) = pr_conn.get("nodes").and_then(|v| v.as_array()) else {
+            if page == 0 {
+                return Ok(None);
+            }
+            return Err("GitHub GraphQL response missing `pullRequests.nodes` array".into());
+        };
+        for node in nodes {
+            if let Some(badge) = map_github_graphql_pr_node(node) {
+                badges.push(badge);
+            }
+        }
+        let has_next = pr_conn
+            .get("pageInfo")
+            .and_then(|pi| pi.get("hasNextPage"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let end_cursor = pr_conn
+            .get("pageInfo")
+            .and_then(|pi| pi.get("endCursor"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if has_next
+            && let Some(next_c) = end_cursor
+            && cursor.as_deref() != Some(next_c.as_str())
+        {
+            cursor = Some(next_c);
+        } else {
+            break;
+        }
+    }
+    Ok(Some(badges))
+}
+
+fn map_gitlab_pipeline_status(mr: &serde_json::Value) -> String {
+    let raw = mr
+        .get("head_pipeline")
+        .and_then(|p| p.get("status"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            mr.get("pipeline")
+                .and_then(|p| p.get("status"))
+                .and_then(|v| v.as_str())
+        });
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("success") => "success".to_string(),
+        Some("failed" | "canceled" | "cancelled") => "failure".to_string(),
+        Some("running") => "running".to_string(),
+        Some("pending" | "created" | "waiting_for_resource" | "preparing" | "scheduled") => {
+            "pending".to_string()
+        }
+        Some("skipped" | "manual" | "") | None => "none".to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn map_gitlab_review_state(mr: &serde_json::Value) -> String {
+    let detailed = mr
+        .get("detailed_merge_status")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+    if matches!(
+        detailed.as_deref(),
+        Some("requested_changes" | "discussions_not_resolved")
+    ) {
+        return "changes_requested".to_string();
+    }
+    let has_approval = mr
+        .get("approved_by")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty())
+        || mr
+            .get("approved")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    if has_approval {
+        return "approved".to_string();
+    }
+    match detailed.as_deref() {
+        Some("not_approved") => "review_required".to_string(),
+        Some("mergeable") => "mergeable".to_string(),
+        Some("draft_status") => "draft".to_string(),
+        Some("checking" | "unchecked" | "ci_still_running" | "ci_must_pass" | "preparing" | "")
+        | None => "pending".to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn extract_gitlab_mr_change_uid(
+    base: &str,
+    encoded_project: &str,
+    iid: u64,
+    token: Option<&str>,
+    description: &str,
+    branch: &str,
+) -> String {
+    if let Some(meta) = extract_pr_arks_meta(description) {
+        let uid = meta.change_uid.trim();
+        if !uid.is_empty() {
+            return uid.to_string();
+        }
+    }
+    let notes = list_gitlab_mr_notes(base, encoded_project, iid, token).unwrap_or_default();
+    for note in notes.iter().rev() {
+        let body = note.get("body").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(meta) = extract_pr_arks_meta(body) {
+            let uid = meta.change_uid.trim();
+            if !uid.is_empty() {
+                return uid.to_string();
+            }
+        }
+    }
+    if let Some(uid) = extract_pr_trailers(description).effective_change_id {
+        return uid;
+    }
+    for note in notes.iter().rev() {
+        let body = note.get("body").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(uid) = extract_pr_trailers(body).effective_change_id {
+            return uid;
+        }
+    }
+    extract_uid_from_stack_branch(branch).unwrap_or_default()
 }
 
 /// Query live PR/MR numbers, states, review verdicts, and CI status for `arks sl --live`.
@@ -845,7 +1224,10 @@ fn fetch_live_pr_badges_inner(
             .map_err(|e| format!("decode badges: {e}"))
         }
         StackForgeProvider::GitHub => {
-            let slug = repo_slug.trim().trim_matches('/');
+            let slug = validate_github_slug(repo_slug)?;
+            if let Some(gql_badges) = fetch_github_pr_badges_graphql(&base, slug, token)? {
+                return Ok(gql_badges);
+            }
             let prs = list_github_pulls(&base, slug, token)?;
             let mut out = Vec::with_capacity(prs.len());
             for pr in prs {
@@ -868,6 +1250,7 @@ fn fetch_live_pr_badges_inner(
                     .to_string();
                 let pr_state = github_pr_effective_state(&pr);
                 let pr_number = pr.get("number").and_then(|v| v.as_u64()).unwrap_or(0);
+                let body = pr.get("body").and_then(|v| v.as_str()).unwrap_or("");
 
                 let review_state = match pr
                     .get("review_decision")
@@ -897,8 +1280,12 @@ fn fetch_live_pr_badges_inner(
                     None => "none".to_string(),
                 };
 
+                let change_uid = extract_change_uid_from_pr_text(body)
+                    .or_else(|| extract_uid_from_stack_branch(&branch))
+                    .unwrap_or_default();
+
                 out.push(LivePrBadge {
-                    change_uid: extract_uid_from_stack_branch(&branch).unwrap_or_default(),
+                    change_uid,
                     branch,
                     pr_number,
                     pr_state,
@@ -911,7 +1298,8 @@ fn fetch_live_pr_badges_inner(
             Ok(out)
         }
         StackForgeProvider::GitLab => {
-            let proj = url_encode_project_path(repo_slug);
+            let slug = validate_gitlab_slug(repo_slug)?;
+            let proj = url_encode_project_path(slug);
             let mrs = list_gitlab_mrs(&base, &proj, token)?;
             let mut out = Vec::with_capacity(mrs.len());
             for mr in mrs {
@@ -925,24 +1313,25 @@ fn fetch_live_pr_badges_inner(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                let pr_number = mr.get("iid").and_then(|v| v.as_u64()).unwrap_or(0);
                 let pr_state = gitlab_mr_normalized_state(&mr);
+                let description = mr.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                let change_uid = extract_gitlab_mr_change_uid(
+                    &base,
+                    &proj,
+                    pr_number,
+                    token,
+                    description,
+                    &branch,
+                );
                 out.push(LivePrBadge {
-                    change_uid: extract_uid_from_stack_branch(&branch).unwrap_or_default(),
+                    change_uid,
                     branch,
-                    pr_number: mr.get("iid").and_then(|v| v.as_u64()).unwrap_or(0),
+                    pr_number,
                     pr_state,
                     base_branch,
-                    review_state: mr
-                        .get("detailed_merge_status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("pending")
-                        .to_ascii_lowercase(),
-                    ci_status: mr
-                        .get("head_pipeline")
-                        .and_then(|p| p.get("status"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("none")
-                        .to_ascii_lowercase(),
+                    review_state: map_gitlab_review_state(&mr),
+                    ci_status: map_gitlab_pipeline_status(&mr),
                     stack_id: None,
                 });
             }

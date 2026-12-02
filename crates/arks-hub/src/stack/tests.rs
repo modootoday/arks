@@ -2,6 +2,7 @@ use super::*;
 use crate::http_min::{read_http_request, write_http_response};
 use std::io::Write;
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -436,14 +437,14 @@ fn github_headers_pagination_reviews_and_check_runs() {
                             "number": 2,
                             "state": "open",
                             "merged_at": serde_json::Value::Null,
-                            "head": { "ref": "arks/stack/2222bbbb", "sha": "sha_pr2" },
+                            "head": { "ref": "arks/stack/2222bbbb", "sha": "2222bbbb" },
                             "base": { "ref": "arks/stack/1111aaaa" }
                         },
                         {
                             "number": 3,
                             "state": "open",
                             "merged_at": serde_json::Value::Null,
-                            "head": { "ref": "arks/stack/3333cccc", "sha": "sha_pr3_404" },
+                            "head": { "ref": "arks/stack/3333cccc", "sha": "3333cccc" },
                             "base": { "ref": "arks/stack/2222bbbb" }
                         }
                     ]);
@@ -455,7 +456,7 @@ fn github_headers_pagination_reviews_and_check_runs() {
                             "number": 1,
                             "state": "open",
                             "merged_at": serde_json::Value::Null,
-                            "head": { "ref": "arks/stack/1111aaaa", "sha": "sha_pr1" },
+                            "head": { "ref": "arks/stack/1111aaaa", "sha": "1111aaaa" },
                             "base": { "ref": "main" }
                         }
                     ]);
@@ -492,7 +493,7 @@ fn github_headers_pagination_reviews_and_check_runs() {
                 write_http_response_with_headers(&mut stream, 200, "OK", &[], b"[]");
             } else if req
                 .path
-                .starts_with("/repos/acme/demo/commits/sha_pr1/check-runs")
+                .starts_with("/repos/acme/demo/commits/1111aaaa/check-runs")
             {
                 let checks = serde_json::json!({
                     "total_count": 2,
@@ -505,7 +506,7 @@ fn github_headers_pagination_reviews_and_check_runs() {
                 write_http_response_with_headers(&mut stream, 200, "OK", &[], &body);
             } else if req
                 .path
-                .starts_with("/repos/acme/demo/commits/sha_pr2/check-runs")
+                .starts_with("/repos/acme/demo/commits/2222bbbb/check-runs")
             {
                 let checks = serde_json::json!({
                     "total_count": 2,
@@ -1514,4 +1515,472 @@ fn submit_stack_opts_embeds_or_omits_pr_arks_meta_on_github_and_gitlab() {
     .expect("github submit without meta");
     let gh_no_meta = gh_bodies.lock().unwrap().last().cloned().expect("gh body");
     assert_eq!(extract_pr_arks_meta(&gh_no_meta), None);
+}
+
+fn reply(s: &mut impl Write, st: u16, hdrs: &[(&str, &str)], body: &[u8]) {
+    write_http_response_with_headers(s, st, "Status", hdrs, body);
+}
+
+fn reply_json(s: &mut impl Write, st: u16, hdrs: &[(&str, &str)], v: &serde_json::Value) {
+    reply(s, st, hdrs, &serde_json::to_vec(v).expect("json"));
+}
+
+fn start_mock(
+    mut handle: impl FnMut(&crate::http_min::HttpRequest, &mut std::net::TcpStream) + Send + 'static,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            if let Ok(req) = read_http_request(&mut s) {
+                handle(&req, &mut s);
+            }
+        }
+    });
+    format!("http://{addr}")
+}
+
+fn mk_spec(uid: &str, ch: &str, branch: &str) -> StackCommitSpec {
+    StackCommitSpec {
+        change_uid: uid.into(),
+        commit_oid: ch.repeat(40),
+        branch: branch.into(),
+        title: format!("Layer {ch}"),
+        body: String::new(),
+    }
+}
+
+fn assert_badge(b: &LivePrBadge, uid: &str, rev: &str, ci: &str) {
+    assert_eq!(b.change_uid, uid);
+    assert_eq!(b.review_state, rev);
+    assert_eq!(b.ci_status, ci);
+}
+
+fn gql_pr(
+    num: u64,
+    st: &str,
+    hb: (&str, &str),
+    body: &str,
+    rev: Option<&str>,
+    ci: Option<&str>,
+) -> serde_json::Value {
+    let rollup = ci.map_or(serde_json::Value::Null, |s| serde_json::json!({"state": s}));
+    serde_json::json!({
+        "number": num, "state": st, "merged": st == "MERGED",
+        "headRefName": hb.0, "baseRefName": hb.1, "headRefOid": format!("{num:040x}"),
+        "title": format!("PR #{num}"), "body": body,
+        "url": format!("http://127.0.0.1/acme/demo/pull/{num}"), "reviewDecision": rev,
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]}
+    })
+}
+
+fn gql_page(next: bool, cur: Option<&str>, nodes: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({
+        "data": {"repository": {"pullRequests": {
+            "pageInfo": {"hasNextPage": next, "endCursor": cur}, "nodes": nodes
+        }}}
+    })
+}
+
+#[test]
+fn github_graphql_batch_pagination_badges_and_sync_without_n_plus_1() {
+    #[derive(Default)]
+    struct GhState {
+        gql: usize,
+        rest: usize,
+        retargeted: Vec<(u64, String)>,
+    }
+    let st = Arc::new(Mutex::new(GhState::default()));
+    let st_s = Arc::clone(&st);
+    let base = start_mock(move |req, s| {
+        let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        let mut g = st_s.lock().expect("lock");
+        if req.method == "POST" && req.path == "/graphql" {
+            g.gql += 1;
+            let q = v["query"].as_str().unwrap_or("");
+            assert!(q.contains("pullRequests(first: 100") && q.contains("statusCheckRollup"));
+            let page = if v["variables"]["cursor"].is_null() {
+                let b1 = "Ship\n\nArks-Change-Id: 01arz3ndektsv4rrffq69g5fav\nArks-Stack: s-1";
+                let n1 = gql_pr(
+                    1,
+                    "MERGED",
+                    ("feat/c1", "main"),
+                    b1,
+                    Some("APPROVED"),
+                    Some("SUCCESS"),
+                );
+                gql_page(true, Some("cur_1"), vec![n1])
+            } else {
+                assert_eq!(v["variables"]["cursor"].as_str(), Some("cur_1"));
+                let b2 = "```text\nArks-Change-Id: arks-chg-decoy999\n```\n\nChange-Id: I0123456789abcdef";
+                let n2 = gql_pr(
+                    2,
+                    "OPEN",
+                    ("feat/c2", "feat/c1"),
+                    b2,
+                    Some("CHANGES_REQUESTED"),
+                    Some("FAILURE"),
+                );
+                let n3 = gql_pr(
+                    3,
+                    "OPEN",
+                    ("arks/stack/3333cccc", "feat/c2"),
+                    "",
+                    None,
+                    Some("PENDING"),
+                );
+                gql_page(false, Some("cur_2"), vec![n2, n3])
+            };
+            reply_json(s, 200, &[], &page);
+        } else if req.method == "PATCH" && req.path.starts_with("/repos/acme/demo/pulls/") {
+            let num: u64 = req
+                .path
+                .rsplit('/')
+                .next()
+                .and_then(|x| x.parse().ok())
+                .unwrap_or(0);
+            if let Some(b) = v["base"].as_str() {
+                g.retargeted.push((num, b.to_string()));
+            }
+            reply(s, 200, &[], br#"{"state":"open"}"#);
+        } else {
+            g.rest += 1;
+            reply(s, 404, &[], b"{}");
+        }
+    });
+
+    let badges = fetch_live_pr_badges(StackForgeProvider::GitHub, &base, "acme/demo", Some("t"))
+        .expect("gql badges");
+    {
+        let g = st.lock().expect("l");
+        assert_eq!((g.gql, g.rest), (2, 0));
+    }
+    assert_eq!(badges.len(), 3);
+    assert_eq!(badges[0].pr_state, "merged");
+    let uid = "01arz3ndektsv4rrffq69g5fav";
+    let gid = "I0123456789abcdef";
+    let gh = StackForgeProvider::GitHub;
+    assert_badge(&badges[0], uid, "approved", "success");
+    assert_badge(&badges[1], gid, "changes_requested", "failure");
+    assert_badge(&badges[2], "3333cccc", "pending", "pending");
+
+    let specs = vec![
+        mk_spec(uid, "1", "local/renamed-1"),
+        mk_spec(gid, "2", "local/renamed-2"),
+    ];
+    let sync = sync_stack_with_forge(gh, &base, "acme/demo", "main", Some("t"), &specs).expect("s");
+    assert_eq!(sync.merged_change_uids, vec![uid]);
+    assert_eq!(sync.retargeted_prs, vec![(2, "main".to_string())]);
+    let g = st.lock().expect("l");
+    assert_eq!((g.gql, g.rest), (4, 0));
+    assert_eq!(g.retargeted, vec![(2, "main".to_string())]);
+}
+
+#[test]
+fn http_429_retry_after_and_github_secondary_403_bounded_backoff_recovery() {
+    let gh = StackForgeProvider::GitHub;
+    for (i, e) in [
+        ("https://api.github.com", "https://api.github.com/graphql"),
+        ("http://127.0.0.1:8080/", "http://127.0.0.1:8080/graphql"),
+        ("https://gh.local/api/v3", "https://gh.local/api/graphql"),
+    ] {
+        assert_eq!(http::github_graphql_endpoint(i), e);
+    }
+    let empty: &[(String, String)] = &[];
+    let ra0 = [("Retry-After".into(), "0".into())];
+    let ra12 = [("Retry-After".into(), "12".into())];
+    let r_fut = [("X-RateLimit-Reset".into(), "1003".into())];
+    let r_past = [("X-RateLimit-Reset".into(), "999".into())];
+    let rem0 = [("X-RateLimit-Remaining".into(), "0".into())];
+    for (h, a, cap, exp) in [
+        (ra0.as_slice(), 0, 5_000, 0),
+        (ra12.as_slice(), 0, 20, 20),
+        (r_fut.as_slice(), 0, 5_000, 3_000),
+        (r_past.as_slice(), 0, 500, 0),
+        (empty, 0, 5_000, 50),
+        (empty, 1, 5_000, 100),
+        (empty, 2, 5_000, 200),
+        (empty, 2, 20, 20),
+    ] {
+        assert_eq!(http::compute_retry_delay_ms(h, a, 1_000, cap), exp);
+    }
+    for (allow, st, h, exp) in [
+        (false, 429, empty, true),
+        (false, 403, rem0.as_slice(), true),
+        (false, 403, empty, false),
+        (false, 503, empty, false),
+        (true, 503, empty, true),
+    ] {
+        assert_eq!(
+            http::should_retry_http_response(gh, "POST", allow, st, h),
+            exp
+        );
+    }
+
+    let counts = Arc::new((
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    ));
+    let c_s = Arc::clone(&counts);
+    let base = start_mock(move |req, s| {
+        let rl = [("X-RateLimit-Remaining", "0"), ("X-RateLimit-Reset", "0")];
+        if req.method == "POST" && req.path == "/graphql" {
+            match c_s.0.fetch_add(1, Ordering::SeqCst) {
+                0 => reply(s, 429, &[("Retry-After", "0")], b"{}"),
+                1 => reply(s, 403, &rl, b"{}"),
+                2 => reply(s, 503, &[("Retry-After", "0")], b"{}"),
+                _ => {
+                    let hb = ("arks/stack/4242aaaa", "main");
+                    let pr = gql_pr(42, "OPEN", hb, "", Some("APPROVED"), Some("SUCCESS"));
+                    reply_json(s, 200, &[], &gql_page(false, None, vec![pr]));
+                }
+            }
+        } else if req.method == "POST" && req.path == "/repos/acme/no-retry/pulls" {
+            c_s.1.fetch_add(1, Ordering::SeqCst);
+            reply(s, 503, &[("Retry-After", "0")], b"{}");
+        } else if req.method == "POST" && req.path == "/repos/acme/retry-429/pulls" {
+            if c_s.2.fetch_add(1, Ordering::SeqCst) == 0 {
+                reply(s, 429, &[("Retry-After", "0")], b"{}");
+            } else {
+                reply(s, 201, &[], br#"{"number":7,"state":"open"}"#);
+            }
+        } else {
+            reply(s, 404, &[], b"{}");
+        }
+    });
+
+    let badges = fetch_live_pr_badges(gh, &base, "acme/retry", Some("t")).expect("retry ok");
+    assert_eq!(
+        (counts.0.load(Ordering::SeqCst), badges[0].pr_number),
+        (4, 42)
+    );
+    assert_badge(&badges[0], "4242aaaa", "approved", "success");
+
+    let post =
+        |p| http::forge_http_exchange(gh, &base, "POST", p, Some("t"), Some("{}")).expect("p");
+    assert_eq!(
+        (
+            post("/repos/acme/no-retry/pulls").status,
+            counts.1.load(Ordering::SeqCst)
+        ),
+        (503, 1)
+    );
+    assert_eq!(
+        (
+            post("/repos/acme/retry-429/pulls").status,
+            counts.2.load(Ordering::SeqCst)
+        ),
+        (201, 2)
+    );
+}
+
+#[test]
+fn gitlab_mr_notes_upsert_pagination_pipeline_badges_and_429_retry() {
+    struct GlState {
+        mrs: Vec<serde_json::Value>,
+        notes: BTreeMap<u64, Vec<serde_json::Value>>,
+        next_id: u64,
+        rl_429: usize,
+        posts: usize,
+        puts: usize,
+    }
+    let st = Arc::new(Mutex::new(GlState {
+        mrs: Vec::new(),
+        notes: BTreeMap::new(),
+        next_id: 100,
+        rl_429: 1,
+        posts: 0,
+        puts: 0,
+    }));
+    let st_s = Arc::clone(&st);
+    let base = start_mock(move |req, s| {
+        let pfx = "/api/v4/projects/acme%2Fstack/merge_requests";
+        let (path, query) = req.path.split_once('?').unwrap_or((&req.path, ""));
+        let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        let mut g = st_s.lock().expect("lock");
+        if path == pfx && req.method == "GET" {
+            reply_json(s, 200, &[], &serde_json::Value::Array(g.mrs.clone()));
+        } else if path == pfx && req.method == "POST" {
+            let iid = (g.mrs.len() as u64) + 1;
+            let mr = serde_json::json!({
+                "iid": iid, "state": "opened", "title": v["title"], "description": v["description"],
+                "source_branch": v["source_branch"], "target_branch": v["target_branch"],
+                "approved_by": [{"user": {"username": "alice"}}], "detailed_merge_status": "mergeable",
+                "head_pipeline": {"status": "success"}
+            });
+            g.mrs.push(mr.clone());
+            reply_json(s, 201, &[], &mr);
+        } else if let Some(rest) = path.strip_prefix(&format!("{pfx}/")) {
+            let segs: Vec<&str> = rest.split('/').collect();
+            let iid = segs
+                .first()
+                .and_then(|x| x.parse::<u64>().ok())
+                .unwrap_or(0);
+            if segs.len() == 1 && req.method == "PUT" {
+                if let Some(mr) = g.mrs.iter_mut().find(|m| m["iid"].as_u64() == Some(iid)) {
+                    if let Some(d) = v["description"].as_str() {
+                        mr["description"] = serde_json::json!(d);
+                    }
+                    if let Some(tb) = v["target_branch"].as_str() {
+                        mr["target_branch"] = serde_json::json!(tb);
+                    }
+                    let out = mr.clone();
+                    reply_json(s, 200, &[], &out);
+                    return;
+                }
+            } else if segs.len() == 2 && segs[1] == "notes" && req.method == "GET" {
+                if g.rl_429 > 0 {
+                    g.rl_429 -= 1;
+                    reply(s, 429, &[("Retry-After", "0")], b"{}");
+                    return;
+                }
+                let p = query
+                    .split('&')
+                    .find_map(|k| k.strip_prefix("page="))
+                    .and_then(|x| x.parse::<usize>().ok())
+                    .unwrap_or(1);
+                let all = g.notes.get(&iid).cloned().unwrap_or_default();
+                let idx = p.saturating_sub(1);
+                let (slice, next) = if idx < all.len() {
+                    let nx = if idx + 1 < all.len() {
+                        (p + 1).to_string()
+                    } else {
+                        String::new()
+                    };
+                    (vec![all[idx].clone()], nx)
+                } else {
+                    (Vec::new(), String::new())
+                };
+                let arr = serde_json::Value::Array(slice);
+                reply_json(s, 200, &[("X-Next-Page", &next)], &arr);
+                return;
+            } else if segs.len() == 2 && segs[1] == "notes" && req.method == "POST" {
+                g.posts += 1;
+                let id = g.next_id;
+                g.next_id += 1;
+                let note = serde_json::json!({"id": id, "body": v["body"]});
+                g.notes.entry(iid).or_default().push(note.clone());
+                reply_json(s, 201, &[], &note);
+                return;
+            } else if segs.len() == 3 && segs[1] == "notes" && req.method == "PUT" {
+                g.puts += 1;
+                let nid = segs[2].parse::<u64>().unwrap_or(0);
+                let list = g.notes.entry(iid).or_default();
+                if let Some(n) = list.iter_mut().find(|n| n["id"].as_u64() == Some(nid)) {
+                    n["body"] = v["body"].clone();
+                    let out = n.clone();
+                    reply_json(s, 200, &[], &out);
+                    return;
+                }
+            }
+            reply(s, 404, &[], b"{}");
+        } else {
+            reply(s, 404, &[], b"{}");
+        }
+    });
+
+    let gl = StackForgeProvider::GitLab;
+    let uid = "01arz3ndektsv4rrffq69g5fav";
+    let mut specs = vec![mk_spec(uid, "a", "arks/stack/01arz3nd")];
+    submit_stack(gl, &base, "acme/stack", "main", Some("gl"), &specs).expect("gl1");
+    {
+        let g = st.lock().expect("l");
+        assert_eq!((g.rl_429, g.posts, g.puts), (0, 1, 0));
+    }
+
+    specs[0].commit_oid = "b".repeat(40);
+    submit_stack(gl, &base, "acme/stack", "main", Some("gl"), &specs).expect("gl2");
+    {
+        let mut g = st.lock().expect("l");
+        assert_eq!((g.posts, g.puts, g.notes[&1].len()), (1, 1, 1));
+        let nb = g.notes[&1][0]["body"].as_str().expect("body");
+        assert_eq!(
+            extract_pr_arks_meta(nb).expect("m").commit_oid,
+            "b".repeat(40)
+        );
+        assert_eq!(
+            extract_pr_trailers(nb).effective_change_id.as_deref(),
+            Some(uid)
+        );
+        assert!(extract_stack_id_from_pr_text(nb).is_some());
+
+        g.mrs[0]["description"] = serde_json::json!("");
+        g.mrs[0]["source_branch"] = serde_json::json!("feat/renamed-mr1");
+        g.mrs.push(serde_json::json!({
+            "iid": 2, "state": "opened", "source_branch": "arks/stack/2222bbbb",
+            "target_branch": "main", "description": "", "detailed_merge_status": "not_approved",
+            "head_pipeline": {"status": "failed"}
+        }));
+        g.mrs.push(serde_json::json!({
+            "iid": 3, "state": "opened", "source_branch": "arks/stack/3333cccc",
+            "target_branch": "main", "description": "", "approved_by": [{"user": {"username": "bob"}}],
+            "detailed_merge_status": "requested_changes", "head_pipeline": {"status": "pending"}
+        }));
+        g.notes
+            .entry(1)
+            .or_default()
+            .insert(0, serde_json::json!({"id": 50, "body": "LGTM"}));
+        g.rl_429 = 1;
+    }
+
+    let badges = fetch_live_pr_badges(gl, &base, "acme/stack", Some("gl")).expect("gl badges");
+    assert_eq!((st.lock().expect("l").rl_429, badges.len()), (0, 3));
+    assert_badge(&badges[0], uid, "approved", "success");
+    assert_badge(&badges[1], "2222bbbb", "review_required", "failure");
+    assert_badge(&badges[2], "3333cccc", "changes_requested", "pending");
+}
+
+#[test]
+fn clone_free_trailer_extraction_ignores_fenced_code_blocks_and_prefers_arks_meta() {
+    let uid_of = extract_change_uid_from_pr_text;
+    let sid_of = extract_stack_id_from_pr_text;
+    let masked = "```md\nArks-Change-Id: arks-chg-fenced_bt\nArks-Stack: stack-f\n```\n\
+        ~~~\nChange-Id: I0123456789abcdef\n~~~\n> Arks-Change-Id: arks-chg-q\n    \
+        Arks-Change-Id: arks-chg-ind\n<!-- Arks-Change-Id: arks-chg-html -->";
+    assert_eq!((uid_of(masked), sid_of(masked)), (None, None));
+
+    let real = format!(
+        "{masked}\n\nChange-Id: I0123456789abcdef\nArks-Change-Id: arks-chg-real_01\nArks-Stack: stack-feat/auth\n"
+    );
+    assert_eq!(uid_of(&real).as_deref(), Some("arks-chg-real_01"));
+    assert_eq!(sid_of(&real).as_deref(), Some("stack-feat/auth"));
+    let gerrit = uid_of("S\n\nChange-Id: I0123456789abcdef\n");
+    assert_eq!(gerrit.as_deref(), Some("I0123456789abcdef"));
+
+    let uid = "01arz3ndektsv4rrffq69g5fav";
+    let with_meta = inject_pr_arks_meta(&real, uid, &[uid.into()], &"c".repeat(40));
+    assert_eq!(uid_of(&with_meta).as_deref(), Some(uid));
+    assert_eq!(sid_of(&with_meta).as_deref(), Some("stack-feat/auth"));
+
+    let note = render_gitlab_meta_note(uid, &[uid.into()], &"d".repeat(40));
+    assert_eq!(extract_pr_arks_meta(&note).expect("meta").change_uid, uid);
+    let tr = extract_pr_trailers(&note);
+    assert_eq!(tr.arks_change_id.as_deref(), Some(uid));
+    assert_eq!(tr.arks_stack.as_deref(), Some("stack-01arz3ndektsv4rr"));
+}
+
+#[test]
+fn rejects_untrusted_head_sha_slug_and_remote_authority_confusion() {
+    let base = "http://127.0.0.1:9";
+    let long = "a".repeat(65);
+    for sha in ["../x", "dead/../../x", "abc", "", &long, "dead\r\n"] {
+        assert_eq!(
+            providers::fetch_github_check_runs_status(base, "acme/demo", sha, None),
+            None
+        );
+    }
+    for s in "a/../b|a/b?q|a/b#f|a/b\\x|a/b c|a/b\r\n|a/b\0".split('|') {
+        assert!(providers::validate_github_slug(s).is_err());
+        assert!(providers::validate_gitlab_slug(s).is_err());
+    }
+    assert!(fetch_live_pr_badges(StackForgeProvider::GitHub, base, "a/../b", None).is_err());
+    assert!(fetch_live_pr_badges(StackForgeProvider::GitLab, base, "a/b?q=1", None).is_err());
+    for raw in [
+        "https://evil.invalid?@api.github.com",
+        "https://evil.invalid#@api.github.com",
+        "https://evil.invalid\\@api.github.com",
+    ] {
+        assert_eq!(parse_remote_url_parts(raw).expect("p").host, "evil.invalid");
+    }
 }
