@@ -6,7 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.9] - 2026-12-02
+
+`1.x` GA maintenance patch release (`18` workspace crates, zero `v2.0` Kinetic infrastructure):
+adds `git-log(1)` `%(trailers[:options])` pretty-format expansion, scopes `arks agent skills install`
+to the 4 canonical built-in skills with non-interactive `-y`, and records Cycle 7 Windows convergence receipts.
+
 ### Fixed
+
+- **`arks log --format="%(trailers[:options])"` & `arks agent skills install` Scoping (`crates/arks/src/cmd/log_format.rs`, `crates/arks-agent/src/skills.rs`):**
+  - Implemented `git-log(1)` `%(trailers[:options])` placeholder expansion (`key=`, `valueonly`, `keyonly`, `separator=` with `%xHH`, `key_value_separator=`, `unfold`, `only`) so `Arks-Change-Id` trailer queries match stock Git (PR `#544`).
+  - Updated `arks agent skills install` to pass `-y` for non-interactive shells, accept `-y`/`--yes`, and explicitly scope default `npx --yes skills add modootoday/arks` invocations to the 4 canonical built-in skills (`arks-stacked-pr`, `arks-parallel-lane`, `arks-change-id`, `arks-merge-order`) without pulling internal `.agents/skills/` maintainer skills (PR `#544`).
 
 - **Cycle 7 Windows Core, Hook, EOL, Packaging & Harness Maintenance (`v1.0` PRs `#498`, `#499`, `#501`, `#504`, `#508`, `#516`, `#523`, `#524`, `#529`; `main` ports `#502`, `#509`, `#512`, `#514`, `#528`, `#531`):**
   - Resolved Win32 PID liveness in `pid_is_alive` (`#498`, `#508`), Windows `init`/submodule config/worktree/symlink handling (`#501`), `wasm32` lease dependency gating (`#504`), Git-for-Windows `sh`/shim `PATH` resolution (`#499`), Windows dogfood harness and `run.log` deduplication (`#516`), `.gitmodules` escaped backslash sync test (`#523`), bare-CR and `has_cr_in_index` EOL normalization (`#524`), and POSIX worktree pointers, clean worktree removal, and `check-ignore` quoting (`#529`).
