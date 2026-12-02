@@ -1178,4 +1178,17 @@ let sk_test = "sk_test_51AbCdEfGhIjKlMnOpQrStUvWxYz0123";
             "normal code must produce 0 false positives, got {findings:?}"
         );
     }
+
+    #[test]
+    fn findings_capped_at_max_per_blob() {
+        let policy = SecretScanPolicy::new();
+        let aws = syn_aws_akia();
+        let mut dense = String::new();
+        for i in 0..50 {
+            dense.push_str(&format!("line_{i} = \"{aws}\"\n"));
+        }
+        let mut cur = Cursor::new(dense.as_bytes());
+        let findings = scan_reader(&mut cur, "dense.txt", &policy).unwrap();
+        assert_eq!(findings.len(), MAX_FINDINGS_PER_BLOB);
+    }
 }
