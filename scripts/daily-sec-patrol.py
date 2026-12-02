@@ -71,6 +71,7 @@ REQUIRED_CHECK_NAMES = {
     "test (windows-2025)",
     "test (macos-15)",
     "msrv (1.88)",
+    "msrv (1.89)",
     "History",
     "Public surface",
     "check / Port policy",
