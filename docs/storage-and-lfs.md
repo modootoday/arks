@@ -66,12 +66,14 @@ arks lfs pull
 | `PUT /info/lfs/objects/{oid}` | Streaming SHA-256 verified upload (enforces write auth `401` and archived-repo `403` guard) |
 | `GET /info/lfs/objects/{oid}` | Authenticated object download (enforces private-repo `401` visibility) |
 | `POST /info/lfs/verify` | Verify uploaded object size and digest |
+| `POST /info/lfs/locks` · `GET /info/lfs/locks` | Create or list Git LFS file locks (`application/vnd.git-lfs+json`) |
+| `POST /info/lfs/locks/verify` · `POST /info/lfs/locks/{id}/unlock` | Verify lock ownership before push or unlock (admin `force` supported) |
 
 Pass `--no-lfs` to `arks serve` if you want to disable the embedded LFS server.
 
 ## Honesty
 
-Both `files ↔ reftable` round-trips and native LFS Batch/object round-trips (including `PUT /info/lfs/*` auth and archived guards) are verified in the Docker clean-room suite. See [Completeness](../completion/).
+Both `files ↔ reftable` round-trips and native LFS Batch/object round-trips (including `PUT /info/lfs/*` auth and archived guards) are verified in the Docker clean-room suite. The Git LFS Locking API (`POST/GET /info/lfs/locks`, `/verify`, `/{id}/unlock`) ships on the `v1.0`/`v2.0` release lines and is covered by cross-OS CI and live host probes (Docker clean-room receipt pending). See [Completeness](../completion/).
 
 ## Next
 

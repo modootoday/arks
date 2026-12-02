@@ -33,7 +33,8 @@ This is the **arks self-hosting** story for localhost, intranet (LAN), and optio
 
 ```text
 arks serve [--no-http] [--no-ssh] [--no-forge] [listener flags…] <directory>
-arks serve config show|set|path|validate|sync …
+arks serve config show|set|path|validate|check|sync …
+arks serve backup|restore|openapi …
 ```
 
 | Command | Role |
@@ -42,7 +43,9 @@ arks serve config show|set|path|validate|sync …
 | `arks serve --no-ssh` | Omit in-process SSH |
 | `arks serve --no-http` | Omit HTTP git |
 | `arks serve --no-forge` | Git transports only |
-| `arks serve config …` | Self-host **server** config (not `arks config`, not hub client config) |
+| `arks serve config …` | Self-host **server** config (`show`, `set`, `check`, `validate`, `sync`; not `arks config` or hub client config) |
+| `arks serve backup` / `restore` | Online crash-consistent repository + forge store snapshot and verified restore (`v1.0`/`v2.0`) |
+| `arks serve openapi` | Emit the OpenAPI 3.1.0 schema generated from the server route table (`v1.0`/`v2.0`) |
 | `arks serve-http` | **Transitional** HTTP-git spelling; not a permanent alias |
 | `arks daemon` | `git://` TCP daemon (top-level; weak/no auth; **not** the GitHub-like story) |
 | `arks pr` / `issue` / `auth` / … | **Flat client** forge ops (peer: `gh`) |
