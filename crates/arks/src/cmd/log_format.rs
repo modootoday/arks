@@ -426,6 +426,27 @@ pub fn expand_ctx(fmt: &str, oid: &Oid, c: &Commit, ctx: &FmtCtx<'_>) -> String 
                     }
                 }
             }
+            '(' => {
+                let mut inner = String::new();
+                let mut closed = false;
+                for c2 in chars.by_ref() {
+                    if c2 == ')' {
+                        closed = true;
+                        break;
+                    }
+                    inner.push(c2);
+                }
+                if closed && (inner == "trailers" || inner.starts_with("trailers:")) {
+                    let opts = inner.strip_prefix("trailers:").unwrap_or("");
+                    out.push_str(&format_trailers(&c.message, opts));
+                } else {
+                    out.push_str("%(");
+                    out.push_str(&inner);
+                    if closed {
+                        out.push(')');
+                    }
+                }
+            }
             other => {
                 out.push('%');
                 out.push(other);
@@ -454,6 +475,124 @@ fn body(msg: &str) -> String {
     match msg.split_once("\n\n") {
         Some((_, b)) => b.to_string(),
         None => String::new(),
+    }
+}
+
+/// Decode `%xHH` hex escapes inside trailer separator values (`git-log(1)`).
+fn decode_percent_hex(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 3 < bytes.len()
+            && bytes[i + 1] == b'x'
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 2..i + 4])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val as char);
+            i += 4;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Extract `(key, value)` trailers from the final paragraph of a commit message
+/// per `git-interpret-trailers(1)` / `git-log(1)` `%(trailers[:options])`.
+fn extract_trailers(msg: &str, unfold: bool) -> Vec<(String, String)> {
+    let normalized = msg.replace("\r\n", "\n");
+    let trimmed = normalized.trim_end_matches('\n');
+    let Some((_, last_para)) = trimmed.rsplit_once("\n\n") else {
+        return Vec::new();
+    };
+    let mut trailers: Vec<(String, String)> = Vec::new();
+    for line in last_para.lines() {
+        if let Some(rest) = line.strip_prefix(' ').or_else(|| line.strip_prefix('\t')) {
+            if let Some((_, last_val)) = trailers.last_mut() {
+                if unfold {
+                    last_val.push(' ');
+                    last_val.push_str(rest.trim_start());
+                } else {
+                    last_val.push('\n');
+                    last_val.push_str(line);
+                }
+            }
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && !k.is_empty()
+            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            trailers.push((k.to_string(), v.trim_start().to_string()));
+        }
+    }
+    trailers
+}
+
+/// Format `%(trailers[:options])` per `git-log(1)` §PRETTY FORMATS.
+fn format_trailers(msg: &str, opts: &str) -> String {
+    let mut keys: Vec<String> = Vec::new();
+    let mut value_only = false;
+    let mut key_only = false;
+    let mut unfold = false;
+    let mut custom_sep: Option<String> = None;
+    let mut kv_sep = ": ".to_string();
+
+    if !opts.is_empty() {
+        for part in opts.split(',') {
+            if let Some(k) = part.strip_prefix("key=") {
+                keys.push(k.trim_end_matches(':').to_ascii_lowercase());
+            } else if let Some(s) = part.strip_prefix("separator=") {
+                custom_sep = Some(decode_percent_hex(s));
+            } else if let Some(s) = part.strip_prefix("key_value_separator=") {
+                kv_sep = decode_percent_hex(s);
+            } else {
+                match part {
+                    "valueonly" | "valueonly=true" => value_only = true,
+                    "valueonly=false" => value_only = false,
+                    "keyonly" | "keyonly=true" => key_only = true,
+                    "keyonly=false" => key_only = false,
+                    "unfold" | "unfold=true" => unfold = true,
+                    "unfold=false" => unfold = false,
+                    "only" | "only=true" | "only=false" => {}
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let trailers = extract_trailers(msg, unfold);
+    let mut rendered: Vec<String> = Vec::new();
+    for (k, v) in trailers {
+        if !keys.is_empty() && !keys.iter().any(|want| k.eq_ignore_ascii_case(want)) {
+            continue;
+        }
+        let item = if value_only && key_only {
+            String::new()
+        } else if value_only {
+            v
+        } else if key_only {
+            k
+        } else {
+            format!("{k}{kv_sep}{v}")
+        };
+        rendered.push(item);
+    }
+
+    if rendered.is_empty() {
+        return String::new();
+    }
+    match custom_sep {
+        Some(sep) => rendered.join(&sep),
+        None => {
+            let mut s = rendered.join("\n");
+            s.push('\n');
+            s
+        }
     }
 }
 
@@ -661,5 +800,42 @@ mod tests {
         assert_eq!(take_pretty(&mut b).unwrap(), Pretty::Format("%s".into()));
         let mut c: Vec<String> = vec!["--pretty=oneline".into()];
         assert_eq!(take_pretty(&mut c).unwrap(), Pretty::Oneline);
+    }
+
+    #[test]
+    fn trailers_placeholder_matches_git() {
+        let c = Commit {
+            tree: Oid::from_hex("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap(),
+            parents: vec![],
+            author: sig(0, "+0000"),
+            committer: sig(0, "+0000"),
+            gpgsig: None,
+            message: "chore(smoke): base change\n\nBody paragraph.\n\nArks-Change-Id: chg-11223344aabb\nSigned-off-by: Test User <test@example.com>\n".into(),
+        };
+        let oid = Oid::from_hex("0123456789abcdef0123456789abcdef01234567").unwrap();
+        assert_eq!(
+            expand(
+                "%h %s | %(trailers:key=Arks-Change-Id,valueonly,separator= )",
+                &oid,
+                &c
+            ),
+            "0123456 chore(smoke): base change | chg-11223344aabb"
+        );
+        assert_eq!(
+            expand("%(trailers:key=Arks-Change-Id,valueonly)", &oid, &c),
+            "chg-11223344aabb\n"
+        );
+        assert_eq!(
+            expand("%(trailers:only,unfold)", &oid, &c),
+            "Arks-Change-Id: chg-11223344aabb\nSigned-off-by: Test User <test@example.com>\n"
+        );
+        assert_eq!(
+            expand("%(trailers:key=Missing,valueonly,separator= )", &oid, &c),
+            ""
+        );
+        assert_eq!(
+            expand("%(trailers:keyonly,separator=%x2C )", &oid, &c),
+            "Arks-Change-Id, Signed-off-by"
+        );
     }
 }
