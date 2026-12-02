@@ -1,46 +1,44 @@
 copyright: "arks for Git (Apache-2.0 OR MIT)"
 columns:
-  - title: Get Started & Guides
+  - title: Arks Core & Kinetic
     items:
       - {title: Overview, url: /overview/}
       - {title: Install & setup, url: /install/}
       - {title: Getting started, url: /getting-started/}
-      - {title: Quickstart & migration, url: /quickstart-migration/}
       - {title: Workflows, url: /workflows/}
-      - {title: "Arks Kinetic (v2.0 Preview)", url: /kinetic/}
-      - {title: Workspaces & monorepo scale, url: /kinetic-workspaces/}
-      - {title: "Stacks, push --onto & UI", url: /kinetic-forge-ui/}
-      - {title: Agent swarms & headless API, url: /kinetic-swarm/}
-      - {title: From Git / jj / Sapling, url: /migrating-from-jj-sapling/}
+      - {title: CLI personality, url: /cli-personality/}
+      - {title: Alias git → arks, url: /alias-git-arks/}
       - {title: Concurrent sessions, url: /concurrent-sessions/}
       - {title: Reftable & native LFS, url: /storage-and-lfs/}
       - {title: History & maintenance, url: /history-and-maintenance/}
+      - {title: Arks Kinetic, url: /kinetic/}
+      - {title: Workspaces & monorepo scale, url: /kinetic-workspaces/}
+      - {title: From Git / jj / Sapling, url: /migrating-from-jj-sapling/}
+  - title: Arks Serve, Build & Hub
+    items:
       - {title: Arks Serve (self-host), url: /self-host/}
       - {title: Forge Web UI, url: /forge-web-ui/}
       - {title: Forge security & auth, url: /forge-security/}
-      - {title: Actions & local CI, url: /actions-ci/}
-  - title: Reference & Honesty
-    items:
-      - {title: CLI personality, url: /cli-personality/}
-      - {title: Alias git → arks, url: /alias-git-arks/}
-      - {title: Arks Hub (forge client), url: /arks-hub/}
-      - {title: REST API reference, url: /rest-api/}
+      - {title: REST API & OpenAPI, url: /rest-api/}
       - {title: Operations & deploy, url: /operations/}
       - {title: Ports, url: /ports/}
+      - {title: Forge scale, url: /forge-scale/}
+      - {title: Arks Build (GitHub App), url: /arks-build/}
+      - {title: Arks Hub (forge client), url: /arks-hub/}
+      - {title: Actions & local CI, url: /actions-ci/}
       - {title: Arks Daemon, url: /daemon/}
-      - {title: Agent, url: /agent/}
-      - {title: Agent skills, url: /agent-skills/}
+      - {title: Arks Agent & skills, url: /agent/}
+  - title: Honesty & Project
+    items:
       - {title: Completeness, url: /completion/}
       - {title: Git vs arks, url: /git-vs-arks/}
       - {title: Performance, url: /performance/}
       - {title: Stress & resilience, url: /resilience/}
       - {title: Limits, url: /limits/}
-      - {title: Search, url: /search/}
-  - title: Project
-    items:
-      - {title: Source, url: https://github.com/modootoday/arks, new_window: true}
-      - {title: Contribute, url: /contribute/}
       - {title: Release channels, url: /release/}
-      - {title: Forge scale, url: /forge-scale/}
+      - {title: Search, url: /search/}
+      - {title: Contribute, url: /contribute/}
+      - {title: Source, url: https://github.com/modootoday/arks, new_window: true}
+      - {title: Install Arks Build, url: https://github.com/apps/arks-build, new_window: true}
       - {title: Security, url: https://github.com/modootoday/arks/blob/main/SECURITY.md, new_window: true}
       - {title: License, url: https://github.com/modootoday/arks/blob/main/LICENSE, new_window: true}
