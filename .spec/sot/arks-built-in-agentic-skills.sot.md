@@ -54,38 +54,24 @@ Every shipped skill MUST work out of the box on **`arks v1.x`** using Git-compat
    - `npx skills add modootoday/arks`
 4. Packaging overlays (`packaging/npm`, `packaging/pypi`) MAY include `skills/` passively for package-level skill discovery without adding any runtime dependency on `pmcp` or Node.js.
 
-## 4. Offline CLI Surface: `arks agent skills` (Normative)
+## 4. CLI Surface: `arks agent skills` (Normative)
 
-Extends [[sot:root/arks-agent-cli-surface]] inside the single `arks` binary (internal crate `arks-agent`, zero external `git`/`gh`/`node` subprocesses):
+Extends [[sot:root/arks-agent-cli-surface]] inside the single `arks` binary (internal crate `arks-agent`; never spawns `git` or `gh`):
 
 | Subcommand | Behavior |
 |---|---|
 | `arks agent skills list [--json]` | Lists all compiled-in skills with `name`, `description`, and supported `v1`/`v2` lines. |
 | `arks agent skills show <name>` | Prints the canonical `SKILL.md` body of `<name>` to stdout (pipe-friendly for any custom agent or prompt). |
-| `arks agent skills install [OPTIONS]` | Writes canonical skill directories to the selected agent target(s) offline from compiled-in bytes. |
-| `arks agent skills doctor [--scope project\|user]` | Audits installed skill directories against the compiled-in canonical SHA-256 digest and reports missing, outdated, or clean status. |
+| `arks agent skills install [OPTIONS]` | By default delegates to `npx --yes skills add modootoday/arks` (avoiding hardcoded per-IDE directory tables in Rust); with `--offline` or `--dir <path>`, writes compiled-in canonical bytes directly to `.agents/skills` (or `--dir <path>`) with zero Node.js or network dependency. |
+| `arks agent skills doctor [--scope project\|user] [--dir <path>] [--json]` | Audits installed skill files in `.agents/skills` (or `--dir <path>`) against compiled-in canonical bytes and reports `clean`, `missing`, or `outdated`. |
 
-### `install` Options & Target Mapping
+### `install` Options
 
-- `--agent <target>`: `auto` (default), `agents`, `claude`, `cursor`, `codex`, `copilot`, `gemini`, `windsurf`, `all`.
-- `--scope <scope>`: `project` (default, relative to repo root / CWD) or `user` (relative to `$HOME`).
-- `--skill <name>`: repeatable; installs all built-in skills if omitted.
-- `--dir <path>`: explicit destination directory override (mutually exclusive with `--agent`).
-- `--dry-run`: prints planned file operations without writing.
-- `--force`: overwrites locally modified `SKILL.md` files (default refuses to clobber unmatching local edits).
-
-Canonical target path map:
-
-| `--agent` | `--scope project` | `--scope user` |
-|---|---|---|
-| `agents` (cross-agent open standard) | `.agents/skills` | `~/.agents/skills` |
-| `claude` | `.claude/skills` | `~/.claude/skills` |
-| `cursor` | `.cursor/skills` | `~/.cursor/skills` |
-| `codex` | `.codex/skills` | `~/.codex/skills` |
-| `copilot` | `.github/skills` | `~/.copilot/skills` |
-| `gemini` | `.gemini/skills` | `~/.gemini/skills` |
-| `windsurf` | `.windsurf/skills` | `~/.codeium/windsurf/skills` |
-| `auto` | Detects existing agent dot-directories in workspace; defaults to `.agents/skills` when none exist | Detects existing agent dot-directories in `$HOME`; defaults to `~/.agents/skills` |
+- Default (delegated): invokes `npx --yes skills add modootoday/arks` and forwards `--skill <name>`, `-g` (for `--scope user`), and `-a <agent>` (for `--agent <name>`). If `npx` is unavailable, instructs the user to pass `--offline` or `--dir <path>`.
+- `--offline`: skips `npx` and writes compiled-in `SKILL.md` files directly to `.agents/skills` (`--scope project`, default) or `~/.agents/skills` (`--scope user`).
+- `--dir <path>`: explicit destination directory override (implies offline write).
+- `--dry-run`: prints the planned `npx` command or file writes without mutating disk.
+- `--force`: overwrites locally modified `SKILL.md` files in offline mode (default refuses to clobber unmatching local edits).
 
 ## 5. Dual-Line Shipping & Verification Gates
 
