@@ -345,7 +345,7 @@ fn arks_migrate_persists_pull_requests_and_github_release_fields() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let store_path = repo.join(".git/arks-forge/store.json");
+    let store_path = repo.join(".git/arks/forge/store.json");
     let store: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
     assert_eq!(store["issues"].as_array().unwrap().len(), 1);
