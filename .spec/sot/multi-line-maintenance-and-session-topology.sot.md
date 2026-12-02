@@ -3,7 +3,7 @@ id: sot:root/multi-line-maintenance-and-session-topology
 title: Centralized multi-line maintenance control plane and 4-session agy topology
 status: active
 created: 2026-11-30T11:35:00Z
-updated: 2026-12-02T11:15:00Z
+updated: 2026-12-02T15:35:00Z
 tags: [governance, maintenance, multi-branch, security, cve, backport, agy, parallelism, sessions, changelog, release-cadence, self-healing]
 verify: manual
 rel:
@@ -47,7 +47,7 @@ rel:
 
 # Centralized multi-line maintenance control plane and 4-session `agy` topology
 
-Version **0.5.0**. Normative specification for coordinating concurrent release lines
+Version **0.6.0**. Normative specification for coordinating concurrent release lines
 (`main`, `v1.0`, `v2.0`, and future `v*` lines) and multi-session `agy` operations in
 `modootoday/arks` without manual 3-way PR duplication, missed CVE backports, or false
 cross-branch lock collisions.
@@ -189,14 +189,17 @@ labels (or on manual `workflow_dispatch` with `pr_number` + `target_branches`),
    `merged == true` into an active line) that:
    - invokes `scripts/port-control.py close-resolved-conflicts` to close ONLY open
      `port-conflict`-labeled issues matched by `Fixes`/`Closes`/`Resolves #N` or by matching
-     `Ports #<src>` against `<!-- arks:port-conflict:pr-<src>:to-<base_branch> -->`;
-   - invokes `scripts/port-control.py reconcile-open-ports --base <base_branch>` to
-     deterministically auto-close stale non-maintenance `auto-port` PRs targeting
+     `Ports #<src>` against `<!-- arks:port-conflict:pr-<src>:to-<base_branch> -->`, emitting
+     `closed_issues` for downstream exclusion (eventual-consistency defense);
+   - invokes `scripts/port-control.py reconcile-open-ports --base <base_branch> --exclude-issues <closed_issues>`
+     to deterministically auto-close stale non-maintenance `auto-port` PRs targeting
      `feature_freeze: true` lines and cleanly auto-rebase `CONFLICTING`/`DIRTY` same-repo
      `agy/fix/port-*` PRs onto fresh `origin/<base_branch>` (using `--force-with-lease` and safe
      H7 auto-merge disable/re-enable); and
-   - dispatches `daily-sec-patrol.yml` (best-effort) whenever queued `port-conflict` or
-     un-rebasable `dirty-pr` items are waiting for the newly freed base branch.
+   - dispatches `daily-sec-patrol.yml` (best-effort) ONLY when unblocked work actually remains
+     (excluding just-closed issues, `in_flight` issues, `needs-owner` issues, and conflicts whose
+     `(target_branch, L-security)` lane or PR cap is already occupied) AND no `daily-sec-patrol.yml`
+     run is currently queued or in progress.
 
 ### 3.3 Unified `CHANGELOG.md` Ledger & Post-Release `main` Sync
 
@@ -270,12 +273,18 @@ and specified in [[sot:root/external-distribution-and-registry-publishing]] §5.
 
 ## 5. Autonomous `S-sec` Patrol, Lane Arbitration & Event-Driven Self-Healing
 
-To detect and remediate CVEs, port conflicts, `DIRTY` port PRs, persistent post-merge CI
+To detect and remediate CVEs, port conflicts, `DIRTY`/`RED` port PRs, persistent post-merge CI
 regressions, and owner-approved bugs without keeping an interactive local IDE open, `main` hosts a
 two-layer autonomous patrol pipeline (`.github/workflows/daily-sec-patrol.yml`) paired with
 post-merge reconciliation (`.github/workflows/close-port-conflicts.yml`):
 
-1. **Layer 1 — Deterministic Reconciler & Patrol (`scripts/port-control.py reconcile-open-ports` + `scripts/daily-sec-patrol.py`, 2-hour off-peak watchdog `17 */2 * * *`, `issues: [labeled]` for `agy-approved` / `port-conflict` / `security-tracking`, post-merge drain, `workflow_dispatch`):**
+1. **Layer 1 — Deterministic Reconciler & Patrol (`scripts/port-control.py reconcile-open-ports` + `scripts/daily-sec-patrol.py`, 6-hour off-peak watchdog `17 */6 * * *`, `issues: [labeled]` for `agy-approved` / `port-conflict` / `security-tracking`, pre-gated post-merge drain, `workflow_dispatch`):**
+   - **Singleton workflow serialization:** All real triggers (`schedule`, `workflow_dispatch`, and
+     triggering `issues: [labeled]` events) share one workflow concurrency group
+     (`daily-sec-patrol-singleton`, `cancel-in-progress: false`) so `issues` and `workflow_dispatch`
+     NEVER race or open duplicate PRs; non-trigger labels (e.g., `needs-human`) route to disposable
+     no-op groups so they never touch the active queue. Event-driven `issues` triggers run the full
+     prioritized sweep (`P0`–`P4`) rather than bypassing priority via `--issue-number`.
    - **Zero-LLM PR reconciliation first:** Before scanning issues, runs `reconcile-open-ports` to
      auto-close stale non-maintenance `auto-port` PRs targeting `feature_freeze: true` lines and
      attempt deterministic clean `git rebase origin/<base>` + `--force-with-lease` (with safe H7
@@ -288,31 +297,31 @@ post-merge reconciliation (`.github/workflows/close-port-conflicts.yml`):
      `gh run rerun --failed`; persistent failures (`attempt >= 2`) open/update a `ci-regression`
      tracker (auto-closed once the branch returns green).
    - Evaluates open `security-tracking` (`P0`), `ci-regression` (`P1`), un-rebasable
-     `CONFLICTING`/`DIRTY` open `auto-port` or `L-security` PRs (`P2 dirty-pr`), `port-conflict`
-     issues (`P3`, oldest-first FIFO per target branch), and `agy-approved` issues (`P4`) through a
-     strict **trust gate**:
+     `CONFLICTING`/`DIRTY` or completed required-check-failing `RED` open `auto-port`/`L-security`
+     PRs (`P2 dirty-pr` / `P2 red-pr`), `port-conflict` issues (`P3`, oldest-first FIFO per target
+     branch), and `agy-approved` issues (`P4`) through a strict **trust gate**:
      - Internal tracker issues (`security-tracking`, `port-conflict`, `ci-regression`) MUST be
        authored by GitHub Actions or a repository maintainer/owner (`admin`/`maintain`/`write`).
      - `agy-approved` issues MUST have the `agy-approved` label applied by a repository
        maintainer/owner (verified via GitHub issue events and collaborator permission APIs).
-     - `needs-owner`-labeled issues are skipped cleanly (`needs_owner`) without invoking Layer 2.
+     - `needs-owner`-labeled issues and PRs are skipped cleanly (`needs_owner`) without invoking Layer 2.
      - Untrusted external issues and fork PRs are NEVER passed to the write-privileged remediation
        agent (prompt-injection defense).
    - **Per-base lane & cap arbitration:** Tracks occupied `(baseRefName, lane)` locks and per-base
      open agent PR counts across healthy open PRs. When a `port-conflict` targets a branch whose
      `(target_branch, L-security)` lane is already occupied by a healthy in-flight PR (or whose
      per-base cap is full), Layer 1 defers it (`lane_occupied` / `base_pr_cap_reached`) instead of
-     spawning a colliding concurrent agent; post-merge draining (`close-port-conflicts.yml`) and
-     the 2-hour watchdog automatically advance the next queued item once that PR merges.
+     spawning a colliding concurrent agent; pre-gated post-merge draining (`close-port-conflicts.yml`)
+     and the 6-hour watchdog automatically advance the next queued item once that PR merges.
    - **Zero-cost idle guarantee:** When `needs_agent == false` (all lines clean, zero unblocked
      actionable items), Layer 2 is skipped completely (`0` Gemini API calls).
-2. **Layer 2 — Conditional Per-Base Serialized Antigravity Managed Agent (`scripts/invoke-antigravity-agent.py`):**
+2. **Layer 2 — Conditional Serialized Antigravity Managed Agent (`scripts/invoke-antigravity-agent.py`):**
    - Runs ONLY when Layer 1 sets `needs_agent == true` (or a maintainer explicitly sets
      `force_agent: true` on `workflow_dispatch`) and both `GEMINI_API_KEY` and
      `ARKS_PORT_BOT_TOKEN` secrets are present.
-   - Serializes execution per target branch (`concurrency.group: daily-sec-patrol-remediate-${target_branch || 'global'}`)
-     so two Layer 2 agents never race on the same base branch while independent branches can heal
-     concurrently.
+   - Serializes under `daily-sec-patrol-singleton` (plus `remediate` job guard
+     `daily-sec-patrol-remediate-${target_branch || 'global'}`) so Layer 1 always inspects fresh
+     post-remediation PR state before launching the next Layer 2 run.
    - Invokes Google Gemini Interactions API (`POST /v1beta/interactions`) with
      `agent: "antigravity-preview-09-2026"`, `background: true`, and an isolated remote Linux
      sandbox (`environment.type: "remote"`).
