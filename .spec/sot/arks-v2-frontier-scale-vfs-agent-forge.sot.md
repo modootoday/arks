@@ -3,7 +3,7 @@ id: sot:root/arks-v2-frontier-scale-vfs-agent-forge
 title: arks v2.0 Frontier Scale, Cross-Platform VFS, AI Agent Platform, Enterprise Forge and Trust R&D SoT (G61-G70)
 status: active
 created: 2026-12-01T08:15:00Z
-updated: 2026-12-01T08:15:00Z
+updated: 2026-12-02T18:50:00Z
 tags: [sot, v2, kinetic, rd, frontier, scale, monorepo, vfs, cow, protocol-v2, ssh, mcp, ast-merge, agent, tui, cli-core, forge, sqlite, ci-runner, attestation, fuzz, miri, kani, self-update, clean-room]
 verify: manual
 rel:
@@ -346,18 +346,20 @@ Building upon the `21/21` Docker clean-room verified `G40–G60` baseline on `v2
 
 ## 12. Gate Ledger (`G61–G70` on `v2.0`)
 
+Authoritative integrated Docker clean-room certification receipt (`arks-verify-m1:0.1.0`, Debian Trixie `git 2.47.3`, `OpenSSH 10.0p2`, `rustc 1.99.1`, `1,012` clean-room tests PASS, `0` failed, `0` `v1.x` regressions, `0` `G40` IP violations, `0/151` live OSV CVEs, `7/7` `G70` packaging dry-runs PASS, `Cargo.toml` frozen at `1.3.0`, `release_scheduled: false`): `.spec/evidence/20261202184349-v200-g61-g70-frontier/receipt.json` + `.spec/evidence/20261202184349-v200-g61-g70-frontier/report.md`.
+
 | Gate | Scope | Target Wave | Clean-Room Status | Host-Gate Boundaries |
 |---|---|---|---|---|
-| **G61** | Master SoT/plan, public-surface & register reconciliation, MSRV/Dockerfile/CI hygiene | Wave 0 | **In Progress** | None |
-| **G62** | 1M+ monorepo Git core scale (streaming `PackWriter`, `--name-hash-version=2`, `.bitmap`/`MIDX`, `SDIR`, `24/24 <= 1.00x`) | Wave 1 | **Pending** | None (Docker cgroup verified) |
-| **G63** | Binary/mmap `K-DAG` & `DirstateV2`, 2-hex sidecar fanout, `<10ms` `K-Flow`, unlocked `push --onto` | Wave 2 | **Pending** | None (Docker cgroup verified) |
-| **G64** | Default-build CoW (`FICLONE`/`clonefile`/ReFS), Linux/macOS/Windows VFS, OS watchers, `fsmonitor--daemon` IPC | Wave 3 | **Pending** | Live `/dev/fuse`, `CAP_SYS_ADMIN` `fanotify`, Apple Team-ID FSKit, Windows ProjFS kernel driver |
-| **G65** | Git pin advance (`2.47+`/`2.56+`), Protocol v2 full + `arks-kinetic-v1`, HTTP/2 + `ureq 3.x` + IPv6, PQ SSH, `backfill`, `compatObjectFormat` | Wave 4 | **Pending** | Physical USB FIDO2 token presence (`sk-ssh-*` fixtures verified in clean-room) |
-| **G66** | Built-in MCP server, `tree-sitter` AST `K-Merge`, Semantic Intent Graph/symbol leases, modular `arks-agent` (4 providers + full Hangul `cev-check`) | Wave 5 | **Pending** | Live vendor LLM API keys (4-provider loopback mock E2E verified) |
-| **G67** | `ws spawn --colocate`, `Arks-Change-Id`/`patch-id` + `stack sync`, interactive TUI, CLI Core Phase 2, purge `"Partial"`, SRP `<2k` LOC | Wave 6 | **Pending** | None (scripted/PTY E2E in Docker) |
-| **G68** | SQLite WAL unified forge + encrypted secrets, streaming LFS + S3, trigram search, sandboxed Actions, Merge Queue, GitHub/GitLab `stack`, OIDC/SAML/Passkeys/RBAC/SSE/Canvas/3-way/QR | Wave 7 | **Pending** | Live internet GitHub/GitLab APIs (secrets-gated); privileged Linux namespaces in unprivileged containers |
-| **G69** | `in-toto` DSSE/SLSA attestations + rulesets, signed `audit.jsonl`, streaming secret scanning, 8 `fuzz/` targets, `Miri`, `Kani`, `deny.toml` | Wave 8 | **Pending** | None (CI + Docker clean-room) |
-| **G70** | `arks update` self-updater, global packaging readiness (21-crate, 8-target npm, `manylinux_2_28`, etc.), macOS/Windows oracles, integrated `G61–G70` receipt | Wave 9 | **Pending** | External registry publish & tagging remain Level A2 owner-only |
+| **G61** | Master SoT/plan, public-surface & register reconciliation, MSRV/Dockerfile/CI hygiene (`596` prod `.rs` `<2k` LOC, `0` Hangul, `0` unwrap/stub) | Wave 0 | **PASS** (clean-room) | None |
+| **G62** | 1M+ monorepo Git core scale (streaming `PackWriter`, `--name-hash-version=2`, `.bitmap`/`MIDX`, `SDIR`, SHA-256; `105` tests PASS) | Wave 1 | **PASS** (clean-room) | None (Docker verified) |
+| **G63** | Binary/mmap `K-DAG` & `DirstateV2`, 2-hex sidecar fanout, `<10ms` `K-Flow`, unlocked `push --onto` & `G55–G58` (`172` tests PASS) | Wave 2 | **PASS** (clean-room) | None (Docker verified) |
+| **G64** | Default-build CoW (`FICLONE`/`clonefile`/ReFS), Linux/macOS/Windows VFS, OS watchers, `fsmonitor--daemon` IPC & `G59` (`52` tests PASS) | Wave 3 | **PASS** (clean-room) | Live `/dev/fuse` (`false` in container), `CAP_SYS_ADMIN` `fanotify`, Apple Team-ID FSKit, Windows ProjFS kernel driver |
+| **G65** | Git pin advance (`2.47.3`), Protocol v2 full + `arks-kinetic-v1`, HTTP/2 + `ureq 3.x` + IPv6, PQ SSH (`OpenSSH 10.0p2`), `backfill`, `compatObjectFormat` (`34` tests PASS + `receipt_g65.json`) | Wave 4 | **PASS** (clean-room) | Physical USB FIDO2 token presence (`sk-ssh-*` fixtures verified in clean-room) |
+| **G66** | Built-in MCP server, `tree-sitter` AST `K-Merge`, Semantic Intent Graph/symbol leases, modular `arks-agent` (4 providers + full Hangul `cev-check`), WASM pure core (`61` tests PASS) | Wave 5 | **PASS** (clean-room) | Live vendor LLM API keys (4-provider loopback mock E2E verified) |
+| **G67** | `ws spawn --colocate`, `Arks-Change-Id`/`patch-id` + `stack sync`, interactive TUI, CLI Core Phase 2, purge `"Partial"`, SRP `<2k` LOC (`27` tests PASS) | Wave 6 | **PASS** (clean-room) | None (scripted/PTY E2E in Docker) |
+| **G68** | SQLite WAL unified forge + encrypted secrets, streaming LFS + S3, trigram search, sandboxed Actions, Merge Queue, GitHub/GitLab `stack`, OIDC/SAML/Passkeys/Org-Team RBAC/SSE/Canvas `/graph`/3-way conflict UI/ISO 18004 QR (`146` tests PASS) | Wave 7 | **PASS** (clean-room) | Live internet GitHub/GitLab APIs (secrets-gated `false`); privileged Linux namespaces in unprivileged containers |
+| **G69** | `in-toto` DSSE/SLSA attestations + rulesets, signed `audit.jsonl`, streaming secret scanning, 8 `fuzz/` targets (`2,088` inputs), `Miri` + `Kani` CI + deterministic mirrors, `deny.toml` (`366` tests PASS) | Wave 8 | **PASS** (clean-room + CI) | `Miri`/`Kani` execute in `.github/workflows/g69-formal-and-supply-chain.yml`; deterministic mirrors verified in Docker |
+| **G70** | `arks update` self-updater (`6` E2E PASS), global packaging readiness (`7/7` dry-run checks PASS: 21-crate, 8-target npm/RubyGems, `manylinux_2_28`, `.deb`/`.rpm`/Helm/Distroless/WinGet/tap-sync), macOS/Windows oracles (`4` portable + native `macos-15`/`windows-2025` CI), integrated `G61–G70` receipt (`31/31` `G40–G70` PASS) | Wave 9 | **PASS** (clean-room + 3-OS CI) | Native APFS & NTFS/ReFS execute on `macos-15` & `windows-2025` CI; external registry publish & tagging remain Level A2 owner-only |
 
 ---
 

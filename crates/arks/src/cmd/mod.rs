@@ -113,6 +113,7 @@ pub mod tag;
 pub mod trailers;
 pub mod unified_diff;
 pub mod update_check;
+pub mod update_self;
 pub mod working_tree;
 pub mod worktree;
 

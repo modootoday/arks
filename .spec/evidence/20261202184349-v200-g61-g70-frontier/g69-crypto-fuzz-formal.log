@@ -1,0 +1,412 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.08s
+     Running unittests src/lib.rs (/target/debug/deps/arks_object-3b54fa03d7bd1e89)
+
+running 36 tests
+test commit::tests::decode_skips_encoding_header ... ok
+test commit::tests::decode_skips_gpgsig_multiline_header ... ok
+test commit::tests::roundtrip_root_commit ... ok
+test commit::tests::roundtrip_ssh_gpgsig_header ... ok
+test patch::tests::refuse_non_mailbox ... ok
+test commit::tests::roundtrip_with_parent ... ok
+test secret_scan::tests::binary_blobs_are_skipped_automatically ... ok
+test secret_scan::tests::detects_all_seven_secret_classes_and_redacts_previews ... ok
+test secret_scan::tests::chunk_boundary_splitting_detects_secrets_for_1_7_and_64k_chunks ... ok
+test secret_scan::tests::findings_capped_at_max_per_blob ... ok
+test secret_scan::tests::inline_suppression_and_allowlist_controls ... ok
+test secret_scan::tests::zero_false_positives_on_normal_rust_json_and_hex_oids ... ok
+test tests::blob_roundtrip_memory ... ok
+test tests::claimed_kinds_opaque_payload_roundtrip ... ok
+test tests::empty_blob_known_oid ... ok
+test tests::loose_write_read_roundtrip ... ok
+test tests::refuse_bad_header_and_size ... ok
+test tests::refuse_corrupt_zlib ... ok
+test tests::refuse_missing_header_nul ... ok
+test tests::refuse_oid_mismatch_on_corrupt_payload ... ok
+test tests::refuse_size_mismatch ... ok
+test tests::refuse_unknown_kind ... ok
+test tests::write_loose_32_threads_identical_oid_no_race_or_tmp_leak ... ok
+test tests::write_loose_idempotent_same_oid ... ok
+test tests::zlib_roundtrip_preserves_bytes ... ok
+test tree::tests::directory_mode_is_40000_not_040000 ... ok
+test tree::tests::encode_decode_single_file ... ok
+test tree::tests::known_hello_txt_tree_oid ... ok
+test tree::tests::reject_duplicate_entry_names_same_mode ... ok
+test tree::tests::reject_duplicate_entry_on_decode ... ok
+test tree::tests::reject_duplicate_file_and_dir_with_intervening_entry ... ok
+test tree::tests::sort_directory_as_trailing_slash ... ok
+test unified_patch::tests::apply_with_offset_and_mismatch ... ok
+test unified_patch::tests::creation_deletion_and_no_newline ... ok
+test unified_patch::tests::parse_and_apply_multi_hunk ... ok
+test secret_scan::tests::two_mib_single_long_line_keeps_bounded_buffer_and_detects_straddling_secret ... ok
+
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running unittests src/lib.rs (/target/debug/deps/arks_server-109531208dabc9d0)
+
+running 323 tests
+test advertise::tests::internal_arks_ref_classification ... ok
+test advertise::tests::encode_ref_list_hides_internal_arks_refs ... ok
+test auth::tests::accepts_valid_basic ... ok
+test auth::tests::password_may_contain_colon ... ok
+test auth::tests::roundtrip_base64 ... ok
+test auth::tests::rejects_missing_and_wrong ... ok
+test daemon::access_hook::tests::declined_hook_reports_first_stdout_line ... ok
+test daemon::access_hook::tests::hook_receives_documented_arguments_env_and_cwd ... ok
+test daemon::archive::archive_path_filter_tests::archive_format_honesty_tar_only_partial ... ok
+test daemon::archive::archive_path_filter_tests::parse_archive_exclude_only_keeps_default_treeish ... ok
+test daemon::archive::archive_path_filter_tests::parse_archive_unknown_option_refuse_partial ... ok
+test daemon::archive::archive_path_filter_tests::parse_prefix_includes_excludes ... ok
+test daemon::archive::archive_path_filter_tests::path_filter_exclude_segment_name ... ok
+test daemon::archive::archive_path_filter_tests::path_filter_include_exclude_parity_partial ... ok
+test daemon::archive::archive_path_filter_tests::path_filter_nested_include_exclude_partial ... ok
+test daemon::archive::archive_path_filter_tests::prepare_header_octal_widths_match_git_v2_39_5 ... ok
+test daemon::archive::archive_path_filter_tests::prepare_header_writes_device_fields_and_space_chksum ... ok
+test daemon::archive::archive_path_filter_tests::upload_archive_empty_tree_ustar_partial ... ok
+test daemon::archive::archive_path_filter_tests::upload_archive_protocol_body_applies_path_filter ... ok
+test daemon::archive::archive_path_filter_tests::upload_archive_zip_format_refuse_partial ... ok
+test daemon::listen::tests::closed_connection_logs_fatal_and_numbered_disconnect ... ok
+test daemon::listen::tests::connection_rechecks_base_path ... ok
+test daemon::listen::tests::host_port_listen_value_is_not_a_host ... ok
+test daemon::listen::tests::inetd_refusal_reports_refused ... ok
+test daemon::listen::tests::repeated_listen_and_host_names_bind ... ok
+test daemon::listen::tests::short_request_is_the_hung_up_fatal ... ok
+test daemon::log::tests::destination_values_follow_git_daemon ... ok
+test daemon::log::tests::info_lines_need_verbose ... ok
+test daemon::log::tests::none_destination_is_silent ... ok
+test daemon::log::tests::syslog_datagram_uses_daemon_facility ... ok
+test daemon::log::tests::syslog_sink_writes_to_local_socket ... ok
+test daemon::options::tests::defaults_match_git_daemon ... ok
+test daemon::options::tests::service_names_and_config_keys_follow_git_daemon ... ok
+test daemon::path::tests::alias_rules_match_stock_git_daemon ... ok
+test backup::tests::backup_verify_restore_roundtrip_and_tamper_detection ... ok
+test daemon::path::tests::base_path_relaxed_retries_raw_path ... ok
+test daemon::path::tests::base_path_and_suffixes ... ok
+test daemon::path::tests::interpolation_expands_known_placeholders_only ... ok
+test daemon::path::tests::strict_paths_need_exact_names ... ok
+test daemon::path::tests::interpolated_path_needs_host_and_beats_base_path ... ok
+test daemon::path::tests::whitelist_prefix_needs_slash_boundary ... ok
+test daemon::path::tests::windows_alias_rules_split_on_backslash_and_trimmed_dots ... ok
+test daemon::path::tests::windows_base_path_and_template_prefix_verbatim ... ok
+test daemon::path::tests::windows_comparable_form_unifies_separators_and_drive_case ... ok
+test daemon::path::tests::windows_whitelist_takes_drive_letters_and_unc_shares ... ok
+test daemon::platform::tests::passwd_home_reads_sixth_field ... ok
+test daemon::platform::tests::std_lookup_resolves_numeric_hosts ... ok
+test daemon::request::tests::duplicate_host_is_invalid_request ... ok
+test daemon::request::tests::host_sanitizing_matches_stock_git_daemon ... ok
+test daemon::request::tests::parses_command_path_host_and_extra ... ok
+test daemon::request::tests::request_without_nul_still_parses ... ok
+test daemon::request::tests::verbose_logs_extended_attributes ... ok
+test daemon::request::tests::windows_host_sanitizing_drops_drive_and_unc_characters ... ok
+test daemon::path::tests::user_path_expands_home_and_keeps_validated_tilde ... ok
+test daemon::session::tests::access_hook_decline_message_needs_informative_errors ... ok
+test daemon::session::tests::default_errors_are_generic ... ok
+test daemon::session::tests::export_all_serves_unmarked_repository ... ok
+test daemon::session::tests::informative_errors_name_the_reason ... ok
+test daemon::session::tests::per_repo_override_and_forbid_override ... ok
+test daemon::session::tests::unknown_service_is_a_protocol_error_without_reply ... ok
+test dav::tests::dav_lock_cleans_stale_legacy_and_unlock_cleans_both_and_uses_common_dir ... ok
+test dav::tests::dav_locks_write_canonical_and_read_legacy_v1_fallback ... ok
+test daemon::session::tests::daemon_refuses_private_repo_and_blocks_receive_pack_on_archived_repo ... ok
+test dav::tests::dav_rejects_dot_empty_backslash_and_refs_arks_paths ... ok
+test dav::tests::dav_put_and_delete_ref_enforce_ref_update_gate_and_move_rejects_refs ... ok
+test dumb::tests::dumb_info_refs_and_loose_ref_get_hide_internal_arks_refs ... ok
+test github_app_webhook::tests::config_validation_fails_closed_on_missing_secret_or_key ... ok
+test dav::tests::dav_writes_blocked_when_archived_or_corrupt ... ok
+test http::tests::raw_path_targets_internal_arks_ref_blocks_normalized_and_case_bypasses ... ok
+test http::tests::smart_http_v2_info_refs_advertises_sha256_for_sha256_repo ... ok
+test http::tests::ssh_lfs_bearer_auth_scoping_in_smart_http_auth_opts ... ok
+test http::tests::webdav_mutations_targeting_refs_arks_return_403 ... ok
+test kinetic_wave::tests::ka_fabric_gc_dry_run_and_prune ... ok
+test kinetic_wave::tests::kb_lease_fencing_rejects_stale_epoch_with_409 ... ok
+test kinetic_wave::tests::kc_sse_replays_events_after_last_event_id_and_ke_cursor_paginates ... ok
+test lfs::tests::lfs_batch_with_s3_presigned_urls_and_local_fallback ... ok
+test github_app_webhook::tests::webhook_verifies_hmac_rejects_tampered_and_deduplicates_async ... ok
+test lfs::tests::lfs_put_16_threads_identical_oid_no_race_or_tmp_leak ... ok
+test lfs::tests::s3_presigned_lfs_keys_isolate_distinct_repositories ... ok
+test lfs::tests::ssh_lfs_bearer_registry_enforces_repo_op_and_expiry ... ok
+test lfs::tests::open_lfs_download_and_stream_lfs_file_enforce_exact_size ... ok
+test lfs_locks::tests::lfs_locks_create_conflict_verify_and_unlock_roundtrip ... ok
+test lfs_s3::tests::s3_presign_config_debug_redacts_secrets ... ok
+test lfs_s3::tests::sigv4_known_answer_virtual_hosted_and_path_style_vectors ... ok
+test lfs_s3::tests::sigv4_rejects_tampering_expiry_plaintext_off_loopback_and_ssrf_targets ... ok
+test ops::tests::persistent_job_queue_enqueue_retry_backoff_and_dead_letter ... ok
+test ops::tests::request_trace_propagates_or_generates_id_and_traceparent ... ok
+test ops::tests::typed_serve_config_parses_and_rejects_unknown_keys ... ok
+test ops_p2::tests::actions_runner_defaults_disabled_and_validates_external_container ... ok
+test ops_p2::tests::audit_retention_prunes_old_entries_and_formats_rfc5424_syslog ... ok
+test ops_p2::tests::idempotency_cache_cors_allowlist_and_atom_feed ... ok
+test ops_p2::tests::smtp_client_delivers_to_mock_loopback_server ... ok
+test proxy::tests::trusted_peer_prefers_rfc7239_forwarded_over_xff ... ok
+test proxy::tests::trusted_peer_uses_rightmost_untrusted_xff_hop ... ok
+test proxy::tests::untrusted_peer_ignores_spoofed_forwarding_headers ... ok
+test lfs::tests::stream_lfs_upload_and_download_multi_chunk_and_cleanup_on_errors ... ok
+test push_onto::tests::archived_and_corrupt_precheck_rejects_without_writing_objects ... ok
+test push_onto::tests::push_fence_rejection_resolves_normalized_target_ref ... ok
+test push_policy::tests::ssh_user_binds_verified_user_and_transport ... ok
+test push_onto::tests::unlocked_pack_decode_persists_objects_while_ref_lock_held ... ok
+test receive::tests::proc_receive_enforces_refname_branch_rules_and_non_bare_checks ... ok
+test receive::tests::receive_pack_drops_ref_gate_lock_before_webhook_dispatch ... ok
+test receive::tests::receive_pack_propagates_update_instead_worktree_sync_error_and_rolls_back ... ok
+test receive::tests::receive_pack_unpacks_thin_pack_against_existing_repo_objects ... ok
+test ref_gate::tests::non_bare_deny_current_branch_refuses_by_default_and_handles_update_instead ... ok
+test ref_gate::tests::ref_gate_drops_lock_before_webhook_dispatch ... ok
+test receive::tests::receive_pack_push_protection_blocks_secrets_and_honors_allowlist ... ok
+test ref_gate::tests::ref_gate_enforces_branch_rules_delete_force_push_and_attestation ... ok
+test ref_gate::tests::ref_gate_permits_refs_notes_arks_meta_while_blocking_internal_refs_arks ... ok
+test ref_gate::tests::ref_gate_reclaims_stale_lockfile ... ok
+test ref_gate::tests::ref_gate_rejects_internal_refs_and_archived_and_respects_od1 ... ok
+test ref_gate::tests::update_instead_accepts_crlf_checkout_when_core_autocrlf_enabled ... ok
+test ref_gate::tests::ref_gate_enforces_require_signed_attestation_dsse ... ok
+test serve::connection::tests::bounded_lfs_stream_reader_enforces_wall_clock_and_sustained_rate ... ok
+test serve::connection::tests::http1_framing_rejects_smuggling_and_preserves_valid_requests ... ok
+test serve::connection::tests::streaming_lfs_get_and_head_with_body_return_400_and_close ... ok
+test serve::tests::basic_auth_gates_pages_on_single_and_multi_repo_while_exempting_health_and_metrics ... ok
+test serve::tests::cross_origin_write_rejected_when_pages_enabled ... ok
+test serve::tests::gzip_compression_applies_to_html_and_excludes_git_wire ... ok
+test serve::tests::h2c_and_tls_alpn_h2_serve_smart_http_v2_fetch ... ok
+test serve::tests::head_and_options_semantics_follow_rfc9110 ... ok
+test serve::tests::html_security_headers_applied_to_html_and_excluded_from_git_wire ... ok
+test serve::tests::http1_chunked_request_body_decodes_v2_ls_refs_and_preserves_keep_alive ... ok
+test serve::tests::ipv6_loopback_listener_serves_smart_http_v2 ... ok
+test serve::tests::livez_readyz_and_gated_metrics_follow_o2 ... ok
+test serve::connection::tests::streaming_lfs_auth_enforces_corrupt_archived_pat_scope_and_private_visibility ... ok
+test serve::tests::webdav_writes_require_forge_auth_and_lfs_honors_forwarded_proto_https ... ok
+test ssh_openssh_chacha::tests::packet_roundtrip_and_length_is_encrypted ... ok
+test ssh_openssh_chacha::tests::packet_tag_rejects_tampering ... ok
+test ssh_pq_crypto::tests::aes256_gcm_multi_packet_roundtrip_and_tamper_reject ... ok
+test ssh_pq_crypto::tests::aes256_gcm_rejects_short_or_unaligned_packet_length ... ok
+test ssh_pq_crypto::tests::fido2_sk_ecdsa_p256_verify_and_reject_cases ... ok
+test ssh_pq_crypto::tests::fido2_sk_ed25519_verify_and_reject_cases ... ok
+test ssh_pq_crypto::tests::mlkem768x25519_k_encoded_as_string_not_mpint_in_hash_and_kdf ... ok
+test ssh_pq_crypto::tests::mlkem768x25519_roundtrip_and_tamper_reject ... ok
+test ssh_pq_crypto::tests::openssh_user_cert_v01_validation_matrix ... ok
+test serve::tests::slow_post_body_dribble_hits_cumulative_deadline ... ok
+test ssh_serve::tests::authorized_keys_verify_partial ... ok
+test ssh_serve::tests::chacha_aead_roundtrip_partial ... ok
+test ssh_serve::tests::is_wrong_kex_guess_checks_server_first_offered_kex_per_rfc4253 ... ok
+test ssh_serve::tests::open_ssh_repo_multi_repo_hardening ... ok
+test ssh_serve::tests::parse_git_exec_services ... ok
+test ssh_pq_crypto::tests::verify_required_fails_closed_for_non_sk_keys_and_non_empty_cert_opt_data ... ok
+test ssh_serve::tests::rfc8731_shared_secret_mpint_encoding ... ok
+test ssh_serve::tests::sanitize_lfs_repo_arg_hardens_single_and_multi_repo_modes ... ok
+test ssh_serve::tests::publickey_query_rejects_cert_algorithm_header_mismatch ... ok
+test ssh_serve::tests::ssh_channel_pipe_caps_inbox_at_4mib_and_handles_disconnect ... ok
+test ssh_serve::tests::ssh_identity_rejects_keyless_admin_request_user_spoofing ... ok
+test ssh_serve::tests::ssh_identity_resolution_and_rbac_with_pusher_ssh_user ... ok
+test ssh_serve::tests::ssh_rbac_corrupt_store_fails_closed ... ok
+test ssh_serve::tests::ssh_reader_collaborator_upload_allowed_receive_denied_and_multi_repo_global_auth_syncs ... ok
+test ssh_serve::tests::ssh_receive_pack_rejects_archived_repo ... ok
+test sshsig::tests::sshsig_verifies_registered_key_flags_unknown_key_and_rejects_tampered_payload ... ok
+test tests::atomic_concurrency_slot_reservation_never_exceeds_limit ... ok
+test tests::basic_auth_reports_the_authorized_user ... ok
+test tests::forgestore_load_shared_reuses_arc_and_invalidates_on_commit ... ok
+test tests::forgestore_startup_gc_sweeps_dead_pid_temps_only ... ok
+test tests::loopback_serves_info_refs ... ok
+test tests::receive_advertises_delete_refs_and_report_status_v2 ... ok
+test tests::receive_advertises_proc_receive_when_hook_present ... ok
+test tests::receive_post_receive_runs_after_success ... ok
+test tests::receive_pre_receive_hook_rejects_entire_push ... ok
+test tests::receive_push_policy_refuses_one_ref_and_keeps_the_other ... ok
+test tests::receive_push_policy_wrong_arity_fails_closed ... ok
+test tests::receive_update_hook_rejects_one_ref ... ok
+test tests::slowloris_header_dribble_evicted_with_408_request_timeout ... ok
+test tests::smart_http_basic_auth_challenge_and_accept ... ok
+test tests::smart_http_info_refs_upload ... ok
+test tests::transient_accept_error_classifies_emfile_and_aborted_without_exiting ... ok
+test tests::unified_api_get_and_non_api_routes_never_block_on_forgestore_write_lock ... ok
+test tests::upload_advertisement_includes_main ... ok
+test tests::upload_pack_include_tag_adds_tags_pointing_into_the_pack ... ok
+test tests::v2_advertises_and_serves_bundle_uri ... ok
+test tls::tests::load_server_config_from_testdata_pems ... ok
+test tls::tests::load_server_config_rejects_missing ... ok
+test upload::tests::encode_pack_with_deltas_shrinks_similar_blobs_and_decodes_losslessly ... ok
+test upload::tests::upload_advertisements_hide_internal_arks_refs ... ok
+test upload::tests::upload_and_v2_use_bitmap_fast_path_and_fail_closed ... ok
+test upload::tests::upload_pack_honors_allow_filter_and_fails_closed_when_disabled ... ok
+test v2::tests::v2_bundle_uris_prefers_canonical_path_and_supports_v1_fallback ... ok
+test v2::tests::v2_capability_advertisement_reflects_sha256_and_fetches_sha256_pack ... ok
+test v2::tests::v2_fetch_emits_ofs_delta_only_when_requested ... ok
+test v2::tests::v2_fetch_honors_allow_filter_for_blob_none_and_tree_zero ... ok
+test v2::tests::v2_fetch_shallow_deepen_relative_since_and_not ... ok
+test v2::tests::v2_fetch_want_ref_server_option_packfile_uris_and_object_info ... ok
+test v2::tests::v2_kinetic_readonly_commands_never_create_arks_kinetic_sidecar_od1 ... ok
+test v2::tests::v2_ls_refs_filters_internal_arks_refs ... ok
+test walk::tests::collect_closure_supports_sha256_tree_and_commit ... ok
+test walk::tests::object_filter_blob_none_tree_depth_and_blob_limit_match_git ... ok
+test web::api::openapi::tests::openapi_artifact_matches_generated_spec ... ok
+test web::api::openapi::tests::openapi_spec_is_valid_3_1_with_per_surface_servers_and_zero_kinetic_on_v1 ... ok
+test web::api::problem::tests::parse_json_body_rejects_malformed_json_with_400_and_non_json_with_415 ... ok
+test web::api::problem::tests::problem_response_emits_rfc9457_and_github_compat_fields ... ok
+test web::api::standards::tests::etag_conditional_get_and_if_match_preconditions ... ok
+test web::api::standards::tests::pagination_clamps_per_page_and_formats_rfc8288_links ... ok
+test web::api::standards::tests::rate_limiter_emits_ietf_and_compat_headers_and_429 ... ok
+test web::api::standards::tests::storage_quota_returns_507 ... ok
+test web::core::assets::tests::core_assets_serve_200_and_304_on_matching_etag ... ok
+test web::core::assets::tests::fingerprinted_asset_url_is_immutable_and_head_has_empty_body ... ok
+test web::core::assets::tests::registry_supports_v2_extension_assets ... ok
+test web::core::ctx::tests::htmx_info_distinguishes_boosted_and_partial_requests ... ok
+test web::core::ctx::tests::mount_prefix_normalizes_and_joins_cleanly ... ok
+test web::core::headers::tests::cache_headers_distinguish_authenticated_and_anonymous ... ok
+test web::core::headers::tests::csp_contains_all_required_directives ... ok
+test web::core::headers::tests::git_wire_paths_are_excluded ... ok
+test web::core::html::tests::dynamic_strings_and_attrs_escape_by_default ... ok
+test web::core::html::tests::strict_csp_zero_inline_styles_and_handlers_in_renderers ... ok
+test web::core::html::tests::trusted_and_sanitized_html_render_verbatim ... ok
+test web::core::html::tests::url_encode_component_handles_special_chars ... ok
+test web::core::html::tests::zero_legacy_post_render_html_rewriters_in_server ... ok
+test web::core::pwa::tests::manifest_sw_offline_and_opt_out_follow_w6 ... ok
+test web::core::pwa::tests::security_txt_is_404_unless_configured_and_api_catalog_is_linkset ... ok
+test web::core::route::tests::typed_routes_apply_mount_prefix_and_percent_encoding ... ok
+test web::core::router::tests::router_matches_static_param_wildcard_and_405 ... ok
+test web::ui::components::tests::card_escapes_title_and_contains_no_inline_styles ... ok
+test web::ui::components::tests::post_form_injects_csrf_automatically_and_get_omits_it ... ok
+test web::ui::icons::tests::every_icon_variant_exists_in_lucide_sprite ... ok
+test web::ui::icons::tests::icon_renders_fingerprinted_svg_use_without_inline_style ... ok
+test web::ui::shell::tests::htmx_partial_request_returns_fragment_without_doctype ... ok
+test web::ui::shell::tests::repo_and_multirepo_shells_pass_static_a11y_and_no_glyph_guards ... ok
+test web::ui::shell::tests::repo_shell_emits_strict_csp_mount_meta_and_zero_inline_styles ... ok
+test web_ui::actions::tests::handle_upsert_secret_validates_secret_name_and_rejects_invalid_with_400 ... ok
+test web_ui::actions::tests::parses_single_and_multiline_workflow_steps ... ok
+test web_ui::actions::tests::rejects_traversal_workflow_paths ... ok
+test web_ui::admin_2fa::tests::download_artifact_resolves_canonical_and_legacy_paths ... ok
+test web_ui::admin_2fa::tests::rfc_4226_and_6238_totp_known_answer_vectors ... ok
+test web_ui::admin_2fa::tests::signed_audit_jsonl_verifies_and_fails_closed_on_all_tampers ... ok
+test web_ui::archives::tests::builds_valid_targz_and_zip_archives ... ok
+test ssh_serve::tests::ssh_channel_pipe_bidirectional_window_adjust_over_2mib ... ok
+test web_ui::auth_api::tests::add_and_delete_ssh_key_enforces_validation_rbac_and_syncs_authorized_keys ... ok
+test web_ui::auth_api::tests::bogus_authorization_header_does_not_fall_back_to_cookie_session ... ok
+test web_ui::auth_api::tests::corrupt_store_fails_closed_with_503_across_auth_and_api ... ok
+test web_ui::auth_api::tests::csprng_tokens_have_192_bits_and_unique ... ok
+test web_ui::auth_api::tests::e3b1_pat_scopes_expiry_and_rfc6750_errors ... ok
+test web_ui::auth_api::tests::e3b1_session_hardening_host_cookie_hashed_store_and_idle_expiry ... ok
+test web_ui::auth_api::tests::e3b1_ssh_key_parity_fingerprint_and_rfc8628_device_flow ... ok
+test web_ui::auth_api::tests::every_serve_route_in_api_routes_returns_non_404_and_unknown_returns_json_404 ... ok
+test web_ui::auth_api::tests::basic_password_is_rejected_when_totp_is_enabled ... ok
+test web_ui::auth_api::tests::logout_csrf_and_sec_fetch_site_cross_site_rejection ... ok
+test web_ui::auth_api::tests::mandatory_csrf_rejects_omitted_token_for_cookie_sessions ... ok
+test web_ui::auth_api::tests::openssh_public_key_validator_blocks_injection_and_accepts_valid_keys ... ok
+test web_ui::auth_api::tests::last_admin_cannot_be_demoted ... ok
+test web_ui::auth_api::tests::pat_access_is_owner_or_admin_once_users_exist ... ok
+test web_ui::auth_api::tests::pbkdf2_hmac_sha256_known_answer_vectors ... ok
+test web_ui::auth_api::tests::secure_cookie_flag_follows_https_scheme ... ok
+test web_ui::auth_api::tests::server_leases_api_reads_and_deletes_both_canonical_and_legacy_v1_leases ... ok
+test web_ui::ci_runner::tests::hardening_issuer_utf8_env_clear_and_pipe_drain ... ok
+test web_ui::ci_runner::tests::oidc_jwt_jwks_and_http_api_rbac ... ok
+test web_ui::ci_runner::tests::sandbox_and_workflow_dag_tests ... ok
+test web_ui::ci_runner::tests::sqlite_artifacts_caches_and_pull_runners ... ok
+test web_ui::code_search::tests::api_code_search_maps_400_404_500_and_nfa_handles_alternation_linearly ... ok
+test web_ui::code_search::tests::incremental_reindex_literal_regex_case_and_binary_skip ... ok
+test web_ui::code_search::tests::non_head_rev_and_archived_repo_search_do_not_mutate_trigram_db ... ok
+test web_ui::auth_api::tests::password_hash_uses_pbkdf2_and_supports_legacy ... ok
+test web_ui::conflict_ui::tests::classic_repo_od1_zero_sidecar_and_ssr_xss_csp_safety ... ok
+test web_ui::code_search::tests::trigram_search_under_100ms_on_10000_file_index ... ok
+test web_ui::conflict_ui::tests::path_traversal_rejected_and_archived_repo_returns_403 ... ok
+test web_ui::conflict_ui::tests::target_branch_mismatch_returns_409_without_overwriting_and_short_is_utf8_safe ... ok
+test web_ui::forge_extras::tests::download_release_asset_resolves_canonical_and_legacy_paths ... ok
+test web_ui::forge_extras::tests::handle_test_webhook_blocks_ssrf_and_records_403 ... ok
+test web_ui::forge_extras::tests::hmac_sha256_matches_rfc_4231_test_vector_2 ... ok
+test web_ui::forge_extras::tests::symmetric_repo_files_enforce_arks_over_github_over_root_precedence ... ok
+test web_ui::forge_extras::tests::webhook_ssrf_default_blocks_loopback_and_does_not_follow_redirects ... ok
+test web_ui::forge_extras::tests::webhook_ssrf_guard_blocks_metadata_private_and_non_http_schemes ... ok
+test web_ui::forge_extras::tests::webhook_ssrf_resolver_rejects_rebinding_and_special_ips_with_403 ... ok
+test web_ui::kinetic_api::tests::get_attest_on_classic_repo_is_readonly_and_does_not_create_kinetic_sidecar ... ok
+test web_ui::kinetic_api::tests::headless_commit_auto_rebase_false_routes_through_ref_gate_and_blocks_internal_refs ... ok
+test web_ui::conflict_ui::tests::get_and_resolve_conflicts_via_ours_theirs_base_and_custom ... ok
+test web_ui::kinetic_api::tests::post_attest_supports_server_dsse_signing_and_fails_closed_on_tampered_dsse ... ok
+test web_ui::kinetic_api::tests::post_attest_verifies_commit_oid_and_true_tree_oid ... ok
+test web_ui::kinetic_ui::tests::collect_topology_leases_reads_canonical_and_v1_and_ignores_unreleased_intents_dir ... ok
+test web_ui::kinetic_ui::tests::get_kinetic_ui_routes_on_classic_repo_never_create_kinetic_sidecar ... ok
+test web_ui::kinetic_ui::tests::local_kinetic_ui_emits_native_first_pass_csrf_on_stacks_and_graph ... ok
+test web_ui::merge_queue::tests::ci_failure_ejection_isolates_downstream_pr ... ok
+test web_ui::merge_queue::tests::concurrent_dequeue_tick_serialization_and_archived_guard ... ok
+test web_ui::merge_queue::tests::conflict_ejection_allows_independent_downstream_pr ... ok
+test web_ui::merge_queue::tests::enqueue_dequeue_and_validation ... ok
+test web_ui::merge_queue::tests::fail_closed_required_checks_and_urlencoded_target_branch ... ok
+test web_ui::merge_queue::tests::multi_pr_rolling_merge_and_atomic_ref_landing ... ok
+test web_ui::merge_queue::tests::speculative_pipelining_pending_and_http_api ... ok
+test web_ui::multi_repo::global_merge_tests::bootstrap_global_store_keeps_operator_role ... ok
+test web_ui::multi_repo::global_merge_tests::known_global_user_keeps_global_role ... ok
+test web_ui::multi_repo::global_merge_tests::repo_local_admin_is_not_escalated_into_global_store ... ok
+test web_ui::multi_repo::tests::empty_multi_repo_root_serves_core_assets_and_native_mount_meta ... ok
+test web_ui::multi_repo::tests::list_repos_discovers_nested_owner_repo_and_logout_revokes_nested_sessions ... ok
+test web_ui::kinetic_api::tests::kinetic_actor_binding_blocks_non_admin_spoofing_and_allows_admin_delegation ... ok
+test web_ui::multi_repo::tests::multi_repo_auth_dir_prefers_canonical_and_supports_v1_legacy_global_auth ... ok
+test web_ui::multi_repo::tests::multi_repo_first_pass_ssr_emits_mount_prefix_and_native_csrf ... ok
+test web_ui::multi_repo::tests::multi_repo_routes_owner_repo_kinetic_api_and_honors_opts ... ok
+test web_ui::multi_repo::tests::multi_repo_syncs_ssh_keys_to_global_authorized_keys_on_add_and_delete ... ok
+test web_ui::oauth_oidc::tests::five_level_rbac_and_teams_resolve_highest_grant ... ok
+test web_ui::oauth_oidc::tests::oauth21_pkce_refresh_rotation_reuse_detection_and_oidc_es256_kid_rotation ... ok
+test web_ui::org_rbac::tests::org_rbac_three_level_inheritance_cycles_crud_rbac_and_archived ... ok
+test web_ui::polish::tests::action_log_partial_resolves_canonical_and_legacy_log_paths ... ok
+test web_ui::qr_svg::tests::render_qr_svg_is_strict_csp_without_inline_style ... ok
+test web_ui::qr_svg::tests::reverse_extractor_decodes_exact_totp_uri_and_v10_multigroup_payload ... ok
+test web_ui::qr_svg::tests::versions_1_4_7_10_sizes_and_geometry_match_iso_18004 ... ok
+test web_ui::saml::tests::saml_roundtrip_security_and_replay_defense ... ok
+test web_ui::sig_badge_honesty_tests::signature_badge_never_claims_verified ... ok
+test web_ui::sqlite_compat::tests::bundled_sqlite_is_patched_for_rustsec_2026_0459 ... ok
+test web_ui::sqlite_compat::tests::busy_error_code_maps_extended_and_primary_codes ... ok
+test web_ui::sqlite_compat::tests::raii_transaction_rolls_back_on_drop_and_statement_reuses_params ... ok
+test web_ui::sqlite_compat::tests::readonly_flags_allow_select_and_reject_writes ... ok
+test web_ui::sqlite_store::tests::envelope_encrypted_secrets_roundtrip_zero_plaintext_tamper_and_rotate ... ok
+test web_ui::sqlite_store::tests::kek_creation_and_rotation_are_serialized_and_atomic ... ok
+test web_ui::sqlite_store::tests::kek_parser_and_corrupt_sqlite_fail_closed ... ok
+test web_ui::sqlite_store::tests::legacy_json_migrates_losslessly_to_sqlite_wal_with_backup_and_idempotency ... ok
+test web_ui::sqlite_store::tests::save_owned_unlocked_does_not_cache_stale_secrets_after_direct_mutation ... ok
+test web_ui::multi_repo::tests::multi_repo_enforces_webdav_write_auth_and_basic_auth_parity ... ok
+test web_ui::sqlite_store::tests::zero_byte_db_recovers_on_write_and_handles_concurrent_first_init ... ok
+test web_ui::sse::tests::audit_topic_and_all_stream_enforce_admin_rbac ... ok
+test web_ui::sse::tests::clean_repo_emits_valid_sse_heartbeat_with_zero_side_effect_db_files ... ok
+test web_ui::sqlite_store::tests::sqlite_wal_64_thread_concurrent_writes_zero_busy_and_zero_lost_updates ... ok
+test web_ui::sse::tests::sse_framing_resume_topic_and_run_id_filtering ... ok
+test web_ui::stacks::tests::land_stack_bottom_fails_closed_with_409_when_commit_missing_from_odb ... ok
+test web_ui::stacks::tests::multibyte_change_uid_and_reversed_markers_do_not_panic ... ok
+test web_ui::store::tests::canonical_forge_dir_writes_under_arks_forge_and_reads_v1_legacy_fallback ... ok
+test web_ui::store::tests::corrupt_store_json_fails_closed_and_refuses_overwrite ... ok
+test web_ui::store::tests::schema_version_migrates_v0_and_fails_closed_on_future_version ... ok
+test web_ui::store::tests::store_tx_holds_and_releases_sibling_lockfile_and_reclaims_stale ... ok
+test web_ui::tests::split_rev_and_path_resolves_longest_matching_slash_branch ... ok
+test web_ui::sse::tests::private_repo_visibility_and_corrupt_store_fail_closed ... ok
+test web_ui::webauthn::tests::webauthn_es256_ed25519_lifecycle_anti_clone_and_cbor_fuzz ... ok
+
+test result: ok. 323 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 75.41s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.13s
+     Running tests/g69_dsse_and_signed_audit_cli.rs (/target/debug/deps/g69_dsse_and_signed_audit_cli-eb562e91fe32f2fb)
+
+running 2 tests
+test dsse_slsa_attestation_and_branch_ruleset_fail_closed_e2e ... ok
+test arks_serve_audit_verify_cli_passes_signed_and_detects_tampering ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.51s
+
+     Running tests/g69_secret_scanning_cli.rs (/target/debug/deps/g69_secret_scanning_cli-77542a80fc511130)
+
+running 4 tests
+test g69_git_personality_preserves_stock_commit_unless_opted_in ... ok
+test g69_cli_commit_blocks_all_seven_secret_types_and_honors_controls ... ok
+test g69_server_receive_pack_push_protection_and_signed_audit ... ok
+test g69_kinetic_draft_blocks_secrets_in_working_copy_and_honors_controls ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.67s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running unittests src/lib.rs (/target/debug/deps/arks_fuzz-fb0613cbfe47dd2a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/smoke_corpus.rs (/target/debug/deps/smoke_corpus-478126fb1630ca3f)
+
+running 1 test
+test smoke_all_eight_fuzz_targets_with_seeds_and_deterministic_mutations ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.64s
+
+   Doc-tests arks_fuzz
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

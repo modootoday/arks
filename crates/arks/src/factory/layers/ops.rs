@@ -1,5 +1,5 @@
 //! `HubAliasLayer`, `AgentLayer`, and `OpsLayer` (`help`, `version`, `completion`,
-//! `shim`, `doctor`, `migrate`, `mcp`).
+//! `shim`, `doctor`, `migrate`, `update`, `mcp`).
 
 use crate::cmd;
 use crate::error::CliError;
@@ -208,6 +208,69 @@ const MIGRATE_FLAGS: &[FlagSpec] = &[
         short: None,
         arity: FlagArity::Value("repo"),
         summary: "Destination local arks repository directory",
+    },
+];
+
+const UPDATE_FLAGS: &[FlagSpec] = &[
+    FlagSpec {
+        long: "--check",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Check for an available update and print the verified plan without installing",
+    },
+    FlagSpec {
+        long: "--version",
+        short: None,
+        arity: FlagArity::Value("ver"),
+        summary: "Pin a specific target release version",
+    },
+    FlagSpec {
+        long: "--feed-url",
+        short: None,
+        arity: FlagArity::Value("url"),
+        summary: "Override the release manifest URL",
+    },
+    FlagSpec {
+        long: "--target",
+        short: None,
+        arity: FlagArity::Value("triple"),
+        summary: "Override target platform triple",
+    },
+    FlagSpec {
+        long: "--verify-key",
+        short: None,
+        arity: FlagArity::Value("key"),
+        summary: "Override Ed25519 verifying key (hex or base64)",
+    },
+    FlagSpec {
+        long: "--install-path",
+        short: None,
+        arity: FlagArity::Value("path"),
+        summary: "Override binary destination path to replace",
+    },
+    FlagSpec {
+        long: "--allow-downgrade",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Allow installing the same or an older version",
+    },
+    FlagSpec {
+        long: "--force",
+        short: Some('f'),
+        arity: FlagArity::Bool,
+        summary: "Force reinstallation even when already up to date",
+    },
+    FlagSpec {
+        long: "--yes",
+        short: Some('y'),
+        arity: FlagArity::Bool,
+        summary: "Confirm update non-interactively",
+    },
+    FlagSpec {
+        long: "--json",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Emit structured JSON output and error envelope",
     },
 ];
 
@@ -497,6 +560,33 @@ impl CommandLayer for OpsLayer {
                 show_in_top_help: true,
             },
             |_ctx, args| cli_result_to_exit(cmd::cmd_migrate(args)),
+        ));
+
+        builder.register_command(FnCommand::new(
+            CommandMeta {
+                name: "update",
+                aliases: &[],
+                layer: LayerId::Ops,
+                domain: CommandDomain::Ops,
+                tier: CommandTier::Core,
+                personalities: ARKS_ONLY,
+                umbrella_subcommand: false,
+                canonical_path: "arks update",
+                json_support: true,
+                help_mode: HelpMode::CatalogSummary,
+                preserve_short_h: false,
+                subcommands: &[],
+                flags: UPDATE_FLAGS,
+                completion_flags: &[],
+                subcommand_tree: &[],
+                strict_flags: true,
+                summary: "Cryptographically verified self-updater (arks-only; verifies SHA256SUMS + DSSE provenance with automatic rollback)",
+                arks_summary: None,
+                show_in_top_help: true,
+            },
+            |_ctx, args| {
+                cli_result_to_exit_with_json(args, true, cmd::update_self::cmd_update(args))
+            },
         ));
     }
 }
