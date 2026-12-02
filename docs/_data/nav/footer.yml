@@ -29,6 +29,7 @@ columns:
       - {title: Ports, url: /ports/}
       - {title: Arks Daemon, url: /daemon/}
       - {title: Agent, url: /agent/}
+      - {title: Agent skills, url: /agent-skills/}
       - {title: Completeness, url: /completion/}
       - {title: Git vs arks, url: /git-vs-arks/}
       - {title: Performance, url: /performance/}
