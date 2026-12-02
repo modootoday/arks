@@ -38,6 +38,7 @@ struct Opts {
     reset_author_date: bool,
     apply: bool,
     interactive: bool,
+    autosquash: bool,
     empty: Option<String>,
     keep_empty: bool,
     allow_empty_message: bool,
@@ -207,6 +208,9 @@ fn options(p: &Parsed) -> CliResult<Opts> {
         reset_author_date: p.on("reset-author-date") || p.on("ignore-date"),
         apply: backend == Some("apply") || apply_opts,
         interactive: p.on("interactive") && backend != Some("apply"),
+        autosquash: p
+            .flag("autosquash")
+            .unwrap_or_else(|| truthy("rebase.autosquash")),
         empty,
         keep_empty: p.on("keep-empty"),
         allow_empty_message: p.on("allow-empty-message"),
@@ -523,7 +527,7 @@ fn start(p: &Parsed) -> CliResult<()> {
             "hint: use --reapply-cherry-picks to include skipped commits\nhint: Disable this message with \"git config advice.skippedCherryPicks false\""
         );
     }
-    // Build the todo list.
+    // Build the todo list (applying --autosquash / rebase.autoSquash when interactive).
     let mut todo = Vec::new();
     let others: Vec<(String, Oid)> = if o.update_refs {
         repo.refs()
@@ -534,15 +538,27 @@ fn start(p: &Parsed) -> CliResult<()> {
     } else {
         Vec::new()
     };
+    let mut items: Vec<(&'static str, Oid, String, String)> =
+        Vec::with_capacity(todo_commits.len());
     for c in &todo_commits {
         let commit = read_commit(&repo, c)?;
-        todo.push(format!(
-            "pick {} {}",
+        items.push((
+            "pick",
+            *c,
             abbrev_hex(&repo, c, 7),
-            crate::cmd::log_format::subject_line(&commit.message)
+            crate::cmd::log_format::subject_line(&commit.message),
         ));
-        for x in &o.exec {
-            todo.push(format!("exec {x}"));
+    }
+    if o.interactive && o.autosquash {
+        items = rearrange_autosquash(items);
+    }
+    for (idx, (verb, c, short, subj)) in items.iter().enumerate() {
+        todo.push(format!("{verb} {short} {subj}"));
+        let next_is_fold = items.get(idx + 1).is_some_and(|(v, _, _, _)| *v != "pick");
+        if !next_is_fold {
+            for x in &o.exec {
+                todo.push(format!("exec {x}"));
+            }
         }
         for (name, oid) in &others {
             if oid == c {
@@ -783,6 +799,114 @@ fn write_opts(dir: &Path, o: &Opts) -> CliResult<()> {
     Ok(())
 }
 
+/// Reorder `fixup!`, `squash!`, and `amend!` commits immediately after their
+/// matching earlier commit in the todo list per `git-rebase(1)` (`--autosquash`).
+///
+/// Cite: <https://git-scm.com/docs/git-rebase> (`--autosquash`).
+fn rearrange_autosquash(
+    items: Vec<(&'static str, Oid, String, String)>,
+) -> Vec<(&'static str, Oid, String, String)> {
+    fn parse_autosquash_prefix(subject: &str) -> Option<(&'static str, &str)> {
+        if let Some(rest) = subject.strip_prefix("fixup! ") {
+            Some(("fixup", rest))
+        } else if let Some(rest) = subject.strip_prefix("squash! ") {
+            Some(("squash", rest))
+        } else if let Some(rest) = subject.strip_prefix("amend! ") {
+            Some(("fixup -C", rest))
+        } else {
+            None
+        }
+    }
+
+    fn strip_nested_prefixes(mut s: &str) -> &str {
+        loop {
+            if let Some(r) = s
+                .strip_prefix("fixup! ")
+                .or_else(|| s.strip_prefix("squash! "))
+                .or_else(|| s.strip_prefix("amend! "))
+            {
+                s = r;
+            } else {
+                return s;
+            }
+        }
+    }
+
+    fn matches_target(query: &str, cand_oid: &Oid, cand_subject: &str) -> bool {
+        if query.is_empty() {
+            return false;
+        }
+        if cand_subject.starts_with(query) {
+            return true;
+        }
+        if query.len() >= 4 && query.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let q = query.to_ascii_lowercase();
+            if cand_oid.to_hex().starts_with(&q) {
+                return true;
+            }
+        }
+        false
+    }
+
+    let n = items.len();
+    let mut moved = vec![false; n];
+    let mut attached: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut verbs: Vec<&'static str> = items.iter().map(|it| it.0).collect();
+
+    for i in 0..n {
+        let Some((action, raw_query)) = parse_autosquash_prefix(&items[i].3) else {
+            continue;
+        };
+        let query = strip_nested_prefixes(raw_query);
+        // Prefer an earlier non-autosquash target first, then any earlier commit.
+        let mut target = None;
+        for (j, cand) in items.iter().enumerate().take(i) {
+            if !moved[j]
+                && parse_autosquash_prefix(&cand.3).is_none()
+                && matches_target(query, &cand.1, &cand.3)
+            {
+                target = Some(j);
+                break;
+            }
+        }
+        if target.is_none() {
+            for (j, cand) in items.iter().enumerate().take(i) {
+                if !moved[j] && matches_target(raw_query, &cand.1, &cand.3) {
+                    target = Some(j);
+                    break;
+                }
+            }
+        }
+        if let Some(t) = target {
+            moved[i] = true;
+            verbs[i] = action;
+            attached[t].push(i);
+        }
+    }
+
+    fn emit_chain(
+        idx: usize,
+        items: &[(&'static str, Oid, String, String)],
+        verbs: &[&'static str],
+        attached: &[Vec<usize>],
+        out: &mut Vec<(&'static str, Oid, String, String)>,
+    ) {
+        let (_, oid, short, subj) = &items[idx];
+        out.push((verbs[idx], *oid, short.clone(), subj.clone()));
+        for &child in &attached[idx] {
+            emit_chain(child, items, verbs, attached, out);
+        }
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for (i, &is_moved) in moved.iter().enumerate() {
+        if !is_moved {
+            emit_chain(i, &items, &verbs, &attached, &mut out);
+        }
+    }
+    out
+}
+
 fn read_opts(dir: &Path) -> Opts {
     let has = |n: &str| dir.join(n).exists();
     Opts {
@@ -795,6 +919,7 @@ fn read_opts(dir: &Path) -> Opts {
         reset_author_date: has("opt-reset-author-date"),
         apply: has("apply"),
         interactive: has("opt-interactive"),
+        autosquash: false,
         empty: fs::read_to_string(dir.join("opt-empty")).ok(),
         keep_empty: has("opt-keep-empty"),
         allow_empty_message: has("opt-allow-empty-message"),
@@ -969,21 +1094,24 @@ fn step(dir: &Path, line: &str, o: &Opts, rest: &[String]) -> Result<(), Stop> {
     let fail = Stop::Fail;
     match verb {
         "pick" | "p" | "reword" | "r" | "edit" | "e" | "squash" | "s" | "fixup" | "f" => {
-            let rev = arg.split_whitespace().next().unwrap_or("");
-            let rev = if rev == "-C" || rev == "-c" {
-                arg.split_whitespace().nth(1).unwrap_or("")
-            } else {
-                rev
-            };
+            let first = arg.split_whitespace().next().unwrap_or("");
+            let (fixup_flag, rev) =
+                if matches!(verb, "fixup" | "f") && (first == "-C" || first == "-c") {
+                    (Some(first), arg.split_whitespace().nth(1).unwrap_or(""))
+                } else {
+                    (None, first)
+                };
             let repo = open_repo().map_err(fail)?;
             let oid = resolve_rev(&repo, rev)
                 .map_err(|_| fail(CliError::Exit(1, format!("error: invalid line: {line}"))))?;
             drop(repo);
-            let kind = match verb {
-                "reword" | "r" => Kind::Reword,
-                "edit" | "e" => Kind::Edit,
-                "squash" | "s" => Kind::Squash,
-                "fixup" | "f" => Kind::Fixup,
+            let kind = match (verb, fixup_flag) {
+                ("reword" | "r", _) => Kind::Reword,
+                ("edit" | "e", _) => Kind::Edit,
+                ("squash" | "s", _) => Kind::Squash,
+                ("fixup" | "f", Some("-C")) => Kind::FixupUseMsg,
+                ("fixup" | "f", Some("-c")) => Kind::FixupReword,
+                ("fixup" | "f", _) => Kind::Fixup,
                 _ => Kind::Pick,
             };
             pick(dir, &oid, kind, o, rest)
@@ -1040,6 +1168,29 @@ enum Kind {
     Edit,
     Squash,
     Fixup,
+    /// `fixup -C`: meld changes and replace message with this commit's message without editor.
+    FixupUseMsg,
+    /// `fixup -c`: meld changes and replace message with this commit's message, opening editor.
+    FixupReword,
+}
+
+fn is_squashing(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Squash | Kind::Fixup | Kind::FixupUseMsg | Kind::FixupReword
+    )
+}
+
+fn strip_amend_subject(msg: &str) -> String {
+    if let Some((first, rest)) = msg.split_once('\n')
+        && first.starts_with("amend! ")
+    {
+        let trimmed = rest.trim_start_matches(['\r', '\n']);
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    msg.to_string()
 }
 
 fn add_signoff_line(msg: &str) -> CliResult<String> {
@@ -1057,7 +1208,7 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
     let mut repo = open_repo().map_err(fail)?;
     let c = read_commit(&repo, oid).map_err(fail)?;
     let head = current_head(&repo, dir);
-    let squashing = matches!(kind, Kind::Squash | Kind::Fixup);
+    let squashing = is_squashing(kind);
     // Fast-forward: the commit already sits on HEAD.
     let parent = c.parents.first().copied();
     let rewrite = o.force
@@ -1217,6 +1368,8 @@ fn kind_name(k: Kind) -> &'static str {
         Kind::Edit => "edit",
         Kind::Squash => "squash",
         Kind::Fixup => "fixup",
+        Kind::FixupUseMsg => "fixup-C",
+        Kind::FixupReword => "fixup-c",
     }
 }
 
@@ -1245,7 +1398,7 @@ fn commit_step(
     o: &Opts,
 ) -> Result<(), Stop> {
     let fail = Stop::Fail;
-    let squashing = matches!(kind, Kind::Squash | Kind::Fixup);
+    let squashing = is_squashing(kind);
     let head_commit = match head {
         Some(h) => Some(read_commit(repo, &h).map_err(fail)?),
         None => None,
@@ -1288,6 +1441,13 @@ fn commit_step(
     if let Some(prev) = base_msg {
         message = match kind {
             Kind::Fixup => prev,
+            Kind::FixupUseMsg | Kind::FixupReword => {
+                let mut m = strip_amend_subject(&message);
+                if !m.ends_with('\n') {
+                    m.push('\n');
+                }
+                m
+            }
             _ => {
                 let mut m = prev.trim_end_matches('\n').to_string();
                 m.push_str("\n\n");
@@ -1300,9 +1460,9 @@ fn commit_step(
     if o.signoff {
         message = add_signoff_line(&message).map_err(fail)?;
     }
-    if (matches!(kind, Kind::Reword) || (kind == Kind::Squash && o.interactive))
-        && let Some(ed) = sequence_editor_plain()
-    {
+    let needs_edit = matches!(kind, Kind::Reword)
+        || (matches!(kind, Kind::Squash | Kind::FixupReword) && o.interactive);
+    if needs_edit && let Some(ed) = sequence_editor_plain() {
         let path = repo.git_dir().join("COMMIT_EDITMSG");
         fs::write(&path, &message).map_err(|e| fail(e.into()))?;
         run_editor(&ed, &path).map_err(fail)?;
@@ -1356,7 +1516,7 @@ fn commit_step(
         Kind::Pick | Kind::Edit => "pick",
         Kind::Reword => "reword",
         Kind::Squash => "squash",
-        Kind::Fixup => "fixup",
+        Kind::Fixup | Kind::FixupUseMsg | Kind::FixupReword => "fixup",
     };
     set_head(
         repo,
@@ -1374,7 +1534,7 @@ fn commit_step(
             crate::cmd::core::print_commit_summary_dated(repo, &new, Some(false)).map_err(fail)?;
         }
     }
-    if matches!(kind, Kind::Squash | Kind::Reword) && !o.quiet {
+    if matches!(kind, Kind::Squash | Kind::Reword | Kind::FixupReword) && !o.quiet {
         // The melded message goes through `git commit --amend`, which reports it.
         crate::cmd::core::print_commit_summary_dated(repo, &new, Some(true)).map_err(fail)?;
     }
@@ -1472,6 +1632,8 @@ fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
         let kind = match fs::read_to_string(dir.join("kind")).ok().as_deref() {
             Some("squash") => Kind::Squash,
             Some("fixup") => Kind::Fixup,
+            Some("fixup-C") => Kind::FixupUseMsg,
+            Some("fixup-c") => Kind::FixupReword,
             Some("reword") => Kind::Reword,
             _ => Kind::Pick,
         };
