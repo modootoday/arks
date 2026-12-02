@@ -10,12 +10,12 @@ use super::auth_api::{
     corrupt_store_json_response, enforce_admin_rbac, enforce_read_visibility, json_response,
 };
 use super::merge_queue::merge_queue_db_path;
+use super::sqlite_compat::{self, Connection, OpenFlags};
 use super::store::{
     ForgeStore, active_forge_dir, parse_form_urlencoded, resolve_forge_file_for_read,
 };
 use crate::http::{HttpRequest, HttpResponse};
 use arks_repo::Repository;
-use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -87,7 +87,7 @@ fn query_readonly_sqlite(
     primary: PathBuf,
     rel: &str,
     sql: &str,
-    map_row: fn(&rusqlite::Row<'_>) -> rusqlite::Result<SseEvent>,
+    map_row: fn(&sqlite_compat::Row<'_>) -> sqlite_compat::Result<SseEvent>,
     out: &mut Vec<SseEvent>,
 ) {
     let path = if primary.is_file() {
@@ -97,7 +97,7 @@ fn query_readonly_sqlite(
         if fb.is_file() { fb } else { return }
     };
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let Ok(conn) = Connection::open_with_flags(&path, flags) else {
+    let Ok(mut conn) = Connection::open_with_flags(&path, flags) else {
         return;
     };
     let _ = conn.busy_timeout(Duration::from_millis(2_000));
@@ -108,7 +108,7 @@ fn query_readonly_sqlite(
     }
 }
 
-fn map_ci_job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SseEvent> {
+fn map_ci_job_row(r: &sqlite_compat::Row<'_>) -> sqlite_compat::Result<SseEvent> {
     let (rowid, run_id, c_at, u_at): (i64, i64, i64, i64) =
         (r.get(0)?, r.get(2)?, r.get(8)?, r.get(9)?);
     let ts = if u_at > 0 { u_at } else { c_at };
@@ -128,7 +128,7 @@ fn map_ci_job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SseEvent> {
     .with_run(run_id))
 }
 
-fn map_merge_queue_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SseEvent> {
+fn map_merge_queue_row(r: &sqlite_compat::Row<'_>) -> sqlite_compat::Result<SseEvent> {
     let (id, pr_n, ci_p): (i64, i64, i64) = (r.get(0)?, r.get(1)?, r.get(6)?);
     let (c_at, u_at): (i64, i64) = (r.get(8)?, r.get(9)?);
     let ts = if u_at > 0 { u_at } else { c_at };

@@ -6,6 +6,10 @@
 
 #![forbid(unsafe_code)]
 
+use super::sqlite_compat::{
+    self, Connection, ErrorCode, OpenFlags, OptionalExtension as _, Transaction,
+    TransactionBehavior, params,
+};
 use super::{
     admin_2fa::record_audit,
     auth_api::{
@@ -24,10 +28,6 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use flate2::{Compression, write::DeflateEncoder};
 use ring::signature::{
     ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey,
-};
-use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension as _, Transaction, TransactionBehavior,
-    params,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -106,7 +106,7 @@ macro_rules! bail {
 
 fn with_busy_retry<T>(
     d: &Path,
-    mut f: impl FnMut(&mut Connection) -> rusqlite::Result<T>,
+    mut f: impl FnMut(&mut Connection) -> sqlite_compat::Result<T>,
 ) -> Result<T, String> {
     let p = active_forge_dir(d).join("enterprise_id.db");
     if let Some(par) = p.parent() {
@@ -124,7 +124,7 @@ fn with_busy_retry<T>(
             Err(e) if n < 128 && Instant::now() < dl => {
                 let c = e.sqlite_error_code();
                 let b = matches!(c, Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked))
-                    || matches!(e, rusqlite::Error::SqliteFailure(x, _) if matches!(x.extended_code & 0xff, 5 | 6));
+                    || matches!(e, sqlite_compat::Error::SqliteFailure(x, _) if matches!(x.extended_code & 0xff, 5 | 6));
                 bail!(!b, format!("saml db: {e}"));
                 std::thread::sleep(Duration::from_millis(2u64 << n.min(5)));
                 n += 1;
@@ -136,7 +136,7 @@ fn with_busy_retry<T>(
 
 fn with_readonly_conn<T>(
     d: &Path,
-    mut f: impl FnMut(&Connection) -> rusqlite::Result<Option<T>>,
+    mut f: impl FnMut(&Connection) -> sqlite_compat::Result<Option<T>>,
 ) -> Result<Option<T>, String> {
     let p = active_forge_dir(d).join("enterprise_id.db");
     if !p.is_file() {
@@ -145,7 +145,7 @@ fn with_readonly_conn<T>(
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let (dl, mut n) = (Instant::now() + Duration::from_secs(15), 0u32);
     loop {
-        let r = Connection::open_with_flags(&p, flags).and_then(|c| {
+        let r = Connection::open_with_flags(&p, flags).and_then(|mut c| {
             c.busy_timeout(Duration::from_millis(10_000))?;
             f(&c)
         });
@@ -155,7 +155,7 @@ fn with_readonly_conn<T>(
             Err(e) if n < 128 && Instant::now() < dl => {
                 let c = e.sqlite_error_code();
                 let b = matches!(c, Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked))
-                    || matches!(e, rusqlite::Error::SqliteFailure(x, _) if matches!(x.extended_code & 0xff, 5 | 6));
+                    || matches!(e, sqlite_compat::Error::SqliteFailure(x, _) if matches!(x.extended_code & 0xff, 5 | 6));
                 bail!(!b, format!("saml db: {e}"));
                 std::thread::sleep(Duration::from_millis(2u64 << n.min(5)));
                 n += 1;
@@ -167,7 +167,7 @@ fn with_readonly_conn<T>(
 
 fn tx<T>(
     d: &Path,
-    mut f: impl FnMut(&Transaction<'_>) -> rusqlite::Result<T>,
+    mut f: impl FnMut(&Transaction<'_>) -> sqlite_compat::Result<T>,
 ) -> Result<T, String> {
     with_busy_retry(d, |c| {
         let t = c.transaction_with_behavior(TransactionBehavior::Immediate)?;

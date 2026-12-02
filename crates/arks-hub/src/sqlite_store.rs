@@ -6,11 +6,11 @@
 //! - `db.json.bak` (lossless pre-migration backup snapshot when migrating legacy `db.json`)
 //! - `db.json` (atomic compatibility mirror updated alongside `db.sqlite`)
 
-use crate::store::{HubDb, now_secs};
-use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension as _, Transaction, TransactionBehavior,
-    params,
+use crate::sqlite_compat::{
+    self, Connection, ErrorCode, OpenFlags, OptionalExtension as _, Transaction,
+    TransactionBehavior, params,
 };
+use crate::store::{HubDb, now_secs};
 use sha2::{Digest as _, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -46,24 +46,24 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 enum SqliteOpError {
-    Sqlite(rusqlite::Error),
+    Sqlite(sqlite_compat::Error),
     Busy,
     Msg(String),
 }
 
-impl From<rusqlite::Error> for SqliteOpError {
-    fn from(err: rusqlite::Error) -> Self {
+impl From<sqlite_compat::Error> for SqliteOpError {
+    fn from(err: sqlite_compat::Error) -> Self {
         Self::Sqlite(err)
     }
 }
 
-fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+fn is_sqlite_busy(err: &sqlite_compat::Error) -> bool {
     matches!(
         err.sqlite_error_code(),
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
     ) || matches!(
         err,
-        rusqlite::Error::SqliteFailure(f, _) if matches!(f.extended_code & 0xff, 5 | 6)
+        sqlite_compat::Error::SqliteFailure(f, _) if matches!(f.extended_code & 0xff, 5 | 6)
     )
 }
 
@@ -158,7 +158,7 @@ fn open_conn(db_path: &Path, create: bool) -> Result<Connection, SqliteOpError> 
         } else {
             OpenFlags::empty()
         };
-    let conn = Connection::open_with_flags(db_path, flags)?;
+    let mut conn = Connection::open_with_flags(db_path, flags)?;
     conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
     if create {
         conn.execute_batch(WRITE_PRAGMAS_SQL)?;

@@ -9,6 +9,9 @@ use super::auth_api::{
 use super::oauth_oidc::{
     b64url_encode, build_jwks_json, load_or_init_keyring, verify_es256_jwt_with_jwks,
 };
+use super::sqlite_compat::{
+    self, Connection, ErrorCode, OptionalExtension as _, Params, Row, TransactionBehavior, params,
+};
 use super::store::{
     ForgeStore, active_forge_dir, atomic_write_file, now_unix, parse_form_urlencoded,
 };
@@ -19,9 +22,6 @@ use arks_repo::{Repository, commit_tree_map};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
-use rusqlite::{
-    Connection, ErrorCode, OptionalExtension as _, Params, Row, TransactionBehavior, params,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -55,7 +55,7 @@ const INS_RUN: &str = "INSERT INTO ci_runners(runner_id,name,labels_json,token_h
 const RECLAIM_SQL: &str = "UPDATE ci_jobs SET status='queued',runner_id=NULL,updated_at=?1 WHERE status='running' AND (runner_id IS NULL OR runner_id NOT IN (SELECT runner_id FROM ci_runners WHERE last_heartbeat>=?2))";
 
 type HttpRes = Result<Option<HttpResponse>, HttpResponse>;
-type RowFn<T> = fn(&Row<'_>) -> rusqlite::Result<T>;
+type RowFn<T> = fn(&Row<'_>) -> sqlite_compat::Result<T>;
 
 fn se(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -644,11 +644,11 @@ pub struct CiJobRecord {
 }
 
 enum DbOpErr {
-    Sqlite(rusqlite::Error),
+    Sqlite(sqlite_compat::Error),
     Msg(String),
 }
-impl From<rusqlite::Error> for DbOpErr {
-    fn from(e: rusqlite::Error) -> Self {
+impl From<sqlite_compat::Error> for DbOpErr {
+    fn from(e: sqlite_compat::Error) -> Self {
         Self::Sqlite(e)
     }
 }
@@ -663,7 +663,7 @@ fn with_busy_retry<T, F: FnMut() -> Result<T, DbOpErr>>(mut op: F) -> Result<T, 
                 if (matches!(
                     e.sqlite_error_code(),
                     Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-                ) || matches!(e, rusqlite::Error::SqliteFailure(f, _) if matches!(f.extended_code & 0xff, 5 | 6)))
+                ) || matches!(e, sqlite_compat::Error::SqliteFailure(f, _) if matches!(f.extended_code & 0xff, 5 | 6)))
                     && n < 128
                     && Instant::now() < deadline =>
             {
@@ -691,7 +691,7 @@ fn open_db_raw(dir: &Path) -> Result<Connection, DbOpErr> {
     if let Some(p) = db.parent() {
         fs::create_dir_all(p).map_err(|e| DbOpErr::Msg(se(e)))?;
     }
-    let c = Connection::open(&db)?;
+    let mut c = Connection::open(&db)?;
     c.busy_timeout(Duration::from_millis(10_000))?;
     c.execute_batch(DDL)?;
     Ok(c)
@@ -766,7 +766,7 @@ fn read_blob(dir: &Path, rel: &str, want: &str) -> Result<Vec<u8>, String> {
     Ok(b)
 }
 
-fn map_art(r: &Row<'_>) -> rusqlite::Result<CiArtifactRecord> {
+fn map_art(r: &Row<'_>) -> sqlite_compat::Result<CiArtifactRecord> {
     Ok(CiArtifactRecord {
         id: r.get(0)?,
         run_id: r.get(1)?,
@@ -779,7 +779,7 @@ fn map_art(r: &Row<'_>) -> rusqlite::Result<CiArtifactRecord> {
     })
 }
 
-fn map_cache(r: &Row<'_>) -> rusqlite::Result<CiCacheRecord> {
+fn map_cache(r: &Row<'_>) -> sqlite_compat::Result<CiCacheRecord> {
     Ok(CiCacheRecord {
         cache_key: r.get(0)?,
         restore_prefix: r.get(1)?,
@@ -791,7 +791,7 @@ fn map_cache(r: &Row<'_>) -> rusqlite::Result<CiCacheRecord> {
     })
 }
 
-fn map_job(r: &Row<'_>) -> rusqlite::Result<CiJobRecord> {
+fn map_job(r: &Row<'_>) -> sqlite_compat::Result<CiJobRecord> {
     Ok(CiJobRecord {
         job_id: r.get(0)?,
         run_id: r.get(1)?,
