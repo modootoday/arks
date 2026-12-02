@@ -251,6 +251,88 @@ fn bisect_run_sh_grep_works_without_git_posix_on_path() {
 }
 
 #[test]
+fn bisect_run_succeeds_with_core_autocrlf_true_checkout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    assert!(
+        run_arks(&repo, "git", &["init", "-q", "-b", "main"], &[])
+            .status
+            .success()
+    );
+    assert!(
+        run_arks(&repo, "git", &["config", "core.autocrlf", "true"], &[])
+            .status
+            .success()
+    );
+
+    for (msg, body) in [
+        ("c1 good", "ok 1\n"),
+        ("c2 bad", "broken 2\n"),
+        ("c3 bad", "broken 3\n"),
+    ] {
+        fs::write(repo.join("bisect_val.txt"), body).unwrap();
+        assert!(
+            run_arks(&repo, "git", &["add", "bisect_val.txt"], &[])
+                .status
+                .success()
+        );
+        assert!(
+            run_arks(&repo, "git", &["commit", "-q", "-m", msg], &[])
+                .status
+                .success()
+        );
+    }
+
+    let start = run_arks(&repo, "git", &["bisect", "start", "HEAD", "HEAD~2"], &[]);
+    assert!(
+        start.status.success(),
+        "bisect start failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&start.stdout),
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let checked_out = fs::read(repo.join("bisect_val.txt")).unwrap();
+    assert!(
+        checked_out.windows(2).any(|w| w == b"\r\n"),
+        "expected CRLF checkout under core.autocrlf=true, got: {:?}",
+        String::from_utf8_lossy(&checked_out)
+    );
+
+    let run = run_arks(
+        &repo,
+        "git",
+        &[
+            "bisect",
+            "run",
+            "sh",
+            "-c",
+            "grep -q \"^ok \" bisect_val.txt",
+        ],
+        &[],
+    );
+    assert!(
+        run.status.success(),
+        "bisect run sh -c grep under core.autocrlf=true failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        out.contains("is the first bad commit"),
+        "expected first bad commit message, got: {out}"
+    );
+
+    let reset = run_arks(&repo, "git", &["bisect", "reset"], &[]);
+    assert!(
+        reset.status.success(),
+        "bisect reset failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&reset.stdout),
+        String::from_utf8_lossy(&reset.stderr)
+    );
+}
+
+#[test]
 fn shim_handles_hardlink_and_copy_shims_and_rejects_foreign_files() {
     let tmp = tempfile::tempdir().unwrap();
     let shim_dir = tmp.path().join("shims");
