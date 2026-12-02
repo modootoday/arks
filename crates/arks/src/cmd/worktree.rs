@@ -295,7 +295,7 @@ fn wt_add(args: &[String]) -> CliResult<()> {
 
     fs::create_dir_all(&abs_path)?;
     let gitfile = abs_path.join(".git");
-    let admin_abs = fs::canonicalize(&admin).unwrap_or(admin.clone());
+    let admin_abs = strip_verbatim(fs::canonicalize(&admin).unwrap_or(admin.clone()));
     {
         let mut f = fs::File::create(&gitfile)?;
         writeln!(f, "gitdir: {}", admin_abs.display())?;
@@ -664,7 +664,7 @@ fn wt_move(args: &[String]) -> CliResult<()> {
         .admin
         .ok_or_else(|| CliError::Msg("missing worktree admin dir".into()))?;
     let gitfile = new_path.join(".git");
-    let admin_abs = fs::canonicalize(&admin).unwrap_or(admin.clone());
+    let admin_abs = strip_verbatim(fs::canonicalize(&admin).unwrap_or(admin.clone()));
     fs::write(&gitfile, format!("gitdir: {}\n", admin_abs.display()))?;
     let gitfile_abs = strip_verbatim(fs::canonicalize(&gitfile).unwrap_or(gitfile));
     fs::write(admin.join("gitdir"), format!("{}\n", gitfile_abs.display()))?;
@@ -704,7 +704,7 @@ fn list_worktrees(repo: &Repository) -> CliResult<Vec<WorktreeInfo>> {
         let main_repo = Repository::open(common)?;
         let (oid, branch) = head_info(&main_repo)?;
         out.push(WorktreeInfo {
-            path: fs::canonicalize(&path).unwrap_or(path),
+            path: strip_verbatim(fs::canonicalize(&path).unwrap_or(path)),
             oid,
             branch,
             locked: false,
@@ -780,10 +780,12 @@ fn read_worktree_path(admin: &Path) -> CliResult<PathBuf> {
         .find(|l| !l.is_empty())
         .ok_or_else(|| CliError::Msg("empty gitdir pointer".into()))?;
     let gitfile = PathBuf::from(line);
-    Ok(gitfile
-        .parent()
-        .ok_or_else(|| CliError::Msg("gitdir has no parent".into()))?
-        .to_path_buf())
+    Ok(strip_verbatim(
+        gitfile
+            .parent()
+            .ok_or_else(|| CliError::Msg("gitdir has no parent".into()))?
+            .to_path_buf(),
+    ))
 }
 
 fn head_info(repo: &Repository) -> CliResult<(Oid, Option<String>)> {
@@ -796,25 +798,66 @@ fn head_info(repo: &Repository) -> CliResult<(Oid, Option<String>)> {
 }
 
 fn is_clean_worktree(path: &Path) -> CliResult<bool> {
-    // Advisory cleanliness: no untracked files besides `.git`; index dirty check via status-like walk.
+    // Advisory cleanliness: no untracked non-ignored files besides `.git`;
+    // index dirty check via status-like walk.
     let repo = Repository::discover(path)?;
     let work = work_tree(&repo)?;
+    let common_dir = repo.common_dir().to_path_buf();
+    let format = repo.object_format();
+    let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
+    let core_symlinks = arks_config::ConfigSet::load(Some(&common_dir))
+        .get_bool("core.symlinks")
+        .unwrap_or(true);
     let index = crate::util::read_index(&repo)?;
     for e in index.entries.iter().filter(|e| e.stage() == 0) {
         let p = work.join(&e.path);
-        if !p.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            return Ok(false);
+        };
+        let ft = meta.file_type();
+        if e.mode == 0o160000 {
+            if !ft.is_dir() {
+                return Ok(false);
+            }
+            continue;
+        }
+        if e.mode == 0o120000 {
+            if ft.is_symlink() {
+                let target = fs::read_link(&p)?
+                    .to_string_lossy()
+                    .into_owned()
+                    .into_bytes();
+                let oid = arks_object::RawObject::new(arks_object::ObjectKind::Blob, target)
+                    .oid(format)?;
+                if oid != e.oid {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if !cfg!(unix) && !core_symlinks && ft.is_file() {
+                let raw = fs::read(&p)?;
+                let oid =
+                    arks_object::RawObject::new(arks_object::ObjectKind::Blob, raw).oid(format)?;
+                if oid != e.oid {
+                    return Ok(false);
+                }
+                continue;
+            }
             return Ok(false);
         }
-        let bytes = fs::read(&p)?;
-        let digest = arks_hash::hash_object(arks_hash::ObjectFormat::Sha1, "blob", &bytes)
-            .map_err(|err| CliError::Msg(err.to_string()))?;
-        let oid = Oid::from_bytes(arks_oid::OidKind::Sha1, digest.as_bytes())
-            .map_err(|err| CliError::Msg(err.to_string()))?;
+        if !ft.is_file() {
+            return Ok(false);
+        }
+        let raw = fs::read(&p)?;
+        let bytes = eol_cfg
+            .normalize_checkin(&work, &common_dir, &e.path, &raw)
+            .into_owned();
+        let oid = arks_object::RawObject::new(arks_object::ObjectKind::Blob, bytes).oid(format)?;
         if oid != e.oid {
             return Ok(false);
         }
     }
-    // Untracked (non-.git) files → dirty.
+    // Untracked non-ignored (non-.git) files → dirty.
     if has_untracked(&work, &index)? {
         return Ok(false);
     }
@@ -823,13 +866,23 @@ fn is_clean_worktree(path: &Path) -> CliResult<bool> {
 
 fn has_untracked(work: &Path, index: &arks_index::Index) -> CliResult<bool> {
     use std::collections::HashSet;
-    let tracked: HashSet<_> = index
-        .entries
-        .iter()
-        .filter(|e| e.stage() == 0)
-        .map(|e| e.path.clone())
-        .collect();
-    fn walk(dir: &Path, prefix: &str, tracked: &HashSet<String>) -> CliResult<bool> {
+    let mut tracked: HashSet<String> = HashSet::new();
+    let mut gitlinks: HashSet<String> = HashSet::new();
+    for e in index.entries.iter().filter(|e| e.stage() == 0) {
+        if e.mode == 0o160000 {
+            gitlinks.insert(e.path.clone());
+        } else {
+            tracked.insert(e.path.clone());
+        }
+    }
+    let mut ig = crate::cmd::ignore::Ignore::new(work);
+    fn walk(
+        dir: &Path,
+        prefix: &str,
+        tracked: &HashSet<String>,
+        gitlinks: &HashSet<String>,
+        ig: &mut crate::cmd::ignore::Ignore,
+    ) -> CliResult<bool> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -842,18 +895,25 @@ fn has_untracked(work: &Path, index: &arks_index::Index) -> CliResult<bool> {
             } else {
                 format!("{prefix}/{name_s}")
             };
-            let path = entry.path();
-            if path.is_dir() {
-                if walk(&path, &rel, tracked)? {
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                if gitlinks.contains(&rel) {
+                    continue;
+                }
+                let has_tracked_inside = tracked.iter().any(|p| p.starts_with(&format!("{rel}/")));
+                if !has_tracked_inside && ig.is_ignored(&rel, true) {
+                    continue;
+                }
+                if walk(&entry.path(), &rel, tracked, gitlinks, ig)? {
                     return Ok(true);
                 }
-            } else if !tracked.contains(&rel) {
+            } else if !tracked.contains(&rel) && !ig.is_ignored(&rel, false) {
                 return Ok(true);
             }
         }
         Ok(false)
     }
-    walk(work, "", &tracked)
+    walk(work, "", &tracked, &gitlinks, &mut ig)
 }
 
 fn branch_ref(name: &str) -> String {

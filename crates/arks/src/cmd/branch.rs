@@ -846,6 +846,9 @@ pub(crate) fn restore_paths_mode(
     matched.sort();
     matched.dedup();
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let symlinks_enabled = arks_config::ConfigSet::load(Some(repo.common_dir()))
+        .get_bool("core.symlinks")
+        .unwrap_or(true);
     for rel in matched {
         let abs = work.join(&rel);
         match src_map.get(&rel) {
@@ -856,16 +859,36 @@ pub(crate) fn restore_paths_mode(
                         fs::create_dir_all(parent)?;
                     }
                     if *mode == 0o120000 {
-                        if fs::symlink_metadata(&abs).is_ok() {
-                            let _ = fs::remove_file(&abs);
+                        if let Ok(meta) = fs::symlink_metadata(&abs) {
+                            if meta.file_type().is_dir() {
+                                fs::remove_dir_all(&abs)?;
+                            } else {
+                                fs::remove_file(&abs)?;
+                            }
                         }
-                        #[cfg(unix)]
-                        {
-                            let target = String::from_utf8_lossy(&blob.payload).into_owned();
-                            std::os::unix::fs::symlink(target, &abs)?;
+                        if symlinks_enabled {
+                            #[cfg(unix)]
+                            {
+                                let target = String::from_utf8_lossy(&blob.payload).into_owned();
+                                std::os::unix::fs::symlink(target, &abs)?;
+                            }
+                            #[cfg(windows)]
+                            {
+                                let target = String::from_utf8_lossy(&blob.payload).into_owned();
+                                match std::os::windows::fs::symlink_file(&target, &abs) {
+                                    Ok(()) => {}
+                                    Err(e)
+                                        if e.kind() == std::io::ErrorKind::PermissionDenied
+                                            || e.raw_os_error() == Some(1314) =>
+                                    {
+                                        fs::write(&abs, &blob.payload)?;
+                                    }
+                                    Err(e) => return Err(e.into()),
+                                }
+                            }
+                        } else {
+                            fs::write(&abs, &blob.payload)?;
                         }
-                        #[cfg(not(unix))]
-                        fs::write(&abs, &blob.payload)?;
                     } else {
                         if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
                             fs::remove_file(&abs)?;
