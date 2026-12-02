@@ -47,6 +47,11 @@ TARGETS = {
     archive: "arks-x86_64-pc-windows-msvc.zip",
     bin_name: "arks.exe",
     platform: "x64-mingw-ucrt"
+  },
+  "aarch64-pc-windows-msvc" => {
+    archive: "arks-aarch64-pc-windows-msvc.zip",
+    bin_name: "arks.exe",
+    platform: "arm64-mingw-ucrt"
   }
 }.freeze
 
