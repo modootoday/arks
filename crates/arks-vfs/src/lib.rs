@@ -259,3 +259,6 @@ pub fn probe_platform_vfs_capabilities() -> PlatformVfsCapabilities {
 pub fn probe_host_vfs() -> PlatformVfsCapabilities {
     probe_platform_vfs_capabilities()
 }
+
+#[cfg(test)]
+mod miri_tests;

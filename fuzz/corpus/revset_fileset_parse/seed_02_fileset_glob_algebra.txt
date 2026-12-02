@@ -1,0 +1,1 @@
+(root:crates/arks & **/*.rs) ~ **/*_generated.rs

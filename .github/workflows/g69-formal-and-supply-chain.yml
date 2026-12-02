@@ -1,0 +1,131 @@
+# Gate G69: Automated Supply-Chain Policy (cargo-deny + cargo-audit + G40),
+# 8-Target Fuzz Corpus Smoke Suite, Miri Undefined-Behavior Audit, and Kani
+# Formal Bounded Model-Checking Proofs.
+#
+# Spec: .spec/sot/arks-v2-frontier-scale-vfs-agent-forge.sot.md (Section 10)
+# Runner pin: ubuntu-24.04 (Node 24 action pins matching .github/workflows/ci.yml).
+
+name: g69-formal-and-supply-chain
+
+on:
+  pull_request:
+    branches: [main, "v*"]
+  push:
+    branches: [main, "v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g69-formal-and-supply-chain-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  supply-chain-deny-audit:
+    name: Supply chain (cargo-deny + cargo-audit + G40)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-deny and cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny, cargo-audit
+
+      - name: Run cargo deny check
+        run: cargo deny check
+
+      - name: Run cargo audit
+        run: cargo audit
+
+      - name: Run G40 clean-room IP, license, and subprocess check
+        run: python3 -I verify/scripts/check-v2-cleanroom-license.py
+
+  fuzz-smoke-8-targets:
+    name: Fuzz corpus smoke (8 targets)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-arks-g69-fuzz
+          workspaces: |
+            .
+            fuzz -> fuzz/target
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/v') }}
+
+      - name: Run all 8 fuzz target corpus and mutation smoke tests
+        run: cargo test --manifest-path fuzz/Cargo.toml
+
+  miri-memory-safety:
+    name: Miri UB check (arks-vfs + arks-pack)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install nightly Rust with miri and rust-src
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-arks-g69-miri
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/v') }}
+
+      - name: Setup Miri sysroot
+        run: |
+          rustc --version
+          cargo miri setup
+
+      - name: Run Miri UB harnesses in arks-vfs
+        run: cargo miri test -p arks-vfs --features vfs -- miri_ub_
+
+      - name: Run Miri UB harnesses in arks-pack
+        run: cargo miri test -p arks-pack -- miri_ub_
+
+  kani-formal-proofs:
+    name: Kani formal bounded model-checking proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-arks-g69-kani
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/v') }}
+
+      - name: Install and setup Kani verifier
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+
+      - name: Prove arks-pack delta copy/insert slice bounds
+        run: cargo kani -p arks-pack --harness kani_apply_delta_copy_insert_slice_bounds
+
+      - name: Prove K-Merge algebraic conflict lattice laws
+        run: cargo kani -p arks-kinetic --harness kani_kmerge_conflict_lattice_laws
+
+      - name: Prove K-Journal pin and epoch monotonicity invariants
+        run: cargo kani -p arks-kinetic --harness kani_kjournal_pin_epoch_monotonicity

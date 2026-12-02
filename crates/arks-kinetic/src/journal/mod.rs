@@ -240,7 +240,8 @@ impl RepoView {
             visible_heads.insert(w.commit_oid.clone());
         }
 
-        let lease_epoch = side1.lease_epoch.max(side2.lease_epoch);
+        let lease_epoch =
+            merge_lease_epochs(base.lease_epoch, side1.lease_epoch, side2.lease_epoch);
 
         Self {
             head_ref,
@@ -1188,5 +1189,229 @@ fn is_vanishing_entry_error(err: &std::io::Error) -> bool {
     false
 }
 
+/// Strictly advance a monotonic lease epoch, failing closed (`None`) at `u64::MAX`
+/// so epoch counters never wrap or regress.
+pub fn advance_lease_epoch(prev_epoch: u64) -> Option<u64> {
+    prev_epoch.checked_add(1)
+}
+
+/// Commutative, associative, idempotent 3-way monotonic join of lease epochs.
+pub fn merge_lease_epochs(base_epoch: u64, side1_epoch: u64, side2_epoch: u64) -> u64 {
+    base_epoch.max(side1_epoch).max(side2_epoch)
+}
+
+/// Pure bounded retention bitmask mirroring `OperationJournal::gc_journal` Steps 3-5:
+/// 1. Every active head bit in `active_heads_mask` is unconditionally retained.
+/// 2. Every live writer pin root in `pinned_ops_mask` is unconditionally retained.
+/// 3. Remaining candidate slots (ordered newest-first, `0..candidate_count.min(64)`)
+///    fill up to `retain_budget.max(1)` without ever dropping a head or pinned root.
+pub fn compute_retained_op_mask(
+    candidate_count: usize,
+    active_heads_mask: u64,
+    pinned_ops_mask: u64,
+    retain_budget: usize,
+) -> u64 {
+    let count = candidate_count.min(64);
+    let valid_mask = if count == 64 {
+        u64::MAX
+    } else {
+        (1u64 << count) - 1
+    };
+    let mut retained = (active_heads_mask | pinned_ops_mask) & valid_mask;
+    let budget = retain_budget.max(1);
+    for idx in 0..count {
+        if (retained.count_ones() as usize) >= budget {
+            break;
+        }
+        retained |= 1u64 << idx;
+    }
+    retained
+}
+
+/// Pure predicate checking both K-Journal safety invariants simultaneously:
+/// 1. Monotonic epoch advancement never wraps or regresses (fails closed at `u64::MAX`).
+/// 2. Every active head and live writer pin is retained regardless of `retain_budget`.
+pub fn retention_preserves_pinned_and_monotonic(
+    prev_epoch: u64,
+    candidate_count: usize,
+    active_heads_mask: u64,
+    pinned_ops_mask: u64,
+    retain_budget: usize,
+) -> bool {
+    let epoch_ok = match advance_lease_epoch(prev_epoch) {
+        Some(next) => next > prev_epoch,
+        None => prev_epoch == u64::MAX,
+    };
+    let count = candidate_count.min(64);
+    let valid_mask = if count == 64 {
+        u64::MAX
+    } else {
+        (1u64 << count) - 1
+    };
+    let required = (active_heads_mask | pinned_ops_mask) & valid_mask;
+    let retained = compute_retained_op_mask(
+        candidate_count,
+        active_heads_mask,
+        pinned_ops_mask,
+        retain_budget,
+    );
+    let pruned = valid_mask & !retained;
+    let non_empty_ok = count == 0 || retained != 0;
+    epoch_ok
+        && (retained & required) == required
+        && (pruned & required) == 0
+        && (retained & !valid_mask) == 0
+        && non_empty_ok
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod invariant_proof_tests {
+    use super::*;
+
+    #[test]
+    fn kjournal_pin_epoch_monotonicity_invariant() {
+        // 1. Strict epoch advancement and saturation fail-closed at u64::MAX.
+        let sample_epochs = [0u64, 1, 7, 42, u64::from(u32::MAX), u64::MAX - 1, u64::MAX];
+        for &prev in &sample_epochs {
+            match advance_lease_epoch(prev) {
+                Some(next) => assert!(next > prev),
+                None => assert_eq!(prev, u64::MAX),
+            }
+            assert_eq!(merge_lease_epochs(prev, prev, prev), prev);
+        }
+
+        // 2. Commutativity, associativity, and monotonicity of 3-way epoch merge.
+        for &b in &sample_epochs {
+            for &s1 in &sample_epochs {
+                for &s2 in &sample_epochs {
+                    let j12 = merge_lease_epochs(b, s1, s2);
+                    let j21 = merge_lease_epochs(b, s2, s1);
+                    assert_eq!(j12, j21);
+                    assert!(j12 >= b && j12 >= s1 && j12 >= s2);
+                }
+            }
+        }
+
+        // Verify RepoView::merge_three_way preserves monotonic lease_epoch.
+        let v_base = RepoView {
+            lease_epoch: 10,
+            ..RepoView::default()
+        };
+        let v_s1 = RepoView {
+            lease_epoch: 25,
+            ..RepoView::default()
+        };
+        let v_s2 = RepoView {
+            lease_epoch: 19,
+            ..RepoView::default()
+        };
+        let merged = RepoView::merge_three_way(&v_base, &v_s1, &v_s2);
+        assert_eq!(merged.lease_epoch, 25);
+
+        // 3. Exhaustive check over bounded candidate/head/pin masks and budgets (including 0).
+        let budgets = [0usize, 1, 2, 3, 5, 64, usize::MAX];
+        for count in 0..=5usize {
+            let valid_mask = (1u64 << count) - 1;
+            for heads_mask in 0u64..32 {
+                for pins_mask in 0u64..32 {
+                    let required = (heads_mask | pins_mask) & valid_mask;
+                    for &budget in &budgets {
+                        let retained =
+                            compute_retained_op_mask(count, heads_mask, pins_mask, budget);
+                        assert_eq!(retained & required, required);
+                        assert_eq!(retained & !valid_mask, 0);
+                        assert!(retention_preserves_pinned_and_monotonic(
+                            u64::MAX - 1,
+                            count,
+                            heads_mask,
+                            pins_mask,
+                            budget,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 4. Full 64-slot and oversized candidate_count (>64) saturation boundary checks.
+        assert!(retention_preserves_pinned_and_monotonic(
+            u64::MAX,
+            64,
+            1u64 << 63,
+            1u64 << 31,
+            0,
+        ));
+        assert!(retention_preserves_pinned_and_monotonic(
+            0,
+            128,
+            u64::MAX,
+            u64::MAX,
+            1,
+        ));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_kjournal_pin_epoch_monotonicity() {
+        let prev_epoch: u64 = kani::any();
+        let base_epoch: u64 = kani::any();
+        let side1_epoch: u64 = kani::any();
+        let side2_epoch: u64 = kani::any();
+        let candidate_count: usize = kani::any();
+        let active_heads_mask: u64 = kani::any();
+        let pinned_ops_mask: u64 = kani::any();
+        let retain_budget: usize = kani::any();
+
+        kani::assume(candidate_count <= 6);
+
+        // 1. Strict epoch advancement never wraps or regresses (fails closed at u64::MAX).
+        match advance_lease_epoch(prev_epoch) {
+            Some(next) => assert!(next > prev_epoch),
+            None => assert_eq!(prev_epoch, u64::MAX),
+        }
+
+        // 2. 3-way CRDT lease epoch join is commutative, idempotent, and monotonic.
+        let joined_12 = merge_lease_epochs(base_epoch, side1_epoch, side2_epoch);
+        let joined_21 = merge_lease_epochs(base_epoch, side2_epoch, side1_epoch);
+        assert_eq!(joined_12, joined_21);
+        assert!(joined_12 >= base_epoch);
+        assert!(joined_12 >= side1_epoch);
+        assert!(joined_12 >= side2_epoch);
+        assert_eq!(
+            merge_lease_epochs(prev_epoch, prev_epoch, prev_epoch),
+            prev_epoch
+        );
+
+        // 3. Retention NEVER prunes any active head or live writer pin regardless of budget.
+        let retained = compute_retained_op_mask(
+            candidate_count,
+            active_heads_mask,
+            pinned_ops_mask,
+            retain_budget,
+        );
+        let valid_mask = (1u64 << candidate_count) - 1;
+        let required_roots = (active_heads_mask | pinned_ops_mask) & valid_mask;
+        let pruned = valid_mask & !retained;
+
+        assert_eq!(retained & required_roots, required_roots);
+        assert_eq!(pruned & required_roots, 0);
+        assert_eq!(retained & !valid_mask, 0);
+        if candidate_count > 0 {
+            assert!(retained.count_ones() >= 1);
+        }
+        assert!(retention_preserves_pinned_and_monotonic(
+            prev_epoch,
+            candidate_count,
+            active_heads_mask,
+            pinned_ops_mask,
+            retain_budget,
+        ));
+    }
+}

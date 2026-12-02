@@ -54,7 +54,17 @@ pub(crate) fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, PackErro
         return Err(PackError::BadDelta("base size mismatch"));
     }
     let result_len = usize::try_from(result_size).map_err(|_| PackError::SizeOverflow)?;
-    let mut out = Vec::with_capacity(result_len);
+    // Cap eager preallocation so malformed/symbolic target-size varints cannot trigger
+    // capacity-overflow panics or OOM aborts before copy/insert bounds are validated.
+    let initial_cap = result_len
+        .min(
+            base.len()
+                .saturating_add(delta.len())
+                .saturating_mul(2)
+                .max(64),
+        )
+        .min(16 * 1024 * 1024);
+    let mut out = Vec::with_capacity(initial_cap);
 
     while i < delta.len() {
         let cmd = delta[i];
@@ -531,6 +541,148 @@ mod create_tests {
             let d = idx.create_delta(&target, target.len() / 2).expect("delta");
             assert!(d.len() < 128, "expected compact delta, got {}", d.len());
             assert_eq!(apply_delta(&base, &d).unwrap(), target);
+        }
+    }
+
+    #[test]
+    fn miri_ub_and_delta_slice_bounds_exhaustive() {
+        // 1. Zero-length and empty-delta edge cases.
+        assert_eq!(apply_delta(&[], &[]), Err(PackError::Truncated));
+        assert_eq!(apply_delta(&[], &[0]), Err(PackError::Truncated));
+        assert_eq!(apply_delta(&[], &[0, 0]), Ok(Vec::new()));
+        assert_eq!(apply_delta(b"abcd", &[4, 0]), Ok(Vec::new()));
+        assert_eq!(
+            apply_delta(&[], &[0, 3, 3, b'a', b'b', b'c']),
+            Ok(b"abc".to_vec())
+        );
+
+        // 2. Truncated varints, overflowing varints, and adversarial huge target-size headers.
+        assert_eq!(apply_delta(&[], &[0x80]), Err(PackError::Truncated));
+        assert_eq!(apply_delta(&[], &[0x80; 11]), Err(PackError::SizeOverflow));
+        let mut huge_target = vec![0u8];
+        huge_target.extend_from_slice(&[0xff; 9]);
+        huge_target.push(0x00);
+        assert_eq!(
+            apply_delta(&[], &huge_target),
+            Err(PackError::BadDelta("result size mismatch"))
+        );
+
+        // 3. Exhaustively exercise all 256 opcode byte values (0x00..=0xff).
+        let base = b"01234567";
+        for cmd in 0u8..=255 {
+            if cmd == 0 {
+                let d = [base.len() as u8, 1, 0];
+                assert_eq!(
+                    apply_delta(base, &d),
+                    Err(PackError::BadDelta("reserved opcode"))
+                );
+            } else if cmd & 0x80 == 0 {
+                // Insert instruction: exact payload, truncated payload, and result-size overflow.
+                let n = usize::from(cmd);
+                let mut ok_delta = Vec::with_capacity(n + 4);
+                write_size(&mut ok_delta, base.len() as u64);
+                write_size(&mut ok_delta, n as u64);
+                ok_delta.push(cmd);
+                ok_delta.extend(std::iter::repeat_n(cmd, n));
+                let out = apply_delta(base, &ok_delta);
+                assert_eq!(out, Ok(vec![cmd; n]));
+
+                let truncated = &ok_delta[..ok_delta.len() - 1];
+                assert_eq!(
+                    apply_delta(base, truncated),
+                    Err(PackError::BadDelta("truncated instruction"))
+                );
+
+                let mut small_hdr = Vec::with_capacity(n + 4);
+                write_size(&mut small_hdr, base.len() as u64);
+                write_size(&mut small_hdr, (n - 1) as u64);
+                small_hdr.push(cmd);
+                small_hdr.extend(std::iter::repeat_n(cmd, n));
+                assert_eq!(
+                    apply_delta(base, &small_hdr),
+                    Err(PackError::BadDelta("result size exceeded"))
+                );
+            } else {
+                // Copy instruction: every flag combination across truncation, valid small operands,
+                // and maximum 0xff operands (offset/size overflow boundaries).
+                let need = (cmd & 0x7f).count_ones() as usize;
+                for trunc in 0..need {
+                    let mut d = vec![base.len() as u8, 1, cmd];
+                    d.extend(std::iter::repeat_n(1u8, trunc));
+                    assert_eq!(
+                        apply_delta(base, &d),
+                        Err(PackError::BadDelta("truncated instruction"))
+                    );
+                }
+
+                // Maximum 0xff operand bytes must fail closed with copy out of bounds.
+                let mut max_d = vec![base.len() as u8, 1, cmd];
+                max_d.extend(std::iter::repeat_n(0xffu8, need));
+                assert_eq!(
+                    apply_delta(base, &max_d),
+                    Err(PackError::BadDelta("copy out of bounds"))
+                );
+
+                // Small valid operands (1 for each present operand byte): either valid in-bounds
+                // copy whose length matches declared target size or clean out-of-bounds error.
+                let mut small_d = vec![base.len() as u8, 1, cmd];
+                small_d.extend(std::iter::repeat_n(1u8, need));
+                if let Ok(out) = apply_delta(base, &small_d) {
+                    assert_eq!(out.len(), 1);
+                }
+            }
+        }
+
+        // 4. Compact Miri-friendly DeltaIndex round-trip exercising create_delta + apply_delta.
+        let small_base: Vec<u8> = (0..64u8)
+            .map(|i| i.wrapping_mul(11).wrapping_add(3))
+            .collect();
+        let mut small_target = small_base.clone();
+        small_target[20..24].copy_from_slice(b"arks");
+        small_target.extend_from_slice(b"tail");
+        let idx = DeltaIndex::build(&small_base);
+        assert!(idx.is_some());
+        if let Some(index) = idx {
+            let encoded = index.create_delta(&small_target, usize::MAX);
+            assert!(encoded.is_some());
+            if let Some(delta_bytes) = encoded {
+                assert_eq!(apply_delta(&small_base, &delta_bytes), Ok(small_target));
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(13)]
+    fn kani_apply_delta_copy_insert_slice_bounds() {
+        let base: [u8; 8] = kani::any();
+        let delta: [u8; 12] = kani::any();
+        let blen: usize = kani::any();
+        let dlen: usize = kani::any();
+        kani::assume(blen <= base.len());
+        kani::assume(dlen <= delta.len());
+
+        let base_slice = &base[..blen];
+        let delta_slice = &delta[..dlen];
+
+        let mut hdr_pos = 0usize;
+        let expected_sizes = match read_size(delta_slice, &mut hdr_pos) {
+            Ok(src_sz) => read_size(delta_slice, &mut hdr_pos)
+                .ok()
+                .map(|dst_sz| (src_sz, dst_sz)),
+            Err(_) => None,
+        };
+
+        if let Ok(out) = apply_delta(base_slice, delta_slice) {
+            assert!(expected_sizes.is_some());
+            if let Some((src_sz, dst_sz)) = expected_sizes {
+                assert_eq!(src_sz, blen as u64);
+                assert_eq!(out.len() as u64, dst_sz);
+            }
         }
     }
 }

@@ -14,6 +14,7 @@
 
 mod commit;
 mod patch;
+pub mod secret_scan;
 mod tree;
 mod unified_patch;
 
