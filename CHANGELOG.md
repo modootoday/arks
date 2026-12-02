@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- **Cycle 7 Windows Core, Hook, EOL, Packaging & Harness Maintenance (`v1.0` PRs `#498`, `#499`, `#501`, `#504`, `#508`, `#516`, `#523`, `#524`, `#529`; `main` ports `#502`, `#509`, `#512`, `#514`, `#528`, `#531`):**
+  - Resolved Win32 PID liveness in `pid_is_alive` (`#498`, `#508`), Windows `init`/submodule config/worktree/symlink handling (`#501`), `wasm32` lease dependency gating (`#504`), Git-for-Windows `sh`/shim `PATH` resolution (`#499`), Windows dogfood harness and `run.log` deduplication (`#516`), `.gitmodules` escaped backslash sync test (`#523`), bare-CR and `has_cr_in_index` EOL normalization (`#524`), and POSIX worktree pointers, clean worktree removal, and `check-ignore` quoting (`#529`).
+
+### Verification (Cycle 7 Routine Convergence — `e6aeb2cd` / `arks 1.3.7`)
+
+- **Authoritative Docker clean-room (`arks-stress:local`, `git 2.43.0`, HEAD `e6aeb2cd`):** `R1`–`R17` `244/245` PASS (`R1`–`R5`, `R7`–`R17` 100% PASS; `R6 12/13` intentional G18-compat `P3`), `489` commands, `fallback_used=0`, `git fsck --full --strict` `0/26` failures, `P0=0`, `P1=0`, `P2=0`, `P3=1` (`F-R6-001`), zero `R7` regression (`blame` `15.35 ms / 2.25x -> 13.12 ms / 1.46x`, `status` `0.10x`, `diff --stat` `0.75x`, `grep` `0.40x`); CLI UX & Zero-Kinetic `6/6 PASS`.
+- **Advisory Windows Host (`Windows-11`, `git 2.55.0.windows.4`, `authoritative=false`, HEAD `e6aeb2cd`):** `R1`–`R17` `243/244` PASS, `489` commands, `fallback_used=0`, `fsck 0/26`, `P0=0`, `P1=0`, `P2=0`, `P3=2` (resolving all baseline Windows `P0`/`P1`/`P2` defects, including all 14 Windows root-cause P1s).
+- **Release-readiness & security (`e6aeb2cd`):** `18` workspace crates / Zero Kinetic / `wasm32` PASS, `public-surface-drift-check.py --strict` `0` errors/`0` warnings, symmetry matrices `Missing=0`/`Partial=0`, live `OSV.dev` `0/140` CVEs, `cargo package --workspace --locked` `18/18` tarballs built (the `arks-agent` unpack-verify finding at `e6aeb2cd` was subsequently resolved on `v1.0` by PR `#533` prior to `#535` `v1.3.8`).
+
 ## [1.3.8] - 2026-12-02
 
 `1.x` GA maintenance patch release (`18` workspace crates, zero `v2.0` Kinetic infrastructure):
