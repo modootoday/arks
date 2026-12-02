@@ -541,8 +541,8 @@ mod tests {
             );
             assert!(!contains_hangul(s.content), "{} contains Hangul", s.name);
             assert!(
-                !s.content.contains("app.arks.build"),
-                "{} leaks private SaaS domain",
+                !s.content.to_ascii_lowercase().contains("billing"),
+                "{} must stay vendor-neutral and free of billing copy",
                 s.name
             );
         }
