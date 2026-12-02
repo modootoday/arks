@@ -94,6 +94,10 @@ pub struct DoctorEntry {
 }
 
 /// Build the `npx --yes skills add modootoday/arks ...` argument vector.
+///
+/// Always passes `-y` for non-interactive shells and explicitly scopes to the
+/// 4 canonical built-in skills when `selected_skills` is empty so internal
+/// repository-maintainer skills under `.agents/skills/` are never installed.
 pub fn build_npx_install_args(
     scope: InstallScope,
     agent: Option<&str>,
@@ -104,6 +108,7 @@ pub fn build_npx_install_args(
         "skills".to_string(),
         "add".to_string(),
         CANONICAL_SKILLS_REPO.to_string(),
+        "-y".to_string(),
     ];
     if scope == InstallScope::User {
         argv.push("-g".to_string());
@@ -112,9 +117,16 @@ pub fn build_npx_install_args(
         argv.push("-a".to_string());
         argv.push(a.to_string());
     }
-    for name in selected_skills {
-        argv.push("--skill".to_string());
-        argv.push(name.clone());
+    if selected_skills.is_empty() {
+        for skill in BUILTIN_SKILLS {
+            argv.push("--skill".to_string());
+            argv.push(skill.name.to_string());
+        }
+    } else {
+        for name in selected_skills {
+            argv.push("--skill".to_string());
+            argv.push(name.clone());
+        }
     }
     argv
 }
@@ -357,6 +369,7 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
                 explicit_dir = Some(PathBuf::from(val));
                 offline = true;
             }
+            "-y" | "--yes" => {}
             "--offline" => offline = true,
             "--dry-run" => dry_run = true,
             "--force" => force = true,
@@ -557,11 +570,34 @@ mod tests {
                 "skills",
                 "add",
                 "modootoday/arks",
+                "-y",
                 "-g",
                 "-a",
                 "cursor",
                 "--skill",
                 "arks-stacked-pr"
+            ]
+        );
+
+        // Default (empty selection) explicitly scopes to the 4 canonical built-in skills
+        // so internal repo-maintainer skills under `.agents/skills/` are never installed.
+        let default_argv = build_npx_install_args(InstallScope::Project, None, &[]);
+        assert_eq!(
+            default_argv,
+            vec![
+                "--yes",
+                "skills",
+                "add",
+                "modootoday/arks",
+                "-y",
+                "--skill",
+                "arks-stacked-pr",
+                "--skill",
+                "arks-parallel-lane",
+                "--skill",
+                "arks-change-id",
+                "--skill",
+                "arks-merge-order",
             ]
         );
     }
