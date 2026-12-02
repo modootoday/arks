@@ -52,13 +52,7 @@ struct Hosts {
 }
 
 fn hosts_path() -> PathBuf {
-    if let Ok(p) = std::env::var("ARKS_HUB_HOSTS_FILE") {
-        return PathBuf::from(p);
-    }
-    crate::token_path()
-        .parent()
-        .map(|p| p.join("hub-hosts.json"))
-        .unwrap_or_else(|| PathBuf::from("hub-hosts.json"))
+    crate::hosts_path()
 }
 
 fn load_hosts() -> Hosts {
@@ -95,13 +89,7 @@ fn write_active(token: Option<&str>) -> Res {
 }
 
 fn host_of(base: &str) -> String {
-    base.split_once("://")
-        .map_or(base, |(_, r)| r)
-        .trim_end_matches('/')
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .to_string()
+    crate::normalize_forge_host(base)
 }
 
 fn mask(t: &str) -> String {
@@ -151,7 +139,7 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
             }
             let host = a
                 .get(&["-h", "--hostname"])
-                .map(str::to_string)
+                .map(crate::normalize_forge_host)
                 .unwrap_or(cur_host.clone());
             let token = if a.has(&["-w", "--web"]) {
                 let client_id = a
@@ -196,17 +184,22 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
             };
             let mut login = String::new();
             if host == cur_host {
-                let mut body = json!({"token": token});
-                if let Ok(l) = std::env::var("ARKS_HUB_LOGIN") {
-                    body["login"] = json!(l);
-                }
-                match crate::http_min::http_exchange(
-                    &ctx.base,
-                    "POST",
-                    "/login",
-                    Some(&token),
-                    Some(&body.to_string()),
-                ) {
+                let verify_res = if host == "github.com" {
+                    crate::http_min::http_exchange(&ctx.base, "GET", "/user", Some(&token), None)
+                } else {
+                    let mut body = json!({"token": token});
+                    if let Ok(l) = std::env::var("ARKS_HUB_LOGIN") {
+                        body["login"] = json!(l);
+                    }
+                    crate::http_min::http_exchange(
+                        &ctx.base,
+                        "POST",
+                        "/login",
+                        Some(&token),
+                        Some(&body.to_string()),
+                    )
+                };
+                match verify_res {
                     Ok((code, resp)) if code < 400 => {
                         let v: Value = serde_json::from_str(&resp).unwrap_or(Value::Null);
                         login = s(&v, "login").to_string();
@@ -245,9 +238,14 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
                 );
             }
             eprintln!("✓ Logged in to {host} account {login}");
+            let stored_path = if host == cur_host {
+                crate::token_path()
+            } else {
+                hosts_path()
+            };
             eprintln!(
                 "arks hub auth login: token stored at {}",
-                crate::token_path().display()
+                stored_path.display()
             );
             let _ = out;
             Ok(())
@@ -256,7 +254,7 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
             let a = Args::parse(raw, &["-h", "--hostname", "-u", "--user"], &[])?;
             let host = a
                 .get(&["-h", "--hostname"])
-                .map(str::to_string)
+                .map(crate::normalize_forge_host)
                 .unwrap_or(cur_host.clone());
             let mut h = load_hosts();
             let Some(entry) = h.hosts.get_mut(&host) else {
@@ -298,7 +296,7 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
             let a = Args::parse(raw, &["-h", "--hostname", "-u", "--user"], &[])?;
             let host = a
                 .get(&["-h", "--hostname"])
-                .map(str::to_string)
+                .map(crate::normalize_forge_host)
                 .unwrap_or(cur_host.clone());
             let mut h = load_hosts();
             let entry = h
@@ -343,7 +341,7 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
             let a = Args::parse(raw, &["-h", "--hostname", "-u", "--user"], &["--show"])?;
             let host = a
                 .get(&["-h", "--hostname"])
-                .map(str::to_string)
+                .map(crate::normalize_forge_host)
                 .unwrap_or(cur_host.clone());
             let h = load_hosts();
             let tok = match (h.hosts.get(&host), a.get(&["-u", "--user"])) {
@@ -384,11 +382,16 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
                     );
                 }
             }
-            let only = a.get(&["-h", "--hostname"]);
+            let only = a
+                .get(&["-h", "--hostname"])
+                .map(crate::normalize_forge_host);
             let mut json_hosts = Map::new();
             let mut text = String::new();
             for (host, e) in &h.hosts {
-                if only.is_some_and(|o| o != host) {
+                if only
+                    .as_ref()
+                    .is_some_and(|o| o != &crate::normalize_forge_host(host))
+                {
                     continue;
                 }
                 let mut list = Vec::new();
@@ -478,7 +481,7 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
             )?;
             let host = a
                 .get(&["-h", "--hostname"])
-                .map(str::to_string)
+                .map(crate::normalize_forge_host)
                 .unwrap_or(cur_host.clone());
             if host != cur_host {
                 return Err(Fail::Api(format!("not logged in to {host}")));
