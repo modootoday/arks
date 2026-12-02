@@ -141,7 +141,7 @@ jobs:
         run: cargo test --workspace
 
   msrv:
-    name: msrv (1.88)
+    name: msrv (1.89)
     needs: [changes]
     runs-on: ubuntu-24.04
     steps:
@@ -152,27 +152,27 @@ jobs:
       - uses: actions/checkout@v7
         if: needs.changes.outputs.code_changed == 'true'
 
-      # Workspace rust-version = "1.88" (Cargo.toml). Keep in sync.
+      # Workspace rust-version = "1.89" (Cargo.toml). Keep in sync.
       - name: Install MSRV toolchain
         if: needs.changes.outputs.code_changed == 'true'
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.88"
+          toolchain: "1.89"
 
       - name: Cache Cargo
         if: needs.changes.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@v2
         env:
-          RUSTUP_TOOLCHAIN: "1.88"
+          RUSTUP_TOOLCHAIN: "1.89"
         with:
           prefix-key: v0-arks-msrv
-          key: "1.88"
+          key: "1.89"
           save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/v') }}
 
       - name: cargo test (MSRV)
         if: needs.changes.outputs.code_changed == 'true'
         env:
-          RUSTUP_TOOLCHAIN: "1.88"
+          RUSTUP_TOOLCHAIN: "1.89"
         run: |
           rustc --version
           cargo test --locked --workspace
