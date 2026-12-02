@@ -158,10 +158,10 @@ fn compute_blob_diff_summary(
     let old_mid = &old_lines[prefix..old_lines.len() - suffix];
     let new_mid = &new_lines[prefix..new_lines.len() - suffix];
     let mut preview = Vec::new();
-    if prefix > 0 {
-        if let Some(ctx_line) = old_lines.get(prefix - 1) {
-            preview.push(format!(" {ctx_line}"));
-        }
+    if prefix > 0
+        && let Some(ctx_line) = old_lines.get(prefix - 1)
+    {
+        preview.push(format!(" {ctx_line}"));
     }
 
     let (added, deleted) = if old_mid.len().saturating_mul(new_mid.len()) <= 40_000 {
@@ -215,10 +215,11 @@ fn compute_blob_diff_summary(
         (new_mid.len(), old_mid.len())
     };
 
-    if suffix > 0 && preview.len() < 10 {
-        if let Some(ctx_line) = old_lines.get(old_lines.len() - suffix) {
-            preview.push(format!(" {ctx_line}"));
-        }
+    if suffix > 0
+        && preview.len() < 10
+        && let Some(ctx_line) = old_lines.get(old_lines.len() - suffix)
+    {
+        preview.push(format!(" {ctx_line}"));
     }
     (added, deleted, preview)
 }
@@ -306,10 +307,10 @@ fn synthesize_change_uid_readonly(
             .map_err(|e| CliError::Msg(e.to_string()))?;
         return Ok(env.change_uid);
     }
-    if let Some(note) = arks_kinetic::notes_history::read_commit_history_note(repo, oid) {
-        if let Ok(uid) = ChangeUid::parse_base32(&note.change_uid) {
-            return Ok(uid);
-        }
+    if let Some(note) = arks_kinetic::notes_history::read_commit_history_note(repo, oid)
+        && let Ok(uid) = ChangeUid::parse_base32(&note.change_uid)
+    {
+        return Ok(uid);
     }
     Ok(extract_change_id_trailer(&commit.message)
         .unwrap_or_else(|| ChangeUid::synthetic_for_commit(oid)))
@@ -574,10 +575,9 @@ fn scan_worktree_readonly(
         for entry in &index.entries {
             if entry.flags_extended.is_some_and(|f| (f & 0x4000) != 0)
                 && !out.contains_key(&entry.path)
+                && let Some(&(mode, oid)) = commit_flat.get(&entry.path)
             {
-                if let Some(&(mode, oid)) = commit_flat.get(&entry.path) {
-                    out.insert(entry.path.clone(), RoBlobEntry::Tree(mode, oid));
-                }
+                out.insert(entry.path.clone(), RoBlobEntry::Tree(mode, oid));
             }
         }
     }
@@ -717,19 +717,18 @@ fn gather_split_candidates_readonly(target_expr: &str) -> CliResult<Vec<tui::Spl
     };
     let commit_flat = flatten_tree_local(&ro_repo, oid_kind, rev_commit.tree)?;
 
-    if is_wc_target {
-        if let Ok(wt) = work_tree(&ro_repo) {
-            if wt.is_dir() {
-                let (wt_entries, wt_dirty) = scan_worktree_readonly(&ro_repo, &commit_flat, &wt);
-                if wt_dirty {
-                    let base_flat = if is_explicit_draft {
-                        &parent_flat
-                    } else {
-                        &commit_flat
-                    };
-                    return build_split_candidates_from_ro(&ro_repo, base_flat, &wt_entries);
-                }
-            }
+    if is_wc_target
+        && let Ok(wt) = work_tree(&ro_repo)
+        && wt.is_dir()
+    {
+        let (wt_entries, wt_dirty) = scan_worktree_readonly(&ro_repo, &commit_flat, &wt);
+        if wt_dirty {
+            let base_flat = if is_explicit_draft {
+                &parent_flat
+            } else {
+                &commit_flat
+            };
+            return build_split_candidates_from_ro(&ro_repo, base_flat, &wt_entries);
         }
     }
 
@@ -738,10 +737,10 @@ fn gather_split_candidates_readonly(target_expr: &str) -> CliResult<Vec<tui::Spl
 
 fn detect_classic_trunk_oid(repo: &Repository, view: &RepoView) -> Option<Oid> {
     for remote_head in list_remote_head_refs(repo) {
-        if let Some(sym_target) = resolve_symbolic_ref_target(repo, &remote_head) {
-            if let Ok(oid) = repo.refs().resolve(&sym_target) {
-                return Some(oid);
-            }
+        if let Some(sym_target) = resolve_symbolic_ref_target(repo, &remote_head)
+            && let Ok(oid) = repo.refs().resolve(&sym_target)
+        {
+            return Some(oid);
         }
         if let Ok(oid) = repo.refs().resolve(&remote_head) {
             return Some(oid);
@@ -753,10 +752,10 @@ fn detect_classic_trunk_oid(repo: &Repository, view: &RepoView) -> Option<Oid> {
         "refs/heads/main",
         "refs/heads/master",
     ] {
-        if let Some(state) = view.refs.get(candidate) {
-            if let Some(oid) = state.targets().first().and_then(|h| Oid::from_hex(h).ok()) {
-                return Some(oid);
-            }
+        if let Some(state) = view.refs.get(candidate)
+            && let Some(oid) = state.targets().first().and_then(|h| Oid::from_hex(h).ok())
+        {
+            return Some(oid);
         }
         if let Ok(oid) = repo.refs().resolve(candidate) {
             return Some(oid);
@@ -825,10 +824,10 @@ fn gather_fold_candidates_readonly() -> CliResult<(Vec<tui::FoldCandidate>, Opti
             }
             if let Some(node) = ro_dag.node(&hex) {
                 for &p_idx in &node.parents {
-                    if let Some(p_node) = ro_dag.nodes.get(p_idx as usize) {
-                        if !immutable_set.contains(&p_node.oid) {
-                            queue.push_back(p_node.oid.clone());
-                        }
+                    if let Some(p_node) = ro_dag.nodes.get(p_idx as usize)
+                        && !immutable_set.contains(&p_node.oid)
+                    {
+                        queue.push_back(p_node.oid.clone());
                     }
                 }
             }
@@ -837,11 +836,11 @@ fn gather_fold_candidates_readonly() -> CliResult<(Vec<tui::FoldCandidate>, Opti
     let mut mutable_oids: Vec<Oid> = Vec::new();
     let mut mutable_set: BTreeSet<String> = BTreeSet::new();
     for node in &ro_dag.nodes {
-        if !immutable_set.contains(&node.oid) {
-            if let Ok(oid) = Oid::from_hex(&node.oid) {
-                mutable_oids.push(oid);
-                mutable_set.insert(node.oid.clone());
-            }
+        if !immutable_set.contains(&node.oid)
+            && let Ok(oid) = Oid::from_hex(&node.oid)
+        {
+            mutable_oids.push(oid);
+            mutable_set.insert(node.oid.clone());
         }
     }
     let wc_oid = ro_repo.head_oid().ok();
@@ -1227,14 +1226,15 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
     }
 
     let (mut repo, kstore, snap_report) = open_kinetic_and_sync(true)?;
-    if let (Some(old_wc_hex), Some(rep)) = (pre_tui_wc_draft.as_deref(), snap_report.as_ref()) {
-        if rep.changed && rep.commit_oid != old_wc_hex {
-            if from_expr == old_wc_hex {
-                from_expr = rep.commit_oid.clone();
-            }
-            if into_expr == old_wc_hex {
-                into_expr = rep.commit_oid.clone();
-            }
+    if let (Some(old_wc_hex), Some(rep)) = (pre_tui_wc_draft.as_deref(), snap_report.as_ref())
+        && rep.changed
+        && rep.commit_oid != old_wc_hex
+    {
+        if from_expr == old_wc_hex {
+            from_expr = rep.commit_oid.clone();
+        }
+        if into_expr == old_wc_hex {
+            into_expr = rep.commit_oid.clone();
         }
     }
 

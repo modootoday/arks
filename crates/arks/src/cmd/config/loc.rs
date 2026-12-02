@@ -103,10 +103,10 @@ fn global_write_path() -> CliResult<PathBuf> {
     let user = home()
         .map(|h| h.join(".gitconfig"))
         .ok_or_else(|| CliError::fatal("$HOME not set"))?;
-    if !user.exists() {
-        if let Some(x) = paths.first().filter(|x| x.exists()) {
-            return Ok(x.clone());
-        }
+    if !user.exists()
+        && let Some(x) = paths.first().filter(|x| x.exists())
+    {
+        return Ok(x.clone());
     }
     Ok(user)
 }
@@ -226,23 +226,21 @@ fn load_file(
         } else {
             false
         };
-        if should_include {
-            if let Some(v) = e.value.as_deref() {
-                let inc = expand_tilde(v);
-                let inc = if inc.is_relative() {
-                    path.parent().unwrap_or(Path::new(".")).join(inc)
-                } else {
-                    inc
-                };
-                out.push(Ent {
-                    key: e.key.clone(),
-                    value: e.value.clone(),
-                    scope,
-                    origin: format!("file:{}", shown(path)),
-                });
-                load_file(&inc, scope, includes, git_dir, depth + 1, out, false)?;
-                continue;
-            }
+        if should_include && let Some(v) = e.value.as_deref() {
+            let inc = expand_tilde(v);
+            let inc = if inc.is_relative() {
+                path.parent().unwrap_or(Path::new(".")).join(inc)
+            } else {
+                inc
+            };
+            out.push(Ent {
+                key: e.key.clone(),
+                value: e.value.clone(),
+                scope,
+                origin: format!("file:{}", shown(path)),
+            });
+            load_file(&inc, scope, includes, git_dir, depth + 1, out, false)?;
+            continue;
         }
         out.push(Ent {
             key: e.key,
@@ -360,10 +358,10 @@ pub(super) fn expand_tilde(v: &str) -> PathBuf {
     if v == "~" {
         return home().unwrap_or_else(|| PathBuf::from(v));
     }
-    if let Some(rest) = v.strip_prefix("~/") {
-        if let Some(h) = home() {
-            return h.join(rest);
-        }
+    if let Some(rest) = v.strip_prefix("~/")
+        && let Some(h) = home()
+    {
+        return h.join(rest);
     }
     PathBuf::from(v)
 }

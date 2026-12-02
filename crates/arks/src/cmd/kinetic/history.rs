@@ -66,10 +66,10 @@ pub fn cmd_history(args: &[String]) -> CliResult<()> {
         return Ok(());
     };
     if matches!(sub, "-h" | "--help" | "help") {
-        if sub == "help" {
-            if let Some(target) = args.get(1).map(String::as_str) {
-                return cmd_history(&[target.to_string(), "--help".to_string()]);
-            }
+        if sub == "help"
+            && let Some(target) = args.get(1).map(String::as_str)
+        {
+            return cmd_history(&[target.to_string(), "--help".to_string()]);
         }
         println!("{HISTORY_HELP}");
         return Ok(());
@@ -553,30 +553,28 @@ pub fn auto_sync_notes_after_fetch(
         return;
     }
     let post_fetch_oid = repo.refs().resolve(HISTORY_NOTES_REF).ok();
-    if let (Some(pre_oid), Some(post_oid)) = (pre_fetch_oid, post_fetch_oid) {
-        if pre_oid != post_oid {
-            // Regular fetch updated `refs/notes/arks/meta` directly via configured fetch refspec;
-            // merge our pre-fetch local notes commit back so zero local notes are ever lost.
-            if repo
-                .refs_mut()
-                .update(PRE_FETCH_NOTES_REF, &pre_oid, None)
-                .is_ok()
-            {
-                let sig = default_signature(repo);
-                let _ = merge_history_notes_refs(repo, HISTORY_NOTES_REF, PRE_FETCH_NOTES_REF, sig);
-                let _ = crate::cmd::remote_local::delete_ref_any(repo, PRE_FETCH_NOTES_REF);
-            }
-            if is_kinetic_enabled(repo.common_dir()) {
-                if let Ok(kstore) = KineticStore::open(repo.common_dir()) {
-                    if let Ok(imp) = import_kinetic_history_from_notes(repo, &kstore) {
-                        if imp.imported > 0 {
-                            let _ = sync_imported_envelopes_into_view(repo, &kstore);
-                        }
-                    }
-                }
-            }
-            return;
+    if let (Some(pre_oid), Some(post_oid)) = (pre_fetch_oid, post_fetch_oid)
+        && pre_oid != post_oid
+    {
+        // Regular fetch updated `refs/notes/arks/meta` directly via configured fetch refspec;
+        // merge our pre-fetch local notes commit back so zero local notes are ever lost.
+        if repo
+            .refs_mut()
+            .update(PRE_FETCH_NOTES_REF, &pre_oid, None)
+            .is_ok()
+        {
+            let sig = default_signature(repo);
+            let _ = merge_history_notes_refs(repo, HISTORY_NOTES_REF, PRE_FETCH_NOTES_REF, sig);
+            let _ = crate::cmd::remote_local::delete_ref_any(repo, PRE_FETCH_NOTES_REF);
         }
+        if is_kinetic_enabled(repo.common_dir())
+            && let Ok(kstore) = KineticStore::open(repo.common_dir())
+            && let Ok(imp) = import_kinetic_history_from_notes(repo, &kstore)
+            && imp.imported > 0
+        {
+            let _ = sync_imported_envelopes_into_view(repo, &kstore);
+        }
+        return;
     }
     let _ = fetch_and_merge_history_notes(repo, remote_name, remote_url);
 }
@@ -621,16 +619,16 @@ pub fn push_history_notes_best_effort(repo: &Repository, remote_url: &str) -> Pu
                 push_warning: Some(format!("could not copy notes to `{remote_url}`: {e}")),
             };
         }
-        if let Some(old) = remote_old {
-            if !arks_kinetic::notes_history::is_commit_ancestor(&dst_repo, &old, &local_oid) {
-                return PushNotesOutcome {
-                    pushed: false,
-                    up_to_date: false,
-                    push_warning: Some(format!(
-                        "remote `{remote_url}` rejected {HISTORY_NOTES_REF}: non-fast-forward (run `arks history sync` first)"
-                    )),
-                };
-            }
+        if let Some(old) = remote_old
+            && !arks_kinetic::notes_history::is_commit_ancestor(&dst_repo, &old, &local_oid)
+        {
+            return PushNotesOutcome {
+                pushed: false,
+                up_to_date: false,
+                push_warning: Some(format!(
+                    "remote `{remote_url}` rejected {HISTORY_NOTES_REF}: non-fast-forward (run `arks history sync` first)"
+                )),
+            };
         }
         if let Err(e) =
             dst_repo

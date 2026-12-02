@@ -194,19 +194,19 @@ fn fanout_notes_over_256_entries_and_non_hex_helpers_ignored() {
     }
 
     // Verify stock `git notes --ref=arks/meta show` & `git fsck --full --strict` on fanout tree!
-    if let Some((sample_c, sample_uid)) = commits.get(123) {
-        if let Some(out) = run_git(
+    if let Some((sample_c, sample_uid)) = commits.get(123)
+        && let Some(out) = run_git(
             dir.path(),
             &["notes", "--ref=arks/meta", "show", &sample_c.to_hex()],
-        ) {
-            assert!(
-                out.status.success(),
-                "stock git notes show failed on fanout tree: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let parsed: PortableCommitHistoryNote = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(parsed.change_uid, sample_uid.to_base32());
-        }
+        )
+    {
+        assert!(
+            out.status.success(),
+            "stock git notes show failed on fanout tree: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: PortableCommitHistoryNote = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed.change_uid, sample_uid.to_base32());
     }
     if let Some(out) = run_git(dir.path(), &["fsck", "--full", "--strict"]) {
         assert!(

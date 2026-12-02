@@ -290,10 +290,10 @@ fn default_merge_message(
         .into_name
         .clone()
         .or_else(|| current_branch_name(repo).ok());
-    if let Some(t) = target {
-        if o.into_name.is_some() || !matches!(t.as_str(), "main" | "master") {
-            msg.push_str(&format!(" into {t}"));
-        }
+    if let Some(t) = target
+        && (o.into_name.is_some() || !matches!(t.as_str(), "main" | "master"))
+    {
+        msg.push_str(&format!(" into {t}"));
     }
     msg.push('\n');
     if let Some(limit) = o.log {
@@ -629,21 +629,19 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         message: msg,
     };
     let (do_sign, key) = crate::cmd::sign::want_sign_commit(&o.sign_args, &repo)?;
-    if do_sign {
-        if let Err(e) = crate::cmd::sign::sign_commit(&repo, &mut commit, key.as_deref()) {
-            // git leaves the merge in progress when the commit cannot be signed.
-            std::fs::write(
-                repo.git_dir().join("MERGE_HEAD"),
-                format!("{}\n", theirs.to_hex()),
-            )?;
-            std::fs::write(repo.git_dir().join("MERGE_MSG"), &commit.message)?;
-            std::fs::write(
-                repo.git_dir().join("MERGE_MODE"),
-                if o.ff == Ff::Never { "no-ff" } else { "" },
-            )?;
-            eprintln!("{e}");
-            return Err(CliError::fatal("failed to write commit object"));
-        }
+    if do_sign && let Err(e) = crate::cmd::sign::sign_commit(&repo, &mut commit, key.as_deref()) {
+        // git leaves the merge in progress when the commit cannot be signed.
+        std::fs::write(
+            repo.git_dir().join("MERGE_HEAD"),
+            format!("{}\n", theirs.to_hex()),
+        )?;
+        std::fs::write(repo.git_dir().join("MERGE_MSG"), &commit.message)?;
+        std::fs::write(
+            repo.git_dir().join("MERGE_MODE"),
+            if o.ff == Ff::Never { "no-ff" } else { "" },
+        )?;
+        eprintln!("{e}");
+        return Err(CliError::fatal("failed to write commit object"));
     }
     let cobj = RawObject::new(ObjectKind::Commit, commit.encode()?);
     let format = repo.object_format();

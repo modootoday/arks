@@ -194,7 +194,7 @@ fn read_ssh_bytes(buf: &[u8], off: &mut usize) -> Vec<u8> {
 
 fn write_cleartext_packet(stream: &mut TcpStream, payload: &[u8]) {
     let mut pad = 4usize;
-    while (4 + 1 + payload.len() + pad) % 8 != 0 {
+    while !(4 + 1 + payload.len() + pad).is_multiple_of(8) {
         pad += 1;
     }
     let plen = (1 + payload.len() + pad) as u32;

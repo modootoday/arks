@@ -635,23 +635,23 @@ fn continue_after_newkeys(
     );
 
     let mut next = read_non_ignore_packet(&mut transport, 65_536);
-    if let Ok(payload) = &next {
-        if payload.first() == Some(&5) {
-            let mut off = 1usize;
-            if let Some(service) = read_ssh_bytes(payload, &mut off) {
-                let mut accept = vec![6]; // SSH_MSG_SERVICE_ACCEPT
-                accept.extend(ssh_string(&service));
-                match transport.write_packet(&accept) {
-                    Ok(()) => notes.push(format!(
-                        "wire_SERVICE_ACCEPT={} (c2s={} s2c={} decrypt+encrypt ok)",
-                        String::from_utf8_lossy(&service),
-                        c2s_cipher_kind.as_str(),
-                        s2c_cipher_kind.as_str(),
-                    )),
-                    Err(e) => notes.push(format!("wire_SERVICE_ACCEPT=write_err ({e})")),
-                }
-                next = read_non_ignore_packet(&mut transport, 65_536);
+    if let Ok(payload) = &next
+        && payload.first() == Some(&5)
+    {
+        let mut off = 1usize;
+        if let Some(service) = read_ssh_bytes(payload, &mut off) {
+            let mut accept = vec![6]; // SSH_MSG_SERVICE_ACCEPT
+            accept.extend(ssh_string(&service));
+            match transport.write_packet(&accept) {
+                Ok(()) => notes.push(format!(
+                    "wire_SERVICE_ACCEPT={} (c2s={} s2c={} decrypt+encrypt ok)",
+                    String::from_utf8_lossy(&service),
+                    c2s_cipher_kind.as_str(),
+                    s2c_cipher_kind.as_str(),
+                )),
+                Err(e) => notes.push(format!("wire_SERVICE_ACCEPT=write_err ({e})")),
             }
+            next = read_non_ignore_packet(&mut transport, 65_536);
         }
     }
 

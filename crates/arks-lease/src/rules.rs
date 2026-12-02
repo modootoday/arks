@@ -402,21 +402,20 @@ pub fn check_intent_conflicts_pure(
             continue;
         }
 
-        if let Some(c_req) = norm_change.as_deref() {
-            if let Some(c_held) = rec.change_uid() {
-                if c_req == normalize_change_key(c_held) {
-                    return Err(IntentConflictDiagnostic {
-                        requested_resource: format!("{PREFIX_INTENT_CHANGE}{c_req}"),
-                        held_resource: rec.resource_id.clone(),
-                        holder: rec.holder.clone(),
-                        workspace_id: rec.workspace_id.clone(),
-                        reason: format!(
-                            "change lease `{}` is already held by `{}`",
-                            rec.resource_id, rec.holder
-                        ),
-                    });
-                }
-            }
+        if let Some(c_req) = norm_change.as_deref()
+            && let Some(c_held) = rec.change_uid()
+            && c_req == normalize_change_key(c_held)
+        {
+            return Err(IntentConflictDiagnostic {
+                requested_resource: format!("{PREFIX_INTENT_CHANGE}{c_req}"),
+                held_resource: rec.resource_id.clone(),
+                holder: rec.holder.clone(),
+                workspace_id: rec.workspace_id.clone(),
+                reason: format!(
+                    "change lease `{}` is already held by `{}`",
+                    rec.resource_id, rec.holder
+                ),
+            });
         }
 
         if let Some(held_prefix) = rec.path_prefix() {

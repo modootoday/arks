@@ -932,10 +932,10 @@ fn git_http_one(mut stream: TcpStream, project_root: &Path) -> Result<(), String
         if let Some(v) = lower.strip_prefix("content-length:") {
             content_length = v.trim().parse().unwrap_or(0);
         }
-        if let Some(v) = line.split_once(':') {
-            if v.0.eq_ignore_ascii_case("content-type") {
-                content_type = v.1.trim().to_string();
-            }
+        if let Some(v) = line.split_once(':')
+            && v.0.eq_ignore_ascii_case("content-type")
+        {
+            content_type = v.1.trim().to_string();
         }
     }
     let mut body = buf[header_end..].to_vec();
@@ -1076,13 +1076,12 @@ impl Drop for TestServer {
             .trim_start_matches("http://")
             .split([':', '/'])
             .nth(1)
+            && let Ok(port) = port_s.parse::<u16>()
         {
-            if let Ok(port) = port_s.parse::<u16>() {
-                let _ = TcpStream::connect_timeout(
-                    &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-                    Duration::from_millis(200),
-                );
-            }
+            let _ = TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_millis(200),
+            );
         }
         if let Some(join) = self.join.take() {
             let _ = join.join();

@@ -91,15 +91,15 @@ fn push_v2_caps(
     object_format: Option<&str>,
     server_options: &[String],
 ) -> Result<(), ProtocolError> {
-    if let Some(a) = agent {
-        if !a.is_empty() {
-            out.extend(encode_text_line(&format!("agent={a}"))?);
-        }
+    if let Some(a) = agent
+        && !a.is_empty()
+    {
+        out.extend(encode_text_line(&format!("agent={a}"))?);
     }
-    if let Some(fmt) = object_format {
-        if !fmt.is_empty() {
-            out.extend(encode_text_line(&format!("object-format={fmt}"))?);
-        }
+    if let Some(fmt) = object_format
+        && !fmt.is_empty()
+    {
+        out.extend(encode_text_line(&format!("object-format={fmt}"))?);
     }
     for opt in server_options {
         if !opt.is_empty() {

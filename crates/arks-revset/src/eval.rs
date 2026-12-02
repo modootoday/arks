@@ -167,10 +167,11 @@ impl<'a> EvalGraph<'a> {
         let mut visited: HashSet<usize> = HashSet::new();
         let mut stack: Vec<usize> = Vec::new();
         for hex in seeds {
-            if let Some(&idx) = self.oid_to_idx.get(hex.as_str()) {
-                if idx < n && visited.insert(idx) {
-                    stack.push(idx);
-                }
+            if let Some(&idx) = self.oid_to_idx.get(hex.as_str())
+                && idx < n
+                && visited.insert(idx)
+            {
+                stack.push(idx);
             }
         }
         while let Some(u) = stack.pop() {
@@ -185,10 +186,10 @@ impl<'a> EvalGraph<'a> {
         }
         let mut out = BTreeSet::new();
         for idx in visited {
-            if let Some(node) = self.dag.nodes.get(idx) {
-                if universe.contains(&node.oid) {
-                    out.insert(node.oid.clone());
-                }
+            if let Some(node) = self.dag.nodes.get(idx)
+                && universe.contains(&node.oid)
+            {
+                out.insert(node.oid.clone());
             }
         }
         out
@@ -207,10 +208,11 @@ impl<'a> EvalGraph<'a> {
         let mut visited: HashSet<usize> = HashSet::new();
         let mut stack: Vec<usize> = Vec::new();
         for hex in seeds {
-            if let Some(&idx) = self.oid_to_idx.get(hex.as_str()) {
-                if idx < n && visited.insert(idx) {
-                    stack.push(idx);
-                }
+            if let Some(&idx) = self.oid_to_idx.get(hex.as_str())
+                && idx < n
+                && visited.insert(idx)
+            {
+                stack.push(idx);
             }
         }
         while let Some(u) = stack.pop() {
@@ -224,10 +226,10 @@ impl<'a> EvalGraph<'a> {
         }
         let mut out = BTreeSet::new();
         for idx in visited {
-            if let Some(node) = self.dag.nodes.get(idx) {
-                if universe.contains(&node.oid) {
-                    out.insert(node.oid.clone());
-                }
+            if let Some(node) = self.dag.nodes.get(idx)
+                && universe.contains(&node.oid)
+            {
+                out.insert(node.oid.clone());
             }
         }
         out
@@ -340,10 +342,9 @@ fn eval_set_depth(
                 .get(&ctx.workspace_id)
                 .map(|w| w.commit_oid.as_str())
                 .or(ctx.view.head_oid.as_deref())
+                && universe.contains(hex)
             {
-                if universe.contains(hex) {
-                    set.insert(hex.to_string());
-                }
+                set.insert(hex.to_string());
             }
             Ok(set)
         }
@@ -434,12 +435,11 @@ fn eval_set_depth(
             }
             let mut out = BTreeSet::new();
             for hex in universe {
-                if let Ok(oid) = Oid::from_hex(hex) {
-                    if let Ok(Some(env)) = ctx.kstore.get_envelope(&oid) {
-                        if env.has_conflicts() {
-                            out.insert(hex.clone());
-                        }
-                    }
+                if let Ok(oid) = Oid::from_hex(hex)
+                    && let Ok(Some(env)) = ctx.kstore.get_envelope(&oid)
+                    && env.has_conflicts()
+                {
+                    out.insert(hex.clone());
                 }
             }
             Ok(out)
@@ -479,16 +479,14 @@ fn eval_set_depth(
             let needle = pat.to_ascii_lowercase();
             let mut out = BTreeSet::new();
             for hex in universe {
-                if let Ok(oid) = Oid::from_hex(hex) {
-                    if let Ok(raw) = ctx.repo.get_object(&oid) {
-                        if raw.kind == ObjectKind::Commit {
-                            if let Ok(c) = Commit::decode(&raw.payload) {
-                                let msg_low = c.message.to_ascii_lowercase();
-                                if msg_low.contains(&needle) || glob_match(&needle, &msg_low) {
-                                    out.insert(hex.clone());
-                                }
-                            }
-                        }
+                if let Ok(oid) = Oid::from_hex(hex)
+                    && let Ok(raw) = ctx.repo.get_object(&oid)
+                    && raw.kind == ObjectKind::Commit
+                    && let Ok(c) = Commit::decode(&raw.payload)
+                {
+                    let msg_low = c.message.to_ascii_lowercase();
+                    if msg_low.contains(&needle) || glob_match(&needle, &msg_low) {
+                        out.insert(hex.clone());
                     }
                 }
             }
@@ -539,21 +537,19 @@ fn eval_set_depth(
             }
             let mut out = BTreeSet::new();
             for hex in universe {
-                if let Ok(oid) = Oid::from_hex(hex) {
-                    if let Ok(Some(env)) = ctx.kstore.get_envelope(&oid) {
-                        if let Some(prov) = env.provenance {
-                            if prov.actor_kind == ActorKind::Agent {
-                                let sid = prov.session_id.as_deref().unwrap_or("");
-                                let task = prov.task_ref.as_deref().unwrap_or("");
-                                if pat == "*"
-                                    || glob_match(pat, sid)
-                                    || glob_match(pat, task)
-                                    || sid.contains(pat)
-                                {
-                                    out.insert(hex.clone());
-                                }
-                            }
-                        }
+                if let Ok(oid) = Oid::from_hex(hex)
+                    && let Ok(Some(env)) = ctx.kstore.get_envelope(&oid)
+                    && let Some(prov) = env.provenance
+                    && prov.actor_kind == ActorKind::Agent
+                {
+                    let sid = prov.session_id.as_deref().unwrap_or("");
+                    let task = prov.task_ref.as_deref().unwrap_or("");
+                    if pat == "*"
+                        || glob_match(pat, sid)
+                        || glob_match(pat, task)
+                        || sid.contains(pat)
+                    {
+                        out.insert(hex.clone());
                     }
                 }
             }
@@ -626,12 +622,11 @@ fn eval_immutable(
     let trunk_tips = eval_trunk(ctx, universe);
     let mut imm = graph.ancestors_of_set(&trunk_tips, universe);
     for hex in universe {
-        if let Ok(oid) = Oid::from_hex(hex) {
-            if let Ok(Some(env)) = ctx.kstore.get_envelope(&oid) {
-                if env.visibility == Visibility::Public {
-                    imm.insert(hex.clone());
-                }
-            }
+        if let Ok(oid) = Oid::from_hex(hex)
+            && let Ok(Some(env)) = ctx.kstore.get_envelope(&oid)
+            && env.visibility == Visibility::Public
+        {
+            imm.insert(hex.clone());
         }
     }
     imm
@@ -651,12 +646,11 @@ fn eval_verified(
             out.insert(hex.clone());
             continue;
         }
-        if let Ok(oid) = Oid::from_hex(hex) {
-            if let Ok(env) = ctx.kstore.get_or_synth_envelope(ctx.repo, &oid) {
-                if v_changes.contains(&env.change_uid.to_base32()) {
-                    out.insert(hex.clone());
-                }
-            }
+        if let Ok(oid) = Oid::from_hex(hex)
+            && let Ok(env) = ctx.kstore.get_or_synth_envelope(ctx.repo, &oid)
+            && v_changes.contains(&env.change_uid.to_base32())
+        {
+            out.insert(hex.clone());
         }
     }
     for (uid, oids) in &ctx.view.change_index {
@@ -718,13 +712,13 @@ fn collect_change_uid_groups(
         }
     }
     for hex in universe {
-        if let Ok(oid) = Oid::from_hex(hex) {
-            if let Ok(env) = ctx.kstore.get_or_synth_envelope(ctx.repo, &oid) {
-                groups
-                    .entry(env.change_uid.to_base32())
-                    .or_default()
-                    .insert(hex.clone());
-            }
+        if let Ok(oid) = Oid::from_hex(hex)
+            && let Ok(env) = ctx.kstore.get_or_synth_envelope(ctx.repo, &oid)
+        {
+            groups
+                .entry(env.change_uid.to_base32())
+                .or_default()
+                .insert(hex.clone());
         }
     }
     groups
@@ -738,21 +732,19 @@ fn filter_by_author(
     let needle = pat.to_ascii_lowercase();
     let mut out = BTreeSet::new();
     for hex in universe {
-        if let Ok(oid) = Oid::from_hex(hex) {
-            if let Ok(raw) = ctx.repo.get_object(&oid) {
-                if raw.kind == ObjectKind::Commit {
-                    if let Ok(c) = Commit::decode(&raw.payload) {
-                        let n = c.author.name.to_ascii_lowercase();
-                        let e = c.author.email.to_ascii_lowercase();
-                        if n.contains(&needle)
-                            || e.contains(&needle)
-                            || glob_match(&needle, &n)
-                            || glob_match(&needle, &e)
-                        {
-                            out.insert(hex.clone());
-                        }
-                    }
-                }
+        if let Ok(oid) = Oid::from_hex(hex)
+            && let Ok(raw) = ctx.repo.get_object(&oid)
+            && raw.kind == ObjectKind::Commit
+            && let Ok(c) = Commit::decode(&raw.payload)
+        {
+            let n = c.author.name.to_ascii_lowercase();
+            let e = c.author.email.to_ascii_lowercase();
+            if n.contains(&needle)
+                || e.contains(&needle)
+                || glob_match(&needle, &n)
+                || glob_match(&needle, &e)
+            {
+                out.insert(hex.clone());
             }
         }
     }
@@ -778,14 +770,12 @@ fn filter_by_fileset(
 
     for hex in universe {
         // Fast path: prune with K-DAG Changed-Path Bloom filter when populated and an exact hint exists.
-        if let Some(hint) = bloom_hint.as_deref() {
-            if let Some(node) = graph.node(hex) {
-                if (node.changed_paths.lo != 0 || node.changed_paths.hi != 0)
-                    && !node.changed_paths.may_contain(hint)
-                {
-                    continue;
-                }
-            }
+        if let Some(hint) = bloom_hint.as_deref()
+            && let Some(node) = graph.node(hex)
+            && (node.changed_paths.lo != 0 || node.changed_paths.hi != 0)
+            && !node.changed_paths.may_contain(hint)
+        {
+            continue;
         }
         let Ok(oid) = Oid::from_hex(hex) else {
             continue;
@@ -941,10 +931,10 @@ fn resolve_symbol(
 ) -> Result<BTreeSet<String>, RevsetError> {
     if sym == "HEAD" {
         let mut set = BTreeSet::new();
-        if let Some(h) = &ctx.view.head_oid {
-            if universe.contains(h) {
-                set.insert(h.clone());
-            }
+        if let Some(h) = &ctx.view.head_oid
+            && universe.contains(h)
+        {
+            set.insert(h.clone());
         }
         return Ok(set);
     }
@@ -992,20 +982,20 @@ fn resolve_symbol(
     // 3. ChangeUid prefix match (`k-<prefix>` or bare >= 4-char Crockford Base32 prefix).
     let trimmed = sym.trim();
     let has_k_prefix = trimmed.starts_with("k-") || trimmed.starts_with("K-");
-    if let Some(norm_prefix) = normalize_strict_change_uid_prefix(trimmed) {
-        if has_k_prefix || norm_prefix.len() >= 4 {
-            let groups = collect_change_uid_groups(ctx, universe);
-            let mut matched_uids: Vec<&BTreeSet<String>> = Vec::new();
-            for (uid, oids) in &groups {
-                if uid.starts_with(&norm_prefix) && !oids.is_empty() {
-                    matched_uids.push(oids);
-                }
+    if let Some(norm_prefix) = normalize_strict_change_uid_prefix(trimmed)
+        && (has_k_prefix || norm_prefix.len() >= 4)
+    {
+        let groups = collect_change_uid_groups(ctx, universe);
+        let mut matched_uids: Vec<&BTreeSet<String>> = Vec::new();
+        for (uid, oids) in &groups {
+            if uid.starts_with(&norm_prefix) && !oids.is_empty() {
+                matched_uids.push(oids);
             }
-            if matched_uids.len() == 1 {
-                return Ok(matched_uids[0].clone());
-            } else if matched_uids.len() > 1 {
-                return Err(RevsetError::AmbiguousPrefix(sym.to_string()));
-            }
+        }
+        if matched_uids.len() == 1 {
+            return Ok(matched_uids[0].clone());
+        } else if matched_uids.len() > 1 {
+            return Err(RevsetError::AmbiguousPrefix(sym.to_string()));
         }
     }
 
@@ -1017,15 +1007,16 @@ fn detect_trunk_ref(repo: &Repository, view: &RepoView) -> String {
     //    symbolic target before falling back to hardcoded branch names.
     let mut remote_heads = list_remote_head_refs(repo);
     for name in view.refs.keys() {
-        if let Some(rest) = name.strip_prefix("refs/remotes/") {
-            if let Some(remote) = rest.strip_suffix("/HEAD") {
-                if !remote.is_empty() && !remote.contains('/') && !remote_heads.contains(name) {
-                    if name == "refs/remotes/origin/HEAD" {
-                        remote_heads.insert(0, name.clone());
-                    } else {
-                        remote_heads.push(name.clone());
-                    }
-                }
+        if let Some(rest) = name.strip_prefix("refs/remotes/")
+            && let Some(remote) = rest.strip_suffix("/HEAD")
+            && !remote.is_empty()
+            && !remote.contains('/')
+            && !remote_heads.contains(name)
+        {
+            if name == "refs/remotes/origin/HEAD" {
+                remote_heads.insert(0, name.clone());
+            } else {
+                remote_heads.push(name.clone());
             }
         }
     }

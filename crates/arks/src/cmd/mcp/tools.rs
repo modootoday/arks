@@ -389,12 +389,13 @@ fn tool_conflict_resolve(ctx: &McpContext, args: &Map<String, Value>) -> Result<
             "`path` is required with `content`".into(),
         ));
     }
-    if let Some(side) = side_arg {
-        if side != "ours" && side != "theirs" {
-            return Err(ToolError::InvalidParams(
-                "`side` must be `ours` or `theirs`".into(),
-            ));
-        }
+    if let Some(side) = side_arg
+        && side != "ours"
+        && side != "theirs"
+    {
+        return Err(ToolError::InvalidParams(
+            "`side` must be `ours` or `theirs`".into(),
+        ));
     }
 
     let mut repo = open_repo_at(&ctx.repo_path)?;
@@ -407,33 +408,31 @@ fn tool_conflict_resolve(ctx: &McpContext, args: &Map<String, Value>) -> Result<
         }
         None => None,
     };
-    if let Some(content) = content_arg {
-        if colocated::blob_has_conflict_markers(content.as_bytes()) {
-            return Err(ToolError::Exec(
-                "supplied `content` still contains conflict markers".into(),
-            ));
-        }
+    if let Some(content) = content_arg
+        && colocated::blob_has_conflict_markers(content.as_bytes())
+    {
+        return Err(ToolError::Exec(
+            "supplied `content` still contains conflict markers".into(),
+        ));
     }
-    if is_kinetic_enabled(repo.common_dir()) {
-        if let Some(res) = resolve_kinetic_conflict(
+    if is_kinetic_enabled(repo.common_dir())
+        && let Some(res) = resolve_kinetic_conflict(
             &mut repo,
             rev_expr,
             confined.as_ref(),
             content_arg,
             side_arg,
             msg_override,
-        )? {
-            return Ok(res);
-        }
+        )?
+    {
+        return Ok(res);
     }
-    if rev_expr == "@" || rev_expr == "HEAD" {
-        if let (Some((clean_rel, abs)), Some(content)) = (confined, content_arg) {
-            if let Some(res) = crate::cmd::mcp::resolve_classic_index_conflict(
-                &mut repo, &clean_rel, &abs, content,
-            )? {
-                return Ok(res);
-            }
-        }
+    if (rev_expr == "@" || rev_expr == "HEAD")
+        && let (Some((clean_rel, abs)), Some(content)) = (confined, content_arg)
+        && let Some(res) =
+            crate::cmd::mcp::resolve_classic_index_conflict(&mut repo, &clean_rel, &abs, content)?
+    {
+        return Ok(res);
     }
     Err(ToolError::Exec(format!(
         "revision `{rev_expr}` has no unresolved conflicts"
@@ -468,21 +467,21 @@ fn resolve_kinetic_conflict(
     let (mut resolved_paths, mut remaining) = (Vec::new(), Vec::<PathConflict>::new());
 
     for pc in &manifest.paths {
-        if let Some((rel, _)) = confined {
-            if pc.path != *rel {
-                remaining.push(pc.clone());
-                continue;
-            }
+        if let Some((rel, _)) = confined
+            && pc.path != *rel
+        {
+            remaining.push(pc.clone());
+            continue;
         }
         let dir_prefix = format!("{}/", pc.path);
         if let Some(content) = content_arg {
-            if current_wc_oid == Some(target_oid) {
-                if let Some((_, abs)) = confined {
-                    if let Some(parent) = abs.parent() {
-                        fs::create_dir_all(parent).map_err(exec_err)?;
-                    }
-                    fs::write(abs, content.as_bytes()).map_err(exec_err)?;
+            if current_wc_oid == Some(target_oid)
+                && let Some((_, abs)) = confined
+            {
+                if let Some(parent) = abs.parent() {
+                    fs::create_dir_all(parent).map_err(exec_err)?;
                 }
+                fs::write(abs, content.as_bytes()).map_err(exec_err)?;
             }
             let blob = repo
                 .store_mut()
@@ -569,10 +568,10 @@ fn tool_sandbox_spawn(ctx: &McpContext, args: &Map<String, Value>) -> Result<Val
     if let Some(prof_name) = profile {
         if SparseProfile::load_resolved_from_tree(&repo, &base_oid, prof_name).is_ok() {
             profile_resolved = true;
-        } else if let Ok(wt) = repo_work_tree(&repo) {
-            if SparseProfile::load_resolved_from_dir(&wt, prof_name).is_ok() {
-                profile_resolved = true;
-            }
+        } else if let Ok(wt) = repo_work_tree(&repo)
+            && SparseProfile::load_resolved_from_dir(&wt, prof_name).is_ok()
+        {
+            profile_resolved = true;
         }
         rec.profile = Some(prof_name.to_string());
         save_workspace_record(kstore.common_dir(), &rec).map_err(exec_err)?;
@@ -632,38 +631,37 @@ fn tool_sandbox_promote(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
         .map_err(|_| ToolError::Exec(format!("sandbox `{name}` not found")))?;
     let mut commit_oid = Oid::from_hex(&rec.current_commit_oid).map_err(exec_err)?;
 
-    if let Some(ref mem) = rec.in_memory {
-        if !mem.overlay.is_empty() {
-            let base_c = Commit::decode(&repo.get_object(&commit_oid).map_err(exec_err)?.payload)
-                .map_err(exec_err)?;
-            let (fmt, oid_kind) = (repo.object_format(), repo.oid_kind());
-            let tree_oid =
-                apply_overlay_to_tree(&mut repo, fmt, oid_kind, base_c.tree, &mem.overlay)
-                    .map_err(exec_err)?;
-            let sig = mcp_signature(&repo, Some(&actor));
-            let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
-            let uid =
-                ChangeUid::parse_base32(&mem.change_uid).unwrap_or_else(|_| ChangeUid::generate());
-            let (oid, _) = commit_and_pin_kinetic(
-                &mut repo,
-                &kstore,
-                KineticCommitSpec {
-                    tree_oid,
-                    parents: vec![commit_oid],
-                    author: sig.clone(),
-                    committer: sig,
-                    message: format!("sandbox promote `{name}`\n"),
-                    change_uid: uid,
-                    predecessors: Vec::new(),
-                    conflict_manifest: None,
-                    provenance: None,
-                    visibility: Visibility::Draft,
-                    emit_change_id_trailer: emit_trailer,
-                },
-                None,
-            )?;
-            commit_oid = oid;
-        }
+    if let Some(ref mem) = rec.in_memory
+        && !mem.overlay.is_empty()
+    {
+        let base_c = Commit::decode(&repo.get_object(&commit_oid).map_err(exec_err)?.payload)
+            .map_err(exec_err)?;
+        let (fmt, oid_kind) = (repo.object_format(), repo.oid_kind());
+        let tree_oid = apply_overlay_to_tree(&mut repo, fmt, oid_kind, base_c.tree, &mem.overlay)
+            .map_err(exec_err)?;
+        let sig = mcp_signature(&repo, Some(&actor));
+        let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
+        let uid =
+            ChangeUid::parse_base32(&mem.change_uid).unwrap_or_else(|_| ChangeUid::generate());
+        let (oid, _) = commit_and_pin_kinetic(
+            &mut repo,
+            &kstore,
+            KineticCommitSpec {
+                tree_oid,
+                parents: vec![commit_oid],
+                author: sig.clone(),
+                committer: sig,
+                message: format!("sandbox promote `{name}`\n"),
+                change_uid: uid,
+                predecessors: Vec::new(),
+                conflict_manifest: None,
+                provenance: None,
+                visibility: Visibility::Draft,
+                emit_change_id_trailer: emit_trailer,
+            },
+            None,
+        )?;
+        commit_oid = oid;
     }
 
     let change_uid = kstore
@@ -758,18 +756,18 @@ fn tool_lease_acquire(ctx: &McpContext, args: &Map<String, Value>) -> Result<Val
         }
     };
     store.save().map_err(exec_err)?;
-    if let Some((heads, mut view)) = kinetic_opt {
-        if let Ok(ks) = KineticStore::open(repo.common_dir()) {
-            view.lease_epoch = epoch;
-            let _ = ks.journal().commit_op(
-                heads,
-                &view,
-                holder,
-                &ws_id,
-                vec!["arks".into(), "mcp".into(), "lease-acquire".into()],
-                format!("mcp acquire intent lease {}", rec.resource_id),
-            );
-        }
+    if let Some((heads, mut view)) = kinetic_opt
+        && let Ok(ks) = KineticStore::open(repo.common_dir())
+    {
+        view.lease_epoch = epoch;
+        let _ = ks.journal().commit_op(
+            heads,
+            &view,
+            holder,
+            &ws_id,
+            vec!["arks".into(), "mcp".into(), "lease-acquire".into()],
+            format!("mcp acquire intent lease {}", rec.resource_id),
+        );
     }
     Ok(json!({
         "ok": true, "resource_id": rec.resource_id, "holder": rec.holder,

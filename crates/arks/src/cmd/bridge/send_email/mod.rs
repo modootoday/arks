@@ -116,14 +116,14 @@ fn list(
     let mut cleared = false;
     let mut cli = Vec::new();
     for it in &p.items {
-        if let Item::Opt { key: k, val, neg } = it {
-            if *k == key {
-                if *neg {
-                    cleared = true;
-                    cli.clear();
-                } else if let Some(v) = val {
-                    cli.push(v.clone());
-                }
+        if let Item::Opt { key: k, val, neg } = it
+            && *k == key
+        {
+            if *neg {
+                cleared = true;
+                cli.clear();
+            } else if let Some(v) = val {
+                cli.push(v.clone());
             }
         }
     }
@@ -261,13 +261,13 @@ fn run(
     if flag("validate", "validate").unwrap_or(true) {
         validate(repo, &files, &encoding)?;
     }
-    if encoding == "7bit" {
-        if let Some(m) = msgs.iter().find(|m| !message::parse(m).body.is_ascii()) {
-            let subject = message::parse(m).get("Subject").unwrap_or("").to_string();
-            return Err(die(format!(
-                "fatal: '{subject}': cannot send a non-ASCII message as 7bit\nwarning: no patches were sent"
-            )));
-        }
+    if encoding == "7bit"
+        && let Some(m) = msgs.iter().find(|m| !message::parse(m).body.is_ascii())
+    {
+        let subject = message::parse(m).get("Subject").unwrap_or("").to_string();
+        return Err(die(format!(
+            "fatal: '{subject}': cannot send a non-ASCII message as 7bit\nwarning: no patches were sent"
+        )));
     }
     let tty = std::io::stdin().is_terminal();
     // The charset declared for non-ASCII content that declares none.
@@ -312,10 +312,12 @@ fn run(
     let cc = list(p, "cc", conf, "cc");
     let bcc = list(p, "bcc", conf, "bcc");
     let to_cmd = p.last("to-cmd").flatten().or_else(|| conf.get("tocmd"));
-    if to.is_empty() && to_cmd.is_none() && tty {
-        if let Some(a) = proc::ask("To whom should the emails be sent (if anyone)? ") {
-            to.extend(split_addrs(&a));
-        }
+    if to.is_empty()
+        && to_cmd.is_none()
+        && tty
+        && let Some(a) = proc::ask("To whom should the emails be sent (if anyone)? ")
+    {
+        to.extend(split_addrs(&a));
     }
     let thread = flag("thread", "thread").unwrap_or(true);
     let chain = flag("chain-reply-to", "chainReplyTo").unwrap_or(false);
@@ -443,20 +445,20 @@ fn run(
             notes.push(note);
             mcc.push(a);
         }
-        if let (Some(cmd), false) = (&cc_cmd, sup.cccmd) {
-            if let Some(f) = files.get(i) {
-                for a in command_lines(cmd, f)? {
-                    notes.push(format!("(cc-cmd) Adding cc: {a} from: '{cmd}'"));
-                    mcc.push(a);
-                }
+        if let (Some(cmd), false) = (&cc_cmd, sup.cccmd)
+            && let Some(f) = files.get(i)
+        {
+            for a in command_lines(cmd, f)? {
+                notes.push(format!("(cc-cmd) Adding cc: {a} from: '{cmd}'"));
+                mcc.push(a);
             }
         }
-        if let Some(cmd) = &to_cmd {
-            if let Some(f) = files.get(i) {
-                for a in command_lines(cmd, f)? {
-                    notes.push(format!("(to-cmd) Adding to: {a} from: '{cmd}'"));
-                    mto.push(a);
-                }
+        if let Some(cmd) = &to_cmd
+            && let Some(f) = files.get(i)
+        {
+            for a in command_lines(cmd, f)? {
+                notes.push(format!("(to-cmd) Adding to: {a} from: '{cmd}'"));
+                mto.push(a);
             }
         }
         for t in parsed.get_all("To") {
@@ -553,10 +555,10 @@ fn run(
             }
         }
         let mut body = parsed.body.clone();
-        if let Some(author) = parsed.get("From") {
-            if bare(author) != bare(&from) {
-                body = format!("From: {author}\n\n{body}");
-            }
+        if let Some(author) = parsed.get("From")
+            && bare(author) != bare(&from)
+        {
+            body = format!("From: {author}\n\n{body}");
         }
         body = transfer_encode(
             &mut h,
@@ -953,19 +955,19 @@ impl Transport {
         } else {
             auth
         };
-        if let (Some(u), None, false) = (&user, &pass, dry) {
-            if !auth.iter().any(|a| a == "none") {
-                let cred = arks_remote::Credential {
-                    protocol: Some("smtp".into()),
-                    host: Some(format!("{server}:{port}")),
-                    username: Some(u.clone()),
-                    ..Default::default()
-                };
-                let src = arks_remote::CredentialSource::discover(&[]);
-                pass = arks_remote::credential_fill(cred, &src)
-                    .map_err(|e| die(format!("fatal: {e}")))?
-                    .password;
-            }
+        if let (Some(u), None, false) = (&user, &pass, dry)
+            && !auth.iter().any(|a| a == "none")
+        {
+            let cred = arks_remote::Credential {
+                protocol: Some("smtp".into()),
+                host: Some(format!("{server}:{port}")),
+                username: Some(u.clone()),
+                ..Default::default()
+            };
+            let src = arks_remote::CredentialSource::discover(&[]);
+            pass = arks_remote::credential_fill(cred, &src)
+                .map_err(|e| die(format!("fatal: {e}")))?
+                .password;
         }
         let verify = p
             .last("smtp-ssl-cert-path")
@@ -1076,10 +1078,10 @@ fn dump_aliases(conf: &Conf<'_>) -> CliResult<()> {
                     }
                 }
             };
-            if let Some(n) = name {
-                if !names.contains(&n) {
-                    names.push(n);
-                }
+            if let Some(n) = name
+                && !names.contains(&n)
+            {
+                names.push(n);
             }
         }
     }

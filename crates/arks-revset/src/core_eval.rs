@@ -89,10 +89,10 @@ impl<'a> PureGraphIndex<'a> {
         for (idx, node) in nodes.iter().enumerate() {
             let mut seen_parents: HashSet<&str> = HashSet::new();
             for parent_oid in &node.parents {
-                if seen_parents.insert(parent_oid.as_str()) {
-                    if let Some(&p_idx) = oid_to_idx.get(parent_oid.as_str()) {
-                        children[p_idx].push(idx);
-                    }
+                if seen_parents.insert(parent_oid.as_str())
+                    && let Some(&p_idx) = oid_to_idx.get(parent_oid.as_str())
+                {
+                    children[p_idx].push(idx);
                 }
             }
         }
@@ -150,10 +150,10 @@ impl<'a> PureGraphIndex<'a> {
                 continue;
             };
             for &c_idx in kids {
-                if let Some(child) = self.nodes.get(c_idx) {
-                    if universe.contains(&child.oid) {
-                        out.insert(child.oid.clone());
-                    }
+                if let Some(child) = self.nodes.get(c_idx)
+                    && universe.contains(&child.oid)
+                {
+                    out.insert(child.oid.clone());
                 }
             }
         }
@@ -168,29 +168,29 @@ impl<'a> PureGraphIndex<'a> {
         let mut visited: HashSet<usize> = HashSet::new();
         let mut stack: Vec<usize> = Vec::new();
         for oid in seeds {
-            if let Some(&idx) = self.oid_to_idx.get(oid.as_str()) {
-                if visited.insert(idx) {
-                    stack.push(idx);
-                }
+            if let Some(&idx) = self.oid_to_idx.get(oid.as_str())
+                && visited.insert(idx)
+            {
+                stack.push(idx);
             }
         }
         while let Some(u) = stack.pop() {
             if let Some(node) = self.nodes.get(u) {
                 for parent_oid in &node.parents {
-                    if let Some(&p_idx) = self.oid_to_idx.get(parent_oid.as_str()) {
-                        if visited.insert(p_idx) {
-                            stack.push(p_idx);
-                        }
+                    if let Some(&p_idx) = self.oid_to_idx.get(parent_oid.as_str())
+                        && visited.insert(p_idx)
+                    {
+                        stack.push(p_idx);
                     }
                 }
             }
         }
         let mut out = BTreeSet::new();
         for idx in visited {
-            if let Some(node) = self.nodes.get(idx) {
-                if universe.contains(&node.oid) {
-                    out.insert(node.oid.clone());
-                }
+            if let Some(node) = self.nodes.get(idx)
+                && universe.contains(&node.oid)
+            {
+                out.insert(node.oid.clone());
             }
         }
         out
@@ -204,10 +204,10 @@ impl<'a> PureGraphIndex<'a> {
         let mut visited: HashSet<usize> = HashSet::new();
         let mut stack: Vec<usize> = Vec::new();
         for oid in seeds {
-            if let Some(&idx) = self.oid_to_idx.get(oid.as_str()) {
-                if visited.insert(idx) {
-                    stack.push(idx);
-                }
+            if let Some(&idx) = self.oid_to_idx.get(oid.as_str())
+                && visited.insert(idx)
+            {
+                stack.push(idx);
             }
         }
         while let Some(u) = stack.pop() {
@@ -221,10 +221,10 @@ impl<'a> PureGraphIndex<'a> {
         }
         let mut out = BTreeSet::new();
         for idx in visited {
-            if let Some(node) = self.nodes.get(idx) {
-                if universe.contains(&node.oid) {
-                    out.insert(node.oid.clone());
-                }
+            if let Some(node) = self.nodes.get(idx)
+                && universe.contains(&node.oid)
+            {
+                out.insert(node.oid.clone());
             }
         }
         out
@@ -284,19 +284,19 @@ fn compute_generations(nodes: &[&PureRevsetNode], oid_to_idx: &HashMap<&str, usi
             if *cursor < nodes[u].parents.len() {
                 let parent_oid = nodes[u].parents[*cursor].as_str();
                 *cursor += 1;
-                if let Some(&p_idx) = oid_to_idx.get(parent_oid) {
-                    if state[p_idx] == 0 {
-                        state[p_idx] = 1;
-                        stack.push((p_idx, 0));
-                    }
+                if let Some(&p_idx) = oid_to_idx.get(parent_oid)
+                    && state[p_idx] == 0
+                {
+                    state[p_idx] = 1;
+                    stack.push((p_idx, 0));
                 }
             } else {
                 let mut best_parent = 0u32;
                 for parent_oid in &nodes[u].parents {
-                    if let Some(&p_idx) = oid_to_idx.get(parent_oid.as_str()) {
-                        if state[p_idx] == 2 {
-                            best_parent = best_parent.max(gens[p_idx]);
-                        }
+                    if let Some(&p_idx) = oid_to_idx.get(parent_oid.as_str())
+                        && state[p_idx] == 2
+                    {
+                        best_parent = best_parent.max(gens[p_idx]);
                     }
                 }
                 gens[u] = best_parent.saturating_add(1);
@@ -659,12 +659,12 @@ fn resolve_pure_symbol(
     universe: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>, RevsetError> {
     if sym == "HEAD" {
-        if let Some(target) = idx.graph.bookmarks.get("HEAD") {
-            if universe.contains(target) {
-                let mut set = BTreeSet::new();
-                set.insert(target.clone());
-                return Ok(set);
-            }
+        if let Some(target) = idx.graph.bookmarks.get("HEAD")
+            && universe.contains(target)
+        {
+            let mut set = BTreeSet::new();
+            set.insert(target.clone());
+            return Ok(set);
         }
         let wc: BTreeSet<String> = idx
             .nodes
@@ -685,12 +685,12 @@ fn resolve_pure_symbol(
         format!("refs/remotes/origin/{sym}"),
         format!("refs/remotes/{sym}"),
     ] {
-        if let Some(target) = idx.graph.bookmarks.get(&candidate) {
-            if universe.contains(target) {
-                let mut set = BTreeSet::new();
-                set.insert(target.clone());
-                return Ok(set);
-            }
+        if let Some(target) = idx.graph.bookmarks.get(&candidate)
+            && universe.contains(target)
+        {
+            let mut set = BTreeSet::new();
+            set.insert(target.clone());
+            return Ok(set);
         }
     }
 

@@ -279,10 +279,10 @@ fn delete_resource(
         return Ok(resp);
     }
     // git-http-push refuses deleting the remote HEAD target.
-    if let Ok(RefTarget::Symbolic(head_ref)) = repo.head_target() {
-        if head_ref == rel {
-            return Ok(text(403, b"cannot delete current HEAD"));
-        }
+    if let Ok(RefTarget::Symbolic(head_ref)) = repo.head_target()
+        && head_ref == rel
+    {
+        return Ok(text(403, b"cannot delete current HEAD"));
     }
     let upd = GatedRefUpdate {
         refname: rel.to_string(),

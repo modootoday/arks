@@ -229,13 +229,13 @@ impl<B: Render> Render for Form<'_, B> {
             attrs.push(Attr::Class(self.class));
         }
         out.el("form", &attrs, |b: &mut HtmlBuf| {
-            if self.method == FormMethod::Post {
-                if let Some(tok) = self.csrf_token {
-                    b.void_el(
-                        "input",
-                        &[Attr::Type("hidden"), Attr::Name("_csrf"), Attr::Value(tok)],
-                    );
-                }
+            if self.method == FormMethod::Post
+                && let Some(tok) = self.csrf_token
+            {
+                b.void_el(
+                    "input",
+                    &[Attr::Type("hidden"), Attr::Name("_csrf"), Attr::Value(tok)],
+                );
             }
             self.body.render_to(b);
         });

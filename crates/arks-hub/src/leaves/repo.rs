@@ -420,12 +420,12 @@ fn list(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
         return usage("specify only one of `--archived` or `--no-archived`");
     }
     let vis = a.get(&["--visibility"]);
-    if let Some(v) = vis {
-        if !matches!(v, "public" | "private" | "internal") {
-            return usage(format!(
-                "invalid argument {v:?} for \"--visibility\" flag: valid values are {{public|private|internal}}"
-            ));
-        }
+    if let Some(v) = vis
+        && !matches!(v, "public" | "private" | "internal")
+    {
+        return usage(format!(
+            "invalid argument {v:?} for \"--visibility\" flag: valid values are {{public|private|internal}}"
+        ));
     }
     let owner = match a.positionals().first() {
         Some(o) => o.to_string(),

@@ -188,10 +188,10 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
                 if state != "all" && d.state != state {
                     continue;
                 }
-                if let Some(c) = &category {
-                    if !d.category.eq_ignore_ascii_case(c) {
-                        continue;
-                    }
+                if let Some(c) = &category
+                    && !d.category.eq_ignore_ascii_case(c)
+                {
+                    continue;
                 }
                 arr.push(discussion_json(st, d));
             }
@@ -239,10 +239,11 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
             let Some(i) = find(st, number.unwrap_or(0)) else {
                 return Ok(Some(not_found()));
             };
-            if let Some(s) = v.get("state").and_then(Value::as_str) {
-                if s != "open" && s != "closed" {
-                    return Ok(Some(invalid("state must be open or closed")));
-                }
+            if let Some(s) = v.get("state").and_then(Value::as_str)
+                && s != "open"
+                && s != "closed"
+            {
+                return Ok(Some(invalid("state must be open or closed")));
             }
             if v.get("title").is_some() && str_field(&v, "title").is_none() {
                 return Ok(Some(invalid("title can't be blank")));

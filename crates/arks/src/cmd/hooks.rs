@@ -147,11 +147,11 @@ fn exec_hook_file(
     let mut child = cmd
         .spawn()
         .map_err(|e| CliError::Msg(format!("hook {name}: {e}")))?;
-    if let Some(bytes) = stdin {
-        if let Some(mut hin) = child.stdin.take() {
-            hin.write_all(bytes)
-                .map_err(|e| CliError::Msg(format!("hook {name} stdin: {e}")))?;
-        }
+    if let Some(bytes) = stdin
+        && let Some(mut hin) = child.stdin.take()
+    {
+        hin.write_all(bytes)
+            .map_err(|e| CliError::Msg(format!("hook {name} stdin: {e}")))?;
     }
     let status = child
         .wait()

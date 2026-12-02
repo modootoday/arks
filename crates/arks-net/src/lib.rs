@@ -42,10 +42,10 @@ impl HttpsPolicy {
         {
             ca_files.push(p);
         }
-        if let Some(p) = env_nonempty("SSL_CERT_FILE").map(PathBuf::from) {
-            if !ca_files.contains(&p) {
-                ca_files.push(p);
-            }
+        if let Some(p) = env_nonempty("SSL_CERT_FILE").map(PathBuf::from)
+            && !ca_files.contains(&p)
+        {
+            ca_files.push(p);
         }
         let proxy = cfg
             .get("http.proxy")
@@ -347,10 +347,10 @@ pub fn url_host(url: &str) -> &str {
         .map(|(_, h)| h)
         .unwrap_or(authority);
     if ipv6::parse_authority_host_port(hostport).is_ok() {
-        if let Some(after_open) = hostport.strip_prefix('[') {
-            if let Some((host, _)) = after_open.split_once(']') {
-                return host;
-            }
+        if let Some(after_open) = hostport.strip_prefix('[')
+            && let Some((host, _)) = after_open.split_once(']')
+        {
+            return host;
         }
         return hostport.split(':').next().unwrap_or(hostport);
     }
@@ -435,15 +435,15 @@ pub fn url_scope_matches(pattern: &str, target_url: &str) -> bool {
     let Some(tgt) = parse_url_scope(target_url) else {
         return false;
     };
-    if let Some(ref ps) = pat.scheme {
-        if tgt.scheme.as_deref() != Some(ps.as_str()) {
-            return false;
-        }
+    if let Some(ref ps) = pat.scheme
+        && tgt.scheme.as_deref() != Some(ps.as_str())
+    {
+        return false;
     }
-    if let Some(ref pu) = pat.user {
-        if tgt.user.as_deref() != Some(pu.as_str()) {
-            return false;
-        }
+    if let Some(ref pu) = pat.user
+        && tgt.user.as_deref() != Some(pu.as_str())
+    {
+        return false;
     }
     let host_ok = if let Some(suffix) = pat.host.strip_prefix("*.") {
         tgt.host.len() > suffix.len()
@@ -525,10 +525,8 @@ pub fn http_version_for_url_from_config(cfg: &ConfigSet, url: &str) -> Option<St
         } else {
             false
         };
-        if matches {
-            if let Some(val) = entry.value.as_deref() {
-                selected = Some(val.trim().to_ascii_lowercase());
-            }
+        if matches && let Some(val) = entry.value.as_deref() {
+            selected = Some(val.trim().to_ascii_lowercase());
         }
     }
     selected
@@ -559,10 +557,8 @@ pub fn rewrite_url_instead_of_from_config(cfg: &ConfigSet, url: &str, for_push: 
         }
         best
     };
-    if for_push {
-        if let Some((base, prefix)) = find_best("pushinsteadof") {
-            return format!("{base}{}", &url[prefix.len()..]);
-        }
+    if for_push && let Some((base, prefix)) = find_best("pushinsteadof") {
+        return format!("{base}{}", &url[prefix.len()..]);
     }
     if let Some((base, prefix)) = find_best("insteadof") {
         return format!("{base}{}", &url[prefix.len()..]);

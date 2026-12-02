@@ -93,23 +93,23 @@ fn spawn_one_shot_http_server(
                 Ok(0) => break,
                 Ok(n) => {
                     raw.extend_from_slice(&buf[..n]);
-                    if header_end.is_none() {
-                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = Some(pos + 4);
-                            let hdr_text = String::from_utf8_lossy(&raw[..pos]);
-                            for line in hdr_text.lines() {
-                                if let Some((k, v)) = line.split_once(':') {
-                                    if k.trim().eq_ignore_ascii_case("content-length") {
-                                        content_len = v.trim().parse::<usize>().unwrap_or(0);
-                                    }
-                                }
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr_text = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr_text.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
                             }
                         }
                     }
-                    if let Some(end) = header_end {
-                        if raw.len() >= end + content_len {
-                            break;
-                        }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
                     }
                 }
                 Err(_) => break,

@@ -36,16 +36,16 @@ pub struct Release {
 }
 
 fn feed_url(testing: bool) -> String {
-    if let Ok(u) = std::env::var("ARKS_UPDATE_URL") {
-        if !u.is_empty() {
-            return u;
-        }
+    if let Ok(u) = std::env::var("ARKS_UPDATE_URL")
+        && !u.is_empty()
+    {
+        return u;
     }
     let cwd = std::env::current_dir().unwrap_or_default();
-    if let Some(u) = arks_config::ConfigSet::load_discovered(&cwd).get("arks.updateUrl") {
-        if !u.is_empty() {
-            return u;
-        }
+    if let Some(u) = arks_config::ConfigSet::load_discovered(&cwd).get("arks.updateUrl")
+        && !u.is_empty()
+    {
+        return u;
     }
     if testing {
         DEFAULT_FEED.to_string()

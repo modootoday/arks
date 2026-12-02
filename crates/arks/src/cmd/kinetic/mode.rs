@@ -25,10 +25,10 @@ pub fn cmd_kinetic(ctx: &CommandContext<'_>, args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     };
     if matches!(sub, "-h" | "--help" | "help") {
-        if sub == "help" {
-            if let Some(target) = args.get(1).map(String::as_str) {
-                return dispatch_umbrella(ctx, target, &["--help".to_string()]);
-            }
+        if sub == "help"
+            && let Some(target) = args.get(1).map(String::as_str)
+        {
+            return dispatch_umbrella(ctx, target, &["--help".to_string()]);
         }
         help_render::print_kinetic_help(ctx.registry);
         return ExitCode::SUCCESS;
@@ -93,15 +93,12 @@ fn cmd_enable(args: &[String]) -> CliResult<()> {
         .refs()
         .resolve(arks_kinetic::notes_history::HISTORY_NOTES_REF)
         .is_ok()
-    {
-        if let Ok(imp) =
+        && let Ok(imp) =
             arks_kinetic::notes_history::import_kinetic_history_from_notes(&repo, &kstore)
-        {
-            imported_notes = imp.imported;
-            if imported_notes > 0 {
-                let _ =
-                    crate::cmd::kinetic::history::sync_imported_envelopes_into_view(&repo, &kstore);
-            }
+    {
+        imported_notes = imp.imported;
+        if imported_notes > 0 {
+            let _ = crate::cmd::kinetic::history::sync_imported_envelopes_into_view(&repo, &kstore);
         }
     }
     if json_out {
@@ -226,17 +223,16 @@ fn cmd_disable(args: &[String]) -> CliResult<()> {
                     }
                 }
             }
-            if let Some(wc) = wc_opt {
-                if kstore
+            if let Some(wc) = wc_opt
+                && kstore
                     .get_envelope(&wc)
                     .ok()
                     .flatten()
                     .is_some_and(|e| e.has_conflicts())
-                {
-                    let short = wc.to_hex()[..8].to_string();
-                    if !conflicted_oids.contains(&short) {
-                        conflicted_oids.push(short);
-                    }
+            {
+                let short = wc.to_hex()[..8].to_string();
+                if !conflicted_oids.contains(&short) {
+                    conflicted_oids.push(short);
                 }
             }
             if !conflicted_oids.is_empty() {
@@ -555,15 +551,13 @@ fn cmd_gc_journal(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
 
-    if !force {
-        if let Ok(lease_store) = IntentLeaseStore::open(repo.common_dir()) {
-            let active = lease_store.list_active();
-            if !active.is_empty() {
-                return Err(CliError::Msg(format!(
-                    "cannot compact K-Journal while {} active intent lease(s) are held; release active leases first or pass `--force`",
-                    active.len()
-                )));
-            }
+    if !force && let Ok(lease_store) = IntentLeaseStore::open(repo.common_dir()) {
+        let active = lease_store.list_active();
+        if !active.is_empty() {
+            return Err(CliError::Msg(format!(
+                "cannot compact K-Journal while {} active intent lease(s) are held; release active leases first or pass `--force`",
+                active.len()
+            )));
         }
     }
 

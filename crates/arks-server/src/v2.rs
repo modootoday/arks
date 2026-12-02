@@ -109,12 +109,12 @@ fn validate_v2_client_caps(repo: &Repository, caps: &[String]) -> Result<(), Ser
         ObjectFormat::Sha256 => "sha256",
     };
     for cap in caps {
-        if let Some(fmt) = cap.strip_prefix("object-format=") {
-            if fmt.trim() != expected {
-                return Err(ServerError::Protocol(format!(
-                    "client object-format={fmt} does not match repository object-format={expected}"
-                )));
-            }
+        if let Some(fmt) = cap.strip_prefix("object-format=")
+            && fmt.trim() != expected
+        {
+            return Err(ServerError::Protocol(format!(
+                "client object-format={fmt} does not match repository object-format={expected}"
+            )));
         }
         // `server-option=<val>`, `agent=<val>`, and `session-id=<val>` are accepted cleanly.
     }
@@ -228,10 +228,8 @@ fn ls_refs(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> {
                     if want_symrefs {
                         line.push_str(&format!(" symref-target:{target}"));
                     }
-                    if want_peel {
-                        if let Some(peeled) = peel_annotated_tag(repo, &oid) {
-                            line.push_str(&format!(" peeled:{}", peeled.to_hex()));
-                        }
+                    if want_peel && let Some(peeled) = peel_annotated_tag(repo, &oid) {
+                        line.push_str(&format!(" peeled:{}", peeled.to_hex()));
                     }
                     out.extend(
                         encode_text_line(&line)
@@ -251,10 +249,8 @@ fn ls_refs(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> {
             Ok(RefTarget::Symbolic(_)) => {}
             Ok(RefTarget::Direct(oid)) => {
                 let mut line = format!("{} HEAD", oid.to_hex());
-                if want_peel {
-                    if let Some(peeled) = peel_annotated_tag(repo, &oid) {
-                        line.push_str(&format!(" peeled:{}", peeled.to_hex()));
-                    }
+                if want_peel && let Some(peeled) = peel_annotated_tag(repo, &oid) {
+                    line.push_str(&format!(" peeled:{}", peeled.to_hex()));
                 }
                 out.extend(
                     encode_text_line(&line).map_err(|e| ServerError::Protocol(e.to_string()))?,
@@ -268,10 +264,8 @@ fn ls_refs(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> {
             continue;
         }
         let mut line = format!("{} {name}", oid.to_hex());
-        if want_peel {
-            if let Some(peeled) = peel_annotated_tag(repo, &oid) {
-                line.push_str(&format!(" peeled:{}", peeled.to_hex()));
-            }
+        if want_peel && let Some(peeled) = peel_annotated_tag(repo, &oid) {
+            line.push_str(&format!(" peeled:{}", peeled.to_hex()));
         }
         out.extend(encode_text_line(&line).map_err(|e| ServerError::Protocol(e.to_string()))?);
     }
@@ -451,10 +445,10 @@ fn resolve_deepen_not_tip(repo: &Repository, spec: &str) -> Result<Option<Oid>, 
     if let Ok(oid) = repo.refs().resolve(&tag_ref) {
         return Ok(Some(peel_annotated_tag(repo, &oid).unwrap_or(oid)));
     }
-    if let Ok(oid) = Oid::from_hex(trimmed) {
-        if repo.store().exists(&oid).unwrap_or(false) {
-            return Ok(Some(peel_annotated_tag(repo, &oid).unwrap_or(oid)));
-        }
+    if let Ok(oid) = Oid::from_hex(trimmed)
+        && repo.store().exists(&oid).unwrap_or(false)
+    {
+        return Ok(Some(peel_annotated_tag(repo, &oid).unwrap_or(oid)));
     }
     Ok(None)
 }
@@ -496,10 +490,10 @@ fn compute_shallow_plan(
     let mut excluded_commits: HashSet<Oid> = HashSet::new();
     let mut not_queue: VecDeque<Oid> = VecDeque::new();
     for spec in deepen_not {
-        if let Some(tip) = resolve_deepen_not_tip(repo, spec)? {
-            if excluded_commits.insert(tip) {
-                not_queue.push_back(tip);
-            }
+        if let Some(tip) = resolve_deepen_not_tip(repo, spec)?
+            && excluded_commits.insert(tip)
+        {
+            not_queue.push_back(tip);
         }
     }
     while let Some(cid) = not_queue.pop_front() {
@@ -582,11 +576,11 @@ fn compute_shallow_plan(
         if parents.is_empty() {
             continue;
         }
-        if let Some(limit) = max_depth {
-            if depth >= limit {
-                new_shallows_set.insert(cid);
-                continue;
-            }
+        if let Some(limit) = max_depth
+            && depth >= limit
+        {
+            new_shallows_set.insert(cid);
+            continue;
         }
         let mut cut_any_parent = false;
         for p in parents {
@@ -594,14 +588,13 @@ fn compute_shallow_plan(
                 cut_any_parent = true;
                 continue;
             }
-            if let Some(since) = deepen_since {
-                if let Some((_, p_ts)) = load_commit_info(repo, &p) {
-                    if p_ts <= since {
-                        excluded_commits.insert(p);
-                        cut_any_parent = true;
-                        continue;
-                    }
-                }
+            if let Some(since) = deepen_since
+                && let Some((_, p_ts)) = load_commit_info(repo, &p)
+                && p_ts <= since
+            {
+                excluded_commits.insert(p);
+                cut_any_parent = true;
+                continue;
             }
             let next_depth = depth.saturating_add(1);
             if min_depth.get(&p).is_none_or(|&prev| next_depth < prev) {
@@ -672,10 +665,10 @@ where
                 (id, false, 0usize)
             }
             Node::Tree { oid, depth } => {
-                if let Some(ObjectFilter::TreeDepth(max_depth)) = filter {
-                    if depth >= max_depth {
-                        continue;
-                    }
+                if let Some(ObjectFilter::TreeDepth(max_depth)) = filter
+                    && depth >= max_depth
+                {
+                    continue;
                 }
                 if min_tree_depth.get(&oid).is_some_and(|&prev| prev <= depth) {
                     continue;
@@ -687,10 +680,10 @@ where
                 if let Some(ObjectFilter::BlobNone) = filter {
                     continue;
                 }
-                if let Some(ObjectFilter::TreeDepth(max_depth)) = filter {
-                    if depth >= max_depth {
-                        continue;
-                    }
+                if let Some(ObjectFilter::TreeDepth(max_depth)) = filter
+                    && depth >= max_depth
+                {
+                    continue;
                 }
                 if !visited_non_tree.insert(oid) {
                     continue;
@@ -759,10 +752,10 @@ where
                         if line.is_empty() {
                             break;
                         }
-                        if let Some(hex) = line.strip_prefix("object ") {
-                            if let Ok(id) = Oid::from_hex(hex.trim()) {
-                                stack.push(Node::CommitOrTag(id));
-                            }
+                        if let Some(hex) = line.strip_prefix("object ")
+                            && let Ok(id) = Oid::from_hex(hex.trim())
+                        {
+                            stack.push(Node::CommitOrTag(id));
                         }
                     }
                 }
@@ -830,10 +823,11 @@ fn fetch_v2(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> 
             }
             wanted_refs.push((oid, refname.to_string()));
         } else if let Some(hex) = a.strip_prefix("have ") {
-            if let Ok(oid) = Oid::from_hex(hex.trim()) {
-                if oid.kind() == expected_kind && !haves.contains(&oid) {
-                    haves.push(oid);
-                }
+            if let Ok(oid) = Oid::from_hex(hex.trim())
+                && oid.kind() == expected_kind
+                && !haves.contains(&oid)
+            {
+                haves.push(oid);
             }
         } else if let Some(hex) = a.strip_prefix("shallow ") {
             let oid = Oid::from_hex(hex.trim())
@@ -939,17 +933,18 @@ fn fetch_v2(repo: &Repository, args: &[String]) -> Result<Vec<u8>, ServerError> 
         || !shallow_plan.stop_parents_at.is_empty()
         || !shallow_plan.excluded_commits.is_empty();
 
-    if include_tag && !has_shallow {
-        if let Ok(tags) = repo.refs().list_refs("refs/tags/") {
-            for (name, tag_oid) in tags {
-                if is_internal_arks_ref(&name) || wants.contains(&tag_oid) {
-                    continue;
-                }
-                if let Some(target) = peel_annotated_tag(repo, &tag_oid) {
-                    if wants.contains(&target) {
-                        wants.push(tag_oid);
-                    }
-                }
+    if include_tag
+        && !has_shallow
+        && let Ok(tags) = repo.refs().list_refs("refs/tags/")
+    {
+        for (name, tag_oid) in tags {
+            if is_internal_arks_ref(&name) || wants.contains(&tag_oid) {
+                continue;
+            }
+            if let Some(target) = peel_annotated_tag(repo, &tag_oid)
+                && wants.contains(&target)
+            {
+                wants.push(tag_oid);
             }
         }
     }
@@ -1419,10 +1414,10 @@ mod tests {
             while off < resp.len() {
                 let (pkt, n) = decode_packet(&resp[off..]).unwrap();
                 off += n;
-                if let Packet::Data(p) = pkt {
-                    if p.first() == Some(&1) {
-                        pack.extend_from_slice(&p[1..]);
-                    }
+                if let Packet::Data(p) = pkt
+                    && p.first() == Some(&1)
+                {
+                    pack.extend_from_slice(&p[1..]);
                 }
             }
             pack

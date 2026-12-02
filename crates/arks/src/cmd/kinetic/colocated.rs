@@ -107,40 +107,39 @@ pub fn sync_index_to_tree_at(
         }
     }
 
-    if let Some(ref idx) = existing_index {
-        if profile.is_none()
-            && idx.extensions.is_empty()
-            && idx.entries.len() == flat.len()
-            && index_mtime_sec != 0
-        {
-            let all_match = idx.entries.iter().all(|ex| {
-                if ex.stage() != 0 {
-                    return false;
-                }
-                let Some(&(mode, oid)) = flat.get(&ex.path) else {
-                    return false;
-                };
-                let mode_u32 = match mode {
-                    TreeMode::Gitlink => 0o160000,
-                    TreeMode::Symlink => 0o120000,
-                    TreeMode::Executable => 0o100755,
-                    TreeMode::File | TreeMode::Tree => 0o100644,
-                };
-                if ex.mode != mode_u32 || ex.oid != oid {
-                    return false;
-                }
-                let is_skip = ex
-                    .flags_extended
-                    .is_some_and(|f| (f & CE_SKIP_WORKTREE) != 0);
-                if mode == TreeMode::Gitlink || is_skip {
-                    true
-                } else {
-                    ex.mtime_sec != 0 && ex.mtime_sec < index_mtime_sec
-                }
-            });
-            if all_match {
-                return Ok(());
+    if let Some(ref idx) = existing_index
+        && profile.is_none()
+        && idx.extensions.is_empty()
+        && idx.entries.len() == flat.len()
+        && index_mtime_sec != 0
+    {
+        let all_match = idx.entries.iter().all(|ex| {
+            if ex.stage() != 0 {
+                return false;
             }
+            let Some(&(mode, oid)) = flat.get(&ex.path) else {
+                return false;
+            };
+            let mode_u32 = match mode {
+                TreeMode::Gitlink => 0o160000,
+                TreeMode::Symlink => 0o120000,
+                TreeMode::Executable => 0o100755,
+                TreeMode::File | TreeMode::Tree => 0o100644,
+            };
+            if ex.mode != mode_u32 || ex.oid != oid {
+                return false;
+            }
+            let is_skip = ex
+                .flags_extended
+                .is_some_and(|f| (f & CE_SKIP_WORKTREE) != 0);
+            if mode == TreeMode::Gitlink || is_skip {
+                true
+            } else {
+                ex.mtime_sec != 0 && ex.mtime_sec < index_mtime_sec
+            }
+        });
+        if all_match {
+            return Ok(());
         }
     }
 
@@ -436,10 +435,10 @@ pub fn workspace_id_for_repo(repo: &Repository) -> String {
     }
     match repo.git_dir().file_name().and_then(|n| n.to_str()) {
         Some(name) if !name.is_empty() => {
-            if let Some(ws_id) = name.strip_prefix("arks-") {
-                if !ws_id.is_empty() {
-                    return ws_id.to_string();
-                }
+            if let Some(ws_id) = name.strip_prefix("arks-")
+                && !ws_id.is_empty()
+            {
+                return ws_id.to_string();
             }
             format!("wt:{name}")
         }
@@ -980,10 +979,12 @@ fn remove_config_kv(text: &str, section: &str, key: &str, value: &str) -> String
 
     let flush_empty_section =
         |kept: &mut Vec<String>, start: Option<usize>, removed: bool, remaining: usize| {
-            if let Some(s_idx) = start {
-                if removed && remaining == 0 && s_idx < kept.len() {
-                    kept.truncate(s_idx);
-                }
+            if let Some(s_idx) = start
+                && removed
+                && remaining == 0
+                && s_idx < kept.len()
+            {
+                kept.truncate(s_idx);
             }
         };
 
@@ -1184,10 +1185,9 @@ pub fn validate_external_workspace_dir(repo: &Repository, target_dir: &Path) -> 
     if common_abs
         .file_name()
         .is_some_and(|n| n == std::ffi::OsStr::new(".git"))
+        && let Some(main_wt) = common_abs.parent()
     {
-        if let Some(main_wt) = common_abs.parent() {
-            forbidden.push(("main worktree", main_wt.to_path_buf()));
-        }
+        forbidden.push(("main worktree", main_wt.to_path_buf()));
     }
     if let Ok(cur_wt) = work_tree(repo) {
         forbidden.push(("worktree", canonicalize_abs(&cur_wt)));
@@ -1356,12 +1356,10 @@ pub fn default_external_workspace_root(repo: &Repository, sub: &str) -> PathBuf 
     if common_abs
         .file_name()
         .is_some_and(|n| n == std::ffi::OsStr::new(".git"))
+        && let Some(repo_root) = common_abs.parent()
+        && let (Some(parent), Some(repo_name)) = (repo_root.parent(), repo_root.file_name())
     {
-        if let Some(repo_root) = common_abs.parent() {
-            if let (Some(parent), Some(repo_name)) = (repo_root.parent(), repo_root.file_name()) {
-                return parent.join(".arks-workspaces").join(repo_name).join(sub);
-            }
-        }
+        return parent.join(".arks-workspaces").join(repo_name).join(sub);
     }
     if let Ok(wt) = work_tree(repo) {
         let wt_abs = strip_verbatim(fs::canonicalize(&wt).unwrap_or(wt));

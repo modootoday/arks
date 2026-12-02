@@ -78,7 +78,7 @@ impl PackIndexView {
         }
         let pack_sum_at = bytes.len() - trailer;
         let large_bytes = pack_sum_at - large_at;
-        if large_bytes % 8 != 0 {
+        if !large_bytes.is_multiple_of(8) {
             return Err(PackError::CorruptIdx);
         }
         let large_count = large_bytes / 8;
@@ -218,15 +218,15 @@ impl PackIndexView {
             if slice[..full_bytes] != lower[..full_bytes] {
                 break;
             }
-            if let Some(hi_n) = odd_nibble {
-                if (slice[full_bytes] >> 4) != hi_n {
-                    break;
-                }
+            if let Some(hi_n) = odd_nibble
+                && (slice[full_bytes] >> 4) != hi_n
+            {
+                break;
             }
-            if let Ok(oid) = Oid::from_bytes(oid_kind, slice) {
-                if !out.contains(&oid) {
-                    out.push(oid);
-                }
+            if let Ok(oid) = Oid::from_bytes(oid_kind, slice)
+                && !out.contains(&oid)
+            {
+                out.push(oid);
             }
             idx += 1;
         }

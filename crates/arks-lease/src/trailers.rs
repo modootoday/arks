@@ -356,10 +356,10 @@ fn parse_trailer_line(after_indent: &str, out: &mut CloneFreeTrailers) {
         if is_valid_stack_parent_id(val) {
             out.arks_stack_parent = Some(val.to_string());
         }
-    } else if raw_key.eq_ignore_ascii_case("arks-stack-position") {
-        if let Some(pos) = parse_stack_position(val) {
-            out.arks_stack_position = Some(pos);
-        }
+    } else if raw_key.eq_ignore_ascii_case("arks-stack-position")
+        && let Some(pos) = parse_stack_position(val)
+    {
+        out.arks_stack_position = Some(pos);
     }
 }
 

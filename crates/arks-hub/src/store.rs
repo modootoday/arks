@@ -695,12 +695,11 @@ fn rename_file_retry(from: &Path, to: &Path) -> std::io::Result<()> {
 
 #[cfg(unix)]
 fn sync_parent_dir(path: &Path) {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Ok(dir) = fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
     }
 }
 

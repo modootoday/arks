@@ -122,12 +122,13 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
 
     let joined = spec_tokens.join(" ");
     let ctx = build_revset_ctx(&repo, &kstore, &dag, &view);
-    if spec_tokens.len() == 1 && !joined.contains(',') {
-        if let Ok(eval_oids) = evaluate(&joined, &ctx) {
-            for oid in eval_oids {
-                if seen_hex.insert(oid.to_hex()) {
-                    agent_oids.push(oid);
-                }
+    if spec_tokens.len() == 1
+        && !joined.contains(',')
+        && let Ok(eval_oids) = evaluate(&joined, &ctx)
+    {
+        for oid in eval_oids {
+            if seen_hex.insert(oid.to_hex()) {
+                agent_oids.push(oid);
             }
         }
     }

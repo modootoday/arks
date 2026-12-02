@@ -245,10 +245,8 @@ fn template_body(ctx: &Ctx, o: &str, r: &str, name: &str) -> Result<String, Fail
             }
         }
     }
-    if !any_dir_ok {
-        if let Some(err) = last_err {
-            return Err(err);
-        }
+    if !any_dir_ok && let Some(err) = last_err {
+        return Err(err);
     }
     usage(format!("no template named {name:?} in {o}/{r}"))
 }
@@ -288,10 +286,10 @@ fn create(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
         .or(rec["title"].as_str().map(str::to_string));
     let mut body = body_of(&a, &["-b", "--body"], &["-F", "--body-file"])?
         .or(rec["body"].as_str().map(str::to_string));
-    if body.is_none() {
-        if let Some(t) = a.get(&["-T", "--template"]) {
-            body = Some(template_body(ctx, &o, &r, t)?);
-        }
+    if body.is_none()
+        && let Some(t) = a.get(&["-T", "--template"])
+    {
+        body = Some(template_body(ctx, &o, &r, t)?);
     }
     if a.has(&["-e", "--editor"]) {
         let (t, b) = title_body(&edit_text(&format!(
@@ -563,12 +561,12 @@ fn close(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
         &[],
     )?;
     let reason = a.get(&["-r", "--reason"]).map(|r| r.to_ascii_lowercase());
-    if let Some(rs) = &reason {
-        if !matches!(rs.as_str(), "completed" | "not planned" | "duplicate") {
-            return usage(format!(
-                "invalid argument {rs:?} for \"-r, --reason\" flag: valid values are {{completed|not planned|duplicate}}"
-            ));
-        }
+    if let Some(rs) = &reason
+        && !matches!(rs.as_str(), "completed" | "not planned" | "duplicate")
+    {
+        return usage(format!(
+            "invalid argument {rs:?} for \"-r, --reason\" flag: valid values are {{completed|not planned|duplicate}}"
+        ));
     }
     let ((o, r), i) = resolve(ctx, &a, a.positionals().first().copied())?;
     if s(&i, "state") == "closed" {
@@ -740,12 +738,12 @@ fn lock(ctx: &Ctx, raw: &[String], out: &mut dyn Write, on: bool) -> Res {
         Args::parse(raw, R, &[])?
     };
     let reason = a.get(&["-r", "--reason"]);
-    if let Some(rs) = reason {
-        if !matches!(rs, "off_topic" | "resolved" | "spam" | "too_heated") {
-            return usage(format!(
-                "invalid reason {rs:?}: valid reasons are off_topic, resolved, spam, too_heated"
-            ));
-        }
+    if let Some(rs) = reason
+        && !matches!(rs, "off_topic" | "resolved" | "spam" | "too_heated")
+    {
+        return usage(format!(
+            "invalid reason {rs:?}: valid reasons are off_topic, resolved, spam, too_heated"
+        ));
     }
     let ((o, r), i) = resolve(ctx, &a, a.positionals().first().copied())?;
     let path = format!("{}/lock", ipath(&o, &r, &i));

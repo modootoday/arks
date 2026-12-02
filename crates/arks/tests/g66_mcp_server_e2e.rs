@@ -92,10 +92,10 @@ fn read_cl_frame(r: &mut impl BufRead) -> Value {
             }
             continue;
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = Some(v.trim().parse().unwrap());
-            }
+        if let Some((k, v)) = trimmed.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = Some(v.trim().parse().unwrap());
         }
     }
     let mut buf = vec![0u8; content_length.expect("Content-Length")];

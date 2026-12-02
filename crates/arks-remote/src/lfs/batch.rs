@@ -234,10 +234,8 @@ pub fn upload_objects(
                 }
                 req = req.header(k.as_str(), v.as_str());
             }
-            if !has_auth {
-                if let Some(auth) = auth_header {
-                    req = req.header("Authorization", auth);
-                }
+            if !has_auth && let Some(auth) = auth_header {
+                req = req.header("Authorization", auth);
             }
             let (status, _) =
                 map_ureq_response(req.send(&bytes), &format!("LFS PUT {}", act.href))?;
@@ -318,10 +316,8 @@ pub fn download_objects(
             }
             req = req.header(k.as_str(), v.as_str());
         }
-        if !has_auth {
-            if let Some(auth) = auth_header {
-                req = req.header("Authorization", auth);
-            }
+        if !has_auth && let Some(auth) = auth_header {
+            req = req.header("Authorization", auth);
         }
         let (status, resp) = map_ureq_response(req.call(), &format!("LFS GET {}", act.href))?;
         if !(200..300).contains(&status) {

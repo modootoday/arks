@@ -159,12 +159,12 @@ impl OperationJournal {
             }
             if state.kept.contains(&stem) {
                 restore_quarantined_file(&quarantine, &path)?;
-                if !state.loaded_op_ids.contains(&stem) {
-                    if let Ok(op) = self.load_op_exact(&stem) {
-                        state.kept_views.insert(op.view_id.clone());
-                        if state.loaded_op_ids.insert(op.op_id.clone()) {
-                            state.kept_ops.push(op);
-                        }
+                if !state.loaded_op_ids.contains(&stem)
+                    && let Ok(op) = self.load_op_exact(&stem)
+                {
+                    state.kept_views.insert(op.view_id.clone());
+                    if state.loaded_op_ids.insert(op.op_id.clone()) {
+                        state.kept_ops.push(op);
                     }
                 }
                 continue;
@@ -866,10 +866,9 @@ impl GcLockGuard {
                 {
                     if err.kind() == std::io::ErrorKind::AlreadyExists
                         && is_lock_file_reclaimable(path)
+                        && let Some(guard) = try_reclaim_and_acquire_gc_lock(path)
                     {
-                        if let Some(guard) = try_reclaim_and_acquire_gc_lock(path) {
-                            return Ok(guard);
-                        }
+                        return Ok(guard);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(4 + (attempt % 9)));
                 }

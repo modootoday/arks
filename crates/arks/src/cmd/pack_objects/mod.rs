@@ -550,10 +550,10 @@ fn cruft_objects(
         if retained.contains(&oid) || !seen.insert(oid) {
             return;
         }
-        if let Some(l) = limit {
-            if l == i64::MAX || i64::from(mtime) <= l {
-                return;
-            }
+        if let Some(l) = limit
+            && (l == i64::MAX || i64::from(mtime) <= l)
+        {
+            return;
         }
         mtimes.insert(oid, mtime);
         out.push(Want {
@@ -664,16 +664,16 @@ fn rev_objects(
         }
     }
     let mut index_objects: Vec<Want> = Vec::new();
-    if p.on("indexed-objects") {
-        if let Ok(index) = crate::util::read_index(repo) {
-            for e in &index.entries {
-                if e.mode != 0o160000 {
-                    index_objects.push(Want {
-                        oid: e.oid,
-                        name: e.path.clone(),
-                        name_hash: None,
-                    });
-                }
+    if p.on("indexed-objects")
+        && let Ok(index) = crate::util::read_index(repo)
+    {
+        for e in &index.entries {
+            if e.mode != 0o160000 {
+                index_objects.push(Want {
+                    oid: e.oid,
+                    name: e.path.clone(),
+                    name_hash: None,
+                });
             }
         }
     }
@@ -702,10 +702,10 @@ fn rev_objects(
     if !rev.revs.is_empty() || !extra_tips.is_empty() {
         let mut tips = revwalk::resolve_tips(repo, &rev, None)?;
         for t in &extra_tips {
-            if let Ok(obj) = repo.get_object(t) {
-                if obj.kind == ObjectKind::Commit {
-                    tips.include.push(*t);
-                }
+            if let Ok(obj) = repo.get_object(t)
+                && obj.kind == ObjectKind::Commit
+            {
+                tips.include.push(*t);
             }
         }
         // Annotated tags named as tips are packed too.
@@ -754,44 +754,41 @@ fn rev_objects(
             && !tips.symmetric
             && !tips.include.is_empty()
             && (index_objects.is_empty() || tips.exclude.is_empty())
+            && let Some((inc_c, inc_t, inc_b, inc_tag)) = type_flags
+            && let Some(bm) =
+                arks_pack::BitmapIndex::open(repo.store().objects_dir(), repo.object_format())
         {
-            if let Some((inc_c, inc_t, inc_b, inc_tag)) = type_flags {
-                if let Some(bm) =
-                    arks_pack::BitmapIndex::open(repo.store().objects_dir(), repo.object_format())
-                {
-                    let mut parents_of =
-                        |oid: &Oid| crate::cmd::shared::commit_parents_fast(repo, oid).ok();
-                    if let Some(bm_oids) = bm.collect_reachable_oids(
-                        &tips.include,
-                        &tips.exclude,
-                        inc_c,
-                        inc_t,
-                        inc_b,
-                        inc_tag,
-                        &mut parents_of,
-                    ) {
-                        let use_cached_hash = o.name_hash_version == NameHashVersion::V1;
-                        for (oid, nh) in bm_oids {
-                            if seen.insert(oid) {
-                                out.push(Want {
-                                    oid,
-                                    name: String::new(),
-                                    name_hash: (use_cached_hash && nh != 0).then_some(nh),
-                                });
-                            }
-                        }
-                        for &t in &tags {
-                            if seen.insert(t) && keep(ObjectKind::Tag, &t, 0) {
-                                out.push(Want {
-                                    oid: t,
-                                    name: String::new(),
-                                    name_hash: None,
-                                });
-                            }
-                        }
-                        used_bitmap = true;
+            let mut parents_of =
+                |oid: &Oid| crate::cmd::shared::commit_parents_fast(repo, oid).ok();
+            if let Some(bm_oids) = bm.collect_reachable_oids(
+                &tips.include,
+                &tips.exclude,
+                inc_c,
+                inc_t,
+                inc_b,
+                inc_tag,
+                &mut parents_of,
+            ) {
+                let use_cached_hash = o.name_hash_version == NameHashVersion::V1;
+                for (oid, nh) in bm_oids {
+                    if seen.insert(oid) {
+                        out.push(Want {
+                            oid,
+                            name: String::new(),
+                            name_hash: (use_cached_hash && nh != 0).then_some(nh),
+                        });
                     }
                 }
+                for &t in &tags {
+                    if seen.insert(t) && keep(ObjectKind::Tag, &t, 0) {
+                        out.push(Want {
+                            oid: t,
+                            name: String::new(),
+                            name_hash: None,
+                        });
+                    }
+                }
+                used_bitmap = true;
             }
         }
         if !used_bitmap {

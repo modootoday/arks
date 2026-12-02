@@ -38,12 +38,13 @@ pub(crate) fn credential_store(
         let mut out = Vec::new();
         let mut i = 0;
         while i < b.len() {
-            if b[i] == b'%' && i + 2 < b.len() {
-                if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                    out.push(v);
-                    i += 3;
-                    continue;
-                }
+            if b[i] == b'%'
+                && i + 2 < b.len()
+                && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            {
+                out.push(v);
+                i += 3;
+                continue;
             }
             out.push(b[i]);
             i += 1;
@@ -121,10 +122,10 @@ pub(crate) fn credential_store(
             if !out.is_empty() {
                 out.push('\n');
             }
-            if let Some(parent) = target.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
+            if let Some(parent) = target.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
             }
             std::fs::write(&target, out)?;
             #[cfg(unix)]
@@ -168,18 +169,16 @@ impl Mailmap {
         if let Some(b) = cfg
             .get("mailmap.blob")
             .filter(|_| crate::util::work_tree(repo).is_ok())
-        {
-            if let Some(t) = crate::cmd::shared::resolve_rev(repo, &b)
+            && let Some(t) = crate::cmd::shared::resolve_rev(repo, &b)
                 .ok()
                 .and_then(|o| repo.get_object(&o).ok())
-            {
-                texts.push(String::from_utf8_lossy(&t.payload).into_owned());
-            }
+        {
+            texts.push(String::from_utf8_lossy(&t.payload).into_owned());
         }
-        if let Some(f) = cfg.get("mailmap.file") {
-            if let Ok(t) = std::fs::read_to_string(expand_home(&f)) {
-                texts.push(t);
-            }
+        if let Some(f) = cfg.get("mailmap.file")
+            && let Ok(t) = std::fs::read_to_string(expand_home(&f))
+        {
+            texts.push(t);
         }
         let mut rules = Vec::new();
         for text in texts {

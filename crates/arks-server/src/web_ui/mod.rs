@@ -1301,10 +1301,10 @@ fn dispatch_repo_route(
         RepoRoute::PostAddSshKey => auth_api::handle_add_ssh_key(repo, ctx, req),
         RepoRoute::PostDeleteSshKey => {
             let rest = params.get("rest").unwrap_or("");
-            if let Some(user_and_idx) = rest.strip_suffix("/delete") {
-                if let Some((user, idx_str)) = user_and_idx.rsplit_once('/') {
-                    return auth_api::handle_delete_ssh_key(repo, ctx, req, user, idx_str);
-                }
+            if let Some(user_and_idx) = rest.strip_suffix("/delete")
+                && let Some((user, idx_str)) = user_and_idx.rsplit_once('/')
+            {
+                return auth_api::handle_delete_ssh_key(repo, ctx, req, user, idx_str);
             }
             method_not_allowed_response(ctx, &[])
         }
@@ -1403,10 +1403,10 @@ fn dispatch_repo_route(
             if let Some(branch) = rest.strip_suffix("/inline-comment") {
                 return forge_extras::handle_inline_comment(repo, ctx, branch, req);
             }
-            if let Some((branch_part, id_part)) = rest.rsplit_once("/inline-comment/") {
-                if let Some(id_str) = id_part.strip_suffix("/resolve") {
-                    return forge_extras::handle_resolve_inline(repo, ctx, branch_part, id_str);
-                }
+            if let Some((branch_part, id_part)) = rest.rsplit_once("/inline-comment/")
+                && let Some(id_str) = id_part.strip_suffix("/resolve")
+            {
+                return forge_extras::handle_resolve_inline(repo, ctx, branch_part, id_str);
             }
             if let Some(branch) = rest.strip_suffix("/review") {
                 return forge_extras::handle_pr_review_verdict(repo, ctx, branch, req);
@@ -1670,10 +1670,10 @@ pub(crate) fn resolve_rev_oid(repo: &Repository, rev: &str) -> Option<Oid> {
     if rev == "HEAD" {
         return repo.refs().resolve("HEAD").ok();
     }
-    if let Ok(oid) = Oid::from_hex(rev) {
-        if repo.get_object(&oid).is_ok() {
-            return Some(oid);
-        }
+    if let Ok(oid) = Oid::from_hex(rev)
+        && repo.get_object(&oid).is_ok()
+    {
+        return Some(oid);
     }
     for candidate in [
         rev.to_string(),

@@ -68,10 +68,10 @@ fn read_commit(repo: &Repository, rev: &str) -> CliResult<(Oid, Commit)> {
 /// `--author=<author>`: `Name <email>`, or a pattern matched against the
 /// authors of commits reachable from HEAD (first match wins).
 fn author_from_arg(repo: &Repository, spec: &str) -> CliResult<(String, String)> {
-    if let Some((n, rest)) = spec.split_once('<') {
-        if let Some(e) = rest.strip_suffix('>') {
-            return Ok((n.trim().to_string(), e.trim().to_string()));
-        }
+    if let Some((n, rest)) = spec.split_once('<')
+        && let Some(e) = rest.strip_suffix('>')
+    {
+        return Ok((n.trim().to_string(), e.trim().to_string()));
     }
     if let Ok(head) = repo.head_oid() {
         let mut queue = vec![head];
@@ -719,13 +719,14 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
             "Aborting commit due to empty commit message.".into(),
         ));
     }
-    if let Some(t) = &seed.template {
-        if !t.trim().is_empty() && message == trailers::cleanup(t, o.cleanup, edited) {
-            return Err(CliError::Exit(
-                1,
-                "Aborting commit; you did not edit the message.".into(),
-            ));
-        }
+    if let Some(t) = &seed.template
+        && !t.trim().is_empty()
+        && message == trailers::cleanup(t, o.cleanup, edited)
+    {
+        return Err(CliError::Exit(
+            1,
+            "Aborting commit; you did not edit the message.".into(),
+        ));
     }
     run_claimed_hooks(
         &repo,

@@ -987,19 +987,19 @@ fn resolve_basic_auth(
             .map(Some)
             .map_err(|e| CliError::Usage(e.to_string()));
     }
-    if let Ok(spec) = std::env::var("ARKS_HTTP_BASIC") {
-        if !spec.trim().is_empty() {
-            return BasicAuthConfig::parse_user_pass(&spec)
-                .map(Some)
-                .map_err(|e| CliError::Usage(e.to_string()));
-        }
+    if let Ok(spec) = std::env::var("ARKS_HTTP_BASIC")
+        && !spec.trim().is_empty()
+    {
+        return BasicAuthConfig::parse_user_pass(&spec)
+            .map(Some)
+            .map_err(|e| CliError::Usage(e.to_string()));
     }
-    if let Ok(path) = std::env::var("ARKS_HTTP_BASIC_FILE") {
-        if !path.trim().is_empty() {
-            return BasicAuthConfig::from_file(path.trim())
-                .map(Some)
-                .map_err(|e| CliError::Usage(e.to_string()));
-        }
+    if let Ok(path) = std::env::var("ARKS_HTTP_BASIC_FILE")
+        && !path.trim().is_empty()
+    {
+        return BasicAuthConfig::from_file(path.trim())
+            .map(Some)
+            .map_err(|e| CliError::Usage(e.to_string()));
     }
     Ok(None)
 }

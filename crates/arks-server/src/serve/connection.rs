@@ -530,10 +530,10 @@ fn handle_connection_io_with_initial<S: HttpStream>(
             if let Some(v) = lower.strip_prefix("content-length:") {
                 content_length = v.trim().parse().unwrap_or(0);
             }
-            if let Some(v) = lower.strip_prefix("transfer-encoding:") {
-                if v.split(',').any(|tok| tok.trim() == "chunked") {
-                    is_chunked = true;
-                }
+            if let Some(v) = lower.strip_prefix("transfer-encoding:")
+                && v.split(',').any(|tok| tok.trim() == "chunked")
+            {
+                is_chunked = true;
             }
             if let Some(v) = lower.strip_prefix("connection:") {
                 if v.contains("close") {
@@ -543,25 +543,25 @@ fn handle_connection_io_with_initial<S: HttpStream>(
                     connection_keep_alive = true;
                 }
             }
-            if lower.starts_with("host:") {
-                if let Some((_, v)) = line.split_once(':') {
-                    host = Some(v.trim().to_string());
-                }
+            if lower.starts_with("host:")
+                && let Some((_, v)) = line.split_once(':')
+            {
+                host = Some(v.trim().to_string());
             }
-            if lower.starts_with("cookie:") {
-                if let Some((_, v)) = line.split_once(':') {
-                    cookie = Some(v.trim().to_string());
-                }
+            if lower.starts_with("cookie:")
+                && let Some((_, v)) = line.split_once(':')
+            {
+                cookie = Some(v.trim().to_string());
             }
-            if lower.starts_with("origin:") {
-                if let Some((_, v)) = line.split_once(':') {
-                    origin = Some(v.trim().to_string());
-                }
+            if lower.starts_with("origin:")
+                && let Some((_, v)) = line.split_once(':')
+            {
+                origin = Some(v.trim().to_string());
             }
-            if lower.starts_with("sec-fetch-site:") {
-                if let Some((_, v)) = line.split_once(':') {
-                    sec_fetch_site = Some(v.trim().to_string());
-                }
+            if lower.starts_with("sec-fetch-site:")
+                && let Some((_, v)) = line.split_once(':')
+            {
+                sec_fetch_site = Some(v.trim().to_string());
             }
             if lower.starts_with("expect:") && lower.contains("100-continue") {
                 // git/curl POST often waits for 100 before sending the pack body
@@ -572,26 +572,26 @@ fn handle_connection_io_with_initial<S: HttpStream>(
                 content_encoding = v.trim().to_string();
             }
             // gitprotocol-v2: clients send `Git-Protocol: version=2`.
-            if lower.starts_with("git-protocol:") {
-                if let Some((_, v)) = line.split_once(':') {
-                    git_protocol = Some(v.trim().to_string());
-                }
+            if lower.starts_with("git-protocol:")
+                && let Some((_, v)) = line.split_once(':')
+            {
+                git_protocol = Some(v.trim().to_string());
             }
-            if lower.starts_with("authorization:") {
-                if let Some((_, v)) = line.split_once(':') {
-                    authorization = Some(v.trim().to_string());
-                }
+            if lower.starts_with("authorization:")
+                && let Some((_, v)) = line.split_once(':')
+            {
+                authorization = Some(v.trim().to_string());
             }
             // WebDAV (RFC 4918) — dumb HTTP push (git-http-push).
-            if lower.starts_with("destination:") {
-                if let Some((_, v)) = line.split_once(':') {
-                    destination = Some(v.trim().to_string());
-                }
+            if lower.starts_with("destination:")
+                && let Some((_, v)) = line.split_once(':')
+            {
+                destination = Some(v.trim().to_string());
             }
-            if lower.starts_with("lock-token:") {
-                if let Some((_, v)) = line.split_once(':') {
-                    lock_token = Some(v.trim().to_string());
-                }
+            if lower.starts_with("lock-token:")
+                && let Some((_, v)) = line.split_once(':')
+            {
+                lock_token = Some(v.trim().to_string());
             }
             if lower.starts_with("if:") && lock_token.is_none() {
                 // git-http-push sends `If: (<opaquelocktoken:...>)` with the lock.
@@ -668,17 +668,17 @@ fn handle_connection_io_with_initial<S: HttpStream>(
             return write_http_response(stream, &resp);
         }
         if expect_continue && (content_length > 0 || is_chunked) {
-            if let Some(cfg) = &opts.basic_auth {
-                if !cfg.check_authorization(authorization.as_deref()) {
-                    let resp = HttpResponse {
-                        status: 401,
-                        content_type: "text/plain; charset=utf-8".into(),
-                        body: b"unauthorized\n".to_vec(),
-                        www_authenticate: Some(cfg.challenge_header()),
-                        extra_headers: Vec::new(),
-                    };
-                    return write_http_response(stream, &resp);
-                }
+            if let Some(cfg) = &opts.basic_auth
+                && !cfg.check_authorization(authorization.as_deref())
+            {
+                let resp = HttpResponse {
+                    status: 401,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    body: b"unauthorized\n".to_vec(),
+                    www_authenticate: Some(cfg.challenge_header()),
+                    extra_headers: Vec::new(),
+                };
+                return write_http_response(stream, &resp);
             }
             stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
             stream.flush()?;

@@ -159,22 +159,22 @@ pub fn apply_absorb(
         let mut current_env = kstore.get_or_synth_envelope(repo, &old_oid)?;
 
         // First, if predecessor was rewritten, restack this commit onto `prev_new`.
-        if let (Some(po), Some(pn)) = (prev_old, prev_new) {
-            if po != pn {
-                let (rebased_oid, rebased_env, _) = kstore.rebase_commit_algebraic(
-                    repo,
-                    &old_oid,
-                    &po,
-                    &pn,
-                    actor,
-                    MutationCause::Restack,
-                    policy,
-                    resolvers,
-                    emit_trailer,
-                )?;
-                current_oid = rebased_oid;
-                current_env = rebased_env;
-            }
+        if let (Some(po), Some(pn)) = (prev_old, prev_new)
+            && po != pn
+        {
+            let (rebased_oid, rebased_env, _) = kstore.rebase_commit_algebraic(
+                repo,
+                &old_oid,
+                &po,
+                &pn,
+                actor,
+                MutationCause::Restack,
+                policy,
+                resolvers,
+                emit_trailer,
+            )?;
+            current_oid = rebased_oid;
+            current_env = rebased_env;
         }
 
         // Next, if this commit owns absorbed hunks, patch its rebased tree via 3-way

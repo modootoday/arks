@@ -618,11 +618,11 @@ fn file_header(repo: &Repository, f: &FileDiff, reversed: bool) -> CliResult<Vec
     let (a, b) = if reversed { ("b", "a") } else { ("a", "b") };
     let p = &f.path;
     let mut h = format!("diff --git {a}/{p} {b}/{p}\n");
-    if let (Some((_, x)), Some((_, y))) = (&f.old, &f.new) {
-        if x == y {
-            // A mode change alone: the mode lines follow as the only hunk.
-            return Ok(h.into_bytes());
-        }
+    if let (Some((_, x)), Some((_, y))) = (&f.old, &f.new)
+        && x == y
+    {
+        // A mode change alone: the mode lines follow as the only hunk.
+        return Ok(h.into_bytes());
     }
     let (ao, bo) = (abbrev(repo, &f.old)?, abbrev(repo, &f.new)?);
     match (&f.old, &f.new) {
@@ -658,19 +658,19 @@ fn file_header(repo: &Repository, f: &FileDiff, reversed: bool) -> CliResult<Vec
 
 fn build_file(path: String, old: Side, new: Side) -> CliResult<FileDiff> {
     let mut hunks = Vec::new();
-    if let (Some((m1, _)), Some((m2, _))) = (&old, &new) {
-        if m1 != m2 {
-            hunks.push(Hunk {
-                old_start: 0,
-                old_count: 0,
-                new_start: 0,
-                new_count: 0,
-                extra: String::new(),
-                lines: Vec::new(),
-                mode: Some((*m1, *m2)),
-                use_: Use::Undecided,
-            });
-        }
+    if let (Some((m1, _)), Some((m2, _))) = (&old, &new)
+        && m1 != m2
+    {
+        hunks.push(Hunk {
+            old_start: 0,
+            old_count: 0,
+            new_start: 0,
+            new_count: 0,
+            extra: String::new(),
+            lines: Vec::new(),
+            mode: Some((*m1, *m2)),
+            use_: Use::Undecided,
+        });
     }
     let a = old.as_ref().map(|s| s.1.as_slice()).unwrap_or(b"");
     let b = new.as_ref().map(|s| s.1.as_slice()).unwrap_or(b"");

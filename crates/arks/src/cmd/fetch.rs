@@ -211,15 +211,14 @@ pub(crate) fn fetch_parsed(p: &Parsed) -> CliResult<()> {
         p.flag("tags")
     };
     let multi = p.on("multiple") || p.on("all") || targets.len() > 1;
-    if multi {
-        if let Some(bad) = targets
+    if multi
+        && let Some(bad) = targets
             .iter()
             .find(|t| configured_source(&cfg, t).is_none())
-        {
-            return Err(CliError::fatal(format!(
-                "no such remote or remote group: {bad}"
-            )));
-        }
+    {
+        return Err(CliError::fatal(format!(
+            "no such remote or remote group: {bad}"
+        )));
     }
     let mut first = true;
     let mut failed = false;
@@ -303,16 +302,17 @@ pub(crate) fn fetch_parsed(p: &Parsed) -> CliResult<()> {
         };
         match res {
             Ok(()) => {
-                if !opts.dry_run && !opts.prefetch {
-                    if let Ok(mut repo_mut) = open_repo() {
-                        let remote_label = source.name.as_deref().unwrap_or(target.as_str());
-                        crate::cmd::kinetic::history::auto_sync_notes_after_fetch(
-                            &mut repo_mut,
-                            remote_label,
-                            &source.url,
-                            pre_fetch_notes,
-                        );
-                    }
+                if !opts.dry_run
+                    && !opts.prefetch
+                    && let Ok(mut repo_mut) = open_repo()
+                {
+                    let remote_label = source.name.as_deref().unwrap_or(target.as_str());
+                    crate::cmd::kinetic::history::auto_sync_notes_after_fetch(
+                        &mut repo_mut,
+                        remote_label,
+                        &source.url,
+                        pre_fetch_notes,
+                    );
                 }
             }
             Err(CliError::Exit(1, m)) if m.is_empty() => failed = true,
@@ -327,12 +327,11 @@ pub(crate) fn fetch_parsed(p: &Parsed) -> CliResult<()> {
 
 /// Remote of the current branch (`branch.<b>.remote`), else `origin`.
 pub(crate) fn default_remote(repo: &arks_repo::Repository, cfg: &arks_config::ConfigSet) -> String {
-    if let Ok(arks_refs::RefTarget::Symbolic(s)) = repo.head_target() {
-        if let Some(b) = s.strip_prefix("refs/heads/") {
-            if let Some(r) = cfg.get(&format!("branch.{b}.remote")) {
-                return r;
-            }
-        }
+    if let Ok(arks_refs::RefTarget::Symbolic(s)) = repo.head_target()
+        && let Some(b) = s.strip_prefix("refs/heads/")
+        && let Some(r) = cfg.get(&format!("branch.{b}.remote"))
+    {
+        return r;
     }
     "origin".into()
 }
@@ -349,10 +348,10 @@ fn unshallow_local(url: &str) -> CliResult<()> {
         let Ok(oid) = arks_oid::Oid::from_hex(l.trim()) else {
             continue;
         };
-        if let Ok(obj) = src.get_object(&oid) {
-            if let Ok(c) = arks_object::Commit::decode(&obj.payload) {
-                tips.extend(c.parents);
-            }
+        if let Ok(obj) = src.get_object(&oid)
+            && let Ok(c) = arks_object::Commit::decode(&obj.payload)
+        {
+            tips.extend(c.parents);
         }
     }
     arks_remote::copy_objects(&src, &mut repo, &tips).map_err(|e| CliError::Msg(e.to_string()))?;
@@ -404,12 +403,12 @@ fn negotiate_only(
         if src.get_object(&c).is_ok() {
             common.push(c);
         }
-        if let Ok(obj) = repo.get_object(&c) {
-            if let Ok(commit) = arks_object::Commit::decode(&obj.payload) {
-                for par in commit.parents {
-                    if seen.insert(par) {
-                        queue.push((date(&par), par));
-                    }
+        if let Ok(obj) = repo.get_object(&c)
+            && let Ok(commit) = arks_object::Commit::decode(&obj.payload)
+        {
+            for par in commit.parents {
+                if seen.insert(par) {
+                    queue.push((date(&par), par));
                 }
             }
         }
@@ -525,16 +524,18 @@ fn fetch_network(
                     "Refusing to fetch into current branch {dst_ref} of non-bare repository"
                 )));
             }
-            if let Ok(old_oid) = repo.refs().resolve(&dst_ref) {
-                if old_oid != src_oid && !forced && !o.force {
-                    let is_ff = arks_repo::ancestor_set(&repo, src_oid)
-                        .map(|s| s.contains(&old_oid))
-                        .unwrap_or(false);
-                    if !is_ff {
-                        return Err(CliError::fatal(format!(
-                            "rejected non-fast-forward update for ref '{dst_ref}' (use '+' or --force)"
-                        )));
-                    }
+            if let Ok(old_oid) = repo.refs().resolve(&dst_ref)
+                && old_oid != src_oid
+                && !forced
+                && !o.force
+            {
+                let is_ff = arks_repo::ancestor_set(&repo, src_oid)
+                    .map(|s| s.contains(&old_oid))
+                    .unwrap_or(false);
+                if !is_ff {
+                    return Err(CliError::fatal(format!(
+                        "rejected non-fast-forward update for ref '{dst_ref}' (use '+' or --force)"
+                    )));
                 }
             }
             repo.refs_mut().update(&dst_ref, &src_oid, None)?;

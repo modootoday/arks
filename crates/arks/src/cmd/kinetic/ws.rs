@@ -746,19 +746,18 @@ fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
     colocated::unregister_linked_worktree_for_workspace(&repo, &ws_id)?;
     remove_workspace_record(repo.common_dir(), &ws_id, !keep_files)
         .map_err(|e| CliError::Msg(e.to_string()))?;
-    if let Ok(kstore) = KineticStore::open(repo.common_dir()) {
-        if let Ok((heads, mut view)) = kstore.journal().current_view() {
-            if view.workspaces.remove(&ws_id).is_some() {
-                let _ = kstore.journal().commit_op(
-                    heads,
-                    &view,
-                    default_actor(),
-                    &cur_ws,
-                    vec!["arks".into(), "ws".into(), "remove".into(), ws_id.clone()],
-                    format!("remove workspace `{ws_id}`"),
-                );
-            }
-        }
+    if let Ok(kstore) = KineticStore::open(repo.common_dir())
+        && let Ok((heads, mut view)) = kstore.journal().current_view()
+        && view.workspaces.remove(&ws_id).is_some()
+    {
+        let _ = kstore.journal().commit_op(
+            heads,
+            &view,
+            default_actor(),
+            &cur_ws,
+            vec!["arks".into(), "ws".into(), "remove".into(), ws_id.clone()],
+            format!("remove workspace `{ws_id}`"),
+        );
     }
     if json_out {
         println!(

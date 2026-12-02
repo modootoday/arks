@@ -79,12 +79,11 @@ pub(crate) fn reachable_with_name_hashes(
                         if let Ok(s) = std::str::from_utf8(rest) {
                             tree_oid = Oid::from_hex(s).ok();
                         }
-                    } else if let Some(rest) = line.strip_prefix(b"parent ") {
-                        if let Ok(s) = std::str::from_utf8(rest) {
-                            if let Ok(p) = Oid::from_hex(s) {
-                                parents.push(p);
-                            }
-                        }
+                    } else if let Some(rest) = line.strip_prefix(b"parent ")
+                        && let Ok(s) = std::str::from_utf8(rest)
+                        && let Ok(p) = Oid::from_hex(s)
+                    {
+                        parents.push(p);
                     }
                 }
                 // Push parents first, tree last -> pop tree immediately after its commit,
@@ -94,10 +93,10 @@ pub(crate) fn reachable_with_name_hashes(
                         stack.push((p, 0, 0, false));
                     }
                 }
-                if let Some(t) = tree_oid {
-                    if !seen.contains(&t) {
-                        stack.push((t, 0, 0, false));
-                    }
+                if let Some(t) = tree_oid
+                    && !seen.contains(&t)
+                {
+                    stack.push((t, 0, 0, false));
                 }
             }
             ObjectKind::Tree => {
@@ -150,10 +149,10 @@ pub(crate) fn reachable_with_name_hashes(
                 }
             }
             ObjectKind::Tag => {
-                if let Some(t) = crate::cmd::shared::tag_target(payload) {
-                    if !seen.contains(&t) {
-                        stack.push((t, 0, 0, false));
-                    }
+                if let Some(t) = crate::cmd::shared::tag_target(payload)
+                    && !seen.contains(&t)
+                {
+                    stack.push((t, 0, 0, false));
                 }
             }
             ObjectKind::Blob => {}

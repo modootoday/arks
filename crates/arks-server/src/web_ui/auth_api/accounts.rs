@@ -322,13 +322,12 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
         let totp = form.get("totp").map(|s| s.trim()).unwrap_or("");
         let totp_ok = crate::web_ui::admin_2fa::verify_totp_window(secret, totp, now_unix());
         let mut used_recovery = false;
-        if !totp_ok {
-            if let Some(u) = store.users.iter_mut().find(|u| u.username == username) {
-                if let Some(pos) = u.recovery_codes.iter().position(|c| ct_str_eq(c, totp)) {
-                    u.recovery_codes.remove(pos);
-                    used_recovery = true;
-                }
-            }
+        if !totp_ok
+            && let Some(u) = store.users.iter_mut().find(|u| u.username == username)
+            && let Some(pos) = u.recovery_codes.iter().position(|c| ct_str_eq(c, totp))
+        {
+            u.recovery_codes.remove(pos);
+            used_recovery = true;
         }
         if !totp_ok && !used_recovery {
             record_login_failure_for(client_ip, username);
@@ -349,10 +348,10 @@ pub fn handle_login(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> 
         }
     }
     // Transparently upgrade legacy or lower-iteration password hashes on login.
-    if password_needs_rehash(&acct.password_hash) {
-        if let Some(u) = store.users.iter_mut().find(|u| u.username == username) {
-            u.password_hash = hash_user_password(username, password);
-        }
+    if password_needs_rehash(&acct.password_hash)
+        && let Some(u) = store.users.iter_mut().find(|u| u.username == username)
+    {
+        u.password_hash = hash_user_password(username, password);
     }
     let now = now_unix();
     let tok = generate_token("arks_sess_");
@@ -384,12 +383,12 @@ pub fn handle_logout(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) ->
         return denied;
     }
     let actor = resolve_actor(&store, req).map(|(u, _)| u);
-    if let Some(ref cookie_hdr) = req.cookie {
-        if let Some(val) = extract_session_cookie_value(cookie_hdr) {
-            store
-                .sessions
-                .retain(|s| !session_token_matches(&s.token, val));
-        }
+    if let Some(ref cookie_hdr) = req.cookie
+        && let Some(val) = extract_session_cookie_value(cookie_hdr)
+    {
+        store
+            .sessions
+            .retain(|s| !session_token_matches(&s.token, val));
     }
     let _ = store.commit();
     if let Some(user) = actor {

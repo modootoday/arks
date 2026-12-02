@@ -590,10 +590,8 @@ pub fn extract_assistant_text(kind: ProviderKind, raw_body: &str) -> Option<Stri
                     .and_then(Value::as_str)
                     .map(|t| t == "text")
                     .unwrap_or(true);
-                if is_text {
-                    if let Some(t) = block.get("text").and_then(Value::as_str) {
-                        parts.push(t);
-                    }
+                if is_text && let Some(t) = block.get("text").and_then(Value::as_str) {
+                    parts.push(t);
                 }
             }
             let combined = parts.join("\n");
@@ -845,39 +843,40 @@ fn read_plain_http_response(
         }
     });
 
-    if let Some(cl) = content_length {
-        if !is_chunked && cl > max_bytes {
-            return Err(format!(
-                "HTTP response Content-Length {cl} exceeds {max_bytes} byte limit"
-            ));
-        }
+    if let Some(cl) = content_length
+        && !is_chunked
+        && cl > max_bytes
+    {
+        return Err(format!(
+            "HTTP response Content-Length {cl} exceeds {max_bytes} byte limit"
+        ));
     }
 
     // Read body bounded to max_total, stopping promptly once Content-Length is satisfied.
-    if let Some(cl) = content_length {
-        if !is_chunked {
-            while buf.len().saturating_sub(body_start) < cl {
-                let n = stream.read(&mut tmp).map_err(|e| e.to_string())?;
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                if buf.len() > max_total {
-                    return Err(format!("HTTP response exceeds {max_bytes} byte limit"));
-                }
+    if let Some(cl) = content_length
+        && !is_chunked
+    {
+        while buf.len().saturating_sub(body_start) < cl {
+            let n = stream.read(&mut tmp).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
             }
-            let raw_body = &buf[body_start..];
-            if raw_body.len() < cl {
-                return Err(format!(
-                    "truncated HTTP response body ({} < Content-Length {cl})",
-                    raw_body.len()
-                ));
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.len() > max_total {
+                return Err(format!("HTTP response exceeds {max_bytes} byte limit"));
             }
-            return Ok((
-                status,
-                String::from_utf8_lossy(&raw_body[..cl]).into_owned(),
+        }
+        let raw_body = &buf[body_start..];
+        if raw_body.len() < cl {
+            return Err(format!(
+                "truncated HTTP response body ({} < Content-Length {cl})",
+                raw_body.len()
             ));
         }
+        return Ok((
+            status,
+            String::from_utf8_lossy(&raw_body[..cl]).into_owned(),
+        ));
     }
 
     loop {

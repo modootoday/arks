@@ -192,14 +192,12 @@ fn parse_commit_header_fast(
             }
             parent_count += 1;
         } else if let Some(rest) = line.strip_prefix(b"committer ") {
-            if let Some(gt) = rest.iter().rposition(|&b| b == b'>') {
-                if let Ok(s) = std::str::from_utf8(&rest[gt + 1..]) {
-                    if let Some(ts_str) = s.split_whitespace().next() {
-                        if let Ok(ts) = ts_str.parse::<i64>() {
-                            committer_ts = ts;
-                        }
-                    }
-                }
+            if let Some(gt) = rest.iter().rposition(|&b| b == b'>')
+                && let Ok(s) = std::str::from_utf8(&rest[gt + 1..])
+                && let Some(ts_str) = s.split_whitespace().next()
+                && let Ok(ts) = ts_str.parse::<i64>()
+            {
+                committer_ts = ts;
             }
             break;
         }
@@ -519,10 +517,10 @@ impl<'a> Engine<'a> {
         if self.uninteresting.contains(&c) {
             return Ok(true);
         }
-        if let Some(s) = self.since {
-            if self.date(c)? < s {
-                return Ok(true);
-            }
+        if let Some(s) = self.since
+            && self.date(c)? < s
+        {
+            return Ok(true);
         }
         Ok(self.commit_lite(c)?.parents.is_empty() && !self.show_root)
     }
@@ -726,10 +724,10 @@ impl<'a> Engine<'a> {
                 let text = target_lines.slices_range(e.s_lno, e.num);
                 let mut best: Option<(usize, usize, usize, usize, usize)> = None;
                 for &c in cands {
-                    if let Some((off, a0, n, score)) = self.best_block(&text, c) {
-                        if best.is_none_or(|b| score > b.3) {
-                            best = Some((off, a0, n, score, c));
-                        }
+                    if let Some((off, a0, n, score)) = self.best_block(&text, c)
+                        && best.is_none_or(|b| score > b.3)
+                    {
+                        best = Some((off, a0, n, score, c));
                     }
                 }
                 match best {
@@ -789,95 +787,93 @@ impl<'a> Engine<'a> {
         // Tight linear unchanged pass-through fast-forward loop: skips allocating
         // intermediate Origins, path clones, by_key/pending/queue traffic, and redundant
         // child-tree lookups across linear commits that leave the target blob unchanged.
-        if self.children.is_none() && Some(c) != self.fake {
-            if let Some(tb) = target_blob {
-                let c_hdr = self.commit_header_fast(c)?;
-                if let Some(first_p) = self.single_parent_from_hdr(c, &c_hdr) {
-                    let parts_owned: Vec<Vec<u8>>;
-                    let parts_vec: Vec<&[u8]> = if self.origins[target].path == self.target_path {
-                        self.target_path_parts.iter().map(Vec::as_slice).collect()
-                    } else {
-                        parts_owned = split_path_components(&self.origins[target].path)
-                            .into_iter()
-                            .map(|s| s.to_vec())
-                            .collect();
-                        parts_owned.iter().map(Vec::as_slice).collect()
-                    };
-                    if let Some(mut cur_trees) =
-                        collect_path_trees(self.repo, c_hdr.tree, &parts_vec)
-                    {
-                        let mut next_trees = Vec::with_capacity(cur_trees.len());
-                        let p_hdr = self.commit_header_fast(first_p)?;
-                        match probe_parent_blob(
-                            self.repo,
-                            p_hdr.tree,
-                            &parts_vec,
-                            tb,
-                            &mut cur_trees,
-                            &mut next_trees,
-                        ) {
-                            ParentBlobProbe::Same => {
-                                let mut cur_commit = first_p;
-                                let mut cur_hdr = p_hdr;
-                                loop {
-                                    if max_other_ts.is_some_and(|t| cur_hdr.committer_ts <= t)
-                                        || self.seen_commits.contains(&cur_commit)
-                                        || self.uninteresting.contains(&cur_commit)
-                                        || self.since.is_some_and(|s| cur_hdr.committer_ts < s)
-                                        || (cur_hdr.parent_count == 0 && !self.show_root)
-                                        || self.ignored.contains(&cur_commit)
-                                    {
-                                        break;
-                                    }
-                                    let Some(next_p) =
-                                        self.single_parent_from_hdr(cur_commit, &cur_hdr)
-                                    else {
-                                        break;
-                                    };
-                                    let next_hdr = self.commit_header_fast(next_p)?;
-                                    match probe_parent_blob(
-                                        self.repo,
-                                        next_hdr.tree,
-                                        &parts_vec,
-                                        tb,
-                                        &mut cur_trees,
-                                        &mut next_trees,
-                                    ) {
-                                        ParentBlobProbe::Same => {
-                                            cur_commit = next_p;
-                                            cur_hdr = next_hdr;
-                                        }
-                                        ParentBlobProbe::Different(_)
-                                        | ParentBlobProbe::Missing => break,
-                                    }
-                                }
-                                if cur_hdr.parent_count <= 1
-                                    && !self.lites.contains_key(&cur_commit)
+        if self.children.is_none()
+            && Some(c) != self.fake
+            && let Some(tb) = target_blob
+        {
+            let c_hdr = self.commit_header_fast(c)?;
+            if let Some(first_p) = self.single_parent_from_hdr(c, &c_hdr) {
+                let parts_owned: Vec<Vec<u8>>;
+                let parts_vec: Vec<&[u8]> = if self.origins[target].path == self.target_path {
+                    self.target_path_parts.iter().map(Vec::as_slice).collect()
+                } else {
+                    parts_owned = split_path_components(&self.origins[target].path)
+                        .into_iter()
+                        .map(|s| s.to_vec())
+                        .collect();
+                    parts_owned.iter().map(Vec::as_slice).collect()
+                };
+                if let Some(mut cur_trees) = collect_path_trees(self.repo, c_hdr.tree, &parts_vec) {
+                    let mut next_trees = Vec::with_capacity(cur_trees.len());
+                    let p_hdr = self.commit_header_fast(first_p)?;
+                    match probe_parent_blob(
+                        self.repo,
+                        p_hdr.tree,
+                        &parts_vec,
+                        tb,
+                        &mut cur_trees,
+                        &mut next_trees,
+                    ) {
+                        ParentBlobProbe::Same => {
+                            let mut cur_commit = first_p;
+                            let mut cur_hdr = p_hdr;
+                            loop {
+                                if max_other_ts.is_some_and(|t| cur_hdr.committer_ts <= t)
+                                    || self.seen_commits.contains(&cur_commit)
+                                    || self.uninteresting.contains(&cur_commit)
+                                    || self.since.is_some_and(|s| cur_hdr.committer_ts < s)
+                                    || (cur_hdr.parent_count == 0 && !self.show_root)
+                                    || self.ignored.contains(&cur_commit)
                                 {
-                                    self.lites.insert(
-                                        cur_commit,
-                                        crate::cmd::shared::CommitLite {
-                                            tree: cur_hdr.tree,
-                                            parents: cur_hdr.first_parent.into_iter().collect(),
-                                            committer_ts: cur_hdr.committer_ts,
-                                        },
-                                    );
+                                    break;
                                 }
-                                let path = self.origins[target].path.clone();
-                                let shared = self.origins[target].lines.clone();
-                                let po = self.get_origin_shared(cur_commit, &path, tb, shared);
-                                let moved: Vec<Entry> = entries
-                                    .into_iter()
-                                    .map(|e| Entry { origin: po, ..e })
-                                    .collect();
-                                return Ok((moved, Vec::new()));
+                                let Some(next_p) =
+                                    self.single_parent_from_hdr(cur_commit, &cur_hdr)
+                                else {
+                                    break;
+                                };
+                                let next_hdr = self.commit_header_fast(next_p)?;
+                                match probe_parent_blob(
+                                    self.repo,
+                                    next_hdr.tree,
+                                    &parts_vec,
+                                    tb,
+                                    &mut cur_trees,
+                                    &mut next_trees,
+                                ) {
+                                    ParentBlobProbe::Same => {
+                                        cur_commit = next_p;
+                                        cur_hdr = next_hdr;
+                                    }
+                                    ParentBlobProbe::Different(_) | ParentBlobProbe::Missing => {
+                                        break;
+                                    }
+                                }
                             }
-                            ParentBlobProbe::Different(b) => {
-                                prefound_single = Some((first_p, Some(b)));
+                            if cur_hdr.parent_count <= 1 && !self.lites.contains_key(&cur_commit) {
+                                self.lites.insert(
+                                    cur_commit,
+                                    crate::cmd::shared::CommitLite {
+                                        tree: cur_hdr.tree,
+                                        parents: cur_hdr.first_parent.into_iter().collect(),
+                                        committer_ts: cur_hdr.committer_ts,
+                                    },
+                                );
                             }
-                            ParentBlobProbe::Missing => {
-                                prefound_single = Some((first_p, None));
-                            }
+                            let path = self.origins[target].path.clone();
+                            let shared = self.origins[target].lines.clone();
+                            let po = self.get_origin_shared(cur_commit, &path, tb, shared);
+                            let moved: Vec<Entry> = entries
+                                .into_iter()
+                                .map(|e| Entry { origin: po, ..e })
+                                .collect();
+                            return Ok((moved, Vec::new()));
+                        }
+                        ParentBlobProbe::Different(b) => {
+                            prefound_single = Some((first_p, Some(b)));
+                        }
+                        ParentBlobProbe::Missing => {
+                            prefound_single = Some((first_p, None));
                         }
                     }
                 }
@@ -895,13 +891,13 @@ impl<'a> Engine<'a> {
         for p in &parents {
             let mut prefound_parent_origin: Option<usize> = None;
             if let Some((sp, maybe_blob)) = prefound_single {
-                if sp == *p {
-                    if let Some(b) = maybe_blob {
-                        prefound_parent_origin = Some(self.get_origin(*p, &path, b)?);
-                    }
-                    // When `maybe_blob` is `None`, path is missing/non-blob in parent;
-                    // fall through directly to `find_origin` for whole-file rename detection.
+                if sp == *p
+                    && let Some(b) = maybe_blob
+                {
+                    prefound_parent_origin = Some(self.get_origin(*p, &path, b)?);
                 }
+                // When `maybe_blob` is `None`, path is missing/non-blob in parent;
+                // fall through directly to `find_origin` for whole-file rename detection.
             } else if let Some(tb) = target_blob {
                 if let Some(tt) = target_tree {
                     let pt = self.commit_lite(*p)?.tree;
@@ -1035,15 +1031,14 @@ pub(super) fn merge_adjacent(mut v: Vec<Entry>) -> Vec<Entry> {
     v.sort_by_key(|e| e.lno);
     let mut out: Vec<Entry> = Vec::new();
     for e in v {
-        if let Some(l) = out.last_mut() {
-            if l.origin == e.origin
-                && l.ignored == e.ignored
-                && l.lno + l.num == e.lno
-                && l.s_lno + l.num == e.s_lno
-            {
-                l.num += e.num;
-                continue;
-            }
+        if let Some(l) = out.last_mut()
+            && l.origin == e.origin
+            && l.ignored == e.ignored
+            && l.lno + l.num == e.lno
+            && l.s_lno + l.num == e.s_lno
+        {
+            l.num += e.num;
+            continue;
         }
         out.push(e);
     }

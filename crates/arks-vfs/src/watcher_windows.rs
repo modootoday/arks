@@ -84,7 +84,9 @@ pub fn parse_file_notify_information(buf: &[u8]) -> Vec<RawFileNotifyRecord> {
         };
 
         let utf16_units: Vec<u16> = name_bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let decoded = String::from_utf16_lossy(&utf16_units);

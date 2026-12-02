@@ -502,10 +502,10 @@ pub fn evaluate_cev(input: &CevInput) -> CevReport {
     }
 
     if target.is_file() {
-        if let Ok(meta) = fs::metadata(target) {
-            if meta.len() > input.max_file_bytes as u64 {
-                return oversized_report(&input.target_path, meta.len(), input);
-            }
+        if let Ok(meta) = fs::metadata(target)
+            && meta.len() > input.max_file_bytes as u64
+        {
+            return oversized_report(&input.target_path, meta.len(), input);
         }
         return match fs::read_to_string(target) {
             Ok(raw) => evaluate_cev_text(&input.target_path, &raw, input),

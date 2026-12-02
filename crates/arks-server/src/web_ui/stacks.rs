@@ -82,10 +82,11 @@ pub(crate) fn extract_kinetic_api_subpath(path: &str) -> Option<&str> {
 
 fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == key && !v.trim().is_empty() {
-                return Some(v.trim());
-            }
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+            && !v.trim().is_empty()
+        {
+            return Some(v.trim());
         }
     }
     None

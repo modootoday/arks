@@ -196,15 +196,14 @@ fn read_upload_split<R: Read, W: Write>(
         if request_has_done(&body) {
             return Ok((body, sent_nak));
         }
-        if let Some(flush_end) = trailing_flush_end(&body) {
-            if nak_for_flush_at != Some(flush_end) {
-                let nak =
-                    encode_text_line("NAK").map_err(|e| ServerError::Protocol(e.to_string()))?;
-                stdout.write_all(&nak)?;
-                stdout.flush()?;
-                sent_nak = true;
-                nak_for_flush_at = Some(flush_end);
-            }
+        if let Some(flush_end) = trailing_flush_end(&body)
+            && nak_for_flush_at != Some(flush_end)
+        {
+            let nak = encode_text_line("NAK").map_err(|e| ServerError::Protocol(e.to_string()))?;
+            stdout.write_all(&nak)?;
+            stdout.flush()?;
+            sent_nak = true;
+            nak_for_flush_at = Some(flush_end);
         }
         let n = stdin.read(&mut buf)?;
         if n == 0 {
@@ -230,15 +229,14 @@ fn read_upload_one<S: Read + Write>(stream: &mut S) -> Result<(Vec<u8>, bool), S
         if request_has_done(&body) {
             return Ok((body, sent_nak));
         }
-        if let Some(flush_end) = trailing_flush_end(&body) {
-            if nak_for_flush_at != Some(flush_end) {
-                let nak =
-                    encode_text_line("NAK").map_err(|e| ServerError::Protocol(e.to_string()))?;
-                stream.write_all(&nak)?;
-                stream.flush()?;
-                sent_nak = true;
-                nak_for_flush_at = Some(flush_end);
-            }
+        if let Some(flush_end) = trailing_flush_end(&body)
+            && nak_for_flush_at != Some(flush_end)
+        {
+            let nak = encode_text_line("NAK").map_err(|e| ServerError::Protocol(e.to_string()))?;
+            stream.write_all(&nak)?;
+            stream.flush()?;
+            sent_nak = true;
+            nak_for_flush_at = Some(flush_end);
         }
         let n = stream.read(&mut buf)?;
         if n == 0 {
@@ -255,12 +253,11 @@ fn request_has_done(body: &[u8]) -> bool {
             return false;
         };
         offset += n;
-        if let Packet::Data(payload) = packet {
-            if let Ok(text) = decode_text_line(&payload) {
-                if text == "done" || text.starts_with("done ") {
-                    return true;
-                }
-            }
+        if let Packet::Data(payload) = packet
+            && let Ok(text) = decode_text_line(&payload)
+            && (text == "done" || text.starts_with("done "))
+        {
+            return true;
         }
     }
     false

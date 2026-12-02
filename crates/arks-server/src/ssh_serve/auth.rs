@@ -212,20 +212,20 @@ fn load_trusted_ca_keys_from_spec(spec: &str, out: &mut Vec<Vec<u8>>) {
     if path.is_file() {
         if let Ok(raw) = std::fs::read_to_string(path) {
             for line in raw.lines() {
-                if let Some(blob) = parse_ca_key_line(line) {
-                    if !out.contains(&blob) {
-                        out.push(blob);
-                    }
+                if let Some(blob) = parse_ca_key_line(line)
+                    && !out.contains(&blob)
+                {
+                    out.push(blob);
                 }
             }
         }
         return;
     }
     for line in trimmed.lines() {
-        if let Some(blob) = parse_ca_key_line(line) {
-            if !out.contains(&blob) {
-                out.push(blob);
-            }
+        if let Some(blob) = parse_ca_key_line(line)
+            && !out.contains(&blob)
+        {
+            out.push(blob);
         }
     }
 }
@@ -252,10 +252,10 @@ fn load_authorized_keys_data(authorized_keys: &Path) -> AuthorizedKeysData {
             }
             let comment_user = pending_comment_user.take();
             if line.starts_with("@cert-authority") {
-                if let Some(ca_blob) = parse_ca_key_line(line) {
-                    if !data.trusted_ca_blobs.contains(&ca_blob) {
-                        data.trusted_ca_blobs.push(ca_blob);
-                    }
+                if let Some(ca_blob) = parse_ca_key_line(line)
+                    && !data.trusted_ca_blobs.contains(&ca_blob)
+                {
+                    data.trusted_ca_blobs.push(ca_blob);
                 }
                 continue;
             }
@@ -462,10 +462,9 @@ pub(super) fn resolve_ssh_identity(store: &ForgeStore, auth: &SshAuthIdentity) -
                     if let (Some(vk), Some(stored_vk)) = (
                         presented_vk.as_ref(),
                         parse_ssh_ed25519_verifying(&stored_blob),
-                    ) {
-                        if stored_vk.as_bytes() == vk.as_bytes() {
-                            return Some(acct.username.clone());
-                        }
+                    ) && stored_vk.as_bytes() == vk.as_bytes()
+                    {
+                        return Some(acct.username.clone());
                     }
                 }
             }

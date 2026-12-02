@@ -75,10 +75,10 @@ fn auth_header_for_remote(
         return desc.basic_authorization();
     }
     let mut extra: Vec<PathBuf> = vec![repo.common_dir().join("config")];
-    if let Ok(p) = std::env::var("ARKS_CREDENTIAL_CONFIG") {
-        if !p.trim().is_empty() {
-            extra.push(PathBuf::from(p));
-        }
+    if let Ok(p) = std::env::var("ARKS_CREDENTIAL_CONFIG")
+        && !p.trim().is_empty()
+    {
+        extra.push(PathBuf::from(p));
     }
     let source = CredentialSource::discover(&extra);
     // Consult configured credential helpers / askpass without blocking on interactive TTY.
@@ -374,39 +374,35 @@ pub fn cmd_push_onto(args: &[String]) -> CliResult<()> {
     }
 
     if status == 200 && resp.ok {
-        if let Some(new_tip_hex) = resp.new_tip.as_deref() {
-            if let Ok(new_oid) = Oid::from_hex(new_tip_hex) {
-                if repo.get_object(&new_oid).is_err() {
-                    if let Some(rn) = remote_name.as_deref() {
-                        let _ = arks_remote::fetch_http_with(
-                            &mut repo,
-                            &remote_url,
-                            rn,
-                            &arks_remote::FetchOptions::default(),
-                        );
-                    } else {
-                        let fetch_opts = arks_remote::FetchOptions {
-                            want_oids: Some(vec![new_oid]),
-                            ..Default::default()
-                        };
-                        let _ = arks_remote::fetch_http_with(
-                            &mut repo,
-                            &remote_url,
-                            "origin",
-                            &fetch_opts,
-                        );
-                    }
-                }
+        if let Some(new_tip_hex) = resp.new_tip.as_deref()
+            && let Ok(new_oid) = Oid::from_hex(new_tip_hex)
+        {
+            if repo.get_object(&new_oid).is_err() {
                 if let Some(rn) = remote_name.as_deref() {
-                    if repo.get_object(&new_oid).is_ok() {
-                        let short_target = target.strip_prefix("refs/heads/").unwrap_or(&target);
-                        let _ = repo.refs_mut().update(
-                            &format!("refs/remotes/{rn}/{short_target}"),
-                            &new_oid,
-                            None,
-                        );
-                    }
+                    let _ = arks_remote::fetch_http_with(
+                        &mut repo,
+                        &remote_url,
+                        rn,
+                        &arks_remote::FetchOptions::default(),
+                    );
+                } else {
+                    let fetch_opts = arks_remote::FetchOptions {
+                        want_oids: Some(vec![new_oid]),
+                        ..Default::default()
+                    };
+                    let _ =
+                        arks_remote::fetch_http_with(&mut repo, &remote_url, "origin", &fetch_opts);
                 }
+            }
+            if let Some(rn) = remote_name.as_deref()
+                && repo.get_object(&new_oid).is_ok()
+            {
+                let short_target = target.strip_prefix("refs/heads/").unwrap_or(&target);
+                let _ = repo.refs_mut().update(
+                    &format!("refs/remotes/{rn}/{short_target}"),
+                    &new_oid,
+                    None,
+                );
             }
         }
         if json_out {

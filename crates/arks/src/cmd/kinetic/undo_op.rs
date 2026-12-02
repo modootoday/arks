@@ -58,12 +58,11 @@ fn format_ref_change(
 
 fn format_head_summary(repo: &Repository, hex: &str) -> String {
     let short = &hex[..8.min(hex.len())];
-    if let Ok(oid) = Oid::from_hex(hex) {
-        if let Ok(raw) = repo.get_object(&oid) {
-            if let Ok(commit) = Commit::decode(&raw.payload) {
-                return format!("{short} {}", commit_subject(&commit.message));
-            }
-        }
+    if let Ok(oid) = Oid::from_hex(hex)
+        && let Ok(raw) = repo.get_object(&oid)
+        && let Ok(commit) = Commit::decode(&raw.payload)
+    {
+        return format!("{short} {}", commit_subject(&commit.message));
     }
     short.to_string()
 }
@@ -97,10 +96,10 @@ fn render_view_smartlog_lines(
     let mut queue: VecDeque<Oid> = VecDeque::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let push_hex = |hex: &str, q: &mut VecDeque<Oid>, s: &mut BTreeSet<String>| {
-        if let Ok(oid) = Oid::from_hex(hex) {
-            if s.insert(oid.to_hex()) {
-                q.push_back(oid);
-            }
+        if let Ok(oid) = Oid::from_hex(hex)
+            && s.insert(oid.to_hex())
+        {
+            q.push_back(oid);
         }
     };
     if let Some(wc) = target_wc {
@@ -732,13 +731,13 @@ fn verify_view_objects_exist(
             )));
         }
     }
-    if let Some(wc_oid) = colocated::current_wc_oid_for_repo(repo, target_view) {
-        if repo.get_object(&wc_oid).is_err() {
-            return Err(CliError::Msg(format!(
-                "cannot restore working copy `@`: object `{}` is missing from the Git object store (it may have been garbage-collected)",
-                wc_oid.to_hex()
-            )));
-        }
+    if let Some(wc_oid) = colocated::current_wc_oid_for_repo(repo, target_view)
+        && repo.get_object(&wc_oid).is_err()
+    {
+        return Err(CliError::Msg(format!(
+            "cannot restore working copy `@`: object `{}` is missing from the Git object store (it may have been garbage-collected)",
+            wc_oid.to_hex()
+        )));
     }
     Ok(())
 }

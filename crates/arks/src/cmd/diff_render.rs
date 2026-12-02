@@ -204,10 +204,11 @@ pub fn render(
         if fmt.stat {
             write_stat(out, &rows)?;
         }
-        if fmt.shortstat && !fmt.stat {
-            if let Some(line) = shortstat_line(&rows) {
-                writeln!(out, "{line}")?;
-            }
+        if fmt.shortstat
+            && !fmt.stat
+            && let Some(line) = shortstat_line(&rows)
+        {
+            writeln!(out, "{line}")?;
         }
         separator = true;
     }

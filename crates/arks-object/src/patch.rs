@@ -212,10 +212,10 @@ fn strip_patch_subject(subject: &str) -> String {
     if let Some(rest) = subject.strip_prefix("[PATCH]") {
         return rest.trim().to_owned();
     }
-    if let Some(rest) = subject.strip_prefix("[PATCH ") {
-        if let Some(end) = rest.find(']') {
-            return rest[end + 1..].trim().to_owned();
-        }
+    if let Some(rest) = subject.strip_prefix("[PATCH ")
+        && let Some(end) = rest.find(']')
+    {
+        return rest[end + 1..].trim().to_owned();
     }
     subject.to_owned()
 }

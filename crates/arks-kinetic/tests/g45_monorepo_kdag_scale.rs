@@ -25,11 +25,12 @@ fn g45_100k_commit_kdag_o1_ancestry_and_segment_compression() {
             parents.push(trunk_oids[i - 1].clone());
         }
         // Every 900 trunk commits, merge the latest feature tip if any.
-        if i >= 1000 && i % 900 == 0 {
-            if let Some(tip) = side_tips.last() {
-                parents.push(tip.clone());
-                merged_tips.push((i, tip.clone()));
-            }
+        if i >= 1000
+            && i % 900 == 0
+            && let Some(tip) = side_tips.last()
+        {
+            parents.push(tip.clone());
+            merged_tips.push((i, tip.clone()));
         }
         trunk_oids.push(oid.clone());
         edges.push((oid, parents));

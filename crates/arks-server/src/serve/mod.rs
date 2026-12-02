@@ -74,16 +74,15 @@ fn metrics_authorized(
         .clone()
         .or_else(|| crate::ops::resolve_secret_env("ARKS_METRICS_TOKEN"))
         .filter(|t| !t.trim().is_empty());
-    if let (Some(expected), Some(auth)) = (token.as_deref(), authorization) {
-        if let Some(presented) = auth
+    if let (Some(expected), Some(auth)) = (token.as_deref(), authorization)
+        && let Some(presented) = auth
             .strip_prefix("Bearer ")
             .or_else(|| auth.strip_prefix("bearer "))
-        {
-            let a = expected.as_bytes();
-            let b = presented.trim().as_bytes();
-            if a.len() == b.len() && bool::from(a.ct_eq(b)) {
-                return true;
-            }
+    {
+        let a = expected.as_bytes();
+        let b = presented.trim().as_bytes();
+        if a.len() == b.len() && bool::from(a.ct_eq(b)) {
+            return true;
         }
     }
     peer_ip.is_loopback() && !opts.metrics_require_token
@@ -286,40 +285,34 @@ pub fn serve_http_with_opts(
     let mut draining: Vec<(TcpListener, SocketAddr, Instant)> = Vec::new();
     let mut last_accept_err_log: Option<Instant> = None;
     while !stop.load(Ordering::SeqCst) {
-        if let Some(slot) = &opts.rebind_desired {
-            if let Ok(mut g) = slot.lock() {
-                if let Some(new_addr) = g.take() {
-                    if new_addr != current {
-                        match TcpListener::bind(new_addr) {
-                            Ok(l) => {
-                                if let Err(e) = l.set_nonblocking(true) {
-                                    eprintln!(
-                                        "arks serve-http: live rebind Partial bind ok but \
+        if let Some(slot) = &opts.rebind_desired
+            && let Ok(mut g) = slot.lock()
+            && let Some(new_addr) = g.take()
+            && new_addr != current
+        {
+            match TcpListener::bind(new_addr) {
+                Ok(l) => {
+                    if let Err(e) = l.set_nonblocking(true) {
+                        eprintln!(
+                            "arks serve-http: live rebind Partial bind ok but \
                                          nonblocking fail ({e}); keeping {current}"
-                                    );
-                                    *g = Some(new_addr);
-                                } else {
-                                    eprintln!(
-                                        "arks serve-http: live rebind dual-bind {current} → {new_addr}; \
+                        );
+                        *g = Some(new_addr);
+                    } else {
+                        eprintln!(
+                            "arks serve-http: live rebind dual-bind {current} → {new_addr}; \
                                          prior listener draining for 5s"
-                                    );
-                                    let old = std::mem::replace(&mut listener, l);
-                                    draining.push((
-                                        old,
-                                        current,
-                                        Instant::now() + Duration::from_secs(5),
-                                    ));
-                                    current = new_addr;
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "arks serve-http: live rebind Partial fail {current} → \
-                                     {new_addr} ({e}); keeping prior listen"
-                                );
-                            }
-                        }
+                        );
+                        let old = std::mem::replace(&mut listener, l);
+                        draining.push((old, current, Instant::now() + Duration::from_secs(5)));
+                        current = new_addr;
                     }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "arks serve-http: live rebind Partial fail {current} → \
+                                     {new_addr} ({e}); keeping prior listen"
+                    );
                 }
             }
         }

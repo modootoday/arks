@@ -290,28 +290,28 @@ fn write_target(loc: &Loc) -> CliResult<Target> {
         scope: "worktree" | "local",
         ..
     } = loc
+        && let Some(gd) = git_dir()
     {
-        if let Some(gd) = git_dir() {
-            let wt_lock = gd.join("config.worktree.lock");
-            if wt_lock.is_file() {
-                return Err(CliError::Exit(
-                    255,
-                    format!(
-                        "error: could not lock config file {}: File exists (WT-006 — config.worktree.lock held; concurrent worktree config edits refuse)",
-                        shown(&gd.join("config.worktree"))
-                    ),
-                ));
-            }
+        let wt_lock = gd.join("config.worktree.lock");
+        if wt_lock.is_file() {
+            return Err(CliError::Exit(
+                255,
+                format!(
+                    "error: could not lock config file {}: File exists (WT-006 — config.worktree.lock held; concurrent worktree config edits refuse)",
+                    shown(&gd.join("config.worktree"))
+                ),
+            ));
         }
     }
     Ok(Target { path, lock })
 }
 
 fn commit_text(t: &Target, text: &str) -> CliResult<()> {
-    if let Some(parent) = t.path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = t.path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)?;
     }
     // Never replace a device or directory (for example GIT_CONFIG_GLOBAL=/dev/null).
     if t.path.exists() && !t.path.is_file() {

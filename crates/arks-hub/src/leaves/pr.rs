@@ -481,10 +481,10 @@ fn create(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
         title.get_or_insert(t);
         body.get_or_insert(b);
     }
-    if body.is_none() {
-        if let Some(t) = a.get(&["-T", "--template"]) {
-            body = Some(super::read_input(Some(t))?);
-        }
+    if body.is_none()
+        && let Some(t) = a.get(&["-T", "--template"])
+    {
+        body = Some(super::read_input(Some(t))?);
     }
     if a.has(&["-e", "--editor"]) {
         let seed = format!(
@@ -1578,12 +1578,12 @@ fn lock(ctx: &Ctx, raw: &[String], out: &mut dyn Write, on: bool) -> Res {
         Args::parse(raw, R, &[])?
     };
     let reason = a.get(&["-r", "--reason"]);
-    if let Some(rs) = reason {
-        if !matches!(rs, "off_topic" | "resolved" | "spam" | "too_heated") {
-            return usage(format!(
-                "invalid reason {rs:?}: valid reasons are off_topic, resolved, spam, too_heated"
-            ));
-        }
+    if let Some(rs) = reason
+        && !matches!(rs, "off_topic" | "resolved" | "spam" | "too_heated")
+    {
+        return usage(format!(
+            "invalid reason {rs:?}: valid reasons are off_topic, resolved, spam, too_heated"
+        ));
     }
     let ((o, r), p) = resolve(ctx, &a, a.positionals().first().copied())?;
     let path = format!("{}/lock", pr_path(&o, &r, &p));

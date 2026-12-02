@@ -331,12 +331,12 @@ pub fn delete_branch_as(
         ));
     }
     let full_ref = format!("refs/heads/{branch}");
-    if let Ok(RefTarget::Symbolic(sym)) = repo.head_target() {
-        if sym == full_ref {
-            return Err(MergeError::Failed(
-                "Cannot delete the branch currently referenced by HEAD.".into(),
-            ));
-        }
+    if let Ok(RefTarget::Symbolic(sym)) = repo.head_target()
+        && sym == full_ref
+    {
+        return Err(MergeError::Failed(
+            "Cannot delete the branch currently referenced by HEAD.".into(),
+        ));
     }
     let oid = repo
         .refs()

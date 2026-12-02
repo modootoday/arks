@@ -337,13 +337,13 @@ pub struct LoopbackWebhookGuard {
 
 impl Drop for LoopbackWebhookGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = loopback_webhook_allowlist().lock() {
-            if let Some(count) = map.get_mut(&self.key) {
-                if *count <= 1 {
-                    map.remove(&self.key);
-                } else {
-                    *count -= 1;
-                }
+        if let Ok(mut map) = loopback_webhook_allowlist().lock()
+            && let Some(count) = map.get_mut(&self.key)
+        {
+            if *count <= 1 {
+                map.remove(&self.key);
+            } else {
+                *count -= 1;
             }
         }
     }

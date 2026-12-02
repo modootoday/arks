@@ -301,20 +301,20 @@ pub fn receive_pack_with(
         }
         match repo.refs_mut().update(&cmd.name, &cmd.new, old.as_ref()) {
             Ok(()) => {
-                if should_update_worktree {
-                    if let Err(rej) = crate::ref_gate::sync_worktree_for_update_instead(
+                if should_update_worktree
+                    && let Err(rej) = crate::ref_gate::sync_worktree_for_update_instead(
                         repo,
                         old.as_ref(),
                         &cmd.new,
-                    ) {
-                        if let Some(prev) = old.as_ref() {
-                            let _ = repo.refs_mut().update(&cmd.name, prev, Some(&cmd.new));
-                        } else {
-                            let _ = repo.refs_mut().delete(&cmd.name, Some(&cmd.new));
-                        }
-                        results.push((cmd.name.clone(), Err(rej.message().to_string())));
-                        continue;
+                    )
+                {
+                    if let Some(prev) = old.as_ref() {
+                        let _ = repo.refs_mut().update(&cmd.name, prev, Some(&cmd.new));
+                    } else {
+                        let _ = repo.refs_mut().delete(&cmd.name, Some(&cmd.new));
                     }
+                    results.push((cmd.name.clone(), Err(rej.message().to_string())));
+                    continue;
                 }
                 results.push((cmd.name.clone(), Ok(())));
                 success_cmds.push(cmd.clone());
@@ -448,21 +448,20 @@ pub fn receive_pack_with(
                     .update(&target_name, &new_oid, old_hint.as_ref())
                 {
                     Ok(()) => {
-                        if should_update_worktree {
-                            if let Err(rej) = crate::ref_gate::sync_worktree_for_update_instead(
+                        if should_update_worktree
+                            && let Err(rej) = crate::ref_gate::sync_worktree_for_update_instead(
                                 repo,
                                 live_old.as_ref(),
                                 &new_oid,
-                            ) {
-                                if let Some(prev) = live_old.as_ref() {
-                                    let _ =
-                                        repo.refs_mut().update(&target_name, prev, Some(&new_oid));
-                                } else {
-                                    let _ = repo.refs_mut().delete(&target_name, Some(&new_oid));
-                                }
-                                results.push((pr.name, Err(rej.message().to_string())));
-                                continue;
+                            )
+                        {
+                            if let Some(prev) = live_old.as_ref() {
+                                let _ = repo.refs_mut().update(&target_name, prev, Some(&new_oid));
+                            } else {
+                                let _ = repo.refs_mut().delete(&target_name, Some(&new_oid));
                             }
+                            results.push((pr.name, Err(rej.message().to_string())));
+                            continue;
                         }
                         results.push((pr.name, Ok(())));
                         applied_side_effects.push((target_name.clone(), old_hint, Some(new_oid)));
@@ -512,13 +511,12 @@ fn check_branch_protection_rules(
             }
         }
         Some(new_target) => {
-            if let Some(old_oid) = old {
-                if old_oid != new_target
-                    && crate::web_ui::is_force_push_blocked(repo.common_dir(), branch)
-                    && !is_commit_ancestor(repo, old_oid, new_target)
-                {
-                    return Err("force push blocked by branch protection rule".into());
-                }
+            if let Some(old_oid) = old
+                && old_oid != new_target
+                && crate::web_ui::is_force_push_blocked(repo.common_dir(), branch)
+                && !is_commit_ancestor(repo, old_oid, new_target)
+            {
+                return Err("force push blocked by branch protection rule".into());
             }
             if store.branch_rules.iter().any(|r| {
                 r.require_attestation && crate::ref_gate::branch_rule_matches(&r.pattern, branch)
@@ -945,23 +943,23 @@ mod tests {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         req.extend_from_slice(&buf[..n]);
-                        if header_end.is_none() {
-                            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                                header_end = Some(pos + 4);
-                                let hdrs = String::from_utf8_lossy(&req[..pos]);
-                                for line in hdrs.lines() {
-                                    if let Some((k, v)) = line.split_once(':') {
-                                        if k.trim().eq_ignore_ascii_case("content-length") {
-                                            content_len = v.trim().parse().unwrap_or(0);
-                                        }
-                                    }
+                        if header_end.is_none()
+                            && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let hdrs = String::from_utf8_lossy(&req[..pos]);
+                            for line in hdrs.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
                                 }
                             }
                         }
-                        if let Some(end) = header_end {
-                            if req.len() >= end + content_len {
-                                break;
-                            }
+                        if let Some(end) = header_end
+                            && req.len() >= end + content_len
+                        {
+                            break;
                         }
                     }
                 }

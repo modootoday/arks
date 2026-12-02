@@ -225,10 +225,10 @@ pub(crate) fn two_way_switch(
                 remove_empty_parents(work, &abs);
             }
             Some(f) => {
-                if let Some(parent) = abs.parent() {
-                    if !parent.is_dir() {
-                        fs::create_dir_all(parent)?;
-                    }
+                if let Some(parent) = abs.parent()
+                    && !parent.is_dir()
+                {
+                    fs::create_dir_all(parent)?;
                 }
                 let blob = repo.store().get_shared(&f.oid)?;
                 if abs.is_dir() {

@@ -195,12 +195,12 @@ fn process_server_frame<S: Read + Write>(
                 }
                 return Ok(false);
             }
-            if frame.payload.len() % 6 != 0 {
+            if !frame.payload.len().is_multiple_of(6) {
                 let _ = write_goaway(stream, *last_stream_id, ERR_FRAME_SIZE_ERROR);
                 let _ = stream.flush();
                 return Err("SETTINGS payload length not a multiple of 6".into());
             }
-            for chunk in frame.payload.chunks_exact(6) {
+            for chunk in frame.payload.as_chunks::<6>().0 {
                 let id = u16::from_be_bytes([chunk[0], chunk[1]]);
                 let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
                 match id {
@@ -308,7 +308,7 @@ fn process_server_frame<S: Read + Write>(
             return Ok(true);
         }
         FRAME_HEADERS => {
-            if frame.stream_id == 0 || frame.stream_id % 2 == 0 {
+            if frame.stream_id == 0 || frame.stream_id.is_multiple_of(2) {
                 let _ = write_goaway(stream, *last_stream_id, ERR_PROTOCOL_ERROR);
                 let _ = stream.flush();
                 return Err("invalid client stream ID on HEADERS".into());

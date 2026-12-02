@@ -138,15 +138,15 @@ pub fn cmd_config(args: &[String]) -> CliResult<()> {
             _ => {}
         }
     }
-    if let Some(t) = &ty {
-        if !matches!(
+    if let Some(t) = &ty
+        && !matches!(
             t.as_str(),
             "bool" | "int" | "bool-or-int" | "bool-or-str" | "path" | "expiry-date" | "color"
-        ) {
-            return Err(CliError::fatal(format!(
-                "unrecognized --type argument, {t}"
-            )));
-        }
+        )
+    {
+        return Err(CliError::fatal(format!(
+            "unrecognized --type argument, {t}"
+        )));
     }
     let null = items.on("null");
     let name_only = items.on("name-only");

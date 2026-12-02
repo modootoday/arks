@@ -285,10 +285,10 @@ fn is_https_transport_retryable(err: &str) -> bool {
 /// plus the operator anchor `ARKS_HUB_CA_FILE` (PEM file path).
 fn hub_https_policy() -> arks_net::HttpsPolicy {
     let mut policy = arks_net::HttpsPolicy::from_environment();
-    if let Ok(p) = env::var("ARKS_HUB_CA_FILE") {
-        if !p.trim().is_empty() {
-            policy.add_ca_file(p.into());
-        }
+    if let Ok(p) = env::var("ARKS_HUB_CA_FILE")
+        && !p.trim().is_empty()
+    {
+        policy.add_ca_file(p.into());
     }
     policy
 }

@@ -247,10 +247,10 @@ pub(super) fn sm_add(args: &[String]) -> CliResult<()> {
         [r, p] => (r.clone(), Some(p.clone())),
         _ => return Err(usage()),
     };
-    if let Some(d) = o.value(&["--depth"]) {
-        if !d.chars().all(|c| c.is_ascii_digit()) || d.is_empty() {
-            return Err(CliError::fatal(format!("'{d}' is not a valid depth")));
-        }
+    if let Some(d) = o.value(&["--depth"])
+        && (!d.chars().all(|c| c.is_ascii_digit()) || d.is_empty())
+    {
+        return Err(CliError::fatal(format!("'{d}' is not a valid depth")));
     }
     let sp = Super::open()?;
     let real = if is_relative_url(&repo_arg) {

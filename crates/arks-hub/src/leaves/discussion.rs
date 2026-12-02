@@ -288,13 +288,12 @@ fn list(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
         items.reverse();
     }
     // `--after` is a cursor; arks cursors are discussion numbers.
-    if let Some(after) = a.get(&["--after"]) {
-        if let Some(pos) = items
+    if let Some(after) = a.get(&["--after"])
+        && let Some(pos) = items
             .iter()
             .position(|d| n(d, "number").to_string() == after)
-        {
-            items.drain(..=pos);
-        }
+    {
+        items.drain(..=pos);
     }
     items.truncate(limit);
     let rows: Vec<Map<String, Value>> = items.iter().map(|d| gh_row(ctx, &o, &r, d)).collect();
@@ -365,13 +364,12 @@ fn view(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
     if order == "newest" {
         comments.reverse();
     }
-    if let Some(after) = a.get(&["--after"]) {
-        if let Some(pos) = comments
+    if let Some(after) = a.get(&["--after"])
+        && let Some(pos) = comments
             .iter()
             .position(|c| n(c, "id").to_string() == after)
-        {
-            comments.drain(..=pos);
-        }
+    {
+        comments.drain(..=pos);
     }
     comments.truncate(limit);
     let mut m = gh_row(ctx, &o, &r, &d);

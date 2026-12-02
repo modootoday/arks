@@ -129,10 +129,10 @@ pub fn write_commit_history_note(
         let old_tip = resolve_optional_ref(repo, HISTORY_NOTES_REF)?;
         let mut notes_map = read_notes_map_for_tip(repo, old_tip)?;
 
-        if let Some(tip) = old_tip {
-            if notes_map.get(&commit_hex) == Some(&blob_oid) {
-                return Ok(tip);
-            }
+        if let Some(tip) = old_tip
+            && notes_map.get(&commit_hex) == Some(&blob_oid)
+        {
+            return Ok(tip);
         }
 
         notes_map.insert(commit_hex.clone(), blob_oid);
@@ -382,13 +382,12 @@ pub fn import_kinetic_history_from_notes(
                 let mut changed = false;
 
                 let synthetic_uid = ChangeUid::synthetic_for_commit(&commit_oid);
-                if local_env.change_uid == synthetic_uid {
-                    if let Ok(note_uid) = ChangeUid::parse_flexible(&note.change_uid) {
-                        if note_uid != synthetic_uid {
-                            local_env.change_uid = note_uid;
-                            changed = true;
-                        }
-                    }
+                if local_env.change_uid == synthetic_uid
+                    && let Ok(note_uid) = ChangeUid::parse_flexible(&note.change_uid)
+                    && note_uid != synthetic_uid
+                {
+                    local_env.change_uid = note_uid;
+                    changed = true;
                 }
 
                 let mut seen_preds: BTreeSet<String> = local_env

@@ -191,7 +191,7 @@ struct Writer {
 
 impl Writer {
     fn pad(&mut self, n: usize) {
-        while self.buf.len() % n != 0 {
+        while !self.buf.len().is_multiple_of(n) {
             self.buf.push(0);
         }
     }

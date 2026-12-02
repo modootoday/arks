@@ -1079,25 +1079,24 @@ fn g52_plain_external_git_remote_interop_and_mock_github_stack() {
                             Ok(0) => break,
                             Ok(n) => {
                                 raw.extend_from_slice(&tmp_buf[..n]);
-                                if header_end.is_none() {
-                                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
-                                    {
-                                        let end = pos + 4;
-                                        header_end = Some(end);
-                                        let hdr_str = String::from_utf8_lossy(&raw[..pos]);
-                                        for line in hdr_str.lines() {
-                                            if let Some((k, v)) = line.split_once(':') {
-                                                if k.eq_ignore_ascii_case("content-length") {
-                                                    content_len = v.trim().parse().unwrap_or(0);
-                                                }
-                                            }
+                                if header_end.is_none()
+                                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let end = pos + 4;
+                                    header_end = Some(end);
+                                    let hdr_str = String::from_utf8_lossy(&raw[..pos]);
+                                    for line in hdr_str.lines() {
+                                        if let Some((k, v)) = line.split_once(':')
+                                            && k.eq_ignore_ascii_case("content-length")
+                                        {
+                                            content_len = v.trim().parse().unwrap_or(0);
                                         }
                                     }
                                 }
-                                if let Some(end) = header_end {
-                                    if raw.len() >= end + content_len {
-                                        break;
-                                    }
+                                if let Some(end) = header_end
+                                    && raw.len() >= end + content_len
+                                {
+                                    break;
                                 }
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,

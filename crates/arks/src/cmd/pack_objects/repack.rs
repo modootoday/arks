@@ -284,11 +284,11 @@ pub(crate) fn build_repack_pack(
                     base_idx: Some(pos),
                     ..
                 } if reuse_delta => {
-                    if let Some((base_kind, base_depth)) = state[pos] {
-                        if base_depth < max_depth_u16 {
-                            state[i] = Some((base_kind, base_depth + 1));
-                            accepted_count += 1;
-                        }
+                    if let Some((base_kind, base_depth)) = state[pos]
+                        && base_depth < max_depth_u16
+                    {
+                        state[i] = Some((base_kind, base_depth + 1));
+                        accepted_count += 1;
                     }
                 }
                 ReusableRepr::Delta {
@@ -474,21 +474,21 @@ pub(crate) fn build_repack_pack(
                 } if reuse_delta => {
                     let base_info =
                         state[pos].or_else(|| claimed.get(&base_oid).map(|c| (c.kind, c.depth)));
-                    if let Some((base_kind, base_depth)) = base_info {
-                        if base_depth < max_depth_u16 {
-                            let d = base_depth + 1;
-                            state[i] = Some((base_kind, d));
-                            claimed.insert(
-                                oid,
-                                ClaimedEntry {
-                                    pack_idx: p_idx,
-                                    entry_idx: i,
-                                    kind: base_kind,
-                                    depth: d,
-                                    base_oid: Some(base_oid),
-                                },
-                            );
-                        }
+                    if let Some((base_kind, base_depth)) = base_info
+                        && base_depth < max_depth_u16
+                    {
+                        let d = base_depth + 1;
+                        state[i] = Some((base_kind, d));
+                        claimed.insert(
+                            oid,
+                            ClaimedEntry {
+                                pack_idx: p_idx,
+                                entry_idx: i,
+                                kind: base_kind,
+                                depth: d,
+                                base_oid: Some(base_oid),
+                            },
+                        );
                     }
                 }
                 ReusableRepr::Delta {
@@ -579,13 +579,12 @@ pub(crate) fn build_repack_pack(
                 rstack.pop();
                 continue;
             }
-            if let Some(c) = claimed.get(&o) {
-                if let Some(base_oid) = c.base_oid {
-                    if !reused_placed.contains(&base_oid) {
-                        rstack.push(base_oid);
-                        continue;
-                    }
-                }
+            if let Some(c) = claimed.get(&o)
+                && let Some(base_oid) = c.base_oid
+                && !reused_placed.contains(&base_oid)
+            {
+                rstack.push(base_oid);
+                continue;
             }
             rstack.pop();
             reused_placed.insert(o);
