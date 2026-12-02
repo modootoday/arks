@@ -21,8 +21,10 @@ mod durable;
 mod error;
 mod manager;
 mod mode;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod pipeline;
 mod resource;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod shared_index;
 mod types;
 
@@ -30,6 +32,7 @@ pub use durable::{DurableLeaseStore, LEASES_REL};
 pub use error::LeaseError;
 pub use manager::LeaseManager;
 pub use mode::WriterSession;
+#[cfg(not(target_arch = "wasm32"))]
 pub use pipeline::{
     BatchApplyReceipt, PrepItem, PreparedObject, TipUpdate, apply_batch, materialize_objects,
     objects_dir, prep_hash, prep_hash_parallel, shard_refns, shard_worktree,
@@ -39,6 +42,7 @@ pub use resource::{
     PREFIX_REFNS, domain_submodule, domain_worktree, hook_scope, index_scope, is_typed,
     maint_scope, refns,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use shared_index::{
     SHARED_INDEX_RESOURCE, SharedIndexWriteReceipt, apply_shared_index_entries,
     shared_index_resource, try_grant_shared_index,
