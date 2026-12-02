@@ -1,0 +1,72 @@
+---
+name: arks-stacked-pr
+description: Decompose multi-layer engineering work into small stacked pull requests using arks, chain branch bases (--base), declare Depends on #PR links, and restack cleanly after upstream merges. Use when implementing multi-file features, refactors, or stacked PR workflows on v1.x or v2.x arks.
+license: MIT OR Apache-2.0
+metadata:
+  author: modootoday
+  arks-lines: "v1,v2"
+---
+
+# Stacked PR Workflow with `arks`
+
+Replace flat fan-out PRs off `main` and monolithic 1,000-line PRs with small, reviewable **stacked PRs** where each layer builds directly on its parent branch.
+
+## 1. Decompose Work Into 2-4 Reviewable Layers
+
+Split non-trivial changes bottom-up before writing code:
+
+1. **Layer 1 (`base: main`):** Spec, schema/migrations, domain types, and pure unit tests (`feat/<topic>-01-model`).
+2. **Layer 2 (`base: feat/<topic>-01-model`):** Core engine, API routes, or CLI plumbing (`feat/<topic>-02-core`).
+3. **Layer 3 (`base: feat/<topic>-02-core`):** UI, integration tests, and user docs (`feat/<topic>-03-ui`).
+
+Keep each PR focused on a single concern (`<= 300-400` net lines whenever practical).
+
+## 2. Create and Push Stacked Branches (`arks v1.x` & `v2.x`)
+
+```sh
+# Layer 1 off main
+arks fetch origin
+arks checkout -b feat/auth-01-model origin/main
+# ... commit Layer 1 ...
+arks push -u origin feat/auth-01-model
+arks hub pr create --base main --head feat/auth-01-model \
+  --title "feat(auth): add session token model" \
+  --body "Layer 1 of auth stack."
+
+# Layer 2 stacked directly on Layer 1
+arks checkout -b feat/auth-02-api feat/auth-01-model
+# ... commit Layer 2 ...
+arks push -u origin feat/auth-02-api
+arks hub pr create --base feat/auth-01-model --head feat/auth-02-api \
+  --title "feat(auth): add OAuth callback endpoint" \
+  --body "Depends on #101\n\nLayer 2 of auth stack."
+```
+
+Rules:
+- Always set `--base <parent-branch>` so diffs show only the current layer's delta.
+- Always include `Depends on #<parent-pr>` in the PR description so both human reviewers and automated topology tools recognize the stack even when a PR targets `main`.
+- Never force-push `main` or shared base branches; use `arks push --force-with-lease` on your own feature branches only.
+
+## 3. Restack After Updating or Merging an Upstream Layer
+
+### When Layer 1 receives review edits (still open)
+```sh
+arks checkout feat/auth-02-api
+arks rebase feat/auth-01-model
+arks push --force-with-lease origin feat/auth-02-api
+```
+
+### When Layer 1 merges into `main`
+```sh
+arks fetch origin
+arks checkout feat/auth-02-api
+arks rebase --onto origin/main feat/auth-01-model feat/auth-02-api
+arks push --force-with-lease origin feat/auth-02-api
+# Retarget PR #102 base to main via your forge CLI or web UI
+```
+
+## 4. Optional `arks v2.x` Kinetic Acceleration
+
+When running `arks` 2.x (`arks --version` reports `2.x`), you can inspect and restack chains with Kinetic commands while preserving full Git interchange:
+- Inspect revision lineage and stack relationships with `arks status` / `arks log`.
+- Keep `Arks-Change-Id` trailers intact across restacks (see `arks-change-id`).

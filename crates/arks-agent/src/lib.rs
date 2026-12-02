@@ -17,6 +17,7 @@ mod https;
 pub mod provider;
 mod proxy;
 mod review;
+pub mod skills;
 
 use std::process::ExitCode;
 
@@ -45,6 +46,7 @@ pub const GROUPS: &[&str] = &[
     "run",
     "serve",
     "bot",
+    "skills",
     "doctor",
 ];
 
@@ -65,6 +67,7 @@ COMMANDS:
     provider      list|show|test|set|smoke LLM endpoints (OpenAI, Anthropic, Gemini, xAI, Ollama)
     config        show|path agent configuration (secrets redacted)
     doctor        Configuration and TCP reachability check
+    skills        list|show|install|doctor built-in Agent Skills (offline, cross-agent)
     chat          Multi-turn provider chat (`--message TEXT` repeated)
     review        Review stdin/file via configured provider (`--smoke [--mock]` diagnostic)
     cev-check     Structural CEV path/config inspection (`--json` for structured report)
@@ -99,6 +102,7 @@ pub fn run_from_args(args: &[String]) -> ExitCode {
         "provider" => provider::cmd_provider(&args[1..]),
         "config" => provider::cmd_config(&args[1..]),
         "doctor" => provider::cmd_doctor(&args[1..]),
+        "skills" => skills::cmd_skills(&args[1..]),
         "chat" => review::cmd_chat(&args[1..]),
         "review" => review::cmd_review(&args[1..]),
         "cev-check" => cev::cmd_cev_check(&args[1..]),
