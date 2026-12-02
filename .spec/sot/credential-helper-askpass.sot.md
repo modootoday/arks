@@ -3,11 +3,11 @@ id: sot:root/credential-helper-askpass
 title: Credential helper / askpass (TTY + OS wallets)
 status: active
 created: 2026-11-10T22:40:00Z
-updated: 2026-11-25T00:00:00Z
+updated: 2026-12-03T01:45:00Z
 tags: [credential, askpass, https, auth, fw-cred-askpass, g033-cred-askpass, tty, wincred, libsecret, osxkeychain]
 verify: clean-room
 rel:
-  governs: [crates/arks-remote, crates/arks]
+  governs: [crates/arks-remote, crates/arks, crates/arks-hub]
   depends_on:
     - sot:root/arks-remote
     - sot:root/cli-surface
@@ -23,7 +23,7 @@ rel:
 
 # Credential helper / askpass (TTY + OS wallets)
 
-Version **0.3.1** (0.3.0 adds MUST 7, the OS store helpers `credential-manager` / `credential-wincred`; 0.3.1 pins the Windows target convention and the per-OS CI rows). Unlocks residual **FW-CRED-ASKPASS** as a **Claimed** HTTPS credential surface for `arks` / `arks-remote`: plumbing fill, askpass programs, **TTY terminal prompt**, and **first-party OS wallet helpers** (`wincred` / `libsecret` / `osxkeychain`). Supersedes v0.1.0 “minimal non-interactive / wallets N/A”.
+Version **0.4.0** (0.3.0 adds MUST 7, the OS store helpers `credential-manager` / `credential-wincred`; 0.3.1 pins the Windows target convention and the per-OS CI rows; 0.4.0 adds MUST 8 and in-process interception/fallback for the `arks` forge host store so `gh auth setup-git` configs and `gh`-aliased stock `git` work without spawning `git`/`gh`). Unlocks residual **FW-CRED-ASKPASS** as a **Claimed** HTTPS credential surface for `arks` / `arks-remote`: plumbing fill, askpass programs, **TTY terminal prompt**, and **first-party OS wallet helpers** (`wincred` / `libsecret` / `osxkeychain`). Supersedes v0.1.0 “minimal non-interactive / wallets N/A”.
 
 Primary docs (cite; do not paste):
 
@@ -39,9 +39,10 @@ Primary docs (cite; do not paste):
 2. **Fill order.** When HTTPS needs credentials and URL userinfo is absent, fill MUST combine, in this order (gitcredentials requesting-credentials + helper loop):
    1. Existing attributes already present on the description
    2. Environment-backed values `ARKS_REMOTE_USERNAME` / `ARKS_REMOTE_PASSWORD` (arks product env helper; secrets never from the tree)
-   3. Configured `credential.helper` entries — invoke with operation `get` / `store` / `erase` per gitcredentials custom-helper rules (`!` shell snippet, absolute path, or helper name). Helper names **`wincred`**, **`libsecret`**, and **`osxkeychain`** MUST resolve to **arks first-party** wallet helpers (in-process and/or `arks credential-<name>`). Helper name **`store`** MUST resolve to an **in-engine** file store (stock `~/.git-credentials` format; override via `ARKS_CREDENTIAL_STORE`). Short helper names MUST resolve to a standalone `git-credential-<name>` executable on PATH when not first-party — **never** `Command::new("git")` / `git credential-<name>`. **Absolute:** arks MUST NOT spawn the `git` or `gh` binaries (including bang helpers from `gh auth setup-git`); refuse those helpers with a clear error and prefer store/wincred/libsecret/osxkeychain.
-   4. `GIT_ASKPASS`, else `core.askPass`, else `SSH_ASKPASS` — run the program with a prompt argv; read one line from stdout
-   5. **TTY terminal prompt** when `GIT_TERMINAL_PROMPT` is unset or not `0` and a controlling terminal is available — prompt on the TTY for username (if missing) and password (gitcredentials step 4). When no TTY is available or `GIT_TERMINAL_PROMPT=0`, skip this step (fail closed if still incomplete).
+   3. Configured `credential.helper` entries — invoke with operation `get` / `store` / `erase` per gitcredentials custom-helper rules (`!` shell snippet, absolute path, or helper name). Helper names **`wincred`**, **`libsecret`**, and **`osxkeychain`** MUST resolve to **arks first-party** wallet helpers (in-process and/or `arks credential-<name>`). Helper name **`store`** MUST resolve to an **in-engine** file store (stock `~/.git-credentials` format; override via `ARKS_CREDENTIAL_STORE`). Bang helpers of the form `!<gh|arks> auth git-credential` (matching bare or quoted POSIX/Windows paths with optional `.exe`, e.g., `!gh auth git-credential`, `!'C:\Program Files\GitHub CLI\gh.exe' auth git-credential`, `!arks auth git-credential`) MUST be intercepted **in-process** by the **arks** forge host-store resolver without spawning `gh` or `git`: on `get`, resolve matching HTTP(S) host credentials from `ARKS_HUB_HOSTS_FILE` / `ARKS_HUB_TOKEN_FILE` sibling `hub-hosts.json` / `~/.config/arks/hub-hosts.json` (normalizing `api.github.com` to `github.com`), plus `ARKS_HUB_TOKEN` (when `ARKS_HUB_API` matches the target host) or `GH_TOKEN` / `GITHUB_TOKEN` (for `github.com` when no `ARKS_HUB_HOSTS_FILE` / `ARKS_HUB_TOKEN_FILE` isolation override is set), returning the active account login (or `x-access-token` if empty) as `username` and token as `password`, or empty on host miss so later helpers in the chain still run; on `store` / `erase`, succeed as no-ops. Short helper names MUST resolve to a standalone `git-credential-<name>` executable on PATH when not first-party — **never** `Command::new("git")` / `git credential-<name>`. **Absolute:** arks MUST NOT spawn the `git` or `gh` binaries; refuse all other `git` or `gh` helper invocations with a clear error.
+   4. **In-process `arks` forge host-store fallback** when `CredentialSource::discover()` runs (after configured `credential.helper` entries and before `GIT_ASKPASS` / TTY) — look up matching HTTP(S) host credentials in `hub-hosts.json` / forge token env vars as in step 2.3 so `arks auth login -h <host>` authenticates `arks fetch`/`pull`/`push`/`clone` even when no `credential.helper` is configured.
+   5. `GIT_ASKPASS`, else `core.askPass`, else `SSH_ASKPASS` — run the program with a prompt argv; read one line from stdout
+   6. **TTY terminal prompt** when `GIT_TERMINAL_PROMPT` is unset or not `0` and a controlling terminal is available — prompt on the TTY for username (if missing) and password (gitcredentials step 4). When no TTY is available or `GIT_TERMINAL_PROMPT=0`, skip this step (fail closed if still incomplete).
 3. **OS wallet helpers (first-party).** For helper names `wincred` / `libsecret` / `osxkeychain`:
    - `get` / `store` / `erase` MUST implement the credential-helper stdin/stdout protocol.
    - Target key shape MUST be `git:{protocol}://{host}` (path omitted unless `credential.useHttpPath` is true — default omit path, matching common Git wallet helpers).
@@ -60,6 +61,7 @@ Primary docs (cite; do not paste):
    - **Windows target names follow Git Credential Manager** ([WindowsCredentialManager.cs](https://github.com/git-ecosystem/git-credential-manager/blob/main/src/Core/Interop/Windows/WindowsCredentialManager.cs), `CreateTargetName` / `IsMatch` / `AddOrUpdate`): `store` writes the account-less target unless that target already holds a different account, in which case the target carries the account as userinfo (`git:{protocol}://{account}@{host}…`, `@` in the account written as `_`); `get` / `erase` enumerate `git:{protocol}://*` and match protocol, host (with port) and path case-insensitively with any userinfo removed, then the username exactly when one is given; the password blob is UTF-16LE.
    - **No store reachable** (no session bus, no Secret Service on the bus, no default collection, no keychain or logon session at run time, or an OS without a backend): `store` MUST fail non-zero with an error naming the reason and store nothing; `get` MUST print nothing and exit 0 (git then keeps asking other sources); `erase` MUST exit 0 (nothing can be stored there). `ARKS_CREDENTIAL_BACKEND=none` forces this state for tests; `ARKS_CREDENTIAL_BACKEND=fake` selects a test store.
    - Tests MUST NOT touch a real user credential: real-store round trips use a unique `arks-test-<random>.example.com` host and erase it; Linux round trips run against a private bus.
+8. **Forge `git-credential` bridge (`arks auth git-credential`).** `arks auth git-credential <get|store|erase>` MUST speak the `git-credential` stdin/stdout attribute protocol (`protocol=`, `host=`, `username=`, `password=`) backed strictly by the `arks` forge auth store (`hub-hosts.json` + forge token env fallback; never spawning `git` or `gh`), returning empty stdout with exit 0 on unknown/non-HTTP(S) hosts and no-oping on `store`/`erase`, so a `gh`-aliased/shimmed `arks` binary transparently serves stock `git` HTTPS credential requests. (`arks auth setup-git` itself remains out of scope.)
 
 ### MAY
 
