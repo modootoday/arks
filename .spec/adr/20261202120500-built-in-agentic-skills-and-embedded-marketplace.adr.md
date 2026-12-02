@@ -10,7 +10,6 @@ rel:
     - research:root/20261202120000
     - sot:root/arks-agent-product-intent
     - sot:root/arks-agent-cli-surface
-    - sot:root/multi-line-maintenance-and-session-topology
 ---
 
 # Adopt built-in Agent Skills, embedded marketplace, and offline `arks agent skills` installer across v1 and v2

@@ -14,7 +14,6 @@ rel:
     - sot:root/arks-agent-cli-surface
     - sot:root/public-surface
     - sot:root/language-english-only
-    - sot:root/multi-line-maintenance-and-session-topology
 ---
 
 # arks built-in Agent Skills and embedded marketplace

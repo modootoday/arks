@@ -10,7 +10,6 @@ rel:
     - sot:root/arks-agent-product-intent
     - sot:root/arks-agent-cli-surface
     - sot:root/public-surface
-    - sot:root/multi-line-maintenance-and-session-topology
 ---
 
 # Agentic coding skills ecosystem, discovery paths, and universal distribution survey
