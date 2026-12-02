@@ -16,6 +16,7 @@
   <a href="https://github.com/modootoday/arks/actions/workflows/ci.yml"><img src="https://github.com/modootoday/arks/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/modootoday/arks/releases"><img src="https://img.shields.io/github/v/release/modootoday/arks?label=release" alt="Release" /></a>
   <a href="https://arks.build/"><img src="https://img.shields.io/badge/docs-arks.build-0a66c2" alt="Docs" /></a>
+  <a href="https://github.com/apps/arks-build"><img src="https://img.shields.io/badge/GitHub%20App-Arks%20Build-24292f" alt="Arks Build GitHub App" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue" alt="License" /></a>
   <img src="https://img.shields.io/badge/rust-1.88%2B-orange" alt="Rust 1.88+" />
 </p>
@@ -91,7 +92,7 @@ More onboarding steps and remote migration (`arks migrate --from-url`): [Quickst
 
 ## Architecture
 
-One binary (`arks`) groups four `1.x` GA (`v1.3.6` live) capabilities under the **arks** family — **Arks Core** (Git-symmetric CLI + scoped leases + shared-index on standard `.git`), **Arks Hub** (flat `gh`-parity forge client), **Arks Serve** (single-process self-hosted forge), and **Arks Daemon** (`git://` daemon parity) — with opt-in **Arks Kinetic** dual-plane stacks on the `v2.0` branch. Product paths **never** spawn `git` or `gh`.
+One binary (`arks`) groups the **arks** product family (`1.x` GA `v1.3.9` live) — **Arks Core** (Git-symmetric CLI + leases on standard `.git`), **Arks Serve** (single-process self-hosted forge), **Arks Build** ([GitHub App](https://github.com/apps/arks-build) for PR Lease Guard & `.arks-app.toml` policy checks), **Arks Hub** (flat `gh`-parity forge client), and **Arks Daemon** (`git://` daemon parity) — plus opt-in **Arks Kinetic** dual-plane stacks on the `v2.0` branch. Product paths **never** spawn `git` or `gh`.
 
 ```mermaid
 flowchart LR
@@ -110,23 +111,25 @@ flowchart LR
 
 | Challenge | How arks responds |
 |-----------|-------------------|
-| Multi-agent / multi-session orchestration contends on one repository | **Arks Core** native Rust engine with scoped leases, batch-apply, worktree/ref-shard, and shared-index N-way support |
-| Switching VCS tools breaks muscle memory and CI scripts | Git-symmetric CLI (`git` / `gh` / `arks` personalities) adoptable via alias or PATH shim |
+| Multi-agent / multi-session contention on one repo | **Arks Core** native Rust engine with scoped leases, batch-apply, worktree/ref-shard, and shared-index N-way support |
+| Switching VCS tools breaks muscle memory and CI | Git-symmetric CLI (`git` / `gh` / `arks` personalities) adoptable via alias or PATH shim |
 | Proprietary object stores break existing Git tooling | Standard filesystem `.git` object store; inspect or interop with stock `git` anytime |
-| Self-hosting requires stitching together separate services | Single-process **Arks Serve** (`arks serve`) with Smart HTTP, SSH, TLS, OpenAPI 3.1 REST API, OAuth 2.1/OIDC, and embedded PWA SSR Web UI |
+| Self-hosting requires stitching separate services | Single-process **Arks Serve** (`arks serve`) with Smart HTTP, SSH, TLS, OpenAPI 3.1 REST API, OAuth 2.1/OIDC, and PWA SSR Web UI |
+| Parallel PRs collide on hot files on GitHub | **Arks Build** ([GitHub App](https://github.com/apps/arks-build)) runs deterministic PR Lease Guard & `.arks-app.toml` checks with zero LLM cost |
 
 **arks is not an agent framework.** It is the revision layer that multi-session environments share. Optional `arks agent …` is an explicit extension on the same binary, not the core product story.
 
 ## Verified Surface Summary
 
-| Surface | Role | Clean-Room Verification Status |
-|---------|------|--------------------------------|
-| **Arks Core** (`git` / `arks` personalities) | Native Git engine, scoped leases, shared-index & argv symmetry | **185/185 CLI commands Verified (0 Partial)** ([zero-partial receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129010000-v1-0-0-zero-partial-verified/receipt.json)); **1,852/1,852** pin-2.39.5 options accepted, **4,446/4,549** flag-corpus lines identical (**0 unreasoned**, [pre-release receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261128052500-final-pre-release-receipt)); 1:1 stock-Git exhaustive oracle (symlinks `120000`, `porcelain=v2` unmerged `u`, `--git-dir`/`--work-tree`, unborn `HEAD`, plumbing stdin; [CLI oracle](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129075000-v1-7-0-cli-exhaustive-oracle/receipt.json)); **19/19** journeys faster than stock Git 2.39.5 (`0.17x–0.73x`, [Perf Round 1](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129060000-v1-5-0-perf-round1/receipt.json) · [Perf Round 2](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129064500-v1-6-0-perf-round2/receipt.json)); **22/24** `v1.3.0` 10k-monorepo & deep-history scale workloads `≤ 1.00x` Git 2.43.0 (**`0.697x`** geomean, `0.98x` pack size, `21.9 MiB` peak RSS; [scale report](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129201620-v1-2-0-scale-bench-final/report.md)) |
-| **Arks Serve** (`arks serve`) | Single-process Git HTTP + SSH + TLS + Forge API | HTTP git wire, in-process SSH, in-process TLS, zero-downtime `SIGHUP`/mtime config reload, `(mtime, len)`-validated `ForgeStore` `RwLock` cache (256 concurrent reads + 16 interleaved writes), `TCP_NODELAY`, pre-spawn `503` cap, bounded HTTP/1.1 Keep-Alive (64 req/conn, 256-request soak `fd_delta=0`), gzip bomb `413` cap, all-in-one TLS+SSH+LFS 128-request soak (`fd_delta=0`), and local forge-in-serve E2E verified ([Perf Round 2](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129064500-v1-6-0-perf-round2/receipt.json), [Perf Round 1](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129060000-v1-5-0-perf-round1/receipt.json), [soak receipt](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129020000-v1-1-0-edge-parity-soak/receipt.json), [self-host receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261111011425-self-host-forge-e2e), [SSH receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261125031426-claimed-ssh), [TLS receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261110233652-claimed-tls)); `v1.3.x` additions (OpenAPI 3.1, RFC 9457/8288, `SIGTERM` drain, `/livez`+`/readyz`, online `backup`/`restore`, Git LFS Locking) covered by cross-OS CI and live host probes (clean-room receipts pending) |
-| **Embedded Forge Web UI & Security** | Multi-repo SSR Web UI, REST APIs, RBAC, 2FA, LFS | Hardened Web UI (`0/135` OSV/RustSec CVEs on `v1.3.0`, `0/140` on `v1.3.2`+, atomic `ForgeStoreTx` across 68 write paths / 60-thread stress, 32-thread `arks-lease`/`arks-object` & 16-thread LFS unique atomic temp writes, `0` production `.unwrap()`, `/healthz`, `/metrics`, HSTS, PBKDF2/CSRF/RBAC, 2FA, OAuth Device Flow auth/CSRF anti-impersonation, `ARKS_DISABLE_REGISTRATION`, global logout revocation, private-repo `401`, HTTP/REST/SSH/LFS archived `403`, SSRF-guarded webhooks, Actions/leases APIs) verified in Docker ([atomic store](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129030000-v1-2-0-atomic-store-v2/receipt.json) · [CVE-zero & security](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129034500-v1-3-0-cve-security-durability/receipt.json) · [OAuth device auth](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129041500-v1-4-0-oauth-device-auth-ci/receipt.json) · [enterprise](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261128180000-v0-4-0-enterprise-cleanroom) · [hardening](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261128190000-v0-5-0-hardening-cleanroom)); `v1.3.x` additions (OIDC RP/Provider, OAuth 2.1 AS, `sshsig` verification, 5-level repo RBAC, Lucide sprite, WCAG 2.2 AA, PWA) covered by cross-OS CI and live host probes (clean-room receipts pending) |
-| **Arks Daemon** (`arks daemon`) | `git://` peer (`git-daemon` symmetry) | **37/37 Parity + 2 arks-only, Missing=0** against stock `git 2.39.5` in Docker (Windows CI-tested); byte-identical ustar archive and POSIX syslog verified |
-| **Arks Hub** (`arks pr` / `issue` / `auth` …) | Flat `gh`-peer forge client (never spawns `gh`) | **171/171 v1 rows verified, Missing=0, Deferred=0** (Docker re-receipt + 6/12-agent concurrent local-forge receipt); HTTPS remote client verified; out-of-scope groups fail closed with exit 2 |
-| **Optional Agent (`arks agent …`)** | Review / CEV extension | Docker OpenAI-compatible fixture E2E verified; plain-HTTP smokes are diagnostics; HTTPS TLS client + live vendor smoke (host-advisory) |
+| Surface | Role | Verification Status |
+|---------|------|---------------------|
+| **Arks Core** | Native Git CLI, leases & shared-index | **185/185 CLI Verified (0 Partial)** · **1,852/1,852** Git 2.39.5 options · 1:1 exhaustive oracle · **19/19** journeys `0.17x–0.73x` · **22/24** 10k-monorepo scale workloads (`0.697x` geomean). Receipts: [zero-partial](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129010000-v1-0-0-zero-partial-verified/receipt.json) · [CLI oracle](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129075000-v1-7-0-cli-exhaustive-oracle/receipt.json) · [scale](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129201620-v1-2-0-scale-bench-final/report.md) |
+| **Arks Serve** | Single-process Git HTTP, SSH, TLS & API | Smart HTTP, SSH, TLS, `SIGHUP`/mtime reload, Keep-Alive & TLS+SSH+LFS soaks (`fd_delta=0`), and local forge E2E clean-room verified ([Perf Round 2](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129064500-v1-6-0-perf-round2/receipt.json) · [soak](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129020000-v1-1-0-edge-parity-soak/receipt.json) · [SSH](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261125031426-claimed-ssh) · [TLS](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261110233652-claimed-tls)). `v1.3.x` OpenAPI 3.1, RFC 9457/8288, `SIGTERM` drain, online backup/restore & LFS Locking: cross-OS CI + host probes (clean-room pending). |
+| **Forge Web UI & Security** | Multi-repo SSR UI, RBAC, 2FA & LFS | `0/135` (`0/140` `v1.3.2`+) OSV CVEs, atomic `ForgeStoreTx` (68 write paths), `0` `.unwrap()`, 2FA, Device Flow, private `401` / archived `403`, and HMAC webhooks clean-room verified ([atomic store](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129030000-v1-2-0-atomic-store-v2/receipt.json) · [CVE-zero](https://github.com/modootoday/arks/blob/main/.spec/evidence/20261129034500-v1-3-0-cve-security-durability/receipt.json) · [enterprise](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261128180000-v0-4-0-enterprise-cleanroom)). `v1.3.x` OAuth 2.1/OIDC, `sshsig`, 5-level RBAC, WCAG 2.2 AA & PWA: cross-OS CI + host probes (clean-room pending). |
+| **Arks Build** | GitHub App (PR Lease Guard & policy gate) | Pure-Rust `.arks-app.toml` glob & policy core green in cross-OS CI ([Install on GitHub](https://github.com/apps/arks-build) · [Docs](docs/arks-build.md)); live GitHub.com checks are secrets-gated opt-in. |
+| **Arks Hub** | Flat `gh`-peer forge client | **171/171 v1 rows verified** (`Missing=0`, `Deferred=0`), HTTPS remote client verified; out-of-scope groups fail closed with exit 2. |
+| **Arks Daemon** | `git://` peer (`git-daemon` symmetry) | **37/37 Parity + 2 arks-only** (`Missing=0`) against stock Git 2.39.5 in Docker; ustar archive & POSIX syslog verified. |
+| **Optional Agent** | `arks agent …` review / CEV extension | Docker OpenAI-compatible fixture E2E verified; HTTPS live vendor smoke is host-advisory. |
 
 ### Arks Serve quick start
 
@@ -157,13 +160,13 @@ Full reference: [Workflows](docs/workflows.md), [Built-in Agent Skills](docs/age
 
 ## Performance & Resilience (Evidence, Not Slogans)
 
-Clean-room Docker verification compared stock Git **2.39.5** to release `arks` on a 19-journey contention suite, complemented by cgroup-capped Docker overload, 10k-monorepo, endurance soak, and chaos stress runs (`--cpus=1.5`, `--memory=512m`, `--ulimit nofile=1024:1024`). Read timings and stress measurements as scoped receipts, not as blanket speed marketing:
+Clean-room Docker verification compared stock Git **2.39.5** to release `arks` on a 19-journey contention suite alongside cgroup-capped Docker overload, 10k-monorepo, endurance soak, and chaos runs (`--cpus=1.5`, `--memory=512m`). Read measurements as scoped receipts, not blanket speed marketing:
 
-| Target | Result | Clean-Room / Stress Receipts |
-|--------|--------|------------------------------|
-| ≤0.8× median wall-clock across all 19 journeys | **19/19** | [Measurement `c1b0b24`](.spec/evidence/20261110003836-g19-remeasure-c1b0b24/) · [Baseline receipt](.spec/evidence/20261109090000-m17-exit-g19-measured-19/) |
-| Aggressive ≤0.5× median wall-clock | **19/19** (sole Docker hardlink run) | [19/19 receipt](.spec/evidence/20261111032000-eng-hard-alias-hardlink-g19/) · [Prior partial](.spec/evidence/20261111003444-u-ladder-partial-gap-close/) · [Archival 8/8](.spec/evidence/20261110142500-g19-remeasure-pf5-8of8/) |
-| Overload, 10k monorepo, soak & chaos (Docker cgroup) | **6/6 suites PASS · 0 open findings** (100-agent worktree+lease **100%** / `71.0 c/s` vs shared Git **4%**; 5× cap `1,090/1,090` `503 Retry-After: 1` + **48/48** Slowloris `408`; 340-client Forge `0` lost updates; 10,002-file monorepo `< 64 MiB` RSS / `diff --stat` `0.91×` Git; `SIGKILL`×3 `orphan_tmps=0` / `ENOSPC` / `RLIMIT_NOFILE=128` `EMFILE` survival / `SIGHUP`×10 `5,623/5,623` 200; 5m mixed soak **46,898/46,898** 200, **`0.0 kB` RSS growth**, `p95: 1.52→1.18ms`, `fd_delta=0`) | [Final 6/6 receipt](.spec/evidence/20261129164822-v1-2-0-final-s1-s6-zero-findings/) · [v1.2.0 baseline](.spec/evidence/20261129150802-v1-2-0-stress-overload-baseline/) · [Stress & resilience](docs/resilience.md) |
+| Target | Result | Receipts |
+|--------|--------|----------|
+| Broad contention bar (`≤ 0.8×` wall-clock) | **19/19 journeys** | [Measurement `c1b0b24`](.spec/evidence/20261110003836-g19-remeasure-c1b0b24/) · [Baseline](.spec/evidence/20261109090000-m17-exit-g19-measured-19/) |
+| Strict bar (`≤ 0.5×` wall-clock) | **19/19** (sole Docker hardlink run) | [19/19 receipt](.spec/evidence/20261111032000-eng-hard-alias-hardlink-g19/) · [Archival 8/8](.spec/evidence/20261110142500-g19-remeasure-pf5-8of8/) |
+| Overload, 10k monorepo, soak & chaos | **6/6 suites PASS · 0 open findings** (`0.0 kB` RSS growth, `fd_delta=0`, `0` lost updates across 46,898 soak reqs) | [Final 6/6 receipt](.spec/evidence/20261129164822-v1-2-0-final-s1-s6-zero-findings/) · [Stress & resilience](docs/resilience.md) |
 
 Charts and methodology: [Performance](docs/performance.md) and [Stress & resilience](docs/resilience.md). Prefer ratios over raw milliseconds across receipts. Host-only timings are advisory.
 
@@ -180,12 +183,15 @@ Full details: [Limits](docs/limits.md) and [Git vs arks](docs/git-vs-arks.md).
 
 Interactive documentation site: **[https://arks.build/](https://arks.build/)**
 
-| Section | Pages |
-|---------|-------|
-| **Get Started** | [Overview](docs/overview.md) · [Install & setup](docs/install.md) · [Getting started](docs/getting-started.md) · [Quickstart & Migration](docs/quickstart-migration.md) · [Workflows](docs/workflows.md) |
-| **Guides** | [Concurrent sessions](docs/concurrent-sessions.md) · [Alias `git` → `arks`](docs/alias-git-arks.md) · [Reftable & native LFS](docs/storage-and-lfs.md) · [History & maintenance](docs/history-and-maintenance.md) · [Arks Serve (self-host)](docs/self-host.md) · [Forge Web UI](docs/forge-web-ui.md) · [Forge security & auth](docs/forge-security.md) · [Arks Hub (forge client)](docs/arks-hub.md) · [Actions & local CI](docs/actions-ci.md) · [Agent](docs/agent.md) · [Agent skills](docs/agent-skills.md) |
-| **Reference** | [CLI personality](docs/cli-personality.md) · [REST API reference](docs/rest-api.md) · [Operations & deploy](docs/operations.md) · [Ports](docs/ports.md) · [Arks Daemon](docs/daemon.md) · [Release channels](docs/release.md) · [Forge scale](docs/forge-scale.md) |
-| **Honesty & Benchmarks** | [Completeness](docs/completion.md) · [Git vs arks](docs/git-vs-arks.md) · [Performance](docs/performance.md) · [Stress & resilience](docs/resilience.md) · [Limits](docs/limits.md) |
+| Pillar | Pages |
+|--------|-------|
+| **Start** | [Overview](docs/overview.md) · [Install & setup](docs/install.md) · [Getting started](docs/getting-started.md) · [Quickstart & migration](docs/quickstart-migration.md) · [Workflows](docs/workflows.md) |
+| **Core** | [CLI personality](docs/cli-personality.md) · [Alias `git` → `arks`](docs/alias-git-arks.md) · [Concurrent sessions](docs/concurrent-sessions.md) · [Reftable & native LFS](docs/storage-and-lfs.md) · [History & maintenance](docs/history-and-maintenance.md) · [Arks Daemon](docs/daemon.md) |
+| **Kinetic** | [Arks Kinetic](docs/kinetic.md) · [Workspaces & scale](docs/kinetic-workspaces.md) · [Stacks, `push --onto` & UI](docs/kinetic-forge-ui.md) · [Agent swarms](docs/kinetic-swarm.md) · [From Git / jj / Sapling](docs/migrating-from-jj-sapling.md) |
+| **Serve** | [Arks Serve](docs/self-host.md) · [Forge Web UI](docs/forge-web-ui.md) · [Forge security & auth](docs/forge-security.md) · [REST API & OpenAPI](docs/rest-api.md) · [Operations & deploy](docs/operations.md) · [Ports](docs/ports.md) · [Forge scale](docs/forge-scale.md) |
+| **Build** | [Arks Build (GitHub App)](docs/arks-build.md) · [Install on GitHub](https://github.com/apps/arks-build) |
+| **Hub & Agent** | [Arks Hub](docs/arks-hub.md) · [Actions & local CI](docs/actions-ci.md) · [Arks Agent](docs/agent.md) · [Agent skills](docs/agent-skills.md) |
+| **Honesty** | [Completeness](docs/completion.md) · [Git vs arks](docs/git-vs-arks.md) · [Performance](docs/performance.md) · [Stress & resilience](docs/resilience.md) · [Limits](docs/limits.md) · [Release channels](docs/release.md) · [Contribute](docs/contribute.md) |
 
 Maintainer specifications, clean-room matrices, and agent routing live under [`.spec/`](.spec/), [`verify/`](verify/), and [`AGENTS.md`](AGENTS.md).
 
