@@ -482,8 +482,22 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cev::contains_hangul;
     use tempfile::tempdir;
+
+    fn is_hangul_char(c: char) -> bool {
+        matches!(
+            c as u32,
+            0xAC00..=0xD7A3
+                | 0x1100..=0x11FF
+                | 0x3130..=0x318F
+                | 0xA960..=0xA97F
+                | 0xD7B0..=0xD7FF
+        )
+    }
+
+    fn contains_hangul(text: &str) -> bool {
+        text.chars().any(is_hangul_char)
+    }
 
     #[test]
     fn embedded_skills_satisfy_agentskills_spec_and_english_only() {
