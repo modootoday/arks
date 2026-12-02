@@ -972,6 +972,228 @@ class TestSelfHealingAndLaneArbitration(unittest.TestCase):
         self.assertNotIn("main:crates/arks/tests/dogfood_core_remote_cli.rs", res["file_overlaps_in_use"])
         self.assertTrue(any("concurrent file overlap on v2.0:crates/arks/tests/dogfood_core_remote_cli.rs" in e for e in res["errors"]))
 
+    def test_find_failed_required_checks_waits_for_completion_and_ignores_advisory(self) -> None:
+        # Still-running required check suppresses escalation even if another required check failed.
+        in_progress_pr = {
+            "statusCheckRollup": [
+                {"name": "test (windows-2025)", "status": "COMPLETED", "conclusion": "FAILURE"},
+                {"name": "test (ubuntu-24.04)", "status": "IN_PROGRESS", "conclusion": ""},
+            ]
+        }
+        self.assertEqual(daily_patrol.find_failed_required_checks(in_progress_pr), [])
+        self.assertEqual(port_control.find_failed_required_checks(in_progress_pr), [])
+
+        # Advisory-only failures are ignored when all required checks succeeded.
+        advisory_only_pr = {
+            "statusCheckRollup": [
+                {"name": "agy hygiene (advisory)", "status": "COMPLETED", "conclusion": "FAILURE"},
+                {"name": "test (ubuntu-24.04)", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"name": "test (windows-2025)", "status": "COMPLETED", "conclusion": "SUCCESS"},
+            ]
+        }
+        self.assertEqual(daily_patrol.find_failed_required_checks(advisory_only_pr), [])
+        self.assertEqual(port_control.find_failed_required_checks(advisory_only_pr), [])
+
+        # Completed required failure is detected; rerun turning green clears it.
+        failed_pr = {
+            "statusCheckRollup": [
+                {"name": "lint (fmt + clippy)", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {
+                    "name": "test (windows-2025)",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/modootoday/arks/actions/runs/1/job/2",
+                },
+            ]
+        }
+        failed = daily_patrol.find_failed_required_checks(failed_pr)
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["name"], "test (windows-2025)")
+        self.assertEqual(failed[0]["conclusion"], "FAILURE")
+        self.assertEqual(port_control.find_failed_required_checks(failed_pr), ["test (windows-2025)"])
+
+        rerun_green_pr = {
+            "statusCheckRollup": [
+                {"name": "test (windows-2025)", "status": "COMPLETED", "conclusion": "FAILURE"},
+                {"name": "test (windows-2025)", "status": "COMPLETED", "conclusion": "SUCCESS"},
+            ]
+        }
+        self.assertEqual(daily_patrol.find_failed_required_checks(rerun_green_pr), [])
+        self.assertEqual(port_control.find_failed_required_checks(rerun_green_pr), [])
+
+    def test_red_pr_preempts_same_base_attaches_queued_conflicts_and_bypasses_cap(self) -> None:
+        red_rollup = [
+            {"name": "lint (fmt + clippy)", "status": "COMPLETED", "conclusion": "SUCCESS"},
+            {
+                "name": "test (windows-2025)",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://github.com/modootoday/arks/actions/runs/99/job/101",
+            },
+        ]
+        open_prs = [
+            {
+                "number": 476,
+                "title": "fix(port): [main] port #469",
+                "body": "Fixes #473\nPorts #469\n- **Lane:** L-security\n",
+                "baseRefName": "main",
+                "headRefName": "agy/fix/port-469-to-main",
+                "headRefOid": "abc1234",
+                "isCrossRepository": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "BLOCKED",
+                "statusCheckRollup": red_rollup,
+                "labels": [{"name": "auto-port"}, {"name": "port/none"}],
+                "url": "https://github.com/modootoday/arks/pull/476",
+            },
+            {
+                # Owner-gated red PR must NOT be synthesized into red-pr (prevents infinite loops).
+                "number": 490,
+                "title": "fix(port): [v1.0] port #470",
+                "body": "Ports #470\n- **Lane:** L-security\n",
+                "baseRefName": "v1.0",
+                "headRefName": "agy/fix/port-470-to-v1-0",
+                "headRefOid": "def5678",
+                "isCrossRepository": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "BLOCKED",
+                "statusCheckRollup": red_rollup,
+                "labels": [{"name": "auto-port"}, {"name": "needs-owner"}],
+                "url": "https://github.com/modootoday/arks/pull/490",
+            },
+            {
+                # Fork PR is never trusted for self-healing.
+                "number": 491,
+                "title": "fix(port): fork attempt",
+                "body": "- **Lane:** L-security\n",
+                "baseRefName": "main",
+                "headRefName": "agy/fix/port-471-to-main",
+                "isCrossRepository": True,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "BLOCKED",
+                "statusCheckRollup": red_rollup,
+                "labels": [{"name": "auto-port"}],
+                "url": "https://github.com/modootoday/arks/pull/491",
+            },
+        ]
+        red_items = daily_patrol.build_red_pr_items(open_prs)
+        self.assertEqual([i["number"] for i in red_items], [476])
+        self.assertEqual(red_items[0]["category"], "red-pr")
+        self.assertEqual(red_items[0]["priority"], 2)
+        self.assertEqual(red_items[0]["failed_checks"][0]["name"], "test (windows-2025)")
+
+        # Non-needs-owner red PR #476 is excluded from healthy occupied lanes; needs-owner #490 stays held.
+        occupied = daily_patrol.compute_healthy_occupied_lanes(open_prs)
+        self.assertNotIn(("main", "L-security"), occupied)
+        self.assertEqual(occupied[("v1.0", "L-security")], [490])
+
+        candidates = [
+            {
+                "number": 493,
+                "title": "[Port Conflict] PR #492 (v2.0 -> main)",
+                "url": "https://github.com/modootoday/arks/issues/493",
+                "body": (
+                    "<!-- arks:port-conflict:pr-492:to-main -->\n"
+                    "- **Source Commits (2):** `5a639932`, `2a3cbe7c`\n"
+                ),
+                "author_login": "github-actions[bot]",
+                "labels": ["port-conflict", "needs-human"],
+                "agy_approved_by": "",
+            },
+            {
+                "number": 489,
+                "title": "[Port Conflict] PR #488 (v2.0 -> main)",
+                "url": "https://github.com/modootoday/arks/issues/489",
+                "body": (
+                    "<!-- arks:port-conflict:pr-488:to-main -->\n"
+                    "- **Source Commits (1):** `f2a2bf92`\n"
+                ),
+                "author_login": "github-actions[bot]",
+                "labels": ["port-conflict", "needs-human"],
+                "agy_approved_by": "",
+            },
+            {
+                "number": 499,
+                "title": "[Port Conflict] PR #498 (v1.0 -> v2.0)",
+                "url": "https://github.com/modootoday/arks/issues/499",
+                "body": "<!-- arks:port-conflict:pr-498:to-v2.0 -->",
+                "author_login": "github-actions[bot]",
+                "labels": ["port-conflict", "needs-human"],
+                "agy_approved_by": "",
+            },
+        ]
+        actionable, skipped = daily_patrol.filter_actionable_issues(
+            candidates=candidates,
+            in_flight_issues={473},
+            permission_lookup=lambda _: "none",
+            occupied_lanes=occupied,
+            red_pr_items=red_items,
+        )
+        # P2 red-pr #476 comes first; #489 & #493 on main are preempted & attached; #499 on v2.0 stays eligible.
+        self.assertEqual(
+            [(i["category"], i["number"]) for i in actionable],
+            [("red-pr", 476), ("port-conflict", 499)],
+        )
+        queued = actionable[0]["queued_same_base_conflicts"]
+        self.assertEqual([c["number"] for c in queued], [489, 493])
+        self.assertEqual(queued[0]["source_pr"], 488)
+        self.assertEqual(queued[0]["all_commits"], ["f2a2bf92"])
+        self.assertEqual(queued[1]["source_pr"], 492)
+        self.assertEqual(queued[1]["all_commits"], ["5a639932", "2a3cbe7c"])
+        skipped_map = {s["number"]: s["reason"] for s in skipped}
+        self.assertEqual(skipped_map[489], "preempted_by_red_pr:main")
+        self.assertEqual(skipped_map[493], "preempted_by_red_pr:main")
+
+        # Even at total agent PR cap=6, healing an existing red-pr in place is allowed.
+        needs, reason = daily_patrol.decide_agent_invocation(
+            actionable=actionable, open_agent_prs_total=6, max_agent_prs_total=6
+        )
+        self.assertTrue(needs)
+        self.assertIn("red-pr", reason)
+
+    def test_invoke_prompt_includes_red_pr_failed_checks_and_queued_conflicts(self) -> None:
+        report = {
+            "active_branches": ["main", "v1.0", "v2.0"],
+            "actionable_issues": [
+                {
+                    "kind": "red-pr",
+                    "number": 476,
+                    "priority": 2,
+                    "category": "red-pr",
+                    "title": "fix(port): [main] port #469",
+                    "url": "https://github.com/modootoday/arks/pull/476",
+                    "labels": ["auto-port"],
+                    "trust_source": "open_s_sec_pr",
+                    "target_branch": "main",
+                    "head_branch": "agy/fix/port-469-to-main",
+                    "head_sha": "abc1234",
+                    "source_pr": 469,
+                    "failed_checks": [
+                        {
+                            "name": "test (windows-2025)",
+                            "conclusion": "FAILURE",
+                            "details_url": "https://github.com/modootoday/arks/actions/runs/99/job/101",
+                        }
+                    ],
+                    "queued_same_base_conflicts": [
+                        {
+                            "number": 493,
+                            "title": "[Port Conflict] PR #492 (v2.0 -> main)",
+                            "source_pr": 492,
+                            "all_commits": ["5a639932"],
+                        }
+                    ],
+                    "body_excerpt": "Fixes #473",
+                }
+            ],
+        }
+        prompt = agent_invoker.build_prompt(report, repo="modootoday/arks")
+        self.assertIn('category == "red-pr"', prompt)
+        self.assertIn("test (windows-2025)", prompt)
+        self.assertIn("queued_same_base_conflicts", prompt)
+        self.assertIn("5a639932", prompt)
+        self.assertIn("needs-owner", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
