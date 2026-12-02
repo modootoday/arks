@@ -1,16 +1,24 @@
-//! Built-in Agent Skills catalog and offline installer (`arks agent skills`).
+//! Built-in Agent Skills catalog and installer (`arks agent skills`).
 //!
 //! Single canonical source: `<repo-root>/skills/<name>/SKILL.md` embedded at compile time
-//! via `include_str!` so `arks agent skills` works completely offline with zero external
-//! dependencies (no Node.js, no `pmcp`, no `git`/`gh` subprocesses).
+//! via `include_str!`. By default, `arks agent skills install` delegates to
+//! `npx --yes skills add modootoday/arks` so `arks` avoids maintaining fragile per-IDE
+//! dot-directory tables. Passing `--offline` or `--dir <path>` writes compiled-in bytes
+//! directly to `.agents/skills` (or the specified path) with zero Node.js or network needed.
+//!
+//! Never spawns `git` or `gh`.
 //!
 //! Cite: [[sot:root/arks-built-in-agentic-skills]], [[adr:root/20261202120500]]
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use serde::Serialize;
+
+/// Canonical GitHub repository passed to `npx skills add`.
+pub const CANONICAL_SKILLS_REPO: &str = "modootoday/arks";
 
 /// Compile-time embedded built-in skill definition.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -57,38 +65,7 @@ pub enum InstallScope {
     User,
 }
 
-/// Supported AI coding agent targets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentTarget {
-    Auto,
-    Agents,
-    Claude,
-    Cursor,
-    Codex,
-    Copilot,
-    Gemini,
-    Windsurf,
-    All,
-}
-
-impl AgentTarget {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Self::Auto),
-            "agents" | "open" => Some(Self::Agents),
-            "claude" | "claude-code" => Some(Self::Claude),
-            "cursor" => Some(Self::Cursor),
-            "codex" => Some(Self::Codex),
-            "copilot" | "github" => Some(Self::Copilot),
-            "gemini" | "antigravity" => Some(Self::Gemini),
-            "windsurf" => Some(Self::Windsurf),
-            "all" => Some(Self::All),
-            _ => None,
-        }
-    }
-}
-
-/// Result status for a single skill installation attempt.
+/// Result status for a single offline skill write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallOutcome {
     Written(PathBuf),
@@ -114,141 +91,100 @@ pub struct DoctorEntry {
     pub status: DoctorStatus,
 }
 
-/// Resolve destination skill root directories for an agent target and scope.
-pub fn resolve_target_dirs(
-    target: AgentTarget,
+/// Build the `npx --yes skills add modootoday/arks ...` argument vector.
+pub fn build_npx_install_args(
+    scope: InstallScope,
+    agent: Option<&str>,
+    selected_skills: &[String],
+) -> Vec<String> {
+    let mut argv = vec![
+        "--yes".to_string(),
+        "skills".to_string(),
+        "add".to_string(),
+        CANONICAL_SKILLS_REPO.to_string(),
+    ];
+    if scope == InstallScope::User {
+        argv.push("-g".to_string());
+    }
+    if let Some(a) = agent {
+        argv.push("-a".to_string());
+        argv.push(a.to_string());
+    }
+    for name in selected_skills {
+        argv.push("--skill".to_string());
+        argv.push(name.clone());
+    }
+    argv
+}
+
+/// Resolve the single cross-agent open-standard offline destination (`.agents/skills`).
+pub fn resolve_offline_dir(
     scope: InstallScope,
     project_root: &Path,
     home_dir: Option<&Path>,
-) -> Result<Vec<PathBuf>, String> {
-    let base = match scope {
-        InstallScope::Project => project_root.to_path_buf(),
-        InstallScope::User => home_dir.map(Path::to_path_buf).ok_or_else(|| {
-            "cannot resolve user home directory ($HOME / USERPROFILE)".to_string()
-        })?,
-    };
-
-    let rel = |sub: &str| base.join(sub);
-    let dirs = match target {
-        AgentTarget::Agents => vec![rel(".agents/skills")],
-        AgentTarget::Claude => vec![rel(".claude/skills")],
-        AgentTarget::Cursor => vec![rel(".cursor/skills")],
-        AgentTarget::Codex => vec![rel(".codex/skills")],
-        AgentTarget::Copilot => vec![match scope {
-            InstallScope::Project => rel(".github/skills"),
-            InstallScope::User => rel(".copilot/skills"),
-        }],
-        AgentTarget::Gemini => vec![rel(".gemini/skills")],
-        AgentTarget::Windsurf => vec![match scope {
-            InstallScope::Project => rel(".windsurf/skills"),
-            InstallScope::User => rel(".codeium/windsurf/skills"),
-        }],
-        AgentTarget::All => vec![
-            rel(".agents/skills"),
-            rel(".claude/skills"),
-            rel(".cursor/skills"),
-            rel(".codex/skills"),
-            match scope {
-                InstallScope::Project => rel(".github/skills"),
-                InstallScope::User => rel(".copilot/skills"),
-            },
-            rel(".gemini/skills"),
-            match scope {
-                InstallScope::Project => rel(".windsurf/skills"),
-                InstallScope::User => rel(".codeium/windsurf/skills"),
-            },
-        ],
-        AgentTarget::Auto => {
-            let mut detected = Vec::new();
-            let probes: &[(&str, &str)] = match scope {
-                InstallScope::Project => &[
-                    (".claude", ".claude/skills"),
-                    (".cursor", ".cursor/skills"),
-                    (".codex", ".codex/skills"),
-                    (".github", ".github/skills"),
-                    (".gemini", ".gemini/skills"),
-                    (".windsurf", ".windsurf/skills"),
-                ],
-                InstallScope::User => &[
-                    (".claude", ".claude/skills"),
-                    (".cursor", ".cursor/skills"),
-                    (".codex", ".codex/skills"),
-                    (".copilot", ".copilot/skills"),
-                    (".gemini", ".gemini/skills"),
-                    (".codeium/windsurf", ".codeium/windsurf/skills"),
-                ],
-            };
-            for (probe, dest) in probes {
-                if base.join(probe).is_dir() {
-                    detected.push(rel(dest));
-                }
-            }
-            if detected.is_empty() {
-                detected.push(rel(".agents/skills"));
-            }
-            detected
-        }
-    };
-    Ok(dirs)
+) -> Result<PathBuf, String> {
+    match scope {
+        InstallScope::Project => Ok(project_root.join(".agents").join("skills")),
+        InstallScope::User => home_dir
+            .map(|h| h.join(".agents").join("skills"))
+            .ok_or_else(|| "cannot resolve user home directory ($HOME / USERPROFILE)".to_string()),
+    }
 }
 
-/// Install selected built-in skills into one or more destination directories.
-pub fn install_skills(
-    dest_dirs: &[PathBuf],
+/// Install selected built-in skills offline into a destination directory.
+pub fn install_skills_offline(
+    dest_dir: &Path,
     skills: &[&BuiltinSkill],
     dry_run: bool,
     force: bool,
 ) -> Result<Vec<InstallOutcome>, String> {
     let mut outcomes = Vec::new();
-    for root in dest_dirs {
-        for skill in skills {
-            let file_path = root.join(skill.name).join("SKILL.md");
-            if let Ok(existing) = fs::read_to_string(&file_path) {
-                if existing == skill.content {
-                    outcomes.push(InstallOutcome::Unchanged(file_path));
-                    continue;
-                }
-                if !force {
-                    outcomes.push(InstallOutcome::SkippedModified(file_path));
-                    continue;
-                }
-            }
-            if dry_run {
-                outcomes.push(InstallOutcome::DryRun(file_path));
+    for skill in skills {
+        let file_path = dest_dir.join(skill.name).join("SKILL.md");
+        if let Ok(existing) = fs::read_to_string(&file_path) {
+            if existing == skill.content {
+                outcomes.push(InstallOutcome::Unchanged(file_path));
                 continue;
             }
-            if let Some(parent) = file_path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            if !force {
+                outcomes.push(InstallOutcome::SkippedModified(file_path));
+                continue;
             }
-            fs::write(&file_path, skill.content)
-                .map_err(|e| format!("failed to write {}: {e}", file_path.display()))?;
-            outcomes.push(InstallOutcome::Written(file_path));
         }
+        if dry_run {
+            outcomes.push(InstallOutcome::DryRun(file_path));
+            continue;
+        }
+        if let Some(parent) = file_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+        fs::write(&file_path, skill.content)
+            .map_err(|e| format!("failed to write {}: {e}", file_path.display()))?;
+        outcomes.push(InstallOutcome::Written(file_path));
     }
     Ok(outcomes)
 }
 
 /// Inspect installed skills against the compiled-in canonical bytes.
-pub fn doctor_skills(dest_dirs: &[PathBuf], skills: &[&BuiltinSkill]) -> Vec<DoctorEntry> {
-    let mut entries = Vec::new();
-    for root in dest_dirs {
-        for skill in skills {
-            let file_path = root.join(skill.name).join("SKILL.md");
+pub fn doctor_skills(dest_dir: &Path, skills: &[&BuiltinSkill]) -> Vec<DoctorEntry> {
+    skills
+        .iter()
+        .map(|skill| {
+            let file_path = dest_dir.join(skill.name).join("SKILL.md");
             let status = match fs::read_to_string(&file_path) {
                 Ok(existing) if existing == skill.content => DoctorStatus::Clean,
                 Ok(_) => DoctorStatus::Outdated,
                 Err(_) => DoctorStatus::Missing,
             };
-            entries.push(DoctorEntry {
-                target: root.display().to_string(),
+            DoctorEntry {
+                target: dest_dir.display().to_string(),
                 skill: skill.name.to_string(),
                 path: file_path.display().to_string(),
                 status,
-            });
-        }
-    }
-    entries
+            }
+        })
+        .collect()
 }
 
 fn find_skill(name: &str) -> Option<&'static BuiltinSkill> {
@@ -261,10 +197,14 @@ fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn npx_program() -> &'static str {
+    if cfg!(windows) { "npx.cmd" } else { "npx" }
+}
+
 fn print_skills_help() {
     eprintln!(
         "\
-arks agent skills — built-in Agent Skills catalog and offline installer
+arks agent skills — built-in Agent Skills catalog and installer
 
 USAGE:
     arks agent skills <COMMAND> [OPTIONS]
@@ -272,16 +212,17 @@ USAGE:
 COMMANDS:
     list [--json]                 List all built-in Agent Skills (v1 + v2 common)
     show <name>                   Print canonical SKILL.md to stdout
-    install [OPTIONS]             Install built-in skills offline into agent directories
-    doctor [OPTIONS]              Verify installed skills against compiled-in canonical bytes
+    install [OPTIONS]             Install skills via `npx skills add modootoday/arks` (or --offline)
+    doctor [OPTIONS]              Verify installed skills in .agents/skills (or --dir)
 
-INSTALL / DOCTOR OPTIONS:
-    --agent <target>              auto (default), agents, claude, cursor, codex, copilot, gemini, windsurf, all
-    --scope <project|user>        project (default, CWD) or user ($HOME)
-    --skill <name>                Install specific skill (repeatable; default: all)
-    --dir <path>                  Explicit destination directory override
-    --dry-run                     Show planned writes without modifying disk
-    --force                       Overwrite locally modified SKILL.md files
+OPTIONS:
+    --agent <name>                Forward `-a <name>` to `npx skills add`
+    --scope <project|user>        project (default) or user (`-g` / ~/.agents/skills)
+    --skill <name>                Select specific skill (repeatable; default: all)
+    --offline                     Skip npx and write compiled-in files to .agents/skills
+    --dir <path>                  Write/check explicit directory directly (implies --offline)
+    --dry-run                     Print planned command or writes without mutating disk
+    --force                       Overwrite locally modified SKILL.md files (--offline)
     --json                        Structured JSON output (list / doctor)
 "
     );
@@ -311,8 +252,7 @@ pub fn cmd_skills(args: &[String]) -> ExitCode {
 }
 
 fn cmd_list(args: &[String]) -> ExitCode {
-    let as_json = args.iter().any(|a| a == "--json");
-    if as_json {
+    if args.iter().any(|a| a == "--json") {
         match serde_json::to_string_pretty(BUILTIN_SKILLS) {
             Ok(out) => {
                 println!("{out}");
@@ -349,10 +289,11 @@ fn cmd_show(args: &[String]) -> ExitCode {
 }
 
 fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
-    let mut target = AgentTarget::Auto;
+    let mut agent: Option<String> = None;
     let mut scope = InstallScope::Project;
     let mut explicit_dir: Option<PathBuf> = None;
     let mut selected_names: Vec<String> = Vec::new();
+    let mut offline = false;
     let mut dry_run = false;
     let mut force = false;
     let mut as_json = false;
@@ -364,19 +305,22 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
                 print_skills_help();
                 return ExitCode::SUCCESS;
             }
-            "--agent" => {
+            "--agent" | "-a" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
                     eprintln!("arks agent skills: --agent requires a value");
                     return ExitCode::from(2);
                 };
-                match AgentTarget::parse(val) {
-                    Some(t) => target = t,
-                    None => {
-                        eprintln!("arks agent skills: unknown --agent `{val}`");
-                        return ExitCode::from(2);
-                    }
+                if val.is_empty()
+                    || val.starts_with('-')
+                    || !val
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    eprintln!("arks agent skills: invalid --agent `{val}`");
+                    return ExitCode::from(2);
                 }
+                agent = Some(val.clone());
             }
             "--scope" => {
                 i += 1;
@@ -393,6 +337,7 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
                     }
                 }
             }
+            "-g" | "--global" => scope = InstallScope::User,
             "--skill" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
@@ -408,7 +353,9 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
                     return ExitCode::from(2);
                 };
                 explicit_dir = Some(PathBuf::from(val));
+                offline = true;
             }
+            "--offline" => offline = true,
             "--dry-run" => dry_run = true,
             "--force" => force = true,
             "--json" => as_json = true,
@@ -436,6 +383,29 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
         out
     };
 
+    if !is_doctor && !offline {
+        let argv = build_npx_install_args(scope, agent.as_deref(), &selected_names);
+        if dry_run {
+            println!("dry-run    {} {}", npx_program(), argv.join(" "));
+            return ExitCode::SUCCESS;
+        }
+        return match Command::new(npx_program()).args(&argv).status() {
+            Ok(status) if status.success() => ExitCode::SUCCESS,
+            Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                eprintln!(
+                    "arks agent skills install: `npx` not found on PATH.\n\
+                     Re-run with `--offline` (writes to `.agents/skills`) or `--dir <path>`."
+                );
+                ExitCode::from(1)
+            }
+            Err(e) => {
+                eprintln!("arks agent skills install: failed to run npx: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     let cwd = match std::env::current_dir() {
         Ok(p) => p,
         Err(e) => {
@@ -444,9 +414,9 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
         }
     };
     let home = user_home_dir();
-    let dest_dirs = match explicit_dir {
-        Some(dir) => vec![dir],
-        None => match resolve_target_dirs(target, scope, &cwd, home.as_deref()) {
+    let dest_dir = match explicit_dir {
+        Some(dir) => dir,
+        None => match resolve_offline_dir(scope, &cwd, home.as_deref()) {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("arks agent skills: {e}");
@@ -456,7 +426,7 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
     };
 
     if is_doctor {
-        let report = doctor_skills(&dest_dirs, &skills);
+        let report = doctor_skills(&dest_dir, &skills);
         if as_json {
             println!(
                 "{}",
@@ -472,15 +442,14 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
                 );
             }
         }
-        let all_clean = report.iter().all(|e| e.status == DoctorStatus::Clean);
-        return if all_clean {
+        return if report.iter().all(|e| e.status == DoctorStatus::Clean) {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(1)
         };
     }
 
-    match install_skills(&dest_dirs, &skills, dry_run, force) {
+    match install_skills_offline(&dest_dir, &skills, dry_run, force) {
         Ok(outcomes) => {
             let mut skipped = 0usize;
             for o in outcomes {
@@ -530,7 +499,7 @@ mod tests {
             assert!(!s.description.is_empty() && s.description.len() <= 1024);
             assert!(
                 s.content.starts_with("---\n"),
-                "{} missing YAML frontmatter",
+                "{} missing frontmatter",
                 s.name
             );
             assert!(s.content.contains(&format!("name: {}", s.name)));
@@ -540,11 +509,7 @@ mod tests {
                 s.name
             );
             assert!(!contains_hangul(s.content), "{} contains Hangul", s.name);
-            assert!(
-                !s.content.to_ascii_lowercase().contains("billing"),
-                "{} must stay vendor-neutral and free of billing copy",
-                s.name
-            );
+            assert!(!s.content.to_ascii_lowercase().contains("billing"));
         }
     }
 
@@ -563,57 +528,65 @@ mod tests {
     }
 
     #[test]
-    fn offline_install_dry_run_force_and_doctor_work_across_targets() {
-        let tmp = tempdir().unwrap();
-        let proj = tmp.path().join("repo");
-        fs::create_dir_all(proj.join(".cursor")).unwrap();
-        fs::create_dir_all(proj.join(".claude")).unwrap();
+    fn builds_npx_skills_add_command_without_hardcoded_ide_paths() {
+        let argv = build_npx_install_args(
+            InstallScope::User,
+            Some("cursor"),
+            &["arks-stacked-pr".to_string()],
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "--yes",
+                "skills",
+                "add",
+                "modootoday/arks",
+                "-g",
+                "-a",
+                "cursor",
+                "--skill",
+                "arks-stacked-pr"
+            ]
+        );
+    }
 
-        let auto_dirs =
-            resolve_target_dirs(AgentTarget::Auto, InstallScope::Project, &proj, None).unwrap();
-        assert_eq!(auto_dirs.len(), 2);
+    #[test]
+    fn offline_install_dry_run_force_and_doctor_work_on_agents_skills() {
+        let tmp = tempdir().unwrap();
+        let dest = resolve_offline_dir(InstallScope::Project, tmp.path(), None).unwrap();
+        assert_eq!(dest, tmp.path().join(".agents").join("skills"));
 
         let all_skills: Vec<&BuiltinSkill> = BUILTIN_SKILLS.iter().collect();
-        let dry = install_skills(&auto_dirs, &all_skills, true, false).unwrap();
+        let dry = install_skills_offline(&dest, &all_skills, true, false).unwrap();
         assert!(dry.iter().all(|o| matches!(o, InstallOutcome::DryRun(_))));
-        assert!(
-            !proj
-                .join(".cursor/skills/arks-stacked-pr/SKILL.md")
-                .exists()
-        );
+        assert!(!dest.join("arks-stacked-pr/SKILL.md").exists());
 
-        let installed = install_skills(&auto_dirs, &all_skills, false, false).unwrap();
+        let written = install_skills_offline(&dest, &all_skills, false, false).unwrap();
         assert!(
-            installed
+            written
                 .iter()
                 .all(|o| matches!(o, InstallOutcome::Written(_)))
         );
+        assert!(
+            doctor_skills(&dest, &all_skills)
+                .iter()
+                .all(|e| e.status == DoctorStatus::Clean)
+        );
 
-        let clean_report = doctor_skills(&auto_dirs, &all_skills);
-        assert!(clean_report.iter().all(|e| e.status == DoctorStatus::Clean));
-
-        let edited = proj.join(".cursor/skills/arks-stacked-pr/SKILL.md");
+        let edited = dest.join("arks-stacked-pr/SKILL.md");
         fs::write(&edited, "custom local edit").unwrap();
-        let skipped = install_skills(
-            &[proj.join(".cursor/skills")],
-            &[&BUILTIN_SKILLS[0]],
-            false,
-            false,
-        )
-        .unwrap();
+        let skipped = install_skills_offline(&dest, &[&BUILTIN_SKILLS[0]], false, false).unwrap();
         assert!(matches!(skipped[0], InstallOutcome::SkippedModified(_)));
-        let outdated = doctor_skills(&[proj.join(".cursor/skills")], &[&BUILTIN_SKILLS[0]]);
-        assert_eq!(outdated[0].status, DoctorStatus::Outdated);
+        assert_eq!(
+            doctor_skills(&dest, &[&BUILTIN_SKILLS[0]])[0].status,
+            DoctorStatus::Outdated
+        );
 
-        let forced = install_skills(
-            &[proj.join(".cursor/skills")],
-            &[&BUILTIN_SKILLS[0]],
-            false,
-            true,
-        )
-        .unwrap();
+        let forced = install_skills_offline(&dest, &[&BUILTIN_SKILLS[0]], false, true).unwrap();
         assert!(matches!(forced[0], InstallOutcome::Written(_)));
-        let restored = doctor_skills(&[proj.join(".cursor/skills")], &[&BUILTIN_SKILLS[0]]);
-        assert_eq!(restored[0].status, DoctorStatus::Clean);
+        assert_eq!(
+            doctor_skills(&dest, &[&BUILTIN_SKILLS[0]])[0].status,
+            DoctorStatus::Clean
+        );
     }
 }
