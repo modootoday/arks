@@ -167,6 +167,8 @@ fn lock_inspect_and_clear_protect_live_pid_lock() {
     );
 
     // `lock clear --stale` scanning repo must refuse on live lock and preserve it.
+    // Note: `fs::read_dir` order determines whether `dead_lock` is cleared before
+    // encountering `live_lock`, so `dead_lock`'s post-scan state is unspecified.
     let deny_scan = run_arks(&repo, &["lock", "clear", "--stale"]);
     assert!(
         !deny_scan.status.success(),
@@ -177,12 +179,27 @@ fn lock_inspect_and_clear_protect_live_pid_lock() {
         "live-PID lock must remain after repo-wide lock clear --stale"
     );
 
-    // Explicit dead-PID lock still clears cleanly.
+    // Explicit dead-PID lock still clears cleanly even while `live_lock` exists
+    // (fresh file after `deny_scan` avoids depending on `fs::read_dir` order).
+    let explicit_dead_lock = heads_dir.join("explicit-stale-holder.lock");
+    fs::write(&explicit_dead_lock, format!("{}\n", u32::MAX - 1)).unwrap();
     ok_arks(
         &repo,
-        &["lock", "clear", "--stale", dead_lock.to_str().unwrap()],
+        &[
+            "lock",
+            "clear",
+            "--stale",
+            explicit_dead_lock.to_str().unwrap(),
+        ],
     );
-    assert!(!dead_lock.exists(), "dead-PID lock must be removed");
+    assert!(
+        !explicit_dead_lock.exists(),
+        "dead-PID lock must be removed"
+    );
+    assert!(
+        live_lock.exists(),
+        "clearing explicit dead-PID lock must preserve live-PID lock"
+    );
 
     // `--force-stale` overrides live-holder protection when operator explicitly forces it.
     ok_arks(
