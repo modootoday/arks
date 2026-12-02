@@ -587,6 +587,38 @@ pub fn cmd_index_pack(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
+fn quote_check_ignore_path(s: &str, quote_high: bool) -> String {
+    if quote_high {
+        return crate::cmd::diffcore::emit::quote_path(s);
+    }
+    if !s
+        .bytes()
+        .any(|b| b < 0x20 || b == b'"' || b == b'\\' || b == 0x7f)
+    {
+        return s.to_string();
+    }
+    let mut out = String::from("\"");
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '\x0b' => out.push_str("\\v"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                out.push_str(&format!("\\{:03o}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 pub fn cmd_check_ignore(args: &[String]) -> CliResult<()> {
     // Full gitignore(5) sources and precedence via the shared matcher;
     // `-v`, `-n`/`--non-matching`, `-q`, `--[no-]index`, `--stdin`, `-z`.
@@ -642,6 +674,9 @@ pub fn cmd_check_ignore(args: &[String]) -> CliResult<()> {
     }
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
+    let quote_high = arks_config::ConfigSet::load(Some(repo.common_dir()))
+        .get_bool("core.quotePath")
+        .unwrap_or(true);
     let tracked: HashSet<String> = if no_index {
         HashSet::new()
     } else {
@@ -671,10 +706,27 @@ pub fn cmd_check_ignore(args: &[String]) -> CliResult<()> {
             (Some(m), true) if nul => {
                 write!(out, "{}\0{}\0{}\0{p}\0", m.source, m.line, m.pattern)?
             }
-            (Some(m), true) => write!(out, "{}:{}:{}{fs_}{p}{eol}", m.source, m.line, m.pattern)?,
-            (Some(m), false) if m.excluded => write!(out, "{p}{eol}")?,
+            (Some(m), true) => write!(
+                out,
+                "{}:{}:{}{fs_}{}{eol}",
+                quote_check_ignore_path(&m.source, quote_high),
+                m.line,
+                m.pattern,
+                quote_check_ignore_path(p, quote_high),
+            )?,
+            (Some(m), false) if m.excluded => {
+                if nul {
+                    write!(out, "{p}{eol}")?;
+                } else {
+                    write!(out, "{}{eol}", quote_check_ignore_path(p, quote_high))?;
+                }
+            }
             (None, true) if non_matching && nul => write!(out, "\0\0\0{p}\0")?,
-            (None, true) if non_matching => write!(out, "::{fs_}{p}{eol}")?,
+            (None, true) if non_matching => write!(
+                out,
+                "::{fs_}{}{eol}",
+                quote_check_ignore_path(p, quote_high),
+            )?,
             _ => {}
         }
     }

@@ -254,6 +254,7 @@ impl EolConfig {
 
     /// Normalize worktree bytes into Git's canonical LF blob representation on checkin
     /// per gitattributes(5) (`text`, `-text`/`binary`, `text=auto`, `eol=lf|crlf`, `core.autocrlf`).
+    #[cfg(test)]
     pub fn normalize_checkin<'a>(
         &self,
         work: &Path,
