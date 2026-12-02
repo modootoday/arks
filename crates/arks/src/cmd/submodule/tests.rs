@@ -48,9 +48,10 @@ fn windows_backslash_values_and_section_names_round_trip_through_config_parser()
     let t = cfg_set(&t, r#"submodule.libs\sub"#, "url", win_url);
     let t = cfg_set(&t, r#"submodule.libs\sub"#, "active", "true");
     let parsed = arks_config::parse_config_text(&t).expect("config must parse cleanly");
-    assert!(parsed.iter().any(|e| {
-        e.key == r#"submodule.libs\sub.url"# && e.value.as_deref() == Some(win_url)
-    }));
+    let has_url = parsed
+        .iter()
+        .any(|e| e.key == r#"submodule.libs\sub.url"# && e.value.as_deref() == Some(win_url));
+    assert!(has_url);
 
     let encoded = quote_value(weird_url);
     assert_eq!(unquote(&encoded), weird_url);

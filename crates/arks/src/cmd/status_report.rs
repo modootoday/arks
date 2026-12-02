@@ -974,6 +974,7 @@ mod tests {
             cwd_is_work: false,
             format: arks_store::ObjectFormat::Sha1,
             check_filemode: false,
+            check_symlinks: true,
         };
         assert_eq!(check_worktree_entry(ctx, &skipped).unwrap(), None);
         assert_eq!(check_worktree_entry(ctx, &sparse_dir).unwrap(), None);
