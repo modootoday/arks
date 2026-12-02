@@ -66,7 +66,7 @@ fn hex_decode_32(raw: &str) -> Result<[u8; 32], String> {
 fn write_key_file_atomic(
     path: &Path,
     content: &[u8],
-    mode_0600: bool,
+    #[cfg_attr(not(unix), allow(unused_variables))] mode_0600: bool,
     create_only: bool,
 ) -> Result<bool, String> {
     use std::io::Write as _;
