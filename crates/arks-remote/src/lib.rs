@@ -344,15 +344,15 @@ pub mod win_shell {
                 }
             }
 
-            if name.eq_ignore_ascii_case("ssh") {
-                if let Some(sys_root) = std::env::var_os("SystemRoot") {
-                    let openssh = PathBuf::from(sys_root)
-                        .join("System32")
-                        .join("OpenSSH")
-                        .join("ssh.exe");
-                    if openssh.is_file() {
-                        return Some(openssh);
-                    }
+            if name.eq_ignore_ascii_case("ssh")
+                && let Some(sys_root) = std::env::var_os("SystemRoot")
+            {
+                let openssh = PathBuf::from(sys_root)
+                    .join("System32")
+                    .join("OpenSSH")
+                    .join("ssh.exe");
+                if openssh.is_file() {
+                    return Some(openssh);
                 }
             }
             None

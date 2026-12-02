@@ -626,13 +626,14 @@ fn run_bisect_command(args: &[String]) -> std::io::Result<std::process::ExitStat
         Ok(st) => Ok(st),
         #[cfg(windows)]
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if !prog.contains('/') && !prog.contains('\\') {
-                if let Some(resolved) = crate::cmd::hooks::resolve_windows_program(prog) {
-                    let mut c = Command::new(resolved);
-                    c.args(&args[1..]);
-                    crate::cmd::hooks::apply_windows_shell_path(&mut c);
-                    return c.status();
-                }
+            if !prog.contains('/')
+                && !prog.contains('\\')
+                && let Some(resolved) = crate::cmd::hooks::resolve_windows_program(prog)
+            {
+                let mut c = Command::new(resolved);
+                c.args(&args[1..]);
+                crate::cmd::hooks::apply_windows_shell_path(&mut c);
+                return c.status();
             }
             Err(e)
         }
