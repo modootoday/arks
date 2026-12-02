@@ -1,0 +1,1050 @@
+use super::*;
+use crate::attest::{AttestationSpec, record_attestation};
+use crate::envelope::ActorKind;
+use crate::format::{resolve_object_path, sharded_object_path};
+use crate::store::KineticCommitSpec;
+use arks_hash::ObjectFormat;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use tempfile::TempDir;
+
+fn init_repo(dir: &Path) -> Repository {
+    let git_dir = dir.join(".git");
+    fs::create_dir_all(git_dir.join("objects")).unwrap();
+    fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+    fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+    fs::write(
+        git_dir.join("config"),
+        b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+    )
+    .unwrap();
+    Repository::open(&git_dir).unwrap()
+}
+
+fn sig(ts: i64) -> Signature {
+    Signature {
+        name: "Notes Tester".into(),
+        email: "notes@example.com".into(),
+        timestamp: ts,
+        timezone: "+0000".into(),
+    }
+}
+
+fn put_commit(repo: &mut Repository, msg: &str, parent: Option<Oid>, ts: i64) -> Oid {
+    let blob = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(ObjectKind::Blob, msg.as_bytes()),
+        )
+        .unwrap();
+    let tree_payload = Tree::new(vec![TreeEntry {
+        mode: TreeMode::File,
+        name: "file.txt".into(),
+        oid: blob,
+    }])
+    .unwrap()
+    .encode()
+    .unwrap();
+    let tree = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(ObjectKind::Tree, tree_payload),
+        )
+        .unwrap();
+    let payload = Commit {
+        tree,
+        parents: parent.into_iter().collect(),
+        author: sig(ts),
+        committer: sig(ts),
+        gpgsig: None,
+        message: msg.to_string(),
+    }
+    .encode()
+    .unwrap();
+    repo.store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(ObjectKind::Commit, payload),
+        )
+        .unwrap()
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Option<std::process::Output> {
+    Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .ok()
+}
+
+#[test]
+fn flat_notes_read_write_and_stock_git_interop() {
+    let dir = TempDir::new().unwrap();
+    let mut repo = init_repo(dir.path());
+    let c1 = put_commit(&mut repo, "first commit\n", None, 100);
+    repo.refs_mut()
+        .update("refs/heads/main", &c1, None)
+        .unwrap();
+
+    assert_eq!(count_history_notes(&repo), 0);
+    assert!(read_commit_history_note(&repo, &c1).is_none());
+
+    let uid = ChangeUid::generate();
+    let note = PortableCommitHistoryNote {
+        schema: HISTORY_NOTES_SCHEMA,
+        change_uid: uid.to_base32(),
+        predecessors: vec!["1111111111111111111111111111111111111111".into()],
+        cause: Some("amend".into()),
+        actor: Some("alice".into()),
+        provenance: Some(ProvenanceHeader {
+            actor_kind: ActorKind::Agent,
+            actor_id: "agent-1".into(),
+            session_id: Some("sess-42".into()),
+            task_ref: Some("PR-3.5".into()),
+            intent_summary: Some("canonical layout".into()),
+            attestation_oids: vec!["att-1".into()],
+        }),
+        attestations: vec![PortableAttestationSummary {
+            policy_id: "ci-unit".into(),
+            exit_code: 0,
+            stdout_digest: "sha256:abcd".into(),
+            timestamp_ms: 1_700_000_000_000,
+        }],
+    };
+
+    let tip1 = write_commit_history_note(&mut repo, &c1, &note, sig(101)).unwrap();
+    // Idempotent second write returns identical tip.
+    let tip2 = write_commit_history_note(&mut repo, &c1, &note, sig(102)).unwrap();
+    assert_eq!(tip1, tip2);
+    assert_eq!(count_history_notes(&repo), 1);
+    assert_eq!(read_commit_history_note(&repo, &c1), Some(note.clone()));
+
+    // Verify real stock `git notes --ref=arks/meta show` + `git fsck --full --strict`.
+    if let Some(out) = run_git(
+        dir.path(),
+        &["notes", "--ref=arks/meta", "show", &c1.to_hex()],
+    ) {
+        assert!(
+            out.status.success(),
+            "stock git notes show failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: PortableCommitHistoryNote =
+            serde_json::from_slice(&out.stdout).expect("valid JSON from git notes show");
+        assert_eq!(parsed, note);
+    }
+    if let Some(out) = run_git(dir.path(), &["fsck", "--full", "--strict"]) {
+        assert!(
+            out.status.success(),
+            "git fsck failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn fanout_notes_over_256_entries_and_non_hex_helpers_ignored() {
+    let dir = TempDir::new().unwrap();
+    let mut repo = init_repo(dir.path());
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+    let mut commits = Vec::with_capacity(270);
+    let mut prev = None;
+    for i in 0..270usize {
+        let c = put_commit(&mut repo, &format!("commit {i}\n"), prev, 1000 + i as i64);
+        let env = KineticEnvelope::new_draft(&c, ChangeUid::generate());
+        kstore.put_envelope(&env).unwrap();
+        commits.push((c, env.change_uid));
+        prev = Some(c);
+    }
+    if let Some((last, _)) = commits.last() {
+        repo.refs_mut()
+            .update("refs/heads/main", last, None)
+            .unwrap();
+    }
+
+    let report = export_kinetic_history_to_notes(&mut repo, &kstore, sig(2000)).unwrap();
+    assert_eq!(report.exported, 270);
+    assert_eq!(report.total_notes, 270);
+    assert_eq!(report.notes_ref, HISTORY_NOTES_REF);
+    assert_eq!(count_history_notes(&repo), 270);
+
+    // Verify root notes tree uses 2-hex-char fan-out subtrees (> 256 entries).
+    let tip = repo.refs().resolve(HISTORY_NOTES_REF).unwrap();
+    let tip_commit = Commit::decode(&repo.get_object(&tip).unwrap().payload).unwrap();
+    let root_tree = Tree::decode(
+        &repo.get_object(&tip_commit.tree).unwrap().payload,
+        repo.oid_kind(),
+    )
+    .unwrap();
+    assert!(
+        root_tree
+            .entries
+            .iter()
+            .all(|e| e.mode.is_tree() && e.name.len() == 2)
+    );
+
+    // Every single note reads back accurately via targeted fan-out lookup.
+    for (c, uid) in &commits {
+        let loaded = read_commit_history_note(&repo, c).expect("fan-out note must load");
+        assert_eq!(loaded.change_uid, uid.to_base32());
+    }
+
+    // Verify stock `git notes --ref=arks/meta show` & `git fsck --full --strict` on fanout tree!
+    if let Some((sample_c, sample_uid)) = commits.get(123) {
+        if let Some(out) = run_git(
+            dir.path(),
+            &["notes", "--ref=arks/meta", "show", &sample_c.to_hex()],
+        ) {
+            assert!(
+                out.status.success(),
+                "stock git notes show failed on fanout tree: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parsed: PortableCommitHistoryNote = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(parsed.change_uid, sample_uid.to_base32());
+        }
+    }
+    if let Some(out) = run_git(dir.path(), &["fsck", "--full", "--strict"]) {
+        assert!(
+            out.status.success(),
+            "git fsck failed on fanout notes tree: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Manually craft a 2-level fanout tree (`ab/cd/<36-hex>`) with non-hex helper entries
+    // and confirm both targeted lookup and full map walk ignore helpers cleanly.
+    let target_c = commits[0].0;
+    let hex = target_c.to_hex();
+    let deep_note = PortableCommitHistoryNote {
+        schema: HISTORY_NOTES_SCHEMA,
+        change_uid: commits[0].1.to_base32(),
+        predecessors: vec![],
+        cause: Some("rebase".into()),
+        actor: Some("bot".into()),
+        provenance: None,
+        attestations: vec![],
+    };
+    let note_blob = write_note_blob(&mut repo, &deep_note).unwrap();
+    let helper_blob = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(ObjectKind::Blob, b"doc"),
+        )
+        .unwrap();
+    let leaf_tree = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(
+                ObjectKind::Tree,
+                Tree::new(vec![
+                    TreeEntry {
+                        mode: TreeMode::File,
+                        name: hex[4..].to_string(),
+                        oid: note_blob,
+                    },
+                    TreeEntry {
+                        mode: TreeMode::File,
+                        name: "README.txt".into(),
+                        oid: helper_blob,
+                    },
+                ])
+                .unwrap()
+                .encode()
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+    let mid_tree = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(
+                ObjectKind::Tree,
+                Tree::new(vec![TreeEntry {
+                    mode: TreeMode::Tree,
+                    name: hex[2..4].to_string(),
+                    oid: leaf_tree,
+                }])
+                .unwrap()
+                .encode()
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+    let non_hex_dir = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(
+                ObjectKind::Tree,
+                Tree::new(vec![TreeEntry {
+                    mode: TreeMode::File,
+                    name: "meta.txt".into(),
+                    oid: helper_blob,
+                }])
+                .unwrap()
+                .encode()
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+    let top_tree = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(
+                ObjectKind::Tree,
+                Tree::new(vec![
+                    TreeEntry {
+                        mode: TreeMode::Tree,
+                        name: hex[..2].to_string(),
+                        oid: mid_tree,
+                    },
+                    TreeEntry {
+                        mode: TreeMode::Tree,
+                        name: "helpers".into(),
+                        oid: non_hex_dir,
+                    },
+                    TreeEntry {
+                        mode: TreeMode::File,
+                        name: "NOTICE".into(),
+                        oid: helper_blob,
+                    },
+                ])
+                .unwrap()
+                .encode()
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+    let deep_commit =
+        put_notes_commit(&mut repo, top_tree, vec![tip], &sig(2001), "deep\n").unwrap();
+    repo.refs_mut()
+        .update(HISTORY_NOTES_REF, &deep_commit, Some(&tip))
+        .unwrap();
+
+    assert_eq!(count_history_notes(&repo), 1);
+    assert_eq!(read_commit_history_note(&repo, &target_c), Some(deep_note));
+}
+
+#[test]
+fn export_import_roundtrip_and_load_or_synthesize_from_notes() {
+    let dir = TempDir::new().unwrap();
+    let mut repo = init_repo(dir.path());
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+    let blob = repo
+        .store_mut()
+        .put(ObjectFormat::Sha1, &RawObject::new(ObjectKind::Blob, b"v1"))
+        .unwrap();
+    let tree_payload = Tree::new(vec![TreeEntry {
+        mode: TreeMode::File,
+        name: "a.txt".into(),
+        oid: blob,
+    }])
+    .unwrap()
+    .encode()
+    .unwrap();
+    let tree = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(ObjectKind::Tree, tree_payload),
+        )
+        .unwrap();
+
+    let uid1 = ChangeUid::generate();
+    let pred_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+    let prov1 = ProvenanceHeader {
+        actor_kind: ActorKind::Agent,
+        actor_id: "lane-3.5-a".into(),
+        session_id: Some("s-1".into()),
+        task_ref: Some("TASK-1".into()),
+        intent_summary: Some("portable notes".into()),
+        attestation_oids: vec![],
+    };
+    // Commit WITHOUT Arks-Change-Id trailer to prove recovery comes strictly from notes!
+    let (c1, _) = kstore
+        .create_kinetic_commit(
+            &mut repo,
+            KineticCommitSpec {
+                tree_oid: tree,
+                parents: vec![],
+                author: sig(500),
+                committer: sig(500),
+                message: "no trailer commit\n".into(),
+                change_uid: uid1,
+                predecessors: vec![MutationEdge {
+                    old_commit_oid: pred_hex.clone(),
+                    cause: MutationCause::Amend,
+                    timestamp_ms: 1234,
+                    actor: "alice".into(),
+                }],
+                conflict_manifest: None,
+                provenance: Some(prov1.clone()),
+                visibility: Visibility::Public,
+                emit_change_id_trailer: false,
+            },
+        )
+        .unwrap();
+
+    let att = record_attestation(
+        repo.common_dir(),
+        AttestationSpec {
+            change_uid: uid1.to_base32(),
+            commit_oid: c1.to_hex(),
+            tree_oid: tree.to_hex(),
+            command: vec!["cargo".into(), "test".into()],
+            exit_code: 0,
+            stdout_digest: "sha256:9999".into(),
+            policy_id: "unit-suite".into(),
+            actor: "ci".into(),
+            prev_attest_oid: None,
+        },
+    )
+    .unwrap();
+
+    let exp1 = export_kinetic_history_to_notes(&mut repo, &kstore, sig(501)).unwrap();
+    assert_eq!(exp1.exported, 1);
+    assert_eq!(exp1.total_notes, 1);
+    let note = read_commit_history_note(&repo, &c1).unwrap();
+    assert_eq!(note.change_uid, uid1.to_base32());
+    assert_eq!(note.predecessors, vec![pred_hex.clone()]);
+    assert_eq!(note.cause.as_deref(), Some("amend"));
+    assert_eq!(note.actor.as_deref(), Some("alice"));
+    assert_eq!(note.provenance, Some(prov1.clone()));
+    assert_eq!(note.attestations.len(), 1);
+    assert_eq!(note.attestations[0].policy_id, att.policy_id);
+
+    // Idempotent re-export produces 0 changes.
+    let exp2 = export_kinetic_history_to_notes(&mut repo, &kstore, sig(502)).unwrap();
+    assert_eq!(exp2.exported, 0);
+    assert_eq!(exp2.total_notes, 1);
+
+    // Remove local `arks/kinetic/meta/<xx>/<rest>.json` to simulate a fresh clone with notes fetched.
+    let meta_file =
+        resolve_object_path(&meta_dir(repo.common_dir()), &c1.to_hex(), "json").unwrap();
+    assert_eq!(
+        meta_file,
+        sharded_object_path(&meta_dir(repo.common_dir()), &c1.to_hex(), "json").unwrap()
+    );
+    fs::remove_file(&meta_file).unwrap();
+    assert!(kstore.get_envelope(&c1).unwrap().is_none());
+
+    // `load_or_synthesize_envelope` / `get_or_synth_envelope` MUST read `refs/notes/arks/meta`
+    // BEFORE falling back to trailer or synthetic hash!
+    let synth = kstore.load_or_synthesize_envelope(&repo, &c1).unwrap();
+    assert_eq!(synth.change_uid, uid1);
+    assert_eq!(synth.predecessors.len(), 1);
+    assert_eq!(synth.predecessors[0].old_commit_oid, pred_hex);
+    assert_eq!(synth.predecessors[0].cause, MutationCause::Amend);
+    assert_eq!(synth.provenance, Some(prov1.clone()));
+
+    // Also verify 32-char hex `change_uid` in a note parses cleanly in `load_or_synthesize_envelope`.
+    let c2 = put_commit(&mut repo, "hex uid commit\n", Some(c1), 505);
+    let hex_uid = ChangeUid::from_bytes([
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32,
+        0x10,
+    ]);
+    let hex_note = PortableCommitHistoryNote {
+        schema: HISTORY_NOTES_SCHEMA,
+        change_uid: "0123456789abcdeffedcba9876543210".into(),
+        predecessors: vec![c1.to_hex()],
+        cause: Some("rebase".into()),
+        actor: Some("bob".into()),
+        provenance: None,
+        attestations: vec![],
+    };
+    write_commit_history_note(&mut repo, &c2, &hex_note, sig(506)).unwrap();
+    let synth_hex = kstore.load_or_synthesize_envelope(&repo, &c2).unwrap();
+    assert_eq!(synth_hex.change_uid, hex_uid);
+    assert_eq!(synth_hex.predecessors.len(), 1);
+    assert_eq!(synth_hex.predecessors[0].old_commit_oid, c1.to_hex());
+
+    // Import notes back into local `arks/kinetic/meta/`.
+    let imp1 = import_kinetic_history_from_notes(&repo, &kstore).unwrap();
+    assert_eq!(imp1.imported, 2);
+    assert_eq!(imp1.skipped_existing, 0);
+    assert_eq!(imp1.total_notes, 2);
+    let restored = kstore.get_envelope(&c1).unwrap().unwrap();
+    assert_eq!(restored.change_uid, uid1);
+    assert_eq!(restored.provenance, Some(prov1));
+
+    // Re-import is idempotent (all skipped).
+    let imp2 = import_kinetic_history_from_notes(&repo, &kstore).unwrap();
+    assert_eq!(imp2.imported, 0);
+    assert_eq!(imp2.skipped_existing, 2);
+
+    // Existing local envelope with a `conflict_ref` merges missing note predecessors
+    // WITHOUT losing `conflict_ref`!
+    let c3 = put_commit(&mut repo, "local conflict commit\n", Some(c2), 510);
+    let uid3 = ChangeUid::generate();
+    let local_conf = KineticEnvelope {
+        commit_oid: c3.to_hex(),
+        change_uid: uid3,
+        predecessors: vec![],
+        conflict_ref: Some("deadbeefconflictmanifest".into()),
+        provenance: None,
+        visibility: Visibility::Draft,
+    };
+    kstore.put_envelope(&local_conf).unwrap();
+    let c3_note = PortableCommitHistoryNote {
+        schema: HISTORY_NOTES_SCHEMA,
+        change_uid: uid3.to_base32(),
+        predecessors: vec![c2.to_hex()],
+        cause: Some("restack".into()),
+        actor: Some("carol".into()),
+        provenance: Some(ProvenanceHeader {
+            actor_kind: ActorKind::Human,
+            actor_id: "carol".into(),
+            session_id: None,
+            task_ref: Some("T-9".into()),
+            intent_summary: None,
+            attestation_oids: vec![],
+        }),
+        attestations: vec![],
+    };
+    write_commit_history_note(&mut repo, &c3, &c3_note, sig(511)).unwrap();
+
+    let imp3 = import_kinetic_history_from_notes(&repo, &kstore).unwrap();
+    assert_eq!(imp3.imported, 1);
+    assert_eq!(imp3.skipped_existing, 2);
+    let merged_local = kstore.get_envelope(&c3).unwrap().unwrap();
+    assert_eq!(
+        merged_local.conflict_ref.as_deref(),
+        Some("deadbeefconflictmanifest"),
+        "import must preserve existing local conflict_ref"
+    );
+    assert_eq!(merged_local.predecessors.len(), 1);
+    assert_eq!(merged_local.predecessors[0].old_commit_oid, c2.to_hex());
+    assert_eq!(
+        merged_local
+            .provenance
+            .as_ref()
+            .and_then(|p| p.task_ref.as_deref()),
+        Some("T-9")
+    );
+}
+
+#[test]
+fn merge_history_notes_refs_divergent_three_way_with_collision_union() {
+    let dir = TempDir::new().unwrap();
+    let mut repo = init_repo(dir.path());
+
+    let c_a = put_commit(&mut repo, "A\n", None, 10);
+    let c_b = put_commit(&mut repo, "B\n", Some(c_a), 20);
+    let c_shared = put_commit(&mut repo, "Shared\n", Some(c_b), 30);
+    repo.refs_mut()
+        .update("refs/heads/main", &c_shared, None)
+        .unwrap();
+
+    let uid_a = ChangeUid::generate();
+    let uid_b = ChangeUid::generate();
+    let uid_shared_target = ChangeUid::generate();
+    let uid_shared_incoming = ChangeUid::generate();
+
+    // Populate target ref (`refs/notes/arks/meta`) with c_a and c_shared.
+    let note_a = PortableCommitHistoryNote {
+        schema: HISTORY_NOTES_SCHEMA,
+        change_uid: uid_a.to_base32(),
+        predecessors: vec![],
+        cause: Some("create".into()),
+        actor: Some("alice".into()),
+        provenance: None,
+        attestations: vec![],
+    };
+    let note_shared_tgt = PortableCommitHistoryNote {
+        schema: HISTORY_NOTES_SCHEMA,
+        change_uid: uid_shared_target.to_base32(),
+        predecessors: vec![c_a.to_hex()],
+        cause: Some("amend".into()),
+        actor: None,
+        provenance: Some(ProvenanceHeader {
+            actor_kind: ActorKind::Agent,
+            actor_id: "agent-a".into(),
+            session_id: Some("sess-a".into()),
+            task_ref: None,
+            intent_summary: None,
+            attestation_oids: vec!["att-a".into()],
+        }),
+        attestations: vec![
+            PortableAttestationSummary {
+                policy_id: "lint".into(),
+                exit_code: 0,
+                stdout_digest: "sha256:111".into(),
+                timestamp_ms: 100,
+            },
+            PortableAttestationSummary {
+                policy_id: "unit".into(),
+                exit_code: 0,
+                stdout_digest: "sha256:222".into(),
+                timestamp_ms: 101,
+            },
+        ],
+    };
+    write_commit_history_note(&mut repo, &c_a, &note_a, sig(100)).unwrap();
+    let target_tip =
+        write_commit_history_note(&mut repo, &c_shared, &note_shared_tgt, sig(101)).unwrap();
+
+    // Build an independent divergent incoming ref (`refs/notes/arks/incoming`) with c_b + c_shared.
+    let incoming_ref = "refs/notes/arks/incoming";
+    let note_b = PortableCommitHistoryNote {
+        schema: HISTORY_NOTES_SCHEMA,
+        change_uid: uid_b.to_base32(),
+        predecessors: vec![],
+        cause: Some("create".into()),
+        actor: Some("bob".into()),
+        provenance: None,
+        attestations: vec![],
+    };
+    let note_shared_inc = PortableCommitHistoryNote {
+        schema: HISTORY_NOTES_SCHEMA,
+        change_uid: uid_shared_incoming.to_base32(),
+        predecessors: vec![c_a.to_hex(), c_b.to_hex()],
+        cause: Some("rebase".into()),
+        actor: Some("bob".into()),
+        provenance: Some(ProvenanceHeader {
+            actor_kind: ActorKind::Agent,
+            actor_id: "agent-b".into(),
+            session_id: None,
+            task_ref: Some("TASK-42".into()),
+            intent_summary: Some("merge test".into()),
+            attestation_oids: vec!["att-a".into(), "att-b".into()],
+        }),
+        attestations: vec![
+            // Exact duplicate of (policy_id, stdout_digest, exit_code) -> must dedup!
+            PortableAttestationSummary {
+                policy_id: "lint".into(),
+                exit_code: 0,
+                stdout_digest: "sha256:111".into(),
+                timestamp_ms: 200,
+            },
+            // Distinct attestation -> must be unioned!
+            PortableAttestationSummary {
+                policy_id: "integration".into(),
+                exit_code: 0,
+                stdout_digest: "sha256:333".into(),
+                timestamp_ms: 201,
+            },
+        ],
+    };
+    let mut inc_map = BTreeMap::new();
+    inc_map.insert(c_b.to_hex(), write_note_blob(&mut repo, &note_b).unwrap());
+    inc_map.insert(
+        c_shared.to_hex(),
+        write_note_blob(&mut repo, &note_shared_inc).unwrap(),
+    );
+    let inc_tree = write_notes_tree(&mut repo, &inc_map).unwrap();
+    let inc_tip = put_notes_commit(&mut repo, inc_tree, vec![], &sig(200), "incoming\n").unwrap();
+    repo.refs_mut()
+        .update(incoming_ref, &inc_tip, None)
+        .unwrap();
+
+    let report =
+        merge_history_notes_refs(&mut repo, HISTORY_NOTES_REF, incoming_ref, sig(300)).unwrap();
+    assert_eq!(report.merged_entries, 3);
+    assert_eq!(report.combined_collisions, 1);
+    assert_eq!(report.notes_ref, HISTORY_NOTES_REF);
+
+    // Verify merge commit records both parents cleanly.
+    let merged_tip = repo.refs().resolve(HISTORY_NOTES_REF).unwrap();
+    let merged_commit = Commit::decode(&repo.get_object(&merged_tip).unwrap().payload).unwrap();
+    assert_eq!(merged_commit.parents, vec![target_tip, inc_tip]);
+
+    assert_eq!(read_commit_history_note(&repo, &c_a), Some(note_a));
+    assert_eq!(read_commit_history_note(&repo, &c_b), Some(note_b));
+
+    let merged_shared = read_commit_history_note(&repo, &c_shared).unwrap();
+    // Preserves earliest non-empty change_uid (target).
+    assert_eq!(merged_shared.change_uid, uid_shared_target.to_base32());
+    // Unions & dedups predecessors preserving order.
+    assert_eq!(merged_shared.predecessors, vec![c_a.to_hex(), c_b.to_hex()]);
+    // Preserves non-None cause (target) and fills missing actor (incoming).
+    assert_eq!(merged_shared.cause.as_deref(), Some("amend"));
+    assert_eq!(merged_shared.actor.as_deref(), Some("bob"));
+    // Merges complementary provenance fields cleanly.
+    let prov = merged_shared.provenance.unwrap();
+    assert_eq!(prov.session_id.as_deref(), Some("sess-a"));
+    assert_eq!(prov.task_ref.as_deref(), Some("TASK-42"));
+    assert_eq!(prov.intent_summary.as_deref(), Some("merge test"));
+    assert_eq!(prov.attestation_oids, vec!["att-a", "att-b"]);
+    // Unions & dedups attestations by (policy_id, stdout_digest, exit_code).
+    assert_eq!(merged_shared.attestations.len(), 3);
+    let policy_ids: Vec<&str> = merged_shared
+        .attestations
+        .iter()
+        .map(|a| a.policy_id.as_str())
+        .collect();
+    assert_eq!(policy_ids, vec!["lint", "unit", "integration"]);
+
+    if let Some(out) = run_git(dir.path(), &["fsck", "--full", "--strict"]) {
+        assert!(
+            out.status.success(),
+            "git fsck failed after 3-way notes merge: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn mirror_envelope_to_notes_attaches_attestations_and_unions_on_remirror() {
+    let dir = TempDir::new().unwrap();
+    let mut repo = init_repo(dir.path());
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+    let c1 = put_commit(&mut repo, "mirror me\n", None, 400);
+    let uid = ChangeUid::generate();
+    let env = KineticEnvelope::new_draft(&c1, uid);
+    kstore.put_envelope(&env).unwrap();
+
+    mirror_envelope_to_notes(&mut repo, &kstore, &env, sig(401)).unwrap();
+    let first = read_commit_history_note(&repo, &c1).unwrap();
+    assert_eq!(first.change_uid, uid.to_base32());
+    assert!(first.attestations.is_empty());
+
+    record_attestation(
+        repo.common_dir(),
+        AttestationSpec {
+            change_uid: uid.to_base32(),
+            commit_oid: c1.to_hex(),
+            tree_oid: "0000000000000000000000000000000000000000".into(),
+            command: vec!["cargo".into(), "clippy".into()],
+            exit_code: 0,
+            stdout_digest: "sha256:clippy-ok".into(),
+            policy_id: "clippy".into(),
+            actor: "ci".into(),
+            prev_attest_oid: None,
+        },
+    )
+    .unwrap();
+
+    mirror_envelope_to_notes(&mut repo, &kstore, &env, sig(402)).unwrap();
+    let second = read_commit_history_note(&repo, &c1).unwrap();
+    assert_eq!(second.attestations.len(), 1);
+    assert_eq!(second.attestations[0].policy_id, "clippy");
+}
+
+#[test]
+fn merge_history_notes_refs_handles_ancestor_noop_fast_forward_and_diverged() {
+    let dir = TempDir::new().unwrap();
+    let mut repo = init_repo(dir.path());
+
+    let c1 = put_commit(&mut repo, "c1\n", None, 100);
+    let c2 = put_commit(&mut repo, "c2\n", Some(c1), 110);
+    let c3 = put_commit(&mut repo, "c3\n", Some(c1), 120);
+
+    let note1 = PortableCommitHistoryNote {
+        schema: HISTORY_NOTES_SCHEMA,
+        change_uid: ChangeUid::generate().to_base32(),
+        predecessors: vec![],
+        cause: Some("create".into()),
+        actor: Some("alice".into()),
+        provenance: None,
+        attestations: vec![],
+    };
+    let note2 = PortableCommitHistoryNote {
+        schema: HISTORY_NOTES_SCHEMA,
+        change_uid: ChangeUid::generate().to_base32(),
+        predecessors: vec![],
+        cause: Some("create".into()),
+        actor: Some("bob".into()),
+        provenance: None,
+        attestations: vec![],
+    };
+    let note3 = PortableCommitHistoryNote {
+        schema: HISTORY_NOTES_SCHEMA,
+        change_uid: ChangeUid::generate().to_base32(),
+        predecessors: vec![],
+        cause: Some("create".into()),
+        actor: Some("carol".into()),
+        provenance: None,
+        attestations: vec![],
+    };
+
+    let b1 = write_note_blob(&mut repo, &note1).unwrap();
+    let b2 = write_note_blob(&mut repo, &note2).unwrap();
+    let b3 = write_note_blob(&mut repo, &note3).unwrap();
+
+    let mut base_map = BTreeMap::new();
+    base_map.insert(c1.to_hex(), b1);
+    let base_tree = write_notes_tree(&mut repo, &base_map).unwrap();
+    let base_tip = put_notes_commit(&mut repo, base_tree, vec![], &sig(200), "base\n").unwrap();
+
+    let mut ahead_map = base_map.clone();
+    ahead_map.insert(c2.to_hex(), b2);
+    let ahead_tree = write_notes_tree(&mut repo, &ahead_map).unwrap();
+    let ahead_tip =
+        put_notes_commit(&mut repo, ahead_tree, vec![base_tip], &sig(210), "ahead\n").unwrap();
+
+    let mut div_map = base_map;
+    div_map.insert(c3.to_hex(), b3);
+    let div_tree = write_notes_tree(&mut repo, &div_map).unwrap();
+    let div_tip =
+        put_notes_commit(&mut repo, div_tree, vec![base_tip], &sig(220), "diverged\n").unwrap();
+
+    // Direct checks on `is_commit_ancestor`.
+    assert!(is_commit_ancestor(&repo, &base_tip, &base_tip));
+    assert!(is_commit_ancestor(&repo, &base_tip, &ahead_tip));
+    assert!(!is_commit_ancestor(&repo, &ahead_tip, &base_tip));
+    assert!(!is_commit_ancestor(&repo, &ahead_tip, &div_tip));
+    assert!(!is_commit_ancestor(&repo, &div_tip, &ahead_tip));
+
+    let incoming_ref = "refs/notes/arks/incoming";
+
+    // (a) `incoming` is an ancestor of `target` -> no-op, tip unchanged, no merge commit.
+    repo.refs_mut()
+        .update(HISTORY_NOTES_REF, &ahead_tip, None)
+        .unwrap();
+    repo.refs_mut()
+        .update(incoming_ref, &base_tip, None)
+        .unwrap();
+    let noop_report =
+        merge_history_notes_refs(&mut repo, HISTORY_NOTES_REF, incoming_ref, sig(300)).unwrap();
+    assert_eq!(noop_report.merged_entries, 2);
+    assert_eq!(noop_report.combined_collisions, 0);
+    assert_eq!(repo.refs().resolve(HISTORY_NOTES_REF).unwrap(), ahead_tip);
+
+    // (b) `target` is an ancestor of `incoming` -> CAS fast-forward directly to `incoming_tip`.
+    repo.refs_mut()
+        .update(HISTORY_NOTES_REF, &base_tip, Some(&ahead_tip))
+        .unwrap();
+    repo.refs_mut()
+        .update(incoming_ref, &ahead_tip, Some(&base_tip))
+        .unwrap();
+    let ff_report =
+        merge_history_notes_refs(&mut repo, HISTORY_NOTES_REF, incoming_ref, sig(310)).unwrap();
+    assert_eq!(ff_report.merged_entries, 2);
+    assert_eq!(ff_report.combined_collisions, 0);
+    let ff_tip = repo.refs().resolve(HISTORY_NOTES_REF).unwrap();
+    assert_eq!(ff_tip, ahead_tip);
+    let ff_commit = Commit::decode(&repo.get_object(&ff_tip).unwrap().payload).unwrap();
+    assert_eq!(ff_commit.parents, vec![base_tip]);
+
+    // (c) Genuinely diverged tips -> 2-parent merge commit combining notes cleanly.
+    repo.refs_mut()
+        .update(incoming_ref, &div_tip, Some(&ahead_tip))
+        .unwrap();
+    let div_report =
+        merge_history_notes_refs(&mut repo, HISTORY_NOTES_REF, incoming_ref, sig(320)).unwrap();
+    assert_eq!(div_report.merged_entries, 3);
+    assert_eq!(div_report.combined_collisions, 0);
+    let merged_tip = repo.refs().resolve(HISTORY_NOTES_REF).unwrap();
+    assert_ne!(merged_tip, ahead_tip);
+    assert_ne!(merged_tip, div_tip);
+    let merged_commit = Commit::decode(&repo.get_object(&merged_tip).unwrap().payload).unwrap();
+    assert_eq!(merged_commit.parents, vec![ahead_tip, div_tip]);
+    assert!(is_commit_ancestor(&repo, &base_tip, &merged_tip));
+    assert!(is_commit_ancestor(&repo, &ahead_tip, &merged_tip));
+    assert!(is_commit_ancestor(&repo, &div_tip, &merged_tip));
+    assert_eq!(read_commit_history_note(&repo, &c1), Some(note1));
+    assert_eq!(read_commit_history_note(&repo, &c2), Some(note2));
+    assert_eq!(read_commit_history_note(&repo, &c3), Some(note3));
+}
+
+#[test]
+fn attestation_binding_does_not_copy_c1_attestation_onto_amended_c2() {
+    let dir = TempDir::new().unwrap();
+    let mut repo = init_repo(dir.path());
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+    let shared_uid = ChangeUid::generate();
+    let c1 = put_commit(&mut repo, "v1\n", None, 500);
+    let c2 = put_commit(&mut repo, "v2 amended\n", None, 510);
+    let env1 = KineticEnvelope::new_draft(&c1, shared_uid);
+    let mut env2 = KineticEnvelope::new_draft(&c2, shared_uid);
+    env2.predecessors.push(MutationEdge {
+        old_commit_oid: c1.to_hex(),
+        cause: MutationCause::Amend,
+        timestamp_ms: 510_000,
+        actor: "alice".into(),
+    });
+    kstore.put_envelope(&env1).unwrap();
+    kstore.put_envelope(&env2).unwrap();
+
+    // Passing attestation bound strictly to C1 (same ChangeUid as amended C2).
+    record_attestation(
+        repo.common_dir(),
+        AttestationSpec {
+            change_uid: shared_uid.to_base32(),
+            commit_oid: c1.to_hex(),
+            tree_oid: "0000000000000000000000000000000000000000".into(),
+            command: vec!["cargo".into(), "test".into()],
+            exit_code: 0,
+            stdout_digest: "sha256:c1-pass".into(),
+            policy_id: "unit-c1".into(),
+            actor: "ci".into(),
+            prev_attest_oid: None,
+        },
+    )
+    .unwrap();
+
+    // Both bulk export and single-envelope mirroring must keep C1's attestation off C2.
+    export_kinetic_history_to_notes(&mut repo, &kstore, sig(520)).unwrap();
+    let note1 = read_commit_history_note(&repo, &c1).unwrap();
+    let note2 = read_commit_history_note(&repo, &c2).unwrap();
+    assert_eq!(note1.attestations.len(), 1);
+    assert_eq!(note1.attestations[0].policy_id, "unit-c1");
+    assert!(
+        note2.attestations.is_empty(),
+        "passing attestation on C1 must NOT leak onto amended commit C2"
+    );
+
+    mirror_envelope_to_notes(&mut repo, &kstore, &env2, sig(521)).unwrap();
+    let note2_after_mirror = read_commit_history_note(&repo, &c2).unwrap();
+    assert!(
+        note2_after_mirror.attestations.is_empty(),
+        "mirror_envelope_to_notes must NOT copy C1's attestation onto C2"
+    );
+
+    // An attestation with an empty `commit_oid` still falls back to matching `change_uid`.
+    record_attestation(
+        repo.common_dir(),
+        AttestationSpec {
+            change_uid: shared_uid.to_base32(),
+            commit_oid: "   ".into(),
+            tree_oid: "0000000000000000000000000000000000000000".into(),
+            command: vec!["policy-check".into()],
+            exit_code: 0,
+            stdout_digest: "sha256:change-wide".into(),
+            policy_id: "change-fallback".into(),
+            actor: "ci".into(),
+            prev_attest_oid: None,
+        },
+    )
+    .unwrap();
+
+    export_kinetic_history_to_notes(&mut repo, &kstore, sig(522)).unwrap();
+    let note2_with_fallback = read_commit_history_note(&repo, &c2).unwrap();
+    let ids: Vec<&str> = note2_with_fallback
+        .attestations
+        .iter()
+        .map(|a| a.policy_id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["change-fallback"]);
+}
+
+#[test]
+fn import_kinetic_history_from_notes_upgrades_synthetic_change_uid() {
+    let dir = TempDir::new().unwrap();
+    let mut repo = init_repo(dir.path());
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+    let c1 = put_commit(&mut repo, "synth local\n", None, 600);
+    let c2 = put_commit(&mut repo, "real local\n", Some(c1), 610);
+
+    let synth_uid = ChangeUid::synthetic_for_commit(&c1);
+    let imported_real_uid = ChangeUid::generate();
+    assert_ne!(synth_uid, imported_real_uid);
+
+    let local_real_uid = ChangeUid::generate();
+    let other_note_uid = ChangeUid::generate();
+    assert_ne!(local_real_uid, other_note_uid);
+
+    let local_c1 = KineticEnvelope {
+        commit_oid: c1.to_hex(),
+        change_uid: synth_uid,
+        predecessors: vec![],
+        conflict_ref: Some("preserve-local-conflict".into()),
+        provenance: None,
+        visibility: Visibility::Draft,
+    };
+    let local_c2 = KineticEnvelope::new_draft(&c2, local_real_uid);
+    kstore.put_envelope(&local_c1).unwrap();
+    kstore.put_envelope(&local_c2).unwrap();
+
+    let note_c1 = PortableCommitHistoryNote {
+        schema: HISTORY_NOTES_SCHEMA,
+        change_uid: imported_real_uid.to_base32(),
+        predecessors: vec![],
+        cause: None,
+        actor: None,
+        provenance: None,
+        attestations: vec![],
+    };
+    let note_c2 = PortableCommitHistoryNote {
+        schema: HISTORY_NOTES_SCHEMA,
+        change_uid: other_note_uid.to_base32(),
+        predecessors: vec![],
+        cause: None,
+        actor: None,
+        provenance: None,
+        attestations: vec![],
+    };
+    write_commit_history_note(&mut repo, &c1, &note_c1, sig(620)).unwrap();
+    write_commit_history_note(&mut repo, &c2, &note_c2, sig(621)).unwrap();
+
+    let report1 = import_kinetic_history_from_notes(&repo, &kstore).unwrap();
+    assert_eq!(report1.imported, 1);
+    assert_eq!(report1.skipped_existing, 1);
+
+    let upgraded_c1 = kstore.get_envelope(&c1).unwrap().unwrap();
+    assert_eq!(upgraded_c1.change_uid, imported_real_uid);
+    assert_eq!(
+        upgraded_c1.conflict_ref.as_deref(),
+        Some("preserve-local-conflict")
+    );
+
+    let kept_c2 = kstore.get_envelope(&c2).unwrap().unwrap();
+    assert_eq!(kept_c2.change_uid, local_real_uid);
+
+    // Re-import is strictly idempotent.
+    let report2 = import_kinetic_history_from_notes(&repo, &kstore).unwrap();
+    assert_eq!(report2.imported, 0);
+    assert_eq!(report2.skipped_existing, 2);
+}
+
+#[test]
+fn export_and_import_support_legacy_flat_and_sharded_meta_envelopes() {
+    let dir = TempDir::new().unwrap();
+    let mut repo = init_repo(dir.path());
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+    let c_flat = put_commit(&mut repo, "legacy flat\n", None, 700);
+    let c_sharded = put_commit(&mut repo, "new sharded\n", Some(c_flat), 710);
+    let uid_flat = ChangeUid::generate();
+    let uid_sharded = ChangeUid::generate();
+
+    // Plant legacy flat envelope directly under `meta/<oid>.json`.
+    let flat_env = KineticEnvelope::new_draft(&c_flat, uid_flat);
+    let flat_path = meta_dir(repo.common_dir()).join(format!("{}.json", c_flat.to_hex()));
+    fs::write(&flat_path, serde_json::to_vec(&flat_env).unwrap()).unwrap();
+
+    // Write sharded envelope through `KineticStore::put_envelope`.
+    let sharded_env = KineticEnvelope::new_draft(&c_sharded, uid_sharded);
+    kstore.put_envelope(&sharded_env).unwrap();
+
+    let exp = export_kinetic_history_to_notes(&mut repo, &kstore, sig(720)).unwrap();
+    assert_eq!(exp.exported, 2);
+    assert_eq!(
+        read_commit_history_note(&repo, &c_flat).unwrap().change_uid,
+        uid_flat.to_base32()
+    );
+    assert_eq!(
+        read_commit_history_note(&repo, &c_sharded)
+            .unwrap()
+            .change_uid,
+        uid_sharded.to_base32()
+    );
+
+    // Remove both local envelopes and re-import from notes -> written to sharded paths.
+    fs::remove_file(&flat_path).unwrap();
+    let sharded_path =
+        sharded_object_path(&meta_dir(repo.common_dir()), &c_sharded.to_hex(), "json").unwrap();
+    fs::remove_file(&sharded_path).unwrap();
+
+    let imp = import_kinetic_history_from_notes(&repo, &kstore).unwrap();
+    assert_eq!(imp.imported, 2);
+    assert!(
+        sharded_object_path(&meta_dir(repo.common_dir()), &c_flat.to_hex(), "json")
+            .unwrap()
+            .is_file()
+    );
+    assert!(sharded_path.is_file());
+}
