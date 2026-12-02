@@ -955,6 +955,7 @@ pub(crate) fn abbrev_hex(repo: &Repository, oid: &Oid, min: usize) -> String {
 
 /// Normalize a Windows symlink target to POSIX forward slashes matching
 /// Git for Windows `mingw_readlink` (`\\?\` prefix stripped, `\` -> `/`).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn normalize_windows_symlink_target(s: &str) -> String {
     let stripped = s.strip_prefix(r"\\?\").unwrap_or(s);
     stripped.replace('\\', "/")
