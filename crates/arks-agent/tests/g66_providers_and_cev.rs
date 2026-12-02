@@ -654,8 +654,42 @@ fn parses_responses_over_32kib_and_skips_100_continue() {
     let addr = listener.local_addr().expect("addr");
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let mut req_bytes = Vec::new();
         let mut req_buf = [0u8; 4096];
-        let _ = stream.read(&mut req_buf);
+        let mut head_end = None;
+        while head_end.is_none() {
+            match stream.read(&mut req_buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    req_bytes.extend_from_slice(&req_buf[..n]);
+                    if let Some(i) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        head_end = Some(i + 4);
+                    }
+                }
+            }
+        }
+        if let Some(he) = head_end {
+            let head_str = String::from_utf8_lossy(&req_bytes[..he]);
+            let content_len = head_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while req_bytes.len() < he + content_len {
+                match stream.read(&mut req_buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req_bytes.extend_from_slice(&req_buf[..n]),
+                }
+            }
+        }
         let body = json!({
             "choices": [{ "message": { "role": "assistant", "content": big_clone } }]
         })
@@ -667,6 +701,9 @@ fn parses_responses_over_32kib_and_skips_100_continue() {
         );
         let _ = stream.write_all(raw.as_bytes());
         let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        while matches!(stream.read(&mut req_buf), Ok(n) if n > 0) {}
     });
 
     let req = ChatRequest {
