@@ -111,7 +111,7 @@ pub const CORE_ASSETS: &[EmbeddedAsset] = &[
     },
 ];
 
-/// `v2.0` Kinetic Graph embedded assets registered alongside [`CORE_ASSETS`].
+/// `v2.0` Kinetic Graph & 3-way Conflict UI embedded assets registered alongside [`CORE_ASSETS`].
 pub const V2_EXTENSION_ASSETS: &[EmbeddedAsset] = &[
     EmbeddedAsset {
         path: "/assets/kinetic_graph.js",
@@ -123,6 +123,12 @@ pub const V2_EXTENSION_ASSETS: &[EmbeddedAsset] = &[
         path: "/assets/kinetic_graph.css",
         content_type: "text/css; charset=utf-8",
         bytes: crate::web_ui::kinetic_ui::KINETIC_GRAPH_CSS,
+        immutable: true,
+    },
+    EmbeddedAsset {
+        path: "/assets/conflict_resolver.js",
+        content_type: "application/javascript; charset=utf-8",
+        bytes: crate::web_ui::conflict_ui::CONFLICT_RESOLVER_JS,
         immutable: true,
     },
 ];

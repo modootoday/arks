@@ -96,6 +96,7 @@ dependencies = [
 name = "arks-hub"
 version = "1.3.0"
 dependencies = [
+ "arks-lease",
  "arks-net",
  "arks-object",
  "arks-oid",

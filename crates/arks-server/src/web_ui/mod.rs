@@ -14,6 +14,7 @@ pub(crate) mod auth_api;
 pub mod ci_runner;
 mod code;
 pub mod code_search;
+pub(crate) mod conflict_ui;
 mod diff;
 mod editor;
 mod enterprise;
@@ -26,11 +27,16 @@ mod merge;
 pub mod merge_queue;
 mod multi_repo;
 pub mod oauth_oidc;
+pub mod org_rbac;
 mod polish;
 mod projects_wiki;
+pub mod qr_svg;
+pub mod saml;
 pub mod sqlite_store;
+pub mod sse;
 pub(crate) mod stacks;
 pub mod store;
+pub mod webauthn;
 
 pub(crate) use actions::trigger_event_workflows;
 pub(crate) use auth_api::check_git_http_auth;
@@ -519,19 +525,23 @@ fn handle_web_ui_inner(
     if let Some(oauth_resp) = oauth_oidc::handle_oauth_oidc_route(&repo, &ctx, req) {
         return Some(oauth_resp);
     }
-
-    // Kinetic v2.0 K-Forge JSON API (`/api/v1/kinetic/*`, `/api/v1/repos/{o}/{r}/kinetic/*`).
-    if let Some(k_resp) = stacks::handle_kinetic_api(&repo, &ctx, req) {
-        return Some(k_resp);
-    }
-
-    // Wave 7A (G68): Sandboxed CI Runner & Speculative Merge Queue APIs.
-    let is_ci_or_mq_api = path.starts_with("/api/v1/actions/")
+    // Wave 7 (G68): Enterprise Forge & Auth APIs (SAML, Conflicts, WebAuthn, Org RBAC, SSE, CI, Merge Queue).
+    let is_v2_enterprise_api = path.starts_with("/auth/saml/")
+        || path.starts_with("/api/v1/kinetic/conflicts")
+        || path.starts_with("/api/v1/actions/")
         || path == "/api/v1/merge-queue"
         || path.starts_with("/api/v1/merge-queue/")
+        || path.starts_with("/api/v1/auth/saml/")
+        || path.starts_with("/api/v1/auth/webauthn/")
+        || path == "/api/v1/orgs"
+        || path.starts_with("/api/v1/orgs/")
+        || path == "/api/v1/events/stream"
         || (path.starts_with("/api/v1/repos/")
-            && (path.contains("/actions/") || path.contains("/merge-queue")));
-    if is_ci_or_mq_api {
+            && (path.contains("/kinetic/conflicts")
+                || path.contains("/actions/")
+                || path.contains("/merge-queue")
+                || path.contains("/events/")));
+    if is_v2_enterprise_api {
         if let Err(resp) = crate::web::api::standards::check_body_quota(req) {
             return Some(resp);
         }
@@ -554,16 +564,27 @@ fn handle_web_ui_inner(
         } else {
             req
         };
-        if let Some(mut ci_resp) =
-            ci_runner::handle_ci_api(&repo, eff_req, allow_local_actions, strict_ci_sandbox, "")
-        {
-            crate::web::api::standards::attach_rate_limit_headers(&mut ci_resp, rl);
-            return Some(ci_resp);
+        let resp = saml::handle_saml_route(&repo, eff_req)
+            .or_else(|| conflict_ui::handle_conflict_api(&mut repo, &ctx, eff_req))
+            .or_else(|| webauthn::handle_webauthn_route(&repo, eff_req))
+            .or_else(|| org_rbac::handle_org_rbac_api(&repo, eff_req))
+            .or_else(|| sse::handle_sse_route(&repo, eff_req))
+            .or_else(|| {
+                ci_runner::handle_ci_api(&repo, eff_req, allow_local_actions, strict_ci_sandbox, "")
+            })
+            .or_else(|| merge_queue::handle_merge_queue_api(&mut repo, eff_req));
+        if let Some(mut api_resp) = resp {
+            if req.method == "HEAD" {
+                api_resp.body.clear();
+            }
+            crate::web::api::standards::attach_rate_limit_headers(&mut api_resp, rl);
+            return Some(api_resp);
         }
-        if let Some(mut mq_resp) = merge_queue::handle_merge_queue_api(&mut repo, eff_req) {
-            crate::web::api::standards::attach_rate_limit_headers(&mut mq_resp, rl);
-            return Some(mq_resp);
-        }
+    }
+
+    // Kinetic v2.0 K-Forge JSON API (`/api/v1/kinetic/*`, `/api/v1/repos/{o}/{r}/kinetic/*`).
+    if let Some(k_resp) = stacks::handle_kinetic_api(&repo, &ctx, req) {
+        return Some(k_resp);
     }
 
     // Unified JSON REST API (`/api/v1/*`) sharing the single atomic ForgeStore.
@@ -740,6 +761,7 @@ enum RepoRoute {
     GetAgents,
     GetAgentTopology,
     GetKineticGraph,
+    GetConflicts,
     GetStacks,
     GetReleases,
     GetDownloadReleaseAsset,
@@ -1181,6 +1203,11 @@ fn repo_router() -> &'static Router<RepoRoute> {
             RepoRoute::GetAgentTopology,
         )
         .get("/graph", AccessPolicy::ReadRepo, RepoRoute::GetKineticGraph)
+        .get(
+            "/conflicts",
+            AccessPolicy::ReadRepo,
+            RepoRoute::GetConflicts,
+        )
         .get("/stacks", AccessPolicy::ReadRepo, RepoRoute::GetStacks)
         .get("/releases", AccessPolicy::ReadRepo, RepoRoute::GetReleases)
         .get(
@@ -1601,6 +1628,7 @@ fn dispatch_repo_route(
         RepoRoute::GetAgents => enterprise::render_agents_dashboard(repo, ctx),
         RepoRoute::GetAgentTopology => kinetic_ui::render_agent_topology(repo, ctx),
         RepoRoute::GetKineticGraph => kinetic_ui::render_kinetic_graph(repo, ctx),
+        RepoRoute::GetConflicts => conflict_ui::render_conflicts_page(repo, ctx),
         RepoRoute::GetStacks => stacks::render_stacks(repo, ctx),
         RepoRoute::GetReleases => forge_extras::render_releases(repo, ctx),
         RepoRoute::GetDownloadReleaseAsset => forge_extras::handle_download_asset(

@@ -235,7 +235,7 @@ fn collect_graph_state(repo: &Repository, limit: usize) -> Result<GraphState, St
         }
     }
     ordered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    ordered.truncate(limit.clamp(1, 250));
+    ordered.truncate(limit.clamp(1, 2_000));
 
     // Simple deterministic lane assignment: trunk stays lane 0, active branches get lanes 1..4.
     let mut lane_by_oid: BTreeMap<String, usize> = BTreeMap::new();
