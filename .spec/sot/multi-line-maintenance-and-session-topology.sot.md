@@ -3,7 +3,7 @@ id: sot:root/multi-line-maintenance-and-session-topology
 title: Centralized multi-line maintenance control plane and 4-session agy topology
 status: active
 created: 2026-11-30T11:35:00Z
-updated: 2026-12-01T20:30:00Z
+updated: 2026-12-02T11:15:00Z
 tags: [governance, maintenance, multi-branch, security, cve, backport, agy, parallelism, sessions, changelog, release-cadence, self-healing]
 verify: manual
 rel:
@@ -47,7 +47,7 @@ rel:
 
 # Centralized multi-line maintenance control plane and 4-session `agy` topology
 
-Version **0.4.0**. Normative specification for coordinating concurrent release lines
+Version **0.5.0**. Normative specification for coordinating concurrent release lines
 (`main`, `v1.0`, `v2.0`, and future `v*` lines) and multi-session `agy` operations in
 `modootoday/arks` without manual 3-way PR duplication, missed CVE backports, or false
 cross-branch lock collisions.
@@ -123,7 +123,7 @@ port-resolution PRs:
 |----------|-------|------------------|
 | **P0** | `security-tracking` (OSV CVE > 0) | Preempts all lower-priority work on affected line(s) |
 | **P1** | `ci-regression` (persistent red protected branch) | Preempts new ports and features on the red branch |
-| **P2** | `dirty-pr` (`CONFLICTING`/`DIRTY` open `auto-port` or `L-security` PR) | Must be rebased/healed before opening any new `port-conflict` PR on the same base branch |
+| **P2** | `dirty-pr` / `red-pr` (`CONFLICTING`/`DIRTY` OR completed required-check `FAILURE`/`TIMED_OUT` open same-repo `auto-port` or `L-security` PR) | Must be rebased or fixed in place before opening any new `port-conflict` PR on the same base branch (prevents Red-PR Head-of-Line Blocking; bypasses total PR cap since no new PR is created) |
 | **P3** | `port-conflict` (oldest-first FIFO per target branch) | Serialized per `(target_branch, L-security)`: at most one active `L-security` port PR per base branch at a time |
 | **P4** | `agy-approved` (maintainer-approved issue) | Proceeds when P0–P3 queue on the target branch is clear |
 | **P5** | Routine feature / refactor work | MUST NOT overlap any file (hot file or non-hot file) or lane claimed by an open PR targeting the same base branch |

@@ -1055,6 +1055,22 @@ PORT_BRANCH_TRUSTED_RE = re.compile(r"^agy/fix/port-(\d+)-to-[a-z0-9-]+$")
 PORT_CONFLICT_MARKER_RE = re.compile(
     r"<!--\s*arks:port-conflict:pr-(\d+):to-([^\s]+)\s*-->"
 )
+REQUIRED_CHECK_NAMES = {
+    "lint (fmt + clippy)",
+    "test (ubuntu-24.04)",
+    "test (windows-2025)",
+    "test (macos-15)",
+    "msrv (1.88)",
+    "History",
+    "Public surface",
+    "check / Port policy",
+}
+FAILED_CONCLUSIONS = {
+    "FAILURE",
+    "TIMED_OUT",
+    "ACTION_REQUIRED",
+    "STARTUP_FAILURE",
+}
 
 
 def extract_label_names(labels: list[Any] | None) -> set[str]:
@@ -1073,6 +1089,36 @@ def is_pr_conflicting(pr: dict[str, Any]) -> bool:
     mergeable = str(pr.get("mergeable") or "").upper()
     merge_state = str(pr.get("mergeStateStatus") or "").upper()
     return mergeable == "CONFLICTING" or merge_state == "DIRTY"
+
+
+def find_failed_required_checks(pr: dict[str, Any]) -> list[str]:
+    """Return sorted failed required check names when all required checks have completed."""
+    rollup = pr.get("statusCheckRollup")
+    if not isinstance(rollup, list) or not rollup:
+        return []
+    latest_by_name: dict[str, dict[str, Any]] = {}
+    for entry in rollup:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or entry.get("context") or "").strip()
+        if name not in REQUIRED_CHECK_NAMES:
+            continue
+        latest_by_name[name] = entry
+
+    failed: list[str] = []
+    for name, entry in sorted(latest_by_name.items()):
+        if "status" in entry:
+            if str(entry.get("status") or "").upper() != "COMPLETED":
+                return []
+            if str(entry.get("conclusion") or "").upper() in FAILED_CONCLUSIONS:
+                failed.append(name)
+        else:
+            state = str(entry.get("state") or "").upper()
+            if state in {"PENDING", "EXPECTED"}:
+                return []
+            if state in {"FAILURE", "ERROR"}:
+                failed.append(name)
+    return failed
 
 
 def is_trusted_auto_port_pr(pr: dict[str, Any]) -> bool:
@@ -1146,7 +1192,7 @@ def cmd_reconcile_open_ports(args: argparse.Namespace) -> int:
             "100",
             "--json",
             "number,title,body,baseRefName,headRefName,headRefOid,isCrossRepository,"
-            "mergeable,mergeStateStatus,labels,autoMergeRequest,url",
+            "mergeable,mergeStateStatus,statusCheckRollup,labels,autoMergeRequest,url",
         ]
     )
 
@@ -1159,6 +1205,7 @@ def cmd_reconcile_open_ports(args: argparse.Namespace) -> int:
     closed_stale: list[int] = []
     rebased_clean: list[int] = []
     needs_agent_rebase: list[dict[str, Any]] = []
+    red_ports: list[dict[str, Any]] = []
     actions: list[dict[str, Any]] = []
 
     orig_head = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], check=False).stdout.strip()
@@ -1230,8 +1277,25 @@ def cmd_reconcile_open_ports(args: argparse.Namespace) -> int:
                     actions.append({"pr": pr_num, "base": base_branch, "action": "closed_stale_frozen"})
                     continue
 
-            # 2. Deterministically auto-rebase conflicting/dirty trusted auto-port PRs.
+            # 2. Deterministically auto-rebase conflicting/dirty trusted auto-port PRs,
+            #    or detect completed required-check failures (red-pr) so patrol can heal them.
             if not is_pr_conflicting(pr):
+                pr_labels = extract_label_names(pr.get("labels"))
+                if "needs-owner" not in pr_labels:
+                    failed_checks = find_failed_required_checks(pr)
+                    if failed_checks:
+                        red_ports.append(
+                            {
+                                "pr_number": pr_num,
+                                "base_branch": base_branch,
+                                "head_branch": head_branch,
+                                "failed_checks": failed_checks,
+                                "url": pr.get("url", ""),
+                            }
+                        )
+                        actions.append(
+                            {"pr": pr_num, "base": base_branch, "action": "needs_agent_red_fix"}
+                        )
                 continue
 
             if args.dry_run:
@@ -1310,8 +1374,8 @@ def cmd_reconcile_open_ports(args: argparse.Namespace) -> int:
         if orig_head:
             run_cmd(["git", "checkout", orig_head], check=False)
 
-    # 3. Check whether queued port-conflict issues (without needs-owner) or un-rebasable
-    #    DIRTY PRs are waiting on the target line(s) so post-merge hooks can wake patrol.
+    # 3. Check whether queued port-conflict issues (without needs-owner), un-rebasable
+    #    DIRTY PRs, or red auto-port PRs are waiting on the target line(s) to wake patrol.
     open_conflicts = gh_json(
         [
             "issue",
@@ -1337,12 +1401,13 @@ def cmd_reconcile_open_ports(args: argparse.Namespace) -> int:
             continue
         waiting_conflicts.append(int(issue["number"]))
 
-    should_dispatch = bool(needs_agent_rebase or waiting_conflicts)
+    should_dispatch = bool(needs_agent_rebase or red_ports or waiting_conflicts)
     report = {
         "base_filter": target_filter or None,
         "closed_stale": closed_stale,
         "rebased_clean": rebased_clean,
         "needs_agent_rebase": needs_agent_rebase,
+        "red_ports": red_ports,
         "waiting_conflicts": sorted(waiting_conflicts),
         "should_dispatch_patrol": should_dispatch,
         "actions": actions,
@@ -1361,6 +1426,7 @@ def cmd_reconcile_open_ports(args: argparse.Namespace) -> int:
             fh.write(f"closed_stale_count={len(closed_stale)}\n")
             fh.write(f"rebased_clean_count={len(rebased_clean)}\n")
             fh.write(f"needs_agent_rebase_count={len(needs_agent_rebase)}\n")
+            fh.write(f"red_ports_count={len(red_ports)}\n")
 
     return 0
 
