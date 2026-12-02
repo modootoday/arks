@@ -30,31 +30,33 @@ pub struct BuiltinSkill {
     pub content: &'static str,
 }
 
+include!(concat!(env!("OUT_DIR"), "/builtin_skills_content.rs"));
+
 /// Canonical built-in skills shipped inside the single `arks` binary (v1 + v2 common).
 pub const BUILTIN_SKILLS: &[BuiltinSkill] = &[
     BuiltinSkill {
         name: "arks-stacked-pr",
         description: "Decompose multi-layer work into small stacked PRs with --base chaining, Depends on #N, and restacking.",
         lines: "v1,v2",
-        content: include_str!("../../../skills/arks-stacked-pr/SKILL.md"),
+        content: SKILL_STACKED_PR,
     },
     BuiltinSkill {
         name: "arks-parallel-lane",
         description: "Coordinate concurrent AI agent sessions, avoid hot-file collisions, and auto-stack overlapping work.",
         lines: "v1,v2",
-        content: include_str!("../../../skills/arks-parallel-lane/SKILL.md"),
+        content: SKILL_PARALLEL_LANE,
     },
     BuiltinSkill {
         name: "arks-change-id",
         description: "Attach and preserve stable Arks-Change-Id commit trailers across amend, rebase, and restacking.",
         lines: "v1,v2",
-        content: include_str!("../../../skills/arks-change-id/SKILL.md"),
+        content: SKILL_CHANGE_ID,
     },
     BuiltinSkill {
         name: "arks-merge-order",
         description: "Compute conflict-free merge order across stacked PRs and cleanly restack downstream branches.",
         lines: "v1,v2",
-        content: include_str!("../../../skills/arks-merge-order/SKILL.md"),
+        content: SKILL_MERGE_ORDER,
     },
 ];
 
