@@ -11,6 +11,7 @@ fn arks_bin() -> &'static str {
 fn run(dir: &Path, args: &[&str]) -> Output {
     Command::new(arks_bin())
         .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "E4 Test")
         .env("GIT_AUTHOR_EMAIL", "e4test@example.com")
         .env("GIT_COMMITTER_NAME", "E4 Test")
@@ -157,6 +158,7 @@ fn subtree_add_merge_and_split_roundtrip() {
     let dir = tmp.path();
 
     ok(dir, &["init", "-b", "main"]);
+    ok(dir, &["config", "core.autocrlf", "false"]);
     commit_file(dir, "app.txt", "main app v1\n", "main init");
 
     // Create an orphan branch `lib` representing an independent library repo.

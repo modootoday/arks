@@ -845,6 +845,10 @@ pub(crate) fn restore_paths_mode(
     }
     matched.sort();
     matched.dedup();
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let symlinks_enabled = arks_config::ConfigSet::load(Some(repo.common_dir()))
+        .get_bool("core.symlinks")
+        .unwrap_or(true);
     for rel in matched {
         let abs = work.join(&rel);
         match src_map.get(&rel) {
@@ -854,10 +858,54 @@ pub(crate) fn restore_paths_mode(
                     if let Some(parent) = abs.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    let payload =
-                        arks_remote::smudge_worktree_blob(&repo, &work, &rel, &blob.payload)
-                            .map_err(|e| CliError::Msg(e.to_string()))?;
-                    fs::write(&abs, &payload)?;
+                    if *mode == 0o120000 {
+                        if let Ok(meta) = fs::symlink_metadata(&abs) {
+                            if meta.file_type().is_dir() {
+                                fs::remove_dir_all(&abs)?;
+                            } else {
+                                fs::remove_file(&abs)?;
+                            }
+                        }
+                        if symlinks_enabled {
+                            #[cfg(unix)]
+                            {
+                                let target = String::from_utf8_lossy(&blob.payload).into_owned();
+                                std::os::unix::fs::symlink(target, &abs)?;
+                            }
+                            #[cfg(windows)]
+                            {
+                                let target = String::from_utf8_lossy(&blob.payload).into_owned();
+                                match std::os::windows::fs::symlink_file(&target, &abs) {
+                                    Ok(()) => {}
+                                    Err(e)
+                                        if e.kind() == std::io::ErrorKind::PermissionDenied
+                                            || e.raw_os_error() == Some(1314) =>
+                                    {
+                                        fs::write(&abs, &blob.payload)?;
+                                    }
+                                    Err(e) => return Err(e.into()),
+                                }
+                            }
+                        } else {
+                            fs::write(&abs, &blob.payload)?;
+                        }
+                    } else {
+                        if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
+                            fs::remove_file(&abs)?;
+                        }
+                        let payload =
+                            arks_remote::smudge_worktree_blob(&repo, &work, &rel, &blob.payload)
+                                .map_err(|e| CliError::Msg(e.to_string()))?;
+                        let payload =
+                            eol_cfg.normalize_checkout(&work, repo.common_dir(), &rel, &payload);
+                        fs::write(&abs, payload.as_ref())?;
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let perm = if *mode == 0o100755 { 0o755 } else { 0o644 };
+                            fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
+                        }
+                    }
                 }
                 if staged {
                     let size = repo.get_object(oid)?.payload.len().min(u32::MAX as usize) as u32;

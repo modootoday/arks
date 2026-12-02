@@ -900,18 +900,36 @@ pub(crate) fn write_worktree_file(
     if let Some(parent) = abs.parent() {
         fs::create_dir_all(parent)?;
     }
-    if abs.is_dir() && !abs.is_symlink() {
-        fs::remove_dir_all(abs)?;
-    } else if abs.exists() || abs.is_symlink() {
-        fs::remove_file(abs)?;
+    if let Ok(meta) = fs::symlink_metadata(abs) {
+        if meta.file_type().is_dir() {
+            fs::remove_dir_all(abs)?;
+        } else {
+            fs::remove_file(abs)?;
+        }
     }
     let blob = repo.get_object(oid)?;
     if mode == 0o120000 {
-        #[cfg(unix)]
-        {
-            let target = String::from_utf8_lossy(&blob.payload).to_string();
-            std::os::unix::fs::symlink(target, abs)?;
-            return Ok(());
+        let symlinks_enabled = arks_config::ConfigSet::load(Some(repo.common_dir()))
+            .get_bool("core.symlinks")
+            .unwrap_or(true);
+        if symlinks_enabled {
+            #[cfg(unix)]
+            {
+                let target = String::from_utf8_lossy(&blob.payload).to_string();
+                std::os::unix::fs::symlink(target, abs)?;
+                return Ok(());
+            }
+            #[cfg(windows)]
+            {
+                let target = String::from_utf8_lossy(&blob.payload).into_owned();
+                match std::os::windows::fs::symlink_file(&target, abs) {
+                    Ok(()) => return Ok(()),
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::PermissionDenied
+                            || e.raw_os_error() == Some(1314) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
         }
     }
     if mode == 0o160000 {
