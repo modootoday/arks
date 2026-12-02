@@ -5834,7 +5834,13 @@ class DogfoodRunner:
         )
         self.run_arks(suite="R16", level="D2", personality="git", argv=["commit", "-q", "-m", "add submodule"], cwd=sub_super, env=ign_env, label="R16 commit submodule")
         gm = sub_super / ".gitmodules"
-        gm.write_text(gm.read_text(encoding="utf-8").replace(str(sub_up1), str(sub_up2)), encoding="utf-8")
+        gm_text = gm.read_text(encoding="utf-8")
+        gm_text = (
+            gm_text.replace(str(sub_up1).replace("\\", "\\\\"), str(sub_up2).replace("\\", "\\\\"))
+            .replace(str(sub_up1), str(sub_up2))
+            .replace(sub_up1.as_posix(), sub_up2.as_posix())
+        )
+        gm.write_text(gm_text, encoding="utf-8")
         r_sm_sync = self.run_arks(suite="R16", level="D2", personality="git", argv=["submodule", "sync"], cwd=sub_super, env=ign_env, label="R16 submodule sync")
         cfg_url = self._exec_measured(["git", "config", "--get", "submodule.deps/lib.url"], cwd=sub_super, env=ign_env)[1].strip()
         r_sm_deinit = self.run_arks(suite="R16", level="D2", personality="git", argv=["submodule", "deinit", "-f", "deps/lib"], cwd=sub_super, env=ign_env, label="R16 submodule deinit")
