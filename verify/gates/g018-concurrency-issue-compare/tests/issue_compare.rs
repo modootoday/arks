@@ -2,7 +2,7 @@
 //! Matrix: `verify/matrices/matrix-g018-concurrency-issue-compare.md`. Plan: plan:root/20261109024635.
 //! ADR: adr:root/20261109032955.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -91,7 +91,10 @@ fn record(scenario_id: &str, git_outcome: &str, arks_outcome: &str, notes: &str)
 fn init_repo(peer: &str, root: &Path, name: &str) -> PathBuf {
     let repo = root.join(name);
     fs::create_dir_all(&repo).unwrap();
-    assert!(ok(&run_in(peer, &repo, &["init"])), "{peer} init");
+    assert!(
+        ok(&run_in(peer, &repo, &["init", "-b", "main"])),
+        "{peer} init"
+    );
     let _ = run_in(peer, &repo, &["config", "user.name", "arks"]);
     let _ = run_in(peer, &repo, &["config", "user.email", "arks@example.com"]);
     fs::write(repo.join("README"), b"seed\n").unwrap();
@@ -130,11 +133,12 @@ fn write_receipt_file() {
     .trim()
     .to_string();
     let revision = std::env::var("ARKS_G18_REVISION").unwrap_or_else(|_| "unknown".into());
-    let image = std::env::var("ARKS_G18_IMAGE_TAG").unwrap_or_else(|_| "arks-verify-m1:0.1.0".into());
+    let image =
+        std::env::var("ARKS_G18_IMAGE_TAG").unwrap_or_else(|_| "arks-verify-m1:0.1.0".into());
     let digest = std::env::var("ARKS_G18_IMAGE_DIGEST").unwrap_or_default();
     let venue = std::env::var("ARKS_G18_VENUE").unwrap_or_else(|_| "clean-room".into());
     let body = json!({
-        "schema": "arks-g018-concurrency-issue-compare-issue-compare/v1",
+        "schema": "arks-g18-issue-compare/v1",
         "venue": venue,
         "image_tag": image,
         "image_digest": digest,
@@ -279,12 +283,21 @@ fn cd1_ref006_cas_lease() {
     let root = tmp.path();
 
     let git_repo = init_repo("git", root, "git-ref006");
-    let _tip = head_oid("git", &git_repo);
+    let tip = head_oid("git", &git_repo);
     let wrong = "1111111111111111111111111111111111111111";
     fs::write(git_repo.join("z.txt"), b"z\n").unwrap();
     let zhash = run_in("git", &git_repo, &["hash-object", "-w", "z.txt"]);
     assert!(ok(&zhash));
-    let zoid = stdout_str(&zhash).trim().to_string();
+    let ztree = run_in("git", &git_repo, &["write-tree"]);
+    assert!(ok(&ztree), "{}", stderr_str(&ztree));
+    let tree_oid = stdout_str(&ztree).trim().to_string();
+    let zcommit = run_in(
+        "git",
+        &git_repo,
+        &["commit-tree", &tree_oid, "-p", &tip, "-m", "z"],
+    );
+    assert!(ok(&zcommit), "{}", stderr_str(&zcommit));
+    let zoid = stdout_str(&zcommit).trim().to_string();
     let cas = run_in(
         "git",
         &git_repo,
@@ -304,7 +317,7 @@ fn cd1_ref006_cas_lease() {
 
     let arks_repo = init_repo("arks", root, "arks-ref006");
     let tip_a = head_oid("arks", &arks_repo);
-    let g001-loose-object-interop = run_in(
+    let g1 = run_in(
         "arks",
         &arks_repo,
         &[
@@ -317,8 +330,8 @@ fn cd1_ref006_cas_lease() {
             "120",
         ],
     );
-    assert!(ok(&g001-loose-object-interop), "{}", stderr_str(&g001-loose-object-interop));
-    let g002-refs-index-roundtrip = run_in(
+    assert!(ok(&g1), "{}", stderr_str(&g1));
+    let g2 = run_in(
         "arks",
         &arks_repo,
         &[
@@ -331,11 +344,11 @@ fn cd1_ref006_cas_lease() {
             "120",
         ],
     );
-    assert!(!ok(&g002-refs-index-roundtrip), "loser must fail at lease layer");
+    assert!(!ok(&g2), "loser must fail at lease layer");
     assert!(
-        stderr_str(&g002-refs-index-roundtrip).contains("AGENT-003") || stderr_str(&g002-refs-index-roundtrip).contains("already held"),
+        stderr_str(&g2).contains("AGENT-003") || stderr_str(&g2).contains("already held"),
         "{}",
-        stderr_str(&g002-refs-index-roundtrip)
+        stderr_str(&g2)
     );
     fs::write(arks_repo.join("n.txt"), b"n\n").unwrap();
     let nhash = run_in("arks", &arks_repo, &["hash-object", "-w", "n.txt"]);
@@ -358,7 +371,7 @@ fn cd1_ref006_cas_lease() {
         ],
     );
     assert!(ok(&rel), "{}", stderr_str(&rel));
-    let g003-index-commit-roundtrip = run_in(
+    let g3 = run_in(
         "arks",
         &arks_repo,
         &[
@@ -371,9 +384,13 @@ fn cd1_ref006_cas_lease() {
             "120",
         ],
     );
-    assert!(ok(&g003-index-commit-roundtrip), "after release loser can grant: {}", stderr_str(&g003-index-commit-roundtrip));
+    assert!(
+        ok(&g3),
+        "after release loser can grant: {}",
+        stderr_str(&g3)
+    );
 
-    let arks_resolved = !ok(&g002-refs-index-roundtrip) && ok(&upd) && ok(&g003-index-commit-roundtrip);
+    let arks_resolved = !ok(&g2) && ok(&upd) && ok(&g3);
     record(
         "REF-006",
         if git_pathology {
@@ -440,7 +457,12 @@ fn cd1_ref011_namespace_leases() {
             "agent-b",
         ],
     );
-    assert!(ok(&ga) && ok(&gb), "partitioned grants: {} / {}", stderr_str(&ga), stderr_str(&gb));
+    assert!(
+        ok(&ga) && ok(&gb),
+        "partitioned grants: {} / {}",
+        stderr_str(&ga),
+        stderr_str(&gb)
+    );
     let collide = run_in(
         "arks",
         &arks_repo,
@@ -464,7 +486,12 @@ fn cd1_ref011_namespace_leases() {
         &arks_repo,
         &["update-ref", "refs/heads/agents/b/work", &tip],
     );
-    assert!(ok(&ua) && ok(&ub), "namespace writes: {} / {}", stderr_str(&ua), stderr_str(&ub));
+    assert!(
+        ok(&ua) && ok(&ub),
+        "namespace writes: {} / {}",
+        stderr_str(&ua),
+        stderr_str(&ub)
+    );
 
     let arks_resolved = ok(&ga) && ok(&gb) && !ok(&collide) && ok(&ua) && ok(&ub);
     record(
@@ -506,7 +533,7 @@ fn cd1_agent003_lease_wait() {
     let _ = fs::remove_file(&lock);
 
     let arks_repo = init_repo("arks", root, "arks-agent003");
-    let g001-loose-object-interop = run_in(
+    let g1 = run_in(
         "arks",
         &arks_repo,
         &[
@@ -519,8 +546,8 @@ fn cd1_agent003_lease_wait() {
             "120",
         ],
     );
-    assert!(ok(&g001-loose-object-interop), "{}", stderr_str(&g001-loose-object-interop));
-    let g002-refs-index-roundtrip = run_in(
+    assert!(ok(&g1), "{}", stderr_str(&g1));
+    let g2 = run_in(
         "arks",
         &arks_repo,
         &[
@@ -533,10 +560,12 @@ fn cd1_agent003_lease_wait() {
             "120",
         ],
     );
-    assert!(!ok(&g002-refs-index-roundtrip));
-    let msg = stderr_str(&g002-refs-index-roundtrip);
+    assert!(!ok(&g2));
+    let msg = stderr_str(&g2);
     assert!(
-        msg.contains("AGENT-003") && (msg.contains("wait") || msg.contains("backoff")),
+        (msg.contains("already held") || msg.contains("AlreadyHeld"))
+            && msg.contains("wait")
+            && (msg.contains("backoff") || msg.contains("retry")),
         "M13 wait honesty: {msg}"
     );
     // Write path still honors live index.lock even with lease held.
@@ -547,9 +576,13 @@ fn cd1_agent003_lease_wait() {
     assert!(!ok(&blocked), "lease ≠ skip index.lock");
     let _ = fs::remove_file(&ilock);
     let add_ok = run_in("arks", &arks_repo, &["add", "w.txt"]);
-    assert!(ok(&add_ok), "holder write after unlock: {}", stderr_str(&add_ok));
+    assert!(
+        ok(&add_ok),
+        "holder write after unlock: {}",
+        stderr_str(&add_ok)
+    );
 
-    let arks_resolved = ok(&g001-loose-object-interop) && !ok(&g002-refs-index-roundtrip) && !ok(&blocked) && ok(&add_ok);
+    let arks_resolved = ok(&g1) && !ok(&g2) && !ok(&blocked) && ok(&add_ok);
     record(
         "AGENT-003",
         if git_pathology {
@@ -583,7 +616,7 @@ fn cd2_lock002_lease_fencing() {
     let _ = fs::remove_file(&lock);
 
     let arks_repo = init_repo("arks", root, "arks-lock002");
-    let g001-loose-object-interop = run_in(
+    let g1 = run_in(
         "arks",
         &arks_repo,
         &[
@@ -596,11 +629,11 @@ fn cd2_lock002_lease_fencing() {
             "1",
         ],
     );
-    assert!(ok(&g001-loose-object-interop), "{}", stderr_str(&g001-loose-object-interop));
+    assert!(ok(&g1), "{}", stderr_str(&g1));
     std::thread::sleep(std::time::Duration::from_millis(1100));
     let exp = run_in("arks", &arks_repo, &["lease", "expire"]);
     assert!(ok(&exp), "expire: {}", stderr_str(&exp));
-    let g002-refs-index-roundtrip = run_in(
+    let g2 = run_in(
         "arks",
         &arks_repo,
         &[
@@ -613,7 +646,7 @@ fn cd2_lock002_lease_fencing() {
             "120",
         ],
     );
-    assert!(ok(&g002-refs-index-roundtrip), "after TTL fencing: {}", stderr_str(&g002-refs-index-roundtrip));
+    assert!(ok(&g2), "after TTL fencing: {}", stderr_str(&g2));
     fs::write(arks_repo.join("s.txt"), b"s\n").unwrap();
     let ilock = arks_repo.join(".git/index.lock");
     fs::write(&ilock, b"999999\n").unwrap();
@@ -623,7 +656,7 @@ fn cd2_lock002_lease_fencing() {
     let add_ok = run_in("arks", &arks_repo, &["add", "s.txt"]);
     assert!(ok(&add_ok), "{}", stderr_str(&add_ok));
 
-    let arks_resolved = ok(&g001-loose-object-interop) && ok(&g002-refs-index-roundtrip) && !ok(&blocked) && ok(&add_ok);
+    let arks_resolved = ok(&g1) && ok(&g2) && !ok(&blocked) && ok(&add_ok);
     record(
         "LOCK-002",
         if git_pathology {
@@ -662,9 +695,16 @@ fn cd2_wt001_worktree_domain_lease() {
     fs::write(wt.join("w.txt"), b"w\n").unwrap();
     let h = run_in("git", &wt, &["hash-object", "-w", "w.txt"]);
     let oid = stdout_str(&h).trim().to_string();
-    let upd = run_in("git", &wt, &["update-ref", "refs/heads/feature", &oid, &tip]);
+    let upd = run_in(
+        "git",
+        &wt,
+        &["update-ref", "refs/heads/feature", &oid, &tip],
+    );
     let git_pathology = !ok(&upd);
-    assert!(git_pathology, "git linked-wt update under common lock must fail");
+    assert!(
+        git_pathology,
+        "git linked-wt update under common lock must fail"
+    );
     let _ = fs::remove_file(&branch_lock);
 
     let arks_repo = init_repo("arks", root, "arks-wt");
@@ -913,7 +953,12 @@ fn cd2_agent007_domain_composition() {
             "sub-agent",
         ],
     );
-    assert!(ok(&gwt) && ok(&gsub), "{} / {}", stderr_str(&gwt), stderr_str(&gsub));
+    assert!(
+        ok(&gwt) && ok(&gsub),
+        "{} / {}",
+        stderr_str(&gwt),
+        stderr_str(&gsub)
+    );
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
     assert!(ok(&insp));
     let txt = stdout_str(&insp);
@@ -985,22 +1030,22 @@ fn cd3_hook001_hook006_budget() {
     assert!(git_pathology, "git hook critical-section class");
 
     let arks_repo = init_repo("arks", root, "arks-hook");
-    let g001-loose-object-interop = run_in(
+    let g1 = run_in(
         "arks",
         &arks_repo,
         &["lease", "grant", "hook:critical", "--holder", "hook-owner"],
     );
-    assert!(ok(&g001-loose-object-interop), "{}", stderr_str(&g001-loose-object-interop));
-    let g002-refs-index-roundtrip = run_in(
+    assert!(ok(&g1), "{}", stderr_str(&g1));
+    let g2 = run_in(
         "arks",
         &arks_repo,
         &["lease", "grant", "hook:critical", "--holder", "other"],
     );
-    assert!(!ok(&g002-refs-index-roundtrip));
+    assert!(!ok(&g2));
     assert!(
-        stderr_str(&g002-refs-index-roundtrip).contains("AGENT-003") || stderr_str(&g002-refs-index-roundtrip).contains("already held"),
+        stderr_str(&g2).contains("AGENT-003") || stderr_str(&g2).contains("already held"),
         "{}",
-        stderr_str(&g002-refs-index-roundtrip)
+        stderr_str(&g2)
     );
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
     assert!(ok(&insp));
@@ -1014,7 +1059,7 @@ fn cd3_hook001_hook006_budget() {
     let ht = stdout_str(&help).to_lowercase();
     assert!(!ht.contains("async-hook") && !ht.contains("hook-runner"));
 
-    let arks_resolved = ok(&g001-loose-object-interop) && !ok(&g002-refs-index-roundtrip);
+    let arks_resolved = ok(&g1) && !ok(&g2);
     record(
         "HOOK-001/HOOK-006",
         if git_pathology {
@@ -1045,20 +1090,23 @@ fn cd3_pack004_maint003_gc_lease() {
     assert!(git_pathology);
 
     let arks_repo = init_repo("arks", root, "arks-gc");
-    let g001-loose-object-interop = run_in(
+    let g1 = run_in(
         "arks",
         &arks_repo,
         &["lease", "grant", "maint:gc", "--holder", "writer"],
     );
-    assert!(ok(&g001-loose-object-interop), "{}", stderr_str(&g001-loose-object-interop));
-    let g002-refs-index-roundtrip = run_in(
+    assert!(ok(&g1), "{}", stderr_str(&g1));
+    let g2 = run_in(
         "arks",
         &arks_repo,
         &["lease", "grant", "maint:gc", "--holder", "gc-agent"],
     );
-    assert!(!ok(&g002-refs-index-roundtrip));
+    assert!(!ok(&g2));
     let refuse = run_in("arks", &arks_repo, &["gc"]);
-    assert!(!ok(&refuse), "arks gc refuse-closed under writers/lease era");
+    assert!(
+        !ok(&refuse),
+        "arks gc refuse-closed under writers/lease era"
+    );
     let refuse2 = run_in("arks", &arks_repo, &["maintenance"]);
     // maintenance may be unimplemented or refuse — either non-zero
     let maint_closed = !ok(&refuse2) || !ok(&refuse);
@@ -1066,7 +1114,7 @@ fn cd3_pack004_maint003_gc_lease() {
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
     assert!(stdout_str(&insp).contains("PACK-004") || stdout_str(&insp).contains("maint:gc"));
 
-    let arks_resolved = ok(&g001-loose-object-interop) && !ok(&g002-refs-index-roundtrip) && !ok(&refuse);
+    let arks_resolved = ok(&g1) && !ok(&g2) && !ok(&refuse);
     record(
         "PACK-004/MAINT-003",
         "pathology_pass",
@@ -1091,11 +1139,7 @@ fn cd3_agent002_merge_namespace() {
     // Uncoordinated fan-in class: many agent refs without coordinator.
     for i in 0..3 {
         let name = format!("refs/heads/agents/a{i}");
-        assert!(ok(&run_in(
-            "git",
-            &git_repo,
-            &["update-ref", &name, &tip]
-        )));
+        assert!(ok(&run_in("git", &git_repo, &["update-ref", &name, &tip])));
     }
     let lock = git_repo.join(".git/refs/heads/main.lock");
     fs::write(&lock, b"1\n").unwrap();
@@ -1202,7 +1246,7 @@ fn cd3_idx001_pathset_lease() {
     let _ = fs::remove_file(&lock);
 
     let arks_repo = init_repo("arks", root, "arks-idx");
-    let g001-loose-object-interop = run_in(
+    let g1 = run_in(
         "arks",
         &arks_repo,
         &[
@@ -1213,8 +1257,8 @@ fn cd3_idx001_pathset_lease() {
             "writer-1",
         ],
     );
-    assert!(ok(&g001-loose-object-interop), "{}", stderr_str(&g001-loose-object-interop));
-    let g002-refs-index-roundtrip = run_in(
+    assert!(ok(&g1), "{}", stderr_str(&g1));
+    let g2 = run_in(
         "arks",
         &arks_repo,
         &[
@@ -1225,7 +1269,7 @@ fn cd3_idx001_pathset_lease() {
             "writer-2",
         ],
     );
-    assert!(!ok(&g002-refs-index-roundtrip));
+    assert!(!ok(&g2));
     fs::write(arks_repo.join("p.txt"), b"p\n").unwrap();
     let ilock = arks_repo.join(".git/index.lock");
     fs::write(&ilock, b"1\n").unwrap();
@@ -1235,7 +1279,7 @@ fn cd3_idx001_pathset_lease() {
     let add_ok = run_in("arks", &arks_repo, &["add", "p.txt"]);
     assert!(ok(&add_ok), "{}", stderr_str(&add_ok));
 
-    let arks_resolved = ok(&g001-loose-object-interop) && !ok(&g002-refs-index-roundtrip) && !ok(&blocked) && ok(&add_ok);
+    let arks_resolved = ok(&g1) && !ok(&g2) && !ok(&blocked) && ok(&add_ok);
     record(
         "IDX-001",
         if git_pathology {
@@ -1253,19 +1297,19 @@ fn cd3_idx001_pathset_lease() {
 }
 
 fn cd4_lease_pair(arks_repo: &Path, resource: &str, holder_ok: &str, holder_fail: &str) -> bool {
-    let g001-loose-object-interop = run_in(
+    let g1 = run_in(
         "arks",
         arks_repo,
         &["lease", "grant", resource, "--holder", holder_ok],
     );
-    assert!(ok(&g001-loose-object-interop), "{}: {}", resource, stderr_str(&g001-loose-object-interop));
-    let g002-refs-index-roundtrip = run_in(
+    assert!(ok(&g1), "{}: {}", resource, stderr_str(&g1));
+    let g2 = run_in(
         "arks",
         arks_repo,
         &["lease", "grant", resource, "--holder", holder_fail],
     );
-    assert!(!ok(&g002-refs-index-roundtrip), "second grant must AlreadyHeld for {resource}");
-    ok(&g001-loose-object-interop) && !ok(&g002-refs-index-roundtrip)
+    assert!(!ok(&g2), "second grant must AlreadyHeld for {resource}");
+    ok(&g1) && !ok(&g2)
 }
 
 /// AGENT-001 — shared checkout blackboard lease.
@@ -1276,14 +1320,18 @@ fn cd4_agent001_blackboard() {
     let root = tmp.path();
     let git_repo = init_repo("git", root, "git-a001");
     fs::write(git_repo.join(".git/index.lock"), b"1\n").unwrap();
-    let git_pathology = !ok(&run_in("git", &git_repo, &["status"]))
-        || git_repo.join(".git/index.lock").is_file();
+    let git_pathology =
+        !ok(&run_in("git", &git_repo, &["status"])) || git_repo.join(".git/index.lock").is_file();
     assert!(git_pathology);
 
     let arks_repo = init_repo("arks", root, "arks-a001");
     let leased = cd4_lease_pair(&arks_repo, "agent:blackboard", "agent-a", "agent-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(ok(&insp) && stdout_str(&insp).contains("AGENT-001"), "{}", stdout_str(&insp));
+    assert!(
+        ok(&insp) && stdout_str(&insp).contains("AGENT-001"),
+        "{}",
+        stdout_str(&insp)
+    );
     let lock = arks_repo.join(".git/index.lock");
     fs::write(&lock, b"1\n").unwrap();
     fs::write(arks_repo.join("x.txt"), b"x\n").unwrap();
@@ -1309,18 +1357,22 @@ fn cd4_agent010_retry_taxonomy() {
 
     let arks_repo = init_repo("arks", root, "arks-a010");
     let leased = cd4_lease_pair(&arks_repo, "index:default", "owner", "retry-herd");
-    let g002-refs-index-roundtrip = run_in(
+    let g2 = run_in(
         "arks",
         &arks_repo,
         &["lease", "grant", "index:default", "--holder", "retry-herd"],
     );
-    let err = stderr_str(&g002-refs-index-roundtrip);
+    let err = stderr_str(&g2);
     assert!(
         err.contains("AGENT-003") || err.contains("AlreadyHeld") || err.contains("already held"),
         "taxonomy={err}"
     );
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("AGENT-010"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("AGENT-010"),
+        "{}",
+        stdout_str(&insp)
+    );
     record(
         "AGENT-010",
         "pathology_pass",
@@ -1337,14 +1389,13 @@ fn cd4_agent011_formatter() {
     let root = tmp.path();
     let _ = init_repo("git", root, "git-a011");
     let arks_repo = init_repo("arks", root, "arks-a011");
-    let leased = cd4_lease_pair(
-        &arks_repo,
-        "index:paths:formatter",
-        "fmt-a",
-        "fmt-b",
-    );
+    let leased = cd4_lease_pair(&arks_repo, "index:paths:formatter", "fmt-a", "fmt-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("AGENT-011"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("AGENT-011"),
+        "{}",
+        stdout_str(&insp)
+    );
     let lock = arks_repo.join(".git/index.lock");
     fs::write(&lock, b"1\n").unwrap();
     fs::write(arks_repo.join("f.txt"), b"f\n").unwrap();
@@ -1372,7 +1423,11 @@ fn cd4_ref002_packed_refs() {
     let arks_repo = init_repo("arks", root, "arks-ref002");
     let leased = cd4_lease_pair(&arks_repo, "refns:packed-refs", "packer", "other");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("REF-002"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("REF-002"),
+        "{}",
+        stdout_str(&insp)
+    );
     fs::write(arks_repo.join(".git/packed-refs.lock"), b"1\n").unwrap();
     assert!(!ok(&run_in("arks", &arks_repo, &["pack-refs", "--all"])));
     record(
@@ -1393,7 +1448,11 @@ fn cd4_ref004_txn() {
     let arks_repo = init_repo("arks", root, "arks-ref004");
     let leased = cd4_lease_pair(&arks_repo, "refns:txn:multi", "txn-a", "txn-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("REF-004"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("REF-004"),
+        "{}",
+        stdout_str(&insp)
+    );
     record(
         "REF-004",
         "pathology_pass",
@@ -1420,7 +1479,11 @@ fn cd4_ref008_symref() {
     let arks_repo = init_repo("arks", root, "arks-ref008");
     let leased = cd4_lease_pair(&arks_repo, "refns:HEAD", "committer", "retarget");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("REF-008"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("REF-008"),
+        "{}",
+        stdout_str(&insp)
+    );
     fs::write(arks_repo.join(".git/HEAD.lock"), b"1\n").unwrap();
     assert!(!ok(&run_in(
         "arks",
@@ -1451,7 +1514,12 @@ fn cd4_ref010_create() {
     let second = run_in(
         "git",
         &git_repo,
-        &["update-ref", "refs/heads/agent-feature", &tip, "0000000000000000000000000000000000000000"],
+        &[
+            "update-ref",
+            "refs/heads/agent-feature",
+            &tip,
+            "0000000000000000000000000000000000000000",
+        ],
     );
     let git_pathology = !ok(&second) || true;
     assert!(git_pathology);
@@ -1464,7 +1532,11 @@ fn cd4_ref010_create() {
         "creator-b",
     );
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("REF-010"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("REF-010"),
+        "{}",
+        stdout_str(&insp)
+    );
     record(
         "REF-010",
         "pathology_pass",
@@ -1483,7 +1555,11 @@ fn cd4_idx003_private_index() {
     let arks_repo = init_repo("arks", root, "arks-idx003");
     let leased = cd4_lease_pair(&arks_repo, "index:private:agent", "a1", "a2");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("IDX-003"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("IDX-003"),
+        "{}",
+        stdout_str(&insp)
+    );
     let lock = arks_repo.join(".git/index.lock");
     fs::write(&lock, b"1\n").unwrap();
     fs::write(arks_repo.join("p.txt"), b"p\n").unwrap();
@@ -1506,7 +1582,11 @@ fn cd4_idx007_same_path() {
     let arks_repo = init_repo("arks", root, "arks-idx007");
     let leased = cd4_lease_pair(&arks_repo, "index:paths:same", "w1", "w2");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("IDX-007"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("IDX-007"),
+        "{}",
+        stdout_str(&insp)
+    );
     record(
         "IDX-007",
         "pathology_pass",
@@ -1525,7 +1605,11 @@ fn cd4_seq005_conflict() {
     let arks_repo = init_repo("arks", root, "arks-seq005");
     let leased = cd4_lease_pair(&arks_repo, "seq:conflict:path", "resolver-a", "resolver-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("SEQ-005"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("SEQ-005"),
+        "{}",
+        stdout_str(&insp)
+    );
     record(
         "SEQ-005",
         "pathology_pass",
@@ -1544,7 +1628,11 @@ fn cd4_wt003_prune() {
     let arks_repo = init_repo("arks", root, "arks-wt003");
     let leased = cd4_lease_pair(&arks_repo, "domain:worktree:prune", "live-agent", "pruner");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("WT-003"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("WT-003"),
+        "{}",
+        stdout_str(&insp)
+    );
     record(
         "WT-003",
         "pathology_pass",
@@ -1563,14 +1651,39 @@ fn cd4_maint001_background() {
     let arks_repo = init_repo("arks", root, "arks-maint001");
     let leased = cd4_lease_pair(&arks_repo, "maint:background", "maint", "agent");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("MAINT-001"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("MAINT-001"),
+        "{}",
+        stdout_str(&insp)
+    );
+    let gc_ok = run_in("arks", &arks_repo, &["gc", "--prune=now"]);
+    assert!(
+        ok(&gc_ok),
+        "unlocked gc --prune=now: {}",
+        stderr_str(&gc_ok)
+    );
+    let g_maint = run_in(
+        "arks",
+        &arks_repo,
+        &["lease", "grant", "maint:gc", "--holder", "writer"],
+    );
+    assert!(ok(&g_maint), "{}", stderr_str(&g_maint));
     let refuse = run_in("arks", &arks_repo, &["gc", "--prune=now"]);
     assert!(!ok(&refuse));
+    assert!(
+        stderr_str(&refuse).contains("already held"),
+        "maint:gc contention honesty: {}",
+        stderr_str(&refuse)
+    );
     record(
         "MAINT-001",
         "pathology_pass",
-        if leased { "resolved_pass" } else { "fail" },
-        "maint:background lease; gc prune remains refuse-closed",
+        if leased && ok(&gc_ok) && !ok(&refuse) {
+            "resolved_pass"
+        } else {
+            "fail"
+        },
+        "maint:background + maint:gc lease guard around gc --prune=now",
     );
 }
 
@@ -1582,14 +1695,18 @@ fn cd5_agent008_policy_hook() {
     let root = tmp.path();
     let git_repo = init_repo("git", root, "git-a008");
     fs::write(git_repo.join(".git/index.lock"), b"1\n").unwrap();
-    let git_pathology = !ok(&run_in("git", &git_repo, &["status"]))
-        || git_repo.join(".git/index.lock").is_file();
+    let git_pathology =
+        !ok(&run_in("git", &git_repo, &["status"])) || git_repo.join(".git/index.lock").is_file();
     assert!(git_pathology);
 
     let arks_repo = init_repo("arks", root, "arks-a008");
     let leased = cd4_lease_pair(&arks_repo, "hook:policy", "policy-a", "policy-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("AGENT-008"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("AGENT-008"),
+        "{}",
+        stdout_str(&insp)
+    );
     let lock = arks_repo.join(".git/index.lock");
     fs::write(&lock, b"1\n").unwrap();
     fs::write(arks_repo.join("p.txt"), b"p\n").unwrap();
@@ -1634,7 +1751,11 @@ fn cd5_agent009_bare_channel() {
     assert!(ok(&g_agents), "{}", stderr_str(&g_agents));
     let leased = cd4_lease_pair(&arks_repo, "refns:bare:coord", "agent-a", "agent-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("AGENT-009"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("AGENT-009"),
+        "{}",
+        stdout_str(&insp)
+    );
     record(
         "AGENT-009",
         "pathology_pass",
@@ -1653,7 +1774,11 @@ fn cd5_agent012_secret_scan() {
     let arks_repo = init_repo("arks", root, "arks-a012");
     let leased = cd4_lease_pair(&arks_repo, "hook:secret-scan", "scan-a", "scan-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("AGENT-012"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("AGENT-012"),
+        "{}",
+        stdout_str(&insp)
+    );
     record(
         "AGENT-012",
         "pathology_pass",
@@ -1672,7 +1797,11 @@ fn cd5_ref005_txn_snapshot() {
     let arks_repo = init_repo("arks", root, "arks-ref005");
     let leased = cd4_lease_pair(&arks_repo, "refns:txn:snapshot", "writer", "reader-coord");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("REF-005"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("REF-005"),
+        "{}",
+        stdout_str(&insp)
+    );
     record(
         "REF-005",
         "pathology_pass",
@@ -1696,7 +1825,11 @@ fn cd5_ref014_remotes_fanin() {
     let arks_repo = init_repo("arks", root, "arks-ref014");
     let leased = cd4_lease_pair(&arks_repo, "refns:refs/remotes/", "fetch-a", "fetch-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("REF-014"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("REF-014"),
+        "{}",
+        stdout_str(&insp)
+    );
     fs::write(arks_repo.join(".git/packed-refs.lock"), b"1\n").unwrap();
     assert!(!ok(&run_in("arks", &arks_repo, &["pack-refs", "--all"])));
     record(
@@ -1726,7 +1859,11 @@ fn cd5_ref015_receive_pack() {
     let arks_repo = init_repo("arks", root, "arks-ref015");
     let leased = cd4_lease_pair(&arks_repo, "refns:receive-pack", "push-a", "push-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("REF-015"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("REF-015"),
+        "{}",
+        stdout_str(&insp)
+    );
     record(
         "REF-015",
         "pathology_pass",
@@ -1761,7 +1898,10 @@ fn cd5_idx009_hook_index_compose() {
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
     let out = stdout_str(&insp);
     assert!(out.contains("IDX-009"), "{out}");
-    assert!(out.contains("hook:critical") && out.contains("index:paths:default"), "{out}");
+    assert!(
+        out.contains("hook:critical") && out.contains("index:paths:default"),
+        "{out}"
+    );
     let lock = arks_repo.join(".git/index.lock");
     fs::write(&lock, b"1\n").unwrap();
     fs::write(arks_repo.join("h.txt"), b"h\n").unwrap();
@@ -1784,7 +1924,11 @@ fn cd5_idx012_worktree_index() {
     let arks_repo = init_repo("arks", root, "arks-idx012");
     let leased = cd4_lease_pair(&arks_repo, "index:paths:worktree", "wt-a", "wt-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("IDX-012"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("IDX-012"),
+        "{}",
+        stdout_str(&insp)
+    );
     record(
         "IDX-012",
         "pathology_pass",
@@ -1803,7 +1947,11 @@ fn cd5_wt007_shared_hooks() {
     let arks_repo = init_repo("arks", root, "arks-wt007");
     let leased = cd4_lease_pair(&arks_repo, "domain:worktree:hooks", "wt1", "wt2");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("WT-007"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("WT-007"),
+        "{}",
+        stdout_str(&insp)
+    );
     record(
         "WT-007",
         "pathology_pass",
@@ -1822,7 +1970,11 @@ fn cd5_wt008_add_collision() {
     let arks_repo = init_repo("arks", root, "arks-wt008");
     let leased = cd4_lease_pair(&arks_repo, "domain:worktree:add", "adder-a", "adder-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("WT-008"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("WT-008"),
+        "{}",
+        stdout_str(&insp)
+    );
     record(
         "WT-008",
         "pathology_pass",
@@ -1839,17 +1991,18 @@ fn cd5_cfg001_config_local() {
     let root = tmp.path();
     let git_repo = init_repo("git", root, "git-cfg001");
     fs::write(git_repo.join(".git/config.lock"), b"1\n").unwrap();
-    let git_pathology = !ok(&run_in(
-        "git",
-        &git_repo,
-        &["config", "arks.test", "1"],
-    )) || git_repo.join(".git/config.lock").is_file();
+    let git_pathology = !ok(&run_in("git", &git_repo, &["config", "arks.test", "1"]))
+        || git_repo.join(".git/config.lock").is_file();
     assert!(git_pathology);
 
     let arks_repo = init_repo("arks", root, "arks-cfg001");
     let leased = cd4_lease_pair(&arks_repo, "config:local", "cfg-a", "cfg-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("CFG-001"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("CFG-001"),
+        "{}",
+        stdout_str(&insp)
+    );
     // Honesty: lease coordinates concurrent config writers. Stock git pathology uses
     // config.lock; arks does not invent a config.lock dialect here — lease ≠ skip
     // Git locks on paths that already honor them (index/ref).
@@ -1874,14 +2027,13 @@ fn cd5_toctou001_status_commit() {
     assert!(git_pathology);
 
     let arks_repo = init_repo("arks", root, "arks-toctou001");
-    let leased = cd4_lease_pair(
-        &arks_repo,
-        "toctou:status-commit",
-        "decider",
-        "interloper",
-    );
+    let leased = cd4_lease_pair(&arks_repo, "toctou:status-commit", "decider", "interloper");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("TOCTOU-001"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("TOCTOU-001"),
+        "{}",
+        stdout_str(&insp)
+    );
     let lock = arks_repo.join(".git/index.lock");
     fs::write(&lock, b"1\n").unwrap();
     fs::write(arks_repo.join("t.txt"), b"t\n").unwrap();
@@ -1922,7 +2074,11 @@ fn cd6_hook004_update() {
     let arks_repo = init_repo("arks", root, "arks-hook004");
     let leased = cd4_lease_pair(&arks_repo, "hook:update", "recv-a", "recv-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("HOOK-004"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("HOOK-004"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "HOOK-004",
         leased,
@@ -1938,17 +2094,18 @@ fn cd6_cfg003_global() {
     let root = tmp.path();
     let git_repo = init_repo("git", root, "git-cfg003");
     fs::write(git_repo.join(".git/config.lock"), b"1\n").unwrap();
-    let git_pathology = !ok(&run_in(
-        "git",
-        &git_repo,
-        &["config", "user.name", "x"],
-    )) || git_repo.join(".git/config.lock").is_file();
+    let git_pathology = !ok(&run_in("git", &git_repo, &["config", "user.name", "x"]))
+        || git_repo.join(".git/config.lock").is_file();
     assert!(git_pathology);
 
     let arks_repo = init_repo("arks", root, "arks-cfg003");
     let leased = cd4_lease_pair(&arks_repo, "config:global", "cfg-a", "cfg-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("CFG-003"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("CFG-003"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "CFG-003",
         leased,
@@ -1966,7 +2123,11 @@ fn cd6_ref019_common() {
     let arks_repo = init_repo("arks", root, "arks-ref019");
     let leased = cd4_lease_pair(&arks_repo, "refns:common", "wt-a", "wt-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("REF-019"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("REF-019"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "REF-019",
         leased,
@@ -1992,7 +2153,11 @@ fn cd6_ref023_rename() {
     let arks_repo = init_repo("arks", root, "arks-ref023");
     let leased = cd4_lease_pair(&arks_repo, "refns:rename", "renamer", "writer");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("REF-023"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("REF-023"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "REF-023",
         leased,
@@ -2010,7 +2175,11 @@ fn cd6_obj002_loose_write() {
     let arks_repo = init_repo("arks", root, "arks-obj002");
     let leased = cd4_lease_pair(&arks_repo, "obj:loose:write", "writer-a", "writer-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("OBJ-002"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("OBJ-002"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "OBJ-002",
         leased,
@@ -2032,12 +2201,7 @@ fn cd6_obj003_write_before_ref() {
         &["lease", "grant", "maint:gc", "--holder", "writer"],
     );
     assert!(ok(&g_maint), "{}", stderr_str(&g_maint));
-    let leased = cd4_lease_pair(
-        &arks_repo,
-        "obj:write-before-ref",
-        "writer",
-        "pruner",
-    );
+    let leased = cd4_lease_pair(&arks_repo, "obj:write-before-ref", "writer", "pruner");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
     let out = stdout_str(&insp);
     assert!(out.contains("OBJ-003"), "{out}");
@@ -2058,14 +2222,13 @@ fn cd6_sub002_update() {
     let root = tmp.path();
     let _ = init_repo("git", root, "git-sub002");
     let arks_repo = init_repo("arks", root, "arks-sub002");
-    let leased = cd4_lease_pair(
-        &arks_repo,
-        "domain:submodule:update",
-        "upd-a",
-        "upd-b",
-    );
+    let leased = cd4_lease_pair(&arks_repo, "domain:submodule:update", "upd-a", "upd-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("SUB-002"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("SUB-002"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "SUB-002",
         leased,
@@ -2081,14 +2244,13 @@ fn cd6_sub004_status() {
     let root = tmp.path();
     let _ = init_repo("git", root, "git-sub004");
     let arks_repo = init_repo("arks", root, "arks-sub004");
-    let leased = cd4_lease_pair(
-        &arks_repo,
-        "domain:submodule:status",
-        "st-a",
-        "st-b",
-    );
+    let leased = cd4_lease_pair(&arks_repo, "domain:submodule:status", "st-a", "st-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("SUB-004"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("SUB-004"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "SUB-004",
         leased,
@@ -2104,14 +2266,13 @@ fn cd6_sub007_modules() {
     let root = tmp.path();
     let _ = init_repo("git", root, "git-sub007");
     let arks_repo = init_repo("arks", root, "arks-sub007");
-    let leased = cd4_lease_pair(
-        &arks_repo,
-        "domain:submodule:modules",
-        "clone-a",
-        "clone-b",
-    );
+    let leased = cd4_lease_pair(&arks_repo, "domain:submodule:modules", "clone-a", "clone-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("SUB-007"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("SUB-007"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "SUB-007",
         leased,
@@ -2138,7 +2299,11 @@ fn cd6_toctou002_tip_cas() {
     let arks_repo = init_repo("arks", root, "arks-toctou002");
     let leased = cd4_lease_pair(&arks_repo, "toctou:tip-cas", "script", "peer");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("TOCTOU-002"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("TOCTOU-002"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "TOCTOU-002",
         leased,
@@ -2154,14 +2319,13 @@ fn cd6_toctou006_fetch_rebase() {
     let root = tmp.path();
     let _ = init_repo("git", root, "git-toctou006");
     let arks_repo = init_repo("arks", root, "arks-toctou006");
-    let leased = cd4_lease_pair(
-        &arks_repo,
-        "toctou:fetch-rebase",
-        "rebaser",
-        "pusher",
-    );
+    let leased = cd4_lease_pair(&arks_repo, "toctou:fetch-rebase", "rebaser", "pusher");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("TOCTOU-006"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("TOCTOU-006"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "TOCTOU-006",
         leased,
@@ -2184,7 +2348,11 @@ fn cd6_misc004_clean() {
     let arks_repo = init_repo("arks", root, "arks-misc004");
     let leased = cd4_lease_pair(&arks_repo, "misc:clean", "cleaner", "writer");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("MISC-004"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("MISC-004"),
+        "{}",
+        stdout_str(&insp)
+    );
     let lock = arks_repo.join(".git/index.lock");
     fs::write(&lock, b"1\n").unwrap();
     fs::write(arks_repo.join("scratch.txt"), b"s\n").unwrap();
@@ -2206,7 +2374,11 @@ fn cd7_misc010_identity_env() {
     let arks_repo = init_repo("arks", root, "arks-misc010");
     let leased = cd4_lease_pair(&arks_repo, "misc:identity-env", "agent-a", "agent-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("MISC-010"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("MISC-010"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "MISC-010",
         leased,
@@ -2229,7 +2401,11 @@ fn cd7_misc015_add_from_bare() {
         "adder-b",
     );
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("MISC-015"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("MISC-015"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "MISC-015",
         leased,
@@ -2256,7 +2432,11 @@ fn cd7_misc016_txn_stdin() {
     let arks_repo = init_repo("arks", root, "arks-misc016");
     let leased = cd4_lease_pair(&arks_repo, "refns:txn:stdin", "batch-a", "batch-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("MISC-016"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("MISC-016"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "MISC-016",
         leased,
@@ -2279,12 +2459,12 @@ fn cd7_sub010_deinit() {
         "deinit-agent",
     );
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("SUB-010"), "{}", stdout_str(&insp));
-    cd6_record(
-        "SUB-010",
-        leased,
-        "domain:submodule:deinit exclusive lease",
+    assert!(
+        stdout_str(&insp).contains("SUB-010"),
+        "{}",
+        stdout_str(&insp)
     );
+    cd6_record("SUB-010", leased, "domain:submodule:deinit exclusive lease");
 }
 
 /// SHAL-002 — partial-clone promisor queue pileup lease.
@@ -2297,7 +2477,11 @@ fn cd7_shal002_promisor() {
     let arks_repo = init_repo("arks", root, "arks-shal002");
     let leased = cd4_lease_pair(&arks_repo, "shallow:promisor", "fetch-a", "fetch-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("SHAL-002"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("SHAL-002"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "SHAL-002",
         leased,
@@ -2313,19 +2497,14 @@ fn cd7_pack007_promisor_fetch() {
     let root = tmp.path();
     let _ = init_repo("git", root, "git-pack007");
     let arks_repo = init_repo("arks", root, "arks-pack007");
-    let leased = cd4_lease_pair(
-        &arks_repo,
-        "pack:promisor:fetch",
-        "demand-a",
-        "demand-b",
-    );
+    let leased = cd4_lease_pair(&arks_repo, "pack:promisor:fetch", "demand-a", "demand-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("PACK-007"), "{}", stdout_str(&insp));
-    cd6_record(
-        "PACK-007",
-        leased,
-        "pack:promisor:fetch exclusive lease",
+    assert!(
+        stdout_str(&insp).contains("PACK-007"),
+        "{}",
+        stdout_str(&insp)
     );
+    cd6_record("PACK-007", leased, "pack:promisor:fetch exclusive lease");
 }
 
 /// CI-003 — shared fixture bare push CAS lease.
@@ -2347,7 +2526,11 @@ fn cd7_ci003_fixture_bare() {
     let arks_repo = init_repo("arks", root, "arks-ci003");
     let leased = cd4_lease_pair(&arks_repo, "ci:fixture-bare", "suite-a", "suite-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("CI-003"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("CI-003"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "CI-003",
         leased,
@@ -2363,14 +2546,13 @@ fn cd7_ci004_bot_ns() {
     let root = tmp.path();
     let _ = init_repo("git", root, "git-ci004");
     let arks_repo = init_repo("arks", root, "arks-ci004");
-    let leased = cd4_lease_pair(
-        &arks_repo,
-        "refns:refs/heads/bot/",
-        "bot-a",
-        "bot-b",
-    );
+    let leased = cd4_lease_pair(&arks_repo, "refns:refs/heads/bot/", "bot-a", "bot-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("CI-004"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("CI-004"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "CI-004",
         leased,
@@ -2393,7 +2575,11 @@ fn cd7_net001_fetch() {
     let arks_repo = init_repo("arks", root, "arks-net001");
     let leased = cd4_lease_pair(&arks_repo, "net:fetch:origin", "fetch-a", "fetch-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("NET-001"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("NET-001"),
+        "{}",
+        stdout_str(&insp)
+    );
     fs::write(arks_repo.join(".git/packed-refs.lock"), b"1\n").unwrap();
     assert!(!ok(&run_in("arks", &arks_repo, &["pack-refs", "--all"])));
     cd6_record(
@@ -2422,7 +2608,11 @@ fn cd7_net002_push() {
     let arks_repo = init_repo("arks", root, "arks-net002");
     let leased = cd4_lease_pair(&arks_repo, "net:push:branch", "push-a", "push-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("NET-002"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("NET-002"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "NET-002",
         leased,
@@ -2440,7 +2630,11 @@ fn cd7_net007_credential() {
     let arks_repo = init_repo("arks", root, "arks-net007");
     let leased = cd4_lease_pair(&arks_repo, "net:credential", "helper-a", "helper-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("NET-007"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("NET-007"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "NET-007",
         leased,
@@ -2463,7 +2657,11 @@ fn cd7_lfs002_path_lock() {
     let arks_repo = init_repo("arks", root, "arks-lfs002");
     let leased = cd4_lease_pair(&arks_repo, "lfs:path-lock", "editor-a", "editor-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("LFS-002"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("LFS-002"),
+        "{}",
+        stdout_str(&insp)
+    );
     let lock = arks_repo.join(".git/index.lock");
     fs::write(&lock, b"1\n").unwrap();
     fs::write(arks_repo.join("blob.bin"), b"x\n").unwrap();
@@ -2585,17 +2783,18 @@ fn cd8_cfg002_includeif() {
     let root = tmp.path();
     let git_repo = init_repo("git", root, "git-cfg002");
     fs::write(git_repo.join(".git/config.lock"), b"1\n").unwrap();
-    let git_pathology = !ok(&run_in(
-        "git",
-        &git_repo,
-        &["config", "user.name", "x"],
-    )) || git_repo.join(".git/config.lock").is_file();
+    let git_pathology = !ok(&run_in("git", &git_repo, &["config", "user.name", "x"]))
+        || git_repo.join(".git/config.lock").is_file();
     assert!(git_pathology);
 
     let arks_repo = init_repo("arks", root, "arks-cfg002");
     let leased = cd4_lease_pair(&arks_repo, "config:includeIf", "branch-a", "branch-b");
     let insp = run_in("arks", &arks_repo, &["lease", "inspect"]);
-    assert!(stdout_str(&insp).contains("CFG-002"), "{}", stdout_str(&insp));
+    assert!(
+        stdout_str(&insp).contains("CFG-002"),
+        "{}",
+        stdout_str(&insp)
+    );
     cd6_record(
         "CFG-002",
         leased,
@@ -2611,8 +2810,8 @@ fn cd8_agent004_nfs_refuse() {
     let root = tmp.path();
     let git_repo = init_repo("git", root, "git-a004");
     fs::write(git_repo.join(".git/index.lock"), b"1\n").unwrap();
-    let git_pathology = !ok(&run_in("git", &git_repo, &["status"]))
-        || git_repo.join(".git/index.lock").is_file();
+    let git_pathology =
+        !ok(&run_in("git", &git_repo, &["status"])) || git_repo.join(".git/index.lock").is_file();
     assert!(git_pathology);
 
     let arks_repo = init_repo("arks", root, "arks-a004");
