@@ -11,6 +11,7 @@ use arks_repo::Repository;
 use arks_store::{ObjectFormat, ObjectStore};
 use base64::Engine as _;
 use std::fs;
+use std::io::Write as _;
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -373,6 +374,96 @@ fn smart_http_fetch_refspec_insteadof_extra_header_and_scoped_credential() {
     assert!(
         ls_hdr.contains("refs/heads/v1.0"),
         "ls-remote hdr: {ls_hdr}"
+    );
+
+    // 4. hub-hosts.json + Windows/POSIX `!gh auth git-credential` helper in global config
+    //    resolves in-process without spawning `gh.exe`.
+    let hosts_file = tmp.path().join("hub-hosts.json");
+    fs::write(
+        &hosts_file,
+        format!(
+            r#"{{
+  "hosts": {{
+    "{listen}": {{
+      "active": "maint",
+      "accounts": {{
+        "maint": {{ "token": "secret123", "git_protocol": "https" }}
+      }}
+    }}
+  }}
+}}"#
+        ),
+    )
+    .unwrap();
+    let gh_cred_cfg = tmp.path().join("gh-cred.gitconfig");
+    fs::write(
+        &gh_cred_cfg,
+        format!(
+            "[credential \"http://{listen}\"]\n\thelper = !'C:\\Program Files\\GitHub CLI\\gh.exe' auth git-credential\n"
+        ),
+    )
+    .unwrap();
+    let bridge_env = [
+        ("GIT_CONFIG_GLOBAL", gh_cred_cfg.to_str().unwrap()),
+        ("ARKS_HUB_HOSTS_FILE", hosts_file.to_str().unwrap()),
+        ("GIT_TERMINAL_PROMPT", "0"),
+    ];
+    let ls_bang = assert_ok(
+        &run_arks(
+            &clone_dir,
+            &["ls-remote", "--heads", &plain_url],
+            &bridge_env,
+        ),
+        "ls-remote via in-process !gh auth git-credential",
+    );
+    assert!(
+        ls_bang.contains("refs/heads/v1.0"),
+        "ls-remote bang: {ls_bang}"
+    );
+
+    // 5. Fallback via hub-hosts.json when no credential.helper is configured at all.
+    let empty_cfg = tmp.path().join("empty.gitconfig");
+    fs::write(&empty_cfg, "").unwrap();
+    let fallback_env = [
+        ("GIT_CONFIG_GLOBAL", empty_cfg.to_str().unwrap()),
+        ("ARKS_HUB_HOSTS_FILE", hosts_file.to_str().unwrap()),
+        ("GIT_TERMINAL_PROMPT", "0"),
+    ];
+    let ls_fallback = assert_ok(
+        &run_arks(
+            &clone_dir,
+            &["ls-remote", "--heads", &plain_url],
+            &fallback_env,
+        ),
+        "ls-remote via hub-hosts.json fallback",
+    );
+    assert!(
+        ls_fallback.contains("refs/heads/v1.0"),
+        "ls-remote fallback: {ls_fallback}"
+    );
+
+    // 6. `arks auth git-credential get` speaks the git-credential wire format from hub-hosts.json.
+    let mut cred_cmd = Command::new(arks_bin());
+    cred_cmd
+        .args(["auth", "git-credential", "get"])
+        .current_dir(&clone_dir)
+        .env("ARKS_HUB_HOSTS_FILE", &hosts_file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cred_cmd.spawn().expect("spawn auth git-credential");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("protocol=http\nhost={listen}\n\n").as_bytes())
+        .unwrap();
+    let cred_out = child.wait_with_output().unwrap();
+    assert_ok(&cred_out, "arks auth git-credential get");
+    let cred_stdout = String::from_utf8_lossy(&cred_out.stdout);
+    assert!(
+        cred_stdout.contains("username=maint") && cred_stdout.contains("password=secret123"),
+        "cred stdout: {cred_stdout}"
     );
 }
 
