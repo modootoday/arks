@@ -91,8 +91,8 @@ pub enum Untracked {
 
 #[derive(Clone, Copy)]
 struct WorktreeCheckCtx<'a> {
+    repo: &'a arks_repo::Repository,
     work: &'a Path,
-    common_dir: &'a Path,
     eol_cfg: &'a crate::cmd::attr::EolConfig,
     cwd_is_work: bool,
     format: arks_store::ObjectFormat,
@@ -153,7 +153,7 @@ fn check_worktree_entry(
     } else {
         let raw = fs::read(&abs)?;
         ctx.eol_cfg
-            .normalize_checkin(ctx.work, ctx.common_dir, &e.path, &raw)
+            .normalize_checkin_for_entry(ctx.repo, ctx.work, &e.path, Some(&e.oid), &raw)
             .into_owned()
     };
     let oid = RawObject::new(ObjectKind::Blob, bytes).oid(ctx.format)?;
@@ -527,8 +527,8 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
 
     let format = repo.object_format();
     let check_ctx = WorktreeCheckCtx {
+        repo,
         work: &work,
-        common_dir: &common_dir,
         eol_cfg: &eol_cfg,
         cwd_is_work,
         format,
@@ -962,14 +962,24 @@ mod tests {
     #[test]
     fn check_worktree_skips_sparse_and_skip_worktree_entries() {
         let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        fs::create_dir_all(git_dir.join("objects")).unwrap();
+        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            git_dir.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        let repo = Repository::open(&git_dir).unwrap();
         let oid = Oid::from_bytes(arks_oid::OidKind::Sha1, &[0xaa; 20]).unwrap();
         let skipped = file_entry("missing_skipped.txt", oid, true);
         let sparse_dir = IndexEntry::sparse_dir("excluded/".to_owned(), oid);
 
-        let eol_cfg = crate::cmd::attr::EolConfig::load(dir.path());
+        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
         let ctx = WorktreeCheckCtx {
+            repo: &repo,
             work: dir.path(),
-            common_dir: dir.path(),
             eol_cfg: &eol_cfg,
             cwd_is_work: false,
             format: arks_store::ObjectFormat::Sha1,
