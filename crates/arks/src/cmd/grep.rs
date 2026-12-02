@@ -1778,7 +1778,7 @@ fn finish_grep(
                 .or_else(|| std::env::var("GIT_PAGER").ok())
                 .or_else(|| std::env::var("PAGER").ok())
                 .unwrap_or_else(|| "less".into());
-            let status = std::process::Command::new("sh")
+            let status = crate::cmd::hooks::shell_command()
                 .arg("-c")
                 .arg(format!("{cmd} \"$@\""))
                 .arg(&cmd)
