@@ -7,6 +7,11 @@ columns:
       - {title: Getting started, url: /getting-started/}
       - {title: Quickstart & migration, url: /quickstart-migration/}
       - {title: Workflows, url: /workflows/}
+      - {title: "Arks Kinetic (v2.0 Preview)", url: /kinetic/}
+      - {title: Workspaces & monorepo scale, url: /kinetic-workspaces/}
+      - {title: "Stacks, push --onto & UI", url: /kinetic-forge-ui/}
+      - {title: Agent swarms & headless API, url: /kinetic-swarm/}
+      - {title: From Git / jj / Sapling, url: /migrating-from-jj-sapling/}
       - {title: Concurrent sessions, url: /concurrent-sessions/}
       - {title: Reftable & native LFS, url: /storage-and-lfs/}
       - {title: History & maintenance, url: /history-and-maintenance/}
