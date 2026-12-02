@@ -20,6 +20,21 @@ use std::time::Duration;
 
 const FORMAT: ObjectFormat = ObjectFormat::Sha1;
 
+fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn empty_repo(dir: &Path) -> Repository {
     let git = dir.join(".git");
     std::fs::create_dir_all(git.join("objects")).unwrap();
@@ -207,7 +222,7 @@ fn loopback_clone_and_push() {
     let dest = tmp.path().join("clone");
     clone_http(&server.url, &dest).unwrap();
     let readme = std::fs::read(dest.join("README")).unwrap();
-    assert_eq!(readme, b"hello arks m6\n");
+    assert_eq!(normalize_lf(&readme), b"hello arks m6\n");
     assert!(dest.join(".git/index").is_file());
 
     let mut repo = Repository::discover(&dest).unwrap();
@@ -276,7 +291,7 @@ fn local_path_and_file_url_clone() {
     let dest_path = tmp.path().join("clone-path");
     clone_local(src.to_str().unwrap(), &dest_path).unwrap();
     assert_eq!(
-        std::fs::read(dest_path.join("README")).unwrap(),
+        normalize_lf(&std::fs::read(dest_path.join("README")).unwrap()),
         b"hello local clone\n"
     );
 
@@ -290,7 +305,7 @@ fn local_path_and_file_url_clone() {
     };
     clone_local(&file_url, &dest_file).unwrap();
     assert_eq!(
-        std::fs::read(dest_file.join("README")).unwrap(),
+        normalize_lf(&std::fs::read(dest_file.join("README")).unwrap()),
         b"hello local clone\n"
     );
 }
@@ -407,7 +422,7 @@ fn stock_git_http_backend_partial_clone_blob_none() {
     )
     .unwrap();
     assert_eq!(
-        std::fs::read(dest.join("README")).unwrap(),
+        normalize_lf(&std::fs::read(dest.join("README")).unwrap()),
         b"hello-filter\n"
     );
     let cfg = std::fs::read_to_string(dest.join(".git/config")).unwrap();
@@ -475,11 +490,11 @@ fn stock_git_http_backend_partial_clone_tree_0() {
     )
     .unwrap();
     assert_eq!(
-        std::fs::read(dest.join("README")).unwrap(),
+        normalize_lf(&std::fs::read(dest.join("README")).unwrap()),
         b"root-readme\n"
     );
     assert_eq!(
-        std::fs::read(dest.join("nested/deep.txt")).unwrap(),
+        normalize_lf(&std::fs::read(dest.join("nested/deep.txt")).unwrap()),
         b"nested-blob\n"
     );
     let cfg = std::fs::read_to_string(dest.join(".git/config")).unwrap();
@@ -557,7 +572,7 @@ fn stock_git_http_backend_partial_clone_sparse_oid() {
     )
     .unwrap();
     assert_eq!(
-        std::fs::read(dest.join("keep/a.txt")).unwrap(),
+        normalize_lf(&std::fs::read(dest.join("keep/a.txt")).unwrap()),
         b"keep-blob\n"
     );
     let cfg = std::fs::read_to_string(dest.join(".git/config")).unwrap();
@@ -612,7 +627,10 @@ fn stock_git_http_backend_shallow_clone_depth_1() {
         },
     )
     .unwrap();
-    assert_eq!(std::fs::read(dest.join("README")).unwrap(), b"c3\n");
+    assert_eq!(
+        normalize_lf(&std::fs::read(dest.join("README")).unwrap()),
+        b"c3\n"
+    );
     let shallow = dest.join(".git/shallow");
     assert!(
         shallow.is_file(),
@@ -662,7 +680,7 @@ fn stock_git_http_backend_clone_fetch_push() {
     let dest = tmp.path().join("clone");
     clone_http(&format!("{}/app.git", server.url), &dest).unwrap();
     assert_eq!(
-        std::fs::read(dest.join("README")).unwrap(),
+        normalize_lf(&std::fs::read(dest.join("README")).unwrap()),
         b"hello arks m6\n"
     );
 
@@ -1637,5 +1655,75 @@ fn receive_pack_listing_reports_advertised_refs() {
             name: "refs/heads/main".into(),
             oid: tip,
         }]
+    );
+}
+
+#[test]
+fn checkout_honors_core_autocrlf_true_and_false() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("eol-repo");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut repo = empty_repo(&dir);
+
+    let blob = RawObject::new(ObjectKind::Blob, b"alpha\nbeta\n");
+    let blob_oid = repo.store_mut().put(FORMAT, &blob).unwrap();
+    let tree = Tree::new(vec![TreeEntry {
+        mode: TreeMode::File,
+        name: "note.txt".into(),
+        oid: blob_oid,
+    }])
+    .unwrap();
+    let tree_oid = repo
+        .store_mut()
+        .put(
+            FORMAT,
+            &RawObject::new(ObjectKind::Tree, tree.encode().unwrap()),
+        )
+        .unwrap();
+    let sig = Signature {
+        name: "arks".into(),
+        email: "arks@example.com".into(),
+        timestamp: 1_700_000_000,
+        timezone: "+0000".into(),
+    };
+    let commit = Commit {
+        tree: tree_oid,
+        parents: vec![],
+        author: sig.clone(),
+        committer: sig,
+        gpgsig: None,
+        message: "eol test\n".into(),
+    };
+    let commit_oid = repo
+        .store_mut()
+        .put(
+            FORMAT,
+            &RawObject::new(ObjectKind::Commit, commit.encode().unwrap()),
+        )
+        .unwrap();
+
+    // core.autocrlf = true -> CRLF on disk
+    std::fs::write(
+        dir.join(".git/config"),
+        b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tautocrlf = true\n",
+    )
+    .unwrap();
+    crate::checkout_commit(&repo, &dir, &commit_oid).unwrap();
+    assert_eq!(
+        std::fs::read(dir.join("note.txt")).unwrap(),
+        b"alpha\r\nbeta\r\n"
+    );
+
+    // core.autocrlf = false -> LF on disk (force rewrite by deleting first)
+    std::fs::remove_file(dir.join("note.txt")).unwrap();
+    std::fs::write(
+        dir.join(".git/config"),
+        b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tautocrlf = false\n",
+    )
+    .unwrap();
+    crate::checkout_commit(&repo, &dir, &commit_oid).unwrap();
+    assert_eq!(
+        std::fs::read(dir.join("note.txt")).unwrap(),
+        b"alpha\nbeta\n"
     );
 }

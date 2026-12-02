@@ -97,6 +97,7 @@ struct WorktreeCheckCtx<'a> {
     cwd_is_work: bool,
     format: arks_store::ObjectFormat,
     check_filemode: bool,
+    check_symlinks: bool,
 }
 
 fn check_worktree_entry(
@@ -115,17 +116,24 @@ fn check_worktree_entry(
         return Ok(Some((e.path.clone(), 'D')));
     };
     let ft = meta.file_type();
-    if e.mode == 0o160000 && ft.is_dir() {
-        return Ok(None);
+    if e.mode == 0o160000 {
+        if ft.is_dir() {
+            return Ok(None);
+        }
+        if ft.is_file() || ft.is_symlink() {
+            return Ok(Some((e.path.clone(), 'T')));
+        }
+        return Ok(Some((e.path.clone(), 'D')));
     }
     if !ft.is_file() && !ft.is_symlink() {
         return Ok(Some((e.path.clone(), 'D')));
     }
     let is_link = ft.is_symlink();
-    if is_link != (e.mode == 0o120000) {
-        return Ok(Some((e.path.clone(), 'M')));
+    let fallback_plain_link = !ctx.check_symlinks && e.mode == 0o120000 && !is_link && ft.is_file();
+    if !fallback_plain_link && is_link != (e.mode == 0o120000) {
+        return Ok(Some((e.path.clone(), 'T')));
     }
-    if ctx.check_filemode && !is_link && e.mode != 0o160000 && file_mode(&meta) != e.mode {
+    if ctx.check_filemode && !is_link && e.mode != 0o120000 && file_mode(&meta) != e.mode {
         return Ok(Some((e.path.clone(), 'M')));
     }
     // Skip re-hash when index stat cache matches (git ce_match_stat class).
@@ -408,10 +416,9 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
     let index = read_index_raw(repo)?;
     let common_dir = repo.common_dir().to_path_buf();
     let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
-    let check_filemode = cfg!(unix)
-        && arks_config::ConfigSet::load(Some(&common_dir))
-            .get_bool("core.filemode")
-            .unwrap_or(true);
+    let repo_cfg = arks_config::ConfigSet::load(Some(&common_dir));
+    let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
+    let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
     let (branch, head_abbrev) = match repo.head_target()? {
         RefTarget::Symbolic(s) => (
             Some(s.strip_prefix("refs/heads/").unwrap_or(&s).to_string()),
@@ -500,7 +507,12 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
                         staged.insert(e.path.clone(), 'A');
                     }
                     Some(hf) if hf.oid != e.oid || hf.mode != e.mode => {
-                        staged.insert(e.path.clone(), 'M');
+                        let code = if (hf.mode & 0o170000) != (e.mode & 0o170000) {
+                            'T'
+                        } else {
+                            'M'
+                        };
+                        staged.insert(e.path.clone(), code);
                     }
                     Some(_) => {}
                 }
@@ -521,6 +533,7 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
         cwd_is_work,
         format,
         check_filemode,
+        check_symlinks,
     };
     let mut untracked = Vec::new();
     let stage0: Vec<&arks_index::IndexEntry> = index
@@ -748,6 +761,7 @@ fn label(code: char) -> &'static str {
     match code {
         'A' => "new file:",
         'D' => "deleted:",
+        'T' => "typechange:",
         _ => "modified:",
     }
 }

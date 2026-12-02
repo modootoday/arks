@@ -149,18 +149,80 @@ fn parse_gitmodules(text: &str) -> Vec<Module> {
     out
 }
 
-fn unquote(v: &str) -> String {
-    v.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(v)
-        .to_string()
+pub(super) fn unquote(v: &str) -> String {
+    let mut out = String::new();
+    let mut in_quote = false;
+    let mut pending_ws = String::new();
+    let mut started = false;
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                out.push_str(&pending_ws);
+                pending_ws.clear();
+                in_quote = !in_quote;
+                started = true;
+            }
+            '\\' => {
+                out.push_str(&pending_ws);
+                pending_ws.clear();
+                started = true;
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('b') => {
+                        out.pop();
+                    }
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('\n') => {}
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => {}
+                }
+            }
+            '#' | ';' if !in_quote => break,
+            c if c.is_whitespace() && !in_quote => {
+                if started {
+                    pending_ws.push(c);
+                }
+            }
+            c => {
+                out.push_str(&pending_ws);
+                pending_ws.clear();
+                out.push(c);
+                started = true;
+            }
+        }
+    }
+    out
 }
 
-fn parse_submodule_section(header: &str) -> Option<String> {
+pub(super) fn parse_submodule_section(header: &str) -> Option<String> {
     let inner = header.trim().strip_prefix('[')?.strip_suffix(']')?;
-    let rest = inner.strip_prefix("submodule")?.trim();
-    let name = rest.strip_prefix('"')?.strip_suffix('"')?;
-    (!name.is_empty()).then(|| name.to_string())
+    let rest = if inner
+        .get(..9)
+        .is_some_and(|s| s.eq_ignore_ascii_case("submodule"))
+    {
+        inner[9..].trim()
+    } else {
+        return None;
+    };
+    let q = rest.strip_prefix('"')?;
+    let mut name = String::new();
+    let mut chars = q.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => name.push(chars.next()?),
+            '"' => {
+                return (chars.as_str().trim().is_empty() && !name.is_empty()).then_some(name);
+            }
+            other => name.push(other),
+        }
+    }
+    None
 }
 
 pub(super) fn is_relative_url(url: &str) -> bool {
@@ -190,9 +252,12 @@ pub(super) fn resolve_relative_url(base: &str, url: &str) -> String {
 
 // --------------------------------------------------------- config editing --
 
-fn section_name(section: &str) -> String {
+pub(super) fn section_name(section: &str) -> String {
     match section.split_once('.') {
-        Some((s, sub)) => format!("[{s} \"{sub}\"]"),
+        Some((s, sub)) => {
+            let esc = sub.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("[{s} \"{esc}\"]")
+        }
         None => format!("[{section}]"),
     }
 }
@@ -263,12 +328,28 @@ pub(super) fn cfg_set(text: &str, section: &str, key: &str, value: &str) -> Stri
     out.concat()
 }
 
-fn quote_value(v: &str) -> String {
-    if v.starts_with(' ') || v.ends_with(' ') || v.contains(['#', ';']) {
-        format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
-    } else {
-        v.to_string()
+pub(super) fn quote_value(v: &str) -> String {
+    let quote = v.starts_with(|c: char| c.is_ascii_whitespace())
+        || v.ends_with(|c: char| c.is_ascii_whitespace())
+        || v.contains(';')
+        || v.contains('#');
+    let mut s = String::new();
+    if quote {
+        s.push('"');
     }
+    for c in v.chars() {
+        match c {
+            '\n' => s.push_str("\\n"),
+            '\t' => s.push_str("\\t"),
+            '"' => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            c => s.push(c),
+        }
+    }
+    if quote {
+        s.push('"');
+    }
+    s
 }
 
 /// Remove `key` from `section`; `None` when it was not set.

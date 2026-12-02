@@ -348,6 +348,77 @@ pub(super) fn sm_foreach(args: &[String]) -> CliResult<()> {
     foreach_in(&sp, &args[i..], quiet, recursive, "")
 }
 
+#[cfg(windows)]
+fn resolve_windows_sh() -> (std::path::PathBuf, Option<std::ffi::OsString>) {
+    let mut sh_path: Option<std::path::PathBuf> = None;
+    let mut extra_dirs: Vec<std::path::PathBuf> = Vec::new();
+    let cur_path = std::env::var_os("PATH");
+    if let Some(ref pv) = cur_path {
+        for dir in std::env::split_paths(pv) {
+            let cand = dir.join("sh.exe");
+            if cand.is_file() {
+                sh_path = Some(cand);
+                if dir
+                    .file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+                {
+                    if let Some(parent) = dir.parent() {
+                        if !parent
+                            .file_name()
+                            .is_some_and(|n| n.eq_ignore_ascii_case("usr"))
+                        {
+                            let usr_bin = parent.join("usr").join("bin");
+                            if usr_bin.is_dir() {
+                                extra_dirs.push(usr_bin);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if sh_path.is_none() {
+        for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            if let Some(root) = std::env::var_os(env_key) {
+                let base = if env_key == "LOCALAPPDATA" {
+                    std::path::PathBuf::from(root).join("Programs").join("Git")
+                } else {
+                    std::path::PathBuf::from(root).join("Git")
+                };
+                for rel in ["bin/sh.exe", "usr/bin/sh.exe"] {
+                    let cand = base.join(rel);
+                    if cand.is_file() {
+                        let usr_bin = base.join("usr").join("bin");
+                        if usr_bin.is_dir() {
+                            extra_dirs.push(usr_bin);
+                        }
+                        let bin = base.join("bin");
+                        if bin.is_dir() {
+                            extra_dirs.push(bin);
+                        }
+                        sh_path = Some(cand);
+                        break;
+                    }
+                }
+                if sh_path.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    let sh = sh_path.unwrap_or_else(|| std::path::PathBuf::from("sh"));
+    let joined_path = if extra_dirs.is_empty() {
+        None
+    } else {
+        if let Some(pv) = cur_path {
+            extra_dirs.extend(std::env::split_paths(&pv));
+        }
+        std::env::join_paths(extra_dirs).ok()
+    };
+    (sh, joined_path)
+}
+
 fn foreach_in(
     sp: &Super,
     cmd: &[String],
@@ -370,6 +441,16 @@ fn foreach_in(
         std::io::stdout().flush()?;
         let abs = sp.work.join(&e.path);
         if !cmd.is_empty() {
+            #[cfg(windows)]
+            let mut c = {
+                let (sh, new_path) = resolve_windows_sh();
+                let mut c = std::process::Command::new(sh);
+                if let Some(p) = new_path {
+                    c.env("PATH", p);
+                }
+                c
+            };
+            #[cfg(not(windows))]
             let mut c = std::process::Command::new("sh");
             if cmd.len() == 1 {
                 c.arg("-c").arg(&cmd[0]);

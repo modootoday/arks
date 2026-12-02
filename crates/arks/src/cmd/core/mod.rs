@@ -171,18 +171,41 @@ pub fn cmd_init(args: &[String]) -> CliResult<()> {
             eprintln!("warning: templates not found in {}", t.display());
         }
     }
-    fs::create_dir_all(git_dir.join("objects"))?;
+    fs::create_dir_all(git_dir.join("objects/info"))?;
+    fs::create_dir_all(git_dir.join("objects/pack"))?;
     fs::create_dir_all(git_dir.join("refs/heads"))?;
     fs::create_dir_all(git_dir.join("refs/tags"))?;
+    fs::create_dir_all(git_dir.join("info"))?;
+    fs::create_dir_all(git_dir.join("hooks"))?;
+    let info_exclude = git_dir.join("info/exclude");
+    if !info_exclude.exists() {
+        fs::write(
+            &info_exclude,
+            "# git ls-files --others --exclude-from=.git/info/exclude\n\
+             # Lines that start with '#' are comments.\n\
+             # For a project mostly in C, the following would be a good set of\n\
+             # exclude patterns (uncomment them if you want to use them):\n\
+             # *.[oa]\n\
+             # *~\n",
+        )?;
+    }
+    let description = git_dir.join("description");
+    if !description.exists() {
+        fs::write(
+            &description,
+            "Unnamed repository; edit this file 'description' to name the repository.\n",
+        )?;
+    }
     fs::write(git_dir.join("HEAD"), format!("ref: refs/heads/{branch}\n"))?;
     let bare_cfg = if bare { "true" } else { "false" };
+    let filemode_cfg = if cfg!(unix) { "true" } else { "false" };
     let mut cfg = if object_format == "sha256" {
         format!(
-            "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = {bare_cfg}\n\tlogallrefupdates = true\n[extensions]\n\tobjectFormat = sha256\n"
+            "[core]\n\trepositoryformatversion = 1\n\tfilemode = {filemode_cfg}\n\tbare = {bare_cfg}\n\tlogallrefupdates = true\n[extensions]\n\tobjectFormat = sha256\n"
         )
     } else {
         format!(
-            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = {bare_cfg}\n\tlogallrefupdates = true\n"
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = {filemode_cfg}\n\tbare = {bare_cfg}\n\tlogallrefupdates = true\n"
         )
     };
     if let Some(sh) = &shared {
