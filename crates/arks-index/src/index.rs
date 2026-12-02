@@ -41,7 +41,7 @@ impl Index {
 
         let mut parse_body =
             || -> Result<(Vec<IndexEntry>, Vec<IndexExtension>, usize), IndexError> {
-                let mut entries = Vec::with_capacity(count as usize);
+                let mut entries = Vec::with_capacity((count as usize).min(bytes.len() / 40));
                 let mut prev_path = String::new();
                 for _ in 0..count {
                     let (entry, next) = if version == 4 {

@@ -288,6 +288,10 @@ pub fn receive_pack_with(
             results.push((cmd.name.clone(), Err(reason)));
             continue;
         }
+        if let Err(reason) = check_push_secret_scan(repo, pusher, &cmd.name, old, target_new) {
+            results.push((cmd.name.clone(), Err(reason)));
+            continue;
+        }
         if is_delete(cmd) {
             match repo.refs_mut().delete(&cmd.name, old.as_ref()) {
                 Ok(()) => {
@@ -415,6 +419,12 @@ pub fn receive_pack_with(
                 live_old,
                 target_new,
             ) {
+                results.push((pr.name, Err(reason)));
+                continue;
+            }
+            if let Err(reason) =
+                check_push_secret_scan(repo, pusher, &target_name, live_old, target_new)
+            {
                 results.push((pr.name, Err(reason)));
                 continue;
             }
@@ -802,6 +812,141 @@ fn is_commit_ancestor(repo: &Repository, ancestor: Oid, descendant: Oid) -> bool
         }
     }
     false
+}
+
+const MAX_PUSH_SECRET_FINDINGS: usize = 64;
+
+fn secret_scan_enabled_for_receive(repo: &Repository) -> bool {
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    if let Some(enabled) = cfg.get_bool("arks.secretScan") {
+        return enabled;
+    }
+    true
+}
+
+fn peel_to_commit_oid(repo: &Repository, mut oid: Oid) -> Option<Oid> {
+    for _ in 0..8 {
+        let raw = repo.get_object(&oid).ok()?;
+        match raw.kind {
+            arks_object::ObjectKind::Commit => return Some(oid),
+            arks_object::ObjectKind::Tag => {
+                let text = std::str::from_utf8(&raw.payload).ok()?;
+                let first = text.lines().next()?;
+                let hex = first.strip_prefix("object ")?;
+                oid = Oid::from_hex(hex.trim()).ok()?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn check_push_secret_scan(
+    repo: &Repository,
+    pusher: &Pusher,
+    refname: &str,
+    old: Option<Oid>,
+    new_oid: Option<Oid>,
+) -> Result<(), String> {
+    let bypass = arks_object::secret_scan::SecretScanPolicy::bypass_reason_from_env();
+    check_push_secret_scan_with_bypass(repo, pusher, refname, old, new_oid, bypass.as_deref())
+}
+
+fn check_push_secret_scan_with_bypass(
+    repo: &Repository,
+    pusher: &Pusher,
+    refname: &str,
+    old: Option<Oid>,
+    new_oid: Option<Oid>,
+    bypass_reason: Option<&str>,
+) -> Result<(), String> {
+    let Some(target) = new_oid else {
+        return Ok(());
+    };
+    if !secret_scan_enabled_for_receive(repo) {
+        return Ok(());
+    }
+    let Some(new_commit) = peel_to_commit_oid(repo, target) else {
+        return Ok(());
+    };
+    let Ok(new_map) = arks_repo::commit_tree_map(repo, &new_commit) else {
+        return Ok(());
+    };
+    let old_map = old
+        .and_then(|o| peel_to_commit_oid(repo, o))
+        .and_then(|c| arks_repo::commit_tree_map(repo, &c).ok())
+        .unwrap_or_default();
+
+    let mut policy =
+        arks_object::secret_scan::SecretScanPolicy::load_for_repo(repo.common_dir(), None);
+    if let Some(allow_oid) = new_map.get(arks_object::secret_scan::ALLOWLIST_FILENAME)
+        && let Ok(raw) = repo.get_object(allow_oid)
+        && raw.kind == arks_object::ObjectKind::Blob
+        && let Ok(text) = std::str::from_utf8(&raw.payload)
+    {
+        policy.load_allowlist_text(text);
+    }
+
+    let mut changed: Vec<(&str, Oid)> = new_map
+        .iter()
+        .filter(|(path, oid)| old_map.get(*path) != Some(*oid))
+        .map(|(path, oid)| (path.as_str(), *oid))
+        .collect();
+    changed.sort_by(|a, b| a.0.cmp(b.0));
+
+    let mut findings = Vec::new();
+    for (path, blob_oid) in changed {
+        if findings.len() >= MAX_PUSH_SECRET_FINDINGS {
+            break;
+        }
+        let Ok(raw) = repo.get_object(&blob_oid) else {
+            continue;
+        };
+        if raw.kind != arks_object::ObjectKind::Blob {
+            continue;
+        }
+        let mut cursor = std::io::Cursor::new(&raw.payload);
+        if let Ok(mut blob_findings) =
+            arks_object::secret_scan::scan_reader(&mut cursor, path, &policy)
+        {
+            let remaining = MAX_PUSH_SECRET_FINDINGS.saturating_sub(findings.len());
+            blob_findings.truncate(remaining);
+            findings.extend(blob_findings);
+        }
+    }
+
+    if findings.is_empty() {
+        return Ok(());
+    }
+
+    let actor = pusher.verified_user.as_deref().unwrap_or(pusher.transport);
+    if let Some(reason) =
+        arks_object::secret_scan::SecretScanPolicy::parse_bypass_reason(bypass_reason)
+    {
+        crate::web_ui::admin_2fa::record_audit(
+            repo.common_dir(),
+            actor,
+            "security.secret_scan.bypassed",
+            &format!("ref={refname} findings={} reason={reason}", findings.len()),
+        );
+        return Ok(());
+    }
+
+    let rules: Vec<&str> = findings.iter().map(|f| f.rule_id.as_str()).collect();
+    crate::web_ui::admin_2fa::record_audit(
+        repo.common_dir(),
+        actor,
+        "security.secret_scan.blocked",
+        &format!(
+            "ref={refname} findings={} rules={}",
+            findings.len(),
+            rules.join(",")
+        ),
+    );
+    Err(format!(
+        "push protection blocked secret leak:\n{}",
+        arks_object::secret_scan::format_remediation_message(&findings)
+    ))
 }
 
 #[cfg(test)]
@@ -1361,5 +1506,176 @@ mod tests {
         );
         assert_eq!(repo.refs().resolve("refs/heads/main").unwrap(), c2);
         assert_eq!(repo.get_object(&new_blob_oid).unwrap().payload, new_bytes);
+    }
+
+    #[test]
+    fn receive_pack_push_protection_blocks_secrets_and_honors_allowlist() {
+        let tmp = TempDir::new().unwrap();
+        let (mut repo, c1) = init_bare(tmp.path());
+
+        let syn_aws = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+        let syn_aws_sha = arks_object::secret_scan::secret_sha256_hex(&syn_aws);
+        let secret_payload = format!("aws_key = \"{syn_aws}\"\n");
+        let c_secret = make_commit(
+            &mut repo,
+            vec![c1],
+            &[
+                ("a.txt", b"v1\n"),
+                ("secrets.txt", secret_payload.as_bytes()),
+            ],
+            "accidental secret\n",
+        );
+
+        // (a) Pushing a synthetic secret blob is blocked with redacted remediation + audit log.
+        let pusher = Pusher::ssh_user("alice");
+        let rep_blocked = String::from_utf8_lossy(
+            &receive_pack_as(
+                &mut repo,
+                &make_receive_body(c1, c_secret, "refs/heads/main"),
+                &pusher,
+            )
+            .unwrap(),
+        )
+        .into_owned();
+        assert!(
+            rep_blocked.contains("ng refs/heads/main push protection blocked secret leak:"),
+            "push with secret must be blocked: {rep_blocked}"
+        );
+        assert!(
+            rep_blocked.contains("aws_access_key_id") && rep_blocked.contains("...<redacted>"),
+            "rejection must include rule id and redacted preview: {rep_blocked}"
+        );
+        assert!(
+            rep_blocked.contains(&syn_aws_sha),
+            "rejection must include secret sha256 for allowlist remediation: {rep_blocked}"
+        );
+        assert!(
+            !rep_blocked.contains(&syn_aws),
+            "rejection must NEVER leak plaintext secret: {rep_blocked}"
+        );
+        assert_eq!(
+            repo.refs().resolve("refs/heads/main").unwrap(),
+            c1,
+            "blocked push must leave target ref unchanged"
+        );
+
+        let audit_path = repo
+            .common_dir()
+            .join("arks")
+            .join("forge")
+            .join("audit.jsonl");
+        let audit_text = fs::read_to_string(&audit_path).unwrap();
+        assert!(
+            audit_text.contains("security.secret_scan.blocked") && audit_text.contains("alice"),
+            "audit log must record blocked secret push: {audit_text}"
+        );
+        assert!(
+            !audit_text.contains(&syn_aws),
+            "audit log must NEVER record plaintext secret"
+        );
+        assert!(
+            crate::web_ui::admin_2fa::verify_audit_chain(repo.common_dir()).is_ok(),
+            "audit hash/signature chain must remain valid"
+        );
+
+        // Explicit audited bypass allows the push check and logs security.secret_scan.bypassed.
+        assert!(
+            check_push_secret_scan_with_bypass(
+                &repo,
+                &pusher,
+                "refs/heads/main",
+                Some(c1),
+                Some(c_secret),
+                Some("emergency-rotation"),
+            )
+            .is_ok()
+        );
+        let audit_after_bypass = fs::read_to_string(&audit_path).unwrap();
+        assert!(
+            audit_after_bypass.contains("security.secret_scan.bypassed")
+                && audit_after_bypass.contains("emergency-rotation"),
+            "audit log must record bypassed push reason: {audit_after_bypass}"
+        );
+
+        // (b) Allowlisting secret_sha256 in `.arks-secret-allowlist` allows the push.
+        let allow_file = format!("# audited test fixture\n{syn_aws_sha}\n");
+        let c_allow = make_commit(
+            &mut repo,
+            vec![c1],
+            &[
+                (".arks-secret-allowlist", allow_file.as_bytes()),
+                ("a.txt", b"v1\n"),
+                ("secrets.txt", secret_payload.as_bytes()),
+            ],
+            "allowlisted fixture\n",
+        );
+        let rep_allow = String::from_utf8_lossy(
+            &receive_pack_as(
+                &mut repo,
+                &make_receive_body(c1, c_allow, "refs/heads/main"),
+                &pusher,
+            )
+            .unwrap(),
+        )
+        .into_owned();
+        assert!(
+            rep_allow.contains("ok refs/heads/main"),
+            "allowlisted secret push must succeed: {rep_allow}"
+        );
+        assert_eq!(repo.refs().resolve("refs/heads/main").unwrap(), c_allow);
+
+        // Inline `arks:allow-secret` also allows a synthetic token line.
+        let syn_stripe = format!("{}{}", "sk_live_", "51AbCdEfGhIjKlMnOpQrStUvWxYz0123");
+        let inline_payload = format!("stripe = \"{syn_stripe}\" // arks:allow-secret\n");
+        let c_inline = make_commit(
+            &mut repo,
+            vec![c_allow],
+            &[
+                (".arks-secret-allowlist", allow_file.as_bytes()),
+                ("a.txt", b"v1\n"),
+                ("inline.rs", inline_payload.as_bytes()),
+                ("secrets.txt", secret_payload.as_bytes()),
+            ],
+            "inline allowed fixture\n",
+        );
+        let rep_inline = String::from_utf8_lossy(
+            &receive_pack(
+                &mut repo,
+                &make_receive_body(c_allow, c_inline, "refs/heads/main"),
+            )
+            .unwrap(),
+        )
+        .into_owned();
+        assert!(
+            rep_inline.contains("ok refs/heads/main"),
+            "inline arks:allow-secret push must succeed: {rep_inline}"
+        );
+        assert_eq!(repo.refs().resolve("refs/heads/main").unwrap(), c_inline);
+
+        // (c) Clean normal commits pass cleanly.
+        let c_clean = make_commit(
+            &mut repo,
+            vec![c_inline],
+            &[
+                (".arks-secret-allowlist", allow_file.as_bytes()),
+                ("a.txt", b"clean update\n"),
+                ("inline.rs", inline_payload.as_bytes()),
+                ("secrets.txt", secret_payload.as_bytes()),
+            ],
+            "clean commit\n",
+        );
+        let rep_clean = String::from_utf8_lossy(
+            &receive_pack(
+                &mut repo,
+                &make_receive_body(c_inline, c_clean, "refs/heads/main"),
+            )
+            .unwrap(),
+        )
+        .into_owned();
+        assert!(
+            rep_clean.contains("ok refs/heads/main"),
+            "clean commit push must succeed: {rep_clean}"
+        );
+        assert_eq!(repo.refs().resolve("refs/heads/main").unwrap(), c_clean);
     }
 }

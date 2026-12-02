@@ -587,6 +587,95 @@ fn dry_run(p: &Parsed, o: &Opts) -> CliResult<()> {
     }
 }
 
+const MAX_COMMIT_SECRET_FINDINGS: usize = 64;
+
+fn should_secret_scan_commit(repo: &Repository, o: &Opts) -> bool {
+    if o.dry_run || o.allow_empty {
+        return false;
+    }
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    if let Some(explicit) = cfg.get_bool("arks.secretScan") {
+        return explicit;
+    }
+    if let Ok(raw) = std::env::var("ARKS_SECRET_SCAN")
+        && let Some(env_val) = arks_config::parse_bool(&raw)
+    {
+        return env_val;
+    }
+    let argv0 = std::env::args().next();
+    let personality = crate::factory::personality::resolve_personality(argv0.as_deref())
+        .unwrap_or(crate::factory::Personality::Arks);
+    personality == crate::factory::Personality::Arks
+}
+
+fn scan_staged_commit_secrets(
+    repo: &Repository,
+    o: &Opts,
+    tree: &Oid,
+    head: Option<&Oid>,
+) -> CliResult<()> {
+    if !should_secret_scan_commit(repo, o) {
+        return Ok(());
+    }
+    let mut new_entries = Vec::new();
+    crate::cmd::plumbing::flatten_tree_to_index(repo, tree, "", &mut new_entries)?;
+    let new_blobs: std::collections::BTreeMap<String, Oid> =
+        new_entries.into_iter().map(|e| (e.path, e.oid)).collect();
+    let head_blobs = tree_map(repo, head)?;
+
+    let wt = work_tree(repo).ok();
+    let mut policy =
+        arks_object::secret_scan::SecretScanPolicy::load_for_repo(repo.common_dir(), wt.as_deref());
+    if let Some(allow_oid) = new_blobs.get(arks_object::secret_scan::ALLOWLIST_FILENAME)
+        && let Ok(raw) = repo.get_object(allow_oid)
+        && raw.kind == ObjectKind::Blob
+        && let Ok(text) = std::str::from_utf8(&raw.payload)
+    {
+        policy.load_allowlist_text(text);
+    }
+
+    let mut findings = Vec::new();
+    for (path, oid) in &new_blobs {
+        if findings.len() >= MAX_COMMIT_SECRET_FINDINGS {
+            break;
+        }
+        if head_blobs.get(path) == Some(oid) {
+            continue;
+        }
+        let Ok(raw) = repo.get_object(oid) else {
+            continue;
+        };
+        if raw.kind != ObjectKind::Blob {
+            continue;
+        }
+        let mut scanner = arks_object::secret_scan::StreamingSecretScanner::new(path, &policy);
+        for chunk in raw
+            .payload
+            .chunks(arks_object::secret_scan::STREAM_CHUNK_BYTES)
+        {
+            scanner.push_chunk(chunk);
+        }
+        let mut blob_findings = scanner.finish();
+        let remaining = MAX_COMMIT_SECRET_FINDINGS.saturating_sub(findings.len());
+        blob_findings.truncate(remaining);
+        findings.extend(blob_findings);
+    }
+
+    if findings.is_empty() {
+        return Ok(());
+    }
+    if let Some(reason) = arks_object::secret_scan::SecretScanPolicy::bypass_reason_from_env() {
+        eprintln!(
+            "warning: [secret-scan] bypassed {} finding(s) via ARKS_SECRET_SCAN_BYPASS (reason: {reason})",
+            findings.len()
+        );
+        return Ok(());
+    }
+    Err(fatal(arks_object::secret_scan::format_remediation_message(
+        &findings,
+    )))
+}
+
 pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     let p = parse(
         "commit",
@@ -678,6 +767,7 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
             return Err(CliError::silent(1));
         }
     }
+    scan_staged_commit_secrets(&repo, &o, &tree, head.as_ref())?;
     // Message.
     let seed = message_seed(&repo, &o, prev.as_ref())?;
     let Some(seed) = seed else {

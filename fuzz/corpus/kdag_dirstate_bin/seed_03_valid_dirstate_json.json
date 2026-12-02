@@ -1,0 +1,23 @@
+{
+  "version": 3,
+  "scan_ts_ns": 1700000000000000000,
+  "racy_window_ns": 25000000,
+  "root": {
+    "dir_mtime_ns": 0,
+    "merkle_hash": "0e22370bd2d2be7ffc9e6751ee52bdf19686663a1cce8eaf0f1ad9de2c80b06b",
+    "files": {
+      "hello.txt": {
+        "size": 5,
+        "mtime_ns": 1699000000000000000,
+        "ctime_ns": 1699000000000000000,
+        "ino": 100,
+        "dev": 1,
+        "kind": "regular",
+        "sha256": "4242424242424242424242424242424242424242424242424242424242424242",
+        "executable": false
+      }
+    },
+    "subdirs": {}
+  },
+  "blob_scan_ts_ns": 0
+}

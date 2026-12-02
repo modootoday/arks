@@ -1,0 +1,62 @@
+# Supply-chain policy for arks (Gate G69, cargo-deny v0.16+ modern schema).
+# Spec: .spec/sot/arks-v2-frontier-scale-vfs-agent-forge.sot.md (Section 10)
+# Enforces zero unpatched RustSec advisories, strictly permissive licenses
+# (zero GPL/LGPL/AGPL), zero-gix / zero-CELIR bans, and crates.io-only sources.
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "wasm32-unknown-unknown",
+]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "warn"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "0BSD",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "Unlicense",
+    "CC0-1.0",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "OpenSSL",
+    "MPL-2.0",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+deny = [
+    { crate = "gix", reason = "Zero-gix native Rust Git engine policy" },
+    { crate = "gix-object", reason = "Zero-gix native Rust Git engine policy" },
+    { crate = "gix-pack", reason = "Zero-gix native Rust Git engine policy" },
+    { crate = "gix-ref", reason = "Zero-gix native Rust Git engine policy" },
+    { crate = "gix-index", reason = "Zero-gix native Rust Git engine policy" },
+    { crate = "gix-hash", reason = "Zero-gix native Rust Git engine policy" },
+    { crate = "gix-protocol", reason = "Zero-gix native Rust Git engine policy" },
+    { crate = "gix-transport", reason = "Zero-gix native Rust Git engine policy" },
+    { crate = "celir", reason = "CELIR is permanently withdrawn (ADR 20261119200000)" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

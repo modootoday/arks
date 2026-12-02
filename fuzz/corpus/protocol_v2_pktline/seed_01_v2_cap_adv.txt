@@ -1,0 +1,7 @@
+000eversion 2
+0015agent=arks/2.0.0
+0013ls-refs=unborn
+0019fetch=shallow filter
+0010object-info
+003carks-kinetic-v1=dag-segments,envelopes,fabric,push-onto
+0000

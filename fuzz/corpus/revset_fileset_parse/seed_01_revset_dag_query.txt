@@ -1,0 +1,1 @@
+ancestors(heads(all()), 4) & ~trunk() | mine()

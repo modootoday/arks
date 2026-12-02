@@ -24,6 +24,7 @@ members = [
     # arks-hostfs kept in-tree as non-default (trimmed from product surface).
     "crates/arks-hostfs",
 ]
+exclude = ["fuzz"]
 default-members = [
     "crates/arks-config",
     "crates/arks-net",

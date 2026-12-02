@@ -1,0 +1,88 @@
+[package]
+name = "arks-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0 OR MIT"
+description = "Isolated cargo-fuzz and libFuzzer targets with deterministic corpus smoke runner for arks (G69)"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[features]
+default = []
+libfuzzer = ["dep:libfuzzer-sys"]
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", optional = true }
+arks-hash = { path = "../crates/arks-hash" }
+arks-oid = { path = "../crates/arks-oid" }
+arks-object = { path = "../crates/arks-object" }
+arks-store = { path = "../crates/arks-store" }
+arks-repo = { path = "../crates/arks-repo" }
+arks-index = { path = "../crates/arks-index" }
+arks-pack = { path = "../crates/arks-pack" }
+arks-protocol = { path = "../crates/arks-protocol" }
+arks-revset = { path = "../crates/arks-revset" }
+arks-kinetic = { path = "../crates/arks-kinetic" }
+arks-vfs = { path = "../crates/arks-vfs", features = ["vfs"] }
+arks-server = { path = "../crates/arks-server" }
+
+[[bin]]
+name = "pack_delta_decode"
+path = "fuzz_targets/pack_delta_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "index_sdir_parse"
+path = "fuzz_targets/index_sdir_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "protocol_v2_pktline"
+path = "fuzz_targets/protocol_v2_pktline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_packet_kex"
+path = "fuzz_targets/ssh_packet_kex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "revset_fileset_parse"
+path = "fuzz_targets/revset_fileset_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kdag_dirstate_bin"
+path = "fuzz_targets/kdag_dirstate_bin.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuse_v7_frame"
+path = "fuzz_targets/fuse_v7_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "git_object_parse"
+path = "fuzz_targets/git_object_parse.rs"
+test = false
+doc = false
+bench = false

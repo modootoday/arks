@@ -69,11 +69,11 @@ pub fn cmd_draft(args: &[String]) -> CliResult<()> {
         prev_wc
     };
 
-    let (tree_oid, parents) = match base_oid {
+    let (tree_oid, parents, base_parent_oid) = match base_oid {
         Some(bo) => {
             let raw = repo.get_object(&bo)?;
             let c = Commit::decode(&raw.payload)?;
-            (c.tree, vec![bo])
+            (c.tree, vec![bo], c.parents.first().copied())
         }
         None => {
             let empty_tree = Tree::new(Vec::new())?.encode()?;
@@ -81,9 +81,15 @@ pub fn cmd_draft(args: &[String]) -> CliResult<()> {
             let oid = repo
                 .store_mut()
                 .put(fmt, &RawObject::new(ObjectKind::Tree, empty_tree))?;
-            (oid, Vec::new())
+            (oid, Vec::new(), None)
         }
     };
+    scan_draft_secrets(
+        &repo,
+        &tree_oid,
+        base_parent_oid.as_ref(),
+        snap_report.as_ref(),
+    )?;
 
     let provenance = if intent.is_some() || task_ref.is_some() || agent_session.is_some() {
         Some(ProvenanceHeader {
@@ -169,6 +175,117 @@ pub fn cmd_draft(args: &[String]) -> CliResult<()> {
         );
     }
     Ok(())
+}
+
+const MAX_DRAFT_SECRET_FINDINGS: usize = 64;
+
+fn secret_scan_enabled_for_draft(repo: &arks_repo::Repository) -> bool {
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    if let Some(explicit) = cfg.get_bool("arks.secretScan") {
+        return explicit;
+    }
+    if let Ok(raw) = std::env::var("ARKS_SECRET_SCAN")
+        && let Some(env_val) = arks_config::parse_bool(&raw)
+    {
+        return env_val;
+    }
+    true
+}
+
+fn scan_draft_secrets(
+    repo: &arks_repo::Repository,
+    tree_oid: &arks_oid::Oid,
+    base_parent_oid: Option<&arks_oid::Oid>,
+    snap_report: Option<&arks_kinetic::SnapshotReport>,
+) -> CliResult<()> {
+    if !secret_scan_enabled_for_draft(repo) {
+        return Ok(());
+    }
+    let mut new_entries = Vec::new();
+    crate::cmd::plumbing::flatten_tree_to_index(repo, tree_oid, "", &mut new_entries)?;
+    let new_blobs: std::collections::BTreeMap<String, arks_oid::Oid> =
+        new_entries.into_iter().map(|e| (e.path, e.oid)).collect();
+
+    let mut parent_blobs = std::collections::BTreeMap::new();
+    if let Some(p_oid) = base_parent_oid
+        && let Ok(raw) = repo.get_object(p_oid)
+        && raw.kind == ObjectKind::Commit
+        && let Ok(c) = Commit::decode(&raw.payload)
+    {
+        let mut p_entries = Vec::new();
+        if crate::cmd::plumbing::flatten_tree_to_index(repo, &c.tree, "", &mut p_entries).is_ok() {
+            parent_blobs = p_entries.into_iter().map(|e| (e.path, e.oid)).collect();
+        }
+    }
+
+    let wt = crate::util::work_tree(repo).ok();
+    let mut policy =
+        arks_object::secret_scan::SecretScanPolicy::load_for_repo(repo.common_dir(), wt.as_deref());
+    if let Some(allow_oid) = new_blobs.get(arks_object::secret_scan::ALLOWLIST_FILENAME)
+        && let Ok(raw) = repo.get_object(allow_oid)
+        && raw.kind == ObjectKind::Blob
+        && let Ok(text) = std::str::from_utf8(&raw.payload)
+    {
+        policy.load_allowlist_text(text);
+    }
+
+    let mut findings = Vec::new();
+    for (path, oid) in &new_blobs {
+        if findings.len() >= MAX_DRAFT_SECRET_FINDINGS {
+            break;
+        }
+        if parent_blobs.get(path) == Some(oid) {
+            continue;
+        }
+        let Ok(raw) = repo.get_object(oid) else {
+            continue;
+        };
+        if raw.kind != ObjectKind::Blob {
+            continue;
+        }
+        let mut cursor = std::io::Cursor::new(&raw.payload);
+        if let Ok(mut blob_findings) =
+            arks_object::secret_scan::scan_reader(&mut cursor, path, &policy)
+        {
+            let remaining = MAX_DRAFT_SECRET_FINDINGS.saturating_sub(findings.len());
+            blob_findings.truncate(remaining);
+            findings.extend(blob_findings);
+        }
+    }
+
+    if let (Some(report), Some(wt_path)) = (snap_report, wt.as_deref()) {
+        for sec in &report.secret_findings {
+            if findings.len() >= MAX_DRAFT_SECRET_FINDINGS {
+                break;
+            }
+            if new_blobs.contains_key(&sec.path) {
+                continue;
+            }
+            let disk_path = wt_path.join(&sec.path);
+            if let Ok(mut file) = std::fs::File::open(&disk_path)
+                && let Ok(mut file_findings) =
+                    arks_object::secret_scan::scan_reader(&mut file, &sec.path, &policy)
+            {
+                let remaining = MAX_DRAFT_SECRET_FINDINGS.saturating_sub(findings.len());
+                file_findings.truncate(remaining);
+                findings.extend(file_findings);
+            }
+        }
+    }
+
+    if findings.is_empty() {
+        return Ok(());
+    }
+    if let Some(reason) = arks_object::secret_scan::SecretScanPolicy::bypass_reason_from_env() {
+        eprintln!(
+            "warning: [secret-scan] bypassed {} finding(s) in draft via ARKS_SECRET_SCAN_BYPASS (reason: {reason})",
+            findings.len()
+        );
+        return Ok(());
+    }
+    Err(CliError::Msg(
+        arks_object::secret_scan::format_remediation_message(&findings),
+    ))
 }
 
 pub fn cmd_prev(args: &[String]) -> CliResult<()> {
