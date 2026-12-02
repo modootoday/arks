@@ -5,13 +5,372 @@ use crate::cmd;
 use crate::error::CliError;
 use crate::factory::core::{
     ALL_PERSONALITIES, ARKS_AND_GIT, CommandContext, CommandDomain, CommandLayer, CommandMeta,
-    CommandTier, FnCommand, GIT_ONLY, HelpMode, LayerId, cli_result_to_exit, wants_help_flag,
+    CommandTier, FlagArity, FlagSpec, FnCommand, GIT_ONLY, HelpMode, LayerId, SubcommandMeta,
+    cli_result_to_exit, wants_help_flag,
 };
 use crate::factory::exit_code::{ExitClass, LayerOutcome};
 use crate::factory::git_dispatch::dispatch_git_leaf;
 use crate::factory::help_render;
 use crate::factory::registry::CommandRegistryBuilder;
 use std::process::ExitCode;
+
+const SERVE_FLAGS: &[FlagSpec] = &[
+    FlagSpec {
+        long: "--root",
+        short: None,
+        arity: FlagArity::Value("dir"),
+        summary: "Host multiple repositories under a root directory",
+    },
+    FlagSpec {
+        long: "--listen",
+        short: None,
+        arity: FlagArity::Value("addr"),
+        summary: "HTTP/HTTPS bind address (default 127.0.0.1:8080)",
+    },
+    FlagSpec {
+        long: "--no-http",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Disable HTTP/HTTPS listener",
+    },
+    FlagSpec {
+        long: "--no-ssh",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Disable in-process SSH listener",
+    },
+    FlagSpec {
+        long: "--no-forge",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Disable JSON Forge API listener",
+    },
+    FlagSpec {
+        long: "--no-web-ui",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Disable embedded SSR Forge Web UI",
+    },
+    FlagSpec {
+        long: "--no-lfs",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Disable Git LFS Batch/object endpoint",
+    },
+    FlagSpec {
+        long: "--allow-local-actions",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Enable opt-in local execution for .arks/workflows/*.yml",
+    },
+    FlagSpec {
+        long: "--dumb-only",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Serve dumb HTTP only",
+    },
+    FlagSpec {
+        long: "--basic-auth",
+        short: None,
+        arity: FlagArity::Value("user:pass"),
+        summary: "Protect HTTP endpoints with Basic authentication",
+    },
+    FlagSpec {
+        long: "--basic-auth-file",
+        short: None,
+        arity: FlagArity::Value("path"),
+        summary: "Load Basic authentication credentials from file",
+    },
+    FlagSpec {
+        long: "--tls-cert",
+        short: None,
+        arity: FlagArity::Value("path"),
+        summary: "Enable in-process TLS with PEM certificate",
+    },
+    FlagSpec {
+        long: "--tls-key",
+        short: None,
+        arity: FlagArity::Value("path"),
+        summary: "PEM private key for in-process TLS",
+    },
+    FlagSpec {
+        long: "--ssh-host-key",
+        short: None,
+        arity: FlagArity::Value("path"),
+        summary: "Operator Ed25519 SSH host key path",
+    },
+    FlagSpec {
+        long: "--authorized-keys",
+        short: None,
+        arity: FlagArity::Value("path"),
+        summary: "Operator SSH authorized_keys file path",
+    },
+    FlagSpec {
+        long: "--forge-listen",
+        short: None,
+        arity: FlagArity::Value("addr"),
+        summary: "JSON Forge API bind address (default 127.0.0.1:3920)",
+    },
+    FlagSpec {
+        long: "--forge-data",
+        short: None,
+        arity: FlagArity::Value("dir"),
+        summary: "JSON Forge API data directory",
+    },
+];
+
+const SERVE_CONFIG_SUBCOMMANDS: &[SubcommandMeta] = &[
+    SubcommandMeta {
+        name: "show",
+        aliases: &[],
+        summary: "Display active serve configuration",
+        flags: &[],
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "set",
+        aliases: &[],
+        summary: "Persist a serve configuration key",
+        flags: &[],
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "path",
+        aliases: &[],
+        summary: "Print the serve configuration file path",
+        flags: &[],
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "validate",
+        aliases: &[],
+        summary: "Validate serve configuration syntax and TLS/SSH settings",
+        flags: &[],
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "sync",
+        aliases: &[],
+        summary: "Synchronize serve configuration settings",
+        flags: &[],
+        subcommands: &[],
+    },
+];
+
+const SERVE_SSH_SMOKE_FLAGS: &[FlagSpec] = &[
+    FlagSpec {
+        long: "--listen",
+        short: None,
+        arity: FlagArity::Value("addr"),
+        summary: "Bind address for SSH smoke probe",
+    },
+    FlagSpec {
+        long: "--git-pack",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Exercise Git pack protocol over SSH during smoke probe",
+    },
+];
+
+const SERVE_SUBCOMMANDS: &[SubcommandMeta] = &[
+    SubcommandMeta {
+        name: "config",
+        aliases: &[],
+        summary: "Manage persisted serve configuration",
+        flags: &[],
+        subcommands: SERVE_CONFIG_SUBCOMMANDS,
+    },
+    SubcommandMeta {
+        name: "ssh-smoke",
+        aliases: &[],
+        summary: "Run loopback SSH transport smoke check",
+        flags: SERVE_SSH_SMOKE_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "backup",
+        aliases: &[],
+        summary: "Create a backup archive of hosted repositories and forge state",
+        flags: &[],
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "restore",
+        aliases: &[],
+        summary: "Restore hosted repositories and forge state from backup",
+        flags: &[],
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "openapi",
+        aliases: &[],
+        summary: "Print OpenAPI JSON specification for the embedded REST API",
+        flags: &[],
+        subcommands: &[],
+    },
+];
+
+const SERVE_HTTP_FLAGS: &[FlagSpec] = &[
+    FlagSpec {
+        long: "--listen",
+        short: None,
+        arity: FlagArity::Value("addr"),
+        summary: "HTTP/HTTPS bind address",
+    },
+    FlagSpec {
+        long: "--root",
+        short: None,
+        arity: FlagArity::Value("dir"),
+        summary: "Host multiple repositories under a root directory",
+    },
+    FlagSpec {
+        long: "--dumb-only",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Serve dumb HTTP only",
+    },
+    FlagSpec {
+        long: "--basic-auth",
+        short: None,
+        arity: FlagArity::Value("user:pass"),
+        summary: "Protect HTTP endpoints with Basic authentication",
+    },
+    FlagSpec {
+        long: "--basic-auth-file",
+        short: None,
+        arity: FlagArity::Value("path"),
+        summary: "Load Basic authentication credentials from file",
+    },
+    FlagSpec {
+        long: "--tls-cert",
+        short: None,
+        arity: FlagArity::Value("path"),
+        summary: "PEM certificate path for HTTPS",
+    },
+    FlagSpec {
+        long: "--tls-key",
+        short: None,
+        arity: FlagArity::Value("path"),
+        summary: "PEM private key path for HTTPS",
+    },
+];
+
+const DAEMON_FLAGS: &[FlagSpec] = &[
+    FlagSpec {
+        long: "--listen",
+        short: None,
+        arity: FlagArity::Value("host"),
+        summary: "Listen on a specific IP address or hostname",
+    },
+    FlagSpec {
+        long: "--port",
+        short: None,
+        arity: FlagArity::Value("n"),
+        summary: "Listen on an alternative TCP port (default 9418)",
+    },
+    FlagSpec {
+        long: "--base-path",
+        short: None,
+        arity: FlagArity::Value("path"),
+        summary: "Remap all path requests relative to base path",
+    },
+    FlagSpec {
+        long: "--export-all",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Allow pulling from all directories without git-daemon-export-ok",
+    },
+    FlagSpec {
+        long: "--strict-paths",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Match paths strictly against the allowlist",
+    },
+    FlagSpec {
+        long: "--verbose",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Log details about incoming connections and requested files",
+    },
+    FlagSpec {
+        long: "--syslog",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Log to syslog instead of stderr",
+    },
+    FlagSpec {
+        long: "--log-destination",
+        short: None,
+        arity: FlagArity::Value("dest"),
+        summary: "Select log destination (stderr|syslog|none)",
+    },
+    FlagSpec {
+        long: "--inetd",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Serve a single connection on stdin/stdout",
+    },
+    FlagSpec {
+        long: "--detach",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Detach from shell and run in background",
+    },
+    FlagSpec {
+        long: "--pid-file",
+        short: None,
+        arity: FlagArity::Value("file"),
+        summary: "Write daemon process ID to file",
+    },
+    FlagSpec {
+        long: "--reuseaddr",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Set SO_REUSEADDR before binding",
+    },
+    FlagSpec {
+        long: "--max-connections",
+        short: None,
+        arity: FlagArity::Value("n"),
+        summary: "Maximum concurrent client connections",
+    },
+    FlagSpec {
+        long: "--timeout",
+        short: None,
+        arity: FlagArity::Value("n"),
+        summary: "Timeout for individual sub-requests in seconds",
+    },
+    FlagSpec {
+        long: "--init-timeout",
+        short: None,
+        arity: FlagArity::Value("n"),
+        summary: "Timeout before initial client request in seconds",
+    },
+    FlagSpec {
+        long: "--enable",
+        short: None,
+        arity: FlagArity::Value("service"),
+        summary: "Enable site-wide service (upload-pack|upload-archive|receive-pack)",
+    },
+    FlagSpec {
+        long: "--disable",
+        short: None,
+        arity: FlagArity::Value("service"),
+        summary: "Disable site-wide service",
+    },
+    FlagSpec {
+        long: "--user",
+        short: None,
+        arity: FlagArity::Value("user"),
+        summary: "Drop privileges to user after binding",
+    },
+    FlagSpec {
+        long: "--group",
+        short: None,
+        arity: FlagArity::Value("group"),
+        summary: "Drop privileges to group after binding",
+    },
+];
 
 pub struct ServeLayer;
 
@@ -34,7 +393,11 @@ impl CommandLayer for ServeLayer {
                 json_support: false,
                 help_mode: HelpMode::Delegated,
                 preserve_short_h: false,
-                subcommands: &["config", "ssh-smoke"],
+                subcommands: &["config", "ssh-smoke", "backup", "restore", "openapi"],
+                flags: SERVE_FLAGS,
+                completion_flags: &[],
+                subcommand_tree: SERVE_SUBCOMMANDS,
+                strict_flags: false,
                 summary: "Self-hosted HTTP/TLS, SSH, LFS, REST API, and embedded Forge Web UI",
                 arks_summary: None,
                 show_in_top_help: true,
@@ -56,6 +419,10 @@ impl CommandLayer for ServeLayer {
                 help_mode: HelpMode::Delegated,
                 preserve_short_h: false,
                 subcommands: &[],
+                flags: SERVE_HTTP_FLAGS,
+                completion_flags: &[],
+                subcommand_tree: &[],
+                strict_flags: false,
                 summary: "Transitional HTTP-only Git server alias (prefer `arks serve --no-ssh --no-forge`)",
                 arks_summary: None,
                 show_in_top_help: false,
@@ -77,6 +444,10 @@ impl CommandLayer for ServeLayer {
                 help_mode: HelpMode::Delegated,
                 preserve_short_h: false,
                 subcommands: &[],
+                flags: DAEMON_FLAGS,
+                completion_flags: &[],
+                subcommand_tree: &[],
+                strict_flags: false,
                 summary: "A really simple server for Git repositories (`--listen`, `--port`, `--base-path`, `--export-all`)",
                 arks_summary: None,
                 show_in_top_help: true,
@@ -615,6 +986,105 @@ const PRIMARY_GIT_SPECS: &[GitSpec] = &[
     },
 ];
 
+fn git_completion_flags(name: &str) -> &'static [&'static str] {
+    match name {
+        "init" => &[
+            "--bare",
+            "--initial-branch",
+            "-b",
+            "--object-format",
+            "--ref-format",
+        ],
+        "clone" => &[
+            "--bare",
+            "--branch",
+            "--depth",
+            "--no-checkout",
+            "--origin",
+            "--recursive",
+        ],
+        "add" => &[
+            "--all",
+            "-A",
+            "--update",
+            "-u",
+            "--patch",
+            "-p",
+            "--force",
+            "-f",
+            "--intent-to-add",
+            "-N",
+        ],
+        "commit" => &[
+            "--message",
+            "-m",
+            "--all",
+            "-a",
+            "--amend",
+            "--no-edit",
+            "--allow-empty",
+            "--signoff",
+            "-s",
+            "-S",
+        ],
+        "diff" => &[
+            "--cached",
+            "--staged",
+            "--stat",
+            "--name-only",
+            "--name-status",
+            "--color",
+        ],
+        "log" => &[
+            "--oneline",
+            "--graph",
+            "--decorate",
+            "--stat",
+            "--format",
+            "--all",
+            "-n",
+        ],
+        "branch" => &[
+            "--all",
+            "-a",
+            "--remotes",
+            "-r",
+            "--delete",
+            "-d",
+            "-D",
+            "--move",
+            "-m",
+            "-M",
+            "-vv",
+        ],
+        "switch" => &["--create", "-c", "-C", "--detach", "--orphan"],
+        "checkout" => &["-b", "-B", "--detach", "--orphan", "--force"],
+        "restore" => &["--staged", "--worktree", "--source"],
+        "reset" => &["--soft", "--mixed", "--hard"],
+        "merge" => &["--ff-only", "--no-ff", "--squash", "--abort", "--continue"],
+        "rebase" => &[
+            "--interactive",
+            "-i",
+            "--onto",
+            "--abort",
+            "--continue",
+            "--skip",
+        ],
+        "push" => &[
+            "--set-upstream",
+            "-u",
+            "--force",
+            "--force-with-lease",
+            "--tags",
+            "--delete",
+        ],
+        "pull" => &["--rebase", "--ff-only", "--no-ff", "--tags"],
+        "fetch" => &["--all", "--prune", "--tags", "--depth"],
+        "tag" => &["-a", "-s", "-d", "-l", "-v", "-m"],
+        _ => &[],
+    }
+}
+
 impl CommandLayer for GitPorcelainLayer {
     fn id(&self) -> LayerId {
         LayerId::Git
@@ -636,6 +1106,10 @@ impl CommandLayer for GitPorcelainLayer {
                     help_mode: HelpMode::CatalogSummary,
                     preserve_short_h: spec.preserve_short_h,
                     subcommands: &[],
+                    flags: &[],
+                    completion_flags: git_completion_flags(spec.name),
+                    subcommand_tree: &[],
+                    strict_flags: false,
                     summary: spec.summary,
                     arks_summary: spec.arks_summary,
                     show_in_top_help: spec.show_in_top_help,
@@ -660,6 +1134,10 @@ impl CommandLayer for GitPorcelainLayer {
                 help_mode: HelpMode::Delegated,
                 preserve_short_h: false,
                 subcommands: &["grant", "list", "inspect", "release", "expire"],
+                flags: &[],
+                completion_flags: &["--holder", "--ttl-secs", "--json"],
+                subcommand_tree: &[],
+                strict_flags: false,
                 summary: "Durable resource lease table (`grant`, `list`, `inspect`, `release`, `expire`)",
                 arks_summary: None,
                 show_in_top_help: false,
@@ -684,6 +1162,10 @@ impl CommandLayer for GitPorcelainLayer {
                 help_mode: HelpMode::Delegated,
                 preserve_short_h: false,
                 subcommands: &["reword"],
+                flags: &[],
+                completion_flags: &["-m", "--message"],
+                subcommand_tree: &[],
+                strict_flags: false,
                 summary: "Rewrite commit history helpers (`reword`)",
                 arks_summary: None,
                 show_in_top_help: false,

@@ -1,7 +1,7 @@
 //! OverlapFacade — git rank-0 → gh rank-1 parse; unified render; fail-closed exit.
 //! Cite: `.spec/sot/arks-cli-personality-factory.sot.md`
 //!
-//! Forge peer routes through `arks-hub` Partial stubs (ExitCodePolicy). Design ≠ Claimed.
+//! Forge peer routes through the native `arks-hub` client using unified `ExitCodePolicy`.
 
 use super::exit_code::LayerOutcome;
 use super::git_dispatch::dispatch_git_leaf;
@@ -18,7 +18,7 @@ pub enum PeerMode {
 }
 
 impl PeerMode {
-    /// Design flag names (Partial until clap Claimed).
+    /// Parse overlap peer-selection flags (`--git-only`, `--forge-only`) and machine-output hints.
     pub fn from_args(args: &[String]) -> (Self, Vec<String>) {
         let mut mode = Self::Unified;
         let mut rest = Vec::with_capacity(args.len());
@@ -78,8 +78,8 @@ pub fn dispatch_overlap(personality: Personality, leaf: &str, args: &[String]) -
             outcomes.push(run_forge(leaf, &rest));
         }
         PeerMode::Unified => {
-            // status|config|repo under arks: Git Claimed path + honest Forge skip.
-            // Do not OR a Partial forge stub into the git exit (would regress gates).
+            // status|config|repo under arks: run Git path and note how to query Forge directly.
+            // Keep Forge skipped in unified mode so local Git exit codes stay faithful.
             println!("=== Git ({leaf}) ===");
             let g = run_git(leaf, &rest);
             outcomes.push(g);

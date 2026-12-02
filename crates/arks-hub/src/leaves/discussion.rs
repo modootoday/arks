@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use std::io::Write;
 
 pub(crate) const HELP: &str = "\
-arks discussion — repository discussions on the arks forge (gh-symmetric argv; arks-owned; host-tested Partial)
+arks discussion — repository discussions on the arks forge (gh-symmetric argv; arks forge client)
 
 USAGE:
   arks discussion create -t <title> [-b <body> | -F <file>] [-c <category>] [-l <label>] [-R owner/repo]

@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use std::io::Write;
 
 pub(crate) const HELP: &str = "\
-arks project — owner-scoped projects on the arks forge (gh-symmetric argv; arks-owned; host-tested Partial)
+arks project — owner-scoped projects on the arks forge (gh-symmetric argv; arks forge client)
 
 USAGE:
   arks project list [--owner <login>] [--closed] [-L <n>] [--format json]

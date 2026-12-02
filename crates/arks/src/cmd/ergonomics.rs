@@ -119,40 +119,65 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
     let mut to: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--from" => {
-                i += 1;
-                from = Some(PathBuf::from(args.get(i).ok_or_else(|| {
-                    CliError::Usage("migrate --from needs PATH".into())
-                })?));
+        let arg = args[i].as_str();
+        if arg == "--from" {
+            i += 1;
+            let v = args
+                .get(i)
+                .ok_or_else(|| CliError::Usage("migrate --from needs PATH".into()))?;
+            if v.is_empty() {
+                return Err(CliError::Usage("migrate --from needs PATH".into()));
             }
-            "--from-url" => {
-                i += 1;
-                from_url = Some(
-                    args.get(i)
-                        .ok_or_else(|| CliError::Usage("migrate --from-url needs URL".into()))?
-                        .clone(),
-                );
+            from = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--from=") {
+            if v.is_empty() {
+                return Err(CliError::Usage("migrate --from needs PATH".into()));
             }
-            "--token" => {
-                i += 1;
-                token = Some(
-                    args.get(i)
-                        .ok_or_else(|| CliError::Usage("migrate --token needs TOKEN".into()))?
-                        .clone(),
-                );
+            from = Some(PathBuf::from(v));
+        } else if arg == "--from-url" {
+            i += 1;
+            let v = args
+                .get(i)
+                .ok_or_else(|| CliError::Usage("migrate --from-url needs URL".into()))?;
+            if v.is_empty() {
+                return Err(CliError::Usage("migrate --from-url needs URL".into()));
             }
-            "--to" => {
-                i += 1;
-                to = Some(PathBuf::from(args.get(i).ok_or_else(|| {
-                    CliError::Usage("migrate --to needs DIR".into())
-                })?));
+            from_url = Some(v.clone());
+        } else if let Some(v) = arg.strip_prefix("--from-url=") {
+            if v.is_empty() {
+                return Err(CliError::Usage("migrate --from-url needs URL".into()));
             }
-            other => {
-                return Err(CliError::Usage(format!(
-                    "unknown migrate argument: {other}"
-                )));
+            from_url = Some(v.to_string());
+        } else if arg == "--token" {
+            i += 1;
+            let v = args
+                .get(i)
+                .ok_or_else(|| CliError::Usage("migrate --token needs TOKEN".into()))?;
+            if v.is_empty() {
+                return Err(CliError::Usage("migrate --token needs TOKEN".into()));
             }
+            token = Some(v.clone());
+        } else if let Some(v) = arg.strip_prefix("--token=") {
+            if v.is_empty() {
+                return Err(CliError::Usage("migrate --token needs TOKEN".into()));
+            }
+            token = Some(v.to_string());
+        } else if arg == "--to" {
+            i += 1;
+            let v = args
+                .get(i)
+                .ok_or_else(|| CliError::Usage("migrate --to needs DIR".into()))?;
+            if v.is_empty() {
+                return Err(CliError::Usage("migrate --to needs DIR".into()));
+            }
+            to = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--to=") {
+            if v.is_empty() {
+                return Err(CliError::Usage("migrate --to needs DIR".into()));
+            }
+            to = Some(PathBuf::from(v));
+        } else {
+            return Err(CliError::Usage(format!("unknown migrate argument: {arg}")));
         }
         i += 1;
     }

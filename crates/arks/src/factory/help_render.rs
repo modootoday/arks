@@ -4,7 +4,10 @@
 //! summary help, and `arks help --json` (`arks-cli-help/v1`) directly from live
 //! registered [`CommandMeta`] and [`FlagExtensionMeta`] entries.
 
-use super::core::{CommandDomain, CommandMeta, CommandTier, FlagExtensionMeta, LayerId};
+use super::core::{
+    CommandDomain, CommandMeta, CommandTier, FlagArity, FlagExtensionMeta, FlagSpec, LayerId,
+    SubcommandMeta,
+};
 use super::personality::Personality;
 use super::registry::CommandRegistry;
 use serde::Serialize;
@@ -28,6 +31,26 @@ struct DomainJson {
 }
 
 #[derive(Debug, Serialize)]
+struct FlagJson {
+    long: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    short: Option<char>,
+    arity: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value_name: Option<&'static str>,
+    summary: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct SubcommandJson {
+    name: &'static str,
+    aliases: &'static [&'static str],
+    summary: &'static str,
+    flags: Vec<FlagJson>,
+    subcommands: Vec<SubcommandJson>,
+}
+
+#[derive(Debug, Serialize)]
 struct CommandJson {
     name: &'static str,
     layer: &'static str,
@@ -37,6 +60,9 @@ struct CommandJson {
     umbrella_subcommand: bool,
     aliases: &'static [&'static str],
     subcommands: &'static [&'static str],
+    flags: Vec<FlagJson>,
+    subcommand_tree: Vec<SubcommandJson>,
+    strict_flags: bool,
     personalities: Vec<&'static str>,
     supports_json: bool,
     summary: &'static str,
@@ -48,6 +74,56 @@ struct FlagExtensionJson {
     flag_syntax: &'static str,
     personalities: Vec<&'static str>,
     summary: &'static str,
+}
+
+fn flag_spec_to_json(spec: &FlagSpec) -> FlagJson {
+    let (arity, value_name) = match spec.arity {
+        FlagArity::Bool => ("bool", None),
+        FlagArity::Value(v) => ("value", Some(v)),
+        FlagArity::OptionalValue(v) => ("optional_value", Some(v)),
+    };
+    FlagJson {
+        long: spec.normalized_long().unwrap_or(""),
+        short: spec.short,
+        arity,
+        value_name,
+        summary: spec.summary,
+    }
+}
+
+fn subcommand_meta_to_json(sub: &SubcommandMeta) -> SubcommandJson {
+    SubcommandJson {
+        name: sub.name,
+        aliases: sub.aliases,
+        summary: sub.summary,
+        flags: sub.flags.iter().map(flag_spec_to_json).collect(),
+        subcommands: sub
+            .subcommands
+            .iter()
+            .map(subcommand_meta_to_json)
+            .collect(),
+    }
+}
+
+fn format_flag_spec(spec: &FlagSpec) -> String {
+    let mut label = match (spec.short, spec.normalized_long()) {
+        (Some(s), Some(l)) => format!("-{s}, {l}"),
+        (Some(s), None) => format!("-{s}"),
+        (None, Some(l)) => l.to_string(),
+        (None, None) => String::new(),
+    };
+    match spec.arity {
+        FlagArity::Bool => {}
+        FlagArity::Value(v) => {
+            let trimmed = v.trim_start_matches('<').trim_end_matches('>');
+            label.push_str(&format!(" <{trimmed}>"));
+        }
+        FlagArity::OptionalValue(v) => {
+            let trimmed = v.trim_start_matches('<').trim_end_matches('>');
+            label.push_str(&format!(" [<{trimmed}>]"));
+        }
+    }
+    label
 }
 
 fn format_wrapped_csv(names: &[&str], indent: &str, max_width: usize) -> String {
@@ -316,11 +392,31 @@ pub fn print_kinetic_help(registry: &CommandRegistry) {
     print!("{}", render_kinetic_help(registry));
 }
 
-pub fn print_subcommand_help(personality: Personality, meta: &CommandMeta) {
+pub fn render_subcommand_help(personality: Personality, meta: &CommandMeta) -> String {
     let bin = personality.as_str();
-    println!("usage: {bin} {} [<options>] [<args>]", meta.name);
-    println!();
-    println!("    {}", meta.effective_summary(personality));
+    let mut out = format!(
+        "usage: {bin} {} [<options>] [<args>]\n\n    {}\n",
+        meta.name,
+        meta.effective_summary(personality)
+    );
+    if !meta.subcommand_tree.is_empty() {
+        out.push_str("\nSubcommands:\n");
+        for sub in meta.subcommand_tree {
+            out.push_str(&format!("  {:<16}{}\n", sub.name, sub.summary));
+        }
+    }
+    if !meta.flags.is_empty() {
+        out.push_str("\nOptions:\n");
+        for f in meta.flags {
+            let label = format_flag_spec(f);
+            out.push_str(&format!("  {:<26}{}\n", label, f.summary));
+        }
+    }
+    out
+}
+
+pub fn print_subcommand_help(personality: Personality, meta: &CommandMeta) {
+    print!("{}", render_subcommand_help(personality, meta));
 }
 
 pub fn print_generic_git_subcommand_help(personality: Personality, cmd: &str) {
@@ -338,18 +434,41 @@ pub fn render_help_json(
     let commands: Vec<CommandJson> = registry
         .commands_for(personality)
         .filter(|m| m.tier != CommandTier::LowFreqAlias || m.layer == LayerId::Kinetic)
-        .map(|m| CommandJson {
-            name: m.name,
-            layer: m.layer.as_str(),
-            domain: m.domain.id(),
-            tier: m.tier.as_str(),
-            canonical_path: m.canonical_path,
-            umbrella_subcommand: m.umbrella_subcommand,
-            aliases: m.aliases,
-            subcommands: m.subcommands,
-            personalities: m.personalities.iter().map(|p| p.as_str()).collect(),
-            supports_json: m.json_support,
-            summary: m.effective_summary(personality),
+        .map(|m| {
+            let flags = if !m.flags.is_empty() {
+                m.flags.iter().map(flag_spec_to_json).collect()
+            } else {
+                m.completion_flags
+                    .iter()
+                    .map(|&f| FlagJson {
+                        long: f,
+                        short: None,
+                        arity: "option",
+                        value_name: None,
+                        summary: "",
+                    })
+                    .collect()
+            };
+            CommandJson {
+                name: m.name,
+                layer: m.layer.as_str(),
+                domain: m.domain.id(),
+                tier: m.tier.as_str(),
+                canonical_path: m.canonical_path,
+                umbrella_subcommand: m.umbrella_subcommand,
+                aliases: m.aliases,
+                subcommands: m.subcommands,
+                flags,
+                subcommand_tree: m
+                    .subcommand_tree
+                    .iter()
+                    .map(subcommand_meta_to_json)
+                    .collect(),
+                strict_flags: m.strict_flags,
+                personalities: m.personalities.iter().map(|p| p.as_str()).collect(),
+                supports_json: m.json_support,
+                summary: m.effective_summary(personality),
+            }
         })
         .collect();
 

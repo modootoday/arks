@@ -436,6 +436,7 @@ pub fn cmd_push_onto(args: &[String]) -> CliResult<()> {
             "{}",
             serde_json::to_string_pretty(&resp).map_err(|e| CliError::Msg(e.to_string()))?
         );
+        return Err(CliError::silent(1));
     }
     let detail = resp
         .message

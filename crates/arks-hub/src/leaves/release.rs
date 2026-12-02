@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 pub(crate) const HELP: &str = "\
-arks release — releases on the arks forge (gh-symmetric argv; host-tested Partial)
+arks release — releases on the arks forge (gh-symmetric argv; arks forge client)
 
 USAGE:
   arks release <command> [flags]

@@ -1,4 +1,4 @@
-//! File-backed local forge store (`db.json`; Partial; not Claimed). Never spawns git/gh.
+//! File-backed local forge store (`db.json`). Never spawns git/gh.
 //!
 //! Every field added after the first schema carries `#[serde(default…)]`, so older
 //! `db.json` files keep loading. Feature logic lives in `crate::forge::*`; this
@@ -812,7 +812,7 @@ mod tests {
     }
 
     /// DB files written before the arks-owned forge groups landed must still load,
-    /// including list-only gists/projects/keys/discussions from the old Partial leaves.
+    /// including legacy list-only gists/projects/keys/discussions snapshots.
     #[test]
     fn legacy_db_with_old_group_records_loads() {
         let raw = r#"{
@@ -823,7 +823,7 @@ mod tests {
             "repos": [], "issues": [], "pulls": [],
             "gists": [{"id": "gist1", "description": "d", "public": true, "files": ["a.txt"]}],
             "projects": [{"id": 1, "owner": "local", "repo": "x", "title": "p", "body": "", "state": "open"}],
-            "ssh_keys": [{"id": 1, "title": "k", "key": "ssh-ed25519 AAAA Partial"}],
+            "ssh_keys": [{"id": 1, "title": "k", "key": "ssh-ed25519 AAAA legacy"}],
             "gpg_keys": [{"id": 1, "name": "g", "key_id": "00000000"}],
             "discussions": [{"number": 1, "owner": "local", "repo": "x", "title": "t",
                              "body": "b", "category": "General"}]
