@@ -1,7 +1,7 @@
-//! Atomic JSON-backed local forge store (`<git_dir>/arks/forge/store.json`, with
-//! v1.x GA read-fallback to `<git_dir>/arks-forge/store.json`) for self-hosted
-//! Issues, PR review comments, Projects Kanban cards, Wiki pages, and local
-//! Actions workflow run logs.
+//! Embedded SQLite (`WAL`) local forge store (`<git_dir>/arks/forge/store.db`, with
+//! automatic lossless migration from legacy `store.json` and v1.x GA read-fallback to
+//! `<git_dir>/arks-forge/`) for self-hosted Issues, PR review comments, Projects Kanban
+//! cards, Wiki pages, Actions workflow run logs, and envelope-encrypted secrets.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -102,9 +102,13 @@ pub struct ForgeStore {
     pub repo_members: BTreeMap<String, String>,
     #[serde(default)]
     pub teams: Vec<TeamRecord>,
-    /// Set when an existing `store.json` fails read or JSON parse (SEC-05 fail-closed).
+    /// Set when an existing store fails read, SQLite validation, or JSON parse (SEC-05 fail-closed).
     #[serde(skip)]
     pub corrupt: bool,
+    /// Baseline UTF-8 secrets loaded from SQLite `action_secrets` for delta sync on save.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub loaded_action_secrets: BTreeMap<String, String>,
 }
 
 /// First-class Stacked PR group stored atomically inside `ForgeStoreTx`.
@@ -493,20 +497,27 @@ pub fn resolve_forge_dir_for_read(common_dir: &Path) -> PathBuf {
     }
 }
 
-/// Resolve the active ForgeStore directory for `store.json` reads, writes, and locks.
+/// Resolve the active ForgeStore directory for `store.db` / `store.json` reads, writes, and locks.
 ///
-/// Selects GA v1.x `arks-forge` ONLY when canonical `arks/forge/store.json` does not
-/// exist yet and legacy `arks-forge/store.json` exists, ensuring `ForgeStore::load_shared`
-/// and `ForgeStore::update` never split updates across two files.
+/// Selects GA v1.x `arks-forge` ONLY when canonical `arks/forge/` has neither `store.db` nor
+/// `store.json` yet and legacy `arks-forge/` has one, ensuring `ForgeStore::load_shared`
+/// and `ForgeStore::update` never split updates across two store directories.
 pub fn active_forge_dir(common_dir: &Path) -> PathBuf {
     let canonical = forge_dir(common_dir);
-    if !canonical.join("store.json").exists()
-        && common_dir.join("arks-forge").join("store.json").exists()
-    {
-        common_dir.join("arks-forge")
+    let canonical_has =
+        canonical.join("store.db").exists() || canonical.join("store.json").exists();
+    let legacy = common_dir.join("arks-forge");
+    let legacy_has = legacy.join("store.db").exists() || legacy.join("store.json").exists();
+    if !canonical_has && legacy_has {
+        legacy
     } else {
         canonical
     }
+}
+
+/// Canonical SQLite WAL store path (`<active_forge_dir>/store.db`).
+pub fn sqlite_db_path(git_dir: &Path) -> PathBuf {
+    super::sqlite_store::sqlite_db_path(git_dir)
 }
 
 /// Resolve an individual file inside the forge directory (`audit.jsonl`, `logs/run-N.log`,
@@ -533,7 +544,7 @@ pub fn legacy_server_leases_dir(common_dir: &Path) -> PathBuf {
     common_dir.join("arks-leases")
 }
 
-fn store_path(git_dir: &Path) -> PathBuf {
+pub(crate) fn store_path(git_dir: &Path) -> PathBuf {
     active_forge_dir(git_dir).join("store.json")
 }
 
@@ -605,12 +616,12 @@ impl Drop for OwnedStoreSlotGuard {
     }
 }
 
-fn acquire_in_process_store_lock(git_dir: &Path) -> OwnedStoreSlotGuard {
+fn acquire_in_process_lock_for(key: PathBuf) -> OwnedStoreSlotGuard {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock, Weak};
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<StoreSlot>>>> = OnceLock::new();
+    type LockMap = HashMap<PathBuf, Weak<StoreSlot>>;
+    static LOCKS: OnceLock<Mutex<LockMap>> = OnceLock::new();
     let map_lock = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = store_path(git_dir);
     let slot = {
         let mut map = map_lock.lock().unwrap_or_else(|e| e.into_inner());
         match map.get(&key).and_then(Weak::upgrade) {
@@ -628,6 +639,10 @@ fn acquire_in_process_store_lock(git_dir: &Path) -> OwnedStoreSlotGuard {
     OwnedStoreSlotGuard::lock(slot)
 }
 
+fn acquire_in_process_store_lock(git_dir: &Path) -> OwnedStoreSlotGuard {
+    acquire_in_process_lock_for(store_lock_path(git_dir))
+}
+
 const STORE_LOCK_STALE_SECS: u64 = 30;
 const STORE_LOCK_TIMEOUT_SECS: u64 = 15;
 
@@ -639,6 +654,13 @@ impl Drop for StoreFileLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.lock_path);
     }
+}
+
+/// Combined in-process mutex and cross-process sibling lockfile guard.
+pub(crate) struct FileLockGuard {
+    // Field order matters: remove lockfile BEFORE releasing in-process guard.
+    _file_lock: StoreFileLock,
+    _in_proc: OwnedStoreSlotGuard,
 }
 
 fn is_store_lock_stale(lock_path: &Path, stale_after: std::time::Duration) -> bool {
@@ -677,7 +699,9 @@ fn acquire_store_file_lock_with(
             }
             Err(e)
                 if e.kind() == std::io::ErrorKind::AlreadyExists
-                    || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied) =>
+                    || (cfg!(windows)
+                        && (e.kind() == std::io::ErrorKind::PermissionDenied
+                            || matches!(e.raw_os_error(), Some(5) | Some(32)))) =>
             {
                 if e.kind() == std::io::ErrorKind::AlreadyExists
                     && is_store_lock_stale(lock_path, stale_after)
@@ -704,6 +728,26 @@ fn acquire_store_file_lock_with(
 
 fn store_lock_path(git_dir: &Path) -> PathBuf {
     active_forge_dir(git_dir).join("store.json.lock")
+}
+
+/// Acquire both the in-process slot mutex and cross-process lockfile for `lock_path`.
+pub(crate) fn acquire_lockfile(lock_path: &Path) -> Result<FileLockGuard, String> {
+    let in_proc = acquire_in_process_lock_for(lock_path.to_path_buf());
+    let file_lock = acquire_store_file_lock_with(
+        lock_path,
+        std::time::Duration::from_secs(STORE_LOCK_STALE_SECS),
+        std::time::Duration::from_secs(STORE_LOCK_TIMEOUT_SECS),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(FileLockGuard {
+        _file_lock: file_lock,
+        _in_proc: in_proc,
+    })
+}
+
+/// Acquire the per-repository `ForgeStore` in-process mutex and sibling `store.json.lock`.
+pub(crate) fn acquire_store_lock(git_dir: &Path) -> Result<FileLockGuard, String> {
+    acquire_lockfile(&store_lock_path(git_dir))
 }
 
 /// RAII atomic read-modify-write transaction guard for [`ForgeStore`].
@@ -747,10 +791,16 @@ impl ForgeStoreTx {
     }
 }
 
-/// Atomically write `data` to `path` via a sibling temp file, `sync_all`, and `rename`.
-/// On Windows, retries transient `PermissionDenied` rename collisions (e.g. concurrent readers
-/// or antivirus/indexer handle holds) up to 5 times with 10ms backoff.
-pub(crate) fn atomic_write_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+#[cfg(unix)]
+fn set_file_0600(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn set_file_0600(_path: &Path) {}
+
+fn atomic_write_file_inner(path: &Path, data: &[u8], mode_0600: bool) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -765,7 +815,14 @@ pub(crate) fn atomic_write_file(path: &Path, data: &[u8]) -> std::io::Result<()>
         .unwrap_or("arks-file");
     let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if mode_0600 {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
         Ok(())
@@ -774,13 +831,20 @@ pub(crate) fn atomic_write_file(path: &Path, data: &[u8]) -> std::io::Result<()>
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
+    if mode_0600 {
+        set_file_0600(&tmp);
+    }
     #[cfg(windows)]
     {
         let mut last_err = None;
-        for attempt in 0..5u32 {
+        for attempt in 0..10u32 {
             match fs::rename(&tmp, path) {
                 Ok(()) => return Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                Err(e)
+                    if (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(5) | Some(32)))
+                        && attempt < 9 =>
+                {
                     last_err = Some(e);
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
@@ -801,8 +865,22 @@ pub(crate) fn atomic_write_file(path: &Path, data: &[u8]) -> std::io::Result<()>
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
+        if mode_0600 {
+            set_file_0600(path);
+        }
         Ok(())
     }
+}
+
+/// Atomically write `data` to `path` via a sibling temp file, `sync_all`, and `rename`.
+/// On Windows, retries transient sharing-violation/permission rename collisions.
+pub(crate) fn atomic_write_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    atomic_write_file_inner(path, data, false)
+}
+
+/// Atomically write sensitive `data` to `path` with `0600` permissions on Unix.
+pub(crate) fn atomic_write_file_0600(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    atomic_write_file_inner(path, data, true)
 }
 
 /// Parse `<pid>` from a ForgeStore sibling temp filename `.store.json.<pid>.<seq>.tmp`.
@@ -919,7 +997,35 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     })
 }
 
-type StoreCacheMap = std::collections::HashMap<PathBuf, (FileStamp, Arc<ForgeStore>)>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StoreStamp {
+    db: Option<FileStamp>,
+    wal: Option<FileStamp>,
+    json: Option<FileStamp>,
+    epoch: u64,
+}
+
+impl StoreStamp {
+    fn has_any_file(self) -> bool {
+        self.db.is_some() || self.json.is_some()
+    }
+}
+
+fn store_stamp(git_dir: &Path) -> StoreStamp {
+    let db_path = super::sqlite_store::sqlite_db_path(git_dir);
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    let json_path = store_path(git_dir);
+    StoreStamp {
+        db: file_stamp(&db_path),
+        wal: file_stamp(&wal_path),
+        json: file_stamp(&json_path),
+        epoch: super::sqlite_store::db_write_epoch(&db_path),
+    }
+}
+
+type StoreCacheMap = std::collections::HashMap<PathBuf, (StoreStamp, Arc<ForgeStore>)>;
 
 fn store_cache() -> &'static std::sync::RwLock<StoreCacheMap> {
     use std::collections::HashMap;
@@ -928,7 +1034,86 @@ fn store_cache() -> &'static std::sync::RwLock<StoreCacheMap> {
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+pub(crate) fn invalidate_store_cache(store_json_path: &Path) {
+    let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
+    cache.remove(store_json_path);
+}
+
+#[derive(Clone, Copy)]
+enum LoadLockState {
+    Unlocked,
+    Locked,
+    LockFailed,
+}
+
 impl ForgeStore {
+    /// Canonical SQLite WAL database path (`<active_forge_dir>/store.db`).
+    pub fn sqlite_db_path(git_dir: &Path) -> PathBuf {
+        super::sqlite_store::sqlite_db_path(git_dir)
+    }
+
+    fn fresh_default() -> Self {
+        Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            next_id: 1,
+            next_card_id: 1,
+            next_run_id: 1,
+            ..Self::default()
+        }
+    }
+
+    fn normalize_counters(&mut self) {
+        if self.next_id == 0 {
+            self.next_id = self.issues.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        }
+        if self.next_card_id == 0 {
+            self.next_card_id = self.project_cards.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+        }
+        if self.next_run_id == 0 {
+            self.next_run_id = self.workflow_runs.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        }
+    }
+
+    fn parse_and_upgrade_legacy_json(path: &Path, raw: &str) -> Result<Self, Box<Self>> {
+        let mut s: Self = serde_json::from_str(raw).map_err(|_| {
+            Box::new(Self {
+                corrupt: true,
+                ..Self::default()
+            })
+        })?;
+        if s.schema_version > CURRENT_SCHEMA_VERSION {
+            eprintln!(
+                "arks serve: store {} has schema_version {} > supported {} (fail-closed)",
+                path.display(),
+                s.schema_version,
+                CURRENT_SCHEMA_VERSION
+            );
+            return Err(Box::new(Self {
+                schema_version: s.schema_version,
+                corrupt: true,
+                ..Self::default()
+            }));
+        }
+        if s.schema_version < CURRENT_SCHEMA_VERSION {
+            let from = s.schema_version;
+            let bak = path.with_extension(format!("json.pre-migrate-v{from}.bak"));
+            if !bak.exists() {
+                let _ = atomic_write_file_0600(&bak, raw.as_bytes());
+            }
+            while s.schema_version < CURRENT_SCHEMA_VERSION {
+                match s.schema_version {
+                    0 => {
+                        s.normalize_counters();
+                        s.schema_version = 1;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        s.normalize_counters();
+        Ok(s)
+    }
+
     /// Returns `true` when repository visibility is explicitly `"private"`.
     pub fn is_private(&self) -> bool {
         self.visibility == "private"
@@ -940,7 +1125,8 @@ impl ForgeStore {
     pub fn load_shared(git_dir: &Path) -> Arc<Self> {
         sweep_stale_temps_once(git_dir);
         let path = store_path(git_dir);
-        if let Some(stamp) = file_stamp(&path) {
+        let stamp = store_stamp(git_dir);
+        if stamp.has_any_file() {
             let cache = store_cache().read().unwrap_or_else(|e| e.into_inner());
             if let Some((cached_stamp, cached_store)) = cache.get(&path)
                 && *cached_stamp == stamp
@@ -948,7 +1134,7 @@ impl ForgeStore {
                 return Arc::clone(cached_store);
             }
         }
-        Self::load_shared_unlocked(git_dir)
+        Self::load_shared_inner(git_dir, LoadLockState::Unlocked)
     }
 
     #[cfg(test)]
@@ -969,7 +1155,12 @@ impl ForgeStore {
             Ok(fl) => (Some(fl), None),
             Err(e) => (None, Some(e.to_string())),
         };
-        let store = (*Self::load_shared_unlocked(git_dir)).clone();
+        let lock_state = if file_lock.is_some() {
+            LoadLockState::Locked
+        } else {
+            LoadLockState::LockFailed
+        };
+        let store = (*Self::load_shared_inner(git_dir, lock_state)).clone();
         ForgeStoreTx {
             git_dir: git_dir.to_path_buf(),
             store,
@@ -979,103 +1170,244 @@ impl ForgeStore {
         }
     }
 
-    fn load_shared_unlocked(git_dir: &Path) -> Arc<Self> {
+    fn fail_closed_store(path: &Path, corrupt_store: Self) -> Arc<Self> {
+        invalidate_store_cache(path);
+        Arc::new(corrupt_store)
+    }
+
+    fn try_load_from_sqlite(git_dir: &Path, path: &Path) -> Option<Arc<Self>> {
+        let sqlite_loaded = match super::sqlite_store::load_snapshot(git_dir) {
+            Ok(opt) => opt,
+            Err(err) => {
+                eprintln!("arks serve: failed to load sqlite forge store: {err} (fail-closed)");
+                return Some(Self::fail_closed_store(
+                    path,
+                    Self {
+                        corrupt: true,
+                        ..Self::default()
+                    },
+                ));
+            }
+        };
+
+        let loaded = sqlite_loaded?;
+        if let Some((ver, payload_json)) = loaded.snapshot {
+            if let Ok(json_bytes) = fs::read(path) {
+                let matches_mirror = loaded
+                    .mirror_json_sha256
+                    .as_deref()
+                    .is_some_and(|exp| exp == super::sqlite_store::sha256_hex(&json_bytes));
+                if !matches_mirror {
+                    match serde_json::from_slice::<Self>(&json_bytes) {
+                        Ok(parsed) if parsed.schema_version <= CURRENT_SCHEMA_VERSION => {}
+                        _ => {
+                            return Some(Self::fail_closed_store(
+                                path,
+                                Self {
+                                    corrupt: true,
+                                    ..Self::default()
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            let mut s: Self = match serde_json::from_str(&payload_json) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    return Some(Self::fail_closed_store(
+                        path,
+                        Self {
+                            corrupt: true,
+                            ..Self::default()
+                        },
+                    ));
+                }
+            };
+            if ver > CURRENT_SCHEMA_VERSION || s.schema_version > CURRENT_SCHEMA_VERSION {
+                return Some(Self::fail_closed_store(
+                    path,
+                    Self {
+                        schema_version: ver.max(s.schema_version),
+                        corrupt: true,
+                        ..Self::default()
+                    },
+                ));
+            }
+            s.schema_version = ver.max(CURRENT_SCHEMA_VERSION);
+            s.normalize_counters();
+            s.action_secrets = loaded.utf8_secrets.clone();
+            s.loaded_action_secrets = loaded.utf8_secrets;
+            let arc = Arc::new(s);
+            let fresh_stamp = store_stamp(git_dir);
+            if fresh_stamp.has_any_file() {
+                let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
+                cache.insert(path.to_path_buf(), (fresh_stamp, Arc::clone(&arc)));
+            }
+            return Some(arc);
+        }
+        if !path.exists() {
+            let mut s = Self::fresh_default();
+            s.action_secrets = loaded.utf8_secrets.clone();
+            s.loaded_action_secrets = loaded.utf8_secrets;
+            let arc = Arc::new(s);
+            let fresh_stamp = store_stamp(git_dir);
+            let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
+            cache.insert(path.to_path_buf(), (fresh_stamp, Arc::clone(&arc)));
+            return Some(arc);
+        }
+        None
+    }
+
+    fn load_shared_inner(git_dir: &Path, lock_state: LoadLockState) -> Arc<Self> {
         let path = store_path(git_dir);
-        let stamp = file_stamp(&path);
-        if let Some(st) = stamp {
+        let stamp = store_stamp(git_dir);
+        if stamp.has_any_file() {
             let cache = store_cache().read().unwrap_or_else(|e| e.into_inner());
             if let Some((cached_stamp, cached_store)) = cache.get(&path)
-                && *cached_stamp == st
+                && *cached_stamp == stamp
             {
                 return Arc::clone(cached_store);
             }
         }
+
+        if let Some(arc) = Self::try_load_from_sqlite(git_dir, &path) {
+            return arc;
+        }
+        if !path.exists() {
+            return Arc::new(Self::fresh_default());
+        }
+
+        let _migration_lock = match lock_state {
+            LoadLockState::Locked => None,
+            LoadLockState::LockFailed => {
+                return Self::fail_closed_store(
+                    &path,
+                    Self {
+                        corrupt: true,
+                        ..Self::default()
+                    },
+                );
+            }
+            LoadLockState::Unlocked => match acquire_store_lock(git_dir) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    eprintln!(
+                        "arks serve: failed to acquire store lock for legacy migration: {err} (fail-closed)"
+                    );
+                    return Self::fail_closed_store(
+                        &path,
+                        Self {
+                            corrupt: true,
+                            ..Self::default()
+                        },
+                    );
+                }
+            },
+        };
+        if _migration_lock.is_some()
+            && let Some(arc) = Self::try_load_from_sqlite(git_dir, &path)
+        {
+            return arc;
+        }
+
         let raw = match fs::read_to_string(&path) {
             Ok(content) => content,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Arc::new(Self {
-                    schema_version: CURRENT_SCHEMA_VERSION,
-                    next_id: 1,
-                    next_card_id: 1,
-                    next_run_id: 1,
-                    ..Self::default()
-                });
+                return Arc::new(Self::fresh_default());
             }
             Err(_) => {
-                let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
-                cache.remove(&path);
-                return Arc::new(Self {
-                    corrupt: true,
-                    ..Self::default()
-                });
+                return Self::fail_closed_store(
+                    &path,
+                    Self {
+                        corrupt: true,
+                        ..Self::default()
+                    },
+                );
             }
         };
-        let mut s: Self = match serde_json::from_str(&raw) {
+        let mut s = match Self::parse_and_upgrade_legacy_json(&path, &raw) {
             Ok(parsed) => parsed,
+            Err(corrupt) => return Self::fail_closed_store(&path, *corrupt),
+        };
+        let legacy_secrets = std::mem::take(&mut s.action_secrets);
+        let sanitized_bytes = match serde_json::to_vec_pretty(&s) {
+            Ok(b) => b,
             Err(_) => {
-                let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
-                cache.remove(&path);
-                return Arc::new(Self {
-                    corrupt: true,
-                    ..Self::default()
-                });
+                return Self::fail_closed_store(
+                    &path,
+                    Self {
+                        corrupt: true,
+                        ..Self::default()
+                    },
+                );
             }
         };
-        if s.schema_version > CURRENT_SCHEMA_VERSION {
-            eprintln!(
-                "arks serve: store {} has schema_version {} > supported {} (fail-closed)",
-                path.display(),
-                s.schema_version,
-                CURRENT_SCHEMA_VERSION
-            );
-            let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
-            cache.remove(&path);
-            return Arc::new(Self {
-                schema_version: s.schema_version,
-                corrupt: true,
-                ..Self::default()
-            });
-        }
-        if s.schema_version < CURRENT_SCHEMA_VERSION {
-            let from = s.schema_version;
-            let bak = path.with_extension(format!("json.pre-migrate-v{from}.bak"));
-            if !bak.exists() {
-                let _ = atomic_write_file(&bak, raw.as_bytes());
+        let sanitized_str = String::from_utf8_lossy(&sanitized_bytes).into_owned();
+        let mirror_sha = if legacy_secrets.is_empty() {
+            super::sqlite_store::sha256_hex(raw.as_bytes())
+        } else {
+            super::sqlite_store::sha256_hex(&sanitized_bytes)
+        };
+        let secret_pairs: Vec<(&str, &[u8])> = legacy_secrets
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_bytes()))
+            .collect();
+        let write = super::sqlite_store::SnapshotWrite {
+            schema_version: s.schema_version,
+            sanitized_payload_json: &sanitized_str,
+            mirror_json_sha256: &mirror_sha,
+            upsert_secrets: &secret_pairs,
+            delete_secrets: &[],
+        };
+        match super::sqlite_store::migrate_json_to_sqlite(git_dir, raw.as_bytes(), &write) {
+            Ok(inserted) => {
+                if inserted
+                    && !legacy_secrets.is_empty()
+                    && let Err(err) = atomic_write_file(&path, &sanitized_bytes)
+                {
+                    eprintln!(
+                        "arks serve: failed to scrub plaintext secrets from {}: {err} (fail-closed)",
+                        path.display()
+                    );
+                    return Self::fail_closed_store(
+                        &path,
+                        Self {
+                            corrupt: true,
+                            ..Self::default()
+                        },
+                    );
+                }
+                if !inserted && let Some(arc) = Self::try_load_from_sqlite(git_dir, &path) {
+                    return arc;
+                }
             }
-            while s.schema_version < CURRENT_SCHEMA_VERSION {
-                match s.schema_version {
-                    0 => {
-                        // v0 -> v1: normalize sequence counters and stamp schema_version = 1.
-                        if s.next_id == 0 {
-                            s.next_id = s.issues.iter().map(|i| i.id).max().unwrap_or(0) + 1;
-                        }
-                        if s.next_card_id == 0 {
-                            s.next_card_id =
-                                s.project_cards.iter().map(|c| c.id).max().unwrap_or(0) + 1;
-                        }
-                        if s.next_run_id == 0 {
-                            s.next_run_id =
-                                s.workflow_runs.iter().map(|r| r.id).max().unwrap_or(0) + 1;
-                        }
-                        s.schema_version = 1;
-                    }
-                    _ => break,
+            Err(err) => {
+                eprintln!("arks serve: legacy store.json -> store.db migration failed: {err}");
+                if !legacy_secrets.is_empty() {
+                    return Self::fail_closed_store(
+                        &path,
+                        Self {
+                            corrupt: true,
+                            ..Self::default()
+                        },
+                    );
                 }
             }
         }
-        if s.next_id == 0 {
-            s.next_id = s.issues.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+        let mut merged_secrets = legacy_secrets;
+        if let Ok(Some(reloaded)) = super::sqlite_store::load_snapshot(git_dir) {
+            for (k, v) in reloaded.utf8_secrets {
+                merged_secrets.insert(k, v);
+            }
         }
-        if s.next_card_id == 0 {
-            s.next_card_id = s.project_cards.iter().map(|c| c.id).max().unwrap_or(0) + 1;
-        }
-        if s.next_run_id == 0 {
-            s.next_run_id = s.workflow_runs.iter().map(|r| r.id).max().unwrap_or(0) + 1;
-        }
+        s.action_secrets = merged_secrets.clone();
+        s.loaded_action_secrets = merged_secrets;
         let arc = Arc::new(s);
-        if let Some(st) = stamp {
+        let fresh_stamp = store_stamp(git_dir);
+        if fresh_stamp.has_any_file() {
             let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
-            cache.insert(path, (st, Arc::clone(&arc)));
+            cache.insert(path, (fresh_stamp, Arc::clone(&arc)));
         }
         arc
     }
@@ -1097,13 +1429,48 @@ impl ForgeStore {
             ));
         }
         self.schema_version = CURRENT_SCHEMA_VERSION;
+        let live_secrets = std::mem::take(&mut self.action_secrets);
+        let prev_secrets = std::mem::take(&mut self.loaded_action_secrets);
+        let upserts: Vec<(&str, &[u8])> = live_secrets
+            .iter()
+            .filter(|&(k, v)| prev_secrets.get(k) != Some(v))
+            .map(|(k, v)| (k.as_str(), v.as_bytes()))
+            .collect();
+        let deletes: Vec<&str> = prev_secrets
+            .keys()
+            .filter(|&k| !live_secrets.contains_key(k))
+            .map(String::as_str)
+            .collect();
+
         let path = store_path(git_dir);
         let data = serde_json::to_vec_pretty(&self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let payload_str = String::from_utf8(data.clone())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let mirror_sha = super::sqlite_store::sha256_hex(&data);
+        let write = super::sqlite_store::SnapshotWrite {
+            schema_version: self.schema_version,
+            sanitized_payload_json: &payload_str,
+            mirror_json_sha256: &mirror_sha,
+            upsert_secrets: &upserts,
+            delete_secrets: &deletes,
+        };
+        let saved = super::sqlite_store::save_snapshot(git_dir, &write)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let after_db_stamp = store_stamp(git_dir);
         atomic_write_file(&path, &data)?;
+
+        let stamp = store_stamp(git_dir);
         let mut cache = store_cache().write().unwrap_or_else(|e| e.into_inner());
-        if let Some(st) = file_stamp(&path) {
-            cache.insert(path, (st, Arc::new(self)));
+        if let Some(synced_secrets) = saved.synced_utf8_secrets
+            && stamp.has_any_file()
+            && stamp.epoch == saved.db_epoch
+            && stamp.db == after_db_stamp.db
+            && stamp.wal == after_db_stamp.wal
+        {
+            self.action_secrets = synced_secrets.clone();
+            self.loaded_action_secrets = synced_secrets;
+            cache.insert(path, (stamp, Arc::new(self)));
         } else {
             cache.remove(&path);
         }
@@ -1509,6 +1876,14 @@ mod tests {
         assert_eq!(loaded.next_id, 1);
         let bak = forge_dir.join("store.json.pre-migrate-v0.bak");
         assert!(bak.is_file(), "pre-migration backup must be written");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&bak).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
 
         // Saving stamps schema_version = CURRENT_SCHEMA_VERSION.
         ForgeStore::update(dir.path(), |s| {

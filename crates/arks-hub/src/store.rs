@@ -1,4 +1,5 @@
-//! File-backed local forge store (`db.json`). Never spawns git/gh.
+//! Embedded SQLite (`WAL`) local forge store (`db.sqlite`, with automatic lossless
+//! migration from legacy `db.json` and compatibility mirror). Never spawns git/gh.
 //!
 //! Every field added after the first schema carries `#[serde(default…)]`, so older
 //! `db.json` files keep loading. Feature logic lives in `crate::forge::*`; this
@@ -14,11 +15,12 @@ use crate::forge::project::{Project, ProjectField, ProjectItem};
 use crate::forge::rules::Ruleset;
 use crate::forge::status::CommitStatus;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn yes() -> bool {
@@ -422,99 +424,172 @@ impl HubStore {
         home.join(".config").join("arks").join("hub-data")
     }
 
-    pub fn open(dir: &Path) -> Result<Self, String> {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let path = dir.join("db.json");
-        let existed = path.is_file();
-        let db = if existed {
-            let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            serde_json::from_str(&raw)
-                .map_err(|e| format!("corrupt hub store {}: {e}", path.display()))?
-        } else {
-            let mut db = HubDb {
-                next_issue: 1,
-                next_pr: 1,
-                next_repo: 1,
-                next_label: 1,
-                next_release: 1,
-                next_milestone: 1,
-                next_gist: 1,
-                next_project: 1,
-                next_ssh_key: 1,
-                next_gpg_key: 1,
-                next_discussion: 1,
-                tokens: vec!["local-dev-token".into()],
-                user_login: "local".into(),
-                ..HubDb::default()
-            };
-            // Seed a default repo for local smoke.
-            let now = now_secs();
-            db.repos.push(Repo {
-                id: 1,
-                owner: "local".into(),
-                name: "playground".into(),
-                description: "local hub seed repo".into(),
-                private: false,
-                archived: false,
-                homepage: String::new(),
-                topics: Vec::new(),
-                default_branch: main_branch(),
-                internal: false,
-                has_issues: true,
-                has_wiki: true,
-                has_projects: true,
-                has_discussions: false,
-                is_template: false,
-                delete_branch_on_merge: false,
-                allow_merge_commit: true,
-                allow_squash_merge: true,
-                allow_rebase_merge: true,
-                allow_auto_merge: false,
-                allow_update_branch: false,
-                allow_forking: true,
-                squash_merge_commit_message: String::new(),
-                parent: None,
-                license: None,
-                created_at: now,
-                updated_at: now,
-            });
-            db.next_repo = 2;
-            db
-        };
+    /// Canonical SQLite WAL database path (`<dir>/db.sqlite`).
+    #[allow(dead_code)]
+    pub fn sqlite_db_path(dir: &Path) -> PathBuf {
+        crate::sqlite_store::sqlite_db_path(dir)
+    }
+
+    fn from_loaded(path: PathBuf, dir: &Path, db: HubDb) -> Self {
         let actor = db.user_login.clone();
-        let store = Self {
+        Self {
             path,
             db,
             git_root: dir.join("git"),
             git_url: None,
             actor,
             public_base: "http://127.0.0.1:3920".into(),
-        };
-        if !existed {
-            store.save()?;
         }
+    }
+
+    fn load_db_from_sqlite_with_guard(
+        dir: &Path,
+        json_path: &Path,
+        sync_to_sqlite: bool,
+        lock_held: bool,
+    ) -> Result<Option<HubDb>, String> {
+        let Some((payload, mirror_sha)) = crate::sqlite_store::load_hub_snapshot(dir)? else {
+            return Ok(None);
+        };
+        if json_path.is_file() {
+            let bytes = fs::read(json_path)
+                .map_err(|e| format!("corrupt hub store {}: {e}", json_path.display()))?;
+            let matches_mirror = mirror_sha
+                .as_deref()
+                .is_some_and(|exp| exp == crate::sqlite_store::sha256_hex(&bytes));
+            if !matches_mirror {
+                let edited: HubDb = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("corrupt hub store {}: {e}", json_path.display()))?;
+                if sync_to_sqlite {
+                    let _guard = if lock_held {
+                        None
+                    } else {
+                        Some(acquire_hub_store_lock(json_path)?)
+                    };
+                    if let Ok(fresh_bytes) = fs::read(json_path) {
+                        let fresh_sha = crate::sqlite_store::sha256_hex(&fresh_bytes);
+                        let latest_snap = crate::sqlite_store::load_hub_snapshot(dir)?;
+                        let latest_mirror_sha =
+                            latest_snap.as_ref().and_then(|(_, m)| m.as_deref());
+                        if latest_mirror_sha != Some(fresh_sha.as_str()) {
+                            let fresh_db: HubDb =
+                                serde_json::from_slice(&fresh_bytes).map_err(|e| {
+                                    format!("corrupt hub store {}: {e}", json_path.display())
+                                })?;
+                            let normalized = serde_json::to_string_pretty(&fresh_db)
+                                .map_err(|e| e.to_string())?;
+                            crate::sqlite_store::save_hub_snapshot(dir, &normalized, &fresh_sha)?;
+                            return Ok(Some(fresh_db));
+                        }
+                        if let Some((latest_payload, _)) = latest_snap {
+                            let latest_db: HubDb =
+                                serde_json::from_str(&latest_payload).map_err(|e| {
+                                    format!(
+                                        "corrupt hub store {}: {e}",
+                                        crate::sqlite_store::sqlite_db_path(dir).display()
+                                    )
+                                })?;
+                            return Ok(Some(latest_db));
+                        }
+                    }
+                }
+                return Ok(Some(edited));
+            }
+        }
+        let db: HubDb = serde_json::from_str(&payload).map_err(|e| {
+            format!(
+                "corrupt hub store {}: {e}",
+                crate::sqlite_store::sqlite_db_path(dir).display()
+            )
+        })?;
+        Ok(Some(db))
+    }
+
+    pub fn open(dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let path = dir.join("db.json");
+        if let Some(db) = Self::load_db_from_sqlite_with_guard(dir, &path, true, false)? {
+            return Ok(Self::from_loaded(path, dir, db));
+        }
+        if path.is_file() {
+            let _lock = acquire_hub_store_lock(&path)?;
+            if let Some(db) = Self::load_db_from_sqlite_with_guard(dir, &path, true, true)? {
+                return Ok(Self::from_loaded(path, dir, db));
+            }
+            let raw = fs::read(&path).map_err(|e| e.to_string())?;
+            let db: HubDb = serde_json::from_slice(&raw)
+                .map_err(|e| format!("corrupt hub store {}: {e}", path.display()))?;
+            let normalized = serde_json::to_string_pretty(&db).map_err(|e| e.to_string())?;
+            crate::sqlite_store::migrate_json_to_sqlite(dir, &raw, &normalized)?;
+            return Ok(Self::from_loaded(path, dir, db));
+        }
+        let mut db = HubDb {
+            next_issue: 1,
+            next_pr: 1,
+            next_repo: 1,
+            next_label: 1,
+            next_release: 1,
+            next_milestone: 1,
+            next_gist: 1,
+            next_project: 1,
+            next_ssh_key: 1,
+            next_gpg_key: 1,
+            next_discussion: 1,
+            tokens: vec!["local-dev-token".into()],
+            user_login: "local".into(),
+            ..HubDb::default()
+        };
+        // Seed a default repo for local smoke.
+        let now = now_secs();
+        db.repos.push(Repo {
+            id: 1,
+            owner: "local".into(),
+            name: "playground".into(),
+            description: "local hub seed repo".into(),
+            private: false,
+            archived: false,
+            homepage: String::new(),
+            topics: Vec::new(),
+            default_branch: main_branch(),
+            internal: false,
+            has_issues: true,
+            has_wiki: true,
+            has_projects: true,
+            has_discussions: false,
+            is_template: false,
+            delete_branch_on_merge: false,
+            allow_merge_commit: true,
+            allow_squash_merge: true,
+            allow_rebase_merge: true,
+            allow_auto_merge: false,
+            allow_update_branch: false,
+            allow_forking: true,
+            squash_merge_commit_message: String::new(),
+            parent: None,
+            license: None,
+            created_at: now,
+            updated_at: now,
+        });
+        db.next_repo = 2;
+        let store = Self::from_loaded(path, dir, db);
+        store.save()?;
         Ok(store)
     }
 
     /// Read an existing forge store without creating, seeding or saving it
-    /// (`Ok(None)` when `dir` holds no `db.json`; a parse error is an error).
+    /// (`Ok(None)` when `dir` holds neither `db.sqlite` nor `db.json`; a parse error is an error).
     pub fn load_existing(dir: &Path) -> Result<Option<Self>, String> {
         let path = dir.join("db.json");
+        if let Some(db) = Self::load_db_from_sqlite_with_guard(dir, &path, false, false)? {
+            return Ok(Some(Self::from_loaded(path, dir, db)));
+        }
         if !path.is_file() {
             return Ok(None);
         }
         let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
         let db: HubDb = serde_json::from_str(&raw)
             .map_err(|e| format!("corrupt hub store {}: {e}", path.display()))?;
-        let actor = db.user_login.clone();
-        Ok(Some(Self {
-            path,
-            db,
-            git_root: dir.join("git"),
-            git_url: None,
-            actor,
-            public_base: "http://127.0.0.1:3920".into(),
-        }))
+        Ok(Some(Self::from_loaded(path, dir, db)))
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -522,46 +597,12 @@ impl HubStore {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let raw = serde_json::to_string_pretty(&self.db).map_err(|e| e.to_string())?;
-        let name = self
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("db.json");
-        let lock_path = self.path.with_file_name(format!("{name}.lock"));
-        let _lock =
-            StoreLockGuard::acquire(&lock_path, Duration::from_secs(STORE_LOCK_STALE_SECS))?;
+        let _lock = acquire_hub_store_lock(&self.path)?;
 
-        let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = self
-            .path
-            .with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+        let mirror_sha = crate::sqlite_store::sha256_hex(raw.as_bytes());
+        crate::sqlite_store::save_hub_snapshot(&self.data_root(), &raw, &mirror_sha)?;
 
-        let write_res = (|| -> std::io::Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(raw.as_bytes())?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = remove_file_retry(&tmp_path);
-            return Err(format!(
-                "write hub store temp {}: {err}",
-                tmp_path.display()
-            ));
-        }
-
-        if let Err(err) = rename_file_retry(&tmp_path, &self.path) {
-            let _ = remove_file_retry(&tmp_path);
-            return Err(format!(
-                "atomic rename hub store {} -> {}: {err}",
-                tmp_path.display(),
-                self.path.display()
-            ));
-        }
-        sync_parent_dir(&self.path);
+        write_hub_json_mirror(&self.path, raw.as_bytes())?;
         Ok(())
     }
 
@@ -675,7 +716,7 @@ fn remove_file_retry(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn rename_file_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_file_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     match fs::rename(from, to) {
         Ok(()) => Ok(()),
         Err(mut last_err) if is_windows_retryable(&last_err) => {
@@ -705,6 +746,128 @@ fn sync_parent_dir(path: &Path) {
 
 #[cfg(not(unix))]
 fn sync_parent_dir(_path: &Path) {}
+
+#[derive(Default)]
+struct HubStoreSlot {
+    locked: Mutex<bool>,
+    cvar: Condvar,
+}
+
+struct OwnedHubSlotGuard {
+    slot: Arc<HubStoreSlot>,
+}
+
+impl OwnedHubSlotGuard {
+    fn lock(slot: Arc<HubStoreSlot>) -> Self {
+        let mut locked = slot.locked.lock().unwrap_or_else(|e| e.into_inner());
+        while *locked {
+            locked = slot.cvar.wait(locked).unwrap_or_else(|e| e.into_inner());
+        }
+        *locked = true;
+        drop(locked);
+        Self { slot }
+    }
+}
+
+impl Drop for OwnedHubSlotGuard {
+    fn drop(&mut self) {
+        let mut locked = self.slot.locked.lock().unwrap_or_else(|e| e.into_inner());
+        *locked = false;
+        self.slot.cvar.notify_one();
+    }
+}
+
+fn acquire_in_process_hub_lock(key: PathBuf) -> OwnedHubSlotGuard {
+    type HubLockMap = HashMap<PathBuf, Weak<HubStoreSlot>>;
+    static HUB_LOCKS: OnceLock<Mutex<HubLockMap>> = OnceLock::new();
+    let map_lock = HUB_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let slot = {
+        let mut map = map_lock.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(&key).and_then(Weak::upgrade) {
+            Some(existing) => existing,
+            None => {
+                if map.len() > 64 {
+                    map.retain(|_, w| w.strong_count() > 0);
+                }
+                let fresh = Arc::new(HubStoreSlot::default());
+                map.insert(key, Arc::downgrade(&fresh));
+                fresh
+            }
+        }
+    };
+    OwnedHubSlotGuard::lock(slot)
+}
+
+/// Combined in-process mutex and cross-process sibling `db.json.lock` guard for `HubStore`.
+pub(crate) struct HubStoreLock {
+    // Field order matters: remove lockfile BEFORE releasing in-process guard.
+    _file_lock: StoreLockGuard,
+    _in_proc: OwnedHubSlotGuard,
+}
+
+/// Acquire both the per-path in-process mutex and sibling `<name>.lock` file for `json_path`.
+pub(crate) fn acquire_hub_store_lock(json_path: &Path) -> Result<HubStoreLock, String> {
+    if let Some(parent) = json_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let name = json_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("db.json");
+    let lock_path = json_path.with_file_name(format!("{name}.lock"));
+    let in_proc = acquire_in_process_hub_lock(lock_path.clone());
+    let file_lock =
+        StoreLockGuard::acquire(&lock_path, Duration::from_secs(STORE_LOCK_STALE_SECS))?;
+    Ok(HubStoreLock {
+        _file_lock: file_lock,
+        _in_proc: in_proc,
+    })
+}
+
+/// Atomically write the `db.json` compatibility mirror via temp file, `sync_all`, and rename.
+pub(crate) fn write_hub_json_mirror(json_path: &Path, raw: &[u8]) -> Result<(), String> {
+    if let Some(parent) = json_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let name = json_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("db.json");
+    let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = json_path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(raw)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = remove_file_retry(&tmp_path);
+        return Err(format!(
+            "write hub store temp {}: {err}",
+            tmp_path.display()
+        ));
+    }
+
+    if let Err(err) = rename_file_retry(&tmp_path, json_path) {
+        let _ = remove_file_retry(&tmp_path);
+        return Err(format!(
+            "atomic rename hub store {} -> {}: {err}",
+            tmp_path.display(),
+            json_path.display()
+        ));
+    }
+    sync_parent_dir(json_path);
+    Ok(())
+}
 
 struct StoreLockGuard {
     path: PathBuf,

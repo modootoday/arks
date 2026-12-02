@@ -877,6 +877,9 @@ fn handle_unified_api_get(
         "/api/v1/issues" => Some(json_serialize_response(200, &store.issues)),
         "/api/v1/pulls" => Some(json_serialize_response(200, &store.pull_requests)),
         "/api/v1/releases" => Some(json_serialize_response(200, &store.releases)),
+        "/api/v1/search/code" => Some(crate::web_ui::code_search::handle_api_code_search(
+            repo, req,
+        )),
         _ => Some(crate::web::api::problem::not_found(
             path,
             "unknown /api/v1 endpoint",

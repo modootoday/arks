@@ -11,7 +11,9 @@ mod actions;
 mod admin_2fa;
 mod archives;
 pub(crate) mod auth_api;
+pub mod ci_runner;
 mod code;
+pub mod code_search;
 mod diff;
 mod editor;
 mod enterprise;
@@ -21,10 +23,12 @@ mod highlight;
 pub(crate) mod kinetic_api;
 pub(crate) mod kinetic_ui;
 mod merge;
+pub mod merge_queue;
 mod multi_repo;
 pub mod oauth_oidc;
 mod polish;
 mod projects_wiki;
+pub mod sqlite_store;
 pub(crate) mod stacks;
 pub mod store;
 
@@ -519,6 +523,47 @@ fn handle_web_ui_inner(
     // Kinetic v2.0 K-Forge JSON API (`/api/v1/kinetic/*`, `/api/v1/repos/{o}/{r}/kinetic/*`).
     if let Some(k_resp) = stacks::handle_kinetic_api(&repo, &ctx, req) {
         return Some(k_resp);
+    }
+
+    // Wave 7A (G68): Sandboxed CI Runner & Speculative Merge Queue APIs.
+    let is_ci_or_mq_api = path.starts_with("/api/v1/actions/")
+        || path == "/api/v1/merge-queue"
+        || path.starts_with("/api/v1/merge-queue/")
+        || (path.starts_with("/api/v1/repos/")
+            && (path.contains("/actions/") || path.contains("/merge-queue")));
+    if is_ci_or_mq_api {
+        if let Err(resp) = crate::web::api::standards::check_body_quota(req) {
+            return Some(resp);
+        }
+        let client_key = req.client_ip().unwrap_or("loopback");
+        let rl = crate::web::api::standards::check_api_rate_limit(client_key);
+        if !rl.allowed {
+            return Some(crate::web::api::standards::rate_limit_exceeded_response(
+                path, rl,
+            ));
+        }
+        let strict_ci_sandbox = std::env::var("ARKS_SERVE_CI_STRICT_SANDBOX")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+            .unwrap_or(true);
+        let eff_req_owned;
+        let eff_req = if req.method == "HEAD" {
+            let mut r = req.clone();
+            r.method = "GET".into();
+            eff_req_owned = r;
+            &eff_req_owned
+        } else {
+            req
+        };
+        if let Some(mut ci_resp) =
+            ci_runner::handle_ci_api(&repo, eff_req, allow_local_actions, strict_ci_sandbox, "")
+        {
+            crate::web::api::standards::attach_rate_limit_headers(&mut ci_resp, rl);
+            return Some(ci_resp);
+        }
+        if let Some(mut mq_resp) = merge_queue::handle_merge_queue_api(&mut repo, eff_req) {
+            crate::web::api::standards::attach_rate_limit_headers(&mut mq_resp, rl);
+            return Some(mq_resp);
+        }
     }
 
     // Unified JSON REST API (`/api/v1/*`) sharing the single atomic ForgeStore.
@@ -1564,7 +1609,7 @@ fn dispatch_repo_route(
             params.get("filename").unwrap_or(""),
         ),
         RepoRoute::GetHome => code::render_tree(repo, ctx, &ctx.default_branch, ""),
-        RepoRoute::GetSearch => code::render_search_partial(repo, ctx, query),
+        RepoRoute::GetSearch => code_search::render_code_search_page(repo, req, ctx),
         RepoRoute::GetNotifications => editor::render_notifications(repo, ctx, query),
         RepoRoute::GetEditFile => {
             let rest = params.get("rest").unwrap_or("");
