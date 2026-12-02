@@ -1,40 +1,41 @@
-- {title: Home, url: /}
-- title: Get Started
+- title: Start
   items:
     - {title: Overview, url: /overview/}
     - {title: Install & setup, url: /install/}
     - {title: Getting started, url: /getting-started/}
     - {title: Quickstart & migration, url: /quickstart-migration/}
     - {title: Workflows, url: /workflows/}
-- title: Arks Kinetic (v2.0 Preview)
+- title: Core
+  items:
+    - {title: CLI personality, url: /cli-personality/}
+    - {title: Alias git → arks, url: /alias-git-arks/}
+    - {title: Concurrent sessions, url: /concurrent-sessions/}
+    - {title: Reftable & native LFS, url: /storage-and-lfs/}
+    - {title: History & maintenance, url: /history-and-maintenance/}
+    - {title: Arks Daemon, url: /daemon/}
+- title: Kinetic
   items:
     - {title: Arks Kinetic overview, url: /kinetic/}
     - {title: Workspaces & monorepo scale, url: /kinetic-workspaces/}
     - {title: "Stacks, push --onto & UI", url: /kinetic-forge-ui/}
     - {title: Agent swarms & headless API, url: /kinetic-swarm/}
     - {title: From Git / jj / Sapling, url: /migrating-from-jj-sapling/}
-- title: Guides
+- title: Serve
   items:
-    - {title: Concurrent sessions, url: /concurrent-sessions/}
-    - {title: Alias git → arks, url: /alias-git-arks/}
-    - {title: Reftable & native LFS, url: /storage-and-lfs/}
-    - {title: History & maintenance, url: /history-and-maintenance/}
     - {title: Arks Serve (self-host), url: /self-host/}
     - {title: Forge Web UI, url: /forge-web-ui/}
     - {title: Forge security & auth, url: /forge-security/}
-    - {title: Arks Hub (forge client), url: /arks-hub/}
-    - {title: Actions & local CI, url: /actions-ci/}
-    - {title: Agent, url: /agent/}
-    - {title: Agent skills, url: /agent-skills/}
-- title: Reference
-  items:
-    - {title: CLI personality, url: /cli-personality/}
-    - {title: REST API reference, url: /rest-api/}
+    - {title: REST API & OpenAPI, url: /rest-api/}
     - {title: Operations & deploy, url: /operations/}
     - {title: Ports, url: /ports/}
-    - {title: Arks Daemon, url: /daemon/}
-    - {title: Release channels, url: /release/}
     - {title: Forge scale, url: /forge-scale/}
+- {title: Build, url: /arks-build/}
+- title: Hub & Agent
+  items:
+    - {title: Arks Hub (forge client), url: /arks-hub/}
+    - {title: Actions & local CI, url: /actions-ci/}
+    - {title: Arks Agent, url: /agent/}
+    - {title: Agent skills, url: /agent-skills/}
 - title: Honesty
   items:
     - {title: Completeness, url: /completion/}
@@ -42,4 +43,5 @@
     - {title: Performance, url: /performance/}
     - {title: Stress & resilience, url: /resilience/}
     - {title: Limits, url: /limits/}
-- {title: Contribute, url: /contribute/}
+    - {title: Release channels, url: /release/}
+    - {title: Contribute, url: /contribute/}
