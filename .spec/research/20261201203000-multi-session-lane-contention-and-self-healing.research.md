@@ -3,7 +3,7 @@ id: research:root/20261201203000
 title: Multi-session lane contention, priority inversion, and unattended self-healing analysis
 status: active
 created: 2026-12-01T20:30:00Z
-updated: 2026-12-01T20:30:00Z
+updated: 2026-12-02T11:15:00Z
 tags: [research, governance, multi-line, concurrency, lane-arbitration, self-healing, priority, agy]
 verify: manual
 rel:
@@ -68,3 +68,24 @@ Combine five zero-human-touch control-plane upgrades strictly within existing br
 - **Trust gate unchanged:** `reconcile-open-ports` operates strictly on same-repository (non-fork) `auto-port`-labeled PRs matching `^agy/fix/port-\d+-to-`, never checking out untrusted PR code inside `pull_request_target`.
 - **Branch protection untouched:** No A2 ruleset edits; every rebased or newly opened PR still merges strictly through GitHub native `--auto --merge` after all 7 required checks pass.
 - **Clean-room honesty untouched:** Neither Layer 1 nor Layer 2 claims Docker clean-room "Verified" status from host/CI test runs.
+
+## 4. Follow-Up Addendum (2026-12-02 UTC): F6 Red-PR Head-of-Line Blocking
+
+After PR `#467` deployed lane arbitration and `P2 dirty-pr` self-healing, zero same-base lane
+collisions and zero `DIRTY` PR deadlocks occurred across the subsequent multi-session wave.
+However, a sixth failure mode surfaced live:
+
+- **F6 (Red-PR Head-of-Line Blocking):** Open same-repo `auto-port` PR `#476` (`#469 -> main`,
+  `Fixes #473`) remained `MERGEABLE` + `BLOCKED` for 14 hours after failing only
+  `test (windows-2025)` (`parses_responses_over_32kib_and_skips_100_continue`), holding
+  `(main, L-security)` and deferring queued `port-conflict` issues `#489` (`#488 -> main`) and
+  `#493` (`#492 -> main`, which carried the exact Windows socket half-close fix needed by `#476`).
+  Simultaneously on `v2.0`, `auto-port` PR `#479` (`#472 -> v2.0`) remained `MERGEABLE` +
+  `BLOCKED` after failing `pack_e_fixes_cli.rs` (referencing legacy `.git/arks-forge/store.json`
+  instead of `v2.0`'s canonical `.git/arks/forge/store.json`), holding `(v2.0, L-security)`.
+- **Root cause:** `daily-sec-patrol.py` checked only `is_pr_conflicting(pr)` (`CONFLICTING`/`DIRTY`)
+  and treated CI-failing (`FAILURE`/`TIMED_OUT`) `MERGEABLE` PRs as healthy lane occupants.
+- **Resolution:** Extend Priority `P2` to synthesize **`red-pr`** items for trust-verified
+  same-repo `auto-port`/`L-security` PRs whose required checks have completed with failure (never
+  firing while checks are still in progress, never firing on advisory-only failures, and attaching
+  queued same-base `port-conflict` context so Layer 2 can fold follow-up fixes in place).
