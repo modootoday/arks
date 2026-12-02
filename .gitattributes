@@ -1,0 +1,15 @@
+# Enforce consistent LF line endings across platforms (Windows/Linux/macOS).
+* text=auto eol=lf
+
+# Binary assets and fixtures
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff2 binary
+*.pack binary
+*.idx binary
+*.gz binary
+*.zip binary
+*.tar binary
