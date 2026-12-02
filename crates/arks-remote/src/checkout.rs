@@ -14,7 +14,8 @@ use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeMode};
 use arks_oid::{Oid, OidKind};
 use arks_repo::Repository;
 use arks_store::ObjectStore;
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -119,6 +120,7 @@ fn collect_missing_checkout_oids(
 
 /// Write a tree into `work` and replace the index to match.
 pub fn checkout_tree(repo: &Repository, work: &Path, tree: &Oid) -> Result<(), RemoteError> {
+    let policy = CheckoutPolicy::load(repo, work);
     let prior = load_stage0_index(repo)?;
     let mut jobs = Vec::new();
     let mut kept = HashSet::new();
@@ -129,6 +131,7 @@ pub fn checkout_tree(repo: &Repository, work: &Path, tree: &Oid) -> Result<(), R
         tree,
         "",
         &prior,
+        policy.symlinks,
         &mut jobs,
         &mut kept,
         &mut made_dirs,
@@ -143,7 +146,7 @@ pub fn checkout_tree(repo: &Repository, work: &Path, tree: &Oid) -> Result<(), R
             let _ = fs::remove_file(&p);
         }
     }
-    let mut entries = materialize_jobs(repo, work, jobs)?;
+    let mut entries = materialize_jobs(repo, work, &policy, jobs)?;
     sort_entries(&mut entries);
     let index = Index {
         version: 2,
@@ -187,6 +190,7 @@ fn collect_jobs(
     tree_oid: &Oid,
     prefix: &str,
     prior: &HashMap<String, IndexEntry>,
+    symlinks_enabled: bool,
     jobs: &mut Vec<CheckoutJob>,
     kept: &mut HashSet<String>,
     made_dirs: &mut HashSet<PathBuf>,
@@ -224,9 +228,17 @@ fn collect_jobs(
             rel
         };
         match entry.mode {
-            TreeMode::Tree => {
-                collect_jobs(repo, work, &entry.oid, &rel, prior, jobs, kept, made_dirs)?
-            }
+            TreeMode::Tree => collect_jobs(
+                repo,
+                work,
+                &entry.oid,
+                &rel,
+                prior,
+                symlinks_enabled,
+                jobs,
+                kept,
+                made_dirs,
+            )?,
             TreeMode::Gitlink => {
                 // Superproject checkout stages the gitlink; does not recurse into
                 // the submodule (git-checkout without --recurse-submodules).
@@ -258,8 +270,11 @@ fn collect_jobs(
                     _ => 0o100644,
                 };
                 let prior_e = prior.get(&rel);
-                let up_to_date = prior_e
-                    .is_some_and(|e| e.oid == entry.oid && index_stat_matches_worktree(e, &path));
+                let up_to_date = prior_e.is_some_and(|e| {
+                    e.oid == entry.oid
+                        && e.mode == mode
+                        && index_stat_matches_worktree(e, &path, symlinks_enabled)
+                });
                 kept.insert(rel.clone());
                 if up_to_date {
                     let mut e = prior_e.cloned().unwrap();
@@ -287,6 +302,7 @@ fn collect_jobs(
 fn materialize_jobs(
     repo: &Repository,
     work: &Path,
+    policy: &CheckoutPolicy,
     jobs: Vec<CheckoutJob>,
 ) -> Result<Vec<IndexEntry>, RemoteError> {
     let mut entries = Vec::with_capacity(jobs.len());
@@ -321,9 +337,9 @@ fn materialize_jobs(
             .zip(blobs)
             .map(|((i, rel, path, oid, mode), blob)| (i, rel, path, oid, mode, blob))
             .collect();
-        materialize_cached(repo, work, prepared, stamp, cpus)?
+        materialize_cached(repo, work, policy, prepared, stamp, cpus)?
     } else {
-        materialize_uncached(repo, work, writes, stamp, cpus)?
+        materialize_uncached(repo, work, policy, writes, stamp, cpus)?
     };
     entries.extend(written);
     entries.sort_by_key(|(i, _)| *i);
@@ -348,6 +364,7 @@ fn checkout_workers(cpus: usize, jobs: usize) -> usize {
 fn materialize_cached(
     repo: &Repository,
     work: &Path,
+    policy: &CheckoutPolicy,
     prepared: Vec<(usize, String, PathBuf, Oid, u32, Arc<RawObject>)>,
     stamp: (u32, u32),
     cpus: usize,
@@ -358,7 +375,7 @@ fn materialize_cached(
         for (i, rel, path, oid, mode, blob) in prepared {
             out.push((
                 i,
-                write_cached_blob(repo, work, &rel, &path, &oid, mode, &blob, stamp)?,
+                write_cached_blob(repo, work, policy, &rel, &path, &oid, mode, &blob, stamp)?,
             ));
         }
         return Ok(out);
@@ -375,7 +392,9 @@ fn materialize_cached(
                     for (i, rel, path, oid, mode, blob) in piece {
                         local.push((
                             *i,
-                            write_cached_blob(repo, work, rel, path, oid, *mode, blob, stamp)?,
+                            write_cached_blob(
+                                repo, work, policy, rel, path, oid, *mode, blob, stamp,
+                            )?,
                         ));
                     }
                     Ok(local)
@@ -405,6 +424,7 @@ fn materialize_cached(
 fn materialize_uncached(
     repo: &Repository,
     work: &Path,
+    policy: &CheckoutPolicy,
     writes: Vec<(usize, String, PathBuf, Oid, u32)>,
     stamp: (u32, u32),
     cpus: usize,
@@ -415,7 +435,7 @@ fn materialize_uncached(
         for (i, rel, path, oid, mode) in writes {
             out.push((
                 i,
-                write_one_blob(repo, work, &rel, &path, &oid, mode, stamp)?,
+                write_one_blob(repo, work, policy, &rel, &path, &oid, mode, stamp)?,
             ));
         }
         return Ok(out);
@@ -432,7 +452,7 @@ fn materialize_uncached(
                     for (i, rel, path, oid, mode) in piece {
                         local.push((
                             *i,
-                            write_one_blob(repo, work, rel, path, oid, *mode, stamp)?,
+                            write_one_blob(repo, work, policy, rel, path, oid, *mode, stamp)?,
                         ));
                     }
                     Ok(local)
@@ -459,10 +479,11 @@ fn materialize_uncached(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)] // checkout write job fields + smudge context
+#[allow(clippy::too_many_arguments)] // checkout write job fields + smudge/eol context
 fn write_cached_blob(
     repo: &Repository,
     work: &Path,
+    policy: &CheckoutPolicy,
     rel: &str,
     path: &Path,
     oid: &Oid,
@@ -473,9 +494,53 @@ fn write_cached_blob(
     if blob.kind != ObjectKind::Blob {
         return Err(RemoteError::Protocol(format!("path {rel} is not a blob")));
     }
-    let payload = apply_smudge(repo, work, rel, &blob.payload)?;
-    fs::write(path, &payload).map_err(|e| RemoteError::Msg(e.to_string()))?;
-    let size = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    let size = if mode == 0o120000 {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            let res = if meta.file_type().is_dir() {
+                fs::remove_dir_all(path)
+            } else {
+                fs::remove_file(path)
+            };
+            res.map_err(|e| RemoteError::Msg(e.to_string()))?;
+        }
+        if policy.symlinks {
+            let target = String::from_utf8_lossy(&blob.payload).into_owned();
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&target, path)
+                    .map_err(|e| RemoteError::Msg(e.to_string()))?;
+            }
+            #[cfg(windows)]
+            {
+                match std::os::windows::fs::symlink_file(&target, path) {
+                    Ok(()) => {}
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::PermissionDenied
+                            || e.raw_os_error() == Some(1314) =>
+                    {
+                        fs::write(path, &blob.payload)
+                            .map_err(|w| RemoteError::Msg(w.to_string()))?;
+                    }
+                    Err(e) => return Err(RemoteError::Msg(e.to_string())),
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                fs::write(path, &blob.payload).map_err(|e| RemoteError::Msg(e.to_string()))?;
+            }
+        } else {
+            fs::write(path, &blob.payload).map_err(|e| RemoteError::Msg(e.to_string()))?;
+        }
+        u32::try_from(blob.payload.len()).unwrap_or(u32::MAX)
+    } else {
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            fs::remove_file(path).map_err(|e| RemoteError::Msg(e.to_string()))?;
+        }
+        let payload = apply_smudge(repo, work, rel, &blob.payload)?;
+        let out = policy.normalize_checkout(work, rel, &payload);
+        fs::write(path, out.as_ref()).map_err(|e| RemoteError::Msg(e.to_string()))?;
+        u32::try_from(out.len()).unwrap_or(u32::MAX)
+    };
     let (sec, nsec) = stamp;
     Ok(IndexEntry {
         ctime_sec: sec,
@@ -495,9 +560,11 @@ fn write_cached_blob(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_one_blob(
     repo: &Repository,
     work: &Path,
+    policy: &CheckoutPolicy,
     rel: &str,
     path: &Path,
     oid: &Oid,
@@ -509,7 +576,7 @@ fn write_one_blob(
         .store()
         .get_shared(oid)
         .map_err(|e| RemoteError::Msg(e.to_string()))?;
-    write_cached_blob(repo, work, rel, path, oid, mode, &blob, stamp)
+    write_cached_blob(repo, work, policy, rel, path, oid, mode, &blob, stamp)
 }
 
 /// Apply smudge to blob bytes for worktree materialize via stock `filter.*.smudge` only.
@@ -666,17 +733,25 @@ fn join_rel(work: &Path, rel: &str) -> Result<PathBuf, RemoteError> {
 
 /// Return true when cached index stat still matches the worktree file (git
 /// `ce_match_stat` lite). Zeroed mtime means "untrusted / force rewrite".
-fn index_stat_matches_worktree(e: &IndexEntry, path: &Path) -> bool {
-    if !(path.is_file() || path.is_symlink()) {
-        return false;
-    }
+fn index_stat_matches_worktree(e: &IndexEntry, path: &Path, symlinks_enabled: bool) -> bool {
     if e.mtime_sec == 0 && e.mtime_nsec == 0 {
         return false;
     }
-    let Ok(meta) = fs::metadata(path) else {
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if meta.len() != u64::from(e.size) {
+    let is_link = meta.file_type().is_symlink();
+    if e.mode == 0o120000 {
+        if symlinks_enabled && !is_link {
+            return false;
+        }
+        if !symlinks_enabled && is_link {
+            return false;
+        }
+    } else if is_link || !meta.file_type().is_file() {
+        return false;
+    }
+    if !(is_link && e.mode == 0o120000) && meta.len() != u64::from(e.size) {
         return false;
     }
     let Ok(modified) = meta.modified() else {
@@ -695,4 +770,609 @@ fn stamp_now() -> (u32, u32) {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     (dur.as_secs() as u32, dur.subsec_nanos())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AttrValue {
+    Set,
+    Unset,
+    Unspecified,
+    Value(String),
+}
+
+struct AttrLine {
+    base: String,
+    pattern: String,
+    assigns: Vec<(String, AttrValue)>,
+}
+
+struct CheckoutPolicy {
+    symlinks: bool,
+    autocrlf: Option<String>,
+    core_eol: Option<String>,
+    base_lines: Vec<AttrLine>,
+    info_lines: Vec<AttrLine>,
+    macros: BTreeMap<String, Vec<(String, AttrValue)>>,
+}
+
+impl CheckoutPolicy {
+    fn load(repo: &Repository, work: &Path) -> Self {
+        let cfg = load_checkout_config(repo);
+        let symlinks = cfg
+            .get("core.symlinks")
+            .and_then(|v| parse_bool_str(v))
+            .unwrap_or(true);
+        let autocrlf = cfg.get("core.autocrlf").map(|s| s.to_ascii_lowercase());
+        let core_eol = cfg.get("core.eol").map(|s| s.to_ascii_lowercase());
+        let global_attr = cfg
+            .get("core.attributesfile")
+            .map(|s| expand_home_path(s))
+            .or_else(|| {
+                std::env::var_os("XDG_CONFIG_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|x| PathBuf::from(x).join("git").join("attributes"))
+                    .or_else(|| {
+                        home_dir_path().map(|h| h.join(".config").join("git").join("attributes"))
+                    })
+            });
+
+        let mut macros = BTreeMap::new();
+        macros.insert(
+            "binary".into(),
+            vec![
+                ("diff".into(), AttrValue::Unset),
+                ("merge".into(), AttrValue::Unset),
+                ("text".into(), AttrValue::Unset),
+            ],
+        );
+        let mut base_lines = Vec::new();
+        if let Some(g) = &global_attr {
+            add_attr_file(g, "", false, &mut base_lines, &mut macros);
+        }
+        add_attr_file(
+            &work.join(".gitattributes"),
+            "",
+            true,
+            &mut base_lines,
+            &mut macros,
+        );
+        let mut info_lines = Vec::new();
+        add_attr_file(
+            &repo.common_dir().join("info").join("attributes"),
+            "",
+            true,
+            &mut info_lines,
+            &mut macros,
+        );
+
+        Self {
+            symlinks,
+            autocrlf,
+            core_eol,
+            base_lines,
+            info_lines,
+            macros,
+        }
+    }
+
+    fn normalize_checkout<'a>(&self, work: &Path, rel: &str, payload: &'a [u8]) -> Cow<'a, [u8]> {
+        if !payload.contains(&b'\n') {
+            return Cow::Borrowed(payload);
+        }
+        let attrs = self.attrs_for_path(work, rel);
+        if matches!(attrs.get("text"), Some(AttrValue::Unset)) {
+            return Cow::Borrowed(payload);
+        }
+        let auto_binary = matches!(
+            attrs.get("text"),
+            Some(AttrValue::Value(v)) if v.eq_ignore_ascii_case("auto")
+        ) && is_binary_bytes(payload);
+        if auto_binary {
+            return Cow::Borrowed(payload);
+        }
+        let want_crlf = match attrs.get("eol") {
+            Some(AttrValue::Value(v)) if v.eq_ignore_ascii_case("crlf") => true,
+            Some(AttrValue::Value(v)) if v.eq_ignore_ascii_case("lf") => false,
+            _ => {
+                let text_enabled = matches!(attrs.get("text"), Some(AttrValue::Set))
+                    || matches!(
+                        attrs.get("text"),
+                        Some(AttrValue::Value(v)) if v.eq_ignore_ascii_case("auto")
+                    );
+                if text_enabled {
+                    matches!(self.autocrlf.as_deref(), Some("true"))
+                        || matches!(self.core_eol.as_deref(), Some("crlf"))
+                        || (cfg!(windows) && !matches!(self.core_eol.as_deref(), Some("lf")))
+                } else if matches!(self.autocrlf.as_deref(), Some("true")) {
+                    !is_binary_bytes(payload)
+                } else {
+                    false
+                }
+            }
+        };
+        if !want_crlf {
+            return Cow::Borrowed(payload);
+        }
+        let mut out = Vec::with_capacity(payload.len() + 16);
+        let mut prev = 0u8;
+        for &b in payload {
+            if b == b'\n' && prev != b'\r' {
+                out.push(b'\r');
+            }
+            out.push(b);
+            prev = b;
+        }
+        Cow::Owned(out)
+    }
+
+    fn attrs_for_path(&self, work: &Path, rel: &str) -> BTreeMap<String, AttrValue> {
+        let mut out = BTreeMap::new();
+        let mut apply = |line: &AttrLine| {
+            if attr_line_matches(line, rel) {
+                for (k, v) in &line.assigns {
+                    if let (Some(expansion), AttrValue::Set) = (self.macros.get(k), v) {
+                        for (mk, mv) in expansion {
+                            out.insert(mk.clone(), mv.clone());
+                        }
+                    }
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+        };
+        for line in &self.base_lines {
+            apply(line);
+        }
+        if rel.contains('/') {
+            let comps: Vec<&str> = rel.split('/').collect();
+            let mut dir = String::new();
+            let mut dummy_macros = BTreeMap::new();
+            for c in &comps[..comps.len().saturating_sub(1)] {
+                dir = if dir.is_empty() {
+                    (*c).to_string()
+                } else {
+                    format!("{dir}/{c}")
+                };
+                let path = work.join(&dir).join(".gitattributes");
+                if path.is_file() {
+                    let mut sub_lines = Vec::new();
+                    add_attr_file(&path, &dir, false, &mut sub_lines, &mut dummy_macros);
+                    for line in &sub_lines {
+                        apply(line);
+                    }
+                }
+            }
+        }
+        for line in &self.info_lines {
+            apply(line);
+        }
+        out
+    }
+}
+
+fn is_binary_bytes(data: &[u8]) -> bool {
+    data[..data.len().min(8000)].contains(&0)
+}
+
+fn parse_attr_assign(tok: &str) -> (String, AttrValue) {
+    if let Some(k) = tok.strip_prefix('-') {
+        (k.to_string(), AttrValue::Unset)
+    } else if let Some(k) = tok.strip_prefix('!') {
+        (k.to_string(), AttrValue::Unspecified)
+    } else if let Some((k, v)) = tok.split_once('=') {
+        (k.to_string(), AttrValue::Value(v.to_string()))
+    } else {
+        (tok.to_string(), AttrValue::Set)
+    }
+}
+
+fn add_attr_file(
+    path: &Path,
+    base: &str,
+    macros_ok: bool,
+    lines: &mut Vec<AttrLine>,
+    macros: &mut BTreeMap<String, Vec<(String, AttrValue)>>,
+) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut toks = line.split_whitespace();
+        let Some(pat) = toks.next() else { continue };
+        let assigns: Vec<(String, AttrValue)> = toks.map(parse_attr_assign).collect();
+        if let Some(name) = pat.strip_prefix("[attr]") {
+            if macros_ok {
+                macros.insert(name.to_string(), assigns);
+            }
+            continue;
+        }
+        lines.push(AttrLine {
+            base: base.to_string(),
+            pattern: pat.to_string(),
+            assigns,
+        });
+    }
+}
+
+fn attr_line_matches(line: &AttrLine, rel: &str) -> bool {
+    let sub = if line.base.is_empty() {
+        rel
+    } else {
+        match rel.strip_prefix(&format!("{}/", line.base)) {
+            Some(s) => s,
+            None => return false,
+        }
+    };
+    let pat = line.pattern.strip_prefix('/').unwrap_or(&line.pattern);
+    if line.pattern.contains('/') {
+        wildmatch(pat.as_bytes(), sub.as_bytes())
+    } else {
+        let base = sub.rsplit('/').next().unwrap_or(sub);
+        wildmatch(pat.as_bytes(), base.as_bytes())
+    }
+}
+
+fn wildmatch(p: &[u8], t: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0, 0);
+    while pi < p.len() {
+        match p[pi] {
+            b'*' => {
+                if p.get(pi + 1) == Some(&b'*') {
+                    let after = pi + 2;
+                    if (pi == 0 || p[pi - 1] == b'/') && p.get(after) == Some(&b'/') {
+                        let rest = &p[after + 1..];
+                        if wildmatch(rest, &t[ti..]) {
+                            return true;
+                        }
+                        let mut k = ti;
+                        while k < t.len() {
+                            if t[k] == b'/' && wildmatch(rest, &t[k + 1..]) {
+                                return true;
+                            }
+                            k += 1;
+                        }
+                        return false;
+                    }
+                    let rest = &p[after..];
+                    return (ti..=t.len()).any(|k| wildmatch(rest, &t[k..]));
+                }
+                let rest = &p[pi + 1..];
+                let mut k = ti;
+                loop {
+                    if wildmatch(rest, &t[k..]) {
+                        return true;
+                    }
+                    if k >= t.len() || t[k] == b'/' {
+                        return false;
+                    }
+                    k += 1;
+                }
+            }
+            b'?' => {
+                if ti >= t.len() || t[ti] == b'/' {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+            }
+            b'[' => {
+                if ti >= t.len() || t[ti] == b'/' {
+                    return false;
+                }
+                let c = t[ti];
+                let mut j = pi + 1;
+                let neg = matches!(p.get(j), Some(b'!') | Some(b'^'));
+                if neg {
+                    j += 1;
+                }
+                let mut hit = false;
+                let mut first = true;
+                while j < p.len() && (first || p[j] != b']') {
+                    first = false;
+                    let mut lo = p[j];
+                    if lo == b'\\' && j + 1 < p.len() {
+                        j += 1;
+                        lo = p[j];
+                    }
+                    if j + 2 < p.len() && p[j + 1] == b'-' && p[j + 2] != b']' {
+                        if (lo..=p[j + 2]).contains(&c) {
+                            hit = true;
+                        }
+                        j += 3;
+                    } else {
+                        if lo == c {
+                            hit = true;
+                        }
+                        j += 1;
+                    }
+                }
+                if j >= p.len() || hit == neg {
+                    return false;
+                }
+                pi = j + 1;
+                ti += 1;
+            }
+            b'\\' if pi + 1 < p.len() => {
+                if ti >= t.len() || t[ti] != p[pi + 1] {
+                    return false;
+                }
+                pi += 2;
+                ti += 1;
+            }
+            c => {
+                if ti >= t.len() || t[ti] != c {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+            }
+        }
+    }
+    ti == t.len()
+}
+
+fn parse_bool_str(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" | "" => Some(false),
+        _ => None,
+    }
+}
+
+fn home_dir_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+fn expand_home_path(v: &str) -> PathBuf {
+    if v == "~" {
+        return home_dir_path().unwrap_or_else(|| PathBuf::from(v));
+    }
+    if let Some(rest) = v.strip_prefix("~/")
+        && let Some(h) = home_dir_path()
+    {
+        return h.join(rest);
+    }
+    PathBuf::from(v)
+}
+
+fn system_config_paths() -> Vec<PathBuf> {
+    if let Some(p) = std::env::var_os("GIT_CONFIG_SYSTEM") {
+        return vec![PathBuf::from(p)];
+    }
+    if cfg!(unix) {
+        vec![PathBuf::from("/etc/gitconfig")]
+    } else {
+        let mut out = Vec::new();
+        if let Some(pf) = std::env::var_os("PROGRAMFILES") {
+            let base = PathBuf::from(pf).join("Git");
+            out.push(base.join("etc").join("gitconfig"));
+            out.push(base.join("mingw64").join("etc").join("gitconfig"));
+        }
+        if let Some(pf86) = std::env::var_os("PROGRAMFILES(X86)") {
+            let p = PathBuf::from(pf86)
+                .join("Git")
+                .join("etc")
+                .join("gitconfig");
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        if let Some(pd) = std::env::var_os("PROGRAMDATA") {
+            out.push(PathBuf::from(pd).join("Git").join("config"));
+        }
+        out
+    }
+}
+
+fn global_config_paths() -> Vec<PathBuf> {
+    if let Some(p) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        return vec![PathBuf::from(p)];
+    }
+    let mut out = Vec::new();
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|x| !x.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir_path().map(|h| h.join(".config")));
+    if let Some(x) = xdg {
+        out.push(x.join("git").join("config"));
+    }
+    if let Some(h) = home_dir_path() {
+        out.push(h.join(".gitconfig"));
+    }
+    out
+}
+
+fn load_checkout_config(repo: &Repository) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let nosys = std::env::var_os("GIT_CONFIG_NOSYSTEM")
+        .is_some_and(|v| parse_bool_str(&v.to_string_lossy()).unwrap_or(true));
+    if !nosys {
+        for p in system_config_paths() {
+            read_config_file_into(&p, &mut map, 0);
+        }
+    }
+    for p in global_config_paths() {
+        read_config_file_into(&p, &mut map, 0);
+    }
+    let common = repo.common_dir();
+    read_config_file_into(&common.join("config"), &mut map, 0);
+    let is_linked = match (fs::canonicalize(repo.git_dir()), fs::canonicalize(common)) {
+        (Ok(a), Ok(b)) => a != b,
+        _ => repo.git_dir() != common,
+    };
+    let wt_cfg_enabled = map
+        .get("extensions.worktreeconfig")
+        .and_then(|v| parse_bool_str(v))
+        .unwrap_or(false);
+    let wt_cfg = repo.git_dir().join("config.worktree");
+    if wt_cfg.is_file() && (is_linked || wt_cfg_enabled) {
+        read_config_file_into(&wt_cfg, &mut map, 0);
+    }
+    if let Ok(count_s) = std::env::var("GIT_CONFIG_COUNT")
+        && let Ok(count) = count_s.trim().parse::<usize>()
+    {
+        for i in 0..count {
+            if let Ok(k) = std::env::var(format!("GIT_CONFIG_KEY_{i}")) {
+                let v = std::env::var(format!("GIT_CONFIG_VALUE_{i}")).unwrap_or_default();
+                map.insert(k.to_ascii_lowercase(), v);
+            }
+        }
+    }
+    if let Ok(params) = std::env::var("GIT_CONFIG_PARAMETERS") {
+        for (k, v) in parse_env_config_parameters(&params) {
+            map.insert(k.to_ascii_lowercase(), v.unwrap_or_else(|| "true".into()));
+        }
+    }
+    map
+}
+
+fn read_config_file_into(path: &Path, map: &mut HashMap<String, String>, depth: usize) {
+    if depth >= 10 {
+        return;
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let mut section = String::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            if let Some(inner) = rest.split(']').next() {
+                let inner = inner.trim();
+                section = if let Some((head, sub)) = inner.split_once(char::is_whitespace) {
+                    let sub = sub.trim().trim_matches('"');
+                    format!("{}.{sub}", head.to_ascii_lowercase())
+                } else {
+                    inner.to_ascii_lowercase()
+                };
+            }
+            continue;
+        }
+        let (k, v) = match line.split_once('=') {
+            Some((k, v)) => (k.trim(), unquote_cfg_val(v)),
+            None => {
+                let k = line.split(['#', ';']).next().unwrap_or("").trim();
+                if k.is_empty() {
+                    continue;
+                }
+                (k, "true".to_string())
+            }
+        };
+        let full = if section.is_empty() {
+            k.to_ascii_lowercase()
+        } else {
+            format!("{section}.{}", k.to_ascii_lowercase())
+        };
+        if full == "include.path" {
+            let inc = expand_home_path(&v);
+            let inc = if inc.is_relative() {
+                path.parent().unwrap_or(Path::new(".")).join(inc)
+            } else {
+                inc
+            };
+            read_config_file_into(&inc, map, depth + 1);
+        } else {
+            map.insert(full, v);
+        }
+    }
+}
+
+fn unquote_cfg_val(src: &str) -> String {
+    let mut out = String::new();
+    let mut in_quote = false;
+    let mut pending_ws = String::new();
+    let mut started = false;
+    let mut chars = src.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                out.push_str(&pending_ws);
+                pending_ws.clear();
+                in_quote = !in_quote;
+                started = true;
+            }
+            '\\' => {
+                out.push_str(&pending_ws);
+                pending_ws.clear();
+                started = true;
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('b') => {
+                        out.pop();
+                    }
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('\n') => {}
+                    Some(other) => out.push(other),
+                    None => {}
+                }
+            }
+            '#' | ';' if !in_quote => break,
+            c if c.is_whitespace() && !in_quote => {
+                if started {
+                    pending_ws.push(c);
+                }
+            }
+            c => {
+                out.push_str(&pending_ws);
+                pending_ws.clear();
+                out.push(c);
+                started = true;
+            }
+        }
+    }
+    out
+}
+
+fn parse_env_config_parameters(s: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_q = false;
+    let mut have = false;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_q = !in_q;
+                have = true;
+            }
+            '\\' if !in_q => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                    have = true;
+                }
+            }
+            c if c.is_whitespace() && !in_q => {
+                if have {
+                    words.push(std::mem::take(&mut cur));
+                    have = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                have = true;
+            }
+        }
+    }
+    if have {
+        words.push(cur);
+    }
+    for w in words {
+        match w.split_once('=') {
+            Some((k, v)) => out.push((k.to_string(), Some(v.to_string()))),
+            None => out.push((w, None)),
+        }
+    }
+    out
 }
