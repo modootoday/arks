@@ -31,7 +31,7 @@ irm https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.ps1 |
 ```
 
 2. **Package managers & prebuilt archives:** install via `brew install modootoday/tap/arks`, Scoop (`modootoday/scoop-bucket`), Nix Flake (`nix run github:modootoday/arks`), `cargo install arks`, `pip install arks-cli`, `npm install -g @modootoday/arks`, `gem install arks`, or download checksummed binaries + CycloneDX 1.5 SBOM from [GitHub Releases](https://github.com/modootoday/arks/releases) — see [Install & setup](../install/) for the interactive recipe builder.
-3. **From source (Rust 1.88+):** build locally without installing:
+3. **From source (Rust 1.89+):** build locally without installing:
 
 `file:build.sh`
 

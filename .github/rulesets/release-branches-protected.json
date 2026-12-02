@@ -63,7 +63,7 @@
             "context": "test (macos-15)"
           },
           {
-            "context": "msrv (1.88)"
+            "context": "msrv (1.89)"
           },
           {
             "context": "History"
