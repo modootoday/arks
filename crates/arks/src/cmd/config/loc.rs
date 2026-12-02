@@ -189,6 +189,7 @@ fn load_file(
     path: &Path,
     scope: &'static str,
     includes: bool,
+    git_dir: Option<&Path>,
     depth: usize,
     out: &mut Vec<Ent>,
     must_exist: bool,
@@ -214,7 +215,18 @@ fn load_file(
         ))
     })?;
     for e in entries {
-        if includes && depth < 10 && e.key == "include.path" {
+        let should_include = if includes && depth < 10 {
+            if e.key == "include.path" {
+                true
+            } else if let Some(cond) = arks_config::include_if_condition(&e.key) {
+                arks_config::include_if_matches(cond, path, git_dir)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_include {
             if let Some(v) = e.value.as_deref() {
                 let inc = expand_tilde(v);
                 let inc = if inc.is_relative() {
@@ -228,9 +240,9 @@ fn load_file(
                     scope,
                     origin: format!("file:{}", shown(path)),
                 });
-                load_file(&inc, scope, includes, depth + 1, out, false)?;
+                load_file(&inc, scope, includes, git_dir, depth + 1, out, false)?;
+                continue;
             }
-            continue;
         }
         out.push(Ent {
             key: e.key,
@@ -255,7 +267,8 @@ pub(super) fn load(loc: &Loc, includes: bool) -> CliResult<Vec<Ent>> {
     match loc {
         Loc::File { path, scope } => {
             let must = *scope == "command";
-            load_file(path, scope, includes, 0, &mut out, must)?;
+            let gd = git_dir();
+            load_file(path, scope, includes, gd.as_deref(), 0, &mut out, must)?;
         }
         Loc::Blob(spec) => {
             let repo = crate::util::open_repo()?;
@@ -282,21 +295,31 @@ pub(super) fn load(loc: &Loc, includes: bool) -> CliResult<Vec<Ent>> {
             }
         }
         Loc::Merged => {
+            let gd = git_dir();
             let nosystem = std::env::var("GIT_CONFIG_NOSYSTEM")
                 .map(|v| bool_value(Some(&v)).unwrap_or(true))
                 .unwrap_or(false);
             if !nosystem {
-                load_file(&system_path(), "system", includes, 0, &mut out, false)?;
+                load_file(
+                    &system_path(),
+                    "system",
+                    includes,
+                    gd.as_deref(),
+                    0,
+                    &mut out,
+                    false,
+                )?;
             }
             for p in global_paths() {
-                load_file(&p, "global", includes, 0, &mut out, false)?;
+                load_file(&p, "global", includes, gd.as_deref(), 0, &mut out, false)?;
             }
-            if let Some(gd) = git_dir() {
-                let common = common_dir(&gd);
+            if let Some(ref gd) = gd {
+                let common = common_dir(gd);
                 load_file(
                     &common.join("config"),
                     "local",
                     includes,
+                    Some(gd.as_path()),
                     0,
                     &mut out,
                     false,
@@ -306,6 +329,7 @@ pub(super) fn load(loc: &Loc, includes: bool) -> CliResult<Vec<Ent>> {
                         &gd.join("config.worktree"),
                         "worktree",
                         includes,
+                        Some(gd.as_path()),
                         0,
                         &mut out,
                         false,

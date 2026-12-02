@@ -65,20 +65,20 @@ impl ConfigSet {
         let mut set = Self::new();
         if env::var_os("GIT_CONFIG_NOSYSTEM").is_none_or(|v| !is_truthy(&v.to_string_lossy())) {
             for p in system_config_paths() {
-                let _ = set.add_file(&p, ConfigScope::System);
+                let _ = set.add_file_with_git_dir(&p, ConfigScope::System, git_dir);
             }
         }
         for p in global_config_paths() {
-            let _ = set.add_file(&p, ConfigScope::Global);
+            let _ = set.add_file_with_git_dir(&p, ConfigScope::Global, git_dir);
         }
         if let Some(dir) = git_dir {
             let common = resolve_common_dir(dir);
             let is_linked = paths_differ(dir, &common);
-            let _ = set.add_file(&common.join("config"), ConfigScope::Local);
+            let _ = set.add_file_with_git_dir(&common.join("config"), ConfigScope::Local, git_dir);
             let wt_cfg_enabled = set.get_bool("extensions.worktreeconfig").unwrap_or(false);
             let wt_cfg_path = dir.join("config.worktree");
             if wt_cfg_path.is_file() && (is_linked || wt_cfg_enabled) {
-                let _ = set.add_file(&wt_cfg_path, ConfigScope::Local);
+                let _ = set.add_file_with_git_dir(&wt_cfg_path, ConfigScope::Local, git_dir);
             }
         }
         set.add_env_count();
@@ -111,19 +111,38 @@ impl ConfigSet {
 
     /// Parse `path` and append its entries (following `include.path`).
     pub fn add_file(&mut self, path: &Path, scope: ConfigScope) -> Result<(), String> {
-        self.add_file_depth(path, scope, 0)
+        self.add_file_with_git_dir(path, scope, None)
+    }
+
+    /// Parse `path` and append its entries, following both unconditional
+    /// `[include]` and conditional `[includeIf]` evaluated against `git_dir`.
+    pub fn add_file_with_git_dir(
+        &mut self,
+        path: &Path,
+        scope: ConfigScope,
+        git_dir: Option<&Path>,
+    ) -> Result<(), String> {
+        self.add_file_depth(path, scope, git_dir, 0)
     }
 
     fn add_file_depth(
         &mut self,
         path: &Path,
         scope: ConfigScope,
+        git_dir: Option<&Path>,
         depth: usize,
     ) -> Result<(), String> {
         let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let entries = parse_config_text(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         for e in entries {
-            if e.key == "include.path" && depth < MAX_INCLUDE_DEPTH {
+            let should_include = if e.key == "include.path" {
+                true
+            } else if let Some(cond) = crate::include_if::include_if_condition(&e.key) {
+                crate::include_if::include_if_matches(cond, path, git_dir)
+            } else {
+                false
+            };
+            if should_include && depth < MAX_INCLUDE_DEPTH {
                 if let Some(v) = e.value.as_deref() {
                     let inc = expand_path(v);
                     let inc = if inc.is_relative() {
@@ -131,7 +150,7 @@ impl ConfigSet {
                     } else {
                         inc
                     };
-                    let _ = self.add_file_depth(&inc, scope, depth + 1);
+                    let _ = self.add_file_depth(&inc, scope, git_dir, depth + 1);
                 }
                 continue;
             }
@@ -558,5 +577,85 @@ mod tests {
                 Some("common@example.com")
             );
         }
+    }
+
+    #[test]
+    fn include_if_gitdir_icase_and_onbranch_preserve_origin_and_scope() {
+        let root = tempfile::tempdir().unwrap();
+        let work_git = root.path().join("work/proj/.git");
+        let other_git = root.path().join("other/proj/.git");
+        fs::create_dir_all(&work_git).unwrap();
+        fs::create_dir_all(&other_git).unwrap();
+        fs::write(work_git.join("HEAD"), "ref: refs/heads/feature/demo\n").unwrap();
+        fs::write(other_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let inc_work = root.path().join("inc-work.gitconfig");
+        let inc_icase = root.path().join("inc-icase.gitconfig");
+        let inc_branch = root.path().join("inc-branch.gitconfig");
+        fs::write(
+            &inc_work,
+            "[user]\n\temail = work@example.invalid\n[custom]\n\torg = acme\n",
+        )
+        .unwrap();
+        fs::write(&inc_icase, "[custom]\n\ticase = yes\n").unwrap();
+        fs::write(&inc_branch, "[custom]\n\tbranch = feat\n").unwrap();
+
+        let work_dir = root.path().join("work");
+        let work_posix = format!(
+            "{}/",
+            work_dir
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+        );
+        let global_cfg = root.path().join("global.gitconfig");
+        fs::write(
+            &global_cfg,
+            format!(
+                "[user]\n\temail = base@example.invalid\n\
+                 [includeIf \"gitdir:{work_posix}\"]\n\tpath = {}\n\
+                 [includeIf \"gitdir/i:{}\"]\n\tpath = {}\n\
+                 [includeIf \"onbranch:feature/\"]\n\tpath = {}\n",
+                inc_work.to_string_lossy().replace('\\', "/"),
+                work_posix.to_uppercase(),
+                inc_icase.to_string_lossy().replace('\\', "/"),
+                inc_branch.to_string_lossy().replace('\\', "/"),
+            ),
+        )
+        .unwrap();
+
+        let mut set_work = ConfigSet::new();
+        set_work
+            .add_file_with_git_dir(&global_cfg, ConfigScope::Global, Some(&work_git))
+            .unwrap();
+        assert_eq!(
+            set_work.get("user.email").as_deref(),
+            Some("work@example.invalid")
+        );
+        assert_eq!(set_work.get("custom.org").as_deref(), Some("acme"));
+        assert_eq!(set_work.get("custom.icase").as_deref(), Some("yes"));
+        assert_eq!(set_work.get("custom.branch").as_deref(), Some("feat"));
+        let org_entry = set_work
+            .entries()
+            .iter()
+            .rfind(|e| e.key == "custom.org")
+            .unwrap();
+        assert_eq!(org_entry.scope, ConfigScope::Global);
+        assert_eq!(
+            org_entry.origin.as_deref().and_then(Path::file_name),
+            inc_work.file_name()
+        );
+
+        let mut set_other = ConfigSet::new();
+        set_other
+            .add_file_with_git_dir(&global_cfg, ConfigScope::Global, Some(&other_git))
+            .unwrap();
+        assert_eq!(
+            set_other.get("user.email").as_deref(),
+            Some("base@example.invalid")
+        );
+        assert_eq!(set_other.get("custom.org"), None);
+        assert_eq!(set_other.get("custom.icase"), None);
+        assert_eq!(set_other.get("custom.branch"), None);
     }
 }
