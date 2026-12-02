@@ -691,11 +691,77 @@ fn pid_is_alive(pid: u32) -> bool {
     {
         Path::new(&format!("/proc/{pid}")).exists()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // Host-advisory Windows: cannot prove liveness without extra APIs; treat as unknown→false
-        // so clear --stale with dead-PID proof still works when /proc is absent.
+        win32_pid_is_alive(pid)
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
         let _ = pid;
         false
+    }
+}
+
+#[cfg(windows)]
+fn win32_pid_is_alive(pid: u32) -> bool {
+    use std::ffi::c_void;
+
+    type Handle = *mut c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const STILL_ACTIVE: u32 = 259;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32)
+        -> Handle;
+        fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    // SAFETY: Win32 process-query FFI; non-null handle is always closed before return.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        let _ = CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pid_zero_and_sentinel_are_not_alive() {
+        assert!(!pid_is_alive(0));
+        assert!(!pid_is_alive(u32::MAX - 1));
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn current_process_pid_is_alive() {
+        assert!(pid_is_alive(std::process::id()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exited_child_pid_is_not_alive_even_before_handle_drop() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--help")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn test binary");
+        let pid = child.id();
+        let _ = child.wait();
+        assert!(!pid_is_alive(pid));
+        drop(child);
+        assert!(!pid_is_alive(pid));
     }
 }
