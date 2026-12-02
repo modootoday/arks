@@ -24,6 +24,7 @@ USAGE:
   arks auth switch [-h <host>] [-u <user>]
   arks auth token [-h <host>] [-u <user>]
   arks auth refresh [-h <host>] [-s <scopes>] [-r <scopes>] [--reset-scopes]
+  arks auth git-credential <get|store|erase>
   arks auth app login --app-id <id> --installation-id <id> --key-file <pem> [--host <host>]
   arks auth app token [--installation-id <id>] [--host <host>]
   arks auth app status [--host <host>]
@@ -94,6 +95,124 @@ fn write_active(token: Option<&str>) -> Res {
 
 fn host_of(base: &str) -> String {
     crate::normalize_forge_host(base)
+}
+
+fn non_empty_env_trimmed(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn resolve_git_credential(
+    input: &str,
+    hosts: &Hosts,
+    cur_host: &str,
+    env_fallback: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let mut protocol: Option<String> = None;
+    let mut host: Option<String> = None;
+    let mut username: Option<String> = None;
+    for line in input.lines() {
+        if line.is_empty() {
+            break;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        match k {
+            "protocol" => protocol = Some(v.to_string()),
+            "host" => host = Some(v.to_string()),
+            "username" => username = Some(v.to_string()),
+            "url" => {
+                if let Some((scheme, rest)) = v.split_once("://") {
+                    if protocol.is_none() {
+                        protocol = Some(scheme.to_string());
+                    }
+                    let authority = rest.split('/').next().unwrap_or("");
+                    let (ui, hp) = authority
+                        .rsplit_once('@')
+                        .map_or((None, authority), |(u, h)| (Some(u), h));
+                    if host.is_none() && !hp.is_empty() {
+                        host = Some(hp.to_string());
+                    }
+                    if username.is_none()
+                        && let Some(u) = ui
+                            .map(|s| s.split(':').next().unwrap_or(""))
+                            .filter(|s| !s.is_empty())
+                    {
+                        username = Some(u.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(p) = protocol.as_deref().map(str::trim).filter(|p| !p.is_empty())
+        && !(p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("https"))
+    {
+        return None;
+    }
+    let host_raw = host.as_deref()?.trim();
+    if host_raw.is_empty() {
+        return None;
+    }
+    let norm_host = crate::normalize_forge_host(host_raw);
+    if norm_host.is_empty() {
+        return None;
+    }
+    let proto = protocol
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("https");
+    let requested = username.as_deref().map(str::trim).filter(|u| !u.is_empty());
+
+    if let Some((_, entry)) = hosts
+        .hosts
+        .iter()
+        .find(|(k, _)| crate::normalize_forge_host(k) == norm_host)
+    {
+        let active = entry.active.trim();
+        let chosen = requested
+            .and_then(|u| entry.accounts.get(u).map(|a| (u, a)))
+            .or_else(|| {
+                if active.is_empty() {
+                    None
+                } else {
+                    entry.accounts.get(active).map(|a| (active, a))
+                }
+            })
+            .or_else(|| entry.accounts.iter().next().map(|(k, a)| (k.as_str(), a)));
+        if let Some((login, acct)) = chosen {
+            let tok = acct.token.trim();
+            if !tok.is_empty() {
+                let user = if login.trim().is_empty() {
+                    "x-access-token"
+                } else {
+                    login.trim()
+                };
+                return Some(format!(
+                    "protocol={proto}\nhost={host_raw}\nusername={user}\npassword={tok}\n"
+                ));
+            }
+        }
+    }
+
+    if let Some(tok) = env_fallback(&norm_host) {
+        let tok = tok.trim();
+        if !tok.is_empty() {
+            let user = requested.unwrap_or("x-access-token");
+            return Some(format!(
+                "protocol={proto}\nhost={host_raw}\nusername={user}\npassword={tok}\n"
+            ));
+        }
+    }
+
+    let _ = cur_host;
+    None
 }
 
 fn mask(t: &str) -> String {
@@ -506,6 +625,49 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
             Ok(())
         }
         "app" => auth_app(ctx, raw, out),
+        "git-credential" => {
+            let op = raw.first().map(String::as_str).unwrap_or("");
+            match op {
+                "-h" | "--help" | "help" => {
+                    writeln!(
+                        out,
+                        "arks auth git-credential <get|store|erase> — in-process git-credential bridge for arks forge tokens"
+                    )?;
+                    Ok(())
+                }
+                "store" | "erase" => Ok(()),
+                "get" => {
+                    let mut input = String::new();
+                    std::io::stdin().read_to_string(&mut input)?;
+                    let hosts = load_hosts();
+                    let isolated = non_empty_env_trimmed("ARKS_HUB_HOSTS_FILE").is_some()
+                        || non_empty_env_trimmed("ARKS_HUB_TOKEN_FILE").is_some();
+                    if let Some(rendered) =
+                        resolve_git_credential(&input, &hosts, &cur_host, |norm_host| {
+                            if isolated {
+                                return None;
+                            }
+                            if norm_host == cur_host
+                                && let Some(t) = non_empty_env_trimmed("ARKS_HUB_TOKEN")
+                            {
+                                return Some(t);
+                            }
+                            if norm_host == "github.com" {
+                                return non_empty_env_trimmed("GH_TOKEN")
+                                    .or_else(|| non_empty_env_trimmed("GITHUB_TOKEN"));
+                            }
+                            None
+                        })
+                    {
+                        write!(out, "{rendered}")?;
+                    }
+                    Ok(())
+                }
+                other => usage(format!(
+                    "unknown operation {other:?} for \"arks auth git-credential\" (expected get|store|erase)"
+                )),
+            }
+        }
         "setup-git" => usage("auth setup-git is not needed: arks manages credentials natively"),
         "" | "help" => Err(Fail::Help),
         other => usage(format!("unknown command {other:?} for \"arks auth\"")),
@@ -1485,8 +1647,10 @@ pub(crate) fn completion(_ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Re
 
 #[cfg(test)]
 mod tests {
-    use super::insert_field;
+    use super::{Account, Host, Hosts, auth, insert_field, resolve_git_credential};
+    use crate::leaves::Ctx;
     use serde_json::{Map, json};
+    use std::collections::BTreeMap;
 
     #[test]
     fn api_field_nesting() {
@@ -1498,5 +1662,107 @@ mod tests {
             serde_json::Value::Object(m),
             json!({"name": "x", "rules": [{"type": "deletion"}], "conditions": {"ref_name": {"include": ["~ALL"]}}})
         );
+    }
+
+    #[test]
+    fn git_credential_resolves_hosts_and_ignores_unknown_or_non_http() {
+        let mut gh_accounts = BTreeMap::new();
+        gh_accounts.insert(
+            "alice".into(),
+            Account {
+                token: "tok_a".into(),
+                git_protocol: "https".into(),
+            },
+        );
+        gh_accounts.insert(
+            "bob".into(),
+            Account {
+                token: "tok_b".into(),
+                git_protocol: "https".into(),
+            },
+        );
+        let mut hosts_map = BTreeMap::new();
+        hosts_map.insert(
+            "github.com".into(),
+            Host {
+                active: "alice".into(),
+                accounts: gh_accounts,
+            },
+        );
+        let hosts = Hosts { hosts: hosts_map };
+
+        let got = resolve_git_credential(
+            "protocol=https\nhost=github.com\n\n",
+            &hosts,
+            "127.0.0.1:3920",
+            |_| None,
+        )
+        .expect("resolved active account");
+        assert_eq!(
+            got,
+            "protocol=https\nhost=github.com\nusername=alice\npassword=tok_a\n"
+        );
+
+        let got_bob = resolve_git_credential(
+            "url=https://bob@api.github.com/org/repo.git\n\n",
+            &hosts,
+            "127.0.0.1:3920",
+            |_| None,
+        )
+        .expect("resolved requested account");
+        assert_eq!(
+            got_bob,
+            "protocol=https\nhost=api.github.com\nusername=bob\npassword=tok_b\n"
+        );
+
+        assert!(
+            resolve_git_credential(
+                "protocol=https\nhost=unknown.example\n\n",
+                &hosts,
+                "127.0.0.1:3920",
+                |_| None,
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_git_credential(
+                "protocol=ssh\nhost=github.com\n\n",
+                &hosts,
+                "127.0.0.1:3920",
+                |_| None,
+            )
+            .is_none()
+        );
+        let got_env = resolve_git_credential(
+            "protocol=https\nhost=forge.example\n\n",
+            &hosts,
+            "forge.example",
+            |h| (h == "forge.example").then(|| "tok_env".into()),
+        )
+        .expect("env fallback");
+        assert_eq!(
+            got_env,
+            "protocol=https\nhost=forge.example\nusername=x-access-token\npassword=tok_env\n"
+        );
+    }
+
+    #[test]
+    fn auth_git_credential_store_erase_and_help_succeed() {
+        let ctx = Ctx {
+            base: "http://127.0.0.1:3920".into(),
+            token: None,
+            default_repo: None,
+        };
+        for op in ["store", "erase", "--help"] {
+            let mut out = Vec::new();
+            let args = vec!["git-credential".to_string(), op.to_string()];
+            auth(&ctx, &args, &mut out).expect("op should succeed");
+            if op == "--help" {
+                let s = String::from_utf8(out).unwrap();
+                assert!(s.contains("git-credential"), "{s}");
+            } else {
+                assert!(out.is_empty());
+            }
+        }
     }
 }
