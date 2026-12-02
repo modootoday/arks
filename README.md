@@ -151,8 +151,9 @@ Prefer normative ports **22 / 80 / 443 / 9418** in production; **2222 / 8080** a
 | Arks Core: remotes & partial clone | `arks clone --depth 1`, `arks fetch`, `arks pull`, `arks push` |
 | Sign & verify (SSH / OpenPGP / X.509) | `arks commit -S`, `arks tag -s`, `arks verify-commit`, `arks verify-tag` |
 | Arks Hub (forge client) | `arks pr list`, `arks issue list`, `arks auth status` |
+| Built-in Agent Skills (stacked PRs, parallel lanes, Change-Id, merge order) | `arks agent skills install` (or `npx skills add modootoday/arks`), `arks agent skills list`, `arks agent skills doctor` |
 
-Full reference: [Workflows](docs/workflows.md) or run `arks --help`.
+Full reference: [Workflows](docs/workflows.md), [Built-in Agent Skills](docs/agent-skills.md), or run `arks --help`.
 
 ## Performance & Resilience (Evidence, Not Slogans)
 
@@ -182,7 +183,7 @@ Interactive documentation site: **[https://arks.build/](https://arks.build/)**
 | Section | Pages |
 |---------|-------|
 | **Get Started** | [Overview](docs/overview.md) · [Install & setup](docs/install.md) · [Getting started](docs/getting-started.md) · [Quickstart & Migration](docs/quickstart-migration.md) · [Workflows](docs/workflows.md) |
-| **Guides** | [Concurrent sessions](docs/concurrent-sessions.md) · [Alias `git` → `arks`](docs/alias-git-arks.md) · [Reftable & native LFS](docs/storage-and-lfs.md) · [History & maintenance](docs/history-and-maintenance.md) · [Arks Serve (self-host)](docs/self-host.md) · [Forge Web UI](docs/forge-web-ui.md) · [Forge security & auth](docs/forge-security.md) · [Arks Hub (forge client)](docs/arks-hub.md) · [Actions & local CI](docs/actions-ci.md) · [Agent](docs/agent.md) |
+| **Guides** | [Concurrent sessions](docs/concurrent-sessions.md) · [Alias `git` → `arks`](docs/alias-git-arks.md) · [Reftable & native LFS](docs/storage-and-lfs.md) · [History & maintenance](docs/history-and-maintenance.md) · [Arks Serve (self-host)](docs/self-host.md) · [Forge Web UI](docs/forge-web-ui.md) · [Forge security & auth](docs/forge-security.md) · [Arks Hub (forge client)](docs/arks-hub.md) · [Actions & local CI](docs/actions-ci.md) · [Agent](docs/agent.md) · [Agent skills](docs/agent-skills.md) |
 | **Reference** | [CLI personality](docs/cli-personality.md) · [REST API reference](docs/rest-api.md) · [Operations & deploy](docs/operations.md) · [Ports](docs/ports.md) · [Arks Daemon](docs/daemon.md) · [Release channels](docs/release.md) · [Forge scale](docs/forge-scale.md) |
 | **Honesty & Benchmarks** | [Completeness](docs/completion.md) · [Git vs arks](docs/git-vs-arks.md) · [Performance](docs/performance.md) · [Stress & resilience](docs/resilience.md) · [Limits](docs/limits.md) |
 

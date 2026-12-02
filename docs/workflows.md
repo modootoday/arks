@@ -82,6 +82,7 @@ arks verify-tag v1.0
 | Migrate ref backend (`files` ↔ `reftable`) | `arks refs migrate --ref-format=reftable`, `arks refs verify` |
 | Native Git LFS | `arks lfs track`, `arks lfs pull`, `arks lfs push` |
 | Environment check & shims | `arks doctor --fix`, `arks shim install`, `arks completion --install` |
+| Built-in Agent Skills | `arks agent skills list`, `arks agent skills install`, `arks agent skills doctor` |
 
 ## Self-host, forge client, and daemon
 
@@ -92,8 +93,8 @@ arks workflow list
 arks daemon --help
 ```
 
-Hosting umbrella and ports: [Self-host](../self-host/) · [Ports](../ports/). Flat forge client: [Forge client](../arks-hub/). Readiness: [Completeness](../completion/).
+Hosting umbrella and ports: [Self-host](../self-host/) · [Ports](../ports/). Flat forge client: [Forge client](../arks-hub/). Agent skills: [Built-in Agent Skills](../agent-skills/). Readiness: [Completeness](../completion/).
 
 ## Next
 
-[Getting started](../getting-started/) [CLI personality](../cli-personality/) [Alias `git` → `arks`](../alias-git-arks/) [Self-host](../self-host/) [Git vs arks](../git-vs-arks/) [Concurrent sessions](../concurrent-sessions/)
+[Getting started](../getting-started/) [Built-in Agent Skills](../agent-skills/) [CLI personality](../cli-personality/) [Alias `git` → `arks`](../alias-git-arks/) [Self-host](../self-host/) [Git vs arks](../git-vs-arks/) [Concurrent sessions](../concurrent-sessions/)

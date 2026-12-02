@@ -113,4 +113,4 @@ Full story: [Self-host](../self-host/) · [Ports](../ports/) · honesty bar: [Co
 
 ## Next
 
-[Common workflows](../workflows/) [CLI personality](../cli-personality/) [Concurrent sessions](../concurrent-sessions/) [Limits](../limits/)
+[Common workflows](../workflows/) [Built-in Agent Skills](../agent-skills/) [CLI personality](../cli-personality/) [Concurrent sessions](../concurrent-sessions/) [Limits](../limits/)

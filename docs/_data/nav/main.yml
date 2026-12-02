@@ -25,6 +25,7 @@
     - {title: Arks Hub (forge client), url: /arks-hub/}
     - {title: Actions & local CI, url: /actions-ci/}
     - {title: Agent, url: /agent/}
+    - {title: Agent skills, url: /agent-skills/}
 - title: Reference
   items:
     - {title: CLI personality, url: /cli-personality/}
