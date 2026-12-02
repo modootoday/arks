@@ -75,6 +75,8 @@ jobs:
     name: Miri UB check (arks-vfs + arks-pack)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@v7
 
@@ -124,8 +126,11 @@ jobs:
       - name: Prove arks-pack delta copy/insert slice bounds
         run: cargo kani -p arks-pack --harness kani_apply_delta_copy_insert_slice_bounds
 
-      - name: Prove K-Merge algebraic conflict lattice laws
+      - name: Prove K-Merge algebraic conflict lattice laws (identity, same-change, commutativity)
         run: cargo kani -p arks-kinetic --harness kani_kmerge_conflict_lattice_laws
+
+      - name: Prove K-Merge algebraic revert identity law
+        run: cargo kani -p arks-kinetic --harness kani_kmerge_conflict_revert_identity
 
       - name: Prove K-Journal pin and epoch monotonicity invariants
         run: cargo kani -p arks-kinetic --harness kani_kjournal_pin_epoch_monotonicity

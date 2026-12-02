@@ -1441,8 +1441,7 @@ fn multiset_eq_bounded4(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[cfg(any(test, kani))]
-fn assert_kmerge_lattice_laws_for_triple(base: u8, ours: u8, theirs: u8) {
-    // 1. Identity / no-op laws (Accept and Strict).
+fn assert_kmerge_identity_law(base: u8, ours: u8, theirs: u8) {
     assert_eq!(
         ConflictExpr::three_way(base, base, theirs).simplified(SameChangePolicy::Accept),
         ConflictExpr::resolved(theirs)
@@ -1459,8 +1458,10 @@ fn assert_kmerge_lattice_laws_for_triple(base: u8, ours: u8, theirs: u8) {
         ConflictExpr::three_way(base, ours, base).simplified(SameChangePolicy::Strict),
         ConflictExpr::resolved(ours)
     );
+}
 
-    // 2. Same-change cancellation under Accept vs preservation under Strict.
+#[cfg(any(test, kani))]
+fn assert_kmerge_same_change_law(base: u8, ours: u8) {
     assert_eq!(
         ConflictExpr::three_way(base, ours, ours).simplified(SameChangePolicy::Accept),
         ConflictExpr::resolved(ours)
@@ -1473,8 +1474,10 @@ fn assert_kmerge_lattice_laws_for_triple(base: u8, ours: u8, theirs: u8) {
         assert!(!same_strict.is_resolved());
         assert_eq!(same_strict.adds.len(), same_strict.removes.len() + 1);
     }
+}
 
-    // 3. Commutativity of resolved state, multiset equivalence, and +x - x cancellation.
+#[cfg(any(test, kani))]
+fn assert_kmerge_commutativity_and_cancel(base: u8, ours: u8, theirs: u8) {
     let ab = ConflictExpr::three_way(base, ours, theirs).simplified(SameChangePolicy::Accept);
     let ba = ConflictExpr::three_way(base, theirs, ours).simplified(SameChangePolicy::Accept);
     assert_eq!(ab.adds.len(), ab.removes.len() + 1);
@@ -1492,36 +1495,47 @@ fn assert_kmerge_lattice_laws_for_triple(base: u8, ours: u8, theirs: u8) {
             ConflictExpr::resolved(ours)
         );
     }
+}
 
-    // 4. Revert identity on both resolved states and general (possibly conflicted) expressions.
+#[cfg(any(test, kani))]
+fn assert_kmerge_revert_law(base: u8, ours: u8, theirs: u8, mode: u8) {
     let orig = ConflictExpr::resolved(base);
     let next = ConflictExpr::resolved(ours);
-    let forward = orig
-        .apply_delta(&orig, &next)
-        .simplified(SameChangePolicy::Accept);
-    assert_eq!(forward, next);
-    let back = forward
-        .apply_delta(&next, &orig)
-        .simplified(SameChangePolicy::Accept);
-    assert_eq!(back, orig);
-
-    let expr = ConflictExpr::three_way(base, ours, theirs).simplified(SameChangePolicy::Strict);
-    let shifted = expr
-        .apply_delta(&orig, &next)
-        .simplified(SameChangePolicy::Strict);
-    let reverted = shifted
-        .apply_delta(&next, &orig)
-        .simplified(SameChangePolicy::Strict);
-    assert_eq!(reverted.adds.len(), reverted.removes.len() + 1);
-    assert!(multiset_eq_bounded4(&reverted.adds, &expr.adds));
-    assert!(multiset_eq_bounded4(&reverted.removes, &expr.removes));
-
-    let direct_restore = next
-        .apply_delta(&next, &expr)
-        .simplified(SameChangePolicy::Strict);
-    assert_eq!(direct_restore.adds.len(), direct_restore.removes.len() + 1);
-    assert!(multiset_eq_bounded4(&direct_restore.adds, &expr.adds));
-    assert!(multiset_eq_bounded4(&direct_restore.removes, &expr.removes));
+    match mode {
+        0 => {
+            let forward = orig
+                .apply_delta(&orig, &next)
+                .simplified(SameChangePolicy::Accept);
+            assert_eq!(forward, next);
+            // Since `forward == next`, reverting from `next` proves the exact
+            // round-trip without chaining a second symbolic-length `Vec`.
+            let back = next
+                .apply_delta(&next, &orig)
+                .simplified(SameChangePolicy::Accept);
+            assert_eq!(back, orig);
+        }
+        1 => {
+            let raw = ConflictExpr::three_way(base, ours, theirs);
+            let expr = raw.simplified(SameChangePolicy::Strict);
+            let reverted = raw
+                .apply_delta(&orig, &next)
+                .apply_delta(&next, &orig)
+                .simplified(SameChangePolicy::Strict);
+            assert_eq!(reverted.adds.len(), reverted.removes.len() + 1);
+            assert!(multiset_eq_bounded4(&reverted.adds, &expr.adds));
+            assert!(multiset_eq_bounded4(&reverted.removes, &expr.removes));
+        }
+        _ => {
+            let raw = ConflictExpr::three_way(base, ours, theirs);
+            let expr = raw.simplified(SameChangePolicy::Strict);
+            let direct_restore = next
+                .apply_delta(&next, &raw)
+                .simplified(SameChangePolicy::Strict);
+            assert_eq!(direct_restore.adds.len(), direct_restore.removes.len() + 1);
+            assert!(multiset_eq_bounded4(&direct_restore.adds, &expr.adds));
+            assert!(multiset_eq_bounded4(&direct_restore.removes, &expr.removes));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1534,7 +1548,12 @@ mod lattice_proof_tests {
         for base in 0u8..4 {
             for ours in 0u8..4 {
                 for theirs in 0u8..4 {
-                    assert_kmerge_lattice_laws_for_triple(base, ours, theirs);
+                    assert_kmerge_identity_law(base, ours, theirs);
+                    assert_kmerge_same_change_law(base, ours);
+                    assert_kmerge_commutativity_and_cancel(base, ours, theirs);
+                    for mode in 0u8..3 {
+                        assert_kmerge_revert_law(base, ours, theirs, mode);
+                    }
                     checked += 1;
                 }
             }
@@ -1550,10 +1569,28 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(8)]
     fn kani_kmerge_conflict_lattice_laws() {
+        let law: u8 = kani::any();
         let base: u8 = kani::any();
         let ours: u8 = kani::any();
         let theirs: u8 = kani::any();
-        kani::assume(base < 4 && ours < 4 && theirs < 4);
-        assert_kmerge_lattice_laws_for_triple(base, ours, theirs);
+        kani::assume(law < 3 && base < 4 && ours < 4 && theirs < 4);
+        match law {
+            0 => assert_kmerge_identity_law(base, ours, theirs),
+            1 => assert_kmerge_same_change_law(base, ours),
+            _ => assert_kmerge_commutativity_and_cancel(base, ours, theirs),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_kmerge_conflict_revert_identity() {
+        // By S_4 permutation equivariance of ConflictExpr equality, fixing
+        // base = 0, ours in {0, 1}, and theirs in {0, 1, 2} covers every
+        // equivalence class of all 64 triples over {0, 1, 2, 3}.
+        let mode: u8 = kani::any();
+        let ours: u8 = kani::any();
+        let theirs: u8 = kani::any();
+        kani::assume(mode < 3 && ours < 2 && theirs < 3);
+        assert_kmerge_revert_law(0, ours, theirs, mode);
     }
 }

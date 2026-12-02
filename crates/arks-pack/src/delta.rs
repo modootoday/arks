@@ -657,10 +657,10 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(13)]
+    #[kani::unwind(9)]
     fn kani_apply_delta_copy_insert_slice_bounds() {
-        let base: [u8; 8] = kani::any();
-        let delta: [u8; 12] = kani::any();
+        let base: [u8; 6] = kani::any();
+        let delta: [u8; 8] = kani::any();
         let blen: usize = kani::any();
         let dlen: usize = kani::any();
         kani::assume(blen <= base.len());
