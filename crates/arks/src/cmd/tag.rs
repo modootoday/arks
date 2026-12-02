@@ -256,11 +256,11 @@ fn edit_tag_message(repo: &arks_repo::Repository, name: &str, seed: &str) -> Cli
         .iter()
         .find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty()))
     {
-        let ok = std::process::Command::new("sh")
+        let ok = crate::cmd::hooks::shell_command()
             .arg("-c")
             .arg(format!("{editor} \"$@\""))
             .arg(&editor)
-            .arg(&path)
+            .arg(crate::cmd::hooks::shell_path_arg(&path))
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -754,39 +754,116 @@ fn collect_loose_tag_names(
 
 /// Shared dirty-worktree probe (describe `--dirty`, BISECT-002, TOCTOU-003).
 pub(crate) fn worktree_dirty(repo: &arks_repo::Repository) -> CliResult<bool> {
-    use crate::cmd::shared::head_blob_map;
-    use crate::util::{read_index, work_tree};
-    use arks_object::{ObjectKind, RawObject};
-    let work = work_tree(repo)?;
-    let index = read_index(repo)?;
-    let head = head_blob_map(repo)?;
-    for e in index.entries.iter().filter(|e| e.stage() == 0) {
-        match head.get(&e.path) {
-            None => return Ok(true),
-            Some(oid) if *oid != e.oid => return Ok(true),
-            Some(_) => {}
-        }
-        let abs = work.join(&e.path);
-        if !abs.is_file() {
-            return Ok(true);
-        }
-        let bytes = std::fs::read(&abs)?;
-        let oid = RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())?;
-        if oid != e.oid {
-            return Ok(true);
-        }
-    }
-    // Untracked files do not make the tree dirty (git-describe `--dirty`
-    // runs `diff-index HEAD`, which ignores them).
-    Ok(false)
+    let status =
+        crate::cmd::status_report::collect(repo, crate::cmd::status_report::Untracked::No)?;
+    Ok(!status.staged.is_empty() || !status.unstaged.is_empty() || !status.unmerged.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::worktree_dirty;
+    use arks_index::{Index, IndexEntry};
+    use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
+    use arks_repo::Repository;
+    use arks_store::ObjectStore;
+
     #[test]
     fn tag_signed_requires_message_flag() {
         let args = ["-s".to_string(), "v1".to_string()];
         assert!(args.iter().any(|a| a == "-s"));
         assert!(!args.windows(2).any(|w| w[0] == "-m"));
+    }
+
+    #[test]
+    fn worktree_dirty_normalizes_crlf_under_autocrlf() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let work = tmp.path();
+        let git_dir = work.join(".git");
+        std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+        std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        std::fs::write(git_dir.join("config"), b"[core]\n\tautocrlf = true\n").unwrap();
+
+        let mut repo = Repository::discover(work).unwrap();
+        let fmt = repo.object_format();
+        let lf_blob = RawObject::new(ObjectKind::Blob, b"ok 1\n".to_vec());
+        let blob_oid = repo.store_mut().put(fmt, &lf_blob).unwrap();
+        let tree_bytes = Tree {
+            entries: vec![TreeEntry {
+                mode: TreeMode::File,
+                name: "file.txt".into(),
+                oid: blob_oid,
+            }],
+        }
+        .encode()
+        .unwrap();
+        let tree_oid = repo
+            .store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Tree, tree_bytes))
+            .unwrap();
+        let sig = Signature {
+            name: "Test".into(),
+            email: "test@example.invalid".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        };
+        let commit_bytes = Commit {
+            tree: tree_oid,
+            parents: vec![],
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: "seed\n".into(),
+        }
+        .encode()
+        .unwrap();
+        let commit_oid = repo
+            .store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Commit, commit_bytes))
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &commit_oid, None)
+            .unwrap();
+
+        let disk_path = work.join("file.txt");
+        std::fs::write(&disk_path, b"ok 1\r\n").unwrap();
+        let index = Index {
+            version: 2,
+            entries: vec![IndexEntry {
+                ctime_sec: 0,
+                ctime_nsec: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                dev: 0,
+                ino: 0,
+                mode: 0o100644,
+                uid: 0,
+                gid: 0,
+                size: 6,
+                oid: blob_oid,
+                flags: 8,
+                flags_extended: None,
+                path: "file.txt".into(),
+            }],
+            extensions: vec![],
+        };
+        crate::util::write_index(&repo, &index).unwrap();
+
+        assert!(
+            !worktree_dirty(&repo).unwrap(),
+            "CRLF checkout under core.autocrlf=true must not be reported dirty"
+        );
+
+        std::fs::write(work.join("untracked.txt"), b"ignored").unwrap();
+        assert!(
+            !worktree_dirty(&repo).unwrap(),
+            "untracked files must not make worktree_dirty return true"
+        );
+
+        std::fs::write(&disk_path, b"modified 1\r\n").unwrap();
+        assert!(
+            worktree_dirty(&repo).unwrap(),
+            "modified worktree content must be reported dirty"
+        );
     }
 }

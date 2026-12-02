@@ -130,11 +130,11 @@ fn run_editor(repo: &Repository, seed: &str, cleanup: Cleanup) -> CliResult<Stri
     if editor == ":" {
         return Ok(text);
     }
-    let status = std::process::Command::new("sh")
+    let status = crate::cmd::hooks::shell_command()
         .arg("-c")
         .arg(format!("{editor} \"$@\""))
         .arg(&editor)
-        .arg(&path)
+        .arg(crate::cmd::hooks::shell_path_arg(&path))
         .status()
         .map_err(|e| CliError::Msg(format!("could not launch editor '{editor}': {e}")))?;
     if !status.success() {
