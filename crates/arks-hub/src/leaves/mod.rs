@@ -49,9 +49,11 @@ pub(crate) struct Ctx {
 impl Ctx {
     pub fn from_env() -> Self {
         let default_repo = crate::repo_slug(&[]).ok().map(|(o, n)| format!("{o}/{n}"));
+        let base = crate::api_base();
+        let token = crate::read_token_for_base(&base);
         Self {
-            base: crate::api_base(),
-            token: crate::read_token(),
+            base,
+            token,
             default_repo,
         }
     }

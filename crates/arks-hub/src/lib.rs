@@ -929,6 +929,56 @@ fn token_path() -> PathBuf {
     home.join(".config").join("arks").join("hub-token")
 }
 
+pub(crate) fn hosts_path() -> PathBuf {
+    if let Ok(p) = env::var("ARKS_HUB_HOSTS_FILE") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    token_path()
+        .parent()
+        .map(|p| p.join("hub-hosts.json"))
+        .unwrap_or_else(|| PathBuf::from("hub-hosts.json"))
+}
+
+pub(crate) fn normalize_forge_host(raw: &str) -> String {
+    let stripped = raw
+        .trim()
+        .split_once("://")
+        .map_or(raw.trim(), |(_, rest)| rest);
+    let host = stripped.split('/').next().unwrap_or("").trim();
+    let lower = host.to_ascii_lowercase();
+    if lower == "api.github.com" {
+        "github.com".into()
+    } else {
+        lower
+    }
+}
+
+fn read_active_host_token(path: &std::path::Path, target_host: &str) -> Option<String> {
+    if target_host.is_empty() {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let root: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let hosts = root.get("hosts")?.as_object()?;
+    let (_, entry) = hosts
+        .iter()
+        .find(|(k, _)| normalize_forge_host(k) == target_host)?;
+    let accounts = entry.get("accounts")?.as_object()?;
+    let active = entry.get("active").and_then(|v| v.as_str()).unwrap_or("");
+    let acct = if !active.is_empty() {
+        accounts.get(active)
+    } else {
+        accounts.values().next()
+    }?;
+    acct.get("token")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn api_base() -> String {
     if let Ok(v) = env::var("ARKS_HUB_API") {
         let trimmed = v.trim();
@@ -954,7 +1004,7 @@ fn api_base() -> String {
     "http://127.0.0.1:3920".into()
 }
 
-fn read_token() -> Option<String> {
+pub(crate) fn read_token_for_base(base: &str) -> Option<String> {
     if let Ok(t) = env::var("ARKS_HUB_TOKEN") {
         let t = t.trim().to_string();
         if !t.is_empty() {
@@ -979,11 +1029,19 @@ fn read_token() -> Option<String> {
             }
         }
     }
+    let target_host = normalize_forge_host(base);
+    if let Some(tok) = read_active_host_token(&hosts_path(), &target_host) {
+        return Some(tok);
+    }
     let p = token_path();
     fs::read_to_string(&p)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn read_token() -> Option<String> {
+    read_token_for_base(&api_base())
 }
 
 /// Discover `remote.origin.url` from the enclosing Git repository's config in-process
@@ -1652,5 +1710,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn normalize_forge_host_maps_api_github_to_github_com() {
+        assert_eq!(normalize_forge_host("https://api.github.com"), "github.com");
+        assert_eq!(normalize_forge_host("https://github.com/"), "github.com");
+        assert_eq!(
+            normalize_forge_host("http://127.0.0.1:3920"),
+            "127.0.0.1:3920"
+        );
+    }
+
+    #[test]
+    fn read_active_host_token_reads_normalized_host_entry() {
+        let dir = std::env::temp_dir().join(format!("arks-hub-hosts-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hosts_file = dir.join("hub-hosts.json");
+        std::fs::write(
+            &hosts_file,
+            r#"{"hosts":{"github.com":{"active":"alice","accounts":{"alice":{"token":"tok_gh_123","git_protocol":"https"}}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_active_host_token(&hosts_file, &normalize_forge_host("https://api.github.com"))
+                .as_deref(),
+            Some("tok_gh_123")
+        );
+        assert_eq!(
+            read_active_host_token(&hosts_file, "forge.example.com"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
