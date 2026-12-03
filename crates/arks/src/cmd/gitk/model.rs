@@ -161,10 +161,14 @@ impl GitkModel {
 
     /// Compute full metadata, changed file list, and unified diff lines for commit `idx`.
     pub fn commit_detail(&self, idx: usize) -> CliResult<CommitDetail> {
-        let row = &self.commits[idx];
+        let row = self.commits.get(idx).ok_or_else(|| {
+            crate::error::CliError::Msg(format!("commit index out of bounds: {idx}"))
+        })?;
         let commit_obj = self.repo.get_object(&row.oid)?;
         let commit = Commit::decode(&commit_obj.payload)?;
-        let parent_tree = if let Some(p) = commit.parents.first() {
+        let parent_tree = if !self.repo.is_shallow_commit(&row.oid)
+            && let Some(p) = commit.parents.first()
+        {
             let pobj = self.repo.get_object(p)?;
             Some(Commit::decode(&pobj.payload)?.tree)
         } else {
@@ -317,7 +321,9 @@ fn filter_pickaxe(
     };
     let mut out = Vec::new();
     for w in walked {
-        let parent_tree = if let Some(p) = w.commit.parents.first() {
+        let parent_tree = if !repo.is_shallow_commit(&w.oid)
+            && let Some(p) = w.commit.parents.first()
+        {
             let pobj = repo.get_object(p)?;
             Some(Commit::decode(&pobj.payload)?.tree)
         } else {
@@ -733,5 +739,52 @@ mod tests {
         assert!(model.commits.is_empty());
         assert_eq!(model.initial_selected, 0);
         assert!(model.search("anything", None, false).is_none());
+        assert!(model.commit_detail(0).is_err());
+    }
+
+    #[test]
+    fn shallow_commit_detail_and_pickaxe_do_not_fail_on_missing_parent() {
+        let (_tmp, mut repo) = init_test_repo();
+        let missing_parent = Oid::from_hex("1111111111111111111111111111111111111111").unwrap();
+        let c1 = put_commit(
+            &mut repo,
+            &[("shallow.txt", b"graft needle\n")],
+            vec![missing_parent],
+            "Alice",
+            1700000000,
+            "shallow boundary commit",
+        );
+        repo.refs_mut()
+            .update("refs/heads/main", &c1, None)
+            .unwrap();
+        std::fs::write(repo.git_dir().join("shallow"), format!("{}\n", c1.to_hex())).unwrap();
+
+        let git_dir = repo.git_dir().to_path_buf();
+        let reopened = Repository::open(&git_dir).unwrap();
+        let model = GitkModel::load(reopened, &GitkOpts::default()).unwrap();
+        assert_eq!(model.commits.len(), 1);
+        let detail = model.commit_detail(0).unwrap();
+        assert_eq!(detail.files.len(), 1);
+        assert_eq!(detail.files[0].status, 'A');
+        assert_eq!(detail.files[0].path, "shallow.txt");
+        assert!(
+            detail
+                .diff_lines
+                .iter()
+                .any(|l| l.contains("+graft needle"))
+        );
+        assert!(model.commit_detail(99).is_err());
+
+        let reopened2 = Repository::open(&git_dir).unwrap();
+        let pick = GitkModel::load(
+            reopened2,
+            &GitkOpts {
+                pickaxe: Some("graft needle".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pick.commits.len(), 1);
+        assert_eq!(pick.commits[0].oid, c1);
     }
 }
