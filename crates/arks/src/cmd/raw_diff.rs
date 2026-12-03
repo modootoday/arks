@@ -17,7 +17,9 @@ use crate::cmd::diff_cmd::finish_output;
 use crate::cmd::diffcore::combined;
 use crate::cmd::diffcore::emit::{EmitCtx, emit};
 use crate::cmd::diffcore::options::{Args, DiffOptions};
-use crate::cmd::diffcore::sources::{index_entries, index_side, tree_sides, worktree_side};
+use crate::cmd::diffcore::sources::{
+    DiffWorktreeCtx, index_entries, index_side, tree_sides, worktree_side_with_ctx,
+};
 use crate::cmd::diffcore::{self, Content, Pair, Side, flat_pairs};
 use crate::cmd::log_format::read_commit;
 use crate::cmd::shared::{ObjKind, peel_to_kind, resolve_rev};
@@ -409,14 +411,14 @@ pub fn cmd_diff_index(args: &[String]) -> CliResult<()> {
     let work = if o.cached {
         None
     } else {
-        Some(work_tree(&repo)?)
+        Some((work_tree(&repo)?, DiffWorktreeCtx::load(&repo)))
     };
     for (p, e) in &index {
         match &work {
             None => {
                 new.insert(p.clone(), index_side(e));
             }
-            Some(w) => match worktree_side(&repo, w, e, false)? {
+            Some((w, wt_ctx)) => match worktree_side_with_ctx(&repo, w, wt_ctx, e, false)? {
                 Some(s) => {
                     new.insert(p.clone(), s);
                 }
@@ -476,6 +478,7 @@ pub fn cmd_diff_files(args: &[String]) -> CliResult<()> {
     o.specs.extend(specs);
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
+    let wt_ctx = DiffWorktreeCtx::load(&repo);
     let (index, unmerged) = index_entries(&repo)?;
     let mut pairs = Vec::new();
     for (p, e) in &index {
@@ -483,7 +486,7 @@ pub fn cmd_diff_files(args: &[String]) -> CliResult<()> {
             continue;
         }
         let old = index_side(e);
-        let new = worktree_side(&repo, &work, e, false)?;
+        let new = worktree_side_with_ctx(&repo, &work, &wt_ctx, e, false)?;
         if new.is_none() && o.silent_missing {
             continue;
         }

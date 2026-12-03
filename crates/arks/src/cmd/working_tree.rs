@@ -1058,21 +1058,42 @@ fn path_matches(path: &str, specs: &[String]) -> bool {
 /// Hashes without writing objects; stat-clean entries reuse the index OID.
 pub(crate) fn worktree_map(repo: &Repository, work: &Path) -> CliResult<HashMap<String, Oid>> {
     let index = read_index(repo)?;
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
+    let repo_cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
+    let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
     let mut out = HashMap::new();
     for e in index.entries.iter().filter(|e| e.stage() == 0) {
         let abs = work.join(&e.path);
-        let Ok(meta) = fs::metadata(&abs) else {
+        let Ok(meta) = fs::symlink_metadata(&abs) else {
             continue;
         };
-        if !meta.is_file() {
+        let ft = meta.file_type();
+        if e.mode == 0o160000 {
+            if ft.is_dir() {
+                out.insert(e.path.clone(), e.oid);
+            }
+            continue;
+        }
+        let is_link = ft.is_symlink();
+        let fallback_plain_link = !check_symlinks && e.mode == 0o120000 && !is_link && ft.is_file();
+        if !ft.is_file() && !is_link {
             continue;
         }
         if crate::cmd::shared::index_stat_matches(e, &meta) {
             out.insert(e.path.clone(), e.oid);
             continue;
         }
-        let obj = RawObject::new(ObjectKind::Blob, fs::read(&abs)?);
-        out.insert(e.path.clone(), obj.oid(repo.object_format())?);
+        let oid = if is_link {
+            let bytes = crate::cmd::shared::read_link_git_bytes(&abs)?;
+            RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())?
+        } else if fallback_plain_link {
+            let bytes = fs::read(&abs)?;
+            RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())?
+        } else {
+            let raw = fs::read(&abs)?;
+            eol_cfg.worktree_blob_oid(repo, work, &e.path, Some(&e.oid), &raw)?
+        };
+        out.insert(e.path.clone(), oid);
     }
     Ok(out)
 }

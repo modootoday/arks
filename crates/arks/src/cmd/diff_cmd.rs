@@ -12,7 +12,8 @@
 use crate::cmd::diffcore::emit::{EmitCtx, emit};
 use crate::cmd::diffcore::options::{Detect, DiffOptions};
 use crate::cmd::diffcore::sources::{
-    index_entries, index_side, tree_sides, worktree_side, worktree_side_if_changed_at,
+    DiffWorktreeCtx, index_entries, index_side, tree_sides, worktree_side_if_changed_at_with_ctx,
+    worktree_side_with_ctx,
 };
 use crate::cmd::diffcore::{self, Content, Pair, Side, flat_pairs};
 use crate::cmd::shared::resolve_rev;
@@ -282,6 +283,7 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
                 stage0.push(e);
             }
         }
+        let wt_ctx = DiffWorktreeCtx::load(&repo);
         let pairs = if stage0.len() >= 256 {
             let workers = std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -290,6 +292,7 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
             let chunk_len = stage0.len().div_ceil(workers);
             let repo_ref = &repo;
             let work_ref = &work;
+            let wt_ctx_ref = &wt_ctx;
             let mut results: Vec<CliResult<Vec<Pair>>> = Vec::with_capacity(workers);
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(workers);
@@ -297,9 +300,10 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
                     handles.push(s.spawn(move || -> CliResult<Vec<Pair>> {
                         let mut local = Vec::new();
                         for &e in chunk {
-                            if let Some(changed) = worktree_side_if_changed_at(
+                            if let Some(changed) = worktree_side_if_changed_at_with_ctx(
                                 repo_ref,
                                 work_ref,
+                                wt_ctx_ref,
                                 cwd_is_work,
                                 e,
                                 true,
@@ -322,9 +326,14 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
         } else {
             let mut pairs = Vec::new();
             for &e in &stage0 {
-                if let Some(changed) =
-                    worktree_side_if_changed_at(&repo, &work, cwd_is_work, e, true)?
-                {
+                if let Some(changed) = worktree_side_if_changed_at_with_ctx(
+                    &repo,
+                    &work,
+                    &wt_ctx,
+                    cwd_is_work,
+                    e,
+                    true,
+                )? {
                     pairs.push(Pair::new(Some(index_side(e)), changed));
                 }
             }
@@ -340,9 +349,10 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
                 .collect()
         };
         let worktree_map = || -> CliResult<BTreeMap<String, Side>> {
+            let wt_ctx = DiffWorktreeCtx::load(&repo);
             let mut m = BTreeMap::new();
             for (p, e) in &index {
-                if let Some(s) = worktree_side(&repo, &work, e, true)? {
+                if let Some(s) = worktree_side_with_ctx(&repo, &work, &wt_ctx, e, true)? {
                     m.insert(p.clone(), s);
                 }
             }
