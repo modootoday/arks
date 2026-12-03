@@ -1,0 +1,53 @@
+   Compiling arks v1.3.0 (/workspace/crates/arks)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.31s
+     Running tests/cli_ux_governance.rs (/target/debug/deps/cli_ux_governance-be60f29ac77212d2)
+
+running 7 tests
+test u1_u3_help_json_introspection_and_personality_filtering ... ok
+test u2_u3_u6_unified_lease_and_git_personality_preservation ... ok
+test u1_top_help_kinetic_help_and_all_subcommand_help_never_fallback_to_git_manpage ... ok
+test u4_completion_typos_shim_remove_and_doctor_kinetic_diagnostics ... ok
+test u4_od1_readonly_kinetic_queries_never_mutate_classic_repo ... ok
+test u5_zero_leaked_internal_governance_tokens_across_cli_surfaces ... ok
+test u2_u3_umbrella_forwarding_workspace_equivalence_and_100pct_json_symmetry ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.92s
+
+     Running tests/g67_cli_core_phase2.rs (/target/debug/deps/g67_cli_core_phase2-84c9451d1c4444df)
+
+running 7 tests
+test g67_declarative_flag_spec_and_recursive_subcommand_tree_introspection ... ok
+test g67_multi_level_shell_completions_for_all_four_shells ... ok
+test g67_audit_regressions_umbrella_json_migrate_inline_shim_completion_double_dash_and_mcp ... ok
+test g67_standardized_json_error_envelope_across_ops_mcp_and_kinetic ... ok
+test g67_unified_registry_matches_hub_catalog_and_preserves_personalities ... ok
+test g67_user_facing_help_surfaces_emit_zero_partial_wording ... ok
+test g67_zero_silent_flag_drops_across_strict_ops_and_mcp_commands ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.74s
+
+     Running tests/g67_colocate_worktree_and_stack_sync.rs (/target/debug/deps/g67_colocate_worktree_and_stack_sync-7006ca15201f97ae)
+
+running 7 tests
+test g67_envelope_extract_any_change_id_and_markdown_fences ... ok
+test g67_stack_sync_all_landed_advances_head_and_preflight_guards ... ok
+test g67_stack_sync_dirty_worktree_recovers_pre_rewrite_baseline ... ok
+test g67_stack_sync_change_id_and_patch_id_survival_oracle ... ok
+test g67_ws_spawn_colocate_rejects_non_materialized_tiers ... ok
+test g67_ws_validation_duplicate_dir_guards_and_symbolic_head_preserve ... ok
+test g67_ws_spawn_colocate_linked_worktree_and_concurrent_commits ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.65s
+
+     Running tests/g67_interactive_tui_e2e.rs (/target/debug/deps/g67_interactive_tui_e2e-d291bec3f3373f57)
+
+running 6 tests
+test test_1_non_tty_fail_closed_for_split_fold_and_undo ... ok
+test test_2_split_interactive_scripted_and_cancel ... ok
+test test_4_undo_interactive_visual_smartlog_scripted_and_cancel ... ok
+test test_3_fold_interactive_scripted_and_cancel ... ok
+test test_5_readonly_pre_tui_zero_mutation_on_cancel_and_classic_repo ... ok
+test test_6_split_single_file_reject_and_script_caps_and_json_stderr ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.63s
+
