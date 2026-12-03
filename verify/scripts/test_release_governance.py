@@ -315,6 +315,111 @@ Initial 1.3.0 release with scale benchmarks and stress hardening.
             )
             self.assertFalse(res2["changed"])
 
+    def test_dual_line_v2_ga_promotion_and_subsequent_v1_lts_patch_coexist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "docs").mkdir(parents=True)
+            (root / "CHANGELOG.md").write_text(
+                "# Changelog\n\n## [Unreleased]\n\n## [1.3.11] - 2026-12-03\n\nStable 1.x LTS baseline release.\n",
+                encoding="utf-8",
+            )
+            (root / "SECURITY.md").write_text(
+                "\n".join(
+                    [
+                        "| `1.x` (current `v1.3.11`, starting at `v1.0.0`) | `v1.0` | Active GA Maintenance (Feature-Frozen) |",
+                        "| `2.x` (pre-GA) | `v2.0` | Active Next-Major Development |",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / "index.md").write_text(
+                '---\nschema:\n  softwareVersion: "1.3.11"\n---\n',
+                encoding="utf-8",
+            )
+            (root / "docs" / "release.md").write_text(
+                "\n".join(
+                    [
+                        "| Workspace | **`1.3.0`** on `main` (latest live tag [`v1.3.11`](https://github.com/modootoday/arks/releases/tag/v1.3.11)) |",
+                        "| Git tag | Push tag (for example `v1.3.12`) |",
+                        "| **`1.x` GA LTS** | `v1.0` | Maintenance (feature-frozen) | Security fixes (`v1.0.0`–`v1.3.11`, planned EOL `2027-11-30`) |",
+                        "| **`2.x` next-major** | `v2.0` | Active development (pre-GA) | Next-major features; promoted to primary GA on `v2.0.0` |",
+                        "| **GitHub Releases** | `gh` | Verified | **Live ([`v1.3.11`](https://github.com/modootoday/arks/releases/tag/v1.3.11) — 22 assets published)** |",
+                        "| **Homebrew Tap** | `hb` | Verified | **Live (`1.3.11`)** (`brew install`) |",
+                        "| **Scoop Bucket** | `sc` | Verified | **Live (`1.3.11`)** (`scoop install`) |",
+                        "| **GHCR Container** | `ghcr` | Verified | **Live (`v1.3.11`)** (`ghcr.io`) |",
+                        "| `crates` | `pub` | Verified | **OIDC live (`1.3.11`)** |",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 1. Prerelease v2.0.0-rc.1 MUST be rejected by GA main ledger sync
+            with self.assertRaises(ValueError):
+                sync_main.apply_sync(
+                    repo_root=root,
+                    incoming_sections={
+                        "2.0.0-rc.1": "## [2.0.0-rc.1] - 2026-12-04\n\nPrerelease candidate."
+                    },
+                    live_version="2.0.0-rc.1",
+                    check_only=False,
+                )
+
+            # 2. v2.0.0 GA promotes 2.x while preserving 1.x GA LTS row verbatim at v1.3.11
+            res_v2 = sync_main.apply_sync(
+                repo_root=root,
+                incoming_sections={
+                    "2.0.0": "## [2.0.0] - 2026-12-10\n\nKinetic dual-plane GA release with full 1.x interoperability."
+                },
+                live_version="2.0.0",
+                check_only=False,
+            )
+            self.assertEqual(res_v2["live_version"], "2.0.0")
+            self.assertEqual(res_v2["v1_version"], "1.3.11")
+            self.assertEqual(res_v2["v2_version"], "2.0.0")
+            sec_txt = (root / "SECURITY.md").read_text(encoding="utf-8")
+            self.assertIn("`1.x` (current `v1.3.11`, starting at `v1.0.0`)", sec_txt)
+            self.assertIn("`2.x` (current `v2.0.0`, starting at `v2.0.0`)", sec_txt)
+            rel_txt = (root / "docs" / "release.md").read_text(encoding="utf-8")
+            self.assertIn("latest live tag [`v2.0.0`]", rel_txt)
+            self.assertIn("(`v1.0.0`–`v1.3.11`, planned EOL", rel_txt)
+            self.assertIn("`v2.0.0`–`v2.0.0`", rel_txt)
+            self.assertIn('softwareVersion: "2.0.0"', (root / "docs" / "index.md").read_text(encoding="utf-8"))
+
+            # 3. Subsequent v1.3.12 LTS patch updates 1.x rows WITHOUT downgrading overall live from 2.0.0
+            res_v1_patch = sync_main.apply_sync(
+                repo_root=root,
+                incoming_sections={
+                    "1.3.12": "## [1.3.12] - 2026-12-15\n\nMaintenance security patch on feature-frozen v1.0 LTS."
+                },
+                live_version="1.3.12",
+                check_only=False,
+            )
+            self.assertEqual(res_v1_patch["live_version"], "2.0.0")
+            self.assertEqual(res_v1_patch["v1_version"], "1.3.12")
+            self.assertEqual(res_v1_patch["v2_version"], "2.0.0")
+            sec_after = (root / "SECURITY.md").read_text(encoding="utf-8")
+            self.assertIn("`1.x` (current `v1.3.12`, starting at `v1.0.0`)", sec_after)
+            self.assertIn("`2.x` (current `v2.0.0`, starting at `v2.0.0`)", sec_after)
+            rel_after = (root / "docs" / "release.md").read_text(encoding="utf-8")
+            self.assertIn("(`v1.0.0`–`v1.3.12`, planned EOL", rel_after)
+            self.assertIn("latest live tag [`v2.0.0`]", rel_after)
+            self.assertIn("**Live (`2.0.0`)**", rel_after)
+            self.assertIn('softwareVersion: "2.0.0"', (root / "docs" / "index.md").read_text(encoding="utf-8"))
+
+    def test_release_sync_workflows_skip_prereleases_and_fetch_v2(self) -> None:
+        main_sync = (REPO_ROOT / ".github" / "workflows" / "release-main-sync.yml").read_text(
+            encoding="utf-8"
+        )
+        docs_sync = (REPO_ROOT / ".github" / "workflows" / "release-docs-sync.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("!contains(github.event.workflow_run.head_branch, '-')", main_sync)
+        self.assertIn("for br in v1.0 v2.0", main_sync)
+        self.assertIn("github.event.release.prerelease != true", docs_sync)
+        self.assertIn("!contains(github.event.release.tag_name, '-')", docs_sync)
+
 
 class TestBranchParityReleaseLedger(unittest.TestCase):
     def test_detects_missing_changelog_and_boilerplate_release_notes(self) -> None:

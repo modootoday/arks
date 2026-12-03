@@ -111,19 +111,84 @@ def merge_changelog_sections(
     return merged_text, sorted(inserted, key=ext.semver_sort_key), sorted(updated, key=ext.semver_sort_key)
 
 
-def sync_security_md(text: str, *, live_version: str) -> str:
-    """Update the `1.x` GA LTS current release version in SECURITY.md."""
-    live_tag = f"v{live_version}"
-    updated = re.sub(
-        r"(\|`1\.x`\s*\(current\s+)`v\d+\.\d+\.\d+`(,\s*starting at `v1\.0\.0`\))",
-        rf"\g<1>`{live_tag}`\g<2>",
-        text,
-    )
-    updated = re.sub(
-        r"(\|\s*`1\.x`\s*\(current\s+)`v\d+\.\d+\.\d+`(,\s*starting at `v1\.0\.0`\))",
-        rf"\g<1>`{live_tag}`\g<2>",
-        updated,
-    )
+def is_prerelease(version: str) -> bool:
+    """Return True when `version` carries a SemVer prerelease suffix (e.g. 2.0.0-rc.1)."""
+    ext = _load_extractor()
+    m = ext.SEMVER_RE.match(version.strip().lstrip("vV"))
+    return bool(m and m.group("pre"))
+
+
+def major_version(version: str) -> int:
+    ext = _load_extractor()
+    m = ext.SEMVER_RE.match(version.strip().lstrip("vV"))
+    return int(m.group("major")) if m else -1
+
+
+def find_latest_stable_versions(
+    changelog_text: str,
+) -> tuple[str | None, str | None, str | None]:
+    """Return `(overall_latest, latest_v1, latest_v2)` across stable SemVer sections."""
+    ext = _load_extractor()
+    stable: list[str] = []
+    for sec in ext.parse_changelog_sections(changelog_text):
+        ver = sec["version"]
+        if ver.lower() == "unreleased":
+            continue
+        if not ext.SEMVER_RE.match(ver) or is_prerelease(ver):
+            continue
+        stable.append(ver)
+    if not stable:
+        return None, None, None
+    stable_sorted = sorted(stable, key=ext.semver_sort_key, reverse=True)
+    overall = stable_sorted[0]
+    latest_v1 = next((v for v in stable_sorted if major_version(v) == 1), None)
+    latest_v2 = next((v for v in stable_sorted if major_version(v) == 2), None)
+    return overall, latest_v1, latest_v2
+
+
+def sync_security_md(
+    text: str,
+    *,
+    live_version: str | None = None,
+    v1_version: str | None = None,
+    v2_version: str | None = None,
+) -> str:
+    """Update active `1.x` GA LTS and `2.x` GA release rows in SECURITY.md independently."""
+    if live_version is not None:
+        maj = major_version(live_version)
+        if maj == 1 and v1_version is None:
+            v1_version = live_version
+        elif maj >= 2 and v2_version is None:
+            v2_version = live_version
+
+    updated = text
+    if v1_version and not is_prerelease(v1_version):
+        v1_tag = f"v{v1_version}"
+        updated = re.sub(
+            r"(\|`1\.x`\s*\(current\s+)`v\d+\.\d+\.\d+`(,\s*starting at `v1\.0\.0`\))",
+            rf"\g<1>`{v1_tag}`\g<2>",
+            updated,
+        )
+        updated = re.sub(
+            r"(\|\s*`1\.x`\s*\(current\s+)`v\d+\.\d+\.\d+`(,\s*starting at `v1\.0\.0`\))",
+            rf"\g<1>`{v1_tag}`\g<2>",
+            updated,
+        )
+
+    if v2_version and not is_prerelease(v2_version):
+        v2_tag = f"v{v2_version}"
+        # Promote pre-GA 2.x row once v2.0.0 GA ships
+        updated = re.sub(
+            r"\|\s*`2\.x`\s*\(pre-GA\)\s*\|\s*`v2\.0`\s*\|\s*Active Next-Major Development\s*\|",
+            f"| `2.x` (current `{v2_tag}`, starting at `v2.0.0`) | `v2.0` | Active GA Current |",
+            updated,
+        )
+        # Update already-promoted 2.x GA row idempotently
+        updated = re.sub(
+            r"(\|\s*`2\.x`\s*\(current\s+)`v\d+\.\d+\.\d+`(,\s*starting at `v2\.0\.0`\))",
+            rf"\g<1>`{v2_tag}`\g<2>",
+            updated,
+        )
     return updated
 
 
@@ -138,13 +203,24 @@ def sync_docs_index_md(text: str, *, live_version: str) -> str:
     )
 
 
-def sync_docs_release_md(text: str, *, live_version: str) -> str:
-    """Update live release tag & registry channel status rows in docs/release.md."""
+def sync_docs_release_md(
+    text: str,
+    *,
+    live_version: str,
+    v1_version: str | None = None,
+    v2_version: str | None = None,
+) -> str:
+    """Update live release tag, per-line GA ranges, and channel rows in docs/release.md."""
+    if v1_version is None and major_version(live_version) == 1:
+        v1_version = live_version
+    if v2_version is None and major_version(live_version) >= 2:
+        v2_version = live_version
+
     live_tag = f"v{live_version}"
     next_tag = next_patch_tag(live_version)
 
     out = text
-    # 1. latest live tag link
+    # 1. latest live tag link (always tracks highest overall GA release)
     out = re.sub(
         r"latest live tag \[`v\d+\.\d+\.\d+`\]\(https://github\.com/modootoday/arks/releases/tag/v\d+\.\d+\.\d+\)",
         f"latest live tag [`{live_tag}`](https://github.com/modootoday/arks/releases/tag/{live_tag})",
@@ -156,12 +232,27 @@ def sync_docs_release_md(text: str, *, live_version: str) -> str:
         f"(for example `{next_tag}`)",
         out,
     )
-    # 3. 1.x GA LTS range in active release lines table
-    out = re.sub(
-        r"\(`v1\.0\.0`–`v1\.\d+\.\d+`, planned EOL",
-        f"(`v1.0.0`–`{live_tag}`, planned EOL",
-        out,
-    )
+    # 3. 1.x GA LTS range in active release lines table (ONLY updated from 1.x line)
+    if v1_version and not is_prerelease(v1_version):
+        v1_tag = f"v{v1_version}"
+        out = re.sub(
+            r"\(`v1\.0\.0`–`v1\.\d+\.\d+`, planned EOL",
+            f"(`v1.0.0`–`{v1_tag}`, planned EOL",
+            out,
+        )
+    # 3b. 2.x GA range in active release lines table (ONLY updated from 2.x line)
+    if v2_version and not is_prerelease(v2_version):
+        v2_tag = f"v{v2_version}"
+        out = re.sub(
+            r"\|\s*\*\*`2\.x` next-major\*\*\s*\|\s*`v2\.0`\s*\|\s*Active development \(pre-GA\)\s*\|[^\n]*\|",
+            f"| **`2.x` GA current** | `v2.0` | Active GA | Next-major features (opt-in Kinetic engine and canonical `.git/arks/` layout; `v2.0.0`–`{v2_tag}`) |",
+            out,
+        )
+        out = re.sub(
+            r"`v2\.0\.0`–`v2\.\d+\.\d+`",
+            f"`v2.0.0`–`{v2_tag}`",
+            out,
+        )
     # 4. GitHub Releases live row
     out = re.sub(
         r"\*\*Live \(\[`v\d+\.\d+\.\d+`\]\(https://github\.com/modootoday/arks/releases/tag/v\d+\.\d+\.\d+\)([^)]*)\)\*\*",
@@ -207,6 +298,10 @@ def discover_source_sections(
 
     for raw_tag in tags:
         norm_tag, norm_ver = ext.normalize_tag_and_version(tag=raw_tag)
+        if is_prerelease(norm_ver):
+            raise ValueError(
+                f"refusing to sync prerelease tag {norm_tag!r} into main GA ledger"
+            )
         ref = source_ref or norm_tag
         if ref not in cached_ref_sections:
             cl_text = run_git(["show", f"{ref}:CHANGELOG.md"], cwd=cwd)
@@ -230,7 +325,7 @@ def discover_missing_tags(
     source_ref: str | None = None,
     cwd: pathlib.Path = REPO_ROOT,
 ) -> list[str]:
-    """Find `v1.*` git tags (>= v1.0.0) missing from `target_changelog_text`."""
+    """Find stable `v*` GA tags (>= v1.0.0, excluding prereleases) missing from `target_changelog_text`."""
     ext = _load_extractor()
     existing = {
         s["version"]
@@ -245,7 +340,7 @@ def discover_missing_tags(
         if not t.startswith("v"):
             continue
         ver = t[1:]
-        if not ext.SEMVER_RE.match(ver):
+        if not ext.SEMVER_RE.match(ver) or is_prerelease(ver):
             continue
         key = ext.semver_sort_key(ver)
         if key < min_key or ver in existing:
@@ -270,8 +365,20 @@ def apply_sync(
     live_version: str | None,
     check_only: bool = False,
 ) -> dict[str, Any]:
-    """Apply deterministic ledger + public-surface updates under `repo_root`."""
+    """Apply deterministic dual-line ledger + public-surface updates under `repo_root`."""
     ext = _load_extractor()
+    for ver in incoming_sections:
+        if is_prerelease(ver):
+            raise ValueError(f"refusing to sync prerelease version {ver!r} into main GA ledger")
+
+    explicit_live: str | None = None
+    if live_version is not None:
+        _, explicit_live = ext.normalize_tag_and_version(version=live_version)
+        if is_prerelease(explicit_live):
+            raise ValueError(
+                f"refusing to set prerelease version {explicit_live!r} as main GA live_version"
+            )
+
     changed_files: list[str] = []
 
     changelog_path = repo_root / "CHANGELOG.md"
@@ -282,18 +389,42 @@ def apply_sync(
         if not check_only:
             changelog_path.write_text(new_changelog, encoding="utf-8")
 
-    # Determine effective live version for SECURITY.md / docs/index.md / docs/release.md
-    effective_live = live_version
-    if effective_live is None:
-        effective_live = ext.find_latest_released_version(new_changelog)
-    else:
-        _, effective_live = ext.normalize_tag_and_version(version=effective_live)
+    # Compute per-line (1.x LTS, 2.x GA) and overall highest stable GA versions so a
+    # later 1.x LTS maintenance patch never downgrades overall live channels below 2.x GA.
+    changelog_latest, latest_v1, latest_v2 = find_latest_stable_versions(new_changelog)
+
+    if explicit_live is not None:
+        maj = major_version(explicit_live)
+        if maj == 1 and (
+            latest_v1 is None or ext.semver_sort_key(explicit_live) > ext.semver_sort_key(latest_v1)
+        ):
+            latest_v1 = explicit_live
+        elif maj == 2 and (
+            latest_v2 is None or ext.semver_sort_key(explicit_live) > ext.semver_sort_key(latest_v2)
+        ):
+            latest_v2 = explicit_live
+
+    candidates = [v for v in (changelog_latest, explicit_live) if v is not None]
+    if not candidates:
+        raise ValueError("unable to determine a stable released version from CHANGELOG.md")
+    effective_live = max(candidates, key=ext.semver_sort_key)
 
     # Update SECURITY.md, docs/index.md, docs/release.md if present
     transforms = [
-        ("SECURITY.md", lambda t: sync_security_md(t, live_version=effective_live)),
+        (
+            "SECURITY.md",
+            lambda t: sync_security_md(t, v1_version=latest_v1, v2_version=latest_v2),
+        ),
         ("docs/index.md", lambda t: sync_docs_index_md(t, live_version=effective_live)),
-        ("docs/release.md", lambda t: sync_docs_release_md(t, live_version=effective_live)),
+        (
+            "docs/release.md",
+            lambda t: sync_docs_release_md(
+                t,
+                live_version=effective_live,
+                v1_version=latest_v1,
+                v2_version=latest_v2,
+            ),
+        ),
     ]
     for rel, fn in transforms:
         fp = repo_root / rel
@@ -312,6 +443,8 @@ def apply_sync(
         "inserted_versions": inserted,
         "updated_versions": updated,
         "live_version": effective_live,
+        "v1_version": latest_v1,
+        "v2_version": latest_v2,
     }
 
 
