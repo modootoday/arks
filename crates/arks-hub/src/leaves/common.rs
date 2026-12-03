@@ -117,8 +117,85 @@ impl Ctx {
 
     /// Web URL for a forge path (`/owner/name/pull/1`).
     pub fn web_url(&self, path: &str) -> String {
-        self.url(path)
+        let trimmed = self.base.trim_end_matches('/');
+        let web_base = if let Some(prefix) = trimmed.strip_suffix("/api/v3") {
+            prefix.to_string()
+        } else if let Some((scheme, rest)) = trimmed.split_once("://") {
+            let (host, tail) = rest
+                .split_once('/')
+                .map(|(h, t)| (h, format!("/{t}")))
+                .unwrap_or((rest, String::new()));
+            if host.eq_ignore_ascii_case("api.github.com") {
+                format!("{scheme}://github.com{tail}")
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            trimmed.to_string()
+        };
+        format!("{web_base}{path}")
     }
+
+    /// True when the configured API base targets GitHub.com (`api.github.com` or `github.com`).
+    pub fn is_github_host(&self) -> bool {
+        crate::normalize_forge_host(&self.base) == "github.com"
+    }
+
+    /// Execute a GraphQL query or mutation against `/graphql` (or `/api/graphql` on `/api/v3`).
+    pub fn graphql(&self, query: &str, variables: Value) -> Result<Value, Fail> {
+        let payload = serde_json::json!({ "query": query, "variables": variables });
+        let base = self.base.trim_end_matches('/');
+        let resp = if let Some(prefix) = base.strip_suffix("/api/v3") {
+            let tok = self
+                .token
+                .as_deref()
+                .ok_or_else(|| Fail::Auth("not logged in — arks auth login".into()))?;
+            let body = payload.to_string();
+            let (code, text) = crate::http_min::http_exchange(
+                prefix,
+                "POST",
+                "/api/graphql",
+                Some(tok),
+                Some(&body),
+            )
+            .map_err(Fail::Api)?;
+            let v: Value = if text.trim().is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_str(&text).unwrap_or(Value::String(text))
+            };
+            if code >= 400 {
+                let msg = v
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("request failed");
+                return Err(Fail::Api(format!("{msg} (HTTP {code})")));
+            }
+            v
+        } else {
+            self.api("POST", "/graphql", Some(&payload))?
+        };
+        if let Some(errs) = resp.get("errors").and_then(Value::as_array) {
+            if !errs.is_empty() {
+                let msgs: Vec<&str> = errs
+                    .iter()
+                    .filter_map(|e| e.get("message").and_then(Value::as_str))
+                    .collect();
+                let detail = if msgs.is_empty() {
+                    resp["errors"].to_string()
+                } else {
+                    msgs.join("; ")
+                };
+                return Err(Fail::Api(format!("GraphQL error: {detail}")));
+            }
+        }
+        Ok(resp.get("data").cloned().unwrap_or(Value::Null))
+    }
+}
+
+/// True when `err` represents an HTTP 404 response across loopback or HTTPS transports.
+pub(crate) fn is_http_404(err: &Fail) -> bool {
+    matches!(err, Fail::Api(m) if m.contains("HTTP 404"))
 }
 
 /// The local Git repository the command runs in, read in-process.
@@ -353,5 +430,51 @@ mod tests {
             iso_secs(&crate::forge::iso8601(951_782_400)),
             Some(951_782_400)
         );
+    }
+
+    #[test]
+    fn web_url_normalizes_github_and_ghes_bases() {
+        let mk = |base: &str| Ctx {
+            base: base.to_string(),
+            token: None,
+            default_repo: None,
+        };
+        assert_eq!(
+            mk("https://api.github.com").web_url("/o/r/pull/591"),
+            "https://github.com/o/r/pull/591"
+        );
+        assert_eq!(
+            mk("https://api.github.com/").web_url("/o/r/pull/591"),
+            "https://github.com/o/r/pull/591"
+        );
+        assert_eq!(
+            mk("http://api.github.com").web_url("/o/r/pull/591"),
+            "http://github.com/o/r/pull/591"
+        );
+        assert_eq!(
+            mk("https://ghe.example.com/api/v3").web_url("/o/r/pull/591"),
+            "https://ghe.example.com/o/r/pull/591"
+        );
+        assert_eq!(
+            mk("http://127.0.0.1:3920").web_url("/o/r/pull/591"),
+            "http://127.0.0.1:3920/o/r/pull/591"
+        );
+        assert!(mk("https://api.github.com").is_github_host());
+        assert!(mk("https://github.com").is_github_host());
+        assert!(!mk("http://127.0.0.1:3920").is_github_host());
+    }
+
+    #[test]
+    fn is_http_404_matches_loopback_and_https_errors() {
+        assert!(is_http_404(&Fail::Api("Not Found (HTTP 404)".into())));
+        assert!(is_http_404(&Fail::Api(
+            "https Partial request HTTP 404 for https://api.github.com/x".into()
+        )));
+        assert!(is_http_404(&Fail::Api(
+            "HTTPS request HTTP 404 for https://api.github.com/x".into()
+        )));
+        assert!(!is_http_404(&Fail::Api(
+            "Validation Failed (HTTP 422)".into()
+        )));
     }
 }
