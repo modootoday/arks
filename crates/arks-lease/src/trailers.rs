@@ -35,6 +35,7 @@ pub struct CloneFreeTrailers {
 /// Validate a canonical stable change identifier.
 ///
 /// Accepts strictly one of:
+/// - `chg-[0-9a-f]{8,16}` (exact lowercase hex after `chg-`)
 /// - `arks-chg-[A-Za-z0-9_-]{4,64}`
 /// - `I[0-9a-f]{8,64}` (exact lowercase hex after `I`)
 /// - 26-character Crockford Base32 (`[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26}`)
@@ -44,6 +45,13 @@ pub struct CloneFreeTrailers {
 pub fn is_valid_stable_change_id(id: &str) -> bool {
     if id.is_empty() {
         return false;
+    }
+    if let Some(hex) = id.strip_prefix("chg-") {
+        let len = hex.len();
+        return (8..=16).contains(&len)
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     }
     if let Some(suffix) = id.strip_prefix("arks-chg-") {
         let len = suffix.len();

@@ -1,19 +1,16 @@
 //! Built-in Agent Skills catalog and installer (`arks agent skills`).
 //!
 //! Single canonical source: `<repo-root>/skills/<name>/SKILL.md` embedded at compile time
-//! via `include_str!`. By default, `arks agent skills install` delegates to
-//! `npx --yes skills add modootoday/arks` so `arks` avoids maintaining fragile per-IDE
-//! dot-directory tables. Passing `--offline` or `--dir <path>` writes compiled-in bytes
-//! directly to `.agents/skills` (or the specified path) with zero Node.js or network needed.
+//! via `include_str!`. By default, `arks agent skills install` writes compiled-in bytes
+//! directly to `.agents/skills` (or `--dir <path>`) with zero Node.js or network needed.
 //!
-//! Never spawns `git` or `gh`.
+//! Never spawns `git`, `gh`, `node`, or `npx`.
 //!
 //! Cite: [[sot:root/arks-built-in-agentic-skills]], [[adr:root/20261202120500]]
 
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 use serde::Serialize;
 
@@ -211,10 +208,6 @@ fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn npx_program() -> &'static str {
-    if cfg!(windows) { "npx.cmd" } else { "npx" }
-}
-
 fn print_skills_help() {
     eprintln!(
         "\
@@ -226,17 +219,17 @@ USAGE:
 COMMANDS:
     list [--json]                 List all built-in Agent Skills (v1 + v2 common)
     show <name>                   Print canonical SKILL.md to stdout
-    install [OPTIONS]             Install skills via `npx skills add modootoday/arks` (or --offline)
+    install [OPTIONS]             Install built-in skills to .agents/skills (offline; zero Node.js)
     doctor [OPTIONS]              Verify installed skills in .agents/skills (or --dir)
 
 OPTIONS:
-    --agent <name>                Forward `-a <name>` to `npx skills add`
-    --scope <project|user>        project (default) or user (`-g` / ~/.agents/skills)
+    --agent <name>                Unsupported in built-in installer (fails closed with manual `npx` hint)
+    --scope <project|user>        project (default) or user (~/.agents/skills)
     --skill <name>                Select specific skill (repeatable; default: all)
-    --offline                     Skip npx and write compiled-in files to .agents/skills
-    --dir <path>                  Write/check explicit directory directly (implies --offline)
-    --dry-run                     Print planned command or writes without mutating disk
-    --force                       Overwrite locally modified SKILL.md files (--offline)
+    --offline                     Default behavior (accepted for compatibility)
+    --dir <path>                  Write/check explicit directory directly
+    --dry-run                     Print planned writes without mutating disk
+    --force                       Overwrite locally modified SKILL.md files
     --json                        Structured JSON output (list / doctor)
 "
     );
@@ -307,7 +300,6 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
     let mut scope = InstallScope::Project;
     let mut explicit_dir: Option<PathBuf> = None;
     let mut selected_names: Vec<String> = Vec::new();
-    let mut offline = false;
     let mut dry_run = false;
     let mut force = false;
     let mut as_json = false;
@@ -367,10 +359,8 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
                     return ExitCode::from(2);
                 };
                 explicit_dir = Some(PathBuf::from(val));
-                offline = true;
             }
-            "-y" | "--yes" => {}
-            "--offline" => offline = true,
+            "-y" | "--yes" | "--offline" => {}
             "--dry-run" => dry_run = true,
             "--force" => force = true,
             "--json" => as_json = true,
@@ -398,27 +388,15 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
         out
     };
 
-    if !is_doctor && !offline {
-        let argv = build_npx_install_args(scope, agent.as_deref(), &selected_names);
-        if dry_run {
-            println!("dry-run    {} {}", npx_program(), argv.join(" "));
-            return ExitCode::SUCCESS;
-        }
-        return match Command::new(npx_program()).args(&argv).status() {
-            Ok(status) if status.success() => ExitCode::SUCCESS,
-            Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                eprintln!(
-                    "arks agent skills install: `npx` not found on PATH.\n\
-                     Re-run with `--offline` (writes to `.agents/skills`) or `--dir <path>`."
-                );
-                ExitCode::from(1)
-            }
-            Err(e) => {
-                eprintln!("arks agent skills install: failed to run npx: {e}");
-                ExitCode::from(1)
-            }
-        };
+    if !is_doctor && let Some(agent_name) = agent.as_deref() {
+        let argv = build_npx_install_args(scope, Some(agent_name), &selected_names);
+        eprintln!(
+            "arks agent skills install: `--agent {agent_name}` is not supported by the built-in offline installer (never spawns `npx`).\n\
+             Run externally if needed:\n  npx {}\n\
+             Or omit `--agent` to install offline into `.agents/skills`.",
+            argv.join(" ")
+        );
+        return ExitCode::from(2);
     }
 
     let cwd = match std::env::current_dir() {
@@ -625,6 +603,67 @@ mod tests {
         assert_eq!(
             doctor_skills(&dest, &[&BUILTIN_SKILLS[0]])[0].status,
             DoctorStatus::Clean
+        );
+    }
+
+    #[test]
+    fn skills_install_defaults_to_offline_without_npx_and_rejects_agent_flag() {
+        let tmp = tempdir().unwrap();
+        let dest = tmp.path().join("custom-skills");
+        let dest_str = dest.display().to_string();
+
+        // Default install without --offline or --dir resolves offline path (dry-run avoids disk mutation).
+        let default_dry_code = cmd_skills(&["install".into(), "--dry-run".into()]);
+        assert_eq!(default_dry_code, ExitCode::SUCCESS);
+
+        // Default install without --offline writes offline via --dir and never spawns npx.
+        let dry_code = cmd_skills(&[
+            "install".into(),
+            "--dir".into(),
+            dest_str.clone(),
+            "--dry-run".into(),
+        ]);
+        assert_eq!(dry_code, ExitCode::SUCCESS);
+        assert!(!dest.join("arks-change-id/SKILL.md").exists());
+
+        let install_code = cmd_skills(&["install".into(), "--dir".into(), dest_str.clone()]);
+        assert_eq!(install_code, ExitCode::SUCCESS);
+        for s in BUILTIN_SKILLS {
+            assert!(
+                dest.join(s.name).join("SKILL.md").is_file(),
+                "missing installed skill {}",
+                s.name
+            );
+        }
+
+        // Passing --offline remains accepted as an idempotent compatibility flag.
+        let offline_code = cmd_skills(&[
+            "install".into(),
+            "--dir".into(),
+            dest_str.clone(),
+            "--offline".into(),
+        ]);
+        assert_eq!(offline_code, ExitCode::SUCCESS);
+
+        // Passing --agent fails closed with exit code 2 (no npx subprocess spawn).
+        let agent_code = cmd_skills(&["install".into(), "--agent".into(), "cursor".into()]);
+        assert_eq!(agent_code, ExitCode::from(2));
+
+        // Doctor verifies installed skills cleanly.
+        let doctor_code = cmd_skills(&["doctor".into(), "--dir".into(), dest_str, "--json".into()]);
+        assert_eq!(doctor_code, ExitCode::SUCCESS);
+
+        // Source guard: zero subprocess-spawn calls anywhere in production skills.rs.
+        let src = include_str!("skills.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let forbidden = concat!("Command", "::new");
+        assert!(
+            !prod_src.contains(forbidden),
+            "skills.rs must never spawn subprocesses via {forbidden}"
+        );
+        assert!(
+            !prod_src.contains("std::process::Command"),
+            "skills.rs must never import std::process::Command"
         );
     }
 }

@@ -255,6 +255,11 @@ fn match_glob_path_covers_exact_doublestar_single_star_dir_prefix_and_normalizat
 
 #[test]
 fn stable_change_id_and_stack_id_validators_enforce_strict_contracts() {
+    // Valid `chg-[0-9a-f]{8,16}` (exact lowercase hex).
+    assert!(is_valid_stable_change_id("chg-01234567"));
+    assert!(is_valid_stable_change_id("chg-7f3a9c2e1b4d"));
+    assert!(is_valid_stable_change_id("chg-0123456789abcdef"));
+
     // Valid `arks-chg-...` (4..=64 suffix chars in [A-Za-z0-9_-]).
     assert!(is_valid_stable_change_id("arks-chg-abcd"));
     assert!(is_valid_stable_change_id("arks-chg-Wave6_Lane-A_01"));
@@ -276,6 +281,14 @@ fn stable_change_id_and_stack_id_validators_enforce_strict_contracts() {
     // Invalid stable change IDs.
     let invalid_change_ids = [
         "",
+        "chg-",
+        "chg-1234567",
+        "chg-0123456789abcdef0",
+        "chg-7F3A9C2E",
+        "chg-zzzzzzzz",
+        "CHG-7f3a9c2e",
+        "chg-7f3a_9c2e",
+        "chg-7f3a-9c2e",
         "arks-chg-",
         "arks-chg-ab",
         "arks-chg-abc",
@@ -394,6 +407,33 @@ fn parse_clone_free_trailers_extracts_all_formats_precedence_and_dedup() {
     let legacy_only = parse_clone_free_trailers(&format!("Arks-Change-Id: {legacy_uid}\n"));
     assert_eq!(legacy_only.effective_change_id.as_deref(), Some(legacy_uid));
 
+    // Canonical `chg-[0-9a-f]{8,16}` trailer round-trips across text, JSON, and formatting.
+    let chg_id = "chg-7f3a9c2e1b4d";
+    let chg_body = format!(
+        "fix(lease): canonical change id\n\n\
+         Arks-Change-Id: {chg_id}\n\
+         Arks-Stack: wave-6/chg-stack\n\
+         Arks-Stack-Parent: chg-01234567\n"
+    );
+    let chg_parsed = parse_clone_free_trailers(&chg_body);
+    assert_eq!(chg_parsed.arks_change_id.as_deref(), Some(chg_id));
+    assert_eq!(chg_parsed.effective_change_id.as_deref(), Some(chg_id));
+    assert_eq!(
+        chg_parsed.arks_stack_parent.as_deref(),
+        Some("chg-01234567")
+    );
+    assert_eq!(chg_parsed.all_change_ids, vec![chg_id.to_string()]);
+    let chg_json = parse_clone_free_trailers_json(&chg_body).unwrap();
+    let chg_decoded: CloneFreeTrailers = serde_json::from_str(&chg_json).unwrap();
+    assert_eq!(chg_decoded, chg_parsed);
+    let chg_formatted =
+        format_clone_free_trailers(Some(chg_id), Some("wave-6/chg-stack"), Some("chg-01234567"))
+            .unwrap();
+    assert_eq!(
+        chg_formatted,
+        "Arks-Change-Id: chg-7f3a9c2e1b4d\nArks-Stack: wave-6/chg-stack\nArks-Stack-Parent: chg-01234567"
+    );
+
     // JSON entrypoint round-trips identically and enforces input size bound.
     let json_raw = parse_clone_free_trailers_json(&body).unwrap();
     let decoded: CloneFreeTrailers = serde_json::from_str(&json_raw).unwrap();
@@ -434,6 +474,16 @@ fn parse_clone_free_trailers_is_immune_to_fenced_blocks_quotes_html_comments_and
         "Arks-Change-Id: arks-chg-fake13 (example only)\nChange-Id: Ideadbeef # trailing note\nArks-Stack: fake-stack extra\n",
         // 14. Invalid IDs and invalid stack positions.
         "Arks-Change-Id: arks-chg-ab\nChange-Id: IDEADBEEF00\nArks-Stack: bad..stack\nArks-Stack-Position: 0/3\nArks-Stack-Position: 4/3\n",
+        // 15. Closing fence with trailing non-whitespace text must NOT close the fence.
+        "```text\n``` end\nArks-Change-Id: chg-deadbeef\n```\n",
+        // 16. 5-backtick fence containing a 4-backtick line.
+        "`````\n````\nArks-Change-Id: chg-deadbeef\n`````\n",
+        // 17. Tilde fence with backticks in info string (valid fence per CommonMark §4.5).
+        "~~~rust `inline`\nArks-Change-Id: chg-deadbeef\n~~~\n",
+        // 18. Multi-comment line leaving the second HTML comment open.
+        "<!-- a --><!-- b\nArks-Change-Id: chg-deadbeef\n",
+        // 19. CRLF fenced block.
+        "```text\r\nArks-Change-Id: chg-deadbeef\r\n```\r\n",
     ];
 
     for (idx, sample) in false_positive_cases.iter().enumerate() {
@@ -485,6 +535,28 @@ Arks-Stack-Position: 1/3
     assert_eq!(parsed.arks_stack_parent.as_deref(), Some("main"));
     assert_eq!(parsed.arks_stack_position, Some((1, 3)));
     assert_eq!(parsed.all_change_ids, vec!["arks-chg-real_001".to_string()]);
+
+    // Backtick line whose info string contains a backtick is NOT an opening fence (CommonMark §4.5).
+    let non_fence = parse_clone_free_trailers("```foo`bar\nArks-Change-Id: chg-7f3a9c2e1b4d\n");
+    assert_eq!(
+        non_fence.effective_change_id.as_deref(),
+        Some("chg-7f3a9c2e1b4d")
+    );
+
+    // Degenerate self-closing HTML comments (`<!-->` / `<!--->`) must not swallow following trailers.
+    let degen_html = parse_clone_free_trailers("<!-->\n<!--->\nArks-Change-Id: chg-7f3a9c2e1b4d\n");
+    assert_eq!(
+        degen_html.effective_change_id.as_deref(),
+        Some("chg-7f3a9c2e1b4d")
+    );
+
+    // CRLF trailer lines strip `\r` cleanly.
+    let crlf_trailer =
+        parse_clone_free_trailers("Commit summary\r\n\r\nArks-Change-Id: chg-7f3a9c2e1b4d\r\n");
+    assert_eq!(
+        crlf_trailer.effective_change_id.as_deref(),
+        Some("chg-7f3a9c2e1b4d")
+    );
 }
 
 #[test]
