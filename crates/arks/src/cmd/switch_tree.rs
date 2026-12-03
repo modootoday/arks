@@ -228,7 +228,7 @@ pub(crate) fn two_way_switch(
                     }
                 }
                 let blob = repo.store().get_shared(&f.oid)?;
-                if abs.is_dir() {
+                if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_dir()) {
                     return Err(CliError::Msg(format!("{p}: directory in the way")));
                 }
                 let _ = fs::remove_file(&abs);
