@@ -167,6 +167,8 @@ pub struct Content<'r> {
     data: RefCell<HashMap<BlobKey, Rc<Vec<u8>>>>,
     shared_objects: RefCell<HashMap<Oid, Arc<RawObject>>>,
     abbrevs: RefCell<HashMap<(Oid, usize), String>>,
+    work_ctx: RefCell<Option<Option<(PathBuf, crate::cmd::attr::EolConfig)>>>,
+    index_oids: RefCell<Option<HashMap<String, Oid>>>,
 }
 
 impl<'r> Content<'r> {
@@ -176,7 +178,64 @@ impl<'r> Content<'r> {
             data: RefCell::new(HashMap::new()),
             shared_objects: RefCell::new(HashMap::new()),
             abbrevs: RefCell::new(HashMap::new()),
+            work_ctx: RefCell::new(None),
+            index_oids: RefCell::new(None),
         }
+    }
+
+    fn work_ctx(&self) -> Option<(PathBuf, crate::cmd::attr::EolConfig)> {
+        let mut slot = self.work_ctx.borrow_mut();
+        if let Some(cached) = slot.as_ref() {
+            return cached.clone();
+        }
+        let computed = crate::util::work_tree(self.repo)
+            .ok()
+            .map(|work| (work, crate::cmd::attr::EolConfig::load(self.repo.git_dir())));
+        *slot = Some(computed.clone());
+        computed
+    }
+
+    fn index_oid_for(&self, rel: &str) -> Option<Oid> {
+        let mut slot = self.index_oids.borrow_mut();
+        let map = slot.get_or_insert_with(|| {
+            crate::util::read_index(self.repo)
+                .map(|idx| {
+                    idx.entries
+                        .into_iter()
+                        .filter(|e| e.stage() == 0)
+                        .map(|e| (e.path, e.oid))
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        map.get(rel).copied()
+    }
+
+    fn worktree_bytes(&self, p: &std::path::Path, mode: u32) -> Vec<u8> {
+        if mode == MODE_LINK {
+            if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+                return crate::cmd::shared::read_link_git_bytes(p).unwrap_or_default();
+            }
+            return std::fs::read(p).unwrap_or_default();
+        }
+        if mode == MODE_GITLINK {
+            return Vec::new();
+        }
+        let raw = std::fs::read(p).unwrap_or_default();
+        if !raw.windows(2).any(|w| w == b"\r\n") {
+            return raw;
+        }
+        let Some((work, eol_cfg)) = self.work_ctx() else {
+            return raw;
+        };
+        let Ok(rel_path) = p.strip_prefix(&work) else {
+            return raw;
+        };
+        let rel = rel_path.to_string_lossy().replace('\\', "/");
+        let entry_oid = self.index_oid_for(&rel);
+        eol_cfg
+            .normalize_checkin_for_entry(self.repo, &work, &rel, entry_oid.as_ref(), &raw)
+            .into_owned()
     }
 
     /// Zero-clone bytes of one side (symlinks: the link target). Holds `Arc<RawObject>`
@@ -212,15 +271,7 @@ impl<'r> Content<'r> {
             return Ok(Rc::clone(v));
         }
         let v = match (&s.work, &s.oid) {
-            (Some(p), _) => {
-                if s.mode == MODE_LINK {
-                    crate::cmd::shared::read_link_git_bytes(p).unwrap_or_default()
-                } else if s.mode == MODE_GITLINK {
-                    Vec::new()
-                } else {
-                    std::fs::read(p).unwrap_or_default()
-                }
-            }
+            (Some(p), _) => self.worktree_bytes(p, s.mode),
             (None, Some(o)) => {
                 if s.mode == MODE_GITLINK {
                     Vec::new()
