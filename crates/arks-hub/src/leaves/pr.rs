@@ -7,8 +7,8 @@
 //! in-process or printed as the `arks …` commands to run; arks never spawns git.
 
 use super::common::{
-    ListEdits, Local, body_of, edit_text, load_recover, names, parse_number, save_recover,
-    title_body, upper, url_repo,
+    ListEdits, Local, body_of, edit_text, is_http_404, load_recover, names, parse_number,
+    save_recover, title_body, upper, url_repo,
 };
 use super::{Args, Ctx, EXPORT, Fail, Res, arr, json_out, n, row, s, usage, web};
 use serde_json::{Map, Value, json};
@@ -253,16 +253,26 @@ pub(crate) fn gh_row(ctx: &Ctx, ctxrepo: (&str, &str), p: &Value) -> Map<String,
     put("statusCheckRollup", json!([]));
     put("title", p["title"].clone());
     put("updatedAt", p["updated_at"].clone());
-    put(
-        "url",
-        json!(ctx.web_url(&format!(
-            "/{}/{}/pull/{}",
-            ctxrepo.0,
-            ctxrepo.1,
-            n(p, "number")
-        ))),
-    );
+    put("url", json!(pr_web_url(ctx, ctxrepo.0, ctxrepo.1, p)));
     m
+}
+
+/// Prefer `html_url` from a PR payload; fall back to `ctx.web_url` when omitted.
+fn pr_web_url(ctx: &Ctx, o: &str, r: &str, p: &Value) -> String {
+    p.get("html_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| ctx.web_url(&format!("/{o}/{r}/pull/{}", n(p, "number"))))
+}
+
+fn fail_msg(err: &Fail) -> &str {
+    match err {
+        Fail::Api(m) | Fail::Usage(m) | Fail::Auth(m) => m.as_str(),
+        Fail::Help => "help",
+        Fail::Exit(_) => "exit",
+    }
 }
 
 /// Resolve a pull argument (number, URL, `#n`, or head branch; none = current branch).
@@ -507,6 +517,12 @@ fn create(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
             "must provide `--title` and `--body` (or `--fill`) when not running interactively",
         );
     };
+    let requested_labels: Vec<String> = a
+        .list(&["-l", "--label"])
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     let payload = json!({
         "title": title,
         "body": body.unwrap_or_default(),
@@ -514,7 +530,7 @@ fn create(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
         "base": base,
         "draft": a.has(&["-d", "--draft"]),
         "maintainer_can_modify": !a.has(&["--no-maintainer-edit"]),
-        "labels": a.list(&["-l", "--label"]),
+        "labels": requested_labels,
         "assignees": ctx.whos(&a.list(&["-a", "--assignee"]))?,
         "reviewers": a.list(&["-r", "--reviewer"]),
         "projects": a.list(&["-p", "--project"]),
@@ -557,11 +573,33 @@ fn create(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
     }
     match ctx.api("POST", &format!("/repos/{o}/{r}/pulls"), Some(&payload)) {
         Ok(p) => {
-            writeln!(
-                out,
-                "{}",
-                ctx.web_url(&format!("/{o}/{r}/pull/{}", n(&p, "number")))
-            )?;
+            let num = n(&p, "number");
+            let url = pr_web_url(ctx, &o, &r, &p);
+            writeln!(out, "{url}")?;
+            let missing_labels: Vec<String> = requested_labels
+                .into_iter()
+                .filter(|req| {
+                    !arr(&p["labels"]).iter().any(|existing| {
+                        existing["name"]
+                            .as_str()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(req))
+                    })
+                })
+                .collect();
+            if !missing_labels.is_empty() {
+                let body = json!({ "labels": missing_labels });
+                if let Err(e) = ctx.api(
+                    "POST",
+                    &format!("/repos/{o}/{r}/issues/{num}/labels"),
+                    Some(&body),
+                ) {
+                    return Err(Fail::Api(format!(
+                        "created pull request {o}/{r}#{num} ({url}), but failed to apply labels {}: {}",
+                        missing_labels.join(", "),
+                        fail_msg(&e)
+                    )));
+                }
+            }
             Ok(())
         }
         Err(e) => {
@@ -1250,6 +1288,70 @@ fn comment(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
     )
 }
 
+fn pr_node_id(ctx: &Ctx, o: &str, r: &str, p: &Value) -> Result<String, Fail> {
+    if let Some(id) = p["node_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return Ok(id.to_string());
+    }
+    let fresh = ctx.get(&pr_path(o, r, p))?;
+    fresh["node_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            Fail::Api(format!(
+                "pull request {o}/{r}#{} response missing node_id for GraphQL auto-merge",
+                n(p, "number")
+            ))
+        })
+}
+
+fn enable_auto_merge_graphql(
+    ctx: &Ctx,
+    o: &str,
+    r: &str,
+    p: &Value,
+    method: &str,
+    a: &Args<'_>,
+) -> Result<Value, Fail> {
+    let pull_request_id = pr_node_id(ctx, o, r, p)?;
+    let gql_method = match method {
+        "squash" => "SQUASH",
+        "rebase" => "REBASE",
+        _ => "MERGE",
+    };
+    let mut input = Map::new();
+    input.insert("pullRequestId".into(), json!(pull_request_id));
+    input.insert("mergeMethod".into(), json!(gql_method));
+    if let Some(t) = a.get(&["-t", "--subject"]) {
+        input.insert("commitHeadline".into(), json!(t));
+    }
+    if let Some(b) = body_of(a, &["-b", "--body"], &["-F", "--body-file"])? {
+        input.insert("commitBody".into(), json!(b));
+    }
+    if let Some(sha) = a.get(&["--match-head-commit"]) {
+        input.insert("expectedHeadOid".into(), json!(sha));
+    }
+    if let Some(e) = a.get(&["-A", "--author-email"]) {
+        input.insert("authorEmail".into(), json!(e));
+    }
+    const MUTATION: &str = "mutation($input: EnablePullRequestAutoMergeInput!) { enablePullRequestAutoMerge(input: $input) { pullRequest { number autoMergeRequest { enabledAt mergeMethod } } } }";
+    ctx.graphql(MUTATION, json!({ "input": Value::Object(input) }))
+}
+
+fn disable_auto_merge_graphql(ctx: &Ctx, o: &str, r: &str, p: &Value) -> Result<Value, Fail> {
+    let pull_request_id = pr_node_id(ctx, o, r, p)?;
+    const MUTATION: &str = "mutation($input: DisablePullRequestAutoMergeInput!) { disablePullRequestAutoMerge(input: $input) { pullRequest { number } } }";
+    ctx.graphql(
+        MUTATION,
+        json!({ "input": { "pullRequestId": pull_request_id } }),
+    )
+}
+
 fn merge(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
     let a = Args::parse(
         raw,
@@ -1293,11 +1395,21 @@ fn merge(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
     }
     let num = n(&p, "number");
     if a.has(&["--disable-auto"]) {
-        ctx.api(
-            "DELETE",
-            &format!("{}/auto-merge", pr_path(&o, &r, &p)),
-            None,
-        )?;
+        if ctx.is_github_host() {
+            disable_auto_merge_graphql(ctx, &o, &r, &p)?;
+        } else {
+            match ctx.api(
+                "DELETE",
+                &format!("{}/auto-merge", pr_path(&o, &r, &p)),
+                None,
+            ) {
+                Ok(_) => {}
+                Err(ref e) if is_http_404(e) => {
+                    disable_auto_merge_graphql(ctx, &o, &r, &p)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         eprintln!("✓ Auto-merge disabled for pull request {o}/{r}#{num}");
         return Ok(());
     }
@@ -1305,17 +1417,34 @@ fn merge(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
         return usage("--merge, --rebase, or --squash required when not running interactively");
     };
     if a.has(&["--auto"]) {
-        let v = ctx.api(
-            "PUT",
-            &format!("{}/auto-merge", pr_path(&o, &r, &p)),
-            Some(&json!({"merge_method": method})),
-        )?;
-        if v["merged"].as_bool() == Some(true) {
-            eprintln!("✓ Merged pull request {o}/{r}#{num} ({})", s(&p, "title"));
-        } else {
+        if ctx.is_github_host() {
+            enable_auto_merge_graphql(ctx, &o, &r, &p, method, &a)?;
             eprintln!(
                 "✓ Pull request {o}/{r}#{num} will be automatically merged via {method} when all requirements are met"
             );
+        } else {
+            match ctx.api(
+                "PUT",
+                &format!("{}/auto-merge", pr_path(&o, &r, &p)),
+                Some(&json!({"merge_method": method})),
+            ) {
+                Ok(v) => {
+                    if v["merged"].as_bool() == Some(true) {
+                        eprintln!("✓ Merged pull request {o}/{r}#{num} ({})", s(&p, "title"));
+                    } else {
+                        eprintln!(
+                            "✓ Pull request {o}/{r}#{num} will be automatically merged via {method} when all requirements are met"
+                        );
+                    }
+                }
+                Err(ref e) if is_http_404(e) => {
+                    enable_auto_merge_graphql(ctx, &o, &r, &p, method, &a)?;
+                    eprintln!(
+                        "✓ Pull request {o}/{r}#{num} will be automatically merged via {method} when all requirements are met"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
         }
         let _ = out;
         return Ok(());
