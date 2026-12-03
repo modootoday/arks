@@ -7,11 +7,12 @@
 //! in-process or printed as the `arks …` commands to run; arks never spawns git.
 
 use super::common::{
-    ListEdits, Local, body_of, edit_text, is_http_404, load_recover, names, parse_number,
-    save_recover, title_body, upper, url_repo,
+    ListEdits, Local, body_of, edit_text, is_http_404, is_http_422, load_recover, names,
+    parse_number, save_recover, title_body, upper, url_repo,
 };
 use super::{Args, Ctx, EXPORT, Fail, Res, arr, json_out, n, row, s, usage, web};
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::io::Write;
 
 pub(crate) const HELP: &str = "\
@@ -326,6 +327,223 @@ fn gh_commit(c: &Value) -> Value {
 
 fn pr_path(o: &str, r: &str, p: &Value) -> String {
     format!("/repos/{o}/{r}/pulls/{}", n(p, "number"))
+}
+
+fn pr_issue_path(o: &str, r: &str, p: &Value) -> String {
+    format!("/repos/{o}/{r}/issues/{}", n(p, "number"))
+}
+
+fn prefer_issue_pr_routes(ctx: &Ctx) -> bool {
+    ctx.is_github_host() || ctx.base.trim_end_matches('/').ends_with("/api/v3")
+}
+
+fn pr_comments_path(ctx: &Ctx, o: &str, r: &str, p: &Value) -> String {
+    let base = if prefer_issue_pr_routes(ctx) {
+        pr_issue_path(o, r, p)
+    } else {
+        pr_path(o, r, p)
+    };
+    format!("{base}/comments")
+}
+
+fn get_pr_comments(ctx: &Ctx, o: &str, r: &str, p: &Value) -> Result<Value, Fail> {
+    let primary = pr_comments_path(ctx, o, r, p);
+    match ctx.get(&primary) {
+        Ok(v) => Ok(v),
+        Err(e) if !prefer_issue_pr_routes(ctx) && is_http_404(&e) => {
+            ctx.get(&format!("{}/comments", pr_issue_path(o, r, p)))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn check_run_bucket(status: &str, conclusion: &str) -> &'static str {
+    if status != "completed" {
+        return "pending";
+    }
+    match conclusion {
+        "success" => "pass",
+        "skipped" | "neutral" => "skipping",
+        "cancelled" => "cancel",
+        _ => "fail",
+    }
+}
+
+struct CheckEntry {
+    name: String,
+    bucket: &'static str,
+    description: String,
+    link: String,
+    elapsed: String,
+    row: Map<String, Value>,
+    rollup: Value,
+}
+
+fn elapsed_str(started_at: &str, completed_at: &str, is_pending: bool) -> String {
+    if is_pending {
+        return "0".into();
+    }
+    match (
+        super::common::iso_secs(started_at),
+        super::common::iso_secs(completed_at),
+    ) {
+        (Some(a), Some(b)) if b >= a => format!("{}s", b - a),
+        _ => "0".into(),
+    }
+}
+
+fn fetch_checks(ctx: &Ctx, o: &str, r: &str, sha: &str) -> Result<Vec<CheckEntry>, Fail> {
+    let seg_sha = super::common::seg(sha);
+    let statuses = match ctx.get(&format!("/repos/{o}/{r}/commits/{seg_sha}/status")) {
+        Ok(v) => arr(&v["statuses"]).to_vec(),
+        Err(e) if is_http_404(&e) => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let check_runs_raw = match ctx.get(&format!(
+        "/repos/{o}/{r}/commits/{seg_sha}/check-runs?per_page=100"
+    )) {
+        Ok(v) => arr(&v["check_runs"]).to_vec(),
+        Err(e) if is_http_404(&e) => Vec::new(),
+        Err(e) => return Err(e),
+    };
+
+    // Deduplicate check runs by name keeping the highest numeric id (latest run).
+    let mut deduped: Vec<Value> = Vec::with_capacity(check_runs_raw.len());
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    for cr in check_runs_raw {
+        let name = s(&cr, "name").to_string();
+        if let Some(&idx) = by_name.get(&name) {
+            if n(&cr, "id") >= n(&deduped[idx], "id") {
+                deduped[idx] = cr;
+            }
+        } else {
+            by_name.insert(name, deduped.len());
+            deduped.push(cr);
+        }
+    }
+
+    let mut entries = Vec::with_capacity(statuses.len() + deduped.len());
+    for c in statuses {
+        let name = s(&c, "context").to_string();
+        let state = s(&c, "state");
+        let b = bucket(state);
+        let started_str = s(&c, "created_at");
+        let completed_str = if state == "pending" {
+            ""
+        } else {
+            s(&c, "updated_at")
+        };
+        let completed_at = if state == "pending" {
+            Value::Null
+        } else {
+            c["updated_at"].clone()
+        };
+        let desc = s(&c, "description").to_string();
+        let link = s(&c, "target_url").to_string();
+
+        let mut m = Map::new();
+        m.insert("bucket".into(), json!(b));
+        m.insert("completedAt".into(), completed_at);
+        m.insert("description".into(), c["description"].clone());
+        m.insert("event".into(), json!(""));
+        m.insert("link".into(), c["target_url"].clone());
+        m.insert("name".into(), json!(name));
+        m.insert("startedAt".into(), c["created_at"].clone());
+        m.insert("state".into(), json!(upper(state)));
+        m.insert("workflow".into(), json!(""));
+
+        let rollup = json!({
+            "__typename": "StatusContext",
+            "context": name,
+            "state": upper(state),
+            "targetUrl": c["target_url"],
+            "description": c["description"],
+        });
+        entries.push(CheckEntry {
+            name,
+            bucket: b,
+            description: desc,
+            link,
+            elapsed: elapsed_str(started_str, completed_str, state == "pending"),
+            row: m,
+            rollup,
+        });
+    }
+
+    for cr in deduped {
+        let name = s(&cr, "name").to_string();
+        let status = s(&cr, "status");
+        let conclusion = s(&cr, "conclusion");
+        let b = check_run_bucket(status, conclusion);
+        let is_pending = status != "completed";
+        let state_label = if is_pending {
+            upper(if status.is_empty() { "pending" } else { status })
+        } else {
+            upper(if conclusion.is_empty() {
+                status
+            } else {
+                conclusion
+            })
+        };
+        let started_str = s(&cr, "started_at");
+        let completed_str = if is_pending {
+            ""
+        } else {
+            s(&cr, "completed_at")
+        };
+        let completed_at = if is_pending {
+            Value::Null
+        } else {
+            cr["completed_at"].clone()
+        };
+        let desc = cr["output"]["title"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .or_else(|| cr["output"]["summary"].as_str().filter(|t| !t.is_empty()))
+            .unwrap_or("")
+            .to_string();
+        let details = s(&cr, "details_url");
+        let html = s(&cr, "html_url");
+        let link = if !details.is_empty() { details } else { html }.to_string();
+        let workflow = cr["check_suite"]["app"]["name"]
+            .as_str()
+            .or_else(|| cr["app"]["name"].as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let mut m = Map::new();
+        m.insert("bucket".into(), json!(b));
+        m.insert("completedAt".into(), completed_at.clone());
+        m.insert("description".into(), json!(desc));
+        m.insert("event".into(), json!(""));
+        m.insert("link".into(), json!(link));
+        m.insert("name".into(), json!(name));
+        m.insert("startedAt".into(), cr["started_at"].clone());
+        m.insert("state".into(), json!(state_label));
+        m.insert("workflow".into(), json!(workflow));
+
+        let rollup = json!({
+            "__typename": "CheckRun",
+            "name": name,
+            "status": upper(status),
+            "conclusion": if is_pending { Value::Null } else { json!(upper(conclusion)) },
+            "detailsUrl": link,
+            "startedAt": cr["started_at"],
+            "completedAt": completed_at,
+            "workflowName": workflow,
+        });
+        entries.push(CheckEntry {
+            name,
+            bucket: b,
+            description: desc,
+            link,
+            elapsed: elapsed_str(started_str, completed_str, is_pending),
+            row: m,
+            rollup,
+        });
+    }
+
+    Ok(entries)
 }
 
 pub(crate) fn run(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
@@ -842,7 +1060,7 @@ fn view(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
     if a.has(&["-w", "--web"]) {
         return web(out, m["url"].as_str().unwrap_or(""));
     }
-    let comments = || ctx.get(&format!("{}/comments", pr_path(&o, &r, &p)));
+    let comments = || get_pr_comments(ctx, &o, &r, &p);
     if a.get(&["--json"]).is_some() {
         let mut m = m.clone();
         if a.get(&["--json"]).is_some_and(|j| j.contains("comments")) {
@@ -866,6 +1084,16 @@ fn view(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
                 "commits".into(),
                 Value::Array(arr(&c).iter().map(gh_commit).collect()),
             );
+        }
+        if wants("statusCheckRollup") {
+            let sha = p["head"]["sha"]
+                .as_str()
+                .unwrap_or_else(|| s(&p["head"], "ref"));
+            if !sha.is_empty() {
+                let entries = fetch_checks(ctx, &o, &r, sha)?;
+                let rollup: Vec<Value> = entries.into_iter().map(|e| e.rollup).collect();
+                m.insert("statusCheckRollup".into(), Value::Array(rollup));
+            }
         }
         json_out(out, &a, std::slice::from_ref(&m), JSON_FIELDS, true)?;
         return Ok(());
@@ -1087,7 +1315,7 @@ fn edit(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
     if !patch.is_empty() {
         ctx.api("PATCH", &pr_path(&o, &r, &p), Some(&Value::Object(patch)))?;
     }
-    edits.apply(ctx, &pr_path(&o, &r, &p))?;
+    edits.apply_pr(ctx, &o, &r, n(&p, "number"))?;
     writeln!(
         out,
         "{}",
@@ -1097,11 +1325,16 @@ fn edit(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
 }
 
 fn add_comment(ctx: &Ctx, o: &str, r: &str, p: &Value, body: &str) -> Result<Value, Fail> {
-    ctx.api(
-        "POST",
-        &format!("{}/comments", pr_path(o, r, p)),
-        Some(&json!({"body": body})),
-    )
+    let payload = json!({"body": body});
+    let primary = pr_comments_path(ctx, o, r, p);
+    match ctx.api("POST", &primary, Some(&payload)) {
+        Ok(v) => Ok(v),
+        Err(e) if !prefer_issue_pr_routes(ctx) && (is_http_404(&e) || is_http_422(&e)) => {
+            let issue_comments = format!("{}/comments", pr_issue_path(o, r, p));
+            ctx.api("POST", &issue_comments, Some(&payload))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn delete_head(ctx: &Ctx, o: &str, r: &str, p: &Value) -> Res {
@@ -1196,6 +1429,17 @@ pub(crate) fn comment_flow(
     web_url: &str,
     out: &mut dyn Write,
 ) -> Res {
+    comment_flow_with_fallback(ctx, a, list_path, None, web_url, out)
+}
+
+fn comment_flow_with_fallback(
+    ctx: &Ctx,
+    a: &Args<'_>,
+    list_path: &str,
+    fallback_path: Option<&str>,
+    web_url: &str,
+    out: &mut dyn Write,
+) -> Res {
     if a.has(&["-w", "--web"]) {
         return web(out, web_url);
     }
@@ -1210,7 +1454,14 @@ pub(crate) fn comment_flow(
         .unwrap_or(("", ""));
     let me = ctx.me()?;
     let last = || -> Result<Option<Value>, Fail> {
-        let all = ctx.get(list_path)?;
+        let all = match ctx.get(list_path) {
+            Ok(v) => v,
+            Err(e) if is_http_404(&e) => match fallback_path {
+                Some(fb) => ctx.get(fb)?,
+                None => return Err(e),
+            },
+            Err(e) => return Err(e),
+        };
         Ok(arr(&all)
             .iter()
             .rev()
@@ -1244,6 +1495,17 @@ pub(crate) fn comment_flow(
     if a.has(&["--create-if-none"]) && !a.has(&["--edit-last"]) {
         return usage("`--create-if-none` can only be used with `--edit-last`");
     }
+    let post_comment = |body_str: &str| -> Result<Value, Fail> {
+        let payload = json!({"body": body_str});
+        match ctx.api("POST", list_path, Some(&payload)) {
+            Ok(v) => Ok(v),
+            Err(e) if is_http_404(&e) || is_http_422(&e) => match fallback_path {
+                Some(fb) => ctx.api("POST", fb, Some(&payload)),
+                None => Err(e),
+            },
+            Err(e) => Err(e),
+        }
+    };
     let c = if a.has(&["--edit-last"]) {
         match last()? {
             Some(c) => ctx.api(
@@ -1251,13 +1513,11 @@ pub(crate) fn comment_flow(
                 &format!("/repos/{o_r}/issues/comments/{}", n(&c, "id")),
                 Some(&json!({"body": body})),
             )?,
-            None if a.has(&["--create-if-none"]) => {
-                ctx.api("POST", list_path, Some(&json!({"body": body})))?
-            }
+            None if a.has(&["--create-if-none"]) => post_comment(&body)?,
             None => return Err(Fail::Api("no comments found for current user".into())),
         }
     } else {
-        ctx.api("POST", list_path, Some(&json!({"body": body})))?
+        post_comment(&body)?
     };
     writeln!(out, "{}", s(&c, "html_url"))?;
     Ok(())
@@ -1279,13 +1539,10 @@ fn comment(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
     let a = Args::parse(raw, COMMENT_VALUES, COMMENT_BOOLS)?;
     let ((o, r), p) = resolve(ctx, &a, a.positionals().first().copied())?;
     let url = ctx.web_url(&format!("/{o}/{r}/pull/{}", n(&p, "number")));
-    comment_flow(
-        ctx,
-        &a,
-        &format!("{}/comments", pr_path(&o, &r, &p)),
-        &url,
-        out,
-    )
+    let primary = pr_comments_path(ctx, &o, &r, &p);
+    let fallback =
+        (!prefer_issue_pr_routes(ctx)).then(|| format!("{}/comments", pr_issue_path(&o, &r, &p)));
+    comment_flow_with_fallback(ctx, &a, &primary, fallback.as_deref(), &url, out)
 }
 
 fn pr_node_id(ctx: &Ctx, o: &str, r: &str, p: &Value) -> Result<String, Fail> {
@@ -1611,16 +1868,39 @@ fn checks(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
         .unwrap_or_else(|| s(&p["head"], "ref"))
         .to_string();
     loop {
-        let combined = ctx.get(&format!(
-            "/repos/{o}/{r}/commits/{}/status",
-            super::common::seg(&sha)
-        ))?;
-        let mut list: Vec<Value> = arr(&combined["statuses"]).to_vec();
+        let mut list = fetch_checks(ctx, &o, &r, &sha)?;
         if a.has(&["--required"]) {
-            list.retain(|c| required.iter().any(|q| q == s(c, "context")));
+            list.retain(|c| required.iter().any(|q| q == &c.name));
             for q in &required {
-                if !list.iter().any(|c| s(c, "context") == q) {
-                    list.push(json!({"context": q, "state": "pending", "description": "Expected — waiting for status to be reported", "target_url": ""}));
+                if !list.iter().any(|c| &c.name == q) {
+                    let mut m = Map::new();
+                    m.insert("bucket".into(), json!("pending"));
+                    m.insert("completedAt".into(), Value::Null);
+                    m.insert(
+                        "description".into(),
+                        json!("Expected — waiting for status to be reported"),
+                    );
+                    m.insert("event".into(), json!(""));
+                    m.insert("link".into(), json!(""));
+                    m.insert("name".into(), json!(q));
+                    m.insert("startedAt".into(), Value::Null);
+                    m.insert("state".into(), json!("PENDING"));
+                    m.insert("workflow".into(), json!(""));
+                    list.push(CheckEntry {
+                        name: q.clone(),
+                        bucket: "pending",
+                        description: "Expected — waiting for status to be reported".into(),
+                        link: String::new(),
+                        elapsed: "0".into(),
+                        row: m,
+                        rollup: json!({
+                            "__typename": "StatusContext",
+                            "context": q,
+                            "state": "PENDING",
+                            "targetUrl": "",
+                            "description": "Expected — waiting for status to be reported",
+                        }),
+                    });
                 }
             }
         }
@@ -1636,56 +1916,22 @@ fn checks(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
                 s(&p["head"], "ref")
             )));
         }
-        let rows: Vec<Map<String, Value>> = list
+        let rows: Vec<Map<String, Value>> = list.iter().map(|e| e.row.clone()).collect();
+        let failed = list
             .iter()
-            .map(|c| {
-                let mut m = Map::new();
-                m.insert("bucket".into(), json!(bucket(s(c, "state"))));
-                m.insert(
-                    "completedAt".into(),
-                    if s(c, "state") == "pending" {
-                        Value::Null
-                    } else {
-                        c["updated_at"].clone()
-                    },
-                );
-                m.insert("description".into(), c["description"].clone());
-                m.insert("event".into(), json!(""));
-                m.insert("link".into(), c["target_url"].clone());
-                m.insert("name".into(), c["context"].clone());
-                m.insert("startedAt".into(), c["created_at"].clone());
-                m.insert("state".into(), json!(upper(s(c, "state"))));
-                m.insert("workflow".into(), json!(""));
-                m
-            })
-            .collect();
-        let failed = rows.iter().filter(|m| m["bucket"] == "fail").count();
-        let pending = rows.iter().filter(|m| m["bucket"] == "pending").count();
+            .filter(|e| matches!(e.bucket, "fail" | "cancel"))
+            .count();
+        let pending = list.iter().filter(|e| e.bucket == "pending").count();
         let watching =
             a.has(&["--watch"]) && pending > 0 && !(a.has(&["--fail-fast"]) && failed > 0);
         if !watching {
             if json_out(out, &a, &rows, CHECK_FIELDS, false)? {
                 return Ok(());
             }
-            for (c, m) in list.iter().zip(&rows) {
-                let elapsed = match (
-                    super::common::iso_secs(s(c, "created_at")),
-                    super::common::iso_secs(s(c, "updated_at")),
-                ) {
-                    (Some(a), Some(b)) if b >= a && s(c, "state") != "pending" => {
-                        format!("{}s", b - a)
-                    }
-                    _ => "0".into(),
-                };
+            for e in &list {
                 row(
                     out,
-                    &[
-                        s(c, "context"),
-                        m["bucket"].as_str().unwrap_or(""),
-                        &elapsed,
-                        s(c, "target_url"),
-                        s(c, "description"),
-                    ],
+                    &[&e.name, e.bucket, &e.elapsed, &e.link, &e.description],
                 )?;
             }
             return if failed > 0 {
