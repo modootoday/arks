@@ -306,8 +306,23 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+    outputs:
+      is_superseded_lts: ${{ steps.lts_mode.outputs.is_superseded_lts }}
     steps:
       - uses: actions/checkout@v7
+
+      - name: Detect whether a stable higher-major GA tag (v2+) exists
+        id: lts_mode
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --tags --quiet origin
+          if git tag -l 'v[2-9]*' | grep -qE '^v[2-9][0-9]*\.[0-9]+\.[0-9]+$'; then
+            echo "is_superseded_lts=true" >> "$GITHUB_OUTPUT"
+            echo "Stable v2+ GA tag detected: v1.x LTS release will preserve v2+ latest channels (--latest=false, GHCR latest=false, npm --tag v1-lts)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "is_superseded_lts=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Install stable Rust (for CycloneDX SBOM metadata)
         uses: dtolnay/rust-toolchain@stable
@@ -372,6 +387,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          IS_SUPERSEDED_LTS: ${{ steps.lts_mode.outputs.is_superseded_lts }}
           NOTES_FILE: ${{ runner.temp }}/RELEASE_NOTES.md
         shell: bash
         run: |
@@ -381,12 +397,16 @@ jobs:
             --changelog CHANGELOG.md \
             --repo "$GH_REPO" \
             --out "$NOTES_FILE"
+          LATEST_ARGS=()
+          if [[ "$IS_SUPERSEDED_LTS" == "true" ]]; then
+            LATEST_ARGS=(--latest=false)
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG exists; refreshing notes from CHANGELOG.md and uploading missing assets"
-            gh release edit "$TAG" --title "arks $TAG" --notes-file "$NOTES_FILE"
+            gh release edit "$TAG" --title "arks $TAG" --notes-file "$NOTES_FILE" "${LATEST_ARGS[@]}"
           else
             gh release create "$TAG" --draft --title "arks $TAG" \
-              --notes-file "$NOTES_FILE"
+              --notes-file "$NOTES_FILE" "${LATEST_ARGS[@]}"
           fi
           gh release upload "$TAG" artifacts/* --clobber
 
@@ -443,7 +463,7 @@ jobs:
         with:
           images: ghcr.io/modootoday/arks
           flavor: |
-            latest=auto
+            latest=${{ needs.github-release.outputs.is_superseded_lts == 'true' && 'false' || 'auto' }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -556,10 +576,16 @@ jobs:
 
       - name: npm publish (4 packages, OIDC + provenance)
         if: steps.gate.outputs.skip != 'true'
+        env:
+          IS_SUPERSEDED_LTS: ${{ needs.github-release.outputs.is_superseded_lts }}
         run: |
           set -euo pipefail
           npm --version
-          bash scripts/bootstrap-npm-publish.sh --artifacts-dir artifacts --provenance
+          TAG_ARGS=()
+          if [[ "$IS_SUPERSEDED_LTS" == "true" ]]; then
+            TAG_ARGS=(--tag v1-lts)
+          fi
+          bash scripts/bootstrap-npm-publish.sh --artifacts-dir artifacts --provenance "${TAG_ARGS[@]}"
 
   # --- Approve-gated OIDC: PyPI ---
   publish-pypi:

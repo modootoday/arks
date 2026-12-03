@@ -25,12 +25,14 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
 ARTIFACTS_DIR=""
+DIST_TAG=""
 DRY_RUN=0
 PROVENANCE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --artifacts-dir) ARTIFACTS_DIR="$2"; shift 2 ;;
+    --tag) DIST_TAG="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --provenance) PROVENANCE=1; shift ;;
     -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
@@ -69,6 +71,14 @@ already_published() {
   [[ "$code" == "200" ]]
 }
 
+PUBLISH_ARGS=(--access public)
+if [[ "$PROVENANCE" -eq 1 ]]; then
+  PUBLISH_ARGS+=(--provenance)
+fi
+if [[ -n "$DIST_TAG" ]]; then
+  PUBLISH_ARGS+=(--tag "$DIST_TAG")
+fi
+
 for entry in "${PACKAGES[@]}"; do
   dir_name="${entry%%:*}"
   pkg="${entry#*:}"
@@ -78,7 +88,7 @@ for entry in "${PACKAGES[@]}"; do
     exit 1
   fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] npm pack $pkg@$VERSION"
+    echo "[dry-run] npm pack $pkg@$VERSION (tag=${DIST_TAG:-latest})"
     (cd "$pkg_dir" && npm pack --quiet)
     continue
   fi
@@ -86,12 +96,8 @@ for entry in "${PACKAGES[@]}"; do
     echo "[skip] $pkg@$VERSION is already on npm"
     continue
   fi
-  echo "[publish] $pkg@$VERSION"
-  if [[ "$PROVENANCE" -eq 1 ]]; then
-    (cd "$pkg_dir" && npm publish --access public --provenance)
-  else
-    (cd "$pkg_dir" && npm publish --access public)
-  fi
+  echo "[publish] $pkg@$VERSION (tag=${DIST_TAG:-latest})"
+  (cd "$pkg_dir" && npm publish "${PUBLISH_ARGS[@]}")
 done
 
-echo "=== npm publish step complete (version=$VERSION, dry_run=$DRY_RUN) ==="
+echo "=== npm publish step complete (version=$VERSION, tag=${DIST_TAG:-latest}, dry_run=$DRY_RUN) ==="
