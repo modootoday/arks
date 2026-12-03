@@ -22,7 +22,7 @@ use arks_repo::Repository;
 use options::{DiffOptions, Pickaxe};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const MODE_TREE: u32 = 0o040000;
 pub const MODE_LINK: u32 = 0o120000;
@@ -128,20 +128,82 @@ impl Pair {
 /// Cache key of one side's bytes: its object id or its worktree path.
 type BlobKey = (Option<Oid>, Option<PathBuf>);
 
+/// Strip Windows `\\?\` / `\\?\UNC\` verbatim prefixes so canonicalized paths
+/// compare cleanly with `std::env::current_dir()` or `GIT_WORK_TREE`.
+pub(crate) fn strip_verbatim(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = p.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    p
+}
+
+/// Canonicalize `p` (falling back to `p` itself if it does not exist) and strip
+/// any Windows verbatim `\\?\` prefix for reliable `strip_prefix` / equality checks.
+pub(crate) fn normalize_for_prefix(p: &Path) -> PathBuf {
+    strip_verbatim(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+}
+
+fn relative_work_path(p: &Path, work: &Path) -> Option<String> {
+    if let Ok(r) = p.strip_prefix(work) {
+        return Some(r.to_string_lossy().replace('\\', "/"));
+    }
+    let p_sv = strip_verbatim(p.to_path_buf());
+    let w_sv = strip_verbatim(work.to_path_buf());
+    if let Ok(r) = p_sv.strip_prefix(&w_sv) {
+        return Some(r.to_string_lossy().replace('\\', "/"));
+    }
+    let p_can = normalize_for_prefix(p);
+    let w_can = normalize_for_prefix(work);
+    p_can
+        .strip_prefix(&w_can)
+        .ok()
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+}
+
 /// Blob content and object-name cache for one diff run.
 pub struct Content<'r> {
     pub repo: &'r Repository,
+    work: Option<PathBuf>,
+    eol_cfg: crate::cmd::attr::EolConfig,
     data: RefCell<HashMap<BlobKey, std::rc::Rc<Vec<u8>>>>,
     abbrevs: RefCell<HashMap<(Oid, usize), String>>,
+    index_oids: RefCell<Option<HashMap<String, Oid>>>,
 }
 
 impl<'r> Content<'r> {
     pub fn new(repo: &'r Repository) -> Self {
         Self {
             repo,
+            work: crate::util::work_tree(repo).ok(),
+            eol_cfg: crate::cmd::attr::EolConfig::load(repo.common_dir()),
             data: RefCell::new(HashMap::new()),
             abbrevs: RefCell::new(HashMap::new()),
+            index_oids: RefCell::new(None),
         }
+    }
+
+    fn index_entry_oid(&self, rel_path: &str) -> Option<Oid> {
+        let mut cache = self.index_oids.borrow_mut();
+        let map = cache.get_or_insert_with(|| {
+            let mut m = HashMap::new();
+            if let Ok(idx) = crate::util::read_index(self.repo) {
+                for e in idx.entries {
+                    if e.stage() == 0 {
+                        m.insert(e.path, e.oid);
+                    }
+                }
+            }
+            m
+        });
+        map.get(rel_path).copied()
     }
 
     /// Bytes of one side (symlinks: the link target).
@@ -153,11 +215,33 @@ impl<'r> Content<'r> {
         let v = match (&s.work, &s.oid) {
             (Some(p), _) => {
                 if s.mode == MODE_LINK {
-                    crate::cmd::shared::read_link_git_bytes(p).unwrap_or_default()
+                    if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+                        crate::cmd::shared::read_link_git_bytes(p).unwrap_or_default()
+                    } else {
+                        std::fs::read(p).unwrap_or_default()
+                    }
                 } else if s.mode == MODE_GITLINK {
                     Vec::new()
                 } else {
-                    std::fs::read(p).unwrap_or_default()
+                    let raw = std::fs::read(p).unwrap_or_default();
+                    if raw.windows(2).any(|w| w == b"\r\n")
+                        && let Some(work) = &self.work
+                    {
+                        let rel_owned = relative_work_path(p, work);
+                        let rel = rel_owned.as_deref().unwrap_or(&s.path);
+                        let entry_oid = self.index_entry_oid(rel);
+                        self.eol_cfg
+                            .normalize_checkin_for_entry(
+                                self.repo,
+                                work,
+                                rel,
+                                entry_oid.as_ref(),
+                                &raw,
+                            )
+                            .into_owned()
+                    } else {
+                        raw
+                    }
                 }
             }
             (None, Some(o)) => {
