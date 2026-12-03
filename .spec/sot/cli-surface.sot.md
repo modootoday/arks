@@ -73,7 +73,7 @@ Primary command taxonomy: [git(1)](https://git-scm.com/docs/git) — porcelain v
 14. **Exit codes.** Success = 0; failure classes that scripts rely on MUST be non-zero. Where git(1) / command man pages document distinct exit codes for a claimed command, arks SHOULD match those classes for implemented behavior; where undocumented, prefer non-zero on any failure and never exit 0 after a refused/unimplemented option.
 15. **Refuse under alias.** Unimplemented commands/options still refuse (non-zero, no repo mutation). Prefer messages that remain honest under alias (e.g. state not implemented) — do not pretend success. Exact stderr byte identity with stock Git remains **not** required unless a clean-room gate asserts it; **behavioral** suitability for alias substitution **is** required for production.
 16. **Discovery under alias.** `git --help` / `git <cmd> --help` (via alias) MUST list only implemented surface for the claim tier — same honesty rules as `arks --help`.
-17. **Documented limits.** README/`docs` MUST document how to set the alias **and** that alias drop-in is **intent until M9**, and must list exclusions (GUI, LFS, …) so users do not assume `gitk`/`git-lfs` appear via alias.
+17. **Documented limits.** README/`docs` MUST document how to set the alias **and** that alias drop-in is **intent until M9**, and must list exclusions (desktop Tcl/Tk GUIs, LFS, …) so users do not assume unimplemented standalone GUI/external helpers appear via alias. While Tcl/Tk desktop pixel GUIs remain excluded, `arks gui` / `arks citool` provide native terminal workflows and `arks gitk` provides the native terminal 3-pane TUI + `--web` loopback SVG graph viewer.
 18. **Not a wrapper.** Alias drop-in MUST NOT be implemented by shelling out to stock `git` for product paths ([[adr:root/20261108083507]]).
 
 ### Refuse-vs-implement (historical delivery) → implement-or-N/A (active M16)
@@ -90,7 +90,7 @@ These remain **out of the default parity inventory** unless a future SoT amendme
 
 | Exclusion | Rationale | Cite / owner |
 |-----------|-----------|--------------|
-| GUI / browser tools (`gitk`, `git-gui`, `git-citool`, and similar) | Not CLI replacement surface | git(1) porcelain list; product non-goal |
+| Tcl/Tk desktop pixel GUIs (`wish`/Tk windowing) | Not embedded in the static binary (`arks gui` / `citool` use terminal UI; `arks gitk` uses native terminal 3-pane TUI + `--web` loopback SVG graph viewer) | git(1) porcelain list; owner UI architecture |
 | `scalar` | Separate suite / managing large repos; not required for CLI symmetry bar | git(1) |
 | **Git LFS** (`git-lfs` and LFS-aware porcelain) | Separate project; not core Git builtins | defer; claim only with dedicated SoT |
 | Host product APIs (PRs/Checks/Apps) | Remote-host scope (B); `arks hub …` (same binary) | [[sot:root/remote-host-compatibility-surface]], [[sot:root/arks-hub-product-intent]] |

@@ -78,7 +78,7 @@ Version **0.1.1**. Normative **Definition of Done** after owner rejection of “
 | Hub `phase=later` Deferred | **×119** | Non-DoD |
 | Hub OUT Refuse/N/A | extension/copilot/skill/… | Non-DoD |
 | CLI survey Partial outside §C | remainder after BP set | Non-DoD honest Partial; **no stampede** |
-| GUI / interactive TUI / mergetool / gitk | Refuse inventory | Non-DoD |
+| Tcl/Tk desktop pixel GUI & external `mergetool` handoff | Non-Tcl/Tk UI policy (`arks gui` terminal UI; `arks gitk` native 3-pane TUI + `--web` SVG graph viewer shipped separately from external Tcl/Tk handoff) | Non-DoD |
 | Classic SysV double-fork; privilege-drop; inetd; documented daemon Refuse | Daemon | Terminal Refuse |
 | Impossible / L9 / live G8 latency SLO | Residual next-queue | Non-DoD |
 | Agent as fourth symmetry pillar | Future | Not DoD until own SoT+gate |
