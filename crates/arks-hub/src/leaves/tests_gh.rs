@@ -864,3 +864,267 @@ fn pr_merge_auto_and_disable_auto_fallback_to_graphql_on_rest_404() {
         other => panic!("unexpected error: {other:?}"),
     }
 }
+
+#[test]
+fn pr_checks_merges_commit_statuses_and_check_runs_with_dedup() {
+    let mock = spawn_mock_github(move |method, path, _body| match (method, path) {
+        ("GET", "/repos/modootoday/arks/pulls/618") => (
+            200,
+            "OK",
+            json!({
+                "number": 618,
+                "state": "open",
+                "title": "feat(gitk): wire gitk",
+                "user": {"login": "myso-kr"},
+                "head": {"ref": "agy/feat/gitk-dispatch", "sha": "abc1234", "repo": {"full_name": "modootoday/arks", "name": "arks", "owner": {"login": "modootoday"}}},
+                "base": {"ref": "main", "sha": "def5678", "repo": {"full_name": "modootoday/arks"}},
+                "labels": [],
+                "assignees": [],
+                "requested_reviewers": []
+            }),
+        ),
+        ("GET", "/repos/modootoday/arks/commits/abc1234/status") => (
+            200,
+            "OK",
+            json!({
+                "state": "success",
+                "statuses": [
+                    {
+                        "context": "arks / policy-gate",
+                        "state": "success",
+                        "description": "passed",
+                        "target_url": "https://app.arks.build/",
+                        "created_at": "2026-12-03T05:40:00Z",
+                        "updated_at": "2026-12-03T05:40:05Z"
+                    }
+                ]
+            }),
+        ),
+        ("GET", "/repos/modootoday/arks/commits/abc1234/check-runs?per_page=100") => (
+            200,
+            "OK",
+            json!({
+                "total_count": 4,
+                "check_runs": [
+                    {
+                        "id": 100,
+                        "name": "Port policy",
+                        "status": "completed",
+                        "conclusion": "cancelled",
+                        "started_at": "2026-12-03T05:40:00Z",
+                        "completed_at": "2026-12-03T05:40:02Z",
+                        "html_url": "https://github.com/modootoday/arks/runs/100",
+                        "output": {"title": "superseded"}
+                    },
+                    {
+                        "id": 200,
+                        "name": "Port policy",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "started_at": "2026-12-03T05:40:10Z",
+                        "completed_at": "2026-12-03T05:40:20Z",
+                        "html_url": "https://github.com/modootoday/arks/runs/200",
+                        "output": {"title": "ok"}
+                    },
+                    {
+                        "id": 201,
+                        "name": "lint",
+                        "status": "completed",
+                        "conclusion": "skipped",
+                        "started_at": "2026-12-03T05:40:10Z",
+                        "completed_at": "2026-12-03T05:40:11Z",
+                        "html_url": "https://github.com/modootoday/arks/runs/201",
+                        "output": {"title": "skipped"}
+                    },
+                    {
+                        "id": 202,
+                        "name": "test (windows)",
+                        "status": "in_progress",
+                        "conclusion": null,
+                        "started_at": "2026-12-03T05:40:10Z",
+                        "html_url": "https://github.com/modootoday/arks/runs/202",
+                        "output": {"title": ""}
+                    }
+                ]
+            }),
+        ),
+        _ => (404, "Not Found", json!({"message": "unexpected route"})),
+    });
+
+    let mut out = Vec::new();
+    let args: Vec<String> = ["checks", "618"].iter().map(|s| s.to_string()).collect();
+    // Pending check run should yield Exit(8) and print all deduplicated rows.
+    let err = pr::run(&mock.ctx, &args, &mut out).unwrap_err();
+    assert!(matches!(err, Fail::Exit(8)), "{err:?}");
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("arks / policy-gate\tpass\t5s\t"), "{text}");
+    assert!(text.contains("Port policy\tpass\t10s\t"), "{text}");
+    assert!(text.contains("lint\tskipping\t1s\t"), "{text}");
+    assert!(text.contains("test (windows)\tpending\t0\t"), "{text}");
+    assert!(!text.contains("superseded"), "{text}");
+
+    let mut json_out = Vec::new();
+    let jargs: Vec<String> = ["view", "618", "--json", "number,statusCheckRollup"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    pr::run(&mock.ctx, &jargs, &mut json_out).expect("pr view statusCheckRollup");
+    let v: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+    assert_eq!(v["number"], 618);
+    let rollup = v["statusCheckRollup"].as_array().unwrap();
+    assert_eq!(rollup.len(), 4, "{rollup:?}");
+    assert_eq!(rollup[0]["__typename"], "StatusContext");
+    assert_eq!(rollup[1]["__typename"], "CheckRun");
+    assert_eq!(rollup[1]["name"], "Port policy");
+    assert_eq!(rollup[1]["conclusion"], "SUCCESS");
+}
+
+#[test]
+fn pr_checks_tolerates_404_check_runs_on_local_forge() {
+    let mock = spawn_mock_github(move |method, path, _body| match (method, path) {
+        ("GET", "/repos/modootoday/arks/pulls/77") => (
+            200,
+            "OK",
+            json!({
+                "number": 77,
+                "state": "open",
+                "head": {"ref": "feat", "sha": "deadbeef"},
+                "base": {"ref": "main"}
+            }),
+        ),
+        ("GET", "/repos/modootoday/arks/commits/deadbeef/status") => (
+            200,
+            "OK",
+            json!({
+                "statuses": [{
+                    "context": "local-ci",
+                    "state": "success",
+                    "description": "ok",
+                    "target_url": "http://127.0.0.1/job/1",
+                    "created_at": "2026-12-03T00:00:00Z",
+                    "updated_at": "2026-12-03T00:00:04Z"
+                }]
+            }),
+        ),
+        ("GET", "/repos/modootoday/arks/commits/deadbeef/check-runs?per_page=100") => {
+            (404, "Not Found", json!({"message": "not implemented"}))
+        }
+        _ => (404, "Not Found", json!({"message": "unexpected"})),
+    });
+
+    let mut out = Vec::new();
+    let args: Vec<String> = ["checks", "77"].iter().map(|s| s.to_string()).collect();
+    pr::run(&mock.ctx, &args, &mut out).expect("checks succeeds when check-runs 404s");
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.starts_with("local-ci\tpass\t4s\t"), "{text}");
+}
+
+#[test]
+fn pr_edit_routes_labels_and_assignees_to_issues_on_404_fallback() {
+    let mock = spawn_mock_github(move |method, path, _body| match (method, path) {
+        ("GET", "/repos/modootoday/arks/pulls/591") => (
+            200,
+            "OK",
+            json!({
+                "number": 591,
+                "state": "open",
+                "head": {"ref": "feat"},
+                "base": {"ref": "main"}
+            }),
+        ),
+        ("DELETE", "/repos/modootoday/arks/pulls/591/labels/old")
+        | ("POST", "/repos/modootoday/arks/pulls/591/labels")
+        | ("POST", "/repos/modootoday/arks/pulls/591/assignees") => {
+            (404, "Not Found", json!({"message": "Not Found"}))
+        }
+        ("DELETE", "/repos/modootoday/arks/issues/591/labels/old")
+        | ("POST", "/repos/modootoday/arks/issues/591/labels")
+        | ("POST", "/repos/modootoday/arks/issues/591/assignees")
+        | ("POST", "/repos/modootoday/arks/pulls/591/requested_reviewers") => {
+            (200, "OK", json!({"ok": true}))
+        }
+        _ => (404, "Not Found", json!({"message": "unexpected"})),
+    });
+
+    let mut out = Vec::new();
+    let args: Vec<String> = [
+        "edit",
+        "591",
+        "--add-label",
+        "port/none",
+        "--remove-label",
+        "old",
+        "--add-assignee",
+        "myso-kr",
+        "--add-reviewer",
+        "octocat",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    pr::run(&mock.ctx, &args, &mut out).expect("pr edit issue fallback succeeds");
+    let log = mock.seen.lock().unwrap();
+    assert!(
+        log.iter()
+            .any(|(m, p, _)| m == "POST" && p == "/repos/modootoday/arks/issues/591/labels")
+    );
+    assert!(
+        log.iter()
+            .any(|(m, p, _)| m == "DELETE" && p == "/repos/modootoday/arks/issues/591/labels/old")
+    );
+    assert!(
+        log.iter()
+            .any(|(m, p, _)| m == "POST" && p == "/repos/modootoday/arks/issues/591/assignees")
+    );
+    assert!(log.iter().any(
+        |(m, p, _)| m == "POST" && p == "/repos/modootoday/arks/pulls/591/requested_reviewers"
+    ));
+}
+
+#[test]
+fn pr_comment_and_close_comment_fall_back_to_issues_endpoint() {
+    let mock = spawn_mock_github(move |method, path, _body| match (method, path) {
+        ("GET", "/user") => (200, "OK", json!({"login": "myso-kr"})),
+        ("GET", "/repos/modootoday/arks/pulls/591") => (
+            200,
+            "OK",
+            json!({
+                "number": 591,
+                "state": "open",
+                "title": "t",
+                "head": {"ref": "feat"},
+                "base": {"ref": "main"}
+            }),
+        ),
+        ("POST", "/repos/modootoday/arks/pulls/591/comments") => (
+            422,
+            "Unprocessable Entity",
+            json!({"message": "Invalid commit_id or path"}),
+        ),
+        ("POST", "/repos/modootoday/arks/issues/591/comments") => (
+            201,
+            "Created",
+            json!({"html_url": "https://github.com/modootoday/arks/pull/591#issuecomment-1"}),
+        ),
+        ("PATCH", "/repos/modootoday/arks/pulls/591") => (200, "OK", json!({"state": "closed"})),
+        _ => (404, "Not Found", json!({"message": "unexpected"})),
+    });
+
+    let mut out1 = Vec::new();
+    let comment_args: Vec<String> = ["comment", "591", "-b", "hello pr"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    pr::run(&mock.ctx, &comment_args, &mut out1).expect("pr comment falls back to issues");
+    assert!(
+        String::from_utf8_lossy(&out1).contains("issuecomment-1"),
+        "{out1:?}"
+    );
+
+    let mut out2 = Vec::new();
+    let close_args: Vec<String> = ["close", "591", "-c", "closing note"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    pr::run(&mock.ctx, &close_args, &mut out2).expect("pr close -c falls back to issues");
+}

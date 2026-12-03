@@ -198,6 +198,11 @@ pub(crate) fn is_http_404(err: &Fail) -> bool {
     matches!(err, Fail::Api(m) if m.contains("HTTP 404"))
 }
 
+/// True when `err` represents an HTTP 422 response across loopback or HTTPS transports.
+pub(crate) fn is_http_422(err: &Fail) -> bool {
+    matches!(err, Fail::Api(m) if m.contains("HTTP 422"))
+}
+
 /// The local Git repository the command runs in, read in-process.
 pub(crate) struct Local {
     pub repo: GitRepo,
@@ -376,6 +381,56 @@ impl ListEdits {
                     let body = serde_json::json!({ key: who });
                     ctx.api(method, &format!("{base}/{path}"), Some(&body))?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply PR label, assignee, and reviewer edits across local `arks serve` and GitHub REST.
+    /// GitHub hosts expose labels and assignees under `/repos/{o}/{r}/issues/{n}` rather than `/pulls/{n}`.
+    pub(crate) fn apply_pr(&self, ctx: &Ctx, o: &str, r: &str, num: u64) -> Result<(), Fail> {
+        let issue_base = format!("/repos/{o}/{r}/issues/{num}");
+        let pr_base = format!("/repos/{o}/{r}/pulls/{num}");
+        let prefer_issue =
+            ctx.is_github_host() || ctx.base.trim_end_matches('/').ends_with("/api/v3");
+
+        let call_issue_or_pr =
+            |method: &str, suffix: &str, body: Option<&Value>| -> Result<(), Fail> {
+                if prefer_issue {
+                    ctx.api(method, &format!("{issue_base}{suffix}"), body)?;
+                    return Ok(());
+                }
+                match ctx.api(method, &format!("{pr_base}{suffix}"), body) {
+                    Ok(_) => Ok(()),
+                    Err(e) if is_http_404(&e) => {
+                        ctx.api(method, &format!("{issue_base}{suffix}"), body)?;
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+
+        for name in &self.labels.1 {
+            call_issue_or_pr("DELETE", &format!("/labels/{}", seg(name)), None)?;
+        }
+        if !self.labels.0.is_empty() {
+            let body = serde_json::json!({"labels": self.labels.0});
+            call_issue_or_pr("POST", "/labels", Some(&body))?;
+        }
+        for (method, who) in [("DELETE", &self.assignees.1), ("POST", &self.assignees.0)] {
+            if !who.is_empty() {
+                let body = serde_json::json!({ "assignees": who });
+                call_issue_or_pr(method, "/assignees", Some(&body))?;
+            }
+        }
+        for (method, who) in [("DELETE", &self.reviewers.1), ("POST", &self.reviewers.0)] {
+            if !who.is_empty() {
+                let body = serde_json::json!({ "reviewers": who });
+                ctx.api(
+                    method,
+                    &format!("{pr_base}/requested_reviewers"),
+                    Some(&body),
+                )?;
             }
         }
         Ok(())
