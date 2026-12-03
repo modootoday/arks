@@ -1,0 +1,35 @@
+{
+  "schema": "arks-v200-g65-wire-and-pin/v1",
+  "gate": "G65",
+  "status": "PASS",
+  "in_docker": true,
+  "started_at_utc": "2026-12-03T08:40:16Z",
+  "completed_at_utc": "2026-12-03T08:41:16Z",
+  "head_sha": "6e57e55",
+  "toolchain": {
+    "git_version": "git version 2.47.3",
+    "openssh_version": "OpenSSH_10.0p2 Debian-7+deb13u4, OpenSSL 3.5.7 9 Jun 2026",
+    "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "pq_kex": "mlkem768x25519-sha256",
+    "cipher": "aes256-gcm",
+    "cipher_vendor_domain": "openssh.com"
+  },
+  "checks": {
+    "pin_git_ge_2_47": true,
+    "pin_openssh_ge_10_0": true,
+    "pin_mlkem768x25519_kex": true,
+    "stock_git_v2_http_depth1_filter_clone_and_fsck": true,
+    "stock_git_v2_http_kinetic_cap_invisible": true,
+    "classic_bare_repo_zero_kinetic_sidecar": true,
+    "stock_openssh10_pq_mlkem_aes256gcm_kex": true,
+    "stock_openssh10_git_v2_clone_and_fsck": true,
+    "stock_openssh10_git_lfs_authenticate_json": true,
+    "arks_partial_clone_and_backfill_and_fsck": true,
+    "backfill_missing_blobs_before": 5,
+    "backfill_missing_blobs_after": 0,
+    "cargo_test_g65_pq_ssh_and_wire_interop": true,
+    "cargo_test_g65_backfill_and_compat_format": true,
+    "cargo_test_g65_kinetic_v1_v2_wire": true
+  },
+  "hardware_fido2_usb_token_present": false
+}
