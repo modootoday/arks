@@ -25,13 +25,6 @@ fn leaf_version(_args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-fn refuse_gitk(_args: &[String]) -> CliResult<()> {
-    Err(CliError::NotImplemented(
-        "gitk: external Tk viewer is not embedded in arks; use `arks gui` for terminal git-gui or `arks ui` for the browser Kinetic Graph UI"
-            .into(),
-    ))
-}
-
 fn refuse_scalar(_args: &[String]) -> CliResult<()> {
     Err(CliError::NotImplemented(
         "scalar: external large-repo helper is not embedded; use `arks maintenance` and `arks sparse-checkout` (or `arks clone --profile <name>`)"
@@ -271,9 +264,9 @@ define_git_leaves! {
     ("citool", [], "tool-bridge" => cmd::cmd_citool),
     ("gui--askpass", [], "tool-bridge" => cmd::cmd_gui_askpass),
     ("gui--askyesno", [], "tool-bridge" => cmd::cmd_gui_askyesno),
+    ("gitk", [], "tool-bridge" => cmd::cmd_gitk),
     ("lfs", [], "porcelain" => cmd::cmd_lfs),
     // Explicit out-of-scope / external viewer refusals
-    ("gitk", [], "external-refuse" => refuse_gitk),
     ("scalar", [], "external-refuse" => refuse_scalar),
     ("forge", [], "external-refuse" => refuse_forge),
     ("host-env", [], "external-refuse" => refuse_host_env),

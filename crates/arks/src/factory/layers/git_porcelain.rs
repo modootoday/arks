@@ -1181,9 +1181,9 @@ impl CommandLayer for GitPorcelainLayer {
         args: &[String],
     ) -> Option<ExitCode> {
         // Universal `--help` / `-h` for remaining Git plumbing/matrix leaves,
-        // except `update` which is not a stock Git command (`cmd::cmd_update` exits 1).
+        // except `update` (`cmd::cmd_update` exits 1) and `gitk` (native usage output).
         let preserve_h = matches!(cmd, "grep" | "show-ref");
-        if cmd != "update" && wants_help_flag(args, preserve_h) {
+        if !matches!(cmd, "update" | "gitk") && wants_help_flag(args, preserve_h) {
             help_render::print_generic_git_subcommand_help(ctx.personality, cmd);
             return Some(ExitCode::SUCCESS);
         }
