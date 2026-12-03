@@ -1219,7 +1219,14 @@ fn symlink_target_bytes(target: &Path) -> Vec<u8> {
 
 #[cfg(not(unix))]
 fn symlink_target_bytes(target: &Path) -> Vec<u8> {
-    target.to_string_lossy().as_bytes().to_vec()
+    #[cfg(windows)]
+    {
+        crate::atomic::normalize_windows_symlink_target(&target.to_string_lossy()).into_bytes()
+    }
+    #[cfg(not(windows))]
+    {
+        target.to_string_lossy().as_bytes().to_vec()
+    }
 }
 
 #[cfg(test)]

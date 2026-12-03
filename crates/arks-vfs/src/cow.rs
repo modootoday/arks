@@ -49,7 +49,16 @@ pub fn clone_file_cow(src: &Path, dst: &Path) -> io::Result<CowOutcome> {
         ));
     }
 
-    if let (Ok(src_can), Ok(dst_can)) = (fs::canonicalize(src), fs::canonicalize(dst))
+    if ft.is_symlink() {
+        if is_same_symlink_entry(src, dst) {
+            return Ok(CowOutcome {
+                method: CowMethod::StandardCopy,
+                bytes: src_meta.len(),
+            });
+        }
+    } else if fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_symlink()) {
+        remove_existing_symlink_dst(dst);
+    } else if let (Ok(src_can), Ok(dst_can)) = (fs::canonicalize(src), fs::canonicalize(dst))
         && src_can == dst_can
     {
         return Ok(CowOutcome {
@@ -207,10 +216,67 @@ fn clone_dir_recursive(
     })
 }
 
+fn is_same_symlink_entry(src: &Path, dst: &Path) -> bool {
+    if src == dst {
+        return true;
+    }
+    if fs::symlink_metadata(dst).is_err() {
+        return false;
+    }
+    let parent_can = |p: &Path| -> Option<PathBuf> {
+        let parent = match p.parent() {
+            Some(par) if !par.as_os_str().is_empty() => par,
+            _ => Path::new("."),
+        };
+        fs::canonicalize(parent).ok()
+    };
+    match (
+        parent_can(src),
+        src.file_name(),
+        parent_can(dst),
+        dst.file_name(),
+    ) {
+        (Some(sp), Some(sn), Some(dp), Some(dn)) => sp == dp && sn == dn,
+        _ => false,
+    }
+}
+
+fn remove_existing_symlink_dst(dst: &Path) {
+    #[cfg(windows)]
+    {
+        if fs::remove_file(dst).is_err() {
+            let _ = fs::remove_dir(dst);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = fs::remove_file(dst);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn normalized_windows_symlink_bytes(target: &Path) -> Vec<u8> {
+    let raw = target.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.replace('\\', "/").into_bytes()
+}
+
 fn copy_symlink(src: &Path, dst: &Path, src_meta: &fs::Metadata) -> io::Result<u64> {
     let target = fs::read_link(src)?;
-    if fs::symlink_metadata(dst).is_ok() {
-        let _ = fs::remove_file(dst);
+    if let Ok(dst_meta) = fs::symlink_metadata(dst) {
+        #[cfg(windows)]
+        {
+            if dst_meta.file_type().is_dir() {
+                fs::remove_dir_all(dst)?;
+            } else if fs::remove_file(dst).is_err() {
+                let _ = fs::remove_dir(dst);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = dst_meta;
+            let _ = fs::remove_file(dst);
+        }
     }
 
     #[cfg(unix)]
@@ -221,13 +287,25 @@ fn copy_symlink(src: &Path, dst: &Path, src_meta: &fs::Metadata) -> io::Result<u
 
     #[cfg(windows)]
     {
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
         let target_is_dir = fs::metadata(src).is_ok_and(|m| m.is_dir());
-        if target_is_dir {
-            std::os::windows::fs::symlink_dir(&target, dst)?;
+        let res = if target_is_dir {
+            std::os::windows::fs::symlink_dir(&target, dst)
         } else {
-            std::os::windows::fs::symlink_file(&target, dst)?;
+            std::os::windows::fs::symlink_file(&target, dst)
+        };
+        match res {
+            Ok(()) => Ok(src_meta.len()),
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) =>
+            {
+                let bytes = normalized_windows_symlink_bytes(&target);
+                fs::write(dst, &bytes)?;
+                Ok(u64::try_from(bytes.len()).unwrap_or(src_meta.len()))
+            }
+            Err(err) => Err(err),
         }
-        Ok(src_meta.len())
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -761,5 +839,86 @@ mod tests {
             CowMethod::StandardCopy
         );
         assert_ne!(CowMethod::LinuxFiclone, CowMethod::MacosClonefile);
+    }
+
+    #[test]
+    fn windows_symlink_fallback_bytes_normalizes_verbatim_and_backslashes() {
+        assert_eq!(
+            normalized_windows_symlink_bytes(Path::new(r"..\..\skills")),
+            b"../../skills"
+        );
+        assert_eq!(
+            normalized_windows_symlink_bytes(Path::new(r"\\?\C:\workspace\skills")),
+            b"C:/workspace/skills"
+        );
+    }
+
+    #[test]
+    fn clone_file_cow_symlink_onto_target_and_reverse_non_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        let payload = b"precious-original-payload-must-not-be-truncated\n";
+        fs::write(&target, payload).unwrap();
+
+        let link = dir.path().join("link_to_target");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("target.txt", &link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            if let Err(err) = std::os::windows::fs::symlink_file("target.txt", &link) {
+                if err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314)
+                {
+                    return;
+                }
+                panic!("unexpected symlink error: {err}");
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            return;
+        }
+
+        // Case C: symlink cloned onto itself (via `./`) must safely no-op without deleting src.
+        let dot_link = dir.path().join(".").join("link_to_target");
+        let _ = clone_file_cow(&link, &dot_link).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Case B: regular file cloned onto symlink pointing to itself must unlink dst, NOT truncate src!
+        let _ = clone_file_cow(&target, &link).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_file());
+        assert_eq!(fs::read(&link).unwrap(), payload);
+
+        // Case A: symlink cloned onto its own target must replace target with symlink (not short-circuit).
+        let link2 = dir.path().join("link2");
+        let target2 = dir.path().join("target2.txt");
+        fs::write(&target2, payload).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("target2.txt", &link2).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file("target2.txt", &link2).unwrap();
+
+        let out = clone_file_cow(&link2, &target2).unwrap();
+        #[cfg(unix)]
+        assert!(
+            fs::symlink_metadata(&target2)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        #[cfg(windows)]
+        {
+            // On Windows: either real symlink (privileged) or normalized fallback bytes (`1314`).
+            let meta = fs::symlink_metadata(&target2).unwrap();
+            assert!(meta.file_type().is_symlink() || meta.file_type().is_file());
+        }
+        let _ = out;
     }
 }

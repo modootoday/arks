@@ -27,6 +27,14 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Normalize a Windows symlink target to POSIX forward slashes matching
+/// Git for Windows `mingw_readlink` (`\\?\` prefix stripped, `\` -> `/`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn normalize_windows_symlink_target(s: &str) -> String {
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(s);
+    stripped.replace('\\', "/")
+}
+
 /// Current UTC Unix timestamp in milliseconds (saturating at 0).
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -741,5 +749,21 @@ mod tests {
         assert!(!hex_tmp_2.exists());
         assert!(hex_good.is_file());
         assert!(non_hex_tmp.is_file());
+    }
+
+    #[test]
+    fn normalize_windows_symlink_target_strips_verbatim_and_maps_backslashes() {
+        assert_eq!(
+            normalize_windows_symlink_target(r"..\..\skills"),
+            "../../skills"
+        );
+        assert_eq!(
+            normalize_windows_symlink_target(r"\\?\C:\workspace\skills"),
+            "C:/workspace/skills"
+        );
+        assert_eq!(
+            normalize_windows_symlink_target("../../skills"),
+            "../../skills"
+        );
     }
 }

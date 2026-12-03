@@ -58,8 +58,8 @@ pub use conflict::{
 };
 pub use cow_ws::{
     SparseProfile, WorkspaceRecord, WorkspaceTier, list_workspace_records, load_workspace_record,
-    materialize_sparse_cone, remove_workspace_record, save_workspace_record,
-    spawn_in_memory_workspace,
+    materialize_sparse_cone, materialize_sparse_cone_with_symlinks, remove_workspace_record,
+    save_workspace_record, spawn_in_memory_workspace,
 };
 pub use dag::{DagNode, DagSegmentHeader, KineticDag, KineticDagView, PathBloom};
 pub use dirstate_v2::{
