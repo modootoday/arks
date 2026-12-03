@@ -1347,6 +1347,35 @@ pub(crate) fn index_stat_matches(entry: &arks_index::IndexEntry, meta: &fs::Meta
     }
 }
 
+/// Index file mtime `(sec, nsec)` used to detect racily-clean index entries
+/// (primary: <https://git-scm.com/docs/racy-git>).
+pub(crate) fn index_file_mtime(repo: &Repository) -> Option<(u32, u32)> {
+    let meta = fs::metadata(repo.index_path()).ok()?;
+    let (_, _, mtime_sec, mtime_nsec) = file_times(&meta);
+    Some((mtime_sec, mtime_nsec))
+}
+
+/// Racy-git aware stat short-circuit: returns `true` only when size and mtime
+/// match AND the entry's mtime is strictly older than `index_mtime`. When an
+/// entry's mtime is `>= index_mtime`, it is racily clean and callers must
+/// verify file content instead of trusting stat metadata.
+/// Primary: <https://git-scm.com/docs/racy-git>.
+pub(crate) fn index_stat_matches_clean(
+    entry: &arks_index::IndexEntry,
+    meta: &fs::Metadata,
+    index_mtime: Option<(u32, u32)>,
+) -> bool {
+    if !index_stat_matches(entry, meta) {
+        return false;
+    }
+    if let Some((idx_s, idx_ns)) = index_mtime
+        && (entry.mtime_sec, entry.mtime_nsec) >= (idx_s, idx_ns)
+    {
+        return false;
+    }
+    true
+}
+
 pub(crate) fn file_mode(meta: &fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
@@ -1694,6 +1723,47 @@ mod stat_mtime_clean_tests {
             (now - 5) as i64,
             0,
             now
+        ));
+    }
+
+    #[test]
+    fn racy_git_index_mtime_boundary_forces_rehash() {
+        use super::index_stat_matches_clean;
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("tracked.txt");
+        fs::write(&file, b"hello").unwrap();
+        let meta = fs::metadata(&file).unwrap();
+        let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec) = super::file_times(&meta);
+        // Set mtime strictly in the past so base `index_stat_matches` would otherwise pass.
+        // We simulate past mtime by testing with `index_mtime` relative to `mtime_sec`.
+        let entry = arks_index::IndexEntry {
+            ctime_sec,
+            ctime_nsec,
+            mtime_sec,
+            mtime_nsec,
+            dev: 0,
+            ino: 0,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            size: 5,
+            oid: arks_oid::Oid::from_hex("b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0").unwrap(),
+            flags: 11,
+            flags_extended: None,
+            path: "tracked.txt".into(),
+        };
+        // Entry with mtime == index_mtime is racily clean -> must return false.
+        assert!(!index_stat_matches_clean(
+            &entry,
+            &meta,
+            Some((mtime_sec, mtime_nsec))
+        ));
+        // Entry with mtime > index_mtime is also racily clean -> must return false.
+        assert!(!index_stat_matches_clean(
+            &entry,
+            &meta,
+            Some((mtime_sec.saturating_sub(1), 0))
         ));
     }
 }

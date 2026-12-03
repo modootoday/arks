@@ -1,7 +1,7 @@
 //! Index staging (`git add`), sparse-checkout path refusal, and pathspec helpers.
 
 use super::apply_clean_filter;
-use crate::cmd::shared::{file_mode, file_times, index_stat_matches};
+use crate::cmd::shared::{file_mode, file_times, index_file_mtime, index_stat_matches_clean};
 use crate::error::{CliError, CliResult};
 use crate::util::{
     cwd, expand_sparse_entries_matching, open_repo, read_index_raw, work_tree, write_index,
@@ -409,6 +409,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     // short-circuit; gitformat-index). Uses relative paths when cwd == work.
     if !tracked_idxs.is_empty() {
         let entries = &index.entries;
+        let index_mtime = index_file_mtime(&repo);
         let workers = parallel_workers(tracked_idxs.len());
         let classify_slice = |slice: &[usize]| -> (Vec<String>, Vec<String>) {
             let mut local_dirty = Vec::new();
@@ -438,7 +439,9 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                 }
                 if chmod_mode.is_none() && !renormalize {
                     let expected_mode = if is_link { 0o120000 } else { file_mode(&meta) };
-                    if existing.mode == expected_mode && index_stat_matches(existing, &meta) {
+                    if existing.mode == expected_mode
+                        && index_stat_matches_clean(existing, &meta, index_mtime)
+                    {
                         continue;
                     }
                 }

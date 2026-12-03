@@ -58,12 +58,30 @@ pub(crate) fn stat_clean(e: &IndexEntry, meta: &fs::Metadata) -> bool {
     }
 }
 
+/// git `ie_match_stat` (core.checkStat=default) with optional racy-git guard.
+pub(crate) fn stat_clean_with_mtime(
+    e: &IndexEntry,
+    meta: &fs::Metadata,
+    index_mtime: Option<(u32, u32)>,
+) -> bool {
+    if !stat_clean(e, meta) {
+        return false;
+    }
+    if let Some((idx_s, idx_ns)) = index_mtime
+        && (e.mtime_sec, e.mtime_nsec) >= (idx_s, idx_ns)
+    {
+        return false;
+    }
+    true
+}
+
 /// Cached repository config and EOL settings shared across worktree diff entries.
 #[derive(Clone, Debug)]
 pub struct DiffWorktreeCtx {
     pub eol_cfg: crate::cmd::attr::EolConfig,
     pub check_filemode: bool,
     pub check_symlinks: bool,
+    pub index_mtime: Option<(u32, u32)>,
 }
 
 impl DiffWorktreeCtx {
@@ -73,10 +91,12 @@ impl DiffWorktreeCtx {
         let eol_cfg = crate::cmd::attr::EolConfig::load(common_dir);
         let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
         let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
+        let index_mtime = crate::cmd::shared::index_file_mtime(repo);
         Self {
             eol_cfg,
             check_filemode,
             check_symlinks,
+            index_mtime,
         }
     }
 }
@@ -146,7 +166,7 @@ pub fn worktree_side_if_changed_at_with_ctx(
     } else {
         crate::cmd::shared::file_mode(&meta)
     };
-    if stat_clean(e, &meta) && mode == e.mode {
+    if stat_clean_with_mtime(e, &meta, ctx.index_mtime) && mode == e.mode {
         return Ok(None);
     }
     let abs = work.join(&e.path);
@@ -278,6 +298,7 @@ mod tests {
             eol_cfg: crate::cmd::attr::EolConfig::load(repo.git_dir()),
             check_filemode: false,
             check_symlinks: true,
+            index_mtime: None,
         };
 
         let res =
