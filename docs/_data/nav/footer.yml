@@ -24,6 +24,9 @@ columns:
       - {title: Ports, url: /ports/}
       - {title: Forge scale, url: /forge-scale/}
       - {title: Arks Build (GitHub App), url: /arks-build/}
+      - {title: Lease Guard & Policy Gate, url: /arks-build-policy/}
+      - {title: CLI & Checks API, url: /arks-build-cli/}
+      - {title: BYO Webhook Server, url: /arks-build-server/}
       - {title: Arks Hub (forge client), url: /arks-hub/}
       - {title: Actions & local CI, url: /actions-ci/}
       - {title: Arks Daemon, url: /daemon/}

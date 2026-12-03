@@ -14,20 +14,20 @@ sections:
 
 **Arks Build** brings multi-session revision contention protection directly to GitHub pull requests. It evaluates open PRs with deterministic, zero-LLM Rust rules — **PR Lease Guard** and the **`.arks-app.toml` Policy & Evidence Gate** — and reports merge order and policy checks through the GitHub Checks API.
 
-[Install Arks Build on GitHub](https://github.com/apps/arks-build) [Arks Hub](../arks-hub/) [Concurrent sessions](../concurrent-sessions/)
+[Install Arks Build on GitHub](https://github.com/apps/arks-build) [Lease Guard & Policy Gate](../arks-build-policy/) [CLI & Checks API](../arks-build-cli/) [BYO Webhook Server](../arks-build-server/)
 
 ## What Arks Build does
 
-| Capability | Role |
-|------------|------|
-| **PR Lease Guard** | Scans open pull requests and modified paths to detect overlapping files, hot-file lock collisions, and concurrent PR ceilings before merge conflicts pile up |
-| **Policy & Evidence Gate** | Deterministically validates `.arks-app.toml` rules (`forbid_paths`, `max_changed_files`, Conventional Commit titles, multi-line `port/*` labels, `Port-Waiver:`, and evidence honesty) with zero LLM cost |
-| **GitHub Checks API** | Publishes structured Check Runs with line-level annotations and recommended merge ordering directly on pull requests |
-| **Pure WASM-ready core** | Runs the same filesystem-free, zero-I/O rule engine inside both native `arks` binaries and external WASM runtimes |
+| Capability | Role | Deep Dive |
+|------------|------|-----------|
+| **PR Lease Guard** | Detects overlapping files, hot-file lock collisions, and concurrent PR ceilings across open pull requests | [Lease Guard & Policy Gate](../arks-build-policy/) |
+| **Policy & Evidence Gate** | Validates `.arks-app.toml` rules (`forbid_paths`, `max_changed_files`, Conventional Titles, `port/*`, evidence honesty) with zero LLM cost | [Lease Guard & Policy Gate](../arks-build-policy/) |
+| **CLI & Checks API** | In-process RS256 JWTs, 1-hour installation tokens, `x-access-token` HTTPS credentials, and Check Run reporting (`arks auth app`) | [CLI & Checks API](../arks-build-cli/) |
+| **BYO Webhook Server** | Opt-in self-hosted GitHub App webhook listener (`arks serve --github-app-config`) with constant-time HMAC-SHA256 and `202 Accepted` async execution | [BYO Webhook Server](../arks-build-server/) |
 
 ## Repository configuration (`.arks-app.toml`)
 
-Add an optional `.arks-app.toml` file to your repository root to customize hot-file locks, path guardrails, and PR UX. Unrecognized keys and sections are safely ignored for forward compatibility:
+Add an optional `.arks-app.toml` file to your repository root to customize hot-file locks, path guardrails, and PR UX. Unrecognized keys and sections are safely ignored for forward compatibility (full field reference: [Lease Guard & Policy Gate](../arks-build-policy/)):
 
 ```toml
 [lease_guard]
@@ -45,16 +45,9 @@ enabled = true
 forbid_paths = [".env*", ".spec.local/**"]
 max_changed_files = 50
 require_conventional_title = true
-require_port_label = false
-port_label_prefix = "port/"
-require_port_waiver_for_none = true
-require_evidence_for_claimed = true
-min_body_length = 20
 
 [ux]
 sticky_comment = true
-auto_labels = false
-slash_commands = false
 ```
 
 ## Self-hosted / BYO mode & CLI (`arks auth app`)
@@ -70,8 +63,7 @@ arks auth app status
 arks serve --github-app-config /etc/arks/github-app.toml /srv/arks/repos
 ```
 
-- **In-process cryptography:** RS256 JWT signing (`iat`/`exp` <= 10 min) and constant-time `X-Hub-Signature-256` HMAC-SHA256 webhook verification run in pure Rust (`ring` + `subtle`).
-- **10-second webhook budget:** Valid deliveries are deduplicated by `X-GitHub-Delivery`, acknowledged immediately with `202 Accepted`, and evaluated asynchronously.
+See [CLI & Checks API](../arks-build-cli/) and [BYO Webhook Server](../arks-build-server/) for complete setup details.
 
 ## Honesty & boundaries
 
@@ -81,4 +73,4 @@ arks serve --github-app-config /etc/arks/github-app.toml /srv/arks/repos
 
 ## Next
 
-[Arks Hub](../arks-hub/) [Arks Serve](../self-host/) [Concurrent sessions](../concurrent-sessions/) [Forge security & auth](../forge-security/)
+[Lease Guard & Policy Gate](../arks-build-policy/) [CLI & Checks API](../arks-build-cli/) [BYO Webhook Server](../arks-build-server/) [Arks Hub](../arks-hub/)
