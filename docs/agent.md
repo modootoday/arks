@@ -42,7 +42,7 @@ Four canonical `agentskills.io` skills (`arks-stacked-pr`, `arks-parallel-lane`,
 
 | Leaf / area | Status |
 |-------------|--------|
-| `skills list` / `show` / `install` / `doctor` | **Verified (cross-OS CI)** — `ubuntu-24.04`, `macos-15`, `windows-2025`, MSRV `1.88`, and standalone `cargo package` verified; delegates default `install` to `npx --yes skills add modootoday/arks` with `--offline` fallback |
+| `skills list` / `show` / `install` / `doctor` | **Verified (cross-OS CI)** — `ubuntu-24.04`, `macos-15`, `windows-2025`, MSRV `1.89`, and standalone `cargo package` verified; delegates default `install` to `npx --yes skills add modootoday/arks` with `--offline` fallback |
 | `provider` / `config` / `doctor` | **Partial** (TCP connect retry + structured error classification) |
 | `provider smoke [ollama\|openai-compat\|--mock]` | **Diagnostic** — exits `0` on a 2xx chat response, `1` when unreachable ([smoke receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261125031425-claimed-smoke)); never spawns the `ollama` CLI |
 | `review --smoke [--mock]` | **Diagnostic** — built-in fixture (+ optional mock server); exits `1` when unreachable ([smoke receipt](https://github.com/modootoday/arks/tree/main/.spec/evidence/20261125031425-claimed-smoke)) |
