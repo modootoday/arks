@@ -6,6 +6,37 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.12] - 2026-12-03
+
+`1.x` GA maintenance patch release (`18` workspace crates / `17` default members, Rust `1.89`
+MSRV, zero `v2.0` Kinetic infrastructure; expedited under `owner-override` to ship adversarial
+security hardening and worktree/stash/forge-CLI fixes): hardens worktree checkout, switch,
+reset, stash, merge, and replay against symlink-ancestor escapes and mode loss; detects mode-only
+`chmod` changes on aged files and honors `core.filemode=false` / `core.symlinks=false` in
+`arks stash`; paginates GitHub `/check-runs` past 100 entries and blocks slug traversal and HTTP
+CRLF/NUL injection in `arks-hub`; and strengthens `fsck` shallow graft checks, same-second
+racy-git stat validation, `diff` typechange / `status -vv` CRLF handling, and per-server HTTP
+request isolation.
+
+### Security
+
+- **Worktree Symlink-Escape & Path-Traversal Defense (`crates/arks-remote/src/checkout.rs`, `crates/arks/src/cmd/{switch_tree.rs,stash.rs,replay.rs,merge_engine.rs,working_tree.rs}`):**
+  - Rejected same-tree case-insensitive symlink/directory prefix collisions, backslash/NUL/`.git` path components, and writes traversing existing symlink ancestors across checkout, switch, reset, stash, merge, and replay (PR `#647`).
+  - Removed deleted paths before materializing new writes so replaced symlinks are unlinked first, and prevented `arks reset --hard`/`--keep`/`--merge` from moving `HEAD` when checkout refuses (PR `#647`).
+- **Forge HTTP Injection & Slug-Traversal Hardening (`crates/arks-hub/src/http_min.rs`, `crates/arks-hub/src/leaves/{common.rs,pr.rs,pr_checks.rs}`):**
+  - Enforced strict `[A-Za-z0-9._-]` owner/repo slug validation (blocking `.`, `..`, query/fragment, whitespace, and control bytes), percent-encoded `/` ref segments in `delete_head` and `base.ref` ruleset lookups, and rejected CRLF/NUL in HTTP method, path, headers, and bearer tokens plus whitespace in loopback request paths without echoing credentials (PR `#648`).
+
+### Fixed
+
+- **Symlink & Executable Mode Fidelity Across Worktree Operations (`crates/arks/src/cmd/{stash.rs,replay.rs,switch_tree.rs,merge_engine.rs,working_tree.rs}`, `crates/arks-remote/src/checkout.rs`):**
+  - Preserved `120000` directory/file/dangling symlinks and `100755`/`100644` executable modes across `stash push`/`pop`, `am`, `replay`, `cherry-pick`, `merge`, `revert`, `switch`, and `checkout`, resetting Unix permissions to `0o644` when downgrading `100755 -> 100644` (PR `#631`, PR `#637`, PR `#647`).
+  - Checked file mode outside `index_stat_matches()` in `create_stash()` so mode-only `chmod +x/-x` on aged files is never missed, honored `core.filemode=false` and `core.symlinks=false` across `create_stash()`, `checkout_blob()`, and `worktree_differs()`, and forced re-hashing on `120000 -> 100644` symlink-to-file typechanges (PR `#655`).
+- **Diff, `fsck`, Racy-Git, `merge-base`, and Server Hardening (`crates/arks/src/cmd/{diff_render.rs,shared.rs,revwalk.rs}`, `crates/arks-server/src/serve.rs`):**
+  - Hardened `120000 -> 100644` typechange raw OID emission, `status -vv` CRLF normalization under `core.autocrlf=true`, shallow commit graft verification in `fsck`, same-second/skewed mtime racy-git rejection, and per-server HTTP connection cap isolation (PR `#642`).
+  - Made `revwalk::merge_bases` honor shallow commit boundaries and break equal-timestamp criss-cross ties deterministically by OID hex (PR `#647`).
+- **GitHub PR Check-Runs Pagination & Web URL Consistency (`crates/arks-hub/src/leaves/{pr.rs,pr_checks.rs}`):**
+  - Paginated `GET /commits/{sha}/check-runs?per_page=100` across pages `1..=10` until `total_count` is reached or a short page is returned, modularized `pr_checks`, and used `pr_web_url` consistently in `pr edit` and `pr comment` (PR `#637`, PR `#648`).
+
 ## [1.3.11] - 2026-12-03
 
 `1.x` GA maintenance patch release (`18` workspace crates / `17` default members, Rust `1.89`
