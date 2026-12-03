@@ -806,6 +806,10 @@ def check_6_winget_and_sync() -> dict:
             for p in (formula_path, scoop_path, plan_path):
                 if not p.is_file():
                     errors.append(f"missing sync dry-run artifact: {p.relative_to(sync_dir)}")
+                elif b"\r\n" in p.read_bytes():
+                    errors.append(
+                        f"sync dry-run artifact contains CRLF instead of LF: {p.relative_to(sync_dir)}"
+                    )
 
             if formula_path.is_file():
                 ft = formula_path.read_text(encoding="utf-8")

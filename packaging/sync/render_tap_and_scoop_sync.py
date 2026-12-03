@@ -76,8 +76,8 @@ def render_sync_bundle(
 
     formula_out.parent.mkdir(parents=True, exist_ok=True)
     manifest_out.parent.mkdir(parents=True, exist_ok=True)
-    formula_out.write_text(formula_text, encoding="utf-8")
-    manifest_out.write_text(manifest_text, encoding="utf-8")
+    formula_out.write_text(formula_text, encoding="utf-8", newline="\n")
+    manifest_out.write_text(manifest_text, encoding="utf-8", newline="\n")
 
     sync_plan = {
         "schema_version": "1.0",
@@ -124,7 +124,7 @@ def render_sync_bundle(
         },
     }
 
-    plan_out.write_text(json.dumps(sync_plan, indent=2) + "\n", encoding="utf-8")
+    plan_out.write_text(json.dumps(sync_plan, indent=2) + "\n", encoding="utf-8", newline="\n")
     return sync_plan
 
 

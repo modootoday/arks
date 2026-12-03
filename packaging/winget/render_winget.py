@@ -144,12 +144,17 @@ def render_winget_manifests(
         "installer": out_dir / f"{PACKAGE_ID}.installer.yaml",
         "locale": out_dir / f"{PACKAGE_ID}.locale.en-US.yaml",
     }
-    outputs["version"].write_text(render_version_manifest(version), encoding="utf-8")
+    outputs["version"].write_text(
+        render_version_manifest(version), encoding="utf-8", newline="\n"
+    )
     outputs["installer"].write_text(
         render_installer_manifest(version, resolved_tag, norm_x64, norm_arm64),
         encoding="utf-8",
+        newline="\n",
     )
-    outputs["locale"].write_text(render_locale_manifest(version, resolved_tag), encoding="utf-8")
+    outputs["locale"].write_text(
+        render_locale_manifest(version, resolved_tag), encoding="utf-8", newline="\n"
+    )
     return outputs
 
 

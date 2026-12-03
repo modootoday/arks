@@ -1,0 +1,109 @@
+   Compiling arks-kinetic v1.3.0 (/workspace/crates/arks-kinetic)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.92s
+     Running tests/g41_dual_plane_fsck.rs (/target/debug/deps/g41_dual_plane_fsck-db07b0f98ddb428e)
+
+running 3 tests
+test change_uid_roundtrip_prefix_and_trailer_idempotency ... ok
+test clean_git_projection_and_push_conflict_fence_pass_git_fsck ... ok
+test g41_randomized_1000_interleaved_kinetic_and_git_ops_fsck_clean ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 53.39s
+
+     Running tests/g42_algebraic_mvcc_stress.rs (/target/debug/deps/g42_algebraic_mvcc_stress-c02c7169430cf72f)
+
+running 7 tests
+test algebraic_conflict_cancellation_and_revert_identity_256_seeds ... ok
+test deterministic_resolvers_merge_json_and_sorted_lines ... ok
+test adversarial_conflict_types_gc_survival_and_corrupt_json_fail_closed ... ok
+test g42_true_64_os_process_kjournal_storm_zero_loss ... ok
+test lazy_subtree_traversal_skips_unmodified_directories ... ok
+test g42_lock_free_64_worker_kjournal_crdt_convergence_undo_and_gc ... ok
+test resolve_and_propagate_clears_conflicts_across_4_commit_stack ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.24s
+
+     Running tests/g44_100agent_workspace_scale.rs (/target/debug/deps/g44_100agent_workspace_scale-cc72fce327ef37b9)
+
+running 1 test
+test g44_100_concurrent_isolated_agent_workspaces_over_50k_file_repo ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.06s
+
+   Compiling arks v1.3.0 (/workspace/crates/arks)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 8.72s
+     Running tests/cli_exhaustive_oracle.rs (/target/debug/deps/cli_exhaustive_oracle-2c8b8a4410aa8046)
+
+running 7 tests
+test x1_symlink_staging_and_mode_120000_exact_stock_git_parity ... ok
+test x2_porcelain_and_short_status_zero_banner_pollution ... ok
+test x4_unborn_head_checkout_b_switch_c_and_log_parity ... ok
+test x3_global_git_options_and_git_dir_work_tree_parity ... ok
+test x6_merge_conflict_state_machine_and_subdir_spaces_parity ... ok
+test x6_plumbing_and_pipe_stdin_oracle_matrix ... ok
+test x5_subcommand_help_and_help_cmd_consistency ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.70s
+
+     Running tests/g43_kinetic_ux_and_personality.rs (/target/debug/deps/g43_kinetic_ux_and_personality-26ef8ee603fc1a41)
+
+running 3 tests
+test g43_guarded_auto_snapshot_safety_gates_and_head_stabilization ... ok
+test g43_strict_personality_isolation_git_and_gh_unaffected ... ok
+test g43_full_kflow_journey_absorb_amend_split_fold_compose_undo_at_op_and_leases ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.62s
+
+     Running tests/g46_fabric_and_push_onto.rs (/target/debug/deps/g46_fabric_and_push_onto-d4b06c425d38d6c1)
+
+running 2 tests
+test g46_commit_fabric_crash_recovery_protocol_v2_and_stacked_pr_live_sl ... ok
+test g46_32_concurrent_agents_push_onto_zero_rejects_and_conflict_fence ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.25s
+
+     Running tests/g47_stacked_pr_and_ui_security.rs (/target/debug/deps/g47_stacked_pr_and_ui_security-d80ac1f50eadb22b)
+
+running 1 test
+test g47_zero_node_graph_rebase_evolution_undo_dast_and_keepalive_soak ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.83s
+
+     Running tests/g48_autonomous_swarm_e2e.rs (/target/debug/deps/g48_autonomous_swarm_e2e-6e399cbe5d60ae70)
+
+running 1 test
+test g48_24agent_autonomous_swarm_sandbox_attest_and_headless_api_e2e ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 25.15s
+
+     Running tests/g50_g54_local_zero_coercion_interop.rs (/target/debug/deps/g50_g54_local_zero_coercion_interop-9b1206905b4e285b)
+
+running 7 tests
+test g50_colocated_head_index_and_external_git_zero_phantom ... ok
+test g50_modal_git_guard_conflict_fence_resolve_and_mirror_isolation ... ok
+test g50_adversarial_branching_restack_dirty_disable_and_at_op_isolation ... ok
+test g50_submodules_hooks_trailer_optout_at_op_worktrees_and_gc ... ok
+test g54_lossless_roundtrip_git_kinetic_disable_purge_and_reenable ... ok
+test g54_history_reword_non_ff_prefetch_auto_guard_and_kinetic_mirroring ... ok
+test g54_portable_git_notes_history_and_remote_roundtrip ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.42s
+
+     Running tests/g51_g53_server_and_mixed_team_interop.rs (/target/debug/deps/g51_g53_server_and_mixed_team_interop-6ca7c4416cff2acc)
+
+running 5 tests
+test g51_classic_repo_od1_zero_sidecar_multirepo_and_non_bare_ui_safety ... ok
+test g51_wire_refs_isolation_and_external_arks_ref_rejection ... ok
+test g51_concurrent_git_push_vs_push_onto_and_ref_gate_parity ... ok
+test g52_plain_external_git_remote_interop_and_mock_github_stack ... ok
+test g53_mixed_team_kinetic_dev_and_stock_git_teammate_squash_sync ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.80s
+
+     Running tests/g60_kinetic_state_machine_chaos_oracle.rs (/target/debug/deps/g60_kinetic_state_machine_chaos_oracle-a3ceae3cdd091a28)
+
+running 2 tests
+test g60_serve_smart_http_kinetic_api_webdav_and_256_notes_fanout_chaos ... ok
+test g60_seeded_long_horizon_mixed_git_kinetic_state_machine_chaos ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 38.91s
+
