@@ -23,7 +23,7 @@ use base64::engine::general_purpose::{
     URL_SAFE_NO_PAD as B64_URL_NP,
 };
 use ed25519_dalek::{Signature, VerifyingKey};
-use flate2::read::GzDecoder;
+use flate2::read::{DeflateDecoder, GzDecoder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -867,14 +867,301 @@ fn validate_artifact_filename(filename: &str) -> CliResult<()> {
 fn extract_artifact_binary(format: &str, bytes: &[u8]) -> CliResult<Vec<u8>> {
     match format {
         "tar.gz" | "tgz" => extract_binary_from_tar_gz(bytes),
+        "zip" => extract_binary_from_zip(bytes),
         "raw" if !bytes.is_empty() && bytes.len() <= MAX_EXTRACTED_BINARY_BYTES => {
             Ok(bytes.to_vec())
         }
         "raw" => Err(err_msg(format!("invalid raw size: {} bytes", bytes.len()))),
         other => Err(err_msg(format!(
-            "unsupported artifact format `{other}` (expected `tar.gz` or `raw`)"
+            "unsupported artifact format `{other}` (expected `tar.gz`, `zip`, or `raw`)"
         ))),
     }
+}
+
+const ZIP_LFH_SIG: u32 = 0x0403_4b50;
+const ZIP_CD_SIG: u32 = 0x0201_4b50;
+const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
+const ZIP_EOCD_MIN_LEN: usize = 22;
+const ZIP_MAX_COMMENT: usize = 65_535;
+const ZIP_FLAG_ENCRYPTED: u16 = 0x0001;
+
+const fn make_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+const CRC32_TABLE: [u32; 256] = make_crc32_table();
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
+    }
+    !crc
+}
+
+fn read_le_u16(bytes: &[u8], off: usize) -> CliResult<u16> {
+    let end = off
+        .checked_add(2)
+        .ok_or_else(|| err_msg("zip offset overflow"))?;
+    let slice = bytes
+        .get(off..end)
+        .ok_or_else(|| err_msg("truncated zip u16 field"))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_le_u32(bytes: &[u8], off: usize) -> CliResult<u32> {
+    let end = off
+        .checked_add(4)
+        .ok_or_else(|| err_msg("zip offset overflow"))?;
+    let slice = bytes
+        .get(off..end)
+        .ok_or_else(|| err_msg("truncated zip u32 field"))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Extract `arks` or `arks.exe` from a `.zip` archive in pure Rust with strict
+/// path-traversal rejection, CRC-32 verification, and a 64 MiB binary size cap.
+pub fn extract_binary_from_zip(archive_bytes: &[u8]) -> CliResult<Vec<u8>> {
+    if archive_bytes.len() < ZIP_EOCD_MIN_LEN {
+        return Err(err_msg(
+            "invalid zip archive: missing end of central directory",
+        ));
+    }
+    let min_eocd = archive_bytes
+        .len()
+        .saturating_sub(ZIP_EOCD_MIN_LEN + ZIP_MAX_COMMENT);
+    let max_eocd = archive_bytes.len() - ZIP_EOCD_MIN_LEN;
+    let mut eocd_pos = None;
+    for pos in (min_eocd..=max_eocd).rev() {
+        if read_le_u32(archive_bytes, pos)? == ZIP_EOCD_SIG {
+            let comment_len = usize::from(read_le_u16(archive_bytes, pos + 20)?);
+            if pos + ZIP_EOCD_MIN_LEN + comment_len == archive_bytes.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+    }
+    let eocd_pos =
+        eocd_pos.ok_or_else(|| err_msg("invalid zip archive: missing end of central directory"))?;
+
+    let disk_num = read_le_u16(archive_bytes, eocd_pos + 4)?;
+    let cd_disk = read_le_u16(archive_bytes, eocd_pos + 6)?;
+    let entries_disk = read_le_u16(archive_bytes, eocd_pos + 8)?;
+    let total_entries = read_le_u16(archive_bytes, eocd_pos + 10)?;
+    let cd_size_u32 = read_le_u32(archive_bytes, eocd_pos + 12)?;
+    let cd_offset_u32 = read_le_u32(archive_bytes, eocd_pos + 16)?;
+
+    if disk_num == 0xFFFF
+        || cd_disk == 0xFFFF
+        || entries_disk == 0xFFFF
+        || total_entries == 0xFFFF
+        || cd_size_u32 == 0xFFFF_FFFF
+        || cd_offset_u32 == 0xFFFF_FFFF
+    {
+        return Err(err_msg("unsupported zip64 or multi-disk zip archive"));
+    }
+    if disk_num != 0 || cd_disk != 0 || entries_disk != total_entries {
+        return Err(err_msg("unsupported multi-disk zip archive"));
+    }
+    if total_entries == 0 {
+        return Err(err_msg("zip archive missing `arks` or `arks.exe` binary"));
+    }
+
+    let cd_offset = usize::try_from(cd_offset_u32)
+        .map_err(|_| err_msg("zip central directory offset overflow"))?;
+    let cd_size =
+        usize::try_from(cd_size_u32).map_err(|_| err_msg("zip central directory size overflow"))?;
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .ok_or_else(|| err_msg("zip central directory bounds overflow"))?;
+    if cd_end > eocd_pos {
+        return Err(err_msg("invalid zip central directory bounds"));
+    }
+
+    let mut cd_pos = cd_offset;
+    let mut extracted: Option<Vec<u8>> = None;
+
+    for _ in 0..total_entries {
+        let hdr_end = cd_pos
+            .checked_add(46)
+            .ok_or_else(|| err_msg("zip central directory header overflow"))?;
+        if hdr_end > cd_end {
+            return Err(err_msg("truncated zip central directory header"));
+        }
+        if read_le_u32(archive_bytes, cd_pos)? != ZIP_CD_SIG {
+            return Err(err_msg("invalid zip central directory header signature"));
+        }
+        let ver_made_by = read_le_u16(archive_bytes, cd_pos + 4)?;
+        let flags = read_le_u16(archive_bytes, cd_pos + 8)?;
+        let method = read_le_u16(archive_bytes, cd_pos + 10)?;
+        let expected_crc = read_le_u32(archive_bytes, cd_pos + 16)?;
+        let comp_size_u32 = read_le_u32(archive_bytes, cd_pos + 20)?;
+        let uncomp_size_u32 = read_le_u32(archive_bytes, cd_pos + 24)?;
+        let name_len = usize::from(read_le_u16(archive_bytes, cd_pos + 28)?);
+        let extra_len = usize::from(read_le_u16(archive_bytes, cd_pos + 30)?);
+        let comment_len = usize::from(read_le_u16(archive_bytes, cd_pos + 32)?);
+        let ext_attrs = read_le_u32(archive_bytes, cd_pos + 38)?;
+        let lh_offset_u32 = read_le_u32(archive_bytes, cd_pos + 42)?;
+
+        let name_start = hdr_end;
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| err_msg("zip entry name overflow"))?;
+        let next_cd = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| err_msg("zip central directory entry overflow"))?;
+        if next_cd > cd_end {
+            return Err(err_msg("truncated zip central directory entry"));
+        }
+
+        let name = std::str::from_utf8(&archive_bytes[name_start..name_end])
+            .map_err(|_| err_msg("non-UTF-8 zip entry name"))?;
+        let is_dir = name.ends_with(['/', '\\']);
+        let trimmed = name.trim_end_matches(['/', '\\']);
+        validate_zip_path(trimmed)?;
+
+        let is_symlink =
+            matches!(ver_made_by >> 8, 3 | 19) && ((ext_attrs >> 16) & 0o17_0000) == 0o12_0000;
+        if !is_dir && !is_symlink && is_arks_binary_path(trimmed) {
+            if extracted.is_some() {
+                return Err(err_msg("archive contains multiple `arks` binaries"));
+            }
+            if (flags & ZIP_FLAG_ENCRYPTED) != 0 {
+                return Err(err_msg("encrypted zip entries are unsupported"));
+            }
+            if comp_size_u32 == 0xFFFF_FFFF
+                || uncomp_size_u32 == 0xFFFF_FFFF
+                || lh_offset_u32 == 0xFFFF_FFFF
+            {
+                return Err(err_msg("unsupported zip64 entry"));
+            }
+            let comp_size = usize::try_from(comp_size_u32)
+                .map_err(|_| err_msg("zip compressed size overflow"))?;
+            let uncomp_size = usize::try_from(uncomp_size_u32)
+                .map_err(|_| err_msg("zip uncompressed size overflow"))?;
+            let lh_offset = usize::try_from(lh_offset_u32)
+                .map_err(|_| err_msg("zip local header offset overflow"))?;
+
+            if uncomp_size == 0 || uncomp_size > MAX_EXTRACTED_BINARY_BYTES {
+                return Err(err_msg(format!("invalid binary size: {uncomp_size} bytes")));
+            }
+
+            let lfh_end = lh_offset
+                .checked_add(30)
+                .ok_or_else(|| err_msg("zip local header overflow"))?;
+            if lfh_end > cd_offset {
+                return Err(err_msg("truncated zip local file header"));
+            }
+            if read_le_u32(archive_bytes, lh_offset)? != ZIP_LFH_SIG {
+                return Err(err_msg("invalid zip local file header signature"));
+            }
+            let lfh_flags = read_le_u16(archive_bytes, lh_offset + 6)?;
+            let lfh_method = read_le_u16(archive_bytes, lh_offset + 8)?;
+            let lfh_crc = read_le_u32(archive_bytes, lh_offset + 14)?;
+            let lfh_comp_size = read_le_u32(archive_bytes, lh_offset + 18)?;
+            let lfh_uncomp_size = read_le_u32(archive_bytes, lh_offset + 22)?;
+            let lfh_name_len = usize::from(read_le_u16(archive_bytes, lh_offset + 26)?);
+            let lfh_extra_len = usize::from(read_le_u16(archive_bytes, lh_offset + 28)?);
+            let lfh_name_end = lfh_end
+                .checked_add(lfh_name_len)
+                .ok_or_else(|| err_msg("zip local header name overflow"))?;
+            let data_start = lfh_name_end
+                .checked_add(lfh_extra_len)
+                .ok_or_else(|| err_msg("zip data offset overflow"))?;
+            let data_end = data_start
+                .checked_add(comp_size)
+                .ok_or_else(|| err_msg("zip compressed data overflow"))?;
+            if data_end > cd_offset {
+                return Err(err_msg(format!("truncated zip entry `{trimmed}`")));
+            }
+            if (lfh_flags & ZIP_FLAG_ENCRYPTED) != 0 {
+                return Err(err_msg("encrypted zip entries are unsupported"));
+            }
+            if (lfh_flags & 0x0008) != (flags & 0x0008) || lfh_method != method {
+                return Err(err_msg(format!(
+                    "zip local header mismatch for `{trimmed}`"
+                )));
+            }
+            if archive_bytes[lfh_end..lfh_name_end] != archive_bytes[name_start..name_end] {
+                return Err(err_msg(format!(
+                    "zip local header name mismatch for `{trimmed}`"
+                )));
+            }
+            if (flags & 0x0008) == 0
+                && (lfh_crc != expected_crc
+                    || lfh_comp_size != comp_size_u32
+                    || lfh_uncomp_size != uncomp_size_u32)
+            {
+                return Err(err_msg(format!(
+                    "zip local header metadata mismatch for `{trimmed}`"
+                )));
+            }
+            let raw = &archive_bytes[data_start..data_end];
+            let buf = match method {
+                0 => {
+                    if comp_size != uncomp_size {
+                        return Err(err_msg("stored zip entry size mismatch"));
+                    }
+                    raw.to_vec()
+                }
+                8 => {
+                    let mut out = Vec::with_capacity(uncomp_size.min(1024 * 1024));
+                    DeflateDecoder::new(raw)
+                        .take((MAX_EXTRACTED_BINARY_BYTES as u64) + 1)
+                        .read_to_end(&mut out)
+                        .map_err(|e| err_msg(format!("decompress zip entry: {e}")))?;
+                    if out.len() > MAX_EXTRACTED_BINARY_BYTES {
+                        return Err(err_msg("decompressed zip entry exceeds safety cap"));
+                    }
+                    if out.len() != uncomp_size {
+                        return Err(err_msg(format!(
+                            "zip entry size mismatch: expected {uncomp_size}, got {}",
+                            out.len()
+                        )));
+                    }
+                    out
+                }
+                other => {
+                    return Err(err_msg(format!(
+                        "unsupported zip compression method {other}"
+                    )));
+                }
+            };
+            let actual_crc = crc32_ieee(&buf);
+            if actual_crc != expected_crc {
+                return Err(err_msg(format!(
+                    "zip CRC-32 mismatch for `{trimmed}`: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+                )));
+            }
+            extracted = Some(buf);
+        }
+
+        cd_pos = next_cd;
+    }
+
+    if cd_pos != cd_end {
+        return Err(err_msg("invalid zip central directory size"));
+    }
+
+    extracted.ok_or_else(|| err_msg("zip archive missing `arks` or `arks.exe` binary"))
 }
 
 /// Extract `arks` or `arks.exe` from a `.tar.gz` archive in pure Rust with strict
@@ -1025,27 +1312,81 @@ fn parse_pax_path(data: &[u8]) -> Option<String> {
     None
 }
 
-fn validate_tar_path(path: &str) -> CliResult<()> {
+fn is_unsafe_archive_path(path: &str) -> bool {
     let b = path.as_bytes();
-    if path.is_empty()
+    path.is_empty()
         || path.contains('\0')
         || path.starts_with(['/', '\\'])
         || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
         || path.split(['/', '\\']).any(|s| s == "..")
-    {
+}
+
+fn validate_tar_path(path: &str) -> CliResult<()> {
+    if is_unsafe_archive_path(path) {
         return Err(err_msg(format!("rejected unsafe tar entry path `{path}`")));
+    }
+    Ok(())
+}
+
+fn validate_zip_path(path: &str) -> CliResult<()> {
+    if is_unsafe_archive_path(path) {
+        return Err(err_msg(format!("rejected unsafe zip entry path `{path}`")));
     }
     Ok(())
 }
 
 fn is_arks_binary_path(path: &str) -> bool {
     let parts: Vec<&str> = path
-        .split('/')
+        .split(['/', '\\'])
         .filter(|s| !s.is_empty() && *s != ".")
         .collect();
     !parts.is_empty()
         && parts.len() <= 3
         && matches!(parts.last().copied(), Some("arks" | "arks.exe"))
+}
+
+fn is_stale_update_backup_name(name: &str, current_pid: u32) -> bool {
+    let Some(rest) = name.strip_prefix(".arks-update.") else {
+        return false;
+    };
+    let Some((pid_str, suffix)) = rest.split_once(".bak") else {
+        return false;
+    };
+    if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(pid) = pid_str.parse::<u32>() else {
+        return false;
+    };
+    if pid == current_pid {
+        return false;
+    }
+    suffix.is_empty()
+        || (suffix.starts_with('.') && suffix.len() > 1 && !suffix[1..].contains(['.', '/', '\\']))
+}
+
+fn cleanup_stale_update_backups(install_path: &Path) {
+    let dir = install_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let current_pid = std::process::id();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !is_stale_update_backup_name(name_str, current_pid) {
+            continue;
+        }
+        let path = entry.path();
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 fn sibling_temp_paths(install_path: &Path) -> CliResult<(PathBuf, PathBuf)> {
@@ -1123,6 +1464,7 @@ fn atomic_install_with_probe_and_rollback(
     binary_bytes: &[u8],
 ) -> CliResult<String> {
     let (staged, backup) = sibling_temp_paths(install_path)?;
+    cleanup_stale_update_backups(install_path);
     let _ = fs::remove_file(&staged);
     let _ = fs::remove_file(&backup);
 
@@ -1265,5 +1607,340 @@ mod tests {
         assert!(p.check && p.yes && p.force);
         assert!(parse_update_args(&["--bogus".into()]).is_err());
         assert!(parse_update_args(&["extra".into()]).is_err());
+    }
+
+    struct TestZipSpec<'a> {
+        name: &'a str,
+        data: &'a [u8],
+        method: u16,
+        flags: u16,
+        crc_override: Option<u32>,
+        uncomp_size_override: Option<u32>,
+        data_descriptor: bool,
+        external_attrs: u32,
+        ver_made_by: u16,
+    }
+
+    impl<'a> TestZipSpec<'a> {
+        fn stored(name: &'a str, data: &'a [u8]) -> Self {
+            Self {
+                name,
+                data,
+                method: 0,
+                flags: 0,
+                crc_override: None,
+                uncomp_size_override: None,
+                data_descriptor: false,
+                external_attrs: 0,
+                ver_made_by: 0x0314,
+            }
+        }
+    }
+
+    fn build_test_zip(entries: &[TestZipSpec<'_>]) -> Vec<u8> {
+        use flate2::{Compression, write::DeflateEncoder};
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+
+        for e in entries {
+            let compressed = match e.method {
+                0 => e.data.to_vec(),
+                8 => {
+                    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                    enc.write_all(e.data).unwrap();
+                    enc.finish().unwrap()
+                }
+                _ => e.data.to_vec(),
+            };
+            let crc = e.crc_override.unwrap_or_else(|| crc32_ieee(e.data));
+            let comp_len = u32::try_from(compressed.len()).unwrap();
+            let uncomp_len = e
+                .uncomp_size_override
+                .unwrap_or_else(|| u32::try_from(e.data.len()).unwrap());
+            let name_bytes = e.name.as_bytes();
+            let name_len = u16::try_from(name_bytes.len()).unwrap();
+            let flags = if e.data_descriptor {
+                e.flags | 0x0008
+            } else {
+                e.flags
+            };
+            let lfh_offset = u32::try_from(out.len()).unwrap();
+
+            out.extend_from_slice(&ZIP_LFH_SIG.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&e.method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(if e.data_descriptor { 0 } else { crc }).to_le_bytes());
+            out.extend_from_slice(&(if e.data_descriptor { 0 } else { comp_len }).to_le_bytes());
+            out.extend_from_slice(&(if e.data_descriptor { 0 } else { uncomp_len }).to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(&compressed);
+            if e.data_descriptor {
+                out.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
+                out.extend_from_slice(&crc.to_le_bytes());
+                out.extend_from_slice(&comp_len.to_le_bytes());
+                out.extend_from_slice(&uncomp_len.to_le_bytes());
+            }
+
+            cd.extend_from_slice(&ZIP_CD_SIG.to_le_bytes());
+            cd.extend_from_slice(&e.ver_made_by.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&flags.to_le_bytes());
+            cd.extend_from_slice(&e.method.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&comp_len.to_le_bytes());
+            cd.extend_from_slice(&uncomp_len.to_le_bytes());
+            cd.extend_from_slice(&name_len.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&e.external_attrs.to_le_bytes());
+            cd.extend_from_slice(&lfh_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = u32::try_from(out.len()).unwrap();
+        let cd_size = u32::try_from(cd.len()).unwrap();
+        let count = u16::try_from(entries.len()).unwrap();
+        out.extend_from_slice(&cd);
+
+        out.extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn unit_zip_extraction_stored_deflate_and_guards() {
+        let exe_payload = b"MZ-fake-arks-exe-payload-0123456789";
+
+        // 1. Stored (`method=0`) with companion docs.
+        let z_stored = build_test_zip(&[
+            TestZipSpec::stored("arks-x86_64-pc-windows-msvc/", b""),
+            TestZipSpec::stored("arks-x86_64-pc-windows-msvc/README.md", b"readme"),
+            TestZipSpec::stored("arks-x86_64-pc-windows-msvc/arks.exe", exe_payload),
+        ]);
+        assert_eq!(
+            extract_artifact_binary("zip", &z_stored).unwrap(),
+            exe_payload
+        );
+
+        // 2. Deflate (`method=8`) + bit-3 Data Descriptor.
+        let mut def_spec =
+            TestZipSpec::stored("arks-aarch64-pc-windows-msvc/arks.exe", exe_payload);
+        def_spec.method = 8;
+        def_spec.data_descriptor = true;
+        let z_deflate = build_test_zip(&[def_spec]);
+        assert_eq!(
+            extract_artifact_binary("zip", &z_deflate).unwrap(),
+            exe_payload
+        );
+
+        // 3. Backslash entry name.
+        let z_backslash = build_test_zip(&[TestZipSpec::stored(
+            r"arks-x86_64-pc-windows-msvc\arks.exe",
+            exe_payload,
+        )]);
+        assert_eq!(
+            extract_artifact_binary("zip", &z_backslash).unwrap(),
+            exe_payload
+        );
+
+        // 4. Zip-slip traversal rejected even on non-binary side entries.
+        for bad_name in [
+            "../evil.txt",
+            r"a\..\..\evil.exe",
+            "/etc/passwd",
+            "C:evil.exe",
+        ] {
+            let z_bad = build_test_zip(&[
+                TestZipSpec::stored(bad_name, b"x"),
+                TestZipSpec::stored("arks.exe", exe_payload),
+            ]);
+            let err = extract_artifact_binary("zip", &z_bad).unwrap_err();
+            assert!(
+                err.to_string().contains("unsafe zip entry path"),
+                "expected unsafe zip entry path for {bad_name}, got: {err}"
+            );
+        }
+
+        // 5. CRC-32 mismatch rejected.
+        let mut bad_crc = TestZipSpec::stored("arks.exe", exe_payload);
+        bad_crc.crc_override = Some(0xDEAD_BEEF);
+        let z_crc = build_test_zip(&[bad_crc]);
+        assert!(
+            extract_artifact_binary("zip", &z_crc)
+                .unwrap_err()
+                .to_string()
+                .contains("CRC-32 mismatch")
+        );
+
+        // 6. Encrypted entry rejected.
+        let mut enc_spec = TestZipSpec::stored("arks.exe", exe_payload);
+        enc_spec.flags = ZIP_FLAG_ENCRYPTED;
+        let z_enc = build_test_zip(&[enc_spec]);
+        assert!(
+            extract_artifact_binary("zip", &z_enc)
+                .unwrap_err()
+                .to_string()
+                .contains("encrypted")
+        );
+
+        // 7. Unsupported compression method rejected.
+        let mut bad_method = TestZipSpec::stored("arks.exe", exe_payload);
+        bad_method.method = 99;
+        let z_method = build_test_zip(&[bad_method]);
+        assert!(
+            extract_artifact_binary("zip", &z_method)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported zip compression method")
+        );
+
+        // 8. Zip64 sentinel in EOCD rejected.
+        let mut z_zip64 = z_stored;
+        let eocd_off = z_zip64.len() - ZIP_EOCD_MIN_LEN;
+        z_zip64[eocd_off + 10..eocd_off + 12].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        assert!(
+            extract_artifact_binary("zip", &z_zip64)
+                .unwrap_err()
+                .to_string()
+                .contains("zip64")
+        );
+
+        // 9. Multiple binaries rejected.
+        let z_multi = build_test_zip(&[
+            TestZipSpec::stored("a/arks.exe", exe_payload),
+            TestZipSpec::stored("b/arks.exe", exe_payload),
+        ]);
+        assert!(
+            extract_artifact_binary("zip", &z_multi)
+                .unwrap_err()
+                .to_string()
+                .contains("multiple")
+        );
+
+        // 10. Missing binary rejected (including UNIX=3 & macOS=19 symlinks named arks).
+        let mut sym_spec = TestZipSpec::stored("arks", b"other");
+        sym_spec.external_attrs = 0o12_0000 << 16;
+        let mut mac_sym = TestZipSpec::stored("arks.exe", b"../real_arks");
+        mac_sym.ver_made_by = (19 << 8) | 20;
+        mac_sym.external_attrs = 0o12_0000 << 16;
+        let z_missing =
+            build_test_zip(&[TestZipSpec::stored("README.md", b"hi"), sym_spec, mac_sym]);
+        assert!(
+            extract_artifact_binary("zip", &z_missing)
+                .unwrap_err()
+                .to_string()
+                .contains("missing")
+        );
+
+        // 11. LFH vs CD consistency checks (metadata mismatch without bit 3, name mismatch, LFH flags/method).
+        let mut z_lfh_size = build_test_zip(&[TestZipSpec::stored("arks.exe", exe_payload)]);
+        z_lfh_size[18..22].copy_from_slice(&1u32.to_le_bytes());
+        z_lfh_size[22..26].copy_from_slice(&1u32.to_le_bytes());
+        assert!(
+            extract_artifact_binary("zip", &z_lfh_size)
+                .unwrap_err()
+                .to_string()
+                .contains("local header metadata mismatch")
+        );
+        let mut z_lfh_name = build_test_zip(&[TestZipSpec::stored("arks.exe", exe_payload)]);
+        z_lfh_name[30..38].copy_from_slice(b"decoy.tx");
+        assert!(
+            extract_artifact_binary("zip", &z_lfh_name)
+                .unwrap_err()
+                .to_string()
+                .contains("local header name mismatch")
+        );
+        let mut z_lfh_enc = build_test_zip(&[TestZipSpec::stored("arks.exe", exe_payload)]);
+        z_lfh_enc[6..8].copy_from_slice(&ZIP_FLAG_ENCRYPTED.to_le_bytes());
+        assert!(
+            extract_artifact_binary("zip", &z_lfh_enc)
+                .unwrap_err()
+                .to_string()
+                .contains("encrypted")
+        );
+
+        // 12. Zip-bomb exceeding MAX_EXTRACTED_BINARY_BYTES rejected via bounded DeflateDecoder.
+        let bomb_raw = vec![0u8; MAX_EXTRACTED_BINARY_BYTES + 1024];
+        let mut bomb_spec = TestZipSpec::stored("arks.exe", &bomb_raw);
+        bomb_spec.method = 8;
+        // Claim valid-looking uncompressed size within cap to verify actual stream cap!
+        bomb_spec.uncomp_size_override = Some(1024);
+        let z_bomb = build_test_zip(&[bomb_spec]);
+        assert!(
+            extract_artifact_binary("zip", &z_bomb)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds safety cap")
+        );
+    }
+
+    #[test]
+    fn unit_stale_bak_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let cur_pid = std::process::id();
+        let other_pid = cur_pid.wrapping_add(1).max(1);
+
+        let stale_plain = dir.path().join(format!(".arks-update.{other_pid}.bak"));
+        let stale_exe = dir.path().join(format!(".arks-update.{other_pid}.bak.exe"));
+        let cur_bak = dir.path().join(format!(".arks-update.{cur_pid}.bak.exe"));
+        let cur_staged = dir
+            .path()
+            .join(format!(".arks-update.{cur_pid}.staged.exe"));
+        let keep_bak = dir.path().join("keep.bak");
+        let target_exe = dir.path().join("arks.exe");
+
+        for p in [
+            &stale_plain,
+            &stale_exe,
+            &cur_bak,
+            &cur_staged,
+            &keep_bak,
+            &target_exe,
+        ] {
+            fs::write(p, b"test").unwrap();
+        }
+
+        cleanup_stale_update_backups(&target_exe);
+
+        assert!(!stale_plain.exists());
+        assert!(!stale_exe.exists());
+        assert!(cur_bak.exists());
+        assert!(cur_staged.exists());
+        assert!(keep_bak.exists());
+        assert!(target_exe.exists());
+
+        assert!(is_stale_update_backup_name(
+            ".arks-update.42.bak",
+            cur_pid + 42
+        ));
+        assert!(is_stale_update_backup_name(
+            ".arks-update.42.bak.exe",
+            cur_pid + 42
+        ));
+        assert!(!is_stale_update_backup_name(".arks-update.abc.bak", 1));
+        assert!(!is_stale_update_backup_name(".arks-update..bak", 1));
+        assert!(!is_stale_update_backup_name(
+            ".arks-update.42.bak.exe.tmp",
+            1
+        ));
+        assert!(!is_stale_update_backup_name(
+            &format!(".arks-update.{cur_pid}.bak.exe"),
+            cur_pid
+        ));
     }
 }
