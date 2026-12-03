@@ -1,0 +1,168 @@
+{
+  "gate": "G61-G70",
+  "cumulative_v2_gates_passed": "31/31 (G40-G70)",
+  "program": "arks v2.0 Frontier Scale, VFS, AI Agent Platform, Enterprise Forge, Trust & Ecosystem R&D Program",
+  "status": "PASS",
+  "in_docker": true,
+  "started_at": "2026-12-03T12:56:17Z",
+  "finished_at": "2026-12-03T13:09:32Z",
+  "git_version": "git version 2.47.3",
+  "openssh_version": "OpenSSH_10.0p2 Debian-7+deb13u4, OpenSSL 3.5.7 9 Jun 2026",
+  "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "head_sha": "6d3de22",
+  "workspace_version": "1.3.0",
+  "pypi_version": "1.3.0",
+  "release_scheduled": false,
+  "gates": {
+    "G61": {
+      "status": "PASS",
+      "scope": "Master SoT/plan, public-surface strict check, frozen 1.3.0 version & <2000 LOC / 0 Hangul / 0 unwrap prod hygiene",
+      "public_surface_drift_strict": "PASS",
+      "prod_hygiene": {
+        "status": "PASS",
+        "all_prod_rs_scanned": 604,
+        "srp_over_2000_hits": 0,
+        "prod_hangul_hits": 0,
+        "v2_files_scanned": 84,
+        "v2_unwrap_todo_hits": 0,
+        "log_file": "g61-prod-hygiene.txt"
+      },
+      "log_file": "g61-public-surface.log"
+    },
+    "G62": {
+      "status": "PASS",
+      "scope": "1M+ monorepo Git core scale (streaming pack, name-hash v2, bitmap/MIDX, SDIR, SHA-256)",
+      "tests_passed": 105,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "suites": 4,
+      "log_file": "g62-monorepo-scale.log"
+    },
+    "G63": {
+      "status": "PASS",
+      "scope": "Binary/mmap K-DAG & DirstateV2, 2-hex sidecar, <10ms K-Flow & G55-G58 engine integrity",
+      "tests_passed": 180,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "suites": 12,
+      "log_file": "g63-kinetic-scale.log"
+    },
+    "G64": {
+      "status": "PASS",
+      "scope": "Default-build CoW, cross-OS VFS, OS watchers, fsmonitor--daemon IPC & G59 VFS suite",
+      "tests_passed": 55,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "suites": 6,
+      "log_file": "g64-vfs-cow-fsmonitor.log"
+    },
+    "G65": {
+      "status": "PASS",
+      "scope": "Debian Trixie pin, Protocol v2 + arks-kinetic-v1, HTTP/2 + IPv6, PQ SSH, backfill & compat",
+      "tests_passed": 34,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "suites": 6,
+      "log_file": "g65-wire-pq-ssh.log",
+      "cleanroom_pin_receipt": "receipt_g65.json"
+    },
+    "G66": {
+      "status": "PASS",
+      "scope": "Built-in MCP server, tree-sitter AST K-Merge, Semantic Intent Graph, 4-provider agent & WASM core",
+      "tests_passed": 64,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "suites": 9,
+      "log_file": "g66-mcp-ast-agent.log"
+    },
+    "G67": {
+      "status": "PASS",
+      "scope": "ws spawn --colocate, Arks-Change-Id/patch-id + stack sync, interactive TUI & CLI Core 2",
+      "tests_passed": 27,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "suites": 4,
+      "log_file": "g67-colocate-tui-cli.log"
+    },
+    "G68": {
+      "status": "PASS",
+      "scope": "Enterprise Forge (SQLite WAL, streaming LFS/S3, trigram search, CI/MQ, SAML/Passkeys/RBAC/SSE/Canvas/QR/stack)",
+      "tests_passed": 161,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "suites": 6,
+      "log_file": "g68-enterprise-forge.log"
+    },
+    "G69": {
+      "status": "PASS",
+      "scope": "DSSE/SLSA attestations, signed audit.jsonl, streaming secret scan, 8 fuzz targets & Kani mirrors",
+      "tests_passed": 368,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "suites": 7,
+      "log_file": "g69-crypto-fuzz-formal.log"
+    },
+    "G70": {
+      "status": "PASS",
+      "scope": "arks update self-updater, 7-check packaging readiness & cross-OS APFS/NTFS-ReFS oracles",
+      "tests_passed": 10,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "suites": 3,
+      "log_file": "g70-updater-oracles.log",
+      "packaging_checks_passed": 7,
+      "packaging_checks_total": 7,
+      "packaging_receipt": "g70-packaging.json"
+    }
+  },
+  "g40_cleanroom_ip": {
+    "status": "PASS",
+    "packages": 172,
+    "ws_members": 21,
+    "rs_scanned": 575,
+    "violations": 0,
+    "log_file": "g40-check.json"
+  },
+  "osv_audit": {
+    "status": "PASS",
+    "mode": "live",
+    "packages_audited": 151,
+    "vulns_found": 0,
+    "log_file": "osv-audit.json"
+  },
+  "g70_packaging": {
+    "status": "PASS",
+    "checks_passed": 7,
+    "checks_total": 7,
+    "external_publish_executed": false,
+    "log_file": "g70-packaging.json"
+  },
+  "non_regression": {
+    "status": "PASS",
+    "g40_g60_and_v1_tests_passed": 39,
+    "v1_regressions": 0,
+    "log_file": "non-regression.log"
+  },
+  "totals": {
+    "g61_g70_tests_passed": 1004,
+    "non_regression_tests_passed": 39,
+    "total_cleanroom_tests_passed": 1043,
+    "total_failed": 0
+  },
+  "host_gates": {
+    "dev_fuse_kernel_mount_available": false,
+    "fanotify_cap_sys_admin_available": false,
+    "apple_fskit_team_id_entitlement": false,
+    "windows_projfs_kernel_driver": false,
+    "physical_fido2_token_present": false,
+    "live_forge_secrets_present": false,
+    "macos_apfs_native_host": false,
+    "windows_ntfs_native_host": false,
+    "external_publish_a2_owner_only": true
+  },
+  "honesty_notes": [
+    "Ongoing non-release R&D certification on dedicated integration branch v2.0 (release_scheduled: false); passing G61-G70 certifies frontier readiness but does NOT authorize release promotion, main/v1.0 merge, version bump past 1.3.0, tagging, or external registry publishing (strictly Level A2 owner-only).",
+    "Host-gated kernel/OS boundaries reported honestly: dev_fuse_kernel_mount_available=false, macos_apfs_native_host=false, windows_ntfs_native_host=false, live_forge_secrets_present=false; native macOS APFS and Windows NTFS/ReFS oracles execute natively on GitHub macos-15 and windows-2025 CI runners while portable contracts also execute in Linux Docker.",
+    "Miri UB verification and Kani formal bounded model-checking proofs execute in dedicated CI workflow .github/workflows/g69-formal-and-supply-chain.yml alongside deterministic mirrored proofs verified in this Docker clean-room run."
+  ]
+}
