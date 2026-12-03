@@ -163,6 +163,11 @@ fn acquire_in_process_repo_lock(key: &Path) -> OwnedRepoSlotGuard {
 }
 
 fn is_lock_stale(lock_path: &Path, stale_after: Duration) -> bool {
+    if let Some(pid) = crate::web_ui::store::parse_lockfile_pid(lock_path)
+        && crate::web_ui::store::is_other_pid_alive_strict(pid) == Some(false)
+    {
+        return true;
+    }
     match fs::metadata(lock_path).and_then(|m| m.modified()) {
         Ok(mtime) => mtime
             .elapsed()
@@ -190,7 +195,8 @@ fn acquire_file_lock_with(
             .open(lock_path)
         {
             Ok(mut f) => {
-                let _ = writeln!(f, "pid={}", std::process::id());
+                let payload = format!("pid={}\n", std::process::id());
+                let _ = f.write_all(payload.as_bytes());
                 drop(f);
                 return Ok(FileLockGuard {
                     lock_path: lock_path.to_path_buf(),
@@ -1505,6 +1511,19 @@ mod tests {
         assert!(lock_path.is_file());
         drop(guard);
         assert!(!lock_path.exists());
+
+        #[cfg(target_os = "linux")]
+        {
+            fs::write(&lock_path, b"pid=999999999\n").unwrap();
+            let guard = acquire_file_lock_with(
+                &lock_path,
+                Duration::from_secs(300),
+                Duration::from_secs(2),
+            )
+            .expect("dead-PID ref-gate.lock must be reclaimed immediately");
+            drop(guard);
+            assert!(!lock_path.exists());
+        }
     }
 
     #[test]
