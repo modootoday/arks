@@ -87,12 +87,11 @@ jobs:
       - uses: actions/checkout@v7
         if: needs.changes.outputs.code_changed == 'true'
 
-      - name: Install stable Rust (rustfmt + clippy + wasm32)
+      - name: Install stable Rust (rustfmt + clippy)
         if: needs.changes.outputs.code_changed == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          target: wasm32-unknown-unknown
 
       - name: Cache Cargo
         if: needs.changes.outputs.code_changed == 'true'
@@ -115,6 +114,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -d crates/arks-revset ]; then
+            rustup target add wasm32-unknown-unknown
             cargo check --locked --target wasm32-unknown-unknown --no-default-features --features wasm -p arks-lease
             cargo check --locked --target wasm32-unknown-unknown --no-default-features --features wasm -p arks-revset
           else
