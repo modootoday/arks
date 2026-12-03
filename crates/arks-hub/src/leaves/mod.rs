@@ -20,6 +20,7 @@ pub(crate) mod label;
 pub(crate) mod milestone;
 pub(crate) mod misc;
 pub(crate) mod pr;
+pub(crate) mod pr_checks;
 pub(crate) mod project;
 pub(crate) mod release;
 pub(crate) mod repo;

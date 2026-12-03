@@ -1128,3 +1128,74 @@ fn pr_comment_and_close_comment_fall_back_to_issues_endpoint() {
         .collect();
     pr::run(&mock.ctx, &close_args, &mut out2).expect("pr close -c falls back to issues");
 }
+
+#[test]
+fn pr_create_applies_comma_labels_assignees_and_reviewers_when_omitted_by_pulls() {
+    let mock = spawn_mock_github(move |method, path, _body| match (method, path) {
+        ("POST", "/repos/modootoday/arks/pulls") => (
+            201,
+            "Created",
+            json!({
+                "number": 630,
+                "html_url": "https://github.com/modootoday/arks/pull/630",
+                "labels": [],
+                "assignees": [],
+                "requested_reviewers": []
+            }),
+        ),
+        ("POST", "/repos/modootoday/arks/issues/630/labels") => (
+            200,
+            "OK",
+            json!([{"name": "port/all-active"}, {"name": "bug"}]),
+        ),
+        ("POST", "/repos/modootoday/arks/issues/630/assignees") => {
+            (201, "Created", json!({"assignees": [{"login": "myso-kr"}]}))
+        }
+        ("POST", "/repos/modootoday/arks/pulls/630/requested_reviewers") => (
+            201,
+            "Created",
+            json!({"requested_reviewers": [{"login": "octocat"}]}),
+        ),
+        _ => (404, "Not Found", json!({"message": "unexpected route"})),
+    });
+
+    let mut out = Vec::new();
+    let args: Vec<String> = [
+        "create",
+        "-B",
+        "v2.0",
+        "-H",
+        "agy/fix/labels",
+        "-t",
+        "fix(hub): comma labels and follow-ups",
+        "-b",
+        "body",
+        "--label",
+        "port/all-active, bug, PORT/ALL-ACTIVE",
+        "--assignee",
+        "myso-kr",
+        "--reviewer",
+        "octocat",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    pr::run(&mock.ctx, &args, &mut out).expect("pr create succeeds");
+    assert_eq!(
+        String::from_utf8(out).unwrap().trim(),
+        "https://github.com/modootoday/arks/pull/630"
+    );
+
+    let log = mock.seen.lock().unwrap();
+    assert_eq!(log.len(), 4, "{log:?}");
+    assert_eq!(log[0].1, "/repos/modootoday/arks/pulls");
+    assert_eq!(log[1].1, "/repos/modootoday/arks/issues/630/labels");
+    assert_eq!(log[1].2, json!({"labels": ["port/all-active", "bug"]}));
+    assert_eq!(log[2].1, "/repos/modootoday/arks/issues/630/assignees");
+    assert_eq!(log[2].2, json!({"assignees": ["myso-kr"]}));
+    assert_eq!(
+        log[3].1,
+        "/repos/modootoday/arks/pulls/630/requested_reviewers"
+    );
+    assert_eq!(log[3].2, json!({"reviewers": ["octocat"]}));
+}
