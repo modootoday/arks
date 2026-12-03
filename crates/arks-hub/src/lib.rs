@@ -455,6 +455,15 @@ fn api_base() -> String {
             }
         }
     }
+    let has_local_hub_token_env = ["ARKS_HUB_TOKEN", "ARKS_HUB_TOKEN_FILE"]
+        .iter()
+        .any(|k| env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+    let has_gh_token_env = ["GH_TOKEN", "GITHUB_TOKEN"]
+        .iter()
+        .any(|k| env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
+    if !has_local_hub_token_env && has_gh_token_env {
+        return "https://api.github.com".into();
+    }
     "http://127.0.0.1:3920".into()
 }
 
