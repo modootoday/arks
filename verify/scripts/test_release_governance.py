@@ -415,6 +415,7 @@ Initial 1.3.0 release with scale benchmarks and stress hardening.
         docs_sync = (REPO_ROOT / ".github" / "workflows" / "release-docs-sync.yml").read_text(
             encoding="utf-8"
         )
+        self.assertIn("github.event.workflow_run.event == 'push'", main_sync)
         self.assertIn("!contains(github.event.workflow_run.head_branch, '-')", main_sync)
         self.assertIn("for br in v1.0 v2.0", main_sync)
         self.assertIn("github.event.release.prerelease != true", docs_sync)
