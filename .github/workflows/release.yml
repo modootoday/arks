@@ -469,6 +469,14 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v4.1.4
+
+      - name: Sign OCI container image by digest
+        env:
+          IMAGE_REF: ghcr.io/modootoday/arks@${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "$IMAGE_REF"
+
   # --- Approve-gated OIDC: crates.io ---
   publish-crates:
     name: publish crates.io (OIDC)
