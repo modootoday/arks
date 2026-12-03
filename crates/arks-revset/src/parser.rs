@@ -319,8 +319,8 @@ impl Parser<'_> {
         let zero_arg = matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RParen));
 
         match name.as_str() {
-            "all" | "none" | "trunk" | "mutable" | "immutable" | "conflicts" | "divergent"
-            | "mine" | "verified" | "unverified" | "leased" => {
+            "all" | "none" | "trunk" | "mutable" | "draft" | "immutable" | "conflicts"
+            | "divergent" | "mine" | "verified" | "unverified" | "leased" => {
                 if !zero_arg {
                     return Err(RevsetError::InvalidArgs {
                         func: name,
@@ -332,7 +332,7 @@ impl Parser<'_> {
                     "all" => RevsetExpr::All,
                     "none" => RevsetExpr::None,
                     "trunk" => RevsetExpr::Trunk,
-                    "mutable" => RevsetExpr::Mutable,
+                    "mutable" | "draft" => RevsetExpr::Mutable,
                     "immutable" => RevsetExpr::Immutable,
                     "conflicts" => RevsetExpr::Conflicts,
                     "divergent" => RevsetExpr::Divergent,
@@ -674,5 +674,18 @@ mod tests {
             ")".repeat(MAX_FILESET_DEPTH)
         );
         assert!(parse_revset(&ok_file_fn).is_ok());
+    }
+
+    #[test]
+    fn draft_alias_parses_to_mutable() {
+        assert_eq!(parse_revset("draft()").unwrap(), RevsetExpr::Mutable);
+        assert_eq!(
+            parse_revset("draft() & ~conflicts()").unwrap(),
+            parse_revset("mutable() & ~conflicts()").unwrap()
+        );
+        assert!(matches!(
+            parse_revset("draft(1)"),
+            Err(RevsetError::InvalidArgs { .. })
+        ));
     }
 }
