@@ -40,9 +40,13 @@ use std::time::Duration;
 pub const DEFAULT_UPDATE_MANIFEST_URL: &str =
     "https://github.com/modootoday/arks/releases/latest/download/manifest.json";
 
-/// Embedded release Ed25519 verifying key (empty on non-release builds; override via
-/// `--verify-key` or `ARKS_UPDATE_VERIFY_KEY`).
-pub const EMBEDDED_RELEASE_VERIFY_KEY_HEX: &str = "";
+/// Embedded official release Ed25519 verifying keys (active release-signing key + offline
+/// standby rotation key, comma-separated; override via `--verify-key`, `ARKS_UPDATE_VERIFY_KEY`,
+/// or `arks.updateVerifyKey`).
+pub const EMBEDDED_RELEASE_VERIFY_KEY_HEX: &str = concat!(
+    "94c9cce6fc1fec6701ebe9807cd9f2a7400f3bfd1cef2aeb8b61db7d0877ff15,",
+    "da6d76fbd07d01c5ec5b48e2a4fdc083b0f7134bc4466b6760be274630c0146e"
+);
 
 const MAX_METADATA_BYTES: usize = 1024 * 1024;
 const MAX_DSSE_PAYLOAD_BYTES: usize = 512 * 1024;
@@ -1942,5 +1946,14 @@ mod tests {
             &format!(".arks-update.{cur_pid}.bak.exe"),
             cur_pid
         ));
+    }
+
+    #[test]
+    fn embedded_release_verify_keys_parse_two_key_rotation_pair() {
+        let keys = resolve_trusted_keys(Some(EMBEDDED_RELEASE_VERIFY_KEY_HEX))
+            .expect("embedded release Ed25519 verifying keys must parse");
+        assert_eq!(keys.len(), 2);
+        let ids: Vec<String> = keys.iter().map(ed25519_key_id).collect();
+        assert_eq!(ids, vec!["15dd4ecaa5c8f2b7", "7d2ab1d8ec83ce97"]);
     }
 }
