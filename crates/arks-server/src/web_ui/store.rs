@@ -667,7 +667,41 @@ pub(crate) struct FileLockGuard {
     _in_proc: OwnedStoreSlotGuard,
 }
 
+/// Parse `pid=<u32>` written inside an arks cross-process lockfile (`store.json.lock`
+/// or `ref-gate.lock`). Returns `None` if unreadable, empty (mid-creation), or malformed.
+pub(crate) fn parse_lockfile_pid(path: &Path) -> Option<u32> {
+    let text = fs::read_to_string(path).ok()?;
+    let pid_str = text.trim().strip_prefix("pid=")?;
+    let pid = pid_str.trim().parse::<u32>().ok()?;
+    if pid == 0 { None } else { Some(pid) }
+}
+
+/// Strict cross-process PID liveness probe without `unsafe` or subprocesses.
+/// Returns `Some(true)` if definitely alive, `Some(false)` if definitely dead (Linux `/proc`),
+/// or `None` when liveness cannot be reliably determined on this platform.
+pub(crate) fn is_other_pid_alive_strict(pid: u32) -> Option<bool> {
+    if pid == std::process::id() {
+        return Some(true);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new("/proc/self").exists() {
+            return Some(Path::new(&format!("/proc/{pid}")).exists());
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 fn is_store_lock_stale(lock_path: &Path, stale_after: std::time::Duration) -> bool {
+    if let Some(pid) = parse_lockfile_pid(lock_path)
+        && is_other_pid_alive_strict(pid) == Some(false)
+    {
+        return true;
+    }
     match fs::metadata(lock_path).and_then(|m| m.modified()) {
         Ok(mtime) => mtime
             .elapsed()
@@ -695,7 +729,8 @@ fn acquire_store_file_lock_with(
             .open(lock_path)
         {
             Ok(mut f) => {
-                let _ = writeln!(f, "pid={}", std::process::id());
+                let payload = format!("pid={}\n", std::process::id());
+                let _ = f.write_all(payload.as_bytes());
                 drop(f);
                 return Ok(StoreFileLock {
                     lock_path: lock_path.to_path_buf(),
@@ -925,8 +960,8 @@ fn is_other_pid_alive(pid: u32, path: &Path) -> bool {
     }
 }
 
-/// Sweep dead-PID `.store.json.<pid>.<seq>.tmp` files in `forge_dir` using a caller-supplied
-/// liveness predicate (returns number of removed stale files).
+/// Sweep dead-PID `.store.json.<pid>.<seq>.tmp` temp files and dead-PID `store.json.lock`
+/// lockfiles in `forge_dir` using a caller-supplied liveness predicate (returns removed count).
 pub(crate) fn sweep_stale_temps_in_dir_with<F>(forge_dir: &Path, mut is_alive: F) -> usize
 where
     F: FnMut(u32, &Path) -> bool,
@@ -940,7 +975,12 @@ where
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        let Some(pid) = parse_store_temp_pid(&name) else {
+        let pid = if name == "store.json.lock" {
+            parse_lockfile_pid(&path)
+        } else {
+            parse_store_temp_pid(&name)
+        };
+        let Some(pid) = pid else {
             continue;
         };
         if !is_alive(pid, &path) && fs::remove_file(&path).is_ok() {
@@ -950,10 +990,31 @@ where
     removed
 }
 
-/// Sweep stale dead-PID `.store.json.*.tmp` files for a single repository (or multi-repo root).
+fn sweep_stale_ref_gate_lock<F>(repo_dir: &Path, mut is_alive: F) -> usize
+where
+    F: FnMut(u32, &Path) -> bool,
+{
+    let mut removed = 0usize;
+    for lock_path in [
+        repo_dir.join("arks").join("locks").join("ref-gate.lock"),
+        repo_dir.join("arks-ref-gate.lock"),
+    ] {
+        if let Some(pid) = parse_lockfile_pid(&lock_path)
+            && !is_alive(pid, &lock_path)
+            && fs::remove_file(&lock_path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Sweep stale dead-PID `.store.json.*.tmp`, `store.json.lock`, and `ref-gate.lock`
+/// files for a single repository (or multi-repo root).
 pub(crate) fn sweep_stale_temps(git_dir: &Path, multi_repo_root: bool) -> usize {
     let mut removed = sweep_stale_temps_in_dir_with(&forge_dir(git_dir), is_other_pid_alive);
     removed += sweep_stale_temps_in_dir_with(&git_dir.join("arks-forge"), is_other_pid_alive);
+    removed += sweep_stale_ref_gate_lock(git_dir, is_other_pid_alive);
     if multi_repo_root {
         let auth_dir = super::multi_repo::multi_repo_auth_dir(git_dir);
         removed += sweep_stale_temps_in_dir_with(&forge_dir(&auth_dir), is_other_pid_alive);
@@ -965,6 +1026,7 @@ pub(crate) fn sweep_stale_temps(git_dir: &Path, multi_repo_root: bool) -> usize 
                     removed += sweep_stale_temps_in_dir_with(&forge_dir(&p), is_other_pid_alive);
                     removed +=
                         sweep_stale_temps_in_dir_with(&p.join("arks-forge"), is_other_pid_alive);
+                    removed += sweep_stale_ref_gate_lock(&p, is_other_pid_alive);
                 }
             }
         }
@@ -1785,6 +1847,60 @@ mod tests {
         assert!(lock_path.is_file());
         drop(fl);
         assert!(!lock_path.exists());
+    }
+
+    #[test]
+    fn store_tx_startup_gc_sweeps_dead_pid_lockfile_and_preserves_live_pid() {
+        let dir = TempDir::new().unwrap();
+        let fdir = forge_dir(dir.path());
+        fs::create_dir_all(&fdir).unwrap();
+        let lock_path = fdir.join("store.json.lock");
+
+        // Live PID lockfile must NOT be swept.
+        fs::write(&lock_path, format!("pid={}\n", 424_242)).unwrap();
+        assert_eq!(
+            sweep_stale_temps_in_dir_with(&fdir, |pid, _| pid == 424_242),
+            0
+        );
+        assert!(lock_path.is_file());
+
+        // Dead PID lockfile MUST be swept immediately by startup GC.
+        fs::write(&lock_path, b"pid=999999999\n").unwrap();
+        assert_eq!(
+            sweep_stale_temps_in_dir_with(&fdir, |pid, _| pid == 424_242),
+            1
+        );
+        assert!(!lock_path.exists());
+
+        // Canonical `arks/locks/ref-gate.lock` dead PID is swept while live PID is preserved.
+        let ref_lock = dir.path().join("arks").join("locks").join("ref-gate.lock");
+        fs::create_dir_all(ref_lock.parent().unwrap()).unwrap();
+        fs::write(&ref_lock, format!("pid={}\n", 424_242)).unwrap();
+        assert_eq!(
+            sweep_stale_ref_gate_lock(dir.path(), |pid, _| pid == 424_242),
+            0
+        );
+        assert!(ref_lock.is_file());
+        fs::write(&ref_lock, b"pid=999999999\n").unwrap();
+        assert_eq!(
+            sweep_stale_ref_gate_lock(dir.path(), |pid, _| pid == 424_242),
+            1
+        );
+        assert!(!ref_lock.exists());
+
+        // On Linux (/proc), acquire_store_file_lock_with must reclaim dead PID even under a long stale window.
+        #[cfg(target_os = "linux")]
+        {
+            fs::write(&lock_path, b"pid=999999999\n").unwrap();
+            let fl = acquire_store_file_lock_with(
+                &lock_path,
+                std::time::Duration::from_secs(300),
+                std::time::Duration::from_secs(2),
+            )
+            .expect("dead-PID store.json.lock must be reclaimed immediately");
+            drop(fl);
+            assert!(!lock_path.exists());
+        }
     }
 
     #[test]
