@@ -1285,8 +1285,10 @@ pub(crate) fn file_times(meta: &fs::Metadata) -> (u32, u32, u32, u32) {
 
 /// Pure mtime clean check shared across platforms:
 /// - Rejects smudged `(0, 0)` index entries so they always re-hash.
-/// - Rejects pre-epoch / negative timestamps and future clock skew (`> now + 1s`).
-/// - Rejects coarse-second (`mtime_nsec == 0`) racy-git entries at or past `now_sec`.
+/// - Rejects pre-epoch / negative timestamps.
+/// - Rejects same-second and future timestamps (`file_sec >= now_sec`) to guard
+///   against coarse kernel timer ticks (4ms Linux / 15.6ms Windows racy-git) and
+///   clock skew.
 pub(crate) fn stat_mtime_clean(
     entry_sec: u32,
     entry_nsec: u32,
@@ -1302,12 +1304,7 @@ pub(crate) fn stat_mtime_clean(
     }
     let f_sec = file_sec as u64;
     let f_nsec = file_nsec as u32;
-    // Future mtime beyond a 1s coarse-timer cushion indicates clock skew: force hash.
-    if f_sec > now_sec.saturating_add(1) {
-        return false;
-    }
-    // Coarse-second mtime in the current/future second is racy-git prone: force hash.
-    if entry_nsec == 0 && f_nsec == 0 && f_sec >= now_sec {
+    if f_sec >= now_sec {
         return false;
     }
     entry_sec == (f_sec as u32) && entry_nsec == f_nsec
@@ -1685,7 +1682,14 @@ mod stat_mtime_clean_tests {
             500,
             now
         ));
-        // Coarse-second (`mtime_nsec == 0`) at `now` is racy-git prone: force hash.
+        // Same-second timestamps (even with subsec nsec) are racy-git prone under coarse kernel timers.
+        assert!(!stat_mtime_clean(
+            now as u32,
+            123_456_789,
+            now as i64,
+            123_456_789,
+            now
+        ));
         assert!(!stat_mtime_clean(now as u32, 0, now as i64, 0, now));
         // Coarse-second strictly in the past matches cleanly.
         assert!(stat_mtime_clean(
