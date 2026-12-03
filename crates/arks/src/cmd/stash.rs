@@ -14,9 +14,7 @@
 //! touch has local changes instead of merging.
 
 use crate::cmd::interactive_patch::cmd_stash_patch;
-use crate::cmd::shared::{
-    abbrev_hex, commit_signature, committer_signature, head_blob_map, resolve_rev, tree_blob_map,
-};
+use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use crate::write_tree::write_tree_from_index;
@@ -255,7 +253,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
         )?,
     }
     untracked.retain(|p| matches(p));
-    let head_map = head_blob_map(repo)?;
+    let head_map = commit_entry_map(repo, &head)?;
     for s in &specs {
         let hit = indexed
             .iter()
@@ -273,12 +271,13 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     }
     let i_tree = tree_of(repo, &index.entries)?;
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let (check_filemode, check_symlinks) = stash_repo_flags(repo);
     // Work-tree state of tracked files (deleted files drop out); outside the
     // pathspec, and with --staged, the index state is kept.
     let mut w_entries = Vec::with_capacity(index.entries.len());
     let mut tracked = Vec::new();
     for e in &index.entries {
-        let staged_change = head_map.get(&e.path) != Some(&e.oid);
+        let staged_change = head_map.get(&e.path) != Some(&(e.oid, e.mode));
         if o.staged || !matches(&e.path) {
             if o.staged && staged_change && matches(&e.path) {
                 tracked.push(e.path.clone());
@@ -314,13 +313,28 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
             continue;
         }
         let mut ent = e.clone();
-        if !crate::cmd::shared::index_stat_matches(e, &meta) {
+        let symlink_replaced_by_file = check_symlinks && e.mode == 0o120000;
+        if symlink_replaced_by_file || !crate::cmd::shared::index_stat_matches(e, &meta) {
             let raw = fs::read(&abs)?;
-            let bytes = eol_cfg
-                .normalize_checkin_for_entry(repo, &work, &e.path, Some(&e.oid), &raw)
-                .into_owned();
+            let bytes = if e.mode == 0o120000 && !check_symlinks {
+                raw.clone()
+            } else {
+                eol_cfg
+                    .normalize_checkin_for_entry(repo, &work, &e.path, Some(&e.oid), &raw)
+                    .into_owned()
+            };
             ent.size = raw.len().min(u32::MAX as usize) as u32;
             ent.oid = put(repo, ObjectKind::Blob, bytes)?;
+        }
+        if symlink_replaced_by_file {
+            ent.mode = if check_filemode {
+                crate::cmd::shared::file_mode(&meta)
+            } else {
+                0o100644
+            };
+        } else if check_filemode && e.mode != 0o120000 {
+            // chmod updates st_mode/ctime without changing mtime or size, so mode
+            // must be checked even when index_stat_matches() skips content hashing.
             ent.mode = crate::cmd::shared::file_mode(&meta);
         }
         if staged_change || ent.oid != e.oid || ent.mode != e.mode {
@@ -379,8 +393,14 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
                     .normalize_checkin_for_entry(repo, &work, p, None, &raw)
                     .into_owned()
             };
+            let byte_len = bytes.len();
             let oid = put(repo, ObjectKind::Blob, bytes)?;
-            u_entries.push(crate::cmd::working_tree::stat_entry(p, oid, &meta));
+            let mut ent = crate::cmd::working_tree::stat_entry(p, oid, &meta);
+            if meta.file_type().is_symlink() {
+                ent.mode = 0o120000;
+                ent.size = byte_len.min(u32::MAX as usize) as u32;
+            }
+            u_entries.push(ent);
         }
         sort_entries(&mut u_entries);
         let u_tree = tree_of(repo, &u_entries)?;
@@ -419,6 +439,13 @@ fn store(repo: &Repository, w: Oid, msg: &str) -> CliResult<()> {
     Ok(())
 }
 
+fn stash_repo_flags(repo: &Repository) -> (bool, bool) {
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let check_filemode = cfg!(unix) && cfg.get_bool("core.filemode").unwrap_or(true);
+    let check_symlinks = cfg!(unix) && cfg.get_bool("core.symlinks").unwrap_or(true);
+    (check_filemode, check_symlinks)
+}
+
 /// Write `oid` (or remove the file when `None`) at `path` and return the
 /// matching stage-0 index entry.
 fn checkout_blob(
@@ -431,17 +458,23 @@ fn checkout_blob(
     let abs = work.join(path);
     match side {
         Some((oid, mode)) => {
-            if let Some(parent) = abs.parent() {
-                fs::create_dir_all(parent)?;
+            crate::cmd::switch_tree::ensure_safe_parent_dir(work, path)?;
+            if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_dir()) {
+                return Err(CliError::Msg(format!("{path}: directory in the way")));
             }
             let _ = fs::remove_file(&abs);
             let payload = repo.get_object(&oid)?.payload;
             if mode == 0o120000 {
                 #[cfg(unix)]
                 {
-                    use std::os::unix::ffi::OsStrExt;
-                    let target = std::ffi::OsStr::from_bytes(&payload);
-                    std::os::unix::fs::symlink(target, &abs)?;
+                    let (_, check_symlinks) = stash_repo_flags(repo);
+                    if check_symlinks {
+                        use std::os::unix::ffi::OsStrExt;
+                        let target = std::ffi::OsStr::from_bytes(&payload);
+                        std::os::unix::fs::symlink(target, &abs)?;
+                    } else {
+                        fs::write(&abs, &payload)?;
+                    }
                 }
                 #[cfg(not(unix))]
                 {
@@ -450,15 +483,19 @@ fn checkout_blob(
             } else {
                 let out = eol_cfg.normalize_checkout(work, repo.common_dir(), path, &payload);
                 fs::write(&abs, out.as_ref())?;
-            }
-            #[cfg(unix)]
-            if mode == 0o100755 {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
+                    fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
+                }
             }
             let meta = fs::symlink_metadata(&abs)?;
             let mut e = crate::cmd::working_tree::stat_entry(path, oid, &meta);
             e.mode = mode;
+            if mode == 0o120000 {
+                e.size = payload.len().min(u32::MAX as usize) as u32;
+            }
             Ok(Some(e))
         }
         None => {
@@ -510,6 +547,7 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
             .map(|e| (e.path.clone(), e.clone()))
             .collect();
         let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+        let (check_filemode, check_symlinks) = stash_repo_flags(&repo);
         for p in &c.tracked {
             let h = head_entries.get(p).copied();
             let cur = idx.get(p);
@@ -524,8 +562,16 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
             if o.staged {
                 // Undo the staged change; the work tree follows only when it
                 // held exactly the staged content.
-                let clean =
-                    worktree_differs(&repo, &work, p, cur.map(|e| &e.oid), &eol_cfg).map(|d| !d)?;
+                let clean = worktree_differs(
+                    &repo,
+                    &work,
+                    p,
+                    cur.map(|e| (e.oid, e.mode)),
+                    &eol_cfg,
+                    check_filemode,
+                    check_symlinks,
+                )
+                .map(|d| !d)?;
                 index.entries.retain(|x| &x.path != p);
                 if clean {
                     if let Some(e) = checkout_blob(&repo, &work, p, h, &eol_cfg)? {
@@ -536,7 +582,7 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
                         crate::cmd::working_tree::stat_entry(
                             p,
                             oid,
-                            &fs::metadata(work.join(p))
+                            &fs::symlink_metadata(work.join(p))
                                 .unwrap_or_else(|_| fs::metadata(&work).unwrap()),
                         )
                     });
@@ -564,6 +610,12 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         println!("Saved working directory and index state {}", c.message);
     }
     Ok(())
+}
+
+/// Path → (blob, mode) of a commit's tree.
+fn commit_entry_map(repo: &Repository, commit: &Oid) -> CliResult<HashMap<String, (Oid, u32)>> {
+    let tree = crate::cmd::log_format::read_commit(repo, commit)?.tree;
+    head_entry_map(repo, &tree)
 }
 
 /// Path → (blob, mode) of a tree.
@@ -835,20 +887,23 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
         .parents
         .first()
         .ok_or_else(|| CliError::Msg("stash commit has no parent".into()))?;
-    let base_map = tree_blob_map(&repo, &base)?;
-    let w_map = tree_blob_map(&repo, &w)?;
+    let base_map = commit_entry_map(&repo, &base)?;
+    let w_map = commit_entry_map(&repo, &w)?;
     let i_map = match wc.parents.get(1) {
-        Some(i) => tree_blob_map(&repo, i)?,
+        Some(i) => commit_entry_map(&repo, i)?,
         None => HashMap::new(),
     };
     let work = work_tree(&repo)?;
-    let head = head_blob_map(&repo)?;
+    let head = match repo.head_oid() {
+        Ok(h) => commit_entry_map(&repo, &h)?,
+        Err(_) => HashMap::new(),
+    };
     let mut index = read_index(&repo)?;
-    let idx: HashMap<String, Oid> = index
+    let idx: HashMap<String, (Oid, u32)> = index
         .entries
         .iter()
         .filter(|e| e.stage() == 0)
-        .map(|e| (e.path.clone(), e.oid))
+        .map(|e| (e.path.clone(), (e.oid, e.mode)))
         .collect();
     let mut paths: Vec<&String> = base_map.keys().chain(w_map.keys()).collect();
     paths.sort();
@@ -858,10 +913,19 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
         .filter(|p| base_map.get(*p) != w_map.get(*p))
         .collect();
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let (check_filemode, check_symlinks) = stash_repo_flags(&repo);
     // Refuse instead of merging when a touched path has local changes.
     for p in &changed {
         let local_dirty = idx.get(*p) != head.get(*p)
-            || worktree_differs(&repo, &work, p, idx.get(*p), &eol_cfg)?;
+            || worktree_differs(
+                &repo,
+                &work,
+                p,
+                idx.get(*p).copied(),
+                &eol_cfg,
+                check_filemode,
+                check_symlinks,
+            )?;
         let head_moved = head.get(*p) != base_map.get(*p);
         if local_dirty || head_moved {
             return Err(CliError::Exit(
@@ -873,27 +937,27 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
             ));
         }
     }
+    // Remove deleted entries before materializing writes so replaced symlinks are unlinked first.
+    let mut to_write: Vec<(&String, (Oid, u32))> = Vec::new();
     for p in &changed {
-        let abs = work.join(p);
-        match w_map.get(*p) {
-            Some(o) => {
-                if let Some(parent) = abs.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let payload = repo.get_object(o)?.payload;
-                let out = eol_cfg.normalize_checkout(&work, repo.common_dir(), p, &payload);
-                fs::write(&abs, out.as_ref())?;
-                if !base_map.contains_key(*p) && i_map.contains_key(*p) {
-                    let meta = fs::metadata(&abs)?;
-                    index.entries.retain(|e| &e.path != *p);
-                    index
-                        .entries
-                        .push(crate::cmd::working_tree::stat_entry(p, *o, &meta));
-                }
-            }
+        match w_map.get(*p).copied() {
+            Some(entry_val) => to_write.push((*p, entry_val)),
             None => {
-                let _ = fs::remove_file(&abs);
+                let _ = checkout_blob(&repo, &work, p, None, &eol_cfg)?;
             }
+        }
+    }
+    for (p, _) in &to_write {
+        crate::cmd::switch_tree::verify_no_symlink_ancestors(&work, p)?;
+    }
+    for (p, entry_val) in to_write {
+        let entry = checkout_blob(&repo, &work, p, Some(entry_val), &eol_cfg)?;
+        if !base_map.contains_key(p)
+            && i_map.contains_key(p)
+            && let Some(e) = entry
+        {
+            index.entries.retain(|x| &x.path != p);
+            index.entries.push(e);
         }
     }
     if with_index {
@@ -906,13 +970,22 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
                 continue;
             }
             index.entries.retain(|e| &e.path != p);
-            let Some(o) = i_map.get(p) else {
+            let Some((o, mode)) = i_map.get(p).copied() else {
                 continue;
             };
             let abs = work.join(p);
-            let meta = fs::metadata(&abs).or_else(|_| fs::metadata(&work))?;
-            let mut e = crate::cmd::working_tree::stat_entry(p, *o, &meta);
-            if worktree_differs(&repo, &work, p, Some(o), &eol_cfg)? {
+            let meta = fs::symlink_metadata(&abs).or_else(|_| fs::metadata(&work))?;
+            let mut e = crate::cmd::working_tree::stat_entry(p, o, &meta);
+            e.mode = mode;
+            if worktree_differs(
+                &repo,
+                &work,
+                p,
+                Some((o, mode)),
+                &eol_cfg,
+                check_filemode,
+                check_symlinks,
+            )? {
                 e.mtime_sec = 0;
                 e.size = 0;
             }
@@ -922,11 +995,11 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
     sort_entries(&mut index.entries);
     write_index(&repo, &index)?;
     if let Some(u) = wc.parents.get(2) {
-        let u_map = tree_blob_map(&repo, u)?;
+        let u_map = commit_entry_map(&repo, u)?;
         let mut paths: Vec<&String> = u_map.keys().collect();
         paths.sort();
         for p in &paths {
-            if work.join(p).exists() {
+            if fs::symlink_metadata(work.join(p)).is_ok() {
                 return Err(CliError::Exit(
                     1,
                     format!(
@@ -934,15 +1007,10 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
                     ),
                 ));
             }
+            crate::cmd::switch_tree::verify_no_symlink_ancestors(&work, p)?;
         }
         for p in paths {
-            let abs = work.join(p);
-            if let Some(parent) = abs.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let payload = repo.get_object(&u_map[p])?.payload;
-            let out = eol_cfg.normalize_checkout(&work, repo.common_dir(), p, &payload);
-            fs::write(&abs, out.as_ref())?;
+            let _ = checkout_blob(&repo, &work, p, Some(u_map[p]), &eol_cfg)?;
         }
     }
     if !quiet {
@@ -958,23 +1026,38 @@ fn worktree_differs(
     repo: &Repository,
     work: &Path,
     path: &str,
-    oid: Option<&Oid>,
+    expected: Option<(Oid, u32)>,
     eol_cfg: &crate::cmd::attr::EolConfig,
+    check_filemode: bool,
+    check_symlinks: bool,
 ) -> CliResult<bool> {
     let abs = work.join(path);
-    match (fs::symlink_metadata(&abs), oid) {
+    match (fs::symlink_metadata(&abs), expected) {
         (Err(_), None) => Ok(false),
         (Err(_), Some(_)) | (Ok(_), None) => Ok(true),
-        (Ok(meta), Some(o)) if meta.file_type().is_symlink() => {
+        (Ok(meta), Some((o, mode))) if meta.file_type().is_symlink() => {
+            if mode != 0o120000 {
+                return Ok(true);
+            }
             let bytes = crate::cmd::shared::read_link_git_bytes(&abs)?;
             let cur =
                 arks_object::RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())?;
-            Ok(cur != *o)
+            Ok(cur != o)
         }
-        (Ok(meta), Some(o)) if meta.is_file() => {
+        (Ok(meta), Some((o, mode))) if meta.is_file() => {
+            if check_symlinks && mode == 0o120000 {
+                return Ok(true);
+            }
+            if check_filemode && mode != 0o120000 && crate::cmd::shared::file_mode(&meta) != mode {
+                return Ok(true);
+            }
             let raw = fs::read(&abs)?;
-            let cur = eol_cfg.worktree_blob_oid(repo, work, path, Some(o), &raw)?;
-            Ok(cur != *o)
+            let cur = if mode == 0o120000 {
+                arks_object::RawObject::new(ObjectKind::Blob, raw).oid(repo.object_format())?
+            } else {
+                eol_cfg.worktree_blob_oid(repo, work, path, Some(&o), &raw)?
+            };
+            Ok(cur != o)
         }
         (Ok(_), Some(_)) => Ok(true),
     }

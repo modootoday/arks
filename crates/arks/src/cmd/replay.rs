@@ -74,6 +74,22 @@ pub(crate) fn cherry_pick_oid(oid: &Oid, no_commit: bool) -> CliResult<()> {
         ));
     }
     let deltas = deltas_for_commit(&repo, &commit)?;
+    let tip_files = crate::cmd::switch_tree::commit_files(&repo, oid)?;
+    let base_files = match commit.parents.first() {
+        Some(p) => crate::cmd::switch_tree::commit_files(&repo, p)?,
+        None => HashMap::new(),
+    };
+    let mut mode_overrides: HashMap<String, u32> = HashMap::new();
+    let mut mode_changed = false;
+    for (path, tf) in &tip_files {
+        let prev_mode = base_files.get(path).map(|f| f.mode);
+        if prev_mode != Some(tf.mode) || deltas.iter().any(|d| &d.path == path) {
+            mode_overrides.insert(path.clone(), tf.mode);
+            if prev_mode.is_some() && prev_mode != Some(tf.mode) {
+                mode_changed = true;
+            }
+        }
+    }
     let message = ensure_nl(commit.message.clone());
     let author = commit.author.clone();
     let committer = committer_signature()?;
@@ -81,6 +97,8 @@ pub(crate) fn cherry_pick_oid(oid: &Oid, no_commit: bool) -> CliResult<()> {
     apply_checked_opts(
         &head_map,
         &deltas,
+        &mode_overrides,
+        mode_changed,
         message,
         author,
         committer,
@@ -98,12 +116,26 @@ pub(crate) fn apply_checked(
     author: Signature,
     committer: Signature,
 ) -> CliResult<Oid> {
-    apply_checked_opts(head_map, deltas, message, author, committer, None, false)
+    let empty_modes = HashMap::new();
+    apply_checked_opts(
+        head_map,
+        deltas,
+        &empty_modes,
+        false,
+        message,
+        author,
+        committer,
+        None,
+        false,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_checked_opts(
     head_map: &HashMap<String, Oid>,
     deltas: &[PathDelta],
+    mode_overrides: &HashMap<String, u32>,
+    mode_changed: bool,
     message: String,
     author: Signature,
     committer: Signature,
@@ -127,7 +159,14 @@ fn apply_checked_opts(
                 conflicts[0].path
             )));
         };
-        write_cherry_pick_conflict(head_map, &clean, &conflicts, &picked_oid, &message)?;
+        write_cherry_pick_conflict(
+            head_map,
+            &clean,
+            &conflicts,
+            mode_overrides,
+            &picked_oid,
+            &message,
+        )?;
         return Err(CliError::Msg(format!(
             "cherry-pick: conflicts on {}; fix conflicts then `arks cherry-pick --continue` or `--abort`",
             conflicts
@@ -141,29 +180,39 @@ fn apply_checked_opts(
     refuse_untracked_overwrites(&repo, head_map, deltas)?;
     drop(repo);
     let result = apply_deltas(head_map, deltas);
-    if &result == head_map {
+    if &result == head_map && !mode_changed {
         return Err(CliError::Msg("nothing to commit (tree unchanged)".into()));
     }
     if no_commit {
-        materialize_tree_only(&result)?;
+        materialize_tree_only_with_modes(&result, mode_overrides)?;
         return Ok(picked.unwrap_or_else(|| {
             result.values().next().copied().unwrap_or_else(|| {
                 Oid::from_hex("0000000000000000000000000000000000000000").unwrap()
             })
         }));
     }
-    commit_tree(&result, message, author, committer)
+    commit_tree_with_modes(&result, mode_overrides, message, author, committer)
 }
 
 fn write_cherry_pick_conflict(
     head_map: &HashMap<String, Oid>,
     clean: &[&PathDelta],
     conflicts: &[&PathDelta],
+    mode_overrides: &HashMap<String, u32>,
     picked: &Oid,
     message: &str,
 ) -> CliResult<()> {
     let mut repo = open_repo()?;
     let work = work_tree(&repo)?;
+    let prior_modes: HashMap<String, u32> = read_index(&repo)
+        .map(|idx| {
+            idx.entries
+                .into_iter()
+                .filter(|e| e.stage() == 0)
+                .map(|e| (e.path, e.mode))
+                .collect()
+        })
+        .unwrap_or_default();
     // Preserve ORIG_HEAD / sequencer head once.
     if let Ok(head) = repo.head_oid() {
         let _ = fs::write(
@@ -201,6 +250,11 @@ fn write_cherry_pick_conflict(
         if conflict_paths.contains(path.as_str()) {
             continue;
         }
+        let mode = mode_overrides
+            .get(path)
+            .copied()
+            .or_else(|| prior_modes.get(path).copied())
+            .unwrap_or(0o100644);
         let blob = repo.get_object(oid)?;
         entries.push(IndexEntry {
             ctime_sec: 0,
@@ -209,7 +263,7 @@ fn write_cherry_pick_conflict(
             mtime_nsec: 0,
             dev: 0,
             ino: 0,
-            mode: 0o100644,
+            mode,
             uid: 0,
             gid: 0,
             size: u32::try_from(blob.payload.len()).unwrap_or(u32::MAX),
@@ -219,10 +273,28 @@ fn write_cherry_pick_conflict(
             path: path.clone(),
         });
         let abs = work.join(path);
-        if let Some(parent) = abs.parent() {
-            fs::create_dir_all(parent)?;
+        crate::cmd::switch_tree::ensure_safe_parent_dir(&work, path)?;
+        if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
+            let _ = fs::remove_file(&abs);
         }
-        fs::write(&abs, &blob.payload)?;
+        if mode == 0o120000 {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let target = std::ffi::OsStr::from_bytes(&blob.payload);
+                std::os::unix::fs::symlink(target, &abs)?;
+            }
+            #[cfg(not(unix))]
+            fs::write(&abs, &blob.payload)?;
+        } else {
+            fs::write(&abs, &blob.payload)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
+                fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
+            }
+        }
     }
     for d in conflicts {
         // Stage 1 = base (expected), 2 = ours (HEAD), 3 = theirs (tip).
@@ -295,15 +367,19 @@ fn write_conflict_markers(
         }
     }
     body.push_str(">>>>>>> theirs\n");
+    crate::cmd::switch_tree::ensure_safe_parent_dir(work, path)?;
     let abs = work.join(path);
-    if let Some(parent) = abs.parent() {
-        fs::create_dir_all(parent)?;
+    if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
+        let _ = fs::remove_file(&abs);
     }
     fs::write(abs, body)?;
     Ok(())
 }
 
-fn materialize_tree_only(files: &HashMap<String, Oid>) -> CliResult<()> {
+fn materialize_tree_only_with_modes(
+    files: &HashMap<String, Oid>,
+    mode_overrides: &HashMap<String, u32>,
+) -> CliResult<()> {
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
     let prior = read_index(&repo).unwrap_or(Index {
@@ -317,15 +393,38 @@ fn materialize_tree_only(files: &HashMap<String, Oid>) -> CliResult<()> {
     }
     let mut paths: Vec<&String> = files.keys().collect();
     paths.sort();
+    let kept: HashSet<&String> = paths.iter().copied().collect();
+    // Remove deleted entries BEFORE writing so replaced symlinks are unlinked first.
+    for path in prior_map.keys() {
+        if kept.contains(path) {
+            continue;
+        }
+        let p = work.join(path);
+        if fs::symlink_metadata(&p)
+            .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
+        {
+            let _ = fs::remove_file(&p);
+        }
+    }
     let mut entries = Vec::with_capacity(paths.len());
-    let mut kept: HashSet<String> = HashSet::with_capacity(paths.len());
     for path in paths {
         let oid = files[path];
-        kept.insert(path.clone());
+        let mode = mode_overrides
+            .get(path)
+            .copied()
+            .or_else(|| prior_map.get(path).map(|e| e.mode))
+            .unwrap_or(0o100644);
         let abs = work.join(path);
         if let Some(prev) = prior_map.get(path)
             && prev.oid == oid
-            && fs::symlink_metadata(&abs).is_ok_and(|m| m.is_file() || m.file_type().is_symlink())
+            && prev.mode == mode
+            && fs::symlink_metadata(&abs).is_ok_and(|m| {
+                if mode == 0o120000 {
+                    m.file_type().is_symlink() || !cfg!(unix)
+                } else {
+                    m.is_file()
+                }
+            })
         {
             let mut e = prev.clone();
             e.path = path.clone();
@@ -336,15 +435,37 @@ fn materialize_tree_only(files: &HashMap<String, Oid>) -> CliResult<()> {
         if blob.kind != ObjectKind::Blob {
             return Err(CliError::Msg(format!("path '{path}' is not a blob")));
         }
-        if let Some(parent) = abs.parent() {
-            fs::create_dir_all(parent)?;
+        crate::cmd::switch_tree::ensure_safe_parent_dir(&work, path)?;
+        if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_dir()) {
+            return Err(CliError::Msg(format!("{path}: directory in the way")));
         }
         if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
             let _ = fs::remove_file(&abs);
         }
-        fs::write(&abs, &blob.payload)?;
-        let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec, size) =
+        if mode == 0o120000 {
+            let _ = fs::remove_file(&abs);
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let target = std::ffi::OsStr::from_bytes(&blob.payload);
+                std::os::unix::fs::symlink(target, &abs)?;
+            }
+            #[cfg(not(unix))]
+            fs::write(&abs, &blob.payload)?;
+        } else {
+            fs::write(&abs, &blob.payload)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
+                fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
+            }
+        }
+        let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec, mut size) =
             stamp_path(&abs, blob.payload.len());
+        if mode == 0o120000 {
+            size = u32::try_from(blob.payload.len()).unwrap_or(u32::MAX);
+        }
         entries.push(IndexEntry {
             ctime_sec,
             ctime_nsec,
@@ -352,7 +473,7 @@ fn materialize_tree_only(files: &HashMap<String, Oid>) -> CliResult<()> {
             mtime_nsec,
             dev: 0,
             ino: 0,
-            mode: 0o100644,
+            mode,
             uid: 0,
             gid: 0,
             size,
@@ -361,15 +482,6 @@ fn materialize_tree_only(files: &HashMap<String, Oid>) -> CliResult<()> {
             flags_extended: None,
             path: path.clone(),
         });
-    }
-    for path in prior_map.keys() {
-        if kept.contains(path) {
-            continue;
-        }
-        let p = work.join(path);
-        if p.is_file() || p.is_symlink() {
-            let _ = fs::remove_file(&p);
-        }
     }
     write_index(
         &repo,
@@ -384,7 +496,7 @@ fn materialize_tree_only(files: &HashMap<String, Oid>) -> CliResult<()> {
 
 fn stamp_path(path: &Path, len: usize) -> (u32, u32, u32, u32, u32) {
     let size = u32::try_from(len).unwrap_or(u32::MAX);
-    match fs::metadata(path) {
+    match fs::symlink_metadata(path) {
         Ok(meta) => {
             let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec) =
                 crate::cmd::shared::file_times(&meta);
@@ -510,7 +622,7 @@ pub(crate) fn refuse_untracked_overwrites(
             continue;
         }
         let path = work.join(&delta.path);
-        if path.exists() {
+        if fs::symlink_metadata(&path).is_ok() {
             return Err(CliError::Msg(format!(
                 "untracked path '{}' would be overwritten",
                 delta.path
@@ -526,9 +638,20 @@ pub(crate) fn commit_tree(
     author: Signature,
     committer: Signature,
 ) -> CliResult<Oid> {
+    let empty_modes = HashMap::new();
+    commit_tree_with_modes(files, &empty_modes, message, author, committer)
+}
+
+fn commit_tree_with_modes(
+    files: &HashMap<String, Oid>,
+    mode_overrides: &HashMap<String, u32>,
+    message: String,
+    author: Signature,
+    committer: Signature,
+) -> CliResult<Oid> {
     let mut repo = open_repo()?;
     let parent = repo.head_oid().ok();
-    let entries = index_entries(&repo, files)?;
+    let entries = index_entries_with_modes(&repo, files, mode_overrides)?;
     let format = repo.object_format();
     let tree = write_tree_from_index(repo.store_mut(), &entries, format)?;
     let message = ensure_nl(message);
@@ -570,7 +693,7 @@ pub(crate) fn commit_tree(
     // Incremental worktree/index update from the flat result map — avoids a full
     // tree walk on every cherry-pick/rebase step (M17 Pf3-2).
     drop(repo);
-    materialize_tree_only(files)?;
+    materialize_tree_only_with_modes(files, mode_overrides)?;
     let repo = open_repo()?;
     // git sequencer commit summary (`[branch abbrev] subject`, Author/Date, stat).
     if !crate::util::quiet() {
@@ -579,9 +702,10 @@ pub(crate) fn commit_tree(
     Ok(oid)
 }
 
-pub(crate) fn index_entries(
+fn index_entries_with_modes(
     repo: &Repository,
     files: &HashMap<String, Oid>,
+    mode_overrides: &HashMap<String, u32>,
 ) -> CliResult<Vec<IndexEntry>> {
     // Pf4-2: tree write only needs path+oid+mode; size is stamped in materialize_tree_only.
     // Preserving existing modes from the index avoids zero-object-IO regressions while keeping
@@ -600,7 +724,11 @@ pub(crate) fn index_entries(
     let mut entries = Vec::with_capacity(paths.len());
     for path in paths {
         let oid = files[path];
-        let mode = prior_modes.get(path).copied().unwrap_or(0o100644);
+        let mode = mode_overrides
+            .get(path)
+            .copied()
+            .or_else(|| prior_modes.get(path).copied())
+            .unwrap_or(0o100644);
         entries.push(IndexEntry {
             ctime_sec: 0,
             ctime_nsec: 0,
@@ -658,16 +786,31 @@ pub(crate) fn ensure_clean(repo: &Repository) -> CliResult<HashMap<String, Oid>>
             .collect();
         for (path, oid) in &head_map {
             let abs = work.join(path);
-            if let Some(entry) = by_path.get(path.as_str())
-                && entry.oid == *oid
-                && let Ok(meta) = fs::metadata(&abs)
-                && index_stat_matches(entry, &meta)
-            {
-                continue;
+            let meta = fs::symlink_metadata(&abs)
+                .map_err(|_| CliError::Msg(format!("worktree missing tracked path '{path}'")))?;
+            let is_link = meta.file_type().is_symlink();
+            if let Some(entry) = by_path.get(path.as_str()) {
+                if is_link && entry.mode != 0o120000 {
+                    return Err(CliError::Msg(format!(
+                        "worktree path '{path}' is dirty; clean apply refused"
+                    )));
+                }
+                if cfg!(unix) && entry.mode == 0o120000 && !is_link {
+                    return Err(CliError::Msg(format!(
+                        "worktree path '{path}' is dirty; clean apply refused"
+                    )));
+                }
+                if entry.oid == *oid && index_stat_matches(entry, &meta) {
+                    continue;
+                }
             }
             let blob = repo.get_object(oid)?;
-            let bytes = fs::read(&abs)
-                .map_err(|_| CliError::Msg(format!("worktree missing tracked path '{path}'")))?;
+            let bytes = if is_link {
+                crate::cmd::shared::read_link_git_bytes(&abs)?
+            } else {
+                fs::read(&abs)
+                    .map_err(|_| CliError::Msg(format!("worktree missing tracked path '{path}'")))?
+            };
             if bytes != blob.payload {
                 return Err(CliError::Msg(format!(
                     "worktree path '{path}' is dirty; clean apply refused"

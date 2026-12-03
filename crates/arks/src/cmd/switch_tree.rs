@@ -156,7 +156,7 @@ pub(crate) fn two_way_switch(
             .map(|i| &index.entries[i]);
         let index_matches = |want: Option<TreeFile>| match (iv, want) {
             (None, None) => true,
-            (Some(e), Some(f)) => e.oid == f.oid,
+            (Some(e), Some(f)) => e.oid == f.oid && e.mode == f.mode,
             _ => false,
         };
         if !index_matches(hv) {
@@ -173,11 +173,28 @@ pub(crate) fn two_way_switch(
                 conflicts.push(p.to_owned());
                 continue;
             }
-        } else if tv.is_some() && work.join(p).exists() {
-            let same = fs::read(work.join(p))
-                .ok()
-                .and_then(|b| eol_cfg.worktree_blob_oid(repo, work, p, None, &b).ok())
-                == tv.map(|f| f.oid);
+        } else if let Some(target_file) = tv
+            && let Ok(meta) = fs::symlink_metadata(work.join(p))
+        {
+            let same = if meta.file_type().is_symlink() {
+                target_file.mode == 0o120000
+                    && crate::cmd::shared::read_link_git_bytes(&work.join(p))
+                        .ok()
+                        .and_then(|b| {
+                            RawObject::new(ObjectKind::Blob, b)
+                                .oid(repo.object_format())
+                                .ok()
+                        })
+                        == Some(target_file.oid)
+            } else if meta.is_file() {
+                target_file.mode != 0o120000
+                    && fs::read(work.join(p))
+                        .ok()
+                        .and_then(|b| eol_cfg.worktree_blob_oid(repo, work, p, None, &b).ok())
+                        == Some(target_file.oid)
+            } else {
+                false
+            };
             if !same {
                 untracked.push(p.to_owned());
                 continue;
@@ -211,88 +228,93 @@ pub(crate) fn two_way_switch(
     }
 
     let mut removals: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut inserts: Vec<IndexEntry> = Vec::new();
-    let mut replaced_existing = false;
+    let mut writes: Vec<(String, TreeFile)> = Vec::new();
     for (p, tv) in updates {
-        let abs = work.join(&p);
         match tv {
             None => {
+                let abs = work.join(&p);
                 let _ = fs::remove_file(&abs);
                 removals.insert(p);
                 remove_empty_parents(work, &abs);
             }
-            Some(f) => {
-                if let Some(parent) = abs.parent()
-                    && !parent.is_dir()
-                {
-                    fs::create_dir_all(parent)?;
-                }
-                let blob = repo.store().get_shared(&f.oid)?;
-                if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_dir()) {
-                    return Err(CliError::Msg(format!("{p}: directory in the way")));
-                }
-                let _ = fs::remove_file(&abs);
-                if f.mode == 0o120000 {
-                    #[cfg(unix)]
-                    {
-                        let target = String::from_utf8_lossy(&blob.payload).to_string();
-                        std::os::unix::fs::symlink(target, &abs)?;
-                    }
-                    #[cfg(not(unix))]
-                    fs::write(&abs, &blob.payload)?;
-                } else {
-                    let out = eol_cfg.normalize_checkout(work, &common_dir, &p, &blob.payload);
-                    fs::write(&abs, out.as_ref())?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let perm = if f.mode == 0o100755 { 0o755 } else { 0o644 };
-                        fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
-                    }
-                }
-                let meta = fs::symlink_metadata(&abs)?;
-                let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec) = file_times(&meta);
-                #[cfg(unix)]
-                let (dev, ino, uid, gid) = {
-                    use std::os::unix::fs::MetadataExt;
-                    (meta.dev() as u32, meta.ino() as u32, meta.uid(), meta.gid())
-                };
-                #[cfg(not(unix))]
-                let (dev, ino, uid, gid) = (0, 0, 0, 0);
-                let new_entry = IndexEntry {
-                    ctime_sec,
-                    ctime_nsec,
-                    mtime_sec,
-                    mtime_nsec,
-                    dev,
-                    ino,
-                    mode: if f.mode == 0o120000 {
-                        f.mode
-                    } else {
-                        file_mode(&meta)
-                    },
-                    uid,
-                    gid,
-                    size: if f.mode == 0o120000 {
-                        blob.payload.len().min(u32::MAX as usize) as u32
-                    } else {
-                        meta.len().min(u32::MAX as u64) as u32
-                    },
-                    oid: f.oid,
-                    flags: (p.len().min(0x0fff)) as u16,
-                    flags_extended: None,
-                    path: p.clone(),
-                };
-                if let Ok(pos) = index
-                    .entries
-                    .binary_search_by(|e| e.path.as_bytes().cmp(p.as_bytes()))
-                {
-                    index.entries[pos] = new_entry;
-                    replaced_existing = true;
-                } else {
-                    inserts.push(new_entry);
-                }
+            Some(f) => writes.push((p, f)),
+        }
+    }
+
+    // Fail closed BEFORE writing if any target path would traverse an existing symlink ancestor.
+    for (p, _) in &writes {
+        verify_no_symlink_ancestors(work, p)?;
+    }
+
+    let mut inserts: Vec<IndexEntry> = Vec::new();
+    let mut replaced_existing = false;
+    for (p, f) in writes {
+        let abs = work.join(&p);
+        ensure_safe_parent_dir(work, &p)?;
+        let blob = repo.store().get_shared(&f.oid)?;
+        if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_dir()) {
+            return Err(CliError::Msg(format!("{p}: directory in the way")));
+        }
+        let _ = fs::remove_file(&abs);
+        if f.mode == 0o120000 {
+            #[cfg(unix)]
+            {
+                let target = String::from_utf8_lossy(&blob.payload).to_string();
+                std::os::unix::fs::symlink(target, &abs)?;
             }
+            #[cfg(not(unix))]
+            fs::write(&abs, &blob.payload)?;
+        } else {
+            let out = eol_cfg.normalize_checkout(work, &common_dir, &p, &blob.payload);
+            fs::write(&abs, out.as_ref())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perm = if f.mode == 0o100755 { 0o755 } else { 0o644 };
+                fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
+            }
+        }
+        let meta = fs::symlink_metadata(&abs)?;
+        let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec) = file_times(&meta);
+        #[cfg(unix)]
+        let (dev, ino, uid, gid) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev() as u32, meta.ino() as u32, meta.uid(), meta.gid())
+        };
+        #[cfg(not(unix))]
+        let (dev, ino, uid, gid) = (0, 0, 0, 0);
+        let new_entry = IndexEntry {
+            ctime_sec,
+            ctime_nsec,
+            mtime_sec,
+            mtime_nsec,
+            dev,
+            ino,
+            mode: if f.mode == 0o120000 || f.mode == 0o100755 || f.mode == 0o100644 {
+                f.mode
+            } else {
+                file_mode(&meta)
+            },
+            uid,
+            gid,
+            size: if f.mode == 0o120000 {
+                blob.payload.len().min(u32::MAX as usize) as u32
+            } else {
+                meta.len().min(u32::MAX as u64) as u32
+            },
+            oid: f.oid,
+            flags: (p.len().min(0x0fff)) as u16,
+            flags_extended: None,
+            path: p.clone(),
+        };
+        if let Ok(pos) = index
+            .entries
+            .binary_search_by(|e| e.path.as_bytes().cmp(p.as_bytes()))
+        {
+            index.entries[pos] = new_entry;
+            replaced_existing = true;
+        } else {
+            inserts.push(new_entry);
         }
     }
     let _ = replaced_existing;
@@ -344,6 +366,65 @@ pub(crate) fn two_way_switch(
     Ok(carried)
 }
 
+/// Refuse to write a worktree path whose ancestor directory inside `work` is a symlink.
+pub(crate) fn verify_no_symlink_ancestors(work: &Path, rel: &str) -> CliResult<()> {
+    let mut cur = work.to_path_buf();
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.contains('\\')
+            || part.contains('\0')
+            || part.eq_ignore_ascii_case(".git")
+        {
+            return Err(CliError::Msg(format!("unsafe worktree path '{rel}'")));
+        }
+        if parts.peek().is_none() {
+            break;
+        }
+        cur.push(part);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(CliError::Msg(format!(
+                "refusing to traverse symlink directory '{part}' for '{rel}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Create parent directories for `rel` inside `work` without traversing symlinks.
+pub(crate) fn ensure_safe_parent_dir(work: &Path, rel: &str) -> CliResult<()> {
+    verify_no_symlink_ancestors(work, rel)?;
+    let mut cur = work.to_path_buf();
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(CliError::Msg(format!(
+                    "refusing to traverse symlink directory '{part}' for '{rel}'"
+                )));
+            }
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(CliError::Msg(format!(
+                    "{rel}: non-directory component '{part}' in the way"
+                )));
+            }
+            Err(_) => {
+                fs::create_dir(&cur)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Working-tree file matches the index entry (stat shortcut, else content hash).
 fn worktree_clean(
     repo: &Repository,
@@ -364,11 +445,12 @@ fn worktree_clean_at(
     entry: Option<&IndexEntry>,
 ) -> CliResult<bool> {
     let Some(e) = entry else {
-        return Ok(if cwd_is_work {
-            !Path::new(p).exists()
+        let probe = if cwd_is_work {
+            fs::symlink_metadata(Path::new(p))
         } else {
-            !work.join(p).exists()
-        });
+            fs::symlink_metadata(work.join(p))
+        };
+        return Ok(probe.is_err());
     };
     let meta = if cwd_is_work {
         fs::symlink_metadata(Path::new(p))
@@ -378,6 +460,16 @@ fn worktree_clean_at(
     let Ok(meta) = meta else {
         return Ok(false);
     };
+    let is_link = meta.file_type().is_symlink();
+    if is_link && e.mode != 0o120000 {
+        return Ok(false);
+    }
+    if cfg!(unix) && e.mode == 0o120000 && !is_link {
+        return Ok(false);
+    }
+    if !is_link && !meta.is_file() {
+        return Ok(false);
+    }
     if index_stat_matches(e, &meta) {
         return Ok(true);
     }
@@ -386,7 +478,7 @@ fn worktree_clean_at(
     } else {
         work.join(p)
     };
-    if meta.file_type().is_symlink() {
+    if is_link {
         let bytes = crate::cmd::shared::read_link_git_bytes(&abs)?;
         Ok(RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())? == e.oid)
     } else {
