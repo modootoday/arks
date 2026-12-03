@@ -22,6 +22,25 @@ Flags are gh's; `-R/--repo [HOST/]OWNER/REPO` selects the repository. Tags are
 created on the forge at --target when missing (Git content); --generate-notes lists
 the merged pull requests / commits since the previous release.";
 
+pub(crate) const VIEW_HELP: &str = "\
+View information about a release (latest release when <tag> is omitted).
+
+USAGE:
+  arks release view [<tag>] [flags]
+
+FLAGS:
+  -q, --jq <expression>     Filter JSON output using a jq expression
+      --json [<fields>]     Output JSON with the specified fields (omit fields to list)
+  -R, --repo <[HOST/]O/R>   Select another repository using [HOST/]OWNER/REPO format
+  -t, --template <string>   Format JSON output using a Go template
+  -w, --web                 Print the release web URL
+  -h, --help                Show help for command
+
+JSON FIELDS:
+  apiUrl, assets, author, body, createdAt, databaseId, id, isDraft, isImmutable,
+  isPrerelease, name, publishedAt, tagName, tarballUrl, targetCommitish,
+  uploadUrl, url, zipballUrl";
+
 const LIST_FIELDS: &[&str] = &[
     "createdAt",
     "isDraft",
@@ -418,7 +437,7 @@ fn list(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
         &[vals(&["-L", "--limit", "-O", "--order"]), EXPORT.to_vec()].concat(),
         &["--exclude-drafts", "--exclude-pre-releases"],
     )?;
-    let (o, r) = ctx.repo(&a)?;
+    let (ctx, o, r) = ctx.repo_with_ctx(&a)?;
     let order = a.get(&["-O", "--order"]).unwrap_or("desc");
     if !matches!(order, "asc" | "desc") {
         return usage(format!(
@@ -438,7 +457,7 @@ fn list(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
         items.reverse();
     }
     items.truncate(a.limit(30)?);
-    let rows: Vec<Map<String, Value>> = items.iter().map(|x| gh_row(ctx, &o, &r, x)).collect();
+    let rows: Vec<Map<String, Value>> = items.iter().map(|x| gh_row(&ctx, &o, &r, x)).collect();
     if json_out(out, &a, &rows, LIST_FIELDS, false)? {
         return Ok(());
     }
@@ -465,20 +484,28 @@ fn list(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
 }
 
 fn view(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
+    if raw
+        .iter()
+        .take_while(|t| t.as_str() != "--")
+        .any(|t| matches!(t.as_str(), "-h" | "--help"))
+    {
+        writeln!(out, "{VIEW_HELP}")?;
+        return Ok(());
+    }
     let a = Args::parse(
         raw,
         &[vals(&["--tag"]), EXPORT.to_vec()].concat(),
         &["-w", "--web"],
     )?;
-    let (o, r) = ctx.repo(&a)?;
+    let (ctx, o, r) = ctx.repo_with_ctx(&a)?;
     let rel = match a.get(&["--tag"]).or(a.positionals().first().copied()) {
         Some(t) if t.chars().all(|c| c.is_ascii_digit()) => {
             ctx.get(&format!("/repos/{o}/{r}/releases/{t}"))?
         }
-        Some(t) => by_tag(ctx, &o, &r, t)?,
+        Some(t) => by_tag(&ctx, &o, &r, t)?,
         None => ctx.get(&format!("/repos/{o}/{r}/releases/latest"))?,
     };
-    let m = gh_row(ctx, &o, &r, &rel);
+    let m = gh_row(&ctx, &o, &r, &rel);
     if a.has(&["-w", "--web"]) {
         return web(out, m["url"].as_str().unwrap_or(""));
     }
