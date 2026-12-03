@@ -24,8 +24,8 @@ use std::process::ExitCode;
 pub use cev::{
     CEV_SCHEMA_VERSION, CEV_V1_VERSION, CevAnnotation, CevClaim, CevEvidence, CevInput, CevReport,
     CevSeverity, CevV1Claim, CevV1Conclusion, CevV1JsonRequest, CevV1Report, CevV1Severity,
-    CevV1Verdict, CevVerdict, DEFAULT_MAX_FILE_BYTES, contains_hangul, evaluate_cev,
-    evaluate_cev_text, evaluate_cev_v1, evaluate_cev_v1_json, evaluate_cev_v1_text,
+    CevV1Verdict, CevVerdict, DEFAULT_MAX_FILE_BYTES, MAX_CEV_INPUT_BYTES, contains_hangul,
+    evaluate_cev, evaluate_cev_text, evaluate_cev_v1, evaluate_cev_v1_json, evaluate_cev_v1_text,
     find_hangul_spans, inspect_path, is_hangul_char,
 };
 pub use client::{

@@ -854,3 +854,99 @@ fn cev_v1_json_contract_matches_exact_schema_across_success_action_required_and_
     assert_eq!(fail_claim["start_line"], 2);
     assert_eq!(fail_claim["end_line"], 2);
 }
+
+#[test]
+fn cev_v1_json_rejects_oversized_payload_and_excessive_max_file_bytes() {
+    let oversized_json = " ".repeat(arks_agent::MAX_CEV_INPUT_BYTES + 1);
+    let err_json = arks_agent::evaluate_cev_v1_json(&oversized_json)
+        .expect_err("oversized JSON payload must fail closed");
+    assert!(
+        err_json.contains("exceeds maximum allowed size"),
+        "unexpected error: {err_json}"
+    );
+
+    let excessive_limit_req = json!({
+        "target_path": "docs/huge.md",
+        "text": "clean",
+        "max_file_bytes": arks_agent::MAX_CEV_INPUT_BYTES + 1
+    })
+    .to_string();
+    let err_limit = arks_agent::evaluate_cev_v1_json(&excessive_limit_req)
+        .expect_err("excessive max_file_bytes must fail closed");
+    assert!(
+        err_limit.contains("exceeds maximum allowed size"),
+        "unexpected error: {err_limit}"
+    );
+
+    let mut unbounded = CevInput::for_path("docs/clamped.md");
+    unbounded.max_file_bytes = usize::MAX;
+    let oversized_raw = "a".repeat(arks_agent::MAX_CEV_INPUT_BYTES + 1);
+    let clamped_text = evaluate_cev_text("docs/clamped.md", &oversized_raw, &unbounded);
+    assert_eq!(clamped_text.verdict, CevVerdict::NeedsReview);
+    assert_eq!(clamped_text.bytes_scanned, Some(0));
+    assert!(
+        clamped_text
+            .claims
+            .iter()
+            .any(|c| c.id == "cev.max_file_bytes")
+    );
+    assert!(
+        clamped_text.findings[0].contains(&arks_agent::MAX_CEV_INPUT_BYTES.to_string()),
+        "expected effective limit in finding: {:?}",
+        clamped_text.findings
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let big_file = dir.path().join("clamped.txt");
+    std::fs::write(&big_file, vec![b'x'; arks_agent::MAX_CEV_INPUT_BYTES + 1]).expect("write");
+    let mut disk_input = CevInput::for_path(big_file.display().to_string());
+    disk_input.max_file_bytes = usize::MAX;
+    let clamped_disk = evaluate_cev(&disk_input);
+    assert_eq!(clamped_disk.verdict, CevVerdict::NeedsReview);
+    assert_eq!(clamped_disk.bytes_scanned, Some(0));
+    assert!(
+        clamped_disk
+            .claims
+            .iter()
+            .any(|c| c.id == "cev.max_file_bytes")
+    );
+}
+
+#[test]
+fn cli_cev_check_rejects_unknown_flags_and_extra_args_and_supports_double_dash() {
+    assert_eq!(
+        arks_agent::run_from_args(&["cev-check".into(), "--help".into()]),
+        std::process::ExitCode::SUCCESS
+    );
+    assert_eq!(
+        arks_agent::run_from_args(&["cev-check".into(), "--bogus".into()]),
+        std::process::ExitCode::from(2)
+    );
+    assert_eq!(
+        arks_agent::run_from_args(&["cev-check".into(), "--strict".into()]),
+        std::process::ExitCode::from(2)
+    );
+    assert_eq!(
+        arks_agent::run_from_args(&["cev-check".into(), "a".into(), "b".into()]),
+        std::process::ExitCode::from(2)
+    );
+    assert_eq!(
+        arks_agent::run_from_args(&["cev-check".into(), "-dash-file.txt".into()]),
+        std::process::ExitCode::from(2)
+    );
+    // With `--`, `-dash-file.txt` is parsed as a positional path (failing path_exists with exit 1,
+    // not unknown-flag usage exit 2).
+    assert_eq!(
+        arks_agent::run_from_args(&["cev-check".into(), "--".into(), "-dash-file.txt".into()]),
+        std::process::ExitCode::from(1)
+    );
+    assert_eq!(
+        arks_agent::run_from_args(&[
+            "cev-check".into(),
+            "--json".into(),
+            "--".into(),
+            "-dash-file.txt".into()
+        ]),
+        std::process::ExitCode::from(1)
+    );
+}

@@ -20,8 +20,8 @@ fn run_arks(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
         .args(args)
         .env_remove("ARKS_LEASE_ENDPOINT")
         .env_remove("ARKS_LEASE_TOKEN")
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("no_proxy", "127.0.0.1,localhost")
+        .env("NO_PROXY", "127.0.0.1,localhost,::1,[::1]")
+        .env("no_proxy", "127.0.0.1,localhost,::1,[::1]")
         .env("GIT_AUTHOR_NAME", "Test User")
         .env("GIT_AUTHOR_EMAIL", "tester-local")
         .env("GIT_COMMITTER_NAME", "Test User")
@@ -69,16 +69,18 @@ struct CapturedHttpRequest {
     body: String,
 }
 
-fn spawn_one_shot_http_server(
+fn spawn_one_shot_http_server_on(
+    bind_addr: &str,
     status_line: &'static str,
+    extra_headers: Vec<String>,
     response_body: String,
-) -> (
+) -> std::io::Result<(
     String,
     mpsc::Receiver<CapturedHttpRequest>,
     thread::JoinHandle<()>,
-) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-    let addr = listener.local_addr().expect("local addr");
+)> {
+    let listener = TcpListener::bind(bind_addr)?;
+    let addr = listener.local_addr()?;
     let (tx, rx) = mpsc::channel();
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept loopback client");
@@ -126,8 +128,13 @@ fn spawn_one_shot_http_server(
             body,
         });
 
+        let mut extra_block = String::new();
+        for hdr in extra_headers {
+            extra_block.push_str(&hdr);
+            extra_block.push_str("\r\n");
+        }
         let resp = format!(
-            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\n{extra_block}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
             response_body.len(),
             response_body
         );
@@ -135,7 +142,19 @@ fn spawn_one_shot_http_server(
         let _ = stream.flush();
     });
 
-    (format!("http://{addr}"), rx, handle)
+    Ok((format!("http://{addr}"), rx, handle))
+}
+
+fn spawn_one_shot_http_server(
+    status_line: &'static str,
+    response_body: String,
+) -> (
+    String,
+    mpsc::Receiver<CapturedHttpRequest>,
+    thread::JoinHandle<()>,
+) {
+    spawn_one_shot_http_server_on("127.0.0.1:0", status_line, Vec::new(), response_body)
+        .expect("bind loopback")
 }
 
 #[test]
@@ -645,5 +664,422 @@ fn remote_lease_security_precedence_tls_url_token_and_cli_regressions() {
     assert!(
         !out_empty.status.success(),
         "lease check without any selector must be rejected"
+    );
+}
+
+#[test]
+fn remote_lease_ipv6_schemes_normalization_redirects_precedence_and_limits() {
+    let dir = init_kinetic_repo();
+    let root = dir.path();
+
+    // 1. Explicit IPv6 loopback `http://[::1]:<port>` succeeds when IPv6 loopback is available.
+    if let Ok((v6_url, rx_v6, h_v6)) = spawn_one_shot_http_server_on(
+        "[::1]:0",
+        "200 OK",
+        Vec::new(),
+        r#"{"ok":true,"conflicts":false,"diagnostics":[]}"#.to_string(),
+    ) {
+        let out_v6 = assert_ok(
+            &run_arks(
+                root,
+                &[
+                    "lease",
+                    "check",
+                    "--lease-endpoint",
+                    &v6_url,
+                    "--holder",
+                    "agent-v6",
+                    "--symbol",
+                    "src/lib.rs#fn:alpha",
+                    "--json",
+                ],
+                &[],
+            ),
+            "remote lease check over [::1]",
+        );
+        let req_v6 = rx_v6.recv().unwrap();
+        h_v6.join().unwrap();
+        assert!(req_v6.request_line.starts_with("POST /api/v1/lease/check "));
+        let v_v6: serde_json::Value = serde_json::from_str(&out_v6).unwrap();
+        assert_eq!(v_v6["ok"], true);
+        assert_eq!(v_v6["remote"]["checked"], true);
+    }
+
+    // 2. Reject plaintext IPv6 zone-ids, non-loopback/mapped IPv6, trailing-dot hosts,
+    //    unsupported schemes, missing schemes, and malformed IPv6 brackets.
+    for bad_endpoint in [
+        "http://[::1%25eth0]:8080",
+        "http://[::1%lo0]:8080",
+        "http://[fe80::1]:8080",
+        "http://[::ffff:127.0.0.1]:8080",
+        "http://[0:0:0:0:0:0:0:1]:8080",
+        "http://127.0.0.1.:8080",
+        "http://localhost.:8080",
+        "ftp://127.0.0.1:8080",
+        "file:///etc/passwd",
+        "127.0.0.1:8080",
+        "https://[::1",
+        "https://[]",
+        "https://[::1]:99999",
+        "https://[::1]extra",
+        "http://::1:8080",
+    ] {
+        let out = run_arks(
+            root,
+            &[
+                "lease",
+                "check",
+                "--lease-endpoint",
+                bad_endpoint,
+                "--symbol",
+                "src/lib.rs#fn:alpha",
+            ],
+            &[],
+        );
+        assert!(
+            !out.status.success(),
+            "endpoint must be rejected fail-closed: {bad_endpoint}"
+        );
+    }
+
+    // 3. Path normalization: trailing slash, already-suffixed trailing slash, and subpath prefix.
+    for (suffix, expected_path) in [
+        ("/", "/api/v1/lease/check"),
+        ("/api/v1/lease/check/", "/api/v1/lease/check"),
+        ("/v1-proxy", "/v1-proxy/api/v1/lease/check"),
+    ] {
+        let (base_url, rx_norm, h_norm) = spawn_one_shot_http_server(
+            "200 OK",
+            r#"{"ok":true,"conflicts":false,"diagnostics":[]}"#.to_string(),
+        );
+        let passed_url = format!("{base_url}{suffix}");
+        let out_norm = assert_ok(
+            &run_arks(
+                root,
+                &[
+                    "lease",
+                    "check",
+                    "--lease-endpoint",
+                    &passed_url,
+                    "--symbol",
+                    "src/lib.rs#fn:alpha",
+                    "--json",
+                ],
+                &[],
+            ),
+            "normalized endpoint path",
+        );
+        let req_norm = rx_norm.recv().unwrap();
+        h_norm.join().unwrap();
+        assert!(
+            req_norm
+                .request_line
+                .starts_with(&format!("POST {expected_path} ")),
+            "expected POST {expected_path}, got: {}",
+            req_norm.request_line
+        );
+        let v_norm: serde_json::Value = serde_json::from_str(&out_norm).unwrap();
+        assert_eq!(
+            v_norm["remote"]["endpoint"],
+            format!("{base_url}{expected_path}")
+        );
+    }
+
+    // 4. 3xx redirect fails closed and never hits redirect target.
+    let target_listener = TcpListener::bind("127.0.0.1:0").expect("bind unused target");
+    let target_addr = target_listener.local_addr().expect("target addr");
+    let (tx_target, rx_target) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        if target_listener.accept().is_ok() {
+            let _ = tx_target.send(());
+        }
+    });
+    let redirect_target = format!("http://{target_addr}/api/v1/lease/check");
+    let (redir_url, rx_redir, h_redir) = spawn_one_shot_http_server_on(
+        "127.0.0.1:0",
+        "302 Found",
+        vec![format!("Location: {redirect_target}")],
+        "{}".to_string(),
+    )
+    .expect("bind redirect server");
+    let out_redir = run_arks(
+        root,
+        &[
+            "lease",
+            "check",
+            "--lease-endpoint",
+            &redir_url,
+            "--symbol",
+            "src/lib.rs#fn:alpha",
+        ],
+        &[],
+    );
+    let _ = rx_redir.recv().unwrap();
+    h_redir.join().unwrap();
+    assert!(!out_redir.status.success(), "3xx redirect must fail closed");
+    let stderr_redir = String::from_utf8_lossy(&out_redir.stderr);
+    assert!(
+        stderr_redir.contains("redirects are disabled"),
+        "expected redirect rejection message, got: {stderr_redir}"
+    );
+    assert!(
+        rx_target.try_recv().is_err(),
+        "redirect target must receive 0 requests"
+    );
+
+    // 5. Precedence (`--lease-endpoint` > `ARKS_LEASE_ENDPOINT` > `arks.lease.endpoint`)
+    //    and `ARKS_LEASE_TOKEN` env var + redaction.
+    assert_ok(
+        &run_arks(
+            root,
+            &["config", "arks.lease.endpoint", "http://127.0.0.1:1"],
+            &[],
+        ),
+        "set config fallback endpoint",
+    );
+    let (cli_wins_url, rx_cli_wins, h_cli_wins) = spawn_one_shot_http_server(
+        "200 OK",
+        r#"{"ok":true,"conflicts":false,"diagnostics":[]}"#.to_string(),
+    );
+    assert_ok(
+        &run_arks(
+            root,
+            &[
+                "lease",
+                "check",
+                "--lease-endpoint",
+                &cli_wins_url,
+                "--symbol",
+                "src/lib.rs#fn:alpha",
+                "--json",
+            ],
+            &[
+                ("ARKS_LEASE_ENDPOINT", "http://127.0.0.1:2"),
+                ("ARKS_LEASE_TOKEN", "env-secret-token"),
+            ],
+        ),
+        "--lease-endpoint wins over env and config; ARKS_LEASE_TOKEN forwards Bearer",
+    );
+    let req_cli_wins = rx_cli_wins.recv().unwrap();
+    h_cli_wins.join().unwrap();
+    assert!(
+        req_cli_wins
+            .headers
+            .to_ascii_lowercase()
+            .contains("authorization: bearer env-secret-token"),
+        "expected ARKS_LEASE_TOKEN Bearer header in:\n{}",
+        req_cli_wins.headers
+    );
+
+    for bad_env_tok in ["env-secret\nbad", "   "] {
+        let out_tok = run_arks(
+            root,
+            &[
+                "lease",
+                "check",
+                "--lease-endpoint",
+                "http://127.0.0.1:1",
+                "--symbol",
+                "src/lib.rs#fn:alpha",
+            ],
+            &[("ARKS_LEASE_TOKEN", bad_env_tok)],
+        );
+        assert!(
+            !out_tok.status.success(),
+            "invalid ARKS_LEASE_TOKEN must fail closed"
+        );
+        let stderr = String::from_utf8_lossy(&out_tok.stderr);
+        assert!(
+            !stderr.contains("env-secret"),
+            "error must never echo ARKS_LEASE_TOKEN contents: {stderr}"
+        );
+    }
+
+    // 6. Response validation: HTTP 200 with conflicts:true, missing conflicts, HTTP 403, >1 MiB body.
+    let (c200_url, _rx_c200, h_c200) = spawn_one_shot_http_server(
+        "200 OK",
+        r#"{"ok":false,"conflicts":true,"diagnostics":[]}"#.to_string(),
+    );
+    let out_c200 = run_arks(
+        root,
+        &[
+            "lease",
+            "check",
+            "--lease-endpoint",
+            &c200_url,
+            "--symbol",
+            "src/lib.rs#fn:alpha",
+            "--json",
+        ],
+        &[],
+    );
+    h_c200.join().unwrap();
+    assert!(!out_c200.status.success());
+    let v_c200: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&out_c200.stdout)).unwrap();
+    assert_eq!(v_c200["ok"], false);
+    assert_eq!(v_c200["conflicts"], true);
+
+    let (missing_url, _rx_missing, h_missing) =
+        spawn_one_shot_http_server("200 OK", r#"{"ok":true}"#.to_string());
+    let out_missing = run_arks(
+        root,
+        &[
+            "lease",
+            "check",
+            "--lease-endpoint",
+            &missing_url,
+            "--symbol",
+            "src/lib.rs#fn:alpha",
+        ],
+        &[],
+    );
+    h_missing.join().unwrap();
+    assert!(!out_missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_missing.stderr).contains("conflicts"),
+        "expected missing conflicts error"
+    );
+
+    let (f403_url, _rx_403, h_403) =
+        spawn_one_shot_http_server("403 Forbidden", r#"{"error":"forbidden"}"#.to_string());
+    let out_403 = run_arks(
+        root,
+        &[
+            "lease",
+            "check",
+            "--lease-endpoint",
+            &f403_url,
+            "--symbol",
+            "src/lib.rs#fn:alpha",
+        ],
+        &[],
+    );
+    h_403.join().unwrap();
+    assert!(!out_403.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_403.stderr).contains("unexpected HTTP 403"),
+        "expected unexpected HTTP 403 error"
+    );
+
+    let big_body = format!(
+        r#"{{"ok":true,"conflicts":false,"pad":"{}"}}"#,
+        "a".repeat(1_048_600)
+    );
+    let (big_url, _rx_big, h_big) = spawn_one_shot_http_server("200 OK", big_body);
+    let out_big = run_arks(
+        root,
+        &[
+            "lease",
+            "check",
+            "--lease-endpoint",
+            &big_url,
+            "--symbol",
+            "src/lib.rs#fn:alpha",
+        ],
+        &[],
+    );
+    h_big.join().unwrap();
+    assert!(!out_big.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_big.stderr).contains("exceeded 1048576 bytes"),
+        "expected 1 MiB response limit error, got: {}",
+        String::from_utf8_lossy(&out_big.stderr)
+    );
+
+    // 7. Non-`--json` human-readable output (clear & conflict) and local-first short-circuit.
+    let (human_ok_url, _rx_hok, h_hok) = spawn_one_shot_http_server(
+        "200 OK",
+        r#"{"ok":true,"conflicts":false,"diagnostics":[]}"#.to_string(),
+    );
+    let out_hok = assert_ok(
+        &run_arks(
+            root,
+            &[
+                "lease",
+                "check",
+                "--lease-endpoint",
+                &human_ok_url,
+                "--symbol",
+                "src/lib.rs#fn:alpha",
+            ],
+            &[],
+        ),
+        "human-readable remote clear output",
+    );
+    h_hok.join().unwrap();
+    assert!(out_hok.contains("OK: no conflicting intent leases (local + remote checked)"));
+
+    let (human_c_url, _rx_hc, h_hc) = spawn_one_shot_http_server(
+        "409 Conflict",
+        r#"{"ok":false,"conflicts":true,"diagnostics":[]}"#.to_string(),
+    );
+    let out_hc = run_arks(
+        root,
+        &[
+            "lease",
+            "check",
+            "--lease-endpoint",
+            &human_c_url,
+            "--symbol",
+            "src/lib.rs#fn:alpha",
+        ],
+        &[],
+    );
+    h_hc.join().unwrap();
+    assert!(!out_hc.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_hc.stderr).contains("remote lease conflict (HTTP 409)"),
+        "expected human-readable remote conflict stderr"
+    );
+
+    // Local active lease conflict short-circuits before contacting remote coordinator.
+    assert_ok(
+        &run_arks(
+            root,
+            &[
+                "lease",
+                "acquire",
+                "--symbol",
+                "src/lib.rs#fn:alpha",
+                "--holder",
+                "agent-local-holder",
+                "--ttl",
+                "120",
+            ],
+            &[],
+        ),
+        "acquire local lease before short-circuit check",
+    );
+    let unused_listener = TcpListener::bind("127.0.0.1:0").expect("bind unused remote");
+    let unused_addr = unused_listener.local_addr().expect("unused addr");
+    let (tx_unused, rx_unused) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        if unused_listener.accept().is_ok() {
+            let _ = tx_unused.send(());
+        }
+    });
+    let out_local_hit = run_arks(
+        root,
+        &[
+            "lease",
+            "check",
+            "--lease-endpoint",
+            &format!("http://{unused_addr}"),
+            "--holder",
+            "agent-other",
+            "--symbol",
+            "src/lib.rs#fn:alpha",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        !out_local_hit.status.success(),
+        "local conflict must fail closed"
+    );
+    assert!(
+        rx_unused.try_recv().is_err(),
+        "local conflict must short-circuit without calling remote endpoint"
     );
 }
