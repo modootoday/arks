@@ -135,10 +135,8 @@ pub(crate) fn pathspec(work: &Path, p: &str) -> String {
             .map(|c| clean_lexical(&diffcore::normalize_for_prefix(&c).join(path)))
             .unwrap_or_else(|_| clean_lexical(path))
     };
-    let rel = abs
-        .strip_prefix(&work_norm)
-        .map(|r| r.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| p.replace('\\', "/"));
+    let rel =
+        diffcore::relative_work_path(&abs, &work_norm).unwrap_or_else(|| p.replace('\\', "/"));
     let rel = rel
         .trim_start_matches("./")
         .trim_end_matches('/')
@@ -148,15 +146,10 @@ pub(crate) fn pathspec(work: &Path, p: &str) -> String {
 
 /// Current directory relative to the work tree (`--relative` default).
 pub fn cwd_prefix(work: &Path) -> String {
-    let work_norm = diffcore::normalize_for_prefix(work);
     std::env::current_dir()
         .ok()
-        .and_then(|c| {
-            diffcore::normalize_for_prefix(&c)
-                .strip_prefix(&work_norm)
-                .ok()
-                .map(|r| r.to_string_lossy().replace('\\', "/"))
-        })
+        .and_then(|c| diffcore::relative_work_path(&c, work))
+        .map(|r| r.trim_end_matches('/').to_string())
         .unwrap_or_default()
 }
 
@@ -313,6 +306,8 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
     if let Some(r) = o.relative.as_mut() {
         if r.is_empty() {
             *r = cwd_prefix(&work);
+        } else {
+            *r = r.replace('\\', "/").trim_end_matches('/').to_string();
         }
     }
     let tree_of = |oid: &Oid, name: &str| -> CliResult<Oid> {
