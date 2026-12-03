@@ -33,7 +33,17 @@ from collections import deque
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-FROZEN_VERSION = "1.3.0"
+
+
+def _read_workspace_version() -> str:
+    root_cargo = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    ver = root_cargo.get("workspace", {}).get("package", {}).get("version", "")
+    if not ver:
+        raise RuntimeError("Cargo.toml missing [workspace.package].version")
+    return ver
+
+
+FROZEN_VERSION = _read_workspace_version()
 
 NPM_EXPECTED_TARGETS = {
     "x86_64-unknown-linux-gnu": {

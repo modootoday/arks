@@ -6,30 +6,44 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-Ongoing R&D track on `v2.0` (not scheduled for release until Kinetic engine completeness and integrity verification completes; promotion to `main` and tagging remain owner-gated).
+Changes slated for future `2.x` maintenance releases will be recorded here.
+
+## [2.0.0] - 2026-12-03
+
+First major general-availability release of `arks` (`2.x` line; `1.x` continues as a feature-frozen LTS maintenance line on `v1.0` with side-by-side `arks@1` / `arks1` installation support).
 
 ### Added
 
-- **Opt-In Kinetic Mode (`crates/arks-kinetic`, `crates/arks-revset`, opt-in `--features vfs` `crates/arks-vfs`):**
-  - Dual-plane `K-Store` isolating immutable commit envelopes (`ChangeUid`), algebraic conflict manifests (`K-Merge`), lock-free MVCC operation journal (`K-Journal`), segmented interval DAG index (`K-DAG`), Merkle `dirstate-v2`, and SHA-256 verification attestations under `$GIT_COMMON_DIR/arks/kinetic/` while keeping `.git/objects/` and `.git/refs/` 100% stock `git fsck --full --strict` pure (`0` `.jjconflict-*` trees).
-  - Adaptive `CommandFactory` + `CommandRegistry` Two-Tier Hybrid CLI (`arks kinetic <subcmd>` umbrella + Tier 1 shortcuts `sl`, `draft`, `next`, `prev`, `amend`, `absorb`, `split`, `fold`, `undo`, `redo`, `op`, `conflict`, `revset`, `stack`, `history`, `ui`, `workspace`/`ws`, `sandbox`, `swarm`, unified `lease`, `arks help --json`) strictly isolated from `ARKS_PERSONALITY=git` and `ARKS_PERSONALITY=gh`.
-  - Tiered multi-agent workspaces (Tier 1A in-memory overlay, Tier 1B CoW/reflink + `.arks/profiles/*.toml` sparse cones, opt-in Tier 2 `--features vfs` FUSE v7 dispatch, Tier 3 classic checkout), speculative `arks sandbox` evaluation + `arks swarm integrate`, and `arks push --onto` server-side atomic push-rebase.
-  - Embedded Zero-Node interactive Kinetic Graph UI (`arks ui` & `arks serve` `/graph`, `/stacks`, `/agents/topology`) with strict CSP (`default-src 'self'`) and 21 `/api/v1/kinetic/*` endpoints.
-- **Zero-Coercion Bidirectional Interoperability (`Git <-> Kinetic <-> Git`):**
-  - Lossless off-ramp and re-entry via `arks kinetic disable [--branch <name> | --detach] [--purge] [--json]`, colocated `.git/HEAD` + `.git/index` atomic sync, read-only `arks sl` default, fail-closed modal Git state guards (`MERGE_HEAD`/unmerged stages), `core.autocrlf` / submodule `160000` / `.gitignore` / hook (`arks.hooks`) / `commit.gpgsign` / trailer opt-out (`arks.history.trailer = never`) compliance, and plain external Git remote / GitHub / GitLab stacked PR compatibility.
-- **Canonical Semantic `.git/arks/` Layout, `.arks/`↔`.github/` 100% Symmetry & Portable History Preservation:**
-  - Version-free semantic layout under `$GIT_COMMON_DIR/arks/` (`kinetic/`, `leases/`, `forge/`, `locks/ref-gate.lock`, `sync/`, `state/`) and worktree-local `$GIT_DIR/arks/state/` with GA `v1.x` read-fallback for shipped `v1.3.0` paths and single-root `arks/` fork isolation in `arks-hub`.
-  - 100% `<worktree>/.arks/` → `<worktree>/.github/` → root lookup precedence across `workflows/`, `actions/`, `ISSUE_TEMPLATE/`, `PULL_REQUEST_TEMPLATE`, `CODEOWNERS`, `SECURITY.md`, `CONTRIBUTING.md`, and `FUNDING.yml`.
-  - Pure-Rust `git-notes(1)` portable history under `refs/notes/arks/meta` (flat and >256 fan-out trees, ancestry/FF-aware 3-way merge, commit-bound attestations), automatic `notes.rewriteRef = refs/notes/arks/*` registration on `arks kinetic enable` (surviving pure stock `git commit --amend` / `git rebase`), `arks history <export|import|sync|status|reword>`, and GitHub/GitLab PR `<!-- arks:meta {...} -->` survival across Squash & Merge (`arks.history.githubPrMeta`).
+- **Opt-In Kinetic Mode (`arks kinetic enable`):**
+  - Dual-plane local engine isolating immutable commit envelopes (`ChangeUid`), algebraic conflict manifests (`K-Merge`), lock-free MVCC operation journal (`K-Journal`), binary/mmap segmented interval DAG index (`K-DAG`), Merkle `dirstate-v2` with parallel cache-miss hashing, 2-hex sidecar sharding, and signed verification attestations under `$GIT_COMMON_DIR/arks/kinetic/` while keeping `.git/objects/` and `.git/refs/` 100% `git fsck --full --strict` pure (`0` synthetic conflict trees).
+  - Adaptive Two-Tier Hybrid CLI (`arks kinetic <subcmd>` plus Tier 1 shortcuts `sl`, `draft`, `next`, `prev`, `amend`, `absorb`, `split`, `fold`, `undo`, `redo`, `op`, `conflict`, `revset`, `stack`, `history`, `ui`, `workspace`/`ws`, `sandbox`, `swarm`, unified `lease`, `arks help --json`) strictly isolated from `ARKS_PERSONALITY=git` and `ARKS_PERSONALITY=gh`.
+  - Tiered multi-agent workspaces (`--colocate` linked Git worktrees, Tier 1A in-memory overlay, Tier 1B default-build CoW/reflink on Linux `FICLONE` / macOS `clonefile` / Windows ReFS + `.arks/profiles/*.toml` sparse cones, opt-in `--features vfs` virtual filesystem / loopback NFSv3 / native OS watchers / `arks fsmonitor--daemon` IPC), speculative `arks sandbox` evaluation + `arks swarm integrate`, interactive terminal TUI (`split -i`, `fold -i`, `undo -i`), and `arks push --onto` atomic push-rebase.
+- **Zero-Coercion Bidirectional Git Interoperability & Portable History:**
+  - Lossless off-ramp and re-entry via `arks kinetic disable [--branch <name> | --detach] [--purge] [--json]`, colocated `.git/HEAD` + `.git/index` atomic sync, read-only `arks sl` default, fail-closed modal Git state guards (`MERGE_HEAD`/unmerged stages), `core.autocrlf` / `core.filemode` / submodule `160000` / `.gitignore` / hook / `commit.gpgsign` / trailer opt-out (`arks.history.trailer = never`) compliance, and plain external Git remote / GitHub / GitLab stacked PR compatibility.
+  - Canonical semantic layout under `$GIT_COMMON_DIR/arks/` (`kinetic/`, `leases/`, `forge/`, `locks/ref-gate.lock`, `sync/`, `state/`) with automatic `v1.x` legacy read fallback, 100% `<worktree>/.arks/` → `<worktree>/.github/` lookup precedence, pure-Rust `git-notes(1)` portable history (`refs/notes/arks/meta` with `notes.rewriteRef` registration and `arks history <export|import|sync|status|reword>`), and `Arks-Change-Id` + `git-patch-id` survival across `git rebase`, `git commit --amend`, and Squash & Merge.
+- **Monorepo Git Core Scale & Modern Wire Protocols:**
+  - Streaming `PackWriter`, `--name-hash-version=2`, `.bitmap` / `MIDX`, `SDIR` index v4, and SHA-256 repository scale improvements.
+  - Complete Git Wire Protocol v2 (`filter`, `shallow`, `packfile-uris`, `ref-in-want`, `object-info`, `server-option`, deltified `fetch_v2`, opt-in `arks-kinetic-v1` capability), HTTP/2 + unified IPv6 `[::1]`, pure-Rust Post-Quantum SSH (`mlkem768x25519-sha256`, OpenSSH `aes256-gcm`, SSH CA certificates, FIDO2 `sk-ssh-*` key parsing/verification, session rekeying, bidirectional window flow control, `git-lfs-authenticate`, native `ssh-agent`), `arks backfill`, and `extensions.compatObjectFormat` foundation.
+- **AI Agent Native Platform:**
+  - Built-in MCP server (`arks mcp serve [--stdio | --http <addr>]`) with JSON-RPC 2.0 tool/resource dispatch, repository path confinement, read-only vs write policies, and bearer-token auth for off-loopback binds.
+  - Syntax/AST-aware semantic `K-Merge` (`tree-sitter` permissive grammars) with deterministic algebraic fallback and Semantic Intent Graph symbol-level leases (`$GIT_COMMON_DIR/arks/leases/intent.json`).
+  - Modular `arks-agent` supporting Anthropic, Google Gemini, xAI, and OpenAI-compatible wire protocols plus offline-ready agent skills (`arks agent skills install --offline`).
+- **Enterprise Self-Hosted Forge (`arks serve`):**
+  - Embedded SQLite (`WAL`) unified storage with automatic lossless JSON migration and envelope-encrypted `action_secrets`, streaming Git LFS + optional S3 SigV4 presigned URLs, incremental trigram inverted code search, CI/Actions DAG (`needs:`, `strategy.matrix`, artifacts/cache, pull runners, OIDC JWT), speculative Merge Queue, and real GitHub GraphQL / GitLab `api/v4` `arks stack` / `arks sl --live` drivers.
+  - Enterprise identity (OIDC SSO, SAML 2.0, WebAuthn Passkeys, hierarchical Org/Team RBAC) and zero-Node CSP-strict Web UI (SSE live streams, HTML5 Canvas `/graph`, 3-way interactive conflict resolver, pure-Rust ISO/IEC 18004 QR SVG for TOTP 2FA, and 21+ `/api/v1/kinetic/*` endpoints).
+- **Cryptographically Verified Self-Updater (`arks update`):**
+  - `arks`-only self-updater (`git` personality exits `1`) with embedded two-key Ed25519 release verifying keys (active CI key + offline standby rotation key), `in-toto` DSSE v1 `SHA256SUMS.dsse.json` verification, constant-time SHA-256 checks, automatic Linux glibc-to-musl fallback, atomic swap with post-install `--version` probe and automatic rollback, and Windows `.zip` + stale `.bak` cleanup.
 
 ### Security & Integrity
 
-- Unified `RefUpdateGate` (`$GIT_COMMON_DIR/arks/locks/ref-gate.lock`) across Smart HTTP, SSH, `arks daemon`, WebDAV, Web UI, `push --onto`, and Headless Kinetic API enforcing rulesets, server hooks, non-bare `receive.denyCurrentBranch` worktree+index safety, and strict read-only safety on classic bare repositories.
-- Atomic `arks-refs` `.lock`-first CAS and `packed-refs.lock` deletion (eliminating `git gc` branch resurrection), complete `refs/arks/*` wire confidentiality (`ls-remote` / `receive-pack` / dumb HTTP / WebDAV / `push --mirror`), DNS-rebinding-safe Webhook SSRF resolver, SSH principal binding + >2 MiB window flow control, strict CSRF/Origin checks, fail-closed `ForgeStore`/`HubStore`, and `0/140` OSV.dev CVEs.
+- Signed `in-toto` DSSE / SLSA Provenance v1.0 attestations enforced by `arks serve` branch/merge rulesets (`require_signed_attestation`) and Ed25519 hash-chained `audit.jsonl` verified via `arks serve audit-verify`.
+- Built-in streaming secret scanning & push protection on local `draft`/`commit` and server `receive-pack` with bounded memory and audited bypass controls.
+- Unified `RefUpdateGate` (`$GIT_COMMON_DIR/arks/locks/ref-gate.lock` with dead-PID lockfile reclamation), atomic `arks-refs` `.lock`-first CAS, complete `refs/arks/*` wire confidentiality, DNS-rebinding-safe Webhook SSRF resolver, strict CSRF/Origin checks, `deny.toml` permissive license enforcement (zero copyleft, zero external Git/GitHub CLI spawns), 8 continuous fuzzing targets, Miri UB checks, Kani formal proofs, and `0/151` live OSV.dev CVEs.
 
-### Verification (Docker Clean-Room `v2.0`)
+### Compatibility & Packaging
 
-- **15/15** Kinetic & Zero-Coercion clean-room verification suites PASS against stock `git 2.39.5` (`396/396` Cargo tests, `72/72` CLI UX help checks, direct `git 2.39.5` shell interop oracle, `0` IP/license audit violations), **6/6** cgroup-isolated Kinetic stress/latency benchmarks PASS (`--cpus=2 --memory=768m`), and `0` `v1.x` regressions.
+- Preserves 100% `v1.x` drop-in stock-Git parity (including `bundle` shallow boundary handling, racy-git `index_mtime` checks, and Windows `diff --stat` / CRLF parity) with zero regressions verified in Docker clean-room against stock `git 2.47.3` and `OpenSSH 10.0p2`.
+- Ships across 8 universal targets (`x86_64`/`aarch64` Linux gnu & static musl, macOS arm64 & x64, Windows x64 & arm64) on GitHub Releases (`manifest.json` + `SHA256SUMS.dsse.json` + CycloneDX 1.5 SBOM + attestations), `crates.io` (21 crates), `PyPI` (`arks-cli`, 8 wheels), `npm` (`@modootoday/arks` + 8 platform packages), `RubyGems` (`arks`, 8 platform gems incl. `arm64-mingw-ucrt`), GHCR multi-arch container, Homebrew (`arks` + `arks@1`), Scoop (`arks` + `arks1`), Nix Flake, and AUR/Deb/RPM/Helm/WinGet templates.
 
 ## [1.3.0] - 2026-11-29
 

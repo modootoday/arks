@@ -16,7 +16,7 @@ RUN cargo build --locked --release -p arks \
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 
-ARG ARKS_VERSION=1.3.0
+ARG ARKS_VERSION=2.0.0
 
 LABEL org.opencontainers.image.title="arks" \
       org.opencontainers.image.description="Single-binary Git-compatible CLI and self-hosted Git/Forge server (distroless)" \
