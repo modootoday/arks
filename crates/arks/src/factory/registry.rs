@@ -337,7 +337,7 @@ pub fn dispatch_argv() -> ExitCode {
 }
 
 fn wants_subcommand_help(cmd: &str, args: &[String]) -> bool {
-    if cmd == "daemon" {
+    if matches!(cmd, "daemon" | "gitk") {
         return false;
     }
     for a in args {
@@ -446,6 +446,9 @@ fn print_subcommand_help(personality: Personality, cmd: &str) {
         }
         "daemon" => {
             "A really simple server for Git repositories (`--listen`, `--port`, `--base-path`, `--export-all`)"
+        }
+        "gitk" => {
+            "Interactive commit graph browser (`--web`, `--all`, `-S`, `--select-commit`, `-n`)"
         }
         "serve" => "Self-hosted HTTP/TLS, SSH, LFS, REST API, and embedded Forge Web UI",
         "completion" => "Generate shell completions (`bash | zsh | fish | powershell`)",
