@@ -45,3 +45,10 @@ arks push --force-with-lease origin <child-branch>
 ```
 
 Delete merged remote/local parent branches once all children have been restacked onto `origin/main`.
+
+## 4. Optional `arks v2.x` Kinetic Stack Convergence
+
+On `arks` 2.x:
+- Inspect live PR and CI readiness on a linear stack with `arks sl --live` and `arks stack status --json`.
+- Combine independent parallel branches non-modally with `arks kinetic compose <rev1> <rev2>` (`arks compose`), or reconcile divergent rewrites sharing one `ChangeUid` with `arks kinetic converge [<change-uid>]`.
+- After upstream landings, update and restack downstream PR chains with `arks stack sync --trunk main` (or `arks rebase --onto`), and roll back a mistaken integration wave in one atomic step via `arks undo --preview` / `arks undo`.

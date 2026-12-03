@@ -43,6 +43,9 @@ arks log -n 5 --format="%h %s %(trailers:key=Arks-Change-Id,valueonly,separator=
 
 Confirm every commit in your stack carries a stable, non-empty `Arks-Change-Id` before running `arks push --force-with-lease`.
 
-## 4. Optional `arks v2.x` Kinetic Identity
+## 4. Optional `arks v2.x` Kinetic Identity & Portable Notes
 
-On `arks` 2.x, Kinetic revision tracking automatically associates `Arks-Change-Id` trailers with commit evolution history across restacks without changing standard Git object formats.
+On `arks` 2.x:
+- Every Kinetic revision carries a persistent 128-bit `ChangeUid` (`k-...`) alongside `Arks-Change-Id` trailers across `arks amend`, `arks absorb`, `arks split`, `arks fold`, and `arks stack sync`.
+- Metadata, evolution predecessors, and verification attestations mirror automatically to standard `git-notes(1)` under `refs/notes/arks/meta` (`arks history status|export|import|sync`) without changing commit hashes or requiring teammates to install `arks`.
+- For repositories with strict `commit-msg` hooks, `git config arks.history.trailer never` keeps `refs/notes/arks/meta` portability without trailer emission.
