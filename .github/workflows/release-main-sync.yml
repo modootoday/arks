@@ -45,7 +45,8 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' &&
-       startsWith(github.event.workflow_run.head_branch, 'v'))
+       startsWith(github.event.workflow_run.head_branch, 'v') &&
+       !contains(github.event.workflow_run.head_branch, '-'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -59,7 +60,9 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --tags origin
-          git fetch origin +refs/heads/v1.0:refs/remotes/origin/v1.0 2>/dev/null || true
+          for br in v1.0 v2.0; do
+            git fetch origin "+refs/heads/${br}:refs/remotes/origin/${br}" 2>/dev/null || true
+          done
 
       - name: Run deterministic ledger & public-surface sync
         id: sync
