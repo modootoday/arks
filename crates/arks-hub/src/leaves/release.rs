@@ -450,6 +450,19 @@ fn list(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
         .as_array()
         .cloned()
         .unwrap_or_default();
+    if !items
+        .iter()
+        .any(|x| x.get("is_latest").and_then(Value::as_bool).is_some())
+    {
+        let latest_idx = items.iter().position(|x| {
+            x["draft"].as_bool() != Some(true) && x["prerelease"].as_bool() != Some(true)
+        });
+        for (idx, item) in items.iter_mut().enumerate() {
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("is_latest".into(), Value::Bool(Some(idx) == latest_idx));
+            }
+        }
+    }
     items.retain(|x| {
         !(a.has(&["--exclude-drafts"]) && x["draft"].as_bool() == Some(true))
             && !(a.has(&["--exclude-pre-releases"]) && x["prerelease"].as_bool() == Some(true))

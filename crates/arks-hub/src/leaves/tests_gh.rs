@@ -1454,3 +1454,114 @@ fn repo_and_release_view_help_bare_json_and_host_override() {
     assert_eq!(lv["isDraft"], false);
     assert_eq!(lv["isPrerelease"], false);
 }
+
+#[test]
+fn issue_list_excludes_prs_url_fallback_and_release_list_is_latest() {
+    let mock = spawn_mock_github(move |method, path, _body| match (method, path) {
+        ("GET", "/repos/modootoday/arks/issues?state=closed") => (
+            200,
+            "OK",
+            json!([
+                {
+                    "number": 669,
+                    "state": "closed",
+                    "title": "PR masquerading in /issues",
+                    "html_url": "https://github.com/modootoday/arks/pull/669",
+                    "pull_request": {"url": "https://api.github.com/repos/modootoday/arks/pulls/669"},
+                    "user": {"login": "myso-kr"}
+                },
+                {
+                    "number": 650,
+                    "state": "closed",
+                    "title": "Real issue",
+                    "repository_url": "https://api.github.com/repos/modootoday/arks",
+                    "user": {"login": "myso-kr"}
+                }
+            ]),
+        ),
+        ("GET", "/repos/modootoday/arks/issues/650") => (
+            200,
+            "OK",
+            json!({
+                "number": 650,
+                "state": "closed",
+                "title": "Real issue",
+                "html_url": "https://github.com/modootoday/arks/issues/650",
+                "user": {"login": "myso-kr"}
+            }),
+        ),
+        ("GET", "/repos/modootoday/arks/releases") => (
+            200,
+            "OK",
+            json!([
+                {"id": 1, "tag_name": "v1.3.13-draft", "name": "draft", "draft": true, "prerelease": false},
+                {"id": 2, "tag_name": "v1.3.12", "name": "v1.3.12", "draft": false, "prerelease": false},
+                {"id": 3, "tag_name": "v1.3.11", "name": "v1.3.11", "draft": false, "prerelease": false}
+            ]),
+        ),
+        _ => (404, "Not Found", json!({"message": "unexpected route"})),
+    });
+
+    // 1. issue list excludes PR entries and falls back to repository_url for URL.
+    let mut list_out = Vec::new();
+    issue::run(
+        &mock.ctx,
+        &[
+            "list".into(),
+            "--state".into(),
+            "closed".into(),
+            "--json".into(),
+            "number,url".into(),
+        ],
+        &mut list_out,
+    )
+    .expect("issue list");
+    let items: serde_json::Value = serde_json::from_slice(&list_out).unwrap();
+    let arr = items.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "PR must be filtered out: {items}");
+    assert_eq!(arr[0]["number"], 650);
+    assert!(
+        arr[0]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/modootoday/arks/issues/650"),
+        "{items}"
+    );
+
+    // 2. issue view prefers html_url instead of producing `///issues/650`.
+    let mut view_out = Vec::new();
+    issue::run(
+        &mock.ctx,
+        &[
+            "view".into(),
+            "650".into(),
+            "--json".into(),
+            "number,url".into(),
+        ],
+        &mut view_out,
+    )
+    .expect("issue view");
+    let iv: serde_json::Value = serde_json::from_slice(&view_out).unwrap();
+    assert_eq!(iv["url"], "https://github.com/modootoday/arks/issues/650");
+
+    // 3. release list computes boolean isLatest (first non-draft, non-prerelease).
+    let mut rel_out = Vec::new();
+    release::run(
+        &mock.ctx,
+        &[
+            "list".into(),
+            "--json".into(),
+            "tagName,isDraft,isLatest".into(),
+        ],
+        &mut rel_out,
+    )
+    .expect("release list");
+    let rels: serde_json::Value = serde_json::from_slice(&rel_out).unwrap();
+    let rarr = rels.as_array().unwrap();
+    assert_eq!(rarr[0]["tagName"], "v1.3.13-draft");
+    assert_eq!(rarr[0]["isLatest"], false);
+    assert_eq!(rarr[1]["tagName"], "v1.3.12");
+    assert_eq!(rarr[1]["isLatest"], true);
+    assert_eq!(rarr[2]["tagName"], "v1.3.11");
+    assert_eq!(rarr[2]["isLatest"], false);
+}
