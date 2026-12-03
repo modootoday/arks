@@ -1292,6 +1292,9 @@ class TestSelfHealingAndLaneArbitration(unittest.TestCase):
         )
         self.assertIn("--github-output \"$GITHUB_OUTPUT\"", close_yml)
         self.assertIn("--exclude-issues \"$CLOSED_ISSUES\"", close_yml)
+        self.assertIn("pull_request:", close_yml)
+        self.assertNotIn("pull_request_target", close_yml)
+        self.assertIn("head.repo.full_name == github.repository", close_yml)
 
 
 if __name__ == "__main__":
