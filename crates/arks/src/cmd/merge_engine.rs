@@ -158,22 +158,46 @@ pub(crate) fn merge_trees_worktree(
     let mut entries = plan.entries;
     let conflicts = plan.conflicts;
     let auto_merged = plan.auto_merged;
+    // Remove deleted paths before writing so replaced symlinks are unlinked first.
+    let mut deferred = Vec::with_capacity(plan.ops.len());
     for op in plan.ops {
+        if let WorkOp::Remove(path) = op {
+            let _ = fs::remove_file(work.join(&path));
+        } else {
+            deferred.push(op);
+        }
+    }
+    for op in &deferred {
+        match op {
+            WorkOp::Merged { path, .. }
+            | WorkOp::ConflictText { path, .. }
+            | WorkOp::Conflict { path, .. } => {
+                crate::cmd::switch_tree::verify_no_symlink_ancestors(work, path)?;
+            }
+            WorkOp::Write { path, ours, .. } if !(keep && *ours) => {
+                crate::cmd::switch_tree::verify_no_symlink_ancestors(work, path)?;
+            }
+            _ => {}
+        }
+    }
+    for op in deferred {
         match op {
             WorkOp::Merged { path, bytes } => {
                 let format = repo.object_format();
                 repo.store_mut()
                     .put(format, &RawObject::new(ObjectKind::Blob, bytes.clone()))?;
+                crate::cmd::switch_tree::ensure_safe_parent_dir(work, &path)?;
                 let abs = work.join(&path);
-                if let Some(parent) = abs.parent() {
-                    fs::create_dir_all(parent)?;
+                if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
+                    let _ = fs::remove_file(&abs);
                 }
                 fs::write(abs, bytes)?;
             }
             WorkOp::ConflictText { path, bytes } => {
+                crate::cmd::switch_tree::ensure_safe_parent_dir(work, &path)?;
                 let abs = work.join(&path);
-                if let Some(parent) = abs.parent() {
-                    fs::create_dir_all(parent)?;
+                if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
+                    let _ = fs::remove_file(&abs);
                 }
                 fs::write(abs, bytes)?;
             }
@@ -182,9 +206,7 @@ pub(crate) fn merge_trees_worktree(
                     write_blob(repo, work, &path, &side)?;
                 }
             }
-            WorkOp::Remove(path) => {
-                let _ = fs::remove_file(work.join(&path));
-            }
+            WorkOp::Remove(_) => {}
             WorkOp::Conflict { path, ours, theirs } => {
                 write_conflict_file(repo, work, &path, ours.as_ref(), theirs.as_ref())?;
             }
@@ -508,20 +530,38 @@ fn stage_n(path: &str, s: &Side, stage: u16) -> IndexEntry {
 }
 
 fn write_blob(repo: &Repository, work: &Path, path: &str, s: &Side) -> CliResult<()> {
+    crate::cmd::switch_tree::ensure_safe_parent_dir(work, path)?;
+    let abs = work.join(path);
     if s.mode == 0o160000 {
-        let abs = work.join(path);
-        if let Some(parent) = abs.parent() {
-            fs::create_dir_all(parent)?;
-        }
         fs::create_dir_all(&abs)?;
         return Ok(());
     }
     let obj = repo.get_object(&s.oid)?;
-    let abs = work.join(path);
-    if let Some(parent) = abs.parent() {
-        fs::create_dir_all(parent)?;
+    if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_dir()) {
+        return Err(CliError::Msg(format!("{path}: directory in the way")));
     }
-    fs::write(&abs, &obj.payload)?;
+    if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
+        let _ = fs::remove_file(&abs);
+    }
+    if s.mode == 0o120000 {
+        let _ = fs::remove_file(&abs);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let target = std::ffi::OsStr::from_bytes(&obj.payload);
+            std::os::unix::fs::symlink(target, &abs)?;
+        }
+        #[cfg(not(unix))]
+        fs::write(&abs, &obj.payload)?;
+    } else {
+        fs::write(&abs, &obj.payload)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = if s.mode == 0o100755 { 0o755 } else { 0o644 };
+            fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
+        }
+    }
     Ok(())
 }
 
@@ -554,9 +594,10 @@ fn write_conflict_file(
         }
     }
     body.push_str(">>>>>>> theirs\n");
+    crate::cmd::switch_tree::ensure_safe_parent_dir(work, path)?;
     let abs = work.join(path);
-    if let Some(parent) = abs.parent() {
-        fs::create_dir_all(parent)?;
+    if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
+        let _ = fs::remove_file(&abs);
     }
     fs::write(abs, body)?;
     Ok(())
