@@ -150,14 +150,14 @@ pub fn changes_between(
 
 struct WorktreeRenderCtx {
     work: PathBuf,
-    wt_ctx: crate::cmd::diffcore::sources::DiffWorktreeCtx,
+    wt_ctx: crate::cmd::diffcore::sources::WorktreeSourceCtx,
     link_paths: std::collections::HashSet<String>,
 }
 
 impl WorktreeRenderCtx {
     fn load(repo: &Repository) -> Option<Self> {
         let work = crate::util::work_tree(repo).ok()?;
-        let wt_ctx = crate::cmd::diffcore::sources::DiffWorktreeCtx::load(repo);
+        let wt_ctx = crate::cmd::diffcore::sources::WorktreeSourceCtx::load(repo, &work);
         let link_paths = if wt_ctx.check_symlinks {
             std::collections::HashSet::new()
         } else {
