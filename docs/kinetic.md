@@ -18,7 +18,7 @@ sections:
 # Arks Kinetic
 
 > [!NOTE]
-> **v2.0 Next-Major Preview:** Arks Kinetic ships on the [`v2.0`](https://github.com/modootoday/arks/tree/v2.0) development line and is not part of the `1.x` GA maintenance releases (`v1.3.6`), which remain Kinetic-free.
+> **v2.0 Next-Major Preview:** Arks Kinetic ships on the [`v2.0`](https://github.com/modootoday/arks/tree/v2.0) development line and is not part of the `1.x` GA maintenance releases (`v1.3.10`), which remain Kinetic-free.
 
 **Arks Kinetic** adds stacked commits, non-blocking conflicts, full undo, sub-millisecond agent workspaces, atomic server-side `push --onto`, and an embedded Zero-Node Graph UI to `arks`. Your repo stays **100% standard `.git` on disk** (`git fsck --full --strict` clean with zero extra tree files).
 

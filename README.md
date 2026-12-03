@@ -92,7 +92,7 @@ More onboarding steps and remote migration (`arks migrate --from-url`): [Quickst
 
 ## Architecture
 
-One binary (`arks`) groups the **arks** product family (`1.x` GA `v1.3.9` live) — **Arks Core** (Git-symmetric CLI + leases on standard `.git`), **Arks Serve** (single-process self-hosted forge), **Arks Build** ([GitHub App](https://github.com/apps/arks-build) for PR Lease Guard & `.arks-app.toml` policy checks), **Arks Hub** (flat `gh`-parity forge client), and **Arks Daemon** (`git://` daemon parity) — plus opt-in **Arks Kinetic** dual-plane stacks on the `v2.0` branch. Product paths **never** spawn `git` or `gh`.
+One binary (`arks`) groups the **arks** product family (`1.x` GA `v1.3.10` live) — **Arks Core** (Git-symmetric CLI + leases on standard `.git`), **Arks Serve** (single-process self-hosted forge), **Arks Build** ([GitHub App](https://github.com/apps/arks-build) for PR Lease Guard & `.arks-app.toml` policy checks), **Arks Hub** (flat `gh`-parity forge client), and **Arks Daemon** (`git://` daemon parity) — plus opt-in **Arks Kinetic** dual-plane stacks on the `v2.0` branch. Product paths **never** spawn `git` or `gh`.
 
 ```mermaid
 flowchart LR
