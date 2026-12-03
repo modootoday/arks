@@ -598,3 +598,269 @@ fn pr_view_json_files_commits_comments() {
         "{v}"
     );
 }
+
+struct MockGitHub {
+    ctx: super::Ctx,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for MockGitHub {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn_mock_github<F>(handler: F) -> MockGitHub
+where
+    F: Fn(&str, &str, &serde_json::Value) -> (u16, &'static str, serde_json::Value)
+        + Send
+        + 'static,
+{
+    use crate::http_min::{read_http_request, write_http_response};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    let handle = std::thread::spawn(move || {
+        while !stop2.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    if let Ok(req) = read_http_request(&mut stream) {
+                        let body_json = if req.body.is_empty() {
+                            serde_json::Value::Null
+                        } else {
+                            serde_json::from_slice(&req.body).unwrap_or(serde_json::Value::Null)
+                        };
+                        seen2.lock().unwrap().push((
+                            req.method.clone(),
+                            req.path.clone(),
+                            body_json.clone(),
+                        ));
+                        let (code, reason, resp) = handler(&req.method, &req.path, &body_json);
+                        let bytes = resp.to_string().into_bytes();
+                        let _ = write_http_response(
+                            &mut stream,
+                            code,
+                            reason,
+                            "application/json",
+                            &bytes,
+                        );
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let ctx = super::Ctx {
+        base: format!("http://127.0.0.1:{port}"),
+        token: Some("tok_test".into()),
+        default_repo: Some("modootoday/arks".into()),
+    };
+    MockGitHub {
+        ctx,
+        seen,
+        stop,
+        handle: Some(handle),
+    }
+}
+
+#[test]
+fn pr_create_uses_html_url_and_attaches_labels_via_issues_endpoint() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fail_labels = std::sync::Arc::new(AtomicBool::new(false));
+    let fail_labels2 = fail_labels.clone();
+    let mock = spawn_mock_github(move |method, path, _body| match (method, path) {
+        ("POST", "/repos/modootoday/arks/pulls") => (
+            201,
+            "Created",
+            json!({
+                "number": 591,
+                "html_url": "https://github.com/modootoday/arks/pull/591",
+                "labels": []
+            }),
+        ),
+        ("POST", "/repos/modootoday/arks/issues/591/labels") => {
+            if fail_labels2.load(Ordering::SeqCst) {
+                (
+                    422,
+                    "Unprocessable Entity",
+                    json!({"message": "label missing"}),
+                )
+            } else {
+                (200, "OK", json!([{"name": "port/none"}, {"name": "bug"}]))
+            }
+        }
+        _ => (404, "Not Found", json!({"message": "unexpected route"})),
+    });
+
+    let mut out = Vec::new();
+    let args: Vec<String> = [
+        "create",
+        "-B",
+        "main",
+        "-H",
+        "agy/fix/test",
+        "-t",
+        "fix(hub): test",
+        "-b",
+        "body",
+        "-l",
+        "port/none",
+        "--label",
+        "bug",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    pr::run(&mock.ctx, &args, &mut out).expect("pr create succeeds");
+    assert_eq!(
+        String::from_utf8(out).unwrap().trim(),
+        "https://github.com/modootoday/arks/pull/591"
+    );
+
+    {
+        let log = mock.seen.lock().unwrap();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert_eq!(log[0].0, "POST");
+        assert_eq!(log[0].1, "/repos/modootoday/arks/pulls");
+        assert_eq!(log[1].0, "POST");
+        assert_eq!(log[1].1, "/repos/modootoday/arks/issues/591/labels");
+        assert_eq!(log[1].2, json!({"labels": ["port/none", "bug"]}));
+    }
+
+    // Label failure still prints the created html_url and returns an explicit error.
+    fail_labels.store(true, Ordering::SeqCst);
+    let mut err_out = Vec::new();
+    let err = pr::run(&mock.ctx, &args, &mut err_out).unwrap_err();
+    assert_eq!(
+        String::from_utf8(err_out).unwrap().trim(),
+        "https://github.com/modootoday/arks/pull/591"
+    );
+    match err {
+        Fail::Api(msg) => {
+            assert!(msg.contains("modootoday/arks#591"), "{msg}");
+            assert!(msg.contains("port/none, bug"), "{msg}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn pr_merge_auto_and_disable_auto_fallback_to_graphql_on_rest_404() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let gql_error = std::sync::Arc::new(AtomicBool::new(false));
+    let gql_error2 = gql_error.clone();
+    let mock = spawn_mock_github(move |method, path, body| match (method, path) {
+        ("GET", "/repos/modootoday/arks/pulls/591") => (
+            200,
+            "OK",
+            json!({
+                "number": 591,
+                "node_id": "PR_kwDO_test_591",
+                "title": "test pr",
+                "state": "open",
+                "head": {"ref": "feat", "sha": "deadbeef"}
+            }),
+        ),
+        ("PUT", "/repos/modootoday/arks/pulls/591/auto-merge")
+        | ("DELETE", "/repos/modootoday/arks/pulls/591/auto-merge") => {
+            (404, "Not Found", json!({"message": "Not Found"}))
+        }
+        ("POST", "/graphql") => {
+            if gql_error2.load(Ordering::SeqCst) {
+                (
+                    200,
+                    "OK",
+                    json!({"errors": [{"message": "Pull request is in clean status"}]}),
+                )
+            } else if body["query"]
+                .as_str()
+                .is_some_and(|q| q.contains("enablePullRequestAutoMerge"))
+            {
+                (
+                    200,
+                    "OK",
+                    json!({"data": {"enablePullRequestAutoMerge": {"pullRequest": {"number": 591}}}}),
+                )
+            } else {
+                (
+                    200,
+                    "OK",
+                    json!({"data": {"disablePullRequestAutoMerge": {"pullRequest": {"number": 591}}}}),
+                )
+            }
+        }
+        _ => (404, "Not Found", json!({"message": "unexpected route"})),
+    });
+
+    let mut out = Vec::new();
+    let merge_args: Vec<String> = ["merge", "591", "--auto", "--merge"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    pr::run(&mock.ctx, &merge_args, &mut out).expect("auto-merge fallback succeeds");
+
+    let squash_args: Vec<String> = ["merge", "591", "--auto", "--squash"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    pr::run(&mock.ctx, &squash_args, &mut out).expect("auto-merge squash fallback succeeds");
+
+    let disable_args: Vec<String> = ["merge", "591", "--disable-auto"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    pr::run(&mock.ctx, &disable_args, &mut out).expect("disable-auto fallback succeeds");
+
+    {
+        let log = mock.seen.lock().unwrap();
+        let gql_calls: Vec<&serde_json::Value> = log
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p == "/graphql")
+            .map(|(_, _, b)| b)
+            .collect();
+        assert_eq!(gql_calls.len(), 3, "{gql_calls:?}");
+        assert_eq!(
+            gql_calls[0]["variables"]["input"]["pullRequestId"],
+            "PR_kwDO_test_591"
+        );
+        assert_eq!(gql_calls[0]["variables"]["input"]["mergeMethod"], "MERGE");
+        assert_eq!(gql_calls[1]["variables"]["input"]["mergeMethod"], "SQUASH");
+        assert!(
+            gql_calls[2]["query"]
+                .as_str()
+                .unwrap()
+                .contains("disablePullRequestAutoMerge")
+        );
+        assert_eq!(
+            gql_calls[2]["variables"]["input"]["pullRequestId"],
+            "PR_kwDO_test_591"
+        );
+    }
+
+    gql_error.store(true, Ordering::SeqCst);
+    let err = pr::run(&mock.ctx, &merge_args, &mut out).unwrap_err();
+    match err {
+        Fail::Api(msg) => assert!(msg.contains("Pull request is in clean status"), "{msg}"),
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
