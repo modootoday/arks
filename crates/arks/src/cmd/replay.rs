@@ -582,16 +582,27 @@ pub(crate) fn commit_tree(
 }
 
 pub(crate) fn index_entries(
-    _repo: &Repository,
+    repo: &Repository,
     files: &HashMap<String, Oid>,
 ) -> CliResult<Vec<IndexEntry>> {
-    // Pf4-2: tree write only needs path+oid; size is stamped in materialize_tree_only.
-    // Skipping N× get_object here cuts cherry-pick/rebase object IO.
+    // Pf4-2: tree write only needs path+oid+mode; size is stamped in materialize_tree_only.
+    // Preserving existing modes from the index avoids zero-object-IO regressions while keeping
+    // tracked 120000 symlinks and 100755 executables intact across am/cherry-pick/rebase.
+    let prior_modes: HashMap<String, u32> = read_index(repo)
+        .map(|idx| {
+            idx.entries
+                .into_iter()
+                .filter(|e| e.stage() == 0)
+                .map(|e| (e.path, e.mode))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut paths: Vec<&String> = files.keys().collect();
     paths.sort();
     let mut entries = Vec::with_capacity(paths.len());
     for path in paths {
         let oid = files[path];
+        let mode = prior_modes.get(path).copied().unwrap_or(0o100644);
         entries.push(IndexEntry {
             ctime_sec: 0,
             ctime_nsec: 0,
@@ -599,7 +610,7 @@ pub(crate) fn index_entries(
             mtime_nsec: 0,
             dev: 0,
             ino: 0,
-            mode: 0o100644,
+            mode,
             uid: 0,
             gid: 0,
             size: 0,
