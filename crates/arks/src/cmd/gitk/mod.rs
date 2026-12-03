@@ -4,7 +4,6 @@
 //! all static targets and `#![deny(unsafe_code)]`.
 
 #![deny(unsafe_code)]
-#![allow(dead_code)] // Wired by factory::git_dispatch in Layer 4a.
 
 pub mod model;
 pub mod tui;

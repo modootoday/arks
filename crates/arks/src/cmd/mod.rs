@@ -146,6 +146,7 @@ pub use fetch::cmd_fetch;
 pub use for_each_ref::cmd_for_each_ref;
 pub use format_patch::cmd_format_patch;
 pub use git_replay::cmd_git_replay;
+pub use gitk::cmd_gitk;
 pub use grep::cmd_grep;
 pub use gui::{cmd_citool, cmd_gui, cmd_gui_askpass, cmd_gui_askyesno};
 pub use history::{cmd_reflog, cmd_shortlog};
