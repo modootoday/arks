@@ -1,19 +1,16 @@
 //! Built-in Agent Skills catalog and installer (`arks agent skills`).
 //!
 //! Single canonical source: `<repo-root>/skills/<name>/SKILL.md` embedded at compile time
-//! via `include_str!`. By default, `arks agent skills install` delegates to
-//! `npx --yes skills add modootoday/arks` so `arks` avoids maintaining fragile per-IDE
-//! dot-directory tables. Passing `--offline` or `--dir <path>` writes compiled-in bytes
-//! directly to `.agents/skills` (or the specified path) with zero Node.js or network needed.
+//! via `include_str!`. By default, `arks agent skills install` writes compiled-in bytes
+//! directly to `.agents/skills` (or `--dir <path>`) with zero Node.js or network needed.
 //!
-//! Never spawns `git` or `gh`.
+//! Never spawns `git`, `gh`, `node`, or `npx`.
 //!
 //! Cite: [[sot:root/arks-built-in-agentic-skills]], [[adr:root/20261202120500]]
 
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 use serde::Serialize;
 
@@ -32,7 +29,7 @@ pub struct BuiltinSkill {
 
 include!(concat!(env!("OUT_DIR"), "/builtin_skills_content.rs"));
 
-/// Canonical built-in skills shipped inside the single `arks` binary (v1 + v2 common).
+/// Canonical built-in skills shipped inside the single `arks` binary (4 Core + 4 v2 Kinetic).
 pub const BUILTIN_SKILLS: &[BuiltinSkill] = &[
     BuiltinSkill {
         name: "arks-stacked-pr",
@@ -58,7 +55,65 @@ pub const BUILTIN_SKILLS: &[BuiltinSkill] = &[
         lines: "v1,v2",
         content: SKILL_MERGE_ORDER,
     },
+    BuiltinSkill {
+        name: "arks-kinetic-flow",
+        description: "Opt-in v2 Kinetic daily workflow: Smartlog (sl), draft, amend, absorb, non-blocking conflicts, undo, and history notes.",
+        lines: "v2",
+        content: SKILL_KINETIC_FLOW,
+    },
+    BuiltinSkill {
+        name: "arks-kinetic-workspaces",
+        description: "Isolate concurrent v2 agents with Tier 1A in-memory workspaces, Tier 1B CoW sparse profiles, and unified arks leases.",
+        lines: "v2",
+        content: SKILL_KINETIC_WORKSPACES,
+    },
+    BuiltinSkill {
+        name: "arks-kinetic-swarm",
+        description: "Orchestrate v2 speculative sandboxes, SHA-256 attestations, atomic swarm integrate, revsets, and headless cloud commits.",
+        lines: "v2",
+        content: SKILL_KINETIC_SWARM,
+    },
+    BuiltinSkill {
+        name: "arks-kinetic-stack-push",
+        description: "Ship v2 changes contention-free with server-side push --onto, stack submit/sync, Commit Fabric, and Zero-Node arks ui.",
+        lines: "v2",
+        content: SKILL_KINETIC_STACK_PUSH,
+    },
 ];
+
+/// Line filter for `arks agent skills list|install|doctor --line`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineFilter {
+    All,
+    V1,
+    V2,
+}
+
+impl LineFilter {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "all" => Ok(Self::All),
+            "v1" => Ok(Self::V1),
+            "v2" => Ok(Self::V2),
+            other => Err(format!(
+                "unknown --line `{other}` (expected `all`, `v1`, or `v2`)"
+            )),
+        }
+    }
+
+    pub fn matches(self, skill: &BuiltinSkill) -> bool {
+        match self {
+            Self::All => true,
+            Self::V1 => skill.lines.split(',').any(|l| l == "v1"),
+            Self::V2 => skill.lines.split(',').any(|l| l == "v2"),
+        }
+    }
+}
+
+/// Filter compiled-in built-in skills by release line.
+pub fn filter_skills_by_line(line: LineFilter) -> Vec<&'static BuiltinSkill> {
+    BUILTIN_SKILLS.iter().filter(|s| line.matches(s)).collect()
+}
 
 /// Supported installation scopes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,10 +266,6 @@ fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn npx_program() -> &'static str {
-    if cfg!(windows) { "npx.cmd" } else { "npx" }
-}
-
 fn print_skills_help() {
     eprintln!(
         "\
@@ -224,19 +275,20 @@ USAGE:
     arks agent skills <COMMAND> [OPTIONS]
 
 COMMANDS:
-    list [--json]                 List all built-in Agent Skills (v1 + v2 common)
-    show <name>                   Print canonical SKILL.md to stdout
-    install [OPTIONS]             Install skills via `npx skills add modootoday/arks` (or --offline)
-    doctor [OPTIONS]              Verify installed skills in .agents/skills (or --dir)
+    list [--line <all|v1|v2>] [--json]  List built-in Agent Skills (4 Core + 4 v2 Kinetic)
+    show <name>                          Print canonical SKILL.md to stdout
+    install [OPTIONS]                    Install built-in skills to .agents/skills (offline; zero Node.js)
+    doctor [OPTIONS]                     Verify installed skills in .agents/skills (or --dir)
 
 OPTIONS:
-    --agent <name>                Forward `-a <name>` to `npx skills add`
-    --scope <project|user>        project (default) or user (`-g` / ~/.agents/skills)
-    --skill <name>                Select specific skill (repeatable; default: all)
-    --offline                     Skip npx and write compiled-in files to .agents/skills
-    --dir <path>                  Write/check explicit directory directly (implies --offline)
-    --dry-run                     Print planned command or writes without mutating disk
-    --force                       Overwrite locally modified SKILL.md files (--offline)
+    --agent <name>                Unsupported in built-in installer (fails closed with manual `npx` hint)
+    --line <all|v1|v2>            Filter skills by release line (default: all)
+    --scope <project|user>        project (default) or user (~/.agents/skills)
+    --skill <name>                Select specific skill (repeatable; default: all matching --line)
+    --offline                     Default behavior (accepted for compatibility)
+    --dir <path>                  Write/check explicit directory directly
+    --dry-run                     Print planned writes without mutating disk
+    --force                       Overwrite locally modified SKILL.md files
     --json                        Structured JSON output (list / doctor)
 "
     );
@@ -266,8 +318,41 @@ pub fn cmd_skills(args: &[String]) -> ExitCode {
 }
 
 fn cmd_list(args: &[String]) -> ExitCode {
-    if args.iter().any(|a| a == "--json") {
-        match serde_json::to_string_pretty(BUILTIN_SKILLS) {
+    let mut as_json = false;
+    let mut line = LineFilter::All;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--line" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("arks agent skills list: --line requires `all`, `v1`, or `v2`");
+                    return ExitCode::from(2);
+                };
+                match LineFilter::parse(val) {
+                    Ok(parsed) => line = parsed,
+                    Err(e) => {
+                        eprintln!("arks agent skills list: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "-h" | "--help" => {
+                print_skills_help();
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("arks agent skills list: unknown option `{other}`");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let selected: Vec<&BuiltinSkill> = filter_skills_by_line(line);
+    if as_json {
+        match serde_json::to_string_pretty(&selected) {
             Ok(out) => {
                 println!("{out}");
                 ExitCode::SUCCESS
@@ -278,8 +363,8 @@ fn cmd_list(args: &[String]) -> ExitCode {
             }
         }
     } else {
-        for s in BUILTIN_SKILLS {
-            println!("{:<20} [{}]  {}", s.name, s.lines, s.description);
+        for s in selected {
+            println!("{:<25} [{}]  {}", s.name, s.lines, s.description);
         }
         ExitCode::SUCCESS
     }
@@ -307,7 +392,7 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
     let mut scope = InstallScope::Project;
     let mut explicit_dir: Option<PathBuf> = None;
     let mut selected_names: Vec<String> = Vec::new();
-    let mut offline = false;
+    let mut line = LineFilter::All;
     let mut dry_run = false;
     let mut force = false;
     let mut as_json = false;
@@ -335,6 +420,20 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
                     return ExitCode::from(2);
                 }
                 agent = Some(val.clone());
+            }
+            "--line" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("arks agent skills: --line requires `all`, `v1`, or `v2`");
+                    return ExitCode::from(2);
+                };
+                match LineFilter::parse(val) {
+                    Ok(parsed) => line = parsed,
+                    Err(e) => {
+                        eprintln!("arks agent skills: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
             }
             "--scope" => {
                 i += 1;
@@ -367,10 +466,8 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
                     return ExitCode::from(2);
                 };
                 explicit_dir = Some(PathBuf::from(val));
-                offline = true;
             }
-            "-y" | "--yes" => {}
-            "--offline" => offline = true,
+            "-y" | "--yes" | "--offline" => {}
             "--dry-run" => dry_run = true,
             "--force" => force = true,
             "--json" => as_json = true,
@@ -383,7 +480,7 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
     }
 
     let skills: Vec<&BuiltinSkill> = if selected_names.is_empty() {
-        BUILTIN_SKILLS.iter().collect()
+        filter_skills_by_line(line)
     } else {
         let mut out = Vec::new();
         for name in &selected_names {
@@ -398,27 +495,15 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
         out
     };
 
-    if !is_doctor && !offline {
-        let argv = build_npx_install_args(scope, agent.as_deref(), &selected_names);
-        if dry_run {
-            println!("dry-run    {} {}", npx_program(), argv.join(" "));
-            return ExitCode::SUCCESS;
-        }
-        return match Command::new(npx_program()).args(&argv).status() {
-            Ok(status) if status.success() => ExitCode::SUCCESS,
-            Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                eprintln!(
-                    "arks agent skills install: `npx` not found on PATH.\n\
-                     Re-run with `--offline` (writes to `.agents/skills`) or `--dir <path>`."
-                );
-                ExitCode::from(1)
-            }
-            Err(e) => {
-                eprintln!("arks agent skills install: failed to run npx: {e}");
-                ExitCode::from(1)
-            }
-        };
+    if !is_doctor && let Some(agent_name) = agent.as_deref() {
+        let argv = build_npx_install_args(scope, Some(agent_name), &selected_names);
+        eprintln!(
+            "arks agent skills install: `--agent {agent_name}` is not supported by the built-in offline installer (never spawns `npx`).\n\
+             Run externally if needed:\n  npx {}\n\
+             Or omit `--agent` to install offline into `.agents/skills`.",
+            argv.join(" ")
+        );
+        return ExitCode::from(2);
     }
 
     let cwd = match std::env::current_dir() {
@@ -502,7 +587,7 @@ mod tests {
 
     #[test]
     fn embedded_skills_satisfy_agentskills_spec_and_english_only() {
-        assert_eq!(BUILTIN_SKILLS.len(), 4);
+        assert_eq!(BUILTIN_SKILLS.len(), 8);
         for s in BUILTIN_SKILLS {
             assert!(!s.name.is_empty() && s.name.len() <= 64);
             assert!(
@@ -526,6 +611,51 @@ mod tests {
             assert!(!contains_hangul(s.content), "{} contains Hangul", s.name);
             assert!(!s.content.to_ascii_lowercase().contains("billing"));
         }
+    }
+
+    #[test]
+    fn line_filter_selects_v1_v2_and_all_cleanly() {
+        let all = filter_skills_by_line(LineFilter::All);
+        let v1 = filter_skills_by_line(LineFilter::V1);
+        let v2 = filter_skills_by_line(LineFilter::V2);
+        assert_eq!(all.len(), 8);
+        assert_eq!(v1.len(), 4);
+        assert_eq!(v2.len(), 8);
+        assert!(v1.iter().all(|s| s.lines == "v1,v2"));
+        assert!(LineFilter::parse("invalid").is_err());
+
+        let tmp = tempdir().unwrap();
+        let v1_dir = tmp.path().join("v1-skills");
+        assert_eq!(
+            cmd_skills(&[
+                "install".into(),
+                "--line".into(),
+                "v1".into(),
+                "--dir".into(),
+                v1_dir.display().to_string(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert!(v1_dir.join("arks-stacked-pr/SKILL.md").is_file());
+        assert!(!v1_dir.join("arks-kinetic-flow/SKILL.md").exists());
+        assert_eq!(
+            cmd_skills(&[
+                "doctor".into(),
+                "--line".into(),
+                "v1".into(),
+                "--dir".into(),
+                v1_dir.display().to_string(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            cmd_skills(&["list".into(), "--line".into(), "v2".into(), "--json".into()]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            cmd_skills(&["list".into(), "--line".into(), "bogus".into()]),
+            ExitCode::from(2)
+        );
     }
 
     #[test]
@@ -565,7 +695,7 @@ mod tests {
             ]
         );
 
-        // Default (empty selection) explicitly scopes to the 4 canonical built-in skills
+        // Default (empty selection) explicitly scopes to the 8 canonical built-in skills
         // so internal repo-maintainer skills under `.agents/skills/` are never installed.
         let default_argv = build_npx_install_args(InstallScope::Project, None, &[]);
         assert_eq!(
@@ -584,6 +714,14 @@ mod tests {
                 "arks-change-id",
                 "--skill",
                 "arks-merge-order",
+                "--skill",
+                "arks-kinetic-flow",
+                "--skill",
+                "arks-kinetic-workspaces",
+                "--skill",
+                "arks-kinetic-swarm",
+                "--skill",
+                "arks-kinetic-stack-push",
             ]
         );
     }
@@ -625,6 +763,67 @@ mod tests {
         assert_eq!(
             doctor_skills(&dest, &[&BUILTIN_SKILLS[0]])[0].status,
             DoctorStatus::Clean
+        );
+    }
+
+    #[test]
+    fn skills_install_defaults_to_offline_without_npx_and_rejects_agent_flag() {
+        let tmp = tempdir().unwrap();
+        let dest = tmp.path().join("custom-skills");
+        let dest_str = dest.display().to_string();
+
+        // Default install without --offline or --dir resolves offline path (dry-run avoids disk mutation).
+        let default_dry_code = cmd_skills(&["install".into(), "--dry-run".into()]);
+        assert_eq!(default_dry_code, ExitCode::SUCCESS);
+
+        // Default install without --offline writes offline via --dir and never spawns npx.
+        let dry_code = cmd_skills(&[
+            "install".into(),
+            "--dir".into(),
+            dest_str.clone(),
+            "--dry-run".into(),
+        ]);
+        assert_eq!(dry_code, ExitCode::SUCCESS);
+        assert!(!dest.join("arks-change-id/SKILL.md").exists());
+
+        let install_code = cmd_skills(&["install".into(), "--dir".into(), dest_str.clone()]);
+        assert_eq!(install_code, ExitCode::SUCCESS);
+        for s in BUILTIN_SKILLS {
+            assert!(
+                dest.join(s.name).join("SKILL.md").is_file(),
+                "missing installed skill {}",
+                s.name
+            );
+        }
+
+        // Passing --offline remains accepted as an idempotent compatibility flag.
+        let offline_code = cmd_skills(&[
+            "install".into(),
+            "--dir".into(),
+            dest_str.clone(),
+            "--offline".into(),
+        ]);
+        assert_eq!(offline_code, ExitCode::SUCCESS);
+
+        // Passing --agent fails closed with exit code 2 (no npx subprocess spawn).
+        let agent_code = cmd_skills(&["install".into(), "--agent".into(), "cursor".into()]);
+        assert_eq!(agent_code, ExitCode::from(2));
+
+        // Doctor verifies installed skills cleanly.
+        let doctor_code = cmd_skills(&["doctor".into(), "--dir".into(), dest_str, "--json".into()]);
+        assert_eq!(doctor_code, ExitCode::SUCCESS);
+
+        // Source guard: zero subprocess-spawn calls anywhere in production skills.rs.
+        let src = include_str!("skills.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let forbidden = concat!("Command", "::new");
+        assert!(
+            !prod_src.contains(forbidden),
+            "skills.rs must never spawn subprocesses via {forbidden}"
+        );
+        assert!(
+            !prod_src.contains("std::process::Command"),
+            "skills.rs must never import std::process::Command"
         );
     }
 }

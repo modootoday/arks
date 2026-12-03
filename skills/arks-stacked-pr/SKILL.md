@@ -67,6 +67,7 @@ arks push --force-with-lease origin feat/auth-02-api
 
 ## 4. Optional `arks v2.x` Kinetic Acceleration
 
-When running `arks` 2.x (`arks --version` reports `2.x`), you can inspect and restack chains with Kinetic commands while preserving full Git interchange:
-- Inspect revision lineage and stack relationships with `arks status` / `arks log`.
-- Keep `Arks-Change-Id` trailers intact across restacks (see `arks-change-id`).
+When running `arks` 2.x (`arks --version` reports `2.x`) on a Kinetic-enabled repo (`arks kinetic enable`):
+- Draft and amend stack commits atomically without fighting manual branches: `arks sl`, `arks draft -m "..."`, `arks amend --to <change-uid>`, `arks absorb`.
+- Sync an entire linear stack of commits into linked forge PRs in one step: `arks stack submit --trunk main` and `arks stack sync --trunk main`.
+- Land disjoint trunk updates with server-side rebase (`arks push origin --onto main`) and keep `Arks-Change-Id` trailers + `refs/notes/arks/meta` intact (`arks history status --json`).
