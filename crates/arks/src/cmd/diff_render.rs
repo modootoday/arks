@@ -148,6 +148,37 @@ pub fn changes_between(
         .collect()
 }
 
+struct WorktreeRenderCtx {
+    work: PathBuf,
+    wt_ctx: crate::cmd::diffcore::sources::DiffWorktreeCtx,
+    link_paths: std::collections::HashSet<String>,
+}
+
+impl WorktreeRenderCtx {
+    fn load(repo: &Repository) -> Option<Self> {
+        let work = crate::util::work_tree(repo).ok()?;
+        let wt_ctx = crate::cmd::diffcore::sources::DiffWorktreeCtx::load(repo);
+        let link_paths = if wt_ctx.check_symlinks {
+            std::collections::HashSet::new()
+        } else {
+            crate::util::read_index(repo)
+                .map(|idx| {
+                    idx.entries
+                        .into_iter()
+                        .filter(|e| e.stage() == 0 && e.mode == 0o120000)
+                        .map(|e| e.path)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Some(Self {
+            work,
+            wt_ctx,
+            link_paths,
+        })
+    }
+}
+
 fn old_bytes(repo: &Repository, c: &Change) -> CliResult<Option<Vec<u8>>> {
     Ok(match &c.old {
         Some(o) => Some(repo.get_object(o)?.payload),
@@ -155,9 +186,37 @@ fn old_bytes(repo: &Repository, c: &Change) -> CliResult<Option<Vec<u8>>> {
     })
 }
 
-fn new_bytes(repo: &Repository, c: &Change) -> CliResult<Option<Vec<u8>>> {
+fn new_bytes(
+    repo: &Repository,
+    wt: Option<&WorktreeRenderCtx>,
+    c: &Change,
+) -> CliResult<Option<Vec<u8>>> {
     Ok(match (&c.new, &c.work) {
-        (Some(_), Some(p)) => Some(std::fs::read(p)?),
+        (Some(_), Some(p)) => {
+            if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Ok(Some(crate::cmd::shared::read_link_git_bytes(p)?));
+            }
+            let raw = std::fs::read(p)?;
+            if let Some(ctx) = wt {
+                let fallback_plain_link =
+                    !ctx.wt_ctx.check_symlinks && ctx.link_paths.contains(&c.path);
+                if !fallback_plain_link {
+                    return Ok(Some(
+                        ctx.wt_ctx
+                            .eol_cfg
+                            .normalize_checkin_for_entry(
+                                repo,
+                                &ctx.work,
+                                &c.path,
+                                c.old.as_ref(),
+                                &raw,
+                            )
+                            .into_owned(),
+                    ));
+                }
+            }
+            Some(raw)
+        }
         (Some(o), None) => Some(repo.get_object(o)?.payload),
         (None, _) => None,
     })
@@ -173,6 +232,13 @@ pub fn render(
     if !fmt.any() || changes.is_empty() {
         return Ok(());
     }
+    let wt_ctx = if (fmt.stat || fmt.numstat || fmt.shortstat || fmt.patch)
+        && changes.iter().any(|c| c.work.is_some())
+    {
+        WorktreeRenderCtx::load(repo)
+    } else {
+        None
+    };
     let mut separator = false;
     if fmt.name_only || fmt.name_status {
         for c in changes {
@@ -187,7 +253,7 @@ pub fn render(
     if fmt.stat || fmt.numstat || fmt.shortstat {
         let mut rows = Vec::with_capacity(changes.len());
         for c in changes {
-            let (a, b) = (old_bytes(repo, c)?, new_bytes(repo, c)?);
+            let (a, b) = (old_bytes(repo, c)?, new_bytes(repo, wt_ctx.as_ref(), c)?);
             rows.push(StatRow {
                 path: c.path.clone(),
                 change: stat_change(a.as_deref(), b.as_deref()),
@@ -216,7 +282,7 @@ pub fn render(
             writeln!(out)?;
         }
         for c in changes {
-            let (a, b) = (old_bytes(repo, c)?, new_bytes(repo, c)?);
+            let (a, b) = (old_bytes(repo, c)?, new_bytes(repo, wt_ctx.as_ref(), c)?);
             write_file_patch_ctx(
                 out,
                 repo.object_format(),

@@ -161,18 +161,32 @@ impl AsRef<[u8]> for SharedBytes {
     }
 }
 
+/// Normalize Windows `\\?\` / `\\?\UNC\` verbatim prefixes and ASCII drive-letter
+/// casing in a string representation so prefix comparisons remain deterministic.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn strip_windows_verbatim_str(s: &str) -> String {
+    let mut stripped = if s.len() >= 8 && s[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        format!(r"\\{}", &s[8..])
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.to_string()
+    };
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_lowercase() && bytes[1] == b':' {
+        let drive = char::from(bytes[0].to_ascii_uppercase());
+        stripped.replace_range(0..1, &drive.to_string());
+    }
+    stripped
+}
+
 /// Strip Windows `\\?\` / `\\?\UNC\` verbatim prefixes so canonicalized paths
 /// compare cleanly with `std::env::current_dir()` or `GIT_WORK_TREE`.
 pub(crate) fn strip_verbatim(p: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(s) = p.to_str() {
-            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-                return PathBuf::from(format!(r"\\{rest}"));
-            }
-            if let Some(rest) = s.strip_prefix(r"\\?\") {
-                return PathBuf::from(rest);
-            }
+            return PathBuf::from(strip_windows_verbatim_str(s));
         }
     }
     p
@@ -184,7 +198,7 @@ pub(crate) fn normalize_for_prefix(p: &Path) -> PathBuf {
     strip_verbatim(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
 }
 
-fn relative_work_path(p: &Path, work: &Path) -> Option<String> {
+pub(crate) fn relative_work_path(p: &Path, work: &Path) -> Option<String> {
     if let Ok(r) = p.strip_prefix(work) {
         return Some(r.to_string_lossy().replace('\\', "/"));
     }
@@ -1279,5 +1293,30 @@ mod tests {
             let rc = content.bytes(&side).unwrap();
             assert_eq!(rc.as_slice(), b"hello\n");
         }
+    }
+
+    #[test]
+    fn strip_windows_verbatim_normalizes_prefixes_and_drive_case() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\repo\sub"),
+            r"C:\repo\sub"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\c:\repo\sub"),
+            r"C:\repo\sub"
+        );
+        assert_eq!(strip_windows_verbatim_str(r"c:\repo\sub"), r"C:\repo\sub");
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\server\share\repo"),
+            r"\\server\share\repo"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\unc\server\share\repo"),
+            r"\\server\share\repo"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str("/tmp/posix/repo"),
+            "/tmp/posix/repo"
+        );
     }
 }
