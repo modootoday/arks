@@ -228,10 +228,7 @@ fn require_clean(repo: &Repository, top: &Path) -> CliResult<()> {
             continue;
         }
         let bytes = if meta.file_type().is_symlink() {
-            fs::read_link(&abs)?
-                .to_string_lossy()
-                .into_owned()
-                .into_bytes()
+            crate::cmd::shared::read_link_git_bytes(&abs)?
         } else {
             fs::read(&abs)?
         };

@@ -491,11 +491,7 @@ fn read_worktree(work: &Path, path: &str) -> Side {
     }
     let mode = file_mode(&meta);
     let bytes = if meta.file_type().is_symlink() {
-        fs::read_link(&abs)
-            .ok()?
-            .to_string_lossy()
-            .into_owned()
-            .into_bytes()
+        crate::cmd::shared::read_link_git_bytes(&abs).ok()?
     } else {
         fs::read(&abs).ok()?
     };
