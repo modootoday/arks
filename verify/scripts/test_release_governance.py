@@ -362,5 +362,32 @@ class TestBranchParityReleaseLedger(unittest.TestCase):
         self.assertEqual(res["boilerplate_release_notes"], ["v1.3.5"])
 
 
+class TestOciSigningWorkflows(unittest.TestCase):
+    def test_release_and_oci_sign_workflows_sign_immutable_digests(self) -> None:
+        release_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("sigstore/cosign-installer@v4.1.4", release_yml)
+        self.assertNotIn("sigstore/cosign-installer@v4\n", release_yml)
+        self.assertIn(
+            "ghcr.io/modootoday/arks@${{ steps.push.outputs.digest }}",
+            release_yml,
+        )
+        self.assertIn('cosign sign --yes "$IMAGE_REF"', release_yml)
+
+        oci_sign_yml = (REPO_ROOT / ".github" / "workflows" / "oci-sign.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("workflow_dispatch:", oci_sign_yml)
+        self.assertNotIn("pull_request_target", oci_sign_yml)
+        self.assertIn("sigstore/cosign-installer@v4.1.4", oci_sign_yml)
+        self.assertIn("docker/login-action@v4", oci_sign_yml)
+        self.assertIn("${INPUT_TAG#v}", oci_sign_yml)
+        self.assertIn("docker buildx imagetools inspect", oci_sign_yml)
+        self.assertIn("^sha256:[0-9a-f]{64}$", oci_sign_yml)
+        self.assertIn('cosign sign --yes "ghcr.io/${GITHUB_REPOSITORY}@${DIGEST}"', oci_sign_yml)
+        self.assertNotIn("format('ghcr.io/{0}:{1}'", oci_sign_yml)
+
+
 if __name__ == "__main__":
     unittest.main()

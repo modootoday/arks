@@ -2,8 +2,8 @@
 # reconciliation, and queue-drain hook across all active release lines
 # (including non-default branches v1.0 and v2.0).
 #
-# Uses pull_request_target: [closed] strictly when merged == true and checks out
-# ONLY trusted control-plane code from main (zero checkout of untrusted PR code).
+# Uses pull_request: [closed] strictly when merged == true for same-repo PRs
+# and checks out ONLY trusted control-plane code from main.
 # Operates strictly on open `port-conflict` issues and same-repo `auto-port` PRs.
 #
 # Cite: .spec/sot/multi-line-maintenance-and-session-topology.sot.md (§3.2, §5)
@@ -11,7 +11,7 @@
 name: close-port-conflicts
 
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
 
 permissions:
@@ -27,7 +27,7 @@ concurrency:
 jobs:
   close-conflicts:
     name: Auto-close resolved port-conflict issues & drain queue
-    if: github.event.pull_request.merged == true
+    if: github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
