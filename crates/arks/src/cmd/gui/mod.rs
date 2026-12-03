@@ -17,7 +17,7 @@ mod model;
 mod prompt;
 mod screen;
 mod script;
-mod term;
+pub(crate) mod term;
 mod viewer;
 
 pub use prompt::{cmd_gui_askpass, cmd_gui_askyesno};
