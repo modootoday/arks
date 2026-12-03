@@ -73,7 +73,7 @@
       "id": "v2.0",
       "branch": "v2.0",
       "series": "2.x",
-      "role": "next-major",
+      "role": "ga",
       "status": "active",
       "cve_scan": true,
       "msrv_check": true,
@@ -82,7 +82,7 @@
       "docs_source": false,
       "feature_freeze": false,
       "eol": null,
-      "notes": "Next-generation 2.0 development line (Kinetic + canonical .git/arks layout). Will be promoted to primary GA line upon v2.0.0 release."
+      "notes": "Active primary 2.x GA release line (v2.0.0 GA live; Kinetic + canonical .git/arks layout)."
     }
   ]
 }

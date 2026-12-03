@@ -14,9 +14,6 @@ sections:
 
 # Workspaces & monorepo scale
 
-> [!NOTE]
-> **v2.0 Next-Major Preview:** Arks Kinetic multi-tier workspaces, K-DAG, and `dirstate-v2` ship on the [`v2.0`](https://github.com/modootoday/arks/tree/v2.0) development line (not included in `1.x` GA).
-
 Full working-tree clones waste disk space and I/O when dozens of agents touch a 50,000-file repo at once. Arks Kinetic (`K-Scale`) gives each session an isolated workspace backed by **one shared `.git` object store**. Snapshot and graph costs scale with the files you actually edit.
 
 ## Four-tier workspace model

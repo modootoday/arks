@@ -88,7 +88,7 @@
     },
     "summary": "GitHub-compatible forge REST API and native ops, Git LFS, and lease endpoints served by single-binary arks serve.",
     "title": "arks serve REST API",
-    "version": "1.3.6"
+    "version": "2.0.0"
   },
   "jsonSchemaDialect": "https://spec.openapis.org/oas/3.1/dialect/base",
   "openapi": "3.1.0",
@@ -174,6 +174,722 @@
         ],
         "x-arks-scopes": [
           "repo:write"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/attest": {
+      "get": {
+        "operationId": "kineticGetAttest",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "List Kinetic verification attestations",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "repo:read"
+        ],
+        "x-arks-surface": "serve"
+      },
+      "post": {
+        "operationId": "kineticPostAttest",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Attach a Kinetic verification attestation",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "kinetic:write"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/badges": {
+      "get": {
+        "operationId": "kineticListBadges",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "List Kinetic change badges",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "repo:read"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/blob": {
+      "get": {
+        "operationId": "kineticHeadlessBlob",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Headless blob read at revision",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "repo:read"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/commit": {
+      "post": {
+        "operationId": "kineticHeadlessCommit",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Headless commit creation",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "kinetic:write"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/events": {
+      "get": {
+        "operationId": "kineticEventsStream",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Server-Sent Events stream of Kinetic repository events with Last-Event-ID replay",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "repo:read"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/evolution/{change_uid}": {
+      "get": {
+        "operationId": "kineticGetEvolution",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "change_uid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Get change evolution history and inter-diff",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "repo:read"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/fabric/gc": {
+      "post": {
+        "operationId": "kineticFabricGc",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Garbage-collect expired K-Fabric hidden refs (supports dry_run)",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "kinetic:write"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/fabric/list": {
+      "get": {
+        "operationId": "kineticFabricList",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "List active K-Fabric drafts",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "repo:read"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/fabric/recover/{draft}": {
+      "get": {
+        "operationId": "kineticFabricRecover",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "draft",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Recover a K-Fabric draft snapshot",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "repo:read"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/fabric/sync": {
+      "post": {
+        "operationId": "kineticFabricSync",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Sync ephemeral agent draft snapshot to K-Fabric",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "kinetic:write"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/graph": {
+      "get": {
+        "operationId": "kineticGetGraph",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Get Kinetic DAG graph state",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "repo:read"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/graph/rebase": {
+      "post": {
+        "operationId": "kineticGraphRebase",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Algebraic K-Merge rebase on the Kinetic graph",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "kinetic:write"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/graph/undo": {
+      "post": {
+        "operationId": "kineticGraphUndo",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Undo or restore a Kinetic K-Journal operation",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "kinetic:write"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/merge-check": {
+      "post": {
+        "operationId": "kineticHeadlessMergeCheck",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Headless K-Merge conflict check",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "repo:read"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/patch": {
+      "post": {
+        "operationId": "kineticHeadlessPatch",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Headless algebraic patch application",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "kinetic:write"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/push-onto": {
+      "post": {
+        "operationId": "kineticPushOnto",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Server-side K-Merge push-onto",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "kinetic:write"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/stack": {
+      "post": {
+        "operationId": "kineticHeadlessStack",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Headless Kinetic stack submission",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "kinetic:write"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/stacks": {
+      "get": {
+        "operationId": "kineticListStacks",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "List Kinetic change stacks",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "repo:read"
+        ],
+        "x-arks-surface": "serve"
+      },
+      "post": {
+        "operationId": "kineticCreateStack",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Create or update a Kinetic change stack",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "kinetic:write"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/stacks/{id}/land-bottom": {
+      "post": {
+        "operationId": "kineticLandStackBottom",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Land the bottom open item of a Kinetic stack",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "kinetic:write"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/topology": {
+      "get": {
+        "operationId": "kineticGetTopology",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Get multi-agent swarm topology",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "repo:read"
+        ],
+        "x-arks-surface": "serve"
+      }
+    },
+    "/api/v1/kinetic/tree": {
+      "get": {
+        "operationId": "kineticHeadlessTree",
+        "responses": {
+          "200": {
+            "description": "Successful response"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Headless tree listing at revision",
+        "tags": [
+          "Kinetic (v2.0)"
+        ],
+        "x-arks-scopes": [
+          "repo:read"
         ],
         "x-arks-surface": "serve"
       }
