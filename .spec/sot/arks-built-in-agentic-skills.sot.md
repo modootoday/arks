@@ -3,7 +3,7 @@ id: sot:root/arks-built-in-agentic-skills
 title: arks built-in Agent Skills and embedded marketplace
 status: active
 created: 2026-12-02T12:08:00Z
-updated: 2026-12-02T12:08:00Z
+updated: 2026-12-03T05:01:00Z
 tags: [sot, agent-skills, arks-agent, marketplace, stacked-pr, parallel-lane, v1, v2]
 verify: manual
 rel:
@@ -14,12 +14,11 @@ rel:
     - sot:root/arks-agent-cli-surface
     - sot:root/public-surface
     - sot:root/language-english-only
-    - sot:root/multi-line-maintenance-and-session-topology
 ---
 
 # arks built-in Agent Skills and embedded marketplace
 
-Version **0.1.0**. Normative specification for product-shipped Agent Skills, the embedded marketplace manifest inside `modootoday/arks`, and the offline `arks agent skills` CLI surface shared across **`v1.0`** and **`v2.0`**.
+Version **0.2.0**. Normative specification for product-shipped Agent Skills, the embedded marketplace manifest inside `modootoday/arks`, and the offline `arks agent skills` CLI surface shared across **`v1.0`** and **`v2.0`**.
 
 ## 1. Single Canonical Source (Normative)
 
@@ -56,27 +55,29 @@ Every shipped skill MUST work out of the box on **`arks v1.x`** using Git-compat
 
 ## 4. CLI Surface: `arks agent skills` (Normative)
 
-Extends [[sot:root/arks-agent-cli-surface]] inside the single `arks` binary (internal crate `arks-agent`; never spawns `git` or `gh`):
+Extends [[sot:root/arks-agent-cli-surface]] inside the single `arks` binary (internal crate `arks-agent`; never spawns `git`, `gh`, `node`, or `npx`):
 
 | Subcommand | Behavior |
 |---|---|
 | `arks agent skills list [--json]` | Lists all compiled-in skills with `name`, `description`, and supported `v1`/`v2` lines. |
 | `arks agent skills show <name>` | Prints the canonical `SKILL.md` body of `<name>` to stdout (pipe-friendly for any custom agent or prompt). |
-| `arks agent skills install [OPTIONS]` | By default delegates to `npx --yes skills add modootoday/arks` (avoiding hardcoded per-IDE directory tables in Rust); with `--offline` or `--dir <path>`, writes compiled-in canonical bytes directly to `.agents/skills` (or `--dir <path>`) with zero Node.js or network dependency. |
+| `arks agent skills install [OPTIONS]` | By default installs compiled-in canonical `SKILL.md` bytes offline directly into `.agents/skills` (`--scope project`), `~/.agents/skills` (`--scope user` / `-g`), or `--dir <path>` with zero Node.js, `npx`, or network dependency. Fails closed (exit code 2) on `--agent <name>` with a manual `npx` command hint. |
 | `arks agent skills doctor [--scope project\|user] [--dir <path>] [--json]` | Audits installed skill files in `.agents/skills` (or `--dir <path>`) against compiled-in canonical bytes and reports `clean`, `missing`, or `outdated`. |
 
 ### `install` Options
 
-- Default (delegated): invokes `npx --yes skills add modootoday/arks` and forwards `--skill <name>`, `-g` (for `--scope user`), and `-a <agent>` (for `--agent <name>`). If `npx` is unavailable, instructs the user to pass `--offline` or `--dir <path>`.
-- `--offline`: skips `npx` and writes compiled-in `SKILL.md` files directly to `.agents/skills` (`--scope project`, default) or `~/.agents/skills` (`--scope user`).
-- `--dir <path>`: explicit destination directory override (implies offline write).
-- `--dry-run`: prints the planned `npx` command or file writes without mutating disk.
-- `--force`: overwrites locally modified `SKILL.md` files in offline mode (default refuses to clobber unmatching local edits).
+- Default (offline): writes compiled-in `SKILL.md` files directly to `.agents/skills` (`--scope project`, default) or `~/.agents/skills` (`--scope user` / `-g` / `--global`) with zero subprocess spawns.
+- `--offline` (also `-y` / `--yes`): accepted as idempotent compatibility flags (offline write is always the default).
+- `--skill <name>`: selects specific built-in skill(s) (repeatable; defaults to all 4 canonical skills).
+- `--dir <path>`: explicit destination directory override.
+- `--agent <name>` (also `-a <name>`): unsupported in the built-in offline installer; fails closed with exit code 2 and prints the equivalent manual `npx --yes skills add modootoday/arks ...` command for external execution.
+- `--dry-run`: prints the planned file writes without mutating disk.
+- `--force`: overwrites locally modified `SKILL.md` files (default refuses to clobber unmatching local edits and exits 1).
 
 ## 5. Dual-Line Shipping & Verification Gates
 
 1. This specification applies to **`main`**, **`v1.0`** (`port/v1.0`), and **`v2.0`** (`port/v2.0`).
 2. Required automated verification before Claimed:
    - Rust unit tests in `arks-agent`: frontmatter parser validation (`agentskills.io` constraints), byte-equality check between embedded strings and `<repo-root>/skills/*/SKILL.md`, offline `install`/`doctor`/`--dry-run`/`--force` across temp project & home directories, and `.claude-plugin/*.json` schema/path validation.
-   - Zero forbidden `git`/`gh`/`node` subprocess spawns in `arks-agent`.
+   - Zero forbidden `git`/`gh`/`node`/`npx` subprocess spawns in `arks-agent`.
    - `spec check` clean (`0` errors, `0` warnings).
