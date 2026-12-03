@@ -18,7 +18,7 @@
   <a href="https://arks.build/"><img src="https://img.shields.io/badge/docs-arks.build-0a66c2" alt="Docs" /></a>
   <a href="https://github.com/apps/arks-build"><img src="https://img.shields.io/badge/GitHub%20App-Arks%20Build-24292f" alt="Arks Build GitHub App" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue" alt="License" /></a>
-  <img src="https://img.shields.io/badge/rust-1.88%2B-orange" alt="Rust 1.88+" />
+  <img src="https://img.shields.io/badge/rust-1.89%2B-orange" alt="Rust 1.89+" />
 </p>
 
 ---
@@ -52,14 +52,14 @@ Or install from Homebrew, Scoop, Nix, container registry, or any of the four liv
 brew install modootoday/tap/arks                                      # Homebrew (macOS / Linux)
 scoop bucket add modootoday https://github.com/modootoday/scoop-bucket && scoop install modootoday/arks  # Scoop (Windows)
 nix run github:modootoday/arks -- --version                           # Nix Flake (Linux / macOS)
-cargo install arks                                                    # crates.io (Rust 1.88+)
+cargo install arks                                                    # crates.io (Rust 1.89+)
 pip install arks-cli                                                  # PyPI (8 binary wheels, Production/Stable)
 npm install -g @modootoday/arks                                       # npm (or: npx @modootoday/arks)
 gem install arks                                                      # RubyGems (7 platform gems)
 docker pull ghcr.io/modootoday/arks:latest                            # Multi-arch server image (amd64 / arm64)
 ```
 
-Prebuilt release archives (`SHA256SUMS`, CycloneDX 1.5 SBOMs, Homebrew/Scoop/AUR packaging recipes, and GitHub build provenance attestations) ship on [GitHub Releases](https://github.com/modootoday/arks/releases) (8 universal targets: Linux `x86_64`/`arm64` glibc & static musl, macOS `arm64`/`x86_64`, Windows `x86_64`/`arm64`). Or build from source (Rust edition 2024, MSRV **1.88+**):
+Prebuilt release archives (`SHA256SUMS`, CycloneDX 1.5 SBOMs, Homebrew/Scoop/AUR packaging recipes, and GitHub build provenance attestations) ship on [GitHub Releases](https://github.com/modootoday/arks/releases) (8 universal targets: Linux `x86_64`/`arm64` glibc & static musl, macOS `arm64`/`x86_64`, Windows `x86_64`/`arm64`). Or build from source (Rust edition 2024, MSRV **1.89+**):
 
 ```bash
 git clone https://github.com/modootoday/arks.git
