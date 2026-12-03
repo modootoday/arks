@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.11] - 2026-12-03
+
+`1.x` GA maintenance patch release (`18` workspace crates / `17` default members, Rust `1.89`
+MSRV, zero `v2.0` Kinetic infrastructure; expedited under `owner-override` to ship live dogfooding
+and forge-CLI parity fixes): adds GitHub Actions `check-runs` support to `arks pr checks` and
+`pr view --json statusCheckRollup`, fixes `pr create --label` / `html_url` / GraphQL auto-merge
+and issue-scoped PR routes, eliminates the `O(N^3)` `revwalk::merge_bases` hang in
+`rev-list --left-right --count A...B`, aligns Windows `arks diff` filemode/symlink/EOL/cwd parity,
+and fixes OCI cosign digest signing in release CI.
+
+### Fixed
+
+- **GitHub Forge PR & Check-Run Parity (`crates/arks-hub/src/leaves/{common.rs,pr.rs,tests_gh.rs}`):**
+  - Added `arks pr create --label`, prioritized `html_url` output, and wired `arks pr merge --auto` to GitHub GraphQL `enablePullRequestAutoMerge` (PR `#595`).
+  - Added GitHub `/commits/{sha}/check-runs` polling to `arks pr checks` and `arks pr view --json statusCheckRollup` (`CheckRun` entries) and routed `pr edit`, `pr comment`, `pr close -c`, and `pr reopen -c` through `/issues/{number}/...` endpoints (PR `#624`).
+- **Windows `arks diff` Parity (`crates/arks/src/cmd/{diff_cmd.rs,raw_diff.rs,working_tree.rs}`, `crates/arks/src/cmd/diffcore/{mod.rs,sources.rs}`):**
+  - Aligned worktree filemode, symlink target normalization, EOL checkin, and relative `cwd` path handling across `arks diff` on Windows (PR `#604`, PR `#609`).
+- **CI Release & Port-Conflict Automation (`.github/workflows/{release.yml,oci-sign.yml,close-port-conflicts.yml}`):**
+  - Signed published GHCR multi-arch OCI container images by immutable digest with keyless `cosign` and fixed automated closure of resolved `port-conflict` issues (PR `#598`).
+
+### Performance
+
+- **Linear `revwalk::merge_bases` (`crates/arks/src/cmd/revwalk.rs`):**
+  - Replaced the `O(N^3)` merge-base walk with an `O(V+E)` linear scan, eliminating hangs in `arks rev-list --left-right --count A...B` on deep commit histories (PR `#626`).
+
 ## [1.3.10] - 2026-12-03
 
 `1.x` GA maintenance patch release (`18` workspace crates, zero `v2.0` Kinetic infrastructure):
