@@ -5,6 +5,7 @@ nav_order: 50
 sections:
   - {name: daily, filter: true}
   - branches
+  - stacks
   - remotes
   - signing
   - modern
@@ -40,6 +41,19 @@ These are common day-to-day flows with the **native** `arks` binary — the same
 | Cherry-pick / revert | `arks cherry-pick`, `arks revert` |
 | Tags | `arks tag -a -m "…"`, `arks tag` |
 | Reflog | `arks reflog` |
+
+## Stacked PRs and Change-Id hygiene
+
+For multi-layer work or parallel agent sessions, pair native `arks` commands with the 4 canonical skills (`arks-parallel-lane`, `arks-stacked-pr`, `arks-change-id`, `arks-merge-order`):
+
+```bash
+arks checkout -b feat/topic-01 origin/main
+arks commit -m "feat(core): slice" -m "Arks-Change-Id: chg-a4e91c7b20f3"
+arks log -n 5 --format="%h %s %(trailers:key=Arks-Change-Id,valueonly,separator= )"
+arks rebase --onto origin/main feat/topic-01 feat/topic-02 && arks push --force-with-lease
+```
+
+Always-on `AGENTS.md` rules and copy-paste prompts: [Built-in Agent Skills](../agent-skills/#activate-in-every-session-always-on-rules).
 
 ## Remotes and packaging
 
@@ -82,7 +96,7 @@ arks verify-tag v1.0
 | Migrate ref backend (`files` ↔ `reftable`) | `arks refs migrate --ref-format=reftable`, `arks refs verify` |
 | Native Git LFS | `arks lfs track`, `arks lfs pull`, `arks lfs push` |
 | Environment check & shims | `arks doctor --fix`, `arks shim install`, `arks completion --install` |
-| Built-in Agent Skills | `arks agent skills list`, `arks agent skills install`, `arks agent skills doctor` |
+| Built-in Agent Skills | `arks agent skills list`, `arks agent skills install --scope user`, `arks agent skills doctor` |
 
 ## Self-host, forge client, and daemon
 

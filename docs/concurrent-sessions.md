@@ -51,6 +51,10 @@ Stays interchangeable with stock Git for verified workflows, keeping the ordinar
 
 Adopt without retraining every session on a new command name. See [Alias `git` → `arks`](../alias-git-arks/).
 
+### Agent skill coordination
+
+Pair the engine layer with `arks-parallel-lane` (inspect open PRs and avoid or stack around shared hot files before branching) and `arks-merge-order` (merge stacks bottom-up and restack downstream PRs with `arks rebase --onto`). See [Built-in Agent Skills](../agent-skills/#activate-in-every-session-always-on-rules) for always-on `AGENTS.md` rules.
+
 ### Product leases
 
 Default coordination surface for multi-session and agent-oriented writers.
@@ -94,4 +98,4 @@ Detailed verification matrices and residual registers live under `.spec/` and `v
 
 ## Next
 
-[Stress & resilience](../resilience/) [Alias `git` → `arks`](../alias-git-arks/) [Completeness](../completion/) [Getting started](../getting-started/) [Performance](../performance/)
+[Stress & resilience](../resilience/) [Alias `git` → `arks`](../alias-git-arks/) [Built-in Agent Skills](../agent-skills/) [Completeness](../completion/) [Getting started](../getting-started/) [Performance](../performance/)

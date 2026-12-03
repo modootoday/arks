@@ -154,8 +154,9 @@ Prefer normative ports **22 / 80 / 443 / 9418** in production; **2222 / 8080** a
 | Arks Core: remotes & partial clone | `arks clone --depth 1`, `arks fetch`, `arks pull`, `arks push` |
 | Sign & verify (SSH / OpenPGP / X.509) | `arks commit -S`, `arks tag -s`, `arks verify-commit`, `arks verify-tag` |
 | Arks Hub (forge client) | `arks pr list`, `arks issue list`, `arks auth status` |
-| Built-in Agent Skills (stacked PRs, parallel lanes, Change-Id, merge order) | `arks agent skills install` (or `npx skills add modootoday/arks`), `arks agent skills list`, `arks agent skills doctor` |
+| Built-in Agent Skills (stacked PRs, parallel lanes, Change-Id, merge order) | `arks agent skills install --scope user` (or `npx skills add modootoday/arks`), `arks agent skills list`, `arks agent skills doctor` |
 
+Add the Priority-0 `arks` rule (`git`/`gh` fallback) to `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, or `.cursor/rules` so every coding session applies all 4 skills automatically: [Built-in Agent Skills](docs/agent-skills.md#activate-in-every-session-always-on-rules).
 Full reference: [Workflows](docs/workflows.md), [Built-in Agent Skills](docs/agent-skills.md), or run `arks --help`.
 
 ## Performance & Resilience (Evidence, Not Slogans)

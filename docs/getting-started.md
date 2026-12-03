@@ -7,6 +7,7 @@ sections:
   - {c: tabs, name: first}
   - remotes
   - {c: steps, name: alias}
+  - {c: steps, name: ai-agents}
   - self-host
   - {c: cta, name: next}
 ---
@@ -100,6 +101,24 @@ alias git=arks
 # optional:
 alias gh=arks
 ```
+
+## Set up for AI coding agents
+
+1. **Install the 4 canonical workflow skills globally** (keeps repository working trees clean):
+
+```bash
+arks agent skills install --scope user
+arks agent skills doctor --scope user
+```
+
+2. **Set `arks` as Priority 0** in `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md` (with `git`/`gh` fallback only for unsupported commands):
+
+```markdown
+- Use `arks` CLI as Priority 0 for VCS and forge operations (`git`/`gh` fallback only if unavailable or unsupported).
+- Follow installed `arks` skills: `arks-parallel-lane`, `arks-stacked-pr`, `arks-change-id`, `arks-merge-order`.
+```
+
+See [Built-in Agent Skills](../agent-skills/#activate-in-every-session-always-on-rules) for Cursor `.mdc` rules and copy-paste prompts by context.
 
 ## Self-host (optional)
 
