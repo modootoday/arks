@@ -50,33 +50,43 @@ struct DetailView {
 impl DetailView {
     fn build(detail: CommitDetail) -> Self {
         let mut lines = Vec::new();
-        lines.push(format!("Commit: {}", detail.oid));
+        lines.push(format!("Commit: {}", sanitize_terminal_text(&detail.oid)));
         if detail.parents.is_empty() {
             lines.push("Parents: (none)".to_string());
         } else {
-            lines.push(format!("Parents: {}", detail.parents.join(" ")));
+            let parents: Vec<String> = detail
+                .parents
+                .iter()
+                .map(|p| sanitize_terminal_text(p))
+                .collect();
+            lines.push(format!("Parents: {}", parents.join(" ")));
         }
         if !detail.refs.is_empty() {
             let refs_str = detail
                 .refs
                 .iter()
-                .map(|r| r.label.as_str())
+                .map(|r| sanitize_terminal_text(&r.label))
                 .collect::<Vec<_>>()
                 .join(", ");
             lines.push(format!("Refs: {refs_str}"));
         }
-        lines.push(format!("Author: {} {}", detail.author, detail.author_date));
+        lines.push(format!(
+            "Author: {} {}",
+            sanitize_terminal_text(&detail.author),
+            sanitize_terminal_text(&detail.author_date)
+        ));
         lines.push(format!(
             "Committer: {} {}",
-            detail.committer, detail.committer_date
+            sanitize_terminal_text(&detail.committer),
+            sanitize_terminal_text(&detail.committer_date)
         ));
         lines.push(String::new());
         for msg_line in detail.message.lines() {
-            lines.push(msg_line.to_string());
+            lines.push(sanitize_terminal_text(msg_line));
         }
         lines.push(String::new());
         let diff_start = lines.len();
-        lines.extend(detail.diff_lines.iter().cloned());
+        lines.extend(detail.diff_lines.iter().map(|l| sanitize_terminal_text(l)));
         Self {
             lines,
             diff_start,
@@ -443,11 +453,84 @@ fn ref_color(kind: RefKind) -> &'static str {
     }
 }
 
+/// Strip ANSI/VT escape sequences (CSI, OSC, DCS/SOS/PM/APC, 2-byte ESC, C1 controls)
+/// and C0/C1 control characters from untrusted repository/user text so malicious commits,
+/// refs, filenames, or diff lines cannot inject terminal control commands.
+fn sanitize_terminal_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.peek().copied() {
+                // CSI: ESC [ ... final byte 0x40..=0x7E
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                // OSC / DCS / SOS / PM / APC: terminated by BEL or ST (ESC \)
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' || ch == '\u{9c}' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // 2-byte or intermediate ESC sequence: ESC [0x20..=0x2F]* [0x30..=0x7E]
+                Some(next) if (' '..='~').contains(&next) => {
+                    for ch in chars.by_ref() {
+                        if ('0'..='~').contains(&ch) {
+                            break;
+                        }
+                        if !(' '..='/').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            // 8-bit C1 CSI
+            '\u{9b}' => {
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+            }
+            // 8-bit C1 string sequences (DCS, SOS, OSC, PM, APC)
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => {
+                while let Some(ch) = chars.next() {
+                    if ch == '\x07' || ch == '\u{9c}' {
+                        break;
+                    }
+                    if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            '\t' => out.push('\t'),
+            ch if ch.is_control() => {}
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Fit plain text (no ANSI escapes) to exact column width `w`.
 fn fit_plain(s: &str, w: usize) -> String {
+    let clean = sanitize_terminal_text(s);
     let mut out = String::with_capacity(w);
     let mut n = 0usize;
-    for c in s.chars() {
+    for c in clean.chars() {
         if c == '\t' {
             for _ in 0..(4 - n % 4) {
                 if n < w {
@@ -470,22 +553,76 @@ fn fit_plain(s: &str, w: usize) -> String {
     out
 }
 
-/// Fit text that may contain CSI ANSI color codes (`\x1b[...m`) to exact visible width `w`.
+/// Fit text that may contain internal SGR ANSI color codes (`\x1b[...m`) to exact visible width `w`.
+/// Non-SGR CSI, OSC, DCS, and other escape sequences are stripped fail-closed.
 fn fit_ansi(s: &str, w: usize) -> String {
     let mut out = String::with_capacity(s.len() + 16);
     let mut n = 0usize;
     let mut has_ansi = false;
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            has_ansi = true;
-            out.push(c);
-            if let Some(bracket) = chars.next() {
-                out.push(bracket);
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    let mut seq = String::new();
+                    let mut final_ch = None;
+                    for esc in chars.by_ref() {
+                        if ('@'..='~').contains(&esc) {
+                            final_ch = Some(esc);
+                            break;
+                        }
+                        seq.push(esc);
+                    }
+                    if final_ch == Some('m')
+                        && seq
+                            .chars()
+                            .all(|ch| ch.is_ascii_digit() || ch == ';' || ch == ':')
+                    {
+                        has_ansi = true;
+                        out.push_str("\x1b[");
+                        out.push_str(&seq);
+                        out.push('m');
+                    }
+                }
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' || ch == '\u{9c}' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(next) if (' '..='~').contains(&next) => {
+                    for ch in chars.by_ref() {
+                        if ('0'..='~').contains(&ch) || !(' '..='/').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
             }
-            for esc in chars.by_ref() {
-                out.push(esc);
-                if ('@'..='~').contains(&esc) {
+            continue;
+        }
+        if c == '\u{9b}' {
+            for ch in chars.by_ref() {
+                if ('@'..='~').contains(&ch) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if matches!(c, '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}') {
+            while let Some(ch) = chars.next() {
+                if ch == '\x07' || ch == '\u{9c}' {
+                    break;
+                }
+                if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                    chars.next();
                     break;
                 }
             }
@@ -517,12 +654,16 @@ fn fit_ansi(s: &str, w: usize) -> String {
 }
 
 fn format_commit_row(c: &CommitRow, w: usize, is_selected: bool) -> String {
+    let clean_subject = sanitize_terminal_text(&c.subject);
+    let clean_author = sanitize_terminal_text(&c.author_name);
+    let clean_date = sanitize_terminal_text(&c.author_date);
+
     let mut plain_left = format!(" {} {}", c.graph_prefix, c.short_oid);
     for r in &c.refs {
-        plain_left.push_str(&format!(" [{}]", r.label));
+        plain_left.push_str(&format!(" [{}]", sanitize_terminal_text(&r.label)));
     }
     plain_left.push(' ');
-    plain_left.push_str(&c.subject);
+    plain_left.push_str(&clean_subject);
 
     let mut ansi_left = format!(
         " {}{}\x1b[0m {}",
@@ -531,17 +672,21 @@ fn format_commit_row(c: &CommitRow, w: usize, is_selected: bool) -> String {
         c.short_oid
     );
     for r in &c.refs {
-        ansi_left.push_str(&format!(" {}[{}]\x1b[0m", ref_color(r.kind), r.label));
+        ansi_left.push_str(&format!(
+            " {}[{}]\x1b[0m",
+            ref_color(r.kind),
+            sanitize_terminal_text(&r.label)
+        ));
     }
     ansi_left.push(' ');
-    ansi_left.push_str(&c.subject);
+    ansi_left.push_str(&clean_subject);
 
     if w >= 64 {
         let date_w = if w >= 72 { 22 } else { 16 };
         let author_w = (w / 7).clamp(8, 16);
         let main_w = w.saturating_sub(author_w + date_w + 3);
-        let author_col = fit_plain(&c.author_name, author_w);
-        let date_col = fit_plain(&c.author_date, date_w);
+        let author_col = fit_plain(&clean_author, author_w);
+        let date_col = fit_plain(&clean_date, date_w);
         if is_selected {
             let main_col = fit_plain(&plain_left, main_w);
             format!(
@@ -553,10 +698,10 @@ fn format_commit_row(c: &CommitRow, w: usize, is_selected: bool) -> String {
             format!("{main_col} {author_col}  {date_col}")
         }
     } else if is_selected {
-        let text = format!("{plain_left}  {}  {}", c.author_name, c.author_date);
+        let text = format!("{plain_left}  {clean_author}  {clean_date}");
         format!("\x1b[7m{}\x1b[0m", fit_plain(&text, w))
     } else {
-        let text = format!("{ansi_left}  {}  {}", c.author_name, c.author_date);
+        let text = format!("{ansi_left}  {clean_author}  {clean_date}");
         fit_ansi(&text, w)
     }
 }
@@ -595,11 +740,11 @@ fn render_frame(
     let search_tag = if ui.last_query.is_empty() {
         String::new()
     } else {
-        format!("  [/{}]", ui.last_query)
+        format!("  [/{}]", sanitize_terminal_text(&ui.last_query))
     };
     let header = format!(
         " arks gitk  {} ({} commits){search_tag}",
-        repo_label(model),
+        sanitize_terminal_text(repo_label(model)),
         model.commits.len()
     );
     frame.push_str(&format!("\x1b[7m{}\x1b[0m\r\n", fit_plain(&header, w)));
@@ -686,7 +831,10 @@ fn render_frame(
                 if let Some(f) = view.detail.files.get(f_idx) {
                     let text = format!(
                         " {} {} (+{}/-{})",
-                        f.status, f.path, f.insertions, f.deletions
+                        f.status,
+                        sanitize_terminal_text(&f.path),
+                        f.insertions,
+                        f.deletions
                     );
                     let fitted = fit_plain(&text, right_w);
                     if ui.focus == Pane::Files && f_idx == ui.file_sel {
@@ -706,7 +854,7 @@ fn render_frame(
 
     // 5. Footer keybar / search prompt + status line.
     if ui.searching {
-        let prompt = format!("/{}_", ui.search_buf);
+        let prompt = format!("/{}_", sanitize_terminal_text(&ui.search_buf));
         frame.push_str(&format!("\x1b[7m{}\x1b[0m\r\n", fit_plain(&prompt, w)));
     } else {
         let hint = " Up/Down/j/k move  Tab pane  / search  n/N next/prev  Enter select  q quit";
@@ -716,7 +864,11 @@ fn render_frame(
     let status_line = if ui.status.is_empty() {
         format!(" Pane: {}", ui.focus.label())
     } else {
-        format!(" Pane: {} | {}", ui.focus.label(), ui.status)
+        format!(
+            " Pane: {} | {}",
+            ui.focus.label(),
+            sanitize_terminal_text(&ui.status)
+        )
     };
     frame.push_str(&fit_plain(&status_line, w));
 
@@ -765,9 +917,18 @@ pub fn run_scripted<R: BufRead, W: Write>(
                 } else if let Some(idx) = resolve_select_target(model, arg) {
                     selected = idx;
                     let c = &model.commits[selected];
-                    writeln!(out, "selected {selected} {} {}", c.short_oid, c.subject)?;
+                    writeln!(
+                        out,
+                        "selected {selected} {} {}",
+                        c.short_oid,
+                        sanitize_terminal_text(&c.subject)
+                    )?;
                 } else {
-                    writeln!(out, "error: commit not found: {arg}")?;
+                    writeln!(
+                        out,
+                        "error: commit not found: {}",
+                        sanitize_terminal_text(arg)
+                    )?;
                 }
             }
             "next" => {
@@ -778,7 +939,12 @@ pub fn run_scripted<R: BufRead, W: Write>(
                         selected += 1;
                     }
                     let c = &model.commits[selected];
-                    writeln!(out, "selected {selected} {} {}", c.short_oid, c.subject)?;
+                    writeln!(
+                        out,
+                        "selected {selected} {} {}",
+                        c.short_oid,
+                        sanitize_terminal_text(&c.subject)
+                    )?;
                 }
             }
             "prev" => {
@@ -787,7 +953,12 @@ pub fn run_scripted<R: BufRead, W: Write>(
                 } else {
                     selected = selected.saturating_sub(1);
                     let c = &model.commits[selected];
-                    writeln!(out, "selected {selected} {} {}", c.short_oid, c.subject)?;
+                    writeln!(
+                        out,
+                        "selected {selected} {} {}",
+                        c.short_oid,
+                        sanitize_terminal_text(&c.subject)
+                    )?;
                 }
             }
             "detail" => script_detail(model, selected, out)?,
@@ -799,13 +970,18 @@ pub fn run_scripted<R: BufRead, W: Write>(
                 } else if let Some(idx) = model.search(arg, Some(selected), false) {
                     selected = idx;
                     let c = &model.commits[selected];
-                    writeln!(out, "match {selected} {} {}", c.short_oid, c.subject)?;
+                    writeln!(
+                        out,
+                        "match {selected} {} {}",
+                        c.short_oid,
+                        sanitize_terminal_text(&c.subject)
+                    )?;
                 } else {
-                    writeln!(out, "no match: {arg}")?;
+                    writeln!(out, "no match: {}", sanitize_terminal_text(arg))?;
                 }
             }
             "quit" => break,
-            _ => writeln!(out, "unknown command: {trimmed}")?,
+            _ => writeln!(out, "unknown command: {}", sanitize_terminal_text(trimmed))?,
         }
         out.flush()?;
     }
@@ -841,7 +1017,7 @@ fn script_list<W: Write>(model: &GitkModel, out: &mut W) -> CliResult<()> {
             let joined = c
                 .refs
                 .iter()
-                .map(|r| r.label.as_str())
+                .map(|r| sanitize_terminal_text(&r.label))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(" [{joined}]")
@@ -849,7 +1025,12 @@ fn script_list<W: Write>(model: &GitkModel, out: &mut W) -> CliResult<()> {
         writeln!(
             out,
             "{idx} {} {}{} {} ({}, {})",
-            c.short_oid, c.graph_prefix, refs_str, c.subject, c.author_name, c.author_date
+            c.short_oid,
+            c.graph_prefix,
+            refs_str,
+            sanitize_terminal_text(&c.subject),
+            sanitize_terminal_text(&c.author_name),
+            sanitize_terminal_text(&c.author_date)
         )?;
     }
     Ok(())
@@ -861,7 +1042,7 @@ fn script_detail<W: Write>(model: &GitkModel, selected: usize, out: &mut W) -> C
         return Ok(());
     }
     let detail = model.commit_detail(selected)?;
-    writeln!(out, "Commit: {}", detail.oid)?;
+    writeln!(out, "Commit: {}", sanitize_terminal_text(&detail.oid))?;
     if detail.parents.is_empty() {
         writeln!(out, "Parents: (none)")?;
     } else {
@@ -871,25 +1052,36 @@ fn script_detail<W: Write>(model: &GitkModel, selected: usize, out: &mut W) -> C
         let refs_str = detail
             .refs
             .iter()
-            .map(|r| r.label.as_str())
+            .map(|r| sanitize_terminal_text(&r.label))
             .collect::<Vec<_>>()
             .join(", ");
         writeln!(out, "Refs: {refs_str}")?;
     }
-    writeln!(out, "Author: {} {}", detail.author, detail.author_date)?;
+    writeln!(
+        out,
+        "Author: {} {}",
+        sanitize_terminal_text(&detail.author),
+        sanitize_terminal_text(&detail.author_date)
+    )?;
     writeln!(
         out,
         "Committer: {} {}",
-        detail.committer, detail.committer_date
+        sanitize_terminal_text(&detail.committer),
+        sanitize_terminal_text(&detail.committer_date)
     )?;
     writeln!(out)?;
-    writeln!(out, "{}", detail.message.trim_end())?;
+    for msg_line in detail.message.trim_end().lines() {
+        writeln!(out, "{}", sanitize_terminal_text(msg_line))?;
+    }
     writeln!(out)?;
     for f in &detail.files {
         writeln!(
             out,
             "{}\t{}\t+{}/-{}",
-            f.status, f.path, f.insertions, f.deletions
+            f.status,
+            sanitize_terminal_text(&f.path),
+            f.insertions,
+            f.deletions
         )?;
     }
     Ok(())
@@ -905,7 +1097,10 @@ fn script_files<W: Write>(model: &GitkModel, selected: usize, out: &mut W) -> Cl
         writeln!(
             out,
             "{}\t{}\t+{}/-{}",
-            f.status, f.path, f.insertions, f.deletions
+            f.status,
+            sanitize_terminal_text(&f.path),
+            f.insertions,
+            f.deletions
         )?;
     }
     Ok(())
@@ -924,7 +1119,7 @@ fn script_diff<W: Write>(
     let detail = model.commit_detail(selected)?;
     if path_filter.is_empty() {
         for line in &detail.diff_lines {
-            writeln!(out, "{line}")?;
+            writeln!(out, "{}", sanitize_terminal_text(line))?;
         }
         return Ok(());
     }
@@ -946,11 +1141,11 @@ fn script_diff<W: Write>(
             .get(idx + 1)
             .map_or(detail.diff_lines.len(), |(_, next_off)| *next_off);
         for line in &detail.diff_lines[*start..end] {
-            writeln!(out, "{line}")?;
+            writeln!(out, "{}", sanitize_terminal_text(line))?;
         }
     }
     if !matched {
-        writeln!(out, "no diff for: {path_filter}")?;
+        writeln!(out, "no diff for: {}", sanitize_terminal_text(path_filter))?;
     }
     Ok(())
 }
@@ -1189,5 +1384,73 @@ quit
         )));
         assert!(text.contains(&format!("Commit: {}", oids[0].to_hex())));
         assert!(text.contains("unknown command: bogus_cmd"));
+    }
+
+    #[test]
+    fn tui_and_scripted_strip_malicious_terminal_escapes() {
+        let (_tmp, mut repo) = init_repo();
+        let c1 = put_commit(
+            &mut repo,
+            &[("evil.txt", b"\x1b[6n\x1b]0;pwned\x07safe-line\n")],
+            vec![],
+            "Attacker\x1b[2J\x1b[H",
+            1700000000,
+            "fix \x1b[2J\x1b[6n\x1b]52;c;ZWFzdGVy\x1b\\subject\u{9b}31m",
+        );
+        repo.refs_mut()
+            .update("refs/heads/main", &c1, None)
+            .unwrap();
+        let mut model = GitkModel::load(repo, &GitkOpts::default()).unwrap();
+        model.commits[0].refs.push(super::super::model::RefBadge {
+            kind: RefKind::Tag,
+            label: "v1\x1b[6n\x1b]0;title\x07".to_string(),
+        });
+
+        // fit_ansi drops non-SGR CSI and OSC while preserving strict SGR color codes.
+        assert_eq!(
+            fit_ansi("\x1b[32mok\x1b[2J\x1b[6n\x1b]0;evil\x07!", 4),
+            "\x1b[32mok!\x1b[0m "
+        );
+
+        // Fullscreen TUI rendering must never leak untrusted CSI/OSC commands.
+        let input = b"\t\rq";
+        let mut keys = Keys::new(&input[..], false);
+        let mut out = Vec::new();
+        run_screen(&model, &mut keys, &mut out, (100, 40)).unwrap();
+        let screen = String::from_utf8_lossy(&out);
+        assert!(screen.contains("fix subject"));
+        assert!(screen.contains("+safe-line"));
+        assert!(
+            !screen.contains("\x1b[6n"),
+            "DSR injection leaked: {screen}"
+        );
+        assert!(!screen.contains("\x1b]0;"), "OSC title leaked: {screen}");
+        assert!(
+            !screen.contains("\x1b]52;"),
+            "OSC clipboard leaked: {screen}"
+        );
+        assert!(!screen.contains('\u{9b}'), "C1 CSI leaked: {screen}");
+
+        // Tiny frame dimensions must not panic.
+        let mut ui = UiState::new(&model);
+        let mut tiny = Vec::new();
+        render_frame(&model, &mut ui, &mut tiny, (10, 5)).unwrap();
+        assert!(!tiny.is_empty());
+
+        // Scripted mode must emit zero ESC/C1 control sequences.
+        let mut script_in = Cursor::new(b"list\ndetail\ndiff\nquit\n");
+        let mut script_out = Vec::new();
+        run_scripted(&model, &mut script_in, &mut script_out).unwrap();
+        let script_text = String::from_utf8(script_out).unwrap();
+        assert!(script_text.contains("fix subject"));
+        assert!(script_text.contains("+safe-line"));
+        assert!(
+            !script_text.contains('\x1b'),
+            "ESC leaked in scripted output"
+        );
+        assert!(
+            !script_text.contains('\u{9b}'),
+            "C1 CSI leaked in scripted output"
+        );
     }
 }

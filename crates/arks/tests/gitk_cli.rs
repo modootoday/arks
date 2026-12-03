@@ -247,3 +247,158 @@ fn gitk_web_serves_csp_html_svg_and_json_over_loopback() {
     let status = child.wait().expect("wait web child");
     assert!(status.success(), "{status:?}");
 }
+
+fn http_raw(host_port: &str, raw_req: &str) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(host_port).expect("connect loopback gitk web");
+    stream.write_all(raw_req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status_line = head.lines().next().unwrap_or("");
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (code, head.to_string(), body.to_string())
+}
+
+#[test]
+fn gitk_adversarial_escape_injection_binary_shallow_and_web_guards() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path().join("adv");
+    std::fs::create_dir_all(&d).unwrap();
+    ok(&d, &["init", "-q", "-b", "main"]);
+
+    // Commit 1: binary blob + escape-injection subject and author.
+    std::fs::write(d.join("bin.dat"), b"\x00\x01\x02\xffbinary-payload\n").unwrap();
+    std::fs::write(
+        d.join("note.txt"),
+        b"clean\n\x1b[6n\x1b]0;title-inject\x07visible-needle\n",
+    )
+    .unwrap();
+    ok(&d, &["add", "bin.dat", "note.txt"]);
+    let mut c1 = arks(&d);
+    c1.args([
+        "commit",
+        "-q",
+        "-m",
+        "feat \x1b[2J\x1b[6n\x1b]52;c;YWJj\x1b\\<script>alert(1)</script> safe",
+    ])
+    .env("GIT_AUTHOR_NAME", "Mallory\x1b]0;auth\x07");
+    assert!(c1.status().unwrap().success());
+    let head_oid = ok(&d, &["rev-parse", "HEAD"]).trim().to_string();
+
+    // Commit 2 on top, then mark Commit 2 as shallow with a missing parent to verify shallow safety.
+    std::fs::write(d.join("note.txt"), b"updated\nvisible-needle\n").unwrap();
+    ok(&d, &["add", "note.txt"]);
+    ok(&d, &["commit", "-q", "-m", "second commit"]);
+    let tip_oid = ok(&d, &["rev-parse", "HEAD"]).trim().to_string();
+
+    // 1. Scripted mode: zero ESC leaked across list/detail/diff.
+    let script_out = run(
+        &d,
+        &["gitk", "--all"],
+        format!("list\nselect {head_oid}\ndetail\ndiff\nquit\n").as_bytes(),
+        &[],
+    );
+    assert!(script_out.status.success(), "{script_out:?}");
+    let script_text = String::from_utf8_lossy(&script_out.stdout);
+    assert!(script_text.contains("visible-needle"), "{script_text}");
+    assert!(
+        script_text.contains("Binary files /dev/null and b/bin.dat differ"),
+        "{script_text}"
+    );
+    assert!(
+        !script_text.contains('\x1b'),
+        "ESC leaked in scripted mode: {script_text:?}"
+    );
+
+    // 2. Forced-TTY mode: malicious CSI/OSC stripped while rendering safely.
+    let tty_out = run(
+        &d,
+        &["gitk", "--all"],
+        b"jq",
+        &[("ARKS_GITK_TERMINAL", "force")],
+    );
+    assert!(tty_out.status.success(), "{tty_out:?}");
+    let tty_text = String::from_utf8_lossy(&tty_out.stdout);
+    assert!(!tty_text.contains("\x1b[6n"), "CSI 6n leaked in TUI");
+    assert!(!tty_text.contains("\x1b]0;"), "OSC 0 leaked in TUI");
+    assert!(!tty_text.contains("\x1b]52;"), "OSC 52 leaked in TUI");
+
+    // 3. Shallow repo graft: mark HEAD shallow and delete Commit 1's object from store.
+    std::fs::write(d.join(".git/shallow"), format!("{tip_oid}\n")).unwrap();
+    let p_obj = d
+        .join(".git/objects")
+        .join(&head_oid[..2])
+        .join(&head_oid[2..]);
+    if p_obj.exists() {
+        let _ = std::fs::remove_file(&p_obj);
+    }
+    let pick_shallow = ok(&d, &["gitk", "-S", "visible-needle"]);
+    assert!(pick_shallow.contains("second commit"), "{pick_shallow}");
+
+    // 4. Web mode: DNS rebinding, cross-site Origin, Sec-Fetch-Site, traversal, limit=0, shallow detail.
+    let mut c = arks(&d);
+    c.args(["gitk", "--web", "--port", "0", "--no-browser"])
+        .env("ARKS_GITK_WEB_MAX_REQUESTS", "7")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().expect("spawn arks gitk --web");
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read Listening line");
+    let url = line.trim_start_matches("Listening on ").trim();
+    let host_port = url.trim_start_matches("http://").trim_end_matches('/');
+
+    let (code, _, _) = http_raw(
+        host_port,
+        "GET /api/commits HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(code, 403, "DNS rebinding Host must be 403");
+
+    let (code, _, _) = http_raw(
+        host_port,
+        &format!(
+            "GET /api/commits HTTP/1.1\r\nHost: {host_port}\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(code, 403, "Cross-site Origin must be 403");
+
+    let (code, _, _) = http_raw(
+        host_port,
+        &format!(
+            "GET /api/commits HTTP/1.1\r\nHost: {host_port}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(code, 403, "Sec-Fetch-Site: cross-site must be 403");
+
+    let (code, _, _) = http_get(host_port, "/api/commit/../../etc/passwd");
+    assert_eq!(code, 404);
+
+    let (code, _, zero_json) = http_get(host_port, "/api/commits?limit=0");
+    assert_eq!(code, 200);
+    assert!(zero_json.contains("\"commits\":[]"), "{zero_json}");
+
+    let (code, hdr, shallow_detail) = http_get(host_port, &format!("/api/commit/{tip_oid}"));
+    assert_eq!(
+        code, 200,
+        "shallow commit detail must succeed: {shallow_detail}"
+    );
+    assert!(hdr.contains("X-Frame-Options: DENY"), "{hdr}");
+    assert!(hdr.contains("Referrer-Policy: no-referrer"), "{hdr}");
+    assert!(
+        hdr.contains("Cross-Origin-Resource-Policy: same-origin"),
+        "{hdr}"
+    );
+
+    let (code, _, _) = http_raw(host_port, "GET / HTTP/1.1\r\n\r\n");
+    assert_eq!(code, 400, "HTTP/1.1 without Host must be 400");
+
+    let status = child.wait().expect("wait web child");
+    assert!(status.success(), "{status:?}");
+}
