@@ -68,8 +68,9 @@ pub struct DiffWorktreeCtx {
 
 impl DiffWorktreeCtx {
     pub fn load(repo: &Repository) -> Self {
-        let repo_cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
-        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
+        let common_dir = repo.common_dir();
+        let repo_cfg = arks_config::ConfigSet::load(Some(common_dir));
+        let eol_cfg = crate::cmd::attr::EolConfig::load(common_dir);
         let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
         let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
         Self {
@@ -90,7 +91,8 @@ pub fn worktree_side_if_changed(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Option<Side>>> {
-    worktree_side_if_changed_at(repo, work, false, e, refresh)
+    let ctx = DiffWorktreeCtx::load(repo);
+    worktree_side_if_changed_at_with_ctx(repo, work, &ctx, false, e, refresh)
 }
 
 /// Same as [`worktree_side_if_changed`], using relative `Path::new(&e.path)` when
@@ -130,12 +132,13 @@ pub fn worktree_side_if_changed_at_with_ctx(
     if e.mode == MODE_GITLINK {
         return Ok(None);
     }
-    if meta.is_dir() {
+    let ft = meta.file_type();
+    if meta.is_dir() || (!ft.is_file() && !ft.is_symlink()) {
         return Ok(Some(None));
     }
-    let is_link = meta.file_type().is_symlink();
+    let is_link = ft.is_symlink();
     let fallback_plain_link =
-        !ctx.check_symlinks && e.mode == MODE_LINK && !is_link && meta.is_file();
+        !ctx.check_symlinks && e.mode == MODE_LINK && !is_link && ft.is_file();
     let mode = if is_link || fallback_plain_link {
         MODE_LINK
     } else if !ctx.check_filemode && (e.mode & 0o170000 == 0o100000) {

@@ -24,7 +24,7 @@ use options::{DiffOptions, Pickaxe};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -161,6 +161,46 @@ impl AsRef<[u8]> for SharedBytes {
     }
 }
 
+/// Strip Windows `\\?\` / `\\?\UNC\` verbatim prefixes so canonicalized paths
+/// compare cleanly with `std::env::current_dir()` or `GIT_WORK_TREE`.
+pub(crate) fn strip_verbatim(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = p.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    p
+}
+
+/// Canonicalize `p` (falling back to `p` itself if it does not exist) and strip
+/// any Windows verbatim `\\?\` prefix for reliable `strip_prefix` / equality checks.
+pub(crate) fn normalize_for_prefix(p: &Path) -> PathBuf {
+    strip_verbatim(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+}
+
+fn relative_work_path(p: &Path, work: &Path) -> Option<String> {
+    if let Ok(r) = p.strip_prefix(work) {
+        return Some(r.to_string_lossy().replace('\\', "/"));
+    }
+    let p_sv = strip_verbatim(p.to_path_buf());
+    let w_sv = strip_verbatim(work.to_path_buf());
+    if let Ok(r) = p_sv.strip_prefix(&w_sv) {
+        return Some(r.to_string_lossy().replace('\\', "/"));
+    }
+    let p_can = normalize_for_prefix(p);
+    let w_can = normalize_for_prefix(work);
+    p_can
+        .strip_prefix(&w_can)
+        .ok()
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+}
+
 /// Blob content and object-name cache for one diff run.
 pub struct Content<'r> {
     pub repo: &'r Repository,
@@ -188,9 +228,12 @@ impl<'r> Content<'r> {
         if let Some(cached) = slot.as_ref() {
             return cached.clone();
         }
-        let computed = crate::util::work_tree(self.repo)
-            .ok()
-            .map(|work| (work, crate::cmd::attr::EolConfig::load(self.repo.git_dir())));
+        let computed = crate::util::work_tree(self.repo).ok().map(|work| {
+            (
+                work,
+                crate::cmd::attr::EolConfig::load(self.repo.common_dir()),
+            )
+        });
         *slot = Some(computed.clone());
         computed
     }
@@ -211,7 +254,7 @@ impl<'r> Content<'r> {
         map.get(rel).copied()
     }
 
-    fn worktree_bytes(&self, p: &std::path::Path, mode: u32) -> Vec<u8> {
+    fn worktree_bytes(&self, p: &Path, mode: u32, fallback_path: &str) -> Vec<u8> {
         if mode == MODE_LINK {
             if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
                 return crate::cmd::shared::read_link_git_bytes(p).unwrap_or_default();
@@ -228,13 +271,11 @@ impl<'r> Content<'r> {
         let Some((work, eol_cfg)) = self.work_ctx() else {
             return raw;
         };
-        let Ok(rel_path) = p.strip_prefix(&work) else {
-            return raw;
-        };
-        let rel = rel_path.to_string_lossy().replace('\\', "/");
-        let entry_oid = self.index_oid_for(&rel);
+        let rel_owned = relative_work_path(p, &work);
+        let rel = rel_owned.as_deref().unwrap_or(fallback_path);
+        let entry_oid = self.index_oid_for(rel);
         eol_cfg
-            .normalize_checkin_for_entry(self.repo, &work, &rel, entry_oid.as_ref(), &raw)
+            .normalize_checkin_for_entry(self.repo, &work, rel, entry_oid.as_ref(), &raw)
             .into_owned()
     }
 
@@ -271,7 +312,7 @@ impl<'r> Content<'r> {
             return Ok(Rc::clone(v));
         }
         let v = match (&s.work, &s.oid) {
-            (Some(p), _) => self.worktree_bytes(p, s.mode),
+            (Some(p), _) => self.worktree_bytes(p, s.mode, &s.path),
             (None, Some(o)) => {
                 if s.mode == MODE_GITLINK {
                     Vec::new()
