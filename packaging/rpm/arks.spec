@@ -1,4 +1,4 @@
-%{!?arks_version: %global arks_version 1.3.0}
+%{!?arks_version: %global arks_version 2.0.0}
 %{!?arks_release: %global arks_release 1}
 
 Name:           arks
@@ -11,8 +11,8 @@ URL:            https://arks.build/
 Source0:        https://github.com/modootoday/arks/archive/refs/tags/v%{version}.tar.gz
 
 ExclusiveArch:  x86_64 aarch64
-BuildRequires:  cargo >= 1.88
-BuildRequires:  rust >= 1.88
+BuildRequires:  cargo >= 1.89
+BuildRequires:  rust >= 1.89
 BuildRequires:  gcc
 
 %description
@@ -38,5 +38,8 @@ install -Dm755 target/release/arks %{buildroot}%{_bindir}/arks
 %{_bindir}/arks
 
 %changelog
+* Thu Dec 03 2026 modootoday release maintainers - 2.0.0-1
+- Prepare v2.0.0 GA release packaging (MSRV Rust 1.89).
+
 * Wed Dec 02 2026 modootoday release maintainers - 1.3.0-1
 - Add Fedora/RHEL/Rocky RPM spec template for arks single-binary packaging.

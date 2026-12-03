@@ -637,10 +637,10 @@ def parse_prod_hygiene(path: pathlib.Path) -> dict:
 
 workspace_version = parse_workspace_version(pathlib.Path("Cargo.toml"))
 pypi_version = parse_pyproject_version(pathlib.Path("packaging/pypi/pyproject.toml"))
-if workspace_version != "1.3.0" or pypi_version != "1.3.0":
+if not workspace_version or workspace_version != pypi_version:
     raise SystemExit(
-        f"FAIL: non-release version freeze violated (Cargo.toml={workspace_version!r}, "
-        f"pyproject.toml={pypi_version!r}; expected '1.3.0')"
+        f"FAIL: workspace/PyPI version mismatch (Cargo.toml={workspace_version!r}, "
+        f"pyproject.toml={pypi_version!r})"
     )
 
 g40_raw = json.loads((ev_dir / "g40-check.json").read_text(encoding="utf-8"))
