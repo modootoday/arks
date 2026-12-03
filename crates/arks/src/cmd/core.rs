@@ -991,6 +991,9 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     let mut ignored_named: Vec<String> = Vec::new();
     for p in &positional {
         let rel = pathspec_rel(&work, p)?;
+        if is_forbidden_dotgit_path(&rel) {
+            return Err(CliError::fatal(format!("Invalid path '{rel}'")));
+        }
         let abs = if rel.is_empty() {
             work.clone()
         } else {
@@ -1442,6 +1445,9 @@ fn stage_blob_entry(
     chmod_mode: Option<u32>,
     format: arks_store::ObjectFormat,
 ) -> CliResult<IndexEntry> {
+    if is_forbidden_dotgit_path(rel) {
+        return Err(CliError::fatal(format!("Invalid path '{rel}'")));
+    }
     let abs = work.join(rel);
     let meta = fs::symlink_metadata(&abs)?;
     let is_link = meta.file_type().is_symlink();
@@ -2316,4 +2322,45 @@ fn config_value(text: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Returns true when a repository-relative path contains a `.git` component
+/// (including ASCII case-folding, trailing Windows dots/spaces, and Windows
+/// 8.3 `git~1` aliases — CVE-2014-9390 / `git-fsck` `hasDotgit`).
+pub(crate) fn is_forbidden_dotgit_path(rel: &str) -> bool {
+    rel.split(['/', '\\']).any(|comp| {
+        let trimmed = comp.trim_end_matches(['.', ' ']);
+        trimmed.eq_ignore_ascii_case(".git") || trimmed.eq_ignore_ascii_case("git~1")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_forbidden_dotgit_path;
+
+    #[test]
+    fn dotgit_path_validator_blocks_git_dirs_and_allows_dotfiles() {
+        for bad in [
+            ".git",
+            ".git/config",
+            ".GIT/HEAD",
+            "sub/.git/hooks/post-checkout",
+            ".git./config",
+            ".git /config",
+            "git~1/config",
+            "sub/GIT~1/index",
+        ] {
+            assert!(is_forbidden_dotgit_path(bad), "expected forbidden: {bad}");
+        }
+        for good in [
+            ".gitignore",
+            ".gitattributes",
+            ".gitmodules",
+            ".github/workflows/ci.yml",
+            "src/git.rs",
+            "docs/.gitkeep",
+        ] {
+            assert!(!is_forbidden_dotgit_path(good), "expected allowed: {good}");
+        }
+    }
 }
