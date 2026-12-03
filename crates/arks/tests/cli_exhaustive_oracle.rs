@@ -597,3 +597,34 @@ fn x6_plumbing_and_pipe_stdin_oracle_matrix() {
     assert!(mf.status.success());
     assert_eq!(String::from_utf8_lossy(&mf.stdout), "LINE1\nline2\nLINE3\n");
 }
+
+#[test]
+fn config_git_grammar_emits_raw_output_and_exact_exit_without_overlap_banners() {
+    let td = tempfile::tempdir().unwrap();
+    init_repo(td.path());
+
+    let set = run_arks(td.path(), &["config", "user.name", "Alice"]);
+    assert!(set.status.success());
+    assert_eq!(String::from_utf8_lossy(&set.stdout), "");
+
+    let get_flag = run_arks(td.path(), &["config", "--get", "user.name"]);
+    assert!(get_flag.status.success());
+    assert_eq!(String::from_utf8_lossy(&get_flag.stdout), "Alice\n");
+
+    let get_pos = run_arks(td.path(), &["config", "user.name"]);
+    assert!(get_pos.status.success());
+    assert_eq!(String::from_utf8_lossy(&get_pos.stdout), "Alice\n");
+
+    let list = run_arks(td.path(), &["config", "--list", "--local"]);
+    assert!(list.status.success());
+    let list_out = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        !list_out.contains("=== Git") && !list_out.contains("=== Forge"),
+        "config --list MUST NOT emit overlap banners, got:\n{list_out}"
+    );
+    assert!(list_out.contains("user.name=Alice"));
+
+    let missing = run_arks(td.path(), &["config", "--get", "missing.key"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&missing.stdout), "");
+}
