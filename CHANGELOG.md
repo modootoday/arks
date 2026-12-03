@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.10] - 2026-12-03
+
+`1.x` GA maintenance patch release (`18` workspace crates, zero `v2.0` Kinetic infrastructure):
+bridges `arks` forge authentication with HTTPS `git-credential` in-process, syncs active host
+tokens from `hub-hosts.json`, normalizes Windows symlink targets to POSIX slashes, hardens
+`arks add` against `.git` / Windows dotgit components, and aligns workspace MSRV to Rust `1.89`.
+
+### Fixed
+
+- **In-Process Forge `git-credential` Bridge & `hub-hosts.json` Sync (`crates/arks-remote/src/credential.rs`, `crates/arks-hub/src/lib.rs`, `crates/arks-hub/src/leaves/misc.rs`):**
+  - Resolved active host tokens from `hub-hosts.json` (normalizing `api.github.com` -> `github.com`) and added `/user` validation on login so `arks auth login -h github.com` carries through to forge commands (PR `#562`, `v1.0` PR `#565`).
+  - Intercepted `!<gh|arks> auth git-credential` helpers in-process without spawning `git`/`gh`, added `CredentialSource::discover()` forge host-store fallback, and implemented `arks auth git-credential <get|store|erase>` so HTTPS `fetch`/`pull`/`push` and `gh`-aliased workflows work seamlessly (PR `#568`, `v1.0` PR `#571`).
+- **Windows Symlink Status Normalization (`crates/arks/src/cmd/shared.rs`, `crates/arks/src/cmd/sparse_checkout.rs`):**
+  - Normalized Windows `120000` symlink targets (`\` -> `/`, `\\?\` stripped) in `read_link_git_bytes` and symlink-reading call sites so unmodified symlinks no longer report false `M` in `arks status` (PR `#560`, `v1.0` PR `#586`).
+- **Security Hardening (`crates/arks/src/cmd/add.rs`):**
+  - Refused staging `.git` and Windows dotgit path components in `arks add` (PR `#576`, `v1.0` PR `#580`).
+
+### Changed
+
+- **MSRV Alignment (`Cargo.toml`, `.github/workflows/ci.yml`):**
+  - Unified workspace `rust-version` and CI MSRV checks to Rust `1.89` (PR `#574`).
+
 ## [1.3.9] - 2026-12-02
 
 `1.x` GA maintenance patch release (`18` workspace crates, zero `v2.0` Kinetic infrastructure):
