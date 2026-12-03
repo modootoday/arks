@@ -301,3 +301,102 @@ fn merge_base_equal_timestamp_crisscross_is_deterministic() {
     assert_eq!(lines.len(), 2, "{first}");
     assert!(lines.contains(&a.as_str()) && lines.contains(&b.as_str()));
 }
+
+#[cfg(unix)]
+#[test]
+fn stash_detects_aged_chmod_honors_filemode_false_and_symlink_to_file() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::time::{Duration, SystemTime};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("repo");
+    std::fs::create_dir_all(&d).unwrap();
+    let old_time = SystemTime::now() - Duration::from_secs(60);
+
+    std::fs::write(d.join("aged.sh"), "#!/bin/sh\necho aged\n").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(d.join("aged.sh"))
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    std::fs::write(d.join("exec.sh"), "#!/bin/sh\necho exec\n").unwrap();
+    std::fs::set_permissions(d.join("exec.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("target1", d.join("link")).unwrap();
+
+    ok(&d, &["init", "-q", "-b", "main"]);
+    ok(&d, &["add", "."]);
+    ok(&d, &["commit", "-q", "-m", "initial"]);
+
+    // 1. Mode-only chmod +x on an aged file (index_stat_matches() returns true!).
+    std::fs::set_permissions(d.join("aged.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = ok(&d, &["stash", "push", "-m", "aged-chmod"]);
+    assert!(
+        out.contains("Saved working directory"),
+        "mode-only chmod on aged file must be detected by stash push: {out}"
+    );
+    assert_eq!(
+        std::fs::metadata(d.join("aged.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111,
+        0
+    );
+    ok(&d, &["stash", "pop"]);
+    assert_ne!(
+        std::fs::metadata(d.join("aged.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111,
+        0,
+        "stash pop must restore mode-only chmod +x on aged file"
+    );
+    ok(&d, &["checkout", "--", "aged.sh"]);
+
+    // 2. Symlink replaced by regular file with identical byte length.
+    std::fs::remove_file(d.join("link")).unwrap();
+    std::fs::write(d.join("link"), "target1").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(d.join("link"))
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    let out2 = ok(&d, &["stash", "push", "-m", "sym-to-file"]);
+    assert!(
+        out2.contains("Saved working directory"),
+        "symlink->file typechange must be detected by stash push: {out2}"
+    );
+    assert!(
+        std::fs::symlink_metadata(d.join("link"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    ok(&d, &["stash", "pop"]);
+    let link_meta = std::fs::symlink_metadata(d.join("link")).unwrap();
+    assert!(
+        link_meta.is_file() && !link_meta.file_type().is_symlink(),
+        "stash pop must restore regular file over symlink"
+    );
+    assert_eq!(std::fs::read_to_string(d.join("link")).unwrap(), "target1");
+    ok(&d, &["checkout", "--", "link"]);
+
+    // 3. core.filemode=false must preserve 100755 when content is modified even if disk lacks +x.
+    ok(&d, &["config", "core.filemode", "false"]);
+    std::fs::set_permissions(d.join("exec.sh"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(d.join("exec.sh"), "#!/bin/sh\necho exec v2\n").unwrap();
+    ok(&d, &["stash", "push", "-m", "filemode-false"]);
+    let ls = ok(&d, &["ls-tree", "refs/stash", "exec.sh"]);
+    assert!(
+        ls.starts_with("100755 blob "),
+        "core.filemode=false must preserve 100755 in stash tree: {ls}"
+    );
+    ok(&d, &["stash", "pop"]);
+    assert_eq!(
+        std::fs::read_to_string(d.join("exec.sh")).unwrap(),
+        "#!/bin/sh\necho exec v2\n"
+    );
+}
