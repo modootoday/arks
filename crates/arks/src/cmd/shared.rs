@@ -1063,6 +1063,36 @@ pub(crate) fn file_times(meta: &fs::Metadata) -> (u32, u32, u32, u32) {
     (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec)
 }
 
+/// Pure mtime clean check shared across platforms:
+/// - Rejects smudged `(0, 0)` index entries so they always re-hash.
+/// - Rejects pre-epoch / negative timestamps and future clock skew (`> now + 1s`).
+/// - Rejects coarse-second (`mtime_nsec == 0`) racy-git entries at or past `now_sec`.
+pub(crate) fn stat_mtime_clean(
+    entry_sec: u32,
+    entry_nsec: u32,
+    file_sec: i64,
+    file_nsec: i64,
+    now_sec: u64,
+) -> bool {
+    if entry_sec == 0 && entry_nsec == 0 {
+        return false;
+    }
+    if file_sec < 0 || file_nsec < 0 {
+        return false;
+    }
+    let f_sec = file_sec as u64;
+    let f_nsec = file_nsec as u32;
+    // Future mtime beyond a 1s coarse-timer cushion indicates clock skew: force hash.
+    if f_sec > now_sec.saturating_add(1) {
+        return false;
+    }
+    // Coarse-second mtime in the current/future second is racy-git prone: force hash.
+    if entry_nsec == 0 && f_nsec == 0 && f_sec >= now_sec {
+        return false;
+    }
+    entry_sec == (f_sec as u32) && entry_nsec == f_nsec
+}
+
 /// Git-style index "up to date" short-circuit: matching size + mtime skips
 /// re-hash (racy-git class; claimed subset for status/diff hot paths).
 /// Cite: gitformat-index / `ce_match_stat` family in stock Git.
@@ -1071,15 +1101,36 @@ pub(crate) fn index_stat_matches(entry: &arks_index::IndexEntry, meta: &fs::Meta
     if entry.size != size {
         return false;
     }
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        entry.mtime_sec == meta.mtime() as u32 && entry.mtime_nsec == meta.mtime_nsec() as u32
+        stat_mtime_clean(
+            entry.mtime_sec,
+            entry.mtime_nsec,
+            meta.mtime(),
+            meta.mtime_nsec(),
+            now_sec,
+        )
     }
     #[cfg(not(unix))]
     {
-        let (_c_s, _c_n, mtime_sec, mtime_nsec) = file_times(meta);
-        entry.mtime_sec == mtime_sec && entry.mtime_nsec == mtime_nsec
+        let Ok(modified) = meta.modified() else {
+            return false;
+        };
+        let Ok(dur) = modified.duration_since(UNIX_EPOCH) else {
+            return false;
+        };
+        stat_mtime_clean(
+            entry.mtime_sec,
+            entry.mtime_nsec,
+            dur.as_secs() as i64,
+            dur.subsec_nanos() as i64,
+            now_sec,
+        )
     }
 }
 
@@ -1274,5 +1325,54 @@ mod symlink_norm_tests {
             normalize_windows_symlink_target("../../skills"),
             "../../skills"
         );
+    }
+}
+
+#[cfg(test)]
+mod stat_mtime_clean_tests {
+    use super::stat_mtime_clean;
+
+    #[test]
+    fn rejects_smudged_zero_pre_epoch_future_skew_and_coarse_racy_git() {
+        let now = 1_750_000_000u64;
+        // Normal past nanosecond timestamp matches cleanly.
+        assert!(stat_mtime_clean(
+            1_749_999_990,
+            123_456_789,
+            1_749_999_990,
+            123_456_789,
+            now
+        ));
+        // Different nsec must re-hash.
+        assert!(!stat_mtime_clean(
+            1_749_999_990,
+            123_456_789,
+            1_749_999_990,
+            123_456_790,
+            now
+        ));
+        // Smudged `(0, 0)` index entry must NEVER match clean (even if file mtime fell back to 0).
+        assert!(!stat_mtime_clean(0, 0, 0, 0, now));
+        // Pre-epoch / negative file mtime must force hash.
+        assert!(!stat_mtime_clean(0, 0, -1, 0, now));
+        assert!(!stat_mtime_clean(u32::MAX, 0, -1, 0, now));
+        // Future clock skew (> now + 1s) must force hash.
+        assert!(!stat_mtime_clean(
+            (now + 10) as u32,
+            500,
+            (now + 10) as i64,
+            500,
+            now
+        ));
+        // Coarse-second (`mtime_nsec == 0`) at `now` is racy-git prone: force hash.
+        assert!(!stat_mtime_clean(now as u32, 0, now as i64, 0, now));
+        // Coarse-second strictly in the past matches cleanly.
+        assert!(stat_mtime_clean(
+            (now - 5) as u32,
+            0,
+            (now - 5) as i64,
+            0,
+            now
+        ));
     }
 }
