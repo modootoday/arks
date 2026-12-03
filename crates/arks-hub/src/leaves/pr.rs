@@ -1177,11 +1177,7 @@ fn edit(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
         ctx.api("PATCH", &pr_path(&o, &r, &p), Some(&Value::Object(patch)))?;
     }
     edits.apply_pr(ctx, &o, &r, n(&p, "number"))?;
-    writeln!(
-        out,
-        "{}",
-        ctx.web_url(&format!("/{o}/{r}/pull/{}", n(&p, "number")))
-    )?;
+    writeln!(out, "{}", pr_web_url(ctx, &o, &r, &p))?;
     Ok(())
 }
 
@@ -1201,9 +1197,14 @@ fn add_comment(ctx: &Ctx, o: &str, r: &str, p: &Value, body: &str) -> Result<Val
 fn delete_head(ctx: &Ctx, o: &str, r: &str, p: &Value) -> Res {
     let head = s(&p["head"], "ref");
     if p["head"]["repo"]["full_name"].as_str() == Some(&format!("{o}/{r}")) && !head.is_empty() {
+        let encoded_head = head
+            .split('/')
+            .map(super::common::seg)
+            .collect::<Vec<_>>()
+            .join("/");
         match ctx.api(
             "DELETE",
-            &format!("/repos/{o}/{r}/git/refs/heads/{head}"),
+            &format!("/repos/{o}/{r}/git/refs/heads/{encoded_head}"),
             None,
         ) {
             Ok(_) => eprintln!("✓ Deleted branch {head} on {o}/{r}"),
@@ -1399,7 +1400,7 @@ pub(crate) const COMMENT_BOOLS: &[&str] = &[
 fn comment(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
     let a = Args::parse(raw, COMMENT_VALUES, COMMENT_BOOLS)?;
     let ((o, r), p) = resolve(ctx, &a, a.positionals().first().copied())?;
-    let url = ctx.web_url(&format!("/{o}/{r}/pull/{}", n(&p, "number")));
+    let url = pr_web_url(ctx, &o, &r, &p);
     let primary = pr_comments_path(ctx, &o, &r, &p);
     let fallback =
         (!prefer_issue_pr_routes(ctx)).then(|| format!("{}/comments", pr_issue_path(&o, &r, &p)));

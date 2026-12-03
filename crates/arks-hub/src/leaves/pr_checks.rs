@@ -74,13 +74,27 @@ pub(super) fn fetch_checks(
         Err(e) if is_http_404(&e) => Vec::new(),
         Err(e) => return Err(e),
     };
-    let check_runs_raw = match ctx.get(&format!(
-        "/repos/{o}/{r}/commits/{seg_sha}/check-runs?per_page=100"
-    )) {
-        Ok(v) => arr(&v["check_runs"]).to_vec(),
-        Err(e) if is_http_404(&e) => Vec::new(),
-        Err(e) => return Err(e),
-    };
+    let mut check_runs_raw: Vec<Value> = Vec::new();
+    const MAX_CHECK_RUN_PAGES: usize = 10;
+    for page in 1..=MAX_CHECK_RUN_PAGES {
+        let path = if page == 1 {
+            format!("/repos/{o}/{r}/commits/{seg_sha}/check-runs?per_page=100")
+        } else {
+            format!("/repos/{o}/{r}/commits/{seg_sha}/check-runs?per_page=100&page={page}")
+        };
+        let resp = match ctx.get(&path) {
+            Ok(v) => v,
+            Err(e) if is_http_404(&e) => break,
+            Err(e) => return Err(e),
+        };
+        let batch = arr(&resp["check_runs"]);
+        let batch_len = batch.len();
+        check_runs_raw.extend(batch.iter().cloned());
+        let total = resp["total_count"].as_u64().unwrap_or(0) as usize;
+        if batch_len < 100 || (total > 0 && check_runs_raw.len() >= total) {
+            break;
+        }
+    }
 
     // Deduplicate check runs by name keeping the highest numeric id (latest run).
     let mut deduped: Vec<Value> = Vec::with_capacity(check_runs_raw.len());
@@ -247,10 +261,8 @@ pub(super) fn checks(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
         return web(out, &ctx.web_url(&format!("/{o}/{r}/pull/{num}/checks")));
     }
     let required: Vec<String> = if a.has(&["--required"]) {
-        let rules = ctx.get(&format!(
-            "/repos/{o}/{r}/rules/branches/{}",
-            s(&p["base"], "ref")
-        ))?;
+        let base_ref = super::common::seg(s(&p["base"], "ref"));
+        let rules = ctx.get(&format!("/repos/{o}/{r}/rules/branches/{base_ref}"))?;
         arr(&rules)
             .iter()
             .filter(|x| s(x, "type") == "required_status_checks")
