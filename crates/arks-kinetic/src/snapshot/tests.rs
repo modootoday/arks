@@ -2,6 +2,7 @@ use super::*;
 use crate::conflict::{ConflictExpr, SameChangePolicy, merge_trees_algebraic};
 use crate::resolvers::ResolverRegistry;
 use arks_hash::ObjectFormat;
+use std::path::PathBuf;
 use tempfile::TempDir;
 
 fn init_repo(dir: &Path) -> Repository {
@@ -1583,4 +1584,333 @@ fn snapshot_conflict_resolution_and_gitfile_submodule_and_sparse_collision() {
     assert!(!has_path_collision(&sparse_flat, "dir/other.txt"));
     assert!(!has_path_collision(&sparse_flat, "ab/child.txt"));
     assert!(!has_path_collision(&sparse_flat, "di"));
+}
+
+#[test]
+fn has_crlf_and_strip_crlf_in_place_cover_edge_cases() {
+    assert!(!has_crlf(b""));
+    assert!(!has_crlf(b"hello\nworld\n"));
+    assert!(!has_crlf(b"lone\rcr\rend\r"));
+    assert!(has_crlf(b"\r\n"));
+    assert!(has_crlf(b"a\r\nb\nc\r"));
+
+    for (input, expected) in [
+        (b"".as_slice(), b"".as_slice()),
+        (b"hello\nworld\n".as_slice(), b"hello\nworld\n".as_slice()),
+        (b"\r\n\r\n".as_slice(), b"\n\n".as_slice()),
+        (b"a\r\nb\r\n".as_slice(), b"a\nb\n".as_slice()),
+        (
+            b"lone\rcr\r\nand\r".as_slice(),
+            b"lone\rcr\nand\r".as_slice(),
+        ),
+        (b"only\r".as_slice(), b"only\r".as_slice()),
+    ] {
+        let mut buf = input.to_vec();
+        strip_crlf_in_place(&mut buf);
+        assert_eq!(buf, expected);
+    }
+}
+
+#[test]
+fn snapshot_parallel_cache_miss_matches_sequential_semantics_and_autocrlf() {
+    let dir = TempDir::new().unwrap();
+    let mut repo = init_repo(dir.path());
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+    let format = repo.object_format();
+
+    // Seed an intentional CRLF file in HEAD so autocrlf preserves it when edited.
+    let intentional_crlf_oid = repo
+        .store_mut()
+        .put(
+            format,
+            &RawObject::new(ObjectKind::Blob, b"keep-crlf-v1\r\n"),
+        )
+        .unwrap();
+    let mut init_flat = BTreeMap::new();
+    init_flat.insert(
+        "intentional.txt".into(),
+        (TreeMode::File, intentional_crlf_oid),
+    );
+    let init_tree = write_flat_tree(&mut repo, format, &init_flat).unwrap();
+    let init_commit = repo
+        .store_mut()
+        .put(
+            format,
+            &RawObject::new(
+                ObjectKind::Commit,
+                Commit {
+                    tree: init_tree,
+                    parents: vec![],
+                    author: sig(100),
+                    committer: sig(100),
+                    gpgsig: None,
+                    message: "seed crlf\n".into(),
+                }
+                .encode()
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+    repo.refs_mut()
+        .update("refs/heads/main", &init_commit, None)
+        .unwrap();
+    kstore.reconcile_external_git(&repo, "default").unwrap();
+
+    fs::write(dir.path().join(".gitignore"), b"*.bak\n").unwrap();
+    fs::write(dir.path().join("intentional.txt"), b"keep-crlf-v2\r\n").unwrap();
+    fs::write(dir.path().join(".env"), b"SECRET=123\n").unwrap();
+    fs::write(dir.path().join("ignored.bak"), b"ignore me\n").unwrap();
+    fs::write(dir.path().join("huge.bin"), vec![b'x'; 2048]).unwrap();
+
+    // Create >= 32 files to trigger the bounded parallel cache-miss path.
+    for i in 0..36usize {
+        let name = format!("batch/file_{i:02}.txt");
+        let full = dir.path().join(&name);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        if i % 2 == 0 {
+            fs::write(&full, format!("line1-{i}\r\nline2-{i}\r\n")).unwrap();
+        } else {
+            fs::write(&full, format!("unix-{i}\n")).unwrap();
+        }
+    }
+
+    let policy = SnapshotPolicy {
+        max_file_bytes: 1024,
+        autocrlf: true,
+        ..SnapshotPolicy::default()
+    };
+    let rep = snapshot_working_copy(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "default",
+        "dev",
+        sig(101),
+        &policy,
+    )
+    .unwrap();
+    assert!(rep.changed);
+    assert_eq!(rep.secret_findings.len(), 1);
+    assert_eq!(rep.secret_findings[0].path, ".env");
+    assert!(rep.secret_findings[0].blocked);
+    assert_eq!(rep.oversized_skipped.len(), 1);
+    assert_eq!(rep.oversized_skipped[0].path, "huge.bin");
+
+    let flat = flatten_tree_with_mode(&repo, OidKind::Sha1, Oid::from_hex(&rep.tree_oid).unwrap())
+        .unwrap();
+    assert!(!flat.contains_key(".env"));
+    assert!(!flat.contains_key("ignored.bak"));
+    assert!(!flat.contains_key("huge.bin"));
+    assert_eq!(
+        repo.get_object(&flat["intentional.txt"].1).unwrap().payload,
+        b"keep-crlf-v2\r\n"
+    );
+    for i in 0..36usize {
+        let key = format!("batch/file_{i:02}.txt");
+        let got = repo.get_object(&flat[&key].1).unwrap().payload;
+        let exp = if i % 2 == 0 {
+            format!("line1-{i}\nline2-{i}\n").into_bytes()
+        } else {
+            format!("unix-{i}\n").into_bytes()
+        };
+        assert_eq!(got, exp, "mismatch for {key}");
+    }
+
+    // Immediate re-snapshot hits dirstate cache and reports unchanged.
+    let rep2 = snapshot_working_copy(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "default",
+        "dev",
+        sig(102),
+        &policy,
+    )
+    .unwrap();
+    assert!(!rep2.changed);
+    assert_eq!(rep2.tree_oid, rep.tree_oid);
+}
+
+#[test]
+fn snapshot_resolves_core_symlinks_and_normalizes_windows_symlinks() {
+    let dir = TempDir::new().unwrap();
+    let repo = init_repo(dir.path());
+    assert!(resolve_core_symlinks(&repo));
+
+    fs::write(
+        repo.common_dir().join("config"),
+        b"[core]\n\trepositoryformatversion = 0\n\tsymlinks = false\n",
+    )
+    .unwrap();
+    assert!(!resolve_core_symlinks(&repo));
+
+    fs::write(
+        repo.common_dir().join("config"),
+        b"[core]\n\trepositoryformatversion = 0\n\tsymlinks = 0\n",
+    )
+    .unwrap();
+    assert!(!resolve_core_symlinks(&repo));
+
+    fs::write(
+        repo.common_dir().join("config"),
+        b"[core]\n\trepositoryformatversion = 0\n\tsymlinks = true\n",
+    )
+    .unwrap();
+    assert!(resolve_core_symlinks(&repo));
+
+    #[cfg(windows)]
+    {
+        let mut repo = repo;
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+        fs::write(dir.path().join("target.txt"), b"ok\n").unwrap();
+        fs::create_dir_all(dir.path().join("sub")).unwrap();
+        let link = dir.path().join("sub/link.txt");
+        if std::os::windows::fs::symlink_file(r"..\target.txt", &link).is_ok() {
+            let rep = snapshot_working_copy(
+                &mut repo,
+                &kstore,
+                dir.path(),
+                "default",
+                "dev",
+                sig(105),
+                &SnapshotPolicy::default(),
+            )
+            .unwrap();
+            let flat =
+                flatten_tree_with_mode(&repo, OidKind::Sha1, Oid::from_hex(&rep.tree_oid).unwrap())
+                    .unwrap();
+            assert_eq!(flat["sub/link.txt"].0, TreeMode::Symlink);
+            assert_eq!(
+                repo.get_object(&flat["sub/link.txt"].1).unwrap().payload,
+                b"../target.txt"
+            );
+        }
+    }
+}
+
+#[test]
+fn snapshot_refreshes_primed_loose_dir_mask_and_buckets_seq_and_par() {
+    let dir = TempDir::new().unwrap();
+    let mut repo = init_repo(dir.path());
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+    let format = repo.object_format();
+    let policy = SnapshotPolicy::default();
+
+    // (a) Sequential path with absent fanout directory + primed loose_dir_mask & loose_buckets.
+    let seq_bytes = b"probe-seq-cache-sync\n";
+    let seq_oid = RawObject::new(ObjectKind::Blob, seq_bytes)
+        .oid(format)
+        .unwrap();
+    let seq_hex = seq_oid.to_hex();
+    let _ = repo.store().pack_session().unwrap();
+    assert!(repo.store().find_oid_prefix(&seq_hex[..8], 2).is_empty());
+
+    fs::write(dir.path().join("probe_seq.txt"), seq_bytes).unwrap();
+    let rep_seq = snapshot_working_copy(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "default",
+        "dev",
+        sig(200),
+        &policy,
+    )
+    .unwrap();
+    assert!(rep_seq.changed);
+    assert!(
+        repo.store()
+            .find_oid_prefix(&seq_hex[..8], 2)
+            .contains(&seq_oid)
+    );
+    let seq_loaded = repo
+        .store()
+        .pack_session()
+        .unwrap()
+        .visit_object(&seq_oid, |k, p| (k, p.to_vec()))
+        .unwrap();
+    assert_eq!(seq_loaded, (ObjectKind::Blob, seq_bytes.to_vec()));
+
+    // (b) Existing fanout directory with cached loose_buckets entry lacking the new OID.
+    let seed_bytes = b"bucket-seed-0\n".to_vec();
+    let seed_oid = RawObject::new(ObjectKind::Blob, seed_bytes.as_slice())
+        .oid(format)
+        .unwrap();
+    let target_prefix = seed_oid.to_hex()[..2].to_string();
+    let mut n = 1u32;
+    let (bucket_bytes, bucket_oid) = loop {
+        let cand = format!("bucket-probe-{n}\n").into_bytes();
+        let oid = RawObject::new(ObjectKind::Blob, cand.as_slice())
+            .oid(format)
+            .unwrap();
+        if oid != seed_oid && oid.to_hex().starts_with(&target_prefix) {
+            break (cand, oid);
+        }
+        n += 1;
+    };
+    repo.store_mut()
+        .put(
+            format,
+            &RawObject::new(ObjectKind::Blob, seed_bytes.as_slice()),
+        )
+        .unwrap();
+    let bucket_hex = bucket_oid.to_hex();
+    assert!(repo.store().find_oid_prefix(&bucket_hex[..8], 2).is_empty());
+
+    fs::write(dir.path().join("probe_bucket.txt"), &bucket_bytes).unwrap();
+    snapshot_working_copy(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "default",
+        "dev",
+        sig(201),
+        &policy,
+    )
+    .unwrap();
+    assert_eq!(
+        repo.store().find_oid_prefix(&bucket_hex[..8], 2),
+        vec![bucket_oid]
+    );
+    let bucket_loaded = repo
+        .store()
+        .pack_session()
+        .unwrap()
+        .visit_object(&bucket_oid, |k, p| (k, p.to_vec()))
+        .unwrap();
+    assert_eq!(bucket_loaded, (ObjectKind::Blob, bucket_bytes));
+
+    // (c) Parallel path (>= 16 cache-miss files) refreshes primed loose caches on same Repository.
+    let mut par_expected = Vec::with_capacity(16);
+    for i in 0..16usize {
+        let payload = format!("parallel-cache-sync-item-{i:02}\n").into_bytes();
+        let oid = RawObject::new(ObjectKind::Blob, payload.as_slice())
+            .oid(format)
+            .unwrap();
+        par_expected.push((i, payload, oid));
+    }
+    let _ = repo.store().pack_session().unwrap();
+    for (_, _, oid) in &par_expected {
+        let hex = oid.to_hex();
+        assert!(repo.store().find_oid_prefix(&hex[..8], 2).is_empty());
+    }
+    for (i, payload, _) in &par_expected {
+        fs::write(dir.path().join(format!("par_{i:02}.txt")), payload).unwrap();
+    }
+    snapshot_working_copy(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "default",
+        "dev",
+        sig(202),
+        &policy,
+    )
+    .unwrap();
+    let session = repo.store().pack_session().unwrap();
+    for (_, payload, oid) in &par_expected {
+        let hex = oid.to_hex();
+        assert!(repo.store().find_oid_prefix(&hex[..8], 2).contains(oid));
+        let loaded = session.visit_object(oid, |k, p| (k, p.to_vec())).unwrap();
+        assert_eq!(loaded, (ObjectKind::Blob, payload.clone()));
+    }
 }

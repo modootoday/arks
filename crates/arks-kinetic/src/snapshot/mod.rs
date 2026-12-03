@@ -7,6 +7,14 @@
 //!
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §7.1.
 
+mod cache_miss;
+mod ignore;
+
+pub use cache_miss::detect_secret;
+use cache_miss::*;
+pub(crate) use ignore::resolve_core_symlinks;
+use ignore::*;
+
 use crate::absorb::{flatten_tree_with_mode, write_flat_tree};
 use crate::atomic::now_ms;
 use crate::conflict::ConflictManifest;
@@ -24,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::ops::Bound;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 /// Default Size Fence threshold: 10 MiB.
 pub const DEFAULT_MAX_AUTO_TRACK_BYTES: u64 = 10 * 1024 * 1024;
@@ -113,88 +121,6 @@ pub struct SnapshotReport {
     pub git_head_untouched: bool,
 }
 
-/// Inspect a repository-relative path and optional content prefix for high-precision secret signals.
-pub fn detect_secret(rel_path: &str, content: &[u8]) -> Option<String> {
-    let fname = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    let lower_name = fname.to_ascii_lowercase();
-
-    // 1. High-precision secret filenames (allowing benign example/template variants).
-    let is_env_template = lower_name.ends_with(".example")
-        || lower_name.ends_with(".sample")
-        || lower_name.ends_with(".template");
-    if !is_env_template && (lower_name == ".env" || lower_name.starts_with(".env.")) {
-        return Some("dotenv-secret-file".into());
-    }
-    if matches!(
-        lower_name.as_str(),
-        "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | "credentials.json"
-    ) || lower_name.ends_with(".pem")
-        || lower_name.ends_with(".key")
-    {
-        return Some("private-key-or-credential-filename".into());
-    }
-
-    // 2. High-precision content signatures (inspect first 64 KiB for speed).
-    let sample = &content[..content.len().min(65_536)];
-    let text_opt = match std::str::from_utf8(sample) {
-        Ok(s) => Some(s),
-        Err(err) if err.error_len().is_none() => {
-            std::str::from_utf8(&sample[..err.valid_up_to()]).ok()
-        }
-        Err(_) => None,
-    };
-    if let Some(text) = text_opt {
-        if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
-            return Some("pem-private-key-header".into());
-        }
-        if has_token_prefix(text, "ghp_", 20) || has_token_prefix(text, "github_pat_", 20) {
-            return Some("github-personal-access-token".into());
-        }
-        if has_aws_access_key(text) {
-            return Some("aws-access-key-id".into());
-        }
-        if has_token_prefix(text, "xoxb-", 12) || has_token_prefix(text, "xoxp-", 12) {
-            return Some("slack-token".into());
-        }
-        if lower_name == ".npmrc" && text.contains("_authToken=") {
-            return Some("npmrc-auth-token".into());
-        }
-    }
-    None
-}
-
-fn has_token_prefix(text: &str, prefix: &str, min_tail_len: usize) -> bool {
-    let mut rest = text;
-    while let Some(pos) = rest.find(prefix) {
-        let after = &rest[pos + prefix.len()..];
-        let run = after
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
-            .count();
-        if run >= min_tail_len {
-            return true;
-        }
-        rest = after;
-    }
-    false
-}
-
-fn has_aws_access_key(text: &str) -> bool {
-    let mut rest = text;
-    while let Some(pos) = rest.find("AKIA") {
-        let after = &rest[pos + 4..];
-        if after.len() >= 16
-            && after.as_bytes()[..16]
-                .iter()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        {
-            return true;
-        }
-        rest = after;
-    }
-    false
-}
-
 /// Snapshot `work_tree` into the current workspace's Kinetic draft revision `@`,
 /// enforcing the Size Fence, Secret Quarantine, and Build-System HEAD Stabilization gates.
 pub fn snapshot_working_copy(
@@ -258,6 +184,7 @@ pub fn snapshot_working_copy(
     let mut new_blob_cache: BTreeMap<String, CachedBlobEntry> = BTreeMap::new();
     let mut oversized_skipped = Vec::new();
     let mut secret_findings = Vec::new();
+    let mut pending_misses: Vec<CacheMissTask> = Vec::new();
 
     {
         let prev_blob_cache = loaded_dirstate
@@ -280,8 +207,36 @@ pub fn snapshot_working_copy(
             new_blob_cache: &mut new_blob_cache,
             oversized: &mut oversized_skipped,
             secrets: &mut secret_findings,
+            pending_misses: &mut pending_misses,
         };
         walk_work_tree(&mut walk_ctx, work_tree, "", &mut ignore_rules, false)?;
+    }
+
+    let prepared_misses = process_cache_misses(repo, format, policy, &pending_misses)?;
+    for (task, outcome) in pending_misses.into_iter().zip(prepared_misses) {
+        if let Some(finding) = outcome.secret {
+            secret_findings.push(finding);
+        }
+        if let Some(oid) = outcome.oid {
+            if outcome.orig_read_len == task.size {
+                new_blob_cache.insert(
+                    task.rel.clone(),
+                    CachedBlobEntry {
+                        oid_hex: oid.to_hex(),
+                        mode: tree_mode_to_u32(task.mode),
+                        policy_fp,
+                        size: task.size,
+                        mtime_ns: task.mt,
+                        ctime_ns: task.ct,
+                        ino: task.ino,
+                        dev: task.dev,
+                        kind: DirstateEntryKind::Regular,
+                        executable: task.exec,
+                    },
+                );
+            }
+            new_flat.insert(task.rel, (task.mode, oid));
+        }
     }
 
     // Preserve out-of-cone sparse-checkout entries (`CE_SKIP_WORKTREE = 0x4000`) from the base
@@ -920,515 +875,6 @@ fn has_diff3_markers(bytes: &[u8]) -> bool {
     false
 }
 
-#[derive(Debug, Clone)]
-struct IgnoreRule {
-    /// Directory relative to worktree root where the `.gitignore` lives (`""` for root / info/exclude).
-    base_dir: String,
-    pattern: String,
-    negated: bool,
-    dir_only: bool,
-    anchored: bool,
-}
-
-fn load_initial_ignore_rules(repo: &Repository, work_tree: &Path) -> Vec<IgnoreRule> {
-    let mut rules = Vec::new();
-    // Lowest precedence per gitignore(5): `core.excludesFile` (or XDG default).
-    if let Some(excludes_path) = resolve_excludes_file_path(repo, work_tree) {
-        append_ignore_file(&excludes_path, "", &mut rules);
-    }
-    let common_exclude = repo.common_dir().join("info").join("exclude");
-    append_ignore_file(&common_exclude, "", &mut rules);
-    if repo.git_dir() != repo.common_dir() {
-        let private_exclude = repo.git_dir().join("info").join("exclude");
-        append_ignore_file(&private_exclude, "", &mut rules);
-    }
-    append_ignore_file(&work_tree.join(".gitignore"), "", &mut rules);
-    rules
-}
-
-fn env_var_path(key: &str) -> Option<PathBuf> {
-    std::env::var_os(key)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
-fn home_dir() -> Option<PathBuf> {
-    env_var_path("HOME").or_else(|| env_var_path("USERPROFILE"))
-}
-
-fn resolve_excludes_file_path(repo: &Repository, work_tree: &Path) -> Option<PathBuf> {
-    let configured = read_effective_core_excludes_file(repo);
-    resolve_excludes_file_value(
-        configured.as_deref(),
-        work_tree,
-        env_var_path("XDG_CONFIG_HOME").as_deref(),
-        home_dir().as_deref(),
-    )
-}
-
-fn join_rel_normalized(base: &Path, rel: &str) -> PathBuf {
-    let mut out = base.to_path_buf();
-    for comp in rel.split(['/', '\\']) {
-        match comp {
-            "" | "." => {}
-            ".." => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.pop();
-                } else if !out.has_root() {
-                    out.push("..");
-                }
-            }
-            normal => out.push(normal),
-        }
-    }
-    out
-}
-
-fn resolve_excludes_file_value(
-    configured: Option<&str>,
-    work_tree: &Path,
-    xdg_config_home: Option<&Path>,
-    home: Option<&Path>,
-) -> Option<PathBuf> {
-    if let Some(raw) = configured {
-        let val = raw.trim();
-        if val.is_empty() {
-            // Explicitly setting `core.excludesFile = ""` disables global excludes.
-            return None;
-        }
-        if let Some(rest) = val.strip_prefix("~/").or_else(|| {
-            if cfg!(windows) {
-                val.strip_prefix("~\\")
-            } else {
-                None
-            }
-        }) {
-            return home.map(|h| join_rel_normalized(h, rest));
-        }
-        if val == "~" || val.starts_with('~') {
-            // Refuse unresolved `~` / `~user` forms rather than misinterpreting as relative.
-            return None;
-        }
-        let path = PathBuf::from(val);
-        return Some(if path.is_absolute() {
-            path
-        } else {
-            join_rel_normalized(work_tree, val)
-        });
-    }
-
-    // Default per gitignore(5): `$XDG_CONFIG_HOME/git/ignore` or `$HOME/.config/git/ignore`.
-    if let Some(xdg) = xdg_config_home {
-        return Some(xdg.join("git").join("ignore"));
-    }
-    home.map(|h| h.join(".config").join("git").join("ignore"))
-}
-
-fn read_effective_core_excludes_file(repo: &Repository) -> Option<String> {
-    let mut val: Option<String> = None;
-
-    // 1. Global Git config (`$GIT_CONFIG_GLOBAL` replaces XDG + `~/.gitconfig`).
-    if let Some(global_override) = std::env::var_os("GIT_CONFIG_GLOBAL") {
-        if !global_override.is_empty()
-            && let Some(found) = read_core_excludes_file_from_path(Path::new(&global_override))
-        {
-            val = Some(found);
-        }
-    } else {
-        let xdg_cfg = env_var_path("XDG_CONFIG_HOME")
-            .map(|x| x.join("git").join("config"))
-            .or_else(|| home_dir().map(|h| h.join(".config").join("git").join("config")));
-        if let Some(p) = xdg_cfg
-            && let Some(found) = read_core_excludes_file_from_path(&p)
-        {
-            val = Some(found);
-        }
-        if let Some(h) = home_dir()
-            && let Some(found) = read_core_excludes_file_from_path(&h.join(".gitconfig"))
-        {
-            val = Some(found);
-        }
-    }
-
-    // 2. Repository-local config (`$GIT_COMMON_DIR/config`, then optional worktree overlay).
-    if let Some(found) = read_core_excludes_file_from_path(&repo.common_dir().join("config")) {
-        val = Some(found);
-    }
-    let wt_cfg = repo.git_dir().join("config.worktree");
-    if wt_cfg.is_file()
-        && let Some(found) = read_core_excludes_file_from_path(&wt_cfg)
-    {
-        val = Some(found);
-    }
-
-    // 3. Environment config overrides (`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_i` / `GIT_CONFIG_VALUE_i`).
-    if let Some(count) = std::env::var("GIT_CONFIG_COUNT")
-        .ok()
-        .and_then(|c| c.trim().parse::<usize>().ok())
-    {
-        for i in 0..count {
-            let Ok(k) = std::env::var(format!("GIT_CONFIG_KEY_{i}")) else {
-                continue;
-            };
-            if k.trim().eq_ignore_ascii_case("core.excludesfile")
-                && let Ok(v) = std::env::var(format!("GIT_CONFIG_VALUE_{i}"))
-            {
-                val = Some(v);
-            }
-        }
-    }
-
-    val
-}
-
-fn read_core_excludes_file_from_path(path: &Path) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
-    parse_core_excludes_file_from_text(&text)
-}
-
-fn parse_core_excludes_file_from_text(text: &str) -> Option<String> {
-    let mut in_core = false;
-    let mut found: Option<String> = None;
-    let lines: Vec<&str> = text.lines().collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let raw = lines[i].trim_start_matches('\u{feff}');
-        i += 1;
-        let mut rest = raw.trim_start();
-        if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
-            continue;
-        }
-        if let Some(after_open) = rest.strip_prefix('[') {
-            let Some(close_idx) = find_section_close(after_open) else {
-                in_core = false;
-                continue;
-            };
-            let header = after_open[..close_idx].trim();
-            in_core = header.eq_ignore_ascii_case("core");
-            rest = after_open[close_idx + 1..].trim_start();
-            if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
-                continue;
-            }
-        }
-        if !in_core {
-            continue;
-        }
-        let name_end = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-            .unwrap_or(rest.len());
-        let name = &rest[..name_end];
-        if !name.eq_ignore_ascii_case("excludesfile") {
-            continue;
-        }
-        let after_name = rest[name_end..].trim_start();
-        let Some(val_src) = after_name.strip_prefix('=') else {
-            continue;
-        };
-        let mut logical = val_src.trim_end_matches('\r').to_string();
-        while ends_with_unescaped_backslash(&logical) && i < lines.len() {
-            logical.pop();
-            logical.push_str(lines[i].trim_end_matches('\r'));
-            i += 1;
-        }
-        if let Some(parsed) = parse_git_config_value(&logical) {
-            found = Some(parsed);
-        }
-    }
-    found
-}
-
-fn find_section_close(after_open: &str) -> Option<usize> {
-    let mut in_quote = false;
-    let mut escaped = false;
-    for (idx, ch) in after_open.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_quote => escaped = true,
-            '"' => in_quote = !in_quote,
-            ']' if !in_quote => return Some(idx),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn ends_with_unescaped_backslash(s: &str) -> bool {
-    s.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1
-}
-
-fn parse_git_config_value(src: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut in_quote = false;
-    let mut pending_ws = String::new();
-    let mut started = false;
-    let mut chars = src.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                out.push_str(&pending_ws);
-                pending_ws.clear();
-                in_quote = !in_quote;
-                started = true;
-            }
-            '\\' => {
-                out.push_str(&pending_ws);
-                pending_ws.clear();
-                started = true;
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('b') => {
-                        out.pop();
-                    }
-                    Some('\\') => out.push('\\'),
-                    Some('"') => out.push('"'),
-                    Some('\n') => {}
-                    Some(_) => return None,
-                    None => {}
-                }
-            }
-            '#' | ';' if !in_quote => break,
-            c if c.is_whitespace() && !in_quote => {
-                if started {
-                    pending_ws.push(c);
-                }
-            }
-            c => {
-                out.push_str(&pending_ws);
-                pending_ws.clear();
-                out.push(c);
-                started = true;
-            }
-        }
-    }
-    if in_quote {
-        return None;
-    }
-    Some(out)
-}
-
-fn append_ignore_file(path: &Path, base_dir: &str, out: &mut Vec<IgnoreRule>) {
-    let Ok(text) = fs::read_to_string(path) else {
-        return;
-    };
-    for raw_line in text.lines() {
-        if let Some(rule) = parse_ignore_rule(raw_line, base_dir) {
-            out.push(rule);
-        }
-    }
-}
-
-fn parse_ignore_rule(raw_line: &str, base_dir: &str) -> Option<IgnoreRule> {
-    let line = raw_line.trim_end_matches('\r');
-    let line = trim_unescaped_trailing_spaces(line);
-    if line.is_empty() || line.starts_with('#') {
-        return None;
-    }
-
-    let (negated, rest) = if let Some(stripped) = line.strip_prefix('!') {
-        (true, stripped)
-    } else if line.starts_with("\\!") || line.starts_with("\\#") {
-        (false, &line[1..])
-    } else {
-        (false, line)
-    };
-
-    if rest.is_empty() {
-        return None;
-    }
-
-    let (dir_only, trimmed) = match rest.strip_suffix('/') {
-        Some(s) => (true, s),
-        None => (false, rest),
-    };
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let anchored = trimmed.contains('/');
-    let pattern = trimmed.strip_prefix('/').unwrap_or(trimmed);
-    if pattern.is_empty() {
-        return None;
-    }
-
-    Some(IgnoreRule {
-        base_dir: base_dir.to_string(),
-        pattern: pattern.to_string(),
-        negated,
-        dir_only,
-        anchored,
-    })
-}
-
-fn trim_unescaped_trailing_spaces(s: &str) -> &str {
-    let bytes = s.as_bytes();
-    let mut end = bytes.len();
-    while end > 0 && bytes[end - 1] == b' ' {
-        let mut bs = 0usize;
-        let mut i = end - 1;
-        while i > 0 && bytes[i - 1] == b'\\' {
-            bs += 1;
-            i -= 1;
-        }
-        if bs % 2 == 1 {
-            break;
-        }
-        end -= 1;
-    }
-    &s[..end]
-}
-
-fn is_ignored_path(rel: &str, is_dir: bool, rules: &[IgnoreRule]) -> bool {
-    let mut ignored = false;
-    for rule in rules {
-        if rule.dir_only && !is_dir {
-            continue;
-        }
-        let sub_rel = if rule.base_dir.is_empty() {
-            rel
-        } else if let Some(rest) = rel.strip_prefix(&rule.base_dir) {
-            if let Some(after_slash) = rest.strip_prefix('/') {
-                after_slash
-            } else {
-                continue;
-            }
-        } else {
-            continue;
-        };
-
-        let matched = if rule.anchored {
-            gitignore_glob_match(&rule.pattern, sub_rel)
-        } else {
-            let basename = sub_rel.rsplit('/').next().unwrap_or(sub_rel);
-            segment_glob_match(&rule.pattern, basename)
-        };
-        if matched {
-            ignored = !rule.negated;
-        }
-    }
-    ignored
-}
-
-fn gitignore_glob_match(pattern: &str, path: &str) -> bool {
-    let p_segs: Vec<&str> = pattern.split('/').collect();
-    let t_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if p_segs.is_empty() {
-        return t_segs.is_empty();
-    }
-    let pn = p_segs.len();
-    let tn = t_segs.len();
-    let trailing_doublestar = p_segs.last() == Some(&"**") && pn > 1;
-
-    // dp[pi][ti] = whether p_segs[pi..] matches t_segs[ti..].
-    let mut dp = vec![vec![false; tn + 1]; pn + 1];
-    dp[pn][tn] = true;
-
-    for pi in (0..pn).rev() {
-        let is_ds = p_segs[pi] == "**";
-        for ti in (0..=tn).rev() {
-            if is_ds {
-                if trailing_doublestar && pi == pn - 1 {
-                    // `foo/**` matches everything strictly inside `foo/` (>= 1 segment).
-                    dp[pi][ti] = ti < tn;
-                } else {
-                    let match_zero = dp[pi + 1][ti];
-                    let match_more = ti < tn && dp[pi][ti + 1];
-                    dp[pi][ti] = match_zero || match_more;
-                }
-            } else if ti < tn && segment_glob_match(p_segs[pi], t_segs[ti]) {
-                dp[pi][ti] = dp[pi + 1][ti + 1];
-            }
-        }
-    }
-    dp[0][0]
-}
-
-fn segment_glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let mut memo: Vec<Vec<Option<bool>>> = vec![vec![None; t.len() + 1]; p.len() + 1];
-    seg_match_rec(&p, &t, 0, 0, &mut memo)
-}
-
-fn seg_match_rec(
-    p: &[char],
-    t: &[char],
-    pi: usize,
-    ti: usize,
-    memo: &mut [Vec<Option<bool>>],
-) -> bool {
-    if let Some(cached) = memo[pi][ti] {
-        return cached;
-    }
-    let ans = if pi == p.len() {
-        ti == t.len()
-    } else if p[pi] == '*' {
-        seg_match_rec(p, t, pi + 1, ti, memo)
-            || (ti < t.len() && seg_match_rec(p, t, pi, ti + 1, memo))
-    } else if ti == t.len() {
-        false
-    } else if p[pi] == '?' {
-        seg_match_rec(p, t, pi + 1, ti + 1, memo)
-    } else if p[pi] == '[' {
-        if let Some((matched, next_pi)) = match_char_class(p, pi, t[ti]) {
-            matched && seg_match_rec(p, t, next_pi, ti + 1, memo)
-        } else {
-            t[ti] == '[' && seg_match_rec(p, t, pi + 1, ti + 1, memo)
-        }
-    } else if p[pi] == '\\' && pi + 1 < p.len() {
-        t[ti] == p[pi + 1] && seg_match_rec(p, t, pi + 2, ti + 1, memo)
-    } else {
-        p[pi] == t[ti] && seg_match_rec(p, t, pi + 1, ti + 1, memo)
-    };
-    memo[pi][ti] = Some(ans);
-    ans
-}
-
-fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
-    let mut i = start + 1;
-    if i >= p.len() {
-        return None;
-    }
-    let negated = p[i] == '!' || p[i] == '^';
-    if negated {
-        i += 1;
-    }
-    let mut matched = false;
-    let mut first = true;
-    while i < p.len() {
-        if p[i] == ']' && !first {
-            return Some((if negated { !matched } else { matched }, i + 1));
-        }
-        first = false;
-        let lo = if p[i] == '\\' && i + 1 < p.len() {
-            i += 1;
-            p[i]
-        } else {
-            p[i]
-        };
-        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
-            let (hi, next_i) = if p[i + 2] == '\\' && i + 3 < p.len() {
-                (p[i + 3], i + 4)
-            } else {
-                (p[i + 2], i + 3)
-            };
-            if (lo..=hi).contains(&ch) {
-                matched = true;
-            }
-            i = next_i;
-        } else {
-            if ch == lo {
-                matched = true;
-            }
-            i += 1;
-        }
-    }
-    None
-}
-
 fn resolve_submodule_head(sub_dir: &Path, expected_oid_kind: OidKind) -> Option<Oid> {
     let dot_git = sub_dir.join(".git");
     let git_dir = if dot_git.is_dir() {
@@ -1444,19 +890,6 @@ fn resolve_submodule_head(sub_dir: &Path, expected_oid_kind: OidKind) -> Option<
         return None;
     }
     Some(head)
-}
-
-#[cfg(unix)]
-fn read_link_target_bytes(path: &Path) -> Result<Vec<u8>, std::io::Error> {
-    use std::os::unix::ffi::OsStrExt;
-    let target = fs::read_link(path)?;
-    Ok(target.as_os_str().as_bytes().to_vec())
-}
-
-#[cfg(not(unix))]
-fn read_link_target_bytes(path: &Path) -> Result<Vec<u8>, std::io::Error> {
-    let target = fs::read_link(path)?;
-    Ok(target.to_string_lossy().into_owned().into_bytes())
 }
 
 struct WalkCtx<'a> {
@@ -1475,6 +908,7 @@ struct WalkCtx<'a> {
     new_blob_cache: &'a mut BTreeMap<String, CachedBlobEntry>,
     oversized: &'a mut Vec<OversizedFile>,
     secrets: &'a mut Vec<SecretFinding>,
+    pending_misses: &'a mut Vec<CacheMissTask>,
 }
 
 fn walk_work_tree(
@@ -1653,20 +1087,6 @@ fn walk_work_tree(
                 continue;
             }
 
-            let mut bytes = fs::read(&full)?;
-            let orig_read_len = bytes.len() as u64;
-            // Safety Gate 2: Secret Quarantine for untracked files.
-            if !already_tracked && let Some(rule) = detect_secret(&rel, &bytes) {
-                let blocked = ctx.policy.secret_guard == SecretGuardMode::Block;
-                ctx.secrets.push(SecretFinding {
-                    path: rel.clone(),
-                    rule,
-                    blocked,
-                });
-                if blocked {
-                    continue;
-                }
-            }
             let mode = if !ctx.policy.respect_symlinks
                 && matches!(ctx.prev_files.get(&rel), Some((TreeMode::Symlink, _)))
             {
@@ -1679,76 +1099,29 @@ fn walk_work_tree(
                     _ => TreeMode::File,
                 }
             };
-            if ctx.policy.autocrlf
-                && mode != TreeMode::Symlink
-                && !bytes[..bytes.len().min(8000)].contains(&0)
-                && bytes.windows(2).any(|w| w == b"\r\n")
-            {
-                let prev_had_crlf = ctx
-                    .prev_files
-                    .get(&rel)
-                    .filter(|(pm, _)| matches!(pm, TreeMode::File | TreeMode::Executable))
-                    .and_then(|(_, prev_oid)| ctx.repo.get_object(prev_oid).ok())
-                    .is_some_and(|raw| raw.payload.windows(2).any(|w| w == b"\r\n"));
-                if !prev_had_crlf {
-                    bytes = strip_crlf_to_lf(&bytes);
-                }
-            }
-            let oid = ctx
-                .repo
-                .store_mut()
-                .put(ctx.format, &RawObject::new(ObjectKind::Blob, bytes))?;
-            if orig_read_len == size {
-                ctx.new_blob_cache.insert(
-                    rel.clone(),
-                    CachedBlobEntry {
-                        oid_hex: oid.to_hex(),
-                        mode: tree_mode_to_u32(mode),
-                        policy_fp: ctx.policy_fp,
-                        size,
-                        mtime_ns: mt,
-                        ctime_ns: ct,
-                        ino,
-                        dev,
-                        kind: DirstateEntryKind::Regular,
-                        executable: exec,
-                    },
-                );
-            }
-            ctx.out.insert(rel, (mode, oid));
+            let prev_oid = ctx.prev_files.get(&rel).map(|(_, oid)| *oid);
+            let prev_regular_oid = ctx
+                .prev_files
+                .get(&rel)
+                .filter(|(pm, _)| matches!(pm, TreeMode::File | TreeMode::Executable))
+                .map(|(_, oid)| *oid);
+            ctx.pending_misses.push(CacheMissTask {
+                rel,
+                full,
+                already_tracked,
+                size,
+                mt,
+                ct,
+                ino,
+                dev,
+                exec,
+                mode,
+                prev_oid,
+                prev_regular_oid,
+            });
         }
     }
     Ok(())
-}
-
-fn strip_crlf_to_lf(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-            out.push(b'\n');
-            i += 2;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-#[cfg(unix)]
-fn detect_file_mode(meta: &fs::Metadata) -> TreeMode {
-    use std::os::unix::fs::PermissionsExt;
-    if meta.permissions().mode() & 0o111 != 0 {
-        TreeMode::Executable
-    } else {
-        TreeMode::File
-    }
-}
-
-#[cfg(not(unix))]
-fn detect_file_mode(_meta: &fs::Metadata) -> TreeMode {
-    TreeMode::File
 }
 
 #[cfg(test)]

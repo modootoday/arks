@@ -769,3 +769,36 @@ fn join_rel_normalized_splits_separators_and_guards_parent_traversal() {
     fs::write(wt_git.join("commondir"), b"../..\n").unwrap();
     assert_eq!(resolve_head_lightweight(&wt_git).as_deref(), Some(oid));
 }
+
+#[test]
+fn dirstate_v2_normalizes_windows_symlink_targets() {
+    let expected = hash_symlink_target(b"../../skills");
+    let norm = crate::atomic::normalize_windows_symlink_target(r"..\..\skills");
+    assert_eq!(norm, "../../skills");
+    assert_eq!(hash_symlink_target(norm.as_bytes()), expected);
+
+    let abs_norm = crate::atomic::normalize_windows_symlink_target(r"\\?\C:\workspace\skills");
+    assert_eq!(abs_norm, "C:/workspace/skills");
+
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            symlink_target_bytes(Path::new(r"..\..\skills")),
+            b"../../skills"
+        );
+        assert_eq!(
+            symlink_target_bytes(Path::new(r"\\?\C:\workspace\skills")),
+            b"C:/workspace/skills"
+        );
+
+        let dir = TempDir::new().unwrap();
+        let link = dir.path().join("sym");
+        if std::os::windows::fs::symlink_file(r"..\..\skills", &link).is_ok() {
+            let (ds, _) = DirstateV2::build_full(dir.path()).unwrap();
+            let rec = ds.root.files.get("sym").expect("symlink entry");
+            assert_eq!(rec.kind, DirstateEntryKind::Symlink);
+            assert_eq!(rec.size, 12);
+            assert_eq!(rec.sha256, expected);
+        }
+    }
+}

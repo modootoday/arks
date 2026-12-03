@@ -464,6 +464,32 @@ pub fn materialize_sparse_cone<F>(
     target_dir: &Path,
     profile: Option<&SparseProfile>,
     cow_source_dir: Option<&Path>,
+    clone_fn: F,
+) -> Result<usize, KineticError>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let respect_symlinks = crate::snapshot::resolve_core_symlinks(repo);
+    materialize_sparse_cone_with_symlinks(
+        repo,
+        commit_oid,
+        target_dir,
+        profile,
+        cow_source_dir,
+        respect_symlinks,
+        clone_fn,
+    )
+}
+
+/// Like [`materialize_sparse_cone`], with an explicit `respect_symlinks` policy flag.
+#[allow(clippy::too_many_arguments)]
+pub fn materialize_sparse_cone_with_symlinks<F>(
+    repo: &Repository,
+    commit_oid: &Oid,
+    target_dir: &Path,
+    profile: Option<&SparseProfile>,
+    cow_source_dir: Option<&Path>,
+    respect_symlinks: bool,
     mut clone_fn: F,
 ) -> Result<usize, KineticError>
 where
@@ -488,10 +514,37 @@ where
         target_dir,
         profile,
         cow_source_dir,
+        respect_symlinks,
         &mut clone_fn,
         &mut written,
     )?;
     Ok(written)
+}
+
+fn remove_existing_entry(dst: &Path) -> std::io::Result<()> {
+    let Ok(meta) = fs::symlink_metadata(dst) else {
+        return Ok(());
+    };
+    if meta.file_type().is_dir() {
+        fs::remove_dir_all(dst)
+    } else {
+        #[cfg(windows)]
+        {
+            if let Err(err) = fs::remove_file(dst) {
+                if fs::remove_dir(dst).is_ok() {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            } else {
+                Ok(())
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            fs::remove_file(dst)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -504,6 +557,7 @@ fn materialize_tree_rec<F>(
     target_dir: &Path,
     profile: Option<&SparseProfile>,
     cow_source_dir: Option<&Path>,
+    respect_symlinks: bool,
     clone_fn: &mut F,
     written: &mut usize,
 ) -> Result<(), KineticError>
@@ -537,6 +591,7 @@ where
                 target_dir,
                 profile,
                 cow_source_dir,
+                respect_symlinks,
                 clone_fn,
                 written,
             )?;
@@ -559,23 +614,54 @@ where
         }
         if entry.mode == TreeMode::Symlink {
             let bytes = repo.get_object(&entry.oid)?.payload;
-            #[cfg(unix)]
-            {
-                use std::os::unix::ffi::OsStrExt;
-                let target = std::ffi::OsStr::from_bytes(&bytes);
-                if dst.symlink_metadata().is_ok() {
-                    let _ = fs::remove_file(&dst);
+            remove_existing_entry(&dst)?;
+            if respect_symlinks {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    let target = std::ffi::OsStr::from_bytes(&bytes);
+                    std::os::unix::fs::symlink(target, &dst)?;
                 }
-                std::os::unix::fs::symlink(target, &dst)?;
-            }
-            #[cfg(not(unix))]
-            {
+                #[cfg(windows)]
+                {
+                    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+                    let target_str = String::from_utf8_lossy(&bytes);
+                    let win_target = target_str.replace('/', "\\");
+                    let target_is_dir = win_target.ends_with('\\')
+                        || dst.parent().is_some_and(|p| {
+                            fs::metadata(p.join(&win_target)).is_ok_and(|m| m.is_dir())
+                        })
+                        || cow_source_dir.is_some_and(|src_root| {
+                            fs::metadata(src_root.join(&rel)).is_ok_and(|m| m.is_dir())
+                        });
+                    let res = if target_is_dir {
+                        std::os::windows::fs::symlink_dir(&win_target, &dst)
+                    } else {
+                        std::os::windows::fs::symlink_file(&win_target, &dst)
+                    };
+                    match res {
+                        Ok(()) => {}
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::PermissionDenied
+                                || e.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) =>
+                        {
+                            fs::write(&dst, &bytes)?;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    fs::write(&dst, &bytes)?;
+                }
+            } else {
                 fs::write(&dst, &bytes)?;
             }
             *written += 1;
             continue;
         }
 
+        remove_existing_entry(&dst)?;
         let cloned_via_cow = if let Some(src_root) = cow_source_dir {
             let src = src_root.join(&rel);
             if source_matches_blob_and_mode(&src, &entry.oid, entry.mode, format) {
@@ -833,6 +919,237 @@ mod tests {
                 fs::read_link(dst_dir.path().join("link.txt")).unwrap(),
                 PathBuf::from("clean.txt")
             );
+        }
+        #[cfg(windows)]
+        {
+            let link_meta = fs::symlink_metadata(dst_dir.path().join("link.txt")).unwrap();
+            assert!(link_meta.file_type().is_symlink() || link_meta.file_type().is_file());
+            if link_meta.file_type().is_symlink() {
+                assert_eq!(
+                    fs::read_link(dst_dir.path().join("link.txt")).unwrap(),
+                    PathBuf::from("clean.txt")
+                );
+            } else {
+                assert_eq!(
+                    fs::read(dst_dir.path().join("link.txt")).unwrap(),
+                    b"clean.txt"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn materialize_sparse_cone_respects_core_symlinks_false_and_replaces_existing() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_repo(dir.path());
+        fs::write(
+            repo.common_dir().join("config"),
+            b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tsymlinks = false\n",
+        )
+        .unwrap();
+
+        let target_blob = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Blob, b"hello\n"),
+            )
+            .unwrap();
+        let sym_blob = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Blob, b"sub/target.txt"),
+            )
+            .unwrap();
+        let mut flat = BTreeMap::new();
+        flat.insert("sub/target.txt".into(), (TreeMode::File, target_blob));
+        flat.insert("link.txt".into(), (TreeMode::Symlink, sym_blob));
+        let tree = write_flat_tree(&mut repo, ObjectFormat::Sha1, &flat).unwrap();
+        let sig = Signature {
+            name: "Dev".into(),
+            email: format!("dev{}example.invalid", '\x40'),
+            timestamp: 100,
+            timezone: "+0000".into(),
+        };
+        let commit_oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(
+                    ObjectKind::Commit,
+                    Commit {
+                        tree,
+                        parents: vec![],
+                        author: sig.clone(),
+                        committer: sig,
+                        gpgsig: None,
+                        message: "symlink policy test\n".into(),
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+
+        let dst_dir = TempDir::new().unwrap();
+        fs::write(dst_dir.path().join("link.txt"), b"stale-content").unwrap();
+        let count = materialize_sparse_cone(
+            &repo,
+            &commit_oid,
+            dst_dir.path(),
+            None,
+            None,
+            |src, dst| fs::copy(src, dst).map(|_| ()),
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        let link_path = dst_dir.path().join("link.txt");
+        let meta = fs::symlink_metadata(&link_path).unwrap();
+        assert!(meta.file_type().is_file());
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(fs::read(&link_path).unwrap(), b"sub/target.txt");
+
+        // Explicit `respect_symlinks = false` overrides even when config omits `core.symlinks = false`.
+        let dst2 = TempDir::new().unwrap();
+        let count2 = materialize_sparse_cone_with_symlinks(
+            &repo,
+            &commit_oid,
+            dst2.path(),
+            None,
+            None,
+            false,
+            |src, dst| fs::copy(src, dst).map(|_| ()),
+        )
+        .unwrap();
+        assert_eq!(count2, 2);
+        assert!(
+            fs::symlink_metadata(dst2.path().join("link.txt"))
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn materialize_sparse_cone_unlinks_preexisting_entries_for_regular_file() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_repo(dir.path());
+        let file_bytes = b"NEW_FILE_BYTES";
+        let exec_bytes = b"#!/bin/sh\necho ok\n";
+        let file_blob = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Blob, file_bytes),
+            )
+            .unwrap();
+        let exec_blob = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Blob, exec_bytes),
+            )
+            .unwrap();
+        let mut flat = BTreeMap::new();
+        flat.insert("entry.txt".into(), (TreeMode::File, file_blob));
+        flat.insert("sub/exec.sh".into(), (TreeMode::Executable, exec_blob));
+        let tree = write_flat_tree(&mut repo, ObjectFormat::Sha1, &flat).unwrap();
+        let sig = Signature {
+            name: "Dev".into(),
+            email: format!("dev{}example.invalid", '\x40'),
+            timestamp: 100,
+            timezone: "+0000".into(),
+        };
+        let commit_oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(
+                    ObjectKind::Commit,
+                    Commit {
+                        tree,
+                        parents: vec![],
+                        author: sig.clone(),
+                        committer: sig,
+                        gpgsig: None,
+                        message: "unlink pre-existing\n".into(),
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+
+        let victim_dir = TempDir::new().unwrap();
+        let victim = victim_dir.path().join("external_victim.txt");
+        let victim_orig = b"EXTERNAL_VICTIM_ORIGINAL";
+        fs::write(&victim, victim_orig).unwrap();
+
+        let src_dir = TempDir::new().unwrap();
+        fs::write(src_dir.path().join("entry.txt"), file_bytes).unwrap();
+        fs::create_dir_all(src_dir.path().join("sub")).unwrap();
+        fs::write(src_dir.path().join("sub/exec.sh"), exec_bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                src_dir.path().join("sub/exec.sh"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+
+        let create_file_symlink = |dst: &Path, target: &Path| -> bool {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, dst).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+                match std::os::windows::fs::symlink_file(target, dst) {
+                    Ok(()) => true,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::PermissionDenied
+                            || e.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) =>
+                    {
+                        false
+                    }
+                    Err(e) => panic!("unexpected symlink_file error: {e}"),
+                }
+            }
+        };
+
+        for cow_src in [None, Some(src_dir.path())] {
+            let dst_dir = TempDir::new().unwrap();
+            let stale_exec_dir = dst_dir.path().join("sub/exec.sh");
+            fs::create_dir_all(&stale_exec_dir).unwrap();
+            fs::write(stale_exec_dir.join("stale.txt"), b"stale").unwrap();
+            let entry_dst = dst_dir.path().join("entry.txt");
+            let had_symlink = create_file_symlink(&entry_dst, &victim);
+            if !had_symlink {
+                fs::write(&entry_dst, b"stale-regular").unwrap();
+            }
+
+            let count = materialize_sparse_cone(
+                &repo,
+                &commit_oid,
+                dst_dir.path(),
+                None,
+                cow_src,
+                |src, dst| fs::copy(src, dst).map(|_| ()),
+            )
+            .unwrap();
+            assert_eq!(count, 2);
+            assert_eq!(fs::read(&victim).unwrap(), victim_orig);
+            let entry_meta = fs::symlink_metadata(&entry_dst).unwrap();
+            assert!(entry_meta.file_type().is_file());
+            assert!(!entry_meta.file_type().is_symlink());
+            assert_eq!(fs::read(&entry_dst).unwrap(), file_bytes);
+            let exec_meta = fs::symlink_metadata(&stale_exec_dir).unwrap();
+            assert!(exec_meta.file_type().is_file());
+            assert_eq!(fs::read(&stale_exec_dir).unwrap(), exec_bytes);
         }
     }
 }
