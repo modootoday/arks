@@ -19,28 +19,60 @@ fn is_valid_slug_part(part: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// `owner/name` from `owner/name`, `host/owner/name` or a forge URL.
-pub(crate) fn parse_slug(s: &str) -> Option<(String, String)> {
+fn host_to_api_base(scheme: Option<&str>, host: &str) -> Option<String> {
+    let host = host.trim();
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '@' | '/'))
+    {
+        return None;
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "github.com" || lower == "api.github.com" {
+        return Some("https://api.github.com".into());
+    }
+    if let Some(sc) = scheme {
+        return Some(format!("{sc}://{host}"));
+    }
+    if lower.starts_with("127.0.0.1")
+        || lower.starts_with("localhost")
+        || lower.starts_with("[::1]")
+    {
+        return Some(format!("http://{host}"));
+    }
+    Some(format!("https://{host}/api/v3"))
+}
+
+/// `(optional_api_base, owner, name)` from `owner/name`, `host/owner/name`, or a forge URL.
+pub(crate) fn parse_slug_with_host(s: &str) -> Option<(Option<String>, String, String)> {
     let s = s.trim().trim_end_matches('/').trim_end_matches(".git");
     if s.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
-    let has_scheme = s.contains("://");
-    let s = s
-        .split_once("://")
-        .map(|(_, r)| r.split_once('/').map_or("", |(_, p)| p))
-        .unwrap_or(s);
-    let parts: Vec<&str> = s.split('/').filter(|p| !p.is_empty()).collect();
-    let (o, n) = match parts.as_slice() {
-        [o, n] => (*o, *n),
-        [_, o, n] if !has_scheme => (*o, *n),
-        [o, n, ..] => (*o, *n),
+    let (api_base, rest, has_scheme) = if let Some((scheme, after)) = s.split_once("://") {
+        let (host, path) = after.split_once('/')?;
+        let base = host_to_api_base(Some(scheme), host)?;
+        (Some(base), path, true)
+    } else {
+        (None, s, false)
+    };
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    let (base, o, n) = match parts.as_slice() {
+        [o, n] => (api_base, *o, *n),
+        [host, o, n] if !has_scheme => (host_to_api_base(None, host), *o, *n),
+        [o, n, ..] => (api_base, *o, *n),
         _ => return None,
     };
     if !is_valid_slug_part(o) || !is_valid_slug_part(n) {
         return None;
     }
-    Some((o.to_string(), n.to_string()))
+    Some((base, o.to_string(), n.to_string()))
+}
+
+/// `owner/name` from `owner/name`, `host/owner/name` or a forge URL.
+pub(crate) fn parse_slug(s: &str) -> Option<(String, String)> {
+    parse_slug_with_host(s).map(|(_, o, n)| (o, n))
 }
 
 /// Number from `123`, `#123`, or a URL ending in `/<kind>/123[...]`.
@@ -487,12 +519,28 @@ mod tests {
     fn slugs_and_numbers() {
         assert_eq!(parse_slug("o/r"), Some(("o".into(), "r".into())));
         assert_eq!(
-            parse_slug("host.example/o/r"),
-            Some(("o".into(), "r".into()))
+            parse_slug_with_host("o/r"),
+            Some((None, "o".into(), "r".into()))
         );
         assert_eq!(
-            parse_slug("http://127.0.0.1:9/o/r.git"),
-            Some(("o".into(), "r".into()))
+            parse_slug_with_host("github.com/o/r"),
+            Some((
+                Some("https://api.github.com".into()),
+                "o".into(),
+                "r".into()
+            ))
+        );
+        assert_eq!(
+            parse_slug_with_host("host.example/o/r"),
+            Some((
+                Some("https://host.example/api/v3".into()),
+                "o".into(),
+                "r".into()
+            ))
+        );
+        assert_eq!(
+            parse_slug_with_host("http://127.0.0.1:9/o/r.git"),
+            Some((Some("http://127.0.0.1:9".into()), "o".into(), "r".into()))
         );
         assert_eq!(parse_slug("nope"), None);
         assert_eq!(parse_number("#12"), Some(12));

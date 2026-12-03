@@ -1316,3 +1316,141 @@ fn pr_checks_paginates_past_100_runs_and_encodes_branch_refs() {
         "expected encoded branch delete in {log:?}"
     );
 }
+
+#[test]
+fn repo_and_release_view_help_bare_json_and_host_override() {
+    let mock = spawn_mock_github(move |method, path, _body| match (method, path) {
+        ("GET", "/repos/modootoday/arks") => (
+            200,
+            "OK",
+            json!({
+                "name": "arks",
+                "full_name": "modootoday/arks",
+                "private": false,
+                "visibility": "public",
+                "archived": false,
+                "fork": false,
+                "default_branch": "main",
+                "description": "Git-compatible CLI"
+            }),
+        ),
+        ("GET", "/repos/modootoday/arks/releases/tags/v1.3.12") => (
+            200,
+            "OK",
+            json!({
+                "id": 12,
+                "node_id": "RE_12",
+                "tag_name": "v1.3.12",
+                "name": "arks v1.3.12",
+                "draft": false,
+                "prerelease": false,
+                "published_at": "2026-12-03T11:18:17Z",
+                "created_at": "2026-12-03T10:57:41Z",
+                "target_commitish": "main",
+                "author": {"login": "github-actions[bot]"},
+                "assets": []
+            }),
+        ),
+        _ => (404, "Not Found", json!({"message": "unexpected route"})),
+    });
+
+    // 1. Subcommand --help advertises --json, --jq, --template, and JSON fields.
+    let mut repo_help = Vec::new();
+    repo::run(&mock.ctx, &["view".into(), "--help".into()], &mut repo_help)
+        .expect("repo view --help");
+    let repo_help = String::from_utf8(repo_help).unwrap();
+    assert!(
+        repo_help.contains("--json") && repo_help.contains("isPrivate"),
+        "{repo_help}"
+    );
+
+    let mut rel_help = Vec::new();
+    release::run(&mock.ctx, &["view".into(), "--help".into()], &mut rel_help)
+        .expect("release view --help");
+    let rel_help = String::from_utf8(rel_help).unwrap();
+    assert!(
+        rel_help.contains("--json") && rel_help.contains("isDraft"),
+        "{rel_help}"
+    );
+
+    // 2. Bare `--json` lists available fields (gh parity) instead of failing in Args::parse.
+    let mut sink = Vec::new();
+    let err = repo::run(
+        &mock.ctx,
+        &["view".into(), "modootoday/arks".into(), "--json".into()],
+        &mut sink,
+    )
+    .unwrap_err();
+    match err {
+        Fail::Usage(m) => {
+            assert!(
+                m.contains("Specify one or more comma-separated fields")
+                    && m.contains("isPrivate")
+                    && m.contains("visibility"),
+                "{m}"
+            );
+        }
+        other => panic!("expected Usage with field list, got {other:?}"),
+    }
+
+    let err2 = release::run(
+        &mock.ctx,
+        &["view".into(), "v1.3.12".into(), "--json".into()],
+        &mut sink,
+    )
+    .unwrap_err();
+    match err2 {
+        Fail::Usage(m) => {
+            assert!(
+                m.contains("Specify one or more comma-separated fields")
+                    && m.contains("isDraft")
+                    && m.contains("isPrerelease"),
+                "{m}"
+            );
+        }
+        other => panic!("expected Usage with field list, got {other:?}"),
+    }
+
+    // 3. Explicit HOST/OWNER/REPO overrides an unreachable default ctx.base.
+    let bad_default_ctx = super::Ctx {
+        base: "http://127.0.0.1:1".into(),
+        token: mock.ctx.token.clone(),
+        default_repo: None,
+    };
+    let explicit_repo_url = format!("{}/modootoday/arks", mock.ctx.base);
+    let mut repo_out = Vec::new();
+    repo::run(
+        &bad_default_ctx,
+        &[
+            "view".into(),
+            explicit_repo_url.clone(),
+            "--json".into(),
+            "isPrivate,visibility,nameWithOwner".into(),
+        ],
+        &mut repo_out,
+    )
+    .expect("repo view with explicit host URL overrides default base");
+    let rv: serde_json::Value = serde_json::from_slice(&repo_out).unwrap();
+    assert_eq!(rv["isPrivate"], false);
+    assert_eq!(rv["visibility"], "PUBLIC");
+    assert_eq!(rv["nameWithOwner"], "modootoday/arks");
+
+    let mut rel_out = Vec::new();
+    release::run(
+        &bad_default_ctx,
+        &[
+            "view".into(),
+            "v1.3.12".into(),
+            "-R".into(),
+            explicit_repo_url,
+            "--json".into(),
+            "tagName,isDraft,isPrerelease".into(),
+        ],
+        &mut rel_out,
+    )
+    .expect("release view with -R host URL overrides default base");
+    let lv: serde_json::Value = serde_json::from_slice(&rel_out).unwrap();
+    assert_eq!(lv["tagName"], "v1.3.12");
+    assert_eq!(lv["isDraft"], false);
+    assert_eq!(lv["isPrerelease"], false);
+}

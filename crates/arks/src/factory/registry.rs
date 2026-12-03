@@ -249,7 +249,14 @@ impl CommandRegistry {
         // 2. Direct O(1) lookup in the registered command table.
         if let Some(command) = self.resolve(personality, cmd) {
             let meta = command.meta();
+            let delegate_repo_forge_help = meta.name == "repo"
+                && (personality == Personality::Gh
+                    || args
+                        .iter()
+                        .find(|a| !a.starts_with('-'))
+                        .is_some_and(|sub| !matches!(sub.as_str(), "info" | "structure")));
             if meta.help_mode == HelpMode::CatalogSummary
+                && !delegate_repo_forge_help
                 && wants_help_flag(args, meta.preserve_short_h)
             {
                 help_render::print_subcommand_help(personality, meta);

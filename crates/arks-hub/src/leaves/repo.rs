@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use std::io::Write;
 
 pub(crate) const HELP: &str = "\
-arks repo — repositories on the arks forge (gh-symmetric argv; host-tested Partial)
+arks repo — repositories on the arks forge (gh-symmetric argv; arks forge client)
 
 USAGE:
   arks repo <command> [flags]
@@ -25,6 +25,26 @@ COMMANDS:
 
 `clone` / `fork --clone` / `create --clone` print the `arks clone` commands to run
 (arks never spawns git or gh). `--web` prints the URL instead of opening a browser.";
+
+pub(crate) const VIEW_HELP: &str = "\
+Display the description, README, or JSON metadata of a repository.
+
+USAGE:
+  arks repo view [<repository>] [flags]
+
+FLAGS:
+  -b, --branch <string>     View a specific branch of the repository
+  -q, --jq <expression>     Filter JSON output using a jq expression
+      --json [<fields>]     Output JSON with the specified fields (omit fields to list)
+  -R, --repo <[HOST/]O/R>   Select another repository using [HOST/]OWNER/REPO format
+  -t, --template <string>   Format JSON output using a Go template
+  -w, --web                 Print the repository web URL
+  -h, --help                Show help for command
+
+COMMON JSON FIELDS:
+  name, nameWithOwner, visibility, isPrivate, isArchived, isFork, defaultBranchRef,
+  description, homepageUrl, url, sshUrl, createdAt, updatedAt, pushedAt, stargazerCount
+  (run `arks repo view --json` for all 68 fields)";
 
 pub(crate) const JSON_FIELDS: &[&str] = &[
     "archivedAt",
@@ -235,17 +255,32 @@ pub(crate) fn gh_row(ctx: &Ctx, r: &Value) -> Map<String, Value> {
 }
 
 /// Repository from a positional `[HOST/]OWNER/REPO` (a bare name means the
+/// authenticated account), else `--repo` / the default, preserving explicit host overrides.
+fn target_with_ctx(
+    ctx: &Ctx,
+    a: &Args<'_>,
+    arg: Option<&str>,
+) -> Result<(Ctx, String, String), Fail> {
+    match arg {
+        Some(x) if x.contains('/') => {
+            let (base_override, o, n) =
+                super::common::parse_slug_with_host(x).ok_or_else(|| {
+                    Fail::Usage(format!(
+                        "expected the \"[HOST/]OWNER/REPO\" format, got {x:?}"
+                    ))
+                })?;
+            Ok((ctx.with_base_override(base_override), o, n))
+        }
+        Some(x) => Ok((ctx.clone(), ctx.me()?, x.to_string())),
+        None => ctx.repo_with_ctx(a),
+    }
+}
+
+/// Repository from a positional `[HOST/]OWNER/REPO` (a bare name means the
 /// authenticated account), else `--repo` / the default.
 fn target(ctx: &Ctx, a: &Args<'_>, arg: Option<&str>) -> Result<(String, String), Fail> {
-    match arg {
-        Some(x) if x.contains('/') => parse_slug(x).ok_or_else(|| {
-            Fail::Usage(format!(
-                "expected the \"[HOST/]OWNER/REPO\" format, got {x:?}"
-            ))
-        }),
-        Some(x) => Ok((ctx.me()?, x.to_string())),
-        None => ctx.repo(a),
-    }
+    let (_, o, n) = target_with_ctx(ctx, a, arg)?;
+    Ok((o, n))
 }
 
 pub(crate) fn run(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
@@ -483,12 +518,20 @@ fn list(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
 }
 
 fn view(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
+    if raw
+        .iter()
+        .take_while(|t| t.as_str() != "--")
+        .any(|t| matches!(t.as_str(), "-h" | "--help"))
+    {
+        writeln!(out, "{VIEW_HELP}")?;
+        return Ok(());
+    }
     let a = Args::parse(
         raw,
         &[&["-b", "--branch", "-R", "--repo"][..], EXPORT].concat(),
         &["-w", "--web"],
     )?;
-    let (o, n) = target(ctx, &a, a.positionals().first().copied())?;
+    let (ctx, o, n) = target_with_ctx(ctx, &a, a.positionals().first().copied())?;
     let r = ctx.get(&format!("/repos/{o}/{n}"))?;
     if a.has(&["-w", "--web"]) {
         let mut url = ctx.web_url(&format!("/{o}/{n}"));
@@ -500,7 +543,7 @@ fn view(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
     if json_out(
         out,
         &a,
-        std::slice::from_ref(&gh_row(ctx, &r)),
+        std::slice::from_ref(&gh_row(&ctx, &r)),
         JSON_FIELDS,
         true,
     )? {
