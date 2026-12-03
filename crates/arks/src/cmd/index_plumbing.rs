@@ -257,7 +257,7 @@ impl Ui<'_> {
     }
 
     fn update_one(&mut self, path: &str) -> CliResult<()> {
-        if path.is_empty() || path.split('/').any(|c| c == ".git") {
+        if path.is_empty() || crate::cmd::core::is_forbidden_dotgit_path(path) {
             return Err(CliError::fatal(format!("Ignoring path {path}")));
         }
         if self.mark(path)? {
