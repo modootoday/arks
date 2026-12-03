@@ -12,7 +12,8 @@
 use crate::cmd::diffcore::emit::{EmitCtx, emit};
 use crate::cmd::diffcore::options::{Detect, DiffOptions};
 use crate::cmd::diffcore::sources::{
-    index_entries, index_side, tree_sides, worktree_side, worktree_side_if_changed_at,
+    WorktreeSourceCtx, index_entries, index_side, tree_sides, worktree_side_if_changed_at_with_ctx,
+    worktree_side_with_ctx,
 };
 use crate::cmd::diffcore::{self, Content, Pair, Side, flat_pairs};
 use crate::cmd::shared::resolve_rev;
@@ -22,7 +23,7 @@ use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Config-driven porcelain defaults (applied before explicit options win).
 pub fn porcelain_defaults(repo: Option<&Repository>, o: &mut DiffOptions) {
@@ -77,13 +78,65 @@ pub fn parse_porcelain(
     Ok((o, rest))
 }
 
+fn clean_lexical(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(c);
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn normalize_absolute_or_missing(p: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        return diffcore::strip_verbatim(canon);
+    }
+    let mut missing = Vec::new();
+    let mut cur = p;
+    while let Some(name) = cur.file_name() {
+        missing.push(name.to_os_string());
+        if let Some(parent) = cur.parent() {
+            cur = parent;
+            if let Ok(canon) = std::fs::canonicalize(cur) {
+                let mut out = diffcore::strip_verbatim(canon);
+                for comp in missing.into_iter().rev() {
+                    out.push(comp);
+                }
+                return clean_lexical(&out);
+            }
+        } else {
+            break;
+        }
+    }
+    clean_lexical(&diffcore::strip_verbatim(p.to_path_buf()))
+}
+
 /// Worktree-relative pathspec (cwd-relative input), `/`-separated.
-fn pathspec(work: &Path, p: &str) -> String {
-    let abs = std::env::current_dir()
-        .map(|c| c.join(p))
-        .unwrap_or_else(|_| std::path::PathBuf::from(p));
+pub(crate) fn pathspec(work: &Path, p: &str) -> String {
+    if p.is_empty() {
+        return String::new();
+    }
+    let work_norm = diffcore::normalize_for_prefix(work);
+    let path = Path::new(p);
+    let abs = if path.is_absolute() {
+        normalize_absolute_or_missing(path)
+    } else {
+        std::env::current_dir()
+            .map(|c| clean_lexical(&diffcore::normalize_for_prefix(&c).join(path)))
+            .unwrap_or_else(|_| clean_lexical(path))
+    };
     let rel = abs
-        .strip_prefix(work)
+        .strip_prefix(&work_norm)
         .map(|r| r.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| p.replace('\\', "/"));
     let rel = rel
@@ -95,10 +148,12 @@ fn pathspec(work: &Path, p: &str) -> String {
 
 /// Current directory relative to the work tree (`--relative` default).
 pub fn cwd_prefix(work: &Path) -> String {
+    let work_norm = diffcore::normalize_for_prefix(work);
     std::env::current_dir()
         .ok()
         .and_then(|c| {
-            c.strip_prefix(work)
+            diffcore::normalize_for_prefix(&c)
+                .strip_prefix(&work_norm)
                 .ok()
                 .map(|r| r.to_string_lossy().replace('\\', "/"))
         })
@@ -269,7 +324,9 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
         let pairs = diffcore::tree_pairs(&repo, Some(&ta), Some(&tb), true, false, &specs)?;
         (pairs, Vec::new(), BTreeSet::new())
     } else if revs.is_empty() && !cached && !o.find_copies_harder {
-        let cwd_is_work = crate::util::cwd().ok().as_deref() == Some(work.as_path());
+        let cwd_is_work = crate::util::cwd().ok().is_some_and(|c| {
+            diffcore::normalize_for_prefix(&c) == diffcore::normalize_for_prefix(&work)
+        });
         let entries = read_index(&repo)?.entries;
         let mut unmerged = BTreeSet::new();
         let mut stage0 = Vec::with_capacity(entries.len());
@@ -282,7 +339,8 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
                 stage0.push(e);
             }
         }
-        let index_mtime = crate::cmd::shared::index_file_mtime(&repo);
+        let wt_ctx = WorktreeSourceCtx::load(&repo, &work);
+        let index_mtime = wt_ctx.index_mtime;
         let pairs = if stage0.len() >= 256 {
             let workers = std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -290,7 +348,7 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
                 .clamp(1, 4);
             let chunk_len = stage0.len().div_ceil(workers);
             let repo_ref = &repo;
-            let work_ref = &work;
+            let wt_ctx_ref = &wt_ctx;
             let mut results: Vec<CliResult<Vec<Pair>>> = Vec::with_capacity(workers);
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(workers);
@@ -298,9 +356,9 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
                     handles.push(s.spawn(move || -> CliResult<Vec<Pair>> {
                         let mut local = Vec::new();
                         for &e in chunk {
-                            if let Some(changed) = worktree_side_if_changed_at(
+                            if let Some(changed) = worktree_side_if_changed_at_with_ctx(
                                 repo_ref,
-                                work_ref,
+                                wt_ctx_ref,
                                 cwd_is_work,
                                 e,
                                 true,
@@ -324,9 +382,14 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
         } else {
             let mut pairs = Vec::new();
             for &e in &stage0 {
-                if let Some(changed) =
-                    worktree_side_if_changed_at(&repo, &work, cwd_is_work, e, true, index_mtime)?
-                {
+                if let Some(changed) = worktree_side_if_changed_at_with_ctx(
+                    &repo,
+                    &wt_ctx,
+                    cwd_is_work,
+                    e,
+                    true,
+                    index_mtime,
+                )? {
                     pairs.push(Pair::new(Some(index_side(e)), changed));
                 }
             }
@@ -342,9 +405,10 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
                 .collect()
         };
         let worktree_map = || -> CliResult<BTreeMap<String, Side>> {
+            let wt_ctx = WorktreeSourceCtx::load(&repo, &work);
             let mut m = BTreeMap::new();
             for (p, e) in &index {
-                if let Some(s) = worktree_side(&repo, &work, e, true)? {
+                if let Some(s) = worktree_side_with_ctx(&repo, &wt_ctx, e, true)? {
                     m.insert(p.clone(), s);
                 }
             }
