@@ -361,12 +361,22 @@ pub fn cmd_fsck(args: &[String]) -> CliResult<()> {
             .collect()
     };
 
+    let shallow_commits = repo.shallow_commits();
+    let filter_shallow_children =
+        |oid: &Oid, mut children: Vec<(Oid, &'static str)>| -> Vec<(Oid, &'static str)> {
+            if !shallow_commits.is_empty() && shallow_commits.contains(oid) {
+                children.retain(|&(_, ty)| ty != "commit");
+            }
+            children
+        };
+
     for ((oid, path), res) in loose.iter().zip(loose_checked) {
         match res {
             CheckedLoose::ReadErr => {
                 corrupt.insert(*oid);
             }
             CheckedLoose::HashMismatch { got, children } => {
+                let children = filter_shallow_children(oid, children);
                 for &(c, ty) in &children {
                     expected.entry(c).or_insert(ty);
                 }
@@ -382,6 +392,7 @@ pub fn cmd_fsck(args: &[String]) -> CliResult<()> {
                 corrupt.insert(*oid);
             }
             CheckedLoose::HashErr { msg, children } => {
+                let children = filter_shallow_children(oid, children);
                 for &(c, ty) in &children {
                     expected.entry(c).or_insert(ty);
                 }
@@ -398,6 +409,7 @@ pub fn cmd_fsck(args: &[String]) -> CliResult<()> {
                 is_root,
                 tag_line,
             } => {
+                let children = filter_shallow_children(oid, children);
                 for &(c, ty) in &children {
                     expected.entry(c).or_insert(ty);
                 }
@@ -483,7 +495,10 @@ pub fn cmd_fsck(args: &[String]) -> CliResult<()> {
                     let oid = resolved.oid;
                     let kind = resolved.object.kind;
                     if kind != ObjectKind::Blob {
-                        let ch = extract_children(&resolved.object, oid_kind);
+                        let ch = filter_shallow_children(
+                            &oid,
+                            extract_children(&resolved.object, oid_kind),
+                        );
                         for &(c, ty) in &ch {
                             expected.entry(c).or_insert(ty);
                         }
@@ -549,7 +564,7 @@ pub fn cmd_fsck(args: &[String]) -> CliResult<()> {
                         corrupt.insert(oid);
                         continue;
                     };
-                    let ch = extract_children(&obj, oid_kind);
+                    let ch = filter_shallow_children(&oid, extract_children(&obj, oid_kind));
                     for &(c, ty) in &ch {
                         expected.entry(c).or_insert(ty);
                     }

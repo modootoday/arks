@@ -1058,8 +1058,8 @@ fn path_matches(path: &str, specs: &[String]) -> bool {
 /// Hashes without writing objects; stat-clean entries reuse the index OID.
 pub(crate) fn worktree_map(repo: &Repository, work: &Path) -> CliResult<HashMap<String, Oid>> {
     let index = read_index(repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
-    let repo_cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let repo_cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
     let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
     let mut out = HashMap::new();
     for e in index.entries.iter().filter(|e| e.stage() == 0) {

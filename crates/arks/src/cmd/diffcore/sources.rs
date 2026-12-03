@@ -40,13 +40,13 @@ pub fn index_side(e: &IndexEntry) -> Side {
 
 /// git `ie_match_stat` (core.checkStat=default).
 pub(crate) fn stat_clean(e: &IndexEntry, meta: &fs::Metadata) -> bool {
+    if !crate::cmd::shared::index_stat_matches(e, meta) {
+        return false;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        e.size == meta.len().min(u32::MAX as u64) as u32
-            && e.mtime_sec == meta.mtime() as u32
-            && e.mtime_nsec == meta.mtime_nsec() as u32
-            && e.ctime_sec == meta.ctime() as u32
+        e.ctime_sec == meta.ctime() as u32
             && e.ctime_nsec == meta.ctime_nsec() as u32
             && e.ino == meta.ino() as u32
             && e.uid == meta.uid()
@@ -54,7 +54,7 @@ pub(crate) fn stat_clean(e: &IndexEntry, meta: &fs::Metadata) -> bool {
     }
     #[cfg(not(unix))]
     {
-        crate::cmd::shared::index_stat_matches(e, meta)
+        true
     }
 }
 
@@ -150,7 +150,7 @@ pub fn worktree_side_if_changed_at_with_ctx(
         return Ok(None);
     }
     let abs = work.join(&e.path);
-    let mut side = Side {
+    let side = Side {
         path: e.path.clone(),
         mode,
         oid: None,
@@ -173,12 +173,11 @@ pub fn worktree_side_if_changed_at_with_ctx(
                 .into_owned()
         };
         let oid = RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())?;
-        if oid == e.oid {
-            if mode == e.mode {
-                return Ok(None);
-            }
-            side.oid = Some(oid);
-            side.work = None;
+        // Match stock Git `run_diff_files`: drop only when both content and mode match.
+        // Keep `side.oid = None` (unstaged zero OID in `--raw`) for mode/type changes
+        // (including `120000 -> 100644` with identical bytes).
+        if oid == e.oid && mode == e.mode {
+            return Ok(None);
         }
     }
     Ok(Some(Some(side)))
@@ -315,8 +314,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(side.mode, 0o100644);
-        assert_eq!(side.oid, Some(oid));
-        assert!(side.work.is_none());
+        assert!(
+            side.oid.is_none(),
+            "unstaged mode change keeps zero new_oid in --raw"
+        );
+        assert!(side.work.is_some());
     }
 
     #[test]

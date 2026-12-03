@@ -592,6 +592,37 @@ fn atomic_concurrency_slot_reservation_never_exceeds_limit() {
 }
 
 #[test]
+fn per_server_http_concurrency_slots_are_isolated_between_listeners() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    let server_a = Arc::new(AtomicUsize::new(0));
+    let server_b = Arc::new(AtomicUsize::new(0));
+    let before = crate::serve::active_http_connections();
+
+    let a1 = crate::serve::try_reserve_http_slot_for(&server_a, 2).expect("a slot 1");
+    let a2 = crate::serve::try_reserve_http_slot_for(&server_a, 2).expect("a slot 2");
+    assert!(
+        crate::serve::try_reserve_http_slot_for(&server_a, 2).is_none(),
+        "server_a must fail closed at its own cap"
+    );
+
+    // Server B has its own budget and must not be starved by server A.
+    let b1 = crate::serve::try_reserve_http_slot_for(&server_b, 2).expect("b slot 1");
+    let b2 = crate::serve::try_reserve_http_slot_for(&server_b, 2).expect("b slot 2");
+    assert!(crate::serve::try_reserve_http_slot_for(&server_b, 2).is_none());
+    assert!(crate::serve::active_http_connections() >= before + 4);
+
+    drop(a1);
+    assert!(crate::serve::try_reserve_http_slot_for(&server_a, 2).is_some());
+    drop(a2);
+    drop(b1);
+    drop(b2);
+    assert_eq!(server_a.load(Ordering::SeqCst), 0);
+    assert_eq!(server_b.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn forgestore_startup_gc_sweeps_dead_pid_temps_only() {
     let dir = TempDir::new().unwrap();
     let forge_dir = crate::web_ui::store::forge_dir(dir.path());
