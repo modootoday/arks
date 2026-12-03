@@ -366,3 +366,158 @@ fn arks_migrate_persists_pull_requests_and_github_release_fields() {
     assert_eq!(rels[0]["notes"], "Changelog notes");
     assert_eq!(rels[0]["prerelease"], true);
 }
+
+#[cfg(unix)]
+#[test]
+fn stash_pop_and_am_preserve_directory_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("shared/dir")).unwrap();
+    fs::create_dir_all(repo.join("crates/pkg")).unwrap();
+    fs::write(repo.join("shared/dir/doc.txt"), "shared\n").unwrap();
+    fs::write(repo.join("a.txt"), "base\n").unwrap();
+    std::os::unix::fs::symlink("../../shared/dir", repo.join("crates/pkg/links")).unwrap();
+
+    assert!(
+        arks(&repo, "git", &["init", "-q", "-b", "main"], &[])
+            .status
+            .success()
+    );
+    assert!(
+        arks(
+            &repo,
+            "git",
+            &["add", "shared/dir/doc.txt", "a.txt", "crates/pkg/links"],
+            &[]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        arks(&repo, "git", &["commit", "-m", "init"], &[])
+            .status
+            .success()
+    );
+
+    // 1. stash push + pop must not drop or treat directory symlinks as dirty.
+    fs::write(repo.join("a.txt"), "wip\n").unwrap();
+    let push = arks(&repo, "git", &["stash", "push", "-m", "wip"], &[]);
+    assert!(
+        push.status.success(),
+        "stash push failed: {}",
+        String::from_utf8_lossy(&push.stderr)
+    );
+    let pop = arks(&repo, "git", &["stash", "pop"], &[]);
+    assert!(
+        pop.status.success(),
+        "stash pop failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pop.stdout),
+        String::from_utf8_lossy(&pop.stderr)
+    );
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "wip\n");
+    assert!(
+        fs::symlink_metadata(repo.join("crates/pkg/links"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // Reset worktree and verify format-patch + am across a tracked directory symlink.
+    assert!(
+        arks(&repo, "git", &["checkout", "--", "a.txt"], &[])
+            .status
+            .success()
+    );
+    assert!(
+        arks(&repo, "git", &["checkout", "-b", "topic"], &[])
+            .status
+            .success()
+    );
+    fs::write(repo.join("a.txt"), "patched\n").unwrap();
+    assert!(arks(&repo, "git", &["add", "a.txt"], &[]).status.success());
+    assert!(
+        arks(&repo, "git", &["commit", "-m", "patch a"], &[])
+            .status
+            .success()
+    );
+    let patches = tmp.path().join("patches");
+    fs::create_dir_all(&patches).unwrap();
+    let fp = arks(
+        &repo,
+        "git",
+        &[
+            "format-patch",
+            "-1",
+            "-o",
+            patches.to_str().unwrap(),
+            "HEAD",
+        ],
+        &[],
+    );
+    assert!(
+        fp.status.success(),
+        "format-patch failed: {}",
+        String::from_utf8_lossy(&fp.stderr)
+    );
+    assert!(
+        arks(&repo, "git", &["checkout", "main"], &[])
+            .status
+            .success()
+    );
+    let patch_file = fs::read_dir(&patches)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let am = arks(&repo, "git", &["am", patch_file.to_str().unwrap()], &[]);
+    assert!(
+        am.status.success(),
+        "am failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&am.stdout),
+        String::from_utf8_lossy(&am.stderr)
+    );
+    assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "patched\n");
+    assert!(
+        fs::symlink_metadata(repo.join("crates/pkg/links"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // 3. arks worktree add must preserve 100755 executable mode and leave a clean status.
+    use std::os::unix::fs::PermissionsExt;
+    let script = repo.join("run.sh");
+    fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(arks(&repo, "git", &["add", "run.sh"], &[]).status.success());
+    assert!(
+        arks(&repo, "git", &["commit", "-m", "add exec script"], &[])
+            .status
+            .success()
+    );
+    let wt = tmp.path().join("wt-exec");
+    let wt_add = arks(
+        &repo,
+        "git",
+        &["worktree", "add", "-b", "wt-check", wt.to_str().unwrap()],
+        &[],
+    );
+    assert!(
+        wt_add.status.success(),
+        "worktree add failed: {}",
+        String::from_utf8_lossy(&wt_add.stderr)
+    );
+    let wt_mode = fs::metadata(wt.join("run.sh"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_ne!(wt_mode & 0o111, 0, "expected +x mode, got {:o}", wt_mode);
+    let st = arks(&wt, "git", &["status", "--porcelain"], &[]);
+    assert!(st.status.success());
+    assert!(
+        st.stdout.is_empty(),
+        "worktree should be clean, got: {}",
+        String::from_utf8_lossy(&st.stdout)
+    );
+}
