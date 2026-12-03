@@ -204,14 +204,7 @@ pub fn http_exchange_bytes(
     let base = base.trim_end_matches('/');
     let url = format!("{base}{path}");
     if url.starts_with("https://") {
-        let (st, s) = http_exchange_https(
-            &url,
-            method,
-            token,
-            body.map(|b| String::from_utf8_lossy(b).into_owned())
-                .as_deref(),
-        )?;
-        return Ok((st, s.into_bytes()));
+        return http_exchange_https_bytes(&url, method, token, body, content_type, accept);
     }
     let (host, port, req_path) = parse_http_url(&url)?;
     if req_path.bytes().any(|b| b.is_ascii_whitespace()) {
@@ -258,35 +251,6 @@ pub fn http_exchange_bytes(
     Ok((status, body))
 }
 
-/// Partial HTTPS remote client via workspace `ureq` (TLS feature). Not Claimed e2e.
-/// Hardening Partial: timeouts, redirect cap, User-Agent, size cap, transport retry.
-fn http_exchange_https(
-    url: &str,
-    method: &str,
-    token: Option<&str>,
-    body: Option<&str>,
-) -> Result<(u16, String), String> {
-    const MAX_ATTEMPTS: u32 = 3;
-    let mut last_err = None;
-    for attempt in 1..=MAX_ATTEMPTS {
-        match http_exchange_https_once(url, method, token, body) {
-            Ok(v) => {
-                if attempt > 1 {
-                    eprintln!("note: HTTPS retry succeeded on attempt {attempt}/{MAX_ATTEMPTS}");
-                }
-                return Ok(v);
-            }
-            Err(e) if is_https_transport_retryable(&e) && attempt < MAX_ATTEMPTS => {
-                eprintln!("note: HTTPS transport retry {attempt}/{MAX_ATTEMPTS}: {e}");
-                last_err = Some(e);
-                std::thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| "HTTPS retry attempts exhausted".into()))
-}
-
 fn is_https_transport_retryable(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
     e.contains("transport")
@@ -309,52 +273,86 @@ fn hub_https_policy() -> arks_net::HttpsPolicy {
     policy
 }
 
-fn http_exchange_https_once(
+fn http_exchange_https_bytes(
     url: &str,
     method: &str,
     token: Option<&str>,
-    body: Option<&str>,
-) -> Result<(u16, String), String> {
+    body: Option<&[u8]>,
+    content_type: &str,
+    accept: &str,
+) -> Result<(u16, Vec<u8>), String> {
+    const MAX_ATTEMPTS: u32 = 3;
+    let mut last_err = None;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match http_exchange_https_bytes_once(url, method, token, body, content_type, accept) {
+            Ok(v) => {
+                if attempt > 1 {
+                    eprintln!("note: HTTPS retry succeeded on attempt {attempt}/{MAX_ATTEMPTS}");
+                }
+                return Ok(v);
+            }
+            Err(e) if is_https_transport_retryable(&e) && attempt < MAX_ATTEMPTS => {
+                eprintln!("note: HTTPS transport retry {attempt}/{MAX_ATTEMPTS}: {e}");
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "HTTPS retry attempts exhausted".into()))
+}
+
+fn http_exchange_https_bytes_once(
+    url: &str,
+    method: &str,
+    token: Option<&str>,
+    body: Option<&[u8]>,
+    content_type: &str,
+    accept: &str,
+) -> Result<(u16, Vec<u8>), String> {
+    const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;
     let mut agent_builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(30))
-        .timeout_write(Duration::from_secs(30))
-        .redirects(4)
+        .timeout_read(Duration::from_secs(120))
+        .timeout_write(Duration::from_secs(120))
+        .redirects(5)
         .user_agent(concat!("arks-hub/", env!("CARGO_PKG_VERSION")));
     agent_builder = hub_https_policy().apply(agent_builder, arks_net::url_host(url))?;
     let agent = agent_builder.build();
     let mut req = agent
         .request(method, url)
-        .set("Accept", "application/json")
+        .set("Accept", accept)
         .set("Accept-Encoding", "identity")
         .set("X-Arks-Hub-Client", "native-https");
     if let Some(t) = token {
         req = req.set("Authorization", &format!("Bearer {t}"));
     }
     let resp = if let Some(b) = body {
-        if b.len() > 1024 * 1024 {
-            return Err(format!("HTTPS request body {} exceeds 1MiB cap", b.len()));
+        if b.len() as u64 > MAX_BINARY_BYTES {
+            return Err(format!("HTTPS request body {} exceeds 128MiB cap", b.len()));
         }
-        req.set("Content-Type", "application/json")
-            .send_string(b)
+        req.set("Content-Type", content_type)
+            .send_bytes(b)
             .map_err(|e| format_https_err("request", e))?
     } else {
         req.call().map_err(|e| format_https_err("request", e))?
     };
     let status = resp.status();
-    let text = resp
-        .into_string()
-        .map_err(|e| format!("HTTPS body read failed: {e}"))?;
-    if text.len() > 4 * 1024 * 1024 {
+    let mut out = Vec::new();
+    resp.into_reader()
+        .take(MAX_BINARY_BYTES + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("HTTPS binary body read failed: {e}"))?;
+    if out.len() as u64 > MAX_BINARY_BYTES {
         return Err(format!(
-            "HTTPS response body {} exceeds 4MiB cap",
-            text.len()
+            "HTTPS response body {} exceeds 128MiB cap",
+            out.len()
         ));
     }
     if (500..600).contains(&status) {
         eprintln!("note: upstream HTTPS returned HTTP {status} (5xx responses are not retried)");
     }
-    Ok((status, text))
+    Ok((status, out))
 }
 
 fn format_https_err(kind: &str, err: ureq::Error) -> String {
