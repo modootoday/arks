@@ -9,9 +9,23 @@ use crate::http_min::http_exchange_bytes;
 use serde_json::Value;
 use std::path::PathBuf;
 
+/// True when a repository owner or name segment is safe to interpolate into API paths.
+fn is_valid_slug_part(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 /// `owner/name` from `owner/name`, `host/owner/name` or a forge URL.
 pub(crate) fn parse_slug(s: &str) -> Option<(String, String)> {
     let s = s.trim().trim_end_matches('/').trim_end_matches(".git");
+    if s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let has_scheme = s.contains("://");
     let s = s
         .split_once("://")
         .map(|(_, r)| r.split_once('/').map_or("", |(_, p)| p))
@@ -19,10 +33,13 @@ pub(crate) fn parse_slug(s: &str) -> Option<(String, String)> {
     let parts: Vec<&str> = s.split('/').filter(|p| !p.is_empty()).collect();
     let (o, n) = match parts.as_slice() {
         [o, n] => (*o, *n),
-        [_, o, n] if !s.contains("://") => (*o, *n),
+        [_, o, n] if !has_scheme => (*o, *n),
         [o, n, ..] => (*o, *n),
         _ => return None,
     };
+    if !is_valid_slug_part(o) || !is_valid_slug_part(n) {
+        return None;
+    }
     Some((o.to_string(), n.to_string()))
 }
 
@@ -41,13 +58,18 @@ pub(crate) fn parse_number(s: &str) -> Option<u64> {
 
 /// Repository named in a URL argument (`…/owner/name/pull/1`).
 pub(crate) fn url_repo(s: &str) -> Option<(String, String)> {
-    if !s.contains("://") {
+    let s = s.trim();
+    if !s.contains("://") || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
     let path = s.split_once("://")?.1.split_once('/')?.1;
     let parts: Vec<&str> = path.split('/').collect();
     match parts.as_slice() {
-        [o, n, kind, ..] if matches!(*kind, "pull" | "issues" | "releases" | "discussions") => {
+        [o, n, kind, ..]
+            if matches!(*kind, "pull" | "issues" | "releases" | "discussions")
+                && is_valid_slug_part(o)
+                && is_valid_slug_part(n) =>
+        {
             Some((o.to_string(), n.to_string()))
         }
         _ => None,
@@ -531,5 +553,60 @@ mod tests {
         assert!(!is_http_404(&Fail::Api(
             "Validation Failed (HTTP 422)".into()
         )));
+    }
+
+    #[test]
+    fn parse_slug_and_url_repo_reject_traversal_and_header_injection() {
+        for bad in [
+            "../evil",
+            "owner/..",
+            "owner/.",
+            "owner/repo?admin=true",
+            "owner/repo#frag",
+            "owner/repo\r\nX-Injected: 1",
+            "owner/repo with space",
+            "https://github.com/../../admin/pull/1",
+            "https://github.com/owner/repo%2f../pull/1",
+        ] {
+            assert_eq!(parse_slug(bad), None, "parse_slug must reject {bad:?}");
+            assert_eq!(url_repo(bad), None, "url_repo must reject {bad:?}");
+        }
+        assert_eq!(
+            parse_slug("my_org/my-repo.rs"),
+            Some(("my_org".into(), "my-repo.rs".into()))
+        );
+        assert_eq!(
+            url_repo("https://github.com/modootoday/arks/pull/642"),
+            Some(("modootoday".into(), "arks".into()))
+        );
+
+        // Verify loopback HTTP exchange rejects CRLF injection and never echoes token.
+        let secret = "ghp_SUPERSECRETTOKEN\r\nX-Evil: 1";
+        let err = crate::http_min::http_exchange_bytes(
+            "http://127.0.0.1:9",
+            "GET",
+            "/repos/o/r",
+            Some(secret),
+            None,
+            "application/json",
+            "application/json",
+        )
+        .unwrap_err();
+        assert!(err.contains("control character"), "{err}");
+        assert!(
+            !err.contains("SUPERSECRETTOKEN"),
+            "token leaked in error: {err}"
+        );
+        let path_err = crate::http_min::http_exchange_bytes(
+            "http://127.0.0.1:9",
+            "GET",
+            "/repos/o/r HTTP/1.1\r\nX-Smuggled: 1",
+            Some("tok"),
+            None,
+            "application/json",
+            "application/json",
+        )
+        .unwrap_err();
+        assert!(path_err.contains("control character"), "{path_err}");
     }
 }

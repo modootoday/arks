@@ -178,6 +178,10 @@ pub fn http_post_form_json(url: &str, form_body: &str) -> Result<(u16, String), 
     Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
+fn has_crlf_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
 /// Raw body exchange (release assets / run download). Loopback http only for binary Claimed.
 pub fn http_exchange_bytes(
     base: &str,
@@ -188,6 +192,15 @@ pub fn http_exchange_bytes(
     content_type: &str,
     accept: &str,
 ) -> Result<(u16, Vec<u8>), String> {
+    if has_crlf_or_nul(base)
+        || has_crlf_or_nul(method)
+        || has_crlf_or_nul(path)
+        || has_crlf_or_nul(content_type)
+        || has_crlf_or_nul(accept)
+        || token.is_some_and(has_crlf_or_nul)
+    {
+        return Err("invalid HTTP control character in request metadata".into());
+    }
     let base = base.trim_end_matches('/');
     let url = format!("{base}{path}");
     if url.starts_with("https://") {
@@ -201,6 +214,9 @@ pub fn http_exchange_bytes(
         return Ok((st, s.into_bytes()));
     }
     let (host, port, req_path) = parse_http_url(&url)?;
+    if req_path.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err("invalid whitespace in HTTP request path".into());
+    }
     let mut stream = TcpStream::connect((host.as_str(), port))
         .map_err(|e| format!("connect {host}:{port}: {e}"))?;
     let body_bytes = body.unwrap_or(&[]);
