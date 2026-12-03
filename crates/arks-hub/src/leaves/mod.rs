@@ -87,8 +87,24 @@ impl Ctx {
         Ok(if code == 204 { Value::Null } else { v })
     }
 
-    /// `--repo` / `-R` or the default repository, as `(owner, name)`.
-    pub fn repo(&self, a: &Args<'_>) -> Result<(String, String), Fail> {
+    /// Return a context targeting `base_override` when an explicit `[HOST/]OWNER/REPO`
+    /// or forge URL was supplied, refreshing the host-matched token when switching bases.
+    pub fn with_base_override(&self, base_override: Option<String>) -> Self {
+        match base_override {
+            Some(base) if base != self.base => {
+                let token = crate::read_token_for_base(&base).or_else(|| self.token.clone());
+                Self {
+                    base,
+                    token,
+                    default_repo: self.default_repo.clone(),
+                }
+            }
+            _ => self.clone(),
+        }
+    }
+
+    /// `--repo` / `-R` or the default repository, returning `(host_ctx, owner, name)`.
+    pub fn repo_with_ctx(&self, a: &Args<'_>) -> Result<(Self, String, String), Fail> {
         let slug = a
             .get(&["-R", "--repo"])
             .map(str::to_string)
@@ -96,11 +112,18 @@ impl Ctx {
             .ok_or_else(|| {
                 Fail::Usage("set --repo owner/name, ARKS_HUB_REPO, or repo set-default".into())
             })?;
-        common::parse_slug(&slug).ok_or_else(|| {
+        let (base_override, o, n) = common::parse_slug_with_host(&slug).ok_or_else(|| {
             Fail::Usage(format!(
                 "expected the \"[HOST/]OWNER/REPO\" format, got {slug:?}"
             ))
-        })
+        })?;
+        Ok((self.with_base_override(base_override), o, n))
+    }
+
+    /// `--repo` / `-R` or the default repository, as `(owner, name)`.
+    pub fn repo(&self, a: &Args<'_>) -> Result<(String, String), Fail> {
+        let (_, o, n) = self.repo_with_ctx(a)?;
+        Ok((o, n))
     }
 }
 
@@ -205,6 +228,13 @@ impl<'a> Args<'a> {
                 } else if values.contains(&name.as_str()) || optional {
                     let v = match inline {
                         Some(v) => v,
+                        None if name == "--json"
+                            && raw
+                                .get(i + 1)
+                                .is_none_or(|next| next.starts_with('-') && next.len() > 1) =>
+                        {
+                            ""
+                        }
                         None => {
                             i += 1;
                             raw.get(i).map(String::as_str).ok_or_else(|| {
@@ -504,14 +534,14 @@ pub(crate) fn dispatch(
     f: fn(&Ctx, &[String], &mut dyn Write) -> Res,
 ) -> ExitCode {
     let first = args.first().map(String::as_str).unwrap_or("");
+    if first.is_empty() || first == "help" || first == "-h" || first == "--help" {
+        eprintln!("{help}");
+        return ExitCode::SUCCESS;
+    }
     let wants_help = args
         .iter()
         .take_while(|a| a.as_str() != "--")
         .any(|a| a == "--help");
-    if first.is_empty() || first == "help" || first == "-h" || wants_help {
-        eprintln!("{help}");
-        return ExitCode::SUCCESS;
-    }
     // A group run with flags but no command: gh accepts the group's inherited
     // `-R/--repo` (and shows the group help); anything else is an unknown flag.
     if first.starts_with('-') {
@@ -524,7 +554,10 @@ pub(crate) fn dispatch(
         return crate::usage_exit();
     }
     let sub = format!("{label} {first}");
-    run_env(&sub, help, |ctx, out| f(ctx, args, out))
+    run_env(&sub, help, |ctx, out| match f(ctx, args, out) {
+        Err(Fail::Usage(_)) if wants_help => Err(Fail::Help),
+        other => other,
+    })
 }
 
 /// Leaf without subcommands (`status`, `browse`, `api`, …): help on `help` /

@@ -300,7 +300,13 @@ pub fn dispatch_argv() -> ExitCode {
 
     // OverlapFacade.
     if is_overlap_leaf(&cmd) {
-        if wants_subcommand_help(&cmd, &args) {
+        let delegate_repo_forge_help = cmd == "repo"
+            && (personality == Personality::Gh
+                || args
+                    .iter()
+                    .find(|a| !a.starts_with('-'))
+                    .is_some_and(|sub| !matches!(sub.as_str(), "info" | "structure")));
+        if !delegate_repo_forge_help && wants_subcommand_help(&cmd, &args) {
             print_subcommand_help(personality, &cmd);
             return ExitCode::SUCCESS;
         }
