@@ -448,10 +448,7 @@ fn stage_worktree(repo: &mut Repository, top: &Path, path: &str) -> CliResult<()
     let abs = top.join(path);
     let meta = fs::symlink_metadata(&abs)?;
     let bytes = if meta.file_type().is_symlink() {
-        fs::read_link(&abs)?
-            .to_string_lossy()
-            .into_owned()
-            .into_bytes()
+        crate::cmd::shared::read_link_git_bytes(&abs)?
     } else {
         fs::read(&abs)?
     };

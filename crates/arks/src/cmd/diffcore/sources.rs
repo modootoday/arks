@@ -129,10 +129,7 @@ pub fn worktree_side_if_changed_at(
     };
     if refresh {
         let bytes = if mode == MODE_LINK {
-            fs::read_link(&abs)?
-                .to_string_lossy()
-                .into_owned()
-                .into_bytes()
+            crate::cmd::shared::read_link_git_bytes(&abs)?
         } else {
             fs::read(&abs)?
         };

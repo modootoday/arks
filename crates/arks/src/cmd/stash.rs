@@ -353,10 +353,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
             let abs = work.join(p);
             let meta = fs::symlink_metadata(&abs)?;
             let bytes = if meta.file_type().is_symlink() {
-                fs::read_link(&abs)?
-                    .to_string_lossy()
-                    .into_owned()
-                    .into_bytes()
+                crate::cmd::shared::read_link_git_bytes(&abs)?
             } else {
                 let raw = fs::read(&abs)?;
                 eol_cfg

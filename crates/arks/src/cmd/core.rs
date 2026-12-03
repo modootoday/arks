@@ -1452,8 +1452,7 @@ fn stage_blob_entry(
     let meta = fs::symlink_metadata(&abs)?;
     let is_link = meta.file_type().is_symlink();
     let (payload, mode) = if is_link {
-        let target = fs::read_link(&abs)?;
-        let bytes = target.to_string_lossy().as_bytes().to_vec();
+        let bytes = crate::cmd::shared::read_link_git_bytes(&abs)?;
         (bytes, 0o120000u32)
     } else {
         let mut payload = fs::read(&abs)?;

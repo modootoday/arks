@@ -602,14 +602,14 @@ fn refuse_dirty_for_rebase(repo: &arks_repo::Repository, autostash: bool) -> Cli
         match std::fs::symlink_metadata(&abs) {
             Ok(meta) if crate::cmd::shared::index_stat_matches(e, &meta) => false,
             Ok(meta) if meta.file_type().is_symlink() => {
-                std::fs::read_link(&abs).ok().and_then(|t| {
-                    arks_object::RawObject::new(
-                        arks_object::ObjectKind::Blob,
-                        t.to_string_lossy().into_owned().into_bytes(),
-                    )
-                    .oid(repo.object_format())
+                crate::cmd::shared::read_link_git_bytes(&abs)
                     .ok()
-                }) != Some(e.oid)
+                    .and_then(|b| {
+                        arks_object::RawObject::new(arks_object::ObjectKind::Blob, b)
+                            .oid(repo.object_format())
+                            .ok()
+                    })
+                    != Some(e.oid)
             }
             Ok(_) => match std::fs::read(&abs) {
                 Ok(b) => {
