@@ -291,6 +291,25 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
             tracked.push(e.path.clone());
             continue;
         };
+        if meta.file_type().is_symlink() {
+            let mut ent = e.clone();
+            let bytes = crate::cmd::shared::read_link_git_bytes(&abs)?;
+            ent.size = bytes.len().min(u32::MAX as usize) as u32;
+            ent.oid = put(repo, ObjectKind::Blob, bytes)?;
+            ent.mode = 0o120000;
+            if staged_change || ent.oid != e.oid || ent.mode != e.mode {
+                tracked.push(e.path.clone());
+            }
+            w_entries.push(ent);
+            continue;
+        }
+        if e.mode == 0o160000 {
+            if staged_change {
+                tracked.push(e.path.clone());
+            }
+            w_entries.push(e.clone());
+            continue;
+        }
         if !meta.is_file() {
             continue;
         }
@@ -418,7 +437,16 @@ fn checkout_blob(
             let _ = fs::remove_file(&abs);
             let payload = repo.get_object(&oid)?.payload;
             if mode == 0o120000 {
-                fs::write(&abs, payload)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    let target = std::ffi::OsStr::from_bytes(&payload);
+                    std::os::unix::fs::symlink(target, &abs)?;
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::write(&abs, &payload)?;
+                }
             } else {
                 let out = eol_cfg.normalize_checkout(work, repo.common_dir(), path, &payload);
                 fs::write(&abs, out.as_ref())?;
@@ -428,7 +456,7 @@ fn checkout_blob(
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&abs, fs::Permissions::from_mode(0o755))?;
             }
-            let meta = fs::metadata(&abs)?;
+            let meta = fs::symlink_metadata(&abs)?;
             let mut e = crate::cmd::working_tree::stat_entry(path, oid, &meta);
             e.mode = mode;
             Ok(Some(e))
@@ -934,14 +962,21 @@ fn worktree_differs(
     eol_cfg: &crate::cmd::attr::EolConfig,
 ) -> CliResult<bool> {
     let abs = work.join(path);
-    match (abs.is_file(), oid) {
-        (false, None) => Ok(false),
-        (false, Some(_)) | (true, None) => Ok(true),
-        (true, Some(o)) => {
+    match (fs::symlink_metadata(&abs), oid) {
+        (Err(_), None) => Ok(false),
+        (Err(_), Some(_)) | (Ok(_), None) => Ok(true),
+        (Ok(meta), Some(o)) if meta.file_type().is_symlink() => {
+            let bytes = crate::cmd::shared::read_link_git_bytes(&abs)?;
+            let cur =
+                arks_object::RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())?;
+            Ok(cur != *o)
+        }
+        (Ok(meta), Some(o)) if meta.is_file() => {
             let raw = fs::read(&abs)?;
             let cur = eol_cfg.worktree_blob_oid(repo, work, path, Some(o), &raw)?;
             Ok(cur != *o)
         }
+        (Ok(_), Some(_)) => Ok(true),
     }
 }
 
