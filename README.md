@@ -189,7 +189,7 @@ Interactive documentation site: **[https://arks.build/](https://arks.build/)**
 | **Core** | [CLI personality](docs/cli-personality.md) · [Alias `git` → `arks`](docs/alias-git-arks.md) · [Concurrent sessions](docs/concurrent-sessions.md) · [Reftable & native LFS](docs/storage-and-lfs.md) · [History & maintenance](docs/history-and-maintenance.md) · [Arks Daemon](docs/daemon.md) |
 | **Kinetic** | [Arks Kinetic](docs/kinetic.md) · [Workspaces & scale](docs/kinetic-workspaces.md) · [Stacks, `push --onto` & UI](docs/kinetic-forge-ui.md) · [Agent swarms](docs/kinetic-swarm.md) · [From Git / jj / Sapling](docs/migrating-from-jj-sapling.md) |
 | **Serve** | [Arks Serve](docs/self-host.md) · [Forge Web UI](docs/forge-web-ui.md) · [Forge security & auth](docs/forge-security.md) · [REST API & OpenAPI](docs/rest-api.md) · [Operations & deploy](docs/operations.md) · [Ports](docs/ports.md) · [Forge scale](docs/forge-scale.md) |
-| **Build** | [Arks Build (GitHub App)](docs/arks-build.md) · [Install on GitHub](https://github.com/apps/arks-build) |
+| **Build** | [Arks Build overview](docs/arks-build.md) · [Lease Guard & Policy Gate](docs/arks-build-policy.md) · [CLI & Checks API](docs/arks-build-cli.md) · [BYO Webhook Server](docs/arks-build-server.md) · [Install on GitHub](https://github.com/apps/arks-build) |
 | **Hub & Agent** | [Arks Hub](docs/arks-hub.md) · [Actions & local CI](docs/actions-ci.md) · [Arks Agent](docs/agent.md) · [Agent skills](docs/agent-skills.md) |
 | **Honesty** | [Completeness](docs/completion.md) · [Git vs arks](docs/git-vs-arks.md) · [Performance](docs/performance.md) · [Stress & resilience](docs/resilience.md) · [Limits](docs/limits.md) · [Release channels](docs/release.md) · [Contribute](docs/contribute.md) |
 

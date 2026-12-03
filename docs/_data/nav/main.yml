@@ -29,7 +29,12 @@
     - {title: Operations & deploy, url: /operations/}
     - {title: Ports, url: /ports/}
     - {title: Forge scale, url: /forge-scale/}
-- {title: Build, url: /arks-build/}
+- title: Build
+  items:
+    - {title: Arks Build overview, url: /arks-build/}
+    - {title: Lease Guard & Policy Gate, url: /arks-build-policy/}
+    - {title: CLI & Checks API, url: /arks-build-cli/}
+    - {title: BYO Webhook Server, url: /arks-build-server/}
 - title: Hub & Agent
   items:
     - {title: Arks Hub (forge client), url: /arks-hub/}
