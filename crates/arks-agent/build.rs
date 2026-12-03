@@ -12,6 +12,16 @@ const SKILL_FILES: &[(&str, &str)] = &[
     ("SKILL_PARALLEL_LANE", "arks-parallel-lane/SKILL.md"),
     ("SKILL_CHANGE_ID", "arks-change-id/SKILL.md"),
     ("SKILL_MERGE_ORDER", "arks-merge-order/SKILL.md"),
+    ("SKILL_KINETIC_FLOW", "arks-kinetic-flow/SKILL.md"),
+    (
+        "SKILL_KINETIC_WORKSPACES",
+        "arks-kinetic-workspaces/SKILL.md",
+    ),
+    ("SKILL_KINETIC_SWARM", "arks-kinetic-swarm/SKILL.md"),
+    (
+        "SKILL_KINETIC_STACK_PUSH",
+        "arks-kinetic-stack-push/SKILL.md",
+    ),
 ];
 
 fn resolve_skills_root(manifest_dir: &Path) -> PathBuf {
