@@ -338,6 +338,7 @@ impl CommandLayer for AgentLayer {
                     "run",
                     "serve",
                     "bot",
+                    "skills",
                     "doctor",
                     "config",
                 ],

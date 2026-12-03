@@ -358,11 +358,11 @@ fn windows_bash() -> Command {
 #[cfg(windows)]
 fn bash_style_path(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
-    if let Some((drive, rest)) = s.split_once(':') {
-        if drive.len() == 1 {
-            let d = drive.chars().next().unwrap().to_ascii_lowercase();
-            return format!("/{d}{rest}");
-        }
+    if let Some((drive, rest)) = s.split_once(':')
+        && let [b] = drive.as_bytes()
+    {
+        let d = b.to_ascii_lowercase() as char;
+        return format!("/{d}{rest}");
     }
     s
 }

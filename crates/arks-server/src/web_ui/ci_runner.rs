@@ -47,9 +47,9 @@ const SEL_JOB_ID: &str = "SELECT job_id,run_id,workflow,job_name,matrix_json,nee
 const SEL_JOB_ORD: &str = "SELECT job_id,run_id,workflow,job_name,matrix_json,needs_json,steps_json,status,runner_id,exit_code,log_text,run_always,created_at,updated_at FROM ci_jobs ORDER BY created_at ASC, rowid ASC";
 const SEL_ART_ID: &str = "SELECT id,run_id,job_id,name,sha256,size_bytes,rel_path,created_at FROM ci_artifacts WHERE id=?1";
 const SEL_CACHE_K: &str = "SELECT cache_key,restore_prefix,sha256,size_bytes,rel_path,created_at,last_accessed_at FROM ci_caches WHERE cache_key=?1";
-const SEL_CACHE_P: &str = "SELECT cache_key,restore_prefix,sha256,size_bytes,rel_path,created_at,last_accessed_at FROM ci_caches WHERE cache_key LIKE ?1 ESCAPE '\\' OR restore_prefix=?2 ORDER BY created_at DESC, last_accessed_at DESC, rowid DESC LIMIT 1";
+const SEL_CACHE_P: &str = "SELECT cache_key,restore_prefix,sha256,size_bytes,rel_path,created_at,last_accessed_at FROM ci_caches WHERE cache_key LIKE ?1 ESCAPE '\\' OR restore_prefix=?2 ORDER BY created_at DESC, rowid DESC LIMIT 1";
 const INS_ART: &str = "INSERT INTO ci_artifacts(run_id,job_id,name,sha256,size_bytes,rel_path,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)";
-const UPS_CACHE: &str = "INSERT INTO ci_caches(cache_key,restore_prefix,sha256,size_bytes,rel_path,created_at,last_accessed_at) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(cache_key) DO UPDATE SET restore_prefix=excluded.restore_prefix,sha256=excluded.sha256,size_bytes=excluded.size_bytes,rel_path=excluded.rel_path,created_at=excluded.created_at,last_accessed_at=excluded.last_accessed_at";
+const UPS_CACHE: &str = "INSERT OR REPLACE INTO ci_caches(cache_key,restore_prefix,sha256,size_bytes,rel_path,created_at,last_accessed_at) VALUES(?1,?2,?3,?4,?5,?6,?7)";
 const INS_JOB: &str = "INSERT INTO ci_jobs(job_id,run_id,workflow,job_name,matrix_json,needs_json,steps_json,status,runner_id,exit_code,log_text,run_always,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'queued',NULL,NULL,'',?8,?9,?10)";
 const INS_RUN: &str = "INSERT INTO ci_runners(runner_id,name,labels_json,token_hash,status,last_heartbeat,registered_at) VALUES(?1,?2,?3,?4,'idle',?5,?6)";
 const RECLAIM_SQL: &str = "UPDATE ci_jobs SET status='queued',runner_id=NULL,updated_at=?1 WHERE status='running' AND (runner_id IS NULL OR runner_id NOT IN (SELECT runner_id FROM ci_runners WHERE last_heartbeat>=?2))";
@@ -1834,12 +1834,22 @@ mod tests {
         assert_eq!(sanitize_header_ascii("ok\r\nX: 1\u{00e9}"), "okX: 1");
         let a = upload_artifact(&d, 3, "run-3-b", "out.bin", b"payload")?;
         assert_eq!(download_artifact(&d, a.id)?.ok_or("art")?.1, b"payload");
-        save_cache(&d, "deps-linux-1", "deps-linux-", b"v1")?;
-        save_cache(&d, "deps-linux-2", "deps-linux-", b"v2")?;
-        let (r1, b1, e1) = restore_cache(&d, "deps-linux-1", Some("deps-linux-"))?.ok_or("e1")?;
-        let (r2, b2, e2) = restore_cache(&d, "deps-linux-3", Some("deps-linux-"))?.ok_or("e2")?;
-        assert!(e1 && r1.cache_key == "deps-linux-1" && b1 == b"v1");
-        assert!(!e2 && r2.cache_key == "deps-linux-2" && b2 == b"v2");
+        let (k1, k2, k3, p) = ("deps-1", "deps-2", "deps-3", "deps-");
+        let pfx = |k| restore_cache(&d, k, Some(p));
+        let pk = || Ok::<_, String>(pfx(k3)?.ok_or("k")?.0.cache_key);
+        save_cache(&d, k1, p, b"v1")?;
+        save_cache(&d, k2, p, b"v2")?;
+        let ((r1, b1, e1), (r2, b2, e2)) = (pfx(k1)?.ok_or("e1")?, pfx(k3)?.ok_or("e2")?);
+        assert!(e1 && r1.cache_key == k1 && b1 == b"v1");
+        assert!(!e2 && r2.cache_key == k2 && b2 == b"v2");
+        let db = open_db(&d)?;
+        let set_ts = |sql| db.execute(sql, []).map_err(se);
+        let q = "UPDATE ci_caches SET created_at=1000,last_accessed_at=CASE cache_key WHEN 'deps-1' THEN 2000 ELSE 1000 END";
+        set_ts(q)?;
+        assert_eq!(pk()?, k2);
+        save_cache(&d, k1, p, b"v3")?;
+        set_ts("UPDATE ci_caches SET created_at=1000")?;
+        assert_eq!(pk()?, k1);
         ForgeStore::update(&d, |s| {
             s.action_secrets.insert("TOK".into(), "sec42".into());
         })
@@ -1952,14 +1962,9 @@ mod tests {
         };
         let def = CANONICAL_LOOPBACK_ISSUER;
         assert_eq!(iss("", None, "spoofed.invalid"), def);
-        assert_eq!(
-            iss("", Some("https://f.internal/"), "x"),
-            "https://f.internal"
-        );
-        assert_eq!(
-            iss("https://e.internal/", Some("https://f.internal"), "x"),
-            "https://e.internal"
-        );
+        let (fi, ei) = ("https://f.internal", "https://e.internal");
+        assert!(iss("", Some("https://f.internal/"), "x") == fi);
+        assert!(iss("https://e.internal/", Some(fi), "x") == ei);
         for h in "x.invalid|localhost.invalid|127.0.0.1:8080/x|127.0.0.1@b|localhost:0".split('|') {
             assert_eq!(iss("", None, h), def);
         }
