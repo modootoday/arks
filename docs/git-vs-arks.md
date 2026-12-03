@@ -43,7 +43,7 @@ Side-by-side comparison of stock **Git** and **arks**. Every **Verified** row is
 | Native Git LFS client and server | External `git-lfs` | Native LFS Batch/object client & `arks serve` LFS server with write/archive guards | **Verified** |
 | Object integrity & SHA-256 repos | SHA-1 + SHA-256 | `fsck` mismatch refuse, SHA-1 collision detect-and-refuse, `init --object-format=sha256` | **Verified** (collision immunity impossible) |
 | Server `proc-receive` hook | Yes | Advertise, divert, ok/ng + rewrite, concurrent lock | **Verified** |
-| Desktop GUIs (`gitk`, `git-gui`) | Separate tools | External handoff refuse | **Out of scope** |
+| Terminal history & staging UIs (`gitk`, `git-gui`, `git-citool`) | Separate Tcl/Tk tools | Native 3-pane TUI + `gitk --web` local SVG viewer (`arks gui` / `citool` / `gitk`; zero Tcl/Tk embed) | **Implemented** (CLI/CI; non-Tcl/Tk) |
 | `scalar` / cloud-sync `.git` | Companion / hazard | `scalar` refuses; cloud-sync over `.git` unsupported | **Out of scope** |
 
 ## Remotes, server, and forge
@@ -82,7 +82,7 @@ Side-by-side comparison of stock **Git** and **arks**. Every **Verified** row is
 
 - **Object store stays `.git`:** CELIR was not adopted and is withdrawn from the Cargo workspace.
 - **No cryptographic immunity claims:** SHA-1 collision detect-and-refuse is verified, but absolute cryptographic immunity for SHA-1 is mathematically impossible.
-- **No desktop GUI embeds:** `gitk`, `git-gui`, and `citool` remain external tools.
+- **No Tcl/Tk desktop pixel GUI embeds:** `arks gui`, `citool`, and `arks gitk` implement terminal UIs (and `gitk --web` local loopback SVG graph UI) directly in Rust without linking Tcl/Tk.
 - **No GitHub-proprietary platform extensions:** `codespace`, `copilot`, `extension`, and similar GitHub-only groups exit 2 rather than stubbing behavior.
 - **No invented live-forge latency numbers:** Live third-party forge scale benchmarks require operator secrets and real receipts (see [Forge scale harness](../forge-scale/)).
 - **Release timing is owner-controlled:** Public binary tags (`v*`) and OIDC registry pushes require explicit maintainer approval (see [Release channels](../release/)).

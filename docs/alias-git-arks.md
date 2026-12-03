@@ -57,7 +57,7 @@ The alias is for evaluation and everyday claimed commands — not a warranty tha
 
 ### Out of the client alias story
 
-GUI tools (`gitk` / `gui` / `citool`), Git LFS, `scalar`, and forge **host** UX are not part of the Git client alias story. Flat forge **client** leaves (`arks pr`, …) are additive Partial surfaces — not required for `git`→`arks` DoD.
+External Tcl/Tk desktop pixel GUIs, Git LFS external daemon tooling, `scalar`, and forge **host** UX are not part of the Git client alias DoD story (though `arks gitk` ships a built-in terminal TUI + `--web` viewer, `arks gui`/`citool` ship terminal UIs, and `arks lfs` is built in). Flat forge **client** leaves (`arks pr`, …) are additive Partial surfaces — not required for `git`→`arks` DoD.
 
 ### Credentials
 
