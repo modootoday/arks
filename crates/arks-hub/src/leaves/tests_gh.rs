@@ -1199,3 +1199,120 @@ fn pr_create_applies_comma_labels_assignees_and_reviewers_when_omitted_by_pulls(
     );
     assert_eq!(log[3].2, json!({"reviewers": ["octocat"]}));
 }
+
+#[test]
+fn pr_checks_paginates_past_100_runs_and_encodes_branch_refs() {
+    let mock = spawn_mock_github(move |method, path, _body| match (method, path) {
+        ("GET", "/repos/modootoday/arks/pulls/700") => (
+            200,
+            "OK",
+            json!({
+                "number": 700,
+                "state": "open",
+                "title": "paginated checks",
+                "html_url": "https://github.com/modootoday/arks/pull/700",
+                "base": { "ref": "release/v1.0" },
+                "head": {
+                    "ref": "feat/issue#42%test",
+                    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "repo": { "full_name": "modootoday/arks" }
+                }
+            }),
+        ),
+        (
+            "GET",
+            "/repos/modootoday/arks/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/status",
+        ) => (200, "OK", json!({ "statuses": [] })),
+        (
+            "GET",
+            "/repos/modootoday/arks/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/check-runs?per_page=100",
+        ) => {
+            let mut runs = Vec::with_capacity(100);
+            runs.push(json!({
+                "id": 10,
+                "name": "lint",
+                "status": "completed",
+                "conclusion": "failure",
+                "started_at": "2026-12-03T00:00:00Z",
+                "completed_at": "2026-12-03T00:00:10Z",
+                "details_url": "https://github.com/modootoday/arks/runs/10"
+            }));
+            for i in 1..100 {
+                runs.push(json!({
+                    "id": 10 + i,
+                    "name": format!("job-{i}"),
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": "2026-12-03T00:00:00Z",
+                    "completed_at": "2026-12-03T00:00:05Z",
+                    "details_url": format!("https://github.com/modootoday/arks/runs/{}", 10 + i)
+                }));
+            }
+            (200, "OK", json!({ "total_count": 101, "check_runs": runs }))
+        }
+        (
+            "GET",
+            "/repos/modootoday/arks/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/check-runs?per_page=100&page=2",
+        ) => (
+            200,
+            "OK",
+            json!({
+                "total_count": 101,
+                "check_runs": [{
+                    "id": 200,
+                    "name": "lint",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": "2026-12-03T00:01:00Z",
+                    "completed_at": "2026-12-03T00:01:12Z",
+                    "details_url": "https://github.com/modootoday/arks/runs/200"
+                }]
+            }),
+        ),
+        ("GET", "/repos/modootoday/arks/rules/branches/release%2Fv1.0") => (
+            200,
+            "OK",
+            json!([{
+                "type": "required_status_checks",
+                "parameters": {
+                    "required_status_checks": [{ "context": "lint" }]
+                }
+            }]),
+        ),
+        ("PATCH", "/repos/modootoday/arks/pulls/700") => (200, "OK", json!({ "state": "closed" })),
+        ("DELETE", "/repos/modootoday/arks/git/refs/heads/feat/issue%2342%25test") => {
+            (204, "No Content", json!(null))
+        }
+        _ => (
+            404,
+            "Not Found",
+            json!({ "message": format!("unexpected {method} {path}") }),
+        ),
+    });
+
+    // Page 2 passing re-run of `lint` (id 200) must override page 1 failure (id 10),
+    // and `--required` must percent-encode `release/v1.0`.
+    let mut out = Vec::new();
+    let args: Vec<String> = ["checks", "700", "--required"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    pr::run(&mock.ctx, &args, &mut out).expect("paginated required checks should pass");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("lint\tpass\t12s"), "{text}");
+
+    // Closing with `--delete-branch` must percent-encode `#` and `%` in branch segments.
+    let mut close_out = Vec::new();
+    let close_args: Vec<String> = ["close", "700", "--delete-branch"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    pr::run(&mock.ctx, &close_args, &mut close_out).expect("close --delete-branch succeeds");
+    let log = mock.seen.lock().unwrap();
+    assert!(
+        log.iter().any(|(m, p, _)| {
+            m == "DELETE" && p == "/repos/modootoday/arks/git/refs/heads/feat/issue%2342%25test"
+        }),
+        "expected encoded branch delete in {log:?}"
+    );
+}
