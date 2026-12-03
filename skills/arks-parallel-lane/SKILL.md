@@ -38,4 +38,7 @@ Check which files and subsystems active open PRs already touch:
 
 ## 4. Optional `arks v2.x` Multi-Session Workspace Isolation
 
-On `arks` 2.x, use dedicated worktrees/workspaces (`arks worktree add` or `arks workspace`) per agent session so concurrent sessions never contend on a single working tree or `.git/index`.
+On `arks` 2.x:
+- Isolate each agent session via `arks worktree add` or Kinetic workspaces (`arks workspace spawn <id> --in-memory --from main` or `arks ws spawn <id> --cow --profile <name>`), sharing one `.git/objects/` store with zero cross-contamination.
+- Coordinate shared paths and `ChangeUid` intent explicitly with unified leases (`arks lease acquire --path <dir> --holder <id> --ttl 300 --intent "..." --json`, `arks lease check`, `arks lease release`).
+- Land disjoint edits onto live trunk without client-side retry loops via `arks push origin --onto main`.
