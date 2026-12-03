@@ -163,7 +163,7 @@ TARGETS.each do |target, cfg|
     }
   end
 
-  gem_file = File.join(options[:out_dir], "arks-#{version}-#{cfg[:platform]}.gem")
+  gem_file = File.join(options[:out_dir], "arks-#{spec.version}-#{cfg[:platform]}.gem")
   Dir.chdir(stage) do
     built_name = Gem::Package.build(spec)
     FileUtils.mv(built_name, gem_file)
