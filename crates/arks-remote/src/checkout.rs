@@ -539,6 +539,12 @@ fn write_cached_blob(
         let payload = apply_smudge(repo, work, rel, &blob.payload)?;
         let out = policy.normalize_checkout(work, rel, &payload);
         fs::write(path, out.as_ref()).map_err(|e| RemoteError::Msg(e.to_string()))?;
+        #[cfg(unix)]
+        if mode == 0o100755 {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+                .map_err(|e| RemoteError::Msg(e.to_string()))?;
+        }
         u32::try_from(out.len()).unwrap_or(u32::MAX)
     };
     let (sec, nsec) = stamp;
