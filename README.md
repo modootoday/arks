@@ -173,7 +173,7 @@ Charts and methodology: [Performance](docs/performance.md) and [Stress & resilie
 
 ## Limits (What Is Not Claimed)
 
-- **No GUI embeds or unrelated tools:** `gitk` / `git-gui` hand off externally; `scalar` and `arks host-env` are out of scope.
+- **No Tcl/Tk desktop GUI embeds or unrelated tools:** `arks gitk` (3-pane terminal TUI + `--web` SVG graph viewer) and `arks gui` / `citool` run natively without Tcl/Tk; `scalar` and `arks host-env` remain out of scope.
 - **Standard `.git` object store only:** CELIR was not adopted and is withdrawn from the Cargo workspace.
 - **Platform-specific forge extensions fail closed:** GitHub-proprietary CLI groups (`codespace`, `copilot`, `extension`) exit 2 rather than pretending to work.
 - **Honest boundaries:** Absolute SHA-1 collision immunity is impossible (collision detect-and-refuse is verified); multi-device cloud-sync over `.git` is unsupported; live third-party forge latency SLOs without secrets remain unmeasured (honest SKIP).

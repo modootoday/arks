@@ -20,7 +20,7 @@ arks aims for Git-compatible CLI use with the same `.git` on disk, aimed at mult
 ## Out of product scope here
 
 - Agent frameworks, orchestrators, and IDE products (arks is the **revision** layer those systems call)
-- Embedding full GUI front-ends (`gitk`, `git-gui`) inside the CLI binary; external handoff fails closed with a clear message rather than embedding a GUI
+- Embedding Tcl/Tk desktop pixel GUIs inside the CLI binary (note: `arks gui` / `citool` provide native terminal workflows and `arks gitk` provides a native 3-pane terminal TUI plus `--web` local loopback SVG graph viewer rather than Tcl/Tk windows)
 - Unrelated companion tools (`scalar` and the trimmed `arks host-env` cloud-sync probe); note that native Git LFS v1 client (`arks lfs`) and `arks serve` LFS server (`/info/lfs/*`) **are** supported and clean-room verified
 - Claiming WAN "secure by default" self-host without TLS/ops; see [Self-host](../self-host/) (`arks serve` umbrella; ops owns firewall/DNS/reverse-proxy TLS off localhost; in-process SSH/TLS cover their evidenced scopes only)
 - Treating `arks hub serve` as the primary host, or overstating partial surfaces beyond their clean-room receipts; see [Completeness](../completion/)
