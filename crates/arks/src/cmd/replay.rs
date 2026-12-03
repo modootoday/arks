@@ -325,7 +325,7 @@ fn materialize_tree_only(files: &HashMap<String, Oid>) -> CliResult<()> {
         let abs = work.join(path);
         if let Some(prev) = prior_map.get(path)
             && prev.oid == oid
-            && abs.is_file()
+            && fs::symlink_metadata(&abs).is_ok_and(|m| m.is_file() || m.file_type().is_symlink())
         {
             let mut e = prev.clone();
             e.path = path.clone();
@@ -338,6 +338,9 @@ fn materialize_tree_only(files: &HashMap<String, Oid>) -> CliResult<()> {
         }
         if let Some(parent) = abs.parent() {
             fs::create_dir_all(parent)?;
+        }
+        if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
+            let _ = fs::remove_file(&abs);
         }
         fs::write(&abs, &blob.payload)?;
         let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec, size) =
