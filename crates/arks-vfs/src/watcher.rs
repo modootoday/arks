@@ -1090,6 +1090,16 @@ fn hash_small_file_bounded(path: &Path) -> io::Result<u64> {
     Ok(hash)
 }
 
+#[cfg(any(not(unix), test))]
+fn normalize_windows_symlink_target(s: &str) -> Cow<'_, str> {
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(s);
+    if stripped.contains('\\') {
+        Cow::Owned(stripped.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(stripped)
+    }
+}
+
 fn os_str_bytes(s: &OsStr) -> Cow<'_, [u8]> {
     #[cfg(unix)]
     {
@@ -1099,8 +1109,15 @@ fn os_str_bytes(s: &OsStr) -> Cow<'_, [u8]> {
     #[cfg(not(unix))]
     {
         match s.to_string_lossy() {
-            Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
-            Cow::Owned(text) => Cow::Owned(text.into_bytes()),
+            Cow::Borrowed(text) => match normalize_windows_symlink_target(text) {
+                Cow::Borrowed(norm) => Cow::Borrowed(norm.as_bytes()),
+                Cow::Owned(norm) => Cow::Owned(norm.into_bytes()),
+            },
+            Cow::Owned(text) => Cow::Owned(
+                normalize_windows_symlink_target(&text)
+                    .into_owned()
+                    .into_bytes(),
+            ),
         }
     }
 }
@@ -1693,14 +1710,25 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         fs::create_dir_all(dir.path().join("sub")).expect("mkdir sub");
-        let target = dir.path().join("sub/target.txt");
-        fs::write(&target, b"aaaa").expect("write initial");
 
         let mut watcher = DirtyDirWatcher::watch(dir.path()).expect("watch");
         watcher
             .degrade_to_poll_fallback()
             .expect("degrade to poll fallback");
         assert_eq!(watcher.backend(), WatchBackend::DirectoryMtimePoll);
+
+        let target = dir.path().join("sub/target.txt");
+        fs::write(&target, b"aaaa").expect("write initial");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .expect("open touch")
+            .set_modified(std::time::SystemTime::now())
+            .expect("set_modified now");
+        let create_drain = watcher
+            .drain_dirty_dirs_detailed()
+            .expect("drain initial create");
+        assert!(create_drain.dirty_dirs.contains(&"sub".to_string()));
 
         // Immediate idle drain must produce zero false positives.
         let idle0 = watcher.drain_dirty_dirs_detailed().expect("idle0");
@@ -1786,5 +1814,62 @@ mod tests {
             join_rel(root, "/a//b/"),
             PathBuf::from("repo_root").join("a").join("b")
         );
+    }
+
+    #[test]
+    fn windows_symlink_target_normalization_matches_posix() {
+        assert_eq!(
+            normalize_windows_symlink_target(r"..\..\skills"),
+            "../../skills"
+        );
+        assert_eq!(
+            normalize_windows_symlink_target(r"\\?\C:\workspace\skills"),
+            "C:/workspace/skills"
+        );
+        assert_eq!(
+            normalize_windows_symlink_target("../../skills"),
+            "../../skills"
+        );
+
+        let norm = normalize_windows_symlink_target(r"..\..\skills");
+        assert_eq!(norm.len(), 12);
+        assert_eq!(
+            fnv1a_update(FNV1A_OFFSET_BASIS, norm.as_bytes()),
+            fnv1a_update(FNV1A_OFFSET_BASIS, b"../../skills")
+        );
+
+        #[cfg(windows)]
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let link = dir.path().join("sym");
+            if std::os::windows::fs::symlink_file(r"..\..\skills", &link).is_ok() {
+                let raw_target = fs::read_link(&link).expect("read_link");
+                assert_eq!(
+                    os_str_bytes(raw_target.as_os_str()).as_ref(),
+                    b"../../skills"
+                );
+
+                let meta = fs::symlink_metadata(&link).expect("symlink_metadata");
+                let (executable, ctime_ns, ino) = extract_platform_stat(&meta);
+                let mtime_ns = system_time_ns(meta.modified());
+                let mut exp_digest = FNV1A_OFFSET_BASIS;
+                exp_digest = fnv1a_update(exp_digest, b"sym");
+                exp_digest = fnv1a_update(exp_digest, &[0xff, 2u8, executable]);
+                exp_digest = fnv1a_update(exp_digest, &meta.len().to_le_bytes());
+                exp_digest = fnv1a_update(exp_digest, &mtime_ns.to_le_bytes());
+                exp_digest = fnv1a_update(exp_digest, &ctime_ns.to_le_bytes());
+                exp_digest = fnv1a_update(exp_digest, &ino.to_le_bytes());
+                exp_digest = fnv1a_update(exp_digest, &12u64.to_le_bytes());
+                exp_digest = fnv1a_update(
+                    exp_digest,
+                    &fnv1a_update(FNV1A_OFFSET_BASIS, b"../../skills").to_le_bytes(),
+                );
+
+                let mut out = BTreeMap::new();
+                collect_dir_states(dir.path(), u128::MAX, &mut out).expect("collect");
+                let fp = out.get("").expect("root");
+                assert_eq!(fp.child_digest, exp_digest);
+            }
+        }
     }
 }
