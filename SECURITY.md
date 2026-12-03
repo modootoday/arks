@@ -17,7 +17,7 @@ Security fixes are coordinated across all active release lines and tracked via w
 | Release Line | Branch | Status | Support Scope |
 |--------------|--------|--------|---------------|
 | `1.x` (current `v1.3.13`, starting at `v1.0.0`) | `v1.0` | Active GA Maintenance (Feature-Frozen) | Security fixes, bug fixes, and 1.x stability hardening (planned EOL: `2027-11-30`) |
-| `2.x` (pre-GA) | `v2.0` | Active Next-Major Development | Security fixes, bug fixes, and next-major features |
+| `2.x` (current `v2.0.0`, starting at `v2.0.0`) | `v2.0` | Active GA Current | Security fixes, bug fixes, and next-major features |
 | Control Plane & Docs | `main` | Active Default Branch | Kept OSV CVE-0 alongside active release lines |
 | `0.x` (pre-1.0) | — | End of Life | Superseded by `1.x` |
 
