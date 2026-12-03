@@ -339,31 +339,38 @@ fn credential_helper_selector_forwards_to_the_selected_helper() {
     assert_eq!(o.status.code(), Some(129));
 }
 
+fn ext_escape_token(s: &str) -> String {
+    s.replace('%', "%%").replace(' ', "% ")
+}
+
 #[test]
 fn remote_ext_and_fd_sessions() {
     let t = tempfile::tempdir().unwrap();
+    let arks_exe = ext_escape_token(env!("CARGO_BIN_EXE_arks"));
+    let echo_cmd = format!("{arks_exe} sh-i18n--envsubst _");
+    let env_cmd = format!("{arks_exe} sh-i18n--envsubst $GIT_EXT_SERVICE_NOPREFIX");
     let o = run_in(
         t.path(),
-        &["remote-ext", "origin", "cat"],
+        &["remote-ext", "origin", &echo_cmd],
         b"capabilities\n",
     );
     assert_eq!(stdout(&o), "*connect\n\n");
     let o = run_in(
         t.path(),
-        &["remote-ext", "origin", "cat"],
+        &["remote-ext", "origin", &echo_cmd],
         b"capabilities\n\n",
     );
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(stderr(&o), "Bad command");
     let o = run_in(
         t.path(),
-        &["remote-ext", "origin", "printenv GIT_EXT_SERVICE_NOPREFIX"],
-        b"connect git-receive-pack\n",
+        &["remote-ext", "origin", &env_cmd],
+        b"connect git-receive-pack\n$GIT_EXT_SERVICE_NOPREFIX\n",
     );
     assert_eq!(stdout(&o), "\nreceive-pack\n");
     let o = run_in(
         t.path(),
-        &["remote-ext", "origin", "cat"],
+        &["remote-ext", "origin", &echo_cmd],
         b"connect git-upload-pack\nping\n",
     );
     assert_eq!(stdout(&o), "\nping\n");
