@@ -5,7 +5,9 @@
 
 use crate::atomic::now_ms;
 use crate::error::KineticError;
-use arks_lease::trailers::{parse_clone_free_trailers, visit_unmasked_trailer_lines};
+use arks_lease::trailers::{
+    is_valid_stable_change_id, parse_clone_free_trailers, visit_unmasked_trailer_lines,
+};
 use arks_oid::Oid;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -522,23 +524,8 @@ fn normalize_valid_change_id_value(raw: &str) -> Option<String> {
     {
         return None;
     }
-    if let Some(tail) = val.strip_prefix("arks-chg-") {
-        if (4..=64).contains(&tail.len())
-            && tail
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Some(val.to_string());
-        }
-        return None;
-    }
-    if let Some(hex) = val.strip_prefix('I') {
-        if (8..=64).contains(&hex.len())
-            && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return Some(val.to_string());
-        }
-        return None;
+    if val.starts_with("chg-") || val.starts_with("arks-chg-") || val.starts_with('I') {
+        return is_valid_stable_change_id(val).then(|| val.to_string());
     }
     if let Ok(uid) = ChangeUid::parse_base32(val) {
         return Some(uid.to_base32());
@@ -579,6 +566,7 @@ fn extract_change_id_strings_inner(message: &str) -> (Option<String>, Option<Str
 /// code blocks, blockquotes (`>`), and inline code spans.
 ///
 /// Accepted value forms:
+/// - `chg-[0-9a-f]{8,16}`
 /// - `arks-chg-[A-Za-z0-9_-]{4,64}`
 /// - `I[0-9a-f]{8,64}` (standard Gerrit / classic Git `Change-Id`)
 /// - 26-character Crockford Base32 `ChangeUid` (with optional `k-` prefix)
@@ -630,6 +618,24 @@ mod tests {
         assert_eq!(
             extract_any_change_id_string(&msg_prefixed),
             Some("arks-chg-alpha_01".to_string())
+        );
+
+        for short_chg in ["chg-01234567", "chg-7f3a9c2e1b4d"] {
+            let msg_chg = format!("feat: chg\n\n{CHANGE_ID_TRAILER_KEY}: {short_chg}\n");
+            assert_eq!(
+                extract_any_change_id_string(&msg_chg),
+                Some(short_chg.to_string())
+            );
+        }
+
+        // 26-char Gerrit ID (`I` + 25 lowercase hex) must remain verbatim and not be Base32-decoded.
+        let gerrit_26 = "I0123456789abcdef012345678";
+        assert_eq!(gerrit_26.len(), 26);
+        let msg_gerrit_26 =
+            format!("feat: gerrit26\n\n{STANDARD_CHANGE_ID_TRAILER_KEY}: {gerrit_26}\n");
+        assert_eq!(
+            extract_any_change_id_string(&msg_gerrit_26),
+            Some(gerrit_26.to_string())
         );
 
         let gerrit = "I0123456789abcdef0123456789abcdef01234567";
@@ -688,6 +694,9 @@ Change-Id: Icafebabecafebabecafebabecafebabecafebabe
     fn extract_any_change_id_rejects_malformed_tokens() {
         let bad_cases = [
             "Arks-Change-Id: arks-chg-ab",
+            "Arks-Change-Id: chg-1234567",
+            "Arks-Change-Id: chg-0123456g",
+            "Arks-Change-Id: chg-0123456789abcdef0",
             "Change-Id: I1234567",
             "Change-Id: I12345678XYZ",
             "Change-Id: I12345678 extra",

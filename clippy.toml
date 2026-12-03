@@ -1,2 +1,2 @@
-# Align Clippy MSRV with root Cargo.toml rust-version = "1.88" (G67 Wave 6).
-msrv = "1.88"
+# Align Clippy MSRV with root Cargo.toml rust-version = "1.89".
+msrv = "1.89"

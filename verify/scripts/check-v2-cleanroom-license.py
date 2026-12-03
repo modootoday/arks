@@ -6,7 +6,7 @@ Enforces ADR 20261129153000 (D1) and SoT arks-v2-nextgen-kinetic-architecture §
 2. Every resolved package in `cargo metadata --locked` satisfies a strictly
    permissive SPDX selection (zero required GPL/LGPL/AGPL/SSPL/MPL).
 3. Zero `gix*` and zero `celir*` crates in `Cargo.lock` / `cargo metadata`.
-4. Zero product-path `Command::new("git"|"gh"|"jj"|"sl"|"python"|"python3"|"node")`
+4. Zero product-path `Command::new("git"|"gh"|"jj"|"sl"|"python"|"python3"|"node"|"npx"|"npx.cmd")`
    spawns outside `#[cfg(test)]` blocks and `tests/`.
 5. Zero accidental attribution/copy headers from `jj-vcs/jj` or `meta/sapling`.
 """
@@ -43,7 +43,7 @@ PERMISSIVE_ATOMS = {
 FORBIDDEN_CRATE_PREFIXES = ("gix", "celir", "jj-", "sapling", "edenfs", "mononoke")
 
 FORBIDDEN_SPAWN_RE = re.compile(
-    r'Command::new\(\s*"(git|gh|jj|sl|python|python3|node)"\s*\)'
+    r'Command::new\(\s*"(git|gh|jj|sl|python|python3|node|npx|npx\.cmd)"\s*\)'
 )
 
 FORBIDDEN_PROVENANCE_RE = re.compile(
