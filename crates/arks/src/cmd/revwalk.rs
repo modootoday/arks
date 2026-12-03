@@ -680,25 +680,35 @@ pub fn resolve_tips(repo: &Repository, o: &RevOpts, default: Option<&str>) -> Cl
 
 /// Every best common ancestor of `a` and `b`.
 pub fn merge_bases(repo: &Repository, a: &Oid, b: &Oid) -> CliResult<Vec<Oid>> {
+    if a == b {
+        return Ok(vec![*a]);
+    }
     let aa = arks_repo::ancestor_set(repo, *a)?;
+    if aa.contains(b) {
+        return Ok(vec![*b]);
+    }
     let bb = arks_repo::ancestor_set(repo, *b)?;
-    let common: Vec<Oid> = aa.intersection(&bb).copied().collect();
-    let common_set: HashSet<Oid> = common.iter().copied().collect();
-    // Drop common ancestors reachable from another common ancestor.
-    let mut out = Vec::new();
-    for c in &common {
-        let mut redundant = false;
-        for d in &common {
-            if d != c && arks_repo::ancestor_set(repo, *d)?.contains(c) {
-                redundant = true;
-                break;
+    if bb.contains(a) {
+        return Ok(vec![*a]);
+    }
+    let common_set: HashSet<Oid> = aa.intersection(&bb).copied().collect();
+    if common_set.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Any common ancestor that is a parent of another common ancestor is non-maximal.
+    let mut non_maximal = HashSet::new();
+    for c in &common_set {
+        let commit = read_commit(repo, c)?;
+        for parent in &commit.parents {
+            if common_set.contains(parent) {
+                non_maximal.insert(*parent);
             }
         }
-        if !redundant {
-            out.push(*c);
-        }
     }
-    let _ = common_set;
+    let mut out: Vec<Oid> = common_set
+        .into_iter()
+        .filter(|c| !non_maximal.contains(c))
+        .collect();
     out.sort_by_key(|o| {
         std::cmp::Reverse(
             read_commit(repo, o)
@@ -1622,5 +1632,86 @@ mod tests {
         assert_eq!(approxidate("3.days.ago", now), Some(now - 3 * 86_400));
         assert_eq!(approxidate("yesterday", now), Some(now - 86_400));
         assert_eq!(approxidate("bogus", now), None);
+    }
+
+    fn init_test_repo() -> (tempfile::TempDir, Repository) {
+        let tmp = tempfile::tempdir().unwrap();
+        let gd = tmp.path().join(".git");
+        std::fs::create_dir_all(gd.join("objects")).unwrap();
+        std::fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        std::fs::create_dir_all(gd.join("refs/tags")).unwrap();
+        std::fs::write(gd.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            gd.join("config"),
+            b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        let repo = Repository::open(&gd).unwrap();
+        (tmp, repo)
+    }
+
+    fn mk_test_commit(repo: &mut Repository, parents: Vec<Oid>, ts: i64, msg: &str) -> Oid {
+        use arks_object::{RawObject, Signature, Tree};
+        use arks_store::ObjectStore;
+        let fmt = repo.object_format();
+        let tree_bytes = Tree {
+            entries: Vec::new(),
+        }
+        .encode()
+        .unwrap();
+        let tree = repo
+            .store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Tree, tree_bytes))
+            .unwrap();
+        let ident = Signature {
+            name: "Tester".into(),
+            email: "tester@example.com".into(),
+            timestamp: ts,
+            timezone: "+0000".into(),
+        };
+        let commit_bytes = Commit {
+            tree,
+            parents,
+            author: ident.clone(),
+            committer: ident,
+            gpgsig: None,
+            message: format!("{msg}\n"),
+        }
+        .encode()
+        .unwrap();
+        repo.store_mut()
+            .put(fmt, &RawObject::new(ObjectKind::Commit, commit_bytes))
+            .unwrap()
+    }
+
+    #[test]
+    fn merge_bases_equal_linear_and_criss_cross() {
+        let (_tmp, mut repo) = init_test_repo();
+        let root = mk_test_commit(&mut repo, vec![], 1_700_000_000, "root");
+        let a = mk_test_commit(&mut repo, vec![root], 1_700_000_010, "a");
+        let b = mk_test_commit(&mut repo, vec![root], 1_700_000_020, "b");
+        let c1 = mk_test_commit(&mut repo, vec![a, b], 1_700_000_030, "c1");
+        let c2 = mk_test_commit(&mut repo, vec![b, a], 1_700_000_040, "c2");
+
+        assert_eq!(merge_bases(&repo, &c1, &c1).unwrap(), vec![c1]);
+        assert_eq!(merge_bases(&repo, &root, &c1).unwrap(), vec![root]);
+        assert_eq!(merge_bases(&repo, &c1, &root).unwrap(), vec![root]);
+        // In criss-cross DAG, both `b` and `a` are maximal common ancestors (not `root`).
+        assert_eq!(merge_bases(&repo, &c1, &c2).unwrap(), vec![b, a]);
+    }
+
+    #[test]
+    fn merge_bases_deep_chain_completes_quickly() {
+        let (_tmp, mut repo) = init_test_repo();
+        let mut tip = mk_test_commit(&mut repo, vec![], 1_700_000_000, "root");
+        for i in 1..=300 {
+            tip = mk_test_commit(&mut repo, vec![tip], 1_700_000_000 + i, &format!("c{i}"));
+        }
+        let left = mk_test_commit(&mut repo, vec![tip], 1_700_001_000, "left");
+        let right = mk_test_commit(&mut repo, vec![tip], 1_700_001_001, "right");
+        let start = std::time::Instant::now();
+        let bases = merge_bases(&repo, &left, &right).unwrap();
+        assert_eq!(bases, vec![tip]);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 }
