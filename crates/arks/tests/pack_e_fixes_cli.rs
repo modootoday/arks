@@ -520,4 +520,24 @@ fn stash_pop_and_am_preserve_directory_symlinks() {
         "worktree should be clean, got: {}",
         String::from_utf8_lossy(&st.stdout)
     );
+
+    // 4. arks switch -c to a prior commit must not fail with "directory in the way" on 120000 dir symlinks.
+    let sw = arks(
+        &repo,
+        "git",
+        &["switch", "-c", "switch-symlink-check", "HEAD~1"],
+        &[],
+    );
+    assert!(
+        sw.status.success(),
+        "switch -c failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sw.stdout),
+        String::from_utf8_lossy(&sw.stderr)
+    );
+    assert!(
+        fs::symlink_metadata(repo.join("crates/pkg/links"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
 }
