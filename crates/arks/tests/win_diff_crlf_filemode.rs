@@ -575,3 +575,119 @@ fn status_vv_clean_on_stat_dirty_crlf_filemode_false_and_dir_symlink() {
         "unexpected deleted symlink in status -vv:\n{status_vv}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn typechange_120000_to_100644_identical_bytes_raw_emits_zero_oid() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    init_clean_repo(&home, &repo, true, "false");
+
+    let lnk = repo.join("lnk");
+    std::os::unix::fs::symlink("target-name", &lnk).unwrap();
+    assert_ok(&run_arks(&repo, &home, &["add", "lnk"]), "add lnk");
+    assert_ok(
+        &run_arks(&repo, &home, &["commit", "-q", "-m", "add symlink"]),
+        "commit lnk",
+    );
+
+    // Replace symlink with a regular file holding the exact same bytes ("target-name").
+    fs::remove_file(&lnk).unwrap();
+    fs::write(&lnk, b"target-name").unwrap();
+
+    let raw = assert_ok(&run_arks(&repo, &home, &["diff", "--raw"]), "diff --raw");
+    assert!(
+        raw.starts_with(":120000 100644 ") && raw.contains(" 0000000 T\tlnk"),
+        "expected zero new_oid and typechange T in --raw, got:\n{raw}"
+    );
+    let patch = assert_ok(&run_arks(&repo, &home, &["diff"]), "diff");
+    assert!(
+        patch.contains("deleted file mode 120000") && patch.contains("new file mode 100644"),
+        "expected delete+create typechange patch, got:\n{patch}"
+    );
+    if has_stock_git() {
+        let git_raw = assert_ok(&run_git(&repo, &home, &["diff", "--raw"]), "git --raw");
+        assert_eq!(raw, git_raw);
+        let git_stat = assert_ok(&run_git(&repo, &home, &["diff", "--stat"]), "git --stat");
+        let arks_stat = assert_ok(&run_arks(&repo, &home, &["diff", "--stat"]), "arks --stat");
+        assert_eq!(arks_stat, git_stat);
+        let git_patch = assert_ok(&run_git(&repo, &home, &["diff"]), "git diff");
+        assert_eq!(patch, git_patch);
+    }
+}
+
+#[test]
+fn status_vv_normalizes_crlf_patch_under_autocrlf_true() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    init_clean_repo(&home, &repo, false, "true");
+
+    let file = repo.join("doc.txt");
+    fs::write(&file, b"line1\r\nline2\r\n").unwrap();
+    assert_ok(&run_arks(&repo, &home, &["add", "doc.txt"]), "add doc.txt");
+    assert_ok(
+        &run_arks(&repo, &home, &["commit", "-q", "-m", "seed doc"]),
+        "commit doc",
+    );
+
+    // Edit file with CRLF line endings under core.autocrlf=true.
+    bump_mtime_wait();
+    fs::write(&file, b"line1\r\nline2 updated\r\n").unwrap();
+
+    let status_vv = assert_ok(&run_arks(&repo, &home, &["status", "-vv"]), "status -vv");
+    assert!(
+        status_vv.contains("-line2\n") && status_vv.contains("+line2 updated\n"),
+        "expected normalized LF patch hunks in status -vv:\n{status_vv:?}"
+    );
+    assert!(
+        !status_vv.contains('\r'),
+        "status -vv patch leaked raw CR under core.autocrlf=true:\n{status_vv:?}"
+    );
+}
+
+#[test]
+fn diff_relative_explicit_subdir_and_separators() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    init_clean_repo(&home, &repo, false, "false");
+
+    fs::create_dir_all(repo.join("sub/inner")).unwrap();
+    fs::write(repo.join("root.txt"), b"a\n").unwrap();
+    fs::write(repo.join("sub/inner/item.txt"), b"one\n").unwrap();
+    assert_ok(&run_arks(&repo, &home, &["add", "."]), "add all");
+    assert_ok(
+        &run_arks(&repo, &home, &["commit", "-q", "-m", "seed tree"]),
+        "commit tree",
+    );
+
+    bump_mtime_wait();
+    fs::write(repo.join("root.txt"), b"b\n").unwrap();
+    fs::write(repo.join("sub/inner/item.txt"), b"two\n").unwrap();
+
+    for flag in [
+        "--relative=sub/inner",
+        "--relative=sub/inner/",
+        r"--relative=sub\inner",
+    ] {
+        let out = assert_ok(
+            &run_arks(&repo, &home, &["diff", flag, "--name-only"]),
+            flag,
+        );
+        assert_eq!(out, "item.txt\n", "unexpected output for {flag}");
+    }
+    let from_sub = assert_ok(
+        &run_arks(
+            &repo.join("sub"),
+            &home,
+            &["diff", "--relative", "--name-only"],
+        ),
+        "from sub --relative",
+    );
+    assert_eq!(from_sub, "inner/item.txt\n");
+}

@@ -75,14 +75,44 @@ pub(crate) fn is_transient_accept_error(err: &std::io::Error) -> bool {
     false
 }
 
-pub(crate) struct ActiveConnGuard;
+pub(crate) struct ActiveConnGuard {
+    server_active: Option<Arc<AtomicUsize>>,
+}
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
+        if let Some(counter) = &self.server_active {
+            counter.fetch_sub(1, Ordering::Release);
+        }
         HTTP_ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::Release);
     }
 }
 
-/// Atomically reserve an HTTP concurrency slot up to `limit` before spawning a worker thread.
+/// Atomically reserve a per-server HTTP concurrency slot up to `limit` before spawning a worker
+/// thread, while also incrementing the process-wide `HTTP_ACTIVE_CONNECTIONS` gauge for `/metrics`.
+pub(crate) fn try_reserve_http_slot_for(
+    server_active: &Arc<AtomicUsize>,
+    limit: usize,
+) -> Option<ActiveConnGuard> {
+    let mut cur = server_active.load(Ordering::Acquire);
+    loop {
+        if cur >= limit {
+            return None;
+        }
+        match server_active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                HTTP_ACTIVE_CONNECTIONS.fetch_add(1, Ordering::AcqRel);
+                return Some(ActiveConnGuard {
+                    server_active: Some(Arc::clone(server_active)),
+                });
+            }
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// Atomically reserve a process-global HTTP concurrency slot up to `limit`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn try_reserve_http_slot_with_limit(limit: usize) -> Option<ActiveConnGuard> {
     let mut cur = HTTP_ACTIVE_CONNECTIONS.load(Ordering::Acquire);
     loop {
@@ -95,15 +125,14 @@ pub(crate) fn try_reserve_http_slot_with_limit(limit: usize) -> Option<ActiveCon
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => return Some(ActiveConnGuard),
+            Ok(_) => {
+                return Some(ActiveConnGuard {
+                    server_active: None,
+                });
+            }
             Err(observed) => cur = observed,
         }
     }
-}
-
-/// Atomically reserve an HTTP concurrency slot before spawning a worker thread.
-fn try_reserve_http_slot() -> Option<ActiveConnGuard> {
-    try_reserve_http_slot_with_limit(max_http_concurrency())
 }
 
 /// Returns the number of currently active in-flight HTTP requests (for graceful drain).
@@ -185,6 +214,7 @@ pub fn serve_http_with_opts(
     let _ = crate::web_ui::store::sweep_stale_temps(&git_dir, opts.multi_repo_root);
     let mut listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
+    let server_active = Arc::new(AtomicUsize::new(0));
     let mut current = addr;
     // A successful rebind keeps prior listeners accepting for this bounded
     // overlap. Accepted handlers are independently owned and always drain.
@@ -238,7 +268,7 @@ pub fn serve_http_with_opts(
         });
         match listener.accept() {
             Ok((stream, _)) => {
-                dispatch_accepted_stream(stream, &git_dir, &opts);
+                dispatch_accepted_stream(stream, &git_dir, &opts, &server_active);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(std::time::Duration::from_millis(1));
@@ -260,7 +290,7 @@ pub fn serve_http_with_opts(
         for (old_listener, _, _) in &draining {
             match old_listener.accept() {
                 Ok((stream, _)) => {
-                    dispatch_accepted_stream(stream, &git_dir, &opts);
+                    dispatch_accepted_stream(stream, &git_dir, &opts, &server_active);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(e) => {
@@ -281,7 +311,7 @@ pub fn serve_http_with_opts(
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(10);
     let drain_deadline = Instant::now() + Duration::from_secs(drain_secs);
-    while active_http_connections() > 0 && Instant::now() < drain_deadline {
+    while server_active.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
         thread::sleep(Duration::from_millis(25));
     }
     Ok(())
@@ -302,12 +332,13 @@ pub fn spawn_loopback_with_opts(
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
+    let server_active = Arc::new(AtomicUsize::new(0));
     let handle = thread::spawn(move || {
         let mut last_accept_err_log: Option<Instant> = None;
         while !stop2.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    dispatch_accepted_stream(stream, &git_dir, &opts);
+                    dispatch_accepted_stream(stream, &git_dir, &opts, &server_active);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(std::time::Duration::from_millis(1));
@@ -358,10 +389,15 @@ fn send_fast_408<S: HttpStream>(stream: &mut S) {
     stream.shutdown_write();
 }
 
-/// Atomically reserve a concurrency slot and dispatch a worker thread (fail-closed on saturation
-/// or OS thread exhaustion — never panics and never spawns above `ARKS_HTTP_MAX_CONCURRENCY`).
-fn dispatch_accepted_stream(mut stream: TcpStream, git_dir: &Path, opts: &ServeHttpOptions) {
-    let Some(guard) = try_reserve_http_slot() else {
+/// Atomically reserve a per-server concurrency slot and dispatch a worker thread (fail-closed on
+/// saturation or OS thread exhaustion — never panics and never spawns above `ARKS_HTTP_MAX_CONCURRENCY`).
+fn dispatch_accepted_stream(
+    mut stream: TcpStream,
+    git_dir: &Path,
+    opts: &ServeHttpOptions,
+    server_active: &Arc<AtomicUsize>,
+) {
+    let Some(guard) = try_reserve_http_slot_for(server_active, max_http_concurrency()) else {
         send_fast_503(&mut stream);
         return;
     };
