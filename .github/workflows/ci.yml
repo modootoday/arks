@@ -92,7 +92,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
+          target: wasm32-unknown-unknown
 
       - name: Cache Cargo
         if: needs.changes.outputs.code_changed == 'true'
