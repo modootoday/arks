@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.13] - 2026-12-03
+
+`1.x` GA maintenance patch release (`18` workspace crates / `17` default members, Rust `1.89`
+MSRV, zero `v2.0` Kinetic infrastructure; expedited under `owner-override` to ship critical
+forge-CLI parity and binary download fixes): fixes `arks release download` HTTPS binary asset
+streaming (replacing JSON-only HTTPS exchange), restores `arks repo view --help` / `arks release
+view --help`, bare `--json` field discovery, and universal `[HOST/]OWNER/REPO` host routing across
+all forge leaves, fixes `arks issue list` PR filtering, `arks issue view --json url`, and
+`arks release list --json isLatest`, retries `EINTR` in `arks-server` body reads, and protects
+`v2+` latest release channels when cutting superseded `v1.x` LTS tags.
+
+### Fixed
+
+- **Binary-Safe HTTPS Release Asset Downloads & Uploads (`crates/arks-hub/src/http_min.rs`):**
+  - Replaced the JSON-only HTTPS helper inside `http_exchange_bytes` with binary-safe `http_exchange_https_bytes` honoring `Accept` and `Content-Type` headers (up to `128 MiB`), fixing `arks release download` saving GitHub JSON asset metadata instead of raw asset bytes (PR `#670`).
+- **Forge `repo view` / `release view` Help, Bare `--json`, and Host-Aware Routing (`crates/arks/src/factory/registry.rs`, `crates/arks-hub/src/{lib.rs,leaves/{common.rs,mod.rs,repo.rs,release.rs}}`):**
+  - Delegated nested `arks repo <forge-subcmd> --help` (and `gh` personality `repo --help`) to `arks-hub` instead of swallowing it with the 1-line overlap summary, and added subcommand-specific `VIEW_HELP` for `repo view` and `release view` documenting `--json`, `--jq`, `--template`, `-R/--repo`, and JSON fields (PR `#664`).
+  - Allowed bare `--json` (without a value or before another flag) in `Args::parse` so `Export::parse` prints the `gh`-compatible available JSON field list instead of failing with `flag needs an argument: --json` (PR `#664`).
+  - Preserved explicit `[HOST/]OWNER/REPO` and URL host overrides across `parse_slug_with_host`, `Ctx::repo_with_ctx`, and `leaves::dispatch` for all forge subcommands, and defaulted `api_base()` to `https://api.github.com` when `GH_TOKEN`/`GITHUB_TOKEN` is set without `ARKS_HUB_API` or local hub token env vars (PR `#664`, PR `#670`).
+- **GitHub Issue List/URL & Release `isLatest` Parity (`crates/arks-hub/src/leaves/{issue.rs,release.rs}`):**
+  - Excluded pull request entries (`pull_request` key) from `arks issue list`, resolved `issue::gh_row` URLs via `html_url` / `repository_url` / `default_repo` instead of emitting `///issues/<n>`, and synthesized deterministic boolean `isLatest` in `arks release list` when GitHub REST omits `is_latest` (PR `#670`).
+- **Server `EINTR` Resilience & Multi-Line LTS Channel Guard (`crates/arks-server/src/serve.rs`, `.github/workflows/release.yml`):**
+  - Retried `std::io::ErrorKind::Interrupted` (`EINTR`) in `read_http_body_with_deadline` (PR `#670`).
+  - Protected `v2+` `latest` release channels from being overwritten when cutting superseded `v1.x` LTS maintenance tags (PR `#662`).
+
 ## [1.3.12] - 2026-12-03
 
 `1.x` GA maintenance patch release (`18` workspace crates / `17` default members, Rust `1.89`
