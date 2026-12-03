@@ -604,9 +604,7 @@ pub(crate) fn worktree_matches_index(
                 return true;
             }
             let bytes = if meta.file_type().is_symlink() {
-                fs::read_link(&abs)
-                    .map(|p| p.to_string_lossy().into_owned().into_bytes())
-                    .unwrap_or_default()
+                crate::cmd::shared::read_link_git_bytes(&abs).unwrap_or_default()
             } else {
                 fs::read(&abs).unwrap_or_default()
             };

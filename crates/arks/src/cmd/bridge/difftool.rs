@@ -226,11 +226,7 @@ impl<'r> Worktree<'r> {
 fn worktree_oid(repo: &arks_repo::Repository, abs: &Path) -> Option<arks_oid::Oid> {
     let meta = fs::symlink_metadata(abs).ok()?;
     let bytes = if meta.file_type().is_symlink() {
-        fs::read_link(abs)
-            .ok()?
-            .to_string_lossy()
-            .into_owned()
-            .into_bytes()
+        crate::cmd::shared::read_link_git_bytes(abs).ok()?
     } else if meta.is_file() {
         fs::read(abs).ok()?
     } else {

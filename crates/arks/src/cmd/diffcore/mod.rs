@@ -214,9 +214,7 @@ impl<'r> Content<'r> {
         let v = match (&s.work, &s.oid) {
             (Some(p), _) => {
                 if s.mode == MODE_LINK {
-                    std::fs::read_link(p)
-                        .map(|t| t.to_string_lossy().into_owned().into_bytes())
-                        .unwrap_or_default()
+                    crate::cmd::shared::read_link_git_bytes(p).unwrap_or_default()
                 } else if s.mode == MODE_GITLINK {
                     Vec::new()
                 } else {

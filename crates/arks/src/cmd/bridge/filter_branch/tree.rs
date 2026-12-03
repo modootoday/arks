@@ -140,13 +140,7 @@ fn walk(
             continue;
         }
         let (bytes, mode) = if meta.file_type().is_symlink() {
-            (
-                fs::read_link(&abs)?
-                    .to_string_lossy()
-                    .into_owned()
-                    .into_bytes(),
-                0o120000,
-            )
+            (crate::cmd::shared::read_link_git_bytes(&abs)?, 0o120000)
         } else {
             (fs::read(&abs)?, crate::cmd::shared::file_mode(&meta))
         };
