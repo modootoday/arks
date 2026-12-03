@@ -553,10 +553,41 @@ pub(crate) fn dispatch(
         eprintln!("arks {label}: unknown flag: {name}");
         return crate::usage_exit();
     }
+    fn extract_repo_host_override(args: &[String]) -> Option<String> {
+        let mut i = 0;
+        while i < args.len() {
+            let t = args[i].as_str();
+            if t == "--" {
+                break;
+            }
+            let slug = if let Some(v) = t.strip_prefix("--repo=") {
+                Some(v)
+            } else if t == "--repo" || t == "-R" {
+                i += 1;
+                args.get(i).map(String::as_str)
+            } else if let Some(v) = t.strip_prefix("-R") {
+                Some(v.strip_prefix('=').unwrap_or(v))
+            } else {
+                None
+            };
+            if let Some(s) = slug
+                && let Some((Some(base), _, _)) = common::parse_slug_with_host(s)
+            {
+                return Some(base);
+            }
+            i += 1;
+        }
+        None
+    }
+
     let sub = format!("{label} {first}");
-    run_env(&sub, help, |ctx, out| match f(ctx, args, out) {
-        Err(Fail::Usage(_)) if wants_help => Err(Fail::Help),
-        other => other,
+    let host_override = extract_repo_host_override(args);
+    run_env(&sub, help, |ctx, out| {
+        let effective = ctx.with_base_override(host_override);
+        match f(&effective, args, out) {
+            Err(Fail::Usage(_)) if wants_help => Err(Fail::Help),
+            other => other,
+        }
     })
 }
 

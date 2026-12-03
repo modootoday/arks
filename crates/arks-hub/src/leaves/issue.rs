@@ -136,10 +136,33 @@ pub(crate) fn gh_row(ctx: &Ctx, i: &Value) -> Map<String, Value> {
     );
     put("title", i["title"].clone());
     put("updatedAt", i["updated_at"].clone());
-    put(
-        "url",
-        json!(ctx.web_url(&format!("/{o}/{r}/issues/{}", n(i, "number")))),
-    );
+    let url = i
+        .get("html_url")
+        .and_then(Value::as_str)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let (ro, rr) = if !o.is_empty() && !r.is_empty() {
+                (o.to_string(), r.to_string())
+            } else if let Some((po, pr)) = i
+                .get("repository_url")
+                .and_then(Value::as_str)
+                .and_then(|u| u.rsplit_once("/repos/"))
+                .and_then(|(_, tail)| super::common::parse_slug(tail))
+            {
+                (po, pr)
+            } else if let Some((po, pr)) = ctx
+                .default_repo
+                .as_deref()
+                .and_then(super::common::parse_slug)
+            {
+                (po, pr)
+            } else {
+                (o.to_string(), r.to_string())
+            };
+            ctx.web_url(&format!("/{ro}/{rr}/issues/{}", n(i, "number")))
+        });
+    put("url", json!(url));
     m
 }
 
@@ -400,6 +423,9 @@ fn list(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
     } else {
         ctx.get(&q)?.as_array().cloned().unwrap_or_default()
     };
+    // GitHub's REST /repos/{owner}/{repo}/issues endpoint includes pull requests
+    // (marked with a `pull_request` object); `gh issue list` excludes them.
+    items.retain(|i| i.get("pull_request").is_none());
     if let Some(app) = a.get(&["--app"]) {
         items.retain(|i| i["user"]["login"].as_str() == Some(&format!("{app}[bot]")));
     }
