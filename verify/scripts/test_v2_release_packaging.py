@@ -26,6 +26,7 @@ def load_module(name: str, rel_path: str):
 
 
 manifest_mod = load_module("render_update_manifest", "packaging/update/render_manifest.py")
+signer_mod = load_module("sign_sha256sums_dsse", "packaging/update/sign_sha256sums_dsse.py")
 wheel_mod = load_module("build_wheels", "packaging/pypi/build_wheels.py")
 
 SAMPLE_SHA = "a" * 64
@@ -78,6 +79,61 @@ class TestUpdateManifestRenderer(unittest.TestCase):
             self.assertEqual(len(parsed["artifacts"]), 8)
 
 
+class TestSha256SumsDsseSigner(unittest.TestCase):
+    def test_signs_with_ephemeral_pem_and_raw_64_hex_seed(self) -> None:
+        import base64
+        import hashlib
+
+        pem = signer_mod.generate_ephemeral_ed25519_key()
+        sums_bytes = SAMPLE_SUMS.encode("utf-8")
+        env, pub_hex, key_id = signer_mod.sign_sha256sums_bytes(
+            sums_bytes=sums_bytes,
+            tag="v2.0.0",
+            raw_key=pem,
+        )
+        self.assertEqual(env["payloadType"], "application/vnd.in-toto+json")
+        self.assertEqual(len(pub_hex), 64)
+        self.assertEqual(key_id, hashlib.sha256(bytes.fromhex(pub_hex)).hexdigest()[:16])
+        self.assertEqual(len(env["signatures"]), 1)
+        self.assertEqual(env["signatures"][0]["keyid"], key_id)
+        self.assertEqual(len(base64.b64decode(env["signatures"][0]["sig"])), 64)
+
+        stmt = json.loads(base64.b64decode(env["payload"]).decode("utf-8"))
+        self.assertEqual(stmt["_type"], "https://in-toto.io/Statement/v1")
+        sums_subjects = [s for s in stmt["subject"] if s["name"] == "SHA256SUMS"]
+        self.assertEqual(len(sums_subjects), 1)
+        self.assertEqual(
+            sums_subjects[0]["digest"]["sha256"],
+            hashlib.sha256(sums_bytes).hexdigest(),
+        )
+        self.assertEqual(len(stmt["subject"]), 9)  # SHA256SUMS + 8 release targets
+
+        # Raw 64-hex seed signing (RFC 8410 DER wrap) also works and matches allowlist.
+        seed_hex = "11" * 32
+        env2, pub2, _ = signer_mod.sign_sha256sums_bytes(
+            sums_bytes=sums_bytes,
+            tag="v2.0.0",
+            raw_key=seed_hex,
+        )
+        self.assertEqual(env2["payloadType"], "application/vnd.in-toto+json")
+        env3, _, _ = signer_mod.sign_sha256sums_bytes(
+            sums_bytes=sums_bytes,
+            tag="v2.0.0",
+            raw_key=seed_hex,
+            expect_pubkeys_hex=[pub_hex, pub2],
+        )
+        self.assertEqual(env3["signatures"], env2["signatures"])
+
+        # Fail closed when signing key is not in expected allowlist.
+        with self.assertRaises(ValueError):
+            signer_mod.sign_sha256sums_bytes(
+                sums_bytes=sums_bytes,
+                tag="v2.0.0",
+                raw_key=seed_hex,
+                expect_pubkeys_hex=[pub_hex],
+            )
+
+
 class TestPep440Normalization(unittest.TestCase):
     def test_normalizes_stable_and_semver_prereleases(self) -> None:
         self.assertEqual(wheel_mod.normalize_pep440_version("2.0.0"), "2.0.0")
@@ -120,9 +176,13 @@ class TestV2ReleaseWorkflowInvariants(unittest.TestCase):
         self.assertIn('test "$GEM_COUNT" -eq 8', release_yml)
         self.assertNotIn('test "$GEM_COUNT" -eq 7', release_yml)
 
-        # Self-update manifest rendered & attested
+        # Self-update manifest & Ed25519 DSSE signing wired and attested
         self.assertIn("packaging/update/render_manifest.py", release_yml)
+        self.assertIn("packaging/update/sign_sha256sums_dsse.py", release_yml)
         self.assertIn("artifacts/manifest.json", release_yml)
+        self.assertIn("artifacts/SHA256SUMS.dsse.json", release_yml)
+        self.assertIn("environment: release-signing", release_yml)
+        self.assertIn("--use-embedded-key", release_yml)
 
         # Prerelease guards protect v1.x latest channels
         self.assertIn("--prerelease --latest=false", release_yml)

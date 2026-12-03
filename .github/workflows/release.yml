@@ -272,12 +272,19 @@ jobs:
           grep -q "source_aarch64" "$SMOKE/arks-bin.SRCINFO"
           echo "- Arch AUR recipes (\`PKGBUILD\` + \`arks-bin.SRCINFO\`, x86_64 + aarch64): OK" | tee -a "$GITHUB_STEP_SUMMARY"
 
-          # 6b. arks update manifest.json render + schema check (8 targets + min_glibc)
+          # 6b. arks update manifest.json + ephemeral Ed25519 DSSE signing & loopback verify smoke
           python3 packaging/update/render_manifest.py \
             --checksums artifacts/SHA256SUMS \
             --out "$SMOKE/manifest.json"
           python3 -c "import json; d = json.load(open('$SMOKE/manifest.json')); assert len(d['artifacts']) == 8 and d.get('min_glibc')"
-          echo "- Self-update manifest (\`manifest.json\`, 8 targets): OK" | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir -p "$SMOKE/gnu-x64"
+          tar -xzf artifacts/arks-x86_64-unknown-linux-gnu.tar.gz -C "$SMOKE/gnu-x64"
+          python3 -I packaging/update/sign_sha256sums_dsse.py \
+            --checksums artifacts/SHA256SUMS \
+            --ephemeral-key \
+            --verify-with-arks "$SMOKE/gnu-x64/arks-x86_64-unknown-linux-gnu/arks" \
+            --out "$SMOKE/SHA256SUMS.dsse.json"
+          echo "- Self-update manifest & DSSE Ed25519 verify (\`manifest.json\` + \`SHA256SUMS.dsse.json\`, 8 targets): OK" | tee -a "$GITHUB_STEP_SUMMARY"
 
           # 7. CycloneDX 1.5 SBOM (zero gix, zero celir)
           python3 scripts/generate-sbom.py --out "$SMOKE/arks-cyclonedx.sbom.json"
@@ -308,12 +315,13 @@ jobs:
           test -s "$SMOKE/RELEASE_NOTES.md"
           echo "- Release notes extractor (\`scripts/extract-release-notes.py\`): OK" | tee -a "$GITHUB_STEP_SUMMARY"
 
-  # --- Ungated: draft GitHub Release + SBOM + Homebrew/Scoop/AUR recipes + Attestations ---
+  # --- Gated by release-signing env: signed SHA256SUMS.dsse.json + draft GitHub Release ---
   github-release:
-    name: GitHub Release (draft)
+    name: GitHub Release (draft + Ed25519 DSSE)
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: dist
     runs-on: ubuntu-24.04
+    environment: release-signing
     permissions:
       contents: write
       id-token: write
@@ -336,9 +344,10 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Assemble SHA256SUMS, CycloneDX SBOM, and Homebrew/Scoop/AUR recipes
+      - name: Assemble SHA256SUMS, Ed25519 DSSE attestation, CycloneDX SBOM, and package recipes
         env:
           TAG: ${{ github.ref_name }}
+          ARKS_RELEASE_SIGNING_KEY: ${{ secrets.ARKS_RELEASE_SIGNING_KEY }}
         shell: bash
         run: |
           set -euo pipefail
@@ -374,6 +383,15 @@ jobs:
             --checksums artifacts/SHA256SUMS \
             --out artifacts/manifest.json
           python3 -c "import json; d = json.load(open('artifacts/manifest.json')); assert len(d['artifacts']) == 8"
+          mkdir -p "${RUNNER_TEMP}/arks-verify-bin"
+          tar -xzf artifacts/arks-x86_64-unknown-linux-gnu.tar.gz -C "${RUNNER_TEMP}/arks-verify-bin"
+          python3 -I packaging/update/sign_sha256sums_dsse.py \
+            --tag "$TAG" \
+            --checksums artifacts/SHA256SUMS \
+            --key-env ARKS_RELEASE_SIGNING_KEY \
+            --verify-with-arks "${RUNNER_TEMP}/arks-verify-bin/arks-x86_64-unknown-linux-gnu/arks" \
+            --use-embedded-key \
+            --out artifacts/SHA256SUMS.dsse.json
 
       - name: Generate build provenance attestations
         uses: actions/attest-build-provenance@v4
@@ -382,6 +400,7 @@ jobs:
             artifacts/arks-*.tar.gz
             artifacts/arks-*.zip
             artifacts/SHA256SUMS
+            artifacts/SHA256SUMS.dsse.json
             artifacts/manifest.json
             artifacts/arks-*-cyclonedx.sbom.json
 
