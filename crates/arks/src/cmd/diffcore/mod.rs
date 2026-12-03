@@ -171,10 +171,9 @@ fn relative_work_path(p: &Path, work: &Path) -> Option<String> {
 /// Blob content and object-name cache for one diff run.
 pub struct Content<'r> {
     pub repo: &'r Repository,
-    work: Option<PathBuf>,
-    eol_cfg: crate::cmd::attr::EolConfig,
     data: RefCell<HashMap<BlobKey, std::rc::Rc<Vec<u8>>>>,
     abbrevs: RefCell<HashMap<(Oid, usize), String>>,
+    work_ctx: RefCell<Option<Option<(PathBuf, crate::cmd::attr::EolConfig)>>>,
     index_oids: RefCell<Option<HashMap<String, Oid>>>,
 }
 
@@ -182,28 +181,67 @@ impl<'r> Content<'r> {
     pub fn new(repo: &'r Repository) -> Self {
         Self {
             repo,
-            work: crate::util::work_tree(repo).ok(),
-            eol_cfg: crate::cmd::attr::EolConfig::load(repo.common_dir()),
             data: RefCell::new(HashMap::new()),
             abbrevs: RefCell::new(HashMap::new()),
+            work_ctx: RefCell::new(None),
             index_oids: RefCell::new(None),
         }
     }
 
-    fn index_entry_oid(&self, rel_path: &str) -> Option<Oid> {
-        let mut cache = self.index_oids.borrow_mut();
-        let map = cache.get_or_insert_with(|| {
-            let mut m = HashMap::new();
-            if let Ok(idx) = crate::util::read_index(self.repo) {
-                for e in idx.entries {
-                    if e.stage() == 0 {
-                        m.insert(e.path, e.oid);
-                    }
-                }
-            }
-            m
+    fn work_ctx(&self) -> Option<(PathBuf, crate::cmd::attr::EolConfig)> {
+        let mut slot = self.work_ctx.borrow_mut();
+        if let Some(cached) = slot.as_ref() {
+            return cached.clone();
+        }
+        let computed = crate::util::work_tree(self.repo).ok().map(|work| {
+            (
+                work,
+                crate::cmd::attr::EolConfig::load(self.repo.common_dir()),
+            )
         });
-        map.get(rel_path).copied()
+        *slot = Some(computed.clone());
+        computed
+    }
+
+    fn index_oid_for(&self, rel: &str) -> Option<Oid> {
+        let mut slot = self.index_oids.borrow_mut();
+        let map = slot.get_or_insert_with(|| {
+            crate::util::read_index(self.repo)
+                .map(|idx| {
+                    idx.entries
+                        .into_iter()
+                        .filter(|e| e.stage() == 0)
+                        .map(|e| (e.path, e.oid))
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        map.get(rel).copied()
+    }
+
+    fn worktree_bytes(&self, p: &Path, side_path: &str, mode: u32) -> Vec<u8> {
+        if mode == MODE_LINK {
+            if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+                return crate::cmd::shared::read_link_git_bytes(p).unwrap_or_default();
+            }
+            return std::fs::read(p).unwrap_or_default();
+        }
+        if mode == MODE_GITLINK {
+            return Vec::new();
+        }
+        let raw = std::fs::read(p).unwrap_or_default();
+        if !raw.windows(2).any(|w| w == b"\r\n") {
+            return raw;
+        }
+        let Some((work, eol_cfg)) = self.work_ctx() else {
+            return raw;
+        };
+        let rel_owned = relative_work_path(p, &work);
+        let rel = rel_owned.as_deref().unwrap_or(side_path);
+        let entry_oid = self.index_oid_for(rel);
+        eol_cfg
+            .normalize_checkin_for_entry(self.repo, &work, rel, entry_oid.as_ref(), &raw)
+            .into_owned()
     }
 
     /// Bytes of one side (symlinks: the link target).
@@ -213,37 +251,7 @@ impl<'r> Content<'r> {
             return Ok(v.clone());
         }
         let v = match (&s.work, &s.oid) {
-            (Some(p), _) => {
-                if s.mode == MODE_LINK {
-                    if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
-                        crate::cmd::shared::read_link_git_bytes(p).unwrap_or_default()
-                    } else {
-                        std::fs::read(p).unwrap_or_default()
-                    }
-                } else if s.mode == MODE_GITLINK {
-                    Vec::new()
-                } else {
-                    let raw = std::fs::read(p).unwrap_or_default();
-                    if raw.windows(2).any(|w| w == b"\r\n")
-                        && let Some(work) = &self.work
-                    {
-                        let rel_owned = relative_work_path(p, work);
-                        let rel = rel_owned.as_deref().unwrap_or(&s.path);
-                        let entry_oid = self.index_entry_oid(rel);
-                        self.eol_cfg
-                            .normalize_checkin_for_entry(
-                                self.repo,
-                                work,
-                                rel,
-                                entry_oid.as_ref(),
-                                &raw,
-                            )
-                            .into_owned()
-                    } else {
-                        raw
-                    }
-                }
-            }
+            (Some(p), _) => self.worktree_bytes(p, &s.path, s.mode),
             (None, Some(o)) => {
                 if s.mode == MODE_GITLINK {
                     Vec::new()
