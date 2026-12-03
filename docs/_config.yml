@@ -23,6 +23,9 @@ modootoday:
       - title: CLI command router catalog (JSON)
         url: /assets/data/cli-router.json
         description: Machine-readable arks CLI command and personality dispatch matrix.
+      - title: REST API OpenAPI 3.1 schema (JSON)
+        url: /assets/data/openapi.json
+        description: Machine-readable OpenAPI 3.1.0 specification for arks serve REST endpoints.
       - title: Repository agent instructions (AGENTS.md)
         url: https://github.com/modootoday/arks/blob/main/AGENTS.md
         description: Normative constraints and progressive disclosure map for coding agents.
