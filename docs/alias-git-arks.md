@@ -61,7 +61,11 @@ GUI tools (`gitk` / `gui` / `citool`), Git LFS, `scalar`, and forge **host** UX 
 
 ### Credentials
 
-Credential fill includes `credential.helper` / `GIT_ASKPASS` / TTY prompts and first-party OS wallets (`wincred` / `libsecret` / `osxkeychain`); forge OAuth stays out.
+Credential fill includes `credential.helper`, `GIT_ASKPASS`, TTY prompts, first-party OS wallets (`wincred` / `libsecret` / `osxkeychain`), and (`v1.3.10+`) in-process interception of `!<gh|arks> auth git-credential` backed by `arks`'s native forge store (`hub-hosts.json` / `ARKS_HUB_TOKEN` / `GH_TOKEN`) plus `arks auth git-credential <get|store|erase>` without spawning `git` or `gh`; interactive browser OAuth stays out.
+
+### AI agent priority and fallback
+
+In automated coding sessions, configure `arks` CLI as Priority 0 (with stock `git`/`gh` strictly as explicit fallback when a command is unavailable or fails closed) alongside the 4 canonical `arks` skills in [Built-in Agent Skills](../agent-skills/#activate-in-every-session-always-on-rules).
 
 ### Separate capabilities
 
@@ -69,4 +73,4 @@ Optional concurrency leases and the Git **server** role are separate capabilitie
 
 ## Next
 
-[Getting started](../getting-started/) [CLI personality](../cli-personality/) [Workflows](../workflows/) [Completeness](../completion/) [Limits](../limits/)
+[Getting started](../getting-started/) [Built-in Agent Skills](../agent-skills/) [CLI personality](../cli-personality/) [Workflows](../workflows/) [Completeness](../completion/) [Limits](../limits/)
