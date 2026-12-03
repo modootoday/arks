@@ -77,6 +77,7 @@ pub(super) fn read_http_body_with_deadline<S: HttpStream>(
                     return Ok(false);
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e)
                 if matches!(
                     e.kind(),
