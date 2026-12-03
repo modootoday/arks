@@ -699,3 +699,416 @@ fn cherry_pick_with_crlf_disk_files_under_autocrlf_and_dedups_dirty_paths() {
         "expected clean status after cherry-pick, got: {st_after:?}"
     );
 }
+
+fn create_empty_global_cfg(tmp: &TempDir) -> String {
+    let p = tmp.path().join("empty.gitconfig");
+    fs::write(&p, "").unwrap();
+    p.to_string_lossy().into_owned()
+}
+
+#[test]
+fn diff_stat_ignores_100755_and_crlf_under_gitattributes_and_filemode_false() {
+    let tmp = TempDir::new().unwrap();
+    let global_cfg = create_empty_global_cfg(&tmp);
+    let env = [("GIT_CONFIG_GLOBAL", global_cfg.as_str())];
+    let repo = tmp.path().join("diff-755-eol");
+    fs::create_dir_all(&repo).unwrap();
+
+    assert_ok(
+        &run_arks(&repo, &["init", "-q", "-b", "main"], &env),
+        "init",
+    );
+    assert_ok(
+        &run_arks(&repo, &["config", "core.filemode", "false"], &env),
+        "filemode false",
+    );
+    assert_ok(
+        &run_arks(&repo, &["config", "core.autocrlf", "false"], &env),
+        "autocrlf false",
+    );
+
+    fs::write(repo.join(".gitattributes"), "* text=auto eol=lf\n").unwrap();
+    fs::write(repo.join("script.sh"), "#!/bin/sh\necho one\necho two\n").unwrap();
+    assert_ok(
+        &run_arks(&repo, &["add", ".gitattributes"], &env),
+        "add gitattributes",
+    );
+    assert_ok(
+        &run_arks(
+            &repo,
+            &["update-index", "--add", "--chmod=+x", "script.sh"],
+            &env,
+        ),
+        "add 100755 script",
+    );
+    assert_ok(&run_arks(&repo, &["commit", "-m", "base"], &env), "commit");
+
+    // Overwrite with CRLF on disk + bump mtime so stat cache misses
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    fs::write(
+        repo.join("script.sh"),
+        b"#!/bin/sh\r\necho one\r\necho two\r\n",
+    )
+    .unwrap();
+
+    let st = assert_ok(&run_arks(&repo, &["status", "--short"], &env), "status");
+    assert!(st.is_empty(), "status must stay clean, got: {st:?}");
+
+    for args in [
+        &["diff", "--stat"][..],
+        &["diff"][..],
+        &["diff", "--exit-code"][..],
+        &["diff-files", "-p"][..],
+        &["diff-files", "--stat"][..],
+    ] {
+        let out = assert_ok(&run_arks(&repo, args, &env), &format!("{args:?}"));
+        assert!(
+            out.is_empty(),
+            "{args:?} must be empty on clean CRLF+100755 tree, got:\n{out}"
+        );
+    }
+
+    // A genuine 1-line edit with CRLF must report 1 insertion/1 deletion and no mode change
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    fs::write(
+        repo.join("script.sh"),
+        b"#!/bin/sh\r\necho one\r\necho changed\r\n",
+    )
+    .unwrap();
+    let diff_stat = assert_ok(
+        &run_arks(&repo, &["diff", "--stat"], &env),
+        "diff stat edited",
+    );
+    assert!(
+        diff_stat.contains("script.sh")
+            && diff_stat.contains("1 insertion(+)")
+            && diff_stat.contains("1 deletion(-)"),
+        "expected 1 insertion/1 deletion in diff --stat, got:\n{diff_stat}"
+    );
+    let diff_patch = assert_ok(&run_arks(&repo, &["diff"], &env), "diff patch edited");
+    assert!(
+        !diff_patch.contains("old mode") && !diff_patch.contains("new mode"),
+        "diff must not emit false 100755->100644 mode change under filemode=false:\n{diff_patch}"
+    );
+    assert!(
+        diff_patch.contains("-echo two\n") && diff_patch.contains("+echo changed\n"),
+        "diff must compare normalized LF lines without CRLF noise:\n{diff_patch}"
+    );
+}
+
+#[test]
+fn diff_honors_icrlf_in_content_bytes_under_autocrlf_after_stat_mismatch() {
+    let tmp = TempDir::new().unwrap();
+    let global_cfg = create_empty_global_cfg(&tmp);
+    let env = [("GIT_CONFIG_GLOBAL", global_cfg.as_str())];
+    let repo = tmp.path().join("diff-icrlf");
+    fs::create_dir_all(&repo).unwrap();
+
+    assert_ok(
+        &run_arks(&repo, &["init", "-q", "-b", "main"], &env),
+        "init",
+    );
+    assert_ok(
+        &run_arks(&repo, &["config", "core.autocrlf", "false"], &env),
+        "autocrlf false",
+    );
+
+    let crlf_bytes = b"col1,col2\r\n1,2\r\n";
+    fs::write(repo.join("telemetry.csv"), crlf_bytes).unwrap();
+    assert_ok(
+        &run_arks(&repo, &["add", "telemetry.csv"], &env),
+        "add telemetry",
+    );
+    assert_ok(&run_arks(&repo, &["commit", "-m", "base"], &env), "commit");
+
+    assert_ok(
+        &run_arks(&repo, &["config", "core.autocrlf", "true"], &env),
+        "autocrlf true",
+    );
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    fs::write(repo.join("telemetry.csv"), crlf_bytes).unwrap();
+
+    let stat_clean = assert_ok(
+        &run_arks(&repo, &["diff", "--stat"], &env),
+        "diff stat icrlf",
+    );
+    assert!(
+        stat_clean.is_empty(),
+        "i/crlf file must stay clean in diff --stat, got:\n{stat_clean}"
+    );
+    let patch_clean = assert_ok(&run_arks(&repo, &["diff"], &env), "diff icrlf");
+    assert!(
+        patch_clean.is_empty(),
+        "i/crlf file must stay clean in diff, got:\n{patch_clean}"
+    );
+
+    // 1-line CRLF edit must keep unchanged CRLF line unmodified in Content::bytes
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    fs::write(repo.join("telemetry.csv"), b"col1,col2\r\n3,4\r\n").unwrap();
+    let stat_edit = assert_ok(
+        &run_arks(&repo, &["diff", "--stat"], &env),
+        "diff stat icrlf edit",
+    );
+    assert!(
+        stat_edit.contains("1 insertion(+)") && stat_edit.contains("1 deletion(-)"),
+        "expected only 1 line changed on i/crlf edit, got:\n{stat_edit}"
+    );
+}
+
+#[test]
+fn diff_handles_plain_file_symlink_fallback_under_core_symlinks_false() {
+    let tmp = TempDir::new().unwrap();
+    let global_cfg = create_empty_global_cfg(&tmp);
+    let env = [("GIT_CONFIG_GLOBAL", global_cfg.as_str())];
+    let repo = tmp.path().join("diff-sym-fallback");
+    fs::create_dir_all(&repo).unwrap();
+
+    assert_ok(
+        &run_arks(&repo, &["init", "-q", "-b", "main"], &env),
+        "init",
+    );
+    assert_ok(
+        &run_arks(&repo, &["config", "core.symlinks", "false"], &env),
+        "symlinks false",
+    );
+
+    fs::write(repo.join("normal.txt"), "hello\n").unwrap();
+    fs::write(repo.join("link.txt"), "normal.txt").unwrap();
+    let link_oid = assert_ok(
+        &run_arks(&repo, &["hash-object", "-w", "link.txt"], &env),
+        "hash link",
+    )
+    .trim()
+    .to_string();
+    assert_ok(&run_arks(&repo, &["add", "normal.txt"], &env), "add normal");
+    assert_ok(
+        &run_arks(
+            &repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{link_oid},link.txt"),
+            ],
+            &env,
+        ),
+        "cacheinfo 120000",
+    );
+    assert_ok(&run_arks(&repo, &["commit", "-m", "base"], &env), "commit");
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    fs::write(repo.join("link.txt"), "normal.txt").unwrap();
+
+    let stat_clean = assert_ok(
+        &run_arks(&repo, &["diff", "--stat"], &env),
+        "diff stat fallback symlink",
+    );
+    assert!(
+        stat_clean.is_empty(),
+        "plain-file 120000 under core.symlinks=false must be clean, got:\n{stat_clean}"
+    );
+    let patch_clean = assert_ok(&run_arks(&repo, &["diff"], &env), "diff fallback symlink");
+    assert!(
+        patch_clean.is_empty(),
+        "plain-file 120000 diff must be empty, got:\n{patch_clean}"
+    );
+
+    // Edit plain-file target and verify Content::bytes reads plain file without read_link failure
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    fs::write(repo.join("link.txt"), "other.txt").unwrap();
+    let patch_edit = assert_ok(
+        &run_arks(&repo, &["diff"], &env),
+        "diff fallback symlink edit",
+    );
+    assert!(
+        patch_edit.contains("-normal.txt") && patch_edit.contains("+other.txt"),
+        "expected target change in diff without read_link failure, got:\n{patch_edit}"
+    );
+}
+
+#[test]
+fn diff_relative_normalizes_crlf_and_icrlf_in_subdirectory() {
+    let tmp = TempDir::new().unwrap();
+    let global_cfg = create_empty_global_cfg(&tmp);
+    let env = [("GIT_CONFIG_GLOBAL", global_cfg.as_str())];
+    let repo = tmp.path().join("diff-relative");
+    let sub = repo.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+
+    assert_ok(
+        &run_arks(&repo, &["init", "-q", "-b", "main"], &env),
+        "init",
+    );
+    assert_ok(
+        &run_arks(&repo, &["config", "core.autocrlf", "false"], &env),
+        "autocrlf false",
+    );
+    fs::write(repo.join(".gitattributes"), "sub/*.txt text eol=lf\n").unwrap();
+    fs::write(repo.join("root.txt"), "root-one\n").unwrap();
+    fs::write(sub.join("a.txt"), "one\ntwo\n").unwrap();
+    fs::write(sub.join("b.csv"), b"k,v\r\n1,2\r\n").unwrap();
+    assert_ok(
+        &run_arks(
+            &repo,
+            &[
+                "add",
+                ".gitattributes",
+                "root.txt",
+                "sub/a.txt",
+                "sub/b.csv",
+            ],
+            &env,
+        ),
+        "add",
+    );
+    assert_ok(&run_arks(&repo, &["commit", "-m", "base"], &env), "commit");
+
+    assert_ok(
+        &run_arks(&repo, &["config", "core.autocrlf", "true"], &env),
+        "autocrlf true",
+    );
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    fs::write(sub.join("a.txt"), b"one\r\ntwo\r\n").unwrap();
+    fs::write(sub.join("b.csv"), b"k,v\r\n1,2\r\n").unwrap();
+
+    let clean_rel = assert_ok(
+        &run_arks(&sub, &["diff", "--relative", "--stat"], &env),
+        "diff relative clean",
+    );
+    assert!(
+        clean_rel.is_empty(),
+        "diff --relative --stat must be empty on clean CRLF/icrlf subdir, got:\n{clean_rel}"
+    );
+
+    // 1-line edit on root.txt + both files inside sub/ with CRLF
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    fs::write(repo.join("root.txt"), b"root-two\r\n").unwrap();
+    fs::write(sub.join("a.txt"), b"one\r\nthree\r\n").unwrap();
+    fs::write(sub.join("b.csv"), b"k,v\r\n3,4\r\n").unwrap();
+    let edit_rel = assert_ok(
+        &run_arks(&sub, &["diff", "--relative", "--stat"], &env),
+        "diff relative edit",
+    );
+    assert!(
+        !edit_rel.contains("sub/")
+            && !edit_rel.contains("root.txt")
+            && edit_rel.contains("a.txt")
+            && edit_rel.contains("b.csv")
+            && edit_rel.contains("2 files changed, 2 insertions(+), 2 deletions(-)"),
+        "expected sub/ stripped and root.txt excluded in diff --relative --stat, got:\n{edit_rel}"
+    );
+
+    let raw_rel = assert_ok(
+        &run_arks(&sub, &["diff", "--relative", "--raw"], &env),
+        "diff relative raw",
+    );
+    assert!(
+        !raw_rel.contains("sub/")
+            && !raw_rel.contains("root.txt")
+            && raw_rel.contains("\ta.txt")
+            && raw_rel.contains("\tb.csv"),
+        "expected sub/ stripped and root.txt excluded in diff --relative --raw, got:\n{raw_rel}"
+    );
+
+    // Subdirectory-relative pathspec must resolve to sub/a.txt with CRLF normalization
+    let patch_sub = assert_ok(
+        &run_arks(&sub, &["diff", "a.txt"], &env),
+        "diff subdir pathspec",
+    );
+    assert!(
+        !patch_sub.is_empty()
+            && patch_sub.contains("a/sub/a.txt")
+            && patch_sub.contains("b/sub/a.txt")
+            && !patch_sub.contains("b.csv")
+            && !patch_sub.contains("root.txt")
+            && patch_sub.contains("-two\n")
+            && patch_sub.contains("+three\n"),
+        "expected subdir pathspec 'a.txt' to diff sub/a.txt with CRLF normalization, got:\n{patch_sub}"
+    );
+
+    let patch_parent = assert_ok(
+        &run_arks(&sub, &["diff", "--", "../root.txt"], &env),
+        "diff parent pathspec",
+    );
+    assert!(
+        patch_parent.contains("a/root.txt")
+            && patch_parent.contains("b/root.txt")
+            && !patch_parent.contains("sub/")
+            && patch_parent.contains("-root-one\n")
+            && patch_parent.contains("+root-two\n"),
+        "expected '../root.txt' pathspec from sub/ to diff root.txt, got:\n{patch_parent}"
+    );
+
+    // Plumbing diff-files / diff-index must honor --relative and subdir pathspecs too
+    for cmd in [
+        &["diff-files", "--relative"][..],
+        &["diff-index", "--relative", "HEAD"][..],
+    ] {
+        let out = assert_ok(&run_arks(&sub, cmd, &env), &format!("{cmd:?}"));
+        assert!(
+            !out.contains("sub/")
+                && !out.contains("root.txt")
+                && out.contains("\ta.txt")
+                && out.contains("\tb.csv"),
+            "expected {cmd:?} to strip sub/ and exclude root.txt, got:\n{out}"
+        );
+    }
+    for cmd in [
+        &["diff-files", "a.txt"][..],
+        &["diff-index", "HEAD", "a.txt"][..],
+    ] {
+        let out = assert_ok(&run_arks(&sub, cmd, &env), &format!("{cmd:?}"));
+        assert!(
+            out.contains("\tsub/a.txt") && !out.contains("b.csv") && !out.contains("root.txt"),
+            "expected {cmd:?} to filter strictly to sub/a.txt, got:\n{out}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_respects_unix_core_filemode_true_and_false() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let global_cfg = create_empty_global_cfg(&tmp);
+    let env = [("GIT_CONFIG_GLOBAL", global_cfg.as_str())];
+    let repo = tmp.path().join("diff-unix-filemode");
+    fs::create_dir_all(&repo).unwrap();
+
+    assert_ok(
+        &run_arks(&repo, &["init", "-q", "-b", "main"], &env),
+        "init",
+    );
+    let script = repo.join("run.sh");
+    fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+    assert_ok(&run_arks(&repo, &["add", "run.sh"], &env), "add");
+    assert_ok(&run_arks(&repo, &["commit", "-m", "base"], &env), "commit");
+
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+
+    assert_ok(
+        &run_arks(&repo, &["config", "core.filemode", "true"], &env),
+        "filemode true",
+    );
+    let patch_true = assert_ok(&run_arks(&repo, &["diff"], &env), "diff filemode true");
+    assert!(
+        patch_true.contains("old mode 100644") && patch_true.contains("new mode 100755"),
+        "core.filemode=true on Unix must report 100644->100755:\n{patch_true}"
+    );
+
+    assert_ok(
+        &run_arks(&repo, &["config", "core.filemode", "false"], &env),
+        "filemode false",
+    );
+    let stat_false = assert_ok(
+        &run_arks(&repo, &["diff", "--stat"], &env),
+        "diff stat filemode false",
+    );
+    assert!(
+        stat_false.is_empty(),
+        "core.filemode=false must suppress mode-only diff, got:\n{stat_false}"
+    );
+}
