@@ -8,7 +8,7 @@ use arks_config::ConfigSet;
 use serde_json::{Value, json};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DEFAULT_PORT: u16 = 8787;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -85,7 +85,7 @@ fn serve_connection(model: &GitkModel, stream: &mut TcpStream) {
         Ok(None) | Err(_) => return,
     };
 
-    let (method, response) = match parse_request_line(&raw) {
+    let (method, response) = match parse_http_request(&raw) {
         Ok((method, target)) => {
             if method != "GET" && method != "HEAD" {
                 (method, method_not_allowed())
@@ -93,7 +93,8 @@ fn serve_connection(model: &GitkModel, stream: &mut TcpStream) {
                 (method, route_request(model, &target))
             }
         }
-        Err(()) => ("GET", bad_request()),
+        Err(RequestError::Forbidden) => ("GET", forbidden()),
+        Err(RequestError::BadRequest) => ("GET", bad_request()),
     };
 
     let _ = write_response(stream, &response, method == "HEAD");
@@ -102,7 +103,16 @@ fn serve_connection(model: &GitkModel, stream: &mut TcpStream) {
 fn read_request_head(stream: &mut TcpStream) -> std::io::Result<Option<Vec<u8>>> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
+    let deadline = Instant::now() + SOCKET_TIMEOUT;
     loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "request header timeout",
+            ));
+        }
+        let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
         match stream.read(&mut chunk) {
             Ok(0) => {
                 if buf.is_empty() {
@@ -131,19 +141,113 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
         .or_else(|| buf.windows(2).position(|w| w == b"\n\n"))
 }
 
-fn parse_request_line(raw: &[u8]) -> Result<(&str, String), ()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestError {
+    BadRequest,
+    Forbidden,
+}
+
+fn is_loopback_host(raw: &str) -> bool {
+    let host = raw.trim();
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix("[::1]") {
+        if rest.is_empty() {
+            return true;
+        }
+        return rest
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+    }
+    let (name, port) = match host.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host, None),
+    };
+    if let Some(p) = port
+        && (p.is_empty() || p.parse::<u16>().is_err())
+    {
+        return false;
+    }
+    name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1"
+}
+
+fn is_loopback_origin(raw: &str) -> bool {
+    let origin = raw.trim();
+    if origin.is_empty() {
+        return true;
+    }
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") || rest.contains('/') {
+        return false;
+    }
+    is_loopback_host(rest)
+}
+
+fn parse_http_request(raw: &[u8]) -> Result<(&str, String), RequestError> {
     if raw.is_empty() {
-        return Err(());
+        return Err(RequestError::BadRequest);
     }
-    let text = std::str::from_utf8(raw).map_err(|_| ())?;
-    let first_line = text.lines().next().ok_or(())?.trim_end_matches('\r');
+    let text = std::str::from_utf8(raw).map_err(|_| RequestError::BadRequest)?;
+    let mut lines = text.lines();
+    let first_line = lines
+        .next()
+        .ok_or(RequestError::BadRequest)?
+        .trim_end_matches('\r');
     let mut parts = first_line.split_whitespace();
-    let method = parts.next().ok_or(())?;
-    let target = parts.next().ok_or(())?;
-    let version = parts.next().ok_or(())?;
-    if parts.next().is_some() || !version.starts_with("HTTP/1.") || !target.starts_with('/') {
-        return Err(());
+    let method = parts.next().ok_or(RequestError::BadRequest)?;
+    let target = parts.next().ok_or(RequestError::BadRequest)?;
+    let version = parts.next().ok_or(RequestError::BadRequest)?;
+    if parts.next().is_some()
+        || (version != "HTTP/1.1" && version != "HTTP/1.0")
+        || !target.starts_with('/')
+    {
+        return Err(RequestError::BadRequest);
     }
+
+    let mut host: Option<&str> = None;
+    let mut origin: Option<&str> = None;
+    let mut fetch_site: Option<&str> = None;
+    for raw_line in lines {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            return Err(RequestError::BadRequest);
+        };
+        let key = name.trim();
+        let val = val.trim();
+        if key.eq_ignore_ascii_case("host") {
+            if host.is_some() {
+                return Err(RequestError::BadRequest);
+            }
+            host = Some(val);
+        } else if key.eq_ignore_ascii_case("origin") {
+            origin = Some(val);
+        } else if key.eq_ignore_ascii_case("sec-fetch-site") {
+            fetch_site = Some(val);
+        }
+    }
+
+    match host {
+        Some(h) if !is_loopback_host(h) => return Err(RequestError::Forbidden),
+        None if version == "HTTP/1.1" => return Err(RequestError::BadRequest),
+        _ => {}
+    }
+    if let Some(o) = origin
+        && !is_loopback_origin(o)
+    {
+        return Err(RequestError::Forbidden);
+    }
+    if let Some(site) = fetch_site
+        && site.eq_ignore_ascii_case("cross-site")
+    {
+        return Err(RequestError::Forbidden);
+    }
+
     let clean_target = target.split('#').next().unwrap_or(target);
     Ok((method, clean_target.to_string()))
 }
@@ -188,6 +292,15 @@ fn bad_request() -> HttpResponse {
     )
 }
 
+fn forbidden() -> HttpResponse {
+    HttpResponse::err(
+        403,
+        "Forbidden",
+        "text/plain; charset=utf-8",
+        b"403 Forbidden\n".to_vec(),
+    )
+}
+
 fn method_not_allowed() -> HttpResponse {
     let mut resp = HttpResponse::err(
         405,
@@ -228,6 +341,9 @@ fn write_response(
          Content-Length: {}\r\n\
          Content-Security-Policy: {CSP_HEADER}\r\n\
          X-Content-Type-Options: nosniff\r\n\
+         X-Frame-Options: DENY\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         Cross-Origin-Resource-Policy: same-origin\r\n\
          Cache-Control: no-store\r\n\
          Connection: close\r\n",
         resp.status,
@@ -549,49 +665,52 @@ fn render_commits_json(model: &GitkModel, query: &str) -> String {
     let (q, ref_filter, limit) = parse_query_params(query);
     let mut commits_json = Vec::new();
 
-    for c in &model.commits {
-        if let Some(ref target) = ref_filter
-            && !commit_matches_ref(c, target)
-        {
-            continue;
-        }
-        if let Some(ref q_lower) = q
-            && !commit_matches_query(c, q_lower)
-        {
-            continue;
-        }
-        let edges: Vec<Value> = c
-            .edges
-            .iter()
-            .map(|e| {
-                json!({
-                    "from_col": e.from_col,
-                    "to_col": e.to_col,
-                    "to_row": e.to_row,
-                    "color": e.color,
+    if limit != Some(0) {
+        for c in &model.commits {
+            if let Some(ref target) = ref_filter
+                && !commit_matches_ref(c, target)
+            {
+                continue;
+            }
+            if let Some(ref q_lower) = q
+                && !commit_matches_query(c, q_lower)
+            {
+                continue;
+            }
+            let edges: Vec<Value> = c
+                .edges
+                .iter()
+                .map(|e| {
+                    json!({
+                        "from_col": e.from_col,
+                        "to_col": e.to_col,
+                        "to_row": e.to_row,
+                        "color": e.color,
+                    })
                 })
-            })
-            .collect();
-        let refs: Vec<Value> = c.refs.iter().map(ref_badge_json).collect();
-        let parents: Vec<String> = c.parents.iter().map(|p| p.to_hex()).collect();
-        commits_json.push(json!({
-            "oid": c.oid.to_hex(),
-            "short_oid": c.short_oid,
-            "parents": parents,
-            "subject": c.subject,
-            "author": format!("{} <{}>", c.author_name, c.author_email),
-            "author_name": c.author_name,
-            "author_date": c.author_date,
-            "lane": c.lane,
-            "color": c.color,
-            "max_lanes": c.max_lanes,
-            "edges": edges,
-            "refs": refs,
-        }));
-        if let Some(max) = limit
-            && commits_json.len() >= max
-        {
-            break;
+                .collect();
+            let refs: Vec<Value> = c.refs.iter().map(ref_badge_json).collect();
+            let parents: Vec<String> = c.parents.iter().map(|p| p.to_hex()).collect();
+            commits_json.push(json!({
+                "oid": c.oid.to_hex(),
+                "short_oid": c.short_oid,
+                "parents": parents,
+                "subject": c.subject,
+                "author": format!("{} <{}>", c.author_name, c.author_email),
+                "author_name": c.author_name,
+                "author_date": c.author_date,
+                "graph_prefix": c.graph_prefix,
+                "lane": c.lane,
+                "color": c.color,
+                "max_lanes": c.max_lanes,
+                "edges": edges,
+                "refs": refs,
+            }));
+            if let Some(max) = limit
+                && commits_json.len() >= max
+            {
+                break;
+            }
         }
     }
 
@@ -606,7 +725,7 @@ fn render_commits_json(model: &GitkModel, query: &str) -> String {
 
 fn find_commit_index(model: &GitkModel, oid_query: &str) -> Option<usize> {
     let needle = oid_query.trim().to_ascii_lowercase();
-    if needle.is_empty() {
+    if needle.len() < 4 || !needle.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     if let Some(exact) = model.commits.iter().position(|c| c.oid.to_hex() == needle) {
@@ -999,7 +1118,7 @@ const APP_JS: &str = r##"(() => {
 
       const tdGraph = document.createElement("td");
       tdGraph.className = "col-graph";
-      tdGraph.textContent = `*`;
+      tdGraph.textContent = c.graph_prefix || "*";
       tr.appendChild(tdGraph);
 
       const tdOid = document.createElement("td");
@@ -1361,6 +1480,9 @@ mod tests {
         assert!(raw_http.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(raw_http.contains(&format!("Content-Security-Policy: {CSP_HEADER}\r\n")));
         assert!(raw_http.contains("X-Content-Type-Options: nosniff\r\n"));
+        assert!(raw_http.contains("X-Frame-Options: DENY\r\n"));
+        assert!(raw_http.contains("Referrer-Policy: no-referrer\r\n"));
+        assert!(raw_http.contains("Cross-Origin-Resource-Policy: same-origin\r\n"));
         assert!(raw_http.contains("Cache-Control: no-store\r\n"));
         assert!(raw_http.contains("Connection: close\r\n"));
 
@@ -1439,5 +1561,93 @@ mod tests {
 
         let missing_commit = route_request(&model, "/api/commit/deadbeef");
         assert_eq!(missing_commit.status, 404);
+
+        let zero_limit = route_request(&model, "/api/commits?limit=0");
+        assert_eq!(zero_limit.status, 200);
+        let zero_val: Value = serde_json::from_slice(&zero_limit.body).unwrap();
+        assert_eq!(zero_val["commits"].as_array().unwrap().len(), 0);
+        assert_eq!(zero_val["total"], 2);
+
+        assert_eq!(
+            route_request(&model, "/api/commit/../../etc/passwd").status,
+            404
+        );
+        assert_eq!(
+            route_request(&model, &format!("/api/commit/{}", &c2.to_hex()[..1])).status,
+            404
+        );
+    }
+
+    fn send_raw_http(model: &GitkModel, request: &[u8]) -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req = request.to_vec();
+        let handle = std::thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.write_all(&req).unwrap();
+            let mut resp = String::new();
+            BufReader::new(client).read_to_string(&mut resp).unwrap();
+            resp
+        });
+        let (mut stream, _) = listener.accept().unwrap();
+        serve_connection(model, &mut stream);
+        drop(stream);
+        handle.join().unwrap()
+    }
+
+    #[test]
+    fn rejects_dns_rebinding_and_cross_site_requests() {
+        let (_tmp, model, _c1, _c2) = build_sample_model();
+
+        for bad_host in [
+            "evil.example",
+            "evil.example:8787",
+            "127.0.0.1.evil.example",
+            "localhost.evil.example",
+            "192.168.1.5:8787",
+        ] {
+            let req = format!("GET /api/commits HTTP/1.1\r\nHost: {bad_host}\r\n\r\n");
+            let resp = send_raw_http(&model, req.as_bytes());
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+                "host {bad_host} should be rejected: {resp}"
+            );
+        }
+
+        // HTTP/1.1 without Host header -> 400 Bad Request.
+        let no_host = send_raw_http(&model, b"GET / HTTP/1.1\r\n\r\n");
+        assert!(no_host.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+        // Duplicate Host header -> 400 Bad Request.
+        let dup_host = send_raw_http(
+            &model,
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.example\r\n\r\n",
+        );
+        assert!(dup_host.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+        // Cross-site Origin and Sec-Fetch-Site -> 403 Forbidden.
+        let bad_origin = send_raw_http(
+            &model,
+            b"GET /api/commits HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: https://evil.example\r\n\r\n",
+        );
+        assert!(bad_origin.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+        let cross_site = send_raw_http(
+            &model,
+            b"GET /api/commits HTTP/1.1\r\nHost: localhost:8787\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+        );
+        assert!(cross_site.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+
+        // Valid loopback variants succeed.
+        for good_host in ["127.0.0.1:8787", "localhost:8787", "[::1]:8787"] {
+            let req = format!(
+                "GET /api/commits HTTP/1.1\r\nHost: {good_host}\r\nOrigin: http://{good_host}\r\nSec-Fetch-Site: same-origin\r\n\r\n"
+            );
+            let resp = send_raw_http(&model, req.as_bytes());
+            assert!(
+                resp.starts_with("HTTP/1.1 200 OK\r\n"),
+                "loopback host {good_host} should succeed: {resp}"
+            );
+        }
     }
 }
