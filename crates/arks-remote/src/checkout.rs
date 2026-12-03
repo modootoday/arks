@@ -124,7 +124,9 @@ pub fn checkout_tree(repo: &Repository, work: &Path, tree: &Oid) -> Result<(), R
     let prior = load_stage0_index(repo)?;
     let mut jobs = Vec::new();
     let mut kept = HashSet::new();
-    let mut made_dirs = HashSet::new();
+    let mut symlink_paths_ci = HashSet::new();
+    let mut dir_prefixes_ci = HashSet::new();
+    let mut gitlink_rels = Vec::new();
     collect_jobs(
         repo,
         work,
@@ -134,16 +136,37 @@ pub fn checkout_tree(repo: &Repository, work: &Path, tree: &Oid) -> Result<(), R
         policy.symlinks,
         &mut jobs,
         &mut kept,
-        &mut made_dirs,
+        &mut symlink_paths_ci,
+        &mut dir_prefixes_ci,
+        &mut gitlink_rels,
     )?;
-    // Drop previously tracked paths that did not reappear (hard-reset style).
+    for link_ci in &symlink_paths_ci {
+        if dir_prefixes_ci.contains(link_ci) {
+            return Err(RemoteError::Protocol(format!(
+                "unsafe tree: symlink collides with directory prefix '{link_ci}'"
+            )));
+        }
+    }
+    // Drop previously tracked paths that did not reappear (hard-reset style) BEFORE
+    // creating new directories so replaced symlinks are unlinked first.
     for path in prior.keys() {
         if kept.contains(path.as_str()) {
             continue;
         }
         let p = join_rel(work, path)?;
-        if p.is_file() || p.is_symlink() {
+        if fs::symlink_metadata(&p)
+            .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
+        {
             let _ = fs::remove_file(&p);
+        }
+    }
+    let mut made_dirs = HashSet::new();
+    for rel in &gitlink_rels {
+        ensure_safe_dir(work, rel, true, &mut made_dirs)?;
+    }
+    for job in &jobs {
+        if let CheckoutJob::Write { rel, .. } = job {
+            ensure_safe_dir(work, rel, false, &mut made_dirs)?;
         }
     }
     let mut entries = materialize_jobs(repo, work, &policy, jobs)?;
@@ -183,6 +206,21 @@ enum CheckoutJob {
     },
 }
 
+fn record_dir_prefixes(rel: &str, out: &mut HashSet<String>) {
+    let mut cur = String::new();
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        if !cur.is_empty() {
+            cur.push('/');
+        }
+        cur.push_str(&part.to_ascii_lowercase());
+        out.insert(cur.clone());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_jobs(
     repo: &Repository,
@@ -193,7 +231,9 @@ fn collect_jobs(
     symlinks_enabled: bool,
     jobs: &mut Vec<CheckoutJob>,
     kept: &mut HashSet<String>,
-    made_dirs: &mut HashSet<PathBuf>,
+    symlink_paths_ci: &mut HashSet<String>,
+    dir_prefixes_ci: &mut HashSet<String>,
+    gitlink_rels: &mut Vec<String>,
 ) -> Result<(), RemoteError> {
     let obj = repo
         .store()
@@ -209,8 +249,11 @@ fn collect_jobs(
         Tree::decode(&obj.payload, OidKind::Sha1).map_err(|e| RemoteError::Msg(e.to_string()))?;
     for entry in tree.entries {
         if entry.name.contains('/')
+            || entry.name.contains('\\')
+            || entry.name.contains('\0')
             || entry.name == "."
             || entry.name == ".."
+            || entry.name.eq_ignore_ascii_case(".git")
             || entry.name.is_empty()
         {
             return Err(RemoteError::Protocol(format!(
@@ -228,22 +271,28 @@ fn collect_jobs(
             rel
         };
         match entry.mode {
-            TreeMode::Tree => collect_jobs(
-                repo,
-                work,
-                &entry.oid,
-                &rel,
-                prior,
-                symlinks_enabled,
-                jobs,
-                kept,
-                made_dirs,
-            )?,
+            TreeMode::Tree => {
+                dir_prefixes_ci.insert(rel.to_ascii_lowercase());
+                collect_jobs(
+                    repo,
+                    work,
+                    &entry.oid,
+                    &rel,
+                    prior,
+                    symlinks_enabled,
+                    jobs,
+                    kept,
+                    symlink_paths_ci,
+                    dir_prefixes_ci,
+                    gitlink_rels,
+                )?;
+            }
             TreeMode::Gitlink => {
                 // Superproject checkout stages the gitlink; does not recurse into
                 // the submodule (git-checkout without --recurse-submodules).
-                let path = join_rel(work, &rel)?;
-                ensure_dir(&path, made_dirs)?;
+                let _ = join_rel(work, &rel)?;
+                record_dir_prefixes(&rel, dir_prefixes_ci);
+                gitlink_rels.push(rel.clone());
                 kept.insert(rel.clone());
                 jobs.push(CheckoutJob::Keep(IndexEntry {
                     ctime_sec: 0,
@@ -264,9 +313,13 @@ fn collect_jobs(
             }
             TreeMode::File | TreeMode::Executable | TreeMode::Symlink => {
                 let path = join_rel(work, &rel)?;
+                record_dir_prefixes(&rel, dir_prefixes_ci);
                 let mode = match entry.mode {
                     TreeMode::Executable => 0o100755,
-                    TreeMode::Symlink => 0o120000,
+                    TreeMode::Symlink => {
+                        symlink_paths_ci.insert(rel.to_ascii_lowercase());
+                        0o120000
+                    }
                     _ => 0o100644,
                 };
                 let prior_e = prior.get(&rel);
@@ -283,9 +336,6 @@ fn collect_jobs(
                     e.path = rel;
                     jobs.push(CheckoutJob::Keep(e));
                 } else {
-                    if let Some(parent) = path.parent() {
-                        ensure_dir(parent, made_dirs)?;
-                    }
                     jobs.push(CheckoutJob::Write {
                         rel,
                         path,
@@ -494,6 +544,7 @@ fn write_cached_blob(
     if blob.kind != ObjectKind::Blob {
         return Err(RemoteError::Protocol(format!("path {rel} is not a blob")));
     }
+    verify_no_symlink_ancestors(work, rel)?;
     let size = if mode == 0o120000 {
         if let Ok(meta) = fs::symlink_metadata(path) {
             let res = if meta.file_type().is_dir() {
@@ -540,9 +591,10 @@ fn write_cached_blob(
         let out = policy.normalize_checkout(work, rel, &payload);
         fs::write(path, out.as_ref()).map_err(|e| RemoteError::Msg(e.to_string()))?;
         #[cfg(unix)]
-        if mode == 0o100755 {
+        {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+            let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
+            fs::set_permissions(path, fs::Permissions::from_mode(perm))
                 .map_err(|e| RemoteError::Msg(e.to_string()))?;
         }
         u32::try_from(out.len()).unwrap_or(u32::MAX)
@@ -717,19 +769,75 @@ fn run_filter_command(
     Ok(out.stdout)
 }
 
-fn ensure_dir(path: &Path, made: &mut HashSet<PathBuf>) -> Result<(), RemoteError> {
-    if made.contains(path) {
-        return Ok(());
+fn verify_no_symlink_ancestors(work: &Path, rel: &str) -> Result<(), RemoteError> {
+    let mut cur = work.to_path_buf();
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        cur.push(part);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(RemoteError::Protocol(format!(
+                "refusing to write through symlink ancestor '{part}' for '{rel}'"
+            )));
+        }
     }
-    fs::create_dir_all(path).map_err(|e| RemoteError::Msg(e.to_string()))?;
-    made.insert(path.to_path_buf());
+    Ok(())
+}
+
+fn ensure_safe_dir(
+    work: &Path,
+    rel: &str,
+    include_leaf: bool,
+    made: &mut HashSet<PathBuf>,
+) -> Result<(), RemoteError> {
+    let comps: Vec<&str> = rel.split('/').collect();
+    let dir_count = if include_leaf {
+        comps.len()
+    } else {
+        comps.len().saturating_sub(1)
+    };
+    let mut cur = work.to_path_buf();
+    for part in &comps[..dir_count] {
+        cur.push(part);
+        if made.contains(&cur) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(RemoteError::Protocol(format!(
+                    "refusing to traverse symlink directory '{part}' for '{rel}'"
+                )));
+            }
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(RemoteError::Msg(format!(
+                    "cannot create directory '{}': non-directory in the way",
+                    cur.display()
+                )));
+            }
+            Err(_) => {
+                fs::create_dir(&cur).map_err(|e| RemoteError::Msg(e.to_string()))?;
+            }
+        }
+        made.insert(cur.clone());
+    }
     Ok(())
 }
 
 fn join_rel(work: &Path, rel: &str) -> Result<PathBuf, RemoteError> {
     let mut path = work.to_path_buf();
     for part in rel.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.contains('\\')
+            || part.contains('\0')
+            || part.eq_ignore_ascii_case(".git")
+        {
             return Err(RemoteError::Protocol(format!("unsafe path {rel}")));
         }
         path.push(part);
@@ -1377,4 +1485,151 @@ fn parse_env_config_parameters(s: &str) -> Vec<(String, Option<String>)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod adversarial_tests {
+    use super::*;
+    use arks_object::{ObjectKind, RawObject, Tree, TreeEntry, TreeMode};
+    use arks_store::{ObjectFormat, ObjectStore};
+    use tempfile::TempDir;
+
+    fn init_repo() -> (TempDir, PathBuf, Repository) {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path().join("work");
+        let gd = work.join(".git");
+        fs::create_dir_all(gd.join("objects")).unwrap();
+        fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        fs::write(gd.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(
+            gd.join("config"),
+            b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        let repo = Repository::open(&gd).unwrap();
+        (tmp, work, repo)
+    }
+
+    fn put_blob(repo: &mut Repository, data: &[u8]) -> Oid {
+        repo.store_mut()
+            .put(ObjectFormat::Sha1, &RawObject::new(ObjectKind::Blob, data))
+            .unwrap()
+    }
+
+    fn put_tree(repo: &mut Repository, mut entries: Vec<TreeEntry>) -> Oid {
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let bytes = Tree { entries }.encode().unwrap();
+        repo.store_mut()
+            .put(ObjectFormat::Sha1, &RawObject::new(ObjectKind::Tree, bytes))
+            .unwrap()
+    }
+
+    #[test]
+    fn refuses_symlink_directory_prefix_collision_in_same_tree() {
+        let (tmp, work, mut repo) = init_repo();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        let link_blob = put_blob(&mut repo, outside.to_string_lossy().as_bytes());
+        let file_blob = put_blob(&mut repo, b"pwned\n");
+        let sub_tree = put_tree(
+            &mut repo,
+            vec![TreeEntry {
+                mode: TreeMode::File,
+                name: "escape.txt".into(),
+                oid: file_blob,
+            }],
+        );
+        // Case-insensitive collision between symlink `Sub` and tree `sub`.
+        let root_tree = put_tree(
+            &mut repo,
+            vec![
+                TreeEntry {
+                    mode: TreeMode::Symlink,
+                    name: "Sub".into(),
+                    oid: link_blob,
+                },
+                TreeEntry {
+                    mode: TreeMode::Tree,
+                    name: "sub".into(),
+                    oid: sub_tree,
+                },
+            ],
+        );
+
+        let err = checkout_tree(&repo, &work, &root_tree).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink collides with directory"),
+            "{err}"
+        );
+        assert!(!outside.join("escape.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_writing_through_existing_symlink_ancestor_and_resets_exec_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (tmp, work, mut repo) = init_repo();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("sub")).unwrap();
+
+        let file_blob = put_blob(&mut repo, b"pwned\n");
+        let sub_tree = put_tree(
+            &mut repo,
+            vec![TreeEntry {
+                mode: TreeMode::File,
+                name: "escape.txt".into(),
+                oid: file_blob,
+            }],
+        );
+        let root_tree = put_tree(
+            &mut repo,
+            vec![TreeEntry {
+                mode: TreeMode::Tree,
+                name: "sub".into(),
+                oid: sub_tree,
+            }],
+        );
+
+        let err = checkout_tree(&repo, &work, &root_tree).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!outside.join("escape.txt").exists());
+
+        // Verify 100755 -> 100644 permission downgrade resets execute bit on disk.
+        let _ = fs::remove_file(work.join("sub"));
+        let script_blob = put_blob(&mut repo, b"#!/bin/sh\necho ok\n");
+        let exec_tree = put_tree(
+            &mut repo,
+            vec![TreeEntry {
+                mode: TreeMode::Executable,
+                name: "run.sh".into(),
+                oid: script_blob,
+            }],
+        );
+        checkout_tree(&repo, &work, &exec_tree).unwrap();
+        let m1 = fs::metadata(work.join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111;
+        assert_ne!(m1, 0, "expected +x on 100755");
+
+        let plain_tree = put_tree(
+            &mut repo,
+            vec![TreeEntry {
+                mode: TreeMode::File,
+                name: "run.sh".into(),
+                oid: script_blob,
+            }],
+        );
+        checkout_tree(&repo, &work, &plain_tree).unwrap();
+        let m2 = fs::metadata(work.join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111;
+        assert_eq!(m2, 0, "expected -x after downgrade to 100644");
+    }
 }

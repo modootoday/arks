@@ -695,8 +695,12 @@ pub fn merge_bases(repo: &Repository, a: &Oid, b: &Oid) -> CliResult<Vec<Oid>> {
         return Ok(Vec::new());
     }
     // Any common ancestor that is a parent of another common ancestor is non-maximal.
+    // Respect shallow graft boundaries so cut parents are never traversed.
     let mut non_maximal = HashSet::new();
     for c in &common_set {
+        if repo.is_shallow_commit(c) {
+            continue;
+        }
         let commit = read_commit(repo, c)?;
         for parent in &commit.parents {
             if common_set.contains(parent) {
@@ -709,10 +713,13 @@ pub fn merge_bases(repo: &Repository, a: &Oid, b: &Oid) -> CliResult<Vec<Oid>> {
         .filter(|c| !non_maximal.contains(c))
         .collect();
     out.sort_by_key(|o| {
-        std::cmp::Reverse(
-            read_commit(repo, o)
-                .map(|c| c.committer.timestamp)
-                .unwrap_or(0),
+        (
+            std::cmp::Reverse(
+                read_commit(repo, o)
+                    .map(|c| c.committer.timestamp)
+                    .unwrap_or(0),
+            ),
+            o.to_hex(),
         )
     });
     Ok(out)
@@ -1712,5 +1719,31 @@ mod tests {
         let bases = merge_bases(&repo, &left, &right).unwrap();
         assert_eq!(bases, vec![tip]);
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn merge_bases_respects_shallow_boundary_and_is_deterministic() {
+        let (_tmp, mut repo) = init_test_repo();
+        let root = mk_test_commit(&mut repo, vec![], 1_700_000_000, "root");
+        // Equal timestamps on criss-cross bases a and b must produce deterministic OID-sorted order.
+        let a = mk_test_commit(&mut repo, vec![root], 1_700_000_050, "a");
+        let b = mk_test_commit(&mut repo, vec![root], 1_700_000_050, "b");
+        let c1 = mk_test_commit(&mut repo, vec![a, b], 1_700_000_060, "c1");
+        let c2 = mk_test_commit(&mut repo, vec![b, a], 1_700_000_060, "c2");
+        let mut expected = vec![a, b];
+        expected.sort_by_key(|o| o.to_hex());
+        for _ in 0..8 {
+            assert_eq!(merge_bases(&repo, &c1, &c2).unwrap(), expected);
+        }
+
+        // Shallow boundary: mark `s` as shallow (cutting edge `s -> root`), while `other`
+        // still reaches `root` through an unshallowed path so both `s` and `root` are in
+        // `common_set`. Because `s` is shallow, `root` must remain maximal alongside `s`.
+        let s = mk_test_commit(&mut repo, vec![root], 1_700_000_100, "shallow-cut");
+        let tip1 = mk_test_commit(&mut repo, vec![s, root], 1_700_000_110, "tip1");
+        let tip2 = mk_test_commit(&mut repo, vec![s, root], 1_700_000_120, "tip2");
+        std::fs::write(repo.git_dir().join("shallow"), format!("{}\n", s.to_hex())).unwrap();
+        let reopened = Repository::open(repo.git_dir()).unwrap();
+        assert_eq!(merge_bases(&reopened, &tip1, &tip2).unwrap(), vec![s, root]);
     }
 }

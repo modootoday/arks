@@ -180,6 +180,20 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     let prior_index = read_index(&repo).map(|i| i.entries).unwrap_or_default();
     let prior_paths: Vec<String> = prior_index.iter().map(|e| e.path.clone()).collect();
     let old = repo.head_oid().ok();
+    // Apply worktree/index transitions BEFORE advancing HEAD so a refused checkout
+    // (e.g. symlink directory escape or conflict) never leaves HEAD silently moved.
+    match mode {
+        "keep" => {
+            crate::cmd::switch_tree::two_way_switch(&repo, &work, old.as_ref(), &target)?;
+        }
+        "merge" => {
+            merge_reset_tree(&repo, &work, &target)?;
+        }
+        "hard" => {
+            reset_tree_paths(&repo, &work, &target, &prior_paths)?;
+        }
+        _ => {}
+    }
     match repo.head_target()? {
         RefTarget::Symbolic(name) => {
             repo.refs_mut().update(&name, &target, old.as_ref())?;
@@ -202,19 +216,10 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
             }
         };
     }
-    if mode == "soft" {
-        return Ok(());
-    }
-    if mode == "keep" {
-        crate::cmd::switch_tree::two_way_switch(&repo, &work, old.as_ref(), &target)?;
-        return Ok(());
-    }
-    if mode == "merge" {
-        merge_reset_tree(&repo, &work, &target)?;
+    if mode == "soft" || mode == "keep" || mode == "merge" {
         return Ok(());
     }
     if mode == "hard" {
-        reset_tree_paths(&repo, &work, &target, &prior_paths)?;
         if !quiet {
             let subject = crate::cmd::log_format::read_commit(&repo, &target)
                 .map(|c| c.subject().to_string())
@@ -367,28 +372,76 @@ fn merge_reset_tree(repo: &Repository, work: &Path, target: &Oid) -> CliResult<(
         .filter(|e| e.stage() == 0)
         .map(|e| (e.path.clone(), e))
         .collect();
+    // Validate untracked symlink ancestors before removing or writing anything.
+    for p in tgt.keys() {
+        let mut cur = work.to_path_buf();
+        let mut parts = p.split('/').peekable();
+        let mut prefix = String::new();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_none() {
+                break;
+            }
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            cur.push(part);
+            if idx.contains_key(&prefix) && !tgt.contains_key(&prefix) {
+                continue;
+            }
+            if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(CliError::Msg(format!(
+                    "refusing to traverse symlink directory '{part}' for '{p}'"
+                )));
+            }
+        }
+    }
     let mut entries = Vec::new();
-    for (p, e) in &idx {
+    for p in idx.keys() {
         if !tgt.contains_key(p) {
             let abs = work.join(p);
-            if abs.is_file() || abs.is_symlink() {
+            if fs::symlink_metadata(&abs)
+                .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
+            {
                 fs::remove_file(&abs)?;
             }
-            let _ = e;
         }
     }
     for (p, f) in &tgt {
         match idx.get(p) {
-            Some(e) if e.oid == f.oid => entries.push(e.clone()),
+            Some(e) if e.oid == f.oid && e.mode == f.mode => entries.push(e.clone()),
             _ => {
+                crate::cmd::switch_tree::ensure_safe_parent_dir(work, p)?;
                 let abs = work.join(p);
-                if let Some(parent) = abs.parent() {
-                    fs::create_dir_all(parent)?;
+                if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
+                    let _ = fs::remove_file(&abs);
                 }
-                fs::write(&abs, repo.get_object(&f.oid)?.payload)?;
-                let meta = fs::metadata(&abs)?;
+                let payload = repo.get_object(&f.oid)?.payload;
+                if f.mode == 0o120000 {
+                    let _ = fs::remove_file(&abs);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::ffi::OsStrExt;
+                        let target = std::ffi::OsStr::from_bytes(&payload);
+                        std::os::unix::fs::symlink(target, &abs)?;
+                    }
+                    #[cfg(not(unix))]
+                    fs::write(&abs, &payload)?;
+                } else {
+                    fs::write(&abs, &payload)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let perm = if f.mode == 0o100755 { 0o755 } else { 0o644 };
+                        fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
+                    }
+                }
+                let meta = fs::symlink_metadata(&abs)?;
                 let mut e = stat_entry(p, f.oid, &meta);
                 e.mode = f.mode;
+                if f.mode == 0o120000 {
+                    e.size = payload.len().min(u32::MAX as usize) as u32;
+                }
                 entries.push(e);
             }
         }
@@ -421,11 +474,39 @@ fn reset_tree_paths(
     prior_paths: &[String],
 ) -> CliResult<()> {
     let target_files = crate::cmd::switch_tree::commit_files(repo, target)?;
+    let prior_set: HashSet<&str> = prior_paths.iter().map(String::as_str).collect();
+    // Fail closed BEFORE removing prior paths or writing index if any target path
+    // would traverse an untracked symlink ancestor inside the worktree.
+    for path in target_files.keys() {
+        let mut cur = work.to_path_buf();
+        let mut parts = path.split('/').peekable();
+        let mut prefix = String::new();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_none() {
+                break;
+            }
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            cur.push(part);
+            if prior_set.contains(prefix.as_str()) && !target_files.contains_key(&prefix) {
+                continue;
+            }
+            if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(CliError::Msg(format!(
+                    "refusing to traverse symlink directory '{part}' for '{path}'"
+                )));
+            }
+        }
+    }
     // Prior tracked paths absent from the target are removed (incl. staged new files).
     for p in prior_paths {
         if !target_files.contains_key(p) {
             let abs = work.join(p);
-            if abs.is_file() || abs.is_symlink() {
+            if fs::symlink_metadata(&abs)
+                .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
+            {
                 let _ = fs::remove_file(&abs);
             }
         }
@@ -461,6 +542,11 @@ pub(crate) fn stat_entry(path: &str, oid: Oid, meta: &fs::Metadata) -> IndexEntr
     };
     #[cfg(not(unix))]
     let (dev, ino, uid, gid) = (0, 0, 0, 0);
+    let mode = if meta.file_type().is_symlink() {
+        0o120000
+    } else {
+        crate::cmd::shared::file_mode(meta)
+    };
     IndexEntry {
         ctime_sec,
         ctime_nsec,
@@ -468,7 +554,7 @@ pub(crate) fn stat_entry(path: &str, oid: Oid, meta: &fs::Metadata) -> IndexEntr
         mtime_nsec,
         dev,
         ino,
-        mode: crate::cmd::shared::file_mode(meta),
+        mode,
         uid,
         gid,
         size: meta.len().min(u32::MAX as u64) as u32,
