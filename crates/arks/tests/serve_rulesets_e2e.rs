@@ -336,14 +336,13 @@ fn serve_root_links_forge_git_root_and_pr_diff_succeeds() {
     assert_eq!(rc_code, 201, "user/repos: {rc_body}");
 
     let work = tmp.join("work");
+    // On main (v1.0.0), HTTP multi-repo routing serves single-segment `/<repo>.git`,
+    // while forge resolves `<git_root>/<owner>/<repo>.git`. Clone the bare path directly
+    // so this test exercises `--root` -> `forge_git_root` wiring cleanly.
     ok(
         arks_bin(),
         &tmp,
-        &[
-            "clone",
-            &format!("http://127.0.0.1:{http}/audit/app.git"),
-            work.to_str().unwrap(),
-        ],
+        &["clone", bare.to_str().unwrap(), work.to_str().unwrap()],
     );
     commit(arks_bin(), &work, "f1.txt", "base");
     ok(arks_bin(), &work, &["push", "-u", "origin", "main"]);
