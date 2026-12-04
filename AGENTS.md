@@ -97,6 +97,7 @@ Current program honesty (pointers only — owning SoTs win): **`v1.0.0` GA live*
 | Product git/gh spawn review | skill `review-product-subprocess` + rule `30` |
 | Governance gap matrix | `.spec/research/20261111061037-agent-governance-gap-matrix.research.md` |
 | `arks hub` / `arks daemon` / `arks agent` / self-host | `.spec/sot/arks-hub-product-intent.sot.md` · `.spec/sot/arks-daemon-product-intent.sot.md` · `.spec/sot/arks-agent-product-intent.sot.md` · `.spec/sot/arks-self-host-server.sot.md` |
+| Command-gap capture & canonical ledger | `.spec/sot/command-gap-ledger.sot.md` · `.spec/sot/command-gap-ledger.csv` |
 | Role perspectives | `.agents/agents/` |
 | Cursor hooks (enforceable guards) | `.cursor/hooks.json` + `.cursor/hooks/*.ps1` |
 
