@@ -449,16 +449,20 @@ pub fn cmd_serve(args: &[String]) -> CliResult<()> {
             }
         }
     }
+    let explicit_root = root_dir_opt.clone();
     let dir = root_dir_opt
         .or(positional_dir)
         .unwrap_or_else(|| PathBuf::from("."));
 
     let product_tls = resolve_product_tls_from_args(&forwarded)?;
+    let effective_forge_git_root = forge_git_root
+        .or_else(|| std::env::var_os("ARKS_HUB_GIT_ROOT").map(PathBuf::from))
+        .or(explicit_root);
     let mut forge_opts = if enable_forge {
         Some(resolve_forge_opts(
             &forge_listen,
             forge_data,
-            forge_git_root,
+            effective_forge_git_root,
             forge_git_url,
         )?)
     } else {
