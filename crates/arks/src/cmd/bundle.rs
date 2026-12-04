@@ -17,6 +17,8 @@ use arks_repo::Repository;
 use arks_store::ObjectStore;
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
+use std::path::Path;
 
 const USAGE: &str = "usage: git bundle create [-q | --quiet | --progress]\n                         [--version=<version>] <file> <git-rev-list-args>\n   or: git bundle verify [-q | --quiet] <file>\n   or: git bundle list-heads <file> [<refname>...]\n   or: git bundle unbundle [--progress] <file> [<refname>...]\n";
 
@@ -40,14 +42,26 @@ pub fn cmd_bundle(args: &[String]) -> CliResult<()> {
 }
 
 /// A parsed bundle: header refs, prerequisites and the pack bytes.
-struct Bundle {
-    version: u8,
-    prereqs: Vec<(Oid, String)>,
-    refs: Vec<(Oid, String)>,
-    pack: Vec<u8>,
+pub(crate) struct Bundle {
+    pub(crate) version: u8,
+    pub(crate) prereqs: Vec<(Oid, String)>,
+    pub(crate) refs: Vec<(Oid, String)>,
+    pub(crate) pack: Vec<u8>,
 }
 
-fn read_bundle(path: &str) -> CliResult<Bundle> {
+/// Returns `true` when `path` begins with a v2 or v3 Git bundle header.
+pub(crate) fn is_bundle_file(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 16];
+    let Ok(n) = f.read(&mut head) else {
+        return false;
+    };
+    n == 16 && (&head == b"# v2 git bundle\n" || &head == b"# v3 git bundle\n")
+}
+
+pub(crate) fn read_bundle(path: &str) -> CliResult<Bundle> {
     let bad = || {
         CliError::Exit(
             1,
