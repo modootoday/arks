@@ -100,7 +100,13 @@ impl InMemoryWorkspace {
             if seg.is_empty() || seg == "." {
                 continue;
             }
-            if seg == ".." || seg == ".git" {
+            let trimmed = seg.trim_end_matches(['.', ' ']);
+            if seg == ".."
+                || seg.contains('\0')
+                || (parts.is_empty() && seg.contains(':'))
+                || trimmed.eq_ignore_ascii_case(".git")
+                || trimmed.eq_ignore_ascii_case("git~1")
+            {
                 return Err(KineticError::InvalidFormat(format!(
                     "forbidden workspace path `{path}`"
                 )));
@@ -494,5 +500,31 @@ mod tests {
         );
         // Must return Ok(None) without calling repo.get_object on missing submodule OID.
         assert_eq!(ws.read_file(&repo, "sub").unwrap(), None);
+    }
+
+    #[test]
+    fn normalize_path_rejects_dotgit_and_traversal_variants() {
+        for bad in [
+            ".git/HEAD",
+            ".GIT/HEAD",
+            "sub/.GiT/config",
+            ".git./config",
+            ".git /config",
+            "git~1/hooks",
+            "GIT~1/config",
+            "../escape",
+            "a/../b",
+            "C:secret.txt",
+        ] {
+            let err = InMemoryWorkspace::normalize_path(bad).unwrap_err();
+            assert!(
+                matches!(err, KineticError::InvalidFormat(_)),
+                "expected InvalidFormat for `{bad}`, got {err:?}"
+            );
+        }
+        assert_eq!(
+            InMemoryWorkspace::normalize_path("src/.github/workflows/ci.yml").unwrap(),
+            "src/.github/workflows/ci.yml"
+        );
     }
 }
