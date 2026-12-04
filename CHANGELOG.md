@@ -43,6 +43,22 @@ First major general-availability release of `arks` (`2.x` line; `1.x` continues 
 - Preserves 100% `v1.x` drop-in stock-Git parity (including `bundle` shallow boundary handling, racy-git `index_mtime` checks, and Windows `diff --stat` / CRLF parity) with zero regressions verified in Docker clean-room against stock `git 2.47.3` and `OpenSSH 10.0p2`.
 - Ships across 8 universal targets (`x86_64`/`aarch64` Linux gnu & static musl, macOS arm64 & x64, Windows x64 & arm64) on GitHub Releases (`manifest.json` + `SHA256SUMS.dsse.json` + CycloneDX 1.5 SBOM + attestations), `crates.io` (21 crates), `PyPI` (`arks-cli`, 8 wheels), `npm` (`@modootoday/arks` + 8 platform packages), `RubyGems` (`arks`, 8 platform gems incl. `arm64-mingw-ucrt`), GHCR multi-arch container, Homebrew (`arks` + `arks@1`), Scoop (`arks` + `arks1`), Nix Flake, and AUR/Deb/RPM/Helm/WinGet templates.
 
+## [1.3.14] - 2026-12-04
+
+`1.x` GA maintenance patch release (`18` workspace crates / `17` default members, Rust `1.89` MSRV, zero `v2.0` Kinetic infrastructure; expedited under `owner-override` to port verified core, Windows parity, serve, and plumbing fixes from `v2.0.1`): preserves executable `100755` modes under `core.filemode=false`, cleans Git-grammar `arks config` routing, enables Windows case-only `arks mv` and local bundle clones, auto-merges rename+modify changes, links `arks serve --root` to `forge_git_root`, allows `stash branch` matching `--keep-index`, and delivers byte-exact `arks fast-import` with nested trees and ref updates.
+
+### Fixed
+
+- **Windows Core Parity, File Modes & Local Bundle Clone (`crates/arks/src/cmd/`):**
+  - Preserved tracked `100755` executable mode across `add`, `add -p`, `update-index --refresh`, and `commit -am` when `core.filemode=false` (PR `#690`, backport of `#683`).
+  - Enabled Windows case-only `arks mv Foo.txt foo.txt` staging updates and unpacked local `.bundle` files cleanly in `arks clone` (PR `#696`, backport of `#693`).
+- **Three-Way Merge, Config Routing, Stash & Serve Root (`crates/arks/src/cmd/`):**
+  - Auto-merged rename+modify changes cleanly in the three-way merge engine (PR `#699`, backport of `#694`).
+  - Routed Git-grammar `arks config` invocations without overlap banners (PR `#689`, backport of `#684`).
+  - Linked `arks serve --root` fallback to `forge_git_root` and allowed `stash branch` when matching `--keep-index` (PR `#702`, backport of `#697`).
+- **Byte-Exact `fast-import` With Nested Trees & Refs (`crates/arks/src/cmd/matrix_rest.rs`):**
+  - Replaced line-based stream scanning with a byte-exact `FastImportReader` (`data <n>` and delimited data blocks), recursive nested tree writes, and real branch/tag ref updates so `arks fast-export --all | arks fast-import` round-trips cleanly with zero dangling objects (PR `#705`, backport of `#703`).
+
 ## [1.3.13] - 2026-12-03
 
 `1.x` GA maintenance patch release (`18` workspace crates / `17` default members, Rust `1.89`
