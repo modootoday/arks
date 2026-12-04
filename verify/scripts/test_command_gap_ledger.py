@@ -212,6 +212,26 @@ class CommandGapLedgerTests(unittest.TestCase):
             self.assertIn("hit_count must be >= 1", joined)
             self.assertIn("hygiene failure", joined)
 
+    def test_resolve_arks_bin_prefers_cargo_dev_over_npm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo_fake = Path(tmp) / "cargo_arks.exe"
+            npm_fake = Path(tmp) / "npm_arks.exe"
+            cargo_fake.write_text("", encoding="utf-8")
+            npm_fake.write_text("", encoding="utf-8")
+            orig_cargo, orig_npm = cgl.CARGO_WIN_ARKS, cgl.NPM_WIN_ARKS
+            orig_env = cgl.os.environ.pop("ARKS_BIN", None)
+            try:
+                cgl.CARGO_WIN_ARKS = cargo_fake
+                cgl.NPM_WIN_ARKS = npm_fake
+                self.assertEqual(cgl.resolve_arks_bin(), str(cargo_fake))
+                cargo_fake.unlink()
+                self.assertEqual(cgl.resolve_arks_bin(), str(npm_fake))
+            finally:
+                cgl.CARGO_WIN_ARKS = orig_cargo
+                cgl.NPM_WIN_ARKS = orig_npm
+                if orig_env is not None:
+                    cgl.os.environ["ARKS_BIN"] = orig_env
+
 
 if __name__ == "__main__":
     unittest.main()
