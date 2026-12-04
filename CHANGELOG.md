@@ -8,6 +8,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 Changes slated for future `2.x` maintenance releases will be recorded here.
 
+## [2.0.1] - 2026-12-04
+
+`2.x` GA maintenance patch release (`21` workspace crates / `20` default members + opt-in `arks-vfs`, Rust `1.89` MSRV; expedited under `owner-override` following full Windows/GitHub CI deep verification): expands the built-in AI agent skills surface and fixes Windows mode/rename handling, Git-grammar config routing, Kinetic workspace traversal guards, three-way rename+modify merges, `arks serve --root` forge wiring, `stash branch`, and `fast-import`.
+
+### Added
+
+- **Expanded Built-In Agent Skills & Embedded Plugin (`crates/arks/src/cmd/agent/`, embedded plugin):**
+  - Expanded built-in `arks agent skills` from 4 to 8 skills across Core v1 and Kinetic v2 with `--line v1|v2` filtering, offline installation, and synced `arks` plugin assets (PR `#681`).
+
+### Fixed
+
+- **Windows Core Parity, File Modes & Local Bundle Clone (`crates/arks/src/cmd/`):**
+  - Preserved tracked `100755` executable mode across `add`, `add -p`, `update-index --refresh`, and `commit -am` when `core.filemode=false` (PR `#683`).
+  - Enabled Windows case-only `arks mv Foo.txt foo.txt` staging updates and unpacked local `.bundle` files cleanly in `arks clone` (PR `#693`).
+- **Three-Way Merge, Config Routing & Stash Branch (`crates/arks/src/cmd/`):**
+  - Auto-merged rename+modify changes cleanly in the three-way merge engine instead of falsely aborting or dropping paths (PR `#694`).
+  - Routed Git-grammar `arks config` invocations cleanly without emitting overlap banners or polluting stdout (PR `#684`).
+  - Allowed `stash apply` / `stash branch` to proceed cleanly when index and worktree match the exact `stash push --keep-index` state (PR `#697`).
+- **Byte-Exact `fast-import` With Nested Trees & Refs (`crates/arks/src/cmd/matrix_rest.rs`):**
+  - Replaced line-based stream scanning with a byte-exact `FastImportReader` (`data <n>` and delimited data blocks), recursive nested tree writes, and real branch/tag ref updates so `arks fast-export --all | arks fast-import` round-trips cleanly with zero dangling objects (PR `#703`).
+- **Kinetic Revsets, Security Guards & Serve Forge Root (`crates/arks-revset/`, `crates/arks-kinetic/`, `crates/arks/src/cmd/server/`):**
+  - Added the `draft()` revset predicate as an alias for `mutable()` (PR `#685`).
+  - Rejected mixed-case `.git` and Windows 8.3 short-name `git~1` path segments in Kinetic in-memory workspaces (PR `#692`).
+  - Wired explicit `--root` through to `forge_git_root` in `arks serve` so hosted multi-repo endpoints and `arks pr diff` share bare Git state (PR `#697`).
+
 ## [2.0.0] - 2026-12-03
 
 First major general-availability release of `arks` (`2.x` line; `1.x` continues as a feature-frozen LTS maintenance line on `v1.0` with side-by-side `arks@1` / `arks1` installation support).
