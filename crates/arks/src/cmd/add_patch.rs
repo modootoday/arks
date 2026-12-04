@@ -9,7 +9,7 @@
 //! subcommand), <https://git-scm.com/docs/git-checkout>,
 //! <https://git-scm.com/docs/git-reset>, <https://git-scm.com/docs/git-stash>.
 
-use crate::cmd::shared::file_mode;
+use crate::cmd::shared::{effective_file_mode, trust_filemode};
 use crate::cmd::unified_diff::{HunkStyle, write_hunks};
 use crate::error::CliResult;
 use crate::util::{read_index, work_tree, write_index};
@@ -483,14 +483,19 @@ fn blob(repo: &Repository, oid: &Oid) -> Vec<u8> {
     repo.get_object(oid).map(|o| o.payload).unwrap_or_default()
 }
 
-fn read_worktree(work: &Path, path: &str) -> Side {
+fn read_worktree(work: &Path, path: &str, existing_mode: Option<u32>, trust_fm: bool) -> Side {
     let abs = work.join(path);
     let meta = fs::symlink_metadata(&abs).ok()?;
     if meta.is_dir() {
         return None;
     }
-    let mode = file_mode(&meta);
-    let bytes = if meta.file_type().is_symlink() {
+    let is_link = meta.file_type().is_symlink();
+    let mode = if is_link {
+        0o120000
+    } else {
+        effective_file_mode(&meta, existing_mode, trust_fm, None)
+    };
+    let bytes = if is_link {
         crate::cmd::shared::read_link_git_bytes(&abs).ok()?
     } else {
         fs::read(&abs).ok()?
@@ -514,6 +519,7 @@ fn collect(
     specs: &[String],
 ) -> CliResult<Vec<(String, Side, Side)>> {
     let work = work_tree(repo)?;
+    let trust_fm = trust_filemode(repo);
     let index = read_index(repo)?;
     let mut idx: BTreeMap<String, (u32, Oid, bool)> = BTreeMap::new();
     for e in &index.entries {
@@ -546,7 +552,8 @@ fn collect(
     match mode {
         PatchMode::Stage | PatchMode::CheckoutIndex => {
             for p in idx.keys() {
-                push(p, idx_side(p), read_worktree(&work, p));
+                let existing = idx.get(p).map(|(m, _, _)| *m);
+                push(p, idx_side(p), read_worktree(&work, p, existing, trust_fm));
             }
         }
         PatchMode::ResetHead => {
@@ -571,7 +578,12 @@ fn collect(
             // Only paths HEAD knows; new files stay out of a patch stash.
             let t = tree("HEAD")?;
             for p in t.keys() {
-                push(p, tree_side(&t, p), read_worktree(&work, p));
+                let existing = t.get(p).map(|(m, _)| *m);
+                push(
+                    p,
+                    tree_side(&t, p),
+                    read_worktree(&work, p, existing, trust_fm),
+                );
             }
         }
         PatchMode::CheckoutHead | PatchMode::WorktreeHead => {
@@ -580,7 +592,15 @@ fn collect(
             paths.sort();
             paths.dedup();
             for p in paths {
-                push(p, tree_side(&t, p), read_worktree(&work, p));
+                let existing = idx
+                    .get(p)
+                    .map(|(m, _, _)| *m)
+                    .or_else(|| t.get(p).map(|(m, _)| *m));
+                push(
+                    p,
+                    tree_side(&t, p),
+                    read_worktree(&work, p, existing, trust_fm),
+                );
             }
         }
         PatchMode::CheckoutNothead | PatchMode::WorktreeNothead => {
@@ -589,7 +609,15 @@ fn collect(
             paths.sort();
             paths.dedup();
             for p in paths {
-                push(p, read_worktree(&work, p), tree_side(&t, p));
+                let existing = idx
+                    .get(p)
+                    .map(|(m, _, _)| *m)
+                    .or_else(|| t.get(p).map(|(m, _)| *m));
+                push(
+                    p,
+                    read_worktree(&work, p, existing, trust_fm),
+                    tree_side(&t, p),
+                );
             }
         }
     }
@@ -1073,7 +1101,8 @@ fn set_index(repo: &mut Repository, work: &Path, path: &str, side: &Side) -> Cli
         e.oid = oid;
         e.mode = *mode;
         e.size = bytes.len().min(u32::MAX as usize) as u32;
-        let same_as_worktree = read_worktree(work, path).is_some_and(|(_, w)| &w == bytes);
+        let same_as_worktree =
+            read_worktree(work, path, Some(*mode), false).is_some_and(|(_, w)| &w == bytes);
         if !same_as_worktree {
             e.mtime_sec = 0;
             e.mtime_nsec = 0;
@@ -1097,7 +1126,7 @@ fn set_index(repo: &mut Repository, work: &Path, path: &str, side: &Side) -> Cli
         if u64::from(e.mtime_sec) < read_at || e.mode == 0o160000 || e.path == path {
             continue;
         }
-        let matches = read_worktree(work, &e.path).is_some_and(|(_, w)| {
+        let matches = read_worktree(work, &e.path, Some(e.mode), false).is_some_and(|(_, w)| {
             RawObject::new(ObjectKind::Blob, w)
                 .oid(repo.object_format())
                 .ok()
