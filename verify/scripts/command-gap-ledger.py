@@ -339,24 +339,31 @@ def classify_entry(
 
     if cli == "gh":
         row = gh_matrix.get(pair) or gh_matrix.get(top)
-        if row and (row.get("phase") == "out-of-scope" or row.get("arks_hub_target") == "OUT"):
-            classification = "out-of-scope"
-            suggestion = f"Marked out-of-scope in arks-hub-gh-command-matrix ({row.get('notes', '')})".strip()
-        elif source == "fallback-exec" and top and (top in caps.get("commands", set()) or top in DEFAULT_KNOWN_HUB_CMDS):
+        is_matrix_oos = bool(row and (row.get("phase") == "out-of-scope" or row.get("arks_hub_target") == "OUT"))
+        live_cmds = caps.get("commands", set())
+        live_known = bool(top and (top in live_cmds or (not caps.get("available") and top in DEFAULT_KNOWN_HUB_CMDS)))
+        if source == "fallback-exec" and live_known:
             if subhelp_probe is None or not subs or subhelp_probe(subs[:2]):
                 classification = "false-fallback-ux"
                 suggestion = f"Use native 'arks {' '.join(subs[:2] or [top])}' instead of 'gh'"
+            elif is_matrix_oos:
+                classification = "out-of-scope"
+                suggestion = f"Marked out-of-scope in arks-hub-gh-command-matrix ({row.get('notes', '')})".strip()
             else:
                 classification = "true-gap"
                 suggestion = f"Top command '{top}' exists in arks, but subcommand '{pair}' failed --help probe"
+        elif is_matrix_oos:
+            classification = "out-of-scope"
+            suggestion = f"Marked out-of-scope in arks-hub-gh-command-matrix ({row.get('notes', '')})".strip()
     elif cli == "git":
         row = git_matrix.get(pair) or git_matrix.get(top)
-        if row and row.get("arks_status_target") in {"OUT", "out-of-scope", "N/A"}:
-            classification = "out-of-scope"
-            suggestion = "Marked out-of-scope in cli-git-help-matrix"
-        elif source == "fallback-exec" and top and top in caps.get("commands", set()):
+        live_cmds = caps.get("commands", set())
+        if source == "fallback-exec" and top and top in live_cmds and (subhelp_probe is None or subhelp_probe(subs[:1])):
             classification = "false-fallback-ux"
             suggestion = f"Use native 'arks {top}' instead of 'git' unless performing an explicit oracle check"
+        elif row and row.get("arks_status_target") in {"OUT", "out-of-scope", "N/A"}:
+            classification = "out-of-scope"
+            suggestion = "Marked out-of-scope in cli-git-help-matrix"
 
     surface = str(entry.get("surface") or "")
     if surface not in VALID_SURFACES:

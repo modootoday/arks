@@ -76,12 +76,28 @@ class CommandGapLedgerTests(unittest.TestCase):
             rows = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
             self.assertEqual(len(rows), 2)
 
-            caps = {"version": "2.0.1", "commands": {"run", "pr", "issue", "api"}}
+            caps = {"version": "2.0.1", "available": True, "commands": {"run", "pr", "issue", "api"}}
             gh_entry = cgl.classify_entry(rows[0], caps, {}, {}, subhelp_probe=lambda subs: True)
             self.assertEqual(gh_entry["classification"], "false-fallback-ux")
 
             arks_entry = cgl.classify_entry(rows[1], caps, {}, {}, subhelp_probe=lambda subs: False)
             self.assertEqual(arks_entry["classification"], "true-gap")
+
+    def test_live_arks_support_overrides_stale_matrix_out_of_scope(self) -> None:
+        entry = {
+            "cli": "gh",
+            "surface": "hub",
+            "peer_cli": "gh",
+            "source": "fallback-exec",
+            "command_shape": "gh run list -R <arg>",
+            "arks_version": "2.0.1",
+        }
+        caps = {"version": "2.0.1", "available": True, "commands": {"run"}}
+        stale_gh_matrix = {
+            "run list": {"phase": "out-of-scope", "arks_hub_target": "OUT", "notes": "historical ADR"}
+        }
+        res = cgl.classify_entry(entry, caps, stale_gh_matrix, {}, subhelp_probe=lambda subs: True)
+        self.assertEqual(res["classification"], "false-fallback-ux")
 
     def test_promote_merges_hit_count_and_preserves_sort_order(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
