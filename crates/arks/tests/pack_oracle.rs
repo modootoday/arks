@@ -189,6 +189,53 @@ fn fast_export_streams_import_into_stock_git() {
 }
 
 #[test]
+fn fast_export_streams_import_into_arks_fast_import() {
+    if !git_available() {
+        return;
+    }
+    let repo = fixture();
+    let d = repo.path();
+    let stream = arks(d, &["fast-export", "--all", "--signed-tags=strip"], b"");
+    let target = tempfile::tempdir().unwrap();
+    let t = target.path();
+    arks(t, &["init", "-q", "--bare", "-b", "main", "."], b"");
+    arks(t, &["fast-import", "--quiet"], &stream);
+    for r in ["refs/heads/main", "refs/heads/side", "refs/tags/v1"] {
+        assert_eq!(
+            git(d, &["rev-parse", &format!("{r}^{{tree}}")]),
+            git(t, &["rev-parse", &format!("{r}^{{tree}}")]),
+            "{r} tree mismatch"
+        );
+    }
+    let (ok, _, err) = cmd(t, "git", &["fsck", "--full", "--strict"], b"");
+    assert!(ok, "fsck after arks fast-import: {err}");
+    assert!(
+        !err.contains("dangling"),
+        "unexpected dangling objects after arks fast-import:\n{err}"
+    );
+}
+
+#[test]
+fn fast_import_handles_trailing_newlines_inline_and_nested_paths() {
+    if !git_available() {
+        return;
+    }
+    let target = tempfile::tempdir().unwrap();
+    let t = target.path();
+    arks(t, &["init", "-q", "--bare", "-b", "fi-br", "."], b"");
+    let stream = b"blob\nmark :1\ndata 6\nhello\ncommit refs/heads/fi-br\nmark :2\ncommitter Test <t@example.com> 1700000000 +0000\ndata 3\nfi\nM 100644 :1 a.txt\nM 100644 inline dir/sub.txt\ndata 7\nnested\ndone\n";
+    arks(t, &["fast-import", "--quiet"], stream);
+    assert_eq!(git(t, &["show", "fi-br:a.txt"]), "hello");
+    assert_eq!(git(t, &["show", "fi-br:dir/sub.txt"]), "nested");
+    let (ok, _, err) = cmd(t, "git", &["fsck", "--full", "--strict"], b"");
+    assert!(ok, "fsck: {err}");
+    assert!(
+        !err.contains("dangling"),
+        "unexpected dangling objects:\n{err}"
+    );
+}
+
+#[test]
 fn commit_graph_and_midx_verify_with_stock_git() {
     if !git_available() {
         return;
