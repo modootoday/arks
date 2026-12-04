@@ -1,0 +1,40 @@
+# Validate canonical command-gap-ledger invariants and CLI unit tests.
+name: command-gap-ledger
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".spec/sot/command-gap-ledger.*"
+      - "verify/scripts/command-gap-ledger.py"
+      - "verify/scripts/test_command_gap_ledger.py"
+      - ".github/workflows/command-gap-ledger.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".spec/sot/command-gap-ledger.*"
+      - "verify/scripts/command-gap-ledger.py"
+      - "verify/scripts/test_command_gap_ledger.py"
+      - ".github/workflows/command-gap-ledger.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: command-gap-ledger-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate-ledger:
+    name: Validate command-gap ledger & tooling
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate canonical ledger CSV
+        run: python3 -I verify/scripts/command-gap-ledger.py check
+
+      - name: Run command-gap-ledger unit tests
+        run: python3 -I verify/scripts/test_command_gap_ledger.py -v
