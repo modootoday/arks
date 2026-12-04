@@ -848,14 +848,21 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
         }
     };
     let dest_rel = rel_of(&dest_arg)?;
-    let dest_is_dir = argv.len() > 1 || work.join(&dest_rel).is_dir();
+    let same_case_target = argv.len() == 1
+        && rel_of(&argv[0]).ok().is_some_and(|s| {
+            !s.is_empty()
+                && s != dest_rel
+                && s.eq_ignore_ascii_case(&dest_rel)
+                && paths_refer_to_same_entry(&work.join(&s), &work.join(&dest_rel))
+        });
+    let dest_is_dir = argv.len() > 1 || (!same_case_target && work.join(&dest_rel).is_dir());
     if argv.len() > 1 && !work.join(&dest_rel).is_dir() {
         return Err(CliError::fatal(format!(
             "destination '{dest_arg}' is not a directory"
         )));
     }
-    // (source, destination, is_dir) after the checks git makes.
-    let mut moves: Vec<(String, String, bool)> = Vec::new();
+    // (source, destination, is_dir, same_entry) after the checks git makes.
+    let mut moves: Vec<(String, String, bool, bool)> = Vec::new();
     for src_arg in &argv {
         let src = rel_of(src_arg)?;
         let dst = if dest_is_dir {
@@ -870,6 +877,9 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
         };
         let abs_src = work.join(&src);
         let abs_dst = work.join(&dst);
+        let same_entry = src != dst
+            && src.eq_ignore_ascii_case(&dst)
+            && paths_refer_to_same_entry(&abs_src, &abs_dst);
         let prefix = format!("{src}/");
         let tracked_dir = index.entries.iter().any(|e| e.path.starts_with(&prefix));
         let err = if fs::symlink_metadata(&abs_src).is_err() {
@@ -880,7 +890,7 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
             Some("not under version control")
         } else if src == dst || dst.starts_with(&prefix) {
             Some("can not move directory into itself")
-        } else if abs_dst.exists() && (abs_src.is_dir() || !force) {
+        } else if !same_entry && abs_dst.exists() && (abs_src.is_dir() || !force) {
             Some("destination exists")
         } else {
             None
@@ -893,9 +903,9 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
                 "{why}, source={src}, destination={dst}"
             )));
         }
-        moves.push((src, dst, abs_src.is_dir()));
+        moves.push((src, dst, abs_src.is_dir(), same_entry));
     }
-    for (src, dst, is_dir) in &moves {
+    for (src, dst, is_dir, _) in &moves {
         if dry_run {
             println!("Checking rename of '{src}' to '{dst}'");
         }
@@ -912,16 +922,36 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
     if dry_run {
         return Ok(());
     }
-    for (src, dst, is_dir) in &moves {
+    for (src, dst, is_dir, same_entry) in &moves {
         let abs_src = work.join(src);
         let abs_dst = work.join(dst);
         if let Some(parent) = abs_dst.parent() {
             fs::create_dir_all(parent)?;
         }
-        if !is_dir && abs_dst.is_file() {
+        if !*is_dir && !*same_entry && abs_dst.is_file() {
             fs::remove_file(&abs_dst)?;
         }
-        fs::rename(&abs_src, &abs_dst)?;
+        if let Err(e) = fs::rename(&abs_src, &abs_dst) {
+            if *same_entry
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                )
+            {
+                let pid = std::process::id();
+                let parent = abs_src.parent().unwrap_or(&work);
+                let mut tmp = parent.join(format!(".arks-mv-{pid}.tmp"));
+                let mut n = 0u32;
+                while tmp.exists() {
+                    n += 1;
+                    tmp = parent.join(format!(".arks-mv-{pid}-{n}.tmp"));
+                }
+                fs::rename(&abs_src, &tmp)?;
+                fs::rename(&tmp, &abs_dst)?;
+            } else {
+                return Err(e.into());
+            }
+        }
         if *is_dir {
             let prefix = format!("{src}/");
             for e in index
@@ -934,7 +964,9 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
                 e.flags = (e.flags & !0x0fff) | (e.path.len().min(0x0fff)) as u16;
             }
         } else {
-            index.entries.retain(|e| &e.path != dst);
+            if !*same_entry {
+                index.entries.retain(|e| &e.path != dst);
+            }
             if let Some(e) = index.entries.iter_mut().find(|e| &e.path == src) {
                 e.path = dst.clone();
                 e.flags = (e.flags & !0x0fff) | (dst.len().min(0x0fff)) as u16;
@@ -944,6 +976,27 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
     sort_entries(&mut index.entries);
     write_index(&repo, &index)?;
     Ok(())
+}
+
+/// Returns `true` when `abs_src` and `abs_dst` resolve to the same underlying directory entry
+/// (e.g. a case-only rename on a case-insensitive filesystem like Windows NTFS).
+fn paths_refer_to_same_entry(abs_src: &Path, abs_dst: &Path) -> bool {
+    let (Ok(m1), Ok(m2)) = (fs::symlink_metadata(abs_src), fs::symlink_metadata(abs_dst)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        m1.dev() == m2.dev() && m1.ino() == m2.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (m1, m2);
+        matches!(
+            (fs::canonicalize(abs_src), fs::canonicalize(abs_dst)),
+            (Ok(a), Ok(b)) if a == b
+        )
+    }
 }
 
 pub fn cmd_clean(args: &[String]) -> CliResult<()> {

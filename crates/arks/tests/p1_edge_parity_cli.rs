@@ -249,3 +249,41 @@ fn add_populates_unix_index_stat_cache_and_diff_status_fast_path_parity() {
         "clean file must not appear in diff: {diff_stat:?}"
     );
 }
+
+#[test]
+fn clone_from_local_bundle_file_unpacks_and_checks_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    ok_stdout(&src, &["init", "-q", "-b", "main"]);
+    commit_file(&src, "hello.txt", "from bundle\n", "init");
+
+    let bundle_path = tmp.path().join("repo.bundle");
+    ok_stdout(
+        &src,
+        &["bundle", "create", bundle_path.to_str().unwrap(), "--all"],
+    );
+
+    let dest = tmp.path().join("cloned");
+    ok_stdout(
+        tmp.path(),
+        &[
+            "clone",
+            bundle_path.to_str().unwrap(),
+            dest.to_str().unwrap(),
+        ],
+    );
+
+    assert_eq!(
+        fs::read_to_string(dest.join("hello.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "from bundle\n"
+    );
+    let rev = ok_stdout(&dest, &["rev-parse", "origin/main"])
+        .trim()
+        .to_string();
+    let head = ok_stdout(&dest, &["rev-parse", "HEAD"]).trim().to_string();
+    assert_eq!(rev, head);
+    ok_stdout(&dest, &["fsck", "--full"]);
+}
