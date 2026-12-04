@@ -405,3 +405,46 @@ fn merge_rename_rename_1to2_conflicts_fail_closed() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn stash_push_keep_index_then_stash_branch_succeeds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    ok_stdout(dir, &["init", "-b", "main"]);
+    commit_file(dir, "tracked.txt", "t0\n", "t0");
+
+    fs::write(dir.join("tracked.txt"), "staged\n").unwrap();
+    ok_stdout(dir, &["add", "tracked.txt"]);
+    fs::write(dir.join("tracked.txt"), "unstaged\n").unwrap();
+    fs::write(dir.join("untracked_s.txt"), "u\n").unwrap();
+
+    ok_stdout(
+        dir,
+        &["stash", "push", "-u", "--keep-index", "-m", "keep-idx"],
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("tracked.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "staged\n"
+    );
+
+    ok_stdout(dir, &["stash", "branch", "from-stash"]);
+    assert_eq!(
+        fs::read_to_string(dir.join("tracked.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "unstaged\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("untracked_s.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "u\n"
+    );
+    let branch = ok_stdout(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .trim()
+        .to_string();
+    assert_eq!(branch, "from-stash");
+    ok_stdout(dir, &["fsck", "--full"]);
+}

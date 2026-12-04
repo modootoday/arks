@@ -289,3 +289,114 @@ fn serve_refuses_ruleset_violations_with_stock_git_when_present() {
     let f = start("git");
     journey("git", &f, "git");
 }
+
+#[test]
+fn serve_root_links_forge_git_root_and_pr_diff_succeeds() {
+    let tmp = std::env::temp_dir().join(format!("arks-root-diff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let srv_root = tmp.join("srv");
+    let data = tmp.join("forge");
+    let bare = srv_root.join("audit").join("app.git");
+    std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    ok(
+        arks_bin(),
+        &tmp,
+        &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
+    );
+    let (http, api) = (free_port(), free_port());
+    let child = client(arks_bin())
+        .arg("serve")
+        .arg("--root")
+        .arg(&srv_root)
+        .arg("--listen")
+        .arg(format!("127.0.0.1:{http}"))
+        .arg("--no-ssh")
+        .arg(format!("--forge-listen=127.0.0.1:{api}"))
+        .arg(format!("--forge-data={}", data.display()))
+        .current_dir(&tmp)
+        .env("HOME", &tmp)
+        .env("ARKS_SERVE_CONFIG", tmp.join("serve.config"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn arks serve");
+    let _serve = Serve(child);
+    wait_port(api);
+    wait_port(http);
+
+    let (code, body) = forge(
+        api,
+        "POST",
+        "/login",
+        r#"{"token":"local-dev-token","login":"audit"}"#,
+    );
+    assert!(code == 200 || code == 201, "login: {code} {body}");
+    let (rc_code, rc_body) = forge(api, "POST", "/user/repos", r#"{"name":"app"}"#);
+    assert_eq!(rc_code, 201, "user/repos: {rc_body}");
+
+    let work = tmp.join("work");
+    // On main (v1.0.0), HTTP multi-repo routing serves single-segment `/<repo>.git`,
+    // while forge resolves `<git_root>/<owner>/<repo>.git`. Clone the bare path directly
+    // so this test exercises `--root` -> `forge_git_root` wiring cleanly.
+    ok(
+        arks_bin(),
+        &tmp,
+        &["clone", bare.to_str().unwrap(), work.to_str().unwrap()],
+    );
+    commit(arks_bin(), &work, "f1.txt", "base");
+    ok(arks_bin(), &work, &["push", "-u", "origin", "main"]);
+    ok(arks_bin(), &work, &["checkout", "-b", "feat/diff"]);
+    commit(arks_bin(), &work, "f1.txt", "changed");
+    ok(arks_bin(), &work, &["push", "-u", "origin", "feat/diff"]);
+
+    let pr_create = client(arks_bin())
+        .args([
+            "pr",
+            "create",
+            "-R",
+            "audit/app",
+            "--base",
+            "main",
+            "--head",
+            "feat/diff",
+            "--title",
+            "Test diff",
+            "--body",
+            "Body",
+        ])
+        .current_dir(&work)
+        .env("ARKS_PERSONALITY", "arks")
+        .env("ARKS_HUB_API", format!("http://127.0.0.1:{api}"))
+        .env("ARKS_HUB_TOKEN", "local-dev-token")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        pr_create.status.success(),
+        "pr create failed: {}",
+        stderr(&pr_create)
+    );
+
+    let pr_diff = client(arks_bin())
+        .args(["pr", "diff", "1", "-R", "audit/app"])
+        .current_dir(&work)
+        .env("ARKS_PERSONALITY", "arks")
+        .env("ARKS_HUB_API", format!("http://127.0.0.1:{api}"))
+        .env("ARKS_HUB_TOKEN", "local-dev-token")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let diff_out = String::from_utf8_lossy(&pr_diff.stdout);
+    assert!(
+        pr_diff.status.success(),
+        "pr diff failed: {}",
+        stderr(&pr_diff)
+    );
+    assert!(
+        diff_out.contains("+changed") && diff_out.contains("f1.txt"),
+        "expected diff output, got:\n{diff_out}"
+    );
+    drop(_serve);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
