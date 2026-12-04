@@ -202,12 +202,15 @@ def normalize_command_shape(raw_cmd: str) -> str:
     norm: list[str] = [tokens[0]]
     expect_arg = False
     positional_kept = 0
+    past_subcmds = False
     for tok in tokens[1:]:
         if expect_arg:
             norm.append("<arg>")
             expect_arg = False
+            past_subcmds = True
             continue
         if tok.startswith("--"):
+            past_subcmds = True
             if "=" in tok:
                 flag, _val = tok.split("=", 1)
                 norm.append(f"{flag}=<arg>")
@@ -230,17 +233,26 @@ def normalize_command_shape(raw_cmd: str) -> str:
                 }:
                     expect_arg = True
         elif tok.startswith("-") and len(tok) > 1:
+            past_subcmds = True
             norm.append(tok)
             if tok in {"-R", "-H", "-X", "-f", "-F", "-q", "-t", "-b", "-n", "-L"}:
                 expect_arg = True
         else:
-            # Keep at most 2 subcommand words (e.g. `pr create`), turn further positionals into <arg>.
-            if positional_kept < 2 and re.match(r"^[a-z0-9][a-z0-9_-]*$", tok):
+            # Keep at most 2 subcommand words before any flag or arg; turn further positionals into <arg>.
+            if not past_subcmds and positional_kept < 2 and re.match(r"^[a-z0-9][a-z0-9_-]*$", tok):
                 norm.append(tok)
                 positional_kept += 1
             else:
+                past_subcmds = True
                 norm.append("<arg>")
-    return " ".join(norm)
+
+    collapsed: list[str] = []
+    for tok in norm:
+        if tok == "<arg>" and collapsed and collapsed[-1] in {"<arg>", "<args...>"}:
+            collapsed[-1] = "<args...>"
+        else:
+            collapsed.append(tok)
+    return " ".join(collapsed)
 
 
 def extract_subcommand_tokens(command_shape: str) -> tuple[str, list[str]]:
@@ -312,6 +324,92 @@ def probe_arks_subcommand_help(arks_bin: str | None, subs: list[str]) -> bool:
         return False
 
 
+def probe_arks_subcommand_help_text(arks_bin: str | None, subs: list[str]) -> str:
+    if not arks_bin or not subs:
+        return ""
+    try:
+        proc = subprocess.run([arks_bin, *subs, "--help"], capture_output=True, text=True, timeout=5)
+        if proc.returncode != 0:
+            return ""
+        return f"{proc.stdout}\n{proc.stderr}"
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+UNIVERSAL_GH_FLAGS = {
+    "--help",
+    "--json",
+    "--jq",
+    "--template",
+    "--repo",
+    "--limit",
+    "--paginate",
+    "--slurp",
+}
+
+
+SHORT_FLAG_ALIASES = {
+    "--org": "-o",
+    "--body": "-b",
+    "--repo": "-R",
+    "--env": "-e",
+    "--visibility": "-v",
+    "--repos": "-r",
+    "--dir": "-D",
+    "--pattern": "-p",
+    "--output": "-O",
+    "--method": "-X",
+    "--field": "-F",
+    "--raw-field": "-f",
+    "--header": "-H",
+    "--notes": "-n",
+    "--title": "-t",
+    "--branch": "-b",
+    "--workflow": "-w",
+    "--status": "-s",
+}
+
+
+def extract_missing_long_flag(command_shape: str, help_text: str) -> str | None:
+    """Return the first explicit --flag in command_shape missing from subcommand --help text."""
+    if not help_text or not re.search(r"(?:^|[\s\[])-[A-Za-z-]", help_text):
+        return None
+    for tok in command_shape.split():
+        if not tok.startswith("--"):
+            continue
+        base_flag = tok.split("=", 1)[0]
+        if base_flag in UNIVERSAL_GH_FLAGS:
+            continue
+        if re.search(rf"(?<![A-Za-z0-9-]){re.escape(base_flag)}(?![A-Za-z0-9-])", help_text):
+            continue
+        short_alias = SHORT_FLAG_ALIASES.get(base_flag)
+        if short_alias and re.search(rf"(?<![A-Za-z0-9-]){re.escape(short_alias)}(?![A-Za-z0-9-])", help_text):
+            continue
+        return base_flag
+    return None
+
+
+def match_fixed_ledger_row(command_shape: str, ledger_rows: list[dict[str, str]]) -> dict[str, str] | None:
+    """Match an observed command_shape against already-fixed canonical ledger rows."""
+    _cli, subs = extract_subcommand_tokens(command_shape)
+    sub_prefix = " ".join(subs[:2]) if subs else ""
+    obs_flags = {t.split("=", 1)[0] for t in command_shape.split() if t.startswith("--") and t not in UNIVERSAL_GH_FLAGS}
+    for row in ledger_rows:
+        if row.get("status") != "fixed":
+            continue
+        target_shape = (row.get("command_shape") or "").strip()
+        if target_shape == command_shape:
+            return row
+        if not sub_prefix:
+            continue
+        t_cli, t_subs = extract_subcommand_tokens(target_shape)
+        if t_cli == "arks" and " ".join(t_subs[:2]) == sub_prefix:
+            t_flags = set(re.findall(r"--[a-z0-9-]+", target_shape))
+            if obs_flags and t_flags & obs_flags:
+                return row
+    return None
+
+
 def derive_gap_id(surface: str, peer_cli: str, command_shape: str) -> str:
     cli, subs = extract_subcommand_tokens(command_shape)
     area = peer_cli if peer_cli in {"git", "gh", "arks"} else surface
@@ -331,6 +429,8 @@ def classify_entry(
     gh_matrix: dict[str, dict[str, str]],
     git_matrix: dict[str, dict[str, str]],
     subhelp_probe: Any = None,
+    help_text_probe: Any = None,
+    ledger_rows: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     command_shape = str(entry.get("command_shape") or "").strip()
     cli, subs = extract_subcommand_tokens(command_shape)
@@ -348,8 +448,16 @@ def classify_entry(
         live_known = bool(top and (top in live_cmds or (not caps.get("available") and top in DEFAULT_KNOWN_HUB_CMDS)))
         if source == "fallback-exec" and live_known:
             if subhelp_probe is None or not subs or subhelp_probe(subs[:2]):
-                classification = "false-fallback-ux"
-                suggestion = f"Use native 'arks {' '.join(subs[:2] or [top])}' instead of 'gh'"
+                missing_flag = None
+                if help_text_probe is not None and subs:
+                    htext = help_text_probe(subs[:2])
+                    missing_flag = extract_missing_long_flag(command_shape, htext)
+                if missing_flag:
+                    classification = "true-gap"
+                    suggestion = f"Flag '{missing_flag}' not documented in 'arks {' '.join(subs[:2] or [top])} --help'"
+                else:
+                    classification = "false-fallback-ux"
+                    suggestion = f"Use native 'arks {' '.join(subs[:2] or [top])}' instead of 'gh'"
             elif is_matrix_oos:
                 classification = "out-of-scope"
                 suggestion = f"Marked out-of-scope in arks-hub-gh-command-matrix ({row.get('notes', '')})".strip()
@@ -382,7 +490,7 @@ def classify_entry(
         else ("sot:root/cli-git-help-matrix" if peer_cli == "git" or surface == "git-compat" else "sot:root/cli-surface")
     )
 
-    return {
+    out: dict[str, Any] = {
         "gap_id": derive_gap_id(surface, peer_cli, command_shape),
         "surface": surface,
         "peer_cli": peer_cli,
@@ -394,6 +502,11 @@ def classify_entry(
         "sot_ref": sot_ref,
         "suggestion": scrub_text(suggestion),
     }
+    matched_fixed = match_fixed_ledger_row(command_shape, ledger_rows or [])
+    if matched_fixed:
+        out["ledger_status"] = "fixed"
+        out["tracking_ref"] = matched_fixed.get("tracking_ref", "")
+    return out
 
 
 def cmd_record(args: argparse.Namespace) -> int:
@@ -441,16 +554,18 @@ def cmd_verify_local(args: argparse.Namespace) -> int:
     caps = probe_arks_capabilities(arks_bin)
     gh_matrix = load_gh_matrix(Path(args.gh_matrix))
     git_matrix = load_git_matrix(Path(args.git_matrix))
+    ledger_rows = load_ledger(Path(args.ledger)) if Path(args.ledger).exists() else []
 
     grouped: dict[tuple[str, str], dict[str, Any]] = {}
     for item in raw_items:
-        shape = str(item.get("command_shape") or "").strip()
-        if not shape:
+        raw_shape = str(item.get("command_shape") or "").strip()
+        if not raw_shape:
             continue
+        shape = normalize_command_shape(raw_shape) or raw_shape
         src = str(item.get("source") or "manual")
         key = (src, shape)
         if key not in grouped:
-            grouped[key] = dict(item, count=1)
+            grouped[key] = dict(item, command_shape=shape, count=1)
         else:
             grouped[key]["count"] += 1
             if item.get("arks_version"):
@@ -463,6 +578,8 @@ def cmd_verify_local(args: argparse.Namespace) -> int:
             gh_matrix,
             git_matrix,
             subhelp_probe=lambda subs: probe_arks_subcommand_help(arks_bin, subs),
+            help_text_probe=lambda subs: probe_arks_subcommand_help_text(arks_bin, subs),
+            ledger_rows=ledger_rows,
         )
         for item in grouped.values()
     ]
@@ -489,7 +606,8 @@ def cmd_verify_local(args: argparse.Namespace) -> int:
 
     print(f"Verified {len(verified)} unique entry(ies) against arks {caps.get('version')}:")
     for r in verified:
-        print(f"  - [{r['classification']}] {r['gap_id']} | {r['command_shape']} (x{r['count']}) -> {r['suggestion']}")
+        fixed_tag = f" [already-fixed {r['tracking_ref']}]" if r.get("ledger_status") == "fixed" else ""
+        print(f"  - [{r['classification']}{fixed_tag}] {r['gap_id']} | {r['command_shape']} (x{r['count']}) -> {r['suggestion']}")
     return 0
 
 
@@ -774,6 +892,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ver = sub.add_parser("verify-local", help="Verify local journal against live arks and command matrices")
     ver.add_argument("--journal", default=str(default_journal_path()))
+    ver.add_argument("--ledger", default=str(DEFAULT_LEDGER))
     ver.add_argument("--arks-bin", default=None)
     ver.add_argument("--gh-matrix", default=str(DEFAULT_GH_MATRIX))
     ver.add_argument("--git-matrix", default=str(DEFAULT_GIT_MATRIX))

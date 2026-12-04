@@ -305,6 +305,62 @@ class CommandGapLedgerTests(unittest.TestCase):
             self.assertEqual(loaded[0]["notes"], "Closed by #717")
             self.assertEqual(cgl.check_ledger(ledger), [])
 
+    def test_normalize_command_shape_collapses_args_and_guards_flags(self) -> None:
+        shape = cgl.normalize_command_shape("git grep -n foo a b c d")
+        self.assertEqual(shape, "git grep -n <args...>")
+
+    def test_classify_entry_detects_missing_long_flag_via_help_text(self) -> None:
+        entry = {
+            "cli": "gh",
+            "surface": "hub",
+            "peer_cli": "gh",
+            "source": "fallback-exec",
+            "command_shape": "gh secret set <arg> --org <arg> --visibility <arg>",
+            "arks_version": "2.0.1",
+        }
+        caps = {"version": "2.0.1", "available": True, "commands": {"secret"}}
+        help_without_vis = "USAGE:\n  arks secret set <name> [-b <body>] [-R owner/repo] [-o <org>]"
+        res = cgl.classify_entry(
+            entry,
+            caps,
+            {},
+            {},
+            subhelp_probe=lambda subs: True,
+            help_text_probe=lambda subs: help_without_vis,
+        )
+        self.assertEqual(res["classification"], "true-gap")
+        self.assertIn("--visibility", res["suggestion"])
+
+    def test_classify_entry_annotates_already_fixed_ledger_row(self) -> None:
+        entry = {
+            "cli": "gh",
+            "surface": "hub",
+            "peer_cli": "gh",
+            "source": "fallback-exec",
+            "command_shape": "gh run view <arg> --log-failed",
+            "arks_version": "2.0.1",
+        }
+        caps = {"version": "2.0.1", "available": True, "commands": {"run"}}
+        ledger_rows = [
+            {
+                "gap_id": "cli:hub:run-view-log-zip",
+                "command_shape": "arks run view <run-id> --log|--log-failed",
+                "status": "fixed",
+                "tracking_ref": "#712",
+            }
+        ]
+        res = cgl.classify_entry(
+            entry,
+            caps,
+            {},
+            {},
+            subhelp_probe=lambda subs: True,
+            help_text_probe=lambda subs: "USAGE: arks run view <run-id> [--log] [--log-failed]",
+            ledger_rows=ledger_rows,
+        )
+        self.assertEqual(res["ledger_status"], "fixed")
+        self.assertEqual(res["tracking_ref"], "#712")
+
 
 if __name__ == "__main__":
     unittest.main()
