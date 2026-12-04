@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [2.0.2] - 2026-12-04
+
+`2.x` GA maintenance patch release (`21` workspace crates / `20` default members + opt-in `arks-vfs`, Rust `1.89` MSRV; expedited under `owner-override` to close Actions CLI dogfooding gaps and add opt-in gap telemetry): decodes ZIP log archives in `arks run view --log` / `--log-failed`, documents all Actions command leaves in `arks hub --help`, exposes `jobs` in `arks run view --json`, adds organization visibility controls to `arks secret set` / `arks variable set`, and introduces fail-open `ARKS_GAP_LOG=1` JSONL error capture.
+
+### Added
+
+- **Opt-In Native Command-Gap Error Capture (`crates/arks/`):**
+  - Added fail-open `ARKS_GAP_LOG=1` error observation logging to `~/.local/state/arks/command-gaps.jsonl` with credential scrubbing so unsupported subcommand/flag invocations are captured without impacting normal CLI runs (PR `#726`).
+
+### Fixed
+
+- **Actions Run Logs & Job JSON Inspection (`crates/arks/src/cmd/hub.rs`, `crates/arks-hub/`):**
+  - Decoded GitHub Actions Central Directory ZIP log archives natively and implemented job filtering for `arks run view --log` and `--log-failed` (PR `#712`).
+  - Added `jobs` step/job payload support to `arks run view --json` for full workflow diagnostics parity (PR `#723`).
+- **Hub Help Discoverability & Org Secret/Variable Visibility (`crates/arks/src/cmd/hub.rs`, `crates/arks-hub/`):**
+  - Documented Actions command leaves (`workflow`, `run`, `cache`, `variable`, `secret`) in `arks hub --help` (PR `#717`).
+  - Added `--org`, `--visibility`, and `--repos` flags to `arks secret set` and `arks variable set` for organization-scoped management (PR `#723`).
+
 ## [2.0.1] - 2026-12-04
 
 `2.x` GA maintenance patch release (`21` workspace crates / `20` default members + opt-in `arks-vfs`, Rust `1.89` MSRV; expedited under `owner-override` following full Windows/GitHub CI deep verification): expands the built-in AI agent skills surface and fixes Windows mode/rename handling, Git-grammar config routing, Kinetic workspace traversal guards, three-way rename+modify merges, `arks serve --root` forge wiring, `stash branch`, and `fast-import`.
