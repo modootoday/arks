@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Unit tests for verify/scripts/command-gap-ledger.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT_PATH = Path(__file__).resolve().parent / "command-gap-ledger.py"
+SPEC = importlib.util.spec_from_file_location("command_gap_ledger", SCRIPT_PATH)
+assert SPEC and SPEC.loader
+cgl = importlib.util.module_from_spec(SPEC)
+sys.modules["command_gap_ledger"] = cgl
+SPEC.loader.exec_module(cgl)
+
+
+class CommandGapLedgerTests(unittest.TestCase):
+    def test_scrub_redacts_secrets_paths_urls_emails_and_hangul(self) -> None:
+        raw = (
+            "arks api --header 'Authorization: Bearer secretTok123' "
+            "ghp_1234567890abcdef https://private.example.com/x "
+            "user@example.com C:\\Users\\alice\\repo\\secret.txt \ud55c\uae00"
+        )
+        scrubbed = cgl.scrub_text(raw)
+        self.assertNotIn("secretTok123", scrubbed)
+        self.assertNotIn("ghp_1234567890abcdef", scrubbed)
+        self.assertNotIn("https://", scrubbed)
+        self.assertNotIn("user@example.com", scrubbed)
+        self.assertNotIn("alice", scrubbed)
+        self.assertIsNone(cgl.HANGUL_RE.search(scrubbed))
+
+    def test_record_and_classify_false_fallback_vs_true_gap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = Path(tmp) / "gaps.jsonl"
+            rc1 = cgl.main(
+                [
+                    "record",
+                    "--journal",
+                    str(journal),
+                    "--cli",
+                    "gh",
+                    "--source",
+                    "fallback-exec",
+                    "--command-shape",
+                    "gh run list -R modootoday/arks --token ghp_SECRET987654321",
+                    "--arks-version",
+                    "2.0.1",
+                ]
+            )
+            self.assertEqual(rc1, 0)
+            rc2 = cgl.main(
+                [
+                    "record",
+                    "--journal",
+                    str(journal),
+                    "--cli",
+                    "arks",
+                    "--source",
+                    "arks-error",
+                    "--command-shape",
+                    "arks magic --unknown-flag foo",
+                    "--error-sig",
+                    "unknown option --unknown-flag",
+                    "--arks-version",
+                    "2.0.1",
+                ]
+            )
+            self.assertEqual(rc2, 0)
+
+            raw_text = journal.read_text(encoding="utf-8")
+            self.assertNotIn("ghp_SECRET987654321", raw_text)
+            rows = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
+            self.assertEqual(len(rows), 2)
+
+            caps = {"version": "2.0.1", "commands": {"run", "pr", "issue", "api"}}
+            gh_entry = cgl.classify_entry(rows[0], caps, {}, {}, subhelp_probe=lambda subs: True)
+            self.assertEqual(gh_entry["classification"], "false-fallback-ux")
+
+            arks_entry = cgl.classify_entry(rows[1], caps, {}, {}, subhelp_probe=lambda subs: False)
+            self.assertEqual(arks_entry["classification"], "true-gap")
+
+    def test_promote_merges_hit_count_and_preserves_sort_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "command-gap-ledger.csv"
+            rc = cgl.main(
+                [
+                    "promote",
+                    "--ledger",
+                    str(ledger),
+                    "--gap-id",
+                    "cli:hub:z-new",
+                    "--surface",
+                    "hub",
+                    "--peer-cli",
+                    "gh",
+                    "--command-shape",
+                    "arks z-new",
+                    "--classification",
+                    "true-gap",
+                    "--arks-version",
+                    "2.0.1",
+                    "--sot-ref",
+                    "sot:root/cli-surface",
+                    "--notes",
+                    "First sighting",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            rc = cgl.main(
+                [
+                    "promote",
+                    "--ledger",
+                    str(ledger),
+                    "--gap-id",
+                    "cli:git:a-first",
+                    "--surface",
+                    "git-compat",
+                    "--peer-cli",
+                    "git",
+                    "--command-shape",
+                    "arks a-first",
+                    "--classification",
+                    "true-gap",
+                    "--arks-version",
+                    "2.0.1",
+                    "--sot-ref",
+                    "sot:root/cli-git-help-matrix",
+                    "--notes",
+                    "Earlier alphabetically",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            rc = cgl.main(
+                [
+                    "promote",
+                    "--ledger",
+                    str(ledger),
+                    "--gap-id",
+                    "cli:hub:z-new",
+                    "--surface",
+                    "hub",
+                    "--peer-cli",
+                    "gh",
+                    "--command-shape",
+                    "arks z-new",
+                    "--classification",
+                    "true-gap",
+                    "--arks-version",
+                    "2.0.2",
+                    "--count",
+                    "2",
+                    "--sot-ref",
+                    "sot:root/cli-surface",
+                    "--notes",
+                    "Recurred",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            loaded = cgl.load_ledger(ledger)
+            self.assertEqual([r["gap_id"] for r in loaded], ["cli:git:a-first", "cli:hub:z-new"])
+            self.assertEqual(loaded[1]["hit_count"], "3")
+            self.assertEqual(loaded[1]["first_seen_version"], "2.0.1")
+            self.assertEqual(loaded[1]["last_seen_version"], "2.0.2")
+            self.assertEqual(cgl.check_ledger(ledger), [])
+
+    def test_check_live_ledger_passes_and_invalid_rows_fail(self) -> None:
+        self.assertEqual(cgl.check_ledger(cgl.DEFAULT_LEDGER), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.csv"
+            bad.write_text(
+                "\n".join(
+                    [
+                        ",".join(cgl.CSV_COLUMNS),
+                        "cli:hub:b-row,hub,gh,arks b,true-gap,fixed,2.0.1,2.0.1,1,sot:root/nonexistent,,Missing tracking and broken sot",
+                        "cli:hub:a-row,hub,gh,arks a,invalid-class,open,2.0.1,2.0.1,0,sot:root/cli-surface,,C:\\Users\\bob \ud55c\uae00",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            errs = cgl.check_ledger(bad)
+            joined = "\n".join(errs)
+            self.assertIn("not sorted ascending", joined)
+            self.assertIn("sot_ref target missing", joined)
+            self.assertIn("requires non-empty tracking_ref", joined)
+            self.assertIn("invalid classification", joined)
+            self.assertIn("hit_count must be >= 1", joined)
+            self.assertIn("hygiene failure", joined)
+
+
+if __name__ == "__main__":
+    unittest.main()
