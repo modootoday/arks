@@ -459,10 +459,11 @@ impl Ui<'_> {
                 msgs.push(format!("{}: needs update", e.path));
                 continue;
             }
+            let trusted = filemode_trusted(self.repo);
             let mode = if meta.file_type().is_symlink() {
                 0o120000
             } else {
-                crate::cmd::shared::file_mode(&meta)
+                crate::cmd::shared::effective_file_mode(&meta, Some(e.mode), trusted, None)
             };
             if index_stat_matches(e, &meta) && mode == e.mode {
                 continue;
@@ -477,7 +478,8 @@ impl Ui<'_> {
                 msgs.push(format!("{}: needs update", e.path));
                 continue;
             }
-            let fresh = entry_from_stat(&e.path, oid, &meta);
+            let mut fresh = entry_from_stat(&e.path, oid, &meta);
+            fresh.mode = mode;
             let keep_flags = e.flags;
             let keep_ext = e.flags_extended;
             *e = IndexEntry {
@@ -582,8 +584,7 @@ impl Ui<'_> {
 }
 
 fn filemode_trusted(repo: &Repository) -> bool {
-    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
-    cfg.get_bool("core.filemode").unwrap_or(true)
+    crate::cmd::shared::trust_filemode(repo)
 }
 
 /// Concurrency refusals kept from the M19/M20 issue catalog (lease ≠ skip).

@@ -5,7 +5,9 @@
 
 use crate::cmd::add_patch::{self, PatchMode};
 use crate::cmd::core::cmd_add;
-use crate::cmd::shared::{collect_untracked, file_mode, file_times, index_stat_matches};
+use crate::cmd::shared::{
+    collect_untracked, effective_file_mode, file_times, index_stat_matches, trust_filemode,
+};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, refuse_unknown_flags, work_tree, write_index};
 use arks_index::{IndexEntry, sort_entries};
@@ -472,6 +474,13 @@ fn run_editor_on_text(initial: &str) -> CliResult<String> {
 }
 
 fn stage_bytes(repo: &Repository, work: &Path, path: &str, bytes: &[u8]) -> CliResult<()> {
+    let mut index = read_index(repo)?;
+    let existing_mode = index
+        .entries
+        .iter()
+        .find(|e| e.path == path && e.stage() == 0)
+        .map(|e| e.mode);
+    let trust_fm = trust_filemode(repo);
     let objects_dir = repo.store().objects_dir().to_path_buf();
     // Write temp content? For staging we hash `bytes` directly, not WT.
     let obj = RawObject::new(ObjectKind::Blob, bytes.to_vec());
@@ -481,7 +490,7 @@ fn stage_bytes(repo: &Repository, work: &Path, path: &str, bytes: &[u8]) -> CliR
     let (meta_mode, times, size) = if abs.is_file() {
         let meta = fs::metadata(&abs)?;
         (
-            file_mode(&meta),
+            effective_file_mode(&meta, existing_mode, trust_fm, None),
             file_times(&meta),
             meta.len().min(u32::MAX as u64) as u32,
         )
@@ -508,7 +517,6 @@ fn stage_bytes(repo: &Repository, work: &Path, path: &str, bytes: &[u8]) -> CliR
         flags_extended: None,
         path: path.to_owned(),
     };
-    let mut index = read_index(repo)?;
     index
         .entries
         .retain(|e| !(e.path == path && e.stage() == 0));
