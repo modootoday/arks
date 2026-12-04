@@ -26,6 +26,8 @@ DEFAULT_GH_MATRIX = REPO_ROOT / ".spec" / "sot" / "arks-hub-gh-command-matrix.cs
 DEFAULT_GIT_MATRIX = REPO_ROOT / "verify" / "matrices" / "cli-git-help-matrix.csv"
 SOT_DIR = REPO_ROOT / ".spec" / "sot"
 
+CARGO_WIN_ARKS = Path.home() / ".cargo" / "bin" / "arks.exe"
+
 NPM_WIN_ARKS = (
     Path.home()
     / "AppData"
@@ -136,6 +138,8 @@ def resolve_arks_bin(explicit: str | None = None) -> str | None:
     env_bin = os.environ.get("ARKS_BIN", "").strip()
     if env_bin:
         return env_bin
+    if CARGO_WIN_ARKS.exists():
+        return str(CARGO_WIN_ARKS)
     if NPM_WIN_ARKS.exists():
         return str(NPM_WIN_ARKS)
     return shutil.which("arks")
