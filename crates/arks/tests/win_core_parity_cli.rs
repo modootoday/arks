@@ -1231,3 +1231,55 @@ fn add_and_refresh_preserve_100755_when_core_filemode_false() {
         "`arks add --chmod=-x` must downgrade to 100644, got: {after_chmod}"
     );
 }
+
+#[test]
+fn mv_case_only_rename_preserves_file_and_updates_index() {
+    let tmp = TempDir::new().unwrap();
+    let global_cfg = create_empty_global_cfg(&tmp);
+    let env = [("GIT_CONFIG_GLOBAL", global_cfg.as_str())];
+    let repo = tmp.path().join("mv-case");
+    fs::create_dir_all(&repo).unwrap();
+
+    assert_ok(
+        &run_arks(&repo, &["init", "-q", "-b", "main"], &env),
+        "init",
+    );
+    assert_ok(
+        &run_arks(&repo, &["config", "user.name", "Tester"], &env),
+        "user.name",
+    );
+    assert_ok(
+        &run_arks(&repo, &["config", "user.email", "tester@example.com"], &env),
+        "user.email",
+    );
+
+    fs::write(repo.join("Foo.txt"), "hello case mv\n").unwrap();
+    assert_ok(&run_arks(&repo, &["add", "Foo.txt"], &env), "add Foo.txt");
+    assert_ok(&run_arks(&repo, &["commit", "-m", "init"], &env), "commit");
+
+    assert_ok(
+        &run_arks(&repo, &["mv", "Foo.txt", "foo.txt"], &env),
+        "mv Foo.txt foo.txt",
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("foo.txt")).unwrap(),
+        "hello case mv\n"
+    );
+    let ls = assert_ok(&run_arks(&repo, &["ls-files"], &env), "ls-files");
+    let files: Vec<&str> = ls.lines().collect();
+    assert_eq!(files, vec!["foo.txt"]);
+
+    let status = assert_ok(
+        &run_arks(&repo, &["status", "--porcelain"], &env),
+        "status --porcelain",
+    );
+    assert!(
+        status.contains("R  Foo.txt -> foo.txt") || status.contains("D  Foo.txt"),
+        "expected rename/stage delta in status, got: {status}"
+    );
+    assert_ok(
+        &run_arks(&repo, &["commit", "-m", "rename case"], &env),
+        "commit rename",
+    );
+    assert_ok(&run_arks(&repo, &["fsck", "--full"], &env), "fsck");
+}
