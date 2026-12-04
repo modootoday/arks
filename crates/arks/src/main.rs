@@ -13,6 +13,7 @@
 mod cmd;
 mod error;
 mod factory;
+mod gap_log;
 mod reflog;
 mod util;
 mod write_tree;
