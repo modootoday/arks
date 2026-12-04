@@ -1,4 +1,4 @@
-%{!?arks_version: %global arks_version 2.0.1}
+%{!?arks_version: %global arks_version 2.0.2}
 %{!?arks_release: %global arks_release 1}
 
 Name:           arks
@@ -38,6 +38,9 @@ install -Dm755 target/release/arks %{buildroot}%{_bindir}/arks
 %{_bindir}/arks
 
 %changelog
+* Fri Dec 04 2026 modootoday release maintainers - 2.0.2-1
+- Prepare v2.0.2 GA maintenance patch release.
+
 * Fri Dec 04 2026 modootoday release maintainers - 2.0.1-1
 - Prepare v2.0.1 GA maintenance patch release.
 

@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "arks"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "arks-agent",
  "arks-config",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "arks-agent"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "arks-net",
  "serde",
@@ -71,14 +71,14 @@ dependencies = [
 
 [[package]]
 name = "arks-config"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "arks-hash"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "ring",
  "sha1collisiondetection",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "arks-hostfs"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "thiserror",
  "windows",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "arks-hub"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "arks-lease",
  "arks-net",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "arks-index"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "arks-hash",
  "arks-oid",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "arks-kinetic"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "arks-hash",
  "arks-index",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "arks-lease"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "arks-hash",
  "arks-index",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "arks-net"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "arks-config",
  "rustls",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "arks-object"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "arks-hash",
  "arks-oid",
@@ -197,14 +197,14 @@ dependencies = [
 
 [[package]]
 name = "arks-oid"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "arks-pack"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "arks-hash",
  "arks-object",
@@ -216,14 +216,14 @@ dependencies = [
 
 [[package]]
 name = "arks-protocol"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "arks-refs"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "arks-oid",
  "crc32fast",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "arks-remote"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "arks-index",
  "arks-kinetic",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "arks-repo"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "arks-object",
  "arks-oid",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "arks-revset"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "arks-hash",
  "arks-kinetic",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "arks-server"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "arks-config",
  "arks-index",
@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "arks-store"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "arks-hash",
  "arks-object",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "arks-vfs"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "arks-hash",
  "arks-kinetic",
