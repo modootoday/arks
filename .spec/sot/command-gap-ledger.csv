@@ -1,0 +1,9 @@
+gap_id,surface,peer_cli,command_shape,classification,status,first_seen_version,last_seen_version,hit_count,sot_ref,tracking_ref,notes
+cli:git:clone:bundle,git-compat,git,arks clone <file.bundle> <dir>,true-gap,fixed,2.0.0,2.0.1,1,sot:root/cli-git-help-matrix,#693,Clone from local Git bundle file fixed in v2.0.1
+cli:git:fast-import,git-compat,git,arks fast-import,true-gap,fixed,2.0.0,2.0.1,1,sot:root/cli-git-help-matrix,#703,Native fast-import stream importer added in v2.0.1 and backported to v1.3.14
+cli:git:mv:case-only,git-compat,git,arks mv <Name> <name>,true-gap,fixed,2.0.0,2.0.1,1,sot:root/cli-git-help-matrix,#693,Case-only rename on Windows case-insensitive filesystem fixed in v2.0.1
+cli:git:stash:branch,git-compat,git,arks stash branch <name>,true-gap,fixed,2.0.0,2.0.1,1,sot:root/cli-git-help-matrix,#697,Stash branch creation from stash commit fixed in v2.0.1
+cli:hub:pr-label-endpoint,hub,gh,arks pr create|edit --label <label>,true-gap,fixed,2.0.0,2.0.1,1,sot:root/arks-hub-gh-command-matrix,#683,Fixed GitHub REST endpoint from /pulls/{n}/labels to /issues/{n}/labels in v2.0.1
+cli:serve:root-flag,serve,arks,arks serve --root <dir>,true-gap,fixed,2.0.0,2.0.1,1,sot:root/arks-self-host-server,#697,Fixed --root flag forwarding to forge git root in v2.0.1
+ux:hub:help-missing-actions-leaves,hub,gh,arks hub --help,false-fallback-ux,open,2.0.1,2.0.1,3,sot:root/arks-hub-gh-command-matrix,,arks run/workflow/cache/variable/secret exist in arks help --json and flat CLI but are omitted from arks hub --help causing unnecessary gh fallbacks
+ux:win:npm-cmd-multiline-arg,arks,arks,arks pr create --body <multiline>,false-fallback-ux,open,2.0.1,2.0.1,2,sot:root/cli-surface,,Windows npm arks.cmd wrapper truncates multiline --body arguments; direct arks.exe or --body-file works cleanly
