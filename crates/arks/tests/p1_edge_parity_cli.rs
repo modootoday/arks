@@ -288,3 +288,121 @@ fn clone_from_local_bundle_file_unpacks_and_checks_out() {
     assert_eq!(rev, head);
     ok_stdout(&dest, &["fsck", "--full"]);
 }
+
+#[test]
+fn merge_theirs_rename_and_ours_modify_auto_merges() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    ok_stdout(dir, &["init", "-b", "main"]);
+    let initial = "line1\nline2\nline3\nline4\n";
+    commit_file(dir, "rename_me.txt", initial, "base");
+
+    ok_stdout(dir, &["checkout", "-b", "feat"]);
+    ok_stdout(dir, &["mv", "rename_me.txt", "moved_me.txt"]);
+    ok_stdout(dir, &["commit", "-m", "rename on theirs"]);
+
+    ok_stdout(dir, &["checkout", "main"]);
+    commit_file(
+        dir,
+        "rename_me.txt",
+        "line1\nline2-ours\nline3\nline4\n",
+        "modify on ours",
+    );
+
+    ok_stdout(dir, &["merge", "feat", "-m", "merge rename+modify"]);
+    assert!(!dir.join("rename_me.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("moved_me.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "line1\nline2-ours\nline3\nline4\n"
+    );
+    ok_stdout(dir, &["fsck", "--full"]);
+}
+
+#[test]
+fn merge_ours_rename_and_theirs_modify_auto_merges() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    ok_stdout(dir, &["init", "-b", "main"]);
+    let initial = "line1\nline2\nline3\nline4\n";
+    commit_file(dir, "rename_me.txt", initial, "base");
+
+    ok_stdout(dir, &["checkout", "-b", "feat"]);
+    commit_file(
+        dir,
+        "rename_me.txt",
+        "line1\nline2-theirs\nline3\nline4\n",
+        "modify on theirs",
+    );
+
+    ok_stdout(dir, &["checkout", "main"]);
+    ok_stdout(dir, &["mv", "rename_me.txt", "moved_me.txt"]);
+    ok_stdout(dir, &["commit", "-m", "rename on ours"]);
+
+    ok_stdout(dir, &["merge", "feat", "-m", "merge ours-rename"]);
+    assert!(!dir.join("rename_me.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("moved_me.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "line1\nline2-theirs\nline3\nline4\n"
+    );
+    ok_stdout(dir, &["fsck", "--full"]);
+}
+
+#[test]
+fn merge_rename_and_both_sides_modify_disjoint_lines_auto_merges() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    ok_stdout(dir, &["init", "-b", "main"]);
+    let base: String = (1..=10).map(|i| format!("L{i}\n")).collect();
+    commit_file(dir, "old.txt", &base, "base");
+
+    ok_stdout(dir, &["checkout", "-b", "feat"]);
+    ok_stdout(dir, &["mv", "old.txt", "new.txt"]);
+    let theirs_mod = base.replace("L1\n", "L1-theirs\n");
+    commit_file(dir, "new.txt", &theirs_mod, "theirs rename+edit L1");
+
+    ok_stdout(dir, &["checkout", "main"]);
+    let ours_mod = base.replace("L10\n", "L10-ours\n");
+    commit_file(dir, "old.txt", &ours_mod, "ours edit L10");
+
+    ok_stdout(dir, &["merge", "feat", "-m", "merge disjoint"]);
+    assert!(!dir.join("old.txt").exists());
+    let expected = base
+        .replace("L1\n", "L1-theirs\n")
+        .replace("L10\n", "L10-ours\n");
+    assert_eq!(
+        fs::read_to_string(dir.join("new.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        expected
+    );
+    ok_stdout(dir, &["fsck", "--full"]);
+}
+
+#[test]
+fn merge_rename_rename_1to2_conflicts_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    ok_stdout(dir, &["init", "-b", "main"]);
+    commit_file(dir, "a.txt", "same content\nline2\n", "base");
+
+    ok_stdout(dir, &["checkout", "-b", "feat"]);
+    ok_stdout(dir, &["mv", "a.txt", "c.txt"]);
+    ok_stdout(dir, &["commit", "-m", "theirs rename"]);
+
+    ok_stdout(dir, &["checkout", "main"]);
+    ok_stdout(dir, &["mv", "a.txt", "b.txt"]);
+    ok_stdout(dir, &["commit", "-m", "ours rename"]);
+
+    let out = run_arks(dir, &["merge", "feat", "-m", "merge 1to2"]);
+    assert!(
+        !out.status.success(),
+        "rename/rename (1to2) must fail closed, got status={:?} stdout={} stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
