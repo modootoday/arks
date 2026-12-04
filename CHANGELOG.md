@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.15] - 2026-12-04
+
+`1.x` GA maintenance patch release (`18` workspace crates / `17` default members, Rust `1.89` MSRV, zero `v2.0` Kinetic infrastructure; expedited under `owner-override` to port verified GitHub Actions forge CLI fixes from `v2.0.2`): decodes ZIP log archives in `arks run view --log` / `--log-failed`, documents all Actions command leaves in `arks hub --help`, exposes `jobs` in `arks run view --json`, and adds organization visibility controls to `arks secret set` / `arks variable set`.
+
+### Fixed
+
+- **Actions Run Logs & Job JSON Inspection (`crates/arks/src/cmd/hub.rs`, `crates/arks-hub/`):**
+  - Decoded GitHub Actions Central Directory ZIP log archives natively and implemented job filtering for `arks run view --log` and `--log-failed` (PR `#714`, backport of `#712`).
+  - Added `jobs` step/job payload support to `arks run view --json` for full workflow diagnostics parity (PR `#725`, backport of `#723`).
+- **Hub Help Discoverability & Org Secret/Variable Visibility (`crates/arks/src/cmd/hub.rs`, `crates/arks-hub/`):**
+  - Documented Actions command leaves (`workflow`, `run`, `cache`, `variable`, `secret`) in `arks hub --help` (PR `#719`, backport of `#717`).
+  - Added `--org`, `--visibility`, and `--repos` flags to `arks secret set` and `arks variable set` for organization-scoped management (PR `#725`, backport of `#723`).
+
 ## [1.3.14] - 2026-12-04
 
 `1.x` GA maintenance patch release (`18` workspace crates / `17` default members, Rust `1.89` MSRV, zero `v2.0` Kinetic infrastructure; expedited under `owner-override` to port verified core, Windows parity, serve, and plumbing fixes from `v2.0.1`): preserves executable `100755` modes under `core.filemode=false`, cleans Git-grammar `arks config` routing, enables Windows case-only `arks mv` and local bundle clones, auto-merges rename+modify changes, links `arks serve --root` to `forge_git_root`, allows `stash branch` matching `--keep-index`, and delivers byte-exact `arks fast-import` with nested trees and ref updates.
