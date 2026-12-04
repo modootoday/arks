@@ -596,10 +596,14 @@ pub fn dispatch_argv() -> ExitCode {
         }
         GlobalParseAction::Exit(code) => code,
         GlobalParseAction::Dispatch { cmd, args, opts } => {
-            if opts.at_op.is_none() && can_fast_path_git_invocation(personality, &cmd, &args) {
-                return run_fast_git_leaf(personality, &cmd, &args);
-            }
-            default_registry().dispatch_command(personality, &cmd, &args, &opts)
+            let code =
+                if opts.at_op.is_none() && can_fast_path_git_invocation(personality, &cmd, &args) {
+                    run_fast_git_leaf(personality, &cmd, &args)
+                } else {
+                    default_registry().dispatch_command(personality, &cmd, &args, &opts)
+                };
+            crate::gap_log::maybe_record_failure(&cmd, &args, code);
+            code
         }
     }
 }
