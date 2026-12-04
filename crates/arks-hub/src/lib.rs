@@ -645,9 +645,7 @@ pub const HUB_OUT_GROUPS: &[&str] = &["extension", "copilot", "attestation", "co
 const PLATFORM_ONLY_WHY: &str = "GitHub-platform-only services (attestations/Codespaces/Event Streams) are \
      out of scope for the arks forge";
 
-pub fn print_help() {
-    eprintln!(
-        "\
+pub const HUB_HELP_TEXT: &str = "\
 arks hub — forge collaboration client (prefer flat `arks pr`, `arks issue`, …)
 
 USAGE:
@@ -663,6 +661,11 @@ COMMANDS (gh-compatible CLI):
     repo          create|list|view|edit|delete|fork|rename|archive|unarchive|set-default|
                   clone|sync|read-dir|read-file|gitignore|license|autolink|deploy-key
     release       create|list|view|upload|download|edit|delete|delete-asset
+    workflow      list|view|run|enable|disable
+    run           list|view|watch|rerun|cancel|delete|download
+    cache         list|delete
+    variable      list|get|set|delete
+    secret        list|set|delete
     label         list|create|edit|delete|clone
     ruleset, rs   list|view|check (repository rulesets)
     search        issues|prs|repos|code|commits
@@ -687,8 +690,10 @@ ENV:
     ARKS_HUB_HOSTS_FILE  accounts file (default ~/.config/arks/hub-hosts.json)
 
 Native client — never spawns git or gh.
-"
-    );
+";
+
+pub fn print_help() {
+    eprintln!("{HUB_HELP_TEXT}");
 }
 
 /// Run hub / flat-forge argv (everything after `arks hub`, or a flat leaf + args).
@@ -1751,5 +1756,17 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hub_help_documents_implemented_actions_leaves() {
+        for cmd in [
+            "workflow", "run", "cache", "variable", "secret", "pr", "issue", "release", "api",
+        ] {
+            assert!(
+                HUB_HELP_TEXT.contains(cmd),
+                "HUB_HELP_TEXT missing documented command {cmd:?}"
+            );
+        }
     }
 }
