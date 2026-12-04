@@ -232,6 +232,79 @@ class CommandGapLedgerTests(unittest.TestCase):
                 if orig_env is not None:
                     cgl.os.environ["ARKS_BIN"] = orig_env
 
+    def test_promote_closes_existing_open_row_with_tracking_ref(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "command-gap-ledger.csv"
+            rc = cgl.main(
+                [
+                    "promote",
+                    "--ledger",
+                    str(ledger),
+                    "--gap-id",
+                    "ux:hub:test-close",
+                    "--surface",
+                    "hub",
+                    "--peer-cli",
+                    "gh",
+                    "--command-shape",
+                    "arks hub --help",
+                    "--raw-shape",
+                    "--classification",
+                    "false-fallback-ux",
+                    "--status",
+                    "open",
+                    "--arks-version",
+                    "2.0.1",
+                    "--count",
+                    "3",
+                    "--sot-ref",
+                    "sot:root/arks-hub-gh-command-matrix",
+                    "--notes",
+                    "Initially missing from help",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            rc = cgl.main(
+                [
+                    "promote",
+                    "--ledger",
+                    str(ledger),
+                    "--gap-id",
+                    "ux:hub:test-close",
+                    "--surface",
+                    "hub",
+                    "--peer-cli",
+                    "gh",
+                    "--command-shape",
+                    "arks hub --help",
+                    "--raw-shape",
+                    "--classification",
+                    "false-fallback-ux",
+                    "--status",
+                    "fixed",
+                    "--arks-version",
+                    "2.0.1",
+                    "--count",
+                    "0",
+                    "--sot-ref",
+                    "sot:root/arks-hub-gh-command-matrix",
+                    "--tracking-ref",
+                    "#717",
+                    "--notes",
+                    "Closed by #717",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            loaded = cgl.load_ledger(ledger)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["status"], "fixed")
+            self.assertEqual(loaded[0]["hit_count"], "3")
+            self.assertEqual(loaded[0]["tracking_ref"], "#717")
+            self.assertEqual(loaded[0]["notes"], "Closed by #717")
+            self.assertEqual(cgl.check_ledger(ledger), [])
+
 
 if __name__ == "__main__":
     unittest.main()
