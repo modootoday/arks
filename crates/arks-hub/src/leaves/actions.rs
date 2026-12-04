@@ -256,7 +256,10 @@ pub(crate) fn run(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
                 .first()
                 .ok_or_else(|| Fail::Usage("run view requires <run-id>".into()))?;
             let (o, r) = ctx.repo(&a)?;
-            if a.has(&["--log"]) || a.has(&["--log-failed"]) {
+            if a.has(&["--log-failed"]) {
+                return emit_failed_run_logs(ctx, &o, &r, id, out);
+            }
+            if a.has(&["--log"]) {
                 let bytes = ctx.raw(
                     "GET",
                     &format!("/repos/{o}/{r}/actions/runs/{}/logs", enc(id)),
@@ -264,8 +267,7 @@ pub(crate) fn run(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
                     "application/octet-stream",
                     "*/*",
                 )?;
-                out.write_all(&bytes)?;
-                return Ok(());
+                return emit_run_logs_bytes(&bytes, out);
             }
             let v = ctx.api(
                 "GET",
@@ -958,6 +960,286 @@ pub(crate) fn extract_zip_safe(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), 
     Ok(())
 }
 
+const MAX_LOG_ZIP_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+
+fn le16(bytes: &[u8], off: usize) -> Option<u16> {
+    let slice = bytes.get(off..off.checked_add(2)?)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn le32(bytes: &[u8], off: usize) -> Option<u32> {
+    let slice = bytes.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn decode_zip_payload(name: &str, method: u16, raw: &[u8]) -> Result<Vec<u8>, String> {
+    match method {
+        0 => {
+            if raw.len() > MAX_LOG_ZIP_ENTRY_BYTES {
+                return Err(format!("zip entry {name} exceeds size limit"));
+            }
+            Ok(raw.to_vec())
+        }
+        8 => {
+            let dec = flate2::read::DeflateDecoder::new(raw);
+            let mut bounded = dec.take((MAX_LOG_ZIP_ENTRY_BYTES as u64) + 1);
+            let mut buf = Vec::new();
+            bounded
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("deflate error on {name}: {e}"))?;
+            if buf.len() > MAX_LOG_ZIP_ENTRY_BYTES {
+                return Err(format!("zip entry {name} exceeds decompressed size limit"));
+            }
+            Ok(buf)
+        }
+        other => Err(format!("unsupported zip compression method {other}")),
+    }
+}
+
+fn find_zip_eocd(zip_bytes: &[u8]) -> Option<usize> {
+    if zip_bytes.len() < 22 {
+        return None;
+    }
+    let min_pos = zip_bytes.len().saturating_sub(22 + 65_535);
+    let mut pos = zip_bytes.len() - 22;
+    loop {
+        let comment_matches = le16(zip_bytes, pos + 20)
+            .map(|comment_len| pos + 22 + (comment_len as usize) == zip_bytes.len())
+            .unwrap_or(false);
+        if le32(zip_bytes, pos) == Some(0x0605_4b50) && comment_matches {
+            return Some(pos);
+        }
+        if pos == min_pos {
+            break;
+        }
+        pos -= 1;
+    }
+    None
+}
+
+fn read_zip_entries_via_central_dir(
+    zip_bytes: &[u8],
+    eocd_pos: usize,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let cd_size = le32(zip_bytes, eocd_pos + 12)
+        .ok_or_else(|| "truncated zip central directory size".to_string())?
+        as usize;
+    let cd_offset = le32(zip_bytes, eocd_pos + 16)
+        .ok_or_else(|| "truncated zip central directory offset".to_string())?
+        as usize;
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .ok_or_else(|| "zip central directory size overflow".to_string())?;
+    if cd_end > eocd_pos {
+        return Err("zip central directory extends past end of archive".into());
+    }
+
+    let mut entries = Vec::new();
+    let mut pos = cd_offset;
+    while pos < cd_end {
+        if pos + 46 > cd_end || le32(zip_bytes, pos) != Some(0x0201_4b50) {
+            return Err("invalid zip central directory header".into());
+        }
+        let method = le16(zip_bytes, pos + 10).unwrap_or(0);
+        let comp_size = le32(zip_bytes, pos + 20).unwrap_or(0) as usize;
+        let name_len = le16(zip_bytes, pos + 28).unwrap_or(0) as usize;
+        let extra_len = le16(zip_bytes, pos + 30).unwrap_or(0) as usize;
+        let comment_len = le16(zip_bytes, pos + 32).unwrap_or(0) as usize;
+        let local_off = le32(zip_bytes, pos + 42).unwrap_or(0) as usize;
+
+        let name_start = pos + 46;
+        let name_end = name_start + name_len;
+        let next_pos = name_end + extra_len + comment_len;
+        if next_pos > cd_end {
+            return Err("truncated zip central directory entry".into());
+        }
+        let name = std::str::from_utf8(&zip_bytes[name_start..name_end])
+            .map_err(|e| format!("non-UTF-8 zip entry name: {e}"))?
+            .to_string();
+
+        if !name.ends_with('/') {
+            if le32(zip_bytes, local_off) != Some(0x0403_4b50) {
+                return Err(format!("invalid local header for zip entry {name}"));
+            }
+            let local_name_len = le16(zip_bytes, local_off + 26).unwrap_or(0) as usize;
+            let local_extra_len = le16(zip_bytes, local_off + 28).unwrap_or(0) as usize;
+            let data_start = local_off
+                .checked_add(30 + local_name_len + local_extra_len)
+                .ok_or_else(|| "zip entry offset overflow".to_string())?;
+            let data_end = data_start
+                .checked_add(comp_size)
+                .ok_or_else(|| "zip entry size overflow".to_string())?;
+            if data_end > zip_bytes.len() {
+                return Err(format!("truncated zip entry {name}"));
+            }
+            let decoded = decode_zip_payload(&name, method, &zip_bytes[data_start..data_end])?;
+            entries.push((name, decoded));
+        }
+        pos = next_pos;
+    }
+    Ok(entries)
+}
+
+fn read_zip_entries(zip_bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if let Some(eocd_pos) = find_zip_eocd(zip_bytes) {
+        return read_zip_entries_via_central_dir(zip_bytes, eocd_pos);
+    }
+
+    // Sequential fallback for local-header-only fixtures without a central directory.
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+    while pos + 30 <= zip_bytes.len() {
+        if le32(zip_bytes, pos) != Some(0x0403_4b50) {
+            break;
+        }
+        let flags = le16(zip_bytes, pos + 6).unwrap_or(0);
+        if (flags & 0x0008) != 0 {
+            return Err("zip uses data descriptor without central directory".into());
+        }
+        let method = le16(zip_bytes, pos + 8).unwrap_or(0);
+        let comp_size = le32(zip_bytes, pos + 18).unwrap_or(0) as usize;
+        let name_len = le16(zip_bytes, pos + 26).unwrap_or(0) as usize;
+        let extra_len = le16(zip_bytes, pos + 28).unwrap_or(0) as usize;
+        let name_start = pos + 30;
+        let data_start = name_start + name_len + extra_len;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .ok_or_else(|| "zip entry size overflow".to_string())?;
+        if data_end > zip_bytes.len() {
+            return Err("truncated zip entry".into());
+        }
+        let name = std::str::from_utf8(&zip_bytes[name_start..name_start + name_len])
+            .map_err(|e| format!("non-UTF-8 zip entry name: {e}"))?
+            .to_string();
+        if !name.ends_with('/') {
+            let decoded = decode_zip_payload(&name, method, &zip_bytes[data_start..data_end])?;
+            entries.push((name, decoded));
+        }
+        pos = data_end;
+    }
+    if entries.is_empty() && pos == 0 {
+        return Err("invalid or empty zip archive".into());
+    }
+    Ok(entries)
+}
+
+fn strip_step_prefix(raw: &str) -> (u64, &str) {
+    let trimmed = raw.strip_suffix(".txt").unwrap_or(raw);
+    let Some((prefix, rest)) = trimmed.split_once('_') else {
+        return (u64::MAX, trimmed);
+    };
+    match (!prefix.is_empty()).then(|| prefix.parse::<u64>()) {
+        Some(Ok(num)) => (num, rest),
+        _ => (u64::MAX, trimmed),
+    }
+}
+
+fn format_log_entry_key(name: &str) -> (&str, u64, &str, bool) {
+    if let Some((job, file)) = name.split_once('/') {
+        let (num, step) = strip_step_prefix(file);
+        (job, num, step, true)
+    } else {
+        let (num, step) = strip_step_prefix(name);
+        (step, num, "", false)
+    }
+}
+
+fn emit_run_logs_bytes(bytes: &[u8], out: &mut dyn Write) -> Res {
+    if !bytes.starts_with(b"PK\x03\x04") {
+        let plain = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        out.write_all(plain)?;
+        return Ok(());
+    }
+
+    let entries = read_zip_entries(bytes).map_err(Fail::Api)?;
+    let has_nested = entries.iter().any(|(name, _)| name.contains('/'));
+    let mut filtered: Vec<(String, Vec<u8>)> = entries
+        .into_iter()
+        .filter(|(name, _)| !has_nested || name.contains('/'))
+        .collect();
+
+    filtered.sort_by(|a, b| {
+        let ka = format_log_entry_key(&a.0);
+        let kb = format_log_entry_key(&b.0);
+        (ka.0, ka.1, ka.2).cmp(&(kb.0, kb.1, kb.2))
+    });
+
+    for (name, content) in filtered {
+        let (job, _, step, nested) = format_log_entry_key(&name);
+        let text = String::from_utf8_lossy(&content);
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text.as_ref());
+        for line in text.lines() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if nested {
+                writeln!(out, "{job}\t{step}\t{line}")?;
+            } else {
+                writeln!(out, "{job}\t{line}")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_failed_job(job: &Value) -> bool {
+    let conclusion = s(job, "conclusion");
+    if matches!(
+        conclusion,
+        "failure" | "timed_out" | "startup_failure" | "action_required"
+    ) {
+        return true;
+    }
+    if let Some(steps) = job.get("steps").and_then(Value::as_array) {
+        return steps.iter().any(|step| s(step, "conclusion") == "failure");
+    }
+    false
+}
+
+fn emit_failed_run_logs(ctx: &Ctx, o: &str, r: &str, id: &str, out: &mut dyn Write) -> Res {
+    let jobs_path = format!("/repos/{o}/{r}/actions/runs/{}/jobs?per_page=100", enc(id));
+    let jobs_resp = ctx.api("GET", &jobs_path, None);
+    let jobs = jobs_resp
+        .as_ref()
+        .ok()
+        .and_then(|v| v.get("jobs"))
+        .and_then(Value::as_array);
+    if let Some(jobs) = jobs {
+        for job in jobs {
+            if !is_failed_job(job) {
+                continue;
+            }
+            let job_id = n(job, "id");
+            let job_name = s(job, "name");
+            let bytes = ctx.raw(
+                "GET",
+                &format!("/repos/{o}/{r}/actions/jobs/{job_id}/logs"),
+                None,
+                "application/octet-stream",
+                "*/*",
+            )?;
+            if bytes.starts_with(b"PK\x03\x04") {
+                emit_run_logs_bytes(&bytes, out)?;
+            } else {
+                let text = String::from_utf8_lossy(&bytes);
+                let text = text.strip_prefix('\u{feff}').unwrap_or(text.as_ref());
+                for line in text.lines() {
+                    let line = line.strip_suffix('\r').unwrap_or(line);
+                    writeln!(out, "{job_name}\t{line}")?;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let bytes = ctx.raw(
+        "GET",
+        &format!("/repos/{o}/{r}/actions/runs/{}/logs", enc(id)),
+        None,
+        "application/octet-stream",
+        "*/*",
+    )?;
+    emit_run_logs_bytes(&bytes, out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1216,5 +1498,161 @@ mod tests {
         assert!(row.get("head_branch").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_deflated_dd_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, plain) in entries {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(plain).unwrap();
+            let comp = enc.finish().unwrap();
+            let crc = crc32fast::hash(plain);
+            let local_off = out.len() as u32;
+
+            // Local header with flag bit 3 (data descriptor) and 0 sizes in header.
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0x0008u16.to_le_bytes());
+            out.extend_from_slice(&8u16.to_le_bytes()); // deflate
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&comp);
+            // Data descriptor (signature + crc + comp + uncomp)
+            out.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+
+            // Central Directory entry carries authoritative sizes & local_off
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0x0008u16.to_le_bytes());
+            cd.extend_from_slice(&8u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_off.to_le_bytes());
+            cd.extend_from_slice(name.as_bytes());
+        }
+
+        let cd_off = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn run_view_log_decodes_deflated_data_descriptor_zip_and_deduplicates_top_level_summary() {
+        let zip = make_deflated_dd_zip(&[
+            ("0_build.txt", b"\xef\xbb\xbfduplicate summary line\n"),
+            ("build/10_Post.txt", b"\xef\xbb\xbfcleanup ok\n"),
+            (
+                "build/2_Run.txt",
+                b"\xef\xbb\xbfstep two line 1\r\nstep two line 2\n",
+            ),
+        ]);
+        let mut out = Vec::new();
+        emit_run_logs_bytes(&zip, &mut out).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert_eq!(
+            rendered,
+            "build\tRun\tstep two line 1\nbuild\tRun\tstep two line 2\nbuild\tPost\tcleanup ok\n"
+        );
+    }
+
+    #[test]
+    fn run_view_log_passes_through_plain_text_unchanged() {
+        let mut out = Vec::new();
+        emit_run_logs_bytes(b"\xef\xbb\xbfplain log line\n", &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "plain log line\n");
+    }
+
+    #[test]
+    fn run_view_log_failed_filters_to_failed_jobs_via_jobs_api() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = crate::http_min::read_http_request(&mut stream).unwrap();
+                let (status, body) = match (req.method.as_str(), req.path.as_str()) {
+                    ("GET", p) if p.starts_with("/repos/o/r/actions/runs/42/jobs") => (
+                        200,
+                        json!({
+                            "total_count": 2,
+                            "jobs": [
+                                {"id": 10, "name": "ok-job", "conclusion": "success", "steps": []},
+                                {"id": 20, "name": "broken-job", "conclusion": "failure", "steps": []}
+                            ]
+                        })
+                        .to_string(),
+                    ),
+                    ("GET", "/repos/o/r/actions/jobs/20/logs") => (
+                        200,
+                        "\u{feff}FAIL: test assertion\r\nsecond line\n".to_string(),
+                    ),
+                    (m, p) => panic!("unexpected fixture request {m} {p}"),
+                };
+                let ctype = if body.starts_with('{') {
+                    "application/json"
+                } else {
+                    "text/plain; charset=utf-8"
+                };
+                crate::http_min::write_http_response(
+                    &mut stream,
+                    status,
+                    "OK",
+                    ctype,
+                    body.as_bytes(),
+                )
+                .unwrap();
+            }
+        });
+
+        let ctx = Ctx {
+            base: format!("http://{addr}"),
+            token: Some("tok".into()),
+            default_repo: Some("o/r".into()),
+        };
+        let mut out = Vec::new();
+        run(
+            &ctx,
+            &["view".into(), "42".into(), "--log-failed".into()],
+            &mut out,
+        )
+        .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert_eq!(
+            rendered,
+            "broken-job\tFAIL: test assertion\nbroken-job\tsecond line\n"
+        );
+        srv.join().unwrap();
     }
 }
