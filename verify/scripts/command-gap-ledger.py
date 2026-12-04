@@ -583,9 +583,11 @@ def cmd_promote(args: argparse.Namespace) -> int:
         hits = int(c.get("count", 1))
         if gid in by_id:
             existing = by_id[gid]
-            existing["hit_count"] = str(int(existing["hit_count"]) + hits)
+            if hits > 0:
+                existing["hit_count"] = str(int(existing["hit_count"]) + hits)
             existing["last_seen_version"] = ver
-            if existing["status"] == "fixed":
+            was_fixed = existing["status"] == "fixed"
+            if was_fixed and c.get("status", "open") == "open":
                 if args.reopen:
                     existing["status"] = "open"
                 else:
@@ -593,6 +595,12 @@ def cmd_promote(args: argparse.Namespace) -> int:
                         f"regression warning: '{gid}' is marked fixed ({existing.get('tracking_ref', '')}) "
                         f"but recurred in {ver}; incremented hit_count only (pass --reopen to reopen)"
                     )
+            elif args.status:
+                existing["status"] = args.status
+            if args.tracking_ref:
+                existing["tracking_ref"] = args.tracking_ref
+            if args.notes:
+                existing["notes"] = scrub_text(args.notes)
         else:
             by_id[gid] = {
                 "gap_id": gid,
