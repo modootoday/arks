@@ -51,7 +51,7 @@ arks variable — GitHub Actions variables (E2)
 USAGE:
   arks variable list [-R owner/repo] [-e <env> | -o <org>] [--json <fields>]
   arks variable get <name> [-R owner/repo] [-e <env> | -o <org>]
-  arks variable set <name> [-b <body>] [-R owner/repo] [-e <env> | -o <org>]
+  arks variable set <name> [-b <body>] [-R owner/repo] [-e <env> | -o <org> [-v <all|private|selected>] [-r <repo1,repo2>]]
   arks variable delete <name> [-R owner/repo] [-e <env> | -o <org>]";
 
 pub(crate) const SECRET_HELP: &str = "\
@@ -59,7 +59,7 @@ arks secret — GitHub Actions secrets with client-side libsodium SealedBox encr
 
 USAGE:
   arks secret list [-R owner/repo] [-e <env> | -o <org>] [--json <fields>]
-  arks secret set <name> [-b <body>] [-R owner/repo] [-e <env> | -o <org>]
+  arks secret set <name> [-b <body>] [-R owner/repo] [-e <env> | -o <org> [-v <all|private|selected>] [-r <repo1,repo2>]]
   arks secret delete <name> [-R owner/repo] [-e <env> | -o <org>]";
 
 pub(crate) fn workflow(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
@@ -274,7 +274,7 @@ pub(crate) fn run(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
                 &format!("/repos/{o}/{r}/actions/runs/{}", enc(id)),
                 None,
             )?;
-            if emit_single_run_if_json(&a, &v, out)? {
+            if emit_single_run_if_json(ctx, &o, &r, id, &a, &v, out)? {
                 return Ok(());
             }
             writeln!(
@@ -574,7 +574,20 @@ pub(crate) fn variable(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
         "set" => {
             let a = Args::parse(
                 raw,
-                &["-R", "--repo", "-e", "--env", "-o", "--org", "-b", "--body"],
+                &[
+                    "-R",
+                    "--repo",
+                    "-e",
+                    "--env",
+                    "-o",
+                    "--org",
+                    "-b",
+                    "--body",
+                    "-v",
+                    "--visibility",
+                    "-r",
+                    "--repos",
+                ],
                 &[],
             )?;
             let name = a
@@ -583,7 +596,11 @@ pub(crate) fn variable(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
                 .ok_or_else(|| Fail::Usage("variable set requires <name>".into()))?;
             let val = read_value_or_stdin(a.get(&["-b", "--body"]), "variable")?;
             let base = scope_base(ctx, &a, "variables")?;
-            let body = json!({ "name": name, "value": val });
+            let mut body_map = Map::new();
+            body_map.insert("name".into(), json!(name));
+            body_map.insert("value".into(), json!(val));
+            apply_org_visibility(ctx, &a, &mut body_map)?;
+            let body = Value::Object(body_map);
             // Try PATCH update first; fall back to POST create if not found.
             match ctx.api("PATCH", &format!("{base}/{}", enc(name)), Some(&body)) {
                 Ok(_) => {}
@@ -647,7 +664,20 @@ pub(crate) fn secret(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
         "set" => {
             let a = Args::parse(
                 raw,
-                &["-R", "--repo", "-e", "--env", "-o", "--org", "-b", "--body"],
+                &[
+                    "-R",
+                    "--repo",
+                    "-e",
+                    "--env",
+                    "-o",
+                    "--org",
+                    "-b",
+                    "--body",
+                    "-v",
+                    "--visibility",
+                    "-r",
+                    "--repos",
+                ],
                 &[],
             )?;
             let name = a
@@ -667,10 +697,11 @@ pub(crate) fn secret(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
             let encrypted_value =
                 crate::sealed_box::seal_secret_base64(key_b64, plaintext.as_bytes())
                     .map_err(Fail::Api)?;
-            let body = json!({
-                "encrypted_value": encrypted_value,
-                "key_id": key_id,
-            });
+            let mut body_map = Map::new();
+            body_map.insert("encrypted_value".into(), json!(encrypted_value));
+            body_map.insert("key_id".into(), json!(key_id));
+            apply_org_visibility(ctx, &a, &mut body_map)?;
+            let body = Value::Object(body_map);
             ctx.api("PUT", &format!("{base}/{}", enc(name)), Some(&body))?;
             writeln!(out, "✓ Set secret {name}")?;
             Ok(())
@@ -779,10 +810,101 @@ fn emit_run_if_json(a: &Args<'_>, items: &[Value], out: &mut dyn Write) -> Resul
     Ok(false)
 }
 
-fn emit_single_run_if_json(a: &Args<'_>, item: &Value, out: &mut dyn Write) -> Result<bool, Fail> {
-    if a.get(&["--json"]).is_some() {
-        let row = run_gh_row(item);
-        return json_out(out, a, std::slice::from_ref(&row), RUN_JSON_FIELDS, true);
+const RUN_VIEW_JSON_FIELDS: &[&str] = &[
+    "attempt",
+    "conclusion",
+    "createdAt",
+    "databaseId",
+    "displayTitle",
+    "event",
+    "headBranch",
+    "headSha",
+    "jobs",
+    "name",
+    "number",
+    "startedAt",
+    "status",
+    "updatedAt",
+    "url",
+    "workflowDatabaseId",
+    "workflowName",
+];
+
+fn project_run_jobs(jobs_val: &Value) -> Value {
+    let items = jobs_val
+        .get("jobs")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let out: Vec<Value> = items
+        .iter()
+        .map(|job| {
+            let steps_arr = job
+                .get("steps")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let steps: Vec<Value> = steps_arr
+                .iter()
+                .map(|st| {
+                    json!({
+                        "name": json!(s(st, "name")),
+                        "status": json!(s(st, "status")),
+                        "conclusion": st.get("conclusion").cloned().unwrap_or(Value::Null),
+                        "number": json!(n(st, "number")),
+                        "startedAt": st.get("started_at").cloned().unwrap_or(Value::Null),
+                        "completedAt": st.get("completed_at").cloned().unwrap_or(Value::Null),
+                    })
+                })
+                .collect();
+            let url = job
+                .get("html_url")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .or_else(|| job.get("url").and_then(Value::as_str))
+                .unwrap_or("");
+            json!({
+                "databaseId": json!(n(job, "id")),
+                "name": json!(s(job, "name")),
+                "status": json!(s(job, "status")),
+                "conclusion": job.get("conclusion").cloned().unwrap_or(Value::Null),
+                "startedAt": job.get("started_at").cloned().unwrap_or(Value::Null),
+                "completedAt": job.get("completed_at").cloned().unwrap_or(Value::Null),
+                "url": json!(url),
+                "steps": Value::Array(steps),
+            })
+        })
+        .collect();
+    Value::Array(out)
+}
+
+fn emit_single_run_if_json(
+    ctx: &Ctx,
+    o: &str,
+    r: &str,
+    id: &str,
+    a: &Args<'_>,
+    item: &Value,
+    out: &mut dyn Write,
+) -> Result<bool, Fail> {
+    if let Some(fields_raw) = a.get(&["--json"]) {
+        let mut row = run_gh_row(item);
+        let wants_jobs = fields_raw.split(',').any(|f| f.trim() == "jobs");
+        if wants_jobs {
+            let jobs_path = format!("/repos/{o}/{r}/actions/runs/{}/jobs?per_page=100", enc(id));
+            let jobs_val = match ctx.api("GET", &jobs_path, None) {
+                Ok(jv) => project_run_jobs(&jv),
+                Err(_) => Value::Array(Vec::new()),
+            };
+            row.insert("jobs".into(), jobs_val);
+        }
+        return json_out(
+            out,
+            a,
+            std::slice::from_ref(&row),
+            RUN_VIEW_JSON_FIELDS,
+            true,
+        );
     }
     if a.get(&["-q", "--jq"]).is_some() || a.get(&["-t", "--template"]).is_some() {
         emit(
@@ -794,6 +916,71 @@ fn emit_single_run_if_json(a: &Args<'_>, item: &Value, out: &mut dyn Write) -> R
         return Ok(true);
     }
     Ok(false)
+}
+
+fn apply_org_visibility(
+    ctx: &Ctx,
+    a: &Args<'_>,
+    body: &mut Map<String, Value>,
+) -> Result<(), Fail> {
+    let raw_repos = a.get_all(&["-r", "--repos"]);
+    let Some(org) = a.get(&["-o", "--org"]) else {
+        if a.get(&["-v", "--visibility"]).is_some() || !raw_repos.is_empty() {
+            return Err(Fail::Usage("--visibility and --repos require --org".into()));
+        }
+        return Ok(());
+    };
+
+    let vis = a.get(&["-v", "--visibility"]).unwrap_or("private");
+    if !matches!(vis, "all" | "private" | "selected") {
+        return Err(Fail::Usage(format!(
+            "invalid --visibility {vis:?}; expected all, private, or selected"
+        )));
+    }
+    body.insert("visibility".into(), json!(vis));
+
+    let repos: Vec<&str> = raw_repos
+        .into_iter()
+        .flat_map(|item| item.split(','))
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .collect();
+
+    if vis != "selected" {
+        if !repos.is_empty() {
+            return Err(Fail::Usage(
+                "--repos is only valid with --visibility selected".into(),
+            ));
+        }
+        return Ok(());
+    }
+    if repos.is_empty() {
+        return Err(Fail::Usage(
+            "--visibility selected requires --repos <repo1,repo2>".into(),
+        ));
+    }
+
+    let mut ids = Vec::with_capacity(repos.len());
+    for entry in repos {
+        if let Ok(num_id) = entry.parse::<u64>() {
+            ids.push(num_id);
+            continue;
+        }
+        let (owner, name) = match entry.split_once('/') {
+            Some((o, r)) if !o.is_empty() && !r.is_empty() => (o, r),
+            _ => (org, entry),
+        };
+        let rv = ctx.api("GET", &format!("/repos/{}/{}", enc(owner), enc(name)), None)?;
+        let rid = n(&rv, "id");
+        if rid == 0 {
+            return Err(Fail::Api(format!(
+                "repository {owner}/{name} response missing id"
+            )));
+        }
+        ids.push(rid);
+    }
+    body.insert("selected_repository_ids".into(), json!(ids));
+    Ok(())
 }
 
 fn emit_if_json(a: &Args<'_>, v: &Value, out: &mut dyn Write) -> Result<bool, Fail> {
@@ -1654,5 +1841,196 @@ mod tests {
             "broken-job\tFAIL: test assertion\nbroken-job\tsecond line\n"
         );
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn run_view_json_jobs_fetches_and_projects_gh_camel_case_jobs() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = crate::http_min::read_http_request(&mut stream).unwrap();
+                let (status, body) = match (req.method.as_str(), req.path.as_str()) {
+                    ("GET", "/repos/o/r/actions/runs/42") => (
+                        200,
+                        json!({
+                            "id": 42,
+                            "run_number": 9,
+                            "name": "CI",
+                            "status": "completed",
+                            "conclusion": "success"
+                        })
+                        .to_string(),
+                    ),
+                    ("GET", p) if p.starts_with("/repos/o/r/actions/runs/42/jobs") => (
+                        200,
+                        json!({
+                            "total_count": 1,
+                            "jobs": [{
+                                "id": 501,
+                                "name": "test (ubuntu-24.04)",
+                                "status": "completed",
+                                "conclusion": "success",
+                                "started_at": "2026-12-04T00:00:00Z",
+                                "completed_at": "2026-12-04T00:01:00Z",
+                                "html_url": "https://github.com/o/r/actions/runs/42/job/501",
+                                "steps": [{
+                                    "name": "Run cargo test",
+                                    "status": "completed",
+                                    "conclusion": "success",
+                                    "number": 3,
+                                    "started_at": "2026-12-04T00:00:10Z",
+                                    "completed_at": "2026-12-04T00:00:55Z"
+                                }]
+                            }]
+                        })
+                        .to_string(),
+                    ),
+                    (m, p) => panic!("unexpected fixture request {m} {p}"),
+                };
+                crate::http_min::write_http_response(
+                    &mut stream,
+                    status,
+                    "OK",
+                    "application/json",
+                    body.as_bytes(),
+                )
+                .unwrap();
+            }
+        });
+
+        let ctx = Ctx {
+            base: format!("http://{addr}"),
+            token: Some("tok".into()),
+            default_repo: Some("o/r".into()),
+        };
+        let mut out = Vec::new();
+        run(
+            &ctx,
+            &[
+                "view".into(),
+                "42".into(),
+                "--json".into(),
+                "status,conclusion,jobs".into(),
+            ],
+            &mut out,
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["status"], "completed");
+        assert_eq!(parsed["conclusion"], "success");
+        let jobs = parsed["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0]["databaseId"], 501);
+        assert_eq!(jobs[0]["name"], "test (ubuntu-24.04)");
+        assert_eq!(jobs[0]["conclusion"], "success");
+        assert_eq!(jobs[0]["steps"][0]["name"], "Run cargo test");
+        assert_eq!(jobs[0]["steps"][0]["number"], 3);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn org_secret_and_variable_set_send_visibility_and_selected_repository_ids() {
+        let sk = StaticSecret::random();
+        let pk_b64 = B64.encode(PublicKey::from(&sk).as_bytes());
+        let seen_var: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let seen_sec: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let seen_var_srv = Arc::clone(&seen_var);
+        let seen_sec_srv = Arc::clone(&seen_sec);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..7 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = crate::http_min::read_http_request(&mut stream).unwrap();
+                let (status, body) = match (req.method.as_str(), req.path.as_str()) {
+                    ("GET", "/repos/acme/app1") => (200, json!({"id": 101}).to_string()),
+                    ("GET", "/repos/acme/app2") => (200, json!({"id": 202}).to_string()),
+                    ("PATCH", "/orgs/acme/actions/variables/ORG_VAR") => {
+                        (404, json!({"message": "Not Found"}).to_string())
+                    }
+                    ("POST", "/orgs/acme/actions/variables") => {
+                        *seen_var_srv.lock().unwrap() =
+                            Some(serde_json::from_slice(&req.body).unwrap());
+                        (201, String::new())
+                    }
+                    ("GET", "/orgs/acme/actions/secrets/public-key") => {
+                        (200, json!({"key_id": "org-k1", "key": pk_b64}).to_string())
+                    }
+                    ("PUT", "/orgs/acme/actions/secrets/ORG_SEC") => {
+                        *seen_sec_srv.lock().unwrap() =
+                            Some(serde_json::from_slice(&req.body).unwrap());
+                        (201, String::new())
+                    }
+                    (m, p) => panic!("unexpected fixture request {m} {p}"),
+                };
+                crate::http_min::write_http_response(
+                    &mut stream,
+                    status,
+                    "OK",
+                    "application/json",
+                    body.as_bytes(),
+                )
+                .unwrap();
+            }
+        });
+
+        let ctx = Ctx {
+            base: format!("http://{addr}"),
+            token: Some("tok".into()),
+            default_repo: None,
+        };
+        let mut out = Vec::new();
+        variable(
+            &ctx,
+            &[
+                "set".into(),
+                "ORG_VAR".into(),
+                "--org".into(),
+                "acme".into(),
+                "--visibility".into(),
+                "selected".into(),
+                "--repos".into(),
+                "app1,app2".into(),
+                "-b".into(),
+                "hello".into(),
+            ],
+            &mut out,
+        )
+        .unwrap();
+        secret(
+            &ctx,
+            &[
+                "set".into(),
+                "ORG_SEC".into(),
+                "--org".into(),
+                "acme".into(),
+                "--visibility".into(),
+                "selected".into(),
+                "--repos".into(),
+                "app1".into(),
+                "-b".into(),
+                "topsecret".into(),
+            ],
+            &mut out,
+        )
+        .unwrap();
+        srv.join().unwrap();
+
+        let pv = seen_var.lock().unwrap().clone().unwrap();
+        assert_eq!(pv["name"], "ORG_VAR");
+        assert_eq!(pv["value"], "hello");
+        assert_eq!(pv["visibility"], "selected");
+        assert_eq!(pv["selected_repository_ids"], json!([101, 202]));
+
+        let ps = seen_sec.lock().unwrap().clone().unwrap();
+        assert_eq!(ps["key_id"], "org-k1");
+        assert_eq!(ps["visibility"], "selected");
+        assert_eq!(ps["selected_repository_ids"], json!([101]));
+        let raw = B64.decode(ps["encrypted_value"].as_str().unwrap()).unwrap();
+        let plain = String::from_utf8(crate::sealed_box::unseal_raw(&sk, &raw).unwrap()).unwrap();
+        assert_eq!(plain, "topsecret");
     }
 }
