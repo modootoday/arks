@@ -1369,6 +1369,36 @@ pub(crate) fn file_mode(meta: &fs::Metadata) -> u32 {
     }
 }
 
+/// Returns `true` when `core.filemode` is trusted on this platform.
+/// Always `false` on non-Unix hosts (e.g. Windows NTFS) where the POSIX `+x` bit is unsupported.
+pub(crate) fn trust_filemode(repo: &Repository) -> bool {
+    if !cfg!(unix) {
+        return false;
+    }
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    cfg.get_bool("core.filemode").unwrap_or(true)
+}
+
+/// Computes the staged blob mode for a worktree entry, preserving an existing regular file mode
+/// (such as `0o100755`) when `trust_filemode` is `false` unless an explicit `--chmod` is given.
+pub(crate) fn effective_file_mode(
+    meta: &fs::Metadata,
+    existing_mode: Option<u32>,
+    trust_filemode: bool,
+    chmod_mode: Option<u32>,
+) -> u32 {
+    if let Some(m) = chmod_mode {
+        return m;
+    }
+    if !trust_filemode
+        && let Some(old) = existing_mode
+        && (old & 0o170000) == 0o100000
+    {
+        return old;
+    }
+    file_mode(meta)
+}
+
 /// Author identity + date from env and merged config
 /// ([[sot:root/cloud-agent-dropin]] §C). Missing identity is an error.
 pub(crate) fn commit_signature() -> CliResult<Signature> {

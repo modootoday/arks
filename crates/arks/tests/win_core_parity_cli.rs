@@ -1112,3 +1112,122 @@ fn diff_respects_unix_core_filemode_true_and_false() {
         "core.filemode=false must suppress mode-only diff, got:\n{stat_false}"
     );
 }
+
+#[test]
+fn add_and_refresh_preserve_100755_when_core_filemode_false() {
+    let tmp = TempDir::new().unwrap();
+    let global_cfg = create_empty_global_cfg(&tmp);
+    let env = [("GIT_CONFIG_GLOBAL", global_cfg.as_str())];
+    let repo = tmp.path().join("preserve-100755");
+    fs::create_dir_all(&repo).unwrap();
+
+    assert_ok(
+        &run_arks(&repo, &["init", "-q", "-b", "main"], &env),
+        "init",
+    );
+    assert_ok(
+        &run_arks(&repo, &["config", "user.name", "Tester"], &env),
+        "user.name",
+    );
+    assert_ok(
+        &run_arks(&repo, &["config", "user.email", "tester@example.com"], &env),
+        "user.email",
+    );
+    assert_ok(
+        &run_arks(&repo, &["config", "core.filemode", "false"], &env),
+        "core.filemode false",
+    );
+
+    let script = repo.join("script.sh");
+    fs::write(&script, "#!/bin/sh\necho 1\n").unwrap();
+    assert_ok(
+        &run_arks(&repo, &["add", "--chmod=+x", "script.sh"], &env),
+        "add --chmod=+x",
+    );
+    assert_ok(
+        &run_arks(&repo, &["commit", "-m", "init"], &env),
+        "commit 1",
+    );
+    let initial = assert_ok(
+        &run_arks(&repo, &["ls-files", "-s", "script.sh"], &env),
+        "ls initial",
+    );
+    assert!(
+        initial.starts_with("100755 "),
+        "expected initial 100755 mode, got: {initial}"
+    );
+
+    // Unmodified tracked 100755 file stays clean under update-index --refresh and add -A.
+    let refresh = run_arks(&repo, &["update-index", "--refresh"], &env);
+    assert!(
+        refresh.status.success(),
+        "update-index --refresh must succeed under core.filemode=false: stderr={}",
+        String::from_utf8_lossy(&refresh.stderr)
+    );
+    assert_ok(&run_arks(&repo, &["add", "-A"], &env), "add -A clean");
+    let st_clean = assert_ok(
+        &run_arks(&repo, &["status", "--porcelain"], &env),
+        "status clean",
+    );
+    assert!(
+        st_clean.trim().is_empty(),
+        "expected clean status after add -A on untouched 100755, got:\n{st_clean}"
+    );
+
+    // Modifying content and staging with `arks add <file>` must preserve 100755.
+    fs::write(&script, "#!/bin/sh\necho 2\n").unwrap();
+    assert_ok(
+        &run_arks(&repo, &["add", "script.sh"], &env),
+        "add modified",
+    );
+    let after_add = assert_ok(
+        &run_arks(&repo, &["ls-files", "-s", "script.sh"], &env),
+        "ls after add",
+    );
+    assert!(
+        after_add.starts_with("100755 "),
+        "`arks add script.sh` must preserve 100755 under core.filemode=false, got: {after_add}"
+    );
+
+    // Modifying content and staging with `arks add -A` must preserve 100755.
+    fs::write(&script, "#!/bin/sh\necho 3\n").unwrap();
+    assert_ok(&run_arks(&repo, &["add", "-A"], &env), "add -A modified");
+    let after_add_all = assert_ok(
+        &run_arks(&repo, &["ls-files", "-s", "script.sh"], &env),
+        "ls after add -A",
+    );
+    assert!(
+        after_add_all.starts_with("100755 "),
+        "`arks add -A` must preserve 100755 under core.filemode=false, got: {after_add_all}"
+    );
+    assert_ok(&run_arks(&repo, &["commit", "-m", "v3"], &env), "commit v3");
+
+    // Modifying content and committing with `arks commit -am` must preserve 100755.
+    fs::write(&script, "#!/bin/sh\necho 4\n").unwrap();
+    assert_ok(
+        &run_arks(&repo, &["commit", "-am", "v4"], &env),
+        "commit -am v4",
+    );
+    let after_commit_a = assert_ok(
+        &run_arks(&repo, &["ls-files", "-s", "script.sh"], &env),
+        "ls after commit -am",
+    );
+    assert!(
+        after_commit_a.starts_with("100755 "),
+        "`arks commit -am` must preserve 100755 under core.filemode=false, got: {after_commit_a}"
+    );
+
+    // Explicit `arks add --chmod=-x` must still override the preserved 100755 mode.
+    assert_ok(
+        &run_arks(&repo, &["add", "--chmod=-x", "script.sh"], &env),
+        "add --chmod=-x",
+    );
+    let after_chmod = assert_ok(
+        &run_arks(&repo, &["ls-files", "-s", "script.sh"], &env),
+        "ls after --chmod=-x",
+    );
+    assert!(
+        after_chmod.starts_with("100644 "),
+        "`arks add --chmod=-x` must downgrade to 100644, got: {after_chmod}"
+    );
+}

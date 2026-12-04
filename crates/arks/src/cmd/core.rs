@@ -1,7 +1,8 @@
 //! Core porcelain: init / objects / index / commit / log / show.
 
 use crate::cmd::shared::{
-    committer_signature, file_mode, file_times, index_stat_matches, resolve_rev,
+    committer_signature, effective_file_mode, file_mode, file_times, index_stat_matches,
+    resolve_rev, trust_filemode,
 };
 use crate::error::{CliError, CliResult};
 use crate::util::{
@@ -920,6 +921,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     }
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
+    let trust_fm = trust_filemode(&repo);
     let cwd_is_work = cwd().ok().as_deref() == Some(work.as_path());
     let mut index = read_index_raw(&repo)?;
 
@@ -1222,7 +1224,13 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                     continue;
                 }
                 if chmod_mode.is_none() && !renormalize {
-                    let expected_mode = if is_link { 0o120000 } else { file_mode(&meta) };
+                    let expected_mode = if is_link {
+                        0o120000
+                    } else if !trust_fm && (existing.mode & 0o170000) == 0o100000 {
+                        existing.mode
+                    } else {
+                        file_mode(&meta)
+                    };
                     if existing.mode == expected_mode && index_stat_matches(existing, &meta) {
                         continue;
                     }
@@ -1340,17 +1348,20 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         let common_dir = repo.common_dir().to_path_buf();
         let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
         let format = repo.object_format();
-        let entry_oid_of = |rel: &str| -> Option<arks_oid::Oid> {
-            if renormalize {
+        let entry_meta_of = |rel: &str| -> (Option<arks_oid::Oid>, Option<u32>) {
+            let idx = stage0_exact(&index.entries, rel);
+            let oid = if renormalize {
                 None
             } else {
-                stage0_exact(&index.entries, rel).map(|i| index.entries[i].oid)
-            }
+                idx.map(|i| index.entries[i].oid)
+            };
+            let mode = idx.map(|i| index.entries[i].mode);
+            (oid, mode)
         };
         let workers = parallel_workers(dirty.len());
         if workers <= 1 {
             for rel in dirty {
-                let existing_oid = entry_oid_of(&rel);
+                let (existing_oid, existing_mode) = entry_meta_of(&rel);
                 let entry = stage_blob_entry(
                     &repo,
                     &work,
@@ -1358,6 +1369,8 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                     &eol_cfg,
                     &rel,
                     existing_oid.as_ref(),
+                    existing_mode,
+                    trust_fm,
                     chmod_mode,
                     format,
                 )?;
@@ -1378,11 +1391,13 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                     handles.push(scope.spawn(move || -> CliResult<Vec<IndexEntry>> {
                         let mut local = Vec::with_capacity(piece.len());
                         for rel in piece {
+                            let idx = stage0_exact(entries_ref, rel);
                             let existing_oid = if renormalize {
                                 None
                             } else {
-                                stage0_exact(entries_ref, rel).map(|i| entries_ref[i].oid)
+                                idx.map(|i| entries_ref[i].oid)
                             };
+                            let existing_mode = idx.map(|i| entries_ref[i].mode);
                             local.push(stage_blob_entry(
                                 repo_ref,
                                 work,
@@ -1390,6 +1405,8 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                                 eol_cfg,
                                 rel,
                                 existing_oid.as_ref(),
+                                existing_mode,
+                                trust_fm,
                                 chmod_mode,
                                 format,
                             )?);
@@ -1546,6 +1563,8 @@ fn stage_blob_entry(
     eol_cfg: &crate::cmd::attr::EolConfig,
     rel: &str,
     existing_oid: Option<&arks_oid::Oid>,
+    existing_mode: Option<u32>,
+    trust_fm: bool,
     chmod_mode: Option<u32>,
     format: arks_store::ObjectFormat,
 ) -> CliResult<IndexEntry> {
@@ -1571,7 +1590,10 @@ fn stage_blob_entry(
         {
             payload = norm;
         }
-        (payload, chmod_mode.unwrap_or_else(|| file_mode(&meta)))
+        (
+            payload,
+            effective_file_mode(&meta, existing_mode, trust_fm, chmod_mode),
+        )
     };
     let size = if is_link {
         payload.len().min(u32::MAX as usize) as u32
