@@ -36,7 +36,7 @@ Release-line lifecycle, automated backporting, and multi-branch security scans a
 | Release line | Branch | Status | Scope & automation |
 |--------------|--------|--------|--------------------|
 | **Control plane & docs** | `main` | Active default branch | Sole source for [`arks.build`](https://arks.build/) (`pages.yml`), shared control-plane workflows, and OSV CVE-0 baseline |
-| **`1.x` GA LTS** | `v1.0` | Maintenance (feature-frozen) | Security fixes, bug fixes, and `1.x` stability hardening (`v1.0.0`–`v1.3.14`, planned EOL `2027-11-30`) |
+| **`1.x` GA LTS** | `v1.0` | Maintenance (feature-frozen) | Security fixes, bug fixes, and `1.x` stability hardening (`v1.0.0`–`v1.3.15`, planned EOL `2027-11-30`) |
 | **`2.x` GA current** | `v2.0` | Active GA | Next-major features (opt-in Kinetic engine and canonical `.git/arks/` layout; `v2.0.0`–`v2.0.1`) |
 
 - **Cross-line backport policy:** Bug and security fixes declare propagation intent via labels (`port/all-active`, `port/<line>`, or `port/none` with a documented `Port-Waiver:`); merged fixes cherry-pick automatically through `.github/workflows/auto-port.yml`.
