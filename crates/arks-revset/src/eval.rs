@@ -1737,6 +1737,7 @@ mod tests {
 
         for expr in [
             "all() & ~~mutable()",
+            "draft() & ~conflicts()",
             "none() & file(f.txt)",
             "file(f.txt) & trunk()",
             "(trunk() | @) ~ trunk()",
@@ -1780,5 +1781,46 @@ mod tests {
                 "optimizer changed error identity for `{expr}`"
             );
         }
+    }
+
+    #[test]
+    fn draft_evaluates_identically_to_mutable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut repo = init_repo(tmp.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+        let t0 = put_tree_entries(&mut repo, vec![]);
+        let t1 = put_tree_entries(&mut repo, vec![]);
+        let c0 = mk_commit_custom(
+            &mut repo,
+            &kstore,
+            t0,
+            vec![],
+            ChangeUid::generate(),
+            "root\n",
+            10,
+            Visibility::Public,
+        );
+        let c1 = mk_commit_custom(
+            &mut repo,
+            &kstore,
+            t1,
+            vec![c0],
+            ChangeUid::generate(),
+            "child\n",
+            20,
+            Visibility::Draft,
+        );
+        let mut view = RepoView::default();
+        view.refs
+            .insert("refs/heads/main".into(), RefState::resolved(c0.to_hex()));
+        view.head_oid = Some(c1.to_hex());
+        let dag = KineticDag::build_from_repo(&repo, &[c1]).unwrap();
+        let ctx = RevsetContext::new(&repo, &kstore, &dag, &view);
+
+        assert_eq!(
+            evaluate("draft()", &ctx).unwrap(),
+            evaluate("mutable()", &ctx).unwrap()
+        );
+        assert_eq!(evaluate("draft() & ~conflicts()", &ctx).unwrap(), vec![c1]);
     }
 }
