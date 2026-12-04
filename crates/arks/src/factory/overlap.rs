@@ -64,6 +64,14 @@ pub fn dispatch_overlap(personality: Personality, leaf: &str, args: &[String]) -
         Personality::Gh => (PeerMode::ForgeOnly, args.to_vec()),
         Personality::Arks => PeerMode::from_args(args),
     };
+    if leaf == "config"
+        && matches!(mode, PeerMode::GitOnly | PeerMode::Unified)
+        && is_git_config_invocation(&rest)
+    {
+        return FacadeOutcome {
+            exit: run_git_exact(leaf, &rest),
+        };
+    }
     if mode == PeerMode::Unified {
         mode = rank_parse(leaf, &rest);
     }
@@ -93,6 +101,22 @@ pub fn dispatch_overlap(personality: Personality, leaf: &str, args: &[String]) -
 
     let exit = super::exit_code::ExitCodePolicy::map(personality, &outcomes);
     FacadeOutcome { exit }
+}
+
+/// True when `arks config` arguments follow Git config grammar (`--get`, `-l`,
+/// `section.key`, etc.) rather than a bare `gh config` subcommand (`get`, `set`,
+/// `list`, `clear-cache`) or empty invocation.
+fn is_git_config_invocation(args: &[String]) -> bool {
+    if args.is_empty() {
+        return false;
+    }
+    if args.iter().any(|a| a.starts_with('-') || a.contains('.')) {
+        return true;
+    }
+    !matches!(
+        args.first().map(String::as_str),
+        Some("get" | "set" | "list" | "clear-cache")
+    )
 }
 
 /// Rank 0 (git grammar) then rank 1 (gh grammar) for one invocation
@@ -196,5 +220,17 @@ mod tests {
         assert_eq!(rank_parse("repo", &v(&["list"])), PeerMode::ForgeOnly);
         assert_eq!(rank_parse("repo", &v(&[])), PeerMode::Unified);
         assert_eq!(rank_parse("status", &v(&["-s"])), PeerMode::Unified);
+    }
+
+    #[test]
+    fn config_git_grammar_detection() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(!is_git_config_invocation(&v(&[])));
+        assert!(!is_git_config_invocation(&v(&["get", "pager"])));
+        assert!(!is_git_config_invocation(&v(&["list"])));
+        assert!(is_git_config_invocation(&v(&["--get", "audit.key"])));
+        assert!(is_git_config_invocation(&v(&["--list", "--local"])));
+        assert!(is_git_config_invocation(&v(&["user.name", "Alice"])));
+        assert!(is_git_config_invocation(&v(&["user.name"])));
     }
 }
