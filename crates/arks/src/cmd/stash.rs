@@ -927,7 +927,18 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
                 check_symlinks,
             )?;
         let head_moved = head.get(*p) != base_map.get(*p);
-        if local_dirty || head_moved {
+        let kept_index_state = !head_moved
+            && idx.get(*p) == i_map.get(*p)
+            && !worktree_differs(
+                &repo,
+                &work,
+                p,
+                idx.get(*p).copied(),
+                &eol_cfg,
+                check_filemode,
+                check_symlinks,
+            )?;
+        if (local_dirty && !kept_index_state) || head_moved {
             return Err(CliError::Exit(
                 1,
                 format!(
