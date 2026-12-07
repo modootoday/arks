@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "arks": {
+      "command": "arks",
+      "args": [
+        "mcp",
+        "serve",
+        "--stdio",
+        "--read-only"
+      ]
+    }
+  }
+}

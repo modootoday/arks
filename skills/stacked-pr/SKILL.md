@@ -1,6 +1,6 @@
 ---
-name: arks-stacked-pr
-description: Decompose multi-layer engineering work into small stacked pull requests using arks, chain branch bases (--base), declare Depends on #PR links, and restack cleanly after upstream merges. Use when implementing multi-file features, refactors, or stacked PR workflows on v1.x or v2.x arks.
+name: stacked-pr
+description: "Decompose multi-layer engineering work into small stacked pull requests using arks, chain branch bases (--base), declare Depends on #PR links, and restack cleanly after upstream merges. Use when implementing multi-file features, refactors, or stacked PR workflows on v1.x or v2.x arks."
 license: MIT OR Apache-2.0
 metadata:
   author: modootoday
@@ -29,7 +29,7 @@ arks fetch origin
 arks checkout -b feat/auth-01-model origin/main
 # ... commit Layer 1 ...
 arks push -u origin feat/auth-01-model
-arks hub pr create --base main --head feat/auth-01-model \
+arks pr create --base main --head feat/auth-01-model \
   --title "feat(auth): add session token model" \
   --body "Layer 1 of auth stack."
 
@@ -37,7 +37,7 @@ arks hub pr create --base main --head feat/auth-01-model \
 arks checkout -b feat/auth-02-api feat/auth-01-model
 # ... commit Layer 2 ...
 arks push -u origin feat/auth-02-api
-arks hub pr create --base feat/auth-01-model --head feat/auth-02-api \
+arks pr create --base feat/auth-01-model --head feat/auth-02-api \
   --title "feat(auth): add OAuth callback endpoint" \
   --body "Depends on #101\n\nLayer 2 of auth stack."
 ```
@@ -46,6 +46,7 @@ Rules:
 - Always set `--base <parent-branch>` so diffs show only the current layer's delta.
 - Always include `Depends on #<parent-pr>` in the PR description so both human reviewers and automated topology tools recognize the stack even when a PR targets `main`.
 - Never force-push `main` or shared base branches; use `arks push --force-with-lease` on your own feature branches only.
+- Note: `arks hub pr ...` is an equivalent alias for `arks pr ...`.
 
 ## 3. Restack After Updating or Merging an Upstream Layer
 
