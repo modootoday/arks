@@ -1,6 +1,6 @@
 ---
 name: arks-merge-order
-description: Analyze open PR stacks, Depends on #N chains, and file overlaps to compute a conflict-free merge sequence and cleanly restack downstream branches after each merge. Use when merging multiple open PRs or resolving stacked PR queues.
+description: "Analyze open PR stacks, Depends on #N chains, and file overlaps to compute a conflict-free merge sequence and cleanly restack downstream branches after each merge. Use when merging multiple open PRs or resolving stacked PR queues."
 license: MIT OR Apache-2.0
 metadata:
   author: modootoday
@@ -15,8 +15,9 @@ Merging stacked or overlapping PRs out of order causes avoidable merge conflicts
 
 ```sh
 arks fetch origin
-arks hub pr list --state open
+arks pr list --state open
 ```
+(Note: `arks hub pr list` is an equivalent alias.)
 
 For each open PR, record:
 1. Target `base` branch and `head` branch.

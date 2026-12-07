@@ -514,6 +514,148 @@ mod tests {
         text.chars().any(is_hangul_char)
     }
 
+    fn strip_unquoted_yaml_comment(val: &str) -> &str {
+        let bytes = val.as_bytes();
+        for i in 0..bytes.len() {
+            if bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+                return val[..i].trim_end();
+            }
+        }
+        val.trim_end()
+    }
+
+    fn parse_quoted_yaml_scalar(val: &str, quote: char) -> Result<String, String> {
+        let mut out = String::new();
+        let mut chars = val.chars();
+        let _opening = chars.next();
+        while let Some(ch) = chars.next() {
+            if quote == '"' && ch == '\\' {
+                let nxt = chars
+                    .next()
+                    .ok_or_else(|| "unterminated escape in double-quoted scalar".to_string())?;
+                match nxt {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    other => out.push(other),
+                }
+                continue;
+            }
+            if quote == '\'' && ch == '\'' {
+                if chars.as_str().starts_with('\'') {
+                    chars.next();
+                    out.push('\'');
+                    continue;
+                }
+                let rest = chars.as_str().trim();
+                if !rest.is_empty() && !rest.starts_with('#') {
+                    return Err(format!(
+                        "trailing tokens after single-quoted scalar: {rest}"
+                    ));
+                }
+                return Ok(out);
+            }
+            if ch == quote {
+                let rest = chars.as_str().trim();
+                if !rest.is_empty() && !rest.starts_with('#') {
+                    return Err(format!(
+                        "trailing tokens after double-quoted scalar: {rest}"
+                    ));
+                }
+                return Ok(out);
+            }
+            out.push(ch);
+        }
+        Err(format!("unterminated {quote}-quoted YAML scalar"))
+    }
+
+    fn parse_yaml_frontmatter(
+        content: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        let lines: Vec<&str> = content.lines().collect();
+        if lines.first().map(|l| l.trim()) != Some("---") {
+            return Err("missing opening YAML frontmatter '---'".to_string());
+        }
+        let end_idx = lines
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, l)| l.trim() == "---")
+            .map(|(idx, _)| idx)
+            .ok_or_else(|| "missing closing YAML frontmatter '---'".to_string())?;
+        let fm = &lines[1..end_idx];
+        let mut map = std::collections::BTreeMap::new();
+        let mut i = 0usize;
+        while i < fm.len() {
+            let raw = fm[i];
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                i += 1;
+                continue;
+            }
+            if raw.starts_with(char::is_whitespace) {
+                i += 1;
+                continue;
+            }
+            let Some((key_raw, rest)) = raw.split_once(':') else {
+                return Err(format!("invalid frontmatter line: {raw}"));
+            };
+            let key = key_raw.trim().to_string();
+            let val = rest.trim_start();
+            if matches!(val, ">" | ">-" | "|" | "|-") {
+                let fold = val.starts_with('>');
+                let mut block = Vec::new();
+                i += 1;
+                while i < fm.len() {
+                    let nxt = fm[i];
+                    if nxt.trim().is_empty() || nxt.starts_with(char::is_whitespace) {
+                        block.push(nxt.trim());
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let joined = if fold {
+                    block
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else {
+                    block.join("\n").trim().to_string()
+                };
+                map.insert(key, joined);
+                continue;
+            }
+            let parsed = if val.starts_with('"') {
+                parse_quoted_yaml_scalar(val, '"')?
+            } else if val.starts_with('\'') {
+                parse_quoted_yaml_scalar(val, '\'')?
+            } else {
+                strip_unquoted_yaml_comment(val).to_string()
+            };
+            map.insert(key, parsed);
+            i += 1;
+        }
+        Ok(map)
+    }
+
+    #[test]
+    fn yaml_frontmatter_parser_catches_unquoted_hash_truncation() {
+        let sample = "---\nname: demo\ndescription: foo #bar\n---\nbody\n";
+        let parsed = parse_yaml_frontmatter(sample).unwrap();
+        assert_eq!(parsed.get("description").map(String::as_str), Some("foo"));
+
+        let quoted = "---\nname: demo\ndescription: \"foo #bar\"\n---\nbody\n";
+        let parsed_q = parse_yaml_frontmatter(quoted).unwrap();
+        assert_eq!(
+            parsed_q.get("description").map(String::as_str),
+            Some("foo #bar")
+        );
+    }
+
     #[test]
     fn embedded_skills_satisfy_agentskills_spec_and_english_only() {
         assert_eq!(BUILTIN_SKILLS.len(), 4);
@@ -526,12 +668,23 @@ mod tests {
             );
             assert!(!s.name.starts_with('-') && !s.name.ends_with('-') && !s.name.contains("--"));
             assert!(!s.description.is_empty() && s.description.len() <= 1024);
-            assert!(
-                s.content.lines().next() == Some("---"),
-                "{} missing frontmatter",
-                s.name
-            );
-            assert!(s.content.contains(&format!("name: {}", s.name)));
+            let fm =
+                parse_yaml_frontmatter(s.content).unwrap_or_else(|e| panic!("{}: {e}", s.name));
+            assert_eq!(fm.get("name").map(String::as_str), Some(s.name));
+            let parsed_desc = fm.get("description").map(String::as_str).unwrap_or("");
+            assert!(!parsed_desc.is_empty() && parsed_desc.len() <= 1024);
+            if s.name == "arks-stacked-pr" {
+                assert!(
+                    parsed_desc.contains("#PR"),
+                    "stacked-pr description truncated by YAML #: {parsed_desc}"
+                );
+            }
+            if s.name == "arks-merge-order" {
+                assert!(
+                    parsed_desc.contains("#N"),
+                    "merge-order description truncated by YAML #: {parsed_desc}"
+                );
+            }
             assert!(
                 s.content.lines().count() < 500,
                 "{} exceeds 500 lines",
