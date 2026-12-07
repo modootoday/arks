@@ -1565,3 +1565,118 @@ fn issue_list_excludes_prs_url_fallback_and_release_list_is_latest() {
     assert_eq!(rarr[2]["tagName"], "v1.3.11");
     assert_eq!(rarr[2]["isLatest"], false);
 }
+
+#[test]
+fn leaf_help_pr_merge_and_repo_create_edit_advertise_flags_and_preserve_homepage_h() {
+    let mock =
+        spawn_mock_github(|_, _, _| (404, "Not Found", json!({"message": "unexpected route"})));
+
+    let mut pr_merge_help = Vec::new();
+    pr::run(
+        &mock.ctx,
+        &["merge".into(), "--help".into()],
+        &mut pr_merge_help,
+    )
+    .expect("pr merge --help");
+    let pr_merge_help = String::from_utf8(pr_merge_help).unwrap();
+    for flag in [
+        "--auto",
+        "--merge",
+        "--squash",
+        "--rebase",
+        "--delete-branch",
+    ] {
+        assert!(
+            pr_merge_help.contains(flag),
+            "missing {flag}: {pr_merge_help}"
+        );
+    }
+
+    let mut pr_merge_short_help = Vec::new();
+    pr::run(
+        &mock.ctx,
+        &["merge".into(), "-h".into()],
+        &mut pr_merge_short_help,
+    )
+    .expect("pr merge -h");
+    assert_eq!(
+        String::from_utf8(pr_merge_short_help).unwrap(),
+        pr_merge_help
+    );
+
+    let mut create_help = Vec::new();
+    repo::run(
+        &mock.ctx,
+        &["create".into(), "--help".into()],
+        &mut create_help,
+    )
+    .expect("repo create --help");
+    let create_help = String::from_utf8(create_help).unwrap();
+    for flag in [
+        "--private",
+        "--public",
+        "--internal",
+        "--description",
+        "--homepage",
+    ] {
+        assert!(create_help.contains(flag), "missing {flag}: {create_help}");
+    }
+
+    let mut edit_help = Vec::new();
+    repo::run(&mock.ctx, &["edit".into(), "--help".into()], &mut edit_help)
+        .expect("repo edit --help");
+    let edit_help = String::from_utf8(edit_help).unwrap();
+    for flag in [
+        "--enable-auto-merge",
+        "--visibility",
+        "--delete-branch-on-merge",
+        "--homepage",
+    ] {
+        assert!(edit_help.contains(flag), "missing {flag}: {edit_help}");
+    }
+
+    // `-h` on `repo create` / `repo edit` means `--homepage`, not `--help`.
+    let mut sink = Vec::new();
+    let create_err = repo::run(
+        &mock.ctx,
+        &[
+            "create".into(),
+            "demo".into(),
+            "-h".into(),
+            "https://example.com".into(),
+        ],
+        &mut sink,
+    )
+    .unwrap_err();
+    match create_err {
+        Fail::Usage(msg) => assert!(
+            msg.contains("--private"),
+            "expected visibility usage instead of help: {msg}"
+        ),
+        other => panic!("expected Usage from missing visibility, got {other:?}"),
+    }
+
+    let edit_mock = spawn_mock_github(|method, path, _body| match (method, path) {
+        ("PATCH", "/repos/modootoday/arks") => (200, "OK", json!({"full_name": "modootoday/arks"})),
+        _ => (404, "Not Found", json!({"message": "unexpected route"})),
+    });
+    let mut edit_out = Vec::new();
+    repo::run(
+        &edit_mock.ctx,
+        &["edit".into(), "-h".into(), "https://example.com".into()],
+        &mut edit_out,
+    )
+    .expect("repo edit -h sets homepage");
+    let edit_out = String::from_utf8(edit_out).unwrap();
+    assert!(
+        edit_out.trim_end().ends_with("/modootoday/arks"),
+        "{edit_out}"
+    );
+    let log = edit_mock.seen.lock().unwrap();
+    assert!(
+        log.iter().any(|(m, p, b)| {
+            m == "PATCH" && p == "/repos/modootoday/arks" && b["homepage"] == "https://example.com"
+        }),
+        "expected PATCH with homepage in {log:?}"
+    );
+}
