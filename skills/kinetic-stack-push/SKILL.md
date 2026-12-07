@@ -1,6 +1,6 @@
 ---
-name: arks-kinetic-stack-push
-description: Land disjoint changes contention-free with server-side atomic push --onto, sync entire stacked PR chains (arks stack submit/sync/status), inspect live PR/CI Smartlog (arks sl --live), recover drafts with Commit Fabric, and inspect evolutions in the Zero-Node Graph UI (arks ui). Use when landing multi-session changes onto active trunks or managing Kinetic stacked PRs on arks v2.x.
+name: kinetic-stack-push
+description: "Land disjoint changes contention-free with server-side atomic push --onto, sync entire stacked PR chains (arks stack submit/sync/status), inspect live PR/CI Smartlog (arks sl --live), recover drafts with Commit Fabric, and inspect evolutions in the Zero-Node Graph UI (arks ui). Use when landing multi-session changes onto active trunks or managing Kinetic stacked PRs on arks v2.x."
 license: MIT OR Apache-2.0
 metadata:
   author: modootoday

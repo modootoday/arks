@@ -1,6 +1,6 @@
 ---
-name: arks-parallel-lane
-description: Coordinate concurrent AI agent or multi-session development with arks by claiming disjoint file scopes, avoiding hot-file collisions, and converting colliding parallel branches into stacked PRs. Use when multiple agents or developers work on the same repository concurrently.
+name: parallel-lane
+description: "Coordinate concurrent AI agent or multi-session development with arks by claiming disjoint file scopes, avoiding hot-file collisions, and converting colliding parallel branches into stacked PRs. Use when multiple agents or developers work on the same repository concurrently."
 license: MIT OR Apache-2.0
 metadata:
   author: modootoday
@@ -15,8 +15,10 @@ When multiple coding agents or sessions work on the same repository in parallel,
 
 ```sh
 arks fetch origin
-arks hub pr list --state open
+arks pr list --state open
 ```
+
+Note: `arks hub pr ...` is an equivalent alias for `arks pr ...`.
 
 Check which files and subsystems active open PRs already touch:
 - **Disjoint files:** Safe to open a parallel branch off `origin/main`.
