@@ -44,7 +44,7 @@ These are common day-to-day flows with the **native** `arks` binary — the same
 
 ## Stacked PRs and Change-Id hygiene
 
-For multi-layer work or parallel agent sessions, pair native `arks` commands with the 4 canonical skills (`arks-parallel-lane`, `arks-stacked-pr`, `arks-change-id`, `arks-merge-order`):
+For multi-layer work or parallel agent sessions, pair native `arks` commands with the 8 canonical skills (`parallel-lane`, `stacked-pr`, `change-id`, `merge-order` for Core, plus `kinetic-flow`, `kinetic-workspaces`, `kinetic-swarm`, `kinetic-stack-push` on `v2` Kinetic repos):
 
 ```bash
 arks checkout -b feat/topic-01 origin/main

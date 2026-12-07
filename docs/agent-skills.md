@@ -22,16 +22,18 @@ sections:
 
 ## Canonical skill catalog
 
-| Skill | Purpose | Release lines |
-|-------|---------|---------------|
-| `arks-stacked-pr` | Decompose multi-layer work into small stacked PRs with `--base` chaining, `Depends on #N`, and restacking | `v1, v2` |
-| `arks-parallel-lane` | Coordinate concurrent agent sessions, avoid hot-file collisions, and auto-stack overlapping work | `v1, v2` |
-| `arks-change-id` | Attach and preserve stable `Arks-Change-Id` commit trailers across `amend`, `rebase`, and restacking | `v1, v2` |
-| `arks-merge-order` | Compute conflict-free merge order across stacked PRs and cleanly restack downstream branches | `v1, v2` |
-| `arks-kinetic-flow` | Opt-in Kinetic flow: Smartlog (`arks sl`), `draft`, `amend`, `absorb`, non-blocking conflicts, `undo`, and `history` notes | `v2` |
-| `arks-kinetic-workspaces` | Tier 1A in-memory workspaces, Tier 1B CoW sparse profiles (`.arks/profiles/*.toml`), and unified `arks lease` | `v2` |
-| `arks-kinetic-swarm` | Speculative `arks sandbox` forks, SHA-256 attestations, `arks swarm integrate`, `arks revset`, and Headless Cloud Commit API | `v2` |
-| `arks-kinetic-stack-push` | Atomic `arks push --onto`, `arks stack submit/sync`, `arks sl --live`, Commit Fabric recovery, and Zero-Node `arks ui` | `v2` |
+**arks** uses the `strip-double-prefix` single `arks` namespace (`skills/<name>/SKILL.md`), so plugin slash commands resolve cleanly as `/arks:<skill>` instead of `/arks:arks-<skill>`.
+
+| Skill | Slash command | Purpose | Release lines |
+|-------|---------------|---------|---------------|
+| `stacked-pr` | `/arks:stacked-pr` | Decompose multi-layer work into small stacked PRs with `--base` chaining, `Depends on #N`, and restacking | `v1, v2` |
+| `parallel-lane` | `/arks:parallel-lane` | Coordinate concurrent agent sessions, avoid hot-file collisions, and auto-stack overlapping work | `v1, v2` |
+| `change-id` | `/arks:change-id` | Attach and preserve stable `Arks-Change-Id` commit trailers across `amend`, `rebase`, and restacking | `v1, v2` |
+| `merge-order` | `/arks:merge-order` | Compute conflict-free merge order across stacked PRs and cleanly restack downstream branches | `v1, v2` |
+| `kinetic-flow` | `/arks:kinetic-flow` | Opt-in Kinetic flow: Smartlog (`arks sl`), `draft`, `amend`, `absorb`, non-blocking conflicts, `undo`, and `history` notes | `v2` |
+| `kinetic-workspaces` | `/arks:kinetic-workspaces` | Tier 1A in-memory workspaces, Tier 1B CoW sparse profiles (`.arks/profiles/*.toml`), and unified `arks lease` | `v2` |
+| `kinetic-swarm` | `/arks:kinetic-swarm` | Speculative `arks sandbox` forks, SHA-256 attestations, `arks swarm integrate`, `arks revset`, and Headless Cloud Commit API | `v2` |
+| `kinetic-stack-push` | `/arks:kinetic-stack-push` | Atomic `arks push --onto`, `arks stack submit/sync`, `arks sl --live`, Commit Fabric recovery, and Zero-Node `arks ui` | `v2` |
 
 Inspect the embedded catalog at any time from the native CLI (zero network required):
 
@@ -39,8 +41,16 @@ Inspect the embedded catalog at any time from the native CLI (zero network requi
 arks agent skills list
 arks agent skills list --line v2 --json
 arks agent skills list --line v1
-arks agent skills show arks-kinetic-flow
+arks agent skills show kinetic-flow
+
+# Backward-compatible resolution (canonical, namespaced, and legacy aliases):
+arks agent skills show stacked-pr
+arks agent skills show arks:stacked-pr
+arks agent skills show arks-stacked-pr
+arks agent skills install --skill arks:stacked-pr --dry-run
 ```
+
+`arks agent skills show <name>` and `--skill <name>` accept canonical (`stacked-pr`), namespaced (`arks:stacked-pr`), and legacy (`arks-stacked-pr`) forms, while always writing canonical directories (`stacked-pr/SKILL.md`).
 
 ## Install across AI coding tools
 
@@ -80,15 +90,15 @@ Installing skills makes them discoverable; adding one short rule makes your codi
 
 - **Tool Priority (0 = `arks`, Fallback = `git`/`gh`):** Always use `arks` CLI (Core Git commands, `arks pr`/`issue`/`auth`/`hub`, and `v2` Kinetic commands) as Priority 0. Fall back to stock `git` or `gh` ONLY when `arks` is unavailable or fails closed on an unsupported subcommand or flag (state why fallback was required).
 - **Core Workflow Skills (`v1, v2`):**
-  1. `arks-parallel-lane`: inspect open PRs (`arks fetch origin` + `arks pr list --state open`) before branching; avoid hot-file collisions or stack onto the peer PR.
-  2. `arks-stacked-pr`: split multi-layer work into small bottom-up PRs (`<= 300-400` net lines) with `--base` + `Depends on #<PR>`, restacking with `arks rebase` + `arks push --force-with-lease`.
-  3. `arks-change-id`: attach one stable `Arks-Change-Id: chg-<8-16 hex>` trailer per commit and verify across `amend`/`rebase` (`arks log -n 5 --format="%h %s %(trailers:key=Arks-Change-Id,valueonly,separator= )"`).
-  4. `arks-merge-order`: merge open stacks base-first (green CI required) and restack children with `arks rebase --onto`.
+  1. `parallel-lane` (`/arks:parallel-lane`): inspect open PRs (`arks fetch origin` + `arks pr list --state open`) before branching; avoid hot-file collisions or stack onto the peer PR.
+  2. `stacked-pr` (`/arks:stacked-pr`): split multi-layer work into small bottom-up PRs (`<= 300-400` net lines) with `--base` + `Depends on #<PR>`, restacking with `arks rebase` + `arks push --force-with-lease`.
+  3. `change-id` (`/arks:change-id`): attach one stable `Arks-Change-Id: chg-<8-16 hex>` trailer per commit and verify across `amend`/`rebase` (`arks log -n 5 --format="%h %s %(trailers:key=Arks-Change-Id,valueonly,separator= )"`).
+  4. `merge-order` (`/arks:merge-order`): merge open stacks base-first (green CI required) and restack children with `arks rebase --onto`.
 - **Kinetic Workflow Skills (`v2`, opt-in):**
-  5. `arks-kinetic-flow`: opt in cleanly (`arks kinetic enable`), keep `.git` pure (`arks sl`, `draft`, `amend --to`, `absorb`, `conflict list`), always `arks undo --preview` before rollback, and preserve `refs/notes/arks/meta` (`arks history`).
-  6. `arks-kinetic-workspaces`: isolate concurrent agents (`arks workspace spawn --in-memory|--cow`) and coordinate shared paths with `arks lease acquire|check|release --json`.
-  7. `arks-kinetic-swarm`: run `arks sandbox fork/eval/promote`, `arks swarm integrate --onto`, and `arks revset` queries.
-  8. `arks-kinetic-stack-push`: land disjoint trunk updates atomically (`arks push origin --onto main`), sync stacks (`arks stack submit|sync`), and recover drafts (`arks kinetic fabric`).
+  5. `kinetic-flow` (`/arks:kinetic-flow`): opt in cleanly (`arks kinetic enable`), keep `.git` pure (`arks sl`, `draft`, `amend --to`, `absorb`, `conflict list`), always `arks undo --preview` before rollback, and preserve `refs/notes/arks/meta` (`arks history`).
+  6. `kinetic-workspaces` (`/arks:kinetic-workspaces`): isolate concurrent agents (`arks workspace spawn --in-memory|--cow`) and coordinate shared paths with `arks lease acquire|check|release --json`.
+  7. `kinetic-swarm` (`/arks:kinetic-swarm`): run `arks sandbox fork/eval/promote`, `arks swarm integrate --onto`, and `arks revset` queries.
+  8. `kinetic-stack-push` (`/arks:kinetic-stack-push`): land disjoint trunk updates atomically (`arks push origin --onto main`), sync stacks (`arks stack submit|sync`), and recover drafts (`arks kinetic fabric`).
 - **Safety:** Never force-push protected branches or stage unrelated dirty paths owned by sibling sessions.
 ```
 
@@ -96,14 +106,14 @@ Installing skills makes them discoverable; adding one short rule makes your codi
 
 ```markdown
 - Use `arks` CLI as Priority 0 for VCS, forge (`arks pr`/`hub`), and v2 Kinetic operations; fall back to `git`/`gh` only when unavailable or failing closed on an unsupported subcommand.
-- Always apply `arks-parallel-lane`, `arks-stacked-pr`, `arks-change-id`, and `arks-merge-order` for branching, commits, rebases, and PR stacks.
-- On `arks v2.x` repositories (opt in via `arks kinetic enable`), apply `arks-kinetic-flow`, `arks-kinetic-workspaces` (`arks ws`/`lease`), `arks-kinetic-swarm` (`sandbox`/`swarm`/`revset`), and `arks-kinetic-stack-push` (`push --onto`/`stack`/`fabric`/`ui`).
+- Always apply `parallel-lane`, `stacked-pr`, `change-id`, and `merge-order` (`/arks:*`) for branching, commits, rebases, and PR stacks.
+- On `arks v2.x` repositories (opt in via `arks kinetic enable`), apply `kinetic-flow`, `kinetic-workspaces` (`arks ws`/`lease`), `kinetic-swarm` (`sandbox`/`swarm`/`revset`), and `kinetic-stack-push` (`push --onto`/`stack`/`fabric`/`ui`).
 - Never force-push protected branches (`main`, `v1.0`, `v2.0`, `release/*`), never stage unrelated dirty paths, and run `arks undo --preview` before rollback.
 ```
 
 ### Antigravity (AGY) global plugin & Cursor rule
 
-- **Antigravity (AGY):** Package the 8 canonical `SKILL.md` files alongside an always-on `rules/AGENTS.md` and `agents/arks-kinetic-operator.md` subagent under `~/.gemini/config/plugins/arks/` (paired with `~/.agents/skills/` and `~/.gemini/config/AGENTS.md` / `~/.gemini/GEMINI.md`) so every workspace and `/swarm` session discovers them globally.
+- **Antigravity (AGY):** Install the single-source plugin bundle (`plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`, `agents/arks-kinetic-operator.md`, `scripts/arks-gap-hook.mjs`, `assets/logo.svg`, and `./skills`) under `~/.gemini/config/plugins/arks/` without duplicating `~/.gemini/GEMINI.md` or `~/.agents/skills/` so every workspace and `/swarm` session discovers them cleanly.
 - **Cursor (`.cursor/rules/arks-workflow.mdc`):**
 
 ```markdown
@@ -112,27 +122,36 @@ description: Enforce arks v2 CLI as Priority 0 (explicit git/gh fallback) and al
 alwaysApply: true
 ---
 - Use `arks` CLI as Priority 0 for Git, forge, and v2 Kinetic operations; use stock `git`/`gh` only when unavailable or failing closed on an unsupported subcommand.
-- Apply `arks-parallel-lane`, `arks-stacked-pr`, `arks-change-id`, `arks-merge-order`, and (on Kinetic repos) `arks-kinetic-flow`, `arks-kinetic-workspaces`, `arks-kinetic-swarm`, and `arks-kinetic-stack-push`.
+- Apply `parallel-lane`, `stacked-pr`, `change-id`, `merge-order`, and (on Kinetic repos) `kinetic-flow`, `kinetic-workspaces`, `kinetic-swarm`, and `kinetic-stack-push`.
 ```
 
 ## One-line prompts by context
 
 | Context | Copy-paste prompt |
 |---------|-------------------|
-| **Full lifecycle** | Use `arks` CLI first (`git`/`gh` fallback only) and apply the built-in `arks-*` skills for branching, commits, rebasing, and PRs. |
-| **Kinetic daily flow** | Opt into Kinetic (`arks kinetic status` / `enable`) and use `arks sl`, `draft`, `amend --to`, `absorb`, `undo --preview`, and `history export`. |
-| **Multi-agent workspaces** | Isolate parallel edits with `arks workspace spawn --in-memory` or `--cow --profile` and guard shared paths using `arks lease acquire --json`. |
-| **Speculative swarm & revset** | Fork candidates with `arks sandbox fork`, attest runs with `arks sandbox eval`, integrate atomically with `arks swarm integrate --onto main`, and verify via `arks revset`. |
-| **Atomic push & stacked PRs** | Sync stacked commits with `arks stack submit --trunk main` or land disjoint updates contention-free using `arks push origin --onto main --json`. |
-| **PR stack merge & restack** | Compute base-first merge order with `arks-merge-order`, merge green parents, and restack child branches with `arks rebase --onto`. |
+| **Full lifecycle** | Use `arks` CLI first (`git`/`gh` fallback only) and apply the built-in `arks` skills (`parallel-lane`, `stacked-pr`, `change-id`, `merge-order`, or `/arks:*`) for branching, commits, rebasing, and PRs. |
+| **Kinetic daily flow** | Opt into Kinetic (`arks kinetic status` / `enable`) and use `kinetic-flow` (`/arks:kinetic-flow`) with `arks sl`, `draft`, `amend --to`, `absorb`, `undo --preview`, and `history export`. |
+| **Multi-agent workspaces** | Isolate parallel edits with `kinetic-workspaces` (`/arks:kinetic-workspaces`): `arks workspace spawn --in-memory` or `--cow --profile` and guard shared paths using `arks lease acquire --json`. |
+| **Speculative swarm & revset** | Use `kinetic-swarm` (`/arks:kinetic-swarm`): fork candidates with `arks sandbox fork`, attest runs with `arks sandbox eval`, integrate atomically with `arks swarm integrate --onto main`, and verify via `arks revset`. |
+| **Atomic push & stacked PRs** | Use `kinetic-stack-push` (`/arks:kinetic-stack-push`): sync stacked commits with `arks stack submit --trunk main` or land disjoint updates contention-free using `arks push origin --onto main --json`. |
+| **PR stack merge & restack** | Compute base-first merge order with `merge-order` (`/arks:merge-order`), merge green parents, and restack child branches with `arks rebase --onto`. |
 
-## Embedded Claude Code marketplace
+## Multi-ecosystem plugins & marketplace
 
-`modootoday/arks` embeds a native Claude Code plugin marketplace manifest at [`.claude-plugin/marketplace.json`](https://github.com/modootoday/arks/blob/main/.claude-plugin/marketplace.json) and [`.claude-plugin/plugin.json`](https://github.com/modootoday/arks/blob/main/.claude-plugin/plugin.json) pointing directly to the single canonical `skills/` directory (zero duplicate files):
+`modootoday/arks` serves four plugin ecosystems from a single canonical source (`./skills` and root plugin manifests with zero duplicated `SKILL.md` files):
+
+| Ecosystem | Canonical manifests & files | Setup / invocation |
+|-----------|-----------------------------|--------------------|
+| **Agent Plugins 1.0** | [`plugin.json`](https://github.com/modootoday/arks/blob/main/plugin.json) + [`mcp.json`](https://github.com/modootoday/arks/blob/main/mcp.json) | Declares plugin `arks` and stdio MCP server `arks mcp serve --stdio --read-only` |
+| **Claude Code Plugin** | [`.claude-plugin/plugin.json`](https://github.com/modootoday/arks/blob/main/.claude-plugin/plugin.json) + [`.claude-plugin/marketplace.json`](https://github.com/modootoday/arks/blob/main/.claude-plugin/marketplace.json) | `/plugin marketplace add modootoday/arks`, `/plugin install arks@modootoday-arks`, invoke `/arks:stacked-pr` (and all 8 `/arks:<skill>` commands) |
+| **Antigravity (AGY) Plugin** | [`plugin.json`](https://github.com/modootoday/arks/blob/main/plugin.json), [`mcp_config.json`](https://github.com/modootoday/arks/blob/main/mcp_config.json), [`hooks.json`](https://github.com/modootoday/arks/blob/main/hooks.json), [`rules/AGENTS.md`](https://github.com/modootoday/arks/blob/main/rules/AGENTS.md), [`agents/arks-kinetic-operator.md`](https://github.com/modootoday/arks/blob/main/agents/arks-kinetic-operator.md), [`scripts/arks-gap-hook.mjs`](https://github.com/modootoday/arks/blob/main/scripts/arks-gap-hook.mjs), [`assets/logo.svg`](https://github.com/modootoday/arks/blob/main/assets/logo.svg) | Single-source install under `~/.gemini/config/plugins/arks/` without duplicating `~/.gemini/GEMINI.md` or `~/.agents/skills/` |
+| **Gemini CLI Extension** | [`gemini-extension.json`](https://github.com/modootoday/arks/blob/main/gemini-extension.json) | Exposes stdio MCP server `arks mcp serve --stdio --read-only` |
 
 ```text
+# Claude Code marketplace install
 /plugin marketplace add modootoday/arks
 /plugin install arks@modootoday-arks
+/arks:stacked-pr
 ```
 
 ## Offline and air-gapped installation
@@ -149,14 +168,14 @@ arks agent skills install --line v1 --dir /path/to/skills --force
 
 ## Verify installed skills
 
-Run `arks agent skills doctor` to verify that installed `SKILL.md` files match the canonical bytes compiled into your `arks` binary:
+Run `arks agent skills doctor` to verify that installed `SKILL.md` files match the canonical bytes compiled into your `arks` binary and to catch stale legacy `arks-*` skill directories:
 
 ```bash
 arks agent skills doctor
 arks agent skills doctor --line v2 --dir /path/to/skills --json
 ```
 
-All `arks agent skills` commands run natively inside the single `arks` binary and never spawn `git`, `gh`, `node`, or `npx`.
+`doctor` reports `clean`, `missing`, `outdated`, or `legacy` (for example, an older `arks-stacked-pr` folder alongside `stacked-pr`, exiting `1` with migration guidance to remove the legacy directory and re-run `arks agent skills install`). All `arks agent skills` commands run natively inside the single `arks` binary and never spawn `git`, `gh`, `node`, or `npx`.
 
 See specifications: [built-in agentic skills SoT](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-built-in-agentic-skills.sot.md) · [ADR `20261202120500`](https://github.com/modootoday/arks/blob/main/.spec/adr/20261202120500-built-in-agentic-skills-and-embedded-marketplace.adr.md).
 

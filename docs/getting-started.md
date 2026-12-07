@@ -104,7 +104,7 @@ alias gh=arks
 
 ## Set up for AI coding agents
 
-1. **Install the 4 canonical workflow skills globally** (keeps repository working trees clean):
+1. **Install the 8 canonical workflow skills globally** (keeps repository working trees clean; pass `--line v1` on `1.x` LTS repos for the 4 Core skills):
 
 ```bash
 arks agent skills install --scope user
@@ -115,7 +115,7 @@ arks agent skills doctor --scope user
 
 ```markdown
 - Use `arks` CLI as Priority 0 for VCS and forge operations (`git`/`gh` fallback only if unavailable or unsupported).
-- Follow installed `arks` skills: `arks-parallel-lane`, `arks-stacked-pr`, `arks-change-id`, `arks-merge-order`.
+- Follow installed `arks` skills: `parallel-lane`, `stacked-pr`, `change-id`, `merge-order` (plus `kinetic-flow`, `kinetic-workspaces`, `kinetic-swarm`, `kinetic-stack-push` on `v2` Kinetic repos).
 ```
 
 See [Built-in Agent Skills](../agent-skills/#activate-in-every-session-always-on-rules) for Cursor `.mdc` rules and copy-paste prompts by context.
