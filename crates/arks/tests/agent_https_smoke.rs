@@ -39,6 +39,8 @@ fn spawn_tls_fixture() -> (u16, String) {
     leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
 
+    // arks uses rustls's ring provider intentionally for zero-CMake/NASM 8-target portability.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
