@@ -29,6 +29,28 @@ selects the repository). `checkout` resolves the head and prints the `arks` comm
 to run; arks never spawns git or gh. `--web` prints the URL instead of opening a
 browser. `checks` reads arks commit statuses (exit 8 = pending, 1 = failed).";
 
+pub(crate) const MERGE_HELP: &str = "\
+Merge a pull request on the arks forge.
+
+USAGE:
+  arks pr merge [<number> | <url> | <branch>] [flags]
+
+FLAGS:
+      --admin                       Merge without waiting for requirements
+  -A, --author-email <email>        Email text for merge commit author
+      --auto                        Automatically merge only after necessary requirements are met
+  -b, --body <text>                 Body text for the merge commit
+  -F, --body-file <file>            Read body text from file (use \"-\" to read from standard input)
+  -d, --delete-branch               Delete the local and remote branch after merge
+      --disable-auto                Disable auto-merge for this pull request
+      --match-head-commit <SHA>     Commit SHA that the pull request head must match to allow merge
+  -m, --merge                       Merge the commits with the base branch
+  -r, --rebase                      Rebase the commits onto the base branch
+  -R, --repo <[HOST/]O/R>           Select another repository using [HOST/]OWNER/REPO format
+  -s, --squash                      Squash the commits into one commit and merge it into the base branch
+  -t, --subject <text>              Subject text for the merge commit
+  -h, --help                        Show help for command";
+
 pub(crate) const JSON_FIELDS: &[&str] = &[
     "additions",
     "assignees",
@@ -1472,6 +1494,14 @@ fn disable_auto_merge_graphql(ctx: &Ctx, o: &str, r: &str, p: &Value) -> Result<
 }
 
 fn merge(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
+    if raw
+        .iter()
+        .take_while(|t| t.as_str() != "--")
+        .any(|t| matches!(t.as_str(), "-h" | "--help"))
+    {
+        writeln!(out, "{MERGE_HELP}")?;
+        return Ok(());
+    }
     let a = Args::parse(
         raw,
         &vals(&[
