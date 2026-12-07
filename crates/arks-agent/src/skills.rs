@@ -32,49 +32,49 @@ include!(concat!(env!("OUT_DIR"), "/builtin_skills_content.rs"));
 /// Canonical built-in skills shipped inside the single `arks` binary (4 Core + 4 v2 Kinetic).
 pub const BUILTIN_SKILLS: &[BuiltinSkill] = &[
     BuiltinSkill {
-        name: "arks-stacked-pr",
+        name: "stacked-pr",
         description: "Decompose multi-layer work into small stacked PRs with --base chaining, Depends on #N, and restacking.",
         lines: "v1,v2",
         content: SKILL_STACKED_PR,
     },
     BuiltinSkill {
-        name: "arks-parallel-lane",
+        name: "parallel-lane",
         description: "Coordinate concurrent AI agent sessions, avoid hot-file collisions, and auto-stack overlapping work.",
         lines: "v1,v2",
         content: SKILL_PARALLEL_LANE,
     },
     BuiltinSkill {
-        name: "arks-change-id",
+        name: "change-id",
         description: "Attach and preserve stable Arks-Change-Id commit trailers across amend, rebase, and restacking.",
         lines: "v1,v2",
         content: SKILL_CHANGE_ID,
     },
     BuiltinSkill {
-        name: "arks-merge-order",
+        name: "merge-order",
         description: "Compute conflict-free merge order across stacked PRs and cleanly restack downstream branches.",
         lines: "v1,v2",
         content: SKILL_MERGE_ORDER,
     },
     BuiltinSkill {
-        name: "arks-kinetic-flow",
+        name: "kinetic-flow",
         description: "Opt-in v2 Kinetic daily workflow: Smartlog (sl), draft, amend, absorb, non-blocking conflicts, undo, and history notes.",
         lines: "v2",
         content: SKILL_KINETIC_FLOW,
     },
     BuiltinSkill {
-        name: "arks-kinetic-workspaces",
+        name: "kinetic-workspaces",
         description: "Isolate concurrent v2 agents with Tier 1A in-memory workspaces, Tier 1B CoW sparse profiles, and unified arks leases.",
         lines: "v2",
         content: SKILL_KINETIC_WORKSPACES,
     },
     BuiltinSkill {
-        name: "arks-kinetic-swarm",
+        name: "kinetic-swarm",
         description: "Orchestrate v2 speculative sandboxes, SHA-256 attestations, atomic swarm integrate, revsets, and headless cloud commits.",
         lines: "v2",
         content: SKILL_KINETIC_SWARM,
     },
     BuiltinSkill {
-        name: "arks-kinetic-stack-push",
+        name: "kinetic-stack-push",
         description: "Ship v2 changes contention-free with server-side push --onto, stack submit/sync, Commit Fabric, and Zero-Node arks ui.",
         lines: "v2",
         content: SKILL_KINETIC_STACK_PUSH,
@@ -138,6 +138,7 @@ pub enum DoctorStatus {
     Clean,
     Missing,
     Outdated,
+    Legacy,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -151,7 +152,7 @@ pub struct DoctorEntry {
 /// Build the `npx --yes skills add modootoday/arks ...` argument vector.
 ///
 /// Always passes `-y` for non-interactive shells and explicitly scopes to the
-/// 4 canonical built-in skills when `selected_skills` is empty so internal
+/// 8 canonical built-in skills when `selected_skills` is empty so internal
 /// repository-maintainer skills under `.agents/skills/` are never installed.
 pub fn build_npx_install_args(
     scope: InstallScope,
@@ -235,9 +236,11 @@ pub fn install_skills_offline(
     Ok(outcomes)
 }
 
-/// Inspect installed skills against the compiled-in canonical bytes.
+/// Inspect installed skills against the compiled-in canonical bytes and flag
+/// stale legacy `arks-<canonical>` directories.
 pub fn doctor_skills(dest_dir: &Path, skills: &[&BuiltinSkill]) -> Vec<DoctorEntry> {
-    skills
+    let target = dest_dir.display().to_string();
+    let mut entries: Vec<DoctorEntry> = skills
         .iter()
         .map(|skill| {
             let file_path = dest_dir.join(skill.name).join("SKILL.md");
@@ -247,17 +250,73 @@ pub fn doctor_skills(dest_dir: &Path, skills: &[&BuiltinSkill]) -> Vec<DoctorEnt
                 Err(_) => DoctorStatus::Missing,
             };
             DoctorEntry {
-                target: dest_dir.display().to_string(),
+                target: target.clone(),
                 skill: skill.name.to_string(),
                 path: file_path.display().to_string(),
                 status,
             }
         })
-        .collect()
+        .collect();
+
+    for skill in skills {
+        let legacy_name = format!("arks-{}", skill.name);
+        let legacy_dir = dest_dir.join(&legacy_name);
+        if legacy_dir.exists() {
+            entries.push(DoctorEntry {
+                target: target.clone(),
+                skill: legacy_name,
+                path: legacy_dir.display().to_string(),
+                status: DoctorStatus::Legacy,
+            });
+        }
+    }
+
+    entries
 }
 
-fn find_skill(name: &str) -> Option<&'static BuiltinSkill> {
-    BUILTIN_SKILLS.iter().find(|s| s.name == name)
+/// Resolve a built-in skill by canonical name (`stacked-pr`), namespaced form
+/// (`arks:stacked-pr`), or legacy `arks-` alias (`arks-stacked-pr`).
+pub fn find_skill(name: &str) -> Option<&'static BuiltinSkill> {
+    let canonical = name
+        .strip_prefix("arks:")
+        .or_else(|| name.strip_prefix("arks-"))
+        .unwrap_or(name);
+    BUILTIN_SKILLS.iter().find(|s| s.name == canonical)
+}
+
+fn resolve_selected_skills(
+    selected_names: &[String],
+    line: LineFilter,
+) -> Result<(Vec<&'static BuiltinSkill>, Vec<String>), String> {
+    if selected_names.is_empty() {
+        return Ok((filter_skills_by_line(line), Vec::new()));
+    }
+    let mut skills: Vec<&'static BuiltinSkill> = Vec::new();
+    let mut canonical_names = Vec::new();
+    for name in selected_names {
+        let skill = find_skill(name).ok_or_else(|| format!("unknown skill `{name}`"))?;
+        if !skills.iter().any(|existing| existing.name == skill.name) {
+            skills.push(skill);
+            canonical_names.push(skill.name.to_string());
+        }
+    }
+    Ok((skills, canonical_names))
+}
+
+fn format_doctor_line(entry: &DoctorEntry) -> String {
+    let status = match entry.status {
+        DoctorStatus::Clean => "clean",
+        DoctorStatus::Missing => "missing",
+        DoctorStatus::Outdated => "outdated",
+        DoctorStatus::Legacy => "legacy",
+    };
+    match entry.status {
+        DoctorStatus::Legacy => format!(
+            "{status:<10} {:<20} {} (deprecated; remove legacy dir and run `arks agent skills install`)",
+            entry.skill, entry.path
+        ),
+        _ => format!("{status:<10} {:<20} {}", entry.skill, entry.path),
+    }
 }
 
 fn user_home_dir() -> Option<PathBuf> {
@@ -479,24 +538,16 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
         i += 1;
     }
 
-    let skills: Vec<&BuiltinSkill> = if selected_names.is_empty() {
-        filter_skills_by_line(line)
-    } else {
-        let mut out = Vec::new();
-        for name in &selected_names {
-            match find_skill(name) {
-                Some(s) => out.push(s),
-                None => {
-                    eprintln!("arks agent skills: unknown skill `{name}`");
-                    return ExitCode::from(2);
-                }
-            }
+    let (skills, canonical_selected) = match resolve_selected_skills(&selected_names, line) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            eprintln!("arks agent skills: {err}");
+            return ExitCode::from(2);
         }
-        out
     };
 
     if !is_doctor && let Some(agent_name) = agent.as_deref() {
-        let argv = build_npx_install_args(scope, Some(agent_name), &selected_names);
+        let argv = build_npx_install_args(scope, Some(agent_name), &canonical_selected);
         eprintln!(
             "arks agent skills install: `--agent {agent_name}` is not supported by the built-in offline installer (never spawns `npx`).\n\
              Run externally if needed:\n  npx {}\n\
@@ -534,12 +585,7 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
             );
         } else {
             for e in &report {
-                println!(
-                    "{:<10} {:<20} {}",
-                    format!("{:?}", e.status).to_lowercase(),
-                    e.skill,
-                    e.path
-                );
+                println!("{}", format_doctor_line(e));
             }
         }
         return if report.iter().all(|e| e.status == DoctorStatus::Clean) {
@@ -581,15 +627,478 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::cev::contains_hangul;
     use tempfile::tempdir;
+
+    #[derive(Debug, Default)]
+    struct YamlFrontmatter {
+        scalars: BTreeMap<String, String>,
+        nested: BTreeMap<String, BTreeMap<String, String>>,
+    }
+
+    fn count_leading_spaces(line: &str) -> Result<usize, String> {
+        let mut spaces = 0usize;
+        for ch in line.chars() {
+            match ch {
+                ' ' => spaces += 1,
+                '\t' => return Err("YAML indentation must not use tabs".to_string()),
+                _ => break,
+            }
+        }
+        Ok(spaces)
+    }
+
+    fn strip_yaml_unquoted_comment(raw: &str) -> &str {
+        let bytes = raw.as_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'#' && (idx == 0 || bytes[idx - 1] == b' ' || bytes[idx - 1] == b'\t') {
+                return raw[..idx].trim_end();
+            }
+        }
+        raw.trim_end()
+    }
+
+    fn ensure_trailing_comment_or_empty(rest: &str) -> Result<(), String> {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            Ok(())
+        } else {
+            Err(format!(
+                "unexpected trailing tokens after quoted scalar: `{trimmed}`"
+            ))
+        }
+    }
+
+    fn parse_double_quoted_scalar(
+        lines: &[&str],
+        idx: &mut usize,
+        initial: &str,
+    ) -> Result<String, String> {
+        let mut out = String::new();
+        let mut current = initial
+            .strip_prefix('"')
+            .ok_or_else(|| "expected opening double quote".to_string())?;
+
+        loop {
+            let mut chars = current.char_indices();
+            while let Some((pos, ch)) = chars.next() {
+                match ch {
+                    '"' => {
+                        ensure_trailing_comment_or_empty(&current[pos + 1..])?;
+                        return Ok(out);
+                    }
+                    '\\' => {
+                        let Some((_, esc)) = chars.next() else {
+                            break;
+                        };
+                        match esc {
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            '/' => out.push('/'),
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            '0' => out.push('\0'),
+                            ' ' => out.push(' '),
+                            other => return Err(format!("unsupported YAML escape `\\{other}`")),
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+
+            *idx += 1;
+            let next_line = lines
+                .get(*idx)
+                .ok_or_else(|| "unterminated double-quoted YAML string".to_string())?;
+            if !out.ends_with('\n') && !current.ends_with('\\') {
+                out.push(' ');
+            }
+            current = next_line.trim_start_matches(' ');
+        }
+    }
+
+    fn parse_single_quoted_scalar(
+        lines: &[&str],
+        idx: &mut usize,
+        initial: &str,
+    ) -> Result<String, String> {
+        let mut out = String::new();
+        let mut current = initial
+            .strip_prefix('\'')
+            .ok_or_else(|| "expected opening single quote".to_string())?;
+
+        loop {
+            let mut chars = current.char_indices().peekable();
+            while let Some((pos, ch)) = chars.next() {
+                if ch == '\'' {
+                    if let Some(&(_, '\'')) = chars.peek() {
+                        chars.next();
+                        out.push('\'');
+                    } else {
+                        ensure_trailing_comment_or_empty(&current[pos + 1..])?;
+                        return Ok(out);
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+
+            *idx += 1;
+            let next_line = lines
+                .get(*idx)
+                .ok_or_else(|| "unterminated single-quoted YAML string".to_string())?;
+            out.push(' ');
+            current = next_line.trim_start_matches(' ');
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BlockChomp {
+        Clip,
+        Strip,
+        Keep,
+    }
+
+    fn parse_block_scalar(
+        lines: &[&str],
+        idx: &mut usize,
+        parent_indent: usize,
+        header: &str,
+    ) -> Result<String, String> {
+        let mut chars = header.chars();
+        let style = chars
+            .next()
+            .ok_or_else(|| "empty block scalar header".to_string())?;
+        let folded = match style {
+            '>' => true,
+            '|' => false,
+            _ => return Err(format!("invalid block scalar indicator `{header}`")),
+        };
+
+        let mut chomp = BlockChomp::Clip;
+        let mut explicit_indent: Option<usize> = None;
+        let rest_header: String = chars.collect();
+        let header_tokens = strip_yaml_unquoted_comment(&rest_header).trim();
+        for ch in header_tokens.chars() {
+            match ch {
+                '-' if chomp == BlockChomp::Clip => chomp = BlockChomp::Strip,
+                '+' if chomp == BlockChomp::Clip => chomp = BlockChomp::Keep,
+                '1'..='9' if explicit_indent.is_none() => {
+                    explicit_indent = Some((ch as u8 - b'0') as usize);
+                }
+                _ => {
+                    return Err(format!(
+                        "invalid block scalar header modifiers `{header_tokens}`"
+                    ));
+                }
+            }
+        }
+
+        let mut raw_lines: Vec<&str> = Vec::new();
+        while *idx + 1 < lines.len() {
+            let next = lines[*idx + 1];
+            if next.trim().is_empty() {
+                *idx += 1;
+                raw_lines.push("");
+                continue;
+            }
+            let next_indent = count_leading_spaces(next)?;
+            if next_indent <= parent_indent {
+                break;
+            }
+            *idx += 1;
+            raw_lines.push(next);
+        }
+
+        let content_indent = match explicit_indent {
+            Some(offset) => parent_indent + offset,
+            None => raw_lines
+                .iter()
+                .find(|l| !l.is_empty())
+                .map(|l| count_leading_spaces(l))
+                .transpose()?
+                .unwrap_or(parent_indent + 1),
+        };
+
+        let mut stripped: Vec<&str> = Vec::with_capacity(raw_lines.len());
+        for line in raw_lines {
+            if line.is_empty() {
+                stripped.push("");
+            } else {
+                let indent = count_leading_spaces(line)?;
+                if indent < content_indent {
+                    return Err(format!(
+                        "block scalar line indented less than {content_indent} spaces: `{line}`"
+                    ));
+                }
+                stripped.push(&line[content_indent..]);
+            }
+        }
+
+        let trailing_empty_count = stripped.iter().rev().take_while(|l| l.is_empty()).count();
+        let body_len = stripped.len() - trailing_empty_count;
+        let body = &stripped[..body_len];
+
+        let mut out = String::new();
+        if folded {
+            let mut prev_normal = false;
+            let mut pending_blanks = 0usize;
+            for line in body {
+                if line.is_empty() {
+                    pending_blanks += 1;
+                    continue;
+                }
+                let more_indented = line.starts_with(' ');
+                if !out.is_empty() {
+                    if pending_blanks > 0 {
+                        for _ in 0..pending_blanks {
+                            out.push('\n');
+                        }
+                        if more_indented {
+                            out.push('\n');
+                        }
+                    } else if prev_normal && !more_indented {
+                        out.push(' ');
+                    } else {
+                        out.push('\n');
+                    }
+                }
+                pending_blanks = 0;
+                out.push_str(line);
+                prev_normal = !more_indented;
+            }
+        } else {
+            out = body.join("\n");
+        }
+
+        match chomp {
+            BlockChomp::Strip => {}
+            BlockChomp::Clip => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+            }
+            BlockChomp::Keep => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                for _ in 0..trailing_empty_count {
+                    out.push('\n');
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    fn split_yaml_key_val(trimmed: &str) -> Option<(&str, &str)> {
+        let (key, rest) = trimmed.split_once(':')?;
+        let key = key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+            Some((key, rest))
+        } else {
+            None
+        }
+    }
+
+    fn parse_scalar_value(
+        lines: &[&str],
+        idx: &mut usize,
+        key_indent: usize,
+        after_colon: &str,
+    ) -> Result<String, String> {
+        let trimmed = after_colon.trim_start_matches([' ', '\t']);
+        if trimmed.starts_with('"') {
+            parse_double_quoted_scalar(lines, idx, trimmed)
+        } else if trimmed.starts_with('\'') {
+            parse_single_quoted_scalar(lines, idx, trimmed)
+        } else if trimmed.starts_with('>') || trimmed.starts_with('|') {
+            parse_block_scalar(lines, idx, key_indent, trimmed)
+        } else {
+            let mut value = strip_yaml_unquoted_comment(trimmed).to_string();
+            while *idx + 1 < lines.len() {
+                let next = lines[*idx + 1];
+                if next.trim().is_empty() || next.trim_start().starts_with('#') {
+                    break;
+                }
+                let next_indent = count_leading_spaces(next)?;
+                if next_indent <= key_indent {
+                    break;
+                }
+                let next_trimmed = next.trim_start();
+                if next_trimmed.starts_with("- ") || split_yaml_key_val(next_trimmed).is_some() {
+                    break;
+                }
+                *idx += 1;
+                let part = strip_yaml_unquoted_comment(next_trimmed);
+                if !part.is_empty() {
+                    if !value.is_empty() {
+                        value.push(' ');
+                    }
+                    value.push_str(part);
+                }
+            }
+            Ok(value)
+        }
+    }
+
+    fn parse_yaml_frontmatter(doc: &str) -> Result<YamlFrontmatter, String> {
+        let normalized = doc.replace("\r\n", "\n");
+        let all_lines: Vec<&str> = normalized.split('\n').collect();
+        if all_lines.first().map(|l| l.trim_end()) != Some("---") {
+            return Err("missing opening `---` YAML frontmatter fence".to_string());
+        }
+        let end_idx = all_lines
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, l)| matches!(l.trim_end(), "---" | "..."))
+            .map(|(i, _)| i)
+            .ok_or_else(|| "missing closing `---` YAML frontmatter fence".to_string())?;
+
+        let fm_lines = &all_lines[1..end_idx];
+        let mut result = YamlFrontmatter::default();
+        let mut idx = 0usize;
+
+        while idx < fm_lines.len() {
+            let line = fm_lines[idx];
+            if line.trim().is_empty() || line.trim_start().starts_with('#') {
+                idx += 1;
+                continue;
+            }
+            let indent = count_leading_spaces(line)?;
+            if indent != 0 {
+                return Err(format!("unexpected indentation at top level: `{line}`"));
+            }
+            let (key, rest) = split_yaml_key_val(line)
+                .ok_or_else(|| format!("invalid top-level YAML entry: `{line}`"))?;
+            let after_colon = rest.trim_start_matches([' ', '\t']);
+
+            if after_colon.is_empty() || after_colon.starts_with('#') {
+                let mut child_map = BTreeMap::new();
+                let mut child_indent: Option<usize> = None;
+                while idx + 1 < fm_lines.len() {
+                    let next = fm_lines[idx + 1];
+                    if next.trim().is_empty() || next.trim_start().starts_with('#') {
+                        idx += 1;
+                        continue;
+                    }
+                    let next_indent = count_leading_spaces(next)?;
+                    if next_indent == 0 {
+                        break;
+                    }
+                    if let Some(expected) = child_indent {
+                        if next_indent != expected {
+                            return Err(format!(
+                                "inconsistent nested indentation under `{key}`: `{next}`"
+                            ));
+                        }
+                    } else {
+                        child_indent = Some(next_indent);
+                    }
+                    idx += 1;
+                    let (ckey, crest) = split_yaml_key_val(next.trim_start()).ok_or_else(|| {
+                        format!("invalid nested YAML entry under `{key}`: `{next}`")
+                    })?;
+                    let cval = parse_scalar_value(fm_lines, &mut idx, next_indent, crest)?;
+                    child_map.insert(ckey.to_string(), cval);
+                }
+                if child_map.is_empty() {
+                    result.scalars.insert(key.to_string(), String::new());
+                } else {
+                    result.nested.insert(key.to_string(), child_map);
+                }
+            } else {
+                let val = parse_scalar_value(fm_lines, &mut idx, indent, rest)?;
+                result.scalars.insert(key.to_string(), val);
+            }
+            idx += 1;
+        }
+
+        Ok(result)
+    }
+
+    #[test]
+    fn yaml_frontmatter_parser_strips_unquoted_hash_comments_and_handles_block_scalars() {
+        let unquoted_comment = "---\nname: stacked-pr\ndescription: foo #bar\n---\n";
+        let parsed = parse_yaml_frontmatter(unquoted_comment).unwrap();
+        assert_eq!(parsed.scalars.get("description").unwrap(), "foo");
+
+        let unquoted_pr_token =
+            "---\nname: stacked-pr\ndescription: Declare Depends on #PR links cleanly\n---\n";
+        let parsed_unquoted_pr = parse_yaml_frontmatter(unquoted_pr_token).unwrap();
+        assert_eq!(
+            parsed_unquoted_pr.scalars.get("description").unwrap(),
+            "Declare Depends on"
+        );
+        assert!(
+            !parsed_unquoted_pr
+                .scalars
+                .get("description")
+                .unwrap()
+                .contains("#PR")
+        );
+
+        let quoted_and_blocks = "\
+---
+name: \"merge-order\" # inline comment
+description: \"Analyze Depends on #N and #PR safely\"
+summary: 'Keep ''#N'' inside single quotes'
+folded_strip: >- # header comment
+  Line one with #PR
+  and line two
+folded_clip: >
+  Paragraph A
+literal_strip: |-
+  First #PR
+  Second #N
+literal_clip: |
+  Alpha
+  Beta
+metadata:
+  author: modootoday # comment
+  arks-lines: \"v1,v2\"
+---
+# Body
+";
+        let fm = parse_yaml_frontmatter(quoted_and_blocks).unwrap();
+        assert_eq!(fm.scalars.get("name").unwrap(), "merge-order");
+        assert_eq!(
+            fm.scalars.get("description").unwrap(),
+            "Analyze Depends on #N and #PR safely"
+        );
+        assert_eq!(
+            fm.scalars.get("summary").unwrap(),
+            "Keep '#N' inside single quotes"
+        );
+        assert_eq!(
+            fm.scalars.get("folded_strip").unwrap(),
+            "Line one with #PR and line two"
+        );
+        assert_eq!(fm.scalars.get("folded_clip").unwrap(), "Paragraph A\n");
+        assert_eq!(
+            fm.scalars.get("literal_strip").unwrap(),
+            "First #PR\nSecond #N"
+        );
+        assert_eq!(fm.scalars.get("literal_clip").unwrap(), "Alpha\nBeta\n");
+        let meta = fm.nested.get("metadata").unwrap();
+        assert_eq!(meta.get("author").unwrap(), "modootoday");
+        assert_eq!(meta.get("arks-lines").unwrap(), "v1,v2");
+    }
 
     #[test]
     fn embedded_skills_satisfy_agentskills_spec_and_english_only() {
         assert_eq!(BUILTIN_SKILLS.len(), 8);
         for s in BUILTIN_SKILLS {
             assert!(!s.name.is_empty() && s.name.len() <= 64);
+            assert!(!s.name.starts_with("arks-"), "{} must be stripped", s.name);
             assert!(
                 s.name
                     .chars()
@@ -597,12 +1106,48 @@ mod tests {
             );
             assert!(!s.name.starts_with('-') && !s.name.ends_with('-') && !s.name.contains("--"));
             assert!(!s.description.is_empty() && s.description.len() <= 1024);
-            assert!(
-                s.content.lines().next() == Some("---"),
-                "{} missing frontmatter",
+
+            let fm = parse_yaml_frontmatter(s.content)
+                .unwrap_or_else(|e| panic!("{} failed YAML frontmatter parse: {e}", s.name));
+            assert_eq!(
+                fm.scalars.get("name").map(String::as_str),
+                Some(s.name),
+                "{} frontmatter name mismatch",
                 s.name
             );
-            assert!(s.content.contains(&format!("name: {}", s.name)));
+            let parsed_desc = fm
+                .scalars
+                .get("description")
+                .unwrap_or_else(|| panic!("{} missing description in frontmatter", s.name));
+            assert!(
+                !parsed_desc.is_empty() && parsed_desc.len() <= 1024,
+                "{} parsed description invalid length: {}",
+                s.name,
+                parsed_desc.len()
+            );
+            if s.name == "stacked-pr" {
+                assert!(
+                    parsed_desc.contains("#PR"),
+                    "stacked-pr description truncated `#PR`: `{parsed_desc}`"
+                );
+            }
+            if s.name == "merge-order" {
+                assert!(
+                    parsed_desc.contains("#N"),
+                    "merge-order description truncated `#N`: `{parsed_desc}`"
+                );
+            }
+            let meta = fm
+                .nested
+                .get("metadata")
+                .unwrap_or_else(|| panic!("{} missing metadata mapping", s.name));
+            assert_eq!(
+                meta.get("arks-lines").map(String::as_str),
+                Some(s.lines),
+                "{} metadata.arks-lines mismatch",
+                s.name
+            );
+
             assert!(
                 s.content.lines().count() < 500,
                 "{} exceeds 500 lines",
@@ -636,8 +1181,8 @@ mod tests {
             ]),
             ExitCode::SUCCESS
         );
-        assert!(v1_dir.join("arks-stacked-pr/SKILL.md").is_file());
-        assert!(!v1_dir.join("arks-kinetic-flow/SKILL.md").exists());
+        assert!(v1_dir.join("stacked-pr/SKILL.md").is_file());
+        assert!(!v1_dir.join("kinetic-flow/SKILL.md").exists());
         assert_eq!(
             cmd_skills(&[
                 "doctor".into(),
@@ -661,15 +1206,233 @@ mod tests {
     #[test]
     fn embedded_marketplace_manifests_are_valid_and_single_source() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let plugin_raw = fs::read_to_string(root.join(".claude-plugin/plugin.json")).unwrap();
-        let market_raw = fs::read_to_string(root.join(".claude-plugin/marketplace.json")).unwrap();
-        let plugin: serde_json::Value = serde_json::from_str(&plugin_raw).unwrap();
-        let market: serde_json::Value = serde_json::from_str(&market_raw).unwrap();
-        assert_eq!(plugin["name"], "arks");
-        assert_eq!(plugin["skills"], "./skills");
+        let manifest_paths = [
+            "plugin.json",
+            "mcp.json",
+            "mcp_config.json",
+            "hooks.json",
+            "gemini-extension.json",
+            ".claude-plugin/plugin.json",
+            ".claude-plugin/marketplace.json",
+        ];
+
+        let mut parsed: BTreeMap<&str, serde_json::Value> = BTreeMap::new();
+        for rel in manifest_paths {
+            let full = root.join(rel);
+            let raw = fs::read_to_string(&full)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", full.display()));
+            assert!(!contains_hangul(&raw), "{rel} must not contain Hangul");
+            let val: serde_json::Value =
+                serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid JSON in {rel}: {e}"));
+            parsed.insert(rel, val);
+        }
+
+        let root_plugin = &parsed["plugin.json"];
+        let mcp = &parsed["mcp.json"];
+        let mcp_config = &parsed["mcp_config.json"];
+        let hooks = &parsed["hooks.json"];
+        let gemini = &parsed["gemini-extension.json"];
+        let claude_plugin = &parsed[".claude-plugin/plugin.json"];
+        let market = &parsed[".claude-plugin/marketplace.json"];
+
+        assert_eq!(root_plugin["name"], "arks");
+        assert_eq!(root_plugin["logo"], "assets/logo.svg");
+        assert_eq!(claude_plugin["name"], "arks");
+        assert_eq!(claude_plugin["skills"], "./skills");
+        assert_eq!(gemini["name"], "arks");
+
+        let version = root_plugin["version"]
+            .as_str()
+            .expect("plugin.json version");
+        assert!(!version.is_empty());
+        assert_eq!(claude_plugin["version"].as_str(), Some(version));
+        assert_eq!(gemini["version"].as_str(), Some(version));
+
         assert_eq!(market["name"], "modootoday-arks");
         assert_eq!(market["plugins"][0]["name"], "arks");
         assert_eq!(market["plugins"][0]["source"], "./");
+        assert_eq!(market["plugins"][0]["strict"], true);
+
+        let expected_args = serde_json::json!(["mcp", "serve", "--stdio", "--read-only"]);
+        assert_eq!(mcp["mcpServers"]["arks"]["type"], "stdio");
+        for (name, doc) in [
+            ("mcp.json", mcp),
+            ("mcp_config.json", mcp_config),
+            (".claude-plugin/plugin.json", claude_plugin),
+            ("gemini-extension.json", gemini),
+        ] {
+            assert_eq!(
+                doc["mcpServers"]["arks"]["command"], "arks",
+                "{name} mcpServers.arks.command mismatch"
+            );
+            assert_eq!(
+                doc["mcpServers"]["arks"]["args"], expected_args,
+                "{name} mcpServers.arks.args mismatch"
+            );
+        }
+
+        assert!(hooks.is_object(), "hooks.json must be a JSON object");
+        assert!(
+            hooks.to_string().contains("./scripts/arks-gap-hook.mjs"),
+            "hooks.json must reference ./scripts/arks-gap-hook.mjs"
+        );
+
+        for rel in [
+            "assets/logo.svg",
+            "rules/AGENTS.md",
+            "agents/arks-kinetic-operator.md",
+            "scripts/arks-gap-hook.mjs",
+        ] {
+            let full = root.join(rel);
+            assert!(full.is_file(), "missing bundle path {rel}");
+            let content =
+                fs::read_to_string(&full).unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            assert!(!contains_hangul(&content), "{rel} must not contain Hangul");
+        }
+
+        for s in BUILTIN_SKILLS {
+            let skill_path = root.join("skills").join(s.name).join("SKILL.md");
+            assert!(
+                skill_path.is_file(),
+                "missing canonical skill file {}",
+                skill_path.display()
+            );
+            let on_disk = fs::read_to_string(&skill_path).unwrap();
+            assert_eq!(
+                on_disk,
+                s.content,
+                "embedded skill `{}` out of sync with {}",
+                s.name,
+                skill_path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn find_skill_and_show_resolve_canonical_namespaced_and_legacy_aliases() {
+        for s in BUILTIN_SKILLS {
+            let by_canonical = find_skill(s.name).expect("canonical lookup");
+            let by_namespace = find_skill(&format!("arks:{}", s.name)).expect("arks: lookup");
+            let by_legacy = find_skill(&format!("arks-{}", s.name)).expect("arks- lookup");
+            assert_eq!(by_canonical.name, s.name);
+            assert_eq!(by_namespace.name, s.name);
+            assert_eq!(by_legacy.name, s.name);
+            assert_eq!(by_canonical.content, by_namespace.content);
+            assert_eq!(by_canonical.content, by_legacy.content);
+        }
+
+        assert!(find_skill("unknown").is_none());
+        assert!(find_skill("arks:unknown").is_none());
+        assert!(find_skill("arks-unknown").is_none());
+        assert!(find_skill("arks:").is_none());
+        assert!(find_skill("arks-").is_none());
+        assert!(find_skill("").is_none());
+
+        assert_eq!(
+            cmd_skills(&["show".into(), "stacked-pr".into()]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            cmd_skills(&["show".into(), "arks:stacked-pr".into()]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            cmd_skills(&["show".into(), "arks-stacked-pr".into()]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            cmd_skills(&["show".into(), "arks:unknown".into()]),
+            ExitCode::from(2)
+        );
+    }
+
+    #[test]
+    fn skill_flag_normalizes_aliases_to_canonical_names() {
+        let (skills, canonical) = resolve_selected_skills(
+            &[
+                "arks:stacked-pr".to_string(),
+                "arks-change-id".to_string(),
+                "stacked-pr".to_string(),
+            ],
+            LineFilter::All,
+        )
+        .unwrap();
+        assert_eq!(
+            skills.iter().map(|s| s.name).collect::<Vec<_>>(),
+            vec!["stacked-pr", "change-id"]
+        );
+        assert_eq!(canonical, vec!["stacked-pr", "change-id"]);
+
+        let argv = build_npx_install_args(InstallScope::Project, Some("cursor"), &canonical);
+        assert_eq!(
+            argv,
+            vec![
+                "--yes",
+                "skills",
+                "add",
+                "modootoday/arks",
+                "-y",
+                "-a",
+                "cursor",
+                "--skill",
+                "stacked-pr",
+                "--skill",
+                "change-id",
+            ]
+        );
+
+        let tmp = tempdir().unwrap();
+        let dest = tmp.path().join("alias-install");
+        assert_eq!(
+            cmd_skills(&[
+                "install".into(),
+                "--skill".into(),
+                "arks:stacked-pr".into(),
+                "--skill".into(),
+                "arks-change-id".into(),
+                "--dir".into(),
+                dest.display().to_string(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert!(dest.join("stacked-pr/SKILL.md").is_file());
+        assert!(dest.join("change-id/SKILL.md").is_file());
+        assert!(!dest.join("arks-stacked-pr").exists());
+        assert!(!dest.join("arks-change-id").exists());
+    }
+
+    #[test]
+    fn doctor_detects_legacy_arks_prefixed_directories_and_exits_nonzero() {
+        let tmp = tempdir().unwrap();
+        let dest = tmp.path().join("doctor-legacy");
+        let all_skills: Vec<&BuiltinSkill> = BUILTIN_SKILLS.iter().collect();
+        install_skills_offline(&dest, &all_skills, false, false).unwrap();
+
+        let legacy_dir = dest.join("arks-stacked-pr");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(legacy_dir.join("SKILL.md"), "legacy").unwrap();
+
+        let report = doctor_skills(&dest, &all_skills);
+        assert_eq!(report.len(), 9);
+        assert!(report[..8].iter().all(|e| e.status == DoctorStatus::Clean));
+        let legacy_entry = &report[8];
+        assert_eq!(legacy_entry.skill, "arks-stacked-pr");
+        assert_eq!(legacy_entry.path, legacy_dir.display().to_string());
+        assert_eq!(legacy_entry.status, DoctorStatus::Legacy);
+
+        let json = serde_json::to_value(legacy_entry).unwrap();
+        assert_eq!(json["status"], "legacy");
+
+        let line = format_doctor_line(legacy_entry);
+        assert!(line.starts_with("legacy     arks-stacked-pr"));
+        assert!(
+            line.contains("(deprecated; remove legacy dir and run `arks agent skills install`)")
+        );
+
+        assert_eq!(
+            cmd_skills(&["doctor".into(), "--dir".into(), dest.display().to_string(),]),
+            ExitCode::from(1)
+        );
     }
 
     #[test]
@@ -677,7 +1440,7 @@ mod tests {
         let argv = build_npx_install_args(
             InstallScope::User,
             Some("cursor"),
-            &["arks-stacked-pr".to_string()],
+            &["stacked-pr".to_string()],
         );
         assert_eq!(
             argv,
@@ -691,7 +1454,7 @@ mod tests {
                 "-a",
                 "cursor",
                 "--skill",
-                "arks-stacked-pr"
+                "stacked-pr"
             ]
         );
 
@@ -707,21 +1470,21 @@ mod tests {
                 "modootoday/arks",
                 "-y",
                 "--skill",
-                "arks-stacked-pr",
+                "stacked-pr",
                 "--skill",
-                "arks-parallel-lane",
+                "parallel-lane",
                 "--skill",
-                "arks-change-id",
+                "change-id",
                 "--skill",
-                "arks-merge-order",
+                "merge-order",
                 "--skill",
-                "arks-kinetic-flow",
+                "kinetic-flow",
                 "--skill",
-                "arks-kinetic-workspaces",
+                "kinetic-workspaces",
                 "--skill",
-                "arks-kinetic-swarm",
+                "kinetic-swarm",
                 "--skill",
-                "arks-kinetic-stack-push",
+                "kinetic-stack-push",
             ]
         );
     }
@@ -735,7 +1498,7 @@ mod tests {
         let all_skills: Vec<&BuiltinSkill> = BUILTIN_SKILLS.iter().collect();
         let dry = install_skills_offline(&dest, &all_skills, true, false).unwrap();
         assert!(dry.iter().all(|o| matches!(o, InstallOutcome::DryRun(_))));
-        assert!(!dest.join("arks-stacked-pr/SKILL.md").exists());
+        assert!(!dest.join("stacked-pr/SKILL.md").exists());
 
         let written = install_skills_offline(&dest, &all_skills, false, false).unwrap();
         assert!(
@@ -749,7 +1512,7 @@ mod tests {
                 .all(|e| e.status == DoctorStatus::Clean)
         );
 
-        let edited = dest.join("arks-stacked-pr/SKILL.md");
+        let edited = dest.join("stacked-pr/SKILL.md");
         fs::write(&edited, "custom local edit").unwrap();
         let skipped = install_skills_offline(&dest, &[&BUILTIN_SKILLS[0]], false, false).unwrap();
         assert!(matches!(skipped[0], InstallOutcome::SkippedModified(_)));
@@ -784,7 +1547,7 @@ mod tests {
             "--dry-run".into(),
         ]);
         assert_eq!(dry_code, ExitCode::SUCCESS);
-        assert!(!dest.join("arks-change-id/SKILL.md").exists());
+        assert!(!dest.join("change-id/SKILL.md").exists());
 
         let install_code = cmd_skills(&["install".into(), "--dir".into(), dest_str.clone()]);
         assert_eq!(install_code, ExitCode::SUCCESS);
