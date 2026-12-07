@@ -16,6 +16,8 @@ pub fn load_server_config(
     cert_path: impl AsRef<Path>,
     key_path: impl AsRef<Path>,
 ) -> Result<Arc<ServerConfig>, String> {
+    // arks uses rustls's ring provider intentionally for zero-CMake/NASM 8-target portability.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let certs = load_certs(cert_path.as_ref())?;
     let key = load_private_key(key_path.as_ref())?;
