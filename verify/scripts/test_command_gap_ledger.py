@@ -361,6 +361,79 @@ class CommandGapLedgerTests(unittest.TestCase):
         self.assertEqual(res["ledger_status"], "fixed")
         self.assertEqual(res["tracking_ref"], "#712")
 
+    def test_normalize_and_extract_preserve_subcommands_after_git_globals(self) -> None:
+        self.assertEqual(
+            cgl.normalize_command_shape("git -C D:\\workspace\\arks --no-pager status --short"),
+            "git -C <arg> --no-pager status --short",
+        )
+        self.assertEqual(
+            cgl.extract_subcommand_tokens("git -C <arg> --no-pager status --short"),
+            ("git", ["status"]),
+        )
+        self.assertEqual(
+            cgl.normalize_command_shape("git --git-dir=/tmp/repo.git -c user.name=Alice log -n 5"),
+            "git --git-dir=<arg> -c <arg> log -n <arg>",
+        )
+        self.assertEqual(
+            cgl.extract_subcommand_tokens("git --git-dir=<arg> -c <arg> log -n <arg>"),
+            ("git", ["log"]),
+        )
+
+    def test_classify_git_plumbing_matrix_verified_vs_unknown_and_legacy_c(self) -> None:
+        caps = {"version": "2.0.2", "available": True, "commands": {"status", "log"}}
+        git_matrix = {
+            "update-index": {"survey_status": "Verified", "arks_status_target": "must-implement"},
+            "commit-tree": {"survey_status": "Verified", "arks_status_target": "must-implement"},
+        }
+
+        plumbing = cgl.classify_entry(
+            {
+                "cli": "git",
+                "surface": "git-compat",
+                "peer_cli": "git",
+                "source": "fallback-exec",
+                "command_shape": "git update-index --cacheinfo <arg>",
+                "arks_version": "2.0.2",
+            },
+            caps,
+            {},
+            git_matrix,
+            subhelp_probe=lambda subs: True,
+        )
+        self.assertEqual(plumbing["classification"], "false-fallback-ux")
+
+        legacy_c = cgl.classify_entry(
+            {
+                "cli": "git",
+                "surface": "git-compat",
+                "peer_cli": "git",
+                "source": "fallback-exec",
+                "command_shape": "git -C <arg> --short",
+                "arks_version": "2.0.2",
+            },
+            caps,
+            {},
+            git_matrix,
+            subhelp_probe=lambda subs: True,
+        )
+        self.assertEqual(legacy_c["classification"], "false-fallback-ux")
+
+        unknown = cgl.classify_entry(
+            {
+                "cli": "git",
+                "surface": "git-compat",
+                "peer_cli": "git",
+                "source": "fallback-exec",
+                "command_shape": "git nonexistent-cmd --foo",
+                "arks_version": "2.0.2",
+            },
+            caps,
+            {},
+            git_matrix,
+            subhelp_probe=lambda subs: True,
+        )
+        self.assertEqual(unknown["classification"], "true-gap")
+
 
 if __name__ == "__main__":
     unittest.main()
