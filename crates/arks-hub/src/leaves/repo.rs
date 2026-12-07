@@ -46,6 +46,64 @@ COMMON JSON FIELDS:
   description, homepageUrl, url, sshUrl, createdAt, updatedAt, pushedAt, stargazerCount
   (run `arks repo view --json` for all 68 fields)";
 
+pub(crate) const CREATE_HELP: &str = "\
+Create a new repository on the arks forge.
+
+USAGE:
+  arks repo create [<name>] [flags]
+
+FLAGS:
+      --add-readme            Add a README file to the new repository
+  -c, --clone                 Clone the new repository to the current directory
+  -d, --description <string>  Description of the repository
+      --disable-issues        Disable issues in the new repository
+      --disable-wiki          Disable wiki in the new repository
+  -g, --gitignore <string>    Specify a gitignore template for the repository
+  -h, --homepage <URL>        Repository home page URL
+      --include-all-branches  Include all branches from template repository
+      --internal              Make the new repository internal
+  -l, --license <string>      Specify an Open Source License for the repository
+      --private               Make the new repository private
+      --public                Make the new repository public
+      --push                  Push local commits to the new repository
+  -r, --remote <string>       Specify remote name for the new repository
+  -s, --source <string>       Specify path to local repository to use as source
+  -t, --team <name>           The name of the organization team to be granted access
+  -p, --template <repository> Make the new repository based on a template repository
+      --help                  Show help for command";
+
+pub(crate) const EDIT_HELP: &str = "\
+Edit repository settings.
+
+USAGE:
+  arks repo edit [<repository>] [flags]
+
+FLAGS:
+      --accept-visibility-change-consequences  Accept the consequences of changing repository visibility
+      --add-topic <strings>                    Add repository topic
+      --allow-forking                          Allow forking of an organization repository
+      --allow-update-branch                    Allow head branch updates on pull requests
+      --default-branch <name>                  Set the default branch name for the repository
+      --delete-branch-on-merge                 Delete head branch when pull requests are merged
+  -d, --description <string>                   Description of the repository
+      --enable-advanced-security               Enable advanced security in the repository
+      --enable-auto-merge                      Enable auto-merge functionality
+      --enable-discussions                     Enable discussions in the repository
+      --enable-issues                          Enable issues in the repository
+      --enable-merge-commit                    Enable merging pull requests via merge commit
+      --enable-projects                        Enable projects in the repository
+      --enable-rebase-merge                    Enable merging pull requests via rebase
+      --enable-secret-scanning                 Enable secret scanning in the repository
+      --enable-secret-scanning-push-protection Enable secret scanning push protection in the repository
+      --enable-squash-merge                    Enable merging pull requests via squashing
+      --enable-wiki                            Enable wiki in the repository
+  -h, --homepage <URL>                         Repository home page URL
+      --remove-topic <strings>                 Remove repository topic
+      --squash-merge-commit-message <string>   Default squash merge commit message (PR_TITLE|PR_TITLE_AND_COMMIT_DETAILS|COMMIT_MESSAGES)
+      --template                               Make the repository available as a template repository
+      --visibility <string>                    Change visibility of the repository {public|private|internal}
+      --help                                   Show help for command";
+
 pub(crate) const JSON_FIELDS: &[&str] = &[
     "archivedAt",
     "assignableUsers",
@@ -309,6 +367,15 @@ pub(crate) fn run(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
 }
 
 fn create(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
+    // `-h` means `--homepage` on `repo create`; only `--help` prints leaf help.
+    if raw
+        .iter()
+        .take_while(|t| t.as_str() != "--")
+        .any(|t| t.as_str() == "--help")
+    {
+        writeln!(out, "{CREATE_HELP}")?;
+        return Ok(());
+    }
     let a = Args::parse(
         raw,
         &[
@@ -573,6 +640,15 @@ fn view(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
 }
 
 fn edit(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
+    // `-h` means `--homepage` on `repo edit`; only `--help` prints leaf help.
+    if raw
+        .iter()
+        .take_while(|t| t.as_str() != "--")
+        .any(|t| t.as_str() == "--help")
+    {
+        writeln!(out, "{EDIT_HELP}")?;
+        return Ok(());
+    }
     let bools = [
         "--accept-visibility-change-consequences",
         "--allow-forking",
