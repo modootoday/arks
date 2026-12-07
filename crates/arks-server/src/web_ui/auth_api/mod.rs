@@ -71,11 +71,10 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
 /// Fill a vector with cryptographically secure random bytes from the OS CSPRNG (`ring`).
 pub(crate) fn csprng_bytes(len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
-    if rustls::crypto::ring::default_provider()
-        .secure_random
-        .fill(&mut buf)
-        .is_err()
-    {
+    // arks uses rustls's ring provider intentionally for zero-CMake/NASM 8-target portability.
+    #[allow(deprecated)]
+    let ring = rustls::crypto::ring::default_provider();
+    if ring.secure_random.fill(&mut buf).is_err() {
         // Defensive fallback only if ring RNG fails unexpectedly.
         let seq = NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
         let seed = format!("fallback:{}:{}:{}", now_unix(), std::process::id(), seq);
