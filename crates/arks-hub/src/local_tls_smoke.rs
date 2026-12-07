@@ -138,6 +138,8 @@ fn handle_tls_client(stream: TcpStream, config: Arc<rustls::ServerConfig>) {
 
 /// ureq HTTPS GET that accepts the smoke self-signed cert (diagnostic only).
 pub fn https_get_insecure(url: &str, token: Option<&str>) -> Result<(u16, String), String> {
+    // arks uses rustls's ring provider intentionally for zero-CMake/NASM 8-target portability.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let tls_cfg = ureq::tls::TlsConfig::builder()
         .disable_verification(true)
@@ -173,6 +175,8 @@ pub fn https_get_insecure(url: &str, token: Option<&str>) -> Result<(u16, String
 
 /// Spawn ephemeral self-signed HTTPS stub; hit it via insecure ureq client path.
 pub fn run_local_https_smoke(path: &str) -> Result<(SocketAddr, u16, String), String> {
+    // arks uses rustls's ring provider intentionally for zero-CMake/NASM 8-target portability.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (certs, key) = load_smoke_certs()?;
     let server_config = rustls::ServerConfig::builder()
