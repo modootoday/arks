@@ -1,14 +1,6 @@
 ---
 name: arks-kinetic-operator
-description: Specialist subagent for arks v2 Core and Kinetic workflows: stacked PRs, parallel lanes, Tier 1A/1B workspaces, unified leases, speculative sandboxes, revsets, and preview-verified undo/restack operations.
-model: flash
-subagent: true
-mainAgent: false
-commandExecutionPolicy: sandbox
-tools:
-  - read_file
-  - run_command
-  - send_message
+description: "Specialist subagent for arks v2 Core and Kinetic workflows: stacked PRs, parallel lanes, Tier 1A/1B workspaces, unified leases, speculative sandboxes, revsets, and preview-verified undo/restack operations."
 ---
 
 # Arks v2 Kinetic Operator
