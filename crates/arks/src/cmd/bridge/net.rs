@@ -164,6 +164,8 @@ impl Conn {
 }
 
 fn tls_wrap(s: TcpStream, host: &str, verify: bool) -> CliResult<Tls> {
+    // arks uses rustls's ring provider intentionally for zero-CMake/NASM 8-target portability.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()

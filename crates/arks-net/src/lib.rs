@@ -131,6 +131,8 @@ impl HttpsPolicy {
         if added == 0 {
             return Err("CA bundle contains no certificates".into());
         }
+        // arks uses rustls's ring provider intentionally for zero-CMake/NASM 8-target portability.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let cfg = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
