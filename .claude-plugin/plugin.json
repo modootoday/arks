@@ -1,6 +1,6 @@
 {
   "name": "arks",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Official built-in Agent Skills for arks Core and v2 Kinetic (stacked PRs, parallel lanes, Arks-Change-Id, merge ordering, K-Flow, workspaces/leases, speculative swarm, and atomic push --onto).",
   "author": {
     "name": "modootoday",
@@ -9,5 +9,16 @@
   "homepage": "https://arks.build",
   "repository": "https://github.com/modootoday/arks",
   "license": "MIT OR Apache-2.0",
-  "skills": "./skills"
+  "skills": "./skills",
+  "mcpServers": {
+    "arks": {
+      "command": "arks",
+      "args": [
+        "mcp",
+        "serve",
+        "--stdio",
+        "--read-only"
+      ]
+    }
+  }
 }

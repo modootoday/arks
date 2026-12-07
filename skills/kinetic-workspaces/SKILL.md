@@ -1,6 +1,6 @@
 ---
-name: arks-kinetic-workspaces
-description: Isolate concurrent multi-agent sessions with Arks Kinetic Tier 1A in-memory workspaces, Tier 1B copy-on-write sparse profiles, K-DAG/dirstate-v2 scaling, and unified resource/intent leases (arks lease). Use when multiple agents or parallel compilers operate on one shared .git repository in arks v2.x.
+name: kinetic-workspaces
+description: "Isolate concurrent multi-agent sessions with Arks Kinetic Tier 1A in-memory workspaces, Tier 1B copy-on-write sparse profiles, K-DAG/dirstate-v2 scaling, and unified resource/intent leases (arks lease). Use when multiple agents or parallel compilers operate on one shared .git repository in arks v2.x."
 license: MIT OR Apache-2.0
 metadata:
   author: modootoday

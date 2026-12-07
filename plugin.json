@@ -1,0 +1,29 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "arks",
+  "displayName": "Arks v2 (Core + Hub + Kinetic)",
+  "version": "2.1.0",
+  "description": "Always-on governance rules, 8 built-in Core & v2 Kinetic skills, fail-open command-gap capture hooks, a read-only MCP server, and a Kinetic operator subagent for stacked PRs, parallel lanes, in-memory/CoW workspaces, leases, speculative sandboxes, and atomic push --onto.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "modootoday",
+    "url": "https://github.com/modootoday"
+  },
+  "homepage": "https://arks.build",
+  "repository": "https://github.com/modootoday/arks",
+  "license": "MIT OR Apache-2.0",
+  "keywords": [
+    "arks",
+    "git",
+    "stacked-prs",
+    "kinetic",
+    "worktree",
+    "mcp",
+    "agent-skills"
+  ],
+  "suggestedPrompts": [
+    "Enable arks v2 Kinetic mode in this repository and inspect the stack with arks sl",
+    "Coordinate isolated parallel work using parallel-lane and arks lease to avoid PR conflicts",
+    "Submit stacked commits as a PR chain with arks stack submit or land atomically via arks push --onto main"
+  ]
+}

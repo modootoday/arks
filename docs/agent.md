@@ -25,7 +25,7 @@ Agent features are **not** required for `git`→`arks` alias compatibility, daem
 
 ```bash
 arks agent --help
-arks agent skills list             # inspect the 4 canonical built-in skills
+arks agent skills list             # inspect the 8 canonical built-in skills
 arks agent skills install          # delegates to: npx --yes skills add modootoday/arks
 arks agent skills install --offline # air-gapped install to ./.agents/skills
 arks agent doctor
@@ -36,7 +36,7 @@ arks agent review --smoke --mock   # diagnostic review fixture through the mock
 
 ## Built-in Agent Skills
 
-Four canonical `agentskills.io` skills (`arks-stacked-pr`, `arks-parallel-lane`, `arks-change-id`, `arks-merge-order`) live under [`skills/`](https://github.com/modootoday/arks/tree/main/skills) with an embedded Claude Code marketplace at `.claude-plugin/marketplace.json`. See [Built-in Agent Skills](../agent-skills/) for cross-IDE install, Claude Code plugin setup, offline installation, and `doctor` verification.
+Eight canonical `agentskills.io` skills — 4 Core (`stacked-pr`, `parallel-lane`, `change-id`, `merge-order` for `v1, v2`) and 4 Kinetic (`kinetic-flow`, `kinetic-workspaces`, `kinetic-swarm`, `kinetic-stack-push` for `v2`) — live under [`skills/`](https://github.com/modootoday/arks/tree/main/skills) with multi-ecosystem plugin manifests (`plugin.json`, `.claude-plugin/marketplace.json`, `gemini-extension.json`) at the repository root. See [Built-in Agent Skills](../agent-skills/) for cross-IDE install, plugin setup, offline installation, and `doctor` verification.
 
 ## Verification status
 

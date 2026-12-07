@@ -8,20 +8,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const SKILL_FILES: &[(&str, &str)] = &[
-    ("SKILL_STACKED_PR", "arks-stacked-pr/SKILL.md"),
-    ("SKILL_PARALLEL_LANE", "arks-parallel-lane/SKILL.md"),
-    ("SKILL_CHANGE_ID", "arks-change-id/SKILL.md"),
-    ("SKILL_MERGE_ORDER", "arks-merge-order/SKILL.md"),
-    ("SKILL_KINETIC_FLOW", "arks-kinetic-flow/SKILL.md"),
-    (
-        "SKILL_KINETIC_WORKSPACES",
-        "arks-kinetic-workspaces/SKILL.md",
-    ),
-    ("SKILL_KINETIC_SWARM", "arks-kinetic-swarm/SKILL.md"),
-    (
-        "SKILL_KINETIC_STACK_PUSH",
-        "arks-kinetic-stack-push/SKILL.md",
-    ),
+    ("SKILL_STACKED_PR", "stacked-pr/SKILL.md"),
+    ("SKILL_PARALLEL_LANE", "parallel-lane/SKILL.md"),
+    ("SKILL_CHANGE_ID", "change-id/SKILL.md"),
+    ("SKILL_MERGE_ORDER", "merge-order/SKILL.md"),
+    ("SKILL_KINETIC_FLOW", "kinetic-flow/SKILL.md"),
+    ("SKILL_KINETIC_WORKSPACES", "kinetic-workspaces/SKILL.md"),
+    ("SKILL_KINETIC_SWARM", "kinetic-swarm/SKILL.md"),
+    ("SKILL_KINETIC_STACK_PUSH", "kinetic-stack-push/SKILL.md"),
 ];
 
 fn resolve_skills_root(manifest_dir: &Path) -> PathBuf {

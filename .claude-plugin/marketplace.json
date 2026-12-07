@@ -9,6 +9,7 @@
     {
       "name": "arks",
       "source": "./",
+      "strict": true,
       "description": "Stacked PR workflows, parallel-lane guard, Arks-Change-Id hygiene, conflict-free merge ordering, and v2 Kinetic flow, workspaces/leases, speculative swarm, and atomic push --onto."
     }
   ]
