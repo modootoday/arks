@@ -108,6 +108,209 @@ jobs:
         if: needs.changes.outputs.code_changed == 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Verify Agent Skills YAML & Plugin Manifests
+        if: needs.changes.outputs.code_changed == 'true'
+        run: |
+          python3 -I - <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          HANGUL_RE = re.compile(r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]")
+          EXPECTED_SKILLS = sorted([
+              "change-id",
+              "kinetic-flow",
+              "kinetic-stack-push",
+              "kinetic-swarm",
+              "kinetic-workspaces",
+              "merge-order",
+              "parallel-lane",
+              "stacked-pr",
+          ])
+
+          def strip_unquoted_comment(val: str) -> str:
+              for i, ch in enumerate(val):
+                  if ch == "#" and (i == 0 or val[i - 1].isspace()):
+                      return val[:i].rstrip()
+              return val.rstrip()
+
+          def parse_quoted(val: str, quote: str) -> str:
+              out = []
+              i = 1
+              n = len(val)
+              while i < n:
+                  ch = val[i]
+                  if quote == '"' and ch == "\\" and i + 1 < n:
+                      nxt = val[i + 1]
+                      escapes = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}
+                      out.append(escapes.get(nxt, nxt))
+                      i += 2
+                      continue
+                  if quote == "'" and ch == "'" and i + 1 < n and val[i + 1] == "'":
+                      out.append("'")
+                      i += 2
+                      continue
+                  if ch == quote:
+                      rest = val[i + 1:].strip()
+                      if rest and not rest.startswith("#"):
+                          raise ValueError(f"Trailing characters after closing {quote}: {rest!r}")
+                      return "".join(out)
+                  out.append(ch)
+                  i += 1
+              raise ValueError(f"Unterminated {quote}-quoted YAML scalar")
+
+          def parse_frontmatter(text: str, path: Path) -> dict[str, str]:
+              lines = text.splitlines()
+              if not lines or lines[0].strip() != "---":
+                  raise ValueError(f"{path}: missing opening YAML frontmatter '---'")
+              end_idx = None
+              for idx in range(1, len(lines)):
+                  if lines[idx].strip() == "---":
+                      end_idx = idx
+                      break
+              if end_idx is None:
+                  raise ValueError(f"{path}: missing closing YAML frontmatter '---'")
+              fm_lines = lines[1:end_idx]
+              data: dict[str, str] = {}
+              i = 0
+              while i < len(fm_lines):
+                  raw = fm_lines[i]
+                  stripped = raw.strip()
+                  if not stripped or stripped.startswith("#"):
+                      i += 1
+                      continue
+                  if raw[0].isspace():
+                      i += 1
+                      continue
+                  if ":" not in raw:
+                      raise ValueError(f"{path}: invalid frontmatter line {raw!r}")
+                  key, rest = raw.split(":", 1)
+                  key = key.strip()
+                  val = rest.lstrip()
+                  if val in (">", ">-", "|", "|-"):
+                      fold = val.startswith(">")
+                      block = []
+                      i += 1
+                      while i < len(fm_lines):
+                          nxt = fm_lines[i]
+                          if nxt.strip() == "" or nxt[0].isspace():
+                              block.append(nxt.strip())
+                              i += 1
+                          else:
+                              break
+                      joined = " ".join(x for x in block if x) if fold else "\n".join(block).strip()
+                      data[key] = joined
+                      continue
+                  if val.startswith('"') or val.startswith("'"):
+                      data[key] = parse_quoted(val, val[0])
+                  else:
+                      data[key] = strip_unquoted_comment(val)
+                  i += 1
+              return data
+
+          def assert_no_hangul(path: Path, text: str) -> None:
+              m = HANGUL_RE.search(text)
+              if m:
+                  raise ValueError(f"{path}: unexpected Hangul character {m.group(0)!r}")
+
+          # 1. Validate all 8 skills/*/SKILL.md
+          skills_root = Path("skills")
+          if not skills_root.is_dir():
+              raise SystemExit("skills/ directory missing")
+          actual_dirs = sorted(p.name for p in skills_root.iterdir() if p.is_dir())
+          if actual_dirs != EXPECTED_SKILLS:
+              raise SystemExit(f"skills/ mismatch: got {actual_dirs}, expected {EXPECTED_SKILLS}")
+
+          for skill_dir in EXPECTED_SKILLS:
+              skill_md = skills_root / skill_dir / "SKILL.md"
+              if not skill_md.is_file():
+                  raise SystemExit(f"Missing {skill_md}")
+              content = skill_md.read_text(encoding="utf-8")
+              assert_no_hangul(skill_md, content)
+              line_count = len(content.splitlines())
+              if line_count >= 500:
+                  raise SystemExit(f"{skill_md}: {line_count} lines (>= 500 limit)")
+              fm = parse_frontmatter(content, skill_md)
+              if fm.get("name") != skill_dir:
+                  raise SystemExit(f"{skill_md}: frontmatter name {fm.get('name')!r} != {skill_dir!r}")
+              desc = fm.get("description", "")
+              if not desc or len(desc) > 1024:
+                  raise SystemExit(f"{skill_md}: invalid description length ({len(desc)})")
+              if skill_dir == "stacked-pr" and "#PR" not in desc:
+                  raise SystemExit(f"{skill_md}: parsed description missing '#PR' (YAML # comment truncation?): {desc!r}")
+              if skill_dir == "merge-order" and "#N" not in desc:
+                  raise SystemExit(f"{skill_md}: parsed description missing '#N' (YAML # comment truncation?): {desc!r}")
+
+          # 2. Validate all 7 JSON manifests & AGY bundle files
+          manifest_paths = [
+              Path("plugin.json"),
+              Path("mcp.json"),
+              Path("mcp_config.json"),
+              Path("hooks.json"),
+              Path("gemini-extension.json"),
+              Path(".claude-plugin/plugin.json"),
+              Path(".claude-plugin/marketplace.json"),
+          ]
+          manifests: dict[str, dict] = {}
+          for mp in manifest_paths:
+              if not mp.is_file():
+                  raise SystemExit(f"Missing manifest: {mp}")
+              raw = mp.read_text(encoding="utf-8")
+              assert_no_hangul(mp, raw)
+              manifests[mp.as_posix()] = json.loads(raw)
+
+          for key in ("plugin.json", ".claude-plugin/plugin.json", "gemini-extension.json"):
+              if manifests[key].get("name") != "arks":
+                  raise SystemExit(f"{key}: expected name == 'arks', got {manifests[key].get('name')!r}")
+
+          versions = {
+              key: manifests[key].get("version")
+              for key in ("plugin.json", ".claude-plugin/plugin.json", "gemini-extension.json")
+          }
+          if len(set(versions.values())) != 1 or not next(iter(versions.values())):
+              raise SystemExit(f"Manifest version mismatch: {versions}")
+
+          mkt = manifests[".claude-plugin/marketplace.json"]
+          if mkt.get("name") != "modootoday-arks":
+              raise SystemExit(f"marketplace.json: expected name == 'modootoday-arks', got {mkt.get('name')!r}")
+          plugins = mkt.get("plugins") or []
+          if not plugins or plugins[0].get("name") != "arks" or plugins[0].get("strict") is not True:
+              raise SystemExit(f"marketplace.json: invalid plugins[0]: {plugins[:1]}")
+
+          for mcp_key in ("mcp.json", "mcp_config.json", ".claude-plugin/plugin.json", "gemini-extension.json"):
+              srv = (manifests[mcp_key].get("mcpServers") or {}).get("arks")
+              if not srv or srv.get("command") != "arks" or srv.get("args") != ["mcp", "serve", "--stdio", "--read-only"]:
+                  raise SystemExit(f"{mcp_key}: invalid mcpServers.arks: {srv!r}")
+
+          rel_paths = [
+              Path(manifests["plugin.json"].get("logo", "assets/logo.svg")),
+              Path(manifests[".claude-plugin/plugin.json"].get("skills", "./skills")),
+              Path(plugins[0].get("source", "./")),
+              Path("assets/logo.svg"),
+              Path("rules/AGENTS.md"),
+              Path("agents/arks-kinetic-operator.md"),
+              Path("scripts/arks-gap-hook.mjs"),
+          ]
+          hooks_raw = Path("hooks.json").read_text(encoding="utf-8")
+          for ref in re.findall(r"(?:\./)?scripts/[A-Za-z0-9._-]+", hooks_raw):
+              rel_paths.append(Path(ref))
+
+          for rp in rel_paths:
+              if not rp.exists():
+                  raise SystemExit(f"Referenced relative path does not exist: {rp}")
+
+          for agy_file in [
+              Path("assets/logo.svg"),
+              Path("rules/AGENTS.md"),
+              Path("agents/arks-kinetic-operator.md"),
+              Path("scripts/arks-gap-hook.mjs"),
+          ]:
+              assert_no_hangul(agy_file, agy_file.read_text(encoding="utf-8"))
+
+          print("Verified 8 SKILL.md files, 7 JSON manifests, and AGY bundle files (0 Hangul, versions aligned).")
+          PY
+
       - name: cargo check (wasm32 pure core)
         if: needs.changes.outputs.code_changed == 'true'
         shell: bash
