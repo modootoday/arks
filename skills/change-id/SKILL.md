@@ -1,6 +1,6 @@
 ---
-name: arks-change-id
-description: Attach and preserve stable Arks-Change-Id commit trailers across commit --amend, rebase, and stacked PR restacking so revision history remains traceable across force-pushes. Use when amending commits, rebasing stacked branches, or maintaining auditable PR revision history.
+name: change-id
+description: "Attach and preserve stable Arks-Change-Id commit trailers across commit --amend, rebase, and stacked PR restacking so revision history remains traceable across force-pushes. Use when amending commits, rebasing stacked branches, or maintaining auditable PR revision history."
 license: MIT OR Apache-2.0
 metadata:
   author: modootoday
@@ -48,4 +48,4 @@ Confirm every commit in your stack carries a stable, non-empty `Arks-Change-Id` 
 On `arks` 2.x:
 - Every Kinetic revision carries a persistent 128-bit `ChangeUid` (`k-...`) alongside `Arks-Change-Id` trailers across `arks amend`, `arks absorb`, `arks split`, `arks fold`, and `arks stack sync`.
 - Metadata, evolution predecessors, and verification attestations mirror automatically to standard `git-notes(1)` under `refs/notes/arks/meta` (`arks history status|export|import|sync`) without changing commit hashes or requiring teammates to install `arks`.
-- For repositories with strict `commit-msg` hooks, `git config arks.history.trailer never` keeps `refs/notes/arks/meta` portability without trailer emission.
+- For repositories with strict `commit-msg` hooks, `arks config arks.history.trailer never` keeps `refs/notes/arks/meta` portability without trailer emission.

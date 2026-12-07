@@ -1,6 +1,6 @@
 ---
-name: arks-kinetic-flow
-description: Opt in to Arks Kinetic dual-plane Git-pure workflows on arks v2.x, navigate Smartlog (arks sl), create drafts, amend ancestors with auto-restack, absorb hunks, handle non-blocking conflicts, undo safely with op-log, and preserve portable refs/notes/arks/meta history. Use when working in an arks v2 repository with Kinetic workflows enabled or opting into Kinetic on standard Git.
+name: kinetic-flow
+description: "Opt in to Arks Kinetic dual-plane Git-pure workflows on arks v2.x, navigate Smartlog (arks sl), create drafts, amend ancestors with auto-restack, absorb hunks, handle non-blocking conflicts, undo safely with op-log, and preserve portable refs/notes/arks/meta history. Use when working in an arks v2 repository with Kinetic workflows enabled or opting into Kinetic on standard Git."
 license: MIT OR Apache-2.0
 metadata:
   author: modootoday

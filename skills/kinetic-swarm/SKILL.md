@@ -1,6 +1,6 @@
 ---
-name: arks-kinetic-swarm
-description: Run speculative multi-agent sandboxes (arks sandbox fork/write/commit/eval/promote), attach SHA-256 verification attestations, fan-in waves atomically with arks swarm integrate, query revision graphs with arks revset, and use zero-checkout Headless Cloud Commit APIs. Use when orchestrating parallel AI candidates or verified agent swarms on arks v2.x.
+name: kinetic-swarm
+description: "Run speculative multi-agent sandboxes (arks sandbox fork/write/commit/eval/promote), attach SHA-256 verification attestations, fan-in waves atomically with arks swarm integrate, query revision graphs with arks revset, and use zero-checkout Headless Cloud Commit APIs. Use when orchestrating parallel AI candidates or verified agent swarms on arks v2.x."
 license: MIT OR Apache-2.0
 metadata:
   author: modootoday
