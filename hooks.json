@@ -1,0 +1,29 @@
+{
+  "arks-gap-tracker": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/arks-gap-hook.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/arks-gap-hook.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
