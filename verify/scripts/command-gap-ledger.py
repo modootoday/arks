@@ -124,6 +124,30 @@ SENSITIVE_VALUE_FLAGS = {
     "-t",
 }
 
+GIT_GLOBAL_VALUE_FLAGS = {
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--super-prefix",
+    "--config-env",
+}
+
+GIT_GLOBAL_BOOL_FLAGS = {
+    "-p",
+    "--paginate",
+    "-P",
+    "--no-pager",
+    "--bare",
+    "--no-replace-objects",
+    "--literal-pathspecs",
+    "--glob-pathspecs",
+    "--noglob-pathspecs",
+    "--icase-pathspecs",
+    "--no-optional-locks",
+}
+
 
 def default_journal_path() -> Path:
     env_path = os.environ.get("ARKS_GAP_JOURNAL", "").strip()
@@ -201,19 +225,36 @@ def normalize_command_shape(raw_cmd: str) -> str:
 
     norm: list[str] = [tokens[0]]
     expect_arg = False
+    keeping_git_globals = False
     positional_kept = 0
     past_subcmds = False
     for tok in tokens[1:]:
         if expect_arg:
             norm.append("<arg>")
             expect_arg = False
-            past_subcmds = True
+            if not keeping_git_globals:
+                past_subcmds = True
             continue
+        base_flag = tok.split("=", 1)[0]
+        if (
+            tokens[0] == "git"
+            and not past_subcmds
+            and positional_kept == 0
+            and (base_flag in GIT_GLOBAL_VALUE_FLAGS or tok in GIT_GLOBAL_BOOL_FLAGS)
+        ):
+            keeping_git_globals = True
+            if "=" in tok:
+                norm.append(f"{base_flag}=<arg>")
+            else:
+                norm.append(tok)
+                if tok in GIT_GLOBAL_VALUE_FLAGS:
+                    expect_arg = True
+            continue
+        keeping_git_globals = False
         if tok.startswith("--"):
             past_subcmds = True
             if "=" in tok:
-                flag, _val = tok.split("=", 1)
-                norm.append(f"{flag}=<arg>")
+                norm.append(f"{base_flag}=<arg>")
             else:
                 norm.append(tok)
                 if tok in SENSITIVE_VALUE_FLAGS or tok in {
@@ -261,7 +302,19 @@ def extract_subcommand_tokens(command_shape: str) -> tuple[str, list[str]]:
         return ("arks", [])
     cli = tokens[0].lower()
     subs: list[str] = []
+    skip_val = False
     for tok in tokens[1:]:
+        if skip_val:
+            skip_val = False
+            continue
+        if cli == "git" and not subs:
+            base_flag = tok.split("=", 1)[0]
+            if base_flag in GIT_GLOBAL_VALUE_FLAGS:
+                if "=" not in tok:
+                    skip_val = True
+                continue
+            if tok in GIT_GLOBAL_BOOL_FLAGS:
+                continue
         if tok.startswith("-") or tok.startswith("<"):
             break
         subs.append(tok)
@@ -470,10 +523,29 @@ def classify_entry(
     elif cli == "git":
         row = git_matrix.get(pair) or git_matrix.get(top)
         live_cmds = caps.get("commands", set())
-        if source == "fallback-exec" and top and top in live_cmds and (subhelp_probe is None or subhelp_probe(subs[:1])):
+        is_matrix_oos = bool(row and row.get("arks_status_target") in {"OUT", "out-of-scope", "N/A"})
+        is_matrix_verified = bool(row and row.get("survey_status") == "Verified" and not is_matrix_oos)
+        shape_tokens = command_shape.split()
+        is_legacy_global_collapsed = (
+            not top
+            and len(shape_tokens) >= 2
+            and shape_tokens[1].split("=", 1)[0] in GIT_GLOBAL_VALUE_FLAGS
+        )
+        if (
+            source == "fallback-exec"
+            and top
+            and (top in live_cmds or is_matrix_verified)
+            and (subhelp_probe is None or subhelp_probe(subs[:1]))
+        ):
             classification = "false-fallback-ux"
             suggestion = f"Use native 'arks {top}' instead of 'git' unless performing an explicit oracle check"
-        elif row and row.get("arks_status_target") in {"OUT", "out-of-scope", "N/A"}:
+        elif source == "fallback-exec" and is_legacy_global_collapsed:
+            classification = "false-fallback-ux"
+            suggestion = (
+                "Use native 'arks -C <dir> <subcmd>' instead of 'git -C' "
+                "(legacy journal entry before -C parser fix)"
+            )
+        elif is_matrix_oos:
             classification = "out-of-scope"
             suggestion = "Marked out-of-scope in cli-git-help-matrix"
 
