@@ -1,6 +1,6 @@
 ---
 name: arks-change-id
-description: Attach and preserve stable Arks-Change-Id commit trailers across commit --amend, rebase, and stacked PR restacking so revision history remains traceable across force-pushes. Use when amending commits, rebasing stacked branches, or maintaining auditable PR revision history.
+description: "Attach and preserve stable Arks-Change-Id commit trailers across commit --amend, rebase, and stacked PR restacking so revision history remains traceable across force-pushes. Use when amending commits, rebasing stacked branches, or maintaining auditable PR revision history."
 license: MIT OR Apache-2.0
 metadata:
   author: modootoday
