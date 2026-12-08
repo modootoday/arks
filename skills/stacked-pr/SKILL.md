@@ -1,6 +1,6 @@
 ---
 name: stacked-pr
-description: "Decompose multi-layer engineering work into small stacked pull requests using arks, chain branch bases (--base), declare Depends on #PR links, and restack cleanly after upstream merges. Use when implementing multi-file features, refactors, or stacked PR workflows on v1.x or v2.x arks."
+description: "Decompose multi-layer engineering work into small stacked pull requests using arks, chain branch bases (--base), declare Depends on #PR links, restack cleanly after upstream merges, and accelerate stacks with ChangeUid-tracked arks bookmark and arks lane commit/push on v2.x. Use when implementing multi-file features, refactors, or stacked PR workflows on v1.x or v2.x arks."
 license: MIT OR Apache-2.0
 metadata:
   author: modootoday
@@ -66,9 +66,22 @@ arks push --force-with-lease origin feat/auth-02-api
 # Retarget PR #102 base to main via your forge CLI or web UI
 ```
 
-## 4. Optional `arks v2.x` Kinetic Acceleration
+## 4. Optional `arks v2.x` Kinetic Acceleration (`bookmark` + `lane`)
 
 When running `arks` 2.x (`arks --version` reports `2.x`) on a Kinetic-enabled repo (`arks kinetic enable`):
-- Draft and amend stack commits atomically without fighting manual branches: `arks sl`, `arks draft -m "..."`, `arks amend --to <change-uid>`, `arks absorb`.
-- Sync an entire linear stack of commits into linked forge PRs in one step: `arks stack submit --trunk main` and `arks stack sync --trunk main`.
-- Land disjoint trunk updates with server-side rebase (`arks push origin --onto main`) and keep `Arks-Change-Id` trailers + `refs/notes/arks/meta` intact (`arks history status --json`).
+- **Draft & restack without branch juggling:** `arks sl`, `arks draft -m "..."`, `arks amend --to <change-uid>`, `arks absorb`.
+- **`ChangeUid`-tracked bookmarks (`arks bookmark`):**
+  ```sh
+  arks bookmark create feat/auth-01-model -r @
+  arks bookmark track feat/auth-01-model@origin
+  arks bookmark list --json
+  ```
+  Bookmarks track `ChangeUid` automatically across `arks amend`, `arks absorb`, `arks split`, `arks fold`, `arks lane commit`, and `arks stack sync`, while staying bidirectionally synced with `refs/heads/<name>`. If an external `git` update creates divergence (`RefState::Conflicted`), resolve explicitly via `arks bookmark move <name> --to <rev>` (pass `--allow-backwards` when moving non-fast-forward) or manage names with `arks bookmark rename` / `arks bookmark delete`.
+- **Single-directory lane stacks (`arks lane`):** Isolate per-feature changes in one working directory and ship each lane independently:
+  ```sh
+  arks lane create auth-layer --intent "Session token model"
+  arks lane assign crates/auth/model.rs --lane auth-layer
+  arks lane commit auth-layer -m "feat(auth): add session token model"
+  arks lane push auth-layer --onto main
+  ```
+- **One-command stack PR sync & portable notes:** Sync an entire linear stack into linked forge PRs via `arks stack submit --trunk main` and `arks stack sync --trunk main`, land disjoint trunk updates with `arks push origin --onto main`, and keep `Arks-Change-Id` trailers + `refs/notes/arks/meta` intact (`arks history status --json`).

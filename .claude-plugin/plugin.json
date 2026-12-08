@@ -1,7 +1,7 @@
 {
   "name": "arks",
-  "version": "2.1.0",
-  "description": "Official built-in Agent Skills for arks Core and v2 Kinetic (stacked PRs, parallel lanes, Arks-Change-Id, merge ordering, K-Flow, workspaces/leases, speculative swarm, and atomic push --onto).",
+  "version": "2.2.0",
+  "description": "Official built-in Agent Skills for arks Core and v2 Kinetic (stacked PRs, parallel/virtual lanes, ChangeUid bookmarks, Arks-Change-Id, merge ordering, K-Flow, shared-cache workspaces/leases, speculative swarm, and atomic push --onto).",
   "author": {
     "name": "modootoday",
     "url": "https://github.com/modootoday"
