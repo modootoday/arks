@@ -33,7 +33,7 @@ Manage durable resource leases and v2 scoped intent leases for multi-agent coord
 Also reachable via `arks kinetic lease <subcommand>`.
 
 Intent lease subcommands (path-prefix, symbol, & ChangeUid, K-Journal epoch bound):
-  acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--ttl <secs>] [--intent <text>] [--json]
+  acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--lane <name>] [--ttl <secs>] [--intent <text>] [--json]
   check   [--path <prefix>]... [--symbol <file#kind:name>]... [--change <uid>] [--holder <name>] [--lease-endpoint <url>] [--lease-token <tok>] [--json]
   release (--path <prefix> | --symbol <file#kind:name> | --change <uid> | <resource_id>) [--holder <name>] [--json]
   list    [--intent-only | --resource-only] [--json]
@@ -615,7 +615,7 @@ fn lease_expire(args: &[String]) -> CliResult<()> {
 fn intent_acquire(args: &[String]) -> CliResult<()> {
     if wants_help(args) {
         println!(
-            "Usage: arks lease acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--ttl <secs>] [--intent <text>] [--json]"
+            "Usage: arks lease acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--lane <name>] [--ttl <secs>] [--intent <text>] [--json]"
         );
         return Ok(());
     }
@@ -623,6 +623,7 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
     let mut symbol_arg: Option<String> = None;
     let mut change_arg: Option<String> = None;
     let mut holder = default_actor();
+    let mut lane_arg: Option<String> = None;
     let mut ttl_secs: u64 = DEFAULT_INTENT_TTL_SECS;
     let mut summary = String::new();
     let mut json_out = false;
@@ -666,6 +667,15 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
         } else if let Some(val) = a.strip_prefix("--holder=") {
             holder = val.to_string();
             i += 1;
+        } else if a == "--lane" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --lane".into()))?;
+            lane_arg = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--lane=") {
+            lane_arg = Some(val.to_string());
+            i += 1;
         } else if matches!(a, "--ttl" | "--ttl-secs") {
             let val = args
                 .get(i + 1)
@@ -701,12 +711,16 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
         }
     }
 
+    if let Some(ref lane) = lane_arg {
+        arks_kinetic::validate_lane_name(lane).map_err(|e| CliError::Usage(e.to_string()))?;
+    }
+
     let selected = usize::from(path_arg.is_some())
         + usize::from(symbol_arg.is_some())
         + usize::from(change_arg.is_some());
     if selected != 1 {
         return Err(CliError::Usage(
-            "usage: arks lease acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--ttl <secs>] [--intent <text>] [--json]"
+            "usage: arks lease acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--lane <name>] [--ttl <secs>] [--intent <text>] [--json]"
                 .into(),
         ));
     }
@@ -724,40 +738,43 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
 
     let rec = if let Some(p) = path_arg {
         store
-            .acquire_path(
+            .acquire_path_with_lane(
                 &p,
                 &holder,
                 default_workspace_id(),
                 next_epoch,
                 Duration::from_secs(ttl_secs),
                 summary,
+                lane_arg.clone(),
             )
             .map_err(|e| CliError::Msg(e.to_string()))?
     } else if let Some(sym) = symbol_arg {
         store
-            .acquire_symbol(
+            .acquire_symbol_with_lane(
                 &sym,
                 &holder,
                 default_workspace_id(),
                 next_epoch,
                 Duration::from_secs(ttl_secs),
                 summary,
+                lane_arg.clone(),
             )
             .map_err(|e| CliError::Msg(e.to_string()))?
     } else if let Some(c) = change_arg {
         store
-            .acquire_change(
+            .acquire_change_with_lane(
                 &c,
                 &holder,
                 default_workspace_id(),
                 next_epoch,
                 Duration::from_secs(ttl_secs),
                 summary,
+                lane_arg.clone(),
             )
             .map_err(|e| CliError::Msg(e.to_string()))?
     } else {
         return Err(CliError::Usage(
-            "usage: arks lease acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--ttl <secs>] [--intent <text>] [--json]"
+            "usage: arks lease acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--lane <name>] [--ttl <secs>] [--intent <text>] [--json]"
                 .into(),
         ));
     };
@@ -784,13 +801,19 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
                 "workspace_id": rec.workspace_id,
                 "journal_epoch": rec.journal_epoch,
                 "expires_at_ms": rec.expires_at_ms,
-                "intent_summary": rec.intent_summary
+                "intent_summary": rec.intent_summary,
+                "lane": rec.lane
             }))
             .map_err(|e| CliError::Msg(e.to_string()))?
         );
     } else {
+        let lane_suffix = rec
+            .lane
+            .as_deref()
+            .map(|l| format!(", lane={l}"))
+            .unwrap_or_default();
         println!(
-            "Granted intent lease {} to {} (epoch={})",
+            "Granted intent lease {} to {} (epoch={}{lane_suffix})",
             rec.resource_id, rec.holder, rec.journal_epoch
         );
     }
@@ -1207,6 +1230,11 @@ fn intent_check(args: &[String]) -> CliResult<()> {
         )
         .map_err(|e| CliError::Msg(e.to_string()))?
     {
+        let held_lane = store
+            .list_active()
+            .into_iter()
+            .find(|r| r.resource_id == diag.held_resource && r.holder == diag.holder)
+            .and_then(|r| r.lane);
         if json_out {
             println!(
                 "{}",
@@ -1217,14 +1245,19 @@ fn intent_check(args: &[String]) -> CliResult<()> {
                     "paths": paths,
                     "symbols": norm_symbols,
                     "change": change,
+                    "lane": held_lane,
                     "diagnostics": [diag]
                 }))
                 .map_err(|e| CliError::Msg(e.to_string()))?
             );
             return Err(CliError::silent(1));
         }
+        let lane_tag = held_lane
+            .as_deref()
+            .map(|l| format!(" [lane={l}]"))
+            .unwrap_or_default();
         return Err(CliError::Msg(format!(
-            "resource already leased by {}: {} ({})",
+            "resource already leased by {}{lane_tag}: {} ({})",
             diag.holder, diag.held_resource, diag.reason
         )));
     }
@@ -1462,8 +1495,13 @@ fn unified_list(args: &[String], intent_list_default: bool) -> CliResult<()> {
             println!("No active intent leases.");
         } else {
             for r in intent_active {
+                let lane_col = r
+                    .lane
+                    .as_deref()
+                    .map(|l| format!("\tlane={l}"))
+                    .unwrap_or_default();
                 println!(
-                    "{}\tholder={}\tepoch={}\t{}",
+                    "{}\tholder={}\tepoch={}{lane_col}\t{}",
                     r.resource_id, r.holder, r.journal_epoch, r.intent_summary
                 );
             }
@@ -1523,8 +1561,13 @@ fn unified_list(args: &[String], intent_list_default: bool) -> CliResult<()> {
         if !intent_active.is_empty() {
             println!("Intent leases:");
             for r in intent_active {
+                let lane_col = r
+                    .lane
+                    .as_deref()
+                    .map(|l| format!("\tlane={l}"))
+                    .unwrap_or_default();
                 println!(
-                    "  {}\tholder={}\tepoch={}\t{}",
+                    "  {}\tholder={}\tepoch={}{lane_col}\t{}",
                     r.resource_id, r.holder, r.journal_epoch, r.intent_summary
                 );
             }

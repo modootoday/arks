@@ -58,6 +58,26 @@ pub fn cmd_draft(args: &[String]) -> CliResult<()> {
         }
     }
 
+    if let Ok(pre_repo) = crate::util::open_repo()
+        && arks_kinetic::is_kinetic_enabled(pre_repo.common_dir())
+        && let Ok(lanes) = arks_kinetic::list_lanes(pre_repo.common_dir())
+        && !lanes.is_empty()
+    {
+        drop(pre_repo);
+        let (mut pre_repo, pre_kstore, _) = open_kinetic_and_sync(false)?;
+        if let Ok(wt) = crate::util::work_tree(&pre_repo) {
+            let pre_ws = colocated::workspace_id_for_repo(&pre_repo);
+            let _ = crate::cmd::kinetic::lane::auto_attribute_for_env_and_leases(
+                &mut pre_repo,
+                &pre_kstore,
+                &wt,
+                None,
+                &default_actor(),
+                &pre_ws,
+            )?;
+        }
+    }
+
     let (mut repo, kstore, snap_report) = open_kinetic_and_sync(true)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
     let ws_id = colocated::workspace_id_for_repo(&repo);

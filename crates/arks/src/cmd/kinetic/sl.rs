@@ -9,11 +9,46 @@ use crate::error::{CliError, CliResult};
 use arks_hub::stack::{
     LivePrBadge, StackForgeProvider, derive_forge_endpoint_from_remote, fetch_live_pr_badges,
 };
-use arks_kinetic::{Visibility, verified_commit_and_change_sets};
+use arks_kinetic::cow_ws::load_workspace_share_cache;
+use arks_kinetic::{
+    Visibility, list_lanes, list_workspace_records, verified_commit_and_change_sets,
+};
 use arks_object::Commit;
+use arks_oid::Oid;
 use arks_revset::evaluate;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Serialize)]
+struct SmartlogLaneInfo {
+    name: String,
+    applied: bool,
+    base_commit_oid: String,
+    head_commit_oid: String,
+    change_uid: String,
+    owned_files_count: usize,
+    owned_hunks_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bookmark: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SmartlogWorkspaceInfo {
+    id: String,
+    kind: &'static str,
+    tier: String,
+    commit_oid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
+    #[serde(default)]
+    locked: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    shared_cache_paths: Vec<String>,
+}
 
 #[derive(Debug, Serialize)]
 struct SmartlogRow {
@@ -31,6 +66,10 @@ struct SmartlogRow {
     subject: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     live_pr: Option<LivePrBadge>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    lanes: Vec<SmartlogLaneInfo>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    workspaces: Vec<SmartlogWorkspaceInfo>,
 }
 
 pub fn cmd_sl(args: &[String]) -> CliResult<()> {
@@ -115,7 +154,102 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
         "trunk() | mutable() | @"
     };
     let expr = revset_arg.as_deref().unwrap_or(default_expr);
-    let oids = evaluate(expr, &ctx).map_err(|e| CliError::Msg(e.to_string()))?;
+    let mut oids = evaluate(expr, &ctx).map_err(|e| CliError::Msg(e.to_string()))?;
+
+    let active_lanes = list_lanes(repo.common_dir()).unwrap_or_default();
+    let registered_ws = list_workspace_records(repo.common_dir()).unwrap_or_default();
+    let linked_wts = crate::cmd::worktree::list_linked_worktrees(&repo);
+
+    // Ensure commits targeted by active lanes, linked worktrees, or workspaces are visible
+    // in default Smartlog view when no explicit `-r` revset filter was requested.
+    if revset_arg.is_none() {
+        let mut present: BTreeSet<String> = oids.iter().map(Oid::to_hex).collect();
+        let extra_hexes = active_lanes
+            .iter()
+            .map(|l| l.head_commit_oid.as_str())
+            .chain(
+                linked_wts
+                    .iter()
+                    .filter(|w| !w.is_main)
+                    .map(|w| w.head_oid.as_str()),
+            )
+            .chain(registered_ws.iter().map(|w| w.current_commit_oid.as_str()));
+        for hex in extra_hexes {
+            if !present.contains(hex)
+                && let Ok(oid) = Oid::from_hex(hex)
+                && repo.get_object(&oid).is_ok()
+                && present.insert(hex.to_string())
+            {
+                oids.push(oid);
+            }
+        }
+    }
+
+    let mut lanes_by_oid: BTreeMap<String, Vec<SmartlogLaneInfo>> = BTreeMap::new();
+    for l in &active_lanes {
+        lanes_by_oid
+            .entry(l.head_commit_oid.clone())
+            .or_default()
+            .push(SmartlogLaneInfo {
+                name: l.name.clone(),
+                applied: l.applied,
+                base_commit_oid: l.base_commit_oid.clone(),
+                head_commit_oid: l.head_commit_oid.clone(),
+                change_uid: l.change_uid.clone(),
+                owned_files_count: l.owned_files.len(),
+                owned_hunks_count: l.owned_hunks.len(),
+                bookmark: l.bookmark.clone(),
+            });
+    }
+
+    let mut ws_by_oid: BTreeMap<String, Vec<SmartlogWorkspaceInfo>> = BTreeMap::new();
+    let mut seen_ws_ids: BTreeSet<String> = BTreeSet::new();
+    for w in &registered_ws {
+        let live_oid = colocated::linked_worktree_info_for_workspace(&repo, &w.workspace_id)
+            .and_then(|info| info.head_oid)
+            .unwrap_or_else(|| w.current_commit_oid.clone());
+        let shared_cache_paths = load_workspace_share_cache(repo.common_dir(), &w.workspace_id)
+            .ok()
+            .flatten()
+            .map(|m| m.shared_cache_paths)
+            .unwrap_or_default();
+        let tier = format!("{:?}", w.tier).to_ascii_lowercase();
+        seen_ws_ids.insert(w.workspace_id.clone());
+        seen_ws_ids.insert(format!("arks-{}", w.workspace_id));
+        ws_by_oid
+            .entry(live_oid.clone())
+            .or_default()
+            .push(SmartlogWorkspaceInfo {
+                id: w.workspace_id.clone(),
+                kind: "workspace",
+                tier,
+                commit_oid: live_oid,
+                root_path: w.root_path.clone(),
+                profile: w.profile.clone(),
+                branch: None,
+                locked: false,
+                shared_cache_paths,
+            });
+    }
+    for wt in &linked_wts {
+        if wt.is_main || seen_ws_ids.contains(&wt.id) {
+            continue;
+        }
+        ws_by_oid
+            .entry(wt.head_oid.clone())
+            .or_default()
+            .push(SmartlogWorkspaceInfo {
+                id: wt.id.clone(),
+                kind: "worktree",
+                tier: "physical".into(),
+                commit_oid: wt.head_oid.clone(),
+                root_path: Some(wt.path.clone()),
+                profile: None,
+                branch: wt.branch.clone(),
+                locked: wt.locked,
+                shared_cache_paths: Vec::new(),
+            });
+    }
 
     let trunk_set: BTreeSet<String> = evaluate("trunk()", &ctx)
         .unwrap_or_default()
@@ -203,6 +337,9 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
             })
             .cloned();
 
+        let row_lanes = lanes_by_oid.remove(&hex).unwrap_or_default();
+        let row_workspaces = ws_by_oid.remove(&hex).unwrap_or_default();
+
         rows.push(SmartlogRow {
             short_oid: hex[..8.min(hex.len())].to_string(),
             commit_oid: hex,
@@ -217,6 +354,8 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
             parents: commit.parents.iter().map(|p| p.to_hex()).collect(),
             subject: commit_subject(&commit.message),
             live_pr,
+            lanes: row_lanes,
+            workspaces: row_workspaces,
         });
     }
 
@@ -244,6 +383,14 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
         let mut badges = Vec::new();
         for b in &row.bookmarks {
             badges.push(format!("[{b}]"));
+        }
+        for l in &row.lanes {
+            let state = if l.applied { "" } else { ":unapplied" };
+            badges.push(format!("[lane:{}{state}]", l.name));
+        }
+        for w in &row.workspaces {
+            let tag = if w.kind == "worktree" { "wt" } else { "ws" };
+            badges.push(format!("[{tag}:{}({})]", w.id, w.tier));
         }
         if let Some(ref pr) = row.live_pr {
             badges.push(format!("[PR #{} {}]", pr.pr_number, pr.pr_state));
@@ -275,6 +422,15 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
         if idx + 1 < rows.len() {
             println!("│");
         }
+    }
+    let linked_count = linked_wts.iter().filter(|w| !w.is_main).count();
+    if !active_lanes.is_empty() || !registered_ws.is_empty() || linked_count > 0 {
+        println!(
+            "\nConcurrency: {} virtual lane(s), {} linked worktree(s), {} workspace(s)",
+            active_lanes.len(),
+            linked_count,
+            registered_ws.len()
+        );
     }
     Ok(())
 }

@@ -50,6 +50,8 @@ pub struct IntentLeaseRecord {
     pub expires_at_ms: u64,
     #[serde(default)]
     pub intent_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
 }
 
 impl IntentLeaseRecord {

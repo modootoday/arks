@@ -354,6 +354,64 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
         }
     };
 
+    let heads_now = kstore.journal().head_op_ids().unwrap_or_default();
+    let mut is_lane_op = false;
+    if let Some(tip_id) = heads_now.last()
+        && let Ok(mut cur) = kstore.journal().load_op(tip_id)
+    {
+        let mut earliest_undone = cur.op_id.clone();
+        let mut walk_ok = true;
+        for _ in 0..steps {
+            earliest_undone = cur.op_id.clone();
+            if let Some(pid) = cur.parent_ops.first().cloned()
+                && let Ok(parent) = kstore.journal().load_op(&pid)
+            {
+                cur = parent;
+            } else {
+                walk_ok = false;
+                break;
+            }
+        }
+        if walk_ok
+            && (arks_kinetic::load_lane_op_snapshot(repo.common_dir(), &earliest_undone)
+                .ok()
+                .flatten()
+                .is_some()
+                || arks_kinetic::load_lane_op_snapshot(repo.common_dir(), &target_op_id)
+                    .ok()
+                    .flatten()
+                    .is_some())
+        {
+            is_lane_op = true;
+        }
+    }
+
+    if is_lane_op && let Ok(wt) = crate::util::work_tree(&repo) {
+        let outcome =
+            arks_kinetic::undo_lane_op(&mut repo, &kstore, &wt, steps, &default_actor(), &ws_id)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "steps": steps,
+                    "op_id": outcome.undo_op_id,
+                    "target_op_id": outcome.restored_target_op_id,
+                    "restored_lanes": outcome.restored_lanes,
+                }))
+                .map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else {
+            println!(
+                "Undid {steps} lane operation(s) -> op {} (restored lanes: {})",
+                &outcome.undo_op_id[..12.min(outcome.undo_op_id.len())],
+                outcome.restored_lanes.join(", ")
+            );
+        }
+        return Ok(());
+    }
+
     // Load and verify target view, sync Git refs/HEAD/index/worktree, record the exact
     // colocated HEAD state, and commit the undo op atomically so the next command sees
     // zero HEAD mismatch (preserving `arks undo` -> `arks redo`).
