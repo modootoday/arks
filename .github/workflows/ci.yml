@@ -160,7 +160,7 @@ jobs:
                   i += 1
               raise ValueError(f"Unterminated {quote}-quoted YAML scalar")
 
-          def parse_frontmatter(text: str, path: Path) -> dict[str, str]:
+          def extract_frontmatter_lines(text: str, path: Path) -> list[str]:
               lines = text.splitlines()
               if not lines or lines[0].strip() != "---":
                   raise ValueError(f"{path}: missing opening YAML frontmatter '---'")
@@ -171,7 +171,10 @@ jobs:
                       break
               if end_idx is None:
                   raise ValueError(f"{path}: missing closing YAML frontmatter '---'")
-              fm_lines = lines[1:end_idx]
+              return lines[1:end_idx]
+
+          def parse_frontmatter(text: str, path: Path) -> dict[str, str]:
+              fm_lines = extract_frontmatter_lines(text, path)
               data: dict[str, str] = {}
               i = 0
               while i < len(fm_lines):
@@ -308,7 +311,51 @@ jobs:
           ]:
               assert_no_hangul(agy_file, agy_file.read_text(encoding="utf-8"))
 
-          print("Verified 8 SKILL.md files, 7 JSON manifests, and AGY bundle files (0 Hangul, versions aligned).")
+          # 3. Validate agents/arks-kinetic-operator.md cross-CLI frontmatter
+          FORBIDDEN_AGENT_KEYS = (
+              "model",
+              "subagent",
+              "mainAgent",
+              "commandExecutionPolicy",
+              "tools",
+              "permissionMode",
+              "maxTurns",
+          )
+          agent_md = Path("agents/arks-kinetic-operator.md")
+          agent_content = agent_md.read_text(encoding="utf-8")
+          assert_no_hangul(agent_md, agent_content)
+          agent_fm_lines = extract_frontmatter_lines(agent_content, agent_md)
+          agent_fm = parse_frontmatter(agent_content, agent_md)
+          for key in FORBIDDEN_AGENT_KEYS:
+              if key in agent_fm:
+                  raise SystemExit(f"{agent_md}: forbidden non-cross-CLI frontmatter key {key!r}")
+          for raw in agent_fm_lines:
+              stripped = raw.strip()
+              if not stripped or stripped.startswith("#") or ":" not in stripped:
+                  continue
+              raw_key = stripped.split(":", 1)[0].strip()
+              if raw_key in FORBIDDEN_AGENT_KEYS:
+                  raise SystemExit(f"{agent_md}: forbidden non-cross-CLI frontmatter key {raw_key!r}")
+          if agent_fm.get("name") != "arks-kinetic-operator":
+              raise SystemExit(
+                  f"{agent_md}: frontmatter name {agent_fm.get('name')!r} != 'arks-kinetic-operator'"
+              )
+          desc_lines = [ln for ln in agent_fm_lines if ln.startswith("description:")]
+          if len(desc_lines) != 1:
+              raise SystemExit(
+                  f"{agent_md}: expected exactly one 'description:' line, got {len(desc_lines)}"
+              )
+          raw_desc_val = desc_lines[0].split(":", 1)[1].lstrip()
+          if not raw_desc_val.startswith('"'):
+              raise SystemExit(f"{agent_md}: description line must use double quotes")
+          parse_quoted(raw_desc_val, '"')
+          agent_desc = agent_fm.get("description", "")
+          if not agent_desc or len(agent_desc) > 1024:
+              raise SystemExit(f"{agent_md}: invalid description length ({len(agent_desc)})")
+
+          print(
+              "Verified 8 SKILL.md files, 7 JSON manifests, agents/arks-kinetic-operator.md, and AGY bundle files (0 Hangul, versions aligned)."
+          )
           PY
 
       - name: cargo check (wasm32 pure core)
