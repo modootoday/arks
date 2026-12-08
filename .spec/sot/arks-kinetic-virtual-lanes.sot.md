@@ -1,0 +1,196 @@
+---
+id: sot:root/arks-kinetic-virtual-lanes
+title: Kinetic Virtual Lanes, Bookmark Unification, and Shared-Cache Workspaces (v2.0)
+status: active
+created: 2026-12-08T09:00:00Z
+updated: 2026-12-08T09:00:00Z
+tags: [sot, v2, kinetic, virtual-lanes, bookmark, worktree, workspace, share-cache, design]
+verify: manual
+rel:
+  depends_on:
+    - research:root/20261208081500
+    - adr:root/20261208090000
+    - sot:root/arks-lease
+    - sot:root/lease-concurrency-intent
+    - sot:root/arks-cli-personality-factory
+    - sot:root/product-verification-clean-room
+    - sot:root/storage-celir-boundary
+    - sot:root/arks-built-in-agentic-skills
+  governs:
+    - .spec/plan/20261208090500-kinetic-virtual-lanes-rollout.plan.md
+    - crates/arks-lease
+    - crates/arks-agent
+    - crates/arks
+---
+
+<!-- Cross-references (on `v2.0` line): `sot:root/arks-v2-nextgen-kinetic-architecture`, `sot:root/arks-v2-frontier-scale-vfs-agent-forge`, `sot:root/arks-repository-layout-and-history-preservation`, governed crate `crates/arks-kinetic` (`v2.0`). -->
+
+# Kinetic Virtual Lanes, Bookmark Unification, and Shared-Cache Workspaces (`v2.0`)
+
+Version **0.1.0** (SoT document revision — **not** a Cargo or product release tag).
+
+**Honesty class: DESIGN / TARGET SPECIFICATION ON `v2.0` (NOT YET CLAIMED OR VERIFIED).**
+Grounded in [[research:root/20261208081500]] and [[adr:root/20261208090000]], this Source of Truth defines the normative contract for single-path Kinetic Virtual Lanes (`arks lane`), `ChangeUid`-tracked `arks bookmark` synchronization, unified `worktree` / `ws` registration, and opt-in `--share-cache` Copy-on-Write (`CoW`) workspace acceleration on `v2.0`. Implementation proceeds through [[plan:root/20261208090500]]. No surface governed by this SoT may be labeled Claimed or Verified until implemented and evidenced by Docker clean-room receipts per [[sot:root/product-verification-clean-room]].
+
+---
+
+## 1. Foundational Invariants & Personality Isolation
+
+1. **Personality gate:** `arks lane` and `arks bookmark` (including `arks kinetic lane` and `arks kinetic bookmark` aliases) MUST dispatch strictly under `Personality::Arks` per [[sot:root/arks-cli-personality-factory]]. `ARKS_PERSONALITY=git` and `ARKS_PERSONALITY=gh` MUST remain 100% unchanged and regression-free.
+2. **Engine & license purity:** All virtual-lane, bookmark, and cache-sharing logic MUST be implemented in pure Rust (`Apache-2.0 OR MIT`, `#![forbid(unsafe_code)]`) inside `arks-kinetic`, `arks-lease`, `arks-server`, `arks-agent`, and `arks`. Zero `gix`, zero CELIR ([[adr:root/20261119200000]]), zero external VCS code contamination (`jj`/`sapling`), and zero stock `git`/`gh`/Node/Python subprocess spawns.
+3. **Standard `.git` purity:** `$GIT_COMMON_DIR` MUST remain 100% `git fsck --full --strict` clean at all times. Virtual lane manifests live exclusively inside the Kinetic Sidecar Plane under `$GIT_COMMON_DIR/arks/kinetic/lanes/` (ignored by stock `git`). No `.jjconflict-*` dummy trees or non-standard `core.repositoryformatversion` extensions may be written.
+4. **Read-only safety:** Read-only inspection commands (`arks lane list`, `arks lane status`, `arks bookmark list`, `arks sl`) MUST NOT enable Kinetic mode or mutate `.git/arks/kinetic/` when Kinetic mode is disabled.
+5. **Reversibility & `K-Journal`:** Every mutating `arks lane`, `arks bookmark`, or unified `arks worktree` operation (when Kinetic is active) MUST append an immutable `K-Journal` `Operation` capturing pre/post `RepoView` and lane state so `arks undo --preview` and `arks undo` restore exact prior state.
+
+### Primary Standards Cited
+
+- Git working-tree, branch ref, and linked-worktree interchange: [`gitrepository-layout(5)`](https://git-scm.com/docs/gitrepository-layout), [`git-worktree(1)`](https://git-scm.com/docs/git-worktree), [`git-branch(1)`](https://git-scm.com/docs/git-branch), [`git-fsck(1)`](https://git-scm.com/docs/git-fsck).
+- Single-directory virtual branch and hunk-ownership reference models: [GitButler Virtual Branches](https://docs.gitbutler.com/), [Jujutsu Bookmarks](https://jj-vcs.github.io/jj/latest/bookmarks/), [Jujutsu Working Copy & Workspaces](https://jj-vcs.github.io/jj/latest/working-copy/).
+
+---
+
+## 2. Layer 1 (P0) — Kinetic Virtual Lanes (`arks lane`)
+
+### 2.1 CLI Surface
+
+All subcommands below MUST accept `-h`/`--help` and `--json` for deterministic machine-readable output:
+
+| Command | Contract |
+|---|---|
+| `arks lane create <name> [--from <rev>] [--intent <summary>] [--no-apply] [--json]` | Validate `<name>`, resolve `<rev>` (default current working-copy base / `HEAD`), generate a fresh 128-bit `ChangeUid`, write `.git/arks/kinetic/lanes/<lane>.json` with `applied: true` unless `--no-apply` is given, and record a `K-Journal` operation. |
+| `arks lane list [--applied \| --unapplied] [--json]` | List all virtual lanes in the repository with `name`, `applied`, `base_commit_oid`, `head_commit_oid`, `change_uid`, `owned_files`, `owned_hunks` count, and optional `bookmark`/`intent`. |
+| `arks lane status [<name>] [--json]` | Show detailed per-lane status (or all applied lanes + unassigned working-tree hunks/files when `<name>` is omitted), highlighting any overlapping or conflicted hunks. |
+| `arks lane apply <name> [--json]` | Re-project an unapplied lane's `head_commit_oid` delta (and any stored unapplied lane delta) onto the composite working tree via algebraic `K-Merge`; sets `applied: true`. |
+| `arks lane unapply <name> [--force] [--json]` | Snapshot/preserve `<name>`'s uncommitted owned hunks/files onto the lane's state, remove them from the physical working tree, re-project remaining applied lanes, and set `applied: false`. |
+| `arks lane assign <path-or-hunk-spec>... --lane <name> [--all-unassigned] [--json]` | Bind unassigned repo-relative file paths, untracked files, or `<path>:<start>-<end>` hunk selectors to `<name>`, or transfer ownership when no hunk overlap conflict exists. |
+| `arks lane commit <name> -m <msg> [--all] [--amend] [--json]` | Commit ONLY `<name>`'s `owned_files` and `owned_hunks` onto `<name>`'s `head_commit_oid` (anchored at `base_commit_oid`), preserving sibling applied lanes' uncommitted changes in the working directory and `.git/index`. |
+| `arks lane absorb [--lane <name>] [--dry-run] [--json]` | Route uncommitted working-tree hunks automatically to matching applied lanes (or ancestor lane commits via existing `absorb` logic when unambiguous); `--dry-run` reports planned attributions without mutating disk. |
+| `arks lane push <name> [--remote <name\|url>] [--onto <branch>] [--force-with-lease] [--json]` | Push `<name>`'s commit chain (`head_commit_oid`) cleanly to the target remote branch or `--onto <branch>` server-side integration endpoint without bundling sibling applied lanes. |
+
+All subcommands MUST also be reachable via `arks kinetic lane <subcommand>`.
+
+### 2.2 Safe Lane-Name Validation
+
+Lane identifiers MUST pass strict path-traversal validation before any disk path is constructed:
+
+1. Length MUST be `1..=64` ASCII bytes.
+2. Allowed characters: `[A-Za-z0-9._-]`, starting with `[A-Za-z0-9]`.
+3. MUST reject empty strings, `.`, `..`, any `..` substring, `/`, `\`, `:`, `\0`, whitespace, control characters, leading `-`, and trailing `.` or `.lock`.
+4. Canonical path resolution of `.git/arks/kinetic/lanes/<lane>.json` MUST stay strictly inside `$GIT_COMMON_DIR/arks/kinetic/lanes/`. Invalid names fail closed with usage/validation exit status before mutating `.git/arks/kinetic/`.
+
+### 2.3 On-Disk Lane Manifest Schema
+
+Each virtual lane persists atomically (`write_atomic` / `write_atomic_nosync`) at `$GIT_COMMON_DIR/arks/kinetic/lanes/<lane>.json`:
+
+```json
+{
+  "schema": 1,
+  "name": "feat-auth",
+  "base_commit_oid": "0123456789abcdef0123456789abcdef01234567",
+  "head_commit_oid": "89abcdef0123456789abcdef0123456789abcdef",
+  "applied": true,
+  "change_uid": "01jfh2k3m4n5p6q7r8s9t0vwxy",
+  "owned_files": ["src/auth/mod.rs"],
+  "owned_hunks": [
+    {
+      "path": "src/lib.rs",
+      "base_start": 12,
+      "base_count": 3,
+      "new_start": 12,
+      "new_count": 5,
+      "hunk_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "intent": "Optional short lane summary",
+  "bookmark": "feat/auth",
+  "updated_at_ms": 1796720400000
+}
+```
+
+Required fields are `schema`, `name`, `base_commit_oid`, `head_commit_oid`, `applied`, `change_uid`, `owned_files`, and `owned_hunks`. Every entry in `owned_files` and `owned_hunks[*].path` MUST be a normalized repo-relative POSIX path without `..`, root prefixes, or NUL bytes.
+
+### 2.4 Synthetic Composite Working-Tree Projection & Single-Lane Commit Invariants
+
+1. **Composite projection:** When one or more lanes have `applied: true`, the single physical working directory represents the algebraic composition (`ConflictExpr::merge` / `merge_trees_algebraic` and optional symbol-aware `ast_merge`) of all applied lanes over the repository's composite integration base.
+2. **Independent single-lane commit:** `arks lane commit <name> -m <msg>` MUST reconstruct an isolated Git tree by applying ONLY `<name>`'s `owned_files` and `owned_hunks` onto `<name>.head_commit_oid` (using Myers hunk patching against `<name>`'s base tree rather than copying sibling lanes' working-tree bytes), create a standard Git commit carrying `Arks-Change-Id: <lane.change_uid>` and a `KineticEnvelope` under `.git/arks/kinetic/meta/`, advance `<name>.head_commit_oid` (and any bound `bookmark`), clear the committed hunks/files from `<name>`'s pending ownership diff, and re-project the working directory + `.git/index` so every sibling applied lane's uncommitted edits remain byte-for-byte intact.
+3. **Unapply/apply round-trip:** `arks lane unapply <name>` MUST persist `<name>`'s uncommitted owned hunks/files in an internal snapshot commit (referenced by `<name>.head_commit_oid` or lane unapplied-stash metadata inside the lane manifest and `K-Journal` operation) before stripping `<name>`'s edits from disk, so a subsequent `arks lane apply <name>` restores those edits losslessly.
+
+### 2.5 Auto-Attribution (`ARKS_LANE` and `arks lease`)
+
+1. **`ARKS_LANE=<name>` environment binding:** When `ARKS_LANE` is set to a valid existing lane name, Kinetic working-copy attribution (`draft`, `snapshot`, `lane status`, `lane assign --all-unassigned`, and `lane commit <name> --all`) MUST automatically bind newly created untracked files and unassigned modified hunks to `<name>` unless already owned by another applied lane.
+2. **Lease-coupled attribution:** `arks lease acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) --lane <name>` MUST validate `<name>`, record `lane: Some(<name>)` on the scoped intent lease in `.git/arks/leases/intent.json`, enforce lease conflict rules against sibling holders/lanes, and auto-attribute uncommitted edits matching that leased scope to `<name>`.
+
+### 2.6 Same-Hunk Overlap & Conflict Handling
+
+1. **Fail-closed on `lane commit`:** If two applied lanes assert overlapping `owned_hunks` on the same `path` (overlapping base line intervals) or a modified hunk in the working tree overlaps another lane's already-owned hunk without disambiguation, `arks lane commit <name>` MUST fail closed (non-zero exit, zero partial commit or working-tree loss) and identify the conflicting lane, path, and line span.
+2. **Structured conflict manifests:** When algebraic `lane apply` or `compose` encounters a same-hunk conflict, `arks` MUST materialize a structured `ConflictManifest` under `.git/arks/kinetic/conflicts/` (inspectable via `arks conflict list|inspect`) while leaving standard `.git` `fsck`-clean and reversible via `arks undo --preview`.
+
+---
+
+## 3. Layer 2 (P1) — First-Class `arks bookmark` & `worktree` / `ws` Unification
+
+### 3.1 `arks bookmark` CLI & `ChangeUid` Tracking
+
+| Command | Contract |
+|---|---|
+| `arks bookmark create <name> [-r <rev>] [--json]` | Create a named bookmark at `<rev>` (default working copy / `HEAD`), recording `RefState::Resolved(oid)` in `K-Journal` `RepoView.refs` and syncing `refs/heads/<name>`. |
+| `arks bookmark move <name> [--to <rev>] [--allow-backwards] [--json]` | Move `<name>` to `<rev>` (default `@` / current working copy). Refuses non-fast-forward / divergent moves unless `--allow-backwards` (or conflict resolution) is explicitly requested; resolves `RefState::Conflicted` targets. |
+| `arks bookmark rename <old> <new> [--json]` | Rename bookmark `<old>` to `<new>` atomically in `RepoView.refs` and `refs/heads/*` (updating lane `bookmark` back-references if any). |
+| `arks bookmark delete <name> [--json]` | Delete bookmark `<name>` from `RepoView.refs` and `refs/heads/<name>` without deleting underlying commits or `K-Journal` history. |
+| `arks bookmark track <name>@<remote> [--json]` / `untrack` | Bind/unbind remote tracking configuration (`branch.<name>.remote` / `branch.<name>.merge`) in repo config and `RepoView`. |
+| `arks bookmark list [--all] [--conflicted] [--json]` | List bookmarks with resolved or conflicted target OID(s), bound `ChangeUid`, remote tracking state, and divergence indicators. |
+
+All subcommands MUST also be reachable via `arks kinetic bookmark <subcommand>`.
+
+### 3.2 `ChangeUid` Evolution & Bidirectional `refs/heads/<name>` Sync
+
+1. **Automatic rewrite tracking:** Across `arks amend`, `arks absorb`, `arks split`, `arks fold`, `arks lane commit`, and `arks stack sync`, every bookmark whose target commit OID is rewritten MUST automatically advance in `RepoView.refs` to the successor commit carrying the same `ChangeUid` (and mirror the updated OID to `refs/heads/<name>` via `arks-refs`).
+2. **Ambiguous split / external divergence:** If a single commit rewrite produces multiple divergent active commits for the same `ChangeUid`, or if external stock `git` advances `refs/heads/<name>` concurrently with a Kinetic rewrite, reconciliation MUST transition the bookmark to `RefState::Conflicted(Vec<String>)` preserving all candidate target OIDs deterministically rather than silently dropping commits. `arks bookmark move <name> --to <rev>` resolves the conflict back to `RefState::Resolved(oid)`.
+3. **Standard Git interchange:** Every `RefState::Resolved(oid)` bookmark MUST stay bidirectionally synchronized with standard `refs/heads/<name>` so `git`, `gh`, `arks hub`, and CI workflows observe ordinary branches.
+
+### 3.3 Unified `worktree` / `ws` Registration
+
+1. **When Kinetic mode is enabled (`is_kinetic_enabled(common_dir) == true`):**
+   - `arks worktree add <path> [<commit-ish>]` MUST register both the standard `.git/worktrees/<id>` metadata AND a corresponding `WorkspaceRecord` (`.git/arks/kinetic/workspaces/<id>.json`, `WorkspaceTier::Physical`) + `K-Journal` `RepoView.workspaces` `WorkspaceView` entry matching `arks ws spawn --colocate`.
+   - `arks worktree remove <worktree>` and `arks worktree prune` MUST unregister the matching `WorkspaceRecord` and `WorkspaceView` entries atomically alongside `.git/worktrees/<id>` cleanup inside a `K-Journal` operation.
+2. **When Kinetic mode is disabled (classic Git mode or `ARKS_PERSONALITY=git`):**
+   - `arks worktree add|remove|prune` MUST remain a pure Git-compat **no-op** with respect to `.git/arks/kinetic/` (it MUST NOT create `.git/arks/kinetic/`, enable Kinetic mode, or write `WorkspaceRecord` files).
+
+### 3.4 Unified `arks sl` & `arks ui` Concurrency Surface
+
+`arks sl [--json]` and `arks ui` (`/graph`, `/agents/topology`, `/stacks`, and `/api/v1/kinetic/*`) MUST surface a unified concurrency inventory spanning:
+
+1. **Virtual Lanes:** lane name, `applied` state, `base_commit_oid`..`head_commit_oid`, `change_uid`, owned file/hunk counts, bound bookmark, and conflict status.
+2. **Physical Linked Worktrees:** worktree ID, root filesystem path, `HEAD` OID/branch, and lock state.
+3. **CoW / In-Memory Workspaces:** `WorkspaceRecord` tier (`in-memory`, `cow`, `physical`, `vfs`), profile name, shared-cache status, and `WorkspaceView.commit_oid`.
+
+---
+
+## 4. Layer 3 (P2) — Opt-In CoW Shared Build Cache & ProjFS Boundary
+
+### 4.1 `arks ws spawn --cow --profile <name> --share-cache`
+
+1. **Opt-in only:** Build/package cache sharing is disabled by default so isolated CoW directories preserve full compiler/dependency isolation unless `--share-cache` is explicitly specified.
+2. **Supported behavior:** Passing `--share-cache` (optionally with explicit `--share-cache=<relpath,...>` or defaulting to standard ecosystem build cache directories such as `target`, `.cargo`, or `node_modules` when absent from `--profile` conflicts) maps the designated cache directory in the spawned CoW workspace to a repository-scoped shared cache root under `$GIT_COMMON_DIR/arks/cache/<cache-key>/` (or sibling `.arks-workspaces/<repo>/.cache/<cache-key>/`) via OS-supported directory link/junction/reflink semantics.
+3. **Strict containment & security invariants:**
+   - Every cache relative path MUST reject `..`, root/drive prefixes, NUL bytes, and control characters.
+   - Pre-linking and post-linking canonical path checks MUST verify that the workspace target resides strictly inside the spawned workspace root and the shared backing directory resides strictly inside the designated shared-cache root, failing closed on any pre-existing symlink escape or traversal attempt.
+
+### 4.2 Explicit Deferral: Windows ProjFS VFS Backend
+
+A native Windows Projected File System (`ProjFS`) provider in `crates/arks-vfs` is **explicitly deferred to a follow-up R&D track** and is out of scope for this SoT and [[plan:root/20261208090500]]. Existing `crates/arks-vfs` Linux `/dev/fuse` and loopback NFSv3 codecs (`--features vfs`) remain unchanged and host-gated (`dev_fuse_kernel_mount_available: false` in container runners).
+
+---
+
+## 5. Mandatory Co-Evolution & Clean-Room Verification Gates
+
+1. **Mandatory 2.2.0 Skills & Plugin Co-Evolution:** Shipping Layer 1 and Layer 2 is incomplete without synchronous updates to the single-source plugin surface governed by [[sot:root/arks-built-in-agentic-skills]] (skills `parallel-lane`, `stacked-pr`, `kinetic-flow`, `kinetic-workspaces`; `rules/AGENTS.md`; `agents/arks-kinetic-operator.md`; all 7 JSON plugin manifests bumped to `2.2.0`; `crates/arks-agent/src/skills.rs`; and user-facing `docs/`).
+2. **Required Clean-Room Acceptance Gates (before any Claimed/Verified status):**
+   - `git fsck --full --strict` clean after `arks lane` create/apply/unapply/assign/commit/absorb/push and `arks bookmark` lifecycles.
+   - Concurrent multi-lane single-directory integration test: two applied lanes (`lane-a`, `lane-b`) editing disjoint hunks (including same file, disjoint lines) where `arks lane commit lane-a` preserves `lane-b`'s uncommitted edits intact.
+   - Same-hunk overlap fail-closed check + `arks conflict` manifest + `arks undo --preview` / `arks undo` 100% rollback verification.
+   - `ARKS_LANE=<name>` and `arks lease acquire --lane <name>` automatic attribution tests.
+   - `ChangeUid` bookmark survival across `amend`, `absorb`, `split`, `fold`, and `stack sync`, plus `RefState::Conflicted` external Git divergence recovery.
+   - `arks worktree add|remove|prune` parity with `arks ws spawn --colocate` when Kinetic is enabled, and strict zero-sidecar no-op when Kinetic is disabled.
+   - `--share-cache` path-traversal and symlink-escape rejection tests.
+   - Zero `v1.x` regressions (`ARKS_PERSONALITY=git` and `ARKS_PERSONALITY=gh`) and `arks agent skills` 7-manifest `2.2.0` validation passing.

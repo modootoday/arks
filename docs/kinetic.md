@@ -71,7 +71,9 @@ Every **Arks Kinetic** command works both under **`arks kinetic <subcmd>`** (`ar
 
 | Goal | Command (flat shortcut or `arks kinetic <cmd>`) | Notes |
 |------|------------------------------------------------|-------|
-| Inspect active stacks | `arks sl`, `arks sl --all`, `arks sl --live` | Read-only safe on classic repos; `--live` adds PR/CI badges; `-r <revset>` filters |
+| Inspect active stacks & concurrency | `arks sl`, `arks sl --all`, `arks sl --live` | Read-only safe on classic repos; shows virtual lanes, linked worktrees, and workspaces; `--live` adds PR/CI badges; `-r <revset>` filters |
+| Single-path virtual lanes *(v2.0 active target)* | `arks lane create|list|status|apply|unapply|assign|commit|absorb|push` | Isolate parallel tasks inside one checkout (`arks kinetic lane ...` alias; not yet clean-room verified) |
+| `ChangeUid`-tracked bookmarks *(v2.0 active target)* | `arks bookmark create|move|rename|delete|track|list` | Follow rewrites across `amend`/`absorb`/`stack sync` and sync `refs/heads/<name>` (`arks kinetic bookmark ...`; not yet clean-room verified) |
 | Create & navigate drafts | `arks draft -m "..."`, `arks next`, `arks prev` | Optional `--intent`, `--task`, `--agent` headers; full `--json` support |
 | Amend & route hunks | `arks amend [--to <rev>]`, `arks absorb [-n]` | Auto-restacks descendants while keeping `ChangeUid`; full `--json` support |
 | Split & fold history | `arks split --paths <p1,p2> -m "..."`, `arks fold --from <a> --into <b>` | Non-interactive, script-friendly history shaping with `--json` |
@@ -80,7 +82,57 @@ Every **Arks Kinetic** command works both under **`arks kinetic <subcmd>`** (`ar
 | Inspect non-blocking conflicts | `arks conflict list [--json]`, `arks conflict inspect [<rev>] [--json]` | Read-only safe on classic repos; edit files and run `arks amend` to propagate |
 | Full undo & time-travel | `arks undo [--preview\|-i]`, `arks redo`, `arks op log\|restore\|revert` | Full `--json`; query past states via `--at-op <id>`; compact with `gc-journal` |
 | Portable history notes | `arks history status\|export\|import\|sync [<remote>] [--json]` | Mirrors & recovers `ChangeUid`, lineage, provenance & attestations via `refs/notes/arks/meta` |
-| Parallel workspaces & swarms | `arks workspace` (alias `ws`), `arks sandbox`, `arks swarm integrate` | Isolated Tier 1A/1B workspaces, attested sandboxes, and atomic fan-in |
+| Parallel workspaces & swarms | `arks workspace` (alias `ws`), `arks worktree`, `arks sandbox`, `arks swarm integrate` | Unified `worktree` / `ws --colocate`, Tier 1A/1B (`--cow --share-cache`), attested sandboxes, and atomic fan-in |
+
+## Single-path virtual lanes (`arks lane`) & `ARKS_LANE`
+
+> [!NOTE]
+> **Status honesty:** Single-directory virtual lanes (`arks lane`), `ChangeUid`-tracked `arks bookmark`, unified `worktree` / `ws` registration, and `--share-cache` are active `v2.0` target capabilities under rollout and are **not** yet covered by the clean-room verification receipts below.
+
+Run multiple disjoint tasks inside **one physical checkout** (sharing one IDE, LSP, and build cache) without stashing or switching branches. Lane manifests stay inside `.git/arks/kinetic/lanes/` so `.git` remains `git fsck --full --strict` clean, and every mutation records a `K-Journal` entry reversible via `arks undo --preview`:
+
+```bash
+# Create and list virtual lanes (read-only list/status never auto-enable Kinetic):
+arks lane create feat-auth --intent "add JWT middleware"
+arks lane create fix-typo --from main --no-apply
+arks lane list --json
+arks lane status feat-auth
+
+# Bind unassigned files or line ranges, or auto-attribute edits via ARKS_LANE / lease:
+arks lane assign src/auth/mod.rs src/lib.rs:12-20 --lane feat-auth
+ARKS_LANE=feat-auth arks lane status
+arks lease acquire --path src/auth --lane feat-auth --holder agent-01 --ttl 300 --json
+
+# Toggle lane projection in the working directory, route hunks, commit, and push independently:
+arks lane unapply fix-typo
+arks lane apply fix-typo
+arks lane absorb --lane feat-auth --dry-run
+arks lane commit feat-auth -m "feat(auth): validate bearer tokens"
+arks lane push feat-auth --remote origin --onto main --force-with-lease
+```
+
+- **Disjoint isolation:** `arks lane commit <name>` extracts only `<name>`'s owned files and hunks while keeping sibling applied lanes' uncommitted working-tree edits intact.
+- **Same-hunk fail-closed safety:** Overlapping uncommitted hunks across two lanes fail closed on `lane commit` instead of mixing edits, and `arks conflict list` / `arks undo --preview` remain available.
+- **When to use separate directories instead:** When parallel tasks touch conflicting `Cargo.toml` / lockfiles or need concurrent conflicting builds, spawn a CoW workspace (`arks ws spawn <id> --cow --profile <name> --share-cache`) or linked worktree (`arks worktree add` / `arks ws spawn --colocate`).
+
+## First-class `arks bookmark` & unified `arks sl`
+
+Name revisions with `arks bookmark` (`arks kinetic bookmark`) to keep branch pointers aligned automatically as commits evolve across `amend`, `absorb`, `split`, `fold`, `lane commit`, and `stack sync`:
+
+```bash
+# Create, inspect, and move bookmarks (synced bidirectionally with refs/heads/<name>):
+arks bookmark create feat/auth -r @
+arks bookmark list --all --json
+arks bookmark move feat/auth --to @
+arks bookmark rename feat/auth feat/auth-v2
+
+# Manage remote tracking and clean up without dropping K-Journal history:
+arks bookmark track feat/auth-v2@origin
+arks bookmark delete feat/auth-v2
+```
+
+- **External `git` divergence safety:** If external `git` advances `refs/heads/<name>` concurrently with a Kinetic rewrite, the bookmark records a recoverable conflict (`arks bookmark list --conflicted`) rather than silently dropping commits; resolve it explicitly with `arks bookmark move <name> --to <rev>`.
+- **Unified concurrency view:** When Kinetic mode is enabled, `arks worktree add|remove|prune` shares `K-Journal` workspace registration with `arks ws spawn --colocate`, and `arks sl` displays virtual lanes, linked worktrees, and CoW / in-memory workspaces in one view. When Kinetic mode is disabled, `arks worktree` stays a pure classic-Git no-op with zero `.git/arks/kinetic/` sidecar writes.
 
 ## Guarded auto-snapshot safety gates
 
@@ -107,6 +159,7 @@ Coordinate parallel sessions with **`arks lease`** (unified resource leases + Ki
 
 ```bash
 arks lease acquire --path crates/arks-core --holder agent-01 --ttl 300 --intent "refactor parser" --json
+arks lease acquire --path crates/arks-auth --lane feat-auth --holder agent-02 --ttl 300 --json
 arks lease list --json
 arks lease check --holder agent-01 --path crates/arks-core --json
 arks lease release --holder agent-01 --path crates/arks-core --json
@@ -147,7 +200,7 @@ All settings live in standard Git config files (`.git/config`, `config.worktree`
 
 ## Clean-room verification summary
 
-All **21/21** **Arks Kinetic**, zero-coercion interoperability, and engine integrity suites pass Docker clean-room checks (`git version 2.39.5`) on the ongoing non-release `v2.0` R&D branch with zero `v1.x` regressions and `0/140` OSV.dev advisories (`/dev/fuse` kernel mounts remain host-gated in containers):
+All **21/21** baseline **Arks Kinetic**, zero-coercion interoperability, and engine integrity suites (`G40–G60`) pass Docker clean-room checks (`git version 2.39.5`) on the ongoing non-release `v2.0` R&D branch with zero `v1.x` regressions and `0/140` OSV.dev advisories (`/dev/fuse` kernel mounts remain host-gated in containers, and newer `v2.0` virtual-lane, `bookmark`, `worktree` unification, `--share-cache`, and `2.2.0` plugin rollout additions await their own clean-room receipts):
 
 | Verified area | Clean-room result | Receipt |
 |---------------|-------------------|---------|
@@ -191,4 +244,4 @@ bash verify/stress/run-stress-docker.sh --profile overload --scenarios s1,s2,s3,
 
 ## Next
 
-[Workspaces & monorepo scale](../kinetic-workspaces/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [Agent swarms & headless API](../kinetic-swarm/) [From Git / jj / Sapling](../migrating-from-jj-sapling/)
+[Workspaces & monorepo scale](../kinetic-workspaces/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [Agent swarms & headless API](../kinetic-swarm/) [Built-in Agent Skills](../agent-skills/) [From Git / jj / Sapling](../migrating-from-jj-sapling/)

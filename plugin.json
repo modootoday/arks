@@ -2,8 +2,8 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "arks",
   "displayName": "Arks v2 (Core + Hub + Kinetic)",
-  "version": "2.1.0",
-  "description": "Always-on governance rules, 8 built-in Core & v2 Kinetic skills, fail-open command-gap capture hooks, a read-only MCP server, and a Kinetic operator subagent for stacked PRs, parallel lanes, in-memory/CoW workspaces, leases, speculative sandboxes, and atomic push --onto.",
+  "version": "2.2.0",
+  "description": "Always-on governance rules, 8 built-in Core & v2 Kinetic skills, fail-open command-gap capture hooks, a read-only MCP server, and a Kinetic operator subagent for stacked PRs, single-path virtual lanes (arks lane), ChangeUid bookmarks (arks bookmark), shared-cache CoW workspaces, leases, speculative sandboxes, and atomic push --onto.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "modootoday",
@@ -17,13 +17,15 @@
     "git",
     "stacked-prs",
     "kinetic",
+    "virtual-lanes",
+    "bookmark",
     "worktree",
     "mcp",
     "agent-skills"
   ],
   "suggestedPrompts": [
-    "Enable arks v2 Kinetic mode in this repository and inspect the stack with arks sl",
-    "Coordinate isolated parallel work using parallel-lane and arks lease to avoid PR conflicts",
-    "Submit stacked commits as a PR chain with arks stack submit or land atomically via arks push --onto main"
+    "Enable arks v2 Kinetic mode, create a single-directory virtual lane with arks lane create, and inspect state with arks sl",
+    "Coordinate concurrent edits with ARKS_LANE and arks lease acquire --lane or spawn a shared-cache CoW workspace via arks ws spawn --cow --share-cache",
+    "Track stacked revisions with ChangeUid-backed arks bookmark and ship cleanly via arks lane push or arks stack submit --trunk main"
   ]
 }
