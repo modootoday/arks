@@ -24,7 +24,7 @@ Maintainer notes for shipping **arks** binaries and language-registry packages. 
 |-------|------|
 | Workspace / crate `version` | **`1.3.0`** on `main` (first public binary release [`v0.1.0`](https://github.com/modootoday/arks/releases/tag/v0.1.0), first GA [`v1.0.0`](https://github.com/modootoday/arks/releases/tag/v1.0.0), latest `1.x` LTS tag [`v1.3.13`](https://github.com/modootoday/arks/releases/tag/v1.3.13) on `v1.0`, latest `2.x` GA tag [`v2.1.0`](https://github.com/modootoday/arks/releases/tag/v2.1.0) on `v2.0`; all 21 workspace crates packaged and verified for crates.io on `v2.0`, with only `crates/arks` declaring `[[bin]]`) |
 | Specification document versions | Internal spec revisions only; never a crates.io or git-tag product release |
-| Git tag | Push an annotated tag matching `v*` (for example `v2.1.0`) when cutting a public release |
+| Git tag | Push an annotated tag matching `v*` (for example `v2.1.1`) when cutting a public release |
 | Published artifact | **Single binary `arks` only** (no separate `arks-daemon`, `arks-hub`, or `arks-agent` release binaries) |
 
 Do **not** bump crate version or cut a `v*` tag from specification revisions alone. See [arks-dod-behavioral](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-dod-behavioral.sot.md), [release-symmetry-precheck](https://github.com/modootoday/arks/blob/main/.spec/sot/release-symmetry-precheck.sot.md), and [external-distribution-and-registry-publishing](https://github.com/modootoday/arks/blob/main/.spec/sot/external-distribution-and-registry-publishing.sot.md).
@@ -97,7 +97,7 @@ bash scripts/release-channel-readiness.sh
 
 ## Live tag publish
 
-1. Push an annotated or lightweight tag matching `v*` (for example `v2.1.0`).
+1. Push an annotated or lightweight tag matching `v*` (for example `v2.1.1`).
 2. Wait for cross-OS dist builds and draft Release assets.
 3. Approve each Environment job you intend to publish (`crates`, `npm`, `pypi`, `rubygems`).
 4. Confirm the matching trusted publisher on the registry is bound to workflow `release.yml` and that Environment name before approving.
