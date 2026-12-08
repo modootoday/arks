@@ -14,6 +14,7 @@ fn mk_rec(resource_id: &str, holder: &str, ws: &str, expires_at_ms: u64) -> Inte
         journal_epoch: 1,
         expires_at_ms,
         intent_summary: "test".to_string(),
+        lane: None,
     }
 }
 

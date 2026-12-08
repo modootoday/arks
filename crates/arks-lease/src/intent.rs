@@ -166,14 +166,38 @@ impl IntentLeaseStore {
         ttl: Duration,
         intent_summary: impl Into<String>,
     ) -> Result<IntentLeaseRecord, LeaseError> {
+        self.acquire_path_with_lane(
+            prefix,
+            holder,
+            workspace_id,
+            journal_epoch,
+            ttl,
+            intent_summary,
+            None,
+        )
+    }
+
+    /// Acquire a path-prefix intent lease optionally bound to a virtual lane.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_path_with_lane(
+        &mut self,
+        prefix: &str,
+        holder: impl Into<String>,
+        workspace_id: impl Into<String>,
+        journal_epoch: u64,
+        ttl: Duration,
+        intent_summary: impl Into<String>,
+        lane: Option<String>,
+    ) -> Result<IntentLeaseRecord, LeaseError> {
         let norm = validate_rel_prefix(prefix)?;
-        self.acquire_at(
+        self.acquire_at_with_lane(
             format!("{PREFIX_INTENT_PATH}{norm}"),
             holder.into(),
             workspace_id.into(),
             journal_epoch,
             ttl,
             intent_summary.into(),
+            lane,
             now_ms(),
         )
     }
@@ -188,13 +212,37 @@ impl IntentLeaseStore {
         ttl: Duration,
         intent_summary: impl Into<String>,
     ) -> Result<IntentLeaseRecord, LeaseError> {
-        self.acquire_at(
+        self.acquire_change_with_lane(
+            change_uid,
+            holder,
+            workspace_id,
+            journal_epoch,
+            ttl,
+            intent_summary,
+            None,
+        )
+    }
+
+    /// Acquire a `ChangeUid` intent lease optionally bound to a virtual lane.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_change_with_lane(
+        &mut self,
+        change_uid: &str,
+        holder: impl Into<String>,
+        workspace_id: impl Into<String>,
+        journal_epoch: u64,
+        ttl: Duration,
+        intent_summary: impl Into<String>,
+        lane: Option<String>,
+    ) -> Result<IntentLeaseRecord, LeaseError> {
+        self.acquire_at_with_lane(
             intent_change(change_uid),
             holder.into(),
             workspace_id.into(),
             journal_epoch,
             ttl,
             intent_summary.into(),
+            lane,
             now_ms(),
         )
     }
@@ -211,14 +259,38 @@ impl IntentLeaseStore {
         ttl: Duration,
         intent_summary: impl Into<String>,
     ) -> Result<IntentLeaseRecord, LeaseError> {
+        self.acquire_symbol_with_lane(
+            symbol,
+            holder,
+            workspace_id,
+            journal_epoch,
+            ttl,
+            intent_summary,
+            None,
+        )
+    }
+
+    /// Acquire a symbol-level intent lease optionally bound to a virtual lane.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_symbol_with_lane(
+        &mut self,
+        symbol: &str,
+        holder: impl Into<String>,
+        workspace_id: impl Into<String>,
+        journal_epoch: u64,
+        ttl: Duration,
+        intent_summary: impl Into<String>,
+        lane: Option<String>,
+    ) -> Result<IntentLeaseRecord, LeaseError> {
         let canonical = intent_symbol(symbol)?;
-        self.acquire_at(
+        self.acquire_at_with_lane(
             canonical,
             holder.into(),
             workspace_id.into(),
             journal_epoch,
             ttl,
             intent_summary.into(),
+            lane,
             now_ms(),
         )
     }
@@ -232,6 +304,30 @@ impl IntentLeaseStore {
         journal_epoch: u64,
         ttl: Duration,
         intent_summary: String,
+        now: u64,
+    ) -> Result<IntentLeaseRecord, LeaseError> {
+        self.acquire_at_with_lane(
+            resource_id,
+            holder,
+            workspace_id,
+            journal_epoch,
+            ttl,
+            intent_summary,
+            None,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_at_with_lane(
+        &mut self,
+        resource_id: String,
+        holder: String,
+        workspace_id: String,
+        journal_epoch: u64,
+        ttl: Duration,
+        intent_summary: String,
+        lane: Option<String>,
         now: u64,
     ) -> Result<IntentLeaseRecord, LeaseError> {
         let resource_id = if let Some(raw_path) = resource_id.strip_prefix(PREFIX_INTENT_PATH) {
@@ -295,6 +391,7 @@ impl IntentLeaseStore {
             journal_epoch,
             expires_at_ms: expiry_from(now, ttl),
             intent_summary,
+            lane,
         };
         self.records.push(rec.clone());
         self.records.sort_by(|a, b| {
@@ -620,6 +717,7 @@ mod tests {
             journal_epoch: 1,
             expires_at_ms: u64::MAX,
             intent_summary: "legacy".into(),
+            lane: None,
         }];
         fs::write(&legacy_path, serde_json::to_vec(&legacy_records).unwrap()).unwrap();
 
@@ -648,5 +746,33 @@ mod tests {
             intent_leases_path(root),
             root.join("arks").join("leases").join("intent.json")
         );
+    }
+
+    #[test]
+    fn intent_lease_lane_field_round_trips_and_defaults_to_none() {
+        let dir = TempDir::new().unwrap();
+        let mut store = IntentLeaseStore::open(dir.path()).unwrap();
+        let rec = store
+            .acquire_path_with_lane(
+                "src/auth",
+                "agent-auth",
+                "ws-auth",
+                7,
+                Duration::from_secs(60),
+                "auth lane work",
+                Some("feat-auth".into()),
+            )
+            .unwrap();
+        assert_eq!(rec.lane.as_deref(), Some("feat-auth"));
+
+        let reloaded = IntentLeaseStore::open(dir.path()).unwrap();
+        let active = reloaded.list_active();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].lane.as_deref(), Some("feat-auth"));
+
+        // Legacy JSON without `lane` deserializes with `lane: None`.
+        let legacy_json = r#"{"resource_id":"path:src/old","holder":"h1","workspace_id":"w1","journal_epoch":1,"expires_at_ms":9999999999999,"intent_summary":"old"}"#;
+        let parsed: IntentLeaseRecord = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.lane, None);
     }
 }

@@ -440,6 +440,12 @@ const WS_SPAWN_FLAGS: &[FlagSpec] = &[
         "path",
         "Explicit filesystem directory for the workspace",
     ),
+    FlagSpec {
+        long: "--share-cache",
+        short: None,
+        arity: FlagArity::OptionalValue("paths"),
+        summary: "Opt-in shared build cache for CoW/physical workspaces (optional comma-separated paths)",
+    },
     fl_bool("--json", None, "Emit structured JSON output"),
 ];
 
@@ -682,6 +688,12 @@ const LEASE_ACQUIRE_FLAGS: &[FlagSpec] = &[
     fl_val("--symbol", None, "spec", "Symbol scope (file#kind:name)"),
     fl_val("--change", None, "uid", "ChangeUid scope"),
     fl_val("--holder", None, "name", "Lease holder identifier"),
+    fl_val(
+        "--lane",
+        None,
+        "name",
+        "Bind intent lease to a virtual lane",
+    ),
     fl_val("--ttl", None, "secs", "Lease time-to-live in seconds"),
     fl_val("--intent", None, "text", "Human-readable intent summary"),
     fl_bool("--json", None, "Emit structured JSON output"),
@@ -827,6 +839,262 @@ const FABRIC_SUBCOMMANDS: &[SubcommandMeta] = &[
         aliases: &[],
         summary: "Recover a mirrored draft change by ChangeUid",
         flags: FABRIC_RECOVER_FLAGS,
+        subcommands: &[],
+    },
+];
+
+const LANE_CREATE_FLAGS: &[FlagSpec] = &[
+    fl_val("--from", None, "rev", "Base revision for the virtual lane"),
+    fl_val("--intent", None, "summary", "Declarative intent summary"),
+    fl_bool(
+        "--no-apply",
+        None,
+        "Create lane without projecting it onto the working tree",
+    ),
+    fl_bool("--json", None, "Emit structured JSON output"),
+];
+
+const LANE_LIST_FLAGS: &[FlagSpec] = &[
+    fl_bool("--applied", None, "List only applied virtual lanes"),
+    fl_bool("--unapplied", None, "List only unapplied virtual lanes"),
+    fl_bool("--json", None, "Emit structured JSON output"),
+];
+
+const LANE_STATUS_FLAGS: &[FlagSpec] = &[
+    fl_val("--lane", None, "name", "Target virtual lane name"),
+    fl_bool("--all", None, "Show all lanes regardless of ARKS_LANE"),
+    fl_bool("--json", None, "Emit structured JSON output"),
+];
+
+const LANE_UNAPPLY_FLAGS: &[FlagSpec] = &[
+    fl_bool(
+        "--force",
+        Some('f'),
+        "Force unapply even when unprojection encounters changes",
+    ),
+    fl_bool("--json", None, "Emit structured JSON output"),
+];
+
+const LANE_ASSIGN_FLAGS: &[FlagSpec] = &[
+    fl_val("--lane", None, "name", "Target virtual lane name"),
+    fl_bool(
+        "--all-unassigned",
+        None,
+        "Assign all unassigned working-tree changes to the lane",
+    ),
+    fl_bool("--json", None, "Emit structured JSON output"),
+];
+
+const LANE_UNASSIGN_FLAGS: &[FlagSpec] = &[
+    fl_val("--lane", None, "name", "Target virtual lane name"),
+    fl_bool("--json", None, "Emit structured JSON output"),
+];
+
+const LANE_COMMIT_FLAGS: &[FlagSpec] = &[
+    fl_val("--lane", None, "name", "Target virtual lane name"),
+    fl_val("--message", Some('m'), "msg", "Commit message"),
+    fl_bool(
+        "--all",
+        Some('a'),
+        "Include all unassigned working-tree changes in this lane commit",
+    ),
+    fl_bool("--amend", None, "Amend the latest commit on this lane"),
+    fl_bool("--json", None, "Emit structured JSON output"),
+];
+
+const LANE_ABSORB_FLAGS: &[FlagSpec] = &[
+    fl_val(
+        "--lane",
+        None,
+        "name",
+        "Route unassigned edits into a specific lane",
+    ),
+    fl_bool(
+        "--dry-run",
+        Some('n'),
+        "Preview lane routing without mutating lane manifests",
+    ),
+    fl_bool("--json", None, "Emit structured JSON output"),
+];
+
+const LANE_PUSH_FLAGS: &[FlagSpec] = &[
+    fl_val("--lane", None, "name", "Target virtual lane name"),
+    fl_val(
+        "--remote",
+        Some('R'),
+        "name|url",
+        "Target remote name or URL",
+    ),
+    fl_val(
+        "--onto",
+        None,
+        "branch",
+        "Server-side atomic push-rebase target branch",
+    ),
+    fl_bool(
+        "--force-with-lease",
+        None,
+        "Require expected remote ref state before updating",
+    ),
+    fl_bool("--json", None, "Emit structured JSON output"),
+];
+
+const LANE_SUBCOMMANDS: &[SubcommandMeta] = &[
+    SubcommandMeta {
+        name: "create",
+        aliases: &[],
+        summary: "Create a single-directory virtual lane",
+        flags: LANE_CREATE_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "list",
+        aliases: &["ls"],
+        summary: "List virtual lanes",
+        flags: LANE_LIST_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "status",
+        aliases: &[],
+        summary: "Show pending files, hunks, and conflicts across lanes",
+        flags: LANE_STATUS_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "apply",
+        aliases: &[],
+        summary: "Project an unapplied lane onto the composite working tree",
+        flags: JSON_ONLY_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "unapply",
+        aliases: &[],
+        summary: "Snapshot and remove a lane's edits from the working tree",
+        flags: LANE_UNAPPLY_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "assign",
+        aliases: &[],
+        summary: "Assign file paths or path:start-end hunks to a lane",
+        flags: LANE_ASSIGN_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "unassign",
+        aliases: &[],
+        summary: "Remove file or hunk ownership from a lane",
+        flags: LANE_UNASSIGN_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "commit",
+        aliases: &[],
+        summary: "Commit only one lane's owned files and hunks independently",
+        flags: LANE_COMMIT_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "absorb",
+        aliases: &[],
+        summary: "Auto-route unassigned working-tree hunks into matching lanes",
+        flags: LANE_ABSORB_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "push",
+        aliases: &[],
+        summary: "Push a single lane's commit chain to a remote or --onto branch",
+        flags: LANE_PUSH_FLAGS,
+        subcommands: &[],
+    },
+];
+
+const BOOKMARK_CREATE_FLAGS: &[FlagSpec] = &[
+    fl_val(
+        "--rev",
+        Some('r'),
+        "rev",
+        "Target commit revision (default @)",
+    ),
+    fl_bool("--json", None, "Emit structured JSON output"),
+];
+
+const BOOKMARK_MOVE_FLAGS: &[FlagSpec] = &[
+    fl_val(
+        "--to",
+        Some('r'),
+        "rev",
+        "Destination commit revision (default @)",
+    ),
+    fl_bool(
+        "--allow-backwards",
+        Some('B'),
+        "Allow non-fast-forward bookmark move",
+    ),
+    fl_bool("--json", None, "Emit structured JSON output"),
+];
+
+const BOOKMARK_LIST_FLAGS: &[FlagSpec] = &[
+    fl_bool("--all", None, "Include all local and tracked bookmarks"),
+    fl_bool(
+        "--conflicted",
+        None,
+        "Show only bookmarks with conflicted RefState targets",
+    ),
+    fl_bool("--json", None, "Emit structured JSON output"),
+];
+
+const BOOKMARK_SUBCOMMANDS: &[SubcommandMeta] = &[
+    SubcommandMeta {
+        name: "create",
+        aliases: &[],
+        summary: "Create a ChangeUid-tracked bookmark synced with refs/heads/<name>",
+        flags: BOOKMARK_CREATE_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "move",
+        aliases: &[],
+        summary: "Move a bookmark to another commit or resolve conflicts",
+        flags: BOOKMARK_MOVE_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "rename",
+        aliases: &[],
+        summary: "Rename a bookmark and update refs/heads/*",
+        flags: JSON_ONLY_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "delete",
+        aliases: &["rm"],
+        summary: "Delete a bookmark without deleting commits",
+        flags: JSON_ONLY_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "track",
+        aliases: &[],
+        summary: "Bind remote tracking (<name>@<remote>) for a bookmark",
+        flags: JSON_ONLY_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "untrack",
+        aliases: &[],
+        summary: "Remove remote tracking configuration from a bookmark",
+        flags: JSON_ONLY_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "list",
+        aliases: &["ls"],
+        summary: "List bookmarks, ChangeUid bindings, and conflict states",
+        flags: BOOKMARK_LIST_FLAGS,
         subcommands: &[],
     },
 ];
@@ -1322,6 +1590,61 @@ impl CommandLayer for KineticLayer {
                 show_in_top_help: true,
             },
             kinetic::ws::cmd_ws,
+        );
+        reg_kinetic(
+            builder,
+            CommandMeta {
+                name: "lane",
+                aliases: &[],
+                layer: LayerId::Kinetic,
+                domain: CommandDomain::MultiAgent,
+                tier: CommandTier::Tier1Shortcut,
+                personalities: ARKS_ONLY,
+                umbrella_subcommand: true,
+                canonical_path: "arks kinetic lane",
+                json_support: true,
+                help_mode: HelpMode::Delegated,
+                preserve_short_h: false,
+                subcommands: &[
+                    "create", "list", "status", "apply", "unapply", "assign", "unassign", "commit",
+                    "absorb", "push",
+                ],
+                flags: &[],
+                completion_flags: &[],
+                subcommand_tree: LANE_SUBCOMMANDS,
+                strict_flags: false,
+                summary: "Single-directory virtual lanes (`create`, `list`, `status`, `apply`, `unapply`, `assign`, `commit`, `absorb`, `push`)",
+                arks_summary: None,
+                show_in_top_help: true,
+            },
+            kinetic::lane::cmd_lane,
+        );
+        reg_kinetic(
+            builder,
+            CommandMeta {
+                name: "bookmark",
+                aliases: &[],
+                layer: LayerId::Kinetic,
+                domain: CommandDomain::KineticDaily,
+                tier: CommandTier::Tier1Shortcut,
+                personalities: ARKS_ONLY,
+                umbrella_subcommand: true,
+                canonical_path: "arks kinetic bookmark",
+                json_support: true,
+                help_mode: HelpMode::Delegated,
+                preserve_short_h: false,
+                subcommands: &[
+                    "create", "move", "rename", "delete", "track", "untrack", "list",
+                ],
+                flags: &[],
+                completion_flags: &[],
+                subcommand_tree: BOOKMARK_SUBCOMMANDS,
+                strict_flags: false,
+                summary: "Manage ChangeUid-tracked bookmarks (`create`, `move`, `rename`, `delete`, `track`, `untrack`, `list`)",
+                arks_summary: None,
+                show_in_top_help: true,
+            },
+            kinetic::bookmark::cmd_bookmark,
         );
         reg_kinetic(
             builder,

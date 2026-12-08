@@ -311,11 +311,13 @@ fn wt_add(args: &[String]) -> CliResult<()> {
         return Ok(());
     };
     if !checkout {
+        register_worktree_in_kinetic_if_enabled(&repo, &id, &abs_path, &oid)?;
         return Ok(());
     }
     let linked = Repository::open(&admin)?;
     arks_remote::checkout_commit(&linked, &abs_path, &oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    register_worktree_in_kinetic_if_enabled(&repo, &id, &abs_path, &oid)?;
     if !quiet {
         let subject = crate::cmd::log_format::read_commit(&repo, &oid)
             .map(|c| c.subject().to_string())
@@ -562,10 +564,15 @@ fn wt_remove(args: &[String]) -> CliResult<()> {
     let admin = target
         .admin
         .ok_or_else(|| CliError::Msg("missing worktree admin dir".into()))?;
+    let admin_id = admin
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
     if target.path.exists() {
         fs::remove_dir_all(&target.path)?;
     }
     fs::remove_dir_all(&admin)?;
+    unregister_worktree_in_kinetic_if_enabled(&repo, &admin_id)?;
     Ok(())
 }
 
@@ -622,6 +629,7 @@ fn wt_prune(args: &[String]) -> CliResult<()> {
             }
             if !dry_run {
                 fs::remove_dir_all(&admin)?;
+                unregister_worktree_in_kinetic_if_enabled(&repo, &id)?;
             }
         }
     }
@@ -917,6 +925,88 @@ fn has_untracked(work: &Path, index: &arks_index::Index) -> CliResult<bool> {
         Ok(false)
     }
     walk(work, "", &tracked, &gitlinks, &mut ig)
+}
+
+/// Summary of a Git linked worktree for unified concurrency inspection (`sl`, `ui`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct LinkedWorktreeSummary {
+    pub id: String,
+    pub path: String,
+    pub head_oid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub locked: bool,
+    pub is_main: bool,
+}
+
+/// List physical Git worktrees (read-only; never enables Kinetic).
+pub(crate) fn list_linked_worktrees(repo: &Repository) -> Vec<LinkedWorktreeSummary> {
+    let Ok(trees) = list_worktrees(repo) else {
+        return Vec::new();
+    };
+    trees
+        .into_iter()
+        .map(|wt| {
+            let id = if wt.is_main {
+                "main".to_string()
+            } else {
+                wt.admin
+                    .as_ref()
+                    .and_then(|a| a.file_name())
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| worktree_id_from_path(&wt.path))
+            };
+            LinkedWorktreeSummary {
+                id,
+                path: path_to_unix(&strip_verbatim(wt.path)),
+                head_oid: wt.oid.to_hex(),
+                branch: wt.branch,
+                locked: wt.locked,
+                is_main: wt.is_main,
+            }
+        })
+        .collect()
+}
+
+fn register_worktree_in_kinetic_if_enabled(
+    repo: &Repository,
+    ws_id: &str,
+    wt_path: &Path,
+    head_oid: &Oid,
+) -> CliResult<()> {
+    // Strictly preserve classic zero-sidecar behavior when Kinetic mode is disabled.
+    if !arks_kinetic::is_kinetic_enabled(repo.common_dir()) {
+        return Ok(());
+    }
+    let kstore = arks_kinetic::KineticStore::open(repo.common_dir())
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let actor = crate::cmd::kinetic::default_actor();
+    arks_kinetic::cow_ws::register_worktree_workspace(
+        repo, &kstore, ws_id, wt_path, head_oid, &actor,
+    )
+    .map_err(|e| CliError::Msg(e.to_string()))?;
+    Ok(())
+}
+
+fn unregister_worktree_in_kinetic_if_enabled(repo: &Repository, admin_id: &str) -> CliResult<()> {
+    if !arks_kinetic::is_kinetic_enabled(repo.common_dir()) || admin_id.is_empty() {
+        return Ok(());
+    }
+    let ws_id = if arks_kinetic::load_workspace_record(repo.common_dir(), admin_id).is_ok() {
+        admin_id.to_string()
+    } else if let Some(stripped) = admin_id.strip_prefix("arks-")
+        && arks_kinetic::load_workspace_record(repo.common_dir(), stripped).is_ok()
+    {
+        stripped.to_string()
+    } else {
+        admin_id.to_string()
+    };
+    let kstore = arks_kinetic::KineticStore::open(repo.common_dir())
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let actor = crate::cmd::kinetic::default_actor();
+    arks_kinetic::cow_ws::unregister_worktree_workspace(repo, &kstore, &ws_id, &actor)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    Ok(())
 }
 
 fn branch_ref(name: &str) -> String {

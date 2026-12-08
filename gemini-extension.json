@@ -1,7 +1,7 @@
 {
   "name": "arks",
-  "version": "2.1.0",
-  "description": "Official arks Core, Hub, and v2 Kinetic Agent Skills and read-only MCP server for stacked PRs, parallel lanes, leases, workspaces, speculative sandboxes, and atomic push --onto.",
+  "version": "2.2.0",
+  "description": "Official arks Core, Hub, and v2 Kinetic Agent Skills and read-only MCP server for stacked PRs, single-path virtual lanes, ChangeUid bookmarks, leases, shared-cache workspaces, speculative sandboxes, and atomic push --onto.",
   "mcpServers": {
     "arks": {
       "command": "arks",

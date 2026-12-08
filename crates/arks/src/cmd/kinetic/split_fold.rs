@@ -1094,8 +1094,6 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
         wc_oid,
     )?;
 
-    colocated::update_local_branches_pointing_at(&mut repo, &mut view, &rewrites)?;
-
     if let Some(nwc) = new_wc {
         let wc_env = kstore
             .get_or_synth_envelope(&repo, &nwc)
@@ -1127,6 +1125,10 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
             ),
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    crate::cmd::kinetic::sync_bookmarks_after_rewrites(
+        &mut repo, &kstore, &rewrites, &actor, &ws_id,
+    )?;
 
     if json_out {
         println!(
@@ -1471,7 +1473,6 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
     };
 
     let rewrites: Vec<(Oid, Oid)> = rewritten_map.into_iter().collect();
-    colocated::update_local_branches_pointing_at(&mut repo, &mut view, &rewrites)?;
     materialize_commit_to_worktree(&repo, &new_wc, wc_oid.as_ref())?;
     colocated::sync_colocated_head_and_index(&mut repo, &new_wc, head_branch_at_wc.as_deref())?;
     colocated::record_colocated_head_in_view(&repo, &mut view);
@@ -1500,6 +1501,10 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
             ),
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    crate::cmd::kinetic::sync_bookmarks_after_rewrites(
+        &mut repo, &kstore, &rewrites, &actor, &ws_id,
+    )?;
 
     if json_out {
         println!(

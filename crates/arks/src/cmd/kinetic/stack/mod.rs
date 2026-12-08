@@ -1433,6 +1433,32 @@ fn cmd_stack_sync(args: &[String]) -> CliResult<()> {
             .map_err(|e| CliError::Msg(e.to_string()))?;
     }
 
+    let sync_actor = default_actor();
+    for tc in &tracked_commits {
+        if let Some(ref prev_hex) = tc.previous_oid
+            && prev_hex != &tc.commit_oid
+            && let (Ok(old_oid), Ok(new_oid), Ok(uid)) = (
+                Oid::from_hex(prev_hex),
+                Oid::from_hex(&tc.commit_oid),
+                ChangeUid::parse_flexible(&tc.change_uid),
+            )
+        {
+            let _ = arks_kinetic::advance_bookmarks_for_change_rewrite(
+                &mut repo,
+                &kstore,
+                uid,
+                &old_oid,
+                &new_oid,
+                &sync_actor,
+                &ws_id,
+            );
+        }
+    }
+    if restacked > 0 || !sync_out.merged_branches.is_empty() {
+        let _ =
+            arks_kinetic::reconcile_bookmarks_with_refs(&mut repo, &kstore, &sync_actor, &ws_id);
+    }
+
     if opts.json {
         println!(
             "{}",

@@ -207,7 +207,6 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
             set_workspace_head(&mut view, &ws_id, &new_wc, wc_uid);
         }
 
-        colocated::update_local_branches_pointing_at(&mut repo, &mut view, &rewrites)?;
         if worktree_snapshotted {
             materialize_commit_to_worktree_diff(&repo, &new_wc, Some(&wc_oid))?;
         } else {
@@ -230,6 +229,10 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
                 ),
             )
             .map_err(|e| CliError::Msg(e.to_string()))?;
+
+        crate::cmd::kinetic::sync_bookmarks_after_rewrites(
+            &mut repo, &kstore, &rewrites, &actor, &ws_id,
+        )?;
 
         if json_out {
             println!(
@@ -366,7 +369,6 @@ fn amend_in_place(
         None,
     )?;
 
-    colocated::update_local_branches_pointing_at(repo, view, &rewrites)?;
     if worktree_snapshotted {
         materialize_commit_to_worktree_diff(repo, &new_oid, Some(&wc_oid))?;
     } else {
@@ -389,6 +391,8 @@ fn amend_in_place(
             ),
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    crate::cmd::kinetic::sync_bookmarks_after_rewrites(repo, kstore, &rewrites, actor, ws_id)?;
     if json_out {
         println!(
             "{}",

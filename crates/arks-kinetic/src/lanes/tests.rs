@@ -1,0 +1,805 @@
+use super::*;
+use crate::absorb::{flatten_tree_with_mode, write_flat_tree};
+use crate::envelope::{CHANGE_ID_TRAILER_KEY, extract_change_id_trailer};
+use crate::error::KineticError;
+use crate::format::{is_kinetic_enabled, kinetic_root, lanes_dir};
+use crate::store::KineticStore;
+use arks_hash::ObjectFormat;
+use arks_index::Index;
+use arks_lease::IntentLeaseStore;
+use arks_object::{Commit, ObjectKind, RawObject, Signature, TreeMode};
+use arks_oid::{Oid, OidKind};
+use arks_repo::Repository;
+use arks_store::ObjectStore;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+use tempfile::TempDir;
+
+fn sig(ts: i64) -> Signature {
+    Signature {
+        name: "Dev".into(),
+        email: "dev@example.com".into(),
+        timestamp: ts,
+        timezone: "+0000".into(),
+    }
+}
+
+fn init_repo_with_files(dir: &Path, files: &[(&str, &[u8])]) -> (Repository, Oid) {
+    let git_dir = dir.join(".git");
+    fs::create_dir_all(git_dir.join("objects")).unwrap();
+    fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+    fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+    fs::write(
+        git_dir.join("config"),
+        b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+    )
+    .unwrap();
+    let mut repo = Repository::open(&git_dir).unwrap();
+
+    let mut flat = BTreeMap::new();
+    for &(rel, bytes) in files {
+        let full = dir.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&full, bytes).unwrap();
+        let blob = repo
+            .store_mut()
+            .put(ObjectFormat::Sha1, &RawObject::new(ObjectKind::Blob, bytes))
+            .unwrap();
+        flat.insert(rel.to_string(), (TreeMode::File, blob));
+    }
+    let tree = write_flat_tree(&mut repo, ObjectFormat::Sha1, &flat).unwrap();
+    let commit = Commit {
+        tree,
+        parents: Vec::new(),
+        author: sig(100),
+        committer: sig(100),
+        gpgsig: None,
+        message: "initial commit\n".into(),
+    };
+    let payload = commit.encode().unwrap();
+    let head_oid = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(ObjectKind::Commit, payload),
+        )
+        .unwrap();
+    repo.refs_mut()
+        .update("refs/heads/main", &head_oid, None)
+        .unwrap();
+    (repo, head_oid)
+}
+
+fn read_commit_file(repo: &Repository, commit_oid: Oid, path: &str) -> Option<String> {
+    let raw = repo.get_object(&commit_oid).unwrap();
+    let commit = Commit::decode(&raw.payload).unwrap();
+    let flat = flatten_tree_with_mode(repo, OidKind::Sha1, commit.tree).unwrap();
+    let (_, blob_oid) = flat.get(path).copied()?;
+    let bytes = repo.get_object(&blob_oid).unwrap().payload;
+    Some(String::from_utf8(bytes).unwrap())
+}
+
+#[test]
+fn lane_name_validation_and_path_traversal_rejection() {
+    for valid in ["a", "feat-auth", "lane_01.fix", "A9-b_c.d", &"x".repeat(64)] {
+        assert!(
+            validate_lane_name(valid).is_ok(),
+            "expected valid lane name: `{valid}`"
+        );
+    }
+
+    let too_long = "a".repeat(65);
+    for bad in [
+        "",
+        ".",
+        "..",
+        "a..b",
+        "feat/auth",
+        "feat\\auth",
+        "feat:auth",
+        "feat\0auth",
+        "feat auth",
+        "feat\nauth",
+        "-leading",
+        "_leading",
+        ".leading",
+        "trailing.",
+        "foo.lock",
+        "foo.LOCK",
+        "../escape",
+        too_long.as_str(),
+    ] {
+        assert!(
+            matches!(validate_lane_name(bad), Err(KineticError::InvalidFormat(_))),
+            "expected InvalidFormat for bad lane name: {bad:?}"
+        );
+    }
+
+    let dir = TempDir::new().unwrap();
+    let common = dir.path();
+    let path = lane_manifest_path(common, "feat-auth").unwrap();
+    assert_eq!(path, lanes_dir(common).join("feat-auth.json"));
+    assert!(lane_manifest_path(common, "../etc").is_err());
+
+    for bad_rel in [
+        "",
+        "/abs/path",
+        "a\\b",
+        "C:foo",
+        "a\0b",
+        "a/../b",
+        "./a",
+        "a//b",
+        "dir/",
+    ] {
+        assert!(
+            matches!(
+                validate_repo_rel_path(bad_rel),
+                Err(KineticError::InvalidFormat(_))
+            ),
+            "expected InvalidFormat for bad rel path {bad_rel:?}"
+        );
+    }
+}
+
+#[test]
+fn read_only_list_and_status_do_not_initialize_kinetic() {
+    let dir = TempDir::new().unwrap();
+    let (mut repo, _) = init_repo_with_files(dir.path(), &[("README.md", b"hello\n")]);
+
+    assert!(!is_kinetic_enabled(repo.common_dir()));
+    assert!(list_lanes(repo.common_dir()).unwrap().is_empty());
+    assert!(
+        list_lanes_filtered(repo.common_dir(), Some(true))
+            .unwrap()
+            .is_empty()
+    );
+
+    let status = lane_status(&mut repo, dir.path(), None).unwrap();
+    assert!(status.lanes.is_empty());
+    assert!(!is_kinetic_enabled(repo.common_dir()));
+    assert!(!kinetic_root(repo.common_dir()).exists());
+}
+
+#[test]
+fn create_list_and_status_lanes_and_unassigned_changes() {
+    let dir = TempDir::new().unwrap();
+    let (mut repo, head_oid) = init_repo_with_files(
+        dir.path(),
+        &[("src/lib.rs", b"line1\nline2\nline3\nline4\nline5\n")],
+    );
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+    let lane_a = create_lane(
+        &mut repo,
+        &kstore,
+        "lane-a",
+        None,
+        Some("auth work"),
+        true,
+        "dev",
+        "ws-main",
+    )
+    .unwrap();
+    assert_eq!(lane_a.schema, LANE_SCHEMA_VERSION);
+    assert_eq!(lane_a.base_commit_oid, head_oid.to_hex());
+    assert_eq!(lane_a.head_commit_oid, head_oid.to_hex());
+    assert!(lane_a.applied);
+
+    let lane_b = create_lane(
+        &mut repo, &kstore, "lane-b", None, None, false, "dev", "ws-main",
+    )
+    .unwrap();
+    assert!(!lane_b.applied);
+
+    assert_eq!(
+        list_lanes_filtered(repo.common_dir(), None).unwrap().len(),
+        2
+    );
+    assert_eq!(
+        list_lanes_filtered(repo.common_dir(), Some(true))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        list_lanes_filtered(repo.common_dir(), Some(false))
+            .unwrap()
+            .len(),
+        1
+    );
+
+    fs::write(dir.path().join("src/new.rs"), b"pub fn x() {}\n").unwrap();
+    fs::write(
+        dir.path().join("src/lib.rs"),
+        b"line1\nline2_mod\nline3\nline4\nline5\n",
+    )
+    .unwrap();
+
+    let status = lane_status(&mut repo, dir.path(), None).unwrap();
+    assert_eq!(status.lanes.len(), 2);
+    assert_eq!(status.unassigned_files, vec!["src/new.rs".to_string()]);
+    assert_eq!(status.unassigned_hunks.len(), 1);
+    assert_eq!(status.unassigned_hunks[0].path, "src/lib.rs");
+}
+
+#[test]
+fn two_lane_disjoint_same_file_hunks_commit_independently_preserving_sibling_edits() {
+    let dir = TempDir::new().unwrap();
+    let initial_lib = (1..=20)
+        .map(|i| format!("line_{i}\n"))
+        .collect::<Vec<_>>()
+        .join("");
+    let (mut repo, base_oid) = init_repo_with_files(
+        dir.path(),
+        &[
+            ("src/lib.rs", initial_lib.as_bytes()),
+            ("README.md", b"v1\n"),
+        ],
+    );
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+    create_lane(
+        &mut repo, &kstore, "lane-a", None, None, true, "dev", "ws-1",
+    )
+    .unwrap();
+    create_lane(
+        &mut repo, &kstore, "lane-b", None, None, true, "dev", "ws-1",
+    )
+    .unwrap();
+
+    // Both lanes edit disjoint intervals in `src/lib.rs` (lane-a adds 2 extra lines near top!)
+    // plus separate new files `src/a.rs` and `src/b.rs`.
+    let mut edited_lines: Vec<String> = (1..=20).map(|i| format!("line_{i}\n")).collect();
+    edited_lines[1] = "line_2_lane_a_1\nline_2_lane_a_2\nline_2_lane_a_3\n".to_string();
+    edited_lines[14] = "line_15_lane_b\n".to_string();
+    let edited_lib = edited_lines.join("");
+    fs::write(dir.path().join("src/lib.rs"), edited_lib.as_bytes()).unwrap();
+    fs::write(dir.path().join("src/a.rs"), b"pub fn a() {}\n").unwrap();
+    fs::write(dir.path().join("src/b.rs"), b"pub fn b() {}\n").unwrap();
+
+    assign_file(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lane-a",
+        "src/a.rs",
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    assign_hunk_spec(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lane-a",
+        "src/lib.rs:2-4",
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+
+    assign_file(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lane-b",
+        "src/b.rs",
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    // Line 15 in base is now lines 17..17 in working tree.
+    assign_hunk_spec(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lane-b",
+        "src/lib.rs:17-17",
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+
+    let commit_a = commit_lane(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lane-a",
+        "feat(a): top hunk and a.rs\n",
+        sig(200),
+        sig(200),
+        false,
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+
+    let c_a_oid = Oid::from_hex(&commit_a.commit_oid).unwrap();
+    let c_a_obj = Commit::decode(&repo.get_object(&c_a_oid).unwrap().payload).unwrap();
+    assert_eq!(c_a_obj.parents, vec![base_oid]);
+    assert!(
+        c_a_obj.message.contains(CHANGE_ID_TRAILER_KEY),
+        "commit must carry Arks-Change-Id trailer"
+    );
+    assert_eq!(
+        extract_change_id_trailer(&c_a_obj.message)
+            .unwrap()
+            .to_base32(),
+        commit_a.change_uid
+    );
+    assert_eq!(
+        read_commit_file(&repo, c_a_oid, "src/a.rs").as_deref(),
+        Some("pub fn a() {}\n")
+    );
+    assert!(
+        read_commit_file(&repo, c_a_oid, "src/b.rs").is_none(),
+        "lane-a commit must not sweep lane-b's src/b.rs"
+    );
+    let lib_in_a = read_commit_file(&repo, c_a_oid, "src/lib.rs").unwrap();
+    assert!(lib_in_a.contains("line_2_lane_a_1"));
+    assert!(
+        !lib_in_a.contains("line_15_lane_b"),
+        "lane-a commit must not sweep lane-b's hunk in src/lib.rs"
+    );
+    assert!(lib_in_a.contains("line_15\n"));
+
+    // Sibling lane-b's uncommitted edits MUST remain byte-for-byte intact on disk!
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/b.rs")).unwrap(),
+        "pub fn b() {}\n"
+    );
+    let disk_lib = fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
+    assert_eq!(disk_lib, edited_lib);
+
+    // `.git/index` reflects lane-a's committed tree (src/a.rs + line_2_lane_a, NOT src/b.rs).
+    let index = Index::read_path(&repo.index_path(), OidKind::Sha1).unwrap();
+    assert!(index.entries.iter().any(|e| e.path == "src/a.rs"));
+    assert!(!index.entries.iter().any(|e| e.path == "src/b.rs"));
+
+    // lane-b's hunk was refreshed for the +2 line shift and can now commit independently onto base_oid!
+    let lane_b_after_a = load_lane(repo.common_dir(), "lane-b").unwrap();
+    assert_eq!(lane_b_after_a.owned_hunks.len(), 1);
+    assert_eq!(lane_b_after_a.owned_hunks[0].base_start, 17);
+
+    let commit_b = commit_lane(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lane-b",
+        "feat(b): bottom hunk and b.rs\n",
+        sig(201),
+        sig(201),
+        false,
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    let c_b_oid = Oid::from_hex(&commit_b.commit_oid).unwrap();
+    let c_b_obj = Commit::decode(&repo.get_object(&c_b_oid).unwrap().payload).unwrap();
+    assert_eq!(c_b_obj.parents, vec![base_oid]);
+    assert!(read_commit_file(&repo, c_b_oid, "src/a.rs").is_none());
+    assert_eq!(
+        read_commit_file(&repo, c_b_oid, "src/b.rs").as_deref(),
+        Some("pub fn b() {}\n")
+    );
+    let lib_in_b = read_commit_file(&repo, c_b_oid, "src/lib.rs").unwrap();
+    assert!(lib_in_b.contains("line_15_lane_b"));
+    assert!(!lib_in_b.contains("line_2_lane_a_1"));
+
+    // Composite working tree still contains both lane-a and lane-b changes!
+    let final_disk_lib = fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
+    assert!(final_disk_lib.contains("line_2_lane_a_1"));
+    assert!(final_disk_lib.contains("line_15_lane_b"));
+}
+
+#[test]
+fn same_hunk_overlap_fails_closed_without_partial_commit() {
+    let dir = TempDir::new().unwrap();
+    let (mut repo, base_oid) = init_repo_with_files(dir.path(), &[("app.txt", b"a\nb\nc\n")]);
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+    create_lane(
+        &mut repo, &kstore, "lane-a", None, None, true, "dev", "ws-1",
+    )
+    .unwrap();
+    create_lane(
+        &mut repo, &kstore, "lane-b", None, None, true, "dev", "ws-1",
+    )
+    .unwrap();
+
+    fs::write(dir.path().join("app.txt"), b"a\nb_changed\nc\n").unwrap();
+    assign_hunk_spec(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lane-a",
+        "app.txt:2-2",
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+
+    // Assigning the same hunk to lane-b MUST fail closed.
+    let assign_err = assign_hunk_spec(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lane-b",
+        "app.txt:2-2",
+        "dev",
+        "ws-1",
+    )
+    .unwrap_err();
+    assert!(matches!(assign_err, KineticError::InvalidConflict(_)));
+
+    // Even if overlapping ownership is manually persisted, commit_lane MUST fail closed.
+    let hunks = decompose_file_hunks("app.txt", b"a\nb\nc\n", b"a\nb_changed\nc\n").unwrap();
+    let mut lb = load_lane(repo.common_dir(), "lane-b").unwrap();
+    lb.owned_hunks = hunks;
+    save_lane(repo.common_dir(), &lb).unwrap();
+
+    let commit_err = commit_lane(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lane-a",
+        "should fail\n",
+        sig(200),
+        sig(200),
+        false,
+        "dev",
+        "ws-1",
+    )
+    .unwrap_err();
+    assert!(matches!(commit_err, KineticError::InvalidConflict(_)));
+    assert_eq!(
+        load_lane(repo.common_dir(), "lane-a")
+            .unwrap()
+            .head_commit_oid,
+        base_oid.to_hex()
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("app.txt")).unwrap(),
+        "a\nb_changed\nc\n"
+    );
+}
+
+#[test]
+fn unapply_and_apply_lossless_round_trip_and_conflict_manifest() {
+    let dir = TempDir::new().unwrap();
+    let (mut repo, _) =
+        init_repo_with_files(dir.path(), &[("shared.txt", b"1\n2\n3\n4\n5\n6\n7\n8\n")]);
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+    create_lane(
+        &mut repo, &kstore, "lane-a", None, None, true, "dev", "ws-1",
+    )
+    .unwrap();
+    create_lane(
+        &mut repo, &kstore, "lane-b", None, None, true, "dev", "ws-1",
+    )
+    .unwrap();
+
+    fs::write(
+        dir.path().join("shared.txt"),
+        b"1\n2_lane_a\n3\n4\n5\n6\n7_lane_b\n8\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("only_a.txt"), b"from_a\n").unwrap();
+
+    assign_file(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lane-a",
+        "only_a.txt",
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    assign_hunk_spec(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lane-a",
+        "shared.txt:2-2",
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    assign_hunk_spec(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lane-b",
+        "shared.txt:7-7",
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+
+    let unapplied = unapply_lane(&mut repo, &kstore, dir.path(), "lane-a", "dev", "ws-1").unwrap();
+    assert!(!unapplied.lane.applied);
+    assert!(unapplied.unapplied_tree_oid.is_some());
+    assert!(!dir.path().join("only_a.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("shared.txt")).unwrap(),
+        "1\n2\n3\n4\n5\n6\n7_lane_b\n8\n"
+    );
+
+    // Re-apply cleanly restores both `only_a.txt` and `2_lane_a` alongside `7_lane_b`.
+    let applied = apply_lane(&mut repo, &kstore, dir.path(), "lane-a", "dev", "ws-1").unwrap();
+    assert!(applied.lane.applied);
+    assert!(applied.conflict_manifest_id.is_none());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("only_a.txt")).unwrap(),
+        "from_a\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("shared.txt")).unwrap(),
+        "1\n2_lane_a\n3\n4\n5\n6\n7_lane_b\n8\n"
+    );
+
+    // Now unapply lane-a again, edit line 2 on disk under lane-b, and apply lane-a -> ConflictManifest!
+    unapply_lane(&mut repo, &kstore, dir.path(), "lane-a", "dev", "ws-1").unwrap();
+    fs::write(
+        dir.path().join("shared.txt"),
+        b"1\n2_lane_b_conflict\n3\n4\n5\n6\n7_lane_b\n8\n",
+    )
+    .unwrap();
+    assign_hunk_spec(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lane-b",
+        "shared.txt:2-2",
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+
+    let applied_conflict =
+        apply_lane(&mut repo, &kstore, dir.path(), "lane-a", "dev", "ws-1").unwrap();
+    assert!(applied_conflict.conflict_manifest_id.is_some());
+    assert_eq!(
+        applied_conflict.conflicted_paths,
+        vec!["shared.txt".to_string()]
+    );
+    let manifest_id = applied_conflict.conflict_manifest_id.unwrap();
+    assert!(
+        !kstore
+            .get_conflict_manifest(&manifest_id)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn kjournal_undo_reverses_commit_lane_and_unapply_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let (mut repo, base_oid) = init_repo_with_files(dir.path(), &[("file.txt", b"one\ntwo\n")]);
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+    create_lane(
+        &mut repo, &kstore, "lane-a", None, None, true, "dev", "ws-1",
+    )
+    .unwrap();
+    fs::write(dir.path().join("file.txt"), b"one\ntwo_edit\n").unwrap();
+    fs::write(dir.path().join("extra.txt"), b"extra\n").unwrap();
+
+    assign_hunk_spec(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lane-a",
+        "file.txt:2-2",
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    assign_file(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lane-a",
+        "extra.txt",
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+
+    let committed = commit_lane(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lane-a",
+        "feat: commit\n",
+        sig(210),
+        sig(210),
+        false,
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    assert_ne!(committed.commit_oid, base_oid.to_hex());
+    assert!(
+        load_lane(repo.common_dir(), "lane-a")
+            .unwrap()
+            .owned_files
+            .is_empty()
+    );
+
+    // Undo commit_lane -> lane-a returns to base_oid with pending owned_files & owned_hunks restored!
+    let preview = kstore.journal().preview_undo(1).unwrap();
+    assert!(!preview.heads_removed.is_empty());
+
+    let undone = undo_lane_op(&mut repo, &kstore, dir.path(), 1, "dev", "ws-1").unwrap();
+    assert_eq!(undone.restored_lanes, vec!["lane-a".to_string()]);
+    let restored_lane = load_lane(repo.common_dir(), "lane-a").unwrap();
+    assert_eq!(restored_lane.head_commit_oid, base_oid.to_hex());
+    assert_eq!(restored_lane.owned_files, vec!["extra.txt".to_string()]);
+    assert_eq!(restored_lane.owned_hunks.len(), 1);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("file.txt")).unwrap(),
+        "one\ntwo_edit\n"
+    );
+}
+
+#[test]
+fn absorb_into_lanes_routes_unambiguously_and_fails_closed_on_ambiguity() {
+    let dir = TempDir::new().unwrap();
+    let (mut repo, _) = init_repo_with_files(
+        dir.path(),
+        &[("a.txt", b"h1\nh2\nh3\n"), ("b.txt", b"x1\nx2\nx3\n")],
+    );
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+    create_lane(
+        &mut repo, &kstore, "lane-a", None, None, true, "dev", "ws-1",
+    )
+    .unwrap();
+    create_lane(
+        &mut repo, &kstore, "lane-b", None, None, true, "dev", "ws-1",
+    )
+    .unwrap();
+
+    // Commit an edit to `a.txt` on `lane-a` so ancestor commit provenance identifies `lane-a`.
+    fs::write(dir.path().join("a.txt"), b"h1\nh2_by_a\nh3\n").unwrap();
+    assign_hunk_spec(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lane-a",
+        "a.txt:2-2",
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    commit_lane(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lane-a",
+        "feat(a): touch h2\n",
+        sig(220),
+        sig(220),
+        false,
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+
+    // Now edit line 2 in `a.txt` again (unassigned) + touch `b.txt` line 2 (owned by no lane).
+    fs::write(dir.path().join("a.txt"), b"h1\nh2_by_a_followup\nh3\n").unwrap();
+    fs::write(dir.path().join("b.txt"), b"x1\nx2_ambig\nx3\n").unwrap();
+
+    let dry = absorb_into_lanes(&mut repo, &kstore, dir.path(), None, true, "dev", "ws-1").unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.routed.len(), 1);
+    assert_eq!(dry.routed[0].lane, "lane-a");
+    assert_eq!(dry.routed[0].path, "a.txt");
+    assert_eq!(dry.ambiguous.len(), 1);
+    assert_eq!(dry.ambiguous[0].path, "b.txt");
+    // Dry run must NOT mutate disk.
+    assert!(
+        load_lane(repo.common_dir(), "lane-a")
+            .unwrap()
+            .owned_hunks
+            .is_empty()
+    );
+
+    // Non-dry-run with ambiguous `b.txt` MUST fail closed.
+    let err =
+        absorb_into_lanes(&mut repo, &kstore, dir.path(), None, false, "dev", "ws-1").unwrap_err();
+    assert!(matches!(err, KineticError::InvalidConflict(_)));
+
+    // Revert `b.txt` so only unambiguous `a.txt` remains -> succeeds!
+    fs::write(dir.path().join("b.txt"), b"x1\nx2\nx3\n").unwrap();
+    let applied =
+        absorb_into_lanes(&mut repo, &kstore, dir.path(), None, false, "dev", "ws-1").unwrap();
+    assert_eq!(applied.routed.len(), 1);
+    assert!(applied.ambiguous.is_empty());
+    assert!(applied.op_id.is_some());
+    assert_eq!(
+        load_lane(repo.common_dir(), "lane-a")
+            .unwrap()
+            .owned_hunks
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn auto_attribute_unassigned_supports_arks_lane_and_lease_scopes() {
+    let dir = TempDir::new().unwrap();
+    let (mut repo, _) = init_repo_with_files(
+        dir.path(),
+        &[
+            ("src/auth.rs", b"auth1\nauth2\n"),
+            ("src/ui.rs", b"ui1\nui2\n"),
+        ],
+    );
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+    create_lane(
+        &mut repo,
+        &kstore,
+        "lane-auth",
+        None,
+        None,
+        true,
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    create_lane(
+        &mut repo, &kstore, "lane-ui", None, None, true, "dev", "ws-1",
+    )
+    .unwrap();
+
+    // Acquire a scoped intent lease on `path:src/auth.rs` bound via `holder = "lane-auth"`.
+    let mut lease_store = IntentLeaseStore::open(repo.common_dir()).unwrap();
+    lease_store
+        .acquire_path(
+            "src/auth.rs",
+            "lane-auth",
+            "ws-1",
+            1,
+            Duration::from_secs(60),
+            "lane:lane-auth",
+        )
+        .unwrap();
+
+    fs::write(dir.path().join("src/auth.rs"), b"auth1\nauth2_new\n").unwrap();
+    fs::write(dir.path().join("src/ui.rs"), b"ui1\nui2_new\n").unwrap();
+    fs::write(dir.path().join("src/new_ui.rs"), b"new_ui\n").unwrap();
+
+    // Lease routes `src/auth.rs` to `lane-auth`; preferred `ARKS_LANE=lane-ui` routes the rest to `lane-ui`.
+    let out = auto_attribute_unassigned(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        Some("lane-ui"),
+        &[],
+        arks_lease::now_ms(),
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    assert!(out.op_id.is_some());
+    assert!(out.skipped_conflicts.is_empty());
+
+    let auth_lane = load_lane(repo.common_dir(), "lane-auth").unwrap();
+    assert_eq!(auth_lane.owned_hunks.len(), 1);
+    assert_eq!(auth_lane.owned_hunks[0].path, "src/auth.rs");
+
+    let ui_lane = load_lane(repo.common_dir(), "lane-ui").unwrap();
+    assert_eq!(ui_lane.owned_files, vec!["src/new_ui.rs".to_string()]);
+    assert_eq!(ui_lane.owned_hunks.len(), 1);
+    assert_eq!(ui_lane.owned_hunks[0].path, "src/ui.rs");
+}

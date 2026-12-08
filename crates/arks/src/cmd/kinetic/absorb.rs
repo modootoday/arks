@@ -138,7 +138,6 @@ pub fn cmd_absorb(args: &[String]) -> CliResult<()> {
         rewrites.push((*old_oid, *new_oid));
     }
 
-    colocated::update_local_branches_pointing_at(&mut repo, &mut view, &rewrites)?;
     materialize_commit_to_worktree(&repo, &outcome.new_tip_oid, Some(&wc_oid))?;
     colocated::sync_colocated_head_and_index(
         &mut repo,
@@ -171,6 +170,10 @@ pub fn cmd_absorb(args: &[String]) -> CliResult<()> {
             ),
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    crate::cmd::kinetic::sync_bookmarks_after_rewrites(
+        &mut repo, &kstore, &rewrites, &actor, &ws_id,
+    )?;
 
     if json_out {
         println!(

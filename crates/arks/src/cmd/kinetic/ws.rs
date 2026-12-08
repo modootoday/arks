@@ -30,7 +30,7 @@ Manage isolated parallel workspaces sharing one `.git` object store
 (also `arks kinetic workspace` / `arks kinetic ws`).
 
 Subcommands:
-  spawn     <id> [--colocate] [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--json]
+  spawn     <id> [--colocate] [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--json]
   exec      <id> [--read <p> | --write <p> --content <s> | --delete <p> | --diff | --commit -m <msg>] [--json]
   list      [--json]
   remove    <id> [--keep-files] [--json]       (alias: rm)
@@ -53,7 +53,7 @@ pub fn cmd_ws(args: &[String]) -> CliResult<()> {
         "spawn" => {
             if wants_help_flag(rest) {
                 println!(
-                    "Usage: arks workspace spawn <id> [--colocate] [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--json]\n\n\
+                    "Usage: arks workspace spawn <id> [--colocate] [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--json]\n\n\
                      Spawn a new isolated workspace (auto-enables Kinetic mode if not already active; `--colocate` registers a stock-Git linked worktree)."
                 );
                 return Ok(());
@@ -134,6 +134,7 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
     let mut from_expr: Option<String> = None;
     let mut profile_name: Option<String> = None;
     let mut dir_override: Option<PathBuf> = None;
+    let mut share_cache_cfg: Option<arks_kinetic::cow_ws::ShareCacheConfig> = None;
     let mut json_out = false;
 
     let mut i = 0;
@@ -168,6 +169,23 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
                 }
                 from_expr = Some(args[i + 1].clone());
                 i += 2;
+            }
+            "--share-cache" => {
+                share_cache_cfg = Some(arks_kinetic::cow_ws::ShareCacheConfig::default_enabled());
+                i += 1;
+            }
+            other if other.starts_with("--share-cache=") => {
+                let raw = other.trim_start_matches("--share-cache=");
+                let paths: Vec<String> = raw.split(',').map(|s| s.trim().to_string()).collect();
+                if paths.is_empty() || paths.iter().any(|p| p.is_empty()) {
+                    return Err(CliError::Usage(format!(
+                        "invalid `--share-cache` path list `{raw}`"
+                    )));
+                }
+                let cfg = arks_kinetic::cow_ws::ShareCacheConfig::with_paths(paths)
+                    .map_err(|e| CliError::Usage(e.to_string()))?;
+                share_cache_cfg = Some(cfg);
+                i += 1;
             }
             "--profile" => {
                 if i + 1 >= args.len() {
@@ -228,6 +246,12 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
         (false, None) => WorkspaceTier::InMemory,
     };
 
+    if share_cache_cfg.is_some() && !matches!(tier, WorkspaceTier::Cow | WorkspaceTier::Physical) {
+        return Err(CliError::Usage(
+            "`--share-cache` requires a materialized `--cow` or `--physical` workspace".into(),
+        ));
+    }
+
     let ws_id =
         ws_id.ok_or_else(|| CliError::Usage("usage: arks ws spawn <workspace-id> ...".into()))?;
     colocated::validate_workspace_id(&ws_id)?;
@@ -265,6 +289,7 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
         ));
     };
 
+    let mut bound_shared_cache: Vec<String> = Vec::new();
     let (rec, files_materialized) = match tier {
         WorkspaceTier::InMemory => {
             let rec = spawn_in_memory_workspace(&repo, &ws_id, base_oid)
@@ -333,6 +358,38 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
             let wt_path = colocated::linked_worktree_info_for_workspace(&repo, &ws_id)
                 .map(|info| colocated::normalize_git_path(&info.worktree_path))
                 .unwrap_or_else(|| colocated::normalize_git_path(&target_dir));
+
+            if let Some(ref sc_cfg) = share_cache_cfg {
+                let eff = sc_cfg
+                    .effective_paths(profile.as_ref())
+                    .map_err(|e| CliError::Msg(e.to_string()))?;
+                let primary_wt = work_tree(&repo).ok();
+                match arks_kinetic::cow_ws::bind_shared_cache(
+                    repo.common_dir(),
+                    primary_wt.as_deref(),
+                    &target_dir,
+                    &eff,
+                ) {
+                    Ok(bound) => {
+                        let cache_root =
+                            arks_kinetic::cow_ws::shared_cache_root_for_repo(repo.common_dir())
+                                .map_err(|e| CliError::Msg(e.to_string()))?;
+                        arks_kinetic::cow_ws::save_workspace_share_cache(
+                            repo.common_dir(),
+                            &ws_id,
+                            &bound,
+                            &cache_root,
+                        )
+                        .map_err(|e| CliError::Msg(e.to_string()))?;
+                        bound_shared_cache = bound;
+                    }
+                    Err(e) => {
+                        let _ = colocated::unregister_linked_worktree_for_workspace(&repo, &ws_id);
+                        let _ = fs::remove_dir_all(&target_dir);
+                        return Err(CliError::Msg(e.to_string()));
+                    }
+                }
+            }
 
             let rec = WorkspaceRecord {
                 workspace_id: ws_id.clone(),
@@ -419,6 +476,7 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
                 "profile": rec.profile,
                 "root_path": rec.root_path,
                 "git_worktree_path": git_worktree_path,
+                "shared_cache_paths": bound_shared_cache,
                 "files_materialized": files_materialized,
                 "spawn_us": elapsed_us,
             }))
@@ -682,6 +740,14 @@ fn cmd_ws_list(args: &[String]) -> CliResult<()> {
                     .as_ref()
                     .and_then(|info| info.head_oid.clone())
                     .unwrap_or_else(|| r.current_commit_oid.clone());
+                let shared_cache_paths = arks_kinetic::cow_ws::load_workspace_share_cache(
+                    repo.common_dir(),
+                    &r.workspace_id,
+                )
+                .ok()
+                .flatten()
+                .map(|m| m.shared_cache_paths)
+                .unwrap_or_default();
                 serde_json::json!({
                     "workspace_id": r.workspace_id,
                     "tier": r.tier,
@@ -690,6 +756,7 @@ fn cmd_ws_list(args: &[String]) -> CliResult<()> {
                     "profile": r.profile,
                     "root_path": r.root_path,
                     "git_worktree_path": git_worktree_path,
+                    "shared_cache_paths": shared_cache_paths,
                     "dirty_overlay_paths": r.in_memory.as_ref().map(|m| m.overlay.len()).unwrap_or(0),
                 })
             })

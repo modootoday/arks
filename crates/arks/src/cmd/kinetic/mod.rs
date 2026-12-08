@@ -7,6 +7,7 @@
 
 pub mod absorb;
 pub mod amend;
+pub mod bookmark;
 pub mod colocated;
 pub mod compose;
 pub mod conflict;
@@ -14,6 +15,7 @@ pub mod converge;
 pub mod draft;
 pub mod fabric;
 pub mod history;
+pub mod lane;
 pub mod mode;
 pub mod push_onto;
 pub mod revset_cmd;
@@ -326,6 +328,17 @@ pub fn open_kinetic_and_sync(
                             .and_then(|raw| Commit::decode(&raw.payload).ok())
                             .is_some_and(|c| !c.parents.contains(&pre_wc));
                     if is_in_place_amend {
+                        if let Ok(post_env) = kstore.get_or_synth_envelope(&repo, &post_wc) {
+                            let _ = arks_kinetic::advance_bookmarks_for_change_rewrite(
+                                &mut repo,
+                                &kstore,
+                                post_env.change_uid,
+                                &pre_wc,
+                                &post_wc,
+                                &actor,
+                                &ws,
+                            );
+                        }
                         let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
                         let ctx = build_revset_ctx(&repo, &kstore, &dag, &view);
                         let mutable_set: BTreeSet<String> = evaluate("mutable()", &ctx)
@@ -365,6 +378,9 @@ pub fn open_kinetic_and_sync(
                                     ),
                                 )
                                 .map_err(|e| CliError::Msg(e.to_string()))?;
+                            let _ = sync_bookmarks_after_rewrites(
+                                &mut repo, &kstore, &rewrites, &actor, &ws,
+                            );
                         }
                     }
                 }
@@ -1169,6 +1185,37 @@ pub(crate) fn restack_mutable_descendants(
     }
 
     Ok((rewrites, new_wc, restacked))
+}
+
+/// Advance Kinetic bookmarks across `(old_oid, new_oid)` commit rewrites so
+/// `RepoView.refs`, `RepoView.bookmark_changes`, and `refs/heads/*` stay
+/// synchronized across `ChangeUid` evolution (detecting `RefState::Conflicted`
+/// on external Git divergence or ambiguous splits).
+pub(crate) fn sync_bookmarks_after_rewrites(
+    repo: &mut Repository,
+    kstore: &KineticStore,
+    rewrites: &[(Oid, Oid)],
+    actor: &str,
+    ws_id: &str,
+) -> CliResult<()> {
+    for &(old_oid, new_oid) in rewrites {
+        if old_oid == new_oid {
+            continue;
+        }
+        if let Ok(env) = kstore.get_or_synth_envelope(repo, &new_oid) {
+            arks_kinetic::advance_bookmarks_for_change_rewrite(
+                repo,
+                kstore,
+                env.change_uid,
+                &old_oid,
+                &new_oid,
+                actor,
+                ws_id,
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Return true if `args` contains an explicit revision argument BEFORE `--`

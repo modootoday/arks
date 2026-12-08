@@ -24,6 +24,7 @@ pub mod absorb;
 pub mod ast_merge;
 pub mod atomic;
 pub mod attest;
+pub mod bookmark;
 pub mod conflict;
 pub mod cow_ws;
 pub mod dag;
@@ -34,6 +35,7 @@ pub mod error;
 pub mod format;
 pub mod intent_graph;
 pub mod journal;
+pub mod lanes;
 pub mod mem_ws;
 pub mod notes_history;
 pub mod resolvers;
@@ -51,6 +53,7 @@ pub use attest::{
     load_attestation, record_attestation, record_attestation_with_dsse, record_signed_attestation,
     verified_commit_and_change_sets, verify_attestation_chain,
 };
+pub use bookmark::*;
 pub use conflict::{
     AlgebraicMergeOutcome, ConflictExpr, ConflictManifest, DetectedRename, EntryTerm, PathConflict,
     SameChangePolicy, TextMergeResult, find_all_lcas, merge_commits_with_lcas,
@@ -81,7 +84,7 @@ pub use format::{
     KINETIC_FORMAT_DISABLED_MARKER, KINETIC_FORMAT_MARKER, attestations_dir, conflicts_dir,
     dag_dir, disable_kinetic_marker, ensure_kinetic_layout, format_path, is_kinetic_enabled,
     is_two_hex_dir_name, journal_dir, journal_heads_dir, journal_ops_dir, journal_views_dir,
-    kinetic_root, kmeta_dir, list_object_files, meta_dir, purge_kinetic_sidecar,
+    kinetic_root, kmeta_dir, lanes_dir, list_object_files, meta_dir, purge_kinetic_sidecar,
     resolve_object_path, sharded_object_path, workspaces_dir,
 };
 pub use intent_graph::{
@@ -92,6 +95,7 @@ pub use journal::{
     GcJournalReport, JournalIntegrityReport, Operation, OperationJournal, RefState, RepoView,
     UndoPreview, WorkspaceView, WriterPinGuard,
 };
+pub use lanes::*;
 pub use mem_ws::{
     InMemoryWorkspace, OverlayDiffEntry, OverlayEdit, apply_overlay_to_tree, lookup_tree_path,
 };

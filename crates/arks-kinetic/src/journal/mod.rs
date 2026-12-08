@@ -65,6 +65,13 @@ pub struct WorkspaceView {
     pub change_uid: Option<String>,
 }
 
+/// Remote tracking metadata for a Kinetic bookmark inside `RepoView`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BookmarkTrackView {
+    pub remote: String,
+    pub merge: String,
+}
+
 /// Immutable snapshot of repository state captured at the end of an Operation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoView {
@@ -83,6 +90,12 @@ pub struct RepoView {
     pub visible_heads: BTreeSet<String>,
     #[serde(default)]
     pub lease_epoch: u64,
+    /// Bookmark short name (without `refs/heads/`) -> tracked `ChangeUid` (base32).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bookmark_changes: BTreeMap<String, String>,
+    /// Bookmark short name -> remote tracking configuration (`remote` and `merge` ref).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bookmark_tracking: BTreeMap<String, BookmarkTrackView>,
 }
 
 impl RepoView {
@@ -242,6 +255,16 @@ impl RepoView {
 
         let lease_epoch =
             merge_lease_epochs(base.lease_epoch, side1.lease_epoch, side2.lease_epoch);
+        let bookmark_changes = merge_map_three_way(
+            &base.bookmark_changes,
+            &side1.bookmark_changes,
+            &side2.bookmark_changes,
+        );
+        let bookmark_tracking = merge_map_three_way(
+            &base.bookmark_tracking,
+            &side1.bookmark_tracking,
+            &side2.bookmark_tracking,
+        );
 
         Self {
             head_ref,
@@ -251,8 +274,45 @@ impl RepoView {
             change_index,
             visible_heads,
             lease_epoch,
+            bookmark_changes,
+            bookmark_tracking,
         }
     }
+}
+
+fn merge_map_three_way<V: Clone + Eq + Ord>(
+    base: &BTreeMap<String, V>,
+    s1: &BTreeMap<String, V>,
+    s2: &BTreeMap<String, V>,
+) -> BTreeMap<String, V> {
+    let mut keys: BTreeSet<&String> = BTreeSet::new();
+    keys.extend(base.keys());
+    keys.extend(s1.keys());
+    keys.extend(s2.keys());
+    let mut out = BTreeMap::new();
+    for k in keys {
+        let b_val = base.get(k);
+        let s1_val = s1.get(k);
+        let s2_val = s2.get(k);
+        let merged = if s1_val == s2_val {
+            s1_val.cloned()
+        } else if s1_val == b_val {
+            s2_val.cloned()
+        } else if s2_val == b_val {
+            s1_val.cloned()
+        } else {
+            match (s1_val, s2_val) {
+                (Some(a), Some(b)) => Some(a.max(b).clone()),
+                (Some(a), None) => Some(a.clone()),
+                (None, Some(b)) => Some(b.clone()),
+                (None, None) => None,
+            }
+        };
+        if let Some(val) = merged {
+            out.insert(k.clone(), val);
+        }
+    }
+    out
 }
 
 fn merge_opt_field(

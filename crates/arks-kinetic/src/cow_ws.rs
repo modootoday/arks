@@ -3,11 +3,13 @@
 //!
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §6.1, §6.3.
 
-use crate::atomic::now_ms;
+use crate::atomic::{now_ms, remove_file_if_exists, sha256_hex, write_atomic_nosync};
 use crate::error::KineticError;
 use crate::format::{ensure_kinetic_layout, workspaces_dir};
+use crate::journal::WorkspaceView;
 use crate::mem_ws::InMemoryWorkspace;
 use crate::resolvers::glob_match;
+use crate::store::KineticStore;
 use arks_hash::ObjectFormat;
 use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeMode};
 use arks_oid::{Oid, OidKind};
@@ -15,7 +17,7 @@ use arks_repo::Repository;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Execution tier of a registered Kinetic workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,6 +452,10 @@ pub fn remove_workspace_record(
     let _ =
         crate::atomic::remove_file_if_exists(&dir.join(format!("{workspace_id}.dirstate.json")));
     let _ = crate::atomic::remove_file_if_exists(&dir.join(format!("{workspace_id}.dirstate.bin")));
+    let _ = remove_file_if_exists(
+        &dir.join(".share-cache")
+            .join(format!("{workspace_id}.json")),
+    );
     Ok(())
 }
 
@@ -752,6 +758,546 @@ fn validate_workspace_id(id: &str) -> Result<(), KineticError> {
         )));
     }
     Ok(())
+}
+
+/// Default ecosystem build/package cache directories eligible for opt-in `--share-cache`.
+pub const DEFAULT_SHARE_CACHE_DIRS: &[&str] = &["target", ".cargo", "node_modules"];
+
+/// Return the default ecosystem build-cache directories (`target`, `.cargo`, `node_modules`).
+pub fn default_share_cache_dirs() -> Vec<String> {
+    DEFAULT_SHARE_CACHE_DIRS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// Configuration for opt-in `--share-cache` CoW workspace build-cache sharing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareCacheConfig {
+    pub enabled: bool,
+    #[serde(default)]
+    pub rel_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_key: Option<String>,
+}
+
+impl ShareCacheConfig {
+    /// Construct an enabled `--share-cache` config using default ecosystem cache directories.
+    pub fn default_enabled() -> Self {
+        Self {
+            enabled: true,
+            rel_paths: Vec::new(),
+            repo_key: None,
+        }
+    }
+
+    /// Construct an enabled `--share-cache` config with explicitly validated relative paths.
+    pub fn with_paths(rel_paths: Vec<String>) -> Result<Self, KineticError> {
+        let mut validated = Vec::with_capacity(rel_paths.len());
+        let mut seen = BTreeSet::new();
+        for raw in rel_paths {
+            let norm = validate_share_cache_rel_path(&raw)?;
+            if seen.insert(norm.clone()) {
+                validated.push(norm);
+            }
+        }
+        Ok(Self {
+            enabled: true,
+            rel_paths: validated,
+            repo_key: None,
+        })
+    }
+
+    /// Resolve the effective cache relative paths, filtering default dirs that conflict
+    /// with an active sparse `profile` cone.
+    pub fn effective_paths(
+        &self,
+        profile: Option<&SparseProfile>,
+    ) -> Result<Vec<String>, KineticError> {
+        if !self.enabled {
+            return Ok(Vec::new());
+        }
+        if self.rel_paths.is_empty() {
+            let mut out = Vec::new();
+            for dir in default_share_cache_dirs() {
+                if let Some(prof) = profile
+                    && !prof.include.is_empty()
+                    && prof.matches_path(&dir)
+                {
+                    continue;
+                }
+                out.push(dir);
+            }
+            return Ok(out);
+        }
+        let mut out = Vec::with_capacity(self.rel_paths.len());
+        let mut seen = BTreeSet::new();
+        for raw in &self.rel_paths {
+            let norm = validate_share_cache_rel_path(raw)?;
+            if seen.insert(norm.clone()) {
+                out.push(norm);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Sidecar metadata recording shared-cache bindings for a Kinetic workspace without
+/// altering [`WorkspaceRecord`]'s public struct fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceShareCacheMetadata {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub shared_cache_paths: Vec<String>,
+    pub cache_root: String,
+    pub updated_at_ms: u64,
+}
+
+fn share_cache_meta_path(common_dir: &Path, workspace_id: &str) -> PathBuf {
+    workspaces_dir(common_dir)
+        .join(".share-cache")
+        .join(format!("{workspace_id}.json"))
+}
+
+/// Persist shared-cache binding metadata for `workspace_id` under
+/// `.git/arks/kinetic/workspaces/.share-cache/<workspace_id>.json`.
+pub fn save_workspace_share_cache(
+    common_dir: &Path,
+    workspace_id: &str,
+    shared_cache_paths: &[String],
+    cache_root: &Path,
+) -> Result<(), KineticError> {
+    validate_workspace_id(workspace_id)?;
+    let wdir = workspaces_dir(common_dir);
+    if !wdir.is_dir() {
+        ensure_kinetic_layout(common_dir)?;
+    }
+    let meta = WorkspaceShareCacheMetadata {
+        workspace_id: workspace_id.to_string(),
+        shared_cache_paths: shared_cache_paths.to_vec(),
+        cache_root: normalize_git_path(cache_root),
+        updated_at_ms: now_ms(),
+    };
+    let bytes = serde_json::to_vec_pretty(&meta)?;
+    write_atomic_nosync(&share_cache_meta_path(common_dir, workspace_id), &bytes)
+}
+
+/// Load persisted shared-cache binding metadata for `workspace_id`, if present.
+pub fn load_workspace_share_cache(
+    common_dir: &Path,
+    workspace_id: &str,
+) -> Result<Option<WorkspaceShareCacheMetadata>, KineticError> {
+    validate_workspace_id(workspace_id)?;
+    let path = share_cache_meta_path(common_dir, workspace_id);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&path)?;
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+fn normalize_git_path(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(&raw);
+    stripped.replace('\\', "/")
+}
+
+#[cfg(windows)]
+fn strip_verbatim_path(p: PathBuf) -> PathBuf {
+    let raw = p.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p
+    }
+}
+
+/// Register a physical linked worktree in Kinetic (`WorkspaceRecord` with
+/// `WorkspaceTier::Physical` and `K-Journal` `RepoView.workspaces` `WorkspaceView`),
+/// unifying `arks worktree add` with `arks ws spawn --colocate`.
+pub fn register_worktree_workspace(
+    repo: &Repository,
+    kstore: &KineticStore,
+    ws_id: &str,
+    wt_path: &Path,
+    head_oid: &Oid,
+    actor: &str,
+) -> Result<WorkspaceRecord, KineticError> {
+    validate_workspace_id(ws_id)?;
+    let resolved_path = fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
+    let norm_path = normalize_git_path(&resolved_path);
+    let head_hex = head_oid.to_hex();
+
+    let rec = WorkspaceRecord {
+        workspace_id: ws_id.to_string(),
+        tier: WorkspaceTier::Physical,
+        base_commit_oid: head_hex.clone(),
+        current_commit_oid: head_hex.clone(),
+        profile: None,
+        root_path: Some(norm_path),
+        created_at_ms: now_ms(),
+        in_memory: None,
+    };
+    save_workspace_record(repo.common_dir(), &rec)?;
+
+    let (heads, mut view) = kstore.journal().current_view()?;
+    let env = kstore.get_or_synth_envelope(repo, head_oid)?;
+    view.workspaces.insert(
+        ws_id.to_string(),
+        WorkspaceView {
+            workspace_id: ws_id.to_string(),
+            commit_oid: head_hex.clone(),
+            change_uid: Some(env.change_uid.to_base32()),
+        },
+    );
+    view.visible_heads.insert(head_hex);
+
+    kstore.journal().commit_op(
+        heads,
+        &view,
+        actor,
+        ws_id,
+        vec![
+            "arks".into(),
+            "worktree".into(),
+            "add".into(),
+            ws_id.to_string(),
+        ],
+        format!("register physical worktree workspace `{ws_id}`"),
+    )?;
+
+    Ok(rec)
+}
+
+/// Unregister a physical linked worktree from Kinetic (`WorkspaceRecord`, dirstate,
+/// share-cache sidecar, and `K-Journal` `RepoView.workspaces`), unifying
+/// `arks worktree remove|prune` with `arks ws remove`.
+pub fn unregister_worktree_workspace(
+    repo: &Repository,
+    kstore: &KineticStore,
+    ws_id: &str,
+    actor: &str,
+) -> Result<(), KineticError> {
+    validate_workspace_id(ws_id)?;
+    remove_workspace_record(repo.common_dir(), ws_id, false)?;
+
+    let (heads, mut view) = kstore.journal().current_view()?;
+    if let Some(old_ws) = view.workspaces.remove(ws_id) {
+        let mut still_referenced = view.head_oid.as_deref() == Some(old_ws.commit_oid.as_str());
+        if !still_referenced {
+            still_referenced = view
+                .refs
+                .values()
+                .any(|s| s.targets().contains(&old_ws.commit_oid.as_str()));
+        }
+        if !still_referenced {
+            still_referenced = view
+                .workspaces
+                .values()
+                .any(|w| w.commit_oid == old_ws.commit_oid);
+        }
+        if !still_referenced {
+            view.visible_heads.remove(&old_ws.commit_oid);
+        }
+
+        kstore.journal().commit_op(
+            heads,
+            &view,
+            actor,
+            ws_id,
+            vec![
+                "arks".into(),
+                "worktree".into(),
+                "remove".into(),
+                ws_id.to_string(),
+            ],
+            format!("unregister physical worktree workspace `{ws_id}`"),
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Validate a relative cache path for `--share-cache`.
+///
+/// Rejects empty strings, leading/trailing slashes, backslashes, drive prefixes (`:`),
+/// `.`, `..`, NUL/control characters, `.git`, and `.arks`.
+pub fn validate_share_cache_rel_path(raw: &str) -> Result<String, KineticError> {
+    if raw.is_empty()
+        || raw.trim().is_empty()
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.contains('\\')
+        || raw.contains(':')
+        || raw.chars().any(|c| c.is_control())
+    {
+        return Err(KineticError::InvalidFormat(format!(
+            "invalid `--share-cache` relative path `{raw}`"
+        )));
+    }
+    let mut segments = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    KineticError::InvalidFormat(format!(
+                        "non-UTF8 segment in `--share-cache` path `{raw}`"
+                    ))
+                })?;
+                if s.is_empty()
+                    || s == "."
+                    || s == ".."
+                    || s.eq_ignore_ascii_case(".git")
+                    || s.eq_ignore_ascii_case(".arks")
+                {
+                    return Err(KineticError::InvalidFormat(format!(
+                        "forbidden segment `{s}` in `--share-cache` path `{raw}`"
+                    )));
+                }
+                segments.push(s);
+            }
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => {
+                return Err(KineticError::InvalidFormat(format!(
+                    "path traversal or absolute prefix rejected in `--share-cache` path `{raw}`"
+                )));
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Err(KineticError::InvalidFormat(format!(
+            "empty `--share-cache` relative path `{raw}`"
+        )));
+    }
+    Ok(segments.join("/"))
+}
+
+/// Derive the repository-scoped shared cache root under `<common_dir>/arks/cache/<repo-key>/`.
+pub fn shared_cache_root_for_repo(repo_common_dir: &Path) -> Result<PathBuf, KineticError> {
+    let canon_common = fs::canonicalize(repo_common_dir)?;
+    let norm = normalize_git_path(&canon_common);
+    let key = &sha256_hex(norm.as_bytes())[..16];
+    Ok(repo_common_dir.join("arks").join("cache").join(key))
+}
+
+fn ensure_no_symlink_in_ancestors(root: &Path, rel_segments: &[&str]) -> Result<(), KineticError> {
+    let mut cur = root.to_path_buf();
+    for seg in rel_segments {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(KineticError::InvalidOp(format!(
+                        "refusing share-cache binding across pre-existing symlink `{}`",
+                        cur.display()
+                    )));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(KineticError::InvalidOp(format!(
+                        "expected directory at intermediate path `{}`, found non-directory",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Bind `cache_rel_paths` inside `ws_root` to repository-scoped shared cache directories
+/// under `<repo_common_dir>/arks/cache/<repo-key>/`.
+///
+/// Enforces strict relative path validation, canonical containment inside both `ws_root`
+/// and the shared cache root, and fails closed on pre-existing symlink escapes or
+/// non-empty workspace directories.
+pub fn bind_shared_cache(
+    repo_common_dir: &Path,
+    work_tree: Option<&Path>,
+    ws_root: &Path,
+    cache_rel_paths: &[String],
+) -> Result<Vec<String>, KineticError> {
+    if cache_rel_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut validated = Vec::with_capacity(cache_rel_paths.len());
+    let mut seen = BTreeSet::new();
+    for raw in cache_rel_paths {
+        let norm = validate_share_cache_rel_path(raw)?;
+        if seen.insert(norm.clone()) {
+            validated.push(norm);
+        }
+    }
+
+    let ws_meta = fs::symlink_metadata(ws_root)?;
+    if ws_meta.file_type().is_symlink() || !ws_meta.file_type().is_dir() {
+        return Err(KineticError::InvalidOp(format!(
+            "workspace root `{}` must be a real non-symlink directory",
+            ws_root.display()
+        )));
+    }
+    let canon_ws_root = fs::canonicalize(ws_root)?;
+
+    if let Some(wt) = work_tree
+        && wt.exists()
+        && let Ok(canon_wt) = fs::canonicalize(wt)
+        && canon_wt == canon_ws_root
+    {
+        return Err(KineticError::InvalidOp(format!(
+            "refusing `--share-cache` directly inside primary worktree `{}`",
+            ws_root.display()
+        )));
+    }
+
+    let arks_dir = repo_common_dir.join("arks");
+    let cache_parent = arks_dir.join("cache");
+    for ancestor in [&arks_dir, &cache_parent] {
+        if let Ok(meta) = fs::symlink_metadata(ancestor)
+            && meta.file_type().is_symlink()
+        {
+            return Err(KineticError::InvalidOp(format!(
+                "refusing share-cache binding through symlinked `{}`",
+                ancestor.display()
+            )));
+        }
+    }
+
+    let cache_root = shared_cache_root_for_repo(repo_common_dir)?;
+    if let Ok(meta) = fs::symlink_metadata(&cache_root)
+        && meta.file_type().is_symlink()
+    {
+        return Err(KineticError::InvalidOp(format!(
+            "refusing share-cache binding through symlinked cache root `{}`",
+            cache_root.display()
+        )));
+    }
+    fs::create_dir_all(&cache_root)?;
+    let canon_cache_root = fs::canonicalize(&cache_root)?;
+
+    let mut bound = Vec::with_capacity(validated.len());
+    for rel in validated {
+        let segs: Vec<&str> = rel.split('/').collect();
+        let (parent_segs, leaf) = segs.split_at(segs.len() - 1);
+        let leaf = leaf[0];
+
+        ensure_no_symlink_in_ancestors(ws_root, parent_segs)?;
+        ensure_no_symlink_in_ancestors(&cache_root, parent_segs)?;
+
+        let ws_parent = parent_segs
+            .iter()
+            .fold(ws_root.to_path_buf(), |p, s| p.join(s));
+        let canon_ws_parent = fs::canonicalize(&ws_parent)?;
+        if !canon_ws_parent.starts_with(&canon_ws_root) {
+            return Err(KineticError::InvalidOp(format!(
+                "workspace cache parent `{}` escaped workspace root `{}`",
+                canon_ws_parent.display(),
+                canon_ws_root.display()
+            )));
+        }
+
+        let ws_target = ws_parent.join(leaf);
+        if let Ok(meta) = fs::symlink_metadata(&ws_target) {
+            if meta.file_type().is_symlink() {
+                return Err(KineticError::InvalidOp(format!(
+                    "pre-existing symlink escape rejected at `{}`",
+                    ws_target.display()
+                )));
+            }
+            if meta.file_type().is_dir() {
+                let is_empty = fs::read_dir(&ws_target)?.next().is_none();
+                if !is_empty {
+                    return Err(KineticError::InvalidOp(format!(
+                        "cannot bind shared cache over non-empty workspace directory `{}`",
+                        ws_target.display()
+                    )));
+                }
+                fs::remove_dir(&ws_target)?;
+            } else {
+                return Err(KineticError::InvalidOp(format!(
+                    "cannot bind shared cache over existing non-directory `{}`",
+                    ws_target.display()
+                )));
+            }
+        }
+
+        let backing = parent_segs
+            .iter()
+            .fold(cache_root.clone(), |p, s| p.join(s))
+            .join(leaf);
+        if let Ok(meta) = fs::symlink_metadata(&backing) {
+            if meta.file_type().is_symlink() {
+                return Err(KineticError::InvalidOp(format!(
+                    "pre-existing symlink rejected in shared cache backing `{}`",
+                    backing.display()
+                )));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(KineticError::InvalidOp(format!(
+                    "shared cache backing `{}` is not a directory",
+                    backing.display()
+                )));
+            }
+        } else {
+            fs::create_dir(&backing)?;
+        }
+
+        let canon_backing = fs::canonicalize(&backing)?;
+        if !canon_backing.starts_with(&canon_cache_root) || canon_backing == canon_cache_root {
+            return Err(KineticError::InvalidOp(format!(
+                "shared cache backing `{}` escaped cache root `{}`",
+                canon_backing.display(),
+                canon_cache_root.display()
+            )));
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&canon_backing, &ws_target)?;
+        }
+        #[cfg(windows)]
+        {
+            let clean_backing = strip_verbatim_path(canon_backing.clone());
+            std::os::windows::fs::symlink_dir(&clean_backing, &ws_target)?;
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            return Err(KineticError::InvalidOp(
+                "shared cache directory links are unsupported on this platform".into(),
+            ));
+        }
+
+        // Post-link canonical containment verification.
+        let post_meta = fs::symlink_metadata(&ws_target)?;
+        if !post_meta.file_type().is_symlink() {
+            return Err(KineticError::InvalidOp(format!(
+                "post-link verification failed: `{}` is not a directory link",
+                ws_target.display()
+            )));
+        }
+        let post_canon = fs::canonicalize(&ws_target)?;
+        if post_canon != canon_backing || !post_canon.starts_with(&canon_cache_root) {
+            let _ = remove_existing_entry(&ws_target);
+            return Err(KineticError::InvalidOp(format!(
+                "post-link canonical containment failed for `{}`",
+                ws_target.display()
+            )));
+        }
+
+        bound.push(rel);
+    }
+
+    Ok(bound)
 }
 
 #[cfg(test)]
@@ -1151,5 +1697,210 @@ mod tests {
             assert!(exec_meta.file_type().is_file());
             assert_eq!(fs::read(&stale_exec_dir).unwrap(), exec_bytes);
         }
+    }
+
+    #[test]
+    fn register_and_unregister_worktree_workspace_syncs_record_and_journal() {
+        let dir = TempDir::new().unwrap();
+        let mut repo = init_repo(dir.path());
+        let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+        let blob = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Blob, b"wt\n"),
+            )
+            .unwrap();
+        let mut flat = BTreeMap::new();
+        flat.insert("wt.txt".into(), (TreeMode::File, blob));
+        let tree = write_flat_tree(&mut repo, ObjectFormat::Sha1, &flat).unwrap();
+        let sig = Signature {
+            name: "Dev".into(),
+            email: "dev@example.invalid".into(),
+            timestamp: 100,
+            timezone: "+0000".into(),
+        };
+        let commit_oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(
+                    ObjectKind::Commit,
+                    Commit {
+                        tree,
+                        parents: vec![],
+                        author: sig.clone(),
+                        committer: sig,
+                        gpgsig: None,
+                        message: "wt commit\n".into(),
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+
+        let wt_dir = TempDir::new().unwrap();
+        let rec = register_worktree_workspace(
+            &repo,
+            &kstore,
+            "wt-alpha",
+            wt_dir.path(),
+            &commit_oid,
+            "dev",
+        )
+        .unwrap();
+        assert_eq!(rec.tier, WorkspaceTier::Physical);
+        assert_eq!(rec.current_commit_oid, commit_oid.to_hex());
+
+        let loaded = load_workspace_record(repo.common_dir(), "wt-alpha").unwrap();
+        assert_eq!(loaded.tier, WorkspaceTier::Physical);
+        let (_, view) = kstore.journal().current_view().unwrap();
+        assert_eq!(
+            view.workspaces
+                .get("wt-alpha")
+                .map(|w| w.commit_oid.as_str()),
+            Some(commit_oid.to_hex().as_str())
+        );
+
+        save_workspace_share_cache(
+            repo.common_dir(),
+            "wt-alpha",
+            &["target".into()],
+            &repo.common_dir().join("arks/cache/test"),
+        )
+        .unwrap();
+        assert!(
+            load_workspace_share_cache(repo.common_dir(), "wt-alpha")
+                .unwrap()
+                .is_some()
+        );
+        // `verify_integrity` must ignore `.share-cache` inside `workspaces/`.
+        assert!(kstore.verify_integrity().unwrap().ok);
+
+        unregister_worktree_workspace(&repo, &kstore, "wt-alpha", "dev").unwrap();
+        assert!(load_workspace_record(repo.common_dir(), "wt-alpha").is_err());
+        assert!(
+            load_workspace_share_cache(repo.common_dir(), "wt-alpha")
+                .unwrap()
+                .is_none()
+        );
+        let (_, view_after) = kstore.journal().current_view().unwrap();
+        assert!(!view_after.workspaces.contains_key("wt-alpha"));
+    }
+
+    #[test]
+    fn share_cache_rejects_traversal_and_symlink_escapes_and_binds_clean_dirs() {
+        let repo_dir = TempDir::new().unwrap();
+        let repo = init_repo(repo_dir.path());
+        let ws_dir = TempDir::new().unwrap();
+
+        // 1. Reject traversal, absolute, drive prefix, `.git`, and control chars.
+        for bad in [
+            "",
+            "../outside",
+            "a/../b",
+            "/abs/target",
+            r"a\b",
+            "C:/target",
+            ".git",
+            "sub/.git",
+            ".arks",
+            "bad\0null",
+        ] {
+            assert!(
+                validate_share_cache_rel_path(bad).is_err(),
+                "expected share-cache path validation failure for `{bad:?}`"
+            );
+            assert!(
+                bind_shared_cache(
+                    repo.common_dir(),
+                    Some(repo_dir.path()),
+                    ws_dir.path(),
+                    &[bad.to_string()],
+                )
+                .is_err(),
+                "expected bind_shared_cache rejection for `{bad:?}`"
+            );
+        }
+
+        // 2. Reject pre-existing symlink escape inside `ws_root`.
+        let outside_dir = TempDir::new().unwrap();
+        let escape_path = ws_dir.path().join("escape_target");
+        #[cfg(unix)]
+        let made_escape = std::os::unix::fs::symlink(outside_dir.path(), &escape_path).is_ok();
+        #[cfg(windows)]
+        let made_escape =
+            std::os::windows::fs::symlink_dir(outside_dir.path(), &escape_path).is_ok();
+        if made_escape {
+            let err = bind_shared_cache(
+                repo.common_dir(),
+                Some(repo_dir.path()),
+                ws_dir.path(),
+                &["escape_target".into()],
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("symlink"),
+                "unexpected error for symlink escape: {err}"
+            );
+        }
+
+        // 3. Reject binding over a non-empty workspace directory.
+        let nonempty = ws_dir.path().join("tracked_dir");
+        fs::create_dir_all(&nonempty).unwrap();
+        fs::write(nonempty.join("file.txt"), b"keep").unwrap();
+        assert!(
+            bind_shared_cache(
+                repo.common_dir(),
+                Some(repo_dir.path()),
+                ws_dir.path(),
+                &["tracked_dir".into()],
+            )
+            .is_err()
+        );
+
+        // 4. Clean binding succeeds (or cleanly reports Windows privilege 1314 when unprivileged).
+        let res = bind_shared_cache(
+            repo.common_dir(),
+            Some(repo_dir.path()),
+            ws_dir.path(),
+            &default_share_cache_dirs(),
+        );
+        match res {
+            Ok(bound) => {
+                assert_eq!(bound, vec!["target", ".cargo", "node_modules"]);
+                let cache_root = shared_cache_root_for_repo(repo.common_dir()).unwrap();
+                let canon_cache_root = fs::canonicalize(&cache_root).unwrap();
+                for rel in &bound {
+                    let link = ws_dir.path().join(rel);
+                    assert!(
+                        fs::symlink_metadata(&link)
+                            .unwrap()
+                            .file_type()
+                            .is_symlink()
+                    );
+                    let target = fs::canonicalize(&link).unwrap();
+                    assert!(target.starts_with(&canon_cache_root));
+                }
+            }
+            Err(KineticError::Io(msg)) if cfg!(windows) && msg.contains("1314") => {
+                // Windows without Developer Mode / symlink privilege: fail-closed cleanly.
+            }
+            Err(other) => panic!("unexpected bind_shared_cache error: {other}"),
+        }
+
+        // 5. Sparse profile conflict filtering for defaults.
+        let prof = SparseProfile {
+            name: "rust".into(),
+            extends: vec![],
+            include: vec!["target/**".into(), "src/**".into()],
+            exclude: vec![],
+        };
+        let effective = ShareCacheConfig::default_enabled()
+            .effective_paths(Some(&prof))
+            .unwrap();
+        assert_eq!(effective, vec![".cargo", "node_modules"]);
     }
 }

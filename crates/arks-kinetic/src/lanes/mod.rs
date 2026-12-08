@@ -1,0 +1,203 @@
+//! Kinetic Virtual Lanes (`arks lane`): single-directory multi-lane isolation,
+//! hunk ownership, algebraic working-tree projection, and K-Journal reversibility.
+//!
+//! Spec: `.spec/sot/arks-kinetic-virtual-lanes.sot.md` §1, §2.
+//! Clean-room pure Rust (`Apache-2.0 OR MIT`), `#![forbid(unsafe_code)]`,
+//! zero `git`/`gh` spawns, zero CELIR.
+
+pub mod hunk;
+pub mod ops;
+mod projection;
+pub mod store;
+
+#[cfg(test)]
+mod tests;
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Current on-disk schema version for `.git/arks/kinetic/lanes/<lane>.json`.
+pub const LANE_SCHEMA_VERSION: u32 = 1;
+
+/// Line-level diff hunk ownership record inside a virtual lane manifest.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct HunkOwnership {
+    pub path: String,
+    pub base_start: usize,
+    pub base_count: usize,
+    pub new_start: usize,
+    pub new_count: usize,
+    pub hunk_hash: String,
+}
+
+/// Alias for [`HunkOwnership`] representing a decomposed Myers diff hunk range.
+pub type HunkRange = HunkOwnership;
+
+/// Durable manifest persisted atomically at `.git/arks/kinetic/lanes/<lane>.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneRecord {
+    pub schema: u32,
+    pub name: String,
+    pub base_commit_oid: String,
+    pub head_commit_oid: String,
+    pub applied: bool,
+    pub change_uid: String,
+    #[serde(default)]
+    pub owned_files: Vec<String>,
+    #[serde(default)]
+    pub owned_hunks: Vec<HunkOwnership>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unapplied_tree_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bookmark: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+/// Structured conflict diagnostic emitted when lanes overlap on a file or hunk span.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneConflictDetail {
+    pub lane: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_lane: Option<String>,
+    pub path: String,
+    pub base_start: usize,
+    pub base_count: usize,
+    pub reason: String,
+}
+
+/// Per-lane status summary returned by [`lane_status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneStatusEntry {
+    pub lane: LaneRecord,
+    pub pending_files: usize,
+    pub pending_hunks: usize,
+    pub conflicts: Vec<LaneConflictDetail>,
+}
+
+/// Repository-wide virtual lane status report including unassigned working-tree changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneStatusReport {
+    pub lanes: Vec<LaneStatusEntry>,
+    pub unassigned_files: Vec<String>,
+    pub unassigned_hunks: Vec<HunkOwnership>,
+    pub conflicts: Vec<LaneConflictDetail>,
+}
+
+/// Result of committing a single virtual lane independently onto its `head_commit_oid`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneCommitOutcome {
+    pub lane: LaneRecord,
+    pub commit_oid: String,
+    pub tree_oid: String,
+    pub change_uid: String,
+    pub op_id: String,
+    pub refreshed_lanes: Vec<String>,
+}
+
+/// Result of re-applying a previously unapplied lane onto the composite working tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneApplyOutcome {
+    pub lane: LaneRecord,
+    pub op_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_manifest_id: Option<String>,
+    pub conflicted_paths: Vec<String>,
+}
+
+/// Result of snapshotting and unapplying a lane from the physical working tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneUnapplyOutcome {
+    pub lane: LaneRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unapplied_tree_oid: Option<String>,
+    pub op_id: String,
+}
+
+/// Single planned or applied hunk/file attribution produced by [`absorb_into_lanes`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneAbsorbEntry {
+    pub lane: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hunk: Option<HunkOwnership>,
+    pub file_level: bool,
+    pub reason: String,
+}
+
+/// Unattributed or ambiguous working-tree change reported by [`absorb_into_lanes`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneAbsorbAmbiguity {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hunk: Option<HunkOwnership>,
+    pub candidates: Vec<String>,
+    pub reason: String,
+}
+
+/// Plan or executed outcome returned by [`absorb_into_lanes`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneAbsorbPlan {
+    pub dry_run: bool,
+    pub routed: Vec<LaneAbsorbEntry>,
+    pub ambiguous: Vec<LaneAbsorbAmbiguity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
+}
+
+/// Scoped lease binding pairing a lane name with an `arks-lease` resource ID
+/// (`path:<prefix>`, `symbol:<path>#<kind>:<name>`, or `change:<uid>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseLaneScope {
+    pub lane: String,
+    pub resource_id: String,
+}
+
+/// Outcome of [`auto_attribute_unassigned`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoAttributeOutcome {
+    pub attributed_files: Vec<(String, String)>,
+    pub attributed_hunks: Vec<(String, HunkOwnership)>,
+    pub skipped_conflicts: Vec<LaneConflictDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
+}
+
+/// Pre/post virtual-lane snapshot bound to a `K-Journal` `op_id` for reversible undo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneOpSnapshot {
+    pub op_id: String,
+    pub pre_lanes: BTreeMap<String, LaneRecord>,
+    pub post_lanes: BTreeMap<String, LaneRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_wt_tree_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_wt_tree_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_index_tree_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_index_tree_oid: Option<String>,
+}
+
+/// Outcome of rolling back virtual-lane operations via `K-Journal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneUndoOutcome {
+    pub undo_op_id: String,
+    pub restored_target_op_id: String,
+    pub restored_lanes: Vec<String>,
+}
+
+pub use hunk::{
+    apply_hunks_to_bytes, compute_hunk_hash, decompose_file_hunks, hunk_to_zero_based,
+    hunks_overlap, parse_hunk_spec, project_hunks_onto_base,
+};
+pub use ops::{
+    absorb_into_lanes, apply_lane, assign_all_unassigned, assign_file, assign_hunk,
+    assign_hunk_spec, auto_attribute_unassigned, commit_lane, create_lane, lane_status,
+    list_lanes_filtered, unapply_lane, unassign, undo_lane_op,
+};
+pub use store::{
+    delete_lane, lane_manifest_path, list_lanes, load_lane, load_lane_op_snapshot, save_lane,
+    save_lane_op_snapshot, validate_lane_name, validate_repo_rel_path,
+};

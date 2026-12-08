@@ -321,6 +321,11 @@ pub fn workspaces_dir(common_dir: &Path) -> PathBuf {
     kinetic_root(common_dir).join("workspaces")
 }
 
+/// Kinetic Virtual Lanes manifests directory (`.git/arks/kinetic/lanes/`).
+pub fn lanes_dir(common_dir: &Path) -> PathBuf {
+    kinetic_root(common_dir).join("lanes")
+}
+
 /// Content-addressed Verification Attestations directory.
 pub fn attestations_dir(common_dir: &Path) -> PathBuf {
     kinetic_root(common_dir).join("attestations")
@@ -351,6 +356,7 @@ pub fn ensure_kinetic_layout(common_dir: &Path) -> Result<PathBuf, KineticError>
         journal_heads_dir(common_dir),
         dag_dir(common_dir),
         workspaces_dir(common_dir),
+        lanes_dir(common_dir),
         attestations_dir(common_dir),
     ] {
         if !dir.is_dir() {
