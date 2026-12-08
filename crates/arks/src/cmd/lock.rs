@@ -431,8 +431,11 @@ fn print_lock_honesty_notes(repo: &arks_repo::Repository, reports: &[LockReport]
         );
     }
     let hooks = repo.git_dir().join("hooks");
+    let resolved_hooks = crate::cmd::hooks::resolve_hooks_dir(repo);
     if hooks.join(".arks-hooks-swap").is_file()
         || hooks.join(".githooks-swap-in-progress").is_file()
+        || resolved_hooks.join(".arks-hooks-swap").is_file()
+        || resolved_hooks.join(".githooks-swap-in-progress").is_file()
     {
         println!(
             "note: MISC-011 — hooks swap-in-progress marker detected; mid-flight hook deploy vs writers"
