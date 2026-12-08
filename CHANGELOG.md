@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-09
+
+`2.x` GA minor feature release (`21` workspace crates / `20` default members + opt-in `arks-vfs`, Rust `1.89` MSRV; expedited under `cve-security` and `owner-override` with Linux Docker clean-room VL5 receipt): introduces single-directory Kinetic Virtual Lanes (`arks lane`), `ChangeUid`-tracked `arks bookmark` with bidirectional `refs/heads/*` sync, unified `worktree`/`ws` K-Journal registration and `sl`/`ui` display, opt-in `--share-cache` CoW workspace acceleration, `2.2.0` 5-CLI Agentic Skills and plugin manifests, and the `RUSTSEC-2026-0649` `serde_json` security fix.
+
+### Added
+
+- **Single-Path Kinetic Virtual Lanes (`arks lane`, `crates/arks-kinetic/`, `crates/arks-lease/`, `crates/arks/`):**
+  - Added `arks lane <create|list|status|apply|unapply|assign|commit|absorb|push> [--json]` with atomic `.git/arks/kinetic/lanes/<lane>.json` manifests, Myers hunk decomposition, algebraic composite working-tree projection, independent single-lane commits preserving sibling edits, `ARKS_LANE=<name>` and `arks lease acquire --lane <name>` auto-attribution, fail-closed overlap guards / `arks conflict` manifests, and full `K-Journal` / `arks undo` reversibility (PR `#754`).
+- **First-Class `arks bookmark` & Unified `worktree` / `ws` (`crates/arks-kinetic/`, `crates/arks/`):**
+  - Added `arks bookmark <create|move|rename|delete|track|untrack|list> [--json]` tracking `ChangeUid` evolution across `amend`, `absorb`, `split`, `fold`, `stack sync`, and `lane commit` with bidirectional `refs/heads/<name>` sync and `RefState::Conflicted` divergence recovery (PR `#754`).
+  - Unified `arks worktree add|remove|prune` with `WorkspaceRecord` / `WorkspaceView` registration when Kinetic mode is active (strict zero-sidecar no-op when disabled), and unified `arks sl` and `arks ui` concurrency reporting (PR `#754`).
+- **Opt-In CoW Shared Build Cache & `2.2.0` Agentic Skills Bundle (`skills/`, `crates/arks-agent/`, `docs/`):**
+  - Added `--share-cache` to `arks ws spawn --cow --profile <name>` with strict path-traversal and symlink-escape containment (Windows ProjFS VFS remains deferred to a follow-up track) (PR `#754`).
+  - Updated `parallel-lane`, `stacked-pr`, `kinetic-flow`, and `kinetic-workspaces` skills, `rules/AGENTS.md`, cross-CLI `agents/arks-kinetic-operator.md`, all 7 plugin manifests (`2.2.0`), `crates/arks-agent/src/skills.rs`, and user docs (`docs/agent-skills.md`, `docs/kinetic.md`, `docs/kinetic-workspaces.md`) (PR `#754`, `#755`).
+- **VL5 Clean-Room Receipt (`.spec/evidence/20261208213534-v210-vl5-kinetic-lanes/receipt.json`):**
+  - Verified `244/244` tests, live Linux `arks` binary end-to-end smoke, `git fsck --full --strict`, and `0` `G40` violations inside `arks-verify-m1:0.1.0` (`git version 2.47.3`) (PR `#756`).
+
+### Security & Fixed
+
+- **Dependency Security & Compatibility (`Cargo.lock`, `crates/`):**
+  - Bumped `serde_json` to `1.0.157` (`RUSTSEC-2026-0649`, PR `#738`), updated `rustls` and `ring` `default_provider` compatibility (PR `#743`, `#746`), added `arks hub` `pr merge` / `repo create|edit` leaf `--help` (PR `#736`), and standardized cross-CLI YAML frontmatter on `agents/arks-kinetic-operator.md` (PR `#752`).
+
 ## [2.0.2] - 2026-12-04
 
 `2.x` GA maintenance patch release (`21` workspace crates / `20` default members + opt-in `arks-vfs`, Rust `1.89` MSRV; expedited under `owner-override` to close Actions CLI dogfooding gaps and add opt-in gap telemetry): decodes ZIP log archives in `arks run view --log` / `--log-failed`, documents all Actions command leaves in `arks hub --help`, exposes `jobs` in `arks run view --json`, adds organization visibility controls to `arks secret set` / `arks variable set`, and introduces fail-open `ARKS_GAP_LOG=1` JSONL error capture.

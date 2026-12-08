@@ -92,7 +92,7 @@ More onboarding steps and remote migration (`arks migrate --from-url`): [Quickst
 
 ## Architecture
 
-One binary (`arks`) groups the **arks** product family (`1.x` GA `v1.3.10` live) — **Arks Core** (Git-symmetric CLI + leases on standard `.git`), **Arks Serve** (single-process self-hosted forge), **Arks Build** ([GitHub App](https://github.com/apps/arks-build) for PR Lease Guard & `.arks-app.toml` policy checks), **Arks Hub** (flat `gh`-parity forge client), and **Arks Daemon** (`git://` daemon parity) — plus opt-in **Arks Kinetic** dual-plane stacks on the `v2.0` branch. Product paths **never** spawn `git` or `gh`.
+One binary (`arks`) groups the **arks** product family (`1.x` GA `v1.3.10` live) — **Arks Core** (Git-symmetric CLI + leases on standard `.git`), **Arks Serve** (single-process self-hosted forge), **Arks Build** ([GitHub App](https://github.com/apps/arks-build) for PR Lease Guard & `.arks-app.toml` policy checks), **Arks Hub** (flat `gh`-parity forge client), and **Arks Daemon** (`git://` daemon parity) — plus opt-in **Arks Kinetic** dual-plane stacks, single-path virtual lanes (`arks lane`), `ChangeUid`-tracked `arks bookmark`, unified `worktree`/`ws`, and `--share-cache` on the `2.x` release line (`v2.1.0`). Product paths **never** spawn `git` or `gh`.
 
 ```mermaid
 flowchart LR
@@ -155,6 +155,7 @@ Prefer normative ports **22 / 80 / 443 / 9418** in production; **2222 / 8080** a
 | Sign & verify (SSH / OpenPGP / X.509) | `arks commit -S`, `arks tag -s`, `arks verify-commit`, `arks verify-tag` |
 | Arks Hub (forge client) | `arks pr list`, `arks issue list`, `arks auth status` |
 | Built-in Agent Skills (stacked PRs, parallel lanes, Change-Id, merge order) | `arks agent skills install --scope user` (or `npx skills add modootoday/arks`), `arks agent skills list`, `arks agent skills doctor` |
+| Arks Kinetic (`2.x` opt-in virtual lanes, bookmarks & CoW workspaces) | `arks kinetic enable`, `arks lane create/assign/commit/push`, `arks bookmark`, `arks worktree add`, `arks ws spawn --cow --share-cache` |
 
 Add the Priority-0 `arks` rule (`git`/`gh` fallback) to `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, or `.cursor/rules` so every coding session applies all 4 skills automatically: [Built-in Agent Skills](docs/agent-skills.md#activate-in-every-session-always-on-rules).
 Full reference: [Workflows](docs/workflows.md), [Built-in Agent Skills](docs/agent-skills.md), or run `arks --help`.
