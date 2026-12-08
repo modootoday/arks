@@ -1,0 +1,11 @@
+=== VL5 Clean-Room Environment ===
+git=git version 2.47.3
+rustc=rustc 1.99.1 (58cf8f9c3 2026-10-13)
+openssh=OpenSSH_10.0p2 Debian-7+deb13u4, OpenSSL 3.5.7 9 Jun 2026
+head=5a525ba2
+=== 1. arks-kinetic unit tests ===
+=== 2. arks-lease unit + integration ===
+=== 3. arks-agent skills & 2.2.0 manifest tests ===
+=== 4. arks CLI integration tests ===
+=== 5. Build Linux arks binary & run live VL5 clean-room smoke ===
+=== 6. G40 clean-room IP & subprocess check ===

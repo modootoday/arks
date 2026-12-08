@@ -1,0 +1,88 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.78s
+     Running unittests src/lib.rs (/cargo-target/debug/deps/arks_lease-0b868d1e6a13e118)
+
+running 27 tests
+test durable::tests::durable_lease_paths_use_chained_join_segments ... ok
+test github_app_rules::tests::conventional_title_validation_handles_scopes_and_breaking ... ok
+test github_app_rules::tests::glob_matcher_supports_star_doublestar_question_and_dir_prefix ... ok
+test durable::tests::remove_file_with_retry_is_idempotent_and_timeout_covers_bursts ... ok
+test github_app_rules::tests::policy_gate_enforces_waiver_evidence_forbid_paths_count_and_conventional_title ... ok
+test github_app_rules::tests::lease_guard_detects_glob_hot_file_and_max_concurrent_prs ... ok
+test github_app_rules::tests::parse_arks_app_toml_overrides_defaults_and_ignores_unknown_keys ... ok
+test durable::tests::stale_lockfile_is_reclaimed_after_threshold ... ok
+test intent::tests::intent_leases_path_uses_chained_join_segments ... ok
+test pipeline::tests::competing_git_lock_still_fails_under_lease ... ok
+test pipeline::tests::prep_parallel_and_batch_apply_distinct_shards ... ok
+test intent::tests::intent_lease_clean_cutover_ignores_legacy_intent_v2_file ... ok
+test intent::tests::intent_lease_lane_field_round_trips_and_defaults_to_none ... ok
+test intent::tests::intent_lease_rejects_path_traversal_leading_sep_and_nul ... ok
+test tests::dual_path_gitcompat_default_high_concurrency_opt_in ... ok
+test tests::l1_conflict_and_renew_same_holder ... ok
+test tests::cd1_resource_prefix_helpers ... ok
+test tests::l1_expire_due ... ok
+test tests::l1_grant_release_inspect_list ... ok
+test shared_index::tests::shared_index_deduplicates_stage0_and_preserves_extensions ... ok
+test pipeline::tests::prep_parallel_and_batch_apply_hundreds ... ok
+test tests::lease_held_still_honors_git_ref_lock ... ok
+test tests::l2_durable_roundtrip ... ok
+test durable::tests::durable_lease_multithread_mutual_exclusion_single_winner ... ok
+test durable::tests::legacy_v1_leases_json_read_fallback_and_canonical_durable_write ... ok
+test intent::tests::intent_lease_multithread_mutual_exclusion_and_zero_lost_updates ... ok
+test durable::tests::durable_lease_32_threads_concurrent_save_no_corruption_or_tmp_leak ... ok
+
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 24.96s
+
+     Running tests/g26_branch_pr_sim.rs (/cargo-target/debug/deps/g26_branch_pr_sim-38ccb7b78b3cd0a3)
+
+running 5 tests
+test g026_local_branch_pr_sim_c04_contended_lease_fail_closed ... ok
+test g026_local_branch_pr_sim_c03_leased_concurrent_tip_workers_n32 ... ok
+test g026_local_branch_pr_sim_c01_branch_scale_n2048 ... ok
+test g026_local_branch_pr_sim_c05_planted_lock_induce_compare ... ok
+test g026_local_branch_pr_sim_c02_synthetic_pr_refs_n2048 ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.73s
+
+     Running tests/g34_shared_index_contention.rs (/cargo-target/debug/deps/g34_shared_index_contention-924fdb704f309d91)
+
+running 3 tests
+test g034_shared_index_contention_c02_second_holder_already_held ... ok
+test g034_shared_index_contention_c03_live_index_lock_refuses_write ... ok
+test g034_shared_index_contention_c01_two_writer_shared_index ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/g66_wasm_and_symbol_leases.rs (/cargo-target/debug/deps/g66_wasm_and_symbol_leases-42f824264189242b)
+
+running 5 tests
+test parse_and_canonicalize_symbol_refs_strictly ... ok
+test pure_conflict_checker_handles_disjoint_symbols_collisions_and_path_overlaps ... ok
+test drive_prefix_segments_git_dots_expanded_symbol_chars_and_hierarchy_overlap ... ok
+test compute_merge_order_groups_disjoint_symbols_serializes_overlaps_and_detects_cycles ... ok
+test durable_intent_store_persists_symbol_leases_and_enforces_cross_scope_conflicts ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.49s
+
+     Running tests/g67_wasm_entrypoints_and_trailers.rs (/cargo-target/debug/deps/g67_wasm_entrypoints_and_trailers-e6362810a6cd426f)
+
+running 11 tests
+test format_clone_free_trailers_validates_and_roundtrips ... ok
+test match_glob_path_covers_exact_doublestar_single_star_dir_prefix_and_normalization ... ok
+test evaluate_lease_guard_normalizes_dot_slash_leading_slash_and_backslashes ... ok
+test match_glob_path_fails_closed_on_root_dot_empty_and_unifies_semantics ... ok
+test evaluate_lease_guard_json_covers_success_neutral_failure_and_exact_keys ... ok
+test parse_clone_free_trailers_extracts_all_formats_precedence_and_dedup ... ok
+test evaluate_policy_gate_json_handles_defaults_custom_config_and_errors ... ok
+test parse_clone_free_trailers_extracts_real_trailers_surrounding_ignored_blocks ... ok
+test stable_change_id_and_stack_id_validators_enforce_strict_contracts ... ok
+test parse_clone_free_trailers_is_immune_to_fenced_blocks_quotes_html_comments_and_inline_code ... ok
+test evaluate_lease_guard_json_fails_closed_on_malformed_or_oversized_input ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests arks_lease
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

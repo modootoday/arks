@@ -1,0 +1,52 @@
+hint: Using 'master' as the name for the initial branch. This default branch name
+hint: is subject to change. To configure the initial branch name to use in all
+hint: of your new repositories, which will suppress this warning, call:
+hint: 
+hint: 	git config --global init.defaultBranch <name>
+hint: 
+hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+hint: 'development'. The just-created branch can be renamed via this command:
+hint: 
+hint: 	git branch -m <name>
+Initialized empty Git repository in /tmp/vl5-smoke-vfAz50/repo/.git/
+Kinetic mode enabled in /tmp/vl5-smoke-vfAz50/repo/.git
+[master (root-commit) c9b8598] base
+ 2 files changed, 16 insertions(+)
+ create mode 100644 app.txt
+ create mode 100644 shared.txt
+Created virtual lane `lane-a` at c9b8598f (applied=true, change=96wvvf8j)
+Created virtual lane `lane-b` at c9b8598f (applied=true, change=dg7w85ay)
+Assigned 1 selector(s) to lane `lane-a` (1 file(s), 0 hunk(s))
+Assigned 1 selector(s) to lane `lane-a` (1 file(s), 1 hunk(s))
+Assigned 1 selector(s) to lane `lane-b` (0 file(s), 1 hunk(s))
+Committed lane `lane-a` -> 00b81d7f (change=96wvvf8j)
+Committed lane `lane-b` -> fc588815 (change=dg7w85ay)
+dangling commit fc588815cf9d31a1dfacafa39afb849038910a49
+Created virtual lane `lane-auto` at 00b81d7f (applied=true, change=89n3vm99)
+Working copy now at draft k-h1gmea06 (15ffa4d2)
+Created bookmark `feat/x` -> 15ffa4d2 (change=h1gmea06)
+Amended k-h1gmea06 (a8c306b7); restacked 0 descendant(s)
+Preparing worktree (new branch 'wt-branch')
+HEAD is now at a8c306b amended-bm
+hint: Using 'master' as the name for the initial branch. This default branch name
+hint: is subject to change. To configure the initial branch name to use in all
+hint: of your new repositories, which will suppress this warning, call:
+hint:
+hint: 	git config --global init.defaultBranch <name>
+hint:
+hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+hint: 'development'. The just-created branch can be renamed via this command:
+hint:
+hint: 	git branch -m <name>
+Initialized empty Git repository in /tmp/vl5-smoke-vfAz50/classic/.git/
+[master (root-commit) c822046] c0
+ 1 file changed, 1 insertion(+)
+ create mode 100644 f.txt
+Preparing worktree (new branch 'cwt')
+HEAD is now at c822046 c0
+[detached HEAD 0f341d0] add slim profile
+ 1 file changed, 1 insertion(+)
+ create mode 100644 .arks/profiles/slim.toml
+dangling commit 00b81d7f8152aef805c1b27ad84795be5624ff86
+dangling commit fc588815cf9d31a1dfacafa39afb849038910a49
+LIVE_SMOKE_PASS
