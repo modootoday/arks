@@ -24,6 +24,7 @@ pub mod absorb;
 pub mod ast_merge;
 pub mod atomic;
 pub mod attest;
+pub mod bookmark;
 pub mod conflict;
 pub mod cow_ws;
 pub mod dag;
@@ -51,6 +52,7 @@ pub use attest::{
     load_attestation, record_attestation, record_attestation_with_dsse, record_signed_attestation,
     verified_commit_and_change_sets, verify_attestation_chain,
 };
+pub use bookmark::*;
 pub use conflict::{
     AlgebraicMergeOutcome, ConflictExpr, ConflictManifest, DetectedRename, EntryTerm, PathConflict,
     SameChangePolicy, TextMergeResult, find_all_lcas, merge_commits_with_lcas,
