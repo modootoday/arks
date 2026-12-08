@@ -1,6 +1,6 @@
 ---
 name: parallel-lane
-description: "Coordinate concurrent AI agent or multi-session development with arks by claiming disjoint file scopes, avoiding hot-file collisions, and converting colliding parallel branches into stacked PRs. Use when multiple agents or developers work on the same repository concurrently."
+description: "Coordinate concurrent AI agent or multi-session development with arks by claiming disjoint file scopes, avoiding hot-file collisions, converting colliding parallel branches into stacked PRs, and choosing single-directory virtual lanes (arks lane) or shared-cache CoW workspaces on v2.x. Use when multiple agents or developers work on the same repository concurrently."
 license: MIT OR Apache-2.0
 metadata:
   author: modootoday
@@ -38,9 +38,33 @@ Check which files and subsystems active open PRs already touch:
 - Keep each PR small and single-purpose so rebasing takes seconds.
 - Re-check `arks status` and `arks diff --stat origin/main` before pushing to verify no accidental hot-file drift crept into your diff.
 
-## 4. Optional `arks v2.x` Multi-Session Workspace Isolation
+## 4. Optional `arks v2.x` Multi-Session Isolation: Virtual Lanes vs. Workspaces
 
-On `arks` 2.x:
-- Isolate each agent session via `arks worktree add` or Kinetic workspaces (`arks workspace spawn <id> --in-memory --from main` or `arks ws spawn <id> --cow --profile <name>`), sharing one `.git/objects/` store with zero cross-contamination.
-- Coordinate shared paths and `ChangeUid` intent explicitly with unified leases (`arks lease acquire --path <dir> --holder <id> --ttl 300 --intent "..." --json`, `arks lease check`, `arks lease release`).
-- Land disjoint edits onto live trunk without client-side retry loops via `arks push origin --onto main`.
+On `arks` 2.x (with Kinetic enabled via `arks kinetic enable`), pick the lightest isolation tier that matches your build and directory needs:
+
+| Need | Recommended `v2.x` Mechanism | Why |
+|---|---|---|
+| Disjoint edits in the **same checkout** (no duplicate build dir) | `arks lane create <name>` + `ARKS_LANE=<name>` | Isolates owned files/hunks inside one working directory; `arks lane commit <name>` leaves sibling lanes' uncommitted edits intact |
+| Isolated compiler builds, lockfiles, or parallel test suites | `arks ws spawn <id> --cow --profile <name> [--share-cache]` | Dedicated CoW filesystem slice; pass `--share-cache` only when opt-in shared build caches (`target`, `.cargo`, `node_modules`) are safe |
+| Zero-disk speculative edits or CI bots | `arks workspace spawn <id> --in-memory --from main` | Pure in-memory tree over the shared `.git/objects/` store |
+| Linked OS checkout for external tools | `arks worktree add <path> <branch>` | Registered in `K-Journal` alongside `arks ws spawn --colocate` |
+
+### Single-Directory Virtual Lane Quickstart (`arks lane`)
+
+```sh
+# 1. Create a lane and bind edits via env var and/or intent lease
+arks lane create feat-auth --intent "OAuth token refresh"
+export ARKS_LANE=feat-auth
+arks lease acquire --path crates/auth --lane feat-auth --holder agent-01 --ttl 300 --intent "OAuth" --json
+
+# 2. Inspect, assign, commit, toggle, or push only this lane's hunks
+arks lane status --json
+arks lane assign crates/auth/mod.rs --lane feat-auth
+arks lane commit feat-auth -m "feat(auth): add token refresh"
+arks lane unapply feat-auth   # snapshot & hide from disk without losing edits
+arks lane apply feat-auth     # re-project onto the working tree
+arks lane push feat-auth --onto main
+```
+
+- Same-hunk overlap across two applied lanes fails closed on `arks lane commit` with zero partial commits and full `arks undo --preview` reversibility.
+- Land disjoint commits onto live trunk without client-side retry loops via `arks push origin --onto main` or `arks lane push <name> --onto main`.

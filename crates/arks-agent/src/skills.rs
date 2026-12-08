@@ -33,13 +33,13 @@ include!(concat!(env!("OUT_DIR"), "/builtin_skills_content.rs"));
 pub const BUILTIN_SKILLS: &[BuiltinSkill] = &[
     BuiltinSkill {
         name: "stacked-pr",
-        description: "Decompose multi-layer work into small stacked PRs with --base chaining, Depends on #N, and restacking.",
+        description: "Decompose multi-layer work into small stacked PRs with --base chaining, Depends on #N, restacking, and v2 ChangeUid bookmarks / arks lane.",
         lines: "v1,v2",
         content: SKILL_STACKED_PR,
     },
     BuiltinSkill {
         name: "parallel-lane",
-        description: "Coordinate concurrent AI agent sessions, avoid hot-file collisions, and auto-stack overlapping work.",
+        description: "Coordinate concurrent AI agent sessions, avoid hot-file collisions, auto-stack overlapping work, and isolate same-checkout edits with v2 arks lane.",
         lines: "v1,v2",
         content: SKILL_PARALLEL_LANE,
     },
@@ -57,13 +57,13 @@ pub const BUILTIN_SKILLS: &[BuiltinSkill] = &[
     },
     BuiltinSkill {
         name: "kinetic-flow",
-        description: "Opt-in v2 Kinetic daily workflow: Smartlog (sl), draft, amend, absorb, non-blocking conflicts, undo, and history notes.",
+        description: "Opt-in v2 Kinetic daily workflow: Smartlog (sl), virtual lanes (arks lane), bookmarks, draft, amend, absorb, non-blocking conflicts, undo, and history notes.",
         lines: "v2",
         content: SKILL_KINETIC_FLOW,
     },
     BuiltinSkill {
         name: "kinetic-workspaces",
-        description: "Isolate concurrent v2 agents with Tier 1A in-memory workspaces, Tier 1B CoW sparse profiles, and unified arks leases.",
+        description: "Isolate concurrent v2 agents with single-path arks lane, Tier 1A in-memory workspaces, Tier 1B CoW --share-cache profiles, unified worktrees, and arks leases.",
         lines: "v2",
         content: SKILL_KINETIC_WORKSPACES,
     },
@@ -1155,6 +1155,13 @@ metadata:
             );
             assert!(!contains_hangul(s.content), "{} contains Hangul", s.name);
             assert!(!s.content.to_ascii_lowercase().contains("billing"));
+            assert!(
+                !s.content.contains("C:\\Users\\")
+                    && !s.content.contains("/Users/")
+                    && !s.content.contains("/home/"),
+                "{} contains local user path",
+                s.name
+            );
         }
     }
 
@@ -1244,14 +1251,28 @@ metadata:
         let version = root_plugin["version"]
             .as_str()
             .expect("plugin.json version");
-        assert!(!version.is_empty());
-        assert_eq!(claude_plugin["version"].as_str(), Some(version));
-        assert_eq!(gemini["version"].as_str(), Some(version));
+        assert_eq!(version, "2.2.0", "plugin.json must be bumped to 2.2.0");
+        assert_eq!(claude_plugin["version"].as_str(), Some("2.2.0"));
+        assert_eq!(gemini["version"].as_str(), Some("2.2.0"));
 
         assert_eq!(market["name"], "modootoday-arks");
+        assert_eq!(market["metadata"]["version"].as_str(), Some("2.2.0"));
         assert_eq!(market["plugins"][0]["name"], "arks");
         assert_eq!(market["plugins"][0]["source"], "./");
         assert_eq!(market["plugins"][0]["strict"], true);
+        assert_eq!(market["plugins"][0]["version"].as_str(), Some("2.2.0"));
+
+        let prompts = root_plugin["suggestedPrompts"]
+            .as_array()
+            .expect("plugin.json suggestedPrompts");
+        assert!(!prompts.is_empty());
+        let joined_prompts = prompts
+            .iter()
+            .filter_map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined_prompts.contains("arks lane"));
+        assert!(joined_prompts.contains("arks bookmark"));
 
         let expected_args = serde_json::json!(["mcp", "serve", "--stdio", "--read-only"]);
         assert_eq!(mcp["mcpServers"]["arks"]["type"], "stdio");
@@ -1288,6 +1309,67 @@ metadata:
             let content =
                 fs::read_to_string(&full).unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
             assert!(!contains_hangul(&content), "{rel} must not contain Hangul");
+            assert!(
+                !content.contains("C:\\Users\\")
+                    && !content.contains("/Users/")
+                    && !content.contains("/home/"),
+                "{rel} must not contain local user paths"
+            );
+        }
+
+        let operator_raw = fs::read_to_string(root.join("agents/arks-kinetic-operator.md"))
+            .expect("read agents/arks-kinetic-operator.md");
+        let operator_fm = parse_yaml_frontmatter(&operator_raw)
+            .expect("agents/arks-kinetic-operator.md frontmatter must parse");
+        assert_eq!(
+            operator_fm.scalars.get("name").map(String::as_str),
+            Some("arks-kinetic-operator")
+        );
+        let operator_desc = operator_fm
+            .scalars
+            .get("description")
+            .expect("arks-kinetic-operator missing description");
+        assert!(!operator_desc.is_empty());
+        assert_eq!(
+            operator_fm.scalars.len(),
+            2,
+            "agents/arks-kinetic-operator.md must keep ONLY cross-CLI keys (name, description)"
+        );
+        assert!(
+            operator_fm.nested.is_empty(),
+            "agents/arks-kinetic-operator.md must not have nested AGY-only keys"
+        );
+        for forbidden_key in [
+            "model",
+            "subagent",
+            "mainAgent",
+            "commandExecutionPolicy",
+            "tools",
+        ] {
+            assert!(
+                !operator_fm.scalars.contains_key(forbidden_key),
+                "agents/arks-kinetic-operator.md must not contain AGY-only key `{forbidden_key}`"
+            );
+        }
+        assert!(
+            operator_raw
+                .lines()
+                .any(|l| l.starts_with("description: \"") && l.ends_with('"')),
+            "agents/arks-kinetic-operator.md description must be double-quoted"
+        );
+        for required_term in [
+            "arks lane",
+            "arks bookmark",
+            "ARKS_LANE",
+            "arks lease acquire",
+            "--lane",
+            "arks worktree",
+            "--share-cache",
+        ] {
+            assert!(
+                operator_raw.contains(required_term),
+                "agents/arks-kinetic-operator.md missing `{required_term}`"
+            );
         }
 
         for s in BUILTIN_SKILLS {

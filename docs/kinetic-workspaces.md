@@ -14,16 +14,18 @@ sections:
 
 # Workspaces & monorepo scale
 
-Full working-tree clones waste disk space and I/O when dozens of agents touch a 50,000-file repo at once. Arks Kinetic (`K-Scale`) gives each session an isolated workspace backed by **one shared `.git` object store**. Snapshot and graph costs scale with the files you actually edit.
+Full working-tree clones waste disk space and I/O when dozens of agents touch a 50,000-file repo at once. Arks Kinetic (`K-Scale`) gives each session either a single-directory virtual lane (`arks lane`) or an isolated workspace (`arks workspace` / `arks worktree`) backed by **one shared `.git` object store**. Snapshot and graph costs scale with the files you actually edit.
 
-## Four-tier workspace model
+## Choosing single-path lanes vs isolated workspaces
 
-| Tier | Backing mechanism | Best for | Shipping status |
-|------|-------------------|----------|-----------------|
+| Model | Backing mechanism | Best for | Status |
+|-------|-------------------|----------|--------|
+| **Virtual Lanes (`arks lane`)** | Per-lane file/hunk manifests in `.git/arks/kinetic/lanes/` projected onto one checkout | Same-directory multi-tasking sharing one IDE/LSP and `target/` cache (`ARKS_LANE=<name>`, `arks lease acquire --lane <name>`) | **Active `v2.0` target** (under rollout; not yet clean-room verified) |
+| **Linked Worktrees (`arks worktree` / `--colocate`)** | Standard `.git/worktrees/<id>` unified with `K-Journal` workspace views | Standard Git tools needing a separate physical directory visible in `arks sl` | **Unified `v2.0` target** (`arks ws spawn --colocate` verified; `arks worktree` unification under rollout; no-op when Kinetic is disabled) |
 | **Tier 1A (`--in-memory`)** | Zero-disk overlay directly over `arks-store` | Automated agents, speculative edits, CI bots that never need OS files on disk | **Default in `arks`** (clean-room verified at 80 concurrent agents on 50k files) |
-| **Tier 1B (`--cow --profile`)** | OS-native copy-on-write / reflink (`FICLONE`, `clonefile`, ReFS) + sparse profiles | Parallel compilers, builds, and agents that need real paths for one directory slice | **Default in `arks`** (clean-room verified at 20 concurrent agents with profile inheritance) |
+| **Tier 1B (`--cow --profile`)** | OS-native copy-on-write / reflink (`FICLONE`, `clonefile`, ReFS) + sparse profiles (plus opt-in `--share-cache`) | Parallel compilers, builds, and agents that need isolated directories for conflicting manifests | **Default in `arks`** (baseline `--cow --profile` clean-room verified at 20 agents; opt-in `--share-cache` under `v2.0` rollout) |
 | **Tier 3 (`dirstate-v2` + watcher)** | Hierarchical Merkle working-copy state + cross-platform FS watcher | `O(changed files)` status and snapshotting in large physical checkouts | **Default in `arks`** (clean-room verified) |
-| **Tier 2 (`--vfs`)** | Optional pure-Rust `arks-vfs` (`VirtualTreeFs` + FUSE v7 frame codec) | Demand-paged virtual working trees on hosts with kernel VFS support | **Opt-in (`--features vfs`)** — keeps default static musl builds minimal |
+| **Tier 2 (`--vfs`)** | Optional pure-Rust `arks-vfs` (`VirtualTreeFs` + FUSE v7 / loopback NFSv3 codecs) | Demand-paged virtual working trees on hosts with kernel VFS support | **Opt-in (`--features vfs`)** — keeps default static musl builds minimal; Windows ProjFS remains a **future track** |
 
 ## Managing workspaces with `arks workspace` (alias `arks ws`)
 
@@ -42,6 +44,17 @@ arks workspace exec agent-01 --commit -m "feat: bump internal version" --json
 # Spawn a Tier 1B copy-on-write workspace restricted to a sparse profile (using `ws` shorthand):
 arks ws spawn agent-02 --cow --profile core
 
+# Opt into shared build/package cache mapping inside a CoW workspace (disabled by default):
+arks ws spawn agent-03 --cow --profile core --share-cache
+arks ws spawn agent-04 --cow --profile web --share-cache=target,node_modules
+
+# Spawn a colocated linked worktree workspace or register via standard `arks worktree`:
+arks ws spawn agent-w1 --colocate --from main
+arks worktree add ../wt-hotfix -b hotfix/cache main
+arks sl --json
+arks worktree remove ../wt-hotfix
+arks worktree prune
+
 # Inspect incremental status, list active workspaces, and tear down cleanly:
 arks workspace scan agent-02 --json
 arks workspace list --json
@@ -50,6 +63,21 @@ arks ws rm agent-02
 ```
 
 Pass `--keep-files` to `arks workspace remove` (`arks ws rm`) to unregister a workspace while keeping its files on disk.
+
+### Unified `worktree` / `ws` & opt-in `--share-cache` boundaries
+
+- **Classic-repo no-op safety:** When Kinetic mode is disabled (or under `git` personality), `arks worktree add|remove|prune` behaves purely like stock Git and never creates `.git/arks/kinetic/` sidecars. When Kinetic mode is enabled, `arks worktree` and `arks ws spawn --colocate` share the same workspace registry so `arks sl` displays virtual lanes, linked worktrees, and CoW / in-memory workspaces together.
+- **Opt-in `--share-cache` isolation:** CoW workspaces keep build caches isolated by default. Passing `--share-cache` (or `--share-cache=<relpath,...>`) maps designated cache directories (such as `target`, `.cargo`, or `node_modules`) to a repo-scoped shared cache root while rejecting `..` traversal, absolute/drive prefixes, and symlink escapes.
+
+### Single-path lanes vs isolated workspaces
+
+For disjoint edits inside one folder where sharing a live IDE, LSP, and `target/` directory avoids rebuilds, prefer `arks lane` + `ARKS_LANE=<name>` + `arks lease acquire --lane <name>`:
+
+```bash
+arks lane create feat-api --intent "add endpoint"
+ARKS_LANE=feat-api arks lease acquire --path crates/arks-server --lane feat-api --holder agent-05 --ttl 300 --json
+arks lane commit feat-api -m "feat(server): add health endpoint"
+```
 
 ## Versioned sparse profiles (`.arks/profiles/*.toml`)
 
@@ -82,9 +110,11 @@ cargo build -p arks --release --features vfs
 ```
 
 > [!NOTE]
-> **Host boundary honesty:** Standard Docker clean-room containers do not expose `/dev/fuse` (`dev_fuse_kernel_mount_available: false`). Clean-room suites verify `VirtualTreeFs` projection, FUSE v7 wire framing, CoW helpers, the watcher, and `--features vfs` builds. Live kernel `/dev/fuse` mounts stay host-gated on Linux/macOS/Windows hosts with VFS support. See [Limits](../limits/).
+> **Host boundary honesty:** Standard Docker clean-room containers do not expose `/dev/fuse` (`dev_fuse_kernel_mount_available: false`). Clean-room suites verify `VirtualTreeFs` projection, FUSE v7 wire framing, CoW helpers, the watcher, and `--features vfs` builds. Live kernel `/dev/fuse` mounts stay host-gated on Linux/macOS hosts with VFS support, and a native **Windows Projected File System (`ProjFS`)** backend remains a **future R&D track** outside the current `v2.0` release scope. See [Limits](../limits/).
 
 ## Clean-room verification receipts
+
+The receipts below cover the baseline `K-Scale` suites (`--in-memory`, `--cow --profile`, `K-DAG`, `dirstate-v2`, and `--features vfs` builds/codecs); newer `arks lane`, `arks worktree` unification, and `--share-cache` extensions do not yet have clean-room receipts:
 
 | Scale workload | Docker clean-room result | Receipt |
 |----------------|--------------------------|---------|
@@ -93,4 +123,4 @@ cargo build -p arks --release --features vfs
 
 ## Next
 
-[Arks Kinetic overview](../kinetic/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [Agent swarms & headless API](../kinetic-swarm/) [Performance](../performance/)
+[Arks Kinetic overview](../kinetic/) [Stacks, push --onto & UI](../kinetic-forge-ui/) [Agent swarms & headless API](../kinetic-swarm/) [Built-in Agent Skills](../agent-skills/) [Performance](../performance/)
