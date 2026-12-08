@@ -1,0 +1,961 @@
+//! Composite working-tree projection, working-tree scanning, `.git/index`
+//! synchronization, and isolated tree building for Kinetic Virtual Lanes.
+
+use crate::absorb::{flatten_tree_with_mode, write_flat_tree};
+use crate::conflict::{
+    ConflictExpr, ConflictManifest, SameChangePolicy, merge_text_three_way, merge_trees_algebraic,
+};
+use crate::error::KineticError;
+use crate::lanes::hunk::{apply_hunks_to_bytes, decompose_file_hunks, project_hunks_onto_base};
+use crate::lanes::store::validate_repo_rel_path;
+use crate::lanes::{HunkOwnership, LaneRecord};
+use crate::resolvers::glob_match;
+use arks_hash::ObjectFormat;
+use arks_index::{Index, IndexEntry, sort_entries};
+use arks_object::{Commit, ObjectKind, RawObject, TreeMode};
+use arks_oid::{Oid, OidKind};
+use arks_repo::{GitDirKind, Repository};
+use arks_store::ObjectStore;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+#[derive(Debug, Clone)]
+pub(crate) struct WtFileEntry {
+    pub(crate) mode: TreeMode,
+    pub(crate) bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WorkingTreeState {
+    pub(crate) wt_files: BTreeMap<String, WtFileEntry>,
+    pub(crate) deleted_paths: BTreeSet<String>,
+    pub(crate) untracked_paths: BTreeSet<String>,
+    pub(crate) modified_paths: BTreeSet<String>,
+    pub(crate) binary_or_mode_only_paths: BTreeSet<String>,
+    pub(crate) file_hunks: BTreeMap<String, Vec<HunkOwnership>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct UnassignedChanges {
+    pub(crate) files: BTreeSet<String>,
+    pub(crate) hunks: Vec<HunkOwnership>,
+}
+
+pub(crate) fn oid_kind_for(repo: &Repository) -> OidKind {
+    match repo.object_format() {
+        ObjectFormat::Sha1 => OidKind::Sha1,
+        ObjectFormat::Sha256 => OidKind::Sha256,
+    }
+}
+
+pub(crate) fn commit_tree_oid(repo: &Repository, commit_oid: &Oid) -> Result<Oid, KineticError> {
+    let raw = repo.get_object(commit_oid)?;
+    let commit = Commit::decode(&raw.payload)?;
+    Ok(commit.tree)
+}
+
+pub(crate) fn empty_tree_oid(repo: &mut Repository) -> Result<Oid, KineticError> {
+    let format = repo.object_format();
+    write_flat_tree(repo, format, &BTreeMap::new())
+}
+
+/// Compute the composite committed base tree across all currently applied lanes:
+/// `anchor + sum_{lane in applied} (lane.head_commit_oid - lane.base_commit_oid)`.
+pub(crate) fn composite_committed_tree_with_conflicts(
+    repo: &mut Repository,
+    applied_lanes: &[&LaneRecord],
+) -> Result<(Oid, Option<ConflictManifest>), KineticError> {
+    let anchor_commit = match repo.head_oid() {
+        Ok(oid) => Some(oid),
+        Err(_) => applied_lanes
+            .first()
+            .and_then(|l| Oid::from_hex(&l.base_commit_oid).ok()),
+    };
+
+    let base_tree = match anchor_commit {
+        Some(coid) => Some(commit_tree_oid(repo, &coid)?),
+        None => None,
+    };
+
+    let mut expr = ConflictExpr::resolved(base_tree);
+    for lane in applied_lanes {
+        let lane_base = Oid::from_hex(&lane.base_commit_oid)?;
+        let lane_head = Oid::from_hex(&lane.head_commit_oid)?;
+        if lane_base == lane_head {
+            continue;
+        }
+        let lane_base_tree = commit_tree_oid(repo, &lane_base)?;
+        let lane_head_tree = commit_tree_oid(repo, &lane_head)?;
+        if lane_base_tree == lane_head_tree {
+            continue;
+        }
+        expr = ConflictExpr::merge(
+            &ConflictExpr::resolved(Some(lane_base_tree)),
+            &expr,
+            &ConflictExpr::resolved(Some(lane_head_tree)),
+        );
+    }
+
+    let simplified = expr.simplified(SameChangePolicy::Accept);
+    if let Some(resolved_opt) = simplified.as_resolved() {
+        let oid = match resolved_opt {
+            Some(tree_oid) => *tree_oid,
+            None => empty_tree_oid(repo)?,
+        };
+        return Ok((oid, None));
+    }
+
+    let format = repo.object_format();
+    let outcome = merge_trees_algebraic(
+        repo.store_mut(),
+        format,
+        &simplified,
+        SameChangePolicy::Accept,
+        &crate::resolvers::ResolverRegistry::default(),
+    )?;
+    Ok((outcome.git_tree_oid, outcome.conflict_manifest))
+}
+
+pub(crate) fn composite_committed_tree(
+    repo: &mut Repository,
+    applied_lanes: &[&LaneRecord],
+) -> Result<Oid, KineticError> {
+    let (tree_oid, _) = composite_committed_tree_with_conflicts(repo, applied_lanes)?;
+    Ok(tree_oid)
+}
+
+pub(crate) fn read_blob_bytes(
+    repo: &Repository,
+    flat: &BTreeMap<String, (TreeMode, Oid)>,
+    path: &str,
+) -> Result<Option<(TreeMode, Vec<u8>)>, KineticError> {
+    let Some(&(mode, oid)) = flat.get(path) else {
+        return Ok(None);
+    };
+    if mode == TreeMode::Gitlink {
+        return Ok(None);
+    }
+    let bytes = repo.get_object(&oid)?.payload;
+    Ok(Some((mode, bytes)))
+}
+
+#[derive(Debug, Clone)]
+struct SimpleIgnoreRule {
+    pattern: String,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+}
+
+fn load_simple_ignores(repo: &Repository, work_tree: &Path) -> Vec<SimpleIgnoreRule> {
+    let mut rules = Vec::new();
+    for path in [
+        repo.common_dir().join("info").join("exclude"),
+        work_tree.join(".gitignore"),
+    ] {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for raw_line in text.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (negated, rest) = if let Some(r) = line.strip_prefix('!') {
+                (true, r)
+            } else {
+                (false, line)
+            };
+            let (dir_only, rest) = if let Some(r) = rest.strip_suffix('/') {
+                (true, r)
+            } else {
+                (false, rest)
+            };
+            let anchored = rest.starts_with('/');
+            let pattern = rest.trim_start_matches('/').to_string();
+            if !pattern.is_empty() {
+                rules.push(SimpleIgnoreRule {
+                    pattern,
+                    negated,
+                    dir_only,
+                    anchored,
+                });
+            }
+        }
+    }
+    rules
+}
+
+fn is_ignored_path(rules: &[SimpleIgnoreRule], rel: &str, is_dir: bool) -> bool {
+    let mut ignored = false;
+    let file_name = rel.rsplit('/').next().unwrap_or(rel);
+    for rule in rules {
+        if rule.dir_only && !is_dir {
+            continue;
+        }
+        let matched = if rule.anchored || rule.pattern.contains('/') {
+            glob_match(&rule.pattern, rel)
+        } else {
+            glob_match(&rule.pattern, file_name) || glob_match(&rule.pattern, rel)
+        };
+        if matched {
+            ignored = !rule.negated;
+        }
+    }
+    ignored
+}
+
+fn read_symlink_target_bytes(path: &Path) -> Result<Vec<u8>, KineticError> {
+    let target = fs::read_link(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(target.as_os_str().as_bytes().to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(target.to_string_lossy().replace('\\', "/").into_bytes())
+    }
+}
+
+fn tree_mode_for_regular_file(
+    meta: &fs::Metadata,
+    base_mode: Option<TreeMode>,
+    respect_filemode: bool,
+) -> TreeMode {
+    if !respect_filemode {
+        return match base_mode {
+            Some(TreeMode::Executable) => TreeMode::Executable,
+            _ => TreeMode::File,
+        };
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 != 0 {
+            TreeMode::Executable
+        } else {
+            TreeMode::File
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        match base_mode {
+            Some(TreeMode::Executable) => TreeMode::Executable,
+            _ => TreeMode::File,
+        }
+    }
+}
+
+fn read_respect_filemode(repo: &Repository) -> bool {
+    let Some(cfg) = repo.repo_config_text() else {
+        return cfg!(unix);
+    };
+    let mut in_core = false;
+    for raw in cfg.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_core = line.eq_ignore_ascii_case("[core]");
+            continue;
+        }
+        if in_core
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("filemode")
+        {
+            let val = v.trim();
+            return !(val.eq_ignore_ascii_case("false")
+                || val == "0"
+                || val.eq_ignore_ascii_case("no")
+                || val.eq_ignore_ascii_case("off"));
+        }
+    }
+    cfg!(unix)
+}
+
+fn walk_dir_collect(
+    dir: &Path,
+    prefix: &str,
+    base_flat: &BTreeMap<String, (TreeMode, Oid)>,
+    ignores: &[SimpleIgnoreRule],
+    respect_filemode: bool,
+    out: &mut BTreeMap<String, WtFileEntry>,
+) -> Result<(), KineticError> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            if validate_repo_rel_path(&rel).is_err() {
+                continue;
+            }
+            if !base_flat.contains_key(&rel) && is_ignored_path(ignores, &rel, false) {
+                continue;
+            }
+            let bytes = read_symlink_target_bytes(&path)?;
+            out.insert(
+                rel,
+                WtFileEntry {
+                    mode: TreeMode::Symlink,
+                    bytes,
+                },
+            );
+        } else if ft.is_dir() {
+            let has_tracked_descendant = {
+                let dir_prefix = format!("{rel}/");
+                base_flat.keys().any(|k| k.starts_with(&dir_prefix))
+            };
+            if !has_tracked_descendant && is_ignored_path(ignores, &rel, true) {
+                continue;
+            }
+            if base_flat
+                .get(&rel)
+                .is_some_and(|(m, _)| *m == TreeMode::Gitlink)
+            {
+                continue;
+            }
+            walk_dir_collect(&path, &rel, base_flat, ignores, respect_filemode, out)?;
+        } else if ft.is_file() {
+            if validate_repo_rel_path(&rel).is_err() {
+                continue;
+            }
+            if !base_flat.contains_key(&rel) && is_ignored_path(ignores, &rel, false) {
+                continue;
+            }
+            let base_mode = base_flat.get(&rel).map(|(m, _)| *m);
+            let mode = tree_mode_for_regular_file(&meta, base_mode, respect_filemode);
+            let bytes = fs::read(&path)?;
+            out.insert(rel, WtFileEntry { mode, bytes });
+        }
+    }
+    Ok(())
+}
+
+/// Scan `work_tree` relative to `base_flat` (the `composite_committed_tree` flat map).
+pub(crate) fn scan_working_tree(
+    repo: &Repository,
+    work_tree: &Path,
+    base_flat: &BTreeMap<String, (TreeMode, Oid)>,
+) -> Result<WorkingTreeState, KineticError> {
+    let ignores = load_simple_ignores(repo, work_tree);
+    let respect_filemode = read_respect_filemode(repo);
+    let mut wt_files = BTreeMap::new();
+    if work_tree.is_dir() {
+        walk_dir_collect(
+            work_tree,
+            "",
+            base_flat,
+            &ignores,
+            respect_filemode,
+            &mut wt_files,
+        )?;
+    }
+
+    let mut state = WorkingTreeState {
+        wt_files,
+        ..WorkingTreeState::default()
+    };
+
+    for (path, &(base_mode, base_oid)) in base_flat {
+        if base_mode == TreeMode::Gitlink {
+            continue;
+        }
+        let Some(wt_entry) = state.wt_files.get(path) else {
+            state.deleted_paths.insert(path.clone());
+            continue;
+        };
+        let base_bytes = repo.get_object(&base_oid)?.payload;
+        if wt_entry.mode != base_mode || wt_entry.bytes != base_bytes {
+            state.modified_paths.insert(path.clone());
+            if wt_entry.mode != base_mode
+                || wt_entry.mode == TreeMode::Symlink
+                || base_mode == TreeMode::Symlink
+                || base_bytes.contains(&0)
+                || wt_entry.bytes.contains(&0)
+            {
+                state.binary_or_mode_only_paths.insert(path.clone());
+            } else {
+                let hunks = decompose_file_hunks(path, &base_bytes, &wt_entry.bytes)?;
+                if !hunks.is_empty() {
+                    state.file_hunks.insert(path.clone(), hunks);
+                }
+            }
+        }
+    }
+
+    for path in state.wt_files.keys() {
+        if !base_flat.contains_key(path) {
+            state.untracked_paths.insert(path.clone());
+        }
+    }
+
+    Ok(state)
+}
+
+/// Compute working-tree files and hunks not yet owned by any applied lane.
+pub(crate) fn compute_unassigned_changes(
+    applied_lanes: &[&LaneRecord],
+    wt: &WorkingTreeState,
+) -> UnassignedChanges {
+    let mut owned_files: BTreeSet<&str> = BTreeSet::new();
+    let mut owned_hunks: Vec<&HunkOwnership> = Vec::new();
+    for lane in applied_lanes {
+        for f in &lane.owned_files {
+            owned_files.insert(f.as_str());
+        }
+        for h in &lane.owned_hunks {
+            owned_hunks.push(h);
+        }
+    }
+
+    let mut files = BTreeSet::new();
+    for p in wt
+        .untracked_paths
+        .iter()
+        .chain(wt.deleted_paths.iter())
+        .chain(wt.binary_or_mode_only_paths.iter())
+    {
+        if !owned_files.contains(p.as_str()) {
+            files.insert(p.clone());
+        }
+    }
+
+    let mut hunks = Vec::new();
+    for (path, wt_hunks) in &wt.file_hunks {
+        if owned_files.contains(path.as_str()) {
+            continue;
+        }
+        for wh in wt_hunks {
+            let claimed = owned_hunks
+                .iter()
+                .any(|oh| oh.path == wh.path && oh.hunk_hash == wh.hunk_hash);
+            if !claimed {
+                hunks.push(wh.clone());
+            }
+        }
+    }
+
+    UnassignedChanges { files, hunks }
+}
+
+/// Build an isolated tree by applying ONLY `owned_files` and `owned_hunks` from `wt`
+/// onto `base_flat` (`composite_committed_tree`).
+pub(crate) fn extract_pending_tree(
+    repo: &mut Repository,
+    base_flat: &BTreeMap<String, (TreeMode, Oid)>,
+    wt: &WorkingTreeState,
+    owned_files: &[String],
+    owned_hunks: &[HunkOwnership],
+) -> Result<Oid, KineticError> {
+    let format = repo.object_format();
+    let mut flat = base_flat.clone();
+    let file_set: BTreeSet<&str> = owned_files.iter().map(String::as_str).collect();
+
+    for path in &file_set {
+        if let Some(entry) = wt.wt_files.get(*path) {
+            let blob_oid = repo.store_mut().put(
+                format,
+                &RawObject::new(ObjectKind::Blob, entry.bytes.clone()),
+            )?;
+            flat.insert((*path).to_string(), (entry.mode, blob_oid));
+        } else {
+            flat.remove(*path);
+        }
+    }
+
+    let mut hunks_by_path: BTreeMap<&str, Vec<HunkOwnership>> = BTreeMap::new();
+    for hunk in owned_hunks {
+        if file_set.contains(hunk.path.as_str()) {
+            continue;
+        }
+        hunks_by_path
+            .entry(hunk.path.as_str())
+            .or_default()
+            .push(hunk.clone());
+    }
+
+    for (path, hunks) in hunks_by_path {
+        let Some(wt_entry) = wt.wt_files.get(path) else {
+            return Err(KineticError::NotFound(format!(
+                "working-tree file `{path}` for owned hunk is missing"
+            )));
+        };
+        let (mode, base_bytes) = match read_blob_bytes(repo, base_flat, path)? {
+            Some((m, b)) => (m, b),
+            None => (wt_entry.mode, Vec::new()),
+        };
+        let patched = apply_hunks_to_bytes(path, &base_bytes, &wt_entry.bytes, &hunks)?;
+        let blob_oid = repo
+            .store_mut()
+            .put(format, &RawObject::new(ObjectKind::Blob, patched))?;
+        flat.insert(path.to_string(), (mode, blob_oid));
+    }
+
+    write_flat_tree(repo, format, &flat)
+}
+
+/// Build the isolated commit tree for `lane` by projecting ONLY `lane`'s `owned_files`
+/// and `owned_hunks` onto `lane.head_commit_oid`.
+pub(crate) fn build_lane_commit_tree(
+    repo: &mut Repository,
+    lane: &LaneRecord,
+    comp_base_flat: &BTreeMap<String, (TreeMode, Oid)>,
+    wt: &WorkingTreeState,
+) -> Result<Oid, KineticError> {
+    let format = repo.object_format();
+    let oid_kind = oid_kind_for(repo);
+    let head_oid = Oid::from_hex(&lane.head_commit_oid)?;
+    let head_tree_oid = commit_tree_oid(repo, &head_oid)?;
+    let mut target_flat = flatten_tree_with_mode(repo, oid_kind, head_tree_oid)?;
+
+    let file_set: BTreeSet<&str> = lane.owned_files.iter().map(String::as_str).collect();
+    for path in &file_set {
+        if let Some(wt_entry) = wt.wt_files.get(*path) {
+            let blob_oid = repo.store_mut().put(
+                format,
+                &RawObject::new(ObjectKind::Blob, wt_entry.bytes.clone()),
+            )?;
+            target_flat.insert((*path).to_string(), (wt_entry.mode, blob_oid));
+        } else {
+            target_flat.remove(*path);
+        }
+    }
+
+    let mut hunks_by_path: BTreeMap<&str, Vec<HunkOwnership>> = BTreeMap::new();
+    for hunk in &lane.owned_hunks {
+        if file_set.contains(hunk.path.as_str()) {
+            continue;
+        }
+        hunks_by_path
+            .entry(hunk.path.as_str())
+            .or_default()
+            .push(hunk.clone());
+    }
+
+    for (path, hunks) in hunks_by_path {
+        let Some(wt_entry) = wt.wt_files.get(path) else {
+            return Err(KineticError::NotFound(format!(
+                "working-tree file `{path}` for lane `{}` is missing",
+                lane.name
+            )));
+        };
+        let (comp_mode, comp_bytes) = match read_blob_bytes(repo, comp_base_flat, path)? {
+            Some((m, b)) => (m, b),
+            None => (wt_entry.mode, Vec::new()),
+        };
+        let comp_with_hunks = apply_hunks_to_bytes(path, &comp_bytes, &wt_entry.bytes, &hunks)?;
+        let (target_mode, target_bytes) = match read_blob_bytes(repo, &target_flat, path)? {
+            Some((m, b)) => (m, b),
+            None => (comp_mode, Vec::new()),
+        };
+        let projected = project_hunks_onto_base(
+            &comp_bytes,
+            &target_bytes,
+            &comp_with_hunks,
+            path,
+            &lane.name,
+        )?;
+        let blob_oid = repo
+            .store_mut()
+            .put(format, &RawObject::new(ObjectKind::Blob, projected))?;
+        target_flat.insert(path.to_string(), (target_mode, blob_oid));
+    }
+
+    write_flat_tree(repo, format, &target_flat)
+}
+
+/// Snapshot all current working-tree tracked + lane-owned files into a Git tree OID.
+pub(crate) fn snapshot_composite_wt_tree(
+    repo: &mut Repository,
+    base_flat: &BTreeMap<String, (TreeMode, Oid)>,
+    wt: &WorkingTreeState,
+    extra_owned_files: &BTreeSet<String>,
+) -> Result<Oid, KineticError> {
+    let format = repo.object_format();
+    let mut flat = base_flat.clone();
+    for path in base_flat.keys() {
+        if let Some((mode, _)) = base_flat.get(path)
+            && *mode == TreeMode::Gitlink
+        {
+            continue;
+        }
+        if let Some(entry) = wt.wt_files.get(path) {
+            let blob_oid = repo.store_mut().put(
+                format,
+                &RawObject::new(ObjectKind::Blob, entry.bytes.clone()),
+            )?;
+            flat.insert(path.clone(), (entry.mode, blob_oid));
+        } else {
+            flat.remove(path);
+        }
+    }
+    for path in extra_owned_files {
+        if let Some(entry) = wt.wt_files.get(path) {
+            let blob_oid = repo.store_mut().put(
+                format,
+                &RawObject::new(ObjectKind::Blob, entry.bytes.clone()),
+            )?;
+            flat.insert(path.clone(), (entry.mode, blob_oid));
+        }
+    }
+    write_flat_tree(repo, format, &flat)
+}
+
+/// Materialize `target_tree_oid` onto `work_tree`, removing only paths in
+/// `managed_prev_paths` that are absent in `target_tree_oid` (never deleting
+/// unrelated untracked/ignored scratch files).
+pub(crate) fn materialize_tree_to_work_tree(
+    repo: &Repository,
+    work_tree: &Path,
+    target_tree_oid: Oid,
+    managed_prev_paths: &BTreeSet<String>,
+) -> Result<(), KineticError> {
+    let oid_kind = oid_kind_for(repo);
+    let target_flat = flatten_tree_with_mode(repo, oid_kind, target_tree_oid)?;
+    let respect_filemode = read_respect_filemode(repo);
+    let respect_symlinks = crate::snapshot::resolve_core_symlinks(repo);
+
+    for prev_path in managed_prev_paths {
+        if !target_flat.contains_key(prev_path) {
+            let dst = work_tree.join(prev_path);
+            if fs::symlink_metadata(&dst).is_ok() {
+                remove_file_and_empty_parents(&dst, work_tree)?;
+            }
+        }
+    }
+
+    for (rel, (mode, oid)) in &target_flat {
+        let dst = work_tree.join(rel);
+        if *mode == TreeMode::Gitlink {
+            if !dst.is_dir() {
+                fs::create_dir_all(&dst)?;
+            }
+            continue;
+        }
+        let desired_bytes = repo.get_object(oid)?.payload;
+        if let Some(parent) = dst.parent()
+            && !parent.is_dir()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        if *mode == TreeMode::Symlink && respect_symlinks {
+            if let Ok(meta) = fs::symlink_metadata(&dst)
+                && meta.file_type().is_symlink()
+                && read_symlink_target_bytes(&dst).is_ok_and(|cur| cur == desired_bytes)
+            {
+                continue;
+            }
+            remove_existing_path(&dst)?;
+            write_symlink(&dst, &desired_bytes)?;
+            continue;
+        }
+
+        let current_matches = match fs::symlink_metadata(&dst) {
+            Ok(meta) if meta.is_file() => {
+                let bytes_match = fs::read(&dst).is_ok_and(|cur| cur == desired_bytes);
+                let mode_matches =
+                    !respect_filemode || tree_mode_for_regular_file(&meta, None, true) == *mode;
+                bytes_match && mode_matches
+            }
+            _ => false,
+        };
+        if current_matches {
+            continue;
+        }
+        if fs::symlink_metadata(&dst).is_ok_and(|m| m.is_dir() || m.file_type().is_symlink()) {
+            remove_existing_path(&dst)?;
+        }
+        fs::write(&dst, &desired_bytes)?;
+        set_executable_mode(&dst, *mode, respect_filemode)?;
+    }
+
+    Ok(())
+}
+
+fn remove_existing_path(dst: &Path) -> Result<(), KineticError> {
+    let Ok(meta) = fs::symlink_metadata(dst) else {
+        return Ok(());
+    };
+    if meta.file_type().is_dir() {
+        fs::remove_dir_all(dst)?;
+    } else {
+        #[cfg(windows)]
+        {
+            if let Err(err) = fs::remove_file(dst)
+                && fs::remove_dir(dst).is_err()
+            {
+                return Err(err.into());
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            fs::remove_file(dst)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_file_and_empty_parents(dst: &Path, work_tree: &Path) -> Result<(), KineticError> {
+    remove_existing_path(dst)?;
+    let mut cur = dst.parent();
+    while let Some(dir) = cur {
+        if dir == work_tree || !dir.starts_with(work_tree) {
+            break;
+        }
+        match fs::remove_dir(dir) {
+            Ok(()) => cur = dir.parent(),
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+fn write_symlink(dst: &Path, target_bytes: &[u8]) -> Result<(), KineticError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let target = std::ffi::OsStr::from_bytes(target_bytes);
+        std::os::unix::fs::symlink(target, dst)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+        let target_str = String::from_utf8_lossy(target_bytes);
+        let win_target = target_str.replace('/', "\\");
+        let target_is_dir = win_target.ends_with('\\')
+            || dst
+                .parent()
+                .is_some_and(|p| fs::metadata(p.join(&win_target)).is_ok_and(|m| m.is_dir()));
+        let res = if target_is_dir {
+            std::os::windows::fs::symlink_dir(&win_target, dst)
+        } else {
+            std::os::windows::fs::symlink_file(&win_target, dst)
+        };
+        match res {
+            Ok(()) => Ok(()),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) =>
+            {
+                fs::write(dst, target_bytes)?;
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+fn set_executable_mode(
+    dst: &Path,
+    mode: TreeMode,
+    respect_filemode: bool,
+) -> Result<(), KineticError> {
+    #[cfg(unix)]
+    if respect_filemode {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(if mode == TreeMode::Executable {
+            0o755
+        } else {
+            0o644
+        });
+        fs::set_permissions(dst, perms)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dst, mode, respect_filemode);
+    }
+    Ok(())
+}
+
+fn meta_times(meta: &fs::Metadata) -> (u32, u32, u32, u32) {
+    let m = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs() as u32, d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    #[cfg(unix)]
+    let c = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ctime() as u32, meta.ctime_nsec().max(0) as u32)
+    };
+    #[cfg(not(unix))]
+    let c = m;
+    (c.0, c.1, m.0, m.1)
+}
+
+fn disk_matches_blob(repo: &Repository, full: &Path, mode: TreeMode, oid: &Oid) -> bool {
+    let bytes = if mode == TreeMode::Symlink {
+        let Ok(b) = read_symlink_target_bytes(full) else {
+            return false;
+        };
+        b
+    } else {
+        let Ok(b) = fs::read(full) else {
+            return false;
+        };
+        b
+    };
+    arks_hash::hash_object(repo.object_format(), "blob", &bytes)
+        .map(|d| d.as_bytes() == oid.as_bytes())
+        .unwrap_or(false)
+}
+
+/// Synchronize `.git/index` atomically to `tree_oid` using `arks_index::Index`
+/// while marking modified working-tree entries dirty (`0` stat cache) so sibling
+/// applied lanes' uncommitted changes remain visible to `git`/`arks status`.
+pub(crate) fn sync_index_to_tree(
+    repo: &Repository,
+    work_tree: Option<&Path>,
+    tree_oid: Oid,
+) -> Result<(), KineticError> {
+    if repo.kind() == GitDirKind::Bare {
+        return Ok(());
+    }
+    let oid_kind = oid_kind_for(repo);
+    let flat = flatten_tree_with_mode(repo, oid_kind, tree_oid)?;
+    let mut entries = Vec::with_capacity(flat.len());
+
+    for (rel, (mode, oid)) in flat {
+        let mode_u32 = match mode {
+            TreeMode::Gitlink => 0o160000,
+            TreeMode::Symlink => 0o120000,
+            TreeMode::Executable => 0o100755,
+            TreeMode::File | TreeMode::Tree => 0o100644,
+        };
+        let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec, dev, ino, uid, gid, size) =
+            if mode == TreeMode::Gitlink {
+                (0, 0, 0, 0, 0, 0, 0, 0, 0)
+            } else if let Some(root) = work_tree {
+                let full = root.join(&rel);
+                if let Ok(meta) = fs::symlink_metadata(&full)
+                    && disk_matches_blob(repo, &full, mode, &oid)
+                {
+                    let (cs, cn, ms, mn) = meta_times(&meta);
+                    let sz = meta.len().min(u32::MAX as u64) as u32;
+                    #[cfg(unix)]
+                    let (d, i, u, g) = {
+                        use std::os::unix::fs::MetadataExt;
+                        (meta.dev() as u32, meta.ino() as u32, meta.uid(), meta.gid())
+                    };
+                    #[cfg(not(unix))]
+                    let (d, i, u, g) = (0u32, 0u32, 0u32, 0u32);
+                    (cs, cn, ms, mn, d, i, u, g, sz)
+                } else {
+                    (0, 0, 0, 0, 0, 0, 0, 0, 0)
+                }
+            } else {
+                (0, 0, 0, 0, 0, 0, 0, 0, 0)
+            };
+
+        let flags = (rel.len().min(0x0fff)) as u16;
+        entries.push(IndexEntry {
+            ctime_sec,
+            ctime_nsec,
+            mtime_sec,
+            mtime_nsec,
+            dev,
+            ino,
+            mode: mode_u32,
+            uid,
+            gid,
+            size,
+            oid,
+            flags,
+            flags_extended: None,
+            path: rel,
+        });
+    }
+
+    sort_entries(&mut entries);
+    let version = if entries.iter().any(|e| e.path.len() >= 0x0fff) {
+        3
+    } else {
+        2
+    };
+    let index = Index {
+        version,
+        entries,
+        extensions: Vec::new(),
+    };
+    index
+        .write_path(&repo.index_path(), oid_kind)
+        .map_err(|err| KineticError::Io(format!("sync index: {err}")))
+}
+
+/// Recompute `lane.owned_hunks` against `new_comp_tree` after a sibling lane
+/// shifted line numbers in `old_comp_tree`.
+pub(crate) fn refresh_lane_hunks_after_base_shift(
+    repo: &Repository,
+    lane: &mut LaneRecord,
+    old_comp_flat: &BTreeMap<String, (TreeMode, Oid)>,
+    new_comp_flat: &BTreeMap<String, (TreeMode, Oid)>,
+    old_lane_pending_flat: &BTreeMap<String, (TreeMode, Oid)>,
+) -> Result<bool, KineticError> {
+    let owned_file_set: BTreeSet<&str> = lane.owned_files.iter().map(String::as_str).collect();
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    for h in &lane.owned_hunks {
+        if !owned_file_set.contains(h.path.as_str()) {
+            paths.insert(h.path.clone());
+        }
+    }
+    if paths.is_empty() {
+        return Ok(false);
+    }
+
+    let mut updated_hunks = Vec::new();
+    let mut changed = false;
+    for path in paths {
+        let old_bytes = read_blob_bytes(repo, old_comp_flat, &path)?
+            .map(|(_, b)| b)
+            .unwrap_or_default();
+        let new_bytes = read_blob_bytes(repo, new_comp_flat, &path)?
+            .map(|(_, b)| b)
+            .unwrap_or_default();
+        let pending_bytes = read_blob_bytes(repo, old_lane_pending_flat, &path)?
+            .map(|(_, b)| b)
+            .unwrap_or_default();
+
+        if old_bytes == new_bytes {
+            updated_hunks.extend(lane.owned_hunks.iter().filter(|h| h.path == path).cloned());
+            continue;
+        }
+
+        let rebased_bytes = if pending_bytes == old_bytes {
+            new_bytes.clone()
+        } else {
+            let merged = merge_text_three_way(&old_bytes, &new_bytes, &pending_bytes);
+            if merged.has_conflicts {
+                return Err(KineticError::InvalidConflict(format!(
+                    "committed change on `{path}` conflicts with sibling lane `{}`",
+                    lane.name
+                )));
+            }
+            merged.bytes
+        };
+        let new_hunks = decompose_file_hunks(&path, &new_bytes, &rebased_bytes)?;
+        updated_hunks.extend(new_hunks);
+        changed = true;
+    }
+
+    if changed {
+        lane.owned_hunks = updated_hunks;
+    }
+    Ok(changed)
+}
