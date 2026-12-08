@@ -31,8 +31,8 @@ rel:
 
 Version **0.1.0** (SoT document revision — **not** a Cargo or product release tag).
 
-**Honesty class: DESIGN / TARGET SPECIFICATION ON `v2.0` (NOT YET CLAIMED OR VERIFIED).**
-Grounded in [[research:root/20261208081500]] and [[adr:root/20261208090000]], this Source of Truth defines the normative contract for single-path Kinetic Virtual Lanes (`arks lane`), `ChangeUid`-tracked `arks bookmark` synchronization, unified `worktree` / `ws` registration, and opt-in `--share-cache` Copy-on-Write (`CoW`) workspace acceleration on `v2.0`. Implementation proceeds through [[plan:root/20261208090500]]. No surface governed by this SoT may be labeled Claimed or Verified until implemented and evidenced by Docker clean-room receipts per [[sot:root/product-verification-clean-room]].
+**Honesty class: VERIFIED ON `v2.0` (DOCKER CLEAN-ROOM VL5 RECEIPT COMMITTED; WINDOWS PROJFS DEFERRED).**
+Grounded in [[research:root/20261208081500]] and [[adr:root/20261208090000]], this Source of Truth defines the normative contract for single-path Kinetic Virtual Lanes (`arks lane`), `ChangeUid`-tracked `arks bookmark` synchronization, unified `worktree` / `ws` registration, and opt-in `--share-cache` Copy-on-Write (`CoW`) workspace acceleration on `v2.0`. Implementation proceeds through [[plan:root/20261208090500]]. Layer 1 (`arks lane`), Layer 2 (`arks bookmark` + `worktree`/`ws` unification + `sl`/`ui`), Layer 3 (`--share-cache`), and the `2.2.0` Agentic Skills/Plugin sync are verified by the Linux Docker clean-room VL5 receipt (`.spec/evidence/20261208213534-v210-vl5-kinetic-lanes/receipt.json`, `244/244` tests PASS, `0` `G40` violations, live binary `git fsck --full --strict` PASS; `dev_fuse_kernel_mount_available: false`, Windows ProjFS explicitly deferred to a follow-up R&D track).
 
 ---
 

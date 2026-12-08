@@ -1,0 +1,67 @@
+ Downloading crates ...
+  Downloaded base64 v0.23.1
+  Downloaded webpki-roots v0.26.11
+  Downloaded utf8-zero v0.8.1
+  Downloaded percent-encoding v2.3.2
+  Downloaded rustls-pki-types v1.16.0
+  Downloaded httparse v1.10.1
+  Downloaded log v0.4.35
+  Downloaded ureq-proto v0.7.1
+  Downloaded bytes v1.12.2
+  Downloaded rustls-webpki v0.103.17
+  Downloaded http v1.5.0
+  Downloaded ureq v3.5.2
+  Downloaded webpki-roots v1.0.12
+  Downloaded rustls v0.23.48
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.75s
+     Running unittests src/lib.rs (/cargo-target/debug/deps/arks_agent-7739f81e89629a97)
+
+running 15 tests
+test https::tests::tls_messages_are_recognised ... ok
+test https::tests::proxy_endpoint_parses_host_and_port ... ok
+test skills::tests::builds_npx_skills_add_command_without_hardcoded_ide_paths ... ok
+test proxy::tests::relay_chunked_sse_strips_hex_framing_cleanly ... ok
+test proxy::tests::serde_stream_flag_detection_ignores_nested_text ... ok
+test proxy::tests::ensure_chat_body_injects_model_and_enforces_stream_flag ... ok
+test skills::tests::find_skill_and_show_resolve_canonical_namespaced_and_legacy_aliases ... ok
+test skills::tests::yaml_frontmatter_parser_strips_unquoted_hash_comments_and_handles_block_scalars ... ok
+test skills::tests::embedded_skills_satisfy_agentskills_spec_and_english_only ... ok
+test skills::tests::line_filter_selects_v1_v2_and_all_cleanly ... ok
+test skills::tests::skill_flag_normalizes_aliases_to_canonical_names ... ok
+test skills::tests::doctor_detects_legacy_arks_prefixed_directories_and_exits_nonzero ... ok
+test skills::tests::offline_install_dry_run_force_and_doctor_work_on_agents_skills ... ok
+test skills::tests::skills_install_defaults_to_offline_without_npx_and_rejects_agent_flag ... ok
+test skills::tests::embedded_marketplace_manifests_are_valid_and_single_source ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests/g66_providers_and_cev.rs (/cargo-target/debug/deps/g66_providers_and_cev-93829e8bbc40e15e)
+
+running 18 tests
+test cev_hangul_scanner_covers_all_five_unicode_hangul_blocks ... ok
+test cev_v1_json_contract_matches_exact_schema_across_success_action_required_and_failure ... ok
+test cev_skips_oversized_files_with_claim_and_attributes_claimed_line_accurately ... ok
+test cev_pure_serde_json_contract_roundtrips_without_stdout ... ok
+test anthropic_messages_wire_protocol_headers_system_and_blocks ... ok
+test gemini_filters_thought_parts_and_serializes_max_tokens ... ok
+test encode_and_extract_handles_escapes_without_manual_string_hacking ... ok
+test cli_cev_check_rejects_unknown_flags_and_extra_args_and_supports_double_dash ... ok
+test cli_cev_check_json_and_text_modes_work_on_clean_and_hangul_files ... ok
+test gemini_rejects_malformed_model_path_traversal ... ok
+test rejects_crlf_header_injection_and_gemini_colon_smuggling ... ok
+test gemini_generate_content_wire_protocol_headers_and_role_mapping ... ok
+test openai_compat_wire_protocol_roundtrip_and_chunked_decode ... ok
+test xai_grok_wire_protocol_roundtrip ... ok
+test cli_chat_multi_turn_works_across_anthropic_and_gemini ... ok
+test parses_responses_over_32kib_and_skips_100_continue ... ok
+test cev_v1_json_rejects_oversized_payload_and_excessive_max_file_bytes ... ok
+test cli_provider_smoke_mock_passes_across_all_four_provider_families ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+   Doc-tests arks_agent
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

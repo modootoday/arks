@@ -1,0 +1,73 @@
+{
+  "gate": "VL5-Kinetic-Lanes-v2.1.0",
+  "program": "arks v2.0 Kinetic Virtual Lanes, Bookmark & Worktree Unification, CoW --share-cache, and 2.2.0 Skills Verification",
+  "status": "PASS",
+  "in_docker": true,
+  "docker_image": "arks-verify-m1:0.1.0",
+  "started_at": "2026-12-08T21:42:29Z",
+  "finished_at": "2026-12-08T21:47:56Z",
+  "git_version": "git version 2.47.3",
+  "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "openssh_version": "OpenSSH_10.0p2 Debian-7+deb13u4, OpenSSL 3.5.7 9 Jun 2026",
+  "head_sha": "5a525ba2",
+  "workspace_version": "2.0.2",
+  "release_scheduled": true,
+  "suites": {
+    "arks_kinetic_unit": {
+      "status": "PASS",
+      "scope": "All arks-kinetic unit tests including lanes::tests (9), bookmark::tests (5), and cow_ws::tests (6)",
+      "tests_passed": 137,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "log_file": "arks-kinetic-unit.log"
+    },
+    "arks_lease": {
+      "status": "PASS",
+      "scope": "arks-lease unit (27) + g26/g34/g66/g67 integration suites (24) with lane affinity",
+      "tests_passed": 51,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "log_file": "arks-lease.log"
+    },
+    "arks_agent": {
+      "status": "PASS",
+      "scope": "2.2.0 built-in skills YAML, 7 JSON plugin manifests, cross-CLI arks-kinetic-operator.md, and provider CEV tests",
+      "tests_passed": 33,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "log_file": "arks-agent.log"
+    },
+    "arks_cli_e2e": {
+      "status": "PASS",
+      "scope": "kinetic_lanes_cli (6), g43_kinetic_ux_and_personality (3), g67_colocate_worktree_and_stack_sync (7), cli_ux_governance (7)",
+      "tests_passed": 23,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "log_file": "arks-cli-e2e.log"
+    },
+    "live_linux_smoke": {
+      "status": "PASS",
+      "scope": "Linux arks binary end-to-end smoke: disjoint same-file lane commits, undo preview, ARKS_LANE + lease --lane, bookmark + amend, unified worktree/ws/sl, disabled classic no-op, --share-cache + traversal reject, v1.x personality gate, git fsck --full --strict",
+      "log_file": "live-smoke.log"
+    }
+  },
+  "g40_cleanroom_ip": {
+    "status": "PASS",
+    "packages": 172,
+    "ws_members": 21,
+    "rs_scanned": 584,
+    "violations": 0,
+    "log_file": "g40-check.log"
+  },
+  "totals": {
+    "cleanroom_tests_passed": 244,
+    "total_failed": 0
+  },
+  "dev_fuse_kernel_mount_available": false,
+  "windows_projfs_backend": "deferred_to_followup_track",
+  "honesty_notes": [
+    "Executed inside Linux Docker clean-room container arks-verify-m1:0.1.0 (git version 2.47.3 per G65 Debian trixie toolchain image).",
+    "Windows ProjFS VFS backend remains explicitly deferred to a follow-up R&D track; /dev/fuse kernel mounts remain host-privileged (dev_fuse_kernel_mount_available: false).",
+    "v1.0 LTS maintenance line stays strictly untouched (zero Kinetic code)."
+  ]
+}
