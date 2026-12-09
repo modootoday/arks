@@ -1332,3 +1332,123 @@ fn issue_786_draft_policy_swarm_reattach_head_abandon_drafts_and_visibility() {
     );
     assert_eq!(final_branch.trim(), "main");
 }
+
+#[test]
+fn issue_794_concurrent_four_lanes_commit_amend_and_repair() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+
+    for n in 1..=4 {
+        let dir = root.join(format!("p{n}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("v.txt"), "0\n").unwrap();
+    }
+    assert_ok(&run_arks(&root, &["add", "-A"], &[]), "add pkgs");
+    assert_ok(
+        &run_arks(&root, &["commit", "-q", "-m", "pkgs"], &[]),
+        "commit pkgs",
+    );
+    assert_ok(
+        &run_arks(&root, &["push", "-q", "origin", "main"], &[]),
+        "push main",
+    );
+
+    for n in 1..=4 {
+        let lane = format!("l{n}");
+        let path = format!("p{n}");
+        let holder = format!("s{n}");
+        assert_ok(
+            &run_arks(&root, &["lane", "create", &lane], &[]),
+            "lane create",
+        );
+        assert_ok(
+            &run_arks(
+                &root,
+                &[
+                    "lease", "acquire", "--path", &path, "--lane", &lane, "--holder", &holder,
+                    "--ttl", "600",
+                ],
+                &[],
+            ),
+            "lease acquire",
+        );
+    }
+
+    // 1. Concurrent new-commit burst across 4 lanes (6 iterations each = 24 commits).
+    let mut handles = Vec::new();
+    for n in 1..=4usize {
+        let repo_root = root.clone();
+        handles.push(std::thread::spawn(move || {
+            let lane = format!("l{n}");
+            for i in 1..=6usize {
+                let msg = format!("feat(p{n}): {i}");
+                fs::write(repo_root.join(format!("p{n}/v.txt")), format!("{i}\n")).unwrap();
+                let out = run_arks(
+                    &repo_root,
+                    &["lane", "commit", &lane, "-m", &msg, "--json"],
+                    &[("ARKS_ACTOR", &format!("session-{n}"))],
+                );
+                assert!(
+                    out.status.success(),
+                    "concurrent new commit failed (lane={lane}, iter={i}): stdout={} stderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // 2. Concurrent `--amend` burst across 4 lanes (6 iterations each = 24 amends).
+    let mut amend_handles = Vec::new();
+    for n in 1..=4usize {
+        let repo_root = root.clone();
+        amend_handles.push(std::thread::spawn(move || {
+            let lane = format!("l{n}");
+            for i in 7..=12usize {
+                let msg = format!("feat(p{n}): amend {i}");
+                fs::write(repo_root.join(format!("p{n}/v.txt")), format!("{i}\n")).unwrap();
+                let out = run_arks(
+                    &repo_root,
+                    &["lane", "commit", &lane, "--amend", "-m", &msg, "--json"],
+                    &[("ARKS_ACTOR", &format!("session-{n}"))],
+                );
+                assert!(
+                    out.status.success(),
+                    "concurrent amend failed (lane={lane}, iter={i}): stdout={} stderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }));
+    }
+    for h in amend_handles {
+        h.join().unwrap();
+    }
+
+    let status: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["lane", "status", "--json"], &[]),
+        "lane status after concurrent runs",
+    ))
+    .unwrap();
+    assert!(
+        status["conflicts"].as_array().unwrap().is_empty(),
+        "unexpected lane conflicts: {status}"
+    );
+    for n in 1..=4 {
+        assert_eq!(
+            fs::read_to_string(root.join(format!("p{n}/v.txt"))).unwrap(),
+            "12\n"
+        );
+    }
+
+    // 3. `arks lane repair --json` runs cleanly.
+    let rep: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["lane", "repair", "--json"], &[]),
+        "lane repair json",
+    ))
+    .unwrap();
+    assert_eq!(rep["repaired_lanes"].as_array().unwrap().len(), 4);
+}

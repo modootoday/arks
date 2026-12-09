@@ -11,7 +11,7 @@ use crate::lanes::store::validate_repo_rel_path;
 use crate::lanes::{HunkOwnership, LaneRecord};
 use crate::resolvers::glob_match;
 use arks_hash::ObjectFormat;
-use arks_index::{Index, IndexEntry, sort_entries};
+use arks_index::{Index, IndexEntry, IndexError, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject, TreeMode};
 use arks_oid::{Oid, OidKind};
 use arks_repo::{GitDirKind, Repository};
@@ -19,7 +19,7 @@ use arks_store::ObjectStore;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub(crate) struct WtFileEntry {
@@ -508,6 +508,30 @@ pub(crate) fn extract_pending_tree(
     write_flat_tree(repo, format, &flat)
 }
 
+/// Build a tree matching `base_flat` while preserving current working-tree state
+/// for `paths` so an unrelated broken sibling lane never blocks another lane's commit.
+pub(crate) fn preserve_paths_from_wt_tree(
+    repo: &mut Repository,
+    base_flat: &BTreeMap<String, (TreeMode, Oid)>,
+    wt: &WorkingTreeState,
+    paths: &BTreeSet<String>,
+) -> Result<Oid, KineticError> {
+    let format = repo.object_format();
+    let mut flat = base_flat.clone();
+    for path in paths {
+        if let Some(entry) = wt.wt_files.get(path) {
+            let blob_oid = repo.store_mut().put(
+                format,
+                &RawObject::new(ObjectKind::Blob, entry.bytes.clone()),
+            )?;
+            flat.insert(path.clone(), (entry.mode, blob_oid));
+        } else {
+            flat.remove(path);
+        }
+    }
+    write_flat_tree(repo, format, &flat)
+}
+
 /// Build the isolated commit tree for `lane` by projecting ONLY `lane`'s `owned_files`
 /// and `owned_hunks` onto `lane.head_commit_oid`.
 pub(crate) fn build_lane_commit_tree(
@@ -624,8 +648,31 @@ pub(crate) fn materialize_tree_to_work_tree(
     target_tree_oid: Oid,
     managed_prev_paths: &BTreeSet<String>,
 ) -> Result<(), KineticError> {
+    materialize_tree_to_work_tree_against(
+        repo,
+        work_tree,
+        target_tree_oid,
+        None,
+        managed_prev_paths,
+    )
+}
+
+/// Like [`materialize_tree_to_work_tree`], skipping paths whose `(mode, oid)` matches
+/// `prev_wt_tree_oid` and whose working-tree entry is already present so untouched sibling
+/// files on disk are never needlessly rewritten or re-read.
+pub(crate) fn materialize_tree_to_work_tree_against(
+    repo: &Repository,
+    work_tree: &Path,
+    target_tree_oid: Oid,
+    prev_wt_tree_oid: Option<Oid>,
+    managed_prev_paths: &BTreeSet<String>,
+) -> Result<(), KineticError> {
     let oid_kind = oid_kind_for(repo);
     let target_flat = flatten_tree_with_mode(repo, oid_kind, target_tree_oid)?;
+    let prev_flat = match prev_wt_tree_oid {
+        Some(prev_oid) => Some(flatten_tree_with_mode(repo, oid_kind, prev_oid)?),
+        None => None,
+    };
     let respect_filemode = read_respect_filemode(repo);
     let respect_symlinks = crate::snapshot::resolve_core_symlinks(repo);
 
@@ -640,6 +687,12 @@ pub(crate) fn materialize_tree_to_work_tree(
 
     for (rel, (mode, oid)) in &target_flat {
         let dst = work_tree.join(rel);
+        if let Some(ref pf) = prev_flat
+            && pf.get(rel).copied() == Some((*mode, *oid))
+            && fs::symlink_metadata(&dst).is_ok()
+        {
+            continue;
+        }
         if *mode == TreeMode::Gitlink {
             if !dst.is_dir() {
                 fs::create_dir_all(&dst)?;
@@ -894,9 +947,22 @@ pub(crate) fn sync_index_to_tree(
         entries,
         extensions: Vec::new(),
     };
-    index
-        .write_path(&repo.index_path(), oid_kind)
-        .map_err(|err| KineticError::Io(format!("sync index: {err}")))
+    let index_path = repo.index_path();
+    let started = Instant::now();
+    let timeout = Duration::from_secs(5);
+    let mut attempt = 0u64;
+    loop {
+        match index.write_path(&index_path, oid_kind) {
+            Ok(()) => return Ok(()),
+            Err(IndexError::LockFailed(_)) if started.elapsed() < timeout => {
+                attempt = attempt.saturating_add(1);
+                let jitter = (attempt * 19) % 45;
+                let sleep_ms = (20 + jitter).min(90);
+                std::thread::sleep(Duration::from_millis(sleep_ms));
+            }
+            Err(err) => return Err(KineticError::Io(format!("sync index: {err}"))),
+        }
+    }
 }
 
 /// Recompute `lane.owned_hunks` against `new_comp_tree` after a sibling lane

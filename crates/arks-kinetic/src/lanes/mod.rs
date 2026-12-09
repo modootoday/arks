@@ -103,6 +103,29 @@ pub struct LaneCommitOutcome {
     pub change_uid: String,
     pub op_id: String,
     pub refreshed_lanes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Per-lane repair summary reported by [`repair_lanes`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneRepairEntry {
+    pub lane: String,
+    pub removed_stale_hunks: usize,
+    pub removed_duplicate_hunks: usize,
+    pub removed_clean_files: usize,
+    pub attributed_files: usize,
+    pub attributed_hunks: usize,
+}
+
+/// Outcome of repairing virtual-lane hunk/file ownership from active leases and the working tree.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneRepairOutcome {
+    pub repaired_lanes: Vec<LaneRepairEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_conflicts: Vec<LaneConflictDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
 }
 
 /// Result of re-applying a previously unapplied lane onto the composite working tree.
@@ -210,9 +233,11 @@ pub use hunk::{
 pub use ops::{
     absorb_into_lanes, apply_lane, assign_all_unassigned, assign_file, assign_hunk,
     assign_hunk_spec, auto_attribute_unassigned, commit_lane, commit_lane_with_trailer,
-    create_lane, lane_status, list_lanes_filtered, unapply_lane, unassign, undo_lane_op,
+    create_lane, lane_status, list_lanes_filtered, repair_lanes, unapply_lane, unassign,
+    undo_lane_op,
 };
 pub use store::{
-    delete_lane, lane_manifest_path, list_lanes, load_lane, load_lane_op_snapshot, save_lane,
-    save_lane_op_snapshot, validate_lane_name, validate_repo_rel_path,
+    LaneLockGuard, acquire_lane_lock, delete_lane, lane_manifest_path, list_lanes, load_lane,
+    load_lane_op_snapshot, save_lane, save_lane_op_snapshot, validate_lane_name,
+    validate_repo_rel_path,
 };
