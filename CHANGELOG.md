@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-09
+
+`2.x` GA minor feature release (`21` workspace crates / `20` default members + opt-in `arks-vfs`, Rust `1.89` MSRV; expedited under `owner-override` to land verified adoption hardening, policy-enforcing multi-CLI hooks, glibc musl fallback, and Kinetic virtual-lane / swarm / workspace ergonomics): introduces `.arks/policy.toml` command-effect gating and cross-CLI hook wiring, hardens immutable snapshot protection and concurrent virtual-lane ref pinning / clean-index separation, adds `arks swarm integrate` linear replay and bookmark lifecycle options (`--linear`, `-m`, `--message-from`, `--delete-bookmarks`, valid blank-line `Arks-Change-Id` trailers), supports nested git-ignored `arks ws spawn --dir` and `workspace.root` config, and improves `scripts/install.sh` Linux glibc compatibility.
+
+### Added
+
+- **Command Effects, `.arks/policy.toml` Enforcement & Multi-CLI Hooks (`crates/arks-config/`, `crates/arks/`, `hooks/`):**
+  - Added `--effects` introspection and machine-readable command effects in `arks help --json` (`arks explain-effects`), repository `.arks/policy.toml` (`[kinetic] require_lease`, `[trunk] integrate`, `[workspace] root`, hook rules), and cross-CLI `PreToolUse` / `PostToolUse` hook manifests (PR `#772`, `#762`, `#763`, `#764`).
+- **Kinetic Swarm Integration & Bookmark Lifecycle (`crates/arks/src/cmd/kinetic/swarm.rs`, `crates/arks-kinetic/`):**
+  - Added `--linear`/`--preserve`, `--squash`, `-m`/`--message`, `--message-from <rev>`, `.arks/policy.toml` `[trunk] integrate = "linear"` support, default squash subject summaries, `"skipped"` reporting for already-ancestor revisions, automatic advancement of integrated non-target local bookmarks inside the same `K-Journal` op (`updated_bookmarks`), and `--delete-bookmarks` cleanup (`deleted_bookmarks`) (PR `#778`, `#771`).
+- **Workspace Placement & Installer Compatibility (`crates/arks/src/cmd/kinetic/`, `scripts/install.sh`):**
+  - Resolved default `arks ws spawn` placement via `workspace.root` / `arks.workspace.root` Git config and `.arks/policy.toml` `[workspace] root` before sibling `.arks-workspaces`, allowed git-ignored tracked-empty `--dir` inside the main worktree, and explicitly documented linked worktree registration on `--cow` / `--physical` (PR `#778`, `#773`).
+  - Added host glibc floor detection against release `manifest.json` `min_glibc` (`2.39` default, `ARKS_MIN_GLIBC` / `ARKS_LIBC` overrides) in `scripts/install.sh` with automatic `*-unknown-linux-musl` fallback (PR `#776`, `#768`).
+
+### Fixed
+
+- **Immutable Snapshot Guard, Concurrent Lanes & Hook Paths (`crates/arks-kinetic/`, `crates/arks/`):**
+  - Prevented `snapshot_working_copy` from amending commits not in `Visibility::Draft` or reachable from `refs/remotes/*` / `refs/tags/*`, and pre-validated HTTP remote push-rebase support before snapshotting in `arks push --onto` / `arks lane push --onto` (PR `#778`, `#769`).
+  - Pinned committed lane heads under `refs/arks/lanes/<name>` (+ GC keep-ref), synced `.git/index` to `HEAD` so unintegrated lane edits do not remain staged, restricted branch bookmark advancement on `lane commit` to `--amend`, added `[kinetic] require_lease` / `arks.lane.requireLease` gating plus stderr warnings on ambient `ARKS_LANE` unleased claims, and fixed `upsert_change_id_trailer` blank-line separation for `git interpret-trailers --parse` (PR `#778`, `#770`, `#771`).
+  - Made `arks ws remove <id>` fail closed with `CliError::NotFound` (`not_found`) on unknown workspace IDs and fixed `core.hooksPath` / `$GIT_COMMON_DIR` path resolution across client hook wrappers (PR `#778`, `#773`, `#765`, `#760`).
+
 ## [2.1.0] - 2026-12-09
 
 `2.x` GA minor feature release (`21` workspace crates / `20` default members + opt-in `arks-vfs`, Rust `1.89` MSRV; expedited under `cve-security` and `owner-override` with Linux Docker clean-room VL5 receipt): introduces single-directory Kinetic Virtual Lanes (`arks lane`), `ChangeUid`-tracked `arks bookmark` with bidirectional `refs/heads/*` sync, unified `worktree`/`ws` K-Journal registration and `sl`/`ui` display, opt-in `--share-cache` CoW workspace acceleration, `2.2.0` 5-CLI Agentic Skills and plugin manifests, and the `RUSTSEC-2026-0649` `serde_json` security fix.
