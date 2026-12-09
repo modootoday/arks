@@ -62,6 +62,7 @@ dependencies = [
 name = "arks-agent"
 version = "2.1.0"
 dependencies = [
+ "arks-config",
  "arks-net",
  "serde",
  "serde_json",

@@ -66,6 +66,23 @@ const MCP_SUBCOMMANDS: &[SubcommandMeta] = &[SubcommandMeta {
     subcommands: &[],
 }];
 
+const POLICY_SUBCOMMANDS: &[SubcommandMeta] = &[
+    SubcommandMeta {
+        name: "show",
+        aliases: &[],
+        summary: "Display active .arks/policy.toml rules",
+        flags: HELP_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "check",
+        aliases: &[],
+        summary: "Evaluate a concrete command against .arks/policy.toml",
+        flags: HELP_FLAGS,
+        subcommands: &[],
+    },
+];
+
 const HELP_FLAGS: &[FlagSpec] = &[FlagSpec {
     long: "--json",
     short: None,
@@ -616,6 +633,30 @@ impl CommandLayer for OpsLayer {
             |_ctx, args| {
                 cli_result_to_exit_with_json(args, true, effects::cmd_explain_effects(args))
             },
+        ));
+        builder.register_command(FnCommand::new(
+            CommandMeta {
+                name: "policy",
+                aliases: &[],
+                layer: LayerId::Ops,
+                domain: CommandDomain::Ops,
+                tier: CommandTier::Core,
+                personalities: ARKS_ONLY,
+                umbrella_subcommand: false,
+                canonical_path: "arks policy",
+                json_support: true,
+                help_mode: HelpMode::CatalogSummary,
+                preserve_short_h: false,
+                subcommands: &["show", "check"],
+                flags: HELP_FLAGS,
+                completion_flags: &[],
+                subcommand_tree: POLICY_SUBCOMMANDS,
+                strict_flags: false,
+                summary: "Inspect and evaluate repository workflow policy (.arks/policy.toml)",
+                arks_summary: None,
+                show_in_top_help: false,
+            },
+            |_ctx, args| cli_result_to_exit_with_json(args, true, cmd::cmd_policy(args)),
         ));
     }
 }
