@@ -20,7 +20,7 @@ use arks_repo::{GitDirKind, Repository};
 use arks_store::ObjectStore;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
@@ -262,6 +262,54 @@ fn index_entry_matches_stat(
         && ex.size == sz
 }
 
+fn normalize_dir_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn collect_registered_worktree_roots(repo: &Repository, current_work_tree: &Path) -> Vec<PathBuf> {
+    let cur = normalize_dir_path(current_work_tree);
+    let wt_dir = repo.common_dir().join("worktrees");
+    let Ok(entries) = fs::read_dir(wt_dir) else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(dir.join("gitdir")) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let raw_path = PathBuf::from(trimmed);
+        let abs_gitdir = if raw_path.is_absolute() {
+            raw_path
+        } else {
+            dir.join(raw_path)
+        };
+        let Some(parent) = abs_gitdir.parent() else {
+            continue;
+        };
+        let norm = normalize_dir_path(parent);
+        if norm != cur {
+            roots.push(norm);
+        }
+    }
+    roots
+}
+
+fn is_registered_worktree_root(path: &Path, roots: &[PathBuf]) -> bool {
+    if roots.is_empty() {
+        return false;
+    }
+    let norm = normalize_dir_path(path);
+    roots.iter().any(|r| r == &norm)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn walk_dir_collect(
     dir: &Path,
@@ -274,6 +322,7 @@ fn walk_dir_collect(
     oid_kind: OidKind,
     cached_index: &HashMap<&str, &IndexEntry>,
     index_mtime_sec: u32,
+    linked_worktree_roots: &[PathBuf],
     out: &mut BTreeMap<String, WtFileEntry>,
 ) -> Result<(), KineticError> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
@@ -340,17 +389,12 @@ fn walk_dir_collect(
                 .filter(|(m, _)| *m == TreeMode::Gitlink)
                 .map(|(_, oid)| *oid);
             let has_dot_git = path.join(".git").exists();
-            if base_gitlink_oid.is_some() || has_dot_git {
-                if base_gitlink_oid.is_none()
-                    && (parent_ignored || is_ignored_path(&rel, true, ignore_rules))
-                {
-                    continue;
-                }
+            if let Some(base_oid) = base_gitlink_oid {
                 if validate_repo_rel_path(&rel).is_err() {
                     continue;
                 }
                 if let Some(sub_oid) =
-                    crate::snapshot::resolve_submodule_head(&path, oid_kind).or(base_gitlink_oid)
+                    crate::snapshot::resolve_submodule_head(&path, oid_kind).or(Some(base_oid))
                 {
                     out.insert(
                         rel,
@@ -362,6 +406,11 @@ fn walk_dir_collect(
                         },
                     );
                 }
+                continue;
+            }
+            if has_dot_git || is_registered_worktree_root(&path, linked_worktree_roots) {
+                // Embedded Git repositories and nested linked worktrees must never be
+                // attributed to virtual lanes or committed as regular files.
                 continue;
             }
             let dir_prefix = format!("{rel}/");
@@ -388,6 +437,7 @@ fn walk_dir_collect(
                 oid_kind,
                 cached_index,
                 index_mtime_sec,
+                linked_worktree_roots,
                 out,
             )?;
             ignore_rules.truncate(saved_len);
@@ -467,6 +517,7 @@ pub(crate) fn scan_working_tree(
         }
     }
 
+    let linked_worktree_roots = collect_registered_worktree_roots(repo, work_tree);
     let mut wt_files = BTreeMap::new();
     if work_tree.is_dir() {
         walk_dir_collect(
@@ -480,6 +531,7 @@ pub(crate) fn scan_working_tree(
             oid_kind,
             &cached_by_path,
             index_mtime_sec,
+            &linked_worktree_roots,
             &mut wt_files,
         )?;
     }
