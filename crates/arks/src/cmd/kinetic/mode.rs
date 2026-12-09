@@ -83,6 +83,23 @@ fn cmd_enable(args: &[String]) -> CliResult<()> {
         .reconcile_external_git(&repo, &ws_id)
         .map_err(|e| CliError::Msg(e.to_string()))?;
     colocated::ensure_kinetic_repo_config(&repo);
+    if let Some(reason) = std::env::var("ARKS_POLICY_OVERRIDE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let _ = crate::cmd::policy::record_policy_override_in_journal(
+            &repo,
+            &kstore,
+            &reason,
+            &[
+                String::from("arks"),
+                String::from("kinetic"),
+                String::from("enable"),
+            ],
+            &[String::from("policy")],
+        );
+    }
     let mut imported_notes = 0usize;
     if repo
         .refs()

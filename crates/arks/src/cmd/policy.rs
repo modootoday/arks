@@ -7,9 +7,12 @@ use crate::error::{CliError, CliResult};
 use crate::factory::effects::{
     EFF_REF_DELETE, EFF_REF_MOVE, EFF_REMOTE_PUBLISH, ExplainedEffects, explain_argv,
 };
-use arks_config::{DraftInMainCheckoutPolicy, RepoPolicy, TrunkMode};
+use arks_config::{DraftInMainCheckoutPolicy, KineticScopeRules, RepoPolicy, TrunkMode};
 use serde::Serialize;
+use std::fs::{self, OpenOptions};
+use std::io::{IsTerminal, Write};
 use std::path::Path;
+use std::process::Command;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct PolicyViolation {
@@ -33,6 +36,10 @@ struct PolicyShowJson<'a> {
     kinetic: Option<KineticJson<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace: Option<WorkspaceJson<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree: Option<WorktreeJson>,
+    #[serde(rename = "override", skip_serializing_if = "Option::is_none")]
+    override_policy: Option<OverrideJson>,
 }
 
 #[derive(Debug, Serialize)]
@@ -56,10 +63,41 @@ struct RefsJson<'a> {
     forbid_new_branches: bool,
 }
 
+fn slice_is_empty(s: &&[String]) -> bool {
+    s.is_empty()
+}
+
+#[derive(Debug, Serialize)]
+struct KineticScopeJson<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allow: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    deny: &'a [String],
+}
+
+impl<'a> KineticScopeJson<'a> {
+    fn from_rules(rules: &'a KineticScopeRules) -> Self {
+        Self {
+            allow: rules.allow.as_deref(),
+            deny: &rules.deny,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.allow.is_none() && self.deny.is_empty()
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct KineticJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     allow: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    deny: &'a [String],
+    #[serde(skip_serializing_if = "KineticScopeJson::is_empty")]
+    main_checkout: KineticScopeJson<'a>,
+    #[serde(skip_serializing_if = "KineticScopeJson::is_empty")]
+    workspace: KineticScopeJson<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     publish: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -75,32 +113,30 @@ struct WorkspaceJson<'a> {
 }
 
 #[derive(Debug, Serialize)]
+struct WorktreeJson {
+    forbid_discard: bool,
+    forbid_stage_all: bool,
+    forbid_no_verify: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct OverrideJson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    allow_non_tty: bool,
+}
+
+#[derive(Debug, Serialize)]
 struct PolicyCheckJson {
     schema: &'static str,
     allowed: bool,
+    override_applied: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     policy_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     land_command: Option<String>,
     explained: ExplainedEffects,
     violations: Vec<PolicyViolation>,
-}
-
-/// Discover active `.git/HEAD` symbolic branch target without mutating repository state.
-pub fn current_branch_ref(work_dir: &Path) -> Option<String> {
-    let repo = arks_repo::Repository::discover(work_dir).ok()?;
-    let head = std::fs::read_to_string(repo.git_dir().join("HEAD")).ok()?;
-    head.trim().strip_prefix("ref: ").map(str::to_string)
-}
-
-/// Return `true` when `work_dir` resolves inside the shared primary checkout
-/// (`GitDirKind::DotGitDir`) rather than a linked `arks ws` / Git worktree.
-pub fn is_main_checkout(work_dir: &Path) -> bool {
-    arks_repo::Repository::discover(work_dir)
-        .ok()
-        .is_some_and(|r| {
-            r.kind() == arks_repo::GitDirKind::DotGitDir && r.git_dir() == r.common_dir()
-        })
 }
 
 /// Return `true` when the command creates or advances an anonymous `@` draft commit.
@@ -110,6 +146,52 @@ pub fn is_draft_creating_command(explained: &ExplainedEffects) -> bool {
         || (explained.command == "sl" && explained.flags.iter().any(|f| f == "--snapshot"))
 }
 
+/// Runtime context captured around a policy evaluation or check (`#786`, `#789`).
+#[derive(Debug, Clone, Default)]
+pub struct PolicyEvalContext {
+    pub current_branch: Option<String>,
+    pub is_main_checkout: bool,
+    pub is_linked_workspace: bool,
+    pub kinetic_enabled: bool,
+    pub lander_env: bool,
+    pub override_reason: Option<String>,
+    pub is_tty: bool,
+}
+
+impl PolicyEvalContext {
+    pub fn from_cwd(work_dir: &Path) -> Self {
+        let repo_opt = arks_repo::Repository::discover(work_dir).ok();
+        let current_branch = repo_opt.as_ref().and_then(|r| {
+            fs::read_to_string(r.git_dir().join("HEAD"))
+                .ok()
+                .and_then(|s| s.trim().strip_prefix("ref: ").map(str::to_string))
+        });
+        let (is_main_checkout, is_linked_workspace, kinetic_enabled) = match &repo_opt {
+            Some(r) => (
+                r.kind() == arks_repo::GitDirKind::DotGitDir && r.git_dir() == r.common_dir(),
+                r.kind() == arks_repo::GitDirKind::DotGitFile || r.git_dir() != r.common_dir(),
+                arks_kinetic::is_kinetic_enabled(r.common_dir()),
+            ),
+            None => (false, false, false),
+        };
+        let lander_env = std::env::var("ARKS_LAND").ok().as_deref() == Some("1");
+        let override_reason = std::env::var("ARKS_POLICY_OVERRIDE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let is_tty = std::io::stdin().is_terminal();
+        Self {
+            current_branch,
+            is_main_checkout,
+            is_linked_workspace,
+            kinetic_enabled,
+            lander_env,
+            override_reason,
+            is_tty,
+        }
+    }
+}
+
 /// Evaluate one concrete command against `policy` assuming a shared main checkout context.
 #[cfg(test)]
 fn evaluate_policy(
@@ -117,25 +199,115 @@ fn evaluate_policy(
     explained: &ExplainedEffects,
     current_branch: Option<&str>,
 ) -> Vec<PolicyViolation> {
-    evaluate_policy_with_context(policy, explained, current_branch, true)
+    let ctx = PolicyEvalContext {
+        current_branch: current_branch.map(str::to_string),
+        is_main_checkout: true,
+        is_linked_workspace: false,
+        kinetic_enabled: true,
+        lander_env: false,
+        override_reason: None,
+        is_tty: false,
+    };
+    evaluate_policy_with_context(policy, explained, &ctx)
 }
 
-/// Evaluate one concrete command against `policy` with checkout context (`in_main_checkout`).
+fn check_override_eligibility<'a>(
+    policy: &RepoPolicy,
+    ctx: &'a PolicyEvalContext,
+) -> Result<Option<&'a str>, String> {
+    let Some(reason) = ctx.override_reason.as_deref() else {
+        return Ok(None);
+    };
+    if policy.override_policy.enabled == Some(false) {
+        return Err(
+            "policy override rejected because `[override].enabled = false` in `.arks/policy.toml`"
+                .to_string(),
+        );
+    }
+    if !ctx.is_tty && !policy.override_policy.allow_non_tty {
+        return Err(
+            "policy override rejected: `ARKS_POLICY_OVERRIDE` requires an interactive TTY (set `[override] allow_non_tty = true` for controlled automation)".to_string(),
+        );
+    }
+    Ok(Some(reason))
+}
+
+/// Record an audited operator override inside `.git/arks/policy-overrides.jsonl` (`#789`).
+pub fn record_policy_override_audit_file(
+    work_dir: &Path,
+    reason: &str,
+    argv: &[String],
+    bypassed_keys: &[String],
+) {
+    let Ok(repo) = arks_repo::Repository::discover(work_dir) else {
+        return;
+    };
+    let arks_dir = repo.common_dir().join("arks");
+    if fs::create_dir_all(&arks_dir).is_err() {
+        return;
+    }
+    let path = arks_dir.join("policy-overrides.jsonl");
+    let entry = serde_json::json!({
+        "ts_ms": arks_kinetic::atomic::now_ms(),
+        "actor": crate::cmd::kinetic::default_actor(),
+        "reason": reason,
+        "argv": argv,
+        "bypassed": bypassed_keys,
+    });
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{entry}");
+    }
+}
+
+/// Record an audited operator override operation in `K-Journal` so it appears in `arks op log` (`#789`).
+pub fn record_policy_override_in_journal(
+    repo: &arks_repo::Repository,
+    kstore: &arks_kinetic::KineticStore,
+    reason: &str,
+    argv: &[String],
+    bypassed_keys: &[String],
+) -> CliResult<()> {
+    let (heads, view) = kstore
+        .journal()
+        .current_view()
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let ws_id = crate::cmd::kinetic::colocated::workspace_id_for_repo(repo);
+    let actor = crate::cmd::kinetic::default_actor();
+    let bypassed = if bypassed_keys.is_empty() {
+        String::from("policy")
+    } else {
+        bypassed_keys.join(",")
+    };
+    kstore
+        .journal()
+        .commit_op(
+            heads,
+            &view,
+            actor,
+            &ws_id,
+            argv.to_vec(),
+            format!("policy-override [{bypassed}]: {reason}"),
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    Ok(())
+}
+
+/// Evaluate one concrete command against `policy` using checkout, lifecycle, and env context.
 pub fn evaluate_policy_with_context(
     policy: &RepoPolicy,
     explained: &ExplainedEffects,
-    current_branch: Option<&str>,
-    in_main_checkout: bool,
+    ctx: &PolicyEvalContext,
 ) -> Vec<PolicyViolation> {
     let mut violations = Vec::new();
     let land_cmd = policy.trunk.land_command.clone();
+    let current_branch = ctx.current_branch.as_deref();
 
     if explained.flags.iter().any(|f| f == "--help") {
         return violations;
     }
 
     // 0. `[kinetic].draft_in_main_checkout = "deny"` (#786)
-    if in_main_checkout
+    if ctx.is_main_checkout
         && is_draft_creating_command(explained)
         && policy.draft_in_main_checkout() == DraftInMainCheckoutPolicy::Deny
     {
@@ -149,20 +321,54 @@ pub fn evaluate_policy_with_context(
         });
     }
 
-    // 1. `[kinetic].allow`
-    let is_kinetic_status_or_help = explained.command == "kinetic"
-        && matches!(
-            explained.subcommand.as_deref(),
-            None | Some("status" | "help")
-        );
-    if !is_kinetic_status_or_help
-        && let Some(verb) = &explained.kinetic_verb
-        && !policy.is_kinetic_verb_allowed(verb)
+    // 1. `[kinetic]` subcommand / scoped `allow` & `deny` (#763, #789)
+    let mut had_kinetic_rule_violation = false;
+    if let Some(kv) = explained.kinetic_verb.as_deref() {
+        let (k_verb, k_sub): (&str, Option<&str>) = if kv == "kinetic enable" {
+            ("kinetic", Some("enable"))
+        } else if explained.command == "kinetic" {
+            ("kinetic", explained.subcommand.as_deref())
+        } else {
+            (kv, explained.subcommand.as_deref())
+        };
+        if let Err((key, invoked)) = policy.evaluate_kinetic_command(
+            k_verb,
+            k_sub,
+            ctx.is_main_checkout,
+            ctx.is_linked_workspace,
+        ) && !(explained.read_only && key.ends_with(".allow"))
+        {
+            had_kinetic_rule_violation = true;
+            violations.push(PolicyViolation {
+                key: key.into(),
+                message: format!(
+                    "Kinetic command `{invoked}` is disallowed by `{key}` in `.arks/policy.toml`"
+                ),
+                land_command: land_cmd.clone(),
+            });
+        }
+    }
+
+    // 1b. Implicit Kinetic enablement via `ws spawn` / `sandbox fork` on classic repos (#787, #789)
+    let is_implicit_enable_cmd = ((explained.command == "ws" || explained.command == "workspace")
+        && explained.subcommand.as_deref() == Some("spawn"))
+        || (explained.command == "sandbox" && explained.subcommand.as_deref() == Some("fork"));
+    if !had_kinetic_rule_violation
+        && !ctx.kinetic_enabled
+        && is_implicit_enable_cmd
+        && let Err((key, _)) = policy.evaluate_kinetic_command(
+            "kinetic",
+            Some("enable"),
+            ctx.is_main_checkout,
+            ctx.is_linked_workspace,
+        )
     {
         violations.push(PolicyViolation {
-            key: "kinetic.allow".into(),
+            key: key.into(),
             message: format!(
-                "Kinetic command `{verb}` is disallowed by `kinetic.allow` in `.arks/policy.toml`"
+                "`{} {}` would implicitly enable Kinetic mode, which is disallowed by `{key}` (`kinetic enable` forbidden)",
+                explained.command,
+                explained.subcommand.as_deref().unwrap_or("")
             ),
             land_command: land_cmd.clone(),
         });
@@ -186,6 +392,24 @@ pub fn evaluate_policy_with_context(
         }
     }
 
+    // Resolve push target refs once so `[trunk].mode` lander exemption and `[refs].protected` agree.
+    let trunk_ref = RepoPolicy::normalize_ref(policy.trunk.branch.as_deref().unwrap_or("main"));
+    let mut push_target_refs = explained.refs.clone();
+    if push_target_refs.is_empty()
+        && (explained.command == "push"
+            || (explained.command == "lane" && explained.subcommand.as_deref() == Some("push")))
+        && let Some(br) = current_branch
+    {
+        push_target_refs.push(RepoPolicy::normalize_ref(br));
+    }
+    let is_lander_ff_trunk_push = policy.trunk.mode == Some(TrunkMode::Lander)
+        && ctx.lander_env
+        && explained.command == "push"
+        && !explained.force
+        && !explained.effects.iter().any(|e| e == EFF_REF_DELETE)
+        && !push_target_refs.is_empty()
+        && push_target_refs.iter().all(|r| r == &trunk_ref);
+
     // 3. `[trunk].mode`
     let is_push_like = !explained.read_only
         && (explained.command == "push"
@@ -194,29 +418,23 @@ pub fn evaluate_policy_with_context(
     if is_push_like && let Some(mode) = policy.trunk.mode {
         match mode {
             TrunkMode::Lander => {
-                let hint = land_cmd
-                    .as_deref()
-                    .map(|c| format!("; land changes with `{c}` instead"))
-                    .unwrap_or_default();
-                violations.push(PolicyViolation {
-                    key: "trunk.mode".into(),
-                    message: format!(
-                        "`{}` is blocked when `trunk.mode = \"lander\"`{hint}",
-                        explained.command
-                    ),
-                    land_command: land_cmd.clone(),
-                });
+                if !is_lander_ff_trunk_push {
+                    let hint = land_cmd
+                        .as_deref()
+                        .map(|c| format!("; land changes with `{c}` instead"))
+                        .unwrap_or_default();
+                    violations.push(PolicyViolation {
+                        key: "trunk.mode".into(),
+                        message: format!(
+                            "`{}` is blocked when `trunk.mode = \"lander\"`{hint}",
+                            explained.command
+                        ),
+                        land_command: land_cmd.clone(),
+                    });
+                }
             }
             TrunkMode::PrSquash => {
-                let trunk_ref =
-                    RepoPolicy::normalize_ref(policy.trunk.branch.as_deref().unwrap_or("main"));
-                let targets_trunk = if !explained.refs.is_empty() {
-                    explained.refs.iter().any(|r| r == &trunk_ref)
-                } else {
-                    current_branch
-                        .map(RepoPolicy::normalize_ref)
-                        .is_some_and(|r| r == trunk_ref)
-                };
+                let targets_trunk = push_target_refs.iter().any(|r| r == &trunk_ref);
                 if targets_trunk && explained.command != "stack" {
                     let hint = land_cmd
                         .as_deref()
@@ -244,15 +462,10 @@ pub fn evaluate_policy_with_context(
             )
         });
     if mutates_or_publishes_refs && !policy.refs.protected.is_empty() {
-        let mut target_refs = explained.refs.clone();
-        if target_refs.is_empty()
-            && (explained.command == "push"
-                || (explained.command == "lane" && explained.subcommand.as_deref() == Some("push")))
-            && let Some(br) = current_branch
-        {
-            target_refs.push(RepoPolicy::normalize_ref(br));
-        }
-        for r in &target_refs {
+        for r in &push_target_refs {
+            if is_lander_ff_trunk_push && r == &trunk_ref {
+                continue;
+            }
             if policy.is_ref_protected(r) {
                 let hint = land_cmd
                     .as_deref()
@@ -292,8 +505,42 @@ pub fn evaluate_policy_with_context(
                 "creating a new branch via `{}` is forbidden by `refs.forbid_new_branches = true`{hint}",
                 explained.command
             ),
-            land_command: land_cmd,
+            land_command: land_cmd.clone(),
         });
+    }
+
+    // 7. `[worktree]` destructive / broad-staging / gate-bypass guards (#789)
+    if !explained.read_only {
+        if policy.worktree.forbid_discard && explained.discards_worktree {
+            violations.push(PolicyViolation {
+                key: "worktree.forbid_discard".into(),
+                message: format!(
+                    "working-tree discarding command `{}` is forbidden by `worktree.forbid_discard = true`",
+                    explained.command
+                ),
+                land_command: land_cmd.clone(),
+            });
+        }
+        if policy.worktree.forbid_stage_all && explained.stages_all {
+            violations.push(PolicyViolation {
+                key: "worktree.forbid_stage_all".into(),
+                message: format!(
+                    "broad staging via `{}` is forbidden by `worktree.forbid_stage_all = true` (stage explicit file paths instead)",
+                    explained.command
+                ),
+                land_command: land_cmd.clone(),
+            });
+        }
+        if policy.worktree.forbid_no_verify && explained.no_verify {
+            violations.push(PolicyViolation {
+                key: "worktree.forbid_no_verify".into(),
+                message: format!(
+                    "skipping hooks via `--no-verify` / `-n` on `{}` is forbidden by `worktree.forbid_no_verify = true`",
+                    explained.command
+                ),
+                land_command: land_cmd,
+            });
+        }
     }
 
     violations
@@ -315,11 +562,10 @@ pub fn enforce_active_policy(cmd: &str, args: &[String], work_dir: &Path) -> Cli
     let Some(policy) = RepoPolicy::discover(work_dir).map_err(CliError::fatal)? else {
         return Ok(());
     };
-    let branch = current_branch_ref(work_dir);
-    let in_main = is_main_checkout(work_dir);
-    let violations = evaluate_policy_with_context(&policy, &explained, branch.as_deref(), in_main);
+    let ctx = PolicyEvalContext::from_cwd(work_dir);
+    let violations = evaluate_policy_with_context(&policy, &explained, &ctx);
     if violations.is_empty() {
-        if in_main
+        if ctx.is_main_checkout
             && is_draft_creating_command(&explained)
             && policy.draft_in_main_checkout() == DraftInMainCheckoutPolicy::Warn
         {
@@ -330,6 +576,40 @@ pub fn enforce_active_policy(cmd: &str, args: &[String], work_dir: &Path) -> Cli
         }
         return Ok(());
     }
+
+    let bypassed: Vec<String> = violations.iter().map(|v| v.key.clone()).collect();
+    match check_override_eligibility(&policy, &ctx) {
+        Ok(Some(reason)) => {
+            record_policy_override_audit_file(work_dir, reason, &argv, &bypassed);
+            if ctx.kinetic_enabled
+                && let Ok(repo) = arks_repo::Repository::discover(work_dir)
+                && let Ok(kstore) = arks_kinetic::KineticStore::open_readonly(repo.common_dir())
+                    .and_then(|opt| match opt {
+                        Some(k) => Ok(k),
+                        None => arks_kinetic::KineticStore::open(repo.common_dir()),
+                    })
+            {
+                let _ = record_policy_override_in_journal(&repo, &kstore, reason, &argv, &bypassed);
+            }
+            eprintln!(
+                "warning: policy override applied (reason: {reason}, bypassed: {})",
+                bypassed.join(", ")
+            );
+            return Ok(());
+        }
+        Err(refusal) => {
+            let mut msg = format!("policy denied by `.arks/policy.toml` ({refusal}):");
+            for v in &violations {
+                msg.push_str(&format!("\n  - [{}] {}", v.key, v.message));
+            }
+            if let Some(land) = &policy.trunk.land_command {
+                msg.push_str(&format!("\nconfigured trunk.land_command: {land}"));
+            }
+            return Err(CliError::Exit(1, msg));
+        }
+        Ok(None) => {}
+    }
+
     let mut msg = String::from("policy denied by `.arks/policy.toml`:");
     for v in &violations {
         msg.push_str(&format!("\n  - [{}] {}", v.key, v.message));
@@ -338,6 +618,73 @@ pub fn enforce_active_policy(cmd: &str, args: &[String], work_dir: &Path) -> Cli
         msg.push_str(&format!("\nconfigured trunk.land_command: {land}"));
     }
     Err(CliError::Exit(1, msg))
+}
+
+/// CLI entrypoint for `arks land [<args...>]` (`#789`): run `[trunk].land_command` with `ARKS_LAND=1`.
+pub fn cmd_land(args: &[String]) -> CliResult<()> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "Usage: arks land [<sha|args...>]\n\n\
+             Execute the repository's configured `[trunk].land_command` with `ARKS_LAND=1`."
+        );
+        return Ok(());
+    }
+    let cwd = std::env::current_dir().map_err(|e| CliError::Msg(e.to_string()))?;
+    let policy = RepoPolicy::discover(&cwd)
+        .map_err(CliError::fatal)?
+        .ok_or_else(|| CliError::Msg("no `.arks/policy.toml` found in this repository".into()))?;
+    let template = policy.trunk.land_command.ok_or_else(|| {
+        CliError::Msg("`trunk.land_command` is not configured in `.arks/policy.toml`".into())
+    })?;
+
+    let has_placeholder =
+        template.contains("<sha>") || template.contains("<rev>") || template.contains("<args>");
+    let resolved_cmd = if has_placeholder {
+        if args.is_empty() {
+            return Err(CliError::Usage(format!(
+                "`trunk.land_command` (`{template}`) requires an argument: `arks land <sha>`"
+            )));
+        }
+        let joined = args.join(" ");
+        template
+            .replace("<sha>", &joined)
+            .replace("<rev>", &joined)
+            .replace("<args>", &joined)
+    } else if args.is_empty() {
+        template
+    } else {
+        format!("{template} {}", args.join(" "))
+    };
+
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(&resolved_cmd);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(&resolved_cmd);
+        c
+    };
+    cmd.env("ARKS_LAND", "1");
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bin_dir) = exe.parent()
+    {
+        let mut paths = vec![bin_dir.to_path_buf()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| CliError::Msg(format!("failed to run `{resolved_cmd}`: {e}")))?;
+    if !status.success() {
+        let code = u8::try_from(status.code().unwrap_or(1)).unwrap_or(1);
+        return Err(CliError::silent(code));
+    }
+    Ok(())
 }
 
 /// CLI entrypoint for `arks policy <show|check>`.
@@ -404,6 +751,9 @@ fn cmd_policy_show(args: &[String]) -> CliResult<()> {
                 }),
                 kinetic: Some(KineticJson {
                     allow: p.kinetic.allow.as_deref(),
+                    deny: &p.kinetic.deny,
+                    main_checkout: KineticScopeJson::from_rules(&p.kinetic.main_checkout),
+                    workspace: KineticScopeJson::from_rules(&p.kinetic.workspace),
                     publish: p.kinetic.publish,
                     require_lease: p.kinetic.require_lease,
                     draft_in_main_checkout: p
@@ -414,6 +764,20 @@ fn cmd_policy_show(args: &[String]) -> CliResult<()> {
                 workspace: Some(WorkspaceJson {
                     root: p.workspace.root.as_deref(),
                 }),
+                worktree: (p.worktree.forbid_discard
+                    || p.worktree.forbid_stage_all
+                    || p.worktree.forbid_no_verify)
+                    .then_some(WorktreeJson {
+                        forbid_discard: p.worktree.forbid_discard,
+                        forbid_stage_all: p.worktree.forbid_stage_all,
+                        forbid_no_verify: p.worktree.forbid_no_verify,
+                    }),
+                override_policy: (p.override_policy.enabled.is_some()
+                    || p.override_policy.allow_non_tty)
+                    .then_some(OverrideJson {
+                        enabled: p.override_policy.enabled,
+                        allow_non_tty: p.override_policy.allow_non_tty,
+                    }),
             },
             None => PolicyShowJson {
                 schema: "arks-policy/v1",
@@ -423,6 +787,8 @@ fn cmd_policy_show(args: &[String]) -> CliResult<()> {
                 refs: None,
                 kinetic: None,
                 workspace: None,
+                worktree: None,
+                override_policy: None,
             },
         };
         let out = serde_json::to_string_pretty(&payload)
@@ -483,24 +849,44 @@ fn cmd_policy_check(args: &[String]) -> CliResult<()> {
     let cwd = std::env::current_dir().map_err(|e| CliError::Msg(e.to_string()))?;
     let explained = explain_argv(target);
     let policy = RepoPolicy::discover(&cwd).map_err(CliError::fatal)?;
-    let branch = current_branch_ref(&cwd);
+    let ctx = PolicyEvalContext::from_cwd(&cwd);
 
-    let in_main = is_main_checkout(&cwd);
-
-    let (policy_path, land_command, violations) = match &policy {
+    let (policy_path, land_command, raw_violations) = match &policy {
         Some(p) => (
             p.path.as_ref().map(|path| path.display().to_string()),
             p.trunk.land_command.clone(),
-            evaluate_policy_with_context(p, &explained, branch.as_deref(), in_main),
+            evaluate_policy_with_context(p, &explained, &ctx),
         ),
         None => (None, None, Vec::new()),
     };
+
+    let mut override_applied = false;
+    let mut violations = raw_violations;
+    if !violations.is_empty()
+        && let Some(p) = &policy
+    {
+        match check_override_eligibility(p, &ctx) {
+            Ok(Some(_)) => {
+                override_applied = true;
+                violations.clear();
+            }
+            Err(refusal) => {
+                violations.push(PolicyViolation {
+                    key: "override".into(),
+                    message: refusal,
+                    land_command: land_command.clone(),
+                });
+            }
+            Ok(None) => {}
+        }
+    }
     let allowed = violations.is_empty();
 
     if as_json {
         let payload = PolicyCheckJson {
             schema: "arks-policy-check/v1",
             allowed,
+            override_applied,
             policy_path,
             land_command,
             explained,
@@ -596,14 +982,105 @@ publish = false
         )
         .unwrap();
         let draft_cmd = explain_argv(&vecs(&["draft"]));
+        let main_ctx = PolicyEvalContext {
+            current_branch: Some("refs/heads/main".into()),
+            is_main_checkout: true,
+            is_linked_workspace: false,
+            kinetic_enabled: true,
+            lander_env: false,
+            override_reason: None,
+            is_tty: false,
+        };
+        let ws_ctx = PolicyEvalContext {
+            is_main_checkout: false,
+            is_linked_workspace: true,
+            ..main_ctx.clone()
+        };
         assert!(
-            evaluate_policy_with_context(&draft_deny, &draft_cmd, Some("refs/heads/main"), true)
+            evaluate_policy_with_context(&draft_deny, &draft_cmd, &main_ctx)
                 .iter()
                 .any(|v| v.key == "kinetic.draft_in_main_checkout")
         );
+        assert!(evaluate_policy_with_context(&draft_deny, &draft_cmd, &ws_ctx).is_empty());
+
+        // `#789` unit checks: init --kinetic, subcommand deny, implicit ws enable, lander env, worktree
+        let g_policy = RepoPolicy::parse(
+            r#"
+[trunk]
+branch = "main"
+mode = "lander"
+land_command = "./scripts/land <sha>"
+[refs]
+protected = ["main"]
+forbid_force = true
+[kinetic]
+allow = ["kinetic status", "ws spawn"]
+deny = ["kinetic enable", "ws remove"]
+[worktree]
+forbid_discard = true
+forbid_stage_all = true
+forbid_no_verify = true
+"#,
+        )
+        .unwrap();
+        let classic_main = PolicyEvalContext {
+            kinetic_enabled: false,
+            ..main_ctx.clone()
+        };
         assert!(
-            evaluate_policy_with_context(&draft_deny, &draft_cmd, Some("refs/heads/main"), false)
-                .is_empty()
+            evaluate_policy_with_context(
+                &g_policy,
+                &explain_argv(&vecs(&["init", "--kinetic", "sub"])),
+                &classic_main,
+            )
+            .iter()
+            .any(|v| v.key == "kinetic.deny")
+        );
+        assert!(
+            evaluate_policy_with_context(
+                &g_policy,
+                &explain_argv(&vecs(&["ws", "spawn", "w1"])),
+                &classic_main,
+            )
+            .iter()
+            .any(|v| v.key == "kinetic.deny")
+        );
+        assert!(
+            evaluate_policy_with_context(
+                &g_policy,
+                &explain_argv(&vecs(&["ws", "spawn", "w1"])),
+                &main_ctx,
+            )
+            .is_empty()
+        );
+        let land_ctx = PolicyEvalContext {
+            lander_env: true,
+            ..main_ctx.clone()
+        };
+        assert!(
+            evaluate_policy_with_context(
+                &g_policy,
+                &explain_argv(&vecs(&["push", "origin", "main"])),
+                &land_ctx,
+            )
+            .is_empty()
+        );
+        assert!(
+            !evaluate_policy_with_context(
+                &g_policy,
+                &explain_argv(&vecs(&["push", "--force", "origin", "main"])),
+                &land_ctx,
+            )
+            .is_empty()
+        );
+        assert!(
+            evaluate_policy_with_context(
+                &g_policy,
+                &explain_argv(&vecs(&["reset", "--hard", "HEAD~1"])),
+                &main_ctx,
+            )
+            .iter()
+            .any(|v| v.key == "worktree.forbid_discard")
         );
     }
 }
