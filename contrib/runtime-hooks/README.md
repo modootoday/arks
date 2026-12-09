@@ -16,5 +16,12 @@ Install from this optional directory only when you explicitly want per-runtime h
 
 - Antigravity: `antigravity/hooks.json` (`PreToolUse` / `PostToolUse`, `node ./scripts/arks-gap-hook.mjs`)
 - Claude Code: `claude-code/hooks.json` (`PreToolUse` / `PostToolUse`, `node "${CLAUDE_PLUGIN_ROOT}/scripts/arks-gap-hook.mjs"`)
-- Gemini CLI: `gemini-cli/hooks.json` (`BeforeTool` / `AfterTool`, `node ./scripts/arks-gap-hook.mjs`)
+- Gemini CLI: `gemini-cli/hooks.json` (`BeforeTool` / `AfterTool`, `node ./scripts/arks-gap-hook.mjs`, timeout in milliseconds — `5000`)
 - Codex CLI: point your shell pre/post hook at `<path-to-contrib/runtime-hooks>/scripts/arks-gap-hook.mjs`
+
+## Gemini CLI Setup
+
+Gemini CLI interprets hook `timeout` values in **milliseconds** (`5000` = 5 seconds) and executes hooks with the workspace root as `cwd`:
+
+- **Project `.gemini/settings.json`:** Copy `scripts/arks-gap-hook.mjs` into `./scripts/arks-gap-hook.mjs` inside your repository root (or replace the command path with an absolute path), then merge `gemini-cli/hooks.json` into `.gemini/settings.json`.
+- **Gemini extension (`<ext>/hooks/hooks.json`):** Copy `scripts/` into `<ext>/scripts/` and set `"command": "node \"${extensionPath}/scripts/arks-gap-hook.mjs\""` with `"timeout": 5000`.
