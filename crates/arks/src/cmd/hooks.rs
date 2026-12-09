@@ -16,14 +16,32 @@ use std::process::{Command, Stdio};
 ///
 /// Cite: <https://git-scm.com/docs/githooks>, <https://git-scm.com/docs/git-config#Documentation/git-config.txt-corehooksPath>.
 pub(crate) fn resolve_hooks_dir(repo: &Repository) -> PathBuf {
-    let mut cfg = ConfigSet::load(Some(repo.common_dir()));
-    if repo.git_dir() != repo.common_dir() {
-        let wt_cfg = repo.git_dir().join("config.worktree");
-        if wt_cfg.is_file() {
-            let _ = cfg.add_file(&wt_cfg, ConfigScope::Local);
+    let cfg = ConfigSet::load(Some(repo.common_dir()));
+    let env_or_cmd = cfg
+        .entries()
+        .iter()
+        .rev()
+        .find(|e| {
+            e.key == "core.hookspath" && matches!(e.scope, ConfigScope::Env | ConfigScope::Command)
+        })
+        .map(|e| e.value.clone().unwrap_or_else(|| "true".into()));
+    let wt_val = if env_or_cmd.is_none() {
+        let wt_cfg_path = repo.git_dir().join("config.worktree");
+        if wt_cfg_path.is_file() {
+            let mut wt_cfg = ConfigSet::new();
+            let _ = wt_cfg.add_file_with_git_dir(
+                &wt_cfg_path,
+                ConfigScope::Local,
+                Some(repo.common_dir()),
+            );
+            wt_cfg.get("core.hookspath")
+        } else {
+            None
         }
-    }
-    if let Some(raw) = cfg.get("core.hookspath") {
+    } else {
+        None
+    };
+    if let Some(raw) = env_or_cmd.or(wt_val).or_else(|| cfg.get("core.hookspath")) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let expanded = expand_tilde_path(trimmed);
@@ -54,7 +72,7 @@ fn expand_tilde_path(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-fn executable_hook_path(repo: &Repository, name: &str) -> CliResult<Option<PathBuf>> {
+pub(crate) fn executable_hook_path(repo: &Repository, name: &str) -> CliResult<Option<PathBuf>> {
     let hooks_dir = resolve_hooks_dir(repo);
     if !hooks_dir.is_dir() {
         return Ok(None);
@@ -142,9 +160,14 @@ fn exec_hook_file(
     let mut cmd = hook_command(path);
     cmd.args(args);
     cmd.env("GIT_DIR", repo.git_dir());
-    if let Some(wt) = work {
-        cmd.current_dir(wt);
-        cmd.env("GIT_WORK_TREE", wt);
+    match work {
+        Some(wt) => {
+            cmd.current_dir(wt);
+            cmd.env("GIT_WORK_TREE", wt);
+        }
+        None => {
+            cmd.current_dir(repo.git_dir());
+        }
     }
     if stdin.is_some() {
         cmd.stdin(Stdio::piped());

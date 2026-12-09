@@ -433,12 +433,15 @@ fn print_lock_honesty_notes(repo: &arks_repo::Repository, reports: &[LockReport]
     let common = repo.common_dir();
     let hooks = repo.git_dir().join("hooks");
     let common_hooks = common.join("hooks");
+    let resolved_hooks = crate::cmd::hooks::resolve_hooks_dir(repo);
     if common
         .join("arks")
         .join("state")
         .join("hooks-swap")
         .is_file()
         || common_hooks.join(".arks-hooks-swap").is_file()
+        || resolved_hooks.join(".arks-hooks-swap").is_file()
+        || resolved_hooks.join(".githooks-swap-in-progress").is_file()
         || hooks.join(".arks-hooks-swap").is_file()
         || hooks.join(".githooks-swap-in-progress").is_file()
     {

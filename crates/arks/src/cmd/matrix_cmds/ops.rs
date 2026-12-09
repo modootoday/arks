@@ -242,21 +242,7 @@ pub fn cmd_hook(args: &[String]) -> CliResult<()> {
     }
     let name = name.ok_or_else(usage)?;
     let repo = open_repo()?;
-    let path = repo.git_dir().join("hooks").join(&name);
-    let runnable = path.is_file() && {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::metadata(&path)
-                .map(|m| m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false)
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
-    };
-    if !runnable {
+    let Some(path) = crate::cmd::hooks::executable_hook_path(&repo, &name)? else {
         if ignore_missing {
             return Ok(());
         }
@@ -264,11 +250,16 @@ pub fn cmd_hook(args: &[String]) -> CliResult<()> {
             1,
             format!("error: cannot find a hook named {name}"),
         ));
-    }
-    let mut cmd = std::process::Command::new(&path);
+    };
+    let mut cmd = crate::cmd::hooks::hook_command(&path);
     cmd.args(&hook_args).env("GIT_DIR", repo.git_dir());
-    if let Ok(wt) = work_tree(&repo) {
-        cmd.current_dir(wt);
+    match work_tree(&repo) {
+        Ok(wt) => {
+            cmd.current_dir(&wt).env("GIT_WORK_TREE", &wt);
+        }
+        Err(_) => {
+            cmd.current_dir(repo.git_dir());
+        }
     }
     match &to_stdin {
         Some(p) => {
@@ -281,9 +272,11 @@ pub fn cmd_hook(args: &[String]) -> CliResult<()> {
     // Hook stdout goes to stderr like run_hooks_opt (stdout_to_stderr).
     let out = cmd
         .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .output()
         .map_err(|e| CliError::fatal(format!("cannot exec '{}': {e}", path.display())))?;
     io::Write::write_all(&mut io::stderr(), &out.stdout)?;
+    io::Write::write_all(&mut io::stderr(), &out.stderr)?;
     match out.status.code() {
         Some(0) => Ok(()),
         Some(c) => Err(CliError::silent(c.clamp(1, 255) as u8)),
@@ -418,7 +411,7 @@ pub fn cmd_bugreport(args: &[String]) -> CliResult<()> {
     ));
     text.push_str("[Enabled Hooks]\n");
     if let Ok(repo) = open_repo()
-        && let Ok(rd) = fs::read_dir(repo.git_dir().join("hooks"))
+        && let Ok(rd) = fs::read_dir(crate::cmd::hooks::resolve_hooks_dir(&repo))
     {
         let mut names: Vec<String> = rd
             .flatten()
