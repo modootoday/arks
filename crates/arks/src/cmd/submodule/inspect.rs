@@ -7,7 +7,7 @@ use crate::util::read_index;
 use arks_object::{Commit, ObjectKind};
 use arks_oid::Oid;
 use arks_repo::Repository;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 // ---------------------------------------------------------------- status --
 
@@ -87,32 +87,33 @@ fn describe(repo: &Repository, oid: &Oid) -> Option<String> {
                 .map(|t| (t.to_string(), peel(o), annotated(o)))
         })
         .collect();
-    let abbrev = crate::cmd::shared::abbrev_hex(repo, oid, 7);
+    let abbrev_len = crate::cmd::shared::default_abbrev_len(repo);
+    let abbrev = crate::cmd::shared::abbrev_hex(repo, oid, abbrev_len);
+    let reach = arks_repo::ancestor_set(repo, *oid).ok()?;
     let nearest = |names: &[(String, Oid)]| -> Option<String> {
-        let mut seen = HashSet::new();
-        let mut queue = VecDeque::from([(*oid, 0usize)]);
-        while let Some((c, depth)) = queue.pop_front() {
-            if !seen.insert(c) {
+        let mut exact: Vec<&str> = names
+            .iter()
+            .filter(|(_, o)| *o == *oid)
+            .map(|(n, _)| n.as_str())
+            .collect();
+        exact.sort_unstable();
+        if let Some(n) = exact.first() {
+            return Some((*n).to_string());
+        }
+        let mut best: Option<(usize, &str)> = None;
+        for (name, target) in names {
+            if !reach.contains(target) {
                 continue;
             }
-            let mut hits: Vec<&String> = names
-                .iter()
-                .filter(|(_, o)| *o == c)
-                .map(|(n, _)| n)
-                .collect();
-            hits.sort();
-            if let Some(n) = hits.first() {
-                return Some(if depth == 0 {
-                    (*n).clone()
-                } else {
-                    format!("{n}-{depth}-g{abbrev}")
-                });
-            }
-            for p in parents(repo, &c) {
-                queue.push_back((p, depth + 1));
+            let Ok(theirs) = arks_repo::ancestor_set(repo, *target) else {
+                continue;
+            };
+            let depth = reach.iter().filter(|o| !theirs.contains(o)).count();
+            if best.is_none_or(|(d, b_name)| depth < d || (depth == d && name.as_str() < b_name)) {
+                best = Some((depth, name.as_str()));
             }
         }
-        None
+        best.map(|(depth, name)| format!("{name}-{depth}-g{abbrev}"))
     };
     let ann: Vec<(String, Oid)> = tags
         .iter()

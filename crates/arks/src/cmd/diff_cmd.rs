@@ -54,6 +54,12 @@ pub fn porcelain_defaults_from_config(cfg: &arks_config::ConfigSet, o: &mut Diff
         o.src_prefix.clear();
         o.dst_prefix.clear();
     }
+    if let Some(fmt) = cfg
+        .get("diff.submodule")
+        .and_then(|v| crate::cmd::diffcore::options::SubmoduleFormat::parse(&v))
+    {
+        o.submodule = fmt;
+    }
     if let Some(n) = cfg.get("diff.renamelimit").and_then(|v| v.parse().ok()) {
         o.rename_limit = Some(n);
     }
