@@ -1,0 +1,696 @@
+//! Zero-dependency `.arks/policy.toml` repository workflow policy parser and renderer.
+//!
+//! Cite: `.spec/sot/arks-policy-effects-and-multi-cli-hooks.sot.md` (#763).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Relative path from repository root to the workflow policy manifest.
+pub const POLICY_REL_PATH: &str = ".arks/policy.toml";
+
+/// Trunk landing workflow mode declared under `[trunk].mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrunkMode {
+    Lander,
+    PrSquash,
+    Direct,
+}
+
+impl TrunkMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lander => "lander",
+            Self::PrSquash => "pr-squash",
+            Self::Direct => "direct",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "lander" => Ok(Self::Lander),
+            "pr-squash" => Ok(Self::PrSquash),
+            "direct" => Ok(Self::Direct),
+            other => Err(format!(
+                "invalid trunk.mode `{other}` (expected \"lander\", \"pr-squash\", or \"direct\")"
+            )),
+        }
+    }
+}
+
+/// `[trunk]` section of `.arks/policy.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrunkPolicy {
+    pub branch: Option<String>,
+    pub mode: Option<TrunkMode>,
+    pub land_command: Option<String>,
+}
+
+/// `[refs]` section of `.arks/policy.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RefsPolicy {
+    pub protected: Vec<String>,
+    pub forbid_force: bool,
+    pub forbid_new_branches: bool,
+}
+
+/// `[kinetic]` section of `.arks/policy.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KineticPolicy {
+    pub allow: Option<Vec<String>>,
+    pub publish: Option<bool>,
+}
+
+/// Parsed `.arks/policy.toml` repository workflow policy.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoPolicy {
+    pub path: Option<PathBuf>,
+    pub trunk: TrunkPolicy,
+    pub refs: RefsPolicy,
+    pub kinetic: KineticPolicy,
+}
+
+impl RepoPolicy {
+    /// Parse `.arks/policy.toml` text fail-closed with line numbers on malformed syntax.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let mut policy = Self::default();
+        let mut section: Option<String> = None;
+
+        let lines: Vec<&str> = raw.lines().collect();
+        let mut idx = 0usize;
+        while idx < lines.len() {
+            let line_no = idx + 1;
+            let stripped = strip_toml_comment(lines[idx]).trim();
+            idx += 1;
+            if stripped.is_empty() {
+                continue;
+            }
+            if stripped.starts_with('[') {
+                if !stripped.ends_with(']') || stripped.starts_with("[[") {
+                    return Err(format!(
+                        "line {line_no}: malformed section header `{stripped}`"
+                    ));
+                }
+                let name = stripped[1..stripped.len() - 1].trim();
+                match name {
+                    "trunk" | "refs" | "kinetic" => section = Some(name.to_string()),
+                    other => {
+                        return Err(format!(
+                            "line {line_no}: unknown policy section `[{other}]` (allowed: [trunk], [refs], [kinetic])"
+                        ));
+                    }
+                }
+                continue;
+            }
+
+            let Some(eq_pos) = find_top_level_eq(stripped) else {
+                return Err(format!("line {line_no}: expected `key = value` assignment"));
+            };
+            let key = stripped[..eq_pos].trim();
+            if key.is_empty()
+                || !key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Err(format!("line {line_no}: invalid key `{key}`"));
+            }
+
+            let mut val_buf = stripped[eq_pos + 1..].trim().to_string();
+            let start_line = line_no;
+            if val_buf.starts_with('[') && !array_brackets_balanced(&val_buf) {
+                while idx < lines.len() {
+                    let next_stripped = strip_toml_comment(lines[idx]).trim();
+                    idx += 1;
+                    if !next_stripped.is_empty() {
+                        val_buf.push(' ');
+                        val_buf.push_str(next_stripped);
+                    }
+                    if array_brackets_balanced(&val_buf) {
+                        break;
+                    }
+                }
+                if !array_brackets_balanced(&val_buf) {
+                    return Err(format!("line {start_line}: unterminated array literal"));
+                }
+            }
+
+            let cur_section = section.as_deref().ok_or_else(|| {
+                format!("line {start_line}: key `{key}` must appear inside [trunk], [refs], or [kinetic]")
+            })?;
+            apply_key_value(&mut policy, cur_section, key, val_buf.trim(), start_line)?;
+        }
+
+        Ok(policy)
+    }
+
+    /// Read and parse `.arks/policy.toml` from `path`.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+        let mut parsed =
+            Self::parse(&raw).map_err(|e| format!("invalid policy `{}`: {e}", path.display()))?;
+        parsed.path = Some(path.to_path_buf());
+        Ok(parsed)
+    }
+
+    /// Discover `.arks/policy.toml` walking upward from `start_dir`, stopping at the repository `.git` boundary.
+    pub fn discover(start_dir: &Path) -> Result<Option<Self>, String> {
+        let start = if start_dir.is_file() {
+            start_dir.parent().unwrap_or(start_dir)
+        } else {
+            start_dir
+        };
+        let mut cur = Some(start);
+        while let Some(dir) = cur {
+            let candidate = dir.join(".arks").join("policy.toml");
+            if candidate.is_file() {
+                return Self::load(&candidate).map(Some);
+            }
+            if dir.join(".git").exists() {
+                break;
+            }
+            cur = dir.parent();
+        }
+        Ok(None)
+    }
+
+    /// Normalize a branch or ref token into a full ref when bare.
+    pub fn normalize_ref(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("refs/") || trimmed == "HEAD" {
+            trimmed.to_string()
+        } else {
+            format!("refs/heads/{trimmed}")
+        }
+    }
+
+    /// Return `true` if `refname` matches any pattern in `[refs].protected`.
+    pub fn is_ref_protected(&self, refname: &str) -> bool {
+        let norm_target = Self::normalize_ref(refname);
+        self.refs.protected.iter().any(|pat| {
+            let norm_pat = Self::normalize_ref(pat);
+            glob_match(&norm_pat, &norm_target) || glob_match(pat.trim(), refname.trim())
+        })
+    }
+
+    /// Return `true` if the given Kinetic command verb is permitted by `[kinetic].allow`.
+    pub fn is_kinetic_verb_allowed(&self, verb: &str) -> bool {
+        let Some(allow) = &self.kinetic.allow else {
+            return true;
+        };
+        allow
+            .iter()
+            .any(|v| v.trim().eq_ignore_ascii_case(verb.trim()))
+    }
+
+    /// Return `true` unless `[kinetic].publish` is explicitly `false`.
+    pub fn allows_kinetic_publish(&self) -> bool {
+        self.kinetic.publish != Some(false)
+    }
+
+    /// Render an active repository policy guidance banner for `arks agent skills show|install`.
+    pub fn render_skill_banner(&self, skill_name: &str) -> String {
+        let mut out = String::from("## Active Repository Policy (.arks/policy.toml)\n\n");
+        if let Some(branch) = &self.trunk.branch {
+            out.push_str(&format!("- **Trunk branch:** `{branch}`\n"));
+        }
+        if let Some(mode) = self.trunk.mode {
+            out.push_str(&format!("- **Trunk landing mode:** `{}`\n", mode.as_str()));
+            match mode {
+                TrunkMode::Lander => {
+                    if let Some(cmd) = &self.trunk.land_command {
+                        out.push_str(&format!(
+                            "- **Required landing workflow:** Direct pushes, `push --onto`, `lane push`, and `stack submit` are blocked by policy; land changes with `{cmd}`.\n"
+                        ));
+                    } else {
+                        out.push_str(
+                            "- **Required landing workflow:** Direct pushes, `push --onto`, `lane push`, and `stack submit` are blocked by policy; use the repository lander.\n",
+                        );
+                    }
+                }
+                TrunkMode::PrSquash => {
+                    let branch = self.trunk.branch.as_deref().unwrap_or("main");
+                    out.push_str(&format!(
+                        "- **Required landing workflow:** Open a pull request for squash auto-merge; direct pushes to `{branch}` are blocked by policy.\n"
+                    ));
+                }
+                TrunkMode::Direct => {
+                    out.push_str("- **Required landing workflow:** Direct fast-forward landings are permitted subject to `[refs]` rules.\n");
+                }
+            }
+        }
+        if let Some(cmd) = &self.trunk.land_command
+            && self.trunk.mode != Some(TrunkMode::Lander)
+        {
+            out.push_str(&format!("- **Configured land command:** `{cmd}`\n"));
+        }
+        if !self.refs.protected.is_empty() {
+            let refs_joined = self
+                .refs
+                .protected
+                .iter()
+                .map(|r| format!("`{r}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("- **Protected refs:** {refs_joined}\n"));
+        }
+        if self.refs.forbid_force {
+            out.push_str(
+                "- **Force updates forbidden:** `--force`, `-f`, `--force-with-lease`, and `+refspec` are denied (`refs.forbid_force = true`).\n",
+            );
+        }
+        if self.refs.forbid_new_branches {
+            out.push_str(
+                "- **New branches forbidden:** Trunk-only repository; creating branches (`branch`, `checkout -b`, `switch -c`, `bookmark create`, `stack submit`) is denied (`refs.forbid_new_branches = true`).\n",
+            );
+        }
+        if let Some(allow) = &self.kinetic.allow {
+            let verbs = if allow.is_empty() {
+                "`(none)`".to_string()
+            } else {
+                allow
+                    .iter()
+                    .map(|v| format!("`{v}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            out.push_str(&format!("- **Allowed Kinetic verbs:** {verbs}\n"));
+        }
+        if !self.allows_kinetic_publish() {
+            out.push_str(
+                "- **Kinetic publish disabled:** `refs/notes/arks/*` pushes, `history sync`, and `Arks-Change-Id` trailers are suppressed (`kinetic.publish = false`).\n",
+            );
+        }
+        if matches!(skill_name, "stacked-pr" | "kinetic-stack-push")
+            && self.trunk.mode == Some(TrunkMode::Lander)
+        {
+            if let Some(cmd) = &self.trunk.land_command {
+                out.push_str(&format!(
+                    "\n> Policy override for `{skill_name}`: land via `{cmd}` instead of opening stacked PR chains or pushing directly.\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\n> Policy override for `{skill_name}`: use the configured repository lander instead of opening stacked PR chains or pushing directly.\n"
+                ));
+            }
+        }
+        out
+    }
+}
+
+fn apply_key_value(
+    policy: &mut RepoPolicy,
+    section: &str,
+    key: &str,
+    raw_val: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    match (section, key) {
+        ("trunk", "branch") => {
+            policy.trunk.branch = Some(parse_toml_string(raw_val, line_no)?);
+        }
+        ("trunk", "mode") => {
+            let s = parse_toml_string(raw_val, line_no)?;
+            policy.trunk.mode =
+                Some(TrunkMode::parse(&s).map_err(|e| format!("line {line_no}: {e}"))?);
+        }
+        ("trunk", "land_command") => {
+            policy.trunk.land_command = Some(parse_toml_string(raw_val, line_no)?);
+        }
+        ("refs", "protected") => {
+            policy.refs.protected = parse_toml_string_array(raw_val, line_no)?;
+        }
+        ("refs", "forbid_force") => {
+            policy.refs.forbid_force = parse_toml_bool(raw_val, line_no)?;
+        }
+        ("refs", "forbid_new_branches") => {
+            policy.refs.forbid_new_branches = parse_toml_bool(raw_val, line_no)?;
+        }
+        ("kinetic", "allow") => {
+            policy.kinetic.allow = Some(parse_toml_string_array(raw_val, line_no)?);
+        }
+        ("kinetic", "publish") => {
+            policy.kinetic.publish = Some(parse_toml_bool(raw_val, line_no)?);
+        }
+        _ => {
+            return Err(format!("line {line_no}: unknown key `{section}.{key}`"));
+        }
+    }
+    Ok(())
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape = false;
+    for (idx, ch) in line.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => escape = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+fn find_top_level_eq(line: &str) -> Option<usize> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape = false;
+    for (idx, ch) in line.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => escape = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '=' => return Some(idx),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn array_brackets_balanced(raw: &str) -> bool {
+    let mut depth = 0i32;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape = false;
+    for ch in raw.chars() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => escape = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    depth <= 0 && !in_double && !in_single
+}
+
+fn parse_toml_string(raw: &str, line_no: usize) -> Result<String, String> {
+    let s = raw.trim();
+    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        return Err(format!(
+                            "line {line_no}: unsupported string escape `\\{other}`"
+                        ));
+                    }
+                    None => return Err(format!("line {line_no}: trailing backslash in string")),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        Ok(out)
+    } else if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        Ok(s[1..s.len() - 1].to_string())
+    } else {
+        Err(format!("line {line_no}: expected quoted string, got `{s}`"))
+    }
+}
+
+fn parse_toml_bool(raw: &str, line_no: usize) -> Result<bool, String> {
+    match raw.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!(
+            "line {line_no}: expected boolean (`true` or `false`), got `{other}`"
+        )),
+    }
+}
+
+fn parse_toml_string_array(raw: &str, line_no: usize) -> Result<Vec<String>, String> {
+    let s = raw.trim();
+    if !s.starts_with('[') || !s.ends_with(']') {
+        return Err(format!("line {line_no}: expected array `[...]`, got `{s}`"));
+    }
+    let inner = s[1..s.len() - 1].trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape = false;
+    for ch in inner.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            continue;
+        }
+        if in_double {
+            cur.push(ch);
+            match ch {
+                '\\' => escape = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+        } else if in_single {
+            cur.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => {
+                    in_double = true;
+                    cur.push(ch);
+                }
+                '\'' => {
+                    in_single = true;
+                    cur.push(ch);
+                }
+                ',' => {
+                    let elem = cur.trim();
+                    if !elem.is_empty() {
+                        items.push(parse_toml_string(elem, line_no)?);
+                    }
+                    cur.clear();
+                }
+                _ => cur.push(ch),
+            }
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        items.push(parse_toml_string(tail, line_no)?);
+    }
+    Ok(items)
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let pat_bytes = pattern.as_bytes();
+    let txt_bytes = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < txt_bytes.len() {
+        if pi < pat_bytes.len() && pat_bytes[pi] == txt_bytes[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat_bytes.len() && pat_bytes[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat_bytes.len() && pat_bytes[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat_bytes.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_valid_policy_with_multiline_arrays_and_comments() {
+        let toml = r#"
+# Repository workflow policy
+[trunk]
+branch = "main"
+mode = "lander" # inline comment
+land_command = "./scripts/land <sha>"
+
+[refs]
+protected = [
+  "refs/heads/main",
+  "refs/tags/*",
+]
+forbid_force = true
+forbid_new_branches = true
+
+[kinetic]
+allow = ["sl", "draft", "amend", "absorb", "undo", "lane"]
+publish = false
+"#;
+        let p = RepoPolicy::parse(toml).expect("valid policy");
+        assert_eq!(p.trunk.branch.as_deref(), Some("main"));
+        assert_eq!(p.trunk.mode, Some(TrunkMode::Lander));
+        assert_eq!(
+            p.trunk.land_command.as_deref(),
+            Some("./scripts/land <sha>")
+        );
+        assert_eq!(p.refs.protected, vec!["refs/heads/main", "refs/tags/*"]);
+        assert!(p.refs.forbid_force);
+        assert!(p.refs.forbid_new_branches);
+        assert_eq!(
+            p.kinetic.allow.as_deref(),
+            Some(
+                &[
+                    "sl".to_string(),
+                    "draft".to_string(),
+                    "amend".to_string(),
+                    "absorb".to_string(),
+                    "undo".to_string(),
+                    "lane".to_string(),
+                ][..]
+            )
+        );
+        assert!(!p.allows_kinetic_publish());
+        assert!(p.is_ref_protected("main"));
+        assert!(p.is_ref_protected("refs/heads/main"));
+        assert!(p.is_ref_protected("refs/tags/v1.0.0"));
+        assert!(!p.is_ref_protected("refs/heads/feature"));
+        assert!(p.is_kinetic_verb_allowed("sl"));
+        assert!(!p.is_kinetic_verb_allowed("swarm"));
+    }
+
+    #[test]
+    fn parse_rejects_malformed_or_unknown_mode_fail_closed() {
+        let bad_mode = "[trunk]\nmode = \"yolo\"\n";
+        let err = RepoPolicy::parse(bad_mode).unwrap_err();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("invalid trunk.mode"), "{err}");
+
+        let bad_section = "[unknown]\nfoo = \"bar\"\n";
+        let err = RepoPolicy::parse(bad_section).unwrap_err();
+        assert!(err.contains("unknown policy section"), "{err}");
+
+        let bad_array = "[refs]\nprotected = [\"main\"\n";
+        let err = RepoPolicy::parse(bad_array).unwrap_err();
+        assert!(err.contains("unterminated array"), "{err}");
+    }
+
+    #[test]
+    fn discover_stops_at_repo_git_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path();
+        fs::create_dir_all(outer.join(".arks")).unwrap();
+        fs::write(
+            outer.join(".arks").join("policy.toml"),
+            "[trunk]\nmode = \"direct\"\n",
+        )
+        .unwrap();
+
+        let inner_repo = outer.join("inner");
+        fs::create_dir_all(inner_repo.join(".git")).unwrap();
+        fs::create_dir_all(inner_repo.join("sub")).unwrap();
+
+        // Must stop at inner/.git and not inherit outer/.arks/policy.toml.
+        assert_eq!(RepoPolicy::discover(&inner_repo.join("sub")).unwrap(), None);
+
+        fs::create_dir_all(inner_repo.join(".arks")).unwrap();
+        fs::write(
+            inner_repo.join(".arks").join("policy.toml"),
+            "[trunk]\nmode = \"lander\"\nland_command = \"./land.sh\"\n",
+        )
+        .unwrap();
+        let found = RepoPolicy::discover(&inner_repo.join("sub"))
+            .unwrap()
+            .expect("found inner policy");
+        assert_eq!(found.trunk.mode, Some(TrunkMode::Lander));
+    }
+
+    #[test]
+    fn render_skill_banner_tailors_lander_guidance() {
+        let p = RepoPolicy::parse(
+            r#"
+[trunk]
+branch = "main"
+mode = "lander"
+land_command = "./scripts/land <sha>"
+[refs]
+protected = ["refs/heads/main"]
+forbid_force = true
+forbid_new_branches = true
+[kinetic]
+allow = ["sl", "draft"]
+publish = false
+"#,
+        )
+        .unwrap();
+        let banner = p.render_skill_banner("stacked-pr");
+        assert!(banner.contains("Active Repository Policy (.arks/policy.toml)"));
+        assert!(banner.contains("./scripts/land <sha>"));
+        assert!(banner.contains("Policy override for `stacked-pr`"));
+        assert!(banner.contains("kinetic.publish = false"));
+    }
+}
