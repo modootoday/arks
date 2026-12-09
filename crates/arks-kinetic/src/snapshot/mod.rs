@@ -8,7 +8,7 @@
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §7.1.
 
 mod cache_miss;
-mod ignore;
+pub(crate) mod ignore;
 
 pub use cache_miss::detect_secret;
 use cache_miss::*;
