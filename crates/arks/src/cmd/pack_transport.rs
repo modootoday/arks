@@ -250,13 +250,22 @@ pub fn cmd_send_pack(args: &[String]) -> CliResult<()> {
         }
     };
     if p.on("mirror") {
-        // Every ref mirrored; a non-fast-forward still needs --force.
-        for (n, o) in local_refs.iter().filter(|(n, _)| n != "refs/stash") {
+        // Every ref mirrored except internal stash / refs/arks/*; non-ff still needs --force.
+        for (n, o) in local_refs
+            .iter()
+            .filter(|(n, _)| n != "refs/stash" && !n.starts_with("refs/arks/"))
+        {
             let label = crate::cmd::remote_local::short_ref(n).to_string();
             push(&mut updates, &label, n, Some(*o), force);
         }
         for (n, _) in &remote_refs {
-            if !local_refs.iter().any(|(l, _)| l == n && l != "refs/stash") {
+            if n.starts_with("refs/arks/") {
+                continue;
+            }
+            if !local_refs
+                .iter()
+                .any(|(l, _)| l == n && l != "refs/stash" && !l.starts_with("refs/arks/"))
+            {
                 push(&mut updates, "", n, None, force);
             }
         }

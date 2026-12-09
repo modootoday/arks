@@ -146,6 +146,28 @@ pub struct DiffOptions {
     pub ws_highlight_context: bool,
     /// `--ignore-submodules=<when>` override when set explicitly.
     pub ignore_submodules: Option<crate::cmd::submodule_state::IgnoreSubmodules>,
+    /// `--submodule=<format>` / `diff.submodule` format.
+    pub submodule: SubmoduleFormat,
+}
+
+/// Output style for `--submodule[=<format>]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubmoduleFormat {
+    #[default]
+    Short,
+    Log,
+    Diff,
+}
+
+impl SubmoduleFormat {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "short" => Some(Self::Short),
+            "log" => Some(Self::Log),
+            "diff" => Some(Self::Diff),
+            _ => None,
+        }
+    }
 }
 
 impl Default for DiffOptions {
@@ -211,6 +233,7 @@ impl Default for DiffOptions {
             ita_invisible: false,
             ws_highlight_context: false,
             ignore_submodules: None,
+            submodule: SubmoduleFormat::Short,
         }
     }
 }
@@ -681,13 +704,15 @@ impl DiffOptions {
                 })?;
             self.ignore_submodules = Some(parsed);
         } else if let Some(v) = a.long_opt("--submodule") {
-            if let Some(v) = v
-                && !matches!(v.as_str(), "short" | "log" | "diff")
-            {
-                return Err(CliError::fatal(format!(
-                    "Failed to parse --submodule option parameter: '{v}'"
-                )));
-            }
+            let fmt = match v.as_deref() {
+                None => SubmoduleFormat::Log,
+                Some(raw) => SubmoduleFormat::parse(raw).ok_or_else(|| {
+                    CliError::fatal(format!(
+                        "Failed to parse --submodule option parameter: '{raw}'"
+                    ))
+                })?,
+            };
+            self.submodule = fmt;
         } else if let Some(v) = a.short_req('S')? {
             self.pickaxe = Some(Pickaxe::Count(v));
         } else if let Some(v) = a.short_req('G')? {

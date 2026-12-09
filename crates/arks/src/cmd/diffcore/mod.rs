@@ -237,7 +237,7 @@ impl<'r> Content<'r> {
         }
     }
 
-    fn work_ctx(&self) -> Option<(PathBuf, crate::cmd::attr::EolConfig)> {
+    pub(crate) fn work_ctx(&self) -> Option<(PathBuf, crate::cmd::attr::EolConfig)> {
         let mut slot = self.work_ctx.borrow_mut();
         if let Some(cached) = slot.as_ref() {
             return cached.clone();

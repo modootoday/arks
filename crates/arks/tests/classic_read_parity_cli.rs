@@ -172,11 +172,10 @@ fn issue_807_classic_status_diff_and_log_parity() {
     assert!(!arks_ig_sub.contains("apps/brand"), "{arks_ig_sub}");
 
     // `arks diff`, `diff --stat`, `diff --name-status HEAD`, and `--ignore-submodules=dirty`
+    // Match stock git: untracked-only inside submodule does NOT append `-dirty` to diff.
     let arks_diff = ok_stdout(&run_arks(&repo, &["diff"]), "arks diff");
-    assert!(
-        arks_diff.contains("Subproject commit ") && arks_diff.contains("-dirty"),
-        "expected Subproject commit -dirty in arks diff: {arks_diff}"
-    );
+    let git_diff = ok_stdout(&run_git(&repo, &["diff"]), "git diff");
+    assert_eq!(arks_diff, git_diff);
     let arks_stat = ok_stdout(&run_arks(&repo, &["diff", "--stat"]), "arks diff --stat");
     assert!(arks_stat.contains("apps/brand"), "{arks_stat}");
     let arks_ns = ok_stdout(
@@ -185,6 +184,13 @@ fn issue_807_classic_status_diff_and_log_parity() {
     );
     assert!(arks_ns.contains("M\tapps/brand"), "{arks_ns}");
 
+    // Modifying a tracked file inside submodule produces `-dirty`, suppressed by `--ignore-submodules=dirty`.
+    fs::write(sub.join("brand.txt"), "v1-dirty\n").unwrap();
+    let arks_diff_tracked = ok_stdout(&run_arks(&repo, &["diff"]), "arks diff tracked dirty");
+    assert!(
+        arks_diff_tracked.contains("Subproject commit ") && arks_diff_tracked.contains("-dirty"),
+        "expected Subproject commit -dirty in arks diff: {arks_diff_tracked}"
+    );
     let arks_diff_dirty = ok_stdout(
         &run_arks(&repo, &["diff", "--ignore-submodules=dirty"]),
         "arks diff --ignore-submodules=dirty",
@@ -252,5 +258,295 @@ fn issue_807_auto_abbrev_counts_alternate_packs_in_shared_clones() {
     assert!(
         sha_part.len() >= 8,
         "expected shared clone auto core.abbrev >= 8 from alternate pack count, got `{out}`"
+    );
+}
+
+#[test]
+fn issue_853_classic_diff_submodule_dirty_untracked_and_log_parity() {
+    let tmp = TempDir::new().unwrap();
+    let sub_origin = tmp.path().join("sub");
+    fs::create_dir_all(&sub_origin).unwrap();
+    ok_stdout(&run_git(&sub_origin, &["init", "-b", "main"]), "sub init");
+    ok_stdout(
+        &run_git(&sub_origin, &["commit", "--allow-empty", "-m", "s"]),
+        "sub empty",
+    );
+
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    ok_stdout(&run_git(&ws, &["init", "-b", "main"]), "ws init");
+    ok_stdout(
+        &run_git(
+            &ws,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "../sub",
+                "apps/brand",
+            ],
+        ),
+        "submodule add",
+    );
+    fs::write(ws.join("apps/brand/t.txt"), "t\n").unwrap();
+    ok_stdout(
+        &run_git(&ws.join("apps/brand"), &["add", "t.txt"]),
+        "sub add",
+    );
+    ok_stdout(
+        &run_git(&ws.join("apps/brand"), &["commit", "-m", "t"]),
+        "sub commit",
+    );
+    ok_stdout(&run_git(&ws, &["commit", "-am", "init"]), "ws init commit");
+
+    // 1. Tracked file modified inside submodule (HEAD == gitlink): diff, --stat, --submodule=log, --name-status match git
+    fs::write(ws.join("apps/brand/t.txt"), "t\nm\n").unwrap();
+    for args in [
+        &["diff"][..],
+        &["diff", "--stat"][..],
+        &["diff", "--submodule=log"][..],
+        &["diff", "--name-status"][..],
+    ] {
+        let git_out = ok_stdout(&run_git(&ws, args), &format!("git {args:?}"));
+        let arks_out = ok_stdout(&run_arks(&ws, args), &format!("arks {args:?}"));
+        assert_eq!(
+            arks_out, git_out,
+            "mismatch for modified submodule `{args:?}`"
+        );
+    }
+
+    // 2. Untracked-only file inside submodule: diff/* are empty while status --porcelain shows ` M apps/brand`
+    ok_stdout(
+        &run_git(&ws.join("apps/brand"), &["checkout", "--", "t.txt"]),
+        "sub checkout",
+    );
+    fs::write(ws.join("apps/brand/u.txt"), "u\n").unwrap();
+    for args in [
+        &["diff"][..],
+        &["diff", "--stat"][..],
+        &["diff", "--submodule=log"][..],
+        &["diff", "--name-status"][..],
+    ] {
+        let arks_out = ok_stdout(&run_arks(&ws, args), &format!("arks untracked {args:?}"));
+        assert!(
+            arks_out.is_empty(),
+            "untracked-only submodule must produce empty output for `{args:?}`, got: {arks_out}"
+        );
+    }
+    let st_arks = ok_stdout(&run_arks(&ws, &["status", "--porcelain"]), "arks status");
+    let st_git = ok_stdout(&run_git(&ws, &["status", "--porcelain"]), "git status");
+    assert_eq!(st_arks, st_git);
+
+    // 3. Moved submodule HEAD: `diff --submodule=log` matches git
+    fs::remove_file(ws.join("apps/brand/u.txt")).unwrap();
+    ok_stdout(
+        &run_git(
+            &ws.join("apps/brand"),
+            &["commit", "--allow-empty", "-m", "moved"],
+        ),
+        "sub moved",
+    );
+    let git_log = ok_stdout(
+        &run_git(&ws, &["diff", "--submodule=log"]),
+        "git diff --submodule=log",
+    );
+    let arks_log = ok_stdout(
+        &run_arks(&ws, &["diff", "--submodule=log"]),
+        "arks diff --submodule=log",
+    );
+    assert_eq!(arks_log, git_log);
+}
+
+#[test]
+fn issue_858_submodule_status_merge_describe_count_and_abbrev() {
+    let tmp = TempDir::new().unwrap();
+    let sub = tmp.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    ok_stdout(&run_git(&sub, &["init", "-b", "main"]), "sub init");
+    ok_stdout(
+        &run_git(&sub, &["commit", "--allow-empty", "-m", "c0"]),
+        "c0",
+    );
+    ok_stdout(&run_git(&sub, &["tag", "v1"]), "tag v1");
+    ok_stdout(&run_git(&sub, &["checkout", "-b", "side"]), "checkout side");
+    for i in 1..=5 {
+        ok_stdout(
+            &run_git(&sub, &["commit", "--allow-empty", "-m", &format!("s{i}")]),
+            "side commit",
+        );
+    }
+    ok_stdout(&run_git(&sub, &["checkout", "main"]), "checkout main");
+    ok_stdout(
+        &run_git(&sub, &["commit", "--allow-empty", "-m", "m1"]),
+        "m1",
+    );
+    ok_stdout(
+        &run_git(&sub, &["merge", "--no-ff", "side", "-m", "merge"]),
+        "merge",
+    );
+    ok_stdout(
+        &run_git(&sub, &["commit", "--allow-empty", "-m", "m2"]),
+        "m2",
+    );
+
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    ok_stdout(&run_git(&ws, &["init", "-b", "main"]), "ws init");
+    ok_stdout(
+        &run_git(
+            &ws,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "../sub",
+                "apps/s",
+            ],
+        ),
+        "add sub",
+    );
+    ok_stdout(&run_git(&ws, &["commit", "-m", "init"]), "init commit");
+
+    let git_status = ok_stdout(
+        &run_git(&ws, &["submodule", "status"]),
+        "git submodule status",
+    );
+    let arks_status = ok_stdout(
+        &run_arks(&ws, &["submodule", "status"]),
+        "arks submodule status",
+    );
+    assert_eq!(arks_status, git_status);
+    assert!(
+        arks_status.contains("v1-8-g"),
+        "expected full reachable count 8 (`v1-8-g...`), got: {arks_status}"
+    );
+
+    // Explicit `core.abbrev=9` inside the submodule scales the describe abbrev length matching git.
+    ok_stdout(
+        &run_git(&ws.join("apps/s"), &["config", "core.abbrev", "9"]),
+        "set core.abbrev=9",
+    );
+    let git_abbrev9 = ok_stdout(
+        &run_git(&ws, &["submodule", "status"]),
+        "git status abbrev=9",
+    );
+    let arks_abbrev9 = ok_stdout(
+        &run_arks(&ws, &["submodule", "status"]),
+        "arks status abbrev=9",
+    );
+    assert_eq!(arks_abbrev9, git_abbrev9);
+}
+
+#[test]
+fn issue_856_kinetic_refs_hidden_on_push_and_warned_in_enable_and_doctor() {
+    let tmp = TempDir::new().unwrap();
+    let origin = tmp.path().join("origin.git");
+    let mirror = tmp.path().join("mirror.git");
+    fs::create_dir_all(&origin).unwrap();
+    fs::create_dir_all(&mirror).unwrap();
+    ok_stdout(&run_git(&origin, &["init", "--bare"]), "bare origin");
+    ok_stdout(&run_git(&mirror, &["init", "--bare"]), "bare mirror");
+
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(ws.join("pkg-a")).unwrap();
+    ok_stdout(&run_git(&ws, &["init", "-b", "main"]), "ws init");
+    fs::write(ws.join("pkg-a/x"), "1\n").unwrap();
+    ok_stdout(&run_git(&ws, &["add", "-A"]), "add");
+    ok_stdout(&run_git(&ws, &["commit", "-m", "init"]), "commit");
+    ok_stdout(
+        &run_git(&ws, &["remote", "add", "origin", origin.to_str().unwrap()]),
+        "add origin",
+    );
+    ok_stdout(
+        &run_git(&ws, &["remote", "add", "backup", mirror.to_str().unwrap()]),
+        "add backup",
+    );
+    ok_stdout(
+        &run_git(&ws, &["config", "remote.backup.mirror", "true"]),
+        "set backup mirror",
+    );
+    ok_stdout(
+        &run_git(&ws, &["config", "remote.origin.push", "refs/*:refs/*"]),
+        "set origin wildcard push",
+    );
+
+    let enable_out = run_arks(&ws, &["kinetic", "enable", "--json"]);
+    assert!(
+        enable_out.status.success(),
+        "kinetic enable failed: {}",
+        String::from_utf8_lossy(&enable_out.stderr)
+    );
+    let enable_json: serde_json::Value =
+        serde_json::from_slice(&enable_out.stdout).expect("enable json");
+    let enable_warns = enable_json["warnings"]
+        .as_array()
+        .expect("warnings array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        enable_warns.contains("remote `backup` has `mirror = true`")
+            && enable_warns.contains("remote `origin` has push refspec `refs/*:refs/*`"),
+        "expected mirror & wildcard warnings in enable json: {enable_warns}"
+    );
+
+    let doctor_json: serde_json::Value = serde_json::from_str(&ok_stdout(
+        &run_arks(&ws, &["doctor", "--json"]),
+        "arks doctor --json",
+    ))
+    .expect("doctor json");
+    let doctor_warns = doctor_json["repository"]["kinetic"]["warnings"]
+        .as_array()
+        .expect("doctor warnings")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        doctor_warns.contains("mirror = true") && doctor_warns.contains("refs/*:refs/*"),
+        "expected mirror & wildcard warnings in doctor json: {doctor_warns}"
+    );
+
+    ok_stdout(&run_arks(&ws, &["lane", "create", "la"]), "lane create");
+    fs::write(ws.join("pkg-a/x"), "2\n").unwrap();
+    let lane_commit = Command::new(arks_bin())
+        .current_dir(&ws)
+        .env("ARKS_LANE", "la")
+        .args(["lane", "commit", "la", "-m", "y"])
+        .output()
+        .unwrap();
+    assert!(
+        lane_commit.status.success(),
+        "lane commit failed: {}",
+        String::from_utf8_lossy(&lane_commit.stderr)
+    );
+
+    ok_stdout(
+        &run_arks(&ws, &["push", "origin", "refs/*:refs/*"]),
+        "arks push wildcard",
+    );
+    let origin_arks = ok_stdout(
+        &run_git(&origin, &["for-each-ref", "refs/arks"]),
+        "origin for-each-ref refs/arks",
+    );
+    assert!(
+        origin_arks.trim().is_empty(),
+        "wildcard push leaked refs/arks/* to origin: {origin_arks}"
+    );
+
+    ok_stdout(
+        &run_arks(&ws, &["push", "--mirror", mirror.to_str().unwrap()]),
+        "arks push --mirror",
+    );
+    let mirror_arks = ok_stdout(
+        &run_git(&mirror, &["for-each-ref", "refs/arks"]),
+        "mirror for-each-ref refs/arks",
+    );
+    assert!(
+        mirror_arks.trim().is_empty(),
+        "mirror push leaked refs/arks/* to mirror remote: {mirror_arks}"
     );
 }

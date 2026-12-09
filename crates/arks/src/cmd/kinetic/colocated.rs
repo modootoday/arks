@@ -837,6 +837,51 @@ pub fn ensure_kinetic_repo_config(repo: &Repository) {
     }
 }
 
+/// Inspect repository remotes for mirror or wildcard push configurations that can
+/// publish internal `refs/arks/*` refs when using stock `git push`.
+pub fn collect_mirror_or_wildcard_push_warnings(repo: &Repository) -> Vec<String> {
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let mut remotes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for entry in cfg.entries() {
+        if let Some(rest) = entry.key.strip_prefix("remote.")
+            && let Some((name, _)) = rest.rsplit_once('.')
+        {
+            remotes.insert(name.to_string());
+        }
+    }
+    let mut warnings = Vec::new();
+    for name in remotes {
+        if cfg
+            .get_bool(&format!("remote.{name}.mirror"))
+            .unwrap_or(false)
+        {
+            warnings.push(format!(
+                "remote `{name}` has `mirror = true`; stock `git push --mirror` publishes internal `refs/arks/*` refs (use `arks push --mirror` or negative refspecs)"
+            ));
+        }
+        let specs = cfg.get_all(&format!("remote.{name}.push"));
+        let excludes_arks = specs.iter().any(|s| {
+            s.trim_start_matches('+').trim_start_matches('^') == "refs/arks/" && s.contains('^')
+                || s.contains("^refs/arks")
+        });
+        if !excludes_arks {
+            for spec in &specs {
+                let lhs = spec
+                    .split(':')
+                    .next()
+                    .unwrap_or(spec)
+                    .trim_start_matches('+');
+                if lhs == "refs/*" || lhs.starts_with("refs/*") {
+                    warnings.push(format!(
+                        "remote `{name}` has push refspec `{spec}` matching `refs/*`; stock `git push` publishes internal `refs/arks/*` refs"
+                    ));
+                }
+            }
+        }
+    }
+    warnings
+}
+
 /// Remove Kinetic `notes.rewriteRef` and `notes.rewrite.{amend,rebase}` entries
 /// added by `ensure_kinetic_repo_config` from `$GIT_COMMON_DIR/config`.
 pub fn remove_notes_rewrite_from_config(common_dir: &Path) -> CliResult<()> {

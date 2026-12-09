@@ -113,6 +113,7 @@ fn cmd_enable(args: &[String]) -> CliResult<()> {
             let _ = crate::cmd::kinetic::history::sync_imported_envelopes_into_view(&repo, &kstore);
         }
     }
+    let ref_warnings = colocated::collect_mirror_or_wildcard_push_warnings(&repo);
     if json_out {
         println!(
             "{}",
@@ -121,7 +122,8 @@ fn cmd_enable(args: &[String]) -> CliResult<()> {
                 "enabled": true,
                 "common_dir": repo.common_dir().display().to_string(),
                 "imported_refs": report.changed_refs.len(),
-                "imported_notes": imported_notes
+                "imported_notes": imported_notes,
+                "warnings": ref_warnings
             }))
             .map_err(|e| CliError::Msg(e.to_string()))?
         );
@@ -132,6 +134,9 @@ fn cmd_enable(args: &[String]) -> CliResult<()> {
             report.changed_refs.len(),
             imported_notes
         );
+        for w in &ref_warnings {
+            eprintln!("warning: {w}");
+        }
     }
     Ok(())
 }

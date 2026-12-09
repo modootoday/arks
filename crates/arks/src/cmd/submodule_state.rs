@@ -46,10 +46,6 @@ impl SubmoduleState {
         self.commit_changed || self.has_modified || self.has_untracked
     }
 
-    pub fn is_worktree_dirty(&self) -> bool {
-        self.has_modified || self.has_untracked
-    }
-
     /// Porcelain v2 `<sub_status>` four-character field (`S...` or `SCMU`).
     pub fn porcelain_v2_field(&self) -> String {
         format!(
