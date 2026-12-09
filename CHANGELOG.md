@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-12-10
+
+`2.x` GA maintenance patch release (`21` workspace crates / `20` default members + opt-in `arks-vfs`, Rust `1.89` MSRV; expedited under `owner-override`): hardens Kinetic virtual-lane isolation, policy enforcement, classic `git` parity, monorepo/submodule scalability, `sandbox fork`/`eval`, and runtime-neutral plugin distribution across all adoption fixes landed since `v2.2.0`.
+
+### Fixed
+
+- **Kinetic Lanes, Leases, Swarm & Compaction (`crates/arks-kinetic/`, `crates/arks/`):**
+  - Scoped applied virtual lanes and hunk ownership per worktree, serialized concurrent lane commits, added `arks lane repair` and `arks lane delete [--force]`, pruned orphan snapshots/compacted held-lease journals in `arks gc`/`arks maintenance run`, pinned active lane/lease keep-refs, and prevented nested linked worktrees from being swallowed during lane detection or commits (PR `#811`, `#825`, `#838`, `#842`; `#794`, `#801`, `#806`, `#834`).
+  - Added submodule gitlink support in lanes and `ws spawn --submodules`, honored `.gitattributes` EOL/`clean` filters and `commit.gpgsign` in `lane commit` and `swarm integrate`, enforced `[kinetic] require_lease` epoch fencing + `arks lease renew`, returned exit code `3` on unlanded `swarm integrate` conflicts and rejected unknown `--lane` leases, and preserved `HEAD` and working tree on non-checked-out `swarm integrate --onto` (PR `#815`, `#827`, `#829`, `#831`, `#840`; `#797`, `#802`, `#803`, `#804`, `#805`).
+  - Added `arks sandbox fork --profile/--dir/--share-cache/--overlay-ignored` and bounded `sandbox eval` log persistence (`--log`, `log_ref`, `--json` output fields, safe symlink unlink) (PR `#844`; `#832`).
+- **Policy Enforcement, Hooks, Performance & Classic Parity (`crates/arks-config/`, `crates/arks-kinetic/`, `crates/arks/`):**
+  - Completed `[kinetic.main_checkout]` / `[kinetic.workspace]` policy scopes, `forbid_discard`/`forbid_stage_all`/`forbid_no_verify` guards, audited `ARKS_POLICY_OVERRIDE`, `arks land`, `draft_in_main_checkout`, and `trunk.attach_head`, plus unified `head-move` and Kinetic lifecycle `config`/`reflog` effects (PR `#788`, `#791`, `#793`; `#786`, `#787`, `#789`).
+  - Executed commit hooks in `lane commit` and `swarm integrate`, serialized process-local `index.lock` retries, rejected unknown flags in `undo` and `kinetic` subcommands, aligned `status`/`diff`/`log` classic parity, and accelerated monorepo lane scans, initial `sl`, and `ws spawn` (`#795`, `#796`, `#798`, `#807`, `#809`, `#813`, `#817`, `#819`, `#821`).
+- **Runtime-Neutral Plugin & Binary Neutrality (`plugin.json`, `.claude-plugin/`, `contrib/runtime-hooks/`, `crates/arks-agent/`):**
+  - Shipped runtime-neutral default plugin surfaces only (read-only MCP server, `.agents/skills`, opt-in `rules/AGENTS.md`), relocated optional per-runtime hooks into `contrib/runtime-hooks/` with Gemini `BeforeTool`/`AfterTool` support and rewriting disabled by default everywhere, replaced `.claude/worktrees` example with `.worktrees`, and removed hardcoded stale cloud model defaults from `arks-agent` (PR `#823`, `#846`; `#808`, `#835`, `#836`).
+
 ## [2.2.0] - 2026-12-09
 
 `2.x` GA minor feature release (`21` workspace crates / `20` default members + opt-in `arks-vfs`, Rust `1.89` MSRV; expedited under `owner-override` to land verified adoption hardening, policy-enforcing multi-CLI hooks, glibc musl fallback, and Kinetic virtual-lane / swarm / workspace ergonomics): introduces `.arks/policy.toml` command-effect gating and cross-CLI hook wiring, hardens immutable snapshot protection and concurrent virtual-lane ref pinning / clean-index separation, adds `arks swarm integrate` linear replay and bookmark lifecycle options (`--linear`, `-m`, `--message-from`, `--delete-bookmarks`, valid blank-line `Arks-Change-Id` trailers), supports nested git-ignored `arks ws spawn --dir` and `workspace.root` config, and improves `scripts/install.sh` Linux glibc compatibility.
