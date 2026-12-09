@@ -325,6 +325,7 @@ fn walk_dir_collect(
     cached_index: &HashMap<&str, &IndexEntry>,
     index_mtime_sec: u32,
     linked_worktree_roots: &[PathBuf],
+    managed_link_paths: &BTreeSet<String>,
     checkin_convert: Option<&CheckinConvertFn<'_>>,
     out: &mut BTreeMap<String, WtFileEntry>,
 ) -> Result<(), KineticError> {
@@ -349,7 +350,9 @@ fn walk_dir_collect(
                 continue;
             }
             if !base_flat.contains_key(&rel)
-                && (parent_ignored || is_ignored_path(&rel, false, ignore_rules))
+                && (managed_link_paths.contains(&rel)
+                    || parent_ignored
+                    || is_ignored_path(&rel, false, ignore_rules))
             {
                 continue;
             }
@@ -443,6 +446,7 @@ fn walk_dir_collect(
                 cached_index,
                 index_mtime_sec,
                 linked_worktree_roots,
+                managed_link_paths,
                 checkin_convert,
                 out,
             )?;
@@ -545,6 +549,8 @@ pub(crate) fn scan_working_tree_with_converter(
     }
 
     let linked_worktree_roots = collect_registered_worktree_roots(repo, work_tree);
+    let managed_link_paths =
+        crate::cow_ws::collect_managed_link_paths_for_worktree(repo.common_dir(), work_tree, None);
     let mut wt_files = BTreeMap::new();
     if work_tree.is_dir() {
         walk_dir_collect(
@@ -561,6 +567,7 @@ pub(crate) fn scan_working_tree_with_converter(
             &cached_by_path,
             index_mtime_sec,
             &linked_worktree_roots,
+            &managed_link_paths,
             checkin_convert,
             &mut wt_files,
         )?;

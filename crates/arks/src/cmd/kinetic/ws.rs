@@ -45,7 +45,8 @@ Subcommands:
 Configuration:
   `workspace.root` / `arks.workspace.root` (Git config) or `[workspace] root` (`.arks/policy.toml`)
   sets the default parent directory when `--dir` is omitted; git-ignored paths inside
-  the main worktree containing no tracked files are allowed.";
+  the main worktree containing no tracked files are allowed. `--share-cache` binds shared
+  cache symlinks (excluded from `lane`/`sandbox` commits and registered in `info/exclude`).";
 
 pub fn cmd_ws(args: &[String]) -> CliResult<()> {
     let Some(sub) = args.first().map(String::as_str) else {
@@ -457,6 +458,8 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
                             &cache_root,
                         )
                         .map_err(|e| CliError::Msg(e.to_string()))?;
+                        let _ =
+                            arks_kinetic::register_managed_info_excludes(repo.common_dir(), &bound);
                         bound_shared_cache = bound;
                     }
                     Err(e) => {
