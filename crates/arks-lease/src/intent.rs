@@ -40,6 +40,19 @@ pub fn intent_leases_path(common_dir: &Path) -> PathBuf {
     common_dir.join("arks").join("leases").join("intent.json")
 }
 
+fn canonicalize_resource_id(resource_id: &str) -> Result<String, LeaseError> {
+    if let Some(raw_path) = resource_id.strip_prefix(PREFIX_INTENT_PATH) {
+        let norm = validate_rel_prefix(raw_path)?;
+        Ok(format!("{PREFIX_INTENT_PATH}{norm}"))
+    } else if resource_id.starts_with(PREFIX_INTENT_SYMBOL) {
+        intent_symbol(resource_id)
+    } else if resource_id.starts_with(PREFIX_INTENT_CHANGE) {
+        Ok(intent_change(resource_id))
+    } else {
+        Ok(resource_id.to_string())
+    }
+}
+
 /// Durable store for `arks-lease v2` Scoped Intent Leases.
 #[derive(Debug)]
 pub struct IntentLeaseStore {
@@ -330,16 +343,7 @@ impl IntentLeaseStore {
         lane: Option<String>,
         now: u64,
     ) -> Result<IntentLeaseRecord, LeaseError> {
-        let resource_id = if let Some(raw_path) = resource_id.strip_prefix(PREFIX_INTENT_PATH) {
-            let norm = validate_rel_prefix(raw_path)?;
-            format!("{PREFIX_INTENT_PATH}{norm}")
-        } else if resource_id.starts_with(PREFIX_INTENT_SYMBOL) {
-            intent_symbol(&resource_id)?
-        } else if resource_id.starts_with(PREFIX_INTENT_CHANGE) {
-            intent_change(&resource_id)
-        } else {
-            resource_id
-        };
+        let resource_id = canonicalize_resource_id(&resource_id)?;
 
         let _lock = FileLockGuard::acquire(&self.path)?;
         self.records = self.read_records_unlocked()?;
@@ -409,16 +413,7 @@ impl IntentLeaseStore {
 
     /// Release an intent lease held by `holder` atomically under lockfile.
     pub fn release(&mut self, resource_id: &str, holder: &str) -> Result<(), LeaseError> {
-        let canonical = if let Some(raw_path) = resource_id.strip_prefix(PREFIX_INTENT_PATH) {
-            let norm = validate_rel_prefix(raw_path)?;
-            format!("{PREFIX_INTENT_PATH}{norm}")
-        } else if resource_id.starts_with(PREFIX_INTENT_SYMBOL) {
-            intent_symbol(resource_id)?
-        } else if resource_id.starts_with(PREFIX_INTENT_CHANGE) {
-            intent_change(resource_id)
-        } else {
-            resource_id.to_string()
-        };
+        let canonical = canonicalize_resource_id(resource_id)?;
 
         let _lock = FileLockGuard::acquire(&self.path)?;
         self.records = self.read_records_unlocked()?;
@@ -438,6 +433,95 @@ impl IntentLeaseStore {
             *pending = None;
         }
         Ok(())
+    }
+
+    /// Renew an active path-prefix intent lease (`path:<prefix>`), preserving its `journal_epoch`.
+    pub fn renew_path(
+        &mut self,
+        prefix: &str,
+        holder: impl Into<String>,
+        lane: Option<String>,
+        ttl: Duration,
+    ) -> Result<IntentLeaseRecord, LeaseError> {
+        let norm = validate_rel_prefix(prefix)?;
+        self.renew_at(
+            format!("{PREFIX_INTENT_PATH}{norm}"),
+            holder.into(),
+            lane,
+            ttl,
+            now_ms(),
+        )
+    }
+
+    /// Renew an active `ChangeUid` intent lease (`change:<uid>`), preserving its `journal_epoch`.
+    pub fn renew_change(
+        &mut self,
+        change_uid: &str,
+        holder: impl Into<String>,
+        lane: Option<String>,
+        ttl: Duration,
+    ) -> Result<IntentLeaseRecord, LeaseError> {
+        self.renew_at(
+            intent_change(change_uid),
+            holder.into(),
+            lane,
+            ttl,
+            now_ms(),
+        )
+    }
+
+    /// Renew an active symbol-level intent lease (`symbol:<path>#<kind>:<name>`), preserving its `journal_epoch`.
+    pub fn renew_symbol(
+        &mut self,
+        symbol: &str,
+        holder: impl Into<String>,
+        lane: Option<String>,
+        ttl: Duration,
+    ) -> Result<IntentLeaseRecord, LeaseError> {
+        let canonical = intent_symbol(symbol)?;
+        self.renew_at(canonical, holder.into(), lane, ttl, now_ms())
+    }
+
+    /// Renew an active intent lease at `now`, extending `expires_at_ms` while preserving `journal_epoch`.
+    pub fn renew_at(
+        &mut self,
+        resource_id: String,
+        holder: String,
+        lane: Option<String>,
+        ttl: Duration,
+        now: u64,
+    ) -> Result<IntentLeaseRecord, LeaseError> {
+        let canonical = canonicalize_resource_id(&resource_id)?;
+
+        let _lock = FileLockGuard::acquire(&self.path)?;
+        self.records = self.read_records_unlocked()?;
+        self.records.retain(|r| !r.is_expired_at(now));
+
+        let Some(pos) = self.records.iter().position(|r| r.resource_id == canonical) else {
+            return Err(LeaseError::NotFound(canonical));
+        };
+        if self.records[pos].holder != holder {
+            return Err(LeaseError::AlreadyHeld {
+                resource_id: canonical,
+                holder: self.records[pos].holder.clone(),
+            });
+        }
+        if let Some(req_lane) = lane.as_deref()
+            && self.records[pos].lane.as_deref() != Some(req_lane)
+        {
+            return Err(LeaseError::AlreadyHeld {
+                resource_id: canonical,
+                holder: self.records[pos].holder.clone(),
+            });
+        }
+        self.records[pos].expires_at_ms = expiry_from(now, ttl);
+        let updated = self.records[pos].clone();
+        self.write_records_unlocked(&self.records)?;
+        self.dirty.store(false, Ordering::Release);
+        if let Ok(mut pending) = self.pending_expire_now.lock() {
+            *pending = None;
+        }
+        Ok(updated)
     }
 
     /// Return all non-expired intent leases at `now`.
@@ -774,5 +858,73 @@ mod tests {
         let legacy_json = r#"{"resource_id":"path:src/old","holder":"h1","workspace_id":"w1","journal_epoch":1,"expires_at_ms":9999999999999,"intent_summary":"old"}"#;
         let parsed: IntentLeaseRecord = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.lane, None);
+    }
+
+    #[test]
+    fn intent_lease_renew_extends_expiry_preserves_epoch_and_rejects_expired_or_stolen() {
+        let dir = TempDir::new().unwrap();
+        let mut store = IntentLeaseStore::open(dir.path()).unwrap();
+        let base_t = 1_000_000u64;
+        let rec = store
+            .acquire_at_with_lane(
+                "path:pkg-a".into(),
+                "a".into(),
+                "ws-a".into(),
+                7,
+                Duration::from_secs(10),
+                "work".into(),
+                Some("la".into()),
+                base_t,
+            )
+            .unwrap();
+        assert_eq!(rec.journal_epoch, 7);
+
+        let renewed = store
+            .renew_at(
+                "path:pkg-a".into(),
+                "a".into(),
+                Some("la".into()),
+                Duration::from_secs(60),
+                base_t + 5_000,
+            )
+            .unwrap();
+        assert_eq!(renewed.journal_epoch, 7);
+        assert!(renewed.expires_at_ms > rec.expires_at_ms);
+
+        // Renewing after TTL expiry returns NotFound.
+        let expired_err = store
+            .renew_at(
+                "path:pkg-a".into(),
+                "a".into(),
+                Some("la".into()),
+                Duration::from_secs(60),
+                renewed.expires_at_ms + 1,
+            )
+            .unwrap_err();
+        assert!(matches!(expired_err, LeaseError::NotFound(_)));
+
+        // Re-acquiring by another holder fences expired holder from renewing.
+        store
+            .acquire_at_with_lane(
+                "path:pkg-a".into(),
+                "b".into(),
+                "ws-b".into(),
+                8,
+                Duration::from_secs(60),
+                "takeover".into(),
+                Some("lb".into()),
+                renewed.expires_at_ms + 2,
+            )
+            .unwrap();
+        let stolen_err = store
+            .renew_at(
+                "path:pkg-a".into(),
+                "a".into(),
+                Some("la".into()),
+                Duration::from_secs(60),
+                renewed.expires_at_ms + 3,
+            )
+            .unwrap_err();
+        assert!(matches!(stolen_err, LeaseError::AlreadyHeld { .. }));
     }
 }

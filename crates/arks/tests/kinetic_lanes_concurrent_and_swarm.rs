@@ -2824,3 +2824,222 @@ fn issue_801_linked_worktree_lanes_parallel_commits() {
         .contains("11")
     );
 }
+
+#[test]
+fn issue_805_require_lease_fences_expired_holder_and_supports_renew() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+
+    fs::create_dir_all(root.join(".arks")).unwrap();
+    fs::write(
+        root.join(".arks/policy.toml"),
+        "[kinetic]\nrequire_lease = true\n",
+    )
+    .unwrap();
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "la"], &[]),
+        "create la",
+    );
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "lb"], &[]),
+        "create lb",
+    );
+
+    // 1. Holder `a` acquires `pkg-a` for `la` with TTL=1s, edits `pkg-a/index.ts`, runs status.
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "la", "--holder", "a", "--ttl",
+                "1", "--json",
+            ],
+            &[],
+        ),
+        "acquire la ttl=1",
+    );
+    fs::write(root.join("pkg-a/index.ts"), "export const a = 1001;\n").unwrap();
+    assert_ok(
+        &run_arks(&root, &["lane", "status", "la"], &[]),
+        "lane status la while lease active",
+    );
+
+    // Wait for `a`'s TTL to expire cleanly.
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+
+    let expired_status: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["lane", "status", "la", "--json"], &[]),
+        "lane status la after expiry",
+    ))
+    .unwrap();
+    let la_warnings = expired_status["lanes"][0]["warnings"]
+        .as_array()
+        .expect("warnings array after expiry");
+    assert!(
+        la_warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("without an active lease")),
+        "expected expired lease warning in lane status: {expired_status}"
+    );
+
+    let expired_commit = run_arks(
+        &root,
+        &["lane", "commit", "la", "-m", "expired", "--json"],
+        &[],
+    );
+    assert!(
+        !expired_commit.status.success(),
+        "lane commit must fail once lease expired under require_lease=true"
+    );
+
+    // 2. Holder `b` acquires `pkg-a` for `lb` (epoch 2). `la` is fenced out across status, commit, and renew.
+    let acq_b: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "lb", "--holder", "b", "--ttl",
+                "600", "--json",
+            ],
+            &[],
+        ),
+        "acquire lb ttl=600",
+    ))
+    .unwrap();
+    assert_eq!(acq_b["journal_epoch"], 2);
+
+    let stolen_status: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["lane", "status", "la", "--json"], &[]),
+        "lane status la when held by b",
+    ))
+    .unwrap();
+    assert!(
+        stolen_status["lanes"][0]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| {
+                let s = w.as_str().unwrap_or("");
+                s.contains("lease for path:pkg-a is held by b (epoch 2")
+            }),
+        "expected epoch-2 fencing warning on lane status: {stolen_status}"
+    );
+
+    let stale_commit = run_arks(
+        &root,
+        &["lane", "commit", "la", "-m", "stale", "--json"],
+        &[],
+    );
+    assert!(
+        !stale_commit.status.success(),
+        "fenced lane la must not commit"
+    );
+    let stale_err = String::from_utf8_lossy(&stale_commit.stderr);
+    assert!(
+        stale_err.contains("lease for path:pkg-a is held by b (epoch 2"),
+        "expected fencing error on stale commit, got: {stale_err}"
+    );
+
+    let renew_a = run_arks(
+        &root,
+        &[
+            "lease", "renew", "--path", "pkg-a", "--holder", "a", "--ttl", "600", "--json",
+        ],
+        &[],
+    );
+    assert!(
+        !renew_a.status.success(),
+        "expired holder a must not renew b's lease"
+    );
+
+    // 3. Valid holder `b` renews its lease preserving epoch 2 and extending expiry.
+    let renew_b: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "renew", "--path", "pkg-a", "--holder", "b", "--lane", "lb", "--ttl",
+                "900", "--json",
+            ],
+            &[],
+        ),
+        "renew b lease",
+    ))
+    .unwrap();
+    assert_eq!(renew_b["journal_epoch"], 2);
+    assert!(
+        renew_b["expires_at_ms"].as_u64().unwrap() > acq_b["expires_at_ms"].as_u64().unwrap(),
+        "renew must extend expires_at_ms: before={acq_b} after={renew_b}"
+    );
+
+    // 4. Release stale hunk ownership from fenced `la`, then `lb` takes ownership and commits cleanly.
+    assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "unassign", "pkg-a/index.ts", "--lane", "la"],
+            &[],
+        ),
+        "unassign stale pkg-a from fenced la",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "assign", "pkg-a/index.ts", "--lane", "lb"],
+            &[],
+        ),
+        "assign pkg-a to lb",
+    );
+    let lb_commit: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "lb", "-m", "take", "--json"],
+            &[],
+        ),
+        "commit lb",
+    ))
+    .unwrap();
+    let lb_oid = lb_commit["commit_oid"].as_str().unwrap().to_string();
+
+    // 5. `swarm integrate` also fences when another holder acquires `pkg-a` at epoch 3.
+    assert_ok(
+        &run_arks(
+            &root,
+            &["lease", "release", "--path", "pkg-a", "--holder", "b"],
+            &[],
+        ),
+        "release lb lease",
+    );
+    let acq_a3: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "la", "--holder", "a", "--ttl",
+                "600", "--json",
+            ],
+            &[],
+        ),
+        "re-acquire la epoch 3",
+    ))
+    .unwrap();
+    assert_eq!(acq_a3["journal_epoch"], 3);
+
+    let sw_fenced = run_arks(
+        &root,
+        &[
+            "swarm",
+            "integrate",
+            &lb_oid,
+            "--onto",
+            "main",
+            "--linear",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        !sw_fenced.status.success(),
+        "swarm integrate must fail when another lane holds lease at epoch 3"
+    );
+    let sw_err = String::from_utf8_lossy(&sw_fenced.stderr);
+    assert!(
+        sw_err.contains("lease for path:pkg-a is held by a (epoch 3"),
+        "expected epoch-3 fencing error on swarm integrate, got: {sw_err}"
+    );
+}
