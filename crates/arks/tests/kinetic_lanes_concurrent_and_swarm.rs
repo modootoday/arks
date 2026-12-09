@@ -1,0 +1,817 @@
+//! E2E regression tests covering #769, #770, #771, and #773:
+//! - #769: Immutable pushed commit guard on snapshot + `push --onto` remote pre-validation
+//! - #770: Concurrent virtual lanes lease gating, `refs/arks/lanes/<name>`, GC safety, clean index
+//! - #771: `arks swarm integrate --linear` / `-m` / `--message-from` / `skipped` / valid Change-Id trailers
+//! - #773: Nested git-ignored `ws spawn --dir`, `workspace.root` / `[workspace] root`, and fail-closed `ws remove`
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+fn arks_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_arks")
+}
+
+fn run_arks(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(arks_bin());
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("GIT_AUTHOR_NAME", "Concurrent Tester")
+        .env("GIT_AUTHOR_EMAIL", "concurrent@example.com")
+        .env("GIT_COMMITTER_NAME", "Concurrent Tester")
+        .env("GIT_COMMITTER_EMAIL", "concurrent@example.com")
+        .env("ARKS_ACTOR", "concurrent-tester");
+    if !envs.iter().any(|(k, _)| *k == "ARKS_PERSONALITY") {
+        cmd.env("ARKS_PERSONALITY", "arks");
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("spawn arks")
+}
+
+fn assert_ok(out: &Output, ctx: &str) -> String {
+    assert!(
+        out.status.success(),
+        "{ctx} failed (status={:?}):\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> Output {
+    // arks-oracle: invoke stock git strictly as test oracle to verify interoperability.
+    Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_AUTHOR_NAME", "Concurrent Tester")
+        .env("GIT_AUTHOR_EMAIL", "concurrent@example.com")
+        .env("GIT_COMMITTER_NAME", "Concurrent Tester")
+        .env("GIT_COMMITTER_EMAIL", "concurrent@example.com")
+        .output()
+        .expect("spawn git oracle")
+}
+
+fn setup_repo_with_origin(tmp: &TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
+    let remote = tmp.path().join("origin.git");
+    let root = tmp.path().join("repo");
+    assert_ok(
+        &run_arks(
+            tmp.path(),
+            &["init", "--bare", remote.to_str().unwrap()],
+            &[],
+        ),
+        "init bare",
+    );
+    assert_ok(
+        &run_arks(
+            tmp.path(),
+            &["init", "-b", "main", root.to_str().unwrap()],
+            &[],
+        ),
+        "init repo",
+    );
+    assert_ok(
+        &run_arks(&root, &["config", "user.name", "Concurrent Tester"], &[]),
+        "config user.name",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &["config", "user.email", "concurrent@example.com"],
+            &[],
+        ),
+        "config user.email",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+            &[],
+        ),
+        "remote add origin",
+    );
+
+    fs::create_dir_all(root.join("pkg-a")).unwrap();
+    fs::create_dir_all(root.join("pkg-b")).unwrap();
+    fs::write(root.join("pkg-a/index.ts"), "export const a = 1;\n").unwrap();
+    fs::write(root.join("pkg-b/index.ts"), "export const b = 1;\n").unwrap();
+    assert_ok(&run_arks(&root, &["add", "."], &[]), "add initial");
+    assert_ok(
+        &run_arks(&root, &["commit", "-m", "chore: init"], &[]),
+        "initial commit",
+    );
+    assert_ok(
+        &run_arks(&root, &["push", "-u", "origin", "main"], &[]),
+        "push main",
+    );
+    assert_ok(
+        &run_arks(&root, &["kinetic", "enable"], &[]),
+        "kinetic enable",
+    );
+    (root, remote)
+}
+
+#[test]
+fn issue_769_immutable_pushed_commit_not_amended_and_push_onto_prechecks() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "la"], &[]),
+        "create la",
+    );
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "lb"], &[]),
+        "create lb",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "la", "--holder", "sa", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease la",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-b", "--lane", "lb", "--holder", "sb", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease lb",
+    );
+
+    fs::write(root.join("pkg-a/index.ts"), "export const a = 2;\n").unwrap();
+    fs::write(root.join("pkg-b/index.ts"), "export const b = 2;\n").unwrap();
+
+    let la_out = assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "la", "-m", "feat(a): bump", "--json"],
+            &[],
+        ),
+        "commit la",
+    );
+    let la_json: serde_json::Value = serde_json::from_str(&la_out).unwrap();
+    let la_oid = la_json["commit_oid"].as_str().unwrap();
+
+    // Advance `main` explicitly to `la` and push it to `origin/main` so `la` is published.
+    assert_ok(
+        &run_arks(&root, &["update-ref", "refs/heads/main", la_oid], &[]),
+        "advance main",
+    );
+    assert_ok(
+        &run_arks(&root, &["push", "origin", "main"], &[]),
+        "push la",
+    );
+    assert_ok(&run_arks(&root, &["sl"], &[]), "sync @ with pushed main");
+
+    let origin_main = assert_ok(
+        &run_arks(&root, &["rev-parse", "origin/main"], &[]),
+        "origin/main",
+    )
+    .trim()
+    .to_string();
+    assert_eq!(origin_main, la_oid);
+
+    // 1. Plain Git remote `arks lane push lb --onto main` MUST fail BEFORE snapshotting/mutating!
+    let onto_fail = run_arks(&root, &["lane", "push", "lb", "--onto", "main"], &[]);
+    assert!(
+        !onto_fail.status.success(),
+        "lane push --onto plain bare remote must fail"
+    );
+    let main_after_onto = assert_ok(
+        &run_arks(&root, &["rev-parse", "main"], &[]),
+        "main after failed onto",
+    )
+    .trim()
+    .to_string();
+    assert_eq!(
+        main_after_onto, origin_main,
+        "failed `lane push --onto` must leave main == origin/main"
+    );
+
+    // 2. Commit `lb`, then run `arks draft` -> snapshot MUST NOT amend pushed `la`!
+    assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "lb", "-m", "feat(b): bump", "--json"],
+            &[],
+        ),
+        "commit lb",
+    );
+    let _ = run_arks(&root, &["draft"], &[]);
+    let main_after_draft = assert_ok(
+        &run_arks(&root, &["rev-parse", "main"], &[]),
+        "main after draft",
+    )
+    .trim()
+    .to_string();
+    assert_eq!(
+        main_after_draft, origin_main,
+        "snapshot/draft MUST NOT amend pushed origin/main commit or move main (#769)"
+    );
+}
+
+#[test]
+fn issue_770_concurrent_lanes_lease_gating_ref_pinning_gc_and_clean_index() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "la"], &[]),
+        "create la",
+    );
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "lb"], &[]),
+        "create lb",
+    );
+
+    // 1. Without a lease or require_lease, ARKS_LANE=la auto-claims unleased edits AND emits a warning.
+    fs::write(root.join("pkg-a/index.ts"), "export const a = 10;\n").unwrap();
+    let status_warn = run_arks(&root, &["lane", "status"], &[("ARKS_LANE", "la")]);
+    assert_ok(&status_warn, "status warn");
+    let stderr_warn = String::from_utf8_lossy(&status_warn.stderr);
+    assert!(
+        stderr_warn.contains("auto-attributed unleased edit(s) via ARKS_LANE"),
+        "expected unleased auto-attribution warning on stderr, got: {stderr_warn}"
+    );
+
+    // 2. With `[kinetic] require_lease = true`, unleased edits from session B stay unassigned!
+    fs::create_dir_all(root.join(".arks")).unwrap();
+    fs::write(
+        root.join(".arks/policy.toml"),
+        "[kinetic]\nrequire_lease = true\n",
+    )
+    .unwrap();
+    fs::write(root.join("pkg-b/index.ts"), "export const b = 20;\n").unwrap();
+    let gated_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "status", "--all", "--json"],
+            &[("ARKS_LANE", "la")],
+        ),
+        "gated status",
+    ))
+    .unwrap();
+    assert!(
+        gated_json["unassigned_hunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["path"] == "pkg-b/index.ts"),
+        "pkg-b hunk must remain unassigned under require_lease=true: {gated_json}"
+    );
+
+    // 3. Acquire leases and test multi-lane commit ref pinning, unbound main isolation, GC survival, and clean index.
+    fs::remove_dir_all(root.join(".arks")).unwrap();
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-b", "--lane", "lb", "--holder", "sb", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease lb",
+    );
+    let main_before = assert_ok(&run_arks(&root, &["rev-parse", "main"], &[]), "main before")
+        .trim()
+        .to_string();
+
+    let la_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "la", "-m", "feat(a): bump", "--json"],
+            &[],
+        ),
+        "commit la",
+    ))
+    .unwrap();
+    let la_oid = la_out["commit_oid"].as_str().unwrap();
+
+    // Unbound `main` must NOT be hijacked by `lane commit la`!
+    let main_after_la = assert_ok(
+        &run_arks(&root, &["rev-parse", "main"], &[]),
+        "main after la",
+    )
+    .trim()
+    .to_string();
+    assert_eq!(
+        main_after_la, main_before,
+        "lane commit must not move unbound main"
+    );
+
+    // Simulate landing `la` onto `main`, then commit `lb` later.
+    assert_ok(
+        &run_arks(&root, &["reset", "--hard", la_oid], &[]),
+        "ff main to la",
+    );
+    // Re-dirty `pkg-b` for `lb` and assign/commit `lb`.
+    fs::write(root.join("pkg-b/index.ts"), "export const b = 20;\n").unwrap();
+    assert_ok(
+        &run_arks(&root, &["lane", "status", "--all"], &[]),
+        "status lb after ff",
+    );
+    let lb_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "lb", "-m", "feat(b): bump", "--json"],
+            &[],
+        ),
+        "commit lb",
+    ))
+    .unwrap();
+    let lb_oid = lb_out["commit_oid"].as_str().unwrap();
+
+    // Hidden ref `refs/arks/lanes/lb` MUST pin `lb` and survive stock `git gc --prune=now`.
+    let contains = run_git(&root, &["for-each-ref", "--contains", lb_oid]);
+    assert!(contains.status.success());
+    let refs_text = String::from_utf8_lossy(&contains.stdout);
+    assert!(
+        refs_text.contains("refs/arks/lanes/lb"),
+        "expected refs/arks/lanes/lb to contain {lb_oid}, got:\n{refs_text}"
+    );
+
+    let gc = run_git(&root, &["gc", "--prune=now"]);
+    assert!(
+        gc.status.success(),
+        "git gc failed: {}",
+        String::from_utf8_lossy(&gc.stderr)
+    );
+    let obj_type = assert_ok(
+        &run_arks(&root, &["cat-file", "-t", lb_oid], &[]),
+        "lb survived gc",
+    );
+    assert_eq!(obj_type.trim(), "commit");
+
+    // Index MUST NOT hold staged lane changes against HEAD (`git diff --cached` clean).
+    let staged = run_git(&root, &["diff", "--cached", "--name-only"]);
+    assert!(staged.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&staged.stdout).trim(),
+        "",
+        "expected clean index after lane commit"
+    );
+
+    let fsck = run_git(&root, &["fsck", "--full", "--strict"]);
+    assert!(
+        fsck.status.success(),
+        "git fsck failed: {}",
+        String::from_utf8_lossy(&fsck.stderr)
+    );
+}
+
+#[test]
+fn issue_771_swarm_integrate_linear_squash_message_skipped_and_valid_trailers() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "la"], &[]),
+        "create la",
+    );
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "lb"], &[]),
+        "create lb",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "la", "--holder", "sa", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease la",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-b", "--lane", "lb", "--holder", "sb", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease lb",
+    );
+
+    fs::write(root.join("pkg-a/index.ts"), "export const a = 2;\n").unwrap();
+    fs::write(root.join("pkg-b/index.ts"), "export const b = 2;\n").unwrap();
+
+    let la_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "la", "-m", "feat(a): land a", "--json"],
+            &[],
+        ),
+        "commit la",
+    ))
+    .unwrap();
+    let la_oid = la_json["commit_oid"].as_str().unwrap().to_string();
+
+    let lb_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lane",
+                "commit",
+                "lb",
+                "-m",
+                "feat(b): bump b\n\nPreserve body paragraph.",
+                "--json",
+            ],
+            &[],
+        ),
+        "commit lb",
+    ))
+    .unwrap();
+    let lb_oid = lb_json["commit_oid"].as_str().unwrap().to_string();
+    let lb_uid = lb_json["change_uid"].as_str().unwrap().to_string();
+
+    // Advance `main` to `la`, so `la` is already an ancestor of `main`.
+    assert_ok(
+        &run_arks(&root, &["reset", "--hard", &la_oid], &[]),
+        "ff main to la",
+    );
+
+    // 1. Default squash with custom `-m` + ancestor skipping + valid trailer parsing.
+    let sq_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                &la_oid,
+                &lb_oid,
+                "--onto",
+                "main",
+                "-m",
+                "feat: custom squash integrate",
+                "--json",
+            ],
+            &[],
+        ),
+        "swarm squash -m",
+    ))
+    .unwrap();
+    assert_eq!(sq_out["mode"], "squash");
+    assert_eq!(sq_out["integrated_count"], 1);
+    assert_eq!(sq_out["skipped"][0]["id"], la_oid);
+    assert_eq!(sq_out["skipped"][0]["reason"], "already-ancestor");
+    let subj = assert_ok(
+        &run_arks(&root, &["log", "-1", "--format=%s", "main"], &[]),
+        "squash subject",
+    );
+    assert_eq!(subj.trim(), "feat: custom squash integrate");
+    let msg_body = assert_ok(
+        &run_arks(&root, &["log", "-1", "--format=%B", "main"], &[]),
+        "squash body",
+    );
+    let trailers = Command::new("git")
+        .args(["interpret-trailers", "--parse"])
+        .current_dir(&root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(msg_body.as_bytes())
+                .unwrap();
+            child.wait_with_output()
+        })
+        .expect("git interpret-trailers");
+    let parsed_trailers = String::from_utf8_lossy(&trailers.stdout);
+    assert!(
+        parsed_trailers.contains("Arks-Change-Id:"),
+        "expected valid parsed trailer block via git interpret-trailers, got: {parsed_trailers:?} from:\n{msg_body}"
+    );
+
+    // Undo and verify default squash lists integrated subjects + blank-line trailer!
+    assert_ok(&run_arks(&root, &["undo", "--json"], &[]), "undo squash");
+    assert_ok(
+        &run_arks(
+            &root,
+            &["swarm", "integrate", &lb_oid, "--onto", "main", "--json"],
+            &[],
+        ),
+        "default squash",
+    );
+    let default_body = assert_ok(
+        &run_arks(&root, &["log", "-1", "--format=%B", "main"], &[]),
+        "default body",
+    );
+    assert!(
+        default_body.contains("\n\n- feat(b): bump b"),
+        "default squash body missing subject bullet:\n{default_body}"
+    );
+    assert!(
+        default_body.contains("\n\nArks-Change-Id:"),
+        "trailer missing blank line:\n{default_body}"
+    );
+
+    // Undo and verify `--message-from` copies original message without losing Change-Id trailer formatting!
+    assert_ok(
+        &run_arks(&root, &["undo", "--json"], &[]),
+        "undo default squash",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                &lb_oid,
+                "--onto",
+                "main",
+                "--message-from",
+                &lb_oid,
+                "--json",
+            ],
+            &[],
+        ),
+        "squash --message-from",
+    );
+    let msg_from_body = assert_ok(
+        &run_arks(&root, &["log", "-1", "--format=%B", "main"], &[]),
+        "message-from body",
+    );
+    assert!(msg_from_body.starts_with("feat(b): bump b"));
+    assert!(msg_from_body.contains("Preserve body paragraph."));
+    assert!(msg_from_body.contains("Arks-Change-Id:"));
+
+    // Undo and test `--linear`: preserves subject, body, and exact ChangeUid!
+    assert_ok(
+        &run_arks(&root, &["undo", "--json"], &[]),
+        "undo message-from squash",
+    );
+    let lin_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                &la_oid,
+                &lb_oid,
+                "--onto",
+                "main",
+                "--linear",
+                "--json",
+            ],
+            &[],
+        ),
+        "swarm linear",
+    ))
+    .unwrap();
+    assert_eq!(lin_out["mode"], "linear");
+    assert_eq!(lin_out["integrated_count"], 1);
+    assert_eq!(lin_out["change_uid"], lb_uid);
+    assert_eq!(lin_out["skipped"][0]["reason"], "already-ancestor");
+    assert_eq!(
+        assert_ok(
+            &run_arks(&root, &["log", "-1", "--format=%s", "main"], &[]),
+            "linear subject"
+        )
+        .trim(),
+        "feat(b): bump b"
+    );
+    let lin_body = assert_ok(
+        &run_arks(&root, &["log", "-1", "--format=%B", "main"], &[]),
+        "linear body",
+    );
+    assert!(lin_body.contains("Preserve body paragraph."));
+
+    // All-ancestor integration returns clean 0-count skipped JSON without mutating `main`.
+    let noop_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                &la_oid,
+                "--onto",
+                "main",
+                "--linear",
+                "--json",
+            ],
+            &[],
+        ),
+        "all ancestor noop",
+    ))
+    .unwrap();
+    assert_eq!(noop_out["ok"], true);
+    assert_eq!(noop_out["integrated_count"], 0);
+    assert_eq!(noop_out["skipped"][0]["reason"], "already-ancestor");
+
+    // Policy `[trunk] integrate = "linear"` becomes default after undoing back before linear replay.
+    assert_ok(&run_arks(&root, &["undo", "--json"], &[]), "undo linear");
+    fs::create_dir_all(root.join(".arks")).unwrap();
+    fs::write(
+        root.join(".arks/policy.toml"),
+        "[trunk]\nintegrate = \"linear\"\n",
+    )
+    .unwrap();
+    let pol_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["swarm", "integrate", &lb_oid, "--onto", "main", "--json"],
+            &[],
+        ),
+        "policy linear integrate",
+    ))
+    .unwrap();
+    assert_eq!(pol_out["mode"], "linear");
+    assert_eq!(
+        assert_ok(
+            &run_arks(&root, &["log", "-1", "--format=%s", "main"], &[]),
+            "policy linear subject"
+        )
+        .trim(),
+        "feat(b): bump b"
+    );
+}
+
+#[test]
+fn issue_773_nested_gitignored_ws_spawn_root_config_and_unknown_remove() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+
+    // Commit `.gitignore` ignoring `.claude/` and `.arks/worktrees/`.
+    fs::write(root.join(".gitignore"), ".claude/\n.arks/worktrees/\n").unwrap();
+    assert_ok(
+        &run_arks(&root, &["add", ".gitignore"], &[]),
+        "add gitignore",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &["commit", "-m", "chore: ignore nested worktrees"],
+            &[],
+        ),
+        "commit gitignore",
+    );
+
+    // 1. Unknown `ws remove` MUST fail closed with JSON `ok: false` and `code: "not_found"`.
+    let rm_missing = run_arks(&root, &["ws", "remove", "does-not-exist", "--json"], &[]);
+    assert!(
+        !rm_missing.status.success(),
+        "ws remove on unknown id must fail"
+    );
+    let rm_json: serde_json::Value =
+        serde_json::from_slice(&rm_missing.stdout).expect("json error on stdout");
+    assert_eq!(rm_json["ok"], false);
+    assert_eq!(rm_json["error"]["code"], "not_found");
+
+    // 2. Unignored nested `--dir` and tracked directory `--dir` MUST fail.
+    let bad_unignored = run_arks(
+        &root,
+        &[
+            "ws",
+            "spawn",
+            "bad1",
+            "--cow",
+            "--dir",
+            "unignored/d1",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        !bad_unignored.status.success(),
+        "unignored nested dir must be rejected"
+    );
+    let bad_tracked = run_arks(
+        &root,
+        &["ws", "spawn", "bad2", "--cow", "--dir", "pkg-a", "--json"],
+        &[],
+    );
+    assert!(
+        !bad_tracked.status.success(),
+        "tracked path dir must be rejected"
+    );
+
+    // 3. Git-ignored nested `--dir` MUST succeed and remain hidden from parent `snapshot`/`draft`.
+    let nested_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "ws",
+                "spawn",
+                "d1",
+                "--cow",
+                "--dir",
+                ".claude/worktrees/d1",
+                "--json",
+            ],
+            &[],
+        ),
+        "ws spawn nested ignored dir",
+    ))
+    .unwrap();
+    assert_eq!(nested_out["colocated"], true);
+    assert!(root.join(".claude/worktrees/d1/.git").is_file());
+
+    // Parent snapshot must NOT include nested workspace files!
+    fs::write(root.join(".claude/worktrees/d1/scratch.txt"), "inside ws\n").unwrap();
+    fs::write(root.join("top.txt"), "parent edit\n").unwrap();
+    let draft_out = assert_ok(
+        &run_arks(&root, &["draft", "-m", "wip: parent"], &[]),
+        "parent draft",
+    );
+    let _ = draft_out;
+    let parent_tree = assert_ok(
+        &run_arks(&root, &["ls-tree", "--name-only", "-r", "@"], &[]),
+        "parent ls-tree",
+    );
+    assert!(
+        !parent_tree.contains("d1"),
+        "parent snapshot leaked nested workspace: {parent_tree}"
+    );
+    assert_ok(
+        &run_arks(&root, &["ws", "remove", "d1", "--json"], &[]),
+        "rm d1",
+    );
+
+    // 4. `arks config workspace.root` sets default placement for `arks ws spawn --cow`.
+    assert_ok(
+        &run_arks(
+            &root,
+            &["config", "workspace.root", ".claude/worktrees"],
+            &[],
+        ),
+        "config workspace.root",
+    );
+    let cfg_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["ws", "spawn", "cfg-w1", "--cow", "--json"], &[]),
+        "ws spawn via config workspace.root",
+    ))
+    .unwrap();
+    assert!(
+        cfg_out["root_path"]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/")
+            .ends_with(".claude/worktrees/cfg-w1"),
+        "expected configured root placement, got: {cfg_out}"
+    );
+    assert_ok(
+        &run_arks(&root, &["ws", "remove", "cfg-w1", "--json"], &[]),
+        "rm cfg-w1",
+    );
+
+    // 5. `.arks/policy.toml` `[workspace] root` acts as repository default when git config is unset.
+    assert_ok(
+        &run_arks(&root, &["config", "--unset", "workspace.root"], &[]),
+        "unset workspace.root",
+    );
+    fs::create_dir_all(root.join(".arks")).unwrap();
+    fs::write(
+        root.join(".arks/policy.toml"),
+        "[workspace]\nroot = \".arks/worktrees\"\n",
+    )
+    .unwrap();
+    let pol_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["ws", "spawn", "pol-w1", "--cow", "--json"], &[]),
+        "ws spawn via policy [workspace].root",
+    ))
+    .unwrap();
+    assert!(
+        pol_out["root_path"]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/")
+            .ends_with(".arks/worktrees/pol-w1"),
+        "expected policy [workspace].root placement, got: {pol_out}"
+    );
+    assert_ok(
+        &run_arks(&root, &["ws", "remove", "pol-w1", "--json"], &[]),
+        "rm pol-w1",
+    );
+
+    // 6. Help output explicitly documents `--cow` linked worktree registration.
+    let spawn_help = assert_ok(
+        &run_arks(&root, &["ws", "spawn", "--help"], &[]),
+        "ws spawn --help",
+    );
+    assert!(
+        spawn_help.contains("--cow") && spawn_help.contains("linked worktree"),
+        "help must document linked worktree registration on --cow:\n{spawn_help}"
+    );
+}

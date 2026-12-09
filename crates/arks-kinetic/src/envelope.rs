@@ -934,7 +934,9 @@ Change-Id: Icafebabecafebabecafebabecafebabecafebabe
         let with_trailer_block = "feat: signed\n\nSigned-off-by: Dev <dev@example.com>\n";
         assert_eq!(
             upsert_change_id_trailer(with_trailer_block, uid),
-            format!("feat: signed\n\nSigned-off-by: Dev <dev@example.com>\nArks-Change-Id: {b32}\n")
+            format!(
+                "feat: signed\n\nSigned-off-by: Dev <dev@example.com>\nArks-Change-Id: {b32}\n"
+            )
         );
 
         assert_eq!(

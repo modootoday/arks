@@ -1299,10 +1299,7 @@ pub fn validate_external_workspace_dir(repo: &Repository, target_dir: &Path) -> 
         }
         if let Ok(rel) = target_abs.strip_prefix(&wt_path) {
             let rel_posix = normalize_git_path(rel).trim_matches('/').to_string();
-            if rel_posix.is_empty()
-                || rel_posix == ".git"
-                || rel_posix.starts_with(".git/")
-            {
+            if rel_posix.is_empty() || rel_posix == ".git" || rel_posix.starts_with(".git/") {
                 return Err(CliError::Usage(format!(
                     "invalid workspace directory `{}`: must be outside `.git`",
                     target_dir.display()

@@ -837,9 +837,7 @@ fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
         .and_then(|ks| ks.journal().current_view().ok())
         .is_some_and(|(_, v)| v.workspaces.contains_key(&ws_id));
     if !has_record && !has_admin && !has_view {
-        return Err(CliError::NotFound(format!(
-            "workspace `{ws_id}` not found"
-        )));
+        return Err(CliError::NotFound(format!("workspace `{ws_id}` not found")));
     }
     colocated::unregister_linked_worktree_for_workspace(&repo, &ws_id)?;
     remove_workspace_record(repo.common_dir(), &ws_id, !keep_files)

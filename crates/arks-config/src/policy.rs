@@ -375,9 +375,7 @@ fn apply_key_value(
         ("workspace", "root") => {
             let s = parse_toml_string(raw_val, line_no)?;
             if s.trim().is_empty() {
-                return Err(format!(
-                    "line {line_no}: workspace.root must not be empty"
-                ));
+                return Err(format!("line {line_no}: workspace.root must not be empty"));
             }
             policy.workspace.root = Some(s);
         }

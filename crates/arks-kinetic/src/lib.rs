@@ -110,7 +110,8 @@ pub use notes_history::{
 pub use resolvers::{ResolverKind, ResolverRegistry, ResolverRule, glob_match};
 pub use snapshot::{
     DEFAULT_MAX_AUTO_TRACK_BYTES, OversizedFile, SecretFinding, SecretGuardMode, SnapshotPolicy,
-    SnapshotReport, detect_secret, is_path_gitignored, snapshot_working_copy, write_incremental_tree,
+    SnapshotReport, detect_secret, is_path_gitignored, snapshot_working_copy,
+    write_incremental_tree,
 };
 pub use store::{
     ExternalReconcileReport, IntegrityFinding, KEEP_REF_PREFIX, KineticCommitSpec, KineticStore,
