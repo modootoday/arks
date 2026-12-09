@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.16] - 2026-12-09
+
+`1.x` GA maintenance patch release (`18` workspace crates / `17` default members, Rust `1.89` MSRV, zero `v2.0` Kinetic infrastructure; expedited under `cve-security` for `RUSTSEC-2026-0649` and `owner-override`): patches `serde_json` (`1.0.157`) and `rustls` (`0.23.48`), fixes client-side hook resolution across `core.hooksPath` and linked worktrees (`#760`), adds leaf `--help` for `pr merge` and `repo create`/`edit`, and hardens Core skill YAML frontmatter parsing.
+
+### Security
+
+- **Dependency Security Updates (`Cargo.toml`, `Cargo.lock`, `crates/arks-server/`):**
+  - Bumped `serde_json` to `1.0.157` addressing `RUSTSEC-2026-0649` (PR `#740`, backport of `#738`).
+  - Bumped `rustls` to `0.23.48` with `ring` default crypto-provider compatibility (PR `#744`, PR `#747`, backport of `#732`).
+
+### Fixed
+
+- **Client-Side Hook Resolution (`crates/arks/src/cmd/hooks.rs`, `push.rs`, `matrix_cmds.rs`, `send_email/`, `lock.rs`):**
+  - Routed `pre-push`, `arks hook run`, `arks bugreport`, `sendemail-validate`, and `arks lock` swap markers through `resolve_hooks_dir`/`executable_hook_path` so hooks honor `core.hooksPath`, `$GIT_COMMON_DIR/hooks` in linked worktrees, worktree-root `cwd`/`GIT_WORK_TREE`, and `-c`/env precedence over `config.worktree`, backed by stock-Git oracle tests in `crates/arks/tests/hooks_oracle.rs` (PR `#766`, refs `#760`).
+- **Hub Leaf Help & Core Skills Frontmatter (`crates/arks/src/cmd/hub.rs`, `skills/`):**
+  - Added dedicated `--help` output for `arks pr merge` and `arks repo create`/`edit` (PR `#742`, backport of `#736`).
+  - Quoted Core skill YAML `description` scalars and added a frontmatter parser regression test (PR `#750`).
+
 ## [1.3.15] - 2026-12-04
 
 `1.x` GA maintenance patch release (`18` workspace crates / `17` default members, Rust `1.89` MSRV, zero `v2.0` Kinetic infrastructure; expedited under `owner-override` to port verified GitHub Actions forge CLI fixes from `v2.0.2`): decodes ZIP log archives in `arks run view --log` / `--log-failed`, documents all Actions command leaves in `arks hub --help`, exposes `jobs` in `arks run view --json`, and adds organization visibility controls to `arks secret set` / `arks variable set`.
