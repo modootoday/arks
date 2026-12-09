@@ -56,13 +56,13 @@ pub struct IntegratedCommitSummary {
 }
 
 const SWARM_HELP: &str = "\
-Usage: arks swarm integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--actor <id>] [--allow-conflicts] [--json]
+Usage: arks swarm integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--delete-bookmarks] [--actor <id>] [--allow-conflicts] [--json]
 
 Atomically fold or replay N parallel agent revisions onto `<target>` via algebraic K-Merge
 (also `arks kinetic swarm`; distinct from `arks agent` LLM review bot).
 
 Subcommands:
-  integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--actor <id>] [--allow-conflicts] [--json]";
+  integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--delete-bookmarks] [--actor <id>] [--allow-conflicts] [--json]";
 
 pub fn cmd_swarm(args: &[String]) -> CliResult<()> {
     let sub = args.first().map(String::as_str).unwrap_or("help");
@@ -152,6 +152,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     let mut squash_flag = false;
     let mut custom_message: Option<String> = None;
     let mut message_from: Option<String> = None;
+    let mut delete_bookmarks = false;
     let mut json_out = false;
 
     let mut i = 0;
@@ -199,6 +200,10 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             }
             "--allow-conflicts" => {
                 allow_conflicts = true;
+                i += 1;
+            }
+            "--delete-bookmarks" => {
+                delete_bookmarks = true;
                 i += 1;
             }
             "--json" => {
@@ -325,6 +330,8 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                     "integrated_commit_oid": target_oid.to_hex(),
                     "has_conflicts": false,
                     "updated_ref": serde_json::Value::Null,
+                    "updated_bookmarks": [],
+                    "deleted_bookmarks": [],
                     "delegation_tickets": [],
                     "skipped": skipped,
                     "op_id": serde_json::Value::Null,
@@ -349,6 +356,8 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
 
     let mut tickets = Vec::new();
     let mut integrated_commits: Vec<IntegratedCommitSummary> = Vec::new();
+    let mut source_to_integrated: std::collections::HashMap<Oid, (Oid, String)> =
+        std::collections::HashMap::new();
     let final_oid: Oid;
     let final_uid: String;
     let mut has_conflicts = false;
@@ -478,6 +487,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                     change_uid: uid_b32.clone(),
                     subject,
                 });
+                source_to_integrated.insert(src_oid, (new_oid, uid_b32));
                 anc_oids.insert(src_oid);
                 anc_oids.insert(new_oid);
                 current_tip = new_oid;
@@ -607,6 +617,9 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
 
         final_oid = integrated_oid;
         final_uid = integrated_env.change_uid.to_base32();
+        for oid in &agent_oids {
+            source_to_integrated.insert(*oid, (integrated_oid, final_uid.clone()));
+        }
         view.change_index
             .insert(final_uid.clone(), vec![final_oid.to_hex()]);
         integrated_count = agent_oids.len();
@@ -619,6 +632,8 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     // and keep colocated HEAD + `.git/index` synchronized.
     let mut updated_ref: Option<String> = None;
     let mut head_advanced = false;
+    let mut updated_bookmarks: Vec<String> = Vec::new();
+    let mut deleted_bookmarks: Vec<String> = Vec::new();
     if !has_conflicts || allow_conflicts {
         let candidate_ref = if onto.starts_with("refs/") {
             onto.clone()
@@ -642,7 +657,56 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                 candidate_ref.clone(),
                 RefState::Resolved(final_oid.to_hex()),
             );
-            updated_ref = Some(candidate_ref);
+            updated_ref = Some(candidate_ref.clone());
+        }
+
+        let current_sym = colocated::current_symbolic_head(&repo);
+        let mut branch_targets: std::collections::BTreeMap<String, Option<Oid>> =
+            std::collections::BTreeMap::new();
+        for (refname, oid) in repo.refs().list_refs("refs/heads/")? {
+            branch_targets.insert(refname, Some(oid));
+        }
+        for (refname, state) in &view.refs {
+            if refname.starts_with("refs/heads/") && !branch_targets.contains_key(refname) {
+                let parsed = match state {
+                    RefState::Resolved(hex) => Oid::from_hex(hex).ok(),
+                    RefState::Conflicted(_) => None,
+                };
+                branch_targets.insert(refname.clone(), parsed);
+            }
+        }
+        for (refname, maybe_oid) in branch_targets {
+            if refname == candidate_ref || current_sym.as_deref() == Some(refname.as_str()) {
+                continue;
+            }
+            let Some(short) = refname.strip_prefix("refs/heads/") else {
+                continue;
+            };
+            let Some(cur_oid) = maybe_oid else {
+                continue;
+            };
+            let Some((new_oid, new_uid_b32)) = source_to_integrated.get(&cur_oid) else {
+                continue;
+            };
+            if delete_bookmarks {
+                if let Ok(git_oid) = repo.refs().resolve(&refname) {
+                    repo.refs_mut().delete(&refname, Some(&git_oid))?;
+                }
+                view.refs.remove(&refname);
+                view.bookmark_changes.remove(short);
+                view.bookmark_tracking.remove(short);
+                deleted_bookmarks.push(short.to_string());
+            } else {
+                let old_git = repo.refs().resolve(&refname).ok();
+                repo.refs_mut()
+                    .update(&refname, new_oid, old_git.as_ref())?;
+                view.refs
+                    .insert(refname.clone(), RefState::Resolved(new_oid.to_hex()));
+                view.bookmark_changes
+                    .insert(short.to_string(), new_uid_b32.clone());
+                view.record_change_commit(new_uid_b32, &new_oid.to_hex(), None);
+                updated_bookmarks.push(short.to_string());
+            }
         }
     }
     if !head_advanced {
@@ -692,6 +756,8 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             "change_uid": final_uid,
             "has_conflicts": has_conflicts,
             "updated_ref": updated_ref,
+            "updated_bookmarks": updated_bookmarks,
+            "deleted_bookmarks": deleted_bookmarks,
             "delegation_tickets": tickets,
             "skipped": skipped,
             "op_id": op.op_id,

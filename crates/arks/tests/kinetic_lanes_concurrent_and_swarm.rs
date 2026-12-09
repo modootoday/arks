@@ -646,6 +646,86 @@ fn issue_771_swarm_integrate_linear_squash_message_skipped_and_valid_trailers() 
         .trim(),
         "feat(b): bump b"
     );
+
+    // Bookmark advancement (default) & cleanup (--delete-bookmarks) on `arks swarm integrate` (#771 comment):
+    assert_ok(
+        &run_arks(&root, &["undo", "--json"], &[]),
+        "undo policy linear",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &["bookmark", "create", "lane/lb", "-r", &lb_oid],
+            &[],
+        ),
+        "create lane/lb bookmark",
+    );
+    let adv_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["swarm", "integrate", "lane/lb", "--onto", "main", "--json"],
+            &[],
+        ),
+        "swarm integrate bookmark advance",
+    ))
+    .unwrap();
+    let adv_oid = adv_out["integrated_commit_oid"].as_str().unwrap();
+    assert_eq!(adv_out["updated_bookmarks"], serde_json::json!(["lane/lb"]));
+    assert_eq!(adv_out["deleted_bookmarks"], serde_json::json!([]));
+    assert_eq!(
+        assert_ok(
+            &run_arks(&root, &["rev-parse", "lane/lb"], &[]),
+            "lane/lb moved"
+        )
+        .trim(),
+        adv_oid
+    );
+
+    // Undo restores bookmark to pre-integration OID; `--delete-bookmarks` removes it completely.
+    assert_ok(
+        &run_arks(&root, &["undo", "--json"], &[]),
+        "undo bookmark advance",
+    );
+    assert_eq!(
+        assert_ok(
+            &run_arks(&root, &["rev-parse", "lane/lb"], &[]),
+            "lane/lb restored"
+        )
+        .trim(),
+        lb_oid
+    );
+    let del_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                "lane/lb",
+                "--onto",
+                "main",
+                "--delete-bookmarks",
+                "--json",
+            ],
+            &[],
+        ),
+        "swarm integrate delete bookmarks",
+    ))
+    .unwrap();
+    assert_eq!(del_out["deleted_bookmarks"], serde_json::json!(["lane/lb"]));
+    assert_eq!(del_out["updated_bookmarks"], serde_json::json!([]));
+    let show_deleted = run_arks(&root, &["rev-parse", "--verify", "refs/heads/lane/lb"], &[]);
+    assert!(
+        !show_deleted.status.success(),
+        "refs/heads/lane/lb should be deleted after --delete-bookmarks"
+    );
+    let bm_list = assert_ok(
+        &run_arks(&root, &["bookmark", "list", "--json"], &[]),
+        "bm list",
+    );
+    assert!(
+        !bm_list.contains("\"lane/lb\""),
+        "bookmark list must not contain deleted lane/lb: {bm_list}"
+    );
 }
 
 #[test]
