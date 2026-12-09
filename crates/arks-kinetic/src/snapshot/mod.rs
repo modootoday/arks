@@ -935,7 +935,7 @@ fn has_diff3_markers(bytes: &[u8]) -> bool {
     false
 }
 
-fn resolve_submodule_head(sub_dir: &Path, expected_oid_kind: OidKind) -> Option<Oid> {
+pub(crate) fn resolve_submodule_head(sub_dir: &Path, expected_oid_kind: OidKind) -> Option<Oid> {
     let dot_git = sub_dir.join(".git");
     let git_dir = if dot_git.is_dir() {
         dot_git

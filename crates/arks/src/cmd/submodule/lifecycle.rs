@@ -425,7 +425,7 @@ pub(super) fn clone_submodule(
 
 /// Point `abs/.git` at `gitdir` and `gitdir`'s `core.worktree` back, both
 /// relative.
-pub(super) fn link_worktree(abs: &Path, gitdir: &Path) -> CliResult<()> {
+pub(crate) fn link_worktree(abs: &Path, gitdir: &Path) -> CliResult<()> {
     let abs_c = canonical(abs);
     let gd_c = canonical(gitdir);
     fs::write(

@@ -1011,3 +1011,227 @@ fn commit_lane_retries_transient_index_lock_and_warns_if_held_past_timeout() {
     assert_eq!(lb.head_commit_oid, out2.commit_oid);
     assert!(lb.owned_files.is_empty());
 }
+
+fn init_plain_subrepo_commit(dir: &Path, file: &str, body: &[u8], ts: i64) -> (Repository, Oid) {
+    let git_dir = dir.join(".git");
+    fs::create_dir_all(git_dir.join("objects")).unwrap();
+    fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+    fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+    fs::write(
+        git_dir.join("config"),
+        b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+    )
+    .unwrap();
+    let mut sub = Repository::open(&git_dir).unwrap();
+    fs::write(dir.join(file), body).unwrap();
+    let blob = sub
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(ObjectKind::Blob, body.to_vec()),
+        )
+        .unwrap();
+    let mut flat = BTreeMap::new();
+    flat.insert(file.to_string(), (TreeMode::File, blob));
+    let tree = write_flat_tree(&mut sub, ObjectFormat::Sha1, &flat).unwrap();
+    let commit = Commit {
+        tree,
+        parents: Vec::new(),
+        author: sig(ts),
+        committer: sig(ts),
+        message: "sub init\n".into(),
+        gpgsig: None,
+    };
+    let payload = commit.encode().unwrap();
+    let oid = sub
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(ObjectKind::Commit, payload),
+        )
+        .unwrap();
+    sub.refs_mut()
+        .update("refs/heads/main", &oid, None)
+        .unwrap();
+    (sub, oid)
+}
+
+fn commit_subrepo_bump(
+    sub: &mut Repository,
+    dir: &Path,
+    parent: Oid,
+    file: &str,
+    body: &[u8],
+    ts: i64,
+) -> Oid {
+    fs::write(dir.join(file), body).unwrap();
+    let blob = sub
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(ObjectKind::Blob, body.to_vec()),
+        )
+        .unwrap();
+    let mut flat = BTreeMap::new();
+    flat.insert(file.to_string(), (TreeMode::File, blob));
+    let tree = write_flat_tree(sub, ObjectFormat::Sha1, &flat).unwrap();
+    let commit = Commit {
+        tree,
+        parents: vec![parent],
+        author: sig(ts),
+        committer: sig(ts),
+        message: "sub bump\n".into(),
+        gpgsig: None,
+    };
+    let payload = commit.encode().unwrap();
+    let oid = sub
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(ObjectKind::Commit, payload),
+        )
+        .unwrap();
+    sub.refs_mut()
+        .update("refs/heads/main", &oid, None)
+        .unwrap();
+    oid
+}
+
+#[test]
+fn issue_797_submodule_gitlink_lane_bump_assign_commit_and_conflict() {
+    let dir = TempDir::new().unwrap();
+    let (mut repo, base_head) = init_repo_with_files(dir.path(), &[("README.md", b"root\n")]);
+    let sub_dir = dir.path().join("apps/brand");
+    let (mut sub_repo, sub_c1) = init_plain_subrepo_commit(&sub_dir, "brand.txt", b"v1\n", 10);
+
+    let mut base_flat = BTreeMap::new();
+    let readme_blob = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(ObjectKind::Blob, b"root\n".to_vec()),
+        )
+        .unwrap();
+    base_flat.insert("README.md".into(), (TreeMode::File, readme_blob));
+    base_flat.insert("apps/brand".into(), (TreeMode::Gitlink, sub_c1));
+    let base_tree = write_flat_tree(&mut repo, ObjectFormat::Sha1, &base_flat).unwrap();
+    let base_commit = Commit {
+        tree: base_tree,
+        parents: vec![base_head],
+        author: sig(20),
+        committer: sig(20),
+        message: "add submodule\n".into(),
+        gpgsig: None,
+    };
+    let payload = base_commit.encode().unwrap();
+    let root_oid = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(ObjectKind::Commit, payload),
+        )
+        .unwrap();
+    repo.refs_mut()
+        .update("refs/heads/main", &root_oid, None)
+        .unwrap();
+
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+    create_lane(
+        &mut repo,
+        &kstore,
+        "lp",
+        Some("refs/heads/main"),
+        None,
+        true,
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    create_lane(
+        &mut repo,
+        &kstore,
+        "lq",
+        Some("refs/heads/main"),
+        None,
+        true,
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+
+    // Clean initially.
+    let clean = lane_status(&mut repo, dir.path(), None).unwrap();
+    assert!(clean.unassigned_files.is_empty());
+    assert!(clean.gitlink_changes.is_empty());
+
+    // Bump submodule HEAD -> visible in lane_status + gitlink_changes.
+    let sub_c2 = commit_subrepo_bump(&mut sub_repo, &sub_dir, sub_c1, "brand.txt", b"v2\n", 30);
+    let dirty = lane_status(&mut repo, dir.path(), None).unwrap();
+    assert_eq!(dirty.unassigned_files, vec!["apps/brand".to_string()]);
+    assert_eq!(
+        dirty.gitlink_changes.get("apps/brand"),
+        Some(&GitlinkChange {
+            old_oid: sub_c1.to_hex(),
+            new_oid: sub_c2.to_hex(),
+        })
+    );
+
+    // Assign & commit gitlink bump on `lp` as 160000.
+    assign_file(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lp",
+        "apps/brand",
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    let out = commit_lane(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lp",
+        "chore(pins): brand\n",
+        sig(40),
+        sig(40),
+        false,
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    let tree_oid = Oid::from_hex(&out.tree_oid).unwrap();
+    let flat = flatten_tree_with_mode(&repo, OidKind::Sha1, tree_oid).unwrap();
+    assert_eq!(flat.get("apps/brand"), Some(&(TreeMode::Gitlink, sub_c2)));
+
+    // Second applied lane bumping the same gitlink differently must hit conflict on commit.
+    let sub_c3 = commit_subrepo_bump(&mut sub_repo, &sub_dir, sub_c1, "brand.txt", b"v3\n", 50);
+    assert_ne!(sub_c2, sub_c3);
+    assign_file(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lq",
+        "apps/brand",
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    let conflict_err = commit_lane(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lq",
+        "chore(pins): conflicting brand\n",
+        sig(60),
+        sig(60),
+        false,
+        "dev",
+        "ws-1",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(conflict_err, KineticError::InvalidConflict(_)),
+        "expected InvalidConflict on overlapping gitlink bump, got: {conflict_err}"
+    );
+}

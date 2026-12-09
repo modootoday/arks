@@ -13,9 +13,9 @@
 //! arks-remote transports; `update --remote` and fetches use local transports.
 
 mod add_admin;
-mod context;
+pub(crate) mod context;
 mod inspect;
-mod lifecycle;
+pub(crate) mod lifecycle;
 
 #[cfg(test)]
 mod tests;

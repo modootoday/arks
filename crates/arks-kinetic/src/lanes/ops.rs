@@ -350,11 +350,26 @@ pub fn lane_status(
         });
     }
 
+    let gitlink_changes = wt
+        .gitlink_changes
+        .iter()
+        .map(|(path, (old_oid, new_oid))| {
+            (
+                path.clone(),
+                crate::lanes::GitlinkChange {
+                    old_oid: old_oid.to_hex(),
+                    new_oid: new_oid.to_hex(),
+                },
+            )
+        })
+        .collect();
+
     Ok(LaneStatusReport {
         lanes: entries,
         unassigned_files: unassigned.files.into_iter().collect(),
         unassigned_hunks: unassigned.hunks,
         conflicts: all_conflicts,
+        gitlink_changes,
     })
 }
 
@@ -1244,7 +1259,19 @@ pub fn unapply_lane(
         target.updated_at_ms = now_ms();
     }
     let applied_after: Vec<&LaneRecord> = lanes.values().filter(|l| l.applied).collect();
-    let new_comp_tree = composite_committed_tree(repo, &applied_after)?;
+    let (new_comp_tree, comp_conflicts) =
+        composite_committed_tree_with_conflicts(repo, &applied_after)?;
+    if let Some(manifest) = comp_conflicts {
+        let _ = kstore.put_conflict_manifest(&manifest)?;
+        return Err(KineticError::InvalidConflict(format!(
+            "committing lane `{lane_name}` conflicts with another applied lane on `{}`",
+            manifest
+                .paths
+                .first()
+                .map(|p| p.path.as_str())
+                .unwrap_or("<unknown>")
+        )));
+    }
     kstore.pin_gc_tree(repo, &new_comp_tree)?;
     let new_comp_flat = flatten_tree_with_mode(repo, oid_kind, new_comp_tree)?;
 
@@ -1884,7 +1911,19 @@ pub fn commit_lane_with_trailer(
     lanes.insert(lane_name.to_string(), post_commit_target.clone());
 
     let applied_after: Vec<&LaneRecord> = lanes.values().filter(|l| l.applied).collect();
-    let new_comp_tree = composite_committed_tree(repo, &applied_after)?;
+    let (new_comp_tree, comp_conflicts) =
+        composite_committed_tree_with_conflicts(repo, &applied_after)?;
+    if let Some(manifest) = comp_conflicts {
+        let _ = kstore.put_conflict_manifest(&manifest)?;
+        return Err(KineticError::InvalidConflict(format!(
+            "committing lane `{lane_name}` conflicts with another applied lane on `{}`",
+            manifest
+                .paths
+                .first()
+                .map(|p| p.path.as_str())
+                .unwrap_or("<unknown>")
+        )));
+    }
     kstore.pin_gc_tree(repo, &new_comp_tree)?;
     let new_comp_flat = flatten_tree_with_mode(repo, oid_kind, new_comp_tree)?;
 
