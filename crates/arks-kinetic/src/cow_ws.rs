@@ -11,13 +11,15 @@ use crate::mem_ws::InMemoryWorkspace;
 use crate::resolvers::glob_match;
 use crate::store::KineticStore;
 use arks_hash::ObjectFormat;
+use arks_index::{Index, IndexEntry};
 use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeMode};
 use arks_oid::{Oid, OidKind};
 use arks_repo::Repository;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 /// Execution tier of a registered Kinetic workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -510,6 +512,30 @@ where
     let commit = Commit::decode(&raw.payload)?;
     fs::create_dir_all(target_dir)?;
 
+    let (cow_index, cow_index_mtime_sec) = if cow_source_dir.is_some() {
+        let idx_path = repo.index_path();
+        let mtime = fs::metadata(&idx_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        let idx = Index::read_path(&idx_path, oid_kind).ok();
+        (idx, mtime)
+    } else {
+        (None, 0)
+    };
+    let cow_index_map: HashMap<&str, &IndexEntry> = cow_index
+        .as_ref()
+        .map(|idx| {
+            idx.entries
+                .iter()
+                .filter(|e| e.stage() == 0)
+                .map(|e| (e.path.as_str(), e))
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut written = 0usize;
     materialize_tree_rec(
         repo,
@@ -520,6 +546,8 @@ where
         target_dir,
         profile,
         cow_source_dir,
+        &cow_index_map,
+        cow_index_mtime_sec,
         respect_symlinks,
         &mut clone_fn,
         &mut written,
@@ -563,6 +591,8 @@ fn materialize_tree_rec<F>(
     target_dir: &Path,
     profile: Option<&SparseProfile>,
     cow_source_dir: Option<&Path>,
+    cow_index: &HashMap<&str, &IndexEntry>,
+    cow_index_mtime_sec: u32,
     respect_symlinks: bool,
     clone_fn: &mut F,
     written: &mut usize,
@@ -597,6 +627,8 @@ where
                 target_dir,
                 profile,
                 cow_source_dir,
+                cow_index,
+                cow_index_mtime_sec,
                 respect_symlinks,
                 clone_fn,
                 written,
@@ -670,7 +702,15 @@ where
         remove_existing_entry(&dst)?;
         let cloned_via_cow = if let Some(src_root) = cow_source_dir {
             let src = src_root.join(&rel);
-            if source_matches_blob_and_mode(&src, &entry.oid, entry.mode, format) {
+            let idx_entry = cow_index.get(rel.as_str()).copied();
+            if source_matches_blob_and_mode(
+                &src,
+                &entry.oid,
+                entry.mode,
+                format,
+                idx_entry,
+                cow_index_mtime_sec,
+            ) {
                 clone_fn(&src, &dst).is_ok()
             } else {
                 false
@@ -697,6 +737,8 @@ fn source_matches_blob_and_mode(
     expected_oid: &Oid,
     expected_mode: TreeMode,
     format: ObjectFormat,
+    idx_entry: Option<&IndexEntry>,
+    index_mtime_sec: u32,
 ) -> bool {
     let Ok(meta) = fs::symlink_metadata(src) else {
         return false;
@@ -715,6 +757,32 @@ fn source_matches_blob_and_mode(
     }
     #[cfg(not(unix))]
     let _ = expected_mode;
+
+    if let Some(ex) = idx_entry
+        && index_mtime_sec != 0
+        && ex.mtime_sec != 0
+        && ex.oid == *expected_oid
+    {
+        let mtime_sec = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        let sz = meta.len().min(u32::MAX as u64) as u32;
+        let matches_stat = mtime_sec != 0
+            && mtime_sec < index_mtime_sec
+            && ex.mtime_sec == mtime_sec
+            && ex.size == sz;
+        #[cfg(unix)]
+        let matches_stat = matches_stat && {
+            use std::os::unix::fs::MetadataExt;
+            ex.dev == meta.dev() as u32 && ex.ino == meta.ino() as u32
+        };
+        if matches_stat {
+            return true;
+        }
+    }
 
     let Ok(bytes) = fs::read(src) else {
         return false;

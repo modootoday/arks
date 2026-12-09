@@ -2400,3 +2400,153 @@ fn issue_797_ws_spawn_recurse_submodules_and_policy_share() {
         "brand-payload\n"
     );
 }
+
+#[test]
+fn issue_798_ignored_node_modules_fast_initial_sl_revset_and_cow_share_cache() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+
+    fs::write(root.join(".gitignore"), "node_modules/\n*.tmp\n").unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+    fs::write(root.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+    assert_ok(&run_arks(&root, &["add", "."], &[]), "add initial");
+    assert_ok(
+        &run_arks(&root, &["commit", "-m", "feat: initial"], &[]),
+        "commit initial",
+    );
+
+    fs::write(root.join("src/a.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
+    assert_ok(&run_arks(&root, &["add", "src/a.rs"], &[]), "add a.rs");
+    assert_ok(
+        &run_arks(&root, &["commit", "-m", "feat: update a"], &[]),
+        "commit update a",
+    );
+
+    // Populate heavy gitignored node_modules tree that should be pruned on scan and shared in ws spawn.
+    fs::create_dir_all(root.join("node_modules/pkg-a/dist")).unwrap();
+    fs::create_dir_all(root.join("node_modules/pkg-b/lib")).unwrap();
+    fs::write(
+        root.join("node_modules/pkg-a/dist/index.js"),
+        "module.exports = 1;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("node_modules/pkg-b/lib/util.js"),
+        "module.exports = 2;\n",
+    )
+    .unwrap();
+
+    assert_ok(
+        &run_arks(&root, &["kinetic", "enable"], &[]),
+        "kinetic enable",
+    );
+
+    // Initial `arks sl` builds K-DAG without eager Bloom diffs and keeps revset `file(...)` exact.
+    assert_ok(&run_arks(&root, &["sl"], &[]), "initial arks sl");
+    let file_a_revset = assert_ok(
+        &run_arks(&root, &["revset", "file(src/a.rs)"], &[]),
+        "revset file(src/a.rs)",
+    );
+    let line_count = file_a_revset
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(
+        line_count, 2,
+        "expected 2 commits touching src/a.rs: {file_a_revset}"
+    );
+
+    // `arks lane status` prunes gitignored node_modules and trusts clean .git/index entries.
+    let status_clean: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["lane", "status", "--json"], &[]),
+        "lane status clean",
+    ))
+    .unwrap();
+    let unassigned_files = status_clean["unassigned_files"].as_array().unwrap();
+    let unassigned_hunks = status_clean["unassigned_hunks"].as_array().unwrap();
+    assert!(
+        unassigned_files.is_empty() && unassigned_hunks.is_empty(),
+        "expected zero unassigned changes with ignored node_modules: files={unassigned_files:?} hunks={unassigned_hunks:?}"
+    );
+
+    // Dirtying one tracked file shows only that file's hunk.
+    fs::write(root.join("src/b.rs"), "pub fn b() -> i32 { 99 }\n").unwrap();
+    let status_dirty: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["lane", "status", "--json"], &[]),
+        "lane status dirty",
+    ))
+    .unwrap();
+    let dirty_hunk_paths: Vec<&str> = status_dirty["unassigned_hunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["path"].as_str())
+        .collect();
+    assert_eq!(dirty_hunk_paths, vec!["src/b.rs"]);
+
+    // Restore clean b.rs and verify `arks ws spawn --cow --share-cache=node_modules` produces a clean Git worktree.
+    fs::write(root.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+    let ws_out = run_arks(
+        &root,
+        &[
+            "ws",
+            "spawn",
+            "ws-perf",
+            "--cow",
+            "--share-cache=node_modules",
+            "--json",
+        ],
+        &[],
+    );
+    let ws_stderr = String::from_utf8_lossy(&ws_out.stderr).into_owned();
+    if !ws_out.status.success()
+        && cfg!(windows)
+        && (ws_stderr.contains("1314") || ws_stderr.to_lowercase().contains("privilege"))
+    {
+        // Unprivileged Windows runners lack symlink creation privilege; verify non-symlink CoW spawn.
+        let fallback_json: serde_json::Value = serde_json::from_str(&assert_ok(
+            &run_arks(
+                &root,
+                &["ws", "spawn", "ws-perf-fb", "--cow", "--json"],
+                &[],
+            ),
+            "ws spawn --cow fallback",
+        ))
+        .unwrap();
+        let fb_root = std::path::PathBuf::from(fallback_json["root_path"].as_str().unwrap());
+        let st = assert_ok(
+            &run_git(&fb_root, &["status", "--porcelain"]),
+            "oracle git status in ws-perf-fb",
+        );
+        assert!(
+            st.trim().is_empty(),
+            "expected clean spawned worktree: {st}"
+        );
+        return;
+    }
+
+    let ws_json: serde_json::Value =
+        serde_json::from_str(&assert_ok(&ws_out, "ws spawn --cow --share-cache")).unwrap();
+    let ws_root = std::path::PathBuf::from(ws_json["root_path"].as_str().unwrap());
+    let oracle_status = assert_ok(
+        &run_git(&ws_root, &["status", "--porcelain", "-uno"]),
+        "oracle git status -uno in ws-perf",
+    );
+    assert!(
+        oracle_status.trim().is_empty(),
+        "expected clean linked worktree index in ws-perf: {oracle_status}"
+    );
+    assert!(
+        ws_json["shared_cache_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "node_modules"),
+        "expected shared_cache_paths to include node_modules: {ws_json}"
+    );
+    assert!(
+        fs::symlink_metadata(ws_root.join("node_modules")).is_ok(),
+        "shared node_modules symlink should exist in spawned workspace"
+    );
+}

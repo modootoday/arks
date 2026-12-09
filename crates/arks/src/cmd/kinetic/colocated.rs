@@ -76,9 +76,27 @@ pub fn sync_index_to_tree_at(
     commit_oid: &Oid,
     profile: Option<&SparseProfile>,
 ) -> CliResult<()> {
+    sync_index_to_tree_at_with_trust(repo, wt, index_path, commit_oid, profile, false)
+}
+
+pub fn sync_index_to_tree_at_with_trust(
+    repo: &Repository,
+    wt: Option<&Path>,
+    index_path: &Path,
+    commit_oid: &Oid,
+    profile: Option<&SparseProfile>,
+    trust_fresh_worktree: bool,
+) -> CliResult<()> {
     let raw = repo.get_object(commit_oid)?;
     let commit = Commit::decode(&raw.payload)?;
-    sync_index_to_tree_oid_at(repo, wt, index_path, &commit.tree, profile)
+    sync_index_to_tree_oid_at_with_trust(
+        repo,
+        wt,
+        index_path,
+        &commit.tree,
+        profile,
+        trust_fresh_worktree,
+    )
 }
 
 /// Build and atomically write a Git index at `index_path` matching `tree_oid`.
@@ -88,6 +106,17 @@ pub fn sync_index_to_tree_oid_at(
     index_path: &Path,
     tree_oid: &Oid,
     profile: Option<&SparseProfile>,
+) -> CliResult<()> {
+    sync_index_to_tree_oid_at_with_trust(repo, wt, index_path, tree_oid, profile, false)
+}
+
+pub fn sync_index_to_tree_oid_at_with_trust(
+    repo: &Repository,
+    wt: Option<&Path>,
+    index_path: &Path,
+    tree_oid: &Oid,
+    profile: Option<&SparseProfile>,
+    trust_fresh_worktree: bool,
 ) -> CliResult<()> {
     let oid_kind = repo.oid_kind();
     let flat = flatten_tree_local(repo, oid_kind, *tree_oid)?;
@@ -204,7 +233,10 @@ pub fn sync_index_to_tree_oid_at(
                             && ex.size == sz
                     });
 
-                    if cached_stat_clean || worktree_file_matches_oid(repo, &full, mode, &oid) {
+                    if trust_fresh_worktree
+                        || cached_stat_clean
+                        || worktree_file_matches_oid(repo, &full, mode, &oid)
+                    {
                         (cs, cn, ms, mn, d, i, u, g, sz)
                     } else {
                         // File on disk differs from the tree blob (e.g. preserved dirty edit on
@@ -1614,12 +1646,33 @@ pub fn register_linked_worktree_for_workspace(
 }
 
 /// Register a standard Git linked worktree with optional sparse profile skip-worktree bits.
+pub fn register_fresh_linked_worktree_for_workspace_with_profile(
+    repo: &Repository,
+    ws_id: &str,
+    wt_dir: &Path,
+    commit_oid: &Oid,
+    profile: Option<&SparseProfile>,
+) -> CliResult<()> {
+    register_linked_worktree_inner(repo, ws_id, wt_dir, commit_oid, profile, true)
+}
+
 pub fn register_linked_worktree_for_workspace_with_profile(
     repo: &Repository,
     ws_id: &str,
     wt_dir: &Path,
     commit_oid: &Oid,
     profile: Option<&SparseProfile>,
+) -> CliResult<()> {
+    register_linked_worktree_inner(repo, ws_id, wt_dir, commit_oid, profile, false)
+}
+
+fn register_linked_worktree_inner(
+    repo: &Repository,
+    ws_id: &str,
+    wt_dir: &Path,
+    commit_oid: &Oid,
+    profile: Option<&SparseProfile>,
+    trust_fresh_worktree: bool,
 ) -> CliResult<()> {
     validate_linked_worktree_ws_id(ws_id)?;
     validate_external_workspace_dir(repo, wt_dir)?;
@@ -1643,12 +1696,13 @@ pub fn register_linked_worktree_for_workspace_with_profile(
         format!("{}\n", normalize_git_path(&gitfile_abs)),
     )?;
 
-    sync_index_to_tree_at(
+    sync_index_to_tree_at_with_trust(
         repo,
         Some(wt_dir),
         &admin.join("index"),
         commit_oid,
         profile,
+        trust_fresh_worktree,
     )?;
     Ok(())
 }

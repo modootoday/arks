@@ -9,14 +9,16 @@ use crate::error::KineticError;
 use crate::lanes::hunk::{apply_hunks_to_bytes, decompose_file_hunks, project_hunks_onto_base};
 use crate::lanes::store::validate_repo_rel_path;
 use crate::lanes::{HunkOwnership, LaneRecord};
-use crate::resolvers::glob_match;
+use crate::snapshot::ignore::{
+    IgnoreRule, append_ignore_file, is_ignored_path, load_initial_ignore_rules,
+};
 use arks_hash::ObjectFormat;
 use arks_index::{Index, IndexEntry, IndexError, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject, TreeMode};
 use arks_oid::{Oid, OidKind};
 use arks_repo::{GitDirKind, Repository};
 use arks_store::ObjectStore;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -26,6 +28,7 @@ pub(crate) struct WtFileEntry {
     pub(crate) mode: TreeMode,
     pub(crate) bytes: Vec<u8>,
     pub(crate) gitlink_oid: Option<Oid>,
+    pub(crate) clean_oid: Option<Oid>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -143,72 +146,6 @@ pub(crate) fn read_blob_bytes(
     Ok(Some((mode, bytes)))
 }
 
-#[derive(Debug, Clone)]
-struct SimpleIgnoreRule {
-    pattern: String,
-    negated: bool,
-    dir_only: bool,
-    anchored: bool,
-}
-
-fn load_simple_ignores(repo: &Repository, work_tree: &Path) -> Vec<SimpleIgnoreRule> {
-    let mut rules = Vec::new();
-    for path in [
-        repo.common_dir().join("info").join("exclude"),
-        work_tree.join(".gitignore"),
-    ] {
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
-        };
-        for raw_line in text.lines() {
-            let line = raw_line.trim_end_matches('\r');
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let (negated, rest) = if let Some(r) = line.strip_prefix('!') {
-                (true, r)
-            } else {
-                (false, line)
-            };
-            let (dir_only, rest) = if let Some(r) = rest.strip_suffix('/') {
-                (true, r)
-            } else {
-                (false, rest)
-            };
-            let anchored = rest.starts_with('/');
-            let pattern = rest.trim_start_matches('/').to_string();
-            if !pattern.is_empty() {
-                rules.push(SimpleIgnoreRule {
-                    pattern,
-                    negated,
-                    dir_only,
-                    anchored,
-                });
-            }
-        }
-    }
-    rules
-}
-
-fn is_ignored_path(rules: &[SimpleIgnoreRule], rel: &str, is_dir: bool) -> bool {
-    let mut ignored = false;
-    let file_name = rel.rsplit('/').next().unwrap_or(rel);
-    for rule in rules {
-        if rule.dir_only && !is_dir {
-            continue;
-        }
-        let matched = if rule.anchored || rule.pattern.contains('/') {
-            glob_match(&rule.pattern, rel)
-        } else {
-            glob_match(&rule.pattern, file_name) || glob_match(&rule.pattern, rel)
-        };
-        if matched {
-            ignored = !rule.negated;
-        }
-    }
-    ignored
-}
-
 fn read_symlink_target_bytes(path: &Path) -> Result<Vec<u8>, KineticError> {
     let target = fs::read_link(path)?;
     #[cfg(unix)]
@@ -277,14 +214,66 @@ fn read_respect_filemode(repo: &Repository) -> bool {
     cfg!(unix)
 }
 
+fn tree_mode_u32(mode: TreeMode) -> u32 {
+    match mode {
+        TreeMode::Gitlink => 0o160000,
+        TreeMode::Symlink => 0o120000,
+        TreeMode::Executable => 0o100755,
+        TreeMode::File | TreeMode::Tree => 0o100644,
+    }
+}
+
+fn stat_tuple_from_meta(meta: &fs::Metadata) -> (u32, u32, u32, u32, u32, u32, u32, u32, u32) {
+    let (cs, cn, ms, mn) = meta_times(meta);
+    let sz = meta.len().min(u32::MAX as u64) as u32;
+    #[cfg(unix)]
+    let (d, i, u, g) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev() as u32, meta.ino() as u32, meta.uid(), meta.gid())
+    };
+    #[cfg(not(unix))]
+    let (d, i, u, g) = (0u32, 0u32, 0u32, 0u32);
+    (cs, cn, ms, mn, d, i, u, g, sz)
+}
+
+fn index_entry_matches_stat(
+    meta: &fs::Metadata,
+    index_mtime_sec: u32,
+    ex: &IndexEntry,
+    expected_mode: TreeMode,
+    expected_oid: &Oid,
+) -> bool {
+    if ex.oid != *expected_oid || ex.mode != tree_mode_u32(expected_mode) {
+        return false;
+    }
+    if ex.mtime_sec == 0 || index_mtime_sec == 0 {
+        return false;
+    }
+    let (cs, cn, ms, mn, d, i, u, g, sz) = stat_tuple_from_meta(meta);
+    ms < index_mtime_sec
+        && ex.ctime_sec == cs
+        && ex.ctime_nsec == cn
+        && ex.mtime_sec == ms
+        && ex.mtime_nsec == mn
+        && ex.dev == d
+        && ex.ino == i
+        && ex.uid == u
+        && ex.gid == g
+        && ex.size == sz
+}
+
 #[allow(clippy::too_many_arguments)]
 fn walk_dir_collect(
     dir: &Path,
     prefix: &str,
     base_flat: &BTreeMap<String, (TreeMode, Oid)>,
-    ignores: &[SimpleIgnoreRule],
+    ignore_rules: &mut Vec<IgnoreRule>,
+    parent_ignored: bool,
     respect_filemode: bool,
+    respect_symlinks: bool,
     oid_kind: OidKind,
+    cached_index: &HashMap<&str, &IndexEntry>,
+    index_mtime_sec: u32,
     out: &mut BTreeMap<String, WtFileEntry>,
 ) -> Result<(), KineticError> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
@@ -307,7 +296,32 @@ fn walk_dir_collect(
             if validate_repo_rel_path(&rel).is_err() {
                 continue;
             }
-            if !base_flat.contains_key(&rel) && is_ignored_path(ignores, &rel, false) {
+            if !base_flat.contains_key(&rel)
+                && (parent_ignored || is_ignored_path(&rel, false, ignore_rules))
+            {
+                continue;
+            }
+            if respect_symlinks
+                && let Some(&(TreeMode::Symlink, base_oid)) = base_flat.get(&rel)
+                && cached_index.get(rel.as_str()).is_some_and(|ex| {
+                    index_entry_matches_stat(
+                        &meta,
+                        index_mtime_sec,
+                        ex,
+                        TreeMode::Symlink,
+                        &base_oid,
+                    )
+                })
+            {
+                out.insert(
+                    rel,
+                    WtFileEntry {
+                        mode: TreeMode::Symlink,
+                        bytes: Vec::new(),
+                        gitlink_oid: None,
+                        clean_oid: Some(base_oid),
+                    },
+                );
                 continue;
             }
             let bytes = read_symlink_target_bytes(&path)?;
@@ -317,6 +331,7 @@ fn walk_dir_collect(
                     mode: TreeMode::Symlink,
                     bytes,
                     gitlink_oid: None,
+                    clean_oid: None,
                 },
             );
         } else if ft.is_dir() {
@@ -326,7 +341,9 @@ fn walk_dir_collect(
                 .map(|(_, oid)| *oid);
             let has_dot_git = path.join(".git").exists();
             if base_gitlink_oid.is_some() || has_dot_git {
-                if base_gitlink_oid.is_none() && is_ignored_path(ignores, &rel, true) {
+                if base_gitlink_oid.is_none()
+                    && (parent_ignored || is_ignored_path(&rel, true, ignore_rules))
+                {
                     continue;
                 }
                 if validate_repo_rel_path(&rel).is_err() {
@@ -341,36 +358,69 @@ fn walk_dir_collect(
                             mode: TreeMode::Gitlink,
                             bytes: Vec::new(),
                             gitlink_oid: Some(sub_oid),
+                            clean_oid: None,
                         },
                     );
                 }
                 continue;
             }
-            let has_tracked_descendant = {
-                let dir_prefix = format!("{rel}/");
-                base_flat.keys().any(|k| k.starts_with(&dir_prefix))
-            };
-            if !has_tracked_descendant && is_ignored_path(ignores, &rel, true) {
+            let dir_prefix = format!("{rel}/");
+            let has_tracked_descendant = base_flat
+                .range(dir_prefix.clone()..)
+                .next()
+                .is_some_and(|(k, _)| k.starts_with(&dir_prefix));
+            let dir_ignored = parent_ignored || is_ignored_path(&rel, true, ignore_rules);
+            if dir_ignored && !has_tracked_descendant {
                 continue;
+            }
+            let saved_len = ignore_rules.len();
+            if !dir_ignored {
+                append_ignore_file(&path.join(".gitignore"), &rel, ignore_rules);
             }
             walk_dir_collect(
                 &path,
                 &rel,
                 base_flat,
-                ignores,
+                ignore_rules,
+                dir_ignored,
                 respect_filemode,
+                respect_symlinks,
                 oid_kind,
+                cached_index,
+                index_mtime_sec,
                 out,
             )?;
+            ignore_rules.truncate(saved_len);
         } else if ft.is_file() {
             if validate_repo_rel_path(&rel).is_err() {
                 continue;
             }
-            if !base_flat.contains_key(&rel) && is_ignored_path(ignores, &rel, false) {
+            if !base_flat.contains_key(&rel)
+                && (parent_ignored || is_ignored_path(&rel, false, ignore_rules))
+            {
                 continue;
             }
-            let base_mode = base_flat.get(&rel).map(|(m, _)| *m);
+            let base_entry = base_flat.get(&rel).copied();
+            let base_mode = base_entry.map(|(m, _)| m);
             let mode = tree_mode_for_regular_file(&meta, base_mode, respect_filemode);
+            if let Some((b_mode, b_oid)) = base_entry
+                && b_mode == mode
+                && matches!(mode, TreeMode::File | TreeMode::Executable)
+                && cached_index.get(rel.as_str()).is_some_and(|ex| {
+                    index_entry_matches_stat(&meta, index_mtime_sec, ex, mode, &b_oid)
+                })
+            {
+                out.insert(
+                    rel,
+                    WtFileEntry {
+                        mode,
+                        bytes: Vec::new(),
+                        gitlink_oid: None,
+                        clean_oid: Some(b_oid),
+                    },
+                );
+                continue;
+            }
             let bytes = fs::read(&path)?;
             out.insert(
                 rel,
@@ -378,6 +428,7 @@ fn walk_dir_collect(
                     mode,
                     bytes,
                     gitlink_oid: None,
+                    clean_oid: None,
                 },
             );
         }
@@ -391,18 +442,44 @@ pub(crate) fn scan_working_tree(
     work_tree: &Path,
     base_flat: &BTreeMap<String, (TreeMode, Oid)>,
 ) -> Result<WorkingTreeState, KineticError> {
-    let ignores = load_simple_ignores(repo, work_tree);
+    let mut ignore_rules = load_initial_ignore_rules(repo, work_tree);
     let respect_filemode = read_respect_filemode(repo);
+    let respect_symlinks = crate::snapshot::resolve_core_symlinks(repo);
     let oid_kind = oid_kind_for(repo);
+
+    let index_path = repo.index_path();
+    let cached_index = Index::read_path(&index_path, oid_kind).ok();
+    let index_mtime_sec = if cached_index.is_some() {
+        fs::metadata(&index_path)
+            .ok()
+            .map(|m| meta_times(&m).2)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut cached_by_path: HashMap<&str, &IndexEntry> = HashMap::new();
+    if let Some(ref idx) = cached_index {
+        cached_by_path.reserve(idx.entries.len());
+        for entry in &idx.entries {
+            if entry.stage() == 0 {
+                cached_by_path.insert(entry.path.as_str(), entry);
+            }
+        }
+    }
+
     let mut wt_files = BTreeMap::new();
     if work_tree.is_dir() {
         walk_dir_collect(
             work_tree,
             "",
             base_flat,
-            &ignores,
+            &mut ignore_rules,
+            false,
             respect_filemode,
+            respect_symlinks,
             oid_kind,
+            &cached_by_path,
+            index_mtime_sec,
             &mut wt_files,
         )?;
     }
@@ -434,6 +511,9 @@ pub(crate) fn scan_working_tree(
         if wt_entry.mode == TreeMode::Gitlink {
             state.modified_paths.insert(path.clone());
             state.binary_or_mode_only_paths.insert(path.clone());
+            continue;
+        }
+        if wt_entry.clean_oid == Some(base_oid) && wt_entry.mode == base_mode {
             continue;
         }
         let base_bytes = repo.get_object(&base_oid)?.payload;
@@ -522,6 +602,10 @@ fn put_wt_entry_into_flat(
             KineticError::InvalidFormat(format!("gitlink entry `{path}` missing submodule OID"))
         })?;
         flat.insert(path.to_string(), (TreeMode::Gitlink, oid));
+        return Ok(());
+    }
+    if let Some(clean_oid) = entry.clean_oid {
+        flat.insert(path.to_string(), (entry.mode, clean_oid));
         return Ok(());
     }
     let blob_oid = repo.store_mut().put(
@@ -938,33 +1022,44 @@ pub(crate) fn sync_index_to_tree(
     }
     let oid_kind = oid_kind_for(repo);
     let flat = flatten_tree_with_mode(repo, oid_kind, tree_oid)?;
+    let index_path = repo.index_path();
+    let existing_index = Index::read_path(&index_path, oid_kind).ok();
+    let index_mtime_sec = if existing_index.is_some() {
+        fs::metadata(&index_path)
+            .ok()
+            .map(|m| meta_times(&m).2)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut existing_by_path: HashMap<&str, &IndexEntry> = HashMap::new();
+    if let Some(ref idx) = existing_index {
+        existing_by_path.reserve(idx.entries.len());
+        for entry in &idx.entries {
+            if entry.stage() == 0 {
+                existing_by_path.insert(entry.path.as_str(), entry);
+            }
+        }
+    }
+
     let mut entries = Vec::with_capacity(flat.len());
 
     for (rel, (mode, oid)) in flat {
-        let mode_u32 = match mode {
-            TreeMode::Gitlink => 0o160000,
-            TreeMode::Symlink => 0o120000,
-            TreeMode::Executable => 0o100755,
-            TreeMode::File | TreeMode::Tree => 0o100644,
-        };
+        let mode_u32 = tree_mode_u32(mode);
         let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec, dev, ino, uid, gid, size) =
             if mode == TreeMode::Gitlink {
                 (0, 0, 0, 0, 0, 0, 0, 0, 0)
             } else if let Some(root) = work_tree {
                 let full = root.join(&rel);
-                if let Ok(meta) = fs::symlink_metadata(&full)
-                    && disk_matches_blob(repo, &full, mode, &oid)
-                {
-                    let (cs, cn, ms, mn) = meta_times(&meta);
-                    let sz = meta.len().min(u32::MAX as u64) as u32;
-                    #[cfg(unix)]
-                    let (d, i, u, g) = {
-                        use std::os::unix::fs::MetadataExt;
-                        (meta.dev() as u32, meta.ino() as u32, meta.uid(), meta.gid())
-                    };
-                    #[cfg(not(unix))]
-                    let (d, i, u, g) = (0u32, 0u32, 0u32, 0u32);
-                    (cs, cn, ms, mn, d, i, u, g, sz)
+                if let Ok(meta) = fs::symlink_metadata(&full) {
+                    let cached_stat_clean = existing_by_path.get(rel.as_str()).is_some_and(|ex| {
+                        index_entry_matches_stat(&meta, index_mtime_sec, ex, mode, &oid)
+                    });
+                    if cached_stat_clean || disk_matches_blob(repo, &full, mode, &oid) {
+                        stat_tuple_from_meta(&meta)
+                    } else {
+                        (0, 0, 0, 0, 0, 0, 0, 0, 0)
+                    }
                 } else {
                     (0, 0, 0, 0, 0, 0, 0, 0, 0)
                 }
@@ -997,12 +1092,16 @@ pub(crate) fn sync_index_to_tree(
     } else {
         2
     };
+    if existing_index.as_ref().is_some_and(|ex| {
+        ex.version == version && ex.extensions.is_empty() && ex.entries == entries
+    }) {
+        return Ok(());
+    }
     let index = Index {
         version,
         entries,
         extensions: Vec::new(),
     };
-    let index_path = repo.index_path();
     let started = Instant::now();
     let timeout = Duration::from_secs(5);
     let mut attempt = 0u64;
