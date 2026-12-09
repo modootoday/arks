@@ -1,15 +1,22 @@
 #!/usr/bin/env node
 /**
- * Arks Global AGY Gap Tracker Hook (fail-open PreToolUse + PostToolUse on run_command).
+ * Arks Global Multi-CLI Hook (fail-open advisory by default + opt-in policy enforcement).
  *
- * - PreToolUse: emits non-blocking advisory hint when `git` or `gh` is invoked
- *   for a subcommand already natively supported by `arks`.
+ * Supported shell tools:
+ * - Antigravity: `run_command` (`hooks.json`)
+ * - Claude Code: `Bash` (`hooks/hooks.json` via `${CLAUDE_PLUGIN_ROOT}`)
+ * - Gemini CLI: `run_shell_command` (`hooks/gemini-hooks.json` via `${GEMINI_EXTENSION_PATH}`)
+ * - Codex CLI: `shell`, `shell_command`, `exec_command`, `local_shell`
+ *
+ * - PreToolUse: emits advisory hint when `git` or `gh` is invoked for a subcommand
+ *   natively supported by `arks`, and (when `ARKS_HOOK_POLICY=enforce`) checks
+ *   `.arks/policy.toml` via `arks policy check --json -- <argv...>` fail-closed.
  * - PostToolUse: logs scrubbed command-shape observations for unsupported `arks`
  *   errors or non-oracle `git`/`gh` fallbacks to ~/.local/state/arks/command-gaps.jsonl
- *   (or $ARKS_GAP_JOURNAL). Never mutates repository files and never blocks execution.
+ *   (or $ARKS_GAP_JOURNAL). Never mutates repository files.
  */
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -470,6 +477,58 @@ function appendJournal(record) {
   fs.appendFileSync(journal, `${JSON.stringify(record)}\n`, "utf8");
 }
 
+const SUPPORTED_SHELL_TOOLS = new Set([
+  "run_command",
+  "bash",
+  "shell",
+  "shell_command",
+  "exec_command",
+  "local_shell",
+  "run_shell_command",
+]);
+
+function isSupportedShellTool(toolName) {
+  if (!toolName) return true;
+  return SUPPORTED_SHELL_TOOLS.has(String(toolName).trim().toLowerCase());
+}
+
+function isEnforcePolicyMode() {
+  const mode = String(process.env.ARKS_HOOK_POLICY || "").trim().toLowerCase();
+  return mode === "enforce" || mode === "strict";
+}
+
+function extractCommandLine(args) {
+  const raw = args?.CommandLine ?? args?.commandLine ?? args?.command ?? args?.cmd ?? "";
+  if (Array.isArray(raw)) {
+    return raw.map((part) => String(part)).join(" ");
+  }
+  return String(raw || "");
+}
+
+function evaluatePolicyCheck(payload, inv) {
+  try {
+    const cwd = String(payload?.cwd || payload?.workspace || "").trim() || process.cwd();
+    const res = spawnSync(
+      resolveArksBinary(),
+      ["policy", "check", "--json", "--", inv.cli, ...inv.restTokens],
+      {
+        cwd,
+        encoding: "utf8",
+        timeout: 3000,
+        stdio: ["ignore", "pipe", "pipe"],
+      }
+    );
+    if (res.error || !res.stdout) return null;
+    const parsed = JSON.parse(res.stdout);
+    if (parsed && parsed.allowed === false) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function mainSync(raw) {
   if (!raw || !raw.trim()) return {};
   let payload;
@@ -488,18 +547,42 @@ function mainSync(raw) {
   const toolName = String(
     tc?.name ?? tc?.tool_name ?? tc?.toolName ?? payload?.tool_name ?? payload?.toolName ?? ""
   );
-  if (toolName && toolName !== "run_command") {
+  if (!isSupportedShellTool(toolName)) {
     return event === "pretooluse" ? { decision: "allow" } : {};
   }
 
   const args =
     tc?.args ?? tc?.arguments ?? tc?.input ?? payload?.tool_input ?? payload?.toolInput ?? payload?.args ?? {};
-  const cmdLine = String(args?.CommandLine ?? args?.commandLine ?? args?.command ?? "");
-  if (!cmdLine || isOracleExempt(cmdLine)) {
+  const cmdLine = extractCommandLine(args);
+  if (!cmdLine) {
     return event === "pretooluse" ? { decision: "allow" } : {};
   }
 
   const inv = detectCliInvocation(cmdLine);
+  if (event === "pretooluse" && inv && isEnforcePolicyMode() && (inv.cli === "arks" || inv.cli === "git")) {
+    const denied = evaluatePolicyCheck(payload, inv);
+    if (denied) {
+      const details = Array.isArray(denied.violations)
+        ? denied.violations.map((v) => `[${v.key}] ${v.message}`).join("; ")
+        : "violates .arks/policy.toml";
+      const landHint = denied.land_command ? ` (land via: ${denied.land_command})` : "";
+      const reason = `[arks-policy] denied '${inv.cli} ${inv.subcmds.join(" ")}': ${details}${landHint}`;
+      const out = { decision: "deny", reason };
+      if (toolName.trim().toLowerCase() === "bash") {
+        out.hookSpecificOutput = {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason: reason,
+        };
+      }
+      return out;
+    }
+  }
+
+  if (isOracleExempt(cmdLine)) {
+    return event === "pretooluse" ? { decision: "allow" } : {};
+  }
+
   if (!inv) {
     return event === "pretooluse" ? { decision: "allow" } : {};
   }

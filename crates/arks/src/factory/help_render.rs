@@ -8,6 +8,7 @@ use super::core::{
     CommandDomain, CommandMeta, CommandTier, FlagArity, FlagExtensionMeta, FlagSpec, LayerId,
     SubcommandMeta,
 };
+use super::effects::{EffectFlagSpec, command_effect_flags, command_effects, subcommand_effects};
 use super::personality::Personality;
 use super::registry::CommandRegistry;
 use serde::Serialize;
@@ -42,10 +43,18 @@ struct FlagJson {
 }
 
 #[derive(Debug, Serialize)]
+struct EffectFlagJson {
+    flag: &'static str,
+    adds: &'static [&'static str],
+    summary: &'static str,
+}
+
+#[derive(Debug, Serialize)]
 struct SubcommandJson {
     name: &'static str,
     aliases: &'static [&'static str],
     summary: &'static str,
+    effects: &'static [&'static str],
     flags: Vec<FlagJson>,
     subcommands: Vec<SubcommandJson>,
 }
@@ -60,6 +69,8 @@ struct CommandJson {
     umbrella_subcommand: bool,
     aliases: &'static [&'static str],
     subcommands: &'static [&'static str],
+    effects: &'static [&'static str],
+    effect_flags: Vec<EffectFlagJson>,
     flags: Vec<FlagJson>,
     subcommand_tree: Vec<SubcommandJson>,
     strict_flags: bool,
@@ -91,16 +102,25 @@ fn flag_spec_to_json(spec: &FlagSpec) -> FlagJson {
     }
 }
 
-fn subcommand_meta_to_json(sub: &SubcommandMeta) -> SubcommandJson {
+fn effect_flag_to_json(spec: &EffectFlagSpec) -> EffectFlagJson {
+    EffectFlagJson {
+        flag: spec.flag,
+        adds: spec.adds,
+        summary: spec.summary,
+    }
+}
+
+fn subcommand_meta_to_json(parent: &str, sub: &SubcommandMeta) -> SubcommandJson {
     SubcommandJson {
         name: sub.name,
         aliases: sub.aliases,
         summary: sub.summary,
+        effects: subcommand_effects(parent, sub.name),
         flags: sub.flags.iter().map(flag_spec_to_json).collect(),
         subcommands: sub
             .subcommands
             .iter()
-            .map(subcommand_meta_to_json)
+            .map(|child| subcommand_meta_to_json(parent, child))
             .collect(),
     }
 }
@@ -458,11 +478,16 @@ pub fn render_help_json(
                 umbrella_subcommand: m.umbrella_subcommand,
                 aliases: m.aliases,
                 subcommands: m.subcommands,
+                effects: command_effects(m.name),
+                effect_flags: command_effect_flags(m.name)
+                    .iter()
+                    .map(effect_flag_to_json)
+                    .collect(),
                 flags,
                 subcommand_tree: m
                     .subcommand_tree
                     .iter()
-                    .map(subcommand_meta_to_json)
+                    .map(|sub| subcommand_meta_to_json(m.name, sub))
                     .collect(),
                 strict_flags: m.strict_flags,
                 personalities: m.personalities.iter().map(|p| p.as_str()).collect(),

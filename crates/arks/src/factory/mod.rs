@@ -4,6 +4,7 @@
 //! `.spec/sot/arks-cli-output-exit-contract.sot.md`.
 
 pub mod core;
+pub mod effects;
 mod exit_code;
 mod git_dispatch;
 pub mod global_opts;

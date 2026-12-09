@@ -483,8 +483,16 @@ pub fn history_trailer_mode(repo: &Repository) -> String {
 
 /// Return whether Kinetic commits should emit the `Arks-Change-Id` trailer.
 ///
-/// Honors `arks.history.trailer` (`never` => `false`; `auto`/`always`/unset => `true`).
+/// Honors `arks.history.trailer` (`never` => `false`; `auto`/`always`/unset => `true`)
+/// and `.arks/policy.toml` (`kinetic.publish = false` => `false`).
 pub fn should_emit_change_id_trailer(repo: &Repository) -> bool {
+    let policy_root =
+        crate::util::work_tree(repo).unwrap_or_else(|_| repo.common_dir().to_path_buf());
+    if let Ok(Some(policy)) = arks_config::RepoPolicy::discover(&policy_root)
+        && !policy.allows_kinetic_publish()
+    {
+        return false;
+    }
     !history_trailer_mode(repo).eq_ignore_ascii_case("never")
 }
 

@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use arks_config::RepoPolicy;
 use serde::Serialize;
 
 /// Canonical GitHub repository passed to `npx skills add`.
@@ -201,6 +202,38 @@ pub fn resolve_offline_dir(
     }
 }
 
+/// Render a built-in skill, inserting the active `.arks/policy.toml` banner
+/// immediately after YAML frontmatter when `policy` is `Some`.
+pub fn render_skill_with_policy(skill: &BuiltinSkill, policy: Option<&RepoPolicy>) -> String {
+    let Some(pol) = policy else {
+        return skill.content.to_string();
+    };
+    let banner = pol.render_skill_banner(skill.name);
+    if let Some(after_open) = skill.content.strip_prefix("---\n")
+        && let Some(end_idx) = after_open.find("\n---\n")
+    {
+        let split_at = 4 + end_idx + 5;
+        let mut out = String::with_capacity(skill.content.len() + banner.len() + 2);
+        out.push_str(&skill.content[..split_at]);
+        out.push('\n');
+        out.push_str(&banner);
+        out.push_str(&skill.content[split_at..]);
+        return out;
+    }
+    if let Some(after_open) = skill.content.strip_prefix("---\r\n")
+        && let Some(end_idx) = after_open.find("\r\n---\r\n")
+    {
+        let split_at = 5 + end_idx + 7;
+        let mut out = String::with_capacity(skill.content.len() + banner.len() + 2);
+        out.push_str(&skill.content[..split_at]);
+        out.push('\n');
+        out.push_str(&banner);
+        out.push_str(&skill.content[split_at..]);
+        return out;
+    }
+    format!("{banner}\n{}", skill.content)
+}
+
 /// Install selected built-in skills offline into a destination directory.
 pub fn install_skills_offline(
     dest_dir: &Path,
@@ -208,11 +241,23 @@ pub fn install_skills_offline(
     dry_run: bool,
     force: bool,
 ) -> Result<Vec<InstallOutcome>, String> {
+    install_skills_offline_with_policy(dest_dir, skills, dry_run, force, None)
+}
+
+/// Install selected built-in skills offline, rendering active `.arks/policy.toml` guidance when present.
+pub fn install_skills_offline_with_policy(
+    dest_dir: &Path,
+    skills: &[&BuiltinSkill],
+    dry_run: bool,
+    force: bool,
+    policy: Option<&RepoPolicy>,
+) -> Result<Vec<InstallOutcome>, String> {
     let mut outcomes = Vec::new();
     for skill in skills {
+        let rendered = render_skill_with_policy(skill, policy);
         let file_path = dest_dir.join(skill.name).join("SKILL.md");
         if let Ok(existing) = fs::read_to_string(&file_path) {
-            if existing == skill.content {
+            if existing == rendered {
                 outcomes.push(InstallOutcome::Unchanged(file_path));
                 continue;
             }
@@ -229,7 +274,7 @@ pub fn install_skills_offline(
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         }
-        fs::write(&file_path, skill.content)
+        fs::write(&file_path, rendered.as_bytes())
             .map_err(|e| format!("failed to write {}: {e}", file_path.display()))?;
         outcomes.push(InstallOutcome::Written(file_path));
     }
@@ -239,13 +284,23 @@ pub fn install_skills_offline(
 /// Inspect installed skills against the compiled-in canonical bytes and flag
 /// stale legacy `arks-<canonical>` directories.
 pub fn doctor_skills(dest_dir: &Path, skills: &[&BuiltinSkill]) -> Vec<DoctorEntry> {
+    doctor_skills_with_policy(dest_dir, skills, None)
+}
+
+/// Inspect installed skills against expected rendered bytes (including active `.arks/policy.toml` banner).
+pub fn doctor_skills_with_policy(
+    dest_dir: &Path,
+    skills: &[&BuiltinSkill],
+    policy: Option<&RepoPolicy>,
+) -> Vec<DoctorEntry> {
     let target = dest_dir.display().to_string();
     let mut entries: Vec<DoctorEntry> = skills
         .iter()
         .map(|skill| {
+            let expected = render_skill_with_policy(skill, policy);
             let file_path = dest_dir.join(skill.name).join("SKILL.md");
             let status = match fs::read_to_string(&file_path) {
-                Ok(existing) if existing == skill.content => DoctorStatus::Clean,
+                Ok(existing) if existing == expected => DoctorStatus::Clean,
                 Ok(_) => DoctorStatus::Outdated,
                 Err(_) => DoctorStatus::Missing,
             };
@@ -348,6 +403,7 @@ OPTIONS:
     --dir <path>                  Write/check explicit directory directly
     --dry-run                     Print planned writes without mutating disk
     --force                       Overwrite locally modified SKILL.md files
+    --no-policy                   Ignore .arks/policy.toml when rendering skills
     --json                        Structured JSON output (list / doctor)
 "
     );
@@ -430,13 +486,46 @@ fn cmd_list(args: &[String]) -> ExitCode {
 }
 
 fn cmd_show(args: &[String]) -> ExitCode {
-    let Some(name) = args.first() else {
+    let mut no_policy = false;
+    let mut skill_name: Option<&str> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--no-policy" => no_policy = true,
+            "-h" | "--help" => {
+                print_skills_help();
+                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("arks agent skills show: unknown option `{other}`");
+                return ExitCode::from(2);
+            }
+            other if skill_name.is_none() => skill_name = Some(other),
+            other => {
+                eprintln!("arks agent skills show: unexpected argument `{other}`");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let Some(name) = skill_name else {
         eprintln!("arks agent skills show: missing <name>");
         return ExitCode::from(2);
     };
+    let policy = if no_policy {
+        None
+    } else if let Ok(cwd) = std::env::current_dir() {
+        match RepoPolicy::discover(&cwd) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("arks agent skills show: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
     match find_skill(name) {
         Some(skill) => {
-            print!("{}", skill.content);
+            print!("{}", render_skill_with_policy(skill, policy.as_ref()));
             ExitCode::SUCCESS
         }
         None => {
@@ -454,6 +543,7 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
     let mut line = LineFilter::All;
     let mut dry_run = false;
     let mut force = false;
+    let mut no_policy = false;
     let mut as_json = false;
 
     let mut i = 0;
@@ -529,6 +619,7 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
             "-y" | "--yes" | "--offline" => {}
             "--dry-run" => dry_run = true,
             "--force" => force = true,
+            "--no-policy" => no_policy = true,
             "--json" => as_json = true,
             other => {
                 eprintln!("arks agent skills: unknown option `{other}`");
@@ -576,8 +667,20 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
         },
     };
 
+    let policy = if !no_policy && scope == InstallScope::Project {
+        match RepoPolicy::discover(&cwd) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("arks agent skills: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+
     if is_doctor {
-        let report = doctor_skills(&dest_dir, &skills);
+        let report = doctor_skills_with_policy(&dest_dir, &skills, policy.as_ref());
         if as_json {
             println!(
                 "{}",
@@ -595,7 +698,7 @@ fn cmd_install_or_doctor(args: &[String], is_doctor: bool) -> ExitCode {
         };
     }
 
-    match install_skills_offline(&dest_dir, &skills, dry_run, force) {
+    match install_skills_offline_with_policy(&dest_dir, &skills, dry_run, force, policy.as_ref()) {
         Ok(outcomes) => {
             let mut skipped = 0usize;
             for o in outcomes {
@@ -1218,6 +1321,8 @@ metadata:
             "mcp.json",
             "mcp_config.json",
             "hooks.json",
+            "hooks/hooks.json",
+            "hooks/gemini-hooks.json",
             "gemini-extension.json",
             ".claude-plugin/plugin.json",
             ".claude-plugin/marketplace.json",
@@ -1238,6 +1343,8 @@ metadata:
         let mcp = &parsed["mcp.json"];
         let mcp_config = &parsed["mcp_config.json"];
         let hooks = &parsed["hooks.json"];
+        let claude_hooks = &parsed["hooks/hooks.json"];
+        let gemini_hooks = &parsed["hooks/gemini-hooks.json"];
         let gemini = &parsed["gemini-extension.json"];
         let claude_plugin = &parsed[".claude-plugin/plugin.json"];
         let market = &parsed[".claude-plugin/marketplace.json"];
@@ -1246,6 +1353,7 @@ metadata:
         assert_eq!(root_plugin["logo"], "assets/logo.svg");
         assert_eq!(claude_plugin["name"], "arks");
         assert_eq!(claude_plugin["skills"], "./skills");
+        assert_eq!(claude_plugin["hooks"], "./hooks/hooks.json");
         assert_eq!(gemini["name"], "arks");
 
         let version = root_plugin["version"]
@@ -1296,6 +1404,20 @@ metadata:
         assert!(
             hooks.to_string().contains("./scripts/arks-gap-hook.mjs"),
             "hooks.json must reference ./scripts/arks-gap-hook.mjs"
+        );
+        assert!(
+            claude_hooks["hooks"]["PreToolUse"][0]["matcher"] == "Bash"
+                && claude_hooks
+                    .to_string()
+                    .contains("${CLAUDE_PLUGIN_ROOT}/scripts/arks-gap-hook.mjs"),
+            "hooks/hooks.json must wire Bash with ${{CLAUDE_PLUGIN_ROOT}}"
+        );
+        assert!(
+            gemini_hooks["hooks"]["PreToolUse"][0]["matcher"] == "run_shell_command"
+                && gemini_hooks
+                    .to_string()
+                    .contains("${GEMINI_EXTENSION_PATH}/scripts/arks-gap-hook.mjs"),
+            "hooks/gemini-hooks.json must wire run_shell_command with ${{GEMINI_EXTENSION_PATH}}"
         );
 
         for rel in [

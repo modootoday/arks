@@ -81,6 +81,7 @@ pub mod patch_id;
 pub mod pick;
 pub mod plumbing;
 pub mod plumbing_ext;
+pub mod policy;
 pub mod porcelain_opts;
 pub mod pull;
 pub mod push;
@@ -200,6 +201,7 @@ pub use plumbing::{
     cmd_pack_objects, cmd_read_tree, cmd_show_ref, cmd_symbolic_ref, cmd_update_index,
     cmd_write_tree,
 };
+pub use policy::cmd_policy;
 pub mod ergonomics;
 mod onboarding;
 pub use ergonomics::cmd_migrate;

@@ -400,6 +400,16 @@ impl CommandRegistry {
             }
         }
 
+        if let Ok(cwd) = std::env::current_dir()
+            && let Err(err) = crate::cmd::policy::enforce_active_policy(cmd, args, &cwd)
+        {
+            let json_capable = self
+                .resolve(personality, cmd)
+                .map(|c| c.meta().json_support)
+                .unwrap_or(false);
+            return cli_result_to_exit_with_json(args, json_capable, Err(err));
+        }
+
         let ctx = CommandContext {
             personality,
             invoked_as: cmd,
