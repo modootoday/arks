@@ -1619,6 +1619,67 @@ fn check_commit_conflicts(
     Ok(())
 }
 
+/// Build a preview commit tree for `lane_name` without mutating lane manifests, refs,
+/// or the K-Journal (used to validate commit hooks against an isolated `GIT_INDEX_FILE`
+/// prior to `commit_lane_with_trailer`).
+pub fn preview_lane_commit_tree(
+    repo: &mut Repository,
+    work_tree: &Path,
+    lane_name: &str,
+    include_all_unassigned: bool,
+) -> Result<(Oid, Vec<String>), KineticError> {
+    validate_lane_name(lane_name)?;
+    let _lock = acquire_lane_lock(repo.common_dir())?;
+    let lanes = load_lanes_map(repo.common_dir())?;
+    let Some(mut target) = lanes.get(lane_name).cloned() else {
+        return Err(KineticError::NotFound(format!("lane `{lane_name}`")));
+    };
+    if !target.applied {
+        return Err(KineticError::InvalidOp(format!(
+            "cannot commit unapplied lane `{lane_name}`"
+        )));
+    }
+
+    let oid_kind = oid_kind_for(repo);
+    let applied_before: Vec<&LaneRecord> = lanes.values().filter(|l| l.applied).collect();
+    let old_comp_tree = composite_committed_tree(repo, &applied_before)?;
+    let old_comp_flat = flatten_tree_with_mode(repo, oid_kind, old_comp_tree)?;
+    let wt = scan_working_tree(repo, work_tree, &old_comp_flat)?;
+    let mut unassigned = compute_unassigned_changes(&applied_before, &wt);
+
+    if include_all_unassigned {
+        for path in unassigned.files {
+            if !target.owned_files.contains(&path) {
+                target.owned_files.push(path);
+            }
+        }
+        target.owned_files.sort();
+        for hunk in unassigned.hunks {
+            let live_hashes: Option<BTreeSet<&str>> = wt
+                .file_hunks
+                .get(&hunk.path)
+                .map(|list| list.iter().map(|h| h.hunk_hash.as_str()).collect());
+            upsert_owned_hunk(&mut target, hunk, live_hashes.as_ref());
+        }
+        unassigned.files = BTreeSet::new();
+        unassigned.hunks = Vec::new();
+    }
+
+    if target.owned_files.is_empty() && target.owned_hunks.is_empty() {
+        return Err(KineticError::InvalidOp(format!(
+            "lane `{lane_name}` has no owned files or hunks to commit"
+        )));
+    }
+
+    check_commit_conflicts(&target, &lanes, &unassigned.hunks)?;
+    let commit_tree = build_lane_commit_tree(repo, &target, &old_comp_flat, &wt)?;
+    let mut changed_paths: BTreeSet<String> = target.owned_files.iter().cloned().collect();
+    for h in &target.owned_hunks {
+        changed_paths.insert(h.path.clone());
+    }
+    Ok((commit_tree, changed_paths.into_iter().collect()))
+}
+
 /// Commit ONLY `lane_name`'s owned files and hunks onto `lane.head_commit_oid`,
 /// preserving all sibling applied lanes' uncommitted edits on disk and keeping `.git/index`
 /// synchronized with `HEAD` while pinning `refs/arks/lanes/<lane_name>`.

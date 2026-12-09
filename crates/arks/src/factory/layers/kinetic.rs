@@ -672,6 +672,11 @@ const SWARM_INTEGRATE_FLAGS: &[FlagSpec] = &[
         None,
         "Materialize algebraic conflicts instead of aborting",
     ),
+    fl_bool(
+        "--no-verify",
+        Some('n'),
+        "Bypass pre-commit, prepare-commit-msg, commit-msg, and post-commit hooks",
+    ),
     fl_bool("--json", None, "Emit structured JSON output"),
 ];
 
@@ -904,6 +909,11 @@ const LANE_COMMIT_FLAGS: &[FlagSpec] = &[
         "Include all unassigned working-tree changes in this lane commit",
     ),
     fl_bool("--amend", None, "Amend the latest commit on this lane"),
+    fl_bool(
+        "--no-verify",
+        Some('n'),
+        "Bypass pre-commit, prepare-commit-msg, commit-msg, and post-commit hooks",
+    ),
     fl_bool("--json", None, "Emit structured JSON output"),
 ];
 
