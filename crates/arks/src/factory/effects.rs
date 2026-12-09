@@ -245,6 +245,7 @@ pub fn command_effects(name: &str) -> &'static [&'static str] {
         ],
         "fetch" => &[EFF_REF_MOVE],
         "pull" => &[EFF_REF_MOVE, EFF_HEAD_MOVE, EFF_WORKTREE, EFF_INDEX],
+        "land" => &[EFF_REMOTE_PUBLISH, EFF_REF_MOVE],
         "config" | "remote" | "shim" | "credential" | "credential-cache" | "credential-store" => {
             &[EFF_CONFIG]
         }
@@ -442,7 +443,14 @@ pub struct ExplainedEffects {
     pub creates_branch: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kinetic_verb: Option<String>,
+    pub discards_worktree: bool,
+    pub stages_all: bool,
+    pub no_verify: bool,
     pub flags: Vec<String>,
+}
+
+fn short_cluster_has(flag: &str, ch: char) -> bool {
+    flag.starts_with('-') && !flag.starts_with("--") && flag[1..].contains(ch)
 }
 
 /// Explain the concrete effect class of an `arks`/`git`/`gh` command line.
@@ -519,6 +527,9 @@ pub fn explain_argv(argv: &[String]) -> ExplainedEffects {
             refs: Vec::new(),
             creates_branch: false,
             kinetic_verb: None,
+            discards_worktree: false,
+            stages_all: false,
+            no_verify: false,
             flags: Vec::new(),
         };
     }
@@ -562,12 +573,16 @@ pub fn explain_argv(argv: &[String]) -> ExplainedEffects {
             refs: Vec::new(),
             creates_branch: false,
             kinetic_verb,
+            discards_worktree: false,
+            stages_all: false,
+            no_verify: false,
             flags: vec!["--help".into()],
         };
     }
 
     let mut flags: Vec<String> = Vec::new();
     let mut positionals: Vec<&str> = Vec::new();
+    let mut has_post_dd_args = false;
     let mut force = false;
     let mut delete_flag = false;
     let mut dry_run = false;
@@ -590,6 +605,9 @@ pub fn explain_argv(argv: &[String]) -> ExplainedEffects {
             after_dd = true;
             i += 1;
             continue;
+        }
+        if after_dd {
+            has_post_dd_args = true;
         }
         if !after_dd && a.starts_with('-') && a != "-" {
             flags.push(a.to_string());
@@ -663,7 +681,11 @@ pub fn explain_argv(argv: &[String]) -> ExplainedEffects {
                     | "--profile"
                     | "--dir"
                     | "--to"
-            ) {
+            ) || (cmd == "commit"
+                && a.starts_with('-')
+                && !a.starts_with("--")
+                && a.ends_with('m'))
+            {
                 // Skip option value so it is not misclassified as a ref positional.
                 i += 2;
                 continue;
@@ -870,7 +892,7 @@ pub fn explain_argv(argv: &[String]) -> ExplainedEffects {
             }
         }
         "stash" => {
-            if matches!(subcommand.as_deref(), None | Some("list" | "show")) {
+            if matches!(subcommand.as_deref(), Some("list" | "show")) {
                 effects = vec![EFF_READ.into()];
             } else if matches!(subcommand.as_deref(), Some("drop" | "clear")) {
                 effects = vec![EFF_REF_DELETE.into(), EFF_DISCARD.into()];
@@ -890,6 +912,7 @@ pub fn explain_argv(argv: &[String]) -> ExplainedEffects {
             if kinetic_flag {
                 effects.push(EFF_SIDECAR.into());
                 effects.push(EFF_CONFIG.into());
+                kinetic_verb = Some("kinetic enable".to_string());
             }
         }
         "kinetic" => {
@@ -941,6 +964,52 @@ pub fn explain_argv(argv: &[String]) -> ExplainedEffects {
     }
     let read_only = dedup.len() == 1 && dedup[0] == EFF_READ;
 
+    let discards_worktree = match cmd {
+        "reset" => hard_flag,
+        "checkout" => has_post_dd_args || force,
+        "switch" => flags
+            .iter()
+            .any(|f| matches!(f.as_str(), "--discard-changes" | "-f" | "--force")),
+        "restore" => {
+            let staged_only = flags
+                .iter()
+                .any(|f| f == "--staged" || short_cluster_has(f, 'S'))
+                && !flags
+                    .iter()
+                    .any(|f| f == "--worktree" || short_cluster_has(f, 'W'));
+            !staged_only
+        }
+        "clean" => flags
+            .iter()
+            .any(|f| f == "--force" || short_cluster_has(f, 'f')),
+        "stash" => !matches!(subcommand.as_deref(), Some("list" | "show")),
+        _ => false,
+    };
+
+    let stages_all = match cmd {
+        "add" | "stage" => {
+            flags.iter().any(|f| {
+                matches!(f.as_str(), "-A" | "--all" | "-u" | "--update")
+                    || short_cluster_has(f, 'A')
+                    || short_cluster_has(f, 'u')
+            }) || positionals
+                .iter()
+                .any(|p| matches!(*p, "." | "./" | ".\\" | ":/" | ":"))
+        }
+        "commit" => flags
+            .iter()
+            .any(|f| f == "--all" || short_cluster_has(f, 'a')),
+        _ => false,
+    };
+
+    let no_verify = match cmd {
+        "commit" | "merge" | "cherry-pick" | "am" => flags
+            .iter()
+            .any(|f| f == "--no-verify" || short_cluster_has(f, 'n')),
+        "push" => flags.iter().any(|f| f == "--no-verify"),
+        _ => false,
+    };
+
     ExplainedEffects {
         schema: "arks-explain-effects/v1",
         command: cmd.to_string(),
@@ -953,6 +1022,9 @@ pub fn explain_argv(argv: &[String]) -> ExplainedEffects {
         refs,
         creates_branch,
         kinetic_verb,
+        discards_worktree,
+        stages_all,
+        no_verify,
         flags,
     }
 }
@@ -1117,5 +1189,33 @@ mod tests {
                 exp.effects
             );
         }
+    }
+
+    #[test]
+    fn explain_issue_789_init_kinetic_and_worktree_safety_flags() {
+        for init_cmd in ["init", "init-db"] {
+            let exp = explain_argv(&vecs(&[init_cmd, "--kinetic", "repo"]));
+            assert_eq!(exp.kinetic_verb.as_deref(), Some("kinetic enable"));
+        }
+
+        assert!(explain_argv(&vecs(&["reset", "--hard", "HEAD~1"])).discards_worktree);
+        assert!(explain_argv(&vecs(&["checkout", "--", "."])).discards_worktree);
+        assert!(explain_argv(&vecs(&["restore", "README.md"])).discards_worktree);
+        assert!(!explain_argv(&vecs(&["restore", "--staged", "README.md"])).discards_worktree);
+        assert!(explain_argv(&vecs(&["clean", "-fd"])).discards_worktree);
+        assert!(explain_argv(&vecs(&["stash"])).discards_worktree);
+        assert!(!explain_argv(&vecs(&["stash", "list"])).discards_worktree);
+
+        assert!(explain_argv(&vecs(&["add", "-A"])).stages_all);
+        assert!(explain_argv(&vecs(&["add", "."])).stages_all);
+        assert!(!explain_argv(&vecs(&["add", "README.md"])).stages_all);
+        assert!(explain_argv(&vecs(&["commit", "-am", "msg"])).stages_all);
+
+        assert!(explain_argv(&vecs(&["commit", "--no-verify", "-m", "x"])).no_verify);
+        assert!(explain_argv(&vecs(&["commit", "-nm", "x"])).no_verify);
+        assert!(explain_argv(&vecs(&["push", "--no-verify", "origin", "main"])).no_verify);
+        let dry_push = explain_argv(&vecs(&["push", "-n", "origin", "main"]));
+        assert!(dry_push.read_only);
+        assert!(!dry_push.no_verify);
     }
 }

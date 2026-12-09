@@ -22,7 +22,8 @@ pub use ident::{Ident, IdentError, IdentRole, resolve_ident};
 pub use include_if::{include_if_condition, include_if_matches};
 pub use parse::{ParseError, parse_config_text};
 pub use policy::{
-    DraftInMainCheckoutPolicy, KineticPolicy, RefsPolicy, RepoPolicy, TrunkMode, TrunkPolicy,
+    DraftInMainCheckoutPolicy, KineticPolicy, KineticScopeRules, OverridePolicy, RefsPolicy,
+    RepoPolicy, TrunkMode, TrunkPolicy, WorktreePolicy,
 };
 pub use set::{
     ConfigEntry, ConfigScope, ConfigSet, cli_overrides, parse_bool, parse_config_parameters,
