@@ -5,7 +5,7 @@
 use crate::absorb::{flatten_tree_with_mode, plan_absorb};
 use crate::atomic::now_ms;
 use crate::conflict::{ConflictExpr, SameChangePolicy, merge_trees_algebraic};
-use crate::envelope::{ChangeUid, Visibility};
+use crate::envelope::{ChangeUid, Visibility, upsert_change_id_trailer};
 use crate::error::KineticError;
 use crate::lanes::hunk::{hunk_matches_line_span, hunks_overlap, parse_hunk_spec};
 use crate::lanes::projection::{
@@ -13,17 +13,18 @@ use crate::lanes::projection::{
     composite_committed_tree_with_conflicts, compute_unassigned_changes, extract_pending_tree,
     materialize_tree_to_work_tree, materialize_tree_to_work_tree_against, oid_kind_for,
     preserve_paths_from_wt_tree, refresh_lane_hunks_after_base_shift, scan_working_tree,
-    snapshot_composite_wt_tree, sync_index_to_tree,
+    scan_working_tree_with_converter, snapshot_composite_wt_tree, sync_index_to_tree,
 };
 use crate::lanes::store::{
     acquire_lane_lock, list_lanes, load_lane_op_snapshot, load_lanes_map, restore_lanes_map,
     save_lane, save_lane_op_snapshot, validate_lane_name, validate_repo_rel_path,
 };
 use crate::lanes::{
-    AutoAttributeOutcome, HunkOwnership, LANE_SCHEMA_VERSION, LaneAbsorbAmbiguity, LaneAbsorbEntry,
-    LaneAbsorbPlan, LaneApplyOutcome, LaneCommitOutcome, LaneConflictDetail, LaneOpSnapshot,
-    LaneRecord, LaneRepairEntry, LaneRepairOutcome, LaneStatusEntry, LaneStatusReport,
-    LaneUnapplyOutcome, LaneUndoOutcome, LeaseLaneScope, worktree_id_for_repo,
+    AutoAttributeOutcome, CheckinConvertFn, CommitSignFn, HunkOwnership, LANE_SCHEMA_VERSION,
+    LaneAbsorbAmbiguity, LaneAbsorbEntry, LaneAbsorbPlan, LaneApplyOutcome, LaneCommitOutcome,
+    LaneConflictDetail, LaneOpSnapshot, LaneRecord, LaneRepairEntry, LaneRepairOutcome,
+    LaneStatusEntry, LaneStatusReport, LaneUnapplyOutcome, LaneUndoOutcome, LeaseLaneScope,
+    worktree_id_for_repo,
 };
 use crate::resolvers::ResolverRegistry;
 use crate::store::{KineticCommitSpec, KineticStore};
@@ -330,6 +331,16 @@ pub fn lane_status(
     work_tree: &Path,
     filter_lane: Option<&str>,
 ) -> Result<LaneStatusReport, KineticError> {
+    lane_status_with_converter(repo, work_tree, filter_lane, None)
+}
+
+/// Variant of [`lane_status`] applying an optional checkin converter before diffing.
+pub fn lane_status_with_converter(
+    repo: &mut Repository,
+    work_tree: &Path,
+    filter_lane: Option<&str>,
+    checkin_convert: Option<&CheckinConvertFn<'_>>,
+) -> Result<LaneStatusReport, KineticError> {
     if let Some(name) = filter_lane {
         validate_lane_name(name)?;
     }
@@ -348,7 +359,7 @@ pub fn lane_status(
     let comp_tree = composite_committed_tree(repo, &applied_refs)?;
     let oid_kind = oid_kind_for(repo);
     let base_flat = flatten_tree_with_mode(repo, oid_kind, comp_tree)?;
-    let wt = scan_working_tree(repo, work_tree, &base_flat)?;
+    let wt = scan_working_tree_with_converter(repo, work_tree, &base_flat, checkin_convert)?;
     let unassigned = compute_unassigned_changes(&applied_refs, &wt);
     let all_conflicts = detect_lane_conflicts(&applied_refs, &wt);
 
@@ -406,6 +417,30 @@ pub fn assign_file(
     actor: &str,
     workspace_id: &str,
 ) -> Result<LaneRecord, KineticError> {
+    assign_file_with_converter(
+        repo,
+        kstore,
+        work_tree,
+        lane_name,
+        rel_path,
+        actor,
+        workspace_id,
+        None,
+    )
+}
+
+/// Variant of [`assign_file`] applying an optional checkin byte converter.
+#[allow(clippy::too_many_arguments)]
+pub fn assign_file_with_converter(
+    repo: &mut Repository,
+    kstore: &KineticStore,
+    work_tree: &Path,
+    lane_name: &str,
+    rel_path: &str,
+    actor: &str,
+    workspace_id: &str,
+    checkin_convert: Option<&CheckinConvertFn<'_>>,
+) -> Result<LaneRecord, KineticError> {
     validate_lane_name(lane_name)?;
     let clean_path = validate_repo_rel_path(rel_path)?;
     let _lock = acquire_lane_lock(repo.common_dir())?;
@@ -430,7 +465,7 @@ pub fn assign_file(
     let comp_tree = composite_committed_tree(repo, &applied_refs)?;
     let oid_kind = oid_kind_for(repo);
     let base_flat = flatten_tree_with_mode(repo, oid_kind, comp_tree)?;
-    let wt = scan_working_tree(repo, work_tree, &base_flat)?;
+    let wt = scan_working_tree_with_converter(repo, work_tree, &base_flat, checkin_convert)?;
 
     if !wt.wt_files.contains_key(&clean_path) && !wt.deleted_paths.contains(&clean_path) {
         return Err(KineticError::NotFound(format!(
@@ -589,6 +624,30 @@ pub fn assign_hunk_spec(
     actor: &str,
     workspace_id: &str,
 ) -> Result<LaneRecord, KineticError> {
+    assign_hunk_spec_with_converter(
+        repo,
+        kstore,
+        work_tree,
+        lane_name,
+        spec,
+        actor,
+        workspace_id,
+        None,
+    )
+}
+
+/// Variant of [`assign_hunk_spec`] applying an optional checkin byte converter.
+#[allow(clippy::too_many_arguments)]
+pub fn assign_hunk_spec_with_converter(
+    repo: &mut Repository,
+    kstore: &KineticStore,
+    work_tree: &Path,
+    lane_name: &str,
+    spec: &str,
+    actor: &str,
+    workspace_id: &str,
+    checkin_convert: Option<&CheckinConvertFn<'_>>,
+) -> Result<LaneRecord, KineticError> {
     validate_lane_name(lane_name)?;
     let (path, start, end) = parse_hunk_spec(spec)?;
     let _lock = acquire_lane_lock(repo.common_dir())?;
@@ -612,7 +671,7 @@ pub fn assign_hunk_spec(
     let comp_tree = composite_committed_tree(repo, &applied_refs)?;
     let oid_kind = oid_kind_for(repo);
     let base_flat = flatten_tree_with_mode(repo, oid_kind, comp_tree)?;
-    let wt = scan_working_tree(repo, work_tree, &base_flat)?;
+    let wt = scan_working_tree_with_converter(repo, work_tree, &base_flat, checkin_convert)?;
 
     let matched: Vec<HunkOwnership> = wt
         .file_hunks
@@ -963,6 +1022,32 @@ pub fn auto_attribute_unassigned(
     actor: &str,
     workspace_id: &str,
 ) -> Result<AutoAttributeOutcome, KineticError> {
+    auto_attribute_unassigned_with_converter(
+        repo,
+        kstore,
+        work_tree,
+        preferred_lane,
+        lease_scopes,
+        now,
+        actor,
+        workspace_id,
+        None,
+    )
+}
+
+/// Variant of [`auto_attribute_unassigned`] applying an optional checkin byte converter.
+#[allow(clippy::too_many_arguments)]
+pub fn auto_attribute_unassigned_with_converter(
+    repo: &mut Repository,
+    kstore: &KineticStore,
+    work_tree: &Path,
+    preferred_lane: Option<&str>,
+    lease_scopes: &[LeaseLaneScope],
+    now: u64,
+    actor: &str,
+    workspace_id: &str,
+    checkin_convert: Option<&CheckinConvertFn<'_>>,
+) -> Result<AutoAttributeOutcome, KineticError> {
     let _lock = acquire_lane_lock(repo.common_dir())?;
     let mut lanes = load_lanes_map(repo.common_dir())?;
     let pre_lanes = lanes.clone();
@@ -1001,7 +1086,7 @@ pub fn auto_attribute_unassigned(
     let comp_tree = composite_committed_tree(repo, &applied_refs)?;
     let oid_kind = oid_kind_for(repo);
     let base_flat = flatten_tree_with_mode(repo, oid_kind, comp_tree)?;
-    let wt = scan_working_tree(repo, work_tree, &base_flat)?;
+    let wt = scan_working_tree_with_converter(repo, work_tree, &base_flat, checkin_convert)?;
 
     let mut outcome = AutoAttributeOutcome::default();
     let mut touched_lanes: BTreeSet<String> = BTreeSet::new();
@@ -1734,6 +1819,23 @@ pub fn preview_lane_commit_tree(
     lane_name: &str,
     include_all_unassigned: bool,
 ) -> Result<(Oid, Vec<String>), KineticError> {
+    preview_lane_commit_tree_with_converter(
+        repo,
+        work_tree,
+        lane_name,
+        include_all_unassigned,
+        None,
+    )
+}
+
+/// Variant of [`preview_lane_commit_tree`] applying an optional checkin byte converter.
+pub fn preview_lane_commit_tree_with_converter(
+    repo: &mut Repository,
+    work_tree: &Path,
+    lane_name: &str,
+    include_all_unassigned: bool,
+    checkin_convert: Option<&CheckinConvertFn<'_>>,
+) -> Result<(Oid, Vec<String>), KineticError> {
     validate_lane_name(lane_name)?;
     let _lock = acquire_lane_lock(repo.common_dir())?;
     let lanes = load_lanes_map(repo.common_dir())?;
@@ -1755,7 +1857,7 @@ pub fn preview_lane_commit_tree(
         .collect();
     let old_comp_tree = composite_committed_tree(repo, &applied_before)?;
     let old_comp_flat = flatten_tree_with_mode(repo, oid_kind, old_comp_tree)?;
-    let wt = scan_working_tree(repo, work_tree, &old_comp_flat)?;
+    let wt = scan_working_tree_with_converter(repo, work_tree, &old_comp_flat, checkin_convert)?;
     let mut unassigned = compute_unassigned_changes(&applied_before, &wt);
 
     if include_all_unassigned {
@@ -1837,6 +1939,40 @@ pub fn commit_lane_with_trailer(
     actor: &str,
     workspace_id: &str,
 ) -> Result<LaneCommitOutcome, KineticError> {
+    commit_lane_with_hooks(
+        repo,
+        kstore,
+        work_tree,
+        lane_name,
+        message,
+        author,
+        committer,
+        include_all_unassigned,
+        emit_change_id_trailer,
+        actor,
+        workspace_id,
+        None,
+        None,
+    )
+}
+
+/// Variant of [`commit_lane_with_trailer`] supporting checkin byte conversion and commit signing.
+#[allow(clippy::too_many_arguments)]
+pub fn commit_lane_with_hooks(
+    repo: &mut Repository,
+    kstore: &KineticStore,
+    work_tree: &Path,
+    lane_name: &str,
+    message: &str,
+    author: Signature,
+    committer: Signature,
+    include_all_unassigned: bool,
+    emit_change_id_trailer: bool,
+    actor: &str,
+    workspace_id: &str,
+    checkin_convert: Option<&CheckinConvertFn<'_>>,
+    commit_sign: Option<&CommitSignFn<'_>>,
+) -> Result<LaneCommitOutcome, KineticError> {
     validate_lane_name(lane_name)?;
     let _lock = acquire_lane_lock(repo.common_dir())?;
     let mut lanes = load_lanes_map(repo.common_dir())?;
@@ -1860,7 +1996,7 @@ pub fn commit_lane_with_trailer(
         .collect();
     let old_comp_tree = composite_committed_tree(repo, &applied_before)?;
     let old_comp_flat = flatten_tree_with_mode(repo, oid_kind, old_comp_tree)?;
-    let wt = scan_working_tree(repo, work_tree, &old_comp_flat)?;
+    let wt = scan_working_tree_with_converter(repo, work_tree, &old_comp_flat, checkin_convert)?;
     let mut unassigned = compute_unassigned_changes(&applied_before, &wt);
 
     if include_all_unassigned {
@@ -1974,22 +2110,38 @@ pub fn commit_lane_with_trailer(
     let old_head_oid = Oid::from_hex(&target.head_commit_oid)?;
     let change_uid = ChangeUid::parse_flexible(&target.change_uid)?;
 
-    let (new_commit_oid, new_env) = kstore.create_kinetic_commit(
-        repo,
-        KineticCommitSpec {
-            tree_oid: commit_tree,
-            parents: vec![old_head_oid],
-            author,
-            committer,
-            message: message.to_string(),
-            change_uid,
-            predecessors: Vec::new(),
-            conflict_manifest: None,
-            provenance: None,
-            visibility: Visibility::Draft,
-            emit_change_id_trailer,
-        },
-    )?;
+    let spec = KineticCommitSpec {
+        tree_oid: commit_tree,
+        parents: vec![old_head_oid],
+        author,
+        committer,
+        message: message.to_string(),
+        change_uid,
+        predecessors: Vec::new(),
+        conflict_manifest: None,
+        provenance: None,
+        visibility: Visibility::Draft,
+        emit_change_id_trailer,
+    };
+    let gpgsig = if let Some(sign_fn) = commit_sign {
+        let final_message = if spec.emit_change_id_trailer {
+            upsert_change_id_trailer(&spec.message, spec.change_uid)
+        } else {
+            spec.message.clone()
+        };
+        let unsigned = Commit {
+            tree: spec.tree_oid,
+            parents: spec.parents.clone(),
+            author: spec.author.clone(),
+            committer: spec.committer.clone(),
+            gpgsig: None,
+            message: final_message,
+        };
+        sign_fn(repo, &unsigned)?
+    } else {
+        None
+    };
+    let (new_commit_oid, new_env) = kstore.create_kinetic_commit_signed(repo, spec, gpgsig)?;
 
     let mut post_commit_target = target.clone();
     post_commit_target.head_commit_oid = new_commit_oid.to_hex();
