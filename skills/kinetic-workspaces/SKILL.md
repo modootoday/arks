@@ -17,10 +17,10 @@ Give every concurrent AI agent or parallel build session the right isolation lev
 |---|---|---|
 | **Single-Path Virtual Lane** | `arks lane create <name>` + `ARKS_LANE=<name>` | Disjoint file/hunk tasks in one checkout with zero duplicate disk or build tree |
 | **Tier 1A (`--in-memory`)** | `arks workspace spawn <id> --in-memory --from main` | AI edits, speculative diffs, CI bots needing zero disk checkouts |
-| **Tier 1B (`--cow --profile`)** | `arks ws spawn <id> --cow --profile <name> [--share-cache]` | Parallel compilers or test runners (`cargo`, `npm`) needing isolated files; `--share-cache` opts into shared build caches |
+| **Tier 1B (`--cow --profile`)** | `arks ws spawn <id> --cow --profile <name> [--dir <path>] [--share-cache]` | Parallel compilers or test runners (`cargo`, `npm`) needing isolated files; registers a stock Git linked worktree (`colocated: true`); `--share-cache` opts into shared build caches |
 | **Unified Linked Worktree** | `arks worktree add <path> <branch>` / `arks ws spawn --colocate` | Full OS checkout shared with external tools, auto-registered in `K-Journal` when Kinetic is enabled |
 
-Note: `arks workspace <cmd>`, `arks ws <cmd>`, and `arks kinetic workspace <cmd>` are identical aliases. Inspect all active lanes, linked worktrees, and workspaces together via `arks sl --json` or `arks ui`.
+Note: `arks workspace <cmd>`, `arks ws <cmd>`, and `arks kinetic workspace <cmd>` are identical aliases. `--cow` and `--physical` always register a stock-Git linked worktree (`git worktree list`) alongside `--colocate`; configure repository-local placement with `arks config workspace.root .claude/worktrees` or `[workspace] root` in `.arks/policy.toml` (nested `--dir` paths inside the main worktree are allowed when git-ignored and free of tracked files). Inspect all active lanes, linked worktrees, and workspaces together via `arks sl --json` or `arks ui`.
 
 ## 2. Unified `worktree` / `ws` Registration & Opt-In `--share-cache`
 
@@ -74,6 +74,8 @@ arks lease release --holder agent-01 --path crates/arks-core --json
 
 Rules:
 - Claim disjoint directory, hunk, or sparse-profile scopes before spawning parallel edits.
+- In concurrent shared-checkout virtual-lane workflows (`arks lane`), a lane-bound lease (`arks lease acquire --path <prefix> --lane <name>`) or explicit `arks lane assign` is **required for correctness** (without a lease, ambient `ARKS_LANE` attributes unleased edits to whichever lane runs first). Enable `[kinetic] require_lease = true` in `.arks/policy.toml` (`arks config arks.lane.requireLease true`) to block unleased auto-claims.
+- Committed virtual lanes pin `refs/arks/lanes/<name>` for GC reachability while keeping `.git/index` synchronized with `HEAD`.
 - Passing `--lane <name>` binds matching uncommitted edits automatically to `<name>` and enforces conflict checks against sibling lanes/holders.
 - Never force-release another active session's unexpired lease unless recovering a verified stale/crashed actor.
-- Treat `arks lease` collisions as a signal to sequence work or integrate via `arks swarm integrate` / `arks conflict inspect`.
+- Treat `arks lease` collisions as a signal to sequence work or integrate via `arks swarm integrate --linear` / `arks conflict inspect`.

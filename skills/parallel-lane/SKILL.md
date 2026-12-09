@@ -52,7 +52,7 @@ On `arks` 2.x (with Kinetic enabled via `arks kinetic enable`), pick the lightes
 ### Single-Directory Virtual Lane Quickstart (`arks lane`)
 
 ```sh
-# 1. Create a lane and bind edits via env var and/or intent lease
+# 1. Create a lane and bind edits via intent lease (REQUIRED when concurrent sessions share a checkout)
 arks lane create feat-auth --intent "OAuth token refresh"
 export ARKS_LANE=feat-auth
 arks lease acquire --path crates/auth --lane feat-auth --holder agent-01 --ttl 300 --intent "OAuth" --json
@@ -66,5 +66,7 @@ arks lane apply feat-auth     # re-project onto the working tree
 arks lane push feat-auth --onto main
 ```
 
+- **Concurrent correctness rule:** In shared-checkout multi-session workflows, a scoped `arks lease acquire --path <prefix> --lane <name>` or explicit `arks lane assign` is **required for correctness** (ambient `ARKS_LANE` alone claims unleased edits by whichever session runs first). Set `[kinetic] require_lease = true` in `.arks/policy.toml` (`arks config arks.lane.requireLease true`) to enforce lease-only auto-attribution.
+- Committed lane heads are pinned at `refs/arks/lanes/<name>` so stock `git gc --prune=now` preserves unintegrated commits, while `.git/index` stays synchronized with `HEAD`.
 - Same-hunk overlap across two applied lanes fails closed on `arks lane commit` with zero partial commits and full `arks undo --preview` reversibility.
-- Land disjoint commits onto live trunk without client-side retry loops via `arks push origin --onto main` or `arks lane push <name> --onto main`.
+- Land disjoint commits onto live trunk without client-side retry loops via `arks push origin --onto main`, `arks lane push <name> --onto main`, or `arks swarm integrate --linear --onto main` on plain Git remotes.

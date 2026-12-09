@@ -31,6 +31,8 @@ struct PolicyShowJson<'a> {
     refs: Option<RefsJson<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kinetic: Option<KineticJson<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<WorkspaceJson<'a>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -39,6 +41,8 @@ struct TrunkJson<'a> {
     branch: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mode: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    integrate: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     land_command: Option<&'a str>,
 }
@@ -56,6 +60,14 @@ struct KineticJson<'a> {
     allow: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     publish: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    require_lease: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceJson<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -324,6 +336,7 @@ fn cmd_policy_show(args: &[String]) -> CliResult<()> {
                 trunk: Some(TrunkJson {
                     branch: p.trunk.branch.as_deref(),
                     mode: p.trunk.mode.map(TrunkMode::as_str),
+                    integrate: p.trunk.integrate.as_deref(),
                     land_command: p.trunk.land_command.as_deref(),
                 }),
                 refs: Some(RefsJson {
@@ -334,6 +347,10 @@ fn cmd_policy_show(args: &[String]) -> CliResult<()> {
                 kinetic: Some(KineticJson {
                     allow: p.kinetic.allow.as_deref(),
                     publish: p.kinetic.publish,
+                    require_lease: p.kinetic.require_lease,
+                }),
+                workspace: Some(WorkspaceJson {
+                    root: p.workspace.root.as_deref(),
                 }),
             },
             None => PolicyShowJson {
@@ -343,6 +360,7 @@ fn cmd_policy_show(args: &[String]) -> CliResult<()> {
                 trunk: None,
                 refs: None,
                 kinetic: None,
+                workspace: None,
             },
         };
         let out = serde_json::to_string_pretty(&payload)
