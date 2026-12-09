@@ -458,10 +458,57 @@ impl KineticStore {
                 live.insert(head_oid.to_hex());
             }
         }
-        for prefix in ["refs/heads/", "refs/tags/", "refs/remotes/"] {
+        for prefix in [
+            "refs/heads/",
+            "refs/tags/",
+            "refs/remotes/",
+            "refs/arks/lanes/",
+        ] {
             for (_, oid) in repo.refs().list_refs(prefix)? {
                 if let Some(peeled) = peel_to_commit_oid(repo, &oid) {
                     live.insert(peeled.to_hex());
+                }
+            }
+        }
+
+        // Protect active virtual lanes (head, base, and unapplied working-tree pin commits).
+        let mut live_unapplied_trees: BTreeSet<String> = BTreeSet::new();
+        if let Ok(lanes) = crate::lanes::list_lanes(&self.common_dir) {
+            for lane in lanes {
+                live.insert(lane.head_commit_oid);
+                live.insert(lane.base_commit_oid);
+                if let Some(utree) = lane.unapplied_tree_oid {
+                    live_unapplied_trees.insert(utree);
+                }
+            }
+        }
+        if !live_unapplied_trees.is_empty()
+            && let Ok(keep_refs) = repo.refs().list_refs(KEEP_REF_PREFIX)
+        {
+            for (_, target_oid) in keep_refs {
+                if let Ok(raw) = repo.get_object(&target_oid)
+                    && raw.kind == ObjectKind::Commit
+                    && let Ok(c) = Commit::decode(&raw.payload)
+                    && c.author.name == GC_PIN_AUTHOR_NAME
+                    && c.message.starts_with(GC_PIN_MESSAGE_PREFIX)
+                    && live_unapplied_trees.contains(&c.tree.to_hex())
+                {
+                    live.insert(target_oid.to_hex());
+                }
+            }
+        }
+
+        // Protect commits mapped to active `change:<uid>` intent leases.
+        if let Ok(lease_store) = arks_lease::IntentLeaseStore::open(&self.common_dir)
+            && let Ok((_, view)) = self.journal.current_view()
+        {
+            for rec in lease_store.list_active() {
+                if let Some(uid) = rec.change_uid()
+                    && let Some(oids) = view.change_index.get(uid)
+                {
+                    for hex in oids {
+                        live.insert(hex.clone());
+                    }
                 }
             }
         }
@@ -488,6 +535,33 @@ impl KineticStore {
 
         let (pruned_meta, pruned_conflicts, pruned_keep_refs) =
             self.prune_unreferenced_sidecars(repo, &live)?;
+
+        // Prune orphan lane op-snapshots whose K-Journal op has been compacted away.
+        let snap_dir = kinetic_root(&self.common_dir)
+            .join("lanes")
+            .join("snapshots");
+        if snap_dir.is_dir()
+            && let Ok(rd) = fs::read_dir(&snap_dir)
+        {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if let Some(stem) = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.strip_suffix(".json"))
+                    && matches!(
+                        self.journal.load_op_exact(stem),
+                        Err(KineticError::NotFound(_))
+                    )
+                {
+                    let _ = remove_file_if_exists(&path);
+                }
+            }
+        }
+
+        // Pack surviving refs so loose files under `refs/arks/keep/*` do not accumulate.
+        let _ = repo.refs_mut().pack_refs_all();
+
         Ok((gc_report, pruned_meta, pruned_conflicts, pruned_keep_refs))
     }
 

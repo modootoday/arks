@@ -17,7 +17,7 @@ use arks_kinetic::{
     LaneRecord, LeaseLaneScope, MutationCause, MutationEdge, RefState, Visibility,
     absorb_into_lanes, acquire_lane_lock, advance_bookmarks_for_change_rewrite, apply_lane,
     assign_all_unassigned, assign_file_with_converter, assign_hunk_spec_with_converter,
-    auto_attribute_unassigned_with_converter, commit_lane_with_hooks, create_lane,
+    auto_attribute_unassigned_with_converter, commit_lane_with_hooks, create_lane, delete_lane_op,
     is_kinetic_enabled, lane_ref_name, lane_status_with_converter, list_lanes, list_lanes_filtered,
     load_lane, load_lane_op_snapshot, preview_lane_commit_tree_with_converter, repair_lanes,
     save_lane, save_lane_op_snapshot, unapply_lane, unassign, validate_lane_name,
@@ -46,6 +46,7 @@ Subcommands:
   commit   [<name>] -m <msg> [--lane <name>] [--all] [--amend] [--no-verify|-n] [--json]
   absorb   [--lane <name>] [-n|--dry-run] [--json]
   repair   [<name>] [--lane <name>] [--json]
+  delete   <name> [--force] [--json]
   push     <name> [--remote <name|url>] [--onto <branch>] [--force-with-lease] [--json]
 
 Environment:
@@ -72,9 +73,10 @@ pub fn cmd_lane(args: &[String]) -> CliResult<()> {
         "commit" => cmd_lane_commit(rest),
         "absorb" => cmd_lane_absorb(rest),
         "repair" => cmd_lane_repair(rest),
+        "delete" | "rm" | "remove" => cmd_lane_delete(rest),
         "push" => cmd_lane_push(rest),
         other => Err(CliError::Usage(format!(
-            "unknown `arks lane` subcommand `{other}` (expected create|list|status|apply|unapply|assign|unassign|commit|absorb|repair|push)"
+            "unknown `arks lane` subcommand `{other}` (expected create|list|status|apply|unapply|assign|unassign|commit|absorb|repair|delete|push)"
         ))),
     }
 }
@@ -1824,6 +1826,96 @@ fn cmd_lane_push(args: &[String]) -> CliResult<()> {
             refname,
             remote
         );
+    }
+    Ok(())
+}
+
+fn release_lane_intent_leases(common_dir: &Path, lane_name: &str) {
+    if let Ok(mut store) = IntentLeaseStore::open(common_dir) {
+        let to_release: Vec<(String, String)> = store
+            .list_active()
+            .into_iter()
+            .filter(|r| r.lane.as_deref() == Some(lane_name))
+            .map(|r| (r.resource_id, r.holder))
+            .collect();
+        if !to_release.is_empty() {
+            for (res, holder) in to_release {
+                let _ = store.release(&res, &holder);
+            }
+            let _ = store.save();
+        }
+    }
+}
+
+fn cmd_lane_delete(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!("Usage: arks lane delete <name> [--force] [--json]");
+        return Ok(());
+    }
+    let mut lane_flag: Option<String> = None;
+    let mut pos_name: Option<String> = None;
+    let mut force = false;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lane" if i + 1 < args.len() => {
+                lane_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            s if s.starts_with("--lane=") => {
+                lane_flag = Some(s["--lane=".len()..].to_string());
+                i += 1;
+            }
+            "--force" | "-f" => {
+                force = true;
+                i += 1;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            s if !s.starts_with('-') && pos_name.is_none() => {
+                pos_name = Some(s.to_string());
+                i += 1;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks lane delete`"
+                )));
+            }
+        }
+    }
+    let lane_name = lane_flag.or(pos_name).ok_or_else(|| {
+        CliError::Usage("usage: arks lane delete <name> [--force] [--json]".into())
+    })?;
+    validate_lane_arg(&lane_name)?;
+    colocated::preflight_mutation("lane delete")?;
+
+    let Some((mut repo, kstore, _)) = open_kinetic_if_enabled(false)? else {
+        return emit_kinetic_disabled_notice("lane delete", json_out);
+    };
+    let wt = work_tree(&repo)?;
+    let actor = default_actor();
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let outcome = delete_lane_op(&mut repo, &kstore, &wt, &lane_name, force, &actor, &ws_id)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    release_lane_intent_leases(repo.common_dir(), &lane_name);
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "deleted": outcome.name,
+                "deleted_ref": outcome.deleted_ref,
+                "had_unintegrated_commits": outcome.had_unintegrated_commits,
+                "op_id": outcome.op_id,
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!("Deleted virtual lane `{}`.", outcome.name);
     }
     Ok(())
 }

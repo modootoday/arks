@@ -513,6 +513,24 @@ fn cmd_status(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
+/// Run bounded K-Journal & sidecar compaction when Kinetic mode is enabled (zero-op on classic repos).
+pub fn compact_kinetic_if_enabled(repo: &mut arks_repo::Repository) -> CliResult<()> {
+    if !is_kinetic_enabled(repo.common_dir()) {
+        return Ok(());
+    }
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let retain = cfg
+        .get("arks.journal.retain")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(64)
+        .max(1);
+    let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
+    kstore
+        .gc_and_prune_all(repo, retain)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    Ok(())
+}
+
 /// Public entry point shared by `arks kinetic gc-journal` and `arks maintenance gc-journal`.
 pub fn run_gc_journal_cmd(args: &[String]) -> CliResult<()> {
     cmd_gc_journal(args)
@@ -523,14 +541,13 @@ fn cmd_gc_journal(args: &[String]) -> CliResult<()> {
         println!(
             "Usage: arks kinetic gc-journal [--retain <N>] [--force] [--json]\n\n\
              Compact old K-Journal operations, views, metadata, conflict manifests, and obsolete keep-refs\n\
-             while retaining the most recent N operations (default: `arks.journal.retain` or 64)."
+             while retaining the most recent N operations and protecting active lease/lane roots (default: `arks.journal.retain` or 64)."
         );
         return Ok(());
     }
     colocated::reject_at_op_on_mutation("gc-journal")?;
 
     let mut retain_opt: Option<usize> = None;
-    let mut force = false;
     let mut json_out = false;
     let mut i = 0;
     while i < args.len() {
@@ -548,7 +565,7 @@ fn cmd_gc_journal(args: &[String]) -> CliResult<()> {
             );
             i += 1;
         } else if args[i] == "--force" || args[i] == "-f" {
-            force = true;
+            // Accepted for backward compatibility; compaction safely pins live lease and lane roots.
             i += 1;
         } else if args[i] == "--json" {
             json_out = true;
@@ -580,22 +597,14 @@ fn cmd_gc_journal(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
 
-    if !force && let Ok(lease_store) = IntentLeaseStore::open(repo.common_dir()) {
-        let active = lease_store.list_active();
-        if !active.is_empty() {
-            return Err(CliError::Msg(format!(
-                "cannot compact K-Journal while {} active intent lease(s) are held; release active leases first or pass `--force`",
-                active.len()
-            )));
-        }
-    }
-
-    let retain = retain_opt.unwrap_or_else(|| {
-        let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
-        cfg.get("arks.journal.retain")
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(64)
-    });
+    let retain = retain_opt
+        .unwrap_or_else(|| {
+            let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+            cfg.get("arks.journal.retain")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(64)
+        })
+        .max(1);
 
     let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
     let (rep, pruned_kmeta, pruned_conflicts, pruned_keep_refs) = kstore

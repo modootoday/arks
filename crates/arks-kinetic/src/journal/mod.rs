@@ -601,7 +601,7 @@ impl OperationJournal {
         self.load_op_exact(&full)
     }
 
-    fn load_op_exact(&self, full_op_id: &str) -> Result<Operation, KineticError> {
+    pub(crate) fn load_op_exact(&self, full_op_id: &str) -> Result<Operation, KineticError> {
         if full_op_id.is_empty()
             || full_op_id == "."
             || full_op_id.contains('/')
