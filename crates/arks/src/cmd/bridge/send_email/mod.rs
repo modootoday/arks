@@ -769,14 +769,26 @@ fn validate(
     files: &[PathBuf],
     encoding: &str,
 ) -> CliResult<()> {
-    let hook = repo.map(|r| r.common_dir().join("hooks").join("sendemail-validate"));
+    let hook = repo.and_then(|r| {
+        crate::cmd::hooks::executable_hook_path(r, "sendemail-validate")
+            .ok()
+            .flatten()
+    });
     for f in files {
-        if let Some(h) = hook
-            .as_ref()
-            .filter(|h| proc::which(&h.to_string_lossy()).is_some())
-        {
-            let mut c = std::process::Command::new(h);
+        if let Some(h) = hook.as_ref() {
+            let mut c = crate::cmd::hooks::hook_command(h);
             c.arg(f);
+            if let Some(r) = repo {
+                c.env("GIT_DIR", r.git_dir());
+                match crate::util::work_tree(r) {
+                    Ok(wt) => {
+                        c.current_dir(&wt).env("GIT_WORK_TREE", &wt);
+                    }
+                    Err(_) => {
+                        c.current_dir(r.git_dir());
+                    }
+                }
+            }
             if !proc::run(c)?.success() {
                 return Err(die(format!(
                     "fatal: {}: rejected by sendemail-validate hook",
