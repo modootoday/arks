@@ -52,7 +52,7 @@ default-members = [
 edition = "2024"
 license = "Apache-2.0 OR MIT"
 rust-version = "1.89"
-version = "2.2.0"
+version = "2.2.1"
 repository = "https://github.com/modootoday/arks"
 homepage = "https://arks.build/"
 readme = "README.md"
@@ -60,27 +60,27 @@ keywords = ["git", "vcs", "cli", "concurrency"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
-arks-config = { version = "2.2.0", path = "crates/arks-config" }
-arks-net = { version = "2.2.0", path = "crates/arks-net" }
-arks-hash = { version = "2.2.0", path = "crates/arks-hash" }
-arks-oid = { version = "2.2.0", path = "crates/arks-oid" }
-arks-object = { version = "2.2.0", path = "crates/arks-object" }
-arks-store = { version = "2.2.0", path = "crates/arks-store" }
-arks-refs = { version = "2.2.0", path = "crates/arks-refs" }
-arks-index = { version = "2.2.0", path = "crates/arks-index" }
-arks-repo = { version = "2.2.0", path = "crates/arks-repo" }
-arks-kinetic = { version = "2.2.0", path = "crates/arks-kinetic" }
-arks-revset = { version = "2.2.0", path = "crates/arks-revset" }
-arks-protocol = { version = "2.2.0", path = "crates/arks-protocol" }
-arks-pack = { version = "2.2.0", path = "crates/arks-pack" }
-arks-remote = { version = "2.2.0", path = "crates/arks-remote" }
-arks-lease = { version = "2.2.0", path = "crates/arks-lease" }
-arks-vfs = { version = "2.2.0", path = "crates/arks-vfs", default-features = false }
-arks-server = { version = "2.2.0", path = "crates/arks-server" }
-arks-hub = { version = "2.2.0", path = "crates/arks-hub" }
-arks-agent = { version = "2.2.0", path = "crates/arks-agent" }
-arks-hostfs = { version = "2.2.0", path = "crates/arks-hostfs" }
-arks = { version = "2.2.0", path = "crates/arks" }
+arks-config = { version = "2.2.1", path = "crates/arks-config" }
+arks-net = { version = "2.2.1", path = "crates/arks-net" }
+arks-hash = { version = "2.2.1", path = "crates/arks-hash" }
+arks-oid = { version = "2.2.1", path = "crates/arks-oid" }
+arks-object = { version = "2.2.1", path = "crates/arks-object" }
+arks-store = { version = "2.2.1", path = "crates/arks-store" }
+arks-refs = { version = "2.2.1", path = "crates/arks-refs" }
+arks-index = { version = "2.2.1", path = "crates/arks-index" }
+arks-repo = { version = "2.2.1", path = "crates/arks-repo" }
+arks-kinetic = { version = "2.2.1", path = "crates/arks-kinetic" }
+arks-revset = { version = "2.2.1", path = "crates/arks-revset" }
+arks-protocol = { version = "2.2.1", path = "crates/arks-protocol" }
+arks-pack = { version = "2.2.1", path = "crates/arks-pack" }
+arks-remote = { version = "2.2.1", path = "crates/arks-remote" }
+arks-lease = { version = "2.2.1", path = "crates/arks-lease" }
+arks-vfs = { version = "2.2.1", path = "crates/arks-vfs", default-features = false }
+arks-server = { version = "2.2.1", path = "crates/arks-server" }
+arks-hub = { version = "2.2.1", path = "crates/arks-hub" }
+arks-agent = { version = "2.2.1", path = "crates/arks-agent" }
+arks-hostfs = { version = "2.2.1", path = "crates/arks-hostfs" }
+arks = { version = "2.2.1", path = "crates/arks" }
 crc32fast = "1.4"
 libc = "0.2"
 # zlib-rs: faster pack inflate than miniz on the smart-HTTP clone hot path
