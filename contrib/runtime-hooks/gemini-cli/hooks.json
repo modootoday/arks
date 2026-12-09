@@ -8,7 +8,7 @@
           {
             "type": "command",
             "command": "node ./scripts/arks-gap-hook.mjs",
-            "timeout": 5
+            "timeout": 5000
           }
         ]
       }
@@ -20,7 +20,7 @@
           {
             "type": "command",
             "command": "node ./scripts/arks-gap-hook.mjs",
-            "timeout": 5
+            "timeout": 5000
           }
         ]
       }
