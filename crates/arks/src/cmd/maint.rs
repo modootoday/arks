@@ -98,6 +98,9 @@ pub fn cmd_gc(args: &[String]) -> CliResult<()> {
         }
     }
     drop(repo);
+    if let Ok(mut repo_k) = open_repo() {
+        let _ = crate::cmd::kinetic::mode::compact_kinetic_if_enabled(&mut repo_k);
+    }
     if cfg.get("gc.packrefs").as_deref() != Some("false") {
         crate::cmd::inspect::cmd_pack_refs(&["--all".to_string(), "--prune".to_string()])?;
     }
@@ -216,7 +219,7 @@ SUBCOMMANDS:
   stop
   gc-journal [--retain <N>] [--json]
 
-TASKS: gc, commit-graph, prefetch, loose-objects, incremental-repack, pack-refs
+TASKS: gc, commit-graph, prefetch, loose-objects, incremental-repack, pack-refs, kinetic-gc
 ";
 
 pub fn cmd_maintenance(args: &[String]) -> CliResult<()> {
@@ -360,6 +363,7 @@ fn cmd_maintenance_run(args: &[String]) -> CliResult<()> {
                 | "loose-objects"
                 | "incremental-repack"
                 | "pack-refs"
+                | "kinetic-gc"
         ) {
             return Err(CliError::Usage(format!(
                 "maintenance run: unknown task {t:?}"
@@ -389,6 +393,9 @@ fn cmd_maintenance_run(args: &[String]) -> CliResult<()> {
     for task in &tasks {
         match task.as_str() {
             "gc" => {
+                if let Ok(mut rk) = open_repo() {
+                    let _ = crate::cmd::kinetic::mode::compact_kinetic_if_enabled(&mut rk);
+                }
                 run_repack(&RepackOpts {
                     all: true,
                     delete: true,
@@ -404,6 +411,9 @@ fn cmd_maintenance_run(args: &[String]) -> CliResult<()> {
                 crate::cmd::commit_graph::cmd_commit_graph(&cg_args)?;
             }
             "loose-objects" => {
+                if let Ok(mut rk) = open_repo() {
+                    let _ = crate::cmd::kinetic::mode::compact_kinetic_if_enabled(&mut rk);
+                }
                 run_repack(&RepackOpts {
                     all: true,
                     delete: true,
@@ -429,7 +439,12 @@ fn cmd_maintenance_run(args: &[String]) -> CliResult<()> {
             }
             "pack-refs" => {
                 let mut r = open_repo()?;
+                let _ = crate::cmd::kinetic::mode::compact_kinetic_if_enabled(&mut r);
                 let _ = r.refs_mut().pack_refs_all()?;
+            }
+            "kinetic-gc" => {
+                let mut r = open_repo()?;
+                crate::cmd::kinetic::mode::compact_kinetic_if_enabled(&mut r)?;
             }
             "prefetch" => {
                 // Safe no-op when no remotes are configured; never spawns stock git.
