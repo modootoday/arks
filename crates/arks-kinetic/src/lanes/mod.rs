@@ -120,6 +120,8 @@ pub struct LaneStatusEntry {
     pub pending_files: usize,
     pub pending_hunks: usize,
     pub conflicts: Vec<LaneConflictDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Repository-wide gitlink OID transition `(old_oid -> new_oid)` for modified submodule paths.
