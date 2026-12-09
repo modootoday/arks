@@ -12,6 +12,7 @@ pub const EFF_WORKTREE: &str = "worktree";
 pub const EFF_INDEX: &str = "index";
 pub const EFF_HISTORY_REWRITE: &str = "history-rewrite";
 pub const EFF_REF_MOVE: &str = "ref-move";
+pub const EFF_HEAD_MOVE: &str = "head-move";
 pub const EFF_REF_DELETE: &str = "ref-delete";
 pub const EFF_REMOTE_PUBLISH: &str = "remote-publish";
 pub const EFF_DISCARD: &str = "discard";
@@ -22,6 +23,8 @@ const KINETIC_VERBS: &[&str] = &[
     "kinetic",
     "sl",
     "draft",
+    "next",
+    "prev",
     "amend",
     "absorb",
     "split",
@@ -92,26 +95,38 @@ const PUSH_FLAG_SPECS: &[EffectFlagSpec] = &[
 const RESET_FLAG_SPECS: &[EffectFlagSpec] = &[
     EffectFlagSpec {
         flag: "--hard",
-        adds: &[EFF_WORKTREE, EFF_INDEX, EFF_REF_MOVE, EFF_DISCARD],
-        summary: "Reset index and working tree, discarding uncommitted changes",
+        adds: &[
+            EFF_WORKTREE,
+            EFF_INDEX,
+            EFF_REF_MOVE,
+            EFF_HEAD_MOVE,
+            EFF_DISCARD,
+        ],
+        summary: "Reset HEAD, index, and working tree, discarding uncommitted changes",
     },
     EffectFlagSpec {
         flag: "--soft",
-        adds: &[EFF_REF_MOVE],
+        adds: &[EFF_REF_MOVE, EFF_HEAD_MOVE],
         summary: "Move HEAD without touching index or working tree",
     },
 ];
 
 const SL_FLAG_SPECS: &[EffectFlagSpec] = &[EffectFlagSpec {
     flag: "--snapshot",
-    adds: &[EFF_SIDECAR],
+    adds: &[EFF_SIDECAR, EFF_HISTORY_REWRITE, EFF_HEAD_MOVE],
     summary: "Record working-tree auto-snapshot into Kinetic sidecar",
+}];
+
+const INIT_FLAG_SPECS: &[EffectFlagSpec] = &[EffectFlagSpec {
+    flag: "--kinetic",
+    adds: &[EFF_SIDECAR, EFF_CONFIG],
+    summary: "Initialize Kinetic sidecar and repository config",
 }];
 
 const KINETIC_FLAG_SPECS: &[EffectFlagSpec] = &[EffectFlagSpec {
     flag: "--purge",
-    adds: &[EFF_DISCARD, EFF_SIDECAR],
-    summary: "Purge .git/arks/kinetic/ sidecar metadata",
+    adds: &[EFF_DISCARD, EFF_SIDECAR, EFF_CONFIG],
+    summary: "Purge .git/arks/kinetic/ sidecar metadata and remove Kinetic keys from .git/config",
 }];
 
 const BRANCH_FLAG_SPECS: &[EffectFlagSpec] = &[
@@ -135,12 +150,12 @@ const BRANCH_FLAG_SPECS: &[EffectFlagSpec] = &[
 const CHECKOUT_FLAG_SPECS: &[EffectFlagSpec] = &[
     EffectFlagSpec {
         flag: "-b",
-        adds: &[EFF_REF_MOVE, EFF_WORKTREE],
+        adds: &[EFF_REF_MOVE, EFF_HEAD_MOVE, EFF_WORKTREE],
         summary: "Create and switch to a new branch",
     },
     EffectFlagSpec {
         flag: "-B",
-        adds: &[EFF_REF_MOVE, EFF_WORKTREE, EFF_DISCARD],
+        adds: &[EFF_REF_MOVE, EFF_HEAD_MOVE, EFF_WORKTREE, EFF_DISCARD],
         summary: "Create or reset a branch and switch to it",
     },
     EffectFlagSpec {
@@ -153,12 +168,12 @@ const CHECKOUT_FLAG_SPECS: &[EffectFlagSpec] = &[
 const SWITCH_FLAG_SPECS: &[EffectFlagSpec] = &[
     EffectFlagSpec {
         flag: "-c",
-        adds: &[EFF_REF_MOVE, EFF_WORKTREE],
+        adds: &[EFF_REF_MOVE, EFF_HEAD_MOVE, EFF_WORKTREE],
         summary: "Create and switch to a new branch",
     },
     EffectFlagSpec {
         flag: "-C",
-        adds: &[EFF_REF_MOVE, EFF_WORKTREE, EFF_DISCARD],
+        adds: &[EFF_REF_MOVE, EFF_HEAD_MOVE, EFF_WORKTREE, EFF_DISCARD],
         summary: "Create or reset a branch and switch to it",
     },
     EffectFlagSpec {
@@ -194,15 +209,23 @@ pub fn command_effects(name: &str) -> &'static [&'static str] {
         "sparse-checkout" | "checkout-index" => &[EFF_WORKTREE],
 
         // Local history & ref movement
-        "commit" => &[EFF_HISTORY_REWRITE, EFF_REF_MOVE, EFF_INDEX],
-        "am" | "cherry-pick" | "revert" | "merge" => {
-            &[EFF_WORKTREE, EFF_INDEX, EFF_HISTORY_REWRITE, EFF_REF_MOVE]
-        }
-        "rebase" | "replay" | "replay-exp" | "filter-branch" => {
-            &[EFF_WORKTREE, EFF_INDEX, EFF_HISTORY_REWRITE, EFF_REF_MOVE]
-        }
-        "reset" => &[EFF_REF_MOVE, EFF_INDEX],
-        "checkout" | "switch" => &[EFF_WORKTREE, EFF_INDEX, EFF_REF_MOVE],
+        "commit" => &[EFF_HISTORY_REWRITE, EFF_REF_MOVE, EFF_HEAD_MOVE, EFF_INDEX],
+        "am" | "cherry-pick" | "revert" | "merge" => &[
+            EFF_WORKTREE,
+            EFF_INDEX,
+            EFF_HISTORY_REWRITE,
+            EFF_REF_MOVE,
+            EFF_HEAD_MOVE,
+        ],
+        "rebase" | "replay" | "replay-exp" | "filter-branch" => &[
+            EFF_WORKTREE,
+            EFF_INDEX,
+            EFF_HISTORY_REWRITE,
+            EFF_REF_MOVE,
+            EFF_HEAD_MOVE,
+        ],
+        "reset" => &[EFF_REF_MOVE, EFF_HEAD_MOVE, EFF_INDEX],
+        "checkout" | "switch" => &[EFF_WORKTREE, EFF_INDEX, EFF_REF_MOVE, EFF_HEAD_MOVE],
         "branch" => &[EFF_REF_MOVE],
         "tag" => &[EFF_REF_MOVE],
         "notes" | "replace" => &[EFF_REF_MOVE],
@@ -212,35 +235,68 @@ pub fn command_effects(name: &str) -> &'static [&'static str] {
         "submodule" | "subtree" => &[EFF_WORKTREE, EFF_INDEX, EFF_CONFIG],
 
         // Config / repo setup / maintenance
-        "init" | "init-db" => &[EFF_CONFIG, EFF_REF_MOVE],
-        "clone" => &[EFF_WORKTREE, EFF_INDEX, EFF_CONFIG, EFF_REF_MOVE],
-        "fetch" | "pull" => &[EFF_REF_MOVE, EFF_WORKTREE],
+        "init" | "init-db" => &[EFF_CONFIG, EFF_REF_MOVE, EFF_HEAD_MOVE],
+        "clone" => &[
+            EFF_WORKTREE,
+            EFF_INDEX,
+            EFF_CONFIG,
+            EFF_REF_MOVE,
+            EFF_HEAD_MOVE,
+        ],
+        "fetch" => &[EFF_REF_MOVE],
+        "pull" => &[EFF_REF_MOVE, EFF_HEAD_MOVE, EFF_WORKTREE, EFF_INDEX],
         "config" | "remote" | "shim" | "credential" | "credential-cache" | "credential-store" => {
             &[EFF_CONFIG]
         }
         "gc" | "repack" | "prune" | "pack-refs" | "commit-graph" | "multi-pack-index"
         | "maintenance" | "rerere" => &[EFF_SIDECAR],
-        "bisect" => &[EFF_WORKTREE, EFF_REF_MOVE],
+        "bisect" => &[EFF_WORKTREE, EFF_REF_MOVE, EFF_HEAD_MOVE],
         "format-patch" | "bundle" => &[EFF_READ],
         "send-email" => &[EFF_REMOTE_PUBLISH],
         "push" => &[EFF_REMOTE_PUBLISH, EFF_REF_MOVE],
 
         // Kinetic commands
-        "draft" => &[EFF_HISTORY_REWRITE, EFF_WORKTREE, EFF_SIDECAR],
-        "amend" | "absorb" | "split" | "fold" | "compose" | "converge" => {
-            &[EFF_HISTORY_REWRITE, EFF_REF_MOVE, EFF_WORKTREE, EFF_SIDECAR]
-        }
-        "undo" | "redo" => &[EFF_REF_MOVE, EFF_WORKTREE, EFF_DISCARD, EFF_SIDECAR],
+        "draft" => &[
+            EFF_HISTORY_REWRITE,
+            EFF_WORKTREE,
+            EFF_INDEX,
+            EFF_HEAD_MOVE,
+            EFF_SIDECAR,
+        ],
+        "next" | "prev" => &[EFF_WORKTREE, EFF_INDEX, EFF_HEAD_MOVE, EFF_SIDECAR],
+        "amend" | "absorb" | "split" | "fold" | "compose" | "converge" => &[
+            EFF_HISTORY_REWRITE,
+            EFF_REF_MOVE,
+            EFF_HEAD_MOVE,
+            EFF_WORKTREE,
+            EFF_INDEX,
+            EFF_SIDECAR,
+        ],
+        "undo" | "redo" => &[
+            EFF_REF_MOVE,
+            EFF_HEAD_MOVE,
+            EFF_WORKTREE,
+            EFF_INDEX,
+            EFF_DISCARD,
+            EFF_SIDECAR,
+        ],
         "op" => &[EFF_SIDECAR],
         "conflict" => &[EFF_SIDECAR],
-        "kinetic" => &[EFF_SIDECAR],
+        "kinetic" => &[EFF_SIDECAR, EFF_CONFIG],
         "lane" => &[EFF_SIDECAR],
         "bookmark" => &[EFF_REF_MOVE, EFF_SIDECAR],
         "stack" => &[EFF_REMOTE_PUBLISH, EFF_REF_MOVE, EFF_SIDECAR],
         "history" => &[EFF_SIDECAR],
-        "workspace" | "ws" => &[EFF_WORKTREE, EFF_SIDECAR],
-        "sandbox" => &[EFF_WORKTREE, EFF_SIDECAR],
-        "swarm" => &[EFF_HISTORY_REWRITE, EFF_REF_MOVE, EFF_SIDECAR],
+        "workspace" | "ws" => &[EFF_WORKTREE, EFF_SIDECAR, EFF_CONFIG],
+        "sandbox" => &[EFF_WORKTREE, EFF_SIDECAR, EFF_CONFIG],
+        "swarm" => &[
+            EFF_HISTORY_REWRITE,
+            EFF_REF_MOVE,
+            EFF_HEAD_MOVE,
+            EFF_WORKTREE,
+            EFF_INDEX,
+            EFF_SIDECAR,
+        ],
         "lease" => &[EFF_SIDECAR],
         "fabric" => &[EFF_SIDECAR],
 
@@ -274,7 +330,14 @@ pub fn subcommand_effects(parent: &str, sub: &str) -> &'static [&'static str] {
         ("stack", "submit") => &[EFF_REMOTE_PUBLISH, EFF_REF_MOVE, EFF_SIDECAR],
 
         ("op", "log") => &[EFF_READ],
-        ("op", "restore" | "revert") => &[EFF_REF_MOVE, EFF_WORKTREE, EFF_DISCARD, EFF_SIDECAR],
+        ("op", "restore" | "revert") => &[
+            EFF_REF_MOVE,
+            EFF_HEAD_MOVE,
+            EFF_WORKTREE,
+            EFF_INDEX,
+            EFF_DISCARD,
+            EFF_SIDECAR,
+        ],
 
         ("conflict", "list" | "inspect") => &[EFF_READ],
         ("conflict", "resolve") => &[EFF_HISTORY_REWRITE, EFF_WORKTREE, EFF_SIDECAR],
@@ -285,22 +348,44 @@ pub fn subcommand_effects(parent: &str, sub: &str) -> &'static [&'static str] {
         ("history", "reword") => &[EFF_HISTORY_REWRITE, EFF_REF_MOVE, EFF_SIDECAR],
 
         ("kinetic", "status") => &[EFF_READ],
-        ("kinetic", "enable" | "gc-journal") => &[EFF_SIDECAR],
-        ("kinetic", "disable") => &[EFF_SIDECAR, EFF_REF_MOVE],
+        ("kinetic", "enable") => &[EFF_SIDECAR, EFF_CONFIG],
+        ("kinetic", "gc-journal") => &[EFF_SIDECAR],
+        ("kinetic", "disable") => &[
+            EFF_SIDECAR,
+            EFF_REF_MOVE,
+            EFF_HEAD_MOVE,
+            EFF_WORKTREE,
+            EFF_INDEX,
+        ],
+        ("kinetic", other) if other != "kinetic" => command_effects(other),
 
         ("workspace" | "ws", "list" | "vfs-probe") => &[EFF_READ],
-        ("workspace" | "ws", "spawn" | "exec" | "scan" | "mount" | "unmount") => {
-            &[EFF_WORKTREE, EFF_SIDECAR]
-        }
+        ("workspace" | "ws", "spawn") => &[EFF_WORKTREE, EFF_SIDECAR, EFF_CONFIG],
+        ("workspace" | "ws", "exec" | "scan" | "mount" | "unmount") => &[EFF_WORKTREE, EFF_SIDECAR],
         ("workspace" | "ws", "remove") => &[EFF_WORKTREE, EFF_DISCARD, EFF_SIDECAR],
 
         ("sandbox", "list" | "eval") => &[EFF_READ],
-        ("sandbox", "fork" | "write") => &[EFF_WORKTREE, EFF_SIDECAR],
+        ("sandbox", "fork") => &[EFF_WORKTREE, EFF_SIDECAR, EFF_CONFIG],
+        ("sandbox", "write") => &[EFF_WORKTREE, EFF_SIDECAR],
         ("sandbox", "commit") => &[EFF_HISTORY_REWRITE, EFF_SIDECAR],
-        ("sandbox", "promote") => &[EFF_HISTORY_REWRITE, EFF_REF_MOVE, EFF_SIDECAR],
+        ("sandbox", "promote") => &[
+            EFF_HISTORY_REWRITE,
+            EFF_REF_MOVE,
+            EFF_HEAD_MOVE,
+            EFF_WORKTREE,
+            EFF_INDEX,
+            EFF_SIDECAR,
+        ],
         ("sandbox", "discard") => &[EFF_DISCARD, EFF_SIDECAR],
 
-        ("swarm", "integrate") => &[EFF_HISTORY_REWRITE, EFF_REF_MOVE, EFF_SIDECAR],
+        ("swarm", "integrate") => &[
+            EFF_HISTORY_REWRITE,
+            EFF_REF_MOVE,
+            EFF_HEAD_MOVE,
+            EFF_WORKTREE,
+            EFF_INDEX,
+            EFF_SIDECAR,
+        ],
 
         ("lease", "list" | "check" | "inspect") => &[EFF_READ],
         ("lease", "acquire" | "grant" | "release" | "expire") => &[EFF_SIDECAR],
@@ -329,6 +414,7 @@ pub fn command_effect_flags(name: &str) -> &'static [EffectFlagSpec] {
         "push" | "lane" | "stack" => PUSH_FLAG_SPECS,
         "reset" => RESET_FLAG_SPECS,
         "sl" => SL_FLAG_SPECS,
+        "init" | "init-db" => INIT_FLAG_SPECS,
         "kinetic" => KINETIC_FLAG_SPECS,
         "branch" => BRANCH_FLAG_SPECS,
         "checkout" => CHECKOUT_FLAG_SPECS,
@@ -491,6 +577,7 @@ pub fn explain_argv(argv: &[String]) -> ExplainedEffects {
     let mut hard_flag = false;
     let mut purge_flag = false;
     let mut snapshot_flag = false;
+    let mut kinetic_flag = false;
     let mut fetch_only_flag = false;
     let mut read_only_flag = false;
     let mut all_or_mirror_flag = false;
@@ -531,6 +618,9 @@ pub fn explain_argv(argv: &[String]) -> ExplainedEffects {
             }
             if a == "--snapshot" {
                 snapshot_flag = true;
+            }
+            if a == "--kinetic" {
+                kinetic_flag = true;
             }
             if a == "--fetch-only" {
                 fetch_only_flag = true;
@@ -774,6 +864,7 @@ pub fn explain_argv(argv: &[String]) -> ExplainedEffects {
                     EFF_WORKTREE.into(),
                     EFF_INDEX.into(),
                     EFF_REF_MOVE.into(),
+                    EFF_HEAD_MOVE.into(),
                     EFF_DISCARD.into(),
                 ];
             }
@@ -787,12 +878,25 @@ pub fn explain_argv(argv: &[String]) -> ExplainedEffects {
         }
         "sl" => {
             if snapshot_flag {
-                effects = vec![EFF_READ.into(), EFF_SIDECAR.into()];
+                effects = vec![
+                    EFF_READ.into(),
+                    EFF_SIDECAR.into(),
+                    EFF_HISTORY_REWRITE.into(),
+                    EFF_HEAD_MOVE.into(),
+                ];
+            }
+        }
+        "init" | "init-db" => {
+            if kinetic_flag {
+                effects.push(EFF_SIDECAR.into());
+                effects.push(EFF_CONFIG.into());
             }
         }
         "kinetic" => {
             if purge_flag {
                 effects.push(EFF_DISCARD.into());
+                effects.push(EFF_SIDECAR.into());
+                effects.push(EFF_CONFIG.into());
             }
         }
         "history" => {
@@ -963,5 +1067,55 @@ mod tests {
         let force_push = explain_argv(&vecs(&["push", "--force-with-lease", "origin", "feat"]));
         assert!(force_push.force);
         assert!(force_push.effects.contains(&"remote-publish".to_string()));
+    }
+
+    #[test]
+    fn explain_issue_787_head_move_and_kinetic_lifecycle_config() {
+        let en = explain_argv(&vecs(&["kinetic", "enable"]));
+        assert!(en.effects.contains(&"sidecar".to_string()));
+        assert!(en.effects.contains(&"config".to_string()));
+
+        let init_plain = explain_argv(&vecs(&["init", "repo"]));
+        assert!(init_plain.effects.contains(&"config".to_string()));
+        assert!(init_plain.effects.contains(&"head-move".to_string()));
+        assert!(!init_plain.effects.contains(&"sidecar".to_string()));
+
+        let init_kin = explain_argv(&vecs(&["init", "--kinetic", "repo"]));
+        assert!(init_kin.effects.contains(&"sidecar".to_string()));
+        assert!(init_kin.effects.contains(&"config".to_string()));
+        assert!(init_kin.effects.contains(&"head-move".to_string()));
+
+        let dis = explain_argv(&vecs(&["kinetic", "disable"]));
+        assert!(dis.effects.contains(&"sidecar".to_string()));
+        assert!(dis.effects.contains(&"head-move".to_string()));
+        assert!(!dis.effects.contains(&"config".to_string()));
+
+        let dis_purge = explain_argv(&vecs(&["kinetic", "disable", "--purge"]));
+        assert!(dis_purge.effects.contains(&"discard".to_string()));
+        assert!(dis_purge.effects.contains(&"config".to_string()));
+
+        let ws_spawn = explain_argv(&vecs(&["ws", "spawn", "w1", "--cow"]));
+        assert!(ws_spawn.effects.contains(&"worktree".to_string()));
+        assert!(ws_spawn.effects.contains(&"sidecar".to_string()));
+        assert!(ws_spawn.effects.contains(&"config".to_string()));
+
+        let sbx_fork = explain_argv(&vecs(&["sandbox", "fork", "--count", "1"]));
+        assert!(sbx_fork.effects.contains(&"worktree".to_string()));
+        assert!(sbx_fork.effects.contains(&"sidecar".to_string()));
+        assert!(sbx_fork.effects.contains(&"config".to_string()));
+
+        for args in [
+            &["draft", "-m", "x"][..],
+            &["kinetic", "draft", "-m", "x"][..],
+            &["next"][..],
+            &["prev"][..],
+        ] {
+            let exp = explain_argv(&vecs(args));
+            assert!(
+                exp.effects.contains(&"head-move".to_string()),
+                "missing head-move for {args:?}: {:?}",
+                exp.effects
+            );
+        }
     }
 }
