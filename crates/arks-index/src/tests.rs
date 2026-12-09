@@ -967,4 +967,27 @@ mod tests {
         assert_eq!(r3, Some(Ok(())));
         assert_eq!(visited, vec!["README.md", "docs/a.md"]);
     }
+
+    #[test]
+    fn write_index_locked_increments_lock_creation_counter() {
+        let dir = TempDir::new().unwrap();
+        let index_path = dir.path().join("index");
+        let idx = Index {
+            version: 2,
+            entries: vec![sample_entry("tracked.txt", 0)],
+            extensions: vec![],
+        };
+
+        let before = crate::index_lock_creations();
+        idx.write_path(&index_path, OidKind::Sha1).unwrap();
+        let after = crate::index_lock_creations();
+        assert!(
+            after > before,
+            "expected index_lock_creations to increment ({before} -> {after})"
+        );
+
+        let lock = crate::index_lock_path(&index_path);
+        fs::write(&lock, b"external\n").unwrap();
+        assert!(idx.write_path(&index_path, OidKind::Sha1).is_err());
+    }
 }
