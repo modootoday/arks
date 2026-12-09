@@ -495,15 +495,53 @@ pub fn upsert_change_id_trailer(message: &str, uid: ChangeUid) -> String {
         return format!("{trailer_line}\n");
     }
 
-    // If the final paragraph already looks like Git trailers (`Key: Value`),
-    // append directly; otherwise separate with a blank line per git-interpret-trailers.
-    let last_line = trimmed_end.lines().last().unwrap_or("");
-    let ends_with_trailer = is_trailer_line(last_line);
-    if ends_with_trailer {
+    // Only append directly into the final paragraph when it is a genuine Git trailer block
+    // preceded by at least one blank line per git-interpret-trailers(1). A single-line
+    // subject containing a colon (e.g. `swarm: integrate ...` or `feat: ...`) MUST get a
+    // blank line separator before `Arks-Change-Id:`.
+    if has_trailing_trailer_block(trimmed_end) {
         format!("{trimmed_end}\n{trailer_line}\n")
     } else {
         format!("{trimmed_end}\n\n{trailer_line}\n")
     }
+}
+
+/// Remove any `Arks-Change-Id:` trailer lines while collapsing redundant trailing blank lines.
+pub fn strip_change_id_trailers(message: &str) -> String {
+    let prefix = format!("{CHANGE_ID_TRAILER_KEY}:");
+    let kept: Vec<&str> = message
+        .lines()
+        .filter(|line| !line.trim().starts_with(&prefix))
+        .collect();
+    let trimmed = kept.join("\n");
+    let trimmed = trimmed.trim_end_matches('\n');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}\n")
+    }
+}
+
+fn has_trailing_trailer_block(trimmed_end: &str) -> bool {
+    let normalized = trimmed_end.replace("\r\n", "\n");
+    let Some((before, last_para)) = normalized.rsplit_once("\n\n") else {
+        return false;
+    };
+    if before.trim().is_empty() || last_para.trim().is_empty() {
+        return false;
+    }
+    let mut saw_trailer = false;
+    for line in last_para.lines() {
+        if is_trailer_line(line) {
+            saw_trailer = true;
+        } else if saw_trailer && (line.starts_with(' ') || line.starts_with('\t')) {
+            // Indented trailer continuation line.
+            continue;
+        } else {
+            return false;
+        }
+    }
+    saw_trailer
 }
 
 fn is_trailer_line(line: &str) -> bool {
@@ -871,5 +909,37 @@ Change-Id: Icafebabecafebabecafebabecafebabecafebabe
                 "must accept valid stack id `{good}`"
             );
         }
+    }
+
+    #[test]
+    fn upsert_change_id_trailer_inserts_blank_line_after_subject_or_body_without_trailers() {
+        let uid = ChangeUid([7u8; 16]);
+        let b32 = uid.to_base32();
+
+        // Regression (#771): `swarm: integrate ...` single-line subject has `:` + space
+        // and MUST still be separated from `Arks-Change-Id:` by a blank line.
+        let subj_only = "swarm: integrate 1 agent revision(s) onto main\n";
+        assert_eq!(
+            upsert_change_id_trailer(subj_only, uid),
+            format!("swarm: integrate 1 agent revision(s) onto main\n\nArks-Change-Id: {b32}\n")
+        );
+
+        let with_body = "feat: add policy check\n\nFirst body paragraph.\n";
+        assert_eq!(
+            upsert_change_id_trailer(with_body, uid),
+            format!("feat: add policy check\n\nFirst body paragraph.\n\nArks-Change-Id: {b32}\n")
+        );
+
+        // Existing trailer block after a blank line receives trailer directly without extra blank line.
+        let with_trailer_block = "feat: signed\n\nSigned-off-by: Dev <dev@example.com>\n";
+        assert_eq!(
+            upsert_change_id_trailer(with_trailer_block, uid),
+            format!("feat: signed\n\nSigned-off-by: Dev <dev@example.com>\nArks-Change-Id: {b32}\n")
+        );
+
+        assert_eq!(
+            strip_change_id_trailers(&upsert_change_id_trailer(with_body, uid)),
+            "feat: add policy check\n\nFirst body paragraph.\n"
+        );
     }
 }

@@ -77,7 +77,8 @@ pub use dsse::{
 };
 pub use envelope::{
     ActorKind, CHANGE_ID_TRAILER_KEY, ChangeUid, KineticEnvelope, MutationCause, MutationEdge,
-    ProvenanceHeader, Visibility, extract_change_id_trailer, upsert_change_id_trailer,
+    ProvenanceHeader, Visibility, extract_change_id_trailer, strip_change_id_trailers,
+    upsert_change_id_trailer,
 };
 pub use error::KineticError;
 pub use format::{
