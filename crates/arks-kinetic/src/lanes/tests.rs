@@ -1235,3 +1235,67 @@ fn issue_797_submodule_gitlink_lane_bump_assign_commit_and_conflict() {
         "expected InvalidConflict on overlapping gitlink bump, got: {conflict_err}"
     );
 }
+
+#[test]
+fn issue_798_scan_working_tree_prunes_gitignore_and_trusts_clean_index() {
+    use std::time::{Duration, SystemTime};
+
+    let dir = TempDir::new().unwrap();
+    let (repo, head) = init_repo_with_files(
+        dir.path(),
+        &[
+            (".gitignore", b"node_modules/\n*.log\n"),
+            ("pkg/.gitignore", b"dist/\n"),
+            ("src/lib.rs", b"pub fn ok() -> i32 { 1 }\n"),
+            ("pkg/app.rs", b"pub fn app() -> i32 { 2 }\n"),
+        ],
+    );
+
+    // Populate gitignored directories that must be pruned without showing up untracked.
+    fs::create_dir_all(dir.path().join("node_modules/dep/sub")).unwrap();
+    fs::write(dir.path().join("node_modules/dep/sub/index.js"), "ignored").unwrap();
+    fs::write(dir.path().join("debug.log"), "ignored").unwrap();
+    fs::create_dir_all(dir.path().join("pkg/dist")).unwrap();
+    fs::write(dir.path().join("pkg/dist/bundle.js"), "ignored").unwrap();
+
+    // Seed a valid .git/index whose mtime is strictly newer than clean files so the stat cache hits.
+    let head_tree = crate::lanes::projection::commit_tree_oid(&repo, &head).unwrap();
+    let flat = flatten_tree_with_mode(&repo, OidKind::Sha1, head_tree).unwrap();
+    crate::lanes::projection::sync_index_to_tree(&repo, Some(dir.path()), head_tree).unwrap();
+    let index_path = repo.index_path();
+    let future = SystemTime::now() + Duration::from_secs(10);
+    let times = fs::FileTimes::new().set_modified(future);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&index_path)
+        .unwrap()
+        .set_times(times)
+        .unwrap();
+
+    let state = crate::lanes::projection::scan_working_tree(&repo, dir.path(), &flat).unwrap();
+    assert!(
+        state.untracked_paths.is_empty(),
+        "gitignored files must not appear untracked: {:?}",
+        state.untracked_paths
+    );
+    assert!(state.modified_paths.is_empty());
+    assert!(state.deleted_paths.is_empty());
+    assert_eq!(
+        state.wt_files.get("src/lib.rs").and_then(|e| e.clean_oid),
+        flat.get("src/lib.rs").map(|(_, o)| *o),
+        "clean tracked file matching index stat cache should record clean_oid without reading body"
+    );
+
+    // Editing a file must invalidate the stat cache and surface in modified_paths.
+    fs::write(dir.path().join("src/lib.rs"), "pub fn ok() -> i32 { 42 }\n").unwrap();
+    let edited = crate::lanes::projection::scan_working_tree(&repo, dir.path(), &flat).unwrap();
+    assert!(edited.modified_paths.contains("src/lib.rs"));
+    assert!(
+        edited
+            .wt_files
+            .get("src/lib.rs")
+            .and_then(|e| e.clean_oid)
+            .is_none(),
+        "modified file must bypass clean_oid and read fresh working tree bytes"
+    );
+}
