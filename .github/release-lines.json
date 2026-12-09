@@ -52,7 +52,7 @@
       "docs_source": true,
       "feature_freeze": false,
       "eol": null,
-      "notes": "Default branch hosting GitHub Pages (arks.build), scheduled control-plane workflows, Dependabot, and shared governance. Must remain OSV CVE-0."
+      "notes": "Default branch carrying the 2.x GA codebase baseline alongside GitHub Pages (arks.build), scheduled control-plane workflows, Dependabot, and shared governance. Must remain OSV CVE-0."
     },
     {
       "id": "v1.0",

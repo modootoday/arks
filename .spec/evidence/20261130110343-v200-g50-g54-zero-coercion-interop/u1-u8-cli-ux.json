@@ -1,0 +1,27 @@
+{
+  "gate": "v2.0-cli-ux-adaptive-factory-governance",
+  "sot": "arks-cli-personality-factory",
+  "companion_sot": "arks-v2-nextgen-kinetic-architecture",
+  "status": "PASS",
+  "in_docker": true,
+  "arks_version": "arks version 1.3.0",
+  "stock_git_version": "git version 2.39.5",
+  "elapsed_secs": 1.8,
+  "git_fsck_errors": 0,
+  "leaked_internal_tokens": 0,
+  "bogus_git_manpage_fallbacks": 0,
+  "od1_sidecar_mutations_on_readonly": 0,
+  "metrics": {
+    "help_cases_verified": 72,
+    "arks_help_json_commands": 128
+  },
+  "checks": {
+    "u1_help_hierarchy_and_nested_subcommands": "PASS",
+    "u1_u3_help_json_introspection_and_isolation": "PASS",
+    "u4_od1_readonly_safety": "PASS",
+    "u2_u3_umbrella_workspace_lease_and_json_symmetry": "PASS",
+    "u4_completions_typos_shim_and_doctor": "PASS",
+    "u5_zero_leaked_governance_tokens": "PASS",
+    "u6_personality_isolation_and_git_fsck": "PASS"
+  }
+}

@@ -14,7 +14,7 @@ rel:
 
 # Product naming lock
 
-Version **0.3.0**. Normative **product / crate / bin** identity and **public sub-brand family** for this repository. Collision research lives in [[research:root/20261108170644]]; this SoT records the owner lock. Expansion lock below records an owner-directed brand story for multi-agent revision contention (not a second product identity).
+Version **0.3.1**. Normative **product / crate / bin** identity and **public sub-brand family** for this repository. Collision research lives in [[research:root/20261108170644]]; this SoT records the owner lock. Expansion lock below records an owner-directed brand story for multi-agent revision contention (not a second product identity).
 
 ## Rule
 
@@ -42,14 +42,14 @@ Version **0.3.0**. Normative **product / crate / bin** identity and **public sub
 | Sub-brand | Scope (same single `arks` binary) | Entry commands |
 |-----------|-----------------------------------|----------------|
 | **Arks Core** | Drop-in Git-symmetric CLI, scoped leases, batched writes, sharded refs, shared-index, Reftable, native LFS, same `.git` on disk | `alias git=arks`, `arks status`, `arks lease …` |
-| **Arks Kinetic** | Opt-in dual-plane revision mode under `.git/arks/v2/`: stacked `ChangeUid` commits, non-blocking conflicts, lock-free `K-Journal` undo, 100+ concurrent workspaces, `push --onto`, Zero-Node Graph UI | `arks kinetic enable`, `arks sl`, `arks ws`, `arks undo`, `arks ui` |
+| **Arks Kinetic** | Opt-in dual-plane revision mode under `.git/arks/kinetic/`: stacked `ChangeUid` commits, non-blocking conflicts, lock-free `K-Journal` undo, portable `refs/notes/arks/meta` history, 100+ concurrent workspaces, `push --onto`, Zero-Node Graph UI | `arks kinetic enable`, `arks sl`, `arks ws`, `arks undo`, `arks history`, `arks ui` |
 | **Arks Hub** | Flat forge collaboration client (`gh` command parity on the same `arks` binary) | `alias gh=arks`, `arks pr`, `arks issue`, `arks auth` |
 | **Arks Serve** | Single-binary self-hosted forge (Smart HTTP, in-process SSH & TLS, SSR Web UI, REST API, RBAC/2FA/audit) | `arks serve --root …` |
 | **Arks Daemon** | Native `git://` daemon parity | `arks daemon …` |
 
 8. Sub-brand constraints:
    - Never name the core drop-in capability `Arks Git` (violates the no-`git`-substring trademark guardrail in Constraints #1–#2); use **Arks Core** under tagline **arks for Git**.
-   - Never brand Kinetic Mode as `Kinetic v2` or `Kinetic V2`; use **Arks Kinetic** (reserve `v1.3.0` / `v2.0` strictly for release tags, migration notes, on-disk `.git/arks/v2/` paths, and verification receipts).
+   - Never brand Kinetic Mode as `Kinetic v2` or `Kinetic V2`; use **Arks Kinetic** (reserve `v1.3.0` / `v2.0` strictly for release tags, migration notes, and verification receipts; on-disk paths stay version-free under `.git/arks/kinetic/` per [[sot:root/arks-repository-layout-and-history-preservation]]).
    - Never imply sub-brands ship as separate binaries or crates; single release = **`arks` only**.
 
 ### Constraints that remain in force

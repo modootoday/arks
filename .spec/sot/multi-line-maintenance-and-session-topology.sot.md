@@ -3,7 +3,7 @@ id: sot:root/multi-line-maintenance-and-session-topology
 title: Centralized multi-line maintenance control plane and 4-session agy topology
 status: active
 created: 2026-11-30T11:35:00Z
-updated: 2026-12-02T15:35:00Z
+updated: 2026-12-09T02:00:00Z
 tags: [governance, maintenance, multi-branch, security, cve, backport, agy, parallelism, sessions, changelog, release-cadence, self-healing]
 verify: manual
 rel:
@@ -16,6 +16,7 @@ rel:
     - adr:root/20261119220000
     - adr:root/20261128035000
     - adr:root/20261130113500
+    - adr:root/20261209020000
     - research:root/20261201203000
   governs:
     - .github/release-lines.json
@@ -344,16 +345,17 @@ post-merge reconciliation (`.github/workflows/close-port-conflicts.yml`):
      `port/none`, default Level A1 `needs-human`). Normative contract: [[sot:root/public-surface]]
      Rule 35 and `.agents/skills/docs-release-sync/SKILL.md`.
 
-## 6. Future `v2.0` GA Promotion Runbook
+## 6. `v2.0` GA Promotion Topology (Option B)
 
-When `v2.0.0` completes clean-room certification and ships GA (Level A2 owner action):
+Per [[adr:root/20261209020000]], `modootoday/arks` retains the 3-branch topology (`main`, `v1.0`,
+`v2.0`) while promoting `main`'s codebase to the `2.x` GA baseline (`21` crates, Kinetic):
 
-1. Promote `v2.0` into `main` so `main` becomes the active `2.x` GA trunk + control plane,
-   preserving every shipped `1.x` section in `main:CHANGELOG.md` chronologically below `2.0.0`.
-2. Keep `v1.0` as the `ga-lts` maintenance line until its `eol` date.
-3. Remove the separate `v2.0` branch entry from `.github/release-lines.json` and
-   `.github/dependabot.yml`, reducing active maintained lines to two (`main` + `v1.0`).
-4. Update `SECURITY.md` supported-version table in the same governance wave.
+1. `main` carries the `2.x` GA workspace, packaging, deploy, specs, skills, public surface, and
+   centralized control-plane workflows.
+2. `v1.0` stays the feature-frozen `ga-lts` maintenance line (`18` crates, zero Kinetic) until its
+   `eol` date.
+3. `v2.0` stays the active `2.x` GA release branch (`21` crates), keeping release-line isolation
+   clean alongside `main`.
 
 ## 7. Verification
 

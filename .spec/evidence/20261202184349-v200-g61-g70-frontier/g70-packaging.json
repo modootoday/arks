@@ -1,0 +1,248 @@
+{
+  "gate": "G70",
+  "name": "Global Packaging & Distribution Readiness (offline dry-run)",
+  "frozen_version": "1.3.0",
+  "external_publish_executed": false,
+  "passed": true,
+  "checks_passed": 7,
+  "checks_total": 7,
+  "checks": [
+    {
+      "name": "npm_8_target_packaging",
+      "passed": true,
+      "targets_verified": 8,
+      "node_runtime_available": false,
+      "verification_mode": "static_zero_node",
+      "errors": []
+    },
+    {
+      "name": "rubygems_8_target_packaging",
+      "passed": true,
+      "syntax_mode": "static",
+      "targets_verified": 8,
+      "arm64_mingw_ucrt_dry_run_built": false,
+      "errors": []
+    },
+    {
+      "name": "manylinux_2_28_glibc_audit",
+      "passed": true,
+      "synthetic_cases_passed": true,
+      "binary_audit": {
+        "binary": "/target/debug/arks",
+        "max_allowed_glibc": "2.28",
+        "detected_max_glibc": "2.39",
+        "detected_versions": [
+          "2.2.5",
+          "2.3",
+          "2.3.4",
+          "2.4",
+          "2.5",
+          "2.9",
+          "2.10",
+          "2.13",
+          "2.14",
+          "2.15",
+          "2.16",
+          "2.17",
+          "2.18",
+          "2.25",
+          "2.27",
+          "2.28",
+          "2.29",
+          "2.30",
+          "2.32",
+          "2.33",
+          "2.34",
+          "2.39"
+        ],
+        "exceeding_versions": [
+          "2.29",
+          "2.30",
+          "2.32",
+          "2.33",
+          "2.34",
+          "2.39"
+        ],
+        "exceeding_symbols": [
+          {
+            "symbol": "log2",
+            "version": "2.29"
+          },
+          {
+            "symbol": "posix_spawn_file_actions_addchdir_np",
+            "version": "2.29"
+          },
+          {
+            "symbol": "gettid",
+            "version": "2.30"
+          },
+          {
+            "symbol": "pthread_getattr_np",
+            "version": "2.32"
+          },
+          {
+            "symbol": "fstat64",
+            "version": "2.33"
+          },
+          {
+            "symbol": "fstatat64",
+            "version": "2.33"
+          },
+          {
+            "symbol": "lstat64",
+            "version": "2.33"
+          },
+          {
+            "symbol": "stat64",
+            "version": "2.33"
+          },
+          {
+            "symbol": "__libc_start_main",
+            "version": "2.34"
+          },
+          {
+            "symbol": "dlclose",
+            "version": "2.34"
+          },
+          {
+            "symbol": "dlerror",
+            "version": "2.34"
+          },
+          {
+            "symbol": "dlopen",
+            "version": "2.34"
+          },
+          {
+            "symbol": "dlsym",
+            "version": "2.34"
+          },
+          {
+            "symbol": "pthread_attr_getguardsize",
+            "version": "2.34"
+          },
+          {
+            "symbol": "pthread_attr_getstack",
+            "version": "2.34"
+          },
+          {
+            "symbol": "pthread_attr_setstacksize",
+            "version": "2.34"
+          },
+          {
+            "symbol": "pthread_create",
+            "version": "2.34"
+          },
+          {
+            "symbol": "pthread_detach",
+            "version": "2.34"
+          },
+          {
+            "symbol": "pthread_join",
+            "version": "2.34"
+          },
+          {
+            "symbol": "pthread_key_create",
+            "version": "2.34"
+          },
+          {
+            "symbol": "pthread_key_delete",
+            "version": "2.34"
+          },
+          {
+            "symbol": "pthread_mutex_trylock",
+            "version": "2.34"
+          },
+          {
+            "symbol": "pthread_mutexattr_destroy",
+            "version": "2.34"
+          },
+          {
+            "symbol": "pthread_mutexattr_init",
+            "version": "2.34"
+          },
+          {
+            "symbol": "pthread_mutexattr_settype",
+            "version": "2.34"
+          },
+          {
+            "symbol": "pthread_setname_np",
+            "version": "2.34"
+          },
+          {
+            "symbol": "pthread_setspecific",
+            "version": "2.34"
+          },
+          {
+            "symbol": "pidfd_getpid",
+            "version": "2.39"
+          },
+          {
+            "symbol": "pidfd_spawnp",
+            "version": "2.39"
+          }
+        ],
+        "compliant": false,
+        "advisory": true,
+        "method": "readelf",
+        "status": "advisory"
+      },
+      "errors": []
+    },
+    {
+      "name": "debian_deb_pure_python_builder",
+      "passed": true,
+      "arches_verified": [
+        "amd64",
+        "arm64"
+      ],
+      "dpkg_deb_cross_check": true,
+      "errors": []
+    },
+    {
+      "name": "rpm_distroless_helm_lints",
+      "passed": true,
+      "helm_templates_checked": [
+        "deployment.yaml",
+        "service.yaml"
+      ],
+      "errors": []
+    },
+    {
+      "name": "winget_and_tap_scoop_sync",
+      "passed": true,
+      "errors": []
+    },
+    {
+      "name": "cargo_21_crate_workspace_audit",
+      "passed": true,
+      "member_count": 21,
+      "workspace_version": "1.3.0",
+      "pypi_version": "1.3.0",
+      "topological_publish_order": [
+        "arks-config",
+        "arks-hash",
+        "arks-hostfs",
+        "arks-oid",
+        "arks-protocol",
+        "arks-net",
+        "arks-index",
+        "arks-object",
+        "arks-refs",
+        "arks-agent",
+        "arks-pack",
+        "arks-store",
+        "arks-lease",
+        "arks-repo",
+        "arks-hub",
+        "arks-kinetic",
+        "arks-remote",
+        "arks-revset",
+        "arks-server",
+        "arks-vfs",
+        "arks"
+      ],
+      "bootstrap_script_order_valid": true,
+      "errors": []
+    }
+  ]
+}

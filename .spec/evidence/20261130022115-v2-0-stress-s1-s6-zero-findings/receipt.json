@@ -1,0 +1,759 @@
+{
+  "schema": "arks-stress-receipt/v1",
+  "spec": ".spec/sot/stress-overload-verification.sot.md",
+  "timestamp_utc": "2026-11-30T02:21:15Z",
+  "profile": "overload",
+  "environment": {
+    "in_docker": true,
+    "arks_version": "arks version 1.3.0",
+    "stock_git": "git version 2.43.0",
+    "cpus": 2,
+    "cgroup_memory": "805306368",
+    "nofile_limit": "1024:1024"
+  },
+  "scenarios": {
+    "S1": {
+      "scenario": "S1_local_git_contention",
+      "waves": [
+        {
+          "mode": "stock_git_shared",
+          "workers": 25,
+          "wall_secs": 0.071,
+          "succeeded": 2,
+          "success_rate_pct": 8.0,
+          "commits_per_sec": 28.13,
+          "lock_errors": 22,
+          "ref_cas_errors": 0,
+          "nothing_to_commit": 1,
+          "lease_contention": 0,
+          "other_errors": 0,
+          "p50_ms": 40.34,
+          "p95_ms": 55.18,
+          "p99_ms": 57.46,
+          "integrity": {
+            "fsck_ok": true,
+            "fsck_rc": 0,
+            "fsck_stderr": "",
+            "orphan_locks": 0,
+            "orphan_tmps": 0,
+            "orphan_lock_samples": [],
+            "orphan_tmp_samples": []
+          },
+          "sample_errors": [
+            "add: fatal: Unable to create '/tmp/arks-stress-work-oiu29750/s1-stock_git_shared-25/repo/.git/index.lock': File exists.\n\nAnother git process seems to be running in t",
+            "add: fatal: Unable to create '/tmp/arks-stress-work-oiu29750/s1-stock_git_shared-25/repo/.git/index.lock': File exists.\n\nAnother git process seems to be running in t",
+            "add: fatal: Unable to create '/tmp/arks-stress-work-oiu29750/s1-stock_git_shared-25/repo/.git/index.lock': File exists.\n\nAnother git process seems to be running in t",
+            "add: fatal: Unable to create '/tmp/arks-stress-work-oiu29750/s1-stock_git_shared-25/repo/.git/index.lock': File exists.\n\nAnother git process seems to be running in t",
+            "add: fatal: Unable to create '/tmp/arks-stress-work-oiu29750/s1-stock_git_shared-25/repo/.git/index.lock': File exists.\n\nAnother git process seems to be running in t"
+          ]
+        },
+        {
+          "mode": "arks_shared",
+          "workers": 25,
+          "wall_secs": 0.091,
+          "succeeded": 3,
+          "success_rate_pct": 12.0,
+          "commits_per_sec": 33.06,
+          "lock_errors": 15,
+          "ref_cas_errors": 1,
+          "nothing_to_commit": 6,
+          "lease_contention": 0,
+          "other_errors": 0,
+          "p50_ms": 59.42,
+          "p95_ms": 79.52,
+          "p99_ms": 80.57,
+          "integrity": {
+            "fsck_ok": true,
+            "fsck_rc": 0,
+            "fsck_stderr": "",
+            "orphan_locks": 0,
+            "orphan_tmps": 0,
+            "orphan_lock_samples": [],
+            "orphan_tmp_samples": []
+          },
+          "sample_errors": [
+            "add: error: /tmp/arks-stress-work-oiu29750/s1-arks_shared-25/repo/.git/index.lock (index locked; LOCK-001 exclusive create; LOCK-004 porcelain die-class; HOOK-005 ne",
+            "add: error: /tmp/arks-stress-work-oiu29750/s1-arks_shared-25/repo/.git/index.lock (index locked; LOCK-001 exclusive create; LOCK-004 porcelain die-class; HOOK-005 ne",
+            "add: error: /tmp/arks-stress-work-oiu29750/s1-arks_shared-25/repo/.git/index.lock (index locked; LOCK-001 exclusive create; LOCK-004 porcelain die-class; HOOK-005 ne",
+            "add: error: /tmp/arks-stress-work-oiu29750/s1-arks_shared-25/repo/.git/index.lock (index locked; LOCK-001 exclusive create; LOCK-004 porcelain die-class; HOOK-005 ne",
+            "add: error: /tmp/arks-stress-work-oiu29750/s1-arks_shared-25/repo/.git/index.lock (index locked; LOCK-001 exclusive create; LOCK-004 porcelain die-class; HOOK-005 ne"
+          ]
+        },
+        {
+          "mode": "arks_coordinated_worktrees",
+          "workers": 25,
+          "wall_secs": 0.354,
+          "succeeded": 25,
+          "success_rate_pct": 100.0,
+          "commits_per_sec": 70.59,
+          "lock_errors": 0,
+          "ref_cas_errors": 0,
+          "nothing_to_commit": 0,
+          "lease_contention": 0,
+          "other_errors": 0,
+          "p50_ms": 310.08,
+          "p95_ms": 338.2,
+          "p99_ms": 339.34,
+          "integrity": {
+            "fsck_ok": true,
+            "fsck_rc": 0,
+            "fsck_stderr": "",
+            "orphan_locks": 0,
+            "orphan_tmps": 0,
+            "orphan_lock_samples": [],
+            "orphan_tmp_samples": []
+          },
+          "sample_errors": []
+        },
+        {
+          "mode": "stock_git_shared",
+          "workers": 50,
+          "wall_secs": 0.148,
+          "succeeded": 2,
+          "success_rate_pct": 4.0,
+          "commits_per_sec": 13.56,
+          "lock_errors": 46,
+          "ref_cas_errors": 0,
+          "nothing_to_commit": 2,
+          "lease_contention": 0,
+          "other_errors": 0,
+          "p50_ms": 111.4,
+          "p95_ms": 125.52,
+          "p99_ms": 132.36,
+          "integrity": {
+            "fsck_ok": true,
+            "fsck_rc": 0,
+            "fsck_stderr": "",
+            "orphan_locks": 0,
+            "orphan_tmps": 0,
+            "orphan_lock_samples": [],
+            "orphan_tmp_samples": []
+          },
+          "sample_errors": [
+            "add: fatal: Unable to create '/tmp/arks-stress-work-oiu29750/s1-stock_git_shared-50/repo/.git/index.lock': File exists.\n\nAnother git process seems to be running in t",
+            "add: fatal: Unable to create '/tmp/arks-stress-work-oiu29750/s1-stock_git_shared-50/repo/.git/index.lock': File exists.\n\nAnother git process seems to be running in t",
+            "add: fatal: Unable to create '/tmp/arks-stress-work-oiu29750/s1-stock_git_shared-50/repo/.git/index.lock': File exists.\n\nAnother git process seems to be running in t",
+            "add: fatal: Unable to create '/tmp/arks-stress-work-oiu29750/s1-stock_git_shared-50/repo/.git/index.lock': File exists.\n\nAnother git process seems to be running in t",
+            "add: fatal: Unable to create '/tmp/arks-stress-work-oiu29750/s1-stock_git_shared-50/repo/.git/index.lock': File exists.\n\nAnother git process seems to be running in t"
+          ]
+        },
+        {
+          "mode": "arks_shared",
+          "workers": 50,
+          "wall_secs": 0.187,
+          "succeeded": 5,
+          "success_rate_pct": 10.0,
+          "commits_per_sec": 26.74,
+          "lock_errors": 32,
+          "ref_cas_errors": 6,
+          "nothing_to_commit": 5,
+          "lease_contention": 0,
+          "other_errors": 2,
+          "p50_ms": 152.82,
+          "p95_ms": 167.66,
+          "p99_ms": 169.37,
+          "integrity": {
+            "fsck_ok": true,
+            "fsck_rc": 0,
+            "fsck_stderr": "",
+            "orphan_locks": 0,
+            "orphan_tmps": 0,
+            "orphan_lock_samples": [],
+            "orphan_tmp_samples": []
+          },
+          "sample_errors": [
+            "add: error: /tmp/arks-stress-work-oiu29750/s1-arks_shared-50/repo/.git/index.lock (index locked; LOCK-001 exclusive create; LOCK-004 porcelain die-class; retry after",
+            "add: error: /tmp/arks-stress-work-oiu29750/s1-arks_shared-50/repo/.git/index.lock (index locked; LOCK-001 exclusive create; LOCK-004 porcelain die-class; HOOK-005 ne",
+            "add: error: /tmp/arks-stress-work-oiu29750/s1-arks_shared-50/repo/.git/index.lock (index locked; LOCK-001 exclusive create; LOCK-004 porcelain die-class; HOOK-005 ne",
+            "add: error: /tmp/arks-stress-work-oiu29750/s1-arks_shared-50/repo/.git/index.lock (index locked; LOCK-001 exclusive create; LOCK-004 porcelain die-class; HOOK-005 ne",
+            "commit: On branch main\nUntracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n\tshared_0.txt\n\tshared_10.txt\n\tshared_11.txt\n\tshared_12.txt\n\tsha"
+          ]
+        },
+        {
+          "mode": "arks_coordinated_worktrees",
+          "workers": 50,
+          "wall_secs": 0.694,
+          "succeeded": 50,
+          "success_rate_pct": 100.0,
+          "commits_per_sec": 72.04,
+          "lock_errors": 0,
+          "ref_cas_errors": 0,
+          "nothing_to_commit": 0,
+          "lease_contention": 0,
+          "other_errors": 0,
+          "p50_ms": 621.63,
+          "p95_ms": 676.48,
+          "p99_ms": 677.8,
+          "integrity": {
+            "fsck_ok": true,
+            "fsck_rc": 0,
+            "fsck_stderr": "",
+            "orphan_locks": 0,
+            "orphan_tmps": 0,
+            "orphan_lock_samples": [],
+            "orphan_tmp_samples": []
+          },
+          "sample_errors": []
+        },
+        {
+          "mode": "stock_git_shared",
+          "workers": 100,
+          "wall_secs": 0.327,
+          "succeeded": 5,
+          "success_rate_pct": 5.0,
+          "commits_per_sec": 15.27,
+          "lock_errors": 93,
+          "ref_cas_errors": 0,
+          "nothing_to_commit": 2,
+          "lease_contention": 0,
+          "other_errors": 0,
+          "p50_ms": 121.46,
+          "p95_ms": 258.62,
+          "p99_ms": 274.74,
+          "integrity": {
+            "fsck_ok": true,
+            "fsck_rc": 0,
+            "fsck_stderr": "",
+            "orphan_locks": 0,
+            "orphan_tmps": 0,
+            "orphan_lock_samples": [],
+            "orphan_tmp_samples": []
+          },
+          "sample_errors": [
+            "add: fatal: Unable to create '/tmp/arks-stress-work-oiu29750/s1-stock_git_shared-100/repo/.git/index.lock': File exists.\n\nAnother git process seems to be running in ",
+            "add: fatal: Unable to create '/tmp/arks-stress-work-oiu29750/s1-stock_git_shared-100/repo/.git/index.lock': File exists.\n\nAnother git process seems to be running in ",
+            "add: fatal: Unable to create '/tmp/arks-stress-work-oiu29750/s1-stock_git_shared-100/repo/.git/index.lock': File exists.\n\nAnother git process seems to be running in ",
+            "add: fatal: Unable to create '/tmp/arks-stress-work-oiu29750/s1-stock_git_shared-100/repo/.git/index.lock': File exists.\n\nAnother git process seems to be running in ",
+            "add: fatal: Unable to create '/tmp/arks-stress-work-oiu29750/s1-stock_git_shared-100/repo/.git/index.lock': File exists.\n\nAnother git process seems to be running in "
+          ]
+        },
+        {
+          "mode": "arks_shared",
+          "workers": 100,
+          "wall_secs": 0.39,
+          "succeeded": 6,
+          "success_rate_pct": 6.0,
+          "commits_per_sec": 15.38,
+          "lock_errors": 75,
+          "ref_cas_errors": 8,
+          "nothing_to_commit": 11,
+          "lease_contention": 0,
+          "other_errors": 0,
+          "p50_ms": 273.71,
+          "p95_ms": 344.46,
+          "p99_ms": 351.05,
+          "integrity": {
+            "fsck_ok": true,
+            "fsck_rc": 0,
+            "fsck_stderr": "",
+            "orphan_locks": 0,
+            "orphan_tmps": 0,
+            "orphan_lock_samples": [],
+            "orphan_tmp_samples": []
+          },
+          "sample_errors": [
+            "commit: error: ref update rejected: expected 977d2991bba396327eda8b5e3e291baed935cd1d, found 903c45b6d329fc6a7da482ff2f2ae16169038528",
+            "commit: On branch main\nUntracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n\tshared_0.txt\n\tshared_1.txt\n\tshared_10.txt\n\tshared_11.txt\n\tshar",
+            "add: error: /tmp/arks-stress-work-oiu29750/s1-arks_shared-100/repo/.git/index.lock (index locked; LOCK-001 exclusive create; LOCK-004 porcelain die-class; HOOK-005 n",
+            "commit: error: ref update rejected: expected 903c45b6d329fc6a7da482ff2f2ae16169038528, found f4b84c63e980152bd96f7c47481fbf9906f6ffe4",
+            "add: error: /tmp/arks-stress-work-oiu29750/s1-arks_shared-100/repo/.git/index.lock (index locked; LOCK-001 exclusive create; LOCK-004 porcelain die-class; retry afte"
+          ]
+        },
+        {
+          "mode": "arks_coordinated_worktrees",
+          "workers": 100,
+          "wall_secs": 1.406,
+          "succeeded": 100,
+          "success_rate_pct": 100.0,
+          "commits_per_sec": 71.13,
+          "lock_errors": 0,
+          "ref_cas_errors": 0,
+          "nothing_to_commit": 0,
+          "lease_contention": 0,
+          "other_errors": 0,
+          "p50_ms": 1205.25,
+          "p95_ms": 1338.39,
+          "p99_ms": 1357.75,
+          "integrity": {
+            "fsck_ok": true,
+            "fsck_rc": 0,
+            "fsck_stderr": "",
+            "orphan_locks": 0,
+            "orphan_tmps": 0,
+            "orphan_lock_samples": [],
+            "orphan_tmp_samples": []
+          },
+          "sample_errors": []
+        }
+      ],
+      "invariants": {
+        "all_git_fsck_ok": true,
+        "zero_orphan_files": true,
+        "coordinated_worktrees_100pct": true
+      },
+      "pass": true
+    },
+    "S2": {
+      "scenario": "S2_http_saturation_slowloris_bombs",
+      "config": {
+        "max_concurrency_cap": 64,
+        "max_body_bytes": 2097152,
+        "flood_clients": 256,
+        "reqs_per_client": 5,
+        "slowloris_clients": 48,
+        "bomb_clients": 16
+      },
+      "storm_secs": 2.565,
+      "status_counts": {
+        "200": 219,
+        "503": 1061
+      },
+      "retry_after_503_count": 1061,
+      "slowloris": {
+        "evicted_408": 48
+      },
+      "bombs": {
+        "gzip_503": 8,
+        "raw_503": 8
+      },
+      "p50_ms": 93.14,
+      "p95_ms": 328.48,
+      "p99_ms": 443.26,
+      "telemetry": {
+        "fd_before": 4,
+        "fd_peak": 68,
+        "fd_after": 4,
+        "fd_delta": 0,
+        "rss_before_kb": 7488,
+        "rss_peak_kb": 11772,
+        "rss_after_kb": 10668,
+        "threads_peak": 66,
+        "threads_after": 2
+      },
+      "integrity": {
+        "fsck_ok": true,
+        "fsck_rc": 0,
+        "fsck_stderr": "",
+        "orphan_locks": 0,
+        "orphan_tmps": 0,
+        "orphan_lock_samples": [],
+        "orphan_tmp_samples": []
+      },
+      "invariants": {
+        "server_survived": true,
+        "post_storm_healthz_200": true,
+        "backpressure_503_triggered": true,
+        "backpressure_503_has_retry_after": true,
+        "zero_unexpected_5xx": true,
+        "bombs_blocked_zero_200": true,
+        "slowloris_evicted_zero_200": true,
+        "fd_delta_bounded": true,
+        "git_fsck_ok": true
+      },
+      "pass": true
+    },
+    "S3": {
+      "scenario": "S3_allinone_forge_mixed_write_storm",
+      "storm_secs": 1.518,
+      "forge_writes": {
+        "target_per_type": 60,
+        "issues": {
+          "303": 60
+        },
+        "comments": {
+          "303": 60
+        },
+        "releases": {
+          "303": 60
+        },
+        "persisted_issues": 61,
+        "persisted_comments": 60,
+        "missing_releases": 0,
+        "total_lost_updates": 0,
+        "p50_ms": 937.14,
+        "p95_ms": 1344.11,
+        "p99_ms": 1409.47
+      },
+      "push": {
+        "ok_disjoint": 12,
+        "expected_non_ff": 10,
+        "ok_main": 2
+      },
+      "missing_pushed_branches": [],
+      "lfs": {
+        "ok_verified": 24
+      },
+      "ssh": {
+        "ok": 16
+      },
+      "readers": {
+        "json_ok": 96,
+        "status_200": 96
+      },
+      "telemetry": {
+        "fd_before": 5,
+        "fd_peak": 172,
+        "fd_after": 5,
+        "fd_delta": 0,
+        "rss_before_kb": 8240,
+        "rss_peak_kb": 29720,
+        "rss_after_kb": 25492,
+        "threads_peak": 169,
+        "threads_after": 3
+      },
+      "integrity": {
+        "fsck_ok": true,
+        "fsck_rc": 0,
+        "fsck_stderr": "",
+        "orphan_locks": 0,
+        "orphan_tmps": 0,
+        "orphan_lock_samples": [],
+        "orphan_tmp_samples": []
+      },
+      "invariants": {
+        "server_survived": true,
+        "post_storm_healthz_200": true,
+        "zero_lost_updates": true,
+        "zero_corrupt_json_reads": true,
+        "all_pushed_branches_present": true,
+        "git_fsck_ok": true,
+        "zero_orphan_files": true,
+        "fd_delta_bounded": true
+      },
+      "pass": true
+    },
+    "S4": {
+      "scenario": "S4_large_monorepo_pack_xdiff",
+      "total_files": 10002,
+      "rss_limit_kb": 524288,
+      "stock_git": {
+        "tool": "stock_git",
+        "all_rc_zero": true,
+        "clean_status_lines": 0,
+        "dirty_status_lines": 201,
+        "expected_dirty_lines": 201,
+        "diff_bytes": 89966,
+        "peak_rss_kb": 64984,
+        "ops": {
+          "init": {
+            "rc": 0,
+            "wall_ms": 6.74,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 0,
+            "stderr_tail": ""
+          },
+          "add_initial": {
+            "rc": 0,
+            "wall_ms": 2179.09,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 0,
+            "stderr_tail": ""
+          },
+          "commit_initial": {
+            "rc": 0,
+            "wall_ms": 134.15,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 0,
+            "stderr_tail": ""
+          },
+          "status_clean": {
+            "rc": 0,
+            "wall_ms": 30.87,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 0,
+            "stderr_tail": ""
+          },
+          "status_dirty": {
+            "rc": 0,
+            "wall_ms": 26.0,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 4017,
+            "stderr_tail": ""
+          },
+          "diff_stat": {
+            "rc": 0,
+            "wall_ms": 71.66,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 5135,
+            "stderr_tail": ""
+          },
+          "diff_full": {
+            "rc": 0,
+            "wall_ms": 56.66,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 89966,
+            "stderr_tail": ""
+          },
+          "add_incremental": {
+            "rc": 0,
+            "wall_ms": 100.35,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 0,
+            "stderr_tail": ""
+          },
+          "commit_incremental": {
+            "rc": 0,
+            "wall_ms": 185.75,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 0,
+            "stderr_tail": ""
+          },
+          "repack": {
+            "rc": 0,
+            "wall_ms": 1100.84,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 0,
+            "stderr_tail": ""
+          },
+          "clone_bare": {
+            "rc": 0,
+            "wall_ms": 14.14,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 0,
+            "stderr_tail": ""
+          }
+        }
+      },
+      "arks": {
+        "tool": "arks",
+        "all_rc_zero": true,
+        "clean_status_lines": 0,
+        "dirty_status_lines": 201,
+        "expected_dirty_lines": 201,
+        "diff_bytes": 89966,
+        "peak_rss_kb": 64984,
+        "ops": {
+          "init": {
+            "rc": 0,
+            "wall_ms": 4.77,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 0,
+            "stderr_tail": ""
+          },
+          "add_initial": {
+            "rc": 0,
+            "wall_ms": 633.94,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 0,
+            "stderr_tail": ""
+          },
+          "commit_initial": {
+            "rc": 0,
+            "wall_ms": 32.07,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 0,
+            "stderr_tail": ""
+          },
+          "status_clean": {
+            "rc": 0,
+            "wall_ms": 23.14,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 0,
+            "stderr_tail": ""
+          },
+          "status_dirty": {
+            "rc": 0,
+            "wall_ms": 23.75,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 4017,
+            "stderr_tail": ""
+          },
+          "diff_stat": {
+            "rc": 0,
+            "wall_ms": 41.29,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 5135,
+            "stderr_tail": ""
+          },
+          "diff_full": {
+            "rc": 0,
+            "wall_ms": 56.11,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 89966,
+            "stderr_tail": ""
+          },
+          "add_incremental": {
+            "rc": 0,
+            "wall_ms": 41.1,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 0,
+            "stderr_tail": ""
+          },
+          "commit_incremental": {
+            "rc": 0,
+            "wall_ms": 33.17,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 0,
+            "stderr_tail": ""
+          },
+          "repack": {
+            "rc": 0,
+            "wall_ms": 857.98,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 0,
+            "stderr_tail": ""
+          },
+          "clone_bare": {
+            "rc": 0,
+            "wall_ms": 4.8,
+            "max_rss_kb": 64984,
+            "stdout_bytes": 0,
+            "stderr_tail": ""
+          }
+        }
+      },
+      "repo_integrity": {
+        "fsck_ok": true,
+        "fsck_rc": 0,
+        "fsck_stderr": "",
+        "orphan_locks": 0,
+        "orphan_tmps": 0,
+        "orphan_lock_samples": [],
+        "orphan_tmp_samples": []
+      },
+      "clone_integrity": {
+        "fsck_ok": true,
+        "fsck_rc": 0,
+        "fsck_stderr": "",
+        "orphan_locks": 0,
+        "orphan_tmps": 0,
+        "orphan_lock_samples": [],
+        "orphan_tmp_samples": []
+      },
+      "invariants": {
+        "all_arks_ops_exit_zero": true,
+        "status_clean_parity": true,
+        "status_dirty_parity": true,
+        "diff_non_empty": true,
+        "peak_rss_under_512m": true,
+        "repo_git_fsck_ok": true,
+        "clone_git_fsck_ok": true,
+        "zero_orphan_files": true
+      },
+      "pass": true
+    },
+    "S5": {
+      "scenario": "S5_chaos_and_failure_injection",
+      "S5a_sigkill_crash": {
+        "cycles": 3,
+        "accepted_before_kill": 71,
+        "persisted_after_restart": 71,
+        "restarted_healthz_200": true,
+        "forgestore_json_valid": true,
+        "integrity": {
+          "fsck_ok": true,
+          "fsck_rc": 0,
+          "fsck_stderr": "",
+          "orphan_locks": 0,
+          "orphan_tmps": 0,
+          "orphan_lock_samples": [],
+          "orphan_tmp_samples": []
+        },
+        "pass": true
+      },
+      "S5b_enospc_full_disk": {
+        "executed": true,
+        "failed_closed": true,
+        "no_signal_crash": true,
+        "readme_intact": true,
+        "fsck_ok": true,
+        "rc_add": 1,
+        "rc_commit": 1,
+        "pass": true
+      },
+      "S5c_low_nofile_128": {
+        "nofile_limit": 128,
+        "attempted_conns": 180,
+        "connected": 180,
+        "server_survived": true,
+        "exit_code": null,
+        "server_log_tail": "lap still wins)\narks serve --no-ssh --no-forge: SIGHUP serve-config reload + live HTTP/forge/SSH rebind armed (unix)\narks serve --no-ssh --no-forge listening on http://127.0.0.1:41937/ (dumb_only=false; unauthenticated)\narks serve --no-ssh --no-forge: SIGHUP serve-config reload already armed\narks serve-http: transient accept error on 127.0.0.1:41937 (Too many open files (os error 24)); backing off",
+        "post_recovery_healthz_200": true,
+        "pass": true
+      },
+      "S5d_live_sighup_storm": {
+        "sighups_sent": 10,
+        "client_responses": {
+          "200": 5105
+        },
+        "server_survived": true,
+        "post_healthz_200": true,
+        "pass": true
+      },
+      "pass": true
+    },
+    "S6": {
+      "scenario": "S6_endurance_soak",
+      "duration_secs": 300.17,
+      "soak_minutes_target": 5.0,
+      "http_status": {
+        "200": 46669
+      },
+      "json_corrupt": 0,
+      "forge": {
+        "issues_accepted": 652,
+        "comments_accepted": 652,
+        "persisted_issues": 653,
+        "persisted_comments": 652,
+        "write_errors": 0,
+        "lost_updates": 0
+      },
+      "push": {
+        "ok": 196,
+        "err": 0
+      },
+      "lfs": {
+        "ok_verified": 196,
+        "err": 0
+      },
+      "ssh": {
+        "ok": 142,
+        "err": 0
+      },
+      "sighups_sent": 9,
+      "latency_drift": {
+        "p95_q1_ms": 2.0,
+        "p95_q4_ms": 1.58
+      },
+      "rss_drift": {
+        "samples": 31,
+        "rss_q2_median_kb": 15220,
+        "rss_q4_median_kb": 15636,
+        "rss_growth_kb": 416
+      },
+      "telemetry": {
+        "fd_before": 5,
+        "fd_peak": 14,
+        "fd_after": 5,
+        "fd_delta": 0,
+        "rss_before_kb": 8268,
+        "rss_peak_kb": 16764,
+        "rss_after_kb": 15548,
+        "threads_peak": 12,
+        "threads_after": 3
+      },
+      "integrity": {
+        "fsck_ok": true,
+        "fsck_rc": 0,
+        "fsck_stderr": "",
+        "orphan_locks": 0,
+        "orphan_tmps": 0,
+        "orphan_lock_samples": [],
+        "orphan_tmp_samples": []
+      },
+      "invariants": {
+        "server_survived": true,
+        "post_soak_healthz_200": true,
+        "zero_unexpected_5xx": true,
+        "zero_corrupt_reads": true,
+        "zero_lost_updates": true,
+        "fd_delta_bounded": true,
+        "rss_plateau_bounded": true,
+        "git_fsck_ok": true,
+        "zero_orphan_files": true
+      },
+      "pass": true
+    }
+  },
+  "overall_pass": true
+}

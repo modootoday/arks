@@ -1,0 +1,66 @@
+   Compiling arks-kinetic v1.3.0 (/work/crates/arks-kinetic)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.93s
+     Running tests/g45_monorepo_kdag_scale.rs (/tmp/arks-g60-target/debug/deps/g45_monorepo_kdag_scale-9554c3d06c4286c6)
+
+running 2 tests
+test g45_dirstate_v2_merkle_o_changed_incremental_scan ... ok
+test g45_100k_commit_kdag_o1_ancestry_and_segment_compression ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.81s
+
+     Running tests/g58_kdag_oracle_and_scale.rs (/tmp/arks-g60-target/debug/deps/g58_kdag_oracle_and_scale-9329faee306da285)
+
+running 3 tests
+test g58_changed_paths_bloom_zero_false_negatives_oracle ... ok
+test g58_kdag_100k_commit_scale_and_integrity ... ok
+test g58_kdag_incremental_vs_full_vs_bfs_oracle_complex_dags ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.71s
+
+   Compiling arks-revset v1.3.0 (/work/crates/arks-revset)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.82s
+     Running unittests src/lib.rs (/tmp/arks-g60-target/debug/deps/arks_revset-25e2fd9f96a7594c)
+
+running 21 tests
+test eval::tests::cyclic_and_malformed_dag_never_loops_or_panics ... ok
+test eval::tests::ambiguous_short_oid_prefix_fails_closed ... ok
+test eval::tests::deep_ast_eval_exceeds_max_eval_depth_fails_closed ... ok
+test eval::tests::file_dir_transition_matches_both_sides_in_file_revset ... ok
+test eval::tests::divergent_change_uid_via_view_and_kstore ... ok
+test eval::tests::optimizer_and_evaluator_exact_equivalence_on_compound_exprs ... ok
+test eval::tests::trunk_falls_back_when_no_remote_head_exists ... ok
+test eval::tests::trunk_resolves_non_origin_remote_head_symbolic_target ... ok
+test eval::tests::unborn_empty_repo_all_predicates_return_empty ... ok
+test eval::tests::trunk_resolves_origin_head_symbolic_target_before_fallbacks ... ok
+test fileset::tests::deep_nesting_parse_and_eval_fail_closed ... ok
+test fileset::tests::malformed_and_edge_case_globs_never_panic ... ok
+test fileset::tests::mixed_operator_chain_exceeding_max_fileset_depth_fails_closed ... ok
+test optimizer::tests::algebraic_identities_preserve_equivalence_shapes ... ok
+test optimizer::tests::fallible_symbol_is_not_dropped_by_absorbing_identities ... ok
+test parser::tests::deep_functions_binary_chains_and_file_predicate_fail_closed ... ok
+test optimizer::tests::deep_ast_beyond_max_opt_depth_returns_without_stack_overflow ... ok
+test parser::tests::deep_parens_at_limit_succeeds_and_over_limit_fails_closed ... ok
+test parser::tests::mixed_operator_and_nested_paren_ast_height_never_exceeds_limit ... ok
+test parser::tests::utf8_escaped_string_literal_parses_cleanly ... ok
+test parser::tests::deep_prefix_and_postfix_fail_closed ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+
+     Running tests/g58_kdag_revset_differential_fuzz.rs (/tmp/arks-g60-target/debug/deps/g58_kdag_revset_differential_fuzz-1389081ab909fe64)
+
+running 3 tests
+test g58_adversarial_malformed_deep_nesting_and_unborn_zero_panics ... ok
+test g58_fileset_1000_random_expr_differential_oracle ... ok
+test g58_revset_5000_random_ast_differential_oracle ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.10s
+
+     Running tests/revset_and_fileset.rs (/tmp/arks-g60-target/debug/deps/revset_and_fileset-5ba848ebfc751dca)
+
+running 3 tests
+test optimizer_simplifies_identities_and_reorders_cost ... ok
+test fileset_globs_doublestar_and_boolean_ops ... ok
+test revset_evaluates_all_operators_and_predicates_end_to_end ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+

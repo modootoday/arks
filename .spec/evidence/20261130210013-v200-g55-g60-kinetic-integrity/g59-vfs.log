@@ -1,0 +1,312 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+    Checking zeroize v1.9.1
+    Checking typenum v1.20.1
+   Compiling syn v3.0.9
+    Checking cfg-if v1.0.5
+   Compiling libc v0.2.191
+   Compiling version_check v0.9.5
+   Compiling generic-array v0.14.7
+    Checking subtle v2.6.1
+   Compiling find-msvc-tools v0.1.15
+   Compiling shlex v2.0.1
+   Compiling cc v1.11.1
+    Checking crypto-common v0.1.7
+   Compiling thiserror v2.0.21
+   Compiling thiserror-impl v2.0.21
+   Compiling ring v0.17.14
+    Checking getrandom v0.2.17
+    Checking untrusted v0.9.0
+    Checking block-buffer v0.10.4
+    Checking cpufeatures v0.2.17
+    Checking digest v0.10.7
+   Compiling sha1collisiondetection v0.3.4
+    Checking sha2 v0.10.9
+    Checking arks-oid v1.3.0 (/work/crates/arks-oid)
+    Checking zlib-rs v0.6.8
+    Checking flate2 v1.1.11
+   Compiling crc32fast v1.5.6
+    Checking once_cell v1.21.4
+   Compiling getrandom v0.4.3
+   Compiling serde_core v1.0.229
+   Compiling zmij v1.0.23
+    Checking arks-hash v1.3.0 (/work/crates/arks-hash)
+    Checking arks-object v1.3.0 (/work/crates/arks-object)
+    Checking arks-pack v1.3.0 (/work/crates/arks-pack)
+    Checking arks-store v1.3.0 (/work/crates/arks-store)
+    Checking arks-refs v1.3.0 (/work/crates/arks-refs)
+   Compiling serde v1.0.229
+   Compiling serde_json v1.0.154
+   Compiling serde_derive v1.0.229
+    Checking memchr v2.8.3
+    Checking itoa v1.0.18
+   Compiling synstructure v0.14.0
+   Compiling rustix v1.1.6
+    Checking arks-index v1.3.0 (/work/crates/arks-index)
+    Checking linux-raw-sys v0.12.1
+    Checking bitflags v2.13.2
+   Compiling zerofrom-derive v0.1.8
+    Checking fastrand v2.5.0
+    Checking zerofrom v0.1.8
+    Checking tempfile v3.27.0
+   Compiling yoke-derive v0.8.4
+    Checking arks-repo v1.3.0 (/work/crates/arks-repo)
+    Checking stable_deref_trait v1.2.1
+   Compiling zerovec-derive v0.11.7
+    Checking yoke v0.8.4
+   Compiling displaydoc v0.2.7
+    Checking zerovec v0.11.9
+    Checking arks-kinetic v1.3.0 (/work/crates/arks-kinetic)
+    Checking tinystr v0.8.5
+    Checking utf_types v1.0.0
+    Checking writeable v0.6.4
+    Checking litemap v0.8.3
+    Checking icu_locale_core v2.4.0
+    Checking utf8_iter v1.1.0
+    Checking potential_utf v0.1.6
+    Checking zerotrie v0.2.5
+   Compiling icu_normalizer_data v2.4.0
+   Compiling icu_properties_data v2.4.0
+    Checking icu_provider v2.4.0
+    Checking icu_collections v2.4.0
+    Checking rustls-pki-types v1.15.1
+    Checking smallvec v1.16.5
+    Checking icu_properties v2.4.0
+    Checking icu_normalizer v2.4.0
+    Checking base64 v0.22.1
+    Checking percent-encoding v2.3.2
+   Compiling rustls v0.23.46
+    Checking form_urlencoded v1.2.3
+    Checking rustls-webpki v0.103.16
+    Checking idna_adapter v1.2.2
+    Checking idna v1.1.0
+    Checking webpki-roots v1.0.11
+    Checking hybrid-array v0.4.15
+    Checking log v0.4.35
+    Checking url v2.5.9
+    Checking webpki-roots v0.26.11
+   Compiling semver v1.0.28
+   Compiling rustc_version v0.4.1
+    Checking crypto-common v0.2.2
+    Checking block-buffer v0.12.1
+    Checking arks-config v1.3.0 (/work/crates/arks-config)
+    Checking digest v0.11.3
+   Compiling curve25519-dalek v5.1.0
+    Checking inout v0.1.4
+   Compiling syn v2.0.119
+    Checking ureq v2.12.1
+    Checking cpufeatures v0.3.1
+    Checking cipher v0.4.4
+    Checking universal-hash v0.5.1
+    Checking opaque-debug v0.3.1
+    Checking poly1305 v0.8.0
+    Checking rand_core v0.10.1
+    Checking arks-net v1.3.0 (/work/crates/arks-net)
+    Checking arks-protocol v1.3.0 (/work/crates/arks-protocol)
+    Checking signature v3.0.0
+    Checking ed25519 v3.0.0
+    Checking sha2 v0.11.2
+    Checking chacha20 v0.9.1
+    Checking deranged v0.5.9
+    Checking powerfmt v0.2.1
+    Checking time-core v0.1.9
+    Checking num-conv v0.2.2
+    Checking time v0.3.55
+   Compiling curve25519-dalek-derive v0.1.1
+    Checking salsa20 v0.10.2
+    Checking aead v0.5.2
+    Checking crypto_secretbox v0.1.1
+    Checking yasna v0.5.2
+    Checking pem v3.0.6
+    Checking arks-vfs v1.3.0 (/work/crates/arks-vfs)
+    Checking x25519-dalek v3.0.0
+    Checking ed25519-dalek v3.0.0
+    Checking arks-server v1.3.0 (/work/crates/arks-server)
+    Checking arks-revset v1.3.0 (/work/crates/arks-revset)
+    Checking arks-lease v1.3.0 (/work/crates/arks-lease)
+    Checking blake2 v0.10.6
+    Checking rcgen v0.13.2
+    Checking arks-hub v1.3.0 (/work/crates/arks-hub)
+    Checking arks-remote v1.3.0 (/work/crates/arks-remote)
+    Checking arks-agent v1.3.0 (/work/crates/arks-agent)
+    Checking arks v1.3.0 (/work/crates/arks)
+    Checking arks-hostfs v1.3.0 (/work/crates/arks-hostfs)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 37s
+   Compiling generic-array v0.14.7
+   Compiling cfg-if v1.0.5
+   Compiling syn v3.0.9
+   Compiling typenum v1.20.1
+   Compiling libc v0.2.191
+   Compiling block-buffer v0.10.4
+   Compiling thiserror-impl v2.0.21
+   Compiling crypto-common v0.1.7
+   Compiling digest v0.10.7
+   Compiling getrandom v0.2.17
+   Compiling untrusted v0.9.0
+   Compiling cpufeatures v0.2.17
+   Compiling sha2 v0.10.9
+   Compiling ring v0.17.14
+   Compiling thiserror v2.0.21
+   Compiling arks-oid v1.3.0 (/work/crates/arks-oid)
+   Compiling sha1collisiondetection v0.3.4
+   Compiling zlib-rs v0.6.8
+   Compiling arks-hash v1.3.0 (/work/crates/arks-hash)
+   Compiling crc32fast v1.5.6
+   Compiling serde_core v1.0.229
+   Compiling flate2 v1.1.11
+   Compiling zmij v1.0.23
+   Compiling arks-object v1.3.0 (/work/crates/arks-object)
+   Compiling arks-refs v1.3.0 (/work/crates/arks-refs)
+   Compiling arks-pack v1.3.0 (/work/crates/arks-pack)
+   Compiling arks-store v1.3.0 (/work/crates/arks-store)
+   Compiling serde_derive v1.0.229
+   Compiling itoa v1.0.18
+   Compiling memchr v2.8.3
+   Compiling serde_json v1.0.154
+   Compiling arks-repo v1.3.0 (/work/crates/arks-repo)
+   Compiling arks-index v1.3.0 (/work/crates/arks-index)
+   Compiling serde v1.0.229
+   Compiling linux-raw-sys v0.12.1
+   Compiling bitflags v2.13.2
+   Compiling arks-kinetic v1.3.0 (/work/crates/arks-kinetic)
+   Compiling rustix v1.1.6
+   Compiling getrandom v0.4.3
+   Compiling once_cell v1.21.4
+   Compiling fastrand v2.5.0
+   Compiling tempfile v3.27.0
+   Compiling arks-vfs v1.3.0 (/work/crates/arks-vfs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 40.69s
+     Running unittests src/lib.rs (/tmp/arks-g60-target/debug/deps/arks_vfs-aee309faa56d640b)
+
+running 7 tests
+test watcher::tests::cross_batch_in_move_self_keeps_rebound_dir_watched_and_prunes_moved_out_dir ... ok
+test watcher::tests::dynamic_nested_dir_creation_catches_initial_and_subsequent_edits ... ok
+test watcher::tests::join_rel_pushes_individual_components_safely ... ok
+test watcher::tests::parse_inotify_events_rejects_truncated_and_oversized_buffers_safely ... ok
+test watcher::tests::overflow_event_triggers_full_rescan_on_all_oses ... ok
+test watcher::tests::poll_fallback_detects_same_tick_same_size_in_place_overwrite ... ok
+test watcher::tests::synthetic_create_dir_skips_git_symlinks_and_handles_watch_removal ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/g59_vfs_posix_lifecycle_and_watcher_stress.rs (/tmp/arks-g60-target/debug/deps/g59_vfs_posix_lifecycle_and_watcher_stress-e37859eecf3e8d9f)
+
+running 3 tests
+test g59_fuse_stream_session_loop_and_dev_fuse_fail_closed ... ok
+test g59_dynamic_nested_dir_watcher_stress_and_overflow_recovery ... ok
+test g59_fuse_v7_all_19_opcodes_posix_lifecycle_and_errnos ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+     Running tests/vfs_projection_and_watcher.rs (/tmp/arks-g60-target/debug/deps/vfs_projection_and_watcher-b8e37e32e55b933a)
+
+running 2 tests
+test cow_clone_and_dirty_dir_watcher_feed_dirstate_v2 ... ok
+test virtual_tree_fs_lazy_projection_and_fuse_v7_frame_dispatch ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+   Compiling zeroize v1.9.1
+   Compiling typenum v1.20.1
+   Compiling subtle v2.6.1
+   Compiling zerofrom v0.1.8
+   Compiling stable_deref_trait v1.2.1
+   Compiling yoke v0.8.4
+   Compiling thiserror v2.0.21
+   Compiling zerovec v0.11.9
+   Compiling generic-array v0.14.7
+   Compiling tinystr v0.8.5
+   Compiling arks-oid v1.3.0 (/work/crates/arks-oid)
+   Compiling litemap v0.8.3
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling utf_types v1.0.0
+   Compiling digest v0.10.7
+   Compiling writeable v0.6.4
+   Compiling sha2 v0.10.9
+   Compiling sha1collisiondetection v0.3.4
+   Compiling icu_locale_core v2.4.0
+   Compiling arks-hash v1.3.0 (/work/crates/arks-hash)
+   Compiling utf8_iter v1.1.0
+   Compiling zerotrie v0.2.5
+   Compiling potential_utf v0.1.6
+   Compiling icu_collections v2.4.0
+   Compiling icu_provider v2.4.0
+   Compiling rustls-pki-types v1.15.1
+   Compiling icu_normalizer_data v2.4.0
+   Compiling icu_properties_data v2.4.0
+   Compiling arks-object v1.3.0 (/work/crates/arks-object)
+   Compiling smallvec v1.16.5
+   Compiling icu_normalizer v2.4.0
+   Compiling arks-pack v1.3.0 (/work/crates/arks-pack)
+   Compiling icu_properties v2.4.0
+   Compiling hybrid-array v0.4.15
+   Compiling idna_adapter v1.2.2
+   Compiling arks-store v1.3.0 (/work/crates/arks-store)
+   Compiling arks-refs v1.3.0 (/work/crates/arks-refs)
+   Compiling once_cell v1.21.4
+   Compiling percent-encoding v2.3.2
+   Compiling base64 v0.22.1
+   Compiling form_urlencoded v1.2.3
+   Compiling serde v1.0.229
+   Compiling block-buffer v0.12.1
+   Compiling crypto-common v0.2.2
+   Compiling idna v1.1.0
+   Compiling webpki-roots v1.0.11
+   Compiling rustls-webpki v0.103.16
+   Compiling log v0.4.35
+   Compiling webpki-roots v0.26.11
+   Compiling digest v0.11.3
+   Compiling url v2.5.9
+   Compiling rustls v0.23.46
+   Compiling arks-repo v1.3.0 (/work/crates/arks-repo)
+   Compiling arks-index v1.3.0 (/work/crates/arks-index)
+   Compiling inout v0.1.4
+   Compiling cpufeatures v0.3.1
+   Compiling cipher v0.4.4
+   Compiling arks-config v1.3.0 (/work/crates/arks-config)
+   Compiling curve25519-dalek v5.1.0
+   Compiling ureq v2.12.1
+   Compiling arks-kinetic v1.3.0 (/work/crates/arks-kinetic)
+   Compiling universal-hash v0.5.1
+   Compiling opaque-debug v0.3.1
+   Compiling poly1305 v0.8.0
+   Compiling arks-net v1.3.0 (/work/crates/arks-net)
+   Compiling rand_core v0.10.1
+   Compiling signature v3.0.0
+   Compiling ed25519 v3.0.0
+   Compiling x25519-dalek v3.0.0
+   Compiling salsa20 v0.10.2
+   Compiling sha2 v0.11.2
+   Compiling aead v0.5.2
+   Compiling arks-protocol v1.3.0 (/work/crates/arks-protocol)
+   Compiling time-core v0.1.9
+   Compiling powerfmt v0.2.1
+   Compiling num-conv v0.2.2
+   Compiling deranged v0.5.9
+   Compiling time v0.3.55
+   Compiling crypto_secretbox v0.1.1
+   Compiling ed25519-dalek v3.0.0
+   Compiling chacha20 v0.9.1
+   Compiling blake2 v0.10.6
+   Compiling arks-hub v1.3.0 (/work/crates/arks-hub)
+   Compiling arks-server v1.3.0 (/work/crates/arks-server)
+   Compiling yasna v0.5.2
+   Compiling arks-remote v1.3.0 (/work/crates/arks-remote)
+   Compiling arks-vfs v1.3.0 (/work/crates/arks-vfs)
+   Compiling arks-revset v1.3.0 (/work/crates/arks-revset)
+   Compiling arks-agent v1.3.0 (/work/crates/arks-agent)
+   Compiling arks-lease v1.3.0 (/work/crates/arks-lease)
+   Compiling pem v3.0.6
+   Compiling tempfile v3.27.0
+   Compiling rcgen v0.13.2
+   Compiling arks v1.3.0 (/work/crates/arks)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 07s
+     Running tests/g44_ws_cli.rs (/tmp/arks-g60-target/debug/deps/g44_ws_cli-8afc6c067f413152)
+
+running 1 test
+test g44_cli_ws_in_memory_cow_profile_and_clone_profile ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+

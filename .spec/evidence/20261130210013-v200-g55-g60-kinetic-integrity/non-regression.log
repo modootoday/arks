@@ -1,0 +1,123 @@
+   Compiling arks-kinetic v1.3.0 (/work/crates/arks-kinetic)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.76s
+     Running tests/g41_dual_plane_fsck.rs (/tmp/arks-g60-target/debug/deps/g41_dual_plane_fsck-ff934ee63dc582fa)
+
+running 3 tests
+test change_uid_roundtrip_prefix_and_trailer_idempotency ... ok
+test clean_git_projection_and_push_conflict_fence_pass_git_fsck ... ok
+test g41_randomized_1000_interleaved_kinetic_and_git_ops_fsck_clean ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 50.53s
+
+     Running tests/g42_algebraic_mvcc_stress.rs (/tmp/arks-g60-target/debug/deps/g42_algebraic_mvcc_stress-f0adef33b87e0d8e)
+
+running 7 tests
+test algebraic_conflict_cancellation_and_revert_identity_256_seeds ... ok
+test deterministic_resolvers_merge_json_and_sorted_lines ... ok
+test adversarial_conflict_types_gc_survival_and_corrupt_json_fail_closed ... ok
+test g42_true_64_os_process_kjournal_storm_zero_loss ... ok
+test lazy_subtree_traversal_skips_unmodified_directories ... ok
+test g42_lock_free_64_worker_kjournal_crdt_convergence_undo_and_gc ... ok
+test resolve_and_propagate_clears_conflicts_across_4_commit_stack ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.05s
+
+     Running tests/g44_100agent_workspace_scale.rs (/tmp/arks-g60-target/debug/deps/g44_100agent_workspace_scale-b28d09ec8b7c7750)
+
+running 1 test
+test g44_100_concurrent_isolated_agent_workspaces_over_50k_file_repo ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.16s
+
+   Compiling arks v1.3.0 (/work/crates/arks)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.66s
+     Running tests/cli_exhaustive_oracle.rs (/tmp/arks-g60-target/debug/deps/cli_exhaustive_oracle-91248ffd1d367e5b)
+
+running 7 tests
+test x1_symlink_staging_and_mode_120000_exact_stock_git_parity ... ok
+test x2_porcelain_and_short_status_zero_banner_pollution ... ok
+test x4_unborn_head_checkout_b_switch_c_and_log_parity ... ok
+test x3_global_git_options_and_git_dir_work_tree_parity ... ok
+test x6_merge_conflict_state_machine_and_subdir_spaces_parity ... ok
+test x5_subcommand_help_and_help_cmd_consistency ... ok
+test x6_plumbing_and_pipe_stdin_oracle_matrix ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.73s
+
+     Running tests/cli_ux_governance.rs (/tmp/arks-g60-target/debug/deps/cli_ux_governance-fbeabed65f3be32a)
+
+running 7 tests
+test u1_u3_help_json_introspection_and_personality_filtering ... ok
+test u2_u3_u6_unified_lease_and_git_personality_preservation ... ok
+test u1_top_help_kinetic_help_and_all_subcommand_help_never_fallback_to_git_manpage ... ok
+test u4_completion_typos_shim_remove_and_doctor_kinetic_diagnostics ... ok
+test u4_od1_readonly_kinetic_queries_never_mutate_classic_repo ... ok
+test u5_zero_leaked_internal_governance_tokens_across_cli_surfaces ... ok
+test u2_u3_umbrella_forwarding_workspace_equivalence_and_100pct_json_symmetry ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s
+
+     Running tests/g43_kinetic_ux_and_personality.rs (/tmp/arks-g60-target/debug/deps/g43_kinetic_ux_and_personality-dc64b663932d246a)
+
+running 3 tests
+test g43_guarded_auto_snapshot_safety_gates_and_head_stabilization ... ok
+test g43_strict_personality_isolation_git_and_gh_unaffected ... ok
+test g43_full_kflow_journey_absorb_amend_split_fold_compose_undo_at_op_and_leases ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.52s
+
+     Running tests/g46_fabric_and_push_onto.rs (/tmp/arks-g60-target/debug/deps/g46_fabric_and_push_onto-e4670b21bf09b1d0)
+
+running 2 tests
+test g46_commit_fabric_crash_recovery_protocol_v2_and_stacked_pr_live_sl ... ok
+test g46_32_concurrent_agents_push_onto_zero_rejects_and_conflict_fence ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.48s
+
+     Running tests/g47_stacked_pr_and_ui_security.rs (/tmp/arks-g60-target/debug/deps/g47_stacked_pr_and_ui_security-6c712f9147f9360f)
+
+running 1 test
+test g47_zero_node_graph_rebase_evolution_undo_dast_and_keepalive_soak ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.62s
+
+     Running tests/g48_autonomous_swarm_e2e.rs (/tmp/arks-g60-target/debug/deps/g48_autonomous_swarm_e2e-99e39c8390f78a51)
+
+running 1 test
+test g48_24agent_autonomous_swarm_sandbox_attest_and_headless_api_e2e ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 24.61s
+
+     Running tests/g50_g54_local_zero_coercion_interop.rs (/tmp/arks-g60-target/debug/deps/g50_g54_local_zero_coercion_interop-be6675ab4b6f39f6)
+
+running 7 tests
+test g50_colocated_head_index_and_external_git_zero_phantom ... ok
+test g50_modal_git_guard_conflict_fence_resolve_and_mirror_isolation ... ok
+test g50_adversarial_branching_restack_dirty_disable_and_at_op_isolation ... ok
+test g50_submodules_hooks_trailer_optout_at_op_worktrees_and_gc ... ok
+test g54_lossless_roundtrip_git_kinetic_disable_purge_and_reenable ... ok
+test g54_history_reword_non_ff_prefetch_auto_guard_and_kinetic_mirroring ... ok
+test g54_portable_git_notes_history_and_remote_roundtrip ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.68s
+
+     Running tests/g51_g53_server_and_mixed_team_interop.rs (/tmp/arks-g60-target/debug/deps/g51_g53_server_and_mixed_team_interop-e5c973279d0cea61)
+
+running 5 tests
+test g51_classic_repo_od1_zero_sidecar_multirepo_and_non_bare_ui_safety ... ok
+test g51_wire_refs_isolation_and_external_arks_ref_rejection ... ok
+test g51_concurrent_git_push_vs_push_onto_and_ref_gate_parity ... ok
+test g52_plain_external_git_remote_interop_and_mock_github_stack ... ok
+test g53_mixed_team_kinetic_dev_and_stock_git_teammate_squash_sync ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.23s
+
+## Public Surface Drift Audit — **PASS**
+
+- **Workspace version (`Cargo.toml`):** `1.3.0`
+- **Docs markdown pages:** `37`
+- **Hard errors:** `0`
+- **Alignment warnings:** `0`
+
+All checked public-surface artifacts are aligned with `main`.
+

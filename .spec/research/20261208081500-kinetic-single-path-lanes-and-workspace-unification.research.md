@@ -5,7 +5,6 @@ status: active
 created: 2026-12-08T08:15:00Z
 updated: 2026-12-08T08:15:00Z
 tags: [research, kinetic, virtual-lanes, workspace, worktree, bookmark, gitbutler, jujutsu, projfs, agent-skills]
-verify: manual
 rel:
   depends_on:
     - sot:root/arks-lease
@@ -13,13 +12,12 @@ rel:
     - sot:root/multi-agent-git-concurrency-scenarios
     - sot:root/arks-built-in-agentic-skills
     - sot:root/public-surface
-    - research:root/20261201203000
     - research:root/20261202120000
 ---
 
 # Kinetic single-path multi-tasking, virtual lanes, and worktree/bookmark unification
 
-Survey date: **2026-12-08 UTC**. Codebase baseline surveyed: `origin/v2.0` (`b3b0cd40`) and `origin/main` (`a6e57a4b`).
+Survey date: **2026-12-08 UTC**. Codebase baseline surveyed: `origin/v2.0` (`b3b0cd40`) and `origin/main` (`a6e57a4b`). Related `origin/main` multi-session contention analysis: `research:root/20261201203000`.
 Scope: architectural gap audit of `arks` Kinetic `v2.0` multi-tasking in a single physical directory, primary-source comparative survey of virtual branches, megamerge workflows, and virtual working trees, a 3-layer hybrid roadmap, and the required co-evolution plan for `arks` built-in Agent Skills and multi-ecosystem plugin manifests.
 **Honesty note:** This note is a technical survey and architectural recommendation; it makes no product Claimed assertion.
 

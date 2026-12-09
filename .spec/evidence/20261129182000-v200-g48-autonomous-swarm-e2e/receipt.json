@@ -1,0 +1,24 @@
+{
+  "gate": "G48",
+  "name": "v2.0 Wave 6 Autonomous Multi-Agent Swarm E2E (K-Agent)",
+  "status": "PASS",
+  "in_docker": true,
+  "started_at": "2026-11-29T18:38:37Z",
+  "finished_at": "2026-11-29T18:38:49Z",
+  "git_version": "git version 2.39.5",
+  "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "head_sha": "unknown",
+  "metrics": {
+    "local_speculative_sandboxes": 12,
+    "headless_cloud_agents": 12,
+    "total_converged_agents": 24,
+    "cloud_first_attempt_success": 12,
+    "cloud_rejections": 0,
+    "attestation_chain_verified": 24,
+    "conflict_delegation_tickets_verified": true,
+    "one_command_wave_rollback_verified": true,
+    "rbac_and_csrf_enforced": true,
+    "git_fsck_errors": 0,
+    "license_violations": 0
+  }
+}
