@@ -63,12 +63,12 @@ Version **0.1.0**. Normative design specification for:
    - `arks land [<args...>]` executes `[trunk].land_command` with `ARKS_LAND=1` (#789).
 5. **Policy-aware skills:** `arks agent skills show|install|doctor` (unless `--no-policy` is passed) discovers `.arks/policy.toml` from the working directory (for `show` and project-scope `install`/`doctor`) and renders an `## Active Repository Policy (.arks/policy.toml)` guidance banner immediately after YAML frontmatter so skill guidance aligns with repository governance (for example, directing `stacked-pr` and `kinetic-stack-push` to use `land_command` in `lander` repositories).
 
-## 3. Multi-CLI Plugin Hooks & Enforcing Mode (#764)
+## 3. Runtime-Neutral Default Distribution & Optional Multi-CLI Hooks (#764, #835, #836)
 
-1. `scripts/arks-gap-hook.mjs` MUST match shell execution tools across all supported agent runtimes (`run_command`, `Bash`, `shell`, `shell_command`, `exec_command`, `local_shell`, `run_shell_command`).
-2. Per-runtime hook manifests MUST resolve `scripts/arks-gap-hook.mjs` relative to the plugin/extension installation root rather than assuming ambient working directory:
-   - Antigravity: `hooks.json` (`matcher: "run_command"`, `./scripts/arks-gap-hook.mjs`).
-   - Claude Code: `.claude-plugin/plugin.json` declaring `"hooks": "./hooks/hooks.json"` and `hooks/hooks.json` (`matcher: "Bash"`, `node "${CLAUDE_PLUGIN_ROOT}/scripts/arks-gap-hook.mjs"`).
-   - Gemini CLI: `hooks/gemini-hooks.json` (`matcher: "run_shell_command"`, `node "${GEMINI_EXTENSION_PATH}/scripts/arks-gap-hook.mjs"`).
-   - Codex CLI: documented hook registration pointing directly to the installed plugin script path.
-3. Optional enforcing mode: when `ARKS_HOOK_POLICY=enforce` (or `strict`) is set, `PreToolUse` evaluates `arks` and `git` shell invocations against `arks policy check --json -- <argv...>` and denies policy violations before execution while preserving default `advisory` mode when unset.
+1. The default plugin distribution ships **runtime-neutral surfaces only**: the read-only MCP server (`arks mcp serve --stdio --read-only`), `.agents/skills` (`arks agent skills install`), and the neutral opt-in `rules/AGENTS.md` block. Repository policy enforcement without per-runtime hooks uses `arks policy check --json -- <argv...>` directly.
+2. Per-runtime hook manifests and `scripts/arks-gap-hook.mjs` live exclusively in the optional, separately versioned `contrib/runtime-hooks/` package (never bundled by default at repository root):
+   - Antigravity: `contrib/runtime-hooks/antigravity/hooks.json` (`PreToolUse`/`PostToolUse`, `matcher: "run_command"`, `node ./scripts/arks-gap-hook.mjs`).
+   - Claude Code: `contrib/runtime-hooks/claude-code/hooks.json` (`PreToolUse`/`PostToolUse`, `matcher: "Bash"`, `node "${CLAUDE_PLUGIN_ROOT}/scripts/arks-gap-hook.mjs"`).
+   - Gemini CLI: `contrib/runtime-hooks/gemini-cli/hooks.json` (**`BeforeTool`/`AfterTool`**, `matcher: "run_shell_command"`, `node ./scripts/arks-gap-hook.mjs`, supporting advice, gap logging, and `ARKS_HOOK_POLICY=enforce` only — no command rewrite payload).
+   - Codex CLI: documented hook registration pointing directly to `contrib/runtime-hooks/scripts/arks-gap-hook.mjs`.
+3. `contrib/runtime-hooks/scripts/arks-gap-hook.mjs` normalizes `BeforeTool` / `PreToolUse` and `AfterTool` / `PostToolUse`, matches shell execution tools (`run_command`, `Bash`, `shell`, `shell_command`, `exec_command`, `local_shell`, `run_shell_command`), keeps read-only command rewriting **OFF by default everywhere** (including in Kinetic-enabled repositories; enabled only on explicit `ARKS_AUTO_REWRITE=1` or `[agent] rewrite_git_reads = true` in `.arks/policy.toml`, emitting rewrite payloads only for `run_command` and `Bash`), and applies optional fail-closed policy enforcement when `ARKS_HOOK_POLICY=enforce` (or `strict`) is set.

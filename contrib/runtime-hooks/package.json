@@ -1,0 +1,13 @@
+{
+  "name": "@modootoday/arks-runtime-hooks",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Optional per-runtime tool hooks for arks (policy check enforcement, gap logging, and opt-in read-only command rewriting; rewriting is OFF by default everywhere).",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/modootoday/arks.git",
+    "directory": "contrib/runtime-hooks"
+  }
+}

@@ -1,17 +1,21 @@
 #!/usr/bin/env node
 /**
- * Arks Global Multi-CLI Hook (fail-open advisory by default + opt-in policy enforcement).
+ * Arks Optional Per-Runtime Hooks (`@modootoday/arks-runtime-hooks`).
+ * Fail-open advisory/gap-logging + opt-in `.arks/policy.toml` enforcement.
  *
- * Supported shell tools:
- * - Antigravity: `run_command` (`hooks.json`)
- * - Claude Code: `Bash` (`hooks/hooks.json` via `${CLAUDE_PLUGIN_ROOT}`)
- * - Gemini CLI: `run_shell_command` (`hooks/gemini-hooks.json` via `${GEMINI_EXTENSION_PATH}`)
- * - Codex CLI: `shell`, `shell_command`, `exec_command`, `local_shell`
+ * Supported runtimes & shell tools:
+ * - Antigravity: `run_command` (`antigravity/hooks.json`, `PreToolUse`/`PostToolUse`, supports rewrite when opted in)
+ * - Claude Code: `Bash` (`claude-code/hooks.json`, `PreToolUse`/`PostToolUse` via `${CLAUDE_PLUGIN_ROOT}`, supports rewrite when opted in)
+ * - Gemini CLI: `run_shell_command` (`gemini-cli/hooks.json`, `BeforeTool`/`AfterTool`, advice/policy/gap-logging only; no rewrite payload)
+ * - Codex CLI: `shell`, `shell_command`, `exec_command`, `local_shell` (advice/policy/gap-logging only; no rewrite payload)
  *
- * - PreToolUse: emits advisory hint when `git` or `gh` is invoked for a subcommand
- *   natively supported by `arks`, and (when `ARKS_HOOK_POLICY=enforce`) checks
- *   `.arks/policy.toml` via `arks policy check --json -- <argv...>` fail-closed.
- * - PostToolUse: logs scrubbed command-shape observations for unsupported `arks`
+ * Read-only command rewriting is OFF by default everywhere (including Kinetic repos); enable only via
+ * `ARKS_AUTO_REWRITE=1` or `[agent] rewrite_git_reads = true` in `.arks/policy.toml`.
+ *
+ * - PreToolUse / BeforeTool: when `ARKS_HOOK_POLICY=enforce`, checks `.arks/policy.toml` via
+ *   `arks policy check --json -- <argv...>` fail-closed; when rewriting is explicitly opted in,
+ *   emits rewrite payload on `run_command` and `Bash` for allowlisted read-only commands.
+ * - PostToolUse / AfterTool: logs scrubbed command-shape observations for unsupported `arks`
  *   errors or non-oracle `git`/`gh` fallbacks to ~/.local/state/arks/command-gaps.jsonl
  *   (or $ARKS_GAP_JOURNAL). Never mutates repository files.
  */
@@ -561,7 +565,6 @@ function shouldRewriteReadOnly(repoCtx) {
   if (repoCtx.policyRewriteGitReads === false) return false;
   if (repoCtx.policyRewriteGitReads === true) return true;
   if (envVal === "1") return true;
-  if (repoCtx.kineticEnabled) return true;
   return false;
 }
 
@@ -715,9 +718,15 @@ function mainSync(raw) {
     return null;
   }
 
-  const event = String(
+  const rawEvent = String(
     payload?.hookEventName ?? payload?.hook_event_name ?? payload?.event ?? ""
   ).trim().toLowerCase();
+  const event =
+    rawEvent === "beforetool"
+      ? "pretooluse"
+      : rawEvent === "aftertool"
+        ? "posttooluse"
+        : rawEvent;
   if (event !== "pretooluse" && event !== "posttooluse") return null;
 
   const tc = payload?.toolCall ?? payload?.tool_call ?? {};

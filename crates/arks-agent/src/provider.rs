@@ -50,57 +50,57 @@ pub const PRESETS: &[ProviderPreset] = &[
         id: "openai",
         kind: ProviderKind::OpenAiCompat,
         base_url: "https://api.openai.com/v1",
-        default_model: "gpt-4o-mini",
+        default_model: "",
         api_key_envs: &["OPENAI_API_KEY"],
-        notes: "OpenAI Chat Completions API (ARKS_AGENT_API_KEY / OPENAI_API_KEY)",
+        notes: "OpenAI Chat Completions API (ARKS_AGENT_API_KEY / OPENAI_API_KEY; set --model or ARKS_AGENT_MODEL)",
     },
     ProviderPreset {
         id: "claude",
         kind: ProviderKind::Anthropic,
         base_url: "https://api.anthropic.com",
-        default_model: "claude-sonnet-4-20250514",
+        default_model: "",
         api_key_envs: &["ANTHROPIC_API_KEY"],
-        notes: "Anthropic Messages API /v1/messages (ANTHROPIC_API_KEY)",
+        notes: "Anthropic Messages API /v1/messages (ANTHROPIC_API_KEY; set --model or ARKS_AGENT_MODEL)",
     },
     ProviderPreset {
         id: "anthropic",
         kind: ProviderKind::Anthropic,
         base_url: "https://api.anthropic.com",
-        default_model: "claude-sonnet-4-20250514",
+        default_model: "",
         api_key_envs: &["ANTHROPIC_API_KEY"],
-        notes: "alias of claude; Anthropic Messages API /v1/messages",
+        notes: "alias of claude; Anthropic Messages API /v1/messages (set --model or ARKS_AGENT_MODEL)",
     },
     ProviderPreset {
         id: "grok",
         kind: ProviderKind::Xai,
         base_url: "https://api.x.ai/v1",
-        default_model: "grok-2-latest",
+        default_model: "",
         api_key_envs: &["XAI_API_KEY"],
-        notes: "xAI Chat Completions API /v1/chat/completions (XAI_API_KEY)",
+        notes: "xAI Chat Completions API /v1/chat/completions (XAI_API_KEY; set --model or ARKS_AGENT_MODEL)",
     },
     ProviderPreset {
         id: "xai",
         kind: ProviderKind::Xai,
         base_url: "https://api.x.ai/v1",
-        default_model: "grok-2-latest",
+        default_model: "",
         api_key_envs: &["XAI_API_KEY"],
-        notes: "alias of grok; xAI Chat Completions API",
+        notes: "alias of grok; xAI Chat Completions API (set --model or ARKS_AGENT_MODEL)",
     },
     ProviderPreset {
         id: "gemini",
         kind: ProviderKind::Gemini,
         base_url: "https://generativelanguage.googleapis.com",
-        default_model: "gemini-2.5-flash",
+        default_model: "",
         api_key_envs: &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-        notes: "Google Gemini generateContent API (GEMINI_API_KEY / GOOGLE_API_KEY)",
+        notes: "Google Gemini generateContent API (GEMINI_API_KEY / GOOGLE_API_KEY; set --model or ARKS_AGENT_MODEL)",
     },
     ProviderPreset {
         id: "google",
         kind: ProviderKind::Gemini,
         base_url: "https://generativelanguage.googleapis.com",
-        default_model: "gemini-2.5-flash",
+        default_model: "",
         api_key_envs: &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-        notes: "alias of gemini; Google Gemini generateContent API",
+        notes: "alias of gemini; Google Gemini generateContent API (set --model or ARKS_AGENT_MODEL)",
     },
 ];
 
@@ -195,6 +195,37 @@ pub(crate) fn config_model_for(map: &BTreeMap<String, String>, id: &str) -> Opti
         return None;
     }
     map.get("model").filter(|m| !m.trim().is_empty()).cloned()
+}
+
+/// Resolve the active model from `--model`, `ARKS_AGENT_MODEL`, `agent.conf`, or a preset default.
+///
+/// Fails closed when no explicit model is configured for cloud providers (whose `default_model`
+/// is intentionally unset so stale hardcoded identifiers are never sent silently).
+pub(crate) fn resolve_model_for(
+    args: &[String],
+    map: &BTreeMap<String, String>,
+    id: &str,
+    allow_mock_fallback: bool,
+) -> Result<String, String> {
+    if let Some(m) = flag_value(args, &["--model"]).filter(|s| !s.trim().is_empty()) {
+        return Ok(m.to_string());
+    }
+    if let Some(m) = non_empty_env("ARKS_AGENT_MODEL") {
+        return Ok(m);
+    }
+    if let Some(m) = config_model_for(map, id) {
+        return Ok(m);
+    }
+    if allow_mock_fallback {
+        return Ok("arks-fixture".to_string());
+    }
+    let preset_default = default_model_for(id);
+    if !preset_default.is_empty() {
+        return Ok(preset_default.to_string());
+    }
+    Err(format!(
+        "no model configured for provider `{id}`; pass `--model <id>`, set `ARKS_AGENT_MODEL`, or configure `arks agent provider set {id} --model <id>`"
+    ))
 }
 
 /// Read a single-value flag (`--flag VAL` or `--flag=VAL`).
@@ -438,7 +469,14 @@ pub(crate) fn cmd_provider(args: &[String]) -> ExitCode {
             let base = effective_base_url(id, None);
             println!("id={}", p.id);
             println!("base_url={base}");
-            println!("default_model={}", p.default_model);
+            println!(
+                "default_model={}",
+                if p.default_model.is_empty() {
+                    "(none; set --model or ARKS_AGENT_MODEL)"
+                } else {
+                    p.default_model
+                }
+            );
             println!("notes={}", p.notes);
             let key_env = non_empty_env("ARKS_AGENT_API_KEY_ENV").or_else(|| {
                 load_config_map().ok().and_then(|m| {
@@ -571,10 +609,13 @@ fn cmd_provider_smoke(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let map = load_config_map().unwrap_or_default();
-    let model = flag_value(args, &["--model"])
-        .map(str::to_string)
-        .or_else(|| config_model_for(&map, id))
-        .unwrap_or_else(|| preset.default_model.to_string());
+    let model = match resolve_model_for(args, &map, id, want_mock) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("arks agent provider smoke: {e}");
+            return ExitCode::from(2);
+        }
+    };
 
     let mut mock_stop: Option<Arc<AtomicBool>> = None;
     let mut mock_handle: Option<thread::JoinHandle<()>> = None;
@@ -765,5 +806,47 @@ pub(crate) fn cmd_doctor(_args: &[String]) -> ExitCode {
             eprintln!("doctor=fail (start local provider or fix base_url)");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_presets_do_not_hardcode_default_models_and_fail_closed() {
+        for cloud_id in [
+            "openai",
+            "claude",
+            "anthropic",
+            "grok",
+            "xai",
+            "gemini",
+            "google",
+        ] {
+            assert!(
+                default_model_for(cloud_id).is_empty(),
+                "{cloud_id} must not hardcode a stale default_model"
+            );
+            let map = BTreeMap::new();
+            let err = resolve_model_for(&[], &map, cloud_id, false).unwrap_err();
+            assert!(
+                err.contains("--model") && err.contains("ARKS_AGENT_MODEL"),
+                "missing model error for {cloud_id}: {err}"
+            );
+            let mut configured = BTreeMap::new();
+            configured.insert("provider".to_string(), cloud_id.to_string());
+            configured.insert("model".to_string(), "custom-model-v1".to_string());
+            assert_eq!(
+                resolve_model_for(&[], &configured, cloud_id, false).unwrap(),
+                "custom-model-v1"
+            );
+            assert_eq!(
+                resolve_model_for(&[], &map, cloud_id, true).unwrap(),
+                "arks-fixture"
+            );
+        }
+        assert_eq!(default_model_for("ollama"), "llama3.2");
+        assert_eq!(default_model_for("openai-compat"), "llama3.2");
     }
 }

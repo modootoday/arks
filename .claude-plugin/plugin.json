@@ -10,7 +10,6 @@
   "repository": "https://github.com/modootoday/arks",
   "license": "MIT OR Apache-2.0",
   "skills": "./skills",
-  "hooks": "./hooks/hooks.json",
   "mcpServers": {
     "arks": {
       "command": "arks",
