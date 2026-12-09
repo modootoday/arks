@@ -16,15 +16,16 @@ use crate::lanes::projection::{
     scan_working_tree_with_converter, snapshot_composite_wt_tree, sync_index_to_tree,
 };
 use crate::lanes::store::{
-    acquire_lane_lock, list_lanes, load_lane_op_snapshot, load_lanes_map, restore_lanes_map,
-    save_lane, save_lane_op_snapshot, validate_lane_name, validate_repo_rel_path,
+    acquire_lane_lock, delete_lane as delete_lane_manifest, list_lanes, load_lane_op_snapshot,
+    load_lanes_map, restore_lanes_map, save_lane, save_lane_op_snapshot, validate_lane_name,
+    validate_repo_rel_path,
 };
 use crate::lanes::{
     AutoAttributeOutcome, CheckinConvertFn, CommitSignFn, HunkOwnership, LANE_SCHEMA_VERSION,
     LaneAbsorbAmbiguity, LaneAbsorbEntry, LaneAbsorbPlan, LaneApplyOutcome, LaneCommitOutcome,
-    LaneConflictDetail, LaneOpSnapshot, LaneRecord, LaneRepairEntry, LaneRepairOutcome,
-    LaneStatusEntry, LaneStatusReport, LaneUnapplyOutcome, LaneUndoOutcome, LeaseLaneScope,
-    worktree_id_for_repo,
+    LaneConflictDetail, LaneDeleteOutcome, LaneOpSnapshot, LaneRecord, LaneRepairEntry,
+    LaneRepairOutcome, LaneStatusEntry, LaneStatusReport, LaneUnapplyOutcome, LaneUndoOutcome,
+    LeaseLaneScope, worktree_id_for_repo,
 };
 use crate::resolvers::ResolverRegistry;
 use crate::store::{KineticCommitSpec, KineticStore};
@@ -3047,5 +3048,167 @@ pub fn repair_lanes(
         repaired_lanes: report_by_lane.into_values().collect(),
         skipped_conflicts,
         op_id,
+    })
+}
+
+fn collect_reachable_commit_oids(
+    repo: &Repository,
+    exclude_ref: Option<&str>,
+) -> std::collections::HashSet<String> {
+    use std::collections::{HashSet, VecDeque};
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    if let Ok(head_oid) = repo.head_oid()
+        && visited.insert(head_oid.to_hex())
+    {
+        queue.push_back(head_oid);
+    }
+    if let Ok(branches) = repo.refs().list_refs("refs/heads/") {
+        for (refname, oid) in branches {
+            if exclude_ref == Some(refname.as_str()) {
+                continue;
+            }
+            if visited.insert(oid.to_hex()) {
+                queue.push_back(oid);
+            }
+        }
+    }
+    while let Some(oid) = queue.pop_front() {
+        if let Ok(raw) = repo.get_object(&oid)
+            && raw.kind == ObjectKind::Commit
+            && let Ok(commit) = Commit::decode(&raw.payload)
+        {
+            for p in commit.parents {
+                if visited.insert(p.to_hex()) {
+                    queue.push_back(p);
+                }
+            }
+        }
+    }
+    visited
+}
+
+/// Delete a single-directory virtual lane manifest and `refs/arks/lanes/<name>`.
+///
+/// Refuses without `force` when the lane has unintegrated commits or uncommitted pending
+/// files/hunks, and records a reversible `K-Journal` op snapshot.
+pub fn delete_lane_op(
+    repo: &mut Repository,
+    kstore: &KineticStore,
+    _work_tree: &Path,
+    lane_name: &str,
+    force: bool,
+    actor: &str,
+    workspace_id: &str,
+) -> Result<LaneDeleteOutcome, KineticError> {
+    validate_lane_name(lane_name)?;
+    let _lock = acquire_lane_lock(repo.common_dir())?;
+    let pre_lanes = load_lanes_map(repo.common_dir())?;
+    let Some(target) = pre_lanes.get(lane_name).cloned() else {
+        return Err(KineticError::NotFound(format!("lane `{lane_name}`")));
+    };
+    let cur_wt = worktree_id_for_repo(repo);
+    if target.applied {
+        ensure_lane_owned_by_worktree(&target, &cur_wt, "delete")?;
+    }
+
+    let (heads, mut view) = kstore.journal().current_view()?;
+    let has_pending = !target.owned_files.is_empty() || !target.owned_hunks.is_empty();
+    let has_unintegrated_commits = if target.head_commit_oid == target.base_commit_oid {
+        false
+    } else {
+        let bm_ref = target.bookmark.as_deref().map(|b| {
+            if b.starts_with("refs/") {
+                b.to_string()
+            } else {
+                format!("refs/heads/{b}")
+            }
+        });
+        let reachable = collect_reachable_commit_oids(repo, bm_ref.as_deref());
+        let mut integrated = reachable.contains(&target.head_commit_oid);
+        if !integrated
+            && let Ok(head_oid) = Oid::from_hex(&target.head_commit_oid)
+            && let Ok(env) = kstore.get_or_synth_envelope(repo, &head_oid)
+            && let Some(cands) = view.change_index.get(&env.change_uid.to_base32())
+        {
+            integrated = cands.iter().any(|hex| reachable.contains(hex));
+        }
+        if !integrated {
+            // Also check reachable squash-integration envelopes referencing `target.head_commit_oid`
+            // as an immediate predecessor.
+            integrated = reachable.iter().any(|hex| {
+                Oid::from_hex(hex)
+                    .ok()
+                    .and_then(|o| kstore.get_envelope(&o).ok().flatten())
+                    .is_some_and(|env| {
+                        env.predecessors
+                            .iter()
+                            .any(|e| e.old_commit_oid == target.head_commit_oid)
+                    })
+            });
+        }
+        !integrated
+    };
+
+    if !force && (has_pending || has_unintegrated_commits) {
+        return Err(KineticError::InvalidOp(format!(
+            "cannot delete lane `{lane_name}`: {}; integrate it first or pass `--force`",
+            if has_pending && has_unintegrated_commits {
+                "lane has pending edits and unintegrated commits"
+            } else if has_pending {
+                "lane still owns uncommitted edits"
+            } else {
+                "lane has unintegrated commits"
+            }
+        )));
+    }
+
+    let lref = crate::lanes::lane_ref_name(lane_name);
+    let deleted_ref = if repo.refs().resolve(&lref).is_ok() {
+        repo.refs_mut().delete(&lref, None)?;
+        view.refs.remove(&lref);
+        Some(lref)
+    } else {
+        view.refs.remove(&lref);
+        None
+    };
+
+    delete_lane_manifest(repo.common_dir(), lane_name)?;
+    let post_lanes = load_lanes_map(repo.common_dir())?;
+    let mut argv = vec![
+        "arks".into(),
+        "lane".into(),
+        "delete".into(),
+        lane_name.into(),
+    ];
+    if force {
+        argv.push("--force".into());
+    }
+    let op = kstore.journal().commit_op(
+        heads,
+        &view,
+        actor,
+        workspace_id,
+        argv,
+        format!("delete virtual lane `{lane_name}`"),
+    )?;
+    save_lane_op_snapshot(
+        repo.common_dir(),
+        &LaneOpSnapshot {
+            op_id: op.op_id.clone(),
+            pre_lanes,
+            post_lanes,
+            pre_wt_tree_oid: None,
+            post_wt_tree_oid: None,
+            pre_index_tree_oid: None,
+            post_index_tree_oid: None,
+        },
+    )?;
+
+    Ok(LaneDeleteOutcome {
+        name: lane_name.to_string(),
+        deleted_ref,
+        had_unintegrated_commits: has_unintegrated_commits,
+        op_id: op.op_id,
     })
 }

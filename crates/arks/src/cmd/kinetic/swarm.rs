@@ -56,13 +56,13 @@ pub struct IntegratedCommitSummary {
 }
 
 const SWARM_HELP: &str = "\
-Usage: arks swarm integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--attach-head|--no-attach-head] [--delete-bookmarks] [--abandon-drafts] [--actor <id>] [--allow-conflicts] [--no-verify|-n] [--json]
+Usage: arks swarm integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--attach-head|--no-attach-head] [--delete-bookmarks] [--delete-lane] [--abandon-drafts] [--actor <id>] [--allow-conflicts] [--no-verify|-n] [--json]
 
 Atomically fold or replay N parallel agent revisions onto `<target>` via algebraic K-Merge
 (also `arks kinetic swarm`; distinct from `arks agent` LLM review bot).
 
 Subcommands:
-  integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--attach-head|--no-attach-head] [--delete-bookmarks] [--abandon-drafts] [--actor <id>] [--allow-conflicts] [--no-verify|-n] [--json]
+  integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--attach-head|--no-attach-head] [--delete-bookmarks] [--delete-lane] [--abandon-drafts] [--actor <id>] [--allow-conflicts] [--no-verify|-n] [--json]
 
 Exit codes:
   0  Target `<target>` updated cleanly (or landed with `--allow-conflicts`)
@@ -157,6 +157,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     let mut custom_message: Option<String> = None;
     let mut message_from: Option<String> = None;
     let mut delete_bookmarks = false;
+    let mut delete_lanes = false;
     let mut attach_head_flag = false;
     let mut no_attach_head_flag = false;
     let mut abandon_drafts = false;
@@ -212,6 +213,10 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             }
             "--delete-bookmarks" => {
                 delete_bookmarks = true;
+                i += 1;
+            }
+            "--delete-lane" | "--delete-lanes" => {
+                delete_lanes = true;
                 i += 1;
             }
             "--attach-head" => {
@@ -796,6 +801,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     let mut worktree_updated = false;
     let mut updated_bookmarks: Vec<String> = Vec::new();
     let mut deleted_bookmarks: Vec<String> = Vec::new();
+    let mut deleted_lanes: Vec<String> = Vec::new();
     let mut abandoned_drafts: Vec<String> = Vec::new();
     let current_sym = colocated::current_symbolic_head(&repo);
     let was_detached = current_sym.is_none();
@@ -876,6 +882,44 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         )?;
     }
     colocated::record_colocated_head_in_view(&repo, &mut view);
+    if landed
+        && delete_lanes
+        && let Ok(all_lanes) = arks_kinetic::list_lanes(repo.common_dir())
+    {
+        for lane in all_lanes {
+            if !lane.owned_files.is_empty() || !lane.owned_hunks.is_empty() {
+                continue;
+            }
+            let Ok(head_oid) = Oid::from_hex(&lane.head_commit_oid) else {
+                continue;
+            };
+            if !source_to_integrated.contains_key(&head_oid) {
+                continue;
+            }
+            let lref = arks_kinetic::lane_ref_name(&lane.name);
+            if repo.refs().resolve(&lref).is_ok() {
+                let _ = repo.refs_mut().delete(&lref, None);
+            }
+            view.refs.remove(&lref);
+            if arks_kinetic::delete_lane(repo.common_dir(), &lane.name).is_ok() {
+                if let Ok(mut lstore) = arks_lease::IntentLeaseStore::open(repo.common_dir()) {
+                    let to_release: Vec<(String, String)> = lstore
+                        .list_active()
+                        .into_iter()
+                        .filter(|r| r.lane.as_deref() == Some(lane.name.as_str()))
+                        .map(|r| (r.resource_id, r.holder))
+                        .collect();
+                    if !to_release.is_empty() {
+                        for (res, holder) in to_release {
+                            let _ = lstore.release(&res, &holder);
+                        }
+                        let _ = lstore.save();
+                    }
+                }
+                deleted_lanes.push(lane.name);
+            }
+        }
+    }
     if landed && abandon_drafts {
         abandon_integrated_drafts(
             &repo,
@@ -941,6 +985,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             "head_attached": head_attached,
             "updated_bookmarks": updated_bookmarks,
             "deleted_bookmarks": deleted_bookmarks,
+            "deleted_lanes": deleted_lanes,
             "abandoned_drafts": abandoned_drafts,
             "delegation_tickets": tickets,
             "skipped": skipped,

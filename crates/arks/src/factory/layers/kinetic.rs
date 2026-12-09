@@ -679,6 +679,16 @@ const SWARM_INTEGRATE_FLAGS: &[FlagSpec] = &[
     ),
     fl_val("--actor", None, "id", "Actor identifier"),
     fl_bool(
+        "--delete-bookmarks",
+        None,
+        "Delete source bookmarks whose commits were integrated",
+    ),
+    fl_bool(
+        "--delete-lane",
+        None,
+        "Delete clean source virtual lanes whose commits were integrated",
+    ),
+    fl_bool(
         "--allow-conflicts",
         None,
         "Materialize algebraic conflicts instead of aborting",
@@ -943,6 +953,16 @@ const LANE_ABSORB_FLAGS: &[FlagSpec] = &[
     fl_bool("--json", None, "Emit structured JSON output"),
 ];
 
+const LANE_DELETE_FLAGS: &[FlagSpec] = &[
+    fl_val("--lane", None, "name", "Target virtual lane name"),
+    fl_bool(
+        "--force",
+        Some('f'),
+        "Delete even with pending edits or unintegrated commits",
+    ),
+    fl_bool("--json", None, "Emit structured JSON output"),
+];
+
 const LANE_PUSH_FLAGS: &[FlagSpec] = &[
     fl_val("--lane", None, "name", "Target virtual lane name"),
     fl_val(
@@ -1034,6 +1054,13 @@ const LANE_SUBCOMMANDS: &[SubcommandMeta] = &[
         aliases: &[],
         summary: "Rebuild hunk/file ownership from active leases and the working tree",
         flags: LANE_STATUS_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "delete",
+        aliases: &["rm", "remove"],
+        summary: "Delete a virtual lane manifest and refs/arks/lanes/<name>",
+        flags: LANE_DELETE_FLAGS,
         subcommands: &[],
     },
     SubcommandMeta {

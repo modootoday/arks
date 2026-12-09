@@ -3939,3 +3939,272 @@ fn issue_802_lane_commit_and_swarm_honor_gitattributes_clean_filters_and_gpgsign
         );
     }
 }
+
+#[test]
+fn issue_806_kinetic_compaction_active_leases_pack_refs_and_lane_delete() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+
+    // Create lane `la` and hold an active intent lease throughout compaction.
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "la"], &[]),
+        "create la",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "la", "--holder", "a", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "acquire lease la",
+    );
+
+    fs::write(root.join("pkg-a/index.ts"), "export const a = 100;\n").unwrap();
+    assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "la", "-m", "feat: amend 0", "--json"],
+            &[],
+        ),
+        "initial lane commit",
+    );
+    let mut latest_oid = String::new();
+    for step in 1..=12 {
+        fs::write(
+            root.join("pkg-a/index.ts"),
+            format!("export const a = {};\n", 100 + step),
+        )
+        .unwrap();
+        let out: serde_json::Value = serde_json::from_str(&assert_ok(
+            &run_arks(
+                &root,
+                &[
+                    "lane",
+                    "commit",
+                    "la",
+                    "--amend",
+                    "-m",
+                    &format!("feat: amend {step}"),
+                    "--json",
+                ],
+                &[],
+            ),
+            "lane commit --amend",
+        ))
+        .unwrap();
+        latest_oid = out["commit_oid"].as_str().unwrap().to_string();
+    }
+
+    // 1. `arks kinetic gc-journal` must succeed WITHOUT `--force` while an intent lease is active,
+    //    pack `refs/arks/keep/*`, and leave `lane status` and `undo --preview` operational.
+    let gc_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["kinetic", "gc-journal", "--retain", "4", "--json"],
+            &[],
+        ),
+        "kinetic gc-journal while lease held",
+    ))
+    .unwrap();
+    assert_eq!(gc_json["ok"], true);
+    assert!(
+        gc_json["pruned_ops"].as_u64().unwrap_or(0) > 0,
+        "expected pruned_ops > 0: {gc_json}"
+    );
+    assert!(
+        gc_json["pruned_keep_refs"].as_u64().unwrap_or(0) > 0,
+        "expected pruned_keep_refs > 0: {gc_json}"
+    );
+    let keep_dir = root.join(".git/refs/arks/keep");
+    let loose_keep_count = if keep_dir.is_dir() {
+        fs::read_dir(&keep_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .count()
+    } else {
+        0
+    };
+    assert_eq!(
+        loose_keep_count, 0,
+        "expected refs/arks/keep/* loose files packed into packed-refs"
+    );
+    assert_ok(
+        &run_arks(&root, &["lane", "status", "--json"], &[]),
+        "lane status after gc-journal",
+    );
+    assert_ok(
+        &run_arks(&root, &["undo", "--preview", "--json"], &[]),
+        "undo --preview after gc-journal",
+    );
+
+    // 2. `arks gc --prune=now` and `arks maintenance run` compact K-Journal automatically honoring `arks.journal.retain`.
+    assert_ok(
+        &run_arks(&root, &["config", "arks.journal.retain", "4"], &[]),
+        "config arks.journal.retain=4",
+    );
+    for step in 13..=18 {
+        fs::write(
+            root.join("pkg-a/index.ts"),
+            format!("export const a = {};\n", 100 + step),
+        )
+        .unwrap();
+        let out: serde_json::Value = serde_json::from_str(&assert_ok(
+            &run_arks(
+                &root,
+                &[
+                    "lane",
+                    "commit",
+                    "la",
+                    "--amend",
+                    "-m",
+                    &format!("feat: amend {step}"),
+                    "--json",
+                ],
+                &[],
+            ),
+            "lane commit --amend batch 2",
+        ))
+        .unwrap();
+        latest_oid = out["commit_oid"].as_str().unwrap().to_string();
+    }
+    assert_ok(
+        &run_arks(&root, &["gc", "--prune=now"], &[]),
+        "arks gc compacts kinetic journal",
+    );
+    let log_after_gc: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["op", "log", "--limit", "50", "--json"], &[]),
+        "op log after arks gc",
+    ))
+    .unwrap();
+    assert!(
+        log_after_gc.as_array().map(Vec::len).unwrap_or(99) <= 6,
+        "expected arks gc to compact op-log near retain=4: {log_after_gc}"
+    );
+
+    for step in 19..=24 {
+        fs::write(
+            root.join("pkg-a/index.ts"),
+            format!("export const a = {};\n", 100 + step),
+        )
+        .unwrap();
+        let out: serde_json::Value = serde_json::from_str(&assert_ok(
+            &run_arks(
+                &root,
+                &[
+                    "lane",
+                    "commit",
+                    "la",
+                    "--amend",
+                    "-m",
+                    &format!("feat: amend {step}"),
+                    "--json",
+                ],
+                &[],
+            ),
+            "lane commit --amend batch 3",
+        ))
+        .unwrap();
+        latest_oid = out["commit_oid"].as_str().unwrap().to_string();
+    }
+    assert_ok(
+        &run_arks(&root, &["maintenance", "run"], &[]),
+        "arks maintenance run compacts kinetic journal",
+    );
+    let log_after_maint: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["op", "log", "--limit", "50", "--json"], &[]),
+        "op log after maintenance run",
+    ))
+    .unwrap();
+    assert!(
+        log_after_maint.as_array().map(Vec::len).unwrap_or(99) <= 6,
+        "expected maintenance run to compact op-log near retain=4: {log_after_maint}"
+    );
+
+    // 3. `arks lane delete` refuses unintegrated lanes without `--force`; `swarm integrate --delete-lane`
+    //    cleans up integrated lanes automatically.
+    let refuse_del = run_arks(&root, &["lane", "delete", "la"], &[]);
+    assert!(
+        !refuse_del.status.success(),
+        "lane delete without --force must refuse when unintegrated commits exist"
+    );
+    let sw_del: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                &latest_oid,
+                "--onto",
+                "main",
+                "--linear",
+                "--delete-lane",
+                "--json",
+            ],
+            &[],
+        ),
+        "swarm integrate --delete-lane",
+    ))
+    .unwrap();
+    assert_eq!(sw_del["deleted_lanes"], serde_json::json!(["la"]));
+    let lanes_after_sw: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["lane", "list", "--json"], &[]),
+        "lane list after swarm --delete-lane",
+    ))
+    .unwrap();
+    assert_eq!(lanes_after_sw.as_array().unwrap().len(), 0);
+
+    // 4. Explicit `arks lane delete --force` deletes an unintegrated lane and its lane ref.
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "lb"], &[]),
+        "create lb",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-b", "--lane", "lb", "--holder", "b", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "acquire lease lb",
+    );
+    fs::write(root.join("pkg-b/index.ts"), "export const b = 806;\n").unwrap();
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lane",
+                "commit",
+                "lb",
+                "-m",
+                "feat: unintegrated lb",
+                "--json",
+            ],
+            &[],
+        ),
+        "commit lb",
+    );
+    assert!(
+        !run_arks(&root, &["lane", "delete", "lb"], &[])
+            .status
+            .success()
+    );
+    let force_del: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["lane", "delete", "lb", "--force", "--json"], &[]),
+        "lane delete lb --force",
+    ))
+    .unwrap();
+    assert_eq!(force_del["ok"], true);
+    assert_eq!(force_del["deleted"], "lb");
+    assert!(
+        !run_git(&root, &["show-ref", "--verify", "refs/arks/lanes/lb"])
+            .status
+            .success(),
+        "refs/arks/lanes/lb must be deleted"
+    );
+}
