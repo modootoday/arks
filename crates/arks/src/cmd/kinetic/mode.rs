@@ -82,12 +82,7 @@ fn cmd_enable(args: &[String]) -> CliResult<()> {
     let report = kstore
         .reconcile_external_git(&repo, &ws_id)
         .map_err(|e| CliError::Msg(e.to_string()))?;
-    if let Err(e) = colocated::configure_kinetic_hide_refs(&repo, true) {
-        eprintln!("warning: could not configure repository hideRefs for refs/arks/: {e}");
-    }
-    if let Err(e) = colocated::configure_notes_rewrite_in_config(repo.common_dir()) {
-        eprintln!("warning: could not configure notes.rewriteRef for refs/notes/arks/*: {e}");
-    }
+    colocated::ensure_kinetic_repo_config(&repo);
     let mut imported_notes = 0usize;
     if repo
         .refs()
@@ -129,7 +124,11 @@ fn cmd_disable(args: &[String]) -> CliResult<()> {
         println!(
             "Usage: arks kinetic disable [--branch <name> | --detach] [--purge] [--allow-conflicts] [--json]\n\n\
              Cleanly exit Kinetic mode back to pure classic Git (materializes active `@`, syncs HEAD and `.git/index`,\n\
-             unpins internal keep-refs, and disables or purges `.git/arks/kinetic/`)."
+             and unpins internal keep-refs).\n\n\
+             Default mode is a soft disable that marks Kinetic disabled while preserving `.git/arks/kinetic/` and\n\
+             Kinetic `.git/config` entries for lossless re-enable. Pass `--purge` to delete `.git/arks/kinetic/` and\n\
+             remove the Kinetic `.git/config` keys (`transfer.hideRefs`, `log.excludeDecoration`, `notes.rewriteRef`,\n\
+             `notes.rewrite.amend`, and `notes.rewrite.rebase`)."
         );
         return Ok(());
     }
@@ -294,6 +293,9 @@ fn cmd_disable(args: &[String]) -> CliResult<()> {
     if purge {
         if let Err(e) = colocated::configure_kinetic_hide_refs(&repo, false) {
             eprintln!("warning: could not remove repository hideRefs entries: {e}");
+        }
+        if let Err(e) = colocated::remove_notes_rewrite_from_config(&common_dir) {
+            eprintln!("warning: could not remove repository notes.rewrite entries: {e}");
         }
         purge_kinetic_sidecar(&common_dir).map_err(|e| CliError::Msg(e.to_string()))?;
     } else {

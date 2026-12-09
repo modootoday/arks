@@ -100,8 +100,7 @@ pub fn cmd_init_kinetic(args: &[String]) -> CliResult<()> {
     let _ = kstore
         .reconcile_external_git(&repo, &ws)
         .map_err(|e| CliError::Msg(e.to_string()))?;
-    let _ = colocated::configure_kinetic_hide_refs(&repo, true);
-    let _ = colocated::configure_notes_rewrite_in_config(repo.common_dir());
+    colocated::ensure_kinetic_repo_config(&repo);
     if repo
         .refs()
         .resolve(arks_kinetic::notes_history::HISTORY_NOTES_REF)
@@ -275,11 +274,15 @@ pub fn open_kinetic_and_sync(
         };
         return Ok((repo, kstore, None));
     }
+    let was_enabled = is_kinetic_enabled(repo.common_dir());
     let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
     let ws = colocated::workspace_id_for_repo(&repo);
     let _ = kstore
         .reconcile_external_git(&repo, &ws)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    if !was_enabled {
+        colocated::ensure_kinetic_repo_config(&repo);
+    }
 
     let mut snap_report = None;
     if auto_snapshot && current_at_op().is_none() && is_kinetic_enabled(repo.common_dir()) {
