@@ -3432,3 +3432,128 @@ fn issue_804_swarm_conflict_exit_code_3_and_unknown_lane_lease_rejection() {
     );
     assert_eq!(allow_json["updated_ref"], "refs/heads/trunk");
 }
+
+#[test]
+fn issue_834_nested_worktrees_never_swallowed_by_arks_lane_or_commit() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+
+    fs::write(root.join("shared.txt"), "base\n").unwrap();
+    assert_ok(&run_arks(&root, &["add", "shared.txt"], &[]), "add shared");
+    assert_ok(
+        &run_arks(&root, &["commit", "-m", "chore: shared"], &[]),
+        "commit shared",
+    );
+
+    // Add two linked worktrees nested inside the main worktree.
+    assert_ok(
+        &run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                ".agent-a/worktrees/c1",
+                "-b",
+                "c1",
+                "main",
+            ],
+        ),
+        "add nested wt c1",
+    );
+    assert_ok(
+        &run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                ".agent-b/worktrees/g1",
+                "-b",
+                "g1",
+                "main",
+            ],
+        ),
+        "add nested wt g1",
+    );
+    fs::write(
+        root.join(".agent-a/worktrees/c1/pkg-a/index.ts"),
+        "export const a = 7;\n",
+    )
+    .unwrap();
+
+    // One real edit in the main worktree, attributed via ARKS_LANE.
+    fs::write(root.join("pkg-b/index.ts"), "export const b = 9;\n").unwrap();
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "envl"], &[]),
+        "create envl",
+    );
+
+    let status_out = assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "status", "envl", "--json"],
+            &[("ARKS_LANE", "envl")],
+        ),
+        "lane status envl",
+    );
+    let status_json: serde_json::Value = serde_json::from_str(&status_out).unwrap();
+    let empty_arr = vec![];
+    let lane_entry = &status_json["lanes"][0]["lane"];
+    let owned_files = lane_entry["owned_files"].as_array().unwrap_or(&empty_arr);
+    let owned_hunks = lane_entry["owned_hunks"].as_array().unwrap_or(&empty_arr);
+    assert!(
+        owned_files.iter().all(|p| p == "pkg-b/index.ts")
+            && owned_hunks.iter().all(|h| h["path"] == "pkg-b/index.ts"),
+        "only pkg-b/index.ts may be attributed to envl, got: {status_json}"
+    );
+    let unassigned_files = status_json["unassigned_files"]
+        .as_array()
+        .unwrap_or(&empty_arr);
+    assert!(
+        !unassigned_files.iter().any(|p| {
+            let s = p.as_str().unwrap_or("");
+            s.starts_with(".agent-a") || s.starts_with(".agent-b")
+        }),
+        "nested worktree paths must not appear in unassigned_files: {status_json}"
+    );
+
+    let commit_out = assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lane",
+                "commit",
+                "envl",
+                "-m",
+                "feat: swallow guard",
+                "--json",
+            ],
+            &[("ARKS_LANE", "envl")],
+        ),
+        "lane commit envl",
+    );
+    let commit_json: serde_json::Value = serde_json::from_str(&commit_out).unwrap();
+    let lane_head = commit_json["commit_oid"].as_str().unwrap();
+
+    let stat = assert_ok(
+        &run_git(&root, &["show", "--stat", "--format=", lane_head]),
+        "git show --stat",
+    );
+    assert!(
+        !stat.contains(".agent-a") && !stat.contains(".agent-b") && stat.contains("pkg-b/index.ts"),
+        "lane commit must contain only pkg-b/index.ts, got:\n{stat}"
+    );
+    let ls_tree = assert_ok(
+        &run_git(&root, &["ls-tree", "-r", lane_head]),
+        "git ls-tree -r",
+    );
+    assert!(
+        !ls_tree.contains(".agent-a") && !ls_tree.contains(".agent-b"),
+        "nested worktree entries leaked into tree:\n{ls_tree}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".agent-a/worktrees/c1/pkg-a/index.ts")).unwrap(),
+        "export const a = 7;\n"
+    );
+}
