@@ -64,11 +64,12 @@ pub use conflict::{
 pub use cow_ws::{
     ShareCacheConfig, SparseProfile, WorkspaceOverlayMetadata, WorkspaceRecord,
     WorkspaceShareCacheMetadata, WorkspaceTier, bind_shared_cache, bind_worktree_ignored_overlay,
-    default_share_cache_dirs, list_workspace_records, load_workspace_overlay_paths,
-    load_workspace_record, load_workspace_share_cache, materialize_sparse_cone,
-    materialize_sparse_cone_with_symlinks, remove_workspace_record, save_workspace_overlay_paths,
-    save_workspace_record, save_workspace_share_cache, shared_cache_root_for_repo,
-    spawn_in_memory_workspace, unlink_overlay_links, validate_share_cache_rel_path,
+    collect_managed_link_paths_for_worktree, default_share_cache_dirs, list_workspace_records,
+    load_workspace_overlay_paths, load_workspace_record, load_workspace_share_cache,
+    materialize_sparse_cone, materialize_sparse_cone_with_symlinks, register_managed_info_excludes,
+    remove_workspace_record, save_workspace_overlay_paths, save_workspace_record,
+    save_workspace_share_cache, shared_cache_root_for_repo, spawn_in_memory_workspace,
+    unlink_overlay_links, validate_share_cache_rel_path,
 };
 pub use dag::{DagNode, DagSegmentHeader, KineticDag, KineticDagView, PathBloom};
 pub use dirstate_v2::{

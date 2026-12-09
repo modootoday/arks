@@ -949,6 +949,15 @@ fn write_worktree_entry(
         }
         fs::create_dir_all(parent)?;
     }
+    if mode == TreeMode::Symlink
+        && let Ok(meta) = fs::symlink_metadata(&full)
+        && meta.file_type().is_dir()
+        && !meta.file_type().is_symlink()
+    {
+        return Err(CliError::Msg(format!(
+            "refusing to replace existing directory `{rel}` with symlink during worktree materialization"
+        )));
+    }
     if full.is_dir() && !full.is_symlink() {
         let _ = fs::remove_dir_all(&full);
     }
