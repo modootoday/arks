@@ -10,7 +10,7 @@
 //! Partial: `--binary` emits literal (not delta) binary patches;
 //! `--color-moved` colours moved lines as ordinary changes.
 
-use super::options::{DiffOptions, DirstatMode, MAX_SCORE, WordDiff};
+use super::options::{DiffOptions, DirstatMode, MAX_SCORE, SubmoduleFormat, WordDiff};
 use super::xdiff::{self, HunkOpts, Op};
 use super::{Content, MODE_GITLINK, Pair, Side};
 use crate::error::CliResult;
@@ -232,6 +232,9 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
     let old_side = p.old.as_ref().filter(|s| !s.is_tree());
     let new_side = p.new.as_ref().filter(|s| !s.is_tree());
     match (old_side, new_side) {
+        (Some(os), Some(ns)) if os.mode == MODE_GITLINK && ns.mode == MODE_GITLINK => {
+            Ok(Stat::Lines(0, 0))
+        }
         (None, None) => Ok(Stat::Lines(0, 0)),
         (None, Some(ns)) => {
             let b = c.bytes(ns)?;
@@ -414,6 +417,9 @@ fn stat_only(c: &Content<'_>, p: &Pair) -> CliResult<bool> {
         return Ok(false);
     };
     if p.unmerged || p.is_rename_or_copy() || a.mode != b.mode || a.is_tree() {
+        return Ok(false);
+    }
+    if a.mode == MODE_GITLINK && (a.work.is_some() || b.work.is_some()) {
         return Ok(false);
     }
     if a.work.is_none() && b.work.is_none() {
@@ -1115,6 +1121,86 @@ fn index_hex(
     })
 }
 
+fn emit_submodule_log<W: Write>(
+    out: &mut Out<'_, W>,
+    c: &Content<'_>,
+    p: &Pair,
+) -> CliResult<bool> {
+    let old_dirty = p
+        .old
+        .as_ref()
+        .is_some_and(|s| s.mode == MODE_GITLINK && s.work.is_some());
+    let new_dirty = p
+        .new
+        .as_ref()
+        .is_some_and(|s| s.mode == MODE_GITLINK && s.work.is_some());
+    let ao = p.old.as_ref().map(|s| c.oid(s)).transpose()?;
+    let bo = p.new.as_ref().map(|s| c.oid(s)).transpose()?;
+    let path = quote_path(p.path());
+
+    if ao == bo && (old_dirty || new_dirty) {
+        out.line("", &format!("Submodule {path} contains modified content"))?;
+        return Ok(true);
+    }
+    let (Some(old_oid), Some(new_oid)) = (ao, bo) else {
+        return Ok(false);
+    };
+    let sub_dir = p
+        .new
+        .as_ref()
+        .and_then(|s| s.work.clone())
+        .or_else(|| c.work_ctx().map(|(w, _)| w.join(p.path())));
+    let Some(sub_dir) = sub_dir else {
+        return Ok(false);
+    };
+    let Some(sub_repo) = crate::cmd::submodule_state::open_submodule_repo(&sub_dir) else {
+        return Ok(false);
+    };
+    let abbrev_len = crate::cmd::shared::default_abbrev_len(&sub_repo);
+    let old_short = crate::cmd::shared::abbrev_hex(&sub_repo, &old_oid, abbrev_len);
+    let new_short = crate::cmd::shared::abbrev_hex(&sub_repo, &new_oid, abbrev_len);
+
+    if sub_repo.get_object(&old_oid).is_err() || sub_repo.get_object(&new_oid).is_err() {
+        out.line(
+            "",
+            &format!("Submodule {path} {old_short}..{new_short} (commits not present)"),
+        )?;
+        if new_dirty {
+            out.line("", &format!("Submodule {path} contains modified content"))?;
+        }
+        return Ok(true);
+    }
+
+    let left = arks_repo::ancestor_set(&sub_repo, old_oid).unwrap_or_default();
+    let right = arks_repo::ancestor_set(&sub_repo, new_oid).unwrap_or_default();
+    let is_ff = right.contains(&old_oid);
+    let range_sep = if is_ff { ".." } else { "..." };
+    out.line(
+        "",
+        &format!("Submodule {path} {old_short}{range_sep}{new_short}:"),
+    )?;
+
+    let mut entries: Vec<(i64, usize, char, String)> = Vec::new();
+    for (side, set, other, mark) in [(0usize, &right, &left, '>'), (1usize, &left, &right, '<')] {
+        for oid in set.difference(other) {
+            if let Ok(raw) = sub_repo.get_object(oid)
+                && let Ok(cm) = arks_object::Commit::decode(&raw.payload)
+            {
+                let subj = cm.message.lines().next().unwrap_or("").to_string();
+                entries.push((cm.committer.timestamp, side, mark, subj));
+            }
+        }
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    for (_, _, mark, subj) in entries {
+        out.line("", &format!("  {mark} {subj}"))?;
+    }
+    if new_dirty {
+        out.line("", &format!("Submodule {path} contains modified content"))?;
+    }
+    Ok(true)
+}
+
 fn write_patch<W: Write>(
     out: &mut Out<'_, W>,
     c: &Content<'_>,
@@ -1136,6 +1222,14 @@ fn write_patch<W: Write>(
         return write_patch(out, c, o, &a);
     }
     if all_changes_ignorable(c, o, p)? {
+        return Ok(());
+    }
+    let is_gitlink_pair = p.new.as_ref().is_some_and(|s| s.mode == MODE_GITLINK)
+        || p.old.as_ref().is_some_and(|s| s.mode == MODE_GITLINK);
+    if is_gitlink_pair
+        && matches!(o.submodule, SubmoduleFormat::Log | SubmoduleFormat::Diff)
+        && emit_submodule_log(out, c, p)?
+    {
         return Ok(());
     }
     let (sp, dp) = (&o.src_prefix, &o.dst_prefix);
@@ -1190,17 +1284,19 @@ fn write_patch<W: Write>(
     if p.new.as_ref().is_some_and(|s| s.mode == MODE_GITLINK)
         || p.old.as_ref().is_some_and(|s| s.mode == MODE_GITLINK)
     {
-        let mut idx = format!(
-            "index {}..{}",
-            index_hex(c, o, p.old.as_ref(), is_bin)?,
-            index_hex(c, o, p.new.as_ref(), is_bin)?
-        );
-        if let (Some(a), Some(b)) = (&p.old, &p.new)
-            && a.mode == b.mode
-        {
-            idx.push_str(&format!(" {:06o}", a.mode));
+        if ao != bo || p.old.is_none() || p.new.is_none() {
+            let mut idx = format!(
+                "index {}..{}",
+                index_hex(c, o, p.old.as_ref(), is_bin)?,
+                index_hex(c, o, p.new.as_ref(), is_bin)?
+            );
+            if let (Some(a), Some(b)) = (&p.old, &p.new)
+                && a.mode == b.mode
+            {
+                idx.push_str(&format!(" {:06o}", a.mode));
+            }
+            out.line(META, &idx)?;
         }
-        out.line(META, &idx)?;
         let line = |s: &Option<Side>| -> CliResult<Option<String>> {
             s.as_ref()
                 .map(|s| {

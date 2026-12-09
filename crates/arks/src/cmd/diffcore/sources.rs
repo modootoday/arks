@@ -171,14 +171,19 @@ pub fn worktree_side_if_changed_at_with_ctx(
         let ignore = ctx.sub_ignore.resolve(ctx.cli_ignore_submodules, &e.path);
         let sub_dir = work.join(&e.path);
         let st = inspect_submodule(&sub_dir, e.oid, ignore, 0);
-        if !st.is_dirty() {
+        // Untracked files inside a submodule do not mark `git diff` dirty by
+        // default; report them only when `--ignore-submodules=none` is explicit.
+        let show_untracked =
+            ctx.cli_ignore_submodules == Some(IgnoreSubmodules::None) && st.has_untracked;
+        let dirty_work = st.has_modified || show_untracked;
+        if !st.commit_changed && !dirty_work {
             return Ok(None);
         }
         return Ok(Some(Some(Side {
             path: e.path.clone(),
             mode: MODE_GITLINK,
             oid: Some(st.head_oid.unwrap_or(e.oid)),
-            work: st.is_worktree_dirty().then_some(sub_dir),
+            work: dirty_work.then_some(sub_dir),
         })));
     }
     let ft = meta.file_type();
