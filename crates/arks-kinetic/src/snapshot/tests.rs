@@ -1914,3 +1914,125 @@ fn snapshot_refreshes_primed_loose_dir_mask_and_buckets_seq_and_par() {
         assert_eq!(loaded, (ObjectKind::Blob, payload.clone()));
     }
 }
+
+#[test]
+fn snapshot_refuses_to_amend_commit_reachable_from_remote_ref_or_published() {
+    use crate::absorb::write_flat_tree;
+    use crate::store::KineticCommitSpec;
+
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("README.md"), b"base\n").unwrap();
+    let mut repo = init_repo(dir.path());
+    let blob_base = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(ObjectKind::Blob, b"base\n"),
+        )
+        .unwrap();
+    let mut flat_base = BTreeMap::new();
+    flat_base.insert("README.md".to_string(), (TreeMode::File, blob_base));
+    let base_tree = write_flat_tree(&mut repo, ObjectFormat::Sha1, &flat_base).unwrap();
+    let root_bytes = Commit {
+        tree: base_tree,
+        parents: Vec::new(),
+        author: sig(100),
+        committer: sig(100),
+        message: "root\n".into(),
+        gpgsig: None,
+    }
+    .encode()
+    .unwrap();
+    let root_oid = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(ObjectKind::Commit, root_bytes),
+        )
+        .unwrap();
+    repo.refs_mut()
+        .update("refs/heads/main", &root_oid, None)
+        .unwrap();
+    repo.refs_mut()
+        .update("refs/remotes/origin/main", &root_oid, None)
+        .unwrap();
+
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+    let blob_pushed = repo
+        .store_mut()
+        .put(
+            ObjectFormat::Sha1,
+            &RawObject::new(ObjectKind::Blob, b"pushed\n"),
+        )
+        .unwrap();
+    let mut flat_pushed = BTreeMap::new();
+    flat_pushed.insert("README.md".to_string(), (TreeMode::File, blob_pushed));
+    let pushed_tree = write_flat_tree(&mut repo, ObjectFormat::Sha1, &flat_pushed).unwrap();
+    fs::write(dir.path().join("README.md"), b"pushed\n").unwrap();
+    let pushed_uid = crate::envelope::ChangeUid::generate();
+    let (pushed_oid, _) = kstore
+        .create_kinetic_commit(
+            &mut repo,
+            KineticCommitSpec {
+                tree_oid: pushed_tree,
+                parents: vec![root_oid],
+                author: sig(110),
+                committer: sig(110),
+                message: "feat: pushed lane commit\n".into(),
+                change_uid: pushed_uid,
+                predecessors: Vec::new(),
+                conflict_manifest: None,
+                provenance: None,
+                visibility: Visibility::Draft,
+                emit_change_id_trailer: true,
+            },
+        )
+        .unwrap();
+    repo.refs_mut()
+        .update("refs/heads/main", &pushed_oid, None)
+        .unwrap();
+    repo.refs_mut()
+        .update("refs/remotes/origin/main", &pushed_oid, None)
+        .unwrap();
+    // Bind workspace `@` directly to the pushed commit (as after pushing `la`).
+    let (heads, mut view) = kstore.journal().current_view().unwrap();
+    view.workspaces.insert(
+        "default".into(),
+        crate::journal::WorkspaceView {
+            workspace_id: "default".into(),
+            commit_oid: pushed_oid.to_hex(),
+            change_uid: Some(pushed_uid.to_base32()),
+        },
+    );
+    kstore
+        .journal()
+        .commit_op(heads, &view, "dev", "default", vec!["arks".into()], "bind")
+        .unwrap();
+
+    // Uncommitted sibling edit lands in working tree; snapshot MUST NOT amend `pushed_oid`!
+    fs::write(dir.path().join("sibling.txt"), b"sibling\n").unwrap();
+    let report = snapshot_working_copy(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "default",
+        "dev",
+        sig(120),
+        &SnapshotPolicy::default(),
+    )
+    .unwrap();
+    assert!(report.changed);
+    assert_ne!(report.commit_oid, pushed_oid.to_hex());
+    let child_oid = Oid::from_hex(&report.commit_oid).unwrap();
+    let child_commit = Commit::decode(&repo.get_object(&child_oid).unwrap().payload).unwrap();
+    assert_eq!(
+        child_commit.parents,
+        vec![pushed_oid],
+        "snapshot must spawn child on immutable commit rather than amending it"
+    );
+    assert_eq!(
+        repo.refs().resolve("refs/heads/main").unwrap(),
+        pushed_oid,
+        "refs/heads/main must stay at pushed_oid"
+    );
+}

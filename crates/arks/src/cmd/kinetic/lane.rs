@@ -16,9 +16,10 @@ use arks_kinetic::{
     AutoAttributeOutcome, ChangeUid, KineticCommitSpec, KineticStore, LaneOpSnapshot, LaneRecord,
     LeaseLaneScope, MutationCause, MutationEdge, RefState, Visibility, absorb_into_lanes,
     advance_bookmarks_for_change_rewrite, apply_lane, assign_all_unassigned, assign_file,
-    assign_hunk_spec, auto_attribute_unassigned, commit_lane, create_lane, is_kinetic_enabled,
-    lane_status, list_lanes, list_lanes_filtered, load_lane, load_lane_op_snapshot, save_lane,
-    save_lane_op_snapshot, unapply_lane, unassign, validate_lane_name,
+    assign_hunk_spec, auto_attribute_unassigned, commit_lane_with_trailer, create_lane,
+    is_kinetic_enabled, lane_ref_name, lane_status, list_lanes, list_lanes_filtered, load_lane,
+    load_lane_op_snapshot, save_lane, save_lane_op_snapshot, unapply_lane, unassign,
+    validate_lane_name,
 };
 use arks_lease::IntentLeaseStore;
 use arks_object::Commit;
@@ -123,6 +124,29 @@ pub fn collect_lease_lane_scopes(common_dir: &Path) -> Vec<LeaseLaneScope> {
     scopes
 }
 
+/// Check whether unleased `ARKS_LANE` auto-attribution is disabled by `.arks/policy.toml`
+/// (`[kinetic] require_lease = true`) or Git config (`arks.lane.requireLease = true`).
+pub fn is_lane_lease_required(repo: &Repository, work_tree: &Path) -> bool {
+    if let Ok(Some(policy)) = arks_config::RepoPolicy::discover(work_tree)
+        && policy.requires_kinetic_lease()
+    {
+        return true;
+    }
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    for key in ["arks.lane.requireLease", "arks.lane.require-lease"] {
+        if let Some(raw) = cfg.get(key) {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("true")
+                || trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("yes")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Auto-attribute unassigned working-tree edits to `ARKS_LANE` and/or active
 /// lane-bound intent leases when Kinetic virtual lanes exist.
 pub fn auto_attribute_for_env_and_leases(
@@ -149,9 +173,14 @@ pub fn auto_attribute_for_env_and_leases(
         validate_lane_arg(pref)?;
     }
 
-    let preferred_applied = env_pref
-        .as_deref()
-        .filter(|pref| lanes.iter().any(|l| l.name == *pref && l.applied));
+    let require_lease = is_lane_lease_required(repo, work_tree);
+    let preferred_applied = if require_lease {
+        None
+    } else {
+        env_pref
+            .as_deref()
+            .filter(|pref| lanes.iter().any(|l| l.name == *pref && l.applied))
+    };
     let scopes = collect_lease_lane_scopes(repo.common_dir());
     if preferred_applied.is_none() && scopes.is_empty() {
         return Ok(None);
@@ -168,6 +197,25 @@ pub fn auto_attribute_for_env_and_leases(
         ws_id,
     )
     .map_err(|e| CliError::Msg(e.to_string()))?;
+    if !outcome.unleased_attributed_files.is_empty()
+        || !outcome.unleased_attributed_hunks.is_empty()
+    {
+        let mut by_lane: BTreeMap<&str, usize> = BTreeMap::new();
+        for (lane, _) in &outcome.unleased_attributed_files {
+            *by_lane.entry(lane.as_str()).or_default() += 1;
+        }
+        for (lane, _) in &outcome.unleased_attributed_hunks {
+            *by_lane.entry(lane.as_str()).or_default() += 1;
+        }
+        let summary = by_lane
+            .into_iter()
+            .map(|(lane, count)| format!("{count} item(s) -> `{lane}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!(
+            "warning: [arks-lane] auto-attributed unleased edit(s) via ARKS_LANE ({summary}); acquire a scoped lease (`arks lease acquire --path <prefix> --lane <name>`) or enable `[kinetic] require_lease = true` in `.arks/policy.toml` (`arks config arks.lane.requireLease true`) in concurrent shared checkouts"
+        );
+    }
     Ok(Some(outcome))
 }
 
@@ -860,7 +908,8 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
     }
 
     let sig = default_signature(&repo);
-    let mut outcome = commit_lane(
+    let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
+    let mut outcome = commit_lane_with_trailer(
         &mut repo,
         &kstore,
         &wt,
@@ -869,6 +918,7 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
         sig.clone(),
         sig,
         include_all,
+        emit_trailer,
         &actor,
         &ws_id,
     )
@@ -877,21 +927,21 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
     if can_amend_head {
         outcome =
             squash_amended_lane_commit(&mut repo, &kstore, outcome, old_head_oid, &actor, &ws_id)?;
+        let new_oid =
+            Oid::from_hex(&outcome.commit_oid).map_err(|e| CliError::Msg(e.to_string()))?;
+        let uid = ChangeUid::parse_flexible(&outcome.change_uid)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        let _ = advance_bookmarks_for_change_rewrite(
+            &mut repo,
+            &kstore,
+            uid,
+            &old_head_oid,
+            &new_oid,
+            &actor,
+            &ws_id,
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
     }
-
-    let new_oid = Oid::from_hex(&outcome.commit_oid).map_err(|e| CliError::Msg(e.to_string()))?;
-    let uid =
-        ChangeUid::parse_flexible(&outcome.change_uid).map_err(|e| CliError::Msg(e.to_string()))?;
-    let _ = advance_bookmarks_for_change_rewrite(
-        &mut repo,
-        &kstore,
-        uid,
-        &old_head_oid,
-        &new_oid,
-        &actor,
-        &ws_id,
-    )
-    .map_err(|e| CliError::Msg(e.to_string()))?;
 
     if json_out {
         println!(
@@ -932,6 +982,7 @@ fn amend_lane_head_in_place(
         actor: actor.to_string(),
     });
     let sig = default_signature(repo);
+    let emit_trailer = colocated::should_emit_change_id_trailer(repo);
     let (new_oid, new_env) = kstore
         .create_kinetic_commit(
             repo,
@@ -946,9 +997,12 @@ fn amend_lane_head_in_place(
                 conflict_manifest: None,
                 provenance: old_env.provenance,
                 visibility: Visibility::Draft,
-                emit_change_id_trailer: true,
+                emit_change_id_trailer: emit_trailer,
             },
         )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    kstore
+        .pin_gc_keep_ref(repo, &new_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
     let mut pre_lanes = BTreeMap::new();
@@ -964,6 +1018,9 @@ fn amend_lane_head_in_place(
         &new_oid.to_hex(),
         Some(&old_head_oid.to_hex()),
     );
+    let lref = lane_ref_name(&lane.name);
+    repo.refs_mut().update(&lref, &new_oid, None)?;
+    view.refs.insert(lref, RefState::Resolved(new_oid.to_hex()));
     if let Some(ref bm) = lane.bookmark {
         let refname = if bm.starts_with("refs/") {
             bm.clone()
@@ -1072,6 +1129,7 @@ fn squash_amended_lane_commit(
         actor: actor.to_string(),
     });
     let sig = default_signature(repo);
+    let emit_trailer = colocated::should_emit_change_id_trailer(repo);
     let (amended_oid, amended_env) = kstore
         .create_kinetic_commit(
             repo,
@@ -1086,9 +1144,12 @@ fn squash_amended_lane_commit(
                 conflict_manifest: None,
                 provenance: old_env.provenance,
                 visibility: Visibility::Draft,
-                emit_change_id_trailer: true,
+                emit_change_id_trailer: emit_trailer,
             },
         )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    kstore
+        .pin_gc_keep_ref(repo, &amended_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
     let prev_snap = load_lane_op_snapshot(repo.common_dir(), &outcome.op_id)
@@ -1102,6 +1163,10 @@ fn squash_amended_lane_commit(
         &amended_oid.to_hex(),
         Some(&intermediate_oid.to_hex()),
     );
+    let lref = lane_ref_name(&outcome.lane.name);
+    repo.refs_mut().update(&lref, &amended_oid, None)?;
+    view.refs
+        .insert(lref, RefState::Resolved(amended_oid.to_hex()));
     if let Some(ref bm) = outcome.lane.bookmark {
         let refname = if bm.starts_with("refs/") {
             bm.clone()

@@ -146,7 +146,7 @@ fn run_git(leaf: &str, args: &[String]) -> LayerOutcome {
             // Preserve Claimed git failure class → Failed (maps to 1 under git/arks OR).
             LayerOutcome::Failed
         }
-        Err(CliError::Msg(m)) => {
+        Err(CliError::NotFound(m)) | Err(CliError::Msg(m)) => {
             eprintln!("error: {m}");
             LayerOutcome::Failed
         }

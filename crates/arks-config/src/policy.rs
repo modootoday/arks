@@ -42,6 +42,7 @@ impl TrunkMode {
 pub struct TrunkPolicy {
     pub branch: Option<String>,
     pub mode: Option<TrunkMode>,
+    pub integrate: Option<String>,
     pub land_command: Option<String>,
 }
 
@@ -58,6 +59,13 @@ pub struct RefsPolicy {
 pub struct KineticPolicy {
     pub allow: Option<Vec<String>>,
     pub publish: Option<bool>,
+    pub require_lease: Option<bool>,
+}
+
+/// `[workspace]` section of `.arks/policy.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspacePolicy {
+    pub root: Option<String>,
 }
 
 /// Parsed `.arks/policy.toml` repository workflow policy.
@@ -67,6 +75,7 @@ pub struct RepoPolicy {
     pub trunk: TrunkPolicy,
     pub refs: RefsPolicy,
     pub kinetic: KineticPolicy,
+    pub workspace: WorkspacePolicy,
 }
 
 impl RepoPolicy {
@@ -92,10 +101,10 @@ impl RepoPolicy {
                 }
                 let name = stripped[1..stripped.len() - 1].trim();
                 match name {
-                    "trunk" | "refs" | "kinetic" => section = Some(name.to_string()),
+                    "trunk" | "refs" | "kinetic" | "workspace" => section = Some(name.to_string()),
                     other => {
                         return Err(format!(
-                            "line {line_no}: unknown policy section `[{other}]` (allowed: [trunk], [refs], [kinetic])"
+                            "line {line_no}: unknown policy section `[{other}]` (allowed: [trunk], [refs], [kinetic], [workspace])"
                         ));
                     }
                 }
@@ -134,7 +143,7 @@ impl RepoPolicy {
             }
 
             let cur_section = section.as_deref().ok_or_else(|| {
-                format!("line {start_line}: key `{key}` must appear inside [trunk], [refs], or [kinetic]")
+                format!("line {start_line}: key `{key}` must appear inside [trunk], [refs], [kinetic], or [workspace]")
             })?;
             apply_key_value(&mut policy, cur_section, key, val_buf.trim(), start_line)?;
         }
@@ -205,6 +214,11 @@ impl RepoPolicy {
     /// Return `true` unless `[kinetic].publish` is explicitly `false`.
     pub fn allows_kinetic_publish(&self) -> bool {
         self.kinetic.publish != Some(false)
+    }
+
+    /// Return `true` when `[kinetic].require_lease` is `true`.
+    pub fn requires_kinetic_lease(&self) -> bool {
+        self.kinetic.require_lease == Some(true)
     }
 
     /// Render an active repository policy guidance banner for `arks agent skills show|install`.
@@ -280,6 +294,21 @@ impl RepoPolicy {
                 "- **Kinetic publish disabled:** `refs/notes/arks/*` pushes, `history sync`, and `Arks-Change-Id` trailers are suppressed (`kinetic.publish = false`).\n",
             );
         }
+        if self.requires_kinetic_lease() {
+            out.push_str(
+                "- **Lease-gated lane attribution:** `kinetic.require_lease = true` requires an active `arks lease acquire --lane <name>` or explicit `arks lane assign` (ambient `ARKS_LANE` auto-claim is disabled).\n",
+            );
+        }
+        if let Some(integrate) = &self.trunk.integrate {
+            out.push_str(&format!(
+                "- **Default swarm integration mode:** `{integrate}` (`trunk.integrate = \"{integrate}\"`).\n"
+            ));
+        }
+        if let Some(root) = &self.workspace.root {
+            out.push_str(&format!(
+                "- **Default workspace root:** `{root}` (`workspace.root = \"{root}\"`).\n"
+            ));
+        }
         if matches!(skill_name, "stacked-pr" | "kinetic-stack-push")
             && self.trunk.mode == Some(TrunkMode::Lander)
         {
@@ -313,6 +342,15 @@ fn apply_key_value(
             policy.trunk.mode =
                 Some(TrunkMode::parse(&s).map_err(|e| format!("line {line_no}: {e}"))?);
         }
+        ("trunk", "integrate") => {
+            let s = parse_toml_string(raw_val, line_no)?;
+            if s != "linear" && s != "squash" {
+                return Err(format!(
+                    "line {line_no}: invalid trunk.integrate `{s}` (expected \"linear\" or \"squash\")"
+                ));
+            }
+            policy.trunk.integrate = Some(s);
+        }
         ("trunk", "land_command") => {
             policy.trunk.land_command = Some(parse_toml_string(raw_val, line_no)?);
         }
@@ -330,6 +368,16 @@ fn apply_key_value(
         }
         ("kinetic", "publish") => {
             policy.kinetic.publish = Some(parse_toml_bool(raw_val, line_no)?);
+        }
+        ("kinetic", "require_lease") => {
+            policy.kinetic.require_lease = Some(parse_toml_bool(raw_val, line_no)?);
+        }
+        ("workspace", "root") => {
+            let s = parse_toml_string(raw_val, line_no)?;
+            if s.trim().is_empty() {
+                return Err(format!("line {line_no}: workspace.root must not be empty"));
+            }
+            policy.workspace.root = Some(s);
         }
         _ => {
             return Err(format!("line {line_no}: unknown key `{section}.{key}`"));

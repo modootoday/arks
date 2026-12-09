@@ -356,10 +356,18 @@ fn two_lane_disjoint_same_file_hunks_commit_independently_preserving_sibling_edi
     let disk_lib = fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
     assert_eq!(disk_lib, edited_lib);
 
-    // `.git/index` reflects lane-a's committed tree (src/a.rs + line_2_lane_a, NOT src/b.rs).
+    // `.git/index` stays aligned with HEAD (`base_oid`) so unintegrated lane commits
+    // are not left staged for accidental stock `git commit` pickup; `refs/arks/lanes/lane-a`
+    // pins `c_a_oid` for GC reachability.
     let index = Index::read_path(&repo.index_path(), OidKind::Sha1).unwrap();
-    assert!(index.entries.iter().any(|e| e.path == "src/a.rs"));
+    assert!(!index.entries.iter().any(|e| e.path == "src/a.rs"));
     assert!(!index.entries.iter().any(|e| e.path == "src/b.rs"));
+    assert_eq!(
+        repo.refs()
+            .resolve(&crate::lanes::lane_ref_name("lane-a"))
+            .unwrap(),
+        c_a_oid
+    );
 
     // lane-b's hunk was refreshed for the +2 line shift and can now commit independently onto base_oid!
     let lane_b_after_a = load_lane(repo.common_dir(), "lane-b").unwrap();

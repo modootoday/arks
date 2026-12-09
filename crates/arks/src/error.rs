@@ -6,6 +6,7 @@ use std::fmt;
 #[derive(Debug)]
 pub enum CliError {
     Usage(String),
+    NotFound(String),
     NotImplemented(String),
     Msg(String),
     /// Peer-faithful exit: print the message verbatim to stderr (when non-empty)
@@ -46,6 +47,7 @@ impl CliError {
     pub fn to_json_envelope(&self) -> JsonErrorEnvelope {
         let (code, raw_message) = match self {
             Self::Usage(m) => ("usage_error", m.as_str()),
+            Self::NotFound(m) => ("not_found", m.as_str()),
             Self::NotImplemented(m) => ("unsupported", m.as_str()),
             Self::Exit(status, m) => {
                 let code = if *status == 2 || *status == 129 {
@@ -126,9 +128,11 @@ fn extract_error_hint(raw: &str) -> Option<String> {
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Usage(m) | Self::NotImplemented(m) | Self::Msg(m) | Self::Exit(_, m) => {
-                f.write_str(m)
-            }
+            Self::Usage(m)
+            | Self::NotFound(m)
+            | Self::NotImplemented(m)
+            | Self::Msg(m)
+            | Self::Exit(_, m) => f.write_str(m),
         }
     }
 }

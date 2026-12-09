@@ -385,6 +385,43 @@ fn trim_unescaped_trailing_spaces(s: &str) -> &str {
     &s[..end]
 }
 
+/// Check whether a repository-relative path (or any ancestor directory of it) matches
+/// standard Git ignore rules (`core.excludesFile`, `info/exclude`, and `.gitignore`).
+pub fn is_path_gitignored(
+    repo: &Repository,
+    work_tree: &Path,
+    rel_path: &str,
+    is_dir: bool,
+) -> bool {
+    let clean = rel_path.replace('\\', "/");
+    let parts: Vec<&str> = clean
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if parts.is_empty() {
+        return false;
+    }
+    let mut rules = load_initial_ignore_rules(repo, work_tree);
+    let mut acc = String::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(part);
+        let part_is_dir = idx + 1 < parts.len() || is_dir;
+        if is_ignored_path(&acc, part_is_dir, &rules) {
+            return true;
+        }
+        if part_is_dir {
+            let nested_gi = work_tree.join(&acc).join(".gitignore");
+            if nested_gi.is_file() {
+                append_ignore_file(&nested_gi, &acc, &mut rules);
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn is_ignored_path(rel: &str, is_dir: bool, rules: &[IgnoreRule]) -> bool {
     let mut ignored = false;
     for rule in rules {

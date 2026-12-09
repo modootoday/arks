@@ -1168,8 +1168,86 @@ pub fn validate_workspace_id(ws_id: &str) -> CliResult<()> {
     Ok(())
 }
 
-/// Validate that a materialized workspace directory lives strictly outside `.git`,
-/// `$GIT_COMMON_DIR`, and the repository's working trees (and does not enclose them).
+fn worktree_has_tracked_under(repo: &Repository, rel_posix: &str) -> bool {
+    let prefix = format!("{rel_posix}/");
+    if let Ok(head_oid) = repo.head_oid()
+        && let Ok(raw) = repo.get_object(&head_oid)
+        && let Ok(commit) = Commit::decode(&raw.payload)
+        && let Ok(flat) = flatten_tree_local(repo, repo.oid_kind(), commit.tree)
+        && flat
+            .keys()
+            .any(|p| p == rel_posix || p.starts_with(&prefix))
+    {
+        return true;
+    }
+    if let Ok(index) = read_index(repo)
+        && index
+            .entries
+            .iter()
+            .any(|e| e.path == rel_posix || e.path.starts_with(&prefix))
+    {
+        return true;
+    }
+    false
+}
+
+fn main_worktree_base(repo: &Repository) -> Option<PathBuf> {
+    let common_abs = canonicalize_abs(repo.common_dir());
+    if common_abs
+        .file_name()
+        .is_some_and(|n| n == std::ffi::OsStr::new(".git"))
+        && let Some(main_wt) = common_abs.parent()
+    {
+        return Some(main_wt.to_path_buf());
+    }
+    work_tree(repo).ok().map(|wt| canonicalize_abs(&wt))
+}
+
+/// Resolve the target directory for `arks ws spawn <id>` when `--dir` is omitted.
+///
+/// Precedence: Git config `workspace.root` / `arks.workspace.root`, then `.arks/policy.toml`
+/// `[workspace].root`, else sibling `<parent>/.arks-workspaces/<repo>/wt-<id>`.
+pub fn resolve_default_workspace_dir(repo: &Repository, ws_id: &str) -> CliResult<PathBuf> {
+    let cfg = ConfigSet::load(Some(repo.common_dir()));
+    let cfg_root = cfg
+        .get("workspace.root")
+        .or_else(|| cfg.get("arks.workspace.root"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let policy_root = if cfg_root.is_none() {
+        main_worktree_base(repo)
+            .and_then(|base| arks_config::RepoPolicy::discover(&base).ok().flatten())
+            .and_then(|p| p.workspace.root)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    if let Some(raw_root) = cfg_root.or(policy_root) {
+        let candidate = PathBuf::from(&raw_root);
+        let resolved_root = if candidate.is_absolute() {
+            candidate
+        } else if let Some(base) = main_worktree_base(repo) {
+            base.join(candidate)
+        } else {
+            return Err(CliError::Usage(format!(
+                "relative workspace.root `{raw_root}` requires a working tree"
+            )));
+        };
+        return Ok(resolved_root.join(ws_id));
+    }
+
+    Ok(default_external_workspace_root(
+        repo,
+        &format!("wt-{ws_id}"),
+    ))
+}
+
+/// Validate that a materialized workspace directory lives outside `.git` and does not
+/// enclose any working tree; inside the main worktree, only git-ignored directories with
+/// no tracked files are permitted (`#773`).
 pub fn validate_external_workspace_dir(repo: &Repository, target_dir: &Path) -> CliResult<()> {
     if target_dir.as_os_str().is_empty() {
         return Err(CliError::Usage(
@@ -1186,28 +1264,61 @@ pub fn validate_external_workspace_dir(repo: &Repository, target_dir: &Path) -> 
 
     let common_abs = canonicalize_abs(repo.common_dir());
     let git_abs = canonicalize_abs(repo.git_dir());
-    let mut forbidden: Vec<(&str, PathBuf)> = vec![
+    for (label, path) in [
         ("git common directory", common_abs.clone()),
         ("git directory", git_abs),
-    ];
-    if common_abs
-        .file_name()
-        .is_some_and(|n| n == std::ffi::OsStr::new(".git"))
-        && let Some(main_wt) = common_abs.parent()
-    {
-        forbidden.push(("main worktree", main_wt.to_path_buf()));
-    }
-    if let Ok(cur_wt) = work_tree(repo) {
-        forbidden.push(("worktree", canonicalize_abs(&cur_wt)));
-    }
-
-    for (label, path) in forbidden {
+    ] {
         if target_abs.starts_with(&path) || path.starts_with(&target_abs) {
             return Err(CliError::Usage(format!(
                 "invalid workspace directory `{}`: must be outside the repository {label} (`{}`)",
                 target_dir.display(),
                 path.display()
             )));
+        }
+    }
+
+    let mut worktrees: Vec<(&str, PathBuf)> = Vec::new();
+    if common_abs
+        .file_name()
+        .is_some_and(|n| n == std::ffi::OsStr::new(".git"))
+        && let Some(main_wt) = common_abs.parent()
+    {
+        worktrees.push(("main worktree", main_wt.to_path_buf()));
+    }
+    if let Ok(cur_wt) = work_tree(repo) {
+        worktrees.push(("worktree", canonicalize_abs(&cur_wt)));
+    }
+
+    for (label, wt_path) in worktrees {
+        if target_abs == wt_path || wt_path.starts_with(&target_abs) {
+            return Err(CliError::Usage(format!(
+                "invalid workspace directory `{}`: must not be or enclose the repository {label} (`{}`)",
+                target_dir.display(),
+                wt_path.display()
+            )));
+        }
+        if let Ok(rel) = target_abs.strip_prefix(&wt_path) {
+            let rel_posix = normalize_git_path(rel).trim_matches('/').to_string();
+            if rel_posix.is_empty() || rel_posix == ".git" || rel_posix.starts_with(".git/") {
+                return Err(CliError::Usage(format!(
+                    "invalid workspace directory `{}`: must be outside `.git`",
+                    target_dir.display()
+                )));
+            }
+            let ignored = arks_kinetic::is_path_gitignored(repo, &wt_path, &rel_posix, true);
+            let has_tracked = worktree_has_tracked_under(repo, &rel_posix);
+            if !ignored || has_tracked {
+                let reason = if has_tracked {
+                    "contains tracked repository paths"
+                } else {
+                    "must be git-ignored or outside the repository"
+                };
+                return Err(CliError::Usage(format!(
+                    "invalid workspace directory `{}`: {reason} ({label} `{}`)",
+                    target_dir.display(),
+                    wt_path.display()
+                )));
+            }
         }
     }
     Ok(())
@@ -1632,5 +1743,11 @@ mod tests {
         assert!(validate_external_workspace_dir(&repo, &main_root).is_err());
         assert!(validate_external_workspace_dir(&repo, dir.path()).is_err());
         assert!(validate_external_workspace_dir(&repo, &dir.path().join("outside-wt")).is_ok());
+
+        // Git-ignored path inside the main worktree is allowed (#773).
+        fs::write(main_root.join(".gitignore"), ".claude/\n").expect("write gitignore");
+        assert!(
+            validate_external_workspace_dir(&repo, &main_root.join(".claude/worktrees/d1")).is_ok()
+        );
     }
 }

@@ -227,7 +227,24 @@ pub fn cmd_push_onto(args: &[String]) -> CliResult<()> {
         )));
     }
 
-    let (mut repo, kstore, _) = open_kinetic_and_sync(true)?;
+    // Validate remote push-rebase support BEFORE running any auto-snapshot or local
+    // state mutation so failing against a plain Git remote leaves the checkout untouched.
+    let pre_repo = crate::util::open_repo()?;
+    let (pre_remote_name, pre_remote_url) =
+        resolve_remote_url(&pre_repo, positional.first().map(String::as_str))?;
+    let pre_is_http =
+        pre_remote_url.starts_with("http://") || pre_remote_url.starts_with("https://");
+    if !pre_is_http && !fallback {
+        return Err(CliError::Msg(format!(
+            "remote `{pre_remote_url}` is a plain Git (SSH/local/git://) remote without the `arks serve` `/api/v1/kinetic/push-onto` endpoint; use standard `arks push` (or `arks fetch && arks rebase && arks push --force-with-lease`), or pass `--fallback`"
+        )));
+    }
+    let _ = pre_remote_name;
+    drop(pre_repo);
+
+    // Only auto-snapshot working tree when pushing implicit working-copy `@`;
+    // explicit `-r <rev>` (such as `arks lane push --onto`) pushes that revision cleanly.
+    let (mut repo, kstore, _) = open_kinetic_and_sync(rev_arg.is_none())?;
     let (remote_name, remote_url) =
         resolve_remote_url(&repo, positional.first().map(String::as_str))?;
     let (_heads, view, dag) = load_view_and_dag(&repo, &kstore)?;

@@ -12,6 +12,7 @@ mod ignore;
 
 pub use cache_miss::detect_secret;
 use cache_miss::*;
+pub use ignore::is_path_gitignored;
 pub(crate) use ignore::resolve_core_symlinks;
 use ignore::*;
 
@@ -23,13 +24,13 @@ use crate::envelope::{ChangeUid, MutationCause, MutationEdge, Visibility};
 use crate::error::KineticError;
 use crate::format::is_kinetic_enabled;
 use crate::journal::WorkspaceView;
-use crate::store::{KineticCommitSpec, KineticStore};
+use crate::store::{KineticCommitSpec, KineticStore, peel_to_commit_oid};
 use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
 use arks_oid::{Oid, OidKind};
 use arks_repo::Repository;
 use arks_store::ObjectStore;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::ops::Bound;
 use std::path::Path;
@@ -121,6 +122,60 @@ pub struct SnapshotReport {
     pub git_head_untouched: bool,
 }
 
+/// Return `true` when `target` is reachable from any immutable head (`refs/remotes/*`
+/// or `refs/tags/*`) so `snapshot_working_copy` never amends published history.
+fn is_commit_immutable(repo: &Repository, target: &Oid) -> bool {
+    const MAX_IMMUTABLE_SCAN: usize = 65_536;
+    let mut tips = Vec::new();
+    for prefix in ["refs/remotes/", "refs/tags/"] {
+        if let Ok(refs) = repo.refs().list_refs(prefix) {
+            for (_, oid) in refs {
+                if let Some(commit_oid) = peel_to_commit_oid(repo, &oid) {
+                    if commit_oid == *target {
+                        return true;
+                    }
+                    tips.push(commit_oid);
+                }
+            }
+        }
+    }
+    if tips.is_empty() {
+        return false;
+    }
+
+    let mut queue = VecDeque::from(tips);
+    let mut visited = HashSet::new();
+    while let Some(cur) = queue.pop_front() {
+        if cur == *target {
+            return true;
+        }
+        if !visited.insert(cur) {
+            continue;
+        }
+        if visited.len() >= MAX_IMMUTABLE_SCAN {
+            break;
+        }
+        let Ok(raw) = repo.get_object(&cur) else {
+            continue;
+        };
+        if raw.kind != ObjectKind::Commit {
+            continue;
+        }
+        let Ok(commit) = Commit::decode(&raw.payload) else {
+            continue;
+        };
+        for p in commit.parents {
+            if p == *target {
+                return true;
+            }
+            if !visited.contains(&p) {
+                queue.push_back(p);
+            }
+        }
+    }
+    false
+}
+
 /// Snapshot `work_tree` into the current workspace's Kinetic draft revision `@`,
 /// enforcing the Size Fence, Secret Quarantine, and Build-System HEAD Stabilization gates.
 pub fn snapshot_working_copy(
@@ -180,6 +235,7 @@ pub fn snapshot_working_copy(
     let policy_fp = compute_snapshot_policy_fp(format, policy);
 
     let mut ignore_rules = load_initial_ignore_rules(repo, work_tree);
+    let registered_ws_rels = collect_registered_workspace_rels(repo, work_tree);
     let mut new_flat: BTreeMap<String, (TreeMode, Oid)> = BTreeMap::new();
     let mut new_blob_cache: BTreeMap<String, CachedBlobEntry> = BTreeMap::new();
     let mut oversized_skipped = Vec::new();
@@ -203,6 +259,7 @@ pub fn snapshot_working_copy(
             clock_jumped_back,
             policy_fp,
             policy,
+            registered_ws_rels: &registered_ws_rels,
             out: &mut new_flat,
             new_blob_cache: &mut new_blob_cache,
             oversized: &mut oversized_skipped,
@@ -303,10 +360,13 @@ pub fn snapshot_working_copy(
             });
         }
 
-        // Amend current draft revision ONLY when it has an explicit persisted Draft envelope;
-        // never silently amend stock-Git commits! Otherwise spawn a new draft child.
+        // Amend current draft revision ONLY when it has an explicit persisted Draft envelope
+        // AND is mutable (Draft visibility and not reachable from refs/remotes/* or refs/tags/*).
+        // Otherwise spawn a new draft child commit so published history is never rewritten.
         let env = kstore.get_or_synth_envelope(repo, &coid)?;
-        let is_draft = kstore.is_explicit_draft(&coid)
+        let immutable = env.visibility != Visibility::Draft || is_commit_immutable(repo, &coid);
+        let is_draft = !immutable
+            && kstore.is_explicit_draft(&coid)
             && view
                 .workspaces
                 .get(workspace_id)
@@ -904,11 +964,33 @@ struct WalkCtx<'a> {
     clock_jumped_back: bool,
     policy_fp: u64,
     policy: &'a SnapshotPolicy,
+    registered_ws_rels: &'a BTreeSet<String>,
     out: &'a mut BTreeMap<String, (TreeMode, Oid)>,
     new_blob_cache: &'a mut BTreeMap<String, CachedBlobEntry>,
     oversized: &'a mut Vec<OversizedFile>,
     secrets: &'a mut Vec<SecretFinding>,
     pending_misses: &'a mut Vec<CacheMissTask>,
+}
+
+fn collect_registered_workspace_rels(repo: &Repository, work_tree: &Path) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let wt_canon = fs::canonicalize(work_tree).unwrap_or_else(|_| work_tree.to_path_buf());
+    if let Ok(records) = crate::cow_ws::list_workspace_records(repo.common_dir()) {
+        for rec in records {
+            if let Some(ref raw_root) = rec.root_path {
+                let p = Path::new(raw_root);
+                let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                if let Ok(rel) = canon.strip_prefix(&wt_canon) {
+                    let s = rel.to_string_lossy().replace('\\', "/");
+                    let trimmed = s.trim_matches('/');
+                    if !trimmed.is_empty() {
+                        out.insert(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn walk_work_tree(
@@ -945,6 +1027,9 @@ fn walk_work_tree(
         // NEVER recurse into a directory that has a `.git` entry or was a Gitlink in `prev_files`,
         // and NEVER look up submodule OIDs in the superproject ODB.
         if is_dir {
+            if ctx.registered_ws_rels.contains(&rel) {
+                continue;
+            }
             let is_prev_gitlink = matches!(ctx.prev_files.get(&rel), Some((TreeMode::Gitlink, _)));
             let has_dot_git = fs::symlink_metadata(full.join(".git")).is_ok();
             if is_prev_gitlink || has_dot_git {

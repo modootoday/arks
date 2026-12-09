@@ -35,6 +35,13 @@ use arks_repo::Repository;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+fn head_or_fallback_index_tree(repo: &Repository, fallback: Oid) -> Oid {
+    repo.head_oid()
+        .ok()
+        .and_then(|h| commit_tree_oid(repo, &h).ok())
+        .unwrap_or(fallback)
+}
+
 fn resolve_base_commit(repo: &Repository, base_rev: Option<&str>) -> Result<Oid, KineticError> {
     let oid = match base_rev {
         Some(rev) => {
@@ -913,7 +920,7 @@ pub fn auto_attribute_unassigned(
                 candidates.insert(scope.lane.clone());
             }
         }
-        let target_lane = if candidates.len() > 1 {
+        let (target_lane, via_lease) = if candidates.len() > 1 {
             outcome.skipped_conflicts.push(LaneConflictDetail {
                 lane: candidates.iter().cloned().collect::<Vec<_>>().join(","),
                 other_lane: None,
@@ -924,9 +931,9 @@ pub fn auto_attribute_unassigned(
             });
             continue;
         } else if let Some(only) = candidates.into_iter().next() {
-            only
+            (only, true)
         } else if let Some(pref) = preferred_lane {
-            pref.to_string()
+            (pref.to_string(), false)
         } else {
             continue;
         };
@@ -955,6 +962,11 @@ pub fn auto_attribute_unassigned(
             lane.owned_files.sort();
             lane.updated_at_ms = now_ms();
             touched_lanes.insert(target_lane.clone());
+            if !via_lease {
+                outcome
+                    .unleased_attributed_files
+                    .push((target_lane.clone(), path.clone()));
+            }
             outcome.attributed_files.push((target_lane, path));
         }
     }
@@ -966,7 +978,7 @@ pub fn auto_attribute_unassigned(
                 candidates.insert(scope.lane.clone());
             }
         }
-        let target_lane = if candidates.len() > 1 {
+        let (target_lane, via_lease) = if candidates.len() > 1 {
             outcome.skipped_conflicts.push(LaneConflictDetail {
                 lane: candidates.iter().cloned().collect::<Vec<_>>().join(","),
                 other_lane: None,
@@ -977,9 +989,9 @@ pub fn auto_attribute_unassigned(
             });
             continue;
         } else if let Some(only) = candidates.into_iter().next() {
-            only
+            (only, true)
         } else if let Some(pref) = preferred_lane {
-            pref.to_string()
+            (pref.to_string(), false)
         } else {
             continue;
         };
@@ -1011,6 +1023,11 @@ pub fn auto_attribute_unassigned(
             });
             lane.updated_at_ms = now_ms();
             touched_lanes.insert(target_lane.clone());
+            if !via_lease {
+                outcome
+                    .unleased_attributed_hunks
+                    .push((target_lane.clone(), hunk.clone()));
+            }
             outcome.attributed_hunks.push((target_lane, hunk));
         }
     }
@@ -1202,7 +1219,8 @@ pub fn unapply_lane(
 
     let managed_prev = collect_managed_paths(&old_comp_flat, &pre_lanes);
     materialize_tree_to_work_tree(repo, work_tree, new_wt_tree, &managed_prev)?;
-    sync_index_to_tree(repo, Some(work_tree), new_comp_tree)?;
+    let head_index_tree = head_or_fallback_index_tree(repo, new_comp_tree);
+    sync_index_to_tree(repo, Some(work_tree), head_index_tree)?;
 
     if new_comp_tree != old_comp_tree {
         for (name, pending_flat) in &sibling_pending_flats {
@@ -1398,7 +1416,8 @@ pub fn apply_lane(
 
     let managed_prev = collect_managed_paths(&old_comp_flat, &pre_lanes);
     materialize_tree_to_work_tree(repo, work_tree, new_wt_tree, &managed_prev)?;
-    sync_index_to_tree(repo, Some(work_tree), new_comp_tree)?;
+    let head_index_tree = head_or_fallback_index_tree(repo, new_comp_tree);
+    sync_index_to_tree(repo, Some(work_tree), head_index_tree)?;
 
     if new_comp_tree != old_comp_tree {
         for (name, pending_flat) in &sibling_pending_flats {
@@ -1543,9 +1562,9 @@ fn check_commit_conflicts(
     Ok(())
 }
 
-/// Commit ONLY `lane_name`'s `owned_files` and `owned_hunks` onto `lane.head_commit_oid`,
-/// preserving every sibling applied lane's uncommitted edits byte-for-byte in `work_tree`
-/// and syncing `.git/index` to the updated composite committed tree.
+/// Commit ONLY `lane_name`'s owned files and hunks onto `lane.head_commit_oid`,
+/// preserving all sibling applied lanes' uncommitted edits on disk and keeping `.git/index`
+/// synchronized with `HEAD` while pinning `refs/arks/lanes/<lane_name>`.
 #[allow(clippy::too_many_arguments)]
 pub fn commit_lane(
     repo: &mut Repository,
@@ -1556,6 +1575,36 @@ pub fn commit_lane(
     author: Signature,
     committer: Signature,
     include_all_unassigned: bool,
+    actor: &str,
+    workspace_id: &str,
+) -> Result<LaneCommitOutcome, KineticError> {
+    commit_lane_with_trailer(
+        repo,
+        kstore,
+        work_tree,
+        lane_name,
+        message,
+        author,
+        committer,
+        include_all_unassigned,
+        true,
+        actor,
+        workspace_id,
+    )
+}
+
+/// Variant of [`commit_lane`] with explicit `Arks-Change-Id` trailer policy control.
+#[allow(clippy::too_many_arguments)]
+pub fn commit_lane_with_trailer(
+    repo: &mut Repository,
+    kstore: &KineticStore,
+    work_tree: &Path,
+    lane_name: &str,
+    message: &str,
+    author: Signature,
+    committer: Signature,
+    include_all_unassigned: bool,
+    emit_change_id_trailer: bool,
     actor: &str,
     workspace_id: &str,
 ) -> Result<LaneCommitOutcome, KineticError> {
@@ -1673,17 +1722,24 @@ pub fn commit_lane(
             conflict_manifest: None,
             provenance: None,
             visibility: Visibility::Draft,
-            emit_change_id_trailer: true,
+            emit_change_id_trailer,
         },
     )?;
 
-    // Advance lane state and optional bound bookmark.
+    // Advance lane ref (`refs/arks/lanes/<name>`), GC keep ref, and optional bound bookmark.
     let (heads, mut view) = kstore.journal().current_view()?;
     view.record_change_commit(
         &new_env.change_uid.to_base32(),
         &new_commit_oid.to_hex(),
         None,
     );
+    let lane_ref = crate::lanes::lane_ref_name(lane_name);
+    repo.refs_mut().update(&lane_ref, &new_commit_oid, None)?;
+    view.refs.insert(
+        lane_ref,
+        crate::journal::RefState::Resolved(new_commit_oid.to_hex()),
+    );
+    kstore.pin_gc_keep_ref(repo, &new_commit_oid)?;
     if let Some(ref bm) = target.bookmark {
         let ref_name = if bm.starts_with("refs/") {
             bm.clone()
@@ -1747,7 +1803,9 @@ pub fn commit_lane(
 
     let managed_prev = collect_managed_paths(&old_comp_flat, &pre_lanes);
     materialize_tree_to_work_tree(repo, work_tree, new_wt_tree, &managed_prev)?;
-    sync_index_to_tree(repo, Some(work_tree), new_comp_tree)?;
+    let pre_head_index_tree = head_or_fallback_index_tree(repo, old_comp_tree);
+    let post_head_index_tree = head_or_fallback_index_tree(repo, new_comp_tree);
+    sync_index_to_tree(repo, Some(work_tree), post_head_index_tree)?;
 
     let mut refreshed_lanes = Vec::new();
     if new_comp_tree != old_comp_tree {
@@ -1794,8 +1852,8 @@ pub fn commit_lane(
             post_lanes,
             pre_wt_tree_oid: Some(pre_wt_tree.to_hex()),
             post_wt_tree_oid: Some(new_wt_tree.to_hex()),
-            pre_index_tree_oid: Some(old_comp_tree.to_hex()),
-            post_index_tree_oid: Some(new_comp_tree.to_hex()),
+            pre_index_tree_oid: Some(pre_head_index_tree.to_hex()),
+            post_index_tree_oid: Some(post_head_index_tree.to_hex()),
         },
     )?;
 
@@ -2181,9 +2239,10 @@ pub fn undo_lane_op(
     let (undo_op, restored_view) = kstore.journal().undo(steps, actor, workspace_id)?;
     let restored_lanes = restore_lanes_map(repo.common_dir(), &restored_lanes_map)?;
 
-    // Restore any bookmark refs tracked by undone lanes to the target RepoView.
+    // Restore any bookmark refs and hidden lane refs tracked by undone lanes.
     let mut bookmark_refs: BTreeSet<String> = BTreeSet::new();
     for lane in cur_lanes.values().chain(restored_lanes_map.values()) {
+        bookmark_refs.insert(crate::lanes::lane_ref_name(&lane.name));
         if let Some(ref bm) = lane.bookmark {
             let ref_name = if bm.starts_with("refs/") {
                 bm.clone()
@@ -2217,7 +2276,10 @@ pub fn undo_lane_op(
         restored_lanes_map.values().filter(|l| l.applied).collect();
     let restored_comp_tree = match target_index_tree {
         Some(ref idx_hex) => Oid::from_hex(idx_hex)?,
-        None => composite_committed_tree(repo, &restored_applied)?,
+        None => {
+            let fallback_comp_tree = composite_committed_tree(repo, &restored_applied)?;
+            head_or_fallback_index_tree(repo, fallback_comp_tree)
+        }
     };
     sync_index_to_tree(repo, Some(work_tree), restored_comp_tree)?;
 

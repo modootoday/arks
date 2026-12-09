@@ -1,27 +1,30 @@
 //! `arks swarm integrate <revset> --onto <target>`: Atomic Multi-Agent Swarm Fan-In (`K-Agent`).
 //!
-//! Composes `N` independent agent revisions into one atomic converged revision via
-//! `K-Merge` algebraic conflict lattice:
-//! - Disjoint edits collapse cleanly in a single atomic batch + `K-Journal` op
-//!   (one-command rollback of the entire swarm wave via `arks undo`).
+//! Composes `N` independent agent revisions onto `--onto <target>` via `K-Merge`:
+//! - Squash mode (default): folds all non-ancestor revisions into one converged commit.
+//! - Linear mode (`--linear` / `--preserve`, or `.arks/policy.toml` `[trunk] integrate = "linear"`):
+//!   replays each revision onto `<target>` in order, preserving subject, body, author, and `ChangeUid`.
 //! - Genuine overlapping edits produce a non-blocking Clean-Git-projected conflicted
-//!   commit (`git fsck --full --strict` pure) PLUS structured Conflict Delegation
-//!   Tickets for automated conflict-resolver agents or human reviewers.
+//!   commit (`git fsck --full --strict` pure) PLUS structured Conflict Delegation Tickets,
+//!   and the entire wave is reversible in one command via `arks undo`.
 //!
-//! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §9.4.
+//! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §9.4,
+//! `.spec/sot/arks-kinetic-virtual-lanes.sot.md` §3.5.
 
 use crate::cmd::kinetic::{
     build_revset_ctx, colocated, default_actor, default_signature, load_view_and_dag,
     materialize_commit_to_worktree, open_kinetic_and_sync, resolve_single_rev, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
+use crate::util::work_tree;
 use arks_kinetic::{
     ActorKind, ChangeUid, ConflictExpr, KineticCommitSpec, ProvenanceHeader, RefState,
     ResolverRegistry, SameChangePolicy, Visibility, WorkspaceView, atomic::sha256_hex,
-    load_workspace_record, merge_trees_algebraic,
+    load_workspace_record, merge_trees_algebraic, strip_change_id_trailers,
 };
 use arks_object::Commit;
 use arks_oid::Oid;
+use arks_repo::Repository;
 use arks_revset::evaluate;
 use serde::Serialize;
 
@@ -35,14 +38,31 @@ pub struct ConflictDelegationTicket {
     pub competing_change_uids: Vec<String>,
 }
 
-const SWARM_HELP: &str = "\
-Usage: arks swarm integrate <revset|ids...> --onto <target> [--actor <id>] [--allow-conflicts] [--json]
+/// Candidate revision skipped because it was already an ancestor of `--onto`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SkippedRevision {
+    pub id: String,
+    pub commit_oid: String,
+    pub reason: String,
+}
 
-Atomically fold N parallel agent revisions into one converged commit via algebraic K-Merge
+/// Per-commit metadata emitted when integrating in `--linear` / `--preserve` mode.
+#[derive(Debug, Clone, Serialize)]
+pub struct IntegratedCommitSummary {
+    pub commit_oid: String,
+    pub source_commit_oid: String,
+    pub change_uid: String,
+    pub subject: String,
+}
+
+const SWARM_HELP: &str = "\
+Usage: arks swarm integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--delete-bookmarks] [--actor <id>] [--allow-conflicts] [--json]
+
+Atomically fold or replay N parallel agent revisions onto `<target>` via algebraic K-Merge
 (also `arks kinetic swarm`; distinct from `arks agent` LLM review bot).
 
 Subcommands:
-  integrate <revset|ids...> --onto <target> [--actor <id>] [--allow-conflicts] [--json]";
+  integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--delete-bookmarks] [--actor <id>] [--allow-conflicts] [--json]";
 
 pub fn cmd_swarm(args: &[String]) -> CliResult<()> {
     let sub = args.first().map(String::as_str).unwrap_or("help");
@@ -65,6 +85,62 @@ pub fn cmd_swarm(args: &[String]) -> CliResult<()> {
     }
 }
 
+fn commit_subject(repo: &Repository, oid: &Oid) -> String {
+    repo.get_object(oid)
+        .ok()
+        .and_then(|raw| Commit::decode(&raw.payload).ok())
+        .and_then(|c| c.message.lines().next().map(str::to_string))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| oid.to_hex())
+}
+
+fn emit_tickets(
+    manifest: &arks_kinetic::ConflictManifest,
+    commit_oid: &Oid,
+    competing_uids: &[String],
+    out: &mut Vec<ConflictDelegationTicket>,
+) {
+    for pc in &manifest.paths {
+        let tid_seed = format!("{}:{}:{}", commit_oid.to_hex(), pc.path, pc.kind);
+        let ticket_id = format!("tkt-{}", &sha256_hex(tid_seed.as_bytes())[..12]);
+        out.push(ConflictDelegationTicket {
+            ticket_id,
+            path: pc.path.clone(),
+            kind: pc.kind.clone(),
+            integration_commit_oid: commit_oid.to_hex(),
+            competing_change_uids: competing_uids.to_vec(),
+        });
+    }
+}
+
+fn collect_unintegrated_chain(
+    repo: &Repository,
+    tip: Oid,
+    integrated_ancestors: &std::collections::HashSet<Oid>,
+) -> Vec<Oid> {
+    let mut chain = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut cur = tip;
+    for _ in 0..4096 {
+        if integrated_ancestors.contains(&cur) || !visited.insert(cur) {
+            break;
+        }
+        chain.push(cur);
+        let Ok(raw) = repo.get_object(&cur) else {
+            break;
+        };
+        let Ok(commit) = Commit::decode(&raw.payload) else {
+            break;
+        };
+        let Some(&parent) = commit.parents.first() else {
+            break;
+        };
+        cur = parent;
+    }
+    chain.reverse();
+    chain
+}
+
 fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     colocated::preflight_mutation("swarm integrate")?;
 
@@ -72,6 +148,11 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     let mut onto_target: Option<String> = None;
     let mut actor_arg: Option<String> = None;
     let mut allow_conflicts = false;
+    let mut linear_flag = false;
+    let mut squash_flag = false;
+    let mut custom_message: Option<String> = None;
+    let mut message_from: Option<String> = None;
+    let mut delete_bookmarks = false;
     let mut json_out = false;
 
     let mut i = 0;
@@ -81,12 +162,48 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                 onto_target = Some(args[i + 1].clone());
                 i += 2;
             }
+            s if s.starts_with("--onto=") => {
+                onto_target = Some(s["--onto=".len()..].to_string());
+                i += 1;
+            }
             "--actor" if i + 1 < args.len() => {
                 actor_arg = Some(args[i + 1].clone());
                 i += 2;
             }
+            s if s.starts_with("--actor=") => {
+                actor_arg = Some(s["--actor=".len()..].to_string());
+                i += 1;
+            }
+            "-m" | "--message" if i + 1 < args.len() => {
+                custom_message = Some(args[i + 1].clone());
+                i += 2;
+            }
+            s if s.starts_with("--message=") => {
+                custom_message = Some(s["--message=".len()..].to_string());
+                i += 1;
+            }
+            "--message-from" if i + 1 < args.len() => {
+                message_from = Some(args[i + 1].clone());
+                i += 2;
+            }
+            s if s.starts_with("--message-from=") => {
+                message_from = Some(s["--message-from=".len()..].to_string());
+                i += 1;
+            }
+            "--linear" | "--preserve" => {
+                linear_flag = true;
+                i += 1;
+            }
+            "--squash" => {
+                squash_flag = true;
+                i += 1;
+            }
             "--allow-conflicts" => {
                 allow_conflicts = true;
+                i += 1;
+            }
+            "--delete-bookmarks" => {
+                delete_bookmarks = true;
                 i += 1;
             }
             "--json" => {
@@ -97,8 +214,28 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                 spec_tokens.push(other.to_string());
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected flag `{other}` for `arks swarm integrate`"
+                )));
+            }
         }
+    }
+
+    if linear_flag && squash_flag {
+        return Err(CliError::Usage(
+            "`--linear`/`--preserve` and `--squash` cannot be combined".into(),
+        ));
+    }
+    if custom_message.is_some() && message_from.is_some() {
+        return Err(CliError::Usage(
+            "`-m`/`--message` and `--message-from` cannot be combined".into(),
+        ));
+    }
+    if linear_flag && (custom_message.is_some() || message_from.is_some()) {
+        return Err(CliError::Usage(
+            "`-m`/`--message` and `--message-from` only apply to squash integration".into(),
+        ));
     }
 
     let onto = onto_target.ok_or_else(|| {
@@ -111,14 +248,27 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     }
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let policy_integrate = work_tree(&repo)
+        .ok()
+        .and_then(|wt| arks_config::RepoPolicy::discover(&wt).ok().flatten())
+        .and_then(|p| p.trunk.integrate);
+    let use_linear = if linear_flag {
+        true
+    } else if squash_flag || custom_message.is_some() || message_from.is_some() {
+        false
+    } else {
+        policy_integrate.as_deref() == Some("linear")
+    };
+    let mode_label = if use_linear { "linear" } else { "squash" };
+
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
     let ws_id = colocated::workspace_id_for_repo(&repo);
     let target_oid = resolve_single_rev(&onto, &repo, &kstore, &dag, &view)?;
+    let target_anc = dag.ancestors_of(&[target_oid.to_hex()]);
 
-    // Resolve candidate agent commits from revset expression OR comma/space-separated sandbox/commit ids.
-    let mut agent_oids: Vec<Oid> = Vec::new();
+    // Resolve candidate agent commits from revset expression OR comma/space-separated ids.
+    let mut raw_candidates: Vec<(Option<String>, Oid)> = Vec::new();
     let mut seen_hex = std::collections::BTreeSet::new();
-    seen_hex.insert(target_oid.to_hex());
 
     let joined = spec_tokens.join(" ");
     let ctx = build_revset_ctx(&repo, &kstore, &dag, &view);
@@ -128,11 +278,11 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     {
         for oid in eval_oids {
             if seen_hex.insert(oid.to_hex()) {
-                agent_oids.push(oid);
+                raw_candidates.push((None, oid));
             }
         }
     }
-    if agent_oids.is_empty() {
+    if raw_candidates.is_empty() {
         for raw in spec_tokens
             .iter()
             .flat_map(|t| t.split(','))
@@ -145,140 +295,345 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                 resolve_single_rev(raw, &repo, &kstore, &dag, &view)?
             };
             if seen_hex.insert(resolved.to_hex()) {
-                agent_oids.push(resolved);
+                raw_candidates.push((Some(raw.to_string()), resolved));
             }
         }
     }
 
-    if agent_oids.is_empty() {
-        return Err(CliError::Msg(
-            "no candidate agent revisions matched for swarm integration".into(),
-        ));
-    }
-
-    // Algebraic N-way fan-in: fold every agent stack delta `(tree(A_i) - tree(merge_base(target, A_i)))`
-    // onto `target_oid` so multi-commit agent stacks preserve all intermediate commits.
-    let mut acc_expr = kstore
-        .commit_tree_expr(&repo, &target_oid)
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-    let target_anc = dag.ancestors_of(&[target_oid.to_hex()]);
-    let mut integrated_uids: Vec<String> = Vec::new();
-    let actor = actor_arg.unwrap_or_else(default_actor);
-    let ts_ms = arks_kinetic::atomic::now_ms();
-    let mut predecessors: Vec<arks_kinetic::MutationEdge> = Vec::with_capacity(agent_oids.len());
-
-    for oid in &agent_oids {
-        let agent_anc = dag.ancestors_of(&[oid.to_hex()]);
-        let base_oid = target_anc
-            .intersection(&agent_anc)
-            .max_by_key(|h| dag.node(h).map(|n| n.generation).unwrap_or(0))
-            .and_then(|h| Oid::from_hex(h).ok())
-            .unwrap_or_else(|| {
-                repo.get_object(oid)
-                    .ok()
-                    .and_then(|raw| Commit::decode(&raw.payload).ok())
-                    .and_then(|c| c.parents.first().copied())
-                    .unwrap_or(target_oid)
+    let mut agent_oids: Vec<Oid> = Vec::new();
+    let mut skipped: Vec<SkippedRevision> = Vec::new();
+    for (label, oid) in raw_candidates {
+        if oid == target_oid || target_anc.contains(&oid.to_hex()) {
+            skipped.push(SkippedRevision {
+                id: label.unwrap_or_else(|| oid.to_hex()),
+                commit_oid: oid.to_hex(),
+                reason: "already-ancestor".to_string(),
             });
-        let base_expr = kstore
-            .commit_tree_expr(&repo, &base_oid)
-            .map_err(|e| CliError::Msg(e.to_string()))?;
-        let agent_expr = kstore
-            .commit_tree_expr(&repo, oid)
-            .map_err(|e| CliError::Msg(e.to_string()))?;
-        acc_expr = ConflictExpr::merge(&base_expr, &acc_expr, &agent_expr);
-
-        let env = kstore
-            .get_or_synth_envelope(&repo, oid)
-            .map_err(|e| CliError::Msg(e.to_string()))?;
-        integrated_uids.push(env.change_uid.to_base32());
-        predecessors.push(arks_kinetic::MutationEdge {
-            old_commit_oid: oid.to_hex(),
-            cause: arks_kinetic::MutationCause::Converge,
-            timestamp_ms: ts_ms,
-            actor: actor.clone(),
-        });
-    }
-
-    let format = repo.object_format();
-    let resolvers = ResolverRegistry::default();
-    let outcome = merge_trees_algebraic(
-        repo.store_mut(),
-        format,
-        &acc_expr,
-        SameChangePolicy::Accept,
-        &resolvers,
-    )
-    .map_err(|e| CliError::Msg(e.to_string()))?;
-
-    let has_conflicts = outcome
-        .conflict_manifest
-        .as_ref()
-        .is_some_and(|m| !m.is_empty());
-
-    let sig = default_signature(&repo);
-    let wave_uid = ChangeUid::generate();
-    let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
-
-    let (integrated_oid, integrated_env) = kstore
-        .create_kinetic_commit(
-            &mut repo,
-            KineticCommitSpec {
-                tree_oid: outcome.git_tree_oid,
-                parents: vec![target_oid],
-                author: sig.clone(),
-                committer: sig,
-                message: format!(
-                    "swarm: integrate {} agent revision(s) onto {}\n",
-                    agent_oids.len(),
-                    onto
-                ),
-                change_uid: wave_uid,
-                predecessors,
-                conflict_manifest: outcome.conflict_manifest.clone(),
-                provenance: Some(ProvenanceHeader {
-                    actor_kind: ActorKind::Agent,
-                    actor_id: actor.clone(),
-                    session_id: Some(actor.clone()),
-                    task_ref: Some(format!("swarm-wave-{}", agent_oids.len())),
-                    intent_summary: Some(format!(
-                        "atomic K-Merge fan-in of {} agent revisions",
-                        agent_oids.len()
-                    )),
-                    attestation_oids: Vec::new(),
-                }),
-                visibility: Visibility::Draft,
-                emit_change_id_trailer: emit_trailer,
-            },
-        )
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-    kstore
-        .pin_gc_keep_ref(&mut repo, &integrated_oid)
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-    colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &integrated_oid);
-
-    let mut tickets = Vec::new();
-    if let Some(ref manifest) = outcome.conflict_manifest {
-        for pc in &manifest.paths {
-            let tid_seed = format!("{}:{}:{}", integrated_oid.to_hex(), pc.path, pc.kind);
-            let ticket_id = format!("tkt-{}", &sha256_hex(tid_seed.as_bytes())[..12]);
-            tickets.push(ConflictDelegationTicket {
-                ticket_id,
-                path: pc.path.clone(),
-                kind: pc.kind.clone(),
-                integration_commit_oid: integrated_oid.to_hex(),
-                competing_change_uids: integrated_uids.clone(),
-            });
+        } else {
+            agent_oids.push(oid);
         }
     }
 
+    if agent_oids.is_empty() {
+        if skipped.is_empty() {
+            return Err(CliError::Msg(
+                "no candidate agent revisions matched for swarm integration".into(),
+            ));
+        }
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "mode": mode_label,
+                    "integrated_count": 0,
+                    "integrated_commit_oid": target_oid.to_hex(),
+                    "has_conflicts": false,
+                    "updated_ref": serde_json::Value::Null,
+                    "updated_bookmarks": [],
+                    "deleted_bookmarks": [],
+                    "delegation_tickets": [],
+                    "skipped": skipped,
+                    "op_id": serde_json::Value::Null,
+                }))
+                .map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else {
+            println!(
+                "All {} candidate revision(s) are already ancestors of {onto}; nothing to integrate.",
+                skipped.len()
+            );
+        }
+        return Ok(());
+    }
+
+    let actor = actor_arg.unwrap_or_else(default_actor);
+    let ts_ms = arks_kinetic::atomic::now_ms();
+    let format = repo.object_format();
+    let resolvers = ResolverRegistry::default();
+    let sig = default_signature(&repo);
+    let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
+
+    let mut tickets = Vec::new();
+    let mut integrated_commits: Vec<IntegratedCommitSummary> = Vec::new();
+    let mut source_to_integrated: std::collections::HashMap<Oid, (Oid, String)> =
+        std::collections::HashMap::new();
+    let final_oid: Oid;
+    let final_uid: String;
+    let mut has_conflicts = false;
+    let integrated_count: usize;
+
+    if use_linear {
+        let mut current_tip = target_oid;
+        let mut last_uid = kstore
+            .get_or_synth_envelope(&repo, &target_oid)
+            .map_err(|e| CliError::Msg(e.to_string()))?
+            .change_uid;
+        let mut anc_oids: std::collections::HashSet<Oid> = target_anc
+            .iter()
+            .filter_map(|h| Oid::from_hex(h).ok())
+            .collect();
+        anc_oids.insert(target_oid);
+
+        for cand_oid in &agent_oids {
+            let chain = collect_unintegrated_chain(&repo, *cand_oid, &anc_oids);
+            for src_oid in chain {
+                let src_raw = repo.get_object(&src_oid)?;
+                let src_commit = Commit::decode(&src_raw.payload)?;
+                let src_env = kstore
+                    .get_or_synth_envelope(&repo, &src_oid)
+                    .map_err(|e| CliError::Msg(e.to_string()))?;
+
+                let base_expr = src_commit
+                    .parents
+                    .first()
+                    .and_then(|p| kstore.commit_tree_expr(&repo, p).ok())
+                    .unwrap_or_else(|| ConflictExpr::resolved(None));
+                let cur_tip_expr = kstore
+                    .commit_tree_expr(&repo, &current_tip)
+                    .map_err(|e| CliError::Msg(e.to_string()))?;
+                let src_expr = kstore
+                    .commit_tree_expr(&repo, &src_oid)
+                    .map_err(|e| CliError::Msg(e.to_string()))?;
+                let merged_expr = ConflictExpr::merge(&base_expr, &cur_tip_expr, &src_expr);
+                let outcome = merge_trees_algebraic(
+                    repo.store_mut(),
+                    format,
+                    &merged_expr,
+                    SameChangePolicy::Accept,
+                    &resolvers,
+                )
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+
+                if outcome
+                    .conflict_manifest
+                    .as_ref()
+                    .is_some_and(|m| !m.is_empty())
+                {
+                    has_conflicts = true;
+                }
+
+                let msg = if emit_trailer {
+                    src_commit.message.clone()
+                } else {
+                    strip_change_id_trailers(&src_commit.message)
+                };
+                let subject = msg
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches('\r')
+                    .to_string();
+
+                let mut preds = src_env.predecessors.clone();
+                preds.push(arks_kinetic::MutationEdge {
+                    old_commit_oid: src_oid.to_hex(),
+                    cause: arks_kinetic::MutationCause::Converge,
+                    timestamp_ms: ts_ms,
+                    actor: actor.clone(),
+                });
+                let prov = src_env.provenance.or_else(|| {
+                    Some(ProvenanceHeader {
+                        actor_kind: ActorKind::Agent,
+                        actor_id: actor.clone(),
+                        session_id: Some(actor.clone()),
+                        task_ref: Some("swarm-linear".into()),
+                        intent_summary: Some(format!(
+                            "linear K-Merge replay of {}",
+                            src_oid.to_hex()
+                        )),
+                        attestation_oids: Vec::new(),
+                    })
+                });
+
+                let (new_oid, new_env) = kstore
+                    .create_kinetic_commit(
+                        &mut repo,
+                        KineticCommitSpec {
+                            tree_oid: outcome.git_tree_oid,
+                            parents: vec![current_tip],
+                            author: src_commit.author,
+                            committer: sig.clone(),
+                            message: msg,
+                            change_uid: src_env.change_uid,
+                            predecessors: preds,
+                            conflict_manifest: outcome.conflict_manifest.clone(),
+                            provenance: prov,
+                            visibility: Visibility::Draft,
+                            emit_change_id_trailer: emit_trailer,
+                        },
+                    )
+                    .map_err(|e| CliError::Msg(e.to_string()))?;
+                kstore
+                    .pin_gc_keep_ref(&mut repo, &new_oid)
+                    .map_err(|e| CliError::Msg(e.to_string()))?;
+                colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &new_oid);
+
+                let uid_b32 = new_env.change_uid.to_base32();
+                view.record_change_commit(&uid_b32, &new_oid.to_hex(), Some(&src_oid.to_hex()));
+
+                if let Some(ref manifest) = outcome.conflict_manifest {
+                    emit_tickets(
+                        manifest,
+                        &new_oid,
+                        std::slice::from_ref(&uid_b32),
+                        &mut tickets,
+                    );
+                }
+
+                integrated_commits.push(IntegratedCommitSummary {
+                    commit_oid: new_oid.to_hex(),
+                    source_commit_oid: src_oid.to_hex(),
+                    change_uid: uid_b32.clone(),
+                    subject,
+                });
+                source_to_integrated.insert(src_oid, (new_oid, uid_b32));
+                anc_oids.insert(src_oid);
+                anc_oids.insert(new_oid);
+                current_tip = new_oid;
+                last_uid = new_env.change_uid;
+            }
+        }
+        final_oid = current_tip;
+        final_uid = last_uid.to_base32();
+        integrated_count = integrated_commits.len();
+    } else {
+        // Algebraic N-way fan-in: fold every agent stack delta `(tree(A_i) - tree(merge_base(target, A_i)))`
+        // onto `target_oid` so multi-commit agent stacks preserve all intermediate commits.
+        let mut acc_expr = kstore
+            .commit_tree_expr(&repo, &target_oid)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        let mut integrated_uids: Vec<String> = Vec::new();
+        let mut predecessors: Vec<arks_kinetic::MutationEdge> =
+            Vec::with_capacity(agent_oids.len());
+
+        for oid in &agent_oids {
+            let agent_anc = dag.ancestors_of(&[oid.to_hex()]);
+            let base_oid = target_anc
+                .intersection(&agent_anc)
+                .max_by_key(|h| dag.node(h).map(|n| n.generation).unwrap_or(0))
+                .and_then(|h| Oid::from_hex(h).ok())
+                .unwrap_or_else(|| {
+                    repo.get_object(oid)
+                        .ok()
+                        .and_then(|raw| Commit::decode(&raw.payload).ok())
+                        .and_then(|c| c.parents.first().copied())
+                        .unwrap_or(target_oid)
+                });
+            let base_expr = kstore
+                .commit_tree_expr(&repo, &base_oid)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            let agent_expr = kstore
+                .commit_tree_expr(&repo, oid)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            acc_expr = ConflictExpr::merge(&base_expr, &acc_expr, &agent_expr);
+
+            let env = kstore
+                .get_or_synth_envelope(&repo, oid)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            integrated_uids.push(env.change_uid.to_base32());
+            predecessors.push(arks_kinetic::MutationEdge {
+                old_commit_oid: oid.to_hex(),
+                cause: arks_kinetic::MutationCause::Converge,
+                timestamp_ms: ts_ms,
+                actor: actor.clone(),
+            });
+        }
+
+        let outcome = merge_trees_algebraic(
+            repo.store_mut(),
+            format,
+            &acc_expr,
+            SameChangePolicy::Accept,
+            &resolvers,
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+
+        has_conflicts = outcome
+            .conflict_manifest
+            .as_ref()
+            .is_some_and(|m| !m.is_empty());
+
+        let commit_message = if let Some(msg) = custom_message {
+            let trimmed = msg.trim_end_matches(['\r', '\n']);
+            format!("{trimmed}\n")
+        } else if let Some(ref src_rev) = message_from {
+            let msg_oid = resolve_single_rev(src_rev, &repo, &kstore, &dag, &view)?;
+            let raw = repo.get_object(&msg_oid)?;
+            let c = Commit::decode(&raw.payload)?;
+            strip_change_id_trailers(&c.message)
+        } else {
+            let mut body = format!(
+                "swarm: integrate {} agent revision(s) onto {}\n\n",
+                agent_oids.len(),
+                onto
+            );
+            for (oid, uid) in agent_oids.iter().zip(integrated_uids.iter()) {
+                let subj = commit_subject(&repo, oid);
+                let short_oid = &oid.to_hex()[..8.min(oid.to_hex().len())];
+                let short_uid = &uid[..8.min(uid.len())];
+                body.push_str(&format!("- {subj} ({short_oid}, change {short_uid})\n"));
+            }
+            body
+        };
+
+        let wave_uid = ChangeUid::generate();
+        let (integrated_oid, integrated_env) = kstore
+            .create_kinetic_commit(
+                &mut repo,
+                KineticCommitSpec {
+                    tree_oid: outcome.git_tree_oid,
+                    parents: vec![target_oid],
+                    author: sig.clone(),
+                    committer: sig,
+                    message: commit_message,
+                    change_uid: wave_uid,
+                    predecessors,
+                    conflict_manifest: outcome.conflict_manifest.clone(),
+                    provenance: Some(ProvenanceHeader {
+                        actor_kind: ActorKind::Agent,
+                        actor_id: actor.clone(),
+                        session_id: Some(actor.clone()),
+                        task_ref: Some(format!("swarm-wave-{}", agent_oids.len())),
+                        intent_summary: Some(format!(
+                            "atomic K-Merge fan-in of {} agent revisions",
+                            agent_oids.len()
+                        )),
+                        attestation_oids: Vec::new(),
+                    }),
+                    visibility: Visibility::Draft,
+                    emit_change_id_trailer: emit_trailer,
+                },
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        kstore
+            .pin_gc_keep_ref(&mut repo, &integrated_oid)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &integrated_oid);
+
+        if let Some(ref manifest) = outcome.conflict_manifest {
+            emit_tickets(manifest, &integrated_oid, &integrated_uids, &mut tickets);
+        }
+
+        final_oid = integrated_oid;
+        final_uid = integrated_env.change_uid.to_base32();
+        for oid in &agent_oids {
+            source_to_integrated.insert(*oid, (integrated_oid, final_uid.clone()));
+        }
+        view.change_index
+            .insert(final_uid.clone(), vec![final_oid.to_hex()]);
+        integrated_count = agent_oids.len();
+    }
+
     let prev_wc = colocated::current_wc_oid_for_repo(&repo, &view);
-    materialize_commit_to_worktree(&repo, &integrated_oid, prev_wc.as_ref())?;
+    materialize_commit_to_worktree(&repo, &final_oid, prev_wc.as_ref())?;
 
     // Advance target branch ref when clean (or when `--allow-conflicts` is explicitly passed)
     // and keep colocated HEAD + `.git/index` synchronized.
     let mut updated_ref: Option<String> = None;
     let mut head_advanced = false;
+    let mut updated_bookmarks: Vec<String> = Vec::new();
+    let mut deleted_bookmarks: Vec<String> = Vec::new();
     if !has_conflicts || allow_conflicts {
         let candidate_ref = if onto.starts_with("refs/") {
             onto.clone()
@@ -291,37 +646,81 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             if is_checked_out {
                 colocated::sync_colocated_head_and_index(
                     &mut repo,
-                    &integrated_oid,
+                    &final_oid,
                     Some(&candidate_ref),
                 )?;
                 head_advanced = true;
             } else {
-                repo.refs_mut()
-                    .update(&candidate_ref, &integrated_oid, None)?;
+                repo.refs_mut().update(&candidate_ref, &final_oid, None)?;
             }
             view.refs.insert(
                 candidate_ref.clone(),
-                RefState::Resolved(integrated_oid.to_hex()),
+                RefState::Resolved(final_oid.to_hex()),
             );
-            updated_ref = Some(candidate_ref);
+            updated_ref = Some(candidate_ref.clone());
+        }
+
+        let current_sym = colocated::current_symbolic_head(&repo);
+        let mut branch_targets: std::collections::BTreeMap<String, Option<Oid>> =
+            std::collections::BTreeMap::new();
+        for (refname, oid) in repo.refs().list_refs("refs/heads/")? {
+            branch_targets.insert(refname, Some(oid));
+        }
+        for (refname, state) in &view.refs {
+            if refname.starts_with("refs/heads/") && !branch_targets.contains_key(refname) {
+                let parsed = match state {
+                    RefState::Resolved(hex) => Oid::from_hex(hex).ok(),
+                    RefState::Conflicted(_) => None,
+                };
+                branch_targets.insert(refname.clone(), parsed);
+            }
+        }
+        for (refname, maybe_oid) in branch_targets {
+            if refname == candidate_ref || current_sym.as_deref() == Some(refname.as_str()) {
+                continue;
+            }
+            let Some(short) = refname.strip_prefix("refs/heads/") else {
+                continue;
+            };
+            let Some(cur_oid) = maybe_oid else {
+                continue;
+            };
+            let Some((new_oid, new_uid_b32)) = source_to_integrated.get(&cur_oid) else {
+                continue;
+            };
+            if delete_bookmarks {
+                if let Ok(git_oid) = repo.refs().resolve(&refname) {
+                    repo.refs_mut().delete(&refname, Some(&git_oid))?;
+                }
+                view.refs.remove(&refname);
+                view.bookmark_changes.remove(short);
+                view.bookmark_tracking.remove(short);
+                deleted_bookmarks.push(short.to_string());
+            } else {
+                let old_git = repo.refs().resolve(&refname).ok();
+                repo.refs_mut()
+                    .update(&refname, new_oid, old_git.as_ref())?;
+                view.refs
+                    .insert(refname.clone(), RefState::Resolved(new_oid.to_hex()));
+                view.bookmark_changes
+                    .insert(short.to_string(), new_uid_b32.clone());
+                view.record_change_commit(new_uid_b32, &new_oid.to_hex(), None);
+                updated_bookmarks.push(short.to_string());
+            }
         }
     }
     if !head_advanced {
-        colocated::sync_colocated_head_and_index(&mut repo, &integrated_oid, None)?;
+        colocated::sync_colocated_head_and_index(&mut repo, &final_oid, None)?;
     }
     colocated::record_colocated_head_in_view(&repo, &mut view);
 
-    view.visible_heads.insert(integrated_oid.to_hex());
-    view.change_index.insert(
-        integrated_env.change_uid.to_base32(),
-        vec![integrated_oid.to_hex()],
-    );
+    view.visible_heads.insert(final_oid.to_hex());
     view.workspaces.insert(
         ws_id.clone(),
         WorkspaceView {
             workspace_id: ws_id.clone(),
-            commit_oid: integrated_oid.to_hex(),
-            change_uid: Some(integrated_env.change_uid.to_base32()),
+            commit_oid: final_oid.to_hex(),
+            change_uid: Some(final_uid.clone()),
         },
     );
 
@@ -341,33 +740,39 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                 onto.clone(),
             ],
             format!(
-                "swarm integrate {} agent(s) onto {onto} -> {}",
-                agent_oids.len(),
-                &integrated_oid.to_hex()[..8]
+                "swarm integrate ({mode_label}) {} commit(s) onto {onto} -> {}",
+                integrated_count,
+                &final_oid.to_hex()[..8]
             ),
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
     if json_out {
+        let mut payload = serde_json::json!({
+            "ok": true,
+            "mode": mode_label,
+            "integrated_count": integrated_count,
+            "integrated_commit_oid": final_oid.to_hex(),
+            "change_uid": final_uid,
+            "has_conflicts": has_conflicts,
+            "updated_ref": updated_ref,
+            "updated_bookmarks": updated_bookmarks,
+            "deleted_bookmarks": deleted_bookmarks,
+            "delegation_tickets": tickets,
+            "skipped": skipped,
+            "op_id": op.op_id,
+        });
+        if use_linear {
+            payload["integrated_commits"] = serde_json::json!(integrated_commits);
+        }
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "ok": true,
-                "integrated_count": agent_oids.len(),
-                "integrated_commit_oid": integrated_oid.to_hex(),
-                "change_uid": integrated_env.change_uid.to_base32(),
-                "has_conflicts": has_conflicts,
-                "updated_ref": updated_ref,
-                "delegation_tickets": tickets,
-                "op_id": op.op_id,
-            }))
-            .map_err(|e| CliError::Msg(e.to_string()))?
+            serde_json::to_string_pretty(&payload).map_err(|e| CliError::Msg(e.to_string()))?
         );
     } else if has_conflicts {
         println!(
-            "Integrated {} agent revision(s) -> {} with {} conflict ticket(s) (non-blocking; `arks undo` rolls back wave):",
-            agent_oids.len(),
-            &integrated_oid.to_hex()[..10],
+            "Integrated ({mode_label}) {integrated_count} commit(s) -> {} with {} conflict ticket(s) (non-blocking; `arks undo` rolls back wave):",
+            &final_oid.to_hex()[..10],
             tickets.len()
         );
         for t in &tickets {
@@ -375,9 +780,8 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         }
     } else {
         println!(
-            "Cleanly integrated {} agent revision(s) onto {onto} -> {} (1-command rollback: `arks undo`)",
-            agent_oids.len(),
-            &integrated_oid.to_hex()[..10]
+            "Cleanly integrated ({mode_label}) {integrated_count} commit(s) onto {onto} -> {} (1-command rollback: `arks undo`)",
+            &final_oid.to_hex()[..10]
         );
     }
     Ok(())

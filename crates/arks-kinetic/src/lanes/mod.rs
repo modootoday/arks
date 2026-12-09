@@ -19,6 +19,15 @@ use std::collections::BTreeMap;
 /// Current on-disk schema version for `.git/arks/kinetic/lanes/<lane>.json`.
 pub const LANE_SCHEMA_VERSION: u32 = 1;
 
+/// Hidden Git ref prefix pinning virtual lane heads so `git gc --prune=now`
+/// never collects lane commits before integration.
+pub const LANE_REF_PREFIX: &str = "refs/arks/lanes/";
+
+/// Return the canonical hidden ref (`refs/arks/lanes/<name>`) for a virtual lane.
+pub fn lane_ref_name(lane_name: &str) -> String {
+    format!("{LANE_REF_PREFIX}{lane_name}")
+}
+
 /// Line-level diff hunk ownership record inside a virtual lane manifest.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct HunkOwnership {
@@ -159,6 +168,12 @@ pub struct LeaseLaneScope {
 pub struct AutoAttributeOutcome {
     pub attributed_files: Vec<(String, String)>,
     pub attributed_hunks: Vec<(String, HunkOwnership)>,
+    /// Files claimed purely via ambient `preferred_lane` (`ARKS_LANE`) outside any active lease scope.
+    #[serde(default)]
+    pub unleased_attributed_files: Vec<(String, String)>,
+    /// Hunks claimed purely via ambient `preferred_lane` (`ARKS_LANE`) outside any active lease scope.
+    #[serde(default)]
+    pub unleased_attributed_hunks: Vec<(String, HunkOwnership)>,
     pub skipped_conflicts: Vec<LaneConflictDetail>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op_id: Option<String>,
@@ -194,8 +209,8 @@ pub use hunk::{
 };
 pub use ops::{
     absorb_into_lanes, apply_lane, assign_all_unassigned, assign_file, assign_hunk,
-    assign_hunk_spec, auto_attribute_unassigned, commit_lane, create_lane, lane_status,
-    list_lanes_filtered, unapply_lane, unassign, undo_lane_op,
+    assign_hunk_spec, auto_attribute_unassigned, commit_lane, commit_lane_with_trailer,
+    create_lane, lane_status, list_lanes_filtered, unapply_lane, unassign, undo_lane_op,
 };
 pub use store::{
     delete_lane, lane_manifest_path, list_lanes, load_lane, load_lane_op_snapshot, save_lane,

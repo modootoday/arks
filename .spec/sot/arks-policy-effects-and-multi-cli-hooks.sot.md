@@ -43,10 +43,11 @@ Version **0.1.0**. Normative design specification for:
 ## 2. Repository Workflow Policy (`.arks/policy.toml`) (#763)
 
 1. **Discovery & fail-closed parsing:** `RepoPolicy::discover(start)` walks upward from `start` to the repository root (stopping at the `.git` entry boundary) for `.arks/policy.toml`. Malformed TOML or unknown `trunk.mode` values MUST fail closed with a line-numbered parse error.
-2. **Schema (`[trunk]`, `[refs]`, `[kinetic]`):**
-   - `[trunk]`: `branch` (string, e.g. `"main"`), `mode` (`"lander" | "pr-squash" | "direct"`), `land_command` (optional command template shown to operators/agents).
+2. **Schema (`[trunk]`, `[refs]`, `[kinetic]`, `[workspace]`):**
+   - `[trunk]`: `branch` (string, e.g. `"main"`), `mode` (`"lander" | "pr-squash" | "direct"`), `integrate` (optional `"linear" | "squash"` default for `arks swarm integrate`, #771), `land_command` (optional command template shown to operators/agents).
    - `[refs]`: `protected` (string array of exact ref names, branch names normalized to `refs/heads/<name>`, or trailing `*` prefix globs), `forbid_force` (bool), `forbid_new_branches` (bool).
-   - `[kinetic]`: `allow` (optional allowlist of Kinetic command verbs), `publish` (optional bool; `false` forbids publishing `refs/notes/arks/*` / `refs/arks/*` and disables `Arks-Change-Id` trailer injection).
+   - `[kinetic]`: `allow` (optional allowlist of Kinetic command verbs), `publish` (optional bool; `false` forbids publishing `refs/notes/arks/*` / `refs/arks/*` and disables `Arks-Change-Id` trailer injection), `require_lease` (optional bool; `true` disables unleased `ARKS_LANE` auto-attribution so concurrent shared checkouts require an active lease or explicit `arks lane assign`, #770).
+   - `[workspace]`: `root` (optional repository-relative or external base directory for spawned CoW/physical workspaces, #773).
 3. **CLI enforcement:** Every mutating command dispatched by `CommandRegistry` checks the active `.arks/policy.toml` before execution and fails closed with exit code `1`, explicitly naming the violated policy key and any configured `land_command`. Read-only queries (`help`, `version`, `explain-effects`, `policy show|check`, `--help`, and read-only subcommands) remain allowed.
 4. **Inspection & guard query:**
    - `arks policy show [--json]` displays the discovered `.arks/policy.toml` path and parsed rules.
