@@ -126,6 +126,12 @@ pub struct OverridePolicy {
     pub allow_non_tty: bool,
 }
 
+/// `[agent]` plugin hook behavior configuration (`#808`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentPolicy {
+    pub rewrite_git_reads: Option<bool>,
+}
+
 /// Parsed `.arks/policy.toml` repository workflow policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoPolicy {
@@ -136,6 +142,7 @@ pub struct RepoPolicy {
     pub workspace: WorkspacePolicy,
     pub worktree: WorktreePolicy,
     pub override_policy: OverridePolicy,
+    pub agent: AgentPolicy,
 }
 
 impl RepoPolicy {
@@ -168,10 +175,11 @@ impl RepoPolicy {
                     | "kinetic.workspace"
                     | "workspace"
                     | "worktree"
-                    | "override" => section = Some(name.to_string()),
+                    | "override"
+                    | "agent" => section = Some(name.to_string()),
                     other => {
                         return Err(format!(
-                            "line {line_no}: unknown policy section `[{other}]` (allowed: [trunk], [refs], [kinetic], [kinetic.main_checkout], [kinetic.workspace], [workspace], [worktree], [override])"
+                            "line {line_no}: unknown policy section `[{other}]` (allowed: [trunk], [refs], [kinetic], [kinetic.main_checkout], [kinetic.workspace], [workspace], [worktree], [override], [agent])"
                         ));
                     }
                 }
@@ -536,6 +544,11 @@ impl RepoPolicy {
                 "- **Default workspace submodule mode:** `{sub}` (`workspace.submodules = \"{sub}\"`).\n"
             ));
         }
+        if let Some(rewrite) = self.agent.rewrite_git_reads {
+            out.push_str(&format!(
+                "- **Agent hook read rewrite:** `{rewrite}` (`agent.rewrite_git_reads = {rewrite}`).\n"
+            ));
+        }
         if matches!(skill_name, "stacked-pr" | "kinetic-stack-push")
             && self.trunk.mode == Some(TrunkMode::Lander)
         {
@@ -656,6 +669,9 @@ fn apply_key_value(
         }
         ("override", "allow_non_tty") => {
             policy.override_policy.allow_non_tty = parse_toml_bool(raw_val, line_no)?;
+        }
+        ("agent", "rewrite_git_reads") => {
+            policy.agent.rewrite_git_reads = Some(parse_toml_bool(raw_val, line_no)?);
         }
         _ => {
             return Err(format!("line {line_no}: unknown key `{section}.{key}`"));
@@ -1114,5 +1130,14 @@ allow_non_tty = false
         let p_none = RepoPolicy::parse("[workspace]\nsubmodules = \"none\"\n").unwrap();
         assert_eq!(p_none.workspace.submodules.as_deref(), Some("none"));
         assert!(RepoPolicy::parse("[workspace]\nsubmodules = \"bogus\"\n").is_err());
+    }
+
+    #[test]
+    fn parse_agent_rewrite_git_reads_policy() {
+        let p_true = RepoPolicy::parse("[agent]\nrewrite_git_reads = true\n").unwrap();
+        assert_eq!(p_true.agent.rewrite_git_reads, Some(true));
+        let p_false = RepoPolicy::parse("[agent]\nrewrite_git_reads = false\n").unwrap();
+        assert_eq!(p_false.agent.rewrite_git_reads, Some(false));
+        assert!(RepoPolicy::parse("[agent]\nunknown_key = true\n").is_err());
     }
 }

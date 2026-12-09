@@ -40,6 +40,8 @@ struct PolicyShowJson<'a> {
     worktree: Option<WorktreeJson>,
     #[serde(rename = "override", skip_serializing_if = "Option::is_none")]
     override_policy: Option<OverrideJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<AgentJson>,
 }
 
 #[derive(Debug, Serialize)]
@@ -124,6 +126,12 @@ struct OverrideJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     enabled: Option<bool>,
     allow_non_tty: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct AgentJson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rewrite_git_reads: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -833,6 +841,12 @@ fn cmd_policy_show(args: &[String]) -> CliResult<()> {
                         enabled: p.override_policy.enabled,
                         allow_non_tty: p.override_policy.allow_non_tty,
                     }),
+                agent: p
+                    .agent
+                    .rewrite_git_reads
+                    .map(|rewrite_git_reads| AgentJson {
+                        rewrite_git_reads: Some(rewrite_git_reads),
+                    }),
             },
             None => PolicyShowJson {
                 schema: "arks-policy/v1",
@@ -844,6 +858,7 @@ fn cmd_policy_show(args: &[String]) -> CliResult<()> {
                 workspace: None,
                 worktree: None,
                 override_policy: None,
+                agent: None,
             },
         };
         let out = serde_json::to_string_pretty(&payload)
