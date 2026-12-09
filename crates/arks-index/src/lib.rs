@@ -24,7 +24,7 @@ pub use entry::{
 pub use error::IndexError;
 pub use extension::{IndexExtension, SDIR_SIGNATURE};
 pub use index::{Index, sort_entries};
-pub use lock::{index_lock_path, write_index_locked};
+pub use lock::{index_lock_creations, index_lock_path, write_index_locked};
 
 #[cfg(test)]
 mod tests;
