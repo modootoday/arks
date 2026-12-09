@@ -1274,3 +1274,79 @@ forbid_no_verify = true
         "dirty edit\n"
     );
 }
+
+#[test]
+fn issue_796_undo_rejects_unknown_flags_supports_dry_run_and_audited_kinetic_commands_fail_closed()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_repo(root);
+
+    assert!(run_arks(root, &["kinetic", "enable"]).status.success());
+    assert!(run_arks(root, &["lane", "create", "la"]).status.success());
+    assert!(run_arks(root, &["lane", "create", "lb"]).status.success());
+
+    let op_log_before = String::from_utf8_lossy(&run_arks(root, &["op", "log"]).stdout).to_string();
+    let head_before = op_log_before.lines().next().unwrap_or("").to_string();
+
+    // Unknown flags must fail with exit code 2 (`unexpected argument`) and never mutate state.
+    let bad = run_arks(root, &["undo", "--no-such-flag"]);
+    assert_eq!(
+        bad.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("unexpected argument"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    // `--dry-run` and `-n` preview without mutating K-Journal.
+    for flag in ["--dry-run", "-n"] {
+        let dry = run_arks(root, &["undo", flag]);
+        assert!(
+            dry.status.success(),
+            "undo {flag} failed: {}",
+            String::from_utf8_lossy(&dry.stderr)
+        );
+        let out = String::from_utf8_lossy(&dry.stdout);
+        assert!(out.contains("Undo preview"), "undo {flag} stdout: {out}");
+
+        let exp = run_arks(root, &["explain-effects", "--json", "--", "undo", flag]);
+        assert!(exp.status.success());
+        let exp_json: Value = serde_json::from_slice(&exp.stdout).expect("explain json");
+        assert_eq!(exp_json["read_only"], true, "{flag}: {exp_json}");
+    }
+
+    let op_log_after = String::from_utf8_lossy(&run_arks(root, &["op", "log"]).stdout).to_string();
+    let head_after = op_log_after.lines().next().unwrap_or("").to_string();
+    assert_eq!(
+        head_before, head_after,
+        "preview/bad flags mutated K-Journal"
+    );
+
+    // Audited Kinetic commands also reject unknown flags with exit code 2 without mutating.
+    for bad_args in [
+        &["sl", "--no-such-flag"][..],
+        &["draft", "--no-such-flag"][..],
+        &["amend", "--no-such-flag"][..],
+        &["op", "log", "--no-such-flag"][..],
+        &["sandbox", "discard", "--no-such-flag"][..],
+        &["ws", "exec", "ws1", "--no-such-flag"][..],
+    ] {
+        let res = run_arks(root, bad_args);
+        assert_eq!(
+            res.status.code(),
+            Some(2),
+            "{bad_args:?} stderr: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&res.stderr).contains("unexpected argument"),
+            "{bad_args:?} stderr: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+}

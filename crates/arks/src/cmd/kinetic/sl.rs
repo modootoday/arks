@@ -102,6 +102,16 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
                 revset_arg = Some(args[i + 1].clone());
                 i += 2;
             }
+            "-r" | "--revset" => {
+                return Err(CliError::Usage(format!(
+                    "option `{}` requires a revset expression",
+                    args[i]
+                )));
+            }
+            s if s.starts_with("--revset=") => {
+                revset_arg = Some(s["--revset=".len()..].to_string());
+                i += 1;
+            }
             "--all" => {
                 show_all = true;
                 i += 1;
@@ -138,7 +148,11 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
                 json_out = true;
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks sl`"
+                )));
+            }
         }
     }
 

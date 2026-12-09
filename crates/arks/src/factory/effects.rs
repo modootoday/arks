@@ -898,6 +898,11 @@ pub fn explain_argv(argv: &[String]) -> ExplainedEffects {
                 effects = vec![EFF_REF_DELETE.into(), EFF_DISCARD.into()];
             }
         }
+        "undo" => {
+            if dry_run || flags.iter().any(|f| f == "--preview") {
+                effects = vec![EFF_READ.into()];
+            }
+        }
         "sl" => {
             if snapshot_flag {
                 effects = vec![
