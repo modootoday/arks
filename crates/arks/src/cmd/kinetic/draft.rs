@@ -34,6 +34,16 @@ pub fn cmd_draft(args: &[String]) -> CliResult<()> {
                 message = format!("{}\n", args[i + 1].trim_end_matches('\n'));
                 i += 2;
             }
+            "-m" | "--message" => {
+                return Err(CliError::Usage(format!(
+                    "option `{}` requires a commit message",
+                    args[i]
+                )));
+            }
+            s if s.starts_with("--message=") => {
+                message = format!("{}\n", s["--message=".len()..].trim_end_matches('\n'));
+                i += 1;
+            }
             "--intent" if i + 1 < args.len() => {
                 intent = Some(args[i + 1].clone());
                 i += 2;
@@ -54,7 +64,11 @@ pub fn cmd_draft(args: &[String]) -> CliResult<()> {
                 base_expr = Some(s.to_string());
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks draft`"
+                )));
+            }
         }
     }
 

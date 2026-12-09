@@ -215,7 +215,11 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
                 json_out = true;
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks sandbox fork`"
+                )));
+            }
         }
     }
     if count == 0 || count > 256 {
@@ -353,7 +357,11 @@ fn cmd_sandbox_write(args: &[String]) -> CliResult<()> {
                 json_out = true;
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks sandbox write`"
+                )));
+            }
         }
     }
     let body = content.ok_or_else(|| CliError::Usage("--content <text> is required".into()))?;
@@ -434,7 +442,11 @@ fn cmd_sandbox_commit(args: &[String]) -> CliResult<()> {
                 json_out = true;
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks sandbox commit`"
+                )));
+            }
         }
     }
     let msg = message.ok_or_else(|| CliError::Usage("-m <message> is required".into()))?;
@@ -641,7 +653,11 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
                 json_out = true;
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks sandbox eval`"
+                )));
+            }
         }
     }
     if cmd_vec.is_empty() {
@@ -791,7 +807,11 @@ fn cmd_sandbox_promote(args: &[String]) -> CliResult<()> {
                 json_out = true;
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks sandbox promote`"
+                )));
+            }
         }
     }
 
@@ -906,7 +926,11 @@ fn cmd_sandbox_discard(args: &[String]) -> CliResult<()> {
             other if !other.starts_with('-') && target_id.is_none() => {
                 target_id = Some(other.to_string());
             }
-            _ => {}
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks sandbox discard`"
+                )));
+            }
         }
     }
 

@@ -581,7 +581,11 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
                 json_out = true;
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks workspace exec`"
+                )));
+            }
         }
     }
 
@@ -876,8 +880,9 @@ fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
 }
 
 fn cmd_ws_scan(args: &[String]) -> CliResult<()> {
-    let json_out = args.iter().any(|a| a == "--json");
+    let mut json_out = false;
     let mut ws_id = String::from("default");
+    let mut ws_set = false;
     let mut dirty_hints: Option<Vec<String>> = None;
     let mut i = 0;
     while i < args.len() {
@@ -891,12 +896,25 @@ fn cmd_ws_scan(args: &[String]) -> CliResult<()> {
                 );
                 i += 2;
             }
-            "--json" => i += 1,
-            s if !s.starts_with('-') => {
-                ws_id = s.to_string();
+            "--dirty" => {
+                return Err(CliError::Usage(
+                    "option `--dirty` requires a comma-separated path list".into(),
+                ));
+            }
+            "--json" => {
+                json_out = true;
                 i += 1;
             }
-            _ => i += 1,
+            s if !s.starts_with('-') && !ws_set => {
+                ws_id = s.to_string();
+                ws_set = true;
+                i += 1;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks workspace scan`"
+                )));
+            }
         }
     }
 

@@ -37,15 +37,39 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
                 to_expr = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--to" => {
+                return Err(CliError::Usage("option `--to` requires a revision".into()));
+            }
+            s if s.starts_with("--to=") => {
+                to_expr = Some(s["--to=".len()..].to_string());
+                i += 1;
+            }
             "-m" | "--message" if i + 1 < args.len() => {
                 new_msg = Some(format!("{}\n", args[i + 1].trim_end_matches('\n')));
                 i += 2;
+            }
+            "-m" | "--message" => {
+                return Err(CliError::Usage(format!(
+                    "option `{}` requires a commit message",
+                    args[i]
+                )));
+            }
+            s if s.starts_with("--message=") => {
+                new_msg = Some(format!(
+                    "{}\n",
+                    s["--message=".len()..].trim_end_matches('\n')
+                ));
+                i += 1;
             }
             "--json" => {
                 json_out = true;
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks amend`"
+                )));
+            }
         }
     }
 

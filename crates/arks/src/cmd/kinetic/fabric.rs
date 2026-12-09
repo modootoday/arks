@@ -97,7 +97,11 @@ fn cmd_fabric_sync(args: &[String]) -> CliResult<()> {
                 json_out = true;
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks fabric sync`"
+                )));
+            }
         }
     }
 
@@ -199,7 +203,11 @@ fn cmd_fabric_list(args: &[String]) -> CliResult<()> {
                 json_out = true;
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks fabric list`"
+                )));
+            }
         }
     }
 
@@ -265,7 +273,11 @@ fn cmd_fabric_recover(args: &[String]) -> CliResult<()> {
                 target_uid = Some(other.to_string());
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks fabric recover`"
+                )));
+            }
         }
     }
 
