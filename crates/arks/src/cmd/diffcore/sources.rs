@@ -9,6 +9,7 @@
 //! <https://git-scm.com/docs/git-diff-index>.
 
 use super::{MODE_GITLINK, MODE_LINK, Side};
+use crate::cmd::submodule_state::{IgnoreSubmodules, SubmoduleIgnoreConfig, inspect_submodule};
 use crate::error::CliResult;
 use crate::util::read_index;
 use arks_index::IndexEntry;
@@ -82,21 +83,35 @@ pub struct DiffWorktreeCtx {
     pub check_filemode: bool,
     pub check_symlinks: bool,
     pub index_mtime: Option<(u32, u32)>,
+    pub sub_ignore: SubmoduleIgnoreConfig,
+    pub cli_ignore_submodules: Option<IgnoreSubmodules>,
 }
 
 impl DiffWorktreeCtx {
     pub fn load(repo: &Repository) -> Self {
+        let work = repo.work_tree().unwrap_or_else(|| Path::new("."));
+        Self::load_with_opts(repo, work, None)
+    }
+
+    pub fn load_with_opts(
+        repo: &Repository,
+        work: &Path,
+        cli_ignore_submodules: Option<IgnoreSubmodules>,
+    ) -> Self {
         let common_dir = repo.common_dir();
         let repo_cfg = arks_config::ConfigSet::load(Some(common_dir));
         let eol_cfg = crate::cmd::attr::EolConfig::load(common_dir);
         let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
         let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
         let index_mtime = crate::cmd::shared::index_file_mtime(repo);
+        let sub_ignore = SubmoduleIgnoreConfig::load(work, &repo_cfg);
         Self {
             eol_cfg,
             check_filemode,
             check_symlinks,
             index_mtime,
+            sub_ignore,
+            cli_ignore_submodules,
         }
     }
 }
@@ -150,7 +165,21 @@ pub fn worktree_side_if_changed_at_with_ctx(
         return Ok(Some(None));
     };
     if e.mode == MODE_GITLINK {
-        return Ok(None);
+        if !meta.is_dir() {
+            return Ok(Some(None));
+        }
+        let ignore = ctx.sub_ignore.resolve(ctx.cli_ignore_submodules, &e.path);
+        let sub_dir = work.join(&e.path);
+        let st = inspect_submodule(&sub_dir, e.oid, ignore, 0);
+        if !st.is_dirty() {
+            return Ok(None);
+        }
+        return Ok(Some(Some(Side {
+            path: e.path.clone(),
+            mode: MODE_GITLINK,
+            oid: Some(st.head_oid.unwrap_or(e.oid)),
+            work: st.is_worktree_dirty().then_some(sub_dir),
+        })));
     }
     let ft = meta.file_type();
     if meta.is_dir() || (!ft.is_file() && !ft.is_symlink()) {
@@ -299,6 +328,8 @@ mod tests {
             check_filemode: false,
             check_symlinks: true,
             index_mtime: None,
+            sub_ignore: SubmoduleIgnoreConfig::default(),
+            cli_ignore_submodules: None,
         };
 
         let res =

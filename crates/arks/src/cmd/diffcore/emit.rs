@@ -1172,7 +1172,15 @@ fn write_patch<W: Write>(
         p.old.as_ref().map(|s| c.oid(s)).transpose()?,
         p.new.as_ref().map(|s| c.oid(s)).transpose()?,
     );
-    if ao == bo && p.old.is_some() && p.new.is_some() {
+    let old_dirty = p
+        .old
+        .as_ref()
+        .is_some_and(|s| s.mode == MODE_GITLINK && s.work.is_some());
+    let new_dirty = p
+        .new
+        .as_ref()
+        .is_some_and(|s| s.mode == MODE_GITLINK && s.work.is_some());
+    if ao == bo && p.old.is_some() && p.new.is_some() && old_dirty == new_dirty {
         return Ok(());
     }
     let is_bin = {
@@ -1194,10 +1202,17 @@ fn write_patch<W: Write>(
         }
         out.line(META, &idx)?;
         let line = |s: &Option<Side>| -> CliResult<Option<String>> {
-            Ok(s.as_ref()
-                .map(|s| c.oid(s))
-                .transpose()?
-                .map(|o| format!("Subproject commit {}", o.to_hex())))
+            s.as_ref()
+                .map(|s| {
+                    let oid_hex = c.oid(s)?.to_hex();
+                    let dirty = if s.mode == MODE_GITLINK && s.work.is_some() {
+                        "-dirty"
+                    } else {
+                        ""
+                    };
+                    Ok::<_, crate::error::CliError>(format!("Subproject commit {oid_hex}{dirty}"))
+                })
+                .transpose()
         };
         let (la, lb) = (line(&p.old)?, line(&p.new)?);
         out.line(
