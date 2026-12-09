@@ -7,6 +7,14 @@ use crate::error::IndexError;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static INDEX_LOCK_CREATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of `index.lock` exclusive creations performed by this process.
+pub fn index_lock_creations() -> u64 {
+    INDEX_LOCK_CREATIONS.load(Ordering::Relaxed)
+}
 
 /// Path of the exclusive lock sibling for `index_path` (`index` → `index.lock`).
 pub fn index_lock_path(index_path: &Path) -> PathBuf {
@@ -42,6 +50,7 @@ pub fn write_index_locked(index_path: &Path, payload: &[u8]) -> Result<(), Index
                 IndexError::Io(e.to_string())
             }
         })?;
+    INDEX_LOCK_CREATIONS.fetch_add(1, Ordering::Relaxed);
     f.write_all(payload)
         .map_err(|e| IndexError::Io(e.to_string()))?;
     drop(f);
