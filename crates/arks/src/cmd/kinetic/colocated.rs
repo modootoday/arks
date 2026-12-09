@@ -269,7 +269,15 @@ pub fn sync_colocated_head_and_index(
     target_commit: &Oid,
     branch_to_advance: Option<&str>,
 ) -> CliResult<()> {
+    let old_head_oid = repo.head_oid().ok();
+    let old_head_label = crate::reflog::head_label(repo);
+    let old_head_sym = current_symbolic_head(repo);
+    let sig = crate::cmd::kinetic::default_signature(repo);
+    let new_hex = target_commit.to_hex();
+    let short8 = &new_hex[..8.min(new_hex.len())];
+
     if let Some(ref_name) = branch_to_advance {
+        let old_branch_oid = repo.refs().resolve(ref_name).ok();
         repo.refs_mut().update(ref_name, target_commit, None)?;
         let already_sym = matches!(
             repo.head_target(),
@@ -278,8 +286,53 @@ pub fn sync_colocated_head_and_index(
         if !already_sym {
             repo.refs_mut().set_symbolic("HEAD", ref_name)?;
         }
+        let short_ref = ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name);
+        if old_branch_oid.as_ref() != Some(target_commit) {
+            let _ = crate::reflog::append_reflog_with_sig(
+                repo,
+                ref_name,
+                old_branch_oid.as_ref(),
+                target_commit,
+                &sig,
+                &format!("arks kinetic: update {short_ref} to {short8}"),
+            );
+        }
+        if !already_sym {
+            let _ = crate::reflog::append_reflog_with_sig(
+                repo,
+                "HEAD",
+                old_head_oid.as_ref(),
+                target_commit,
+                &sig,
+                &format!("arks kinetic: attaching HEAD from {old_head_label} to {short_ref}"),
+            );
+        } else if old_head_oid.as_ref() != Some(target_commit) {
+            let _ = crate::reflog::append_reflog_with_sig(
+                repo,
+                "HEAD",
+                old_head_oid.as_ref(),
+                target_commit,
+                &sig,
+                &format!("arks kinetic: update {short8}"),
+            );
+        }
     } else {
         repo.refs_mut().update("HEAD", target_commit, None)?;
+        if old_head_sym.is_some() || old_head_oid.as_ref() != Some(target_commit) {
+            let msg = if old_head_sym.is_some() {
+                format!("arks kinetic: detaching HEAD from {old_head_label} to {short8}")
+            } else {
+                format!("arks kinetic: moving detached HEAD to {short8}")
+            };
+            let _ = crate::reflog::append_reflog_with_sig(
+                repo,
+                "HEAD",
+                old_head_oid.as_ref(),
+                target_commit,
+                &sig,
+                &msg,
+            );
+        }
     }
     sync_index_to_tree(repo, target_commit)
 }
@@ -730,6 +783,36 @@ pub fn configure_kinetic_hide_refs(repo: &Repository, enable: bool) -> CliResult
     Ok(())
 }
 
+/// Apply the 5 repository-local Kinetic `.git/config` keys (`transfer.hideRefs`,
+/// `log.excludeDecoration`, `notes.rewriteRef`, `notes.rewrite.amend`, `notes.rewrite.rebase`).
+pub fn ensure_kinetic_repo_config(repo: &Repository) {
+    if let Err(e) = configure_kinetic_hide_refs(repo, true) {
+        eprintln!("warning: could not configure repository hideRefs for refs/arks/: {e}");
+    }
+    if let Err(e) = configure_notes_rewrite_in_config(repo.common_dir()) {
+        eprintln!("warning: could not configure notes.rewriteRef for refs/notes/arks/*: {e}");
+    }
+}
+
+/// Remove Kinetic `notes.rewriteRef` and `notes.rewrite.{amend,rebase}` entries
+/// added by `ensure_kinetic_repo_config` from `$GIT_COMMON_DIR/config`.
+pub fn remove_notes_rewrite_from_config(common_dir: &Path) -> CliResult<()> {
+    let cfg_path = common_dir.join("config");
+    if !cfg_path.is_file() {
+        return Ok(());
+    }
+    let orig = fs::read_to_string(&cfg_path)?;
+    let step1 = remove_config_kv(&orig, "notes", "rewriteRef", "refs/notes/arks/*");
+    let step2 = remove_subsection_config_kv(&step1, "notes", "rewrite", "amend", "true");
+    let updated = remove_subsection_config_kv(&step2, "notes", "rewrite", "rebase", "true");
+    if updated == orig {
+        return Ok(());
+    }
+    arks_kinetic::atomic::write_atomic(&cfg_path, updated.as_bytes())
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    Ok(())
+}
+
 /// Set or replace a repository-local single-valued key in `$GIT_COMMON_DIR/config`.
 pub fn set_repo_config_kv(
     repo: &Repository,
@@ -1050,6 +1133,83 @@ fn remove_config_kv(text: &str, section: &str, key: &str, value: &str) -> String
             continue;
         }
         if current_sec.as_deref() == Some(sec_lower.as_str()) {
+            if line_matches_kv(line, &key_lower, value) {
+                removed_in_section = true;
+                continue;
+            }
+            if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with(';') {
+                remaining_keys_in_section += 1;
+            }
+        }
+        kept.push(line.to_string());
+    }
+    flush_empty_section(
+        &mut kept,
+        section_start,
+        removed_in_section,
+        remaining_keys_in_section,
+    );
+
+    let mut out = kept.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+fn remove_subsection_config_kv(
+    text: &str,
+    section: &str,
+    subsection: &str,
+    key: &str,
+    value: &str,
+) -> String {
+    let sec_lower = section.to_ascii_lowercase();
+    let key_lower = key.to_ascii_lowercase();
+    let raw_lines: Vec<&str> = text.lines().collect();
+    let mut kept: Vec<String> = Vec::with_capacity(raw_lines.len());
+    let mut in_target = false;
+    let mut section_start: Option<usize> = None;
+    let mut removed_in_section = false;
+    let mut remaining_keys_in_section = 0usize;
+
+    let flush_empty_section =
+        |kept: &mut Vec<String>, start: Option<usize>, removed: bool, remaining: usize| {
+            if let Some(s_idx) = start
+                && removed
+                && remaining == 0
+                && s_idx < kept.len()
+            {
+                kept.truncate(s_idx);
+            }
+        };
+
+    for line in raw_lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            flush_empty_section(
+                &mut kept,
+                section_start,
+                removed_in_section,
+                remaining_keys_in_section,
+            );
+            in_target = matches!(
+                parse_section_header(line),
+                Some((ref s, Some(ref sub))) if s == &sec_lower && sub == subsection
+            );
+            if in_target {
+                section_start = Some(kept.len());
+                removed_in_section = false;
+                remaining_keys_in_section = 0;
+            } else {
+                section_start = None;
+                removed_in_section = false;
+                remaining_keys_in_section = 0;
+            }
+            kept.push(line.to_string());
+            continue;
+        }
+        if in_target {
             if line_matches_kv(line, &key_lower, value) {
                 removed_in_section = true;
                 continue;

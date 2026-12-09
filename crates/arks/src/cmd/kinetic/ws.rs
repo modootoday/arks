@@ -292,8 +292,12 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
     };
 
     let cur_ws = colocated::workspace_id_for_repo(&repo);
+    let was_enabled = arks_kinetic::is_kinetic_enabled(repo.common_dir());
     let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
     let _ = kstore.reconcile_external_git(&repo, &cur_ws);
+    if !was_enabled {
+        colocated::ensure_kinetic_repo_config(&repo);
+    }
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
 
     let base_oid = if let Some(expr) = from_expr {
