@@ -108,6 +108,7 @@ pub struct KineticPolicy {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspacePolicy {
     pub root: Option<String>,
+    pub submodules: Option<String>,
 }
 
 /// `[worktree]` working-tree safety guards (`#789`).
@@ -530,6 +531,11 @@ impl RepoPolicy {
                 "- **Default workspace root:** `{root}` (`workspace.root = \"{root}\"`).\n"
             ));
         }
+        if let Some(sub) = &self.workspace.submodules {
+            out.push_str(&format!(
+                "- **Default workspace submodule mode:** `{sub}` (`workspace.submodules = \"{sub}\"`).\n"
+            ));
+        }
         if matches!(skill_name, "stacked-pr" | "kinetic-stack-push")
             && self.trunk.mode == Some(TrunkMode::Lander)
         {
@@ -626,6 +632,15 @@ fn apply_key_value(
                 return Err(format!("line {line_no}: workspace.root must not be empty"));
             }
             policy.workspace.root = Some(s);
+        }
+        ("workspace", "submodules") => {
+            let s = parse_toml_string(raw_val, line_no)?;
+            if !matches!(s.as_str(), "none" | "init" | "share") {
+                return Err(format!(
+                    "line {line_no}: invalid workspace.submodules `{s}` (expected \"none\", \"init\", or \"share\")"
+                ));
+            }
+            policy.workspace.submodules = Some(s);
         }
         ("worktree", "forbid_discard") => {
             policy.worktree.forbid_discard = parse_toml_bool(raw_val, line_no)?;
@@ -1088,5 +1103,16 @@ allow_non_tty = false
                 .0,
             "kinetic.workspace.allow"
         );
+    }
+
+    #[test]
+    fn parse_workspace_submodules_policy() {
+        let p = RepoPolicy::parse("[workspace]\nsubmodules = \"share\"\n").unwrap();
+        assert_eq!(p.workspace.submodules.as_deref(), Some("share"));
+        let p_init = RepoPolicy::parse("[workspace]\nsubmodules = \"init\"\n").unwrap();
+        assert_eq!(p_init.workspace.submodules.as_deref(), Some("init"));
+        let p_none = RepoPolicy::parse("[workspace]\nsubmodules = \"none\"\n").unwrap();
+        assert_eq!(p_none.workspace.submodules.as_deref(), Some("none"));
+        assert!(RepoPolicy::parse("[workspace]\nsubmodules = \"bogus\"\n").is_err());
     }
 }

@@ -85,6 +85,13 @@ pub struct LaneStatusEntry {
     pub conflicts: Vec<LaneConflictDetail>,
 }
 
+/// Repository-wide gitlink OID transition `(old_oid -> new_oid)` for modified submodule paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitlinkChange {
+    pub old_oid: String,
+    pub new_oid: String,
+}
+
 /// Repository-wide virtual lane status report including unassigned working-tree changes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneStatusReport {
@@ -92,6 +99,8 @@ pub struct LaneStatusReport {
     pub unassigned_files: Vec<String>,
     pub unassigned_hunks: Vec<HunkOwnership>,
     pub conflicts: Vec<LaneConflictDetail>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gitlink_changes: BTreeMap<String, GitlinkChange>,
 }
 
 /// Result of committing a single virtual lane independently onto its `head_commit_oid`.

@@ -25,6 +25,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 pub(crate) struct WtFileEntry {
     pub(crate) mode: TreeMode,
     pub(crate) bytes: Vec<u8>,
+    pub(crate) gitlink_oid: Option<Oid>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -34,6 +35,7 @@ pub(crate) struct WorkingTreeState {
     pub(crate) untracked_paths: BTreeSet<String>,
     pub(crate) modified_paths: BTreeSet<String>,
     pub(crate) binary_or_mode_only_paths: BTreeSet<String>,
+    pub(crate) gitlink_changes: BTreeMap<String, (Oid, Oid)>,
     pub(crate) file_hunks: BTreeMap<String, Vec<HunkOwnership>>,
 }
 
@@ -275,12 +277,14 @@ fn read_respect_filemode(repo: &Repository) -> bool {
     cfg!(unix)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_dir_collect(
     dir: &Path,
     prefix: &str,
     base_flat: &BTreeMap<String, (TreeMode, Oid)>,
     ignores: &[SimpleIgnoreRule],
     respect_filemode: bool,
+    oid_kind: OidKind,
     out: &mut BTreeMap<String, WtFileEntry>,
 ) -> Result<(), KineticError> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
@@ -312,9 +316,36 @@ fn walk_dir_collect(
                 WtFileEntry {
                     mode: TreeMode::Symlink,
                     bytes,
+                    gitlink_oid: None,
                 },
             );
         } else if ft.is_dir() {
+            let base_gitlink_oid = base_flat
+                .get(&rel)
+                .filter(|(m, _)| *m == TreeMode::Gitlink)
+                .map(|(_, oid)| *oid);
+            let has_dot_git = path.join(".git").exists();
+            if base_gitlink_oid.is_some() || has_dot_git {
+                if base_gitlink_oid.is_none() && is_ignored_path(ignores, &rel, true) {
+                    continue;
+                }
+                if validate_repo_rel_path(&rel).is_err() {
+                    continue;
+                }
+                if let Some(sub_oid) =
+                    crate::snapshot::resolve_submodule_head(&path, oid_kind).or(base_gitlink_oid)
+                {
+                    out.insert(
+                        rel,
+                        WtFileEntry {
+                            mode: TreeMode::Gitlink,
+                            bytes: Vec::new(),
+                            gitlink_oid: Some(sub_oid),
+                        },
+                    );
+                }
+                continue;
+            }
             let has_tracked_descendant = {
                 let dir_prefix = format!("{rel}/");
                 base_flat.keys().any(|k| k.starts_with(&dir_prefix))
@@ -322,13 +353,15 @@ fn walk_dir_collect(
             if !has_tracked_descendant && is_ignored_path(ignores, &rel, true) {
                 continue;
             }
-            if base_flat
-                .get(&rel)
-                .is_some_and(|(m, _)| *m == TreeMode::Gitlink)
-            {
-                continue;
-            }
-            walk_dir_collect(&path, &rel, base_flat, ignores, respect_filemode, out)?;
+            walk_dir_collect(
+                &path,
+                &rel,
+                base_flat,
+                ignores,
+                respect_filemode,
+                oid_kind,
+                out,
+            )?;
         } else if ft.is_file() {
             if validate_repo_rel_path(&rel).is_err() {
                 continue;
@@ -339,7 +372,14 @@ fn walk_dir_collect(
             let base_mode = base_flat.get(&rel).map(|(m, _)| *m);
             let mode = tree_mode_for_regular_file(&meta, base_mode, respect_filemode);
             let bytes = fs::read(&path)?;
-            out.insert(rel, WtFileEntry { mode, bytes });
+            out.insert(
+                rel,
+                WtFileEntry {
+                    mode,
+                    bytes,
+                    gitlink_oid: None,
+                },
+            );
         }
     }
     Ok(())
@@ -353,6 +393,7 @@ pub(crate) fn scan_working_tree(
 ) -> Result<WorkingTreeState, KineticError> {
     let ignores = load_simple_ignores(repo, work_tree);
     let respect_filemode = read_respect_filemode(repo);
+    let oid_kind = oid_kind_for(repo);
     let mut wt_files = BTreeMap::new();
     if work_tree.is_dir() {
         walk_dir_collect(
@@ -361,6 +402,7 @@ pub(crate) fn scan_working_tree(
             base_flat,
             &ignores,
             respect_filemode,
+            oid_kind,
             &mut wt_files,
         )?;
     }
@@ -371,13 +413,29 @@ pub(crate) fn scan_working_tree(
     };
 
     for (path, &(base_mode, base_oid)) in base_flat {
-        if base_mode == TreeMode::Gitlink {
-            continue;
-        }
         let Some(wt_entry) = state.wt_files.get(path) else {
             state.deleted_paths.insert(path.clone());
             continue;
         };
+        if base_mode == TreeMode::Gitlink {
+            if wt_entry.mode != TreeMode::Gitlink || wt_entry.gitlink_oid != Some(base_oid) {
+                state.modified_paths.insert(path.clone());
+                state.binary_or_mode_only_paths.insert(path.clone());
+                if wt_entry.mode == TreeMode::Gitlink
+                    && let Some(new_oid) = wt_entry.gitlink_oid
+                {
+                    state
+                        .gitlink_changes
+                        .insert(path.clone(), (base_oid, new_oid));
+                }
+            }
+            continue;
+        }
+        if wt_entry.mode == TreeMode::Gitlink {
+            state.modified_paths.insert(path.clone());
+            state.binary_or_mode_only_paths.insert(path.clone());
+            continue;
+        }
         let base_bytes = repo.get_object(&base_oid)?.payload;
         if wt_entry.mode != base_mode || wt_entry.bytes != base_bytes {
             state.modified_paths.insert(path.clone());
@@ -452,6 +510,28 @@ pub(crate) fn compute_unassigned_changes(
     UnassignedChanges { files, hunks }
 }
 
+fn put_wt_entry_into_flat(
+    repo: &mut Repository,
+    format: ObjectFormat,
+    flat: &mut BTreeMap<String, (TreeMode, Oid)>,
+    path: &str,
+    entry: &WtFileEntry,
+) -> Result<(), KineticError> {
+    if entry.mode == TreeMode::Gitlink {
+        let oid = entry.gitlink_oid.ok_or_else(|| {
+            KineticError::InvalidFormat(format!("gitlink entry `{path}` missing submodule OID"))
+        })?;
+        flat.insert(path.to_string(), (TreeMode::Gitlink, oid));
+        return Ok(());
+    }
+    let blob_oid = repo.store_mut().put(
+        format,
+        &RawObject::new(ObjectKind::Blob, entry.bytes.clone()),
+    )?;
+    flat.insert(path.to_string(), (entry.mode, blob_oid));
+    Ok(())
+}
+
 /// Build an isolated tree by applying ONLY `owned_files` and `owned_hunks` from `wt`
 /// onto `base_flat` (`composite_committed_tree`).
 pub(crate) fn extract_pending_tree(
@@ -467,11 +547,7 @@ pub(crate) fn extract_pending_tree(
 
     for path in &file_set {
         if let Some(entry) = wt.wt_files.get(*path) {
-            let blob_oid = repo.store_mut().put(
-                format,
-                &RawObject::new(ObjectKind::Blob, entry.bytes.clone()),
-            )?;
-            flat.insert((*path).to_string(), (entry.mode, blob_oid));
+            put_wt_entry_into_flat(repo, format, &mut flat, path, entry)?;
         } else {
             flat.remove(*path);
         }
@@ -520,11 +596,7 @@ pub(crate) fn preserve_paths_from_wt_tree(
     let mut flat = base_flat.clone();
     for path in paths {
         if let Some(entry) = wt.wt_files.get(path) {
-            let blob_oid = repo.store_mut().put(
-                format,
-                &RawObject::new(ObjectKind::Blob, entry.bytes.clone()),
-            )?;
-            flat.insert(path.clone(), (entry.mode, blob_oid));
+            put_wt_entry_into_flat(repo, format, &mut flat, path, entry)?;
         } else {
             flat.remove(path);
         }
@@ -549,11 +621,7 @@ pub(crate) fn build_lane_commit_tree(
     let file_set: BTreeSet<&str> = lane.owned_files.iter().map(String::as_str).collect();
     for path in &file_set {
         if let Some(wt_entry) = wt.wt_files.get(*path) {
-            let blob_oid = repo.store_mut().put(
-                format,
-                &RawObject::new(ObjectKind::Blob, wt_entry.bytes.clone()),
-            )?;
-            target_flat.insert((*path).to_string(), (wt_entry.mode, blob_oid));
+            put_wt_entry_into_flat(repo, format, &mut target_flat, path, wt_entry)?;
         } else {
             target_flat.remove(*path);
         }
@@ -612,28 +680,15 @@ pub(crate) fn snapshot_composite_wt_tree(
     let format = repo.object_format();
     let mut flat = base_flat.clone();
     for path in base_flat.keys() {
-        if let Some((mode, _)) = base_flat.get(path)
-            && *mode == TreeMode::Gitlink
-        {
-            continue;
-        }
         if let Some(entry) = wt.wt_files.get(path) {
-            let blob_oid = repo.store_mut().put(
-                format,
-                &RawObject::new(ObjectKind::Blob, entry.bytes.clone()),
-            )?;
-            flat.insert(path.clone(), (entry.mode, blob_oid));
+            put_wt_entry_into_flat(repo, format, &mut flat, path, entry)?;
         } else {
             flat.remove(path);
         }
     }
     for path in extra_owned_files {
         if let Some(entry) = wt.wt_files.get(path) {
-            let blob_oid = repo.store_mut().put(
-                format,
-                &RawObject::new(ObjectKind::Blob, entry.bytes.clone()),
-            )?;
-            flat.insert(path.clone(), (entry.mode, blob_oid));
+            put_wt_entry_into_flat(repo, format, &mut flat, path, entry)?;
         }
     }
     write_flat_tree(repo, format, &flat)
